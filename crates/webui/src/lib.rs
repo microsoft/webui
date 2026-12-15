@@ -21,6 +21,7 @@
 //! ```
 
 mod attr_dedup;
+pub mod capabilities;
 mod chunk_groups;
 mod chunking;
 pub mod component_asset_output;
@@ -39,6 +40,10 @@ mod source_projection;
 pub mod streaming;
 mod style_bundle;
 
+pub use capabilities::{
+    derive_required_capabilities, verify_retained_client_modules, RequiredCapabilities,
+    RequiredStyleCapability,
+};
 pub use chunk_groups::{ChunkGroup, ChunkGroupComponent, ChunkGroupKind};
 pub use component_assets::{render_component_assets, ComponentAssetFile, ComponentAssetGraph};
 pub use error::WebUIError;
@@ -57,6 +62,7 @@ pub use webui_handler::lazy_packs::{
 };
 pub use webui_parser::codes::LAZY_STATIC_IMPORT_DEFEAT;
 pub use webui_parser::codes::NATIVE_CONTROL_ATTRIBUTE;
+pub use webui_parser::codes::UNSUPPORTED_CONDITION_OPERATORS;
 pub use webui_parser::component_modules::validate_component_module;
 pub use webui_protocol::{validate_asset_base, AssetBaseError, AssetBaseProblem};
 
@@ -474,6 +480,8 @@ pub struct BuildResult {
     /// Derived browser runtime feature bitmask (`__WEBUI_FEATURES__`) for
     /// dead-code elimination in client bundlers.
     pub runtime_features: u32,
+    /// Exact opt-in browser runtime capabilities required by this protocol.
+    pub required_capabilities: RequiredCapabilities,
     /// Component client template payloads.
     /// Includes templates for all components encountered during parsing,
     /// including route-referenced components.
@@ -622,6 +630,7 @@ struct RawBuildOutput {
     component_scripts: lazy_scripts::ComponentScripts,
     component_templates: Vec<ComponentTemplateArtifact>,
     runtime_features: u32,
+    required_capabilities: RequiredCapabilities,
     warnings: Vec<Diagnostic>,
     fragment_count: usize,
     component_count: usize,
@@ -1056,6 +1065,8 @@ fn build_protocol_inner(
     }
 
     component_asset_graph.retain_entry_protocol(&mut protocol)?;
+    let required_capabilities =
+        capabilities::derive_required_capabilities(&protocol, options.keep_client_templates);
     let fragment_count = protocol
         .fragments
         .values()
@@ -1072,6 +1083,7 @@ fn build_protocol_inner(
         component_scripts,
         component_templates,
         runtime_features: derived_runtime_features,
+        required_capabilities,
         warnings,
         fragment_count,
         component_count,

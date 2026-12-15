@@ -304,7 +304,10 @@ Operators: `==`, `!=`, `>`, `<`, `>=`, `<=`, `&&`, `||`, `!`
 
 **Constraints:** max 5 logical operators per expression; cannot mix `&&` and
 `||` in one expression; no parentheses for grouping; no ternary; **no
-arithmetic**.
+arithmetic**. Unparenthesized mixed `&&`/`||` and expressions with `> 5` logical
+operators emit a build-time parser warning (`unsupported-condition-operators`)
+and fail AOT codegen with component/template and directive (`<if>` or `?attr`)
+provenance.
 
 Each side of a comparison is either a literal (number, quoted string, `true`,
 `false`) or a dotted state path. Anything else is read as a path, so
@@ -1130,19 +1133,45 @@ static-host, or render-completion runtime overhead by default (~54 KB raw /
 and component modules, including in an interaction-loaded component-definitions
 entry, opting into only the capabilities your app uses:
 
-- **`styles`** — omit on styleless apps or Light DOM SSR-only Link/Style pages
-  (browser `<head>` owns CSS with **0 B** client style runtime), or pass the
-  strategy matching your build: `linkStyles` (`styles/link.js`),
-  `lightLinkStyles` (`styles/light-link.js`), `inlineStyles` (`styles/style.js`),
-  or `moduleStyles` (`styles/module.js`), or an array to compose multiple
-  strategies on one shared adapter. Initial hydration, lazy packs, component
-  assets, and router responses all share that installed style engine and
-  document-owned catalog.
-- **`staticHosts`** (`static-hosts.js`) — opt in when scriptless components need
-  dormant custom-element hosts (e.g., client-side routed or imperatively
-  instantiated scriptless components).
-- **`renderCompletion`** (`render-completion.js`) — opt in when app code calls
-  `$whenRendered()` directly (auto-enabled by `lazy.js` and `virtual/*`).
+- **`styles`** - omit with bare `startRuntime()` on styleless apps or Light DOM
+  SSR-only Link/Style pages (browser `<head>` owns CSS with **0 B** client style
+  runtime), or pass the strategy matching your build: `linkStyles`
+  (`@microsoft/webui-framework/styles/link.js` for Shadow + Light `--css link`),
+  `lightLinkStyles` (`@microsoft/webui-framework/styles/light-link.js` for
+  Light-only `--dom light --css link`), `inlineStyles`
+  (`@microsoft/webui-framework/styles/style.js` for `--css style`), or
+  `moduleStyles` (`@microsoft/webui-framework/styles/module.js` for
+  `--css module`), or an array to compose multiple strategies on one shared
+  adapter. Initial hydration, lazy packs, component assets, and router responses
+  all share that installed style engine and document-owned catalog.
+- **`staticHosts`** (`@microsoft/webui-framework/static-hosts.js`) - opt in
+  only when scriptless components mount dynamically in routes, `<if>`, or `<for>`
+  (or imperatively on the client).
+- **`renderCompletion`** (`@microsoft/webui-framework/render-completion.js`) -
+  opt in only when app code calls `$whenRendered()` directly (auto-enabled by
+  `lazy.js` and `virtual/*`).
+
+`startRuntime()` validates `#webui-data` capabilities immediately at startup and
+throws an actionable error naming the exact missing import if a required style
+strategy is omitted.
+
+Full 1:1 equivalent for the removed side-effect `import '@microsoft/webui-framework'`
+(include all capabilities, then drop unused options to tree-shake):
+
+```typescript
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
+import { moduleStyles } from '@microsoft/webui-framework/styles/module.js';
+import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
+
+startRuntime({
+  styles: [linkStyles, inlineStyles, moduleStyles],
+  staticHosts,
+  renderCompletion,
+});
+```
 
 Streaming and visibility coordinators remain explicit opt-ins.
 
@@ -1323,12 +1352,37 @@ response. Out-of-order
 deferral uses native HTML `<template for>` on Chrome/Edge 150+ and an automatic
 lazy fallback (~1.4 KB brotli, O(1) observers) on Firefox/Safari. Start the
 browser streaming coordinator with pure-ESM `startStreaming(options?)` from
-`@microsoft/webui-framework/streaming-runtime.js` (~8 KB gzip, opting into
-`streaming/spans.js`, `streaming/styles.js`, or `streaming/static-hosts.js`
-only when needed), or a conditional `@microsoft/webui-framework/dpu-fallback.js`
-import for zero-JS scriptless HTML out-of-order streaming on Chrome/Edge 150+.
-Never author generated `<webui-hydrate>` elements or construct browser
-streaming records yourself.
+`@microsoft/webui-framework/streaming-runtime.js` (~8 KB gzip): call bare
+`startStreaming()` when `<boundary>` is only in the entry document with external
+`<link>` or no CSS and scripted/native elements; pass `spans: streamingSpans`
+(`streaming/spans.js`) when `<boundary>` lives inside reusable component
+templates; pass `styles: streamingStyles` (`streaming/styles.js`) when streaming
+`--css style` inline stylesheets; and pass `staticHosts: streamingStaticHosts(...)`
+(`streaming/static-hosts.js`) when boundaries stream scriptless `th: 1`
+custom-element hosts (or use a conditional
+`@microsoft/webui-framework/dpu-fallback.js` import for zero-JS scriptless HTML
+out-of-order streaming on Chrome/Edge 150+). `startStreaming()` fails
+immediately and loudly with exact import instructions if any of these markers or
+records are encountered without the matching capability. Never author generated
+`<webui-hydrate>` elements or construct browser streaming records yourself.
+
+Full 1:1 equivalent for the removed side-effect
+`import '@microsoft/webui-framework/streaming.js'`:
+
+```typescript
+import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js';
+import { streamingSpans } from '@microsoft/webui-framework/streaming/spans.js';
+import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js';
+import { streamingStaticHosts } from '@microsoft/webui-framework/streaming/static-hosts.js';
+
+startStreaming({
+  spans: streamingSpans,
+  styles: streamingStyles,
+  staticHosts: streamingStaticHosts(() =>
+    import('@microsoft/webui-framework/static-hosts.js').then((m) => m.staticHosts()),
+  ),
+});
+```
 
 Before adding streaming, read the
 [`<boundary>` reference](/learn/directives/boundary) for placement, `<fallback>`,
@@ -1782,7 +1836,24 @@ If the browser entry imports generated modules, use the
 
 For custom Node hosts, import `Protocol`, streaming APIs, and runtime types
 from `@microsoft/webui`. Build scripts import `build`, `prepareBuild`,
-`compileProjection`, and compiler types from `@microsoft/webui/build.js`, not the root.
+`emitJsSsr`, `compileProjection`, `verifyRuntimeCapabilities`,
+`assertClientCapabilities`, and compiler types from `@microsoft/webui/build.js`,
+not the root:
+
+- **Programmatic AOT JS SSR:** pass `emitJsSsr: true` to `build({ appDir, emitJsSsr: true })`
+  or `prepared.finish({ emitJsSsr: true })` to receive `result.jsSsr`
+  (`.ssr.mjs`) and `result.jsSsrDeclaration` (`.ssr.d.mts`) without re-decoding
+  `protocol.bin`, or call `emitJsSsr(protocolBytes, { plugin, defaultEntry })`
+  to emit `{ code, declaration }` from existing `protocol.bin` bytes.
+- **Build-time capability verification:** `built.requiredCapabilities` exposes
+  `{ styles: 'link' | 'light-link' | 'style' | 'module' | null, staticHosts: boolean, streaming: boolean, streamingSpans: boolean, streamingStyles: boolean, streamingStaticHosts: boolean }`.
+  Verify client bundles with `verifyRuntimeCapabilities(built, { metafile })` or
+  `assertClientCapabilities(built, { metafile })` (accepting `{ metafile }`,
+  `{ modules }`, or `{ sources }`, plus optional
+  `{ checkRuntime?: boolean, checkStreaming?: boolean }`). `webui app build`
+  runs this check automatically. See
+  [Build-time capability verification](/build/integrations/node#build-time-capability-verification).
+
 One npm package ships both native addons; using one API does not load the
 other addon. CLI installation stays the same. See
 [Node entry points](/build/integrations/node#choose-an-entry-point) for artifact overrides.
@@ -1791,7 +1862,8 @@ Authoring mistakes fail the build with a structured diagnostic carrying a stable
 code, source location, snippet, and a `help:` fix. Branch on the `code`, never
 the message. `--format json` emits one JSON object per error, starter browser
 build warning, state-projection fallback warning, `lazy-static-import-defeat`
-warning, or `native-control-attribute` warning on stdout.
+warning, `native-control-attribute` warning, or
+`unsupported-condition-operators` warning on stdout.
 
 ### External component discovery
 

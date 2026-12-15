@@ -699,15 +699,15 @@ describe('Link visibility guard completion contract', () => {
 
     try {
       const events: string[] = [];
-      const deferred = installTemplateLinkStyles(host, meta, root, staging, [], {
-        guarded: () => { events.push('guarded'); },
-        run: (append) => { events.push('run:start'); append(); events.push('run:end'); },
-        settled: () => {
+      const deferred = installTemplateLinkStyles(host, meta, root, staging, [], [
+        () => { events.push('guarded'); },
+        () => {
           assert.equal(guards[0].removed, true, 'guard must be released before settled callback');
           events.push('settled');
         },
-        failed: () => { events.push('failed'); },
-      });
+        (append) => { events.push('run:start'); append(); events.push('run:end'); },
+        () => { events.push('failed'); },
+      ]);
       assert.equal(deferred, false, 'effective shadow guard does not defer DOM append');
       assert.deepEqual(events, ['guarded']);
       assert.equal(guards.length, 1);

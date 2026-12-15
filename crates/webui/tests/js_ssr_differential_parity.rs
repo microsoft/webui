@@ -206,26 +206,26 @@ for (const c of cases) {
         const st = resolveInput(op, "stateString", "stateBytes", "state");
         if (op.saveAs) saved[op.saveAs] = st;
         const s = session.start(st);
-        steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null });
+        steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null, deferredCount: session.deferredCount() });
       } else if (op.op === "resume") {
         const st = resolveInput(op, "stateString", "stateBytes", "state");
         if (op.saveAs) saved[op.saveAs] = st;
         const s = session.resume(op.id, st, op.mode);
-        steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null });
+        steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null, deferredCount: session.deferredCount() });
       } else if (op.op === "mutateSaved") {
         let cur = saved[op.target];
         for (let i = 0; i < op.path.length - 1; i++) cur = cur[op.path[i]];
         cur[op.path[op.path.length - 1]] = op.value;
       } else if (op.op === "resumeCurrent") {
         const s = session.resumeCurrent(op.id, op.mode);
-        steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null });
+        steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null, deferredCount: session.deferredCount() });
       } else if (op.op === "advance") {
         const s = session.advance();
-        steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null });
+        steps.push({ bytes: Buffer.from(s.bytes).toString("utf8"), done: s.done, boundary: s.boundary ?? null, deferredCount: session.deferredCount() });
       } else if (op.op === "update") {
         const pt = resolveInput(op, "patchString", "patchBytes", "patch");
         const b = session.update(op.id, pt);
-        steps.push({ bytes: Buffer.from(b).toString("utf8") });
+        steps.push({ bytes: Buffer.from(b).toString("utf8"), deferredCount: session.deferredCount() });
       }
     }
     results.push({ name: c.name, steps });
@@ -2896,8 +2896,6 @@ fn parity_canonical_utf8_object_key_order_unsorted_and_integer_keys() {
         (
             "index.html",
             r#"<!DOCTYPE html><html><head><title>KeyOrder</title></head><body>
-  <div data-obj="{{obj}}">{{obj}}|{{{obj}}}</div>
-  <input type="text" value="{{obj}}" />
   <order-card></order-card>
 </body></html>"#,
         ),
@@ -2929,18 +2927,24 @@ customElements.define("order-card", OrderCard);"#,
 
     // Unsorted top-level and nested object keys with integer-like keys ("10", "2", "1"),
     // BMP private-use ("\u{E000}") vs supplementary emoji ("\u{1F680}"), and a >2^53 integer.
+    // Top-level projected `hydration_keys` sort in canonical UTF-8/code-point order ("big", "obj"),
+    // while nested objects preserve V8/JSC `JSON.stringify` (`OwnPropertyKeys`) order — matching
+    // `@microsoft/webui` `Protocol.render(stateObject)` (`JSON.stringify` -> `JsonTape` `compact_raw_json`).
     let raw_state = concat!(
         r#"{"z":9,"2":"two","10":"ten","#,
         r#""obj":{"b":2,"2":"n2","10":"n10","\uD83D\uDE80":"rocket","\uE000":"pua","1":"n1","a":1},"#,
         r#""big":{"z":1,"2":"b2","10":"b10","id":9007199254740993}}"#
     );
     let expected_obj_json =
-        "{\"1\":\"n1\",\"10\":\"n10\",\"2\":\"n2\",\"a\":1,\"b\":2,\"\u{E000}\":\"pua\",\"\u{1F680}\":\"rocket\"}";
-    let expected_big_json = "{\"10\":\"b10\",\"2\":\"b2\",\"id\":9007199254740993,\"z\":1}";
+        "{\"1\":\"n1\",\"2\":\"n2\",\"10\":\"n10\",\"b\":2,\"\u{1F680}\":\"rocket\",\"\u{E000}\":\"pua\",\"a\":1}";
+    let expected_big_json = "{\"2\":\"b2\",\"10\":\"b10\",\"z\":1,\"id\":9007199254740993}";
 
-    let rust_state: Value = serde_json::from_str(raw_state).unwrap();
-    let rust_html = fx.rust_render(&rust_state, &RenderOptions::new("index.html", "/"));
-    let rust_tape = webui_handler::OwnedJsonTape::parse_str(raw_state).expect("parse tape");
+    // Equivalent JSON string produced by Node's `JSON.stringify(stateObject)` before crossing N-API into `JsonTape`:
+    let v8_canonical_input = format!(
+        r#"{{"2":"two","10":"ten","z":9,"obj":{expected_obj_json},"big":{expected_big_json}}}"#
+    );
+    let rust_tape =
+        webui_handler::OwnedJsonTape::parse_str(&v8_canonical_input).expect("parse tape");
     let mut tape_writer = StringWriter::default();
     fx.handler()
         .render(
@@ -2953,7 +2957,7 @@ customElements.define("order-card", OrderCard);"#,
     let rust_tape_html = tape_writer.0;
     let rust_partial = fx
         .protocol
-        .render_partial(rust_state, "index.html", "/", "")
+        .render_partial_json(&v8_canonical_input, "index.html", "/", "")
         .unwrap();
 
     let res = run_node_cases(
@@ -2969,33 +2973,31 @@ customElements.define("order-card", OrderCard);"#,
     for (idx, label) in [(0, "string"), (1, "bytes")] {
         let js_html = res[idx]["html"].as_str().unwrap();
         assert!(
-            js_html.contains(expected_obj_json),
-            "JS raw binding ({label}) must sort object keys in UTF-8/code-point order: {js_html}"
-        );
-        assert!(
             js_html.contains(&format!(
                 "\"big\":{expected_big_json},\"obj\":{expected_obj_json}"
             )),
-            "JS #webui-data ({label}) must sort state keys in UTF-8/code-point order: {js_html}"
+            "JS #webui-data ({label}) must keep top-level hydration_keys sorted and nested keys in JSON.stringify order: {js_html}"
         );
-        if !webui_handler::serde_json_preserves_order() {
-            assert_html_eq(
-                &format!("canonical key order render ({label})"),
-                js_html,
-                &rust_html,
-            );
-            assert_html_eq(
-                &format!("canonical key order tape render ({label})"),
-                js_html,
-                &rust_tape_html,
-            );
-        }
+        let split_tag = "<script type=\"application/json\" id=\"webui-data\">";
+        let (j_pre, j_rest) = js_html.split_once(split_tag).expect("js webui-data");
+        let (r_pre, r_rest) = rust_tape_html
+            .split_once(split_tag)
+            .expect("rust webui-data");
+        assert_html_eq(&format!("key-order markup ({label})"), j_pre, r_pre);
+        let (j_json, j_suf) = j_rest.split_once("</script>").expect("js script close");
+        let (r_json, r_suf) = r_rest.split_once("</script>").expect("rust script close");
+        assert_html_eq(&format!("key-order suffix ({label})"), j_suf, r_suf);
+        let jv: Value = serde_json::from_str(j_json).expect("js bootstrap json");
+        let rv: Value = serde_json::from_str(r_json).expect("rust bootstrap json");
+        assert_eq!(jv, rv, "bootstrap JSON value mismatch ({label})");
     }
     for (idx, label) in [(2, "string"), (3, "bytes")] {
         let js_partial = res[idx]["json"].as_str().unwrap();
         assert!(
-            js_partial.contains(&format!("\"big\":{expected_big_json},\"obj\":{expected_obj_json}")),
-            "JS renderPartial ({label}) must sort state keys in UTF-8/code-point order: {js_partial}"
+            js_partial.contains(&format!(
+                "\"big\":{expected_big_json},\"obj\":{expected_obj_json}"
+            )),
+            "JS renderPartial ({label}) must keep top-level keys sorted and nested keys in JSON.stringify order: {js_partial}"
         );
         assert_json_parity(
             &format!("canonical key order partial ({label})"),
@@ -3104,4 +3106,203 @@ fn parity_inlined_light_dom_leaf_css_across_strategies() {
             );
         }
     }
+}
+
+#[test]
+fn parity_hybrid_dpu_out_of_order_deferral_and_preload_hoisting() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>{{title}}</title></head><body>
+  <header>{{title}}</header>
+  <boundary name="slow-hero" defer>
+    <fallback><if condition="showSkel"><div class="skel">{{skelLabel}} {{{skelRaw}}}</div></if></fallback>
+    <link rel="preload" as="image" href="/hero.avif">
+    <hero-card></hero-card>
+  </boundary>
+  <boundary name="fast-inline">
+    <fast-banner></fast-banner>
+  </boundary>
+  <boundary name="slow-html" defer>
+    <article class="prose"><p>{{prose}}</p></article>
+  </boundary>
+</body></html>"#,
+        ),
+        (
+            "hero-card.html",
+            r#"<template shadowrootmode="open"><section class="hero"><h2>{{heroTitle}}</h2></section></template>"#,
+        ),
+        ("hero-card.css", ".hero { padding: 16px; }"),
+        (
+            "hero-card.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class HeroCard extends WebUIElement {
+  @observable heroTitle = "";
+}
+customElements.define("hero-card", HeroCard);"#,
+        ),
+        (
+            "fast-banner.html",
+            r#"<template shadowrootmode="open"><p>{{banner}}</p></template>"#,
+        ),
+        ("fast-banner.css", "p { margin: 0; }"),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Link,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: Some("https://cdn.example.com/assets/"),
+        },
+    );
+
+    let shell_state = json!({
+        "banner": "Fast inline!",
+        "showSkel": true,
+        "skelLabel": "Loading hero...",
+        "skelRaw": "<b>...</b>",
+        "title": "Hybrid DPU"
+    });
+    let prose_state = json!({ "prose": "Resolved pure HTML out of order" });
+    let hero_state = json!({ "heroTitle": "Resolved interactive hero" });
+    let hero_patch = json!({ "heroTitle": "Live patched hero" });
+
+    let stream_nonce = test_nonce();
+    let mut sess_opts = SessionOptions::new("index.html", "/");
+    sess_opts.nonce = Some(stream_nonce.clone());
+    sess_opts.body_inject = Some("<!--tail-inject-->".to_owned());
+
+    let protocol_arc =
+        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+    let handler_arc = std::sync::Arc::new(fx.handler());
+    let mut rust_sess =
+        StreamingSession::new(handler_arc, protocol_arc, sess_opts).expect("new session");
+
+    // Step 0: start -> stops at b0 (slow-hero, deferrable = true)
+    let s0 = rust_sess.start(&shell_state).expect("start");
+    let b0 = s0.boundary.as_ref().expect("b0");
+    assert_eq!(b0.name.as_ref(), "slow-hero");
+    assert!(b0.deferrable);
+    assert_eq!(rust_sess.deferred_count(), 0);
+
+    // Step 1: advance() defers b0 (emits <?start name="wb0">...fallback...<?end>) -> stops at b1 (fast-inline)
+    let s1 = rust_sess.advance().expect("defer b0");
+    let b1 = s1.boundary.as_ref().expect("b1");
+    assert_eq!(b1.name.as_ref(), "fast-inline");
+    assert!(b1.deferrable);
+    assert_eq!(rust_sess.deferred_count(), 1);
+
+    // Step 2: resumeCurrent b1 inline in order
+    let s2 = rust_sess
+        .resume_current(b1.instance_id, BoundaryMode::Final)
+        .expect("resumeCurrent b1");
+    assert!(s2.boundary.is_none() && !s2.done);
+
+    // Step 3: advance() past b1 -> stops at b2 (slow-html)
+    let s3 = rust_sess.advance().expect("advance to b2");
+    let b2 = s3.boundary.as_ref().expect("b2");
+    assert_eq!(b2.name.as_ref(), "slow-html");
+    assert!(b2.deferrable);
+
+    // Step 4: advance() defers b2 (emits <?marker name="wb2">) and flushes shell to body_end pause!
+    let s4 = rust_sess.advance().expect("defer b2 to body_end");
+    assert!(s4.boundary.is_none() && !s4.done);
+    assert_eq!(rust_sess.deferred_count(), 2);
+
+    // Step 5: resolve b2 FIRST (reverse completion order; scriptless pure HTML -> omits JSON/sentinel)
+    let s5 = rust_sess
+        .resume(b2.instance_id, &prose_state, BoundaryMode::Final)
+        .expect("resume deferred b2");
+    assert!(s5.boundary.is_none() && !s5.done);
+    assert_eq!(rust_sess.deferred_count(), 1);
+
+    // Step 6: resolve b0 SECOND as Updatable (hoists <link rel="preload" as="image"> + Shadow CSS preload!)
+    let s6 = rust_sess
+        .resume(b0.instance_id, &hero_state, BoundaryMode::Updatable)
+        .expect("resume deferred b0");
+    assert!(s6.boundary.is_none() && !s6.done);
+    assert_eq!(rust_sess.deferred_count(), 0);
+
+    // Step 7: update() on deferred updatable b0 before closing terminal
+    let u0 = rust_sess
+        .update(b0.instance_id, &hero_patch)
+        .expect("update b0");
+
+    // Step 8: advance() emits terminal and completes response
+    let s7 = rust_sess.advance().expect("final advance");
+    assert!(s7.done);
+
+    let rust_steps: Vec<(String, usize)> = vec![
+        (String::from_utf8(s0.bytes).unwrap(), 0),
+        (String::from_utf8(s1.bytes).unwrap(), 1),
+        (String::from_utf8(s2.bytes).unwrap(), 1),
+        (String::from_utf8(s3.bytes).unwrap(), 1),
+        (String::from_utf8(s4.bytes).unwrap(), 2),
+        (String::from_utf8(s5.bytes).unwrap(), 1),
+        (String::from_utf8(s6.bytes).unwrap(), 0),
+        (String::from_utf8(u0).unwrap(), 0),
+        (String::from_utf8(s7.bytes).unwrap(), 0),
+    ];
+
+    assert!(rust_steps[1].0.contains("<?start name=\"wb0\">"));
+    assert!(!rust_steps[1].0.contains("<!--wc-->"));
+    assert!(rust_steps[4].0.contains("<?marker name=\"wb2\">"));
+    assert!(rust_steps[4].0.contains("<!--tail-inject-->"));
+    assert!(rust_steps[5].0.starts_with("<template for=\"wb2\">"));
+    assert!(!rust_steps[5].0.contains("webui-hydrate"));
+    assert!(
+        rust_steps[6]
+            .0
+            .starts_with("<link rel=\"preload\" as=\"image\" href=\"/hero.avif\">"),
+        "actual rust_steps[6]: {:?}",
+        rust_steps[6].0
+    );
+    assert!(rust_steps[6]
+        .0
+        .contains("<template for=\"wb0\"><!--wb:0-->"));
+    assert!(rust_steps[6].0.ends_with("</template>\n"));
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([{
+            "kind": "stream",
+            "name": "hybrid-dpu",
+            "options": {
+                "nonce": stream_nonce,
+                "bodyInject": "<!--tail-inject-->"
+            },
+            "ops": [
+                { "op": "start", "state": shell_state },
+                { "op": "advance" },
+                { "op": "resumeCurrent", "id": 1, "mode": "final" },
+                { "op": "advance" },
+                { "op": "advance" },
+                { "op": "resume", "id": 2, "state": prose_state, "mode": "final" },
+                { "op": "resume", "id": 0, "state": hero_state, "mode": "updatable" },
+                { "op": "update", "id": 0, "patch": hero_patch },
+                { "op": "advance" }
+            ]
+        }]),
+    );
+
+    let js_steps = res[0]["steps"].as_array().unwrap();
+    assert_eq!(js_steps.len(), rust_steps.len());
+    assert_eq!(js_steps[0]["boundary"]["deferrable"].as_bool(), Some(true));
+    assert_eq!(js_steps[1]["boundary"]["deferrable"].as_bool(), Some(true));
+    for (i, (rust_chunk, expected_deferred)) in rust_steps.iter().enumerate() {
+        assert_html_eq(
+            &format!("hybrid DPU step {i}"),
+            js_steps[i]["bytes"].as_str().unwrap(),
+            rust_chunk,
+        );
+        assert_eq!(
+            js_steps[i]["deferredCount"].as_u64(),
+            Some(*expected_deferred as u64),
+            "deferredCount mismatch at step {i}"
+        );
+    }
+    assert_eq!(js_steps[8]["done"].as_bool(), Some(true));
 }

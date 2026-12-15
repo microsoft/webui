@@ -312,6 +312,7 @@ fn emit_lazy_subfragments(out: &mut String, protocol: &WebUIProtocol, analyzed: 
             "fn select_lazy_sub_{slot}<'scope, 'state: 'scope>(ctx: &mut LazySelectCtx<'_, 'state>, dyn_props: &[(&'static str, aot::PropValue<'scope>)], dyn_loops: &mut Vec<(&'static str, aot::StateRef<'scope>)>) -> aot::Result<()> {{"
         );
         let scope = LexicalScope {
+            owner_id: sub_id,
             loops: Vec::new(),
             props: &[],
             dyn_loops_param: Some("dyn_loops"),
@@ -353,6 +354,7 @@ fn emit_lazy_components(out: &mut String, protocol: &WebUIProtocol, analyzed: &A
             );
         }
         let scope = LexicalScope {
+            owner_id: comp_id,
             loops: Vec::new(),
             props,
             dyn_loops_param: None,
@@ -386,7 +388,10 @@ fn emit_lazy_entries(out: &mut String, protocol: &WebUIProtocol, analyzed: &Anal
             let _ = writeln!(out, "}}\n");
             continue;
         }
-        let scope = LexicalScope::default();
+        let scope = LexicalScope {
+            owner_id: entry_id,
+            ..LexicalScope::default()
+        };
         let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed);
         emitter.emit_fragment_list(entry_id, 4, scope);
         let _ = writeln!(out, "    Ok(())");

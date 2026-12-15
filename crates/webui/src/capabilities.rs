@@ -1,0 +1,1241 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Compile-time derivation and bundle verification of opt-in browser runtime
+//! capabilities (`startRuntime(...)` and `startStreaming(...)`).
+//!
+//! Derives the exact stylesheet strategy, dormant static-host requirement, and
+//! progressive streaming sub-capabilities needed by a compiled [`WebUIProtocol`]
+//! so build hosts and bundlers can fail fast when a client entry omits a
+//! required capability.
+
+use std::borrow::Cow;
+use std::collections::HashSet;
+
+use webui_protocol::{
+    web_ui_fragment::Fragment, ComponentData, CssStrategy, WebUIFragmentRoute, WebUIProtocol,
+};
+
+/// Component stylesheet runtime strategy required by a compiled protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RequiredStyleCapability {
+    /// Shadow DOM and/or Light DOM `<link>` stylesheet runtime (`linkStyles`).
+    Link,
+    /// Light DOM-only `<link>` stylesheet runtime (`lightLinkStyles`).
+    LightLink,
+    /// Inline `<style>` stylesheet runtime (`inlineStyles`).
+    Style,
+    /// Constructable CSS module stylesheet runtime (`moduleStyles`).
+    Module,
+}
+
+impl RequiredStyleCapability {
+    /// Canonical kebab-case string representation matching the JS/JSON wire name.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Link => "link",
+            Self::LightLink => "light-link",
+            Self::Style => "style",
+            Self::Module => "module",
+        }
+    }
+}
+
+/// Exact opt-in browser runtime capabilities required by a compiled protocol.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequiredCapabilities {
+    /// Required stylesheet runtime strategy for `startRuntime({ styles })`, or
+    /// `None` when no client CSS runtime is needed.
+    pub styles: Option<RequiredStyleCapability>,
+    /// Whether `startRuntime({ staticHosts })` is needed for dynamically
+    /// instantiated dormant scriptless custom-element hosts.
+    pub static_hosts: bool,
+    /// Whether `startStreaming(...)` is needed for progressive streaming
+    /// hydration.
+    pub streaming: bool,
+    /// Whether `startStreaming({ spans: streamingSpans })` is needed for
+    /// component-owned `<boundary>` spans.
+    pub streaming_spans: bool,
+    /// Whether `startStreaming({ styles: streamingStyles })` is needed for
+    /// inline `<style>` resolution inside streamed boundaries.
+    pub streaming_styles: bool,
+    /// Whether `startStreaming({ staticHosts: streamingStaticHosts(...) })` is
+    /// needed for dormant scriptless hosts inside streamed boundaries.
+    pub streaming_static_hosts: bool,
+}
+
+#[derive(Default)]
+struct StreamingCapabilities {
+    streaming: bool,
+    streaming_spans: bool,
+    streaming_styles: bool,
+    streaming_static_hosts: bool,
+}
+
+#[derive(Default)]
+struct RetainedCapabilityFlags {
+    has_runtime: bool,
+    has_link_styles: bool,
+    has_light_link_styles: bool,
+    has_inline_styles: bool,
+    has_module_styles: bool,
+    has_static_hosts: bool,
+    has_streaming_runtime: bool,
+    has_streaming_spans: bool,
+    has_streaming_styles: bool,
+    has_streaming_static_hosts_module: bool,
+}
+
+/// Derive the exact opt-in browser runtime capabilities required by `protocol`.
+///
+/// Strictly iterative (explicit worklists, zero recursion, zero regex).
+#[must_use]
+pub fn derive_required_capabilities(
+    protocol: &WebUIProtocol,
+    keep_client_templates: bool,
+) -> RequiredCapabilities {
+    let styles = derive_style_capability(protocol, keep_client_templates);
+    let static_hosts = derive_static_hosts_inner(protocol, keep_client_templates, true);
+    let streaming = derive_streaming_capabilities(protocol);
+
+    RequiredCapabilities {
+        styles,
+        static_hosts,
+        streaming: streaming.streaming,
+        streaming_spans: streaming.streaming_spans,
+        streaming_styles: streaming.streaming_styles,
+        streaming_static_hosts: streaming.streaming_static_hosts,
+    }
+}
+
+/// Whether dormant static hosts are instantiated outside `<route>` containers.
+///
+/// Used by managed MPA builds whose client bundle does not include a
+/// client-side router.
+pub(crate) fn has_non_route_static_hosts(
+    protocol: &WebUIProtocol,
+    keep_client_templates: bool,
+) -> bool {
+    derive_static_hosts_inner(protocol, keep_client_templates, false)
+}
+
+/// Verify that a set of retained client module paths (after bundler
+/// tree-shaking) provides every capability required by `required`.
+///
+/// Returns actionable, human-readable error messages naming the exact import
+/// and `startRuntime(...)` / `startStreaming(...)` option for each missing
+/// capability.
+#[must_use]
+pub fn verify_retained_client_modules<'a, I>(
+    required: &RequiredCapabilities,
+    retained_modules: I,
+) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let flags = scan_retained_modules(retained_modules);
+    let mut missing = Vec::new();
+    if flags.has_runtime {
+        check_runtime_capabilities(required, &flags, &mut missing);
+    }
+    if flags.has_streaming_runtime {
+        check_streaming_capabilities(required, &flags, &mut missing);
+    }
+    missing
+}
+
+fn closure_has_styles(protocol: &WebUIProtocol, key: &str) -> bool {
+    protocol
+        .style_closures
+        .get(key)
+        .is_some_and(|c| !c.component_tags.is_empty() || !c.style_chunks.is_empty())
+}
+
+fn component_has_style_work(protocol: &WebUIProtocol, tag: &str, data: &ComponentData) -> bool {
+    closure_has_styles(protocol, tag) || !data.css.is_empty() || !data.css_href.is_empty()
+}
+
+fn is_dormant_static_host(component: &ComponentData) -> bool {
+    !component.inert_ssr_only && component.template_json.contains(r#""th":1"#)
+}
+
+fn contains_link_start_tag(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    if bytes.len() < 6 {
+        return false;
+    }
+    let mut i = 0;
+    while i + 5 < bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1].eq_ignore_ascii_case(&b'l')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'i')
+            && bytes[i + 3].eq_ignore_ascii_case(&b'n')
+            && bytes[i + 4].eq_ignore_ascii_case(&b'k')
+        {
+            let next = bytes[i + 5];
+            if next.is_ascii_whitespace() || next == b'/' || next == b'>' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[derive(Default)]
+struct ComponentStyleFlags {
+    any_component_styles: bool,
+    any_shadow_styled: bool,
+    any_client_light_styled: bool,
+    any_authored_link: bool,
+}
+
+fn collect_component_style_flags(
+    protocol: &WebUIProtocol,
+    keep_client_templates: bool,
+) -> ComponentStyleFlags {
+    let mut flags = ComponentStyleFlags::default();
+    for (tag, comp) in &protocol.components {
+        if contains_link_start_tag(&comp.template_json) {
+            flags.any_authored_link = true;
+        }
+        if component_has_style_work(protocol, tag, comp) {
+            flags.any_component_styles = true;
+            if comp.uses_shadow_dom {
+                flags.any_shadow_styled = true;
+            } else if !comp.ssr_only_html || keep_client_templates {
+                flags.any_client_light_styled = true;
+            }
+        }
+    }
+    flags
+}
+
+fn derive_style_capability(
+    protocol: &WebUIProtocol,
+    keep_client_templates: bool,
+) -> Option<RequiredStyleCapability> {
+    let flags = collect_component_style_flags(protocol, keep_client_templates);
+    let has_client_fragment_styles = protocol
+        .client_fragments
+        .keys()
+        .any(|id| closure_has_styles(protocol, id));
+    let has_asset_preloads = !protocol.component_asset_style_preloads.is_empty();
+    let has_extra_client_styles = has_client_fragment_styles || has_asset_preloads;
+
+    if !flags.any_component_styles && !has_extra_client_styles && !flags.any_authored_link {
+        return None;
+    }
+
+    match protocol.css_strategy() {
+        CssStrategy::Module => Some(RequiredStyleCapability::Module),
+        CssStrategy::Link => {
+            if flags.any_shadow_styled || flags.any_authored_link {
+                Some(RequiredStyleCapability::Link)
+            } else if flags.any_client_light_styled || has_extra_client_styles {
+                Some(RequiredStyleCapability::LightLink)
+            } else {
+                None
+            }
+        }
+        CssStrategy::Style => {
+            if flags.any_shadow_styled || flags.any_client_light_styled || has_extra_client_styles {
+                Some(RequiredStyleCapability::Style)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn derive_static_hosts_inner(
+    protocol: &WebUIProtocol,
+    keep_client_templates: bool,
+    include_routes: bool,
+) -> bool {
+    if !protocol.components.values().any(is_dormant_static_host) {
+        return false;
+    }
+    if keep_client_templates {
+        return true;
+    }
+
+    let mut component_seeds = Vec::new();
+    let mut record_stack = Vec::new();
+    collect_dynamic_static_host_seeds(
+        protocol,
+        include_routes,
+        &mut component_seeds,
+        &mut record_stack,
+    );
+
+    if component_seeds.iter().any(|tag| {
+        protocol
+            .components
+            .get(*tag)
+            .is_some_and(is_dormant_static_host)
+    }) {
+        return true;
+    }
+
+    reaches_dormant_static_host(protocol, include_routes, record_stack)
+}
+
+fn collect_dynamic_static_host_seeds<'a>(
+    protocol: &'a WebUIProtocol,
+    include_routes: bool,
+    component_seeds: &mut Vec<&'a str>,
+    record_stack: &mut Vec<&'a str>,
+) {
+    for list in protocol.fragments.values() {
+        for frag in &list.fragments {
+            match frag.fragment.as_ref() {
+                Some(Fragment::ForLoop(fl)) => record_stack.push(&fl.fragment_id),
+                Some(Fragment::IfCond(ic)) => record_stack.push(&ic.fragment_id),
+                Some(Fragment::Route(route)) if include_routes => {
+                    collect_route_targets(route, component_seeds, record_stack);
+                }
+                _ => {}
+            }
+        }
+    }
+    for fragment in protocol.client_fragments.values() {
+        for dep in &fragment.dependencies {
+            component_seeds.push(dep.as_str());
+            record_stack.push(dep.as_str());
+        }
+    }
+}
+
+fn reaches_dormant_static_host<'a>(
+    protocol: &'a WebUIProtocol,
+    include_routes: bool,
+    mut record_stack: Vec<&'a str>,
+) -> bool {
+    let mut visited: HashSet<&'a str> = HashSet::new();
+
+    while let Some(record_id) = record_stack.pop() {
+        if !visited.insert(record_id) {
+            continue;
+        }
+        let Some(list) = protocol.fragments.get(record_id) else {
+            continue;
+        };
+        if visit_dynamic_fragment_list(protocol, list, include_routes, &mut record_stack) {
+            return true;
+        }
+    }
+    false
+}
+
+fn visit_dynamic_fragment_list<'a>(
+    protocol: &'a WebUIProtocol,
+    list: &'a webui_protocol::FragmentList,
+    include_routes: bool,
+    record_stack: &mut Vec<&'a str>,
+) -> bool {
+    let mut route_components: Vec<&'a str> = Vec::new();
+    for frag in &list.fragments {
+        match frag.fragment.as_ref() {
+            Some(Fragment::Component(comp)) => {
+                if protocol
+                    .components
+                    .get(&comp.fragment_id)
+                    .is_some_and(is_dormant_static_host)
+                {
+                    return true;
+                }
+                record_stack.push(&comp.fragment_id);
+            }
+            Some(Fragment::ForLoop(fl)) => record_stack.push(&fl.fragment_id),
+            Some(Fragment::IfCond(ic)) => record_stack.push(&ic.fragment_id),
+            Some(Fragment::Route(route)) if include_routes => {
+                route_components.clear();
+                collect_route_targets(route, &mut route_components, record_stack);
+                if route_components.iter().any(|tag| {
+                    protocol
+                        .components
+                        .get(*tag)
+                        .is_some_and(is_dormant_static_host)
+                }) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn collect_route_targets<'a>(
+    root: &'a WebUIFragmentRoute,
+    components: &mut Vec<&'a str>,
+    records: &mut Vec<&'a str>,
+) {
+    let mut stack = vec![root];
+    while let Some(route) = stack.pop() {
+        if !route.fragment_id.is_empty() {
+            components.push(&route.fragment_id);
+            records.push(&route.fragment_id);
+        }
+        if !route.content_fragment_id.is_empty() {
+            records.push(&route.content_fragment_id);
+        }
+        if !route.pending_component.is_empty() {
+            components.push(&route.pending_component);
+            records.push(&route.pending_component);
+        }
+        if !route.error_component.is_empty() {
+            components.push(&route.error_component);
+            records.push(&route.error_component);
+        }
+        for child in &route.children {
+            stack.push(child);
+        }
+    }
+}
+
+fn derive_streaming_capabilities(protocol: &WebUIProtocol) -> StreamingCapabilities {
+    let has_any_boundary = protocol.fragments.values().any(|list| {
+        list.fragments
+            .iter()
+            .any(|frag| matches!(frag.fragment.as_ref(), Some(Fragment::Boundary(_))))
+    });
+    let has_client_components = protocol.components.values().any(|c| !c.inert_ssr_only);
+    let streaming = has_any_boundary && has_client_components;
+    if !streaming {
+        return StreamingCapabilities::default();
+    }
+
+    let streaming_spans = has_component_owned_boundary(protocol);
+    let reached_components = collect_boundary_reached_components(protocol);
+    let streaming_static_hosts = reached_components.iter().any(|tag| {
+        protocol
+            .components
+            .get(*tag)
+            .is_some_and(is_dormant_static_host)
+    });
+    let streaming_styles = protocol.css_strategy() == CssStrategy::Style
+        && reached_components.iter().any(|tag| {
+            protocol
+                .components
+                .get(*tag)
+                .is_some_and(|c| !c.css.is_empty())
+                || closure_has_styles(protocol, tag)
+        });
+
+    StreamingCapabilities {
+        streaming,
+        streaming_spans,
+        streaming_styles,
+        streaming_static_hosts,
+    }
+}
+
+fn has_component_owned_boundary(protocol: &WebUIProtocol) -> bool {
+    let mut stack: Vec<&str> = protocol.components.keys().map(String::as_str).collect();
+    let mut visited: HashSet<&str> = HashSet::new();
+
+    while let Some(record_id) = stack.pop() {
+        if !visited.insert(record_id) {
+            continue;
+        }
+        let Some(list) = protocol.fragments.get(record_id) else {
+            continue;
+        };
+        for frag in &list.fragments {
+            match frag.fragment.as_ref() {
+                Some(Fragment::Boundary(_)) => return true,
+                Some(Fragment::ForLoop(fl)) => stack.push(&fl.fragment_id),
+                Some(Fragment::IfCond(ic)) => stack.push(&ic.fragment_id),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn collect_boundary_reached_components(protocol: &WebUIProtocol) -> HashSet<&str> {
+    let mut reached_components: HashSet<&str> = HashSet::new();
+    let mut record_stack: Vec<&str> = Vec::new();
+
+    for list in protocol.fragments.values() {
+        collect_list_boundary_seeds(list, &mut reached_components, &mut record_stack);
+    }
+
+    expand_boundary_records(protocol, record_stack, &mut reached_components);
+    reached_components
+}
+
+fn collect_list_boundary_seeds<'a>(
+    list: &'a webui_protocol::FragmentList,
+    reached_components: &mut HashSet<&'a str>,
+    record_stack: &mut Vec<&'a str>,
+) {
+    let mut boundary_depth = 0_usize;
+    let mut route_components: Vec<&'a str> = Vec::new();
+
+    for frag in &list.fragments {
+        match frag.fragment.as_ref() {
+            Some(Fragment::Boundary(boundary)) => {
+                boundary_depth += 1;
+                if !boundary.fallback_fragment_id.is_empty() {
+                    record_stack.push(&boundary.fallback_fragment_id);
+                }
+            }
+            Some(Fragment::BoundaryEnd(_)) => {
+                boundary_depth = boundary_depth.saturating_sub(1);
+            }
+            Some(Fragment::Component(comp)) if boundary_depth > 0 => {
+                if reached_components.insert(&comp.fragment_id) {
+                    record_stack.push(&comp.fragment_id);
+                }
+            }
+            Some(Fragment::ForLoop(fl)) if boundary_depth > 0 => {
+                record_stack.push(&fl.fragment_id);
+            }
+            Some(Fragment::IfCond(ic)) if boundary_depth > 0 => {
+                record_stack.push(&ic.fragment_id);
+            }
+            Some(Fragment::Route(route)) if boundary_depth > 0 => {
+                route_components.clear();
+                collect_route_targets(route, &mut route_components, record_stack);
+                reached_components.extend(route_components.iter().copied());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn expand_boundary_records<'a>(
+    protocol: &'a WebUIProtocol,
+    mut record_stack: Vec<&'a str>,
+    reached_components: &mut HashSet<&'a str>,
+) {
+    let mut visited: HashSet<&'a str> = HashSet::new();
+
+    while let Some(record_id) = record_stack.pop() {
+        if !visited.insert(record_id) {
+            continue;
+        }
+        let Some(list) = protocol.fragments.get(record_id) else {
+            continue;
+        };
+        visit_boundary_fragment_list(list, reached_components, &mut record_stack);
+    }
+}
+
+fn visit_boundary_fragment_list<'a>(
+    list: &'a webui_protocol::FragmentList,
+    reached_components: &mut HashSet<&'a str>,
+    record_stack: &mut Vec<&'a str>,
+) {
+    let mut route_components: Vec<&'a str> = Vec::new();
+    for frag in &list.fragments {
+        match frag.fragment.as_ref() {
+            Some(Fragment::Component(comp)) => {
+                if reached_components.insert(&comp.fragment_id) {
+                    record_stack.push(&comp.fragment_id);
+                }
+            }
+            Some(Fragment::ForLoop(fl)) => record_stack.push(&fl.fragment_id),
+            Some(Fragment::IfCond(ic)) => record_stack.push(&ic.fragment_id),
+            Some(Fragment::Boundary(boundary)) => {
+                if !boundary.fallback_fragment_id.is_empty() {
+                    record_stack.push(&boundary.fallback_fragment_id);
+                }
+            }
+            Some(Fragment::Route(route)) => {
+                route_components.clear();
+                collect_route_targets(route, &mut route_components, record_stack);
+                reached_components.extend(route_components.iter().copied());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scan_retained_modules<'a, I>(retained_modules: I) -> RetainedCapabilityFlags
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut flags = RetainedCapabilityFlags::default();
+
+    for raw in retained_modules {
+        let normalized: Cow<'a, str> = if raw.contains('\\') {
+            Cow::Owned(raw.replace('\\', "/"))
+        } else {
+            Cow::Borrowed(raw)
+        };
+        let path = normalized.as_ref();
+        record_runtime_module_flags(path, &mut flags);
+        record_streaming_module_flags(path, &mut flags);
+    }
+
+    flags
+}
+
+fn record_runtime_module_flags(path: &str, flags: &mut RetainedCapabilityFlags) {
+    if matches_runtime_module(path) {
+        flags.has_runtime = true;
+    }
+    if matches_any_marker(
+        path,
+        &[
+            "styles/link.",
+            "element/link-only-styles.",
+            "element/link-styles.",
+        ],
+    ) {
+        flags.has_link_styles = true;
+    }
+    if matches_any_marker(path, &["styles/light-link.", "element/light-link-styles."]) {
+        flags.has_light_link_styles = true;
+    }
+    if matches_any_marker(path, &["styles/style.", "element/inline-styles."]) {
+        flags.has_inline_styles = true;
+    }
+    if matches_any_marker(path, &["styles/module.", "element/module-styles."]) {
+        flags.has_module_styles = true;
+    }
+    if !matches_any_marker(
+        path,
+        &["streaming/static-hosts.", "streaming-template-hosts."],
+    ) && matches_any_marker(path, &["static-hosts.", "static-host."])
+    {
+        flags.has_static_hosts = true;
+    }
+}
+
+fn record_streaming_module_flags(path: &str, flags: &mut RetainedCapabilityFlags) {
+    if matches_any_marker(path, &["streaming-runtime.", "streaming-install."]) {
+        flags.has_streaming_runtime = true;
+    }
+    if matches_any_marker(path, &["streaming/spans.", "streaming-spans."]) {
+        flags.has_streaming_spans = true;
+    }
+    if matches_any_marker(path, &["streaming/styles.", "streaming-styles-entry."]) {
+        flags.has_streaming_styles = true;
+    }
+    if matches_any_marker(
+        path,
+        &["streaming/static-hosts.", "streaming-template-hosts."],
+    ) {
+        flags.has_streaming_static_hosts_module = true;
+    }
+}
+
+fn matches_any_marker(path: &str, markers: &[&str]) -> bool {
+    markers
+        .iter()
+        .any(|marker| matches_module_marker(path, marker))
+}
+
+fn check_runtime_capabilities(
+    required: &RequiredCapabilities,
+    flags: &RetainedCapabilityFlags,
+    missing: &mut Vec<String>,
+) {
+    match required.styles {
+        Some(RequiredStyleCapability::Link) if !flags.has_link_styles => {
+            missing.push(
+                "Missing client stylesheet capability: import { linkStyles } from '@microsoft/webui-framework/styles/link.js' and pass startRuntime({ styles: linkStyles }).".to_string(),
+            );
+        }
+        Some(RequiredStyleCapability::LightLink)
+            if !(flags.has_link_styles || flags.has_light_link_styles) =>
+        {
+            missing.push(
+                "Missing client stylesheet capability: import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js' (or { linkStyles } from '@microsoft/webui-framework/styles/link.js') and pass startRuntime({ styles: lightLinkStyles }).".to_string(),
+            );
+        }
+        Some(RequiredStyleCapability::Style) if !flags.has_inline_styles => {
+            missing.push(
+                "Missing client stylesheet capability: import { inlineStyles } from '@microsoft/webui-framework/styles/style.js' and pass startRuntime({ styles: inlineStyles }).".to_string(),
+            );
+        }
+        Some(RequiredStyleCapability::Module) if !flags.has_module_styles => {
+            missing.push(
+                "Missing client stylesheet capability: import { moduleStyles } from '@microsoft/webui-framework/styles/module.js' and pass startRuntime({ styles: moduleStyles }).".to_string(),
+            );
+        }
+        _ => {}
+    }
+
+    if required.static_hosts && !flags.has_static_hosts {
+        missing.push(
+            "Missing dormant static-host capability: import { staticHosts } from '@microsoft/webui-framework/static-hosts.js' and pass startRuntime({ staticHosts }).".to_string(),
+        );
+    }
+}
+
+fn check_streaming_capabilities(
+    required: &RequiredCapabilities,
+    flags: &RetainedCapabilityFlags,
+    missing: &mut Vec<String>,
+) {
+    if required.streaming_spans && !flags.has_streaming_spans {
+        missing.push(
+            "Missing streaming span capability: import { streamingSpans } from '@microsoft/webui-framework/streaming/spans.js' and pass startStreaming({ spans: streamingSpans }).".to_string(),
+        );
+    }
+    if required.streaming_styles && !flags.has_streaming_styles {
+        missing.push(
+            "Missing streaming stylesheet capability: import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js' and pass startStreaming({ styles: streamingStyles }).".to_string(),
+        );
+    }
+    if required.streaming_static_hosts
+        && !(flags.has_streaming_static_hosts_module || flags.has_static_hosts)
+    {
+        missing.push(
+            "Missing streaming static-host capability: import { streamingStaticHosts } from '@microsoft/webui-framework/streaming/static-hosts.js' and pass startStreaming({ staticHosts: streamingStaticHosts(...) }) (or pass staticHosts to startRuntime({ staticHosts })).".to_string(),
+        );
+    }
+}
+
+fn matches_runtime_module(path: &str) -> bool {
+    const RUNTIME_MODULES: &[&str] = &[
+        "runtime.js",
+        "runtime.ts",
+        "runtime.mjs",
+        "runtime.mts",
+        "template-registry.js",
+        "template-registry.ts",
+        "template-registry.mjs",
+        "template-registry.mts",
+    ];
+    RUNTIME_MODULES
+        .iter()
+        .any(|name| matches_exact_module(path, name))
+}
+
+fn matches_exact_module(path: &str, name: &str) -> bool {
+    let bytes = path.as_bytes();
+    let needle = name.as_bytes();
+    if bytes.len() < needle.len() {
+        return false;
+    }
+    let mut start = 0;
+    while start + needle.len() <= bytes.len() {
+        let Some(rel) = find_subslice(&bytes[start..], needle) else {
+            return false;
+        };
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let before_ok = pos == 0 || bytes[pos - 1] == b'/';
+        let after_ok = end == bytes.len() || bytes[end] == b'?' || bytes[end] == b'#';
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn matches_module_marker(path: &str, marker: &str) -> bool {
+    let bytes = path.as_bytes();
+    let needle = marker.as_bytes();
+    if bytes.len() < needle.len() {
+        return false;
+    }
+    let mut start = 0;
+    while start + needle.len() <= bytes.len() {
+        let Some(rel) = find_subslice(&bytes[start..], needle) else {
+            return false;
+        };
+        let pos = start + rel;
+        if pos == 0 || bytes[pos - 1] == b'/' {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let first = *needle.first()?;
+    let mut offset = 0;
+    while offset + needle.len() <= haystack.len() {
+        let rel = memchr::memchr(first, &haystack[offset..])?;
+        let pos = offset + rel;
+        if pos + needle.len() > haystack.len() {
+            return None;
+        }
+        if &haystack[pos..pos + needle.len()] == needle {
+            return Some(pos);
+        }
+        offset = pos + 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use webui_protocol::{
+        ComponentStyleClosure, FragmentList, WebUIFragment, WebUIFragmentBoundary,
+        WebUIFragmentComponent, WebUIFragmentFor, WebUIFragmentIf, WebUIFragmentRaw,
+    };
+
+    fn comp_frag(tag: &str) -> WebUIFragment {
+        WebUIFragment {
+            fragment: Some(Fragment::Component(WebUIFragmentComponent {
+                fragment_id: tag.to_string(),
+                streaming_style_source: false,
+            })),
+        }
+    }
+
+    fn boundary_start(declaration_id: u32, owner: &str, name: &str) -> WebUIFragment {
+        WebUIFragment {
+            fragment: Some(Fragment::Boundary(Box::new(WebUIFragmentBoundary {
+                declaration_id,
+                owner_fragment_id: owner.to_string(),
+                name: name.to_string(),
+                key: None,
+                may_repeat: false,
+                fallback_fragment_id: String::new(),
+                deferrable: owner == "index.html",
+            }))),
+        }
+    }
+
+    fn boundary_end(declaration_id: u32) -> WebUIFragment {
+        WebUIFragment {
+            fragment: Some(Fragment::BoundaryEnd(declaration_id)),
+        }
+    }
+
+    #[test]
+    fn light_dom_ssr_only_link_and_style_require_no_client_css_runtime() {
+        let mut protocol = WebUIProtocol {
+            css_strategy: CssStrategy::Link as i32,
+            ..Default::default()
+        };
+        protocol.components.insert(
+            "ssr-banner".to_string(),
+            ComponentData {
+                css_href: "/ssr-banner.css".to_string(),
+                template_json: r#"{"v":8,"h":"<header></header>"}"#.to_string(),
+                uses_shadow_dom: false,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        protocol.style_closures.insert(
+            "ssr-banner".to_string(),
+            ComponentStyleClosure {
+                component_tags: vec!["ssr-banner".to_string()],
+                style_chunks: Vec::new(),
+            },
+        );
+
+        let caps = derive_required_capabilities(&protocol, false);
+        assert_eq!(caps.styles, None);
+
+        // Opting into keep_client_templates requires light-link styles.
+        let kept = derive_required_capabilities(&protocol, true);
+        assert_eq!(kept.styles, Some(RequiredStyleCapability::LightLink));
+
+        // Same Light DOM SSR-only component under --css style also needs 0 B CSS runtime.
+        protocol.css_strategy = CssStrategy::Style as i32;
+        protocol.components.insert(
+            "ssr-banner".to_string(),
+            ComponentData {
+                css: "header { color: red; }".to_string(),
+                template_json: r#"{"v":8,"h":"<header></header>"}"#.to_string(),
+                uses_shadow_dom: false,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(derive_required_capabilities(&protocol, false).styles, None);
+    }
+
+    #[test]
+    fn light_dom_client_instantiable_link_requires_light_link_capability() {
+        let mut protocol = WebUIProtocol {
+            css_strategy: CssStrategy::Link as i32,
+            ..Default::default()
+        };
+        protocol.components.insert(
+            "list-row".to_string(),
+            ComponentData {
+                css_href: "/list-row.css".to_string(),
+                template_json: r#"{"v":8,"h":"<li></li>"}"#.to_string(),
+                uses_shadow_dom: false,
+                ssr_only_html: false,
+                ..Default::default()
+            },
+        );
+
+        let caps = derive_required_capabilities(&protocol, false);
+        assert_eq!(caps.styles, Some(RequiredStyleCapability::LightLink));
+        assert_eq!(RequiredStyleCapability::LightLink.as_str(), "light-link");
+    }
+
+    #[test]
+    fn shadow_dom_link_or_authored_template_link_requires_full_link_capability() {
+        let mut protocol = WebUIProtocol {
+            css_strategy: CssStrategy::Link as i32,
+            ..Default::default()
+        };
+        protocol.components.insert(
+            "shadow-card".to_string(),
+            ComponentData {
+                css_href: "/shadow-card.css".to_string(),
+                template_json: r#"{"v":8,"h":"<article></article>","sd":1}"#.to_string(),
+                uses_shadow_dom: true,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+
+        let caps = derive_required_capabilities(&protocol, false);
+        assert_eq!(caps.styles, Some(RequiredStyleCapability::Link));
+        assert_eq!(RequiredStyleCapability::Link.as_str(), "link");
+
+        // Authored <link> in Light DOM component template also requires full Link capability.
+        let mut authored_link = WebUIProtocol {
+            css_strategy: CssStrategy::Link as i32,
+            ..Default::default()
+        };
+        authored_link.components.insert(
+            "external-theme".to_string(),
+            ComponentData {
+                template_json: r#"{"v":8,"h":"<LINK rel=\"stylesheet\" href=\"/a.css\">"}"#
+                    .to_string(),
+                uses_shadow_dom: false,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            derive_required_capabilities(&authored_link, false).styles,
+            Some(RequiredStyleCapability::Link)
+        );
+    }
+
+    #[test]
+    fn style_and_module_css_strategies_derive_exact_capabilities() {
+        let mut style_proto = WebUIProtocol {
+            css_strategy: CssStrategy::Style as i32,
+            ..Default::default()
+        };
+        style_proto.components.insert(
+            "styled-box".to_string(),
+            ComponentData {
+                css: ".box { padding: 8px; }".to_string(),
+                template_json: r#"{"v":8,"h":"<div class=\"box\"></div>"}"#.to_string(),
+                uses_shadow_dom: false,
+                ssr_only_html: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            derive_required_capabilities(&style_proto, false).styles,
+            Some(RequiredStyleCapability::Style)
+        );
+        assert_eq!(RequiredStyleCapability::Style.as_str(), "style");
+
+        let mut module_proto = WebUIProtocol {
+            css_strategy: CssStrategy::Module as i32,
+            ..Default::default()
+        };
+        module_proto.components.insert(
+            "mod-box".to_string(),
+            ComponentData {
+                css: ":host { display: block; }".to_string(),
+                template_json: r#"{"v":8,"h":"<slot></slot>","sd":1}"#.to_string(),
+                uses_shadow_dom: true,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            derive_required_capabilities(&module_proto, false).styles,
+            Some(RequiredStyleCapability::Module)
+        );
+        assert_eq!(RequiredStyleCapability::Module.as_str(), "module");
+    }
+
+    #[test]
+    fn static_hosts_distinguishes_top_level_for_owner_from_dynamic_host_instantiation() {
+        // Top-level static scriptless component owning an internal <for> with plain HTML rows.
+        let mut top_level_only = WebUIProtocol::default();
+        top_level_only.fragments = HashMap::from([
+            (
+                "index.html".to_string(),
+                FragmentList {
+                    contains_boundary: false,
+                    fragments: vec![comp_frag("site-sidebar")],
+                },
+            ),
+            (
+                "site-sidebar".to_string(),
+                FragmentList {
+                    contains_boundary: false,
+                    fragments: vec![WebUIFragment {
+                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                            item: "item".to_string(),
+                            collection: "items".to_string(),
+                            fragment_id: "for-0".to_string(),
+                            virtual_config: None,
+                        })),
+                    }],
+                },
+            ),
+            (
+                "for-0".to_string(),
+                FragmentList {
+                    contains_boundary: false,
+                    fragments: vec![WebUIFragment {
+                        fragment: Some(Fragment::Raw(WebUIFragmentRaw {
+                            value: "<li>Row</li>".to_string(),
+                        })),
+                    }],
+                },
+            ),
+        ]);
+        top_level_only.components.insert(
+            "site-sidebar".to_string(),
+            ComponentData {
+                template_json: r#"{"v":8,"h":"<nav></nav>","th":1}"#.to_string(),
+                inert_ssr_only: false,
+                ..Default::default()
+            },
+        );
+        assert!(!derive_required_capabilities(&top_level_only, false).static_hosts);
+        assert!(derive_required_capabilities(&top_level_only, true).static_hosts);
+
+        // Scriptless component inside <if> requires staticHosts.
+        let mut inside_if = WebUIProtocol::default();
+        inside_if.fragments = HashMap::from([
+            (
+                "index.html".to_string(),
+                FragmentList {
+                    contains_boundary: false,
+                    fragments: vec![WebUIFragment {
+                        fragment: Some(Fragment::IfCond(WebUIFragmentIf {
+                            condition: None,
+                            fragment_id: "if-0".to_string(),
+                            lazy: false,
+                        })),
+                    }],
+                },
+            ),
+            (
+                "if-0".to_string(),
+                FragmentList {
+                    contains_boundary: false,
+                    fragments: vec![comp_frag("alert-badge")],
+                },
+            ),
+            ("alert-badge".to_string(), FragmentList::default()),
+        ]);
+        inside_if.components.insert(
+            "alert-badge".to_string(),
+            ComponentData {
+                template_json: r#"{"v":8,"h":"<span></span>","th":1}"#.to_string(),
+                inert_ssr_only: false,
+                ..Default::default()
+            },
+        );
+        assert!(derive_required_capabilities(&inside_if, false).static_hosts);
+        assert!(has_non_route_static_hosts(&inside_if, false));
+
+        // Scriptless component inside <route> requires staticHosts (and is route-only).
+        let mut inside_route = WebUIProtocol::default();
+        inside_route.fragments = HashMap::from([
+            (
+                "index.html".to_string(),
+                FragmentList {
+                    contains_boundary: false,
+                    fragments: vec![WebUIFragment {
+                        fragment: Some(Fragment::Route(WebUIFragmentRoute {
+                            path: "/about".to_string(),
+                            fragment_id: "about-page".to_string(),
+                            exact: true,
+                            ..Default::default()
+                        })),
+                    }],
+                },
+            ),
+            ("about-page".to_string(), FragmentList::default()),
+        ]);
+        inside_route.components.insert(
+            "about-page".to_string(),
+            ComponentData {
+                template_json: r#"{"v":8,"h":"<main></main>","th":1}"#.to_string(),
+                inert_ssr_only: false,
+                ..Default::default()
+            },
+        );
+        assert!(derive_required_capabilities(&inside_route, false).static_hosts);
+        assert!(!has_non_route_static_hosts(&inside_route, false));
+    }
+
+    #[test]
+    fn streaming_capabilities_distinguish_entry_only_link_from_component_style_static_host() {
+        // Case 1: Entry-only <boundary> with external <link> + scripted component.
+        let mut entry_only = WebUIProtocol {
+            css_strategy: CssStrategy::Link as i32,
+            ..Default::default()
+        };
+        entry_only.fragments = HashMap::from([
+            (
+                "index.html".to_string(),
+                FragmentList {
+                    contains_boundary: true,
+                    fragments: vec![
+                        boundary_start(0, "index.html", "hero"),
+                        comp_frag("hero-widget"),
+                        boundary_end(0),
+                    ],
+                },
+            ),
+            ("hero-widget".to_string(), FragmentList::default()),
+        ]);
+        entry_only.components.insert(
+            "hero-widget".to_string(),
+            ComponentData {
+                css_href: "/hero-widget.css".to_string(),
+                template_json: r#"{"v":8,"h":"<section></section>"}"#.to_string(),
+                uses_shadow_dom: false,
+                ssr_only_html: true,
+                inert_ssr_only: false,
+                ..Default::default()
+            },
+        );
+        let entry_caps = derive_required_capabilities(&entry_only, false);
+        assert!(entry_caps.streaming);
+        assert!(!entry_caps.streaming_spans);
+        assert!(!entry_caps.streaming_styles);
+        assert!(!entry_caps.streaming_static_hosts);
+
+        // Case 2: Component-owned <boundary> + --css style + scriptless static host.
+        let mut full_streaming = WebUIProtocol {
+            css_strategy: CssStrategy::Style as i32,
+            ..Default::default()
+        };
+        full_streaming.fragments = HashMap::from([
+            (
+                "index.html".to_string(),
+                FragmentList {
+                    contains_boundary: true,
+                    fragments: vec![comp_frag("page-shell")],
+                },
+            ),
+            (
+                "page-shell".to_string(),
+                FragmentList {
+                    contains_boundary: true,
+                    fragments: vec![
+                        boundary_start(0, "page-shell", "details"),
+                        comp_frag("detail-panel"),
+                        boundary_end(0),
+                    ],
+                },
+            ),
+            ("detail-panel".to_string(), FragmentList::default()),
+        ]);
+        full_streaming.components.insert(
+            "page-shell".to_string(),
+            ComponentData {
+                template_json: r#"{"v":8,"h":"<main></main>"}"#.to_string(),
+                ..Default::default()
+            },
+        );
+        full_streaming.components.insert(
+            "detail-panel".to_string(),
+            ComponentData {
+                css: ".panel { display: grid; }".to_string(),
+                template_json: r#"{"v":8,"h":"<div class=\"panel\"></div>","th":1}"#.to_string(),
+                ..Default::default()
+            },
+        );
+        let full_caps = derive_required_capabilities(&full_streaming, false);
+        assert!(full_caps.streaming);
+        assert!(full_caps.streaming_spans);
+        assert!(full_caps.streaming_styles);
+        assert!(full_caps.streaming_static_hosts);
+    }
+
+    #[test]
+    fn verify_retained_client_modules_catches_missing_and_underpowered_capabilities() {
+        let shadow_link_req = RequiredCapabilities {
+            styles: Some(RequiredStyleCapability::Link),
+            static_hosts: true,
+            streaming: true,
+            streaming_spans: true,
+            streaming_styles: true,
+            streaming_static_hosts: true,
+        };
+
+        // Bundle without WebUI runtime or streaming runtime produces no errors.
+        assert!(verify_retained_client_modules(&shadow_link_req, ["app/main.ts"]).is_empty());
+
+        // lightLinkStyles must FAIL when full Shadow DOM Link capability is required.
+        let underpowered = verify_retained_client_modules(
+            &shadow_link_req,
+            [
+                "framework/dist/runtime.js",
+                "framework/dist/styles/light-link.js",
+                "framework/dist/element/light-link-styles.js",
+            ],
+        );
+        assert_eq!(underpowered.len(), 2);
+        assert!(underpowered.iter().any(|m| m.contains("linkStyles")));
+        assert!(underpowered.iter().any(|m| m.contains("staticHosts")));
+
+        // Bare startStreaming() misses spans, styles, and staticHosts.
+        let bare_streaming = verify_retained_client_modules(
+            &shadow_link_req,
+            ["framework\\dist\\streaming-runtime.js"],
+        );
+        assert_eq!(bare_streaming.len(), 3);
+        assert!(bare_streaming.iter().any(|m| m.contains("streamingSpans")));
+        assert!(bare_streaming.iter().any(|m| m.contains("streamingStyles")));
+        assert!(bare_streaming
+            .iter()
+            .any(|m| m.contains("streamingStaticHosts")));
+
+        // Full runtime + streaming modules pass cleanly.
+        let complete = verify_retained_client_modules(
+            &shadow_link_req,
+            [
+                "framework/dist/runtime.js",
+                "framework/dist/styles/link.js",
+                "framework/dist/static-hosts.js",
+                "framework/dist/streaming-runtime.js",
+                "framework/dist/streaming-spans.js",
+                "framework/dist/streaming-styles-entry.js",
+                "framework/dist/streaming-template-hosts.js",
+            ],
+        );
+        assert!(complete.is_empty(), "unexpected errors: {complete:?}");
+
+        // linkStyles satisfies LightLink as a superset.
+        let light_req = RequiredCapabilities {
+            styles: Some(RequiredStyleCapability::LightLink),
+            ..Default::default()
+        };
+        assert!(verify_retained_client_modules(
+            &light_req,
+            ["framework/dist/runtime.js", "framework/dist/styles/link.js"],
+        )
+        .is_empty());
+        assert!(verify_retained_client_modules(
+            &light_req,
+            [
+                "framework/dist/runtime.js",
+                "framework/dist/styles/light-link.js",
+            ],
+        )
+        .is_empty());
+    }
+}

@@ -105,6 +105,7 @@ pub(crate) struct FeatureFlags {
     pub(crate) has_value_attr: bool,
     pub(crate) has_routes: bool,
     pub(crate) has_boundaries: bool,
+    pub(crate) has_deferrable_boundaries: bool,
     pub(crate) has_virtual: bool,
     pub(crate) has_lazy_if: bool,
     pub(crate) has_hydration_reads: bool,
@@ -163,6 +164,10 @@ pub(crate) struct AnalyzedProtocol<'a> {
     pub(crate) inline_fragments: HashSet<&'a str>,
     /// Template-attribute-only sub-fragments (inlined directly into attribute expressions).
     pub(crate) template_attr_fragments: HashSet<&'a str>,
+    /// `<fallback>` fragment trees rendered without hydration markers during `advance()` deferral.
+    pub(crate) plain_ssr_fragments: HashSet<&'a str>,
+    /// Top-level state root keys read by server templates or narrow `hydration_reads` plans.
+    pub(crate) server_read_roots: BTreeMap<&'a str, ()>,
     /// Component/client-fragment tag -> deterministic bit index (matches `build_component_index`).
     pub(crate) component_index: BTreeMap<&'a str, u32>,
     /// Style resource name -> deterministic bit index (matches `build_style_resource_index` fallback).
@@ -226,6 +231,8 @@ impl<'a> AnalyzedProtocol<'a> {
         let inline_fragments = compute_inline_fragments(protocol, &options.default_entry);
         let template_attr_fragments =
             collect_template_attr_only_fragments(protocol, &options.default_entry);
+        let plain_ssr_fragments = collect_plain_ssr_fragments(protocol);
+        let server_read_roots = collect_server_read_roots(protocol);
 
         Ok(Self {
             protocol,
@@ -237,6 +244,8 @@ impl<'a> AnalyzedProtocol<'a> {
             fragment_slots,
             inline_fragments,
             template_attr_fragments,
+            plain_ssr_fragments,
+            server_read_roots,
             component_index,
             style_resource_index,
             style_chunk_index,
@@ -381,24 +390,122 @@ fn validate_protocol(protocol: &WebUIProtocol) -> Result<(), CodegenError> {
     Ok(())
 }
 
+/// Resolve a compiled fragment ID (including nested `if_N`, `for_N`, `route_*`,
+/// `fallback_*`, or lazy `owner::lazy:@N` sub-fragments) back to its owning
+/// component (`component <my-header>`) or entry template (`template \`index.html\``).
+#[cold]
+#[inline(never)]
+#[must_use]
+pub(crate) fn describe_fragment_owner(protocol: &WebUIProtocol, frag_id: &str) -> String {
+    if let Some(cf) = protocol.client_fragments.get(frag_id) {
+        if !cf.owner.is_empty() {
+            return if protocol.components.contains_key(&cf.owner) {
+                format!("component <{}> (lazy fragment `{frag_id}`)", cf.owner)
+            } else {
+                format!("template `{}` (lazy fragment `{frag_id}`)", cf.owner)
+            };
+        }
+    }
+
+    // Build child -> parent map iteratively across protocol fragments (deterministic sorted order).
+    let mut sorted_ids: Vec<&str> = protocol.fragments.keys().map(String::as_str).collect();
+    sorted_ids.sort_unstable();
+    let mut parent_of: HashMap<&str, &str> = HashMap::new();
+    for &pid in &sorted_ids {
+        let Some(list) = protocol.fragments.get(pid) else {
+            continue;
+        };
+        let mut route_stack: Vec<&webui_protocol::WebUiFragmentRoute> = Vec::new();
+        for frag in &list.fragments {
+            match frag.fragment.as_ref() {
+                Some(Fragment::IfCond(ic)) if ic.fragment_id != pid => {
+                    parent_of.entry(ic.fragment_id.as_str()).or_insert(pid);
+                }
+                Some(Fragment::ForLoop(fl)) if fl.fragment_id != pid => {
+                    parent_of.entry(fl.fragment_id.as_str()).or_insert(pid);
+                }
+                Some(Fragment::Attribute(a)) if !a.template.is_empty() && a.template != pid => {
+                    parent_of.entry(a.template.as_str()).or_insert(pid);
+                }
+                Some(Fragment::Boundary(b))
+                    if !b.fallback_fragment_id.is_empty() && b.fallback_fragment_id != pid =>
+                {
+                    parent_of
+                        .entry(b.fallback_fragment_id.as_str())
+                        .or_insert(pid);
+                }
+                Some(Fragment::Route(r)) => route_stack.push(r),
+                _ => {}
+            }
+        }
+        while let Some(r) = route_stack.pop() {
+            if !r.content_fragment_id.is_empty() && r.content_fragment_id != pid {
+                parent_of
+                    .entry(r.content_fragment_id.as_str())
+                    .or_insert(pid);
+            }
+            for child in &r.children {
+                route_stack.push(child);
+            }
+        }
+    }
+
+    let mut root = frag_id;
+    let mut seen = HashSet::new();
+    while !protocol.components.contains_key(root) {
+        if !seen.insert(root) {
+            break;
+        }
+        if let Some(cf) = protocol.client_fragments.get(root) {
+            if !cf.owner.is_empty() {
+                root = cf.owner.as_str();
+                continue;
+            }
+        }
+        let Some(&parent) = parent_of.get(root) else {
+            break;
+        };
+        root = parent;
+    }
+
+    if protocol.components.contains_key(root) {
+        if root == frag_id {
+            format!("component <{root}>")
+        } else {
+            format!("component <{root}> (fragment `{frag_id}`)")
+        }
+    } else if root == frag_id {
+        format!("template `{root}`")
+    } else {
+        format!("template `{root}` (fragment `{frag_id}`)")
+    }
+}
+
 fn validate_supported_features(protocol: &WebUIProtocol) -> Result<(), CodegenError> {
-    for list in protocol.fragments.values() {
+    let mut sorted_ids: Vec<&str> = protocol.fragments.keys().map(String::as_str).collect();
+    sorted_ids.sort_unstable();
+    for owner_id in sorted_ids {
+        let Some(list) = protocol.fragments.get(owner_id) else {
+            continue;
+        };
         for frag in &list.fragments {
             match frag.fragment.as_ref() {
                 Some(Fragment::IfCond(if_cond)) if if_cond.lazy => {
+                    let owner = describe_fragment_owner(protocol, owner_id);
                     return Err(CodegenError::UnsupportedFeature(format!(
-                        "lazy conditional `<if lazy>` (fragment `{}`) is not yet supported by the \
-                         AOT JS SSR backend; use the native `webui-handler` / `@microsoft/webui` \
+                        "lazy conditional `<if lazy>` in {owner} (target `{}`) is not yet supported \
+                         by the AOT JS SSR backend; use the native `webui-handler` / `@microsoft/webui` \
                          runtime for protocols with lazy regions",
                         if_cond.fragment_id
                     )));
                 }
                 Some(Fragment::ForLoop(for_loop)) if for_loop.virtual_config.is_some() => {
+                    let owner = describe_fragment_owner(protocol, owner_id);
                     return Err(CodegenError::UnsupportedFeature(format!(
-                        "virtualized `<for>` repeat (fragment `{}`) is not yet supported by the \
-                         AOT JS SSR backend; use the native `webui-handler` / `@microsoft/webui` \
-                         runtime for protocols with virtual repeats",
-                        for_loop.fragment_id
+                        "virtualized `<for each=\"{} in {}\">` repeat in {owner} (target `{}`) is \
+                         not yet supported by the AOT JS SSR backend; use the native `webui-handler` \
+                         / `@microsoft/webui` runtime for protocols with virtual repeats",
+                        for_loop.item, for_loop.collection, for_loop.fragment_id
                     )));
                 }
                 _ => {}
@@ -510,6 +617,9 @@ fn scan_features(protocol: &WebUIProtocol) -> FeatureFlags {
                 Some(Fragment::Route(_)) => flags.has_routes = true,
                 Some(Fragment::Boundary(b)) => {
                     flags.has_boundaries = true;
+                    if b.deferrable {
+                        flags.has_deferrable_boundaries = true;
+                    }
                     if let Some(raw_key) = b.key.as_deref() {
                         let key_path = raw_key
                             .trim()
@@ -850,6 +960,12 @@ fn compute_inline_fragments<'a>(
                     non_inlinable.insert(a.template.as_str());
                     *ref_counts.entry(a.template.as_str()).or_insert(0) += 1;
                 }
+                Some(Fragment::Boundary(b)) if !b.fallback_fragment_id.is_empty() => {
+                    non_inlinable.insert(b.fallback_fragment_id.as_str());
+                    *ref_counts
+                        .entry(b.fallback_fragment_id.as_str())
+                        .or_insert(0) += 1;
+                }
                 Some(Fragment::Route(r)) => {
                     route_stack.push(r);
                 }
@@ -946,6 +1062,9 @@ fn collect_template_attr_only_fragments<'a>(
                 Some(Fragment::IfCond(ic)) => {
                     other_targets.insert(ic.fragment_id.as_str());
                 }
+                Some(Fragment::Boundary(b)) if !b.fallback_fragment_id.is_empty() => {
+                    other_targets.insert(b.fallback_fragment_id.as_str());
+                }
                 Some(Fragment::Route(r)) => route_stack.push(r),
                 _ => {}
             }
@@ -967,6 +1086,148 @@ fn collect_template_attr_only_fragments<'a>(
         .into_iter()
         .filter(|&id| id != default_entry && !other_targets.contains(id))
         .collect()
+}
+
+/// Collect `<fallback>` fragment trees so they render as transient plain HTML
+/// without hydration markers (`<!--wc-->`, `<!--wr-->`, `<!--wi-->`, `<!--wN-->`),
+/// matching `ContinuationVm::defer_pending` (`context.plugin.take()`).
+fn collect_plain_ssr_fragments(protocol: &WebUIProtocol) -> HashSet<&str> {
+    let mut set: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&str> = Vec::new();
+    for list in protocol.fragments.values() {
+        for frag in &list.fragments {
+            if let Some(Fragment::Boundary(b)) = frag.fragment.as_ref() {
+                if !b.fallback_fragment_id.is_empty() && set.insert(b.fallback_fragment_id.as_str())
+                {
+                    stack.push(b.fallback_fragment_id.as_str());
+                }
+            }
+        }
+    }
+    while let Some(curr) = stack.pop() {
+        let Some(list) = protocol.fragments.get(curr) else {
+            continue;
+        };
+        for frag in &list.fragments {
+            let child = match frag.fragment.as_ref() {
+                Some(Fragment::IfCond(ic)) => Some(ic.fragment_id.as_str()),
+                Some(Fragment::ForLoop(fl)) => Some(fl.fragment_id.as_str()),
+                _ => None,
+            };
+            if let Some(id) = child {
+                if set.insert(id) {
+                    stack.push(id);
+                }
+            }
+        }
+    }
+    set
+}
+
+/// Collect every top-level state key that server-side template evaluation or
+/// narrow `hydration_reads` shaping can inspect during a streaming session.
+fn collect_server_read_roots<'a>(protocol: &'a WebUIProtocol) -> BTreeMap<&'a str, ()> {
+    fn add_path<'a>(roots: &mut BTreeMap<&'a str, ()>, path: &'a str) {
+        if let Some(first) = path.trim().split('.').next() {
+            if !first.is_empty() && first != "true" && first != "false" {
+                roots.insert(first, ());
+            }
+        }
+    }
+
+    fn collect_cond<'a>(cond: &'a ConditionExpr, roots: &mut BTreeMap<&'a str, ()>) {
+        let mut stack = vec![cond];
+        while let Some(node) = stack.pop() {
+            match node.expr.as_ref() {
+                Some(condition_expr::Expr::Identifier(id)) => add_path(roots, &id.value),
+                Some(condition_expr::Expr::Predicate(pred)) => {
+                    add_path(roots, &pred.left);
+                    if let webui_protocol::PredicateOperand::Path(p) =
+                        webui_protocol::PredicateOperand::classify(&pred.right)
+                    {
+                        add_path(roots, p);
+                    }
+                }
+                Some(condition_expr::Expr::Not(n)) => {
+                    if let Some(inner) = n.condition.as_deref() {
+                        stack.push(inner);
+                    }
+                }
+                Some(condition_expr::Expr::Compound(c)) => {
+                    if let Some(r) = c.right.as_deref() {
+                        stack.push(r);
+                    }
+                    if let Some(l) = c.left.as_deref() {
+                        stack.push(l);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    let mut roots: BTreeMap<&'a str, ()> = BTreeMap::new();
+    roots.insert("$webui", ());
+
+    for plan in protocol.hydration_reads.values() {
+        for r in &plan.roots {
+            roots.insert(r.key.as_str(), ());
+        }
+    }
+
+    for list in protocol.fragments.values() {
+        for frag in &list.fragments {
+            match frag.fragment.as_ref() {
+                Some(Fragment::Signal(sig)) if structural_signal_value(sig).is_none() => {
+                    add_path(&mut roots, &sig.value);
+                }
+                Some(Fragment::Attribute(attr)) => {
+                    if let Some(cond) = attr.condition_tree.as_ref() {
+                        collect_cond(cond, &mut roots);
+                    }
+                    if !attr.raw_value && attr.template.is_empty() && !attr.value.is_empty() {
+                        add_path(&mut roots, &attr.value);
+                    }
+                }
+                Some(Fragment::IfCond(ic)) => {
+                    if let Some(cond) = ic.condition.as_ref() {
+                        collect_cond(cond, &mut roots);
+                    }
+                }
+                Some(Fragment::ForLoop(fl)) => {
+                    add_path(&mut roots, &fl.collection);
+                    if let Some(vc) = fl.virtual_config.as_deref() {
+                        if !vc.columns_path.is_empty() {
+                            add_path(&mut roots, &vc.columns_path);
+                        }
+                        if !vc.count_path.is_empty() {
+                            add_path(&mut roots, &vc.count_path);
+                        }
+                        if !vc.start_path.is_empty() {
+                            add_path(&mut roots, &vc.start_path);
+                        }
+                        if let Some(sc) = vc.sticky_condition.as_ref() {
+                            collect_cond(sc, &mut roots);
+                        }
+                    }
+                }
+                Some(Fragment::Boundary(b)) => {
+                    if let Some(raw_key) = b.key.as_deref() {
+                        let trimmed = raw_key
+                            .trim()
+                            .strip_prefix("{{")
+                            .and_then(|s| s.strip_suffix("}}"))
+                            .unwrap_or(raw_key)
+                            .trim();
+                        add_path(&mut roots, trimmed);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    roots
 }
 
 /// Check whether a fragment list contains any `Route` fragment.

@@ -39,7 +39,7 @@ let warnedUnscripted = false;
 
 /** Register generated dependencies and their dynamic imports. */
 export function addScripts(regions: LazyRegions, scripts: LazyScriptLoaders): void {
-  for (const region of Object.keys(regions)) {
+  for (const region in regions) {
     loaders.set(region, [regions[region], scripts]);
   }
   if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {

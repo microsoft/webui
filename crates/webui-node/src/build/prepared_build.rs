@@ -5,32 +5,51 @@ use napi::Error;
 use napi_derive::napi;
 
 use super::{
-    build_options, js_build_result, js_chunk_group, projection_sources, JsBuildOptions,
-    JsBuildResult, JsChunkGroup, JsGeneratedDeclaration, JsGeneratedModule, JsLazyPackFile,
-    JsProjectionManifest,
+    build_options, js_build_result, js_chunk_group, js_required_capabilities, projection_sources,
+    JsBuildOptions, JsBuildResult, JsChunkGroup, JsGeneratedDeclaration, JsGeneratedModule,
+    JsLazyPackFile, JsProjectionManifest, JsRequiredCapabilities,
 };
 
 /// Completed client manifests for a retained compilation.
+#[derive(Default)]
 #[napi(object)]
 pub struct JsFinishBuildOptions {
     /// Filesystem paths of completed projection manifests.
     pub projection_manifests: Option<Vec<String>>,
     /// Inline manifests with their logical filesystem paths.
     pub projection_manifest_objects: Option<Vec<JsProjectionManifest>>,
+    /// Emit an ahead-of-time JavaScript ESM SSR module (`jsSsr` and
+    /// `jsSsrDeclaration`) directly from the finalized protocol in memory.
+    pub emit_js_ssr: Option<bool>,
 }
 
 /// A single-use native compilation retained during client bundling.
 #[napi(js_name = "PreparedBuild")]
 pub struct JsPreparedBuild {
     inner: Option<webui::PreparedBuild>,
+    entry: String,
+    plugin: Option<webui::Plugin>,
+    emit_js_ssr: bool,
 }
 
 /// Compile the application once before bundling its generated client inputs.
 #[napi]
 pub fn prepare_build(options: JsBuildOptions) -> napi::Result<JsPreparedBuild> {
-    let inner = webui::prepare_build(build_options(options)?)
-        .map_err(|error| Error::from_reason(error.chain_message()))?;
-    Ok(JsPreparedBuild { inner: Some(inner) })
+    let emit_ssr = options.emit_js_ssr.unwrap_or(false);
+    let opts = build_options(options)?;
+    if emit_ssr {
+        super::resolve_build_js_ssr_plugin(opts.plugin)?;
+    }
+    let entry = opts.entry.clone();
+    let plugin = opts.plugin;
+    let inner =
+        webui::prepare_build(opts).map_err(|error| Error::from_reason(error.chain_message()))?;
+    Ok(JsPreparedBuild {
+        inner: Some(inner),
+        entry,
+        plugin,
+        emit_js_ssr: emit_ssr,
+    })
 }
 
 #[napi]
@@ -94,6 +113,14 @@ impl JsPreparedBuild {
         Ok(self.active()?.runtime_features())
     }
 
+    /// Exact opt-in browser runtime capabilities required by this protocol.
+    #[napi]
+    pub fn required_capabilities(&self) -> napi::Result<JsRequiredCapabilities> {
+        Ok(js_required_capabilities(
+            self.active()?.required_capabilities(),
+        ))
+    }
+
     /// Publish generated bundler inputs using the compiler's transactional writer.
     #[napi]
     pub fn write_modules(&self) -> napi::Result<()> {
@@ -105,16 +132,18 @@ impl JsPreparedBuild {
     /// Consume this compilation, validate the client manifests, and serialize it.
     #[napi]
     pub fn finish(&mut self, options: JsFinishBuildOptions) -> napi::Result<JsBuildResult> {
+        let emit_ssr = options.emit_js_ssr.unwrap_or(self.emit_js_ssr);
         let sources = projection_sources(
             options.projection_manifests,
             options.projection_manifest_objects,
         );
-        self.inner
+        let result = self
+            .inner
             .take()
             .ok_or_else(finished)?
             .finish(sources)
-            .map(js_build_result)
-            .map_err(|error| Error::from_reason(error.chain_message()))
+            .map_err(|error| Error::from_reason(error.chain_message()))?;
+        js_build_result(result, emit_ssr, &self.entry, self.plugin)
     }
 }
 

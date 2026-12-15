@@ -46,7 +46,7 @@ export function harvestInlineStyles(
   catalog: DocumentCatalog,
   target?: { css: string | null },
 ): void {
-  if (!catalog.pendingInline) return;
+  if (!catalog.p) return;
   const list = isDocument(roots as StyleTarget)
     ? [(roots as Document).body, (roots as Document).head]
     : roots as ArrayLike<Node | null>;
@@ -57,7 +57,7 @@ export function harvestInlineStyles(
   }
   for (
     let node: ParentNode | undefined;
-    catalog.pendingInline && (!target || target.css === null) && (node = stack.pop());
+    catalog.p && (!target || target.css === null) && (node = stack.pop());
   ) {
     const el = node as Element;
     if (el.localName === 'style') {
@@ -91,7 +91,7 @@ export function resolveStyleCss(
 ): string {
   if (resource.css === null) {
     harvestInlineStyles(owner, catalog, resource);
-    if (resource.pending !== undefined) resolveInlineStyle(catalog, id, resource.pending);
+    if (resource.p !== undefined) resolveInlineStyle(catalog, id, resource.p);
   }
   return resource.css ?? fail(`Missing component style resource "${id}".`);
 }
@@ -136,7 +136,7 @@ export function appendStyleResource(
 /** Install only the inline `<style>` component stylesheet engine. */
 export function installInlineStylesRuntime(): void {
   const runtime = enableInlineStyleEngine([appendStyleResource, promoteInlineStyle]);
-  runtime.captureBeforeRemove = captureInlineStylesBeforeRemove;
+  runtime.cb = captureInlineStylesBeforeRemove;
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.__webuiCaptureStyles = captureInlineStylesBeforeRemove;
   }

@@ -5,7 +5,28 @@ import { templateHasMarkup, templateHtmlMayContainLink } from '../template-conte
 import type { TemplateMeta } from '../template-types.js';
 import { fail } from '../fail.js';
 import type { ComponentStyles } from './style-catalog.js';
-import { pendingCatalogStyles, styleCatalogBridge } from './style-catalog-contract.js';
+import {
+  installedStyleCaps,
+  pendingCatalogStyles,
+  styleCatalogBridge,
+} from './style-catalog-contract.js';
+
+declare const __WEBUI_DEV__: boolean;
+
+export function failMissingStyle(tag: string, strategy?: string, shadow?: unknown): never {
+  let hint = '';
+  if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+    const pair = strategy === 'module'
+      ? ['moduleStyles', 'module']
+      : strategy === 'style'
+        ? ['inlineStyles', 'style']
+        : strategy === 'link'
+          ? shadow ? ['linkStyles', 'link'] : ['lightLinkStyles', 'light-link']
+          : undefined;
+    if (pair) hint = ` (import { ${pair[0]} } from '@microsoft/webui-framework/styles/${pair[1]}.js')`;
+  }
+  fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>${hint}.`);
+}
 
 export type LazyLinkWaiter = (
   links: readonly HTMLLinkElement[],
@@ -25,20 +46,20 @@ export interface ComponentStyleRuntime {
     freshShadow: boolean,
     meta: TemplateMeta,
   ) => Promise<void> | undefined;
-  installLazy?: (
+  lz?: (
     rootId: string,
     target: Document | ShadowRoot,
     host: HTMLElement,
     waitLinks: LazyLinkWaiter,
   ) => Promise<void> | undefined;
-  prepareTemplate?: typeof import('./link-styles.js').prepareTemplateLinkStyles;
-  prepareRegisteredLinks?: typeof import('./link-styles.js').prepareRegisteredLinkStyles;
-  prepareStyleLinks?: typeof import('./link-styles.js').prepareComponentStyleLinks;
-  hasTemplateLinks?: typeof import('./link-styles.js').templateMayContainLinkStyles;
-  installTemplateLinks?: typeof import('./link-styles.js').installTemplateLinkStyles;
-  cancelTemplateMount?: typeof import('./link-styles.js').cancelTemplateLinkStyleMount;
-  observeLinkGuard?: typeof import('./link-styles.js').setLinkGuardHook;
-  captureBeforeRemove?: (nodes: ArrayLike<Node>) => void;
+  pt?: typeof import('./link-styles.js').prepareTemplateLinkStyles;
+  pr?: typeof import('./link-styles.js').prepareRegisteredLinkStyles;
+  ps?: typeof import('./link-styles.js').prepareComponentStyleLinks;
+  hl?: typeof import('./link-styles.js').templateMayContainLinkStyles;
+  il?: typeof import('./link-styles.js').installTemplateLinkStyles;
+  cm?: typeof import('./link-styles.js').cancelTemplateLinkStyleMount;
+  og?: typeof import('./link-styles.js').setLinkGuardHook;
+  cb?: (nodes: ArrayLike<Node>) => void;
 }
 
 export let componentStyleRuntime: ComponentStyleRuntime | undefined;
@@ -96,11 +117,12 @@ export function requireComponentStyleRuntime(
   ownerDocument: Document = globalThis.document,
   ssrLight = false,
 ): ComponentStyleRuntime | undefined {
-  if (componentStyleRuntime) return componentStyleRuntime;
-  if (containsTemplateLinks(meta) || hasCatalogStyleWork(tag, ownerDocument, ssrLight)) {
-    fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>.`);
+  if (componentStyleRuntime && (!meta.sd || installedStyleCaps !== 1)) return componentStyleRuntime;
+  const links = containsTemplateLinks(meta);
+  if (links || hasCatalogStyleWork(tag, ownerDocument, ssrLight && !componentStyleRuntime)) {
+    failMissingStyle(tag, links ? 'link' : (ownerDocument?.defaultView ?? globalThis.window)?.__webui?.componentStyles?.strategy, meta.sd);
   }
-  return undefined;
+  return componentStyleRuntime;
 }
 
 /** Resolve the Document or ShadowRoot that owns a host's styles. */

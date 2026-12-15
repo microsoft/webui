@@ -46,7 +46,7 @@ declare const __WEBUI_DEV__: boolean;
 export interface LazyCondHandle {
   readonly owner: TemplateInstance;
   readonly index: number;
-  readonly region: string;
+  readonly r: string;
 }
 
 /** The element surface the runtime re-enters once a region's pack loads. */
@@ -83,7 +83,7 @@ type Armed = readonly [region: string, url: string, trigger: number, styles?: re
 const INTENT = 1;
 const EAGER = 3;
 const DEMAND = 4;
-const INTENT_EVENTS = ['pointerover', 'focusin', 'touchstart', 'pointerdown'];
+const INTENT_EVENTS = 'pointerover,focusin,touchstart,pointerdown'.split(',');
 const LISTEN = { capture: true, passive: true };
 /** Matches the delivery request deadline. */
 const PACK_TIMEOUT_MS = 10_000;
@@ -115,8 +115,8 @@ export function findLazyHandle(owner: TemplateInstance, index: number): LazyCond
 }
 
 /** Return (or lazily allocate) the activation handle for one `<if lazy>` slot. */
-export function getLazyHandle(owner: TemplateInstance, index: number, region: string): LazyCondHandle {
-  return mapEntry(lazyHandles, owner, () => [])[index] ??= { owner, index, region };
+export function getLazyHandle(owner: TemplateInstance, index: number, r: string): LazyCondHandle {
+  return mapEntry(lazyHandles, owner, () => [])[index] ??= { owner, index, r };
 }
 
 interface Activation extends RenderTask {
@@ -158,7 +158,7 @@ export function resolve(id: string, owner?: string, mount?: boolean): TemplateMe
   if (!template) return;
   if (owner !== undefined && (template.f !== id || template.o !== owner)) {
     fail(
-      `Template fragment "${id}" does not belong to <${owner}>.` +
+      `"${id}" does not belong to <${owner}>.` +
         (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
           ? ' Reload matching resources.'
           : ''),
@@ -173,14 +173,14 @@ export function resolve(id: string, owner?: string, mount?: boolean): TemplateMe
 /** Reuse a released region template that is still alive instead of refetching it. */
 function revive(id: string): TemplateMeta | undefined {
   const entry = released.get(id);
-  if (!entry) return;
   released.delete(id);
-  const template = entry[1].deref();
-  if (!template) return;
-  const runtime = window.__webui ??= {};
-  (runtime.templates ??= {})[id] = template;
-  registered.set(id, [entry[0], runtime.inventoryEpoch]);
-  writeBit(runtime, entry[0], true);
+  const template = entry?.[1].deref();
+  if (template) {
+    const runtime = window.__webui ??= {};
+    (runtime.templates ??= {})[id] = template;
+    registered.set(id, [entry![0], runtime.inventoryEpoch]);
+    writeBit(runtime, entry![0], true);
+  }
   return template;
 }
 
@@ -217,10 +217,9 @@ export function load(
       throw error;
     }));
   }
-  let scripts: Promise<unknown> | undefined;
-  if (priority !== 'low' || !waitForLoad(() => { loadScripts(region)?.catch(noop); })) {
-    scripts = loadScripts(region);
-  }
+  const scripts = priority !== 'low' || !waitForLoad(() => { loadScripts(region)?.catch(noop); })
+    ? loadScripts(region)
+    : undefined;
   if (styles && (pack || priority !== 'low')) window.__webuiPreloadStyles?.(styles, priority);
   return Promise.all([pack, scripts]);
 }
@@ -236,9 +235,8 @@ async function install(region: string, url: string, priority: Priority): Promise
     priority, signal: AbortSignal.timeout?.(PACK_TIMEOUT_MS),
   } as RequestInit);
   if (!response.ok) {
-    const status = response.status;
-    if (status === 404 || status === 410) terminal.add(loads.get(url)!);
-    fail(`Lazy region pack ${url} failed with HTTP ${status}.`);
+    if (response.status === 404 || response.status === 410) terminal.add(loads.get(url)!);
+    fail(`Pack ${url} failed with HTTP ${response.status}.`);
   }
   const pack = await response.json() as TemplatePack;
   if (pack?.type !== 'webui-pack' || pack.version !== 1 || pack.fragment !== region) mismatch(url, region);
@@ -249,14 +247,15 @@ async function install(region: string, url: string, priority: Priority): Promise
   const stale = unready.get(url);
   let fresh: Record<string, TemplateMeta> | undefined;
   let freshIds: string[] | undefined;
-  for (const id of Object.keys(templates)) {
+  for (const id in templates) {
+    const t = templates[id];
     if (
       !stale?.has(id)
       && (registry?.[id] || revive(id) || window.__webuiRetainTemplate?.(id))
     ) continue;
-    (fresh ??= {})[id] = templates[id];
+    (fresh ??= {})[id] = t;
     (freshIds ??= []).push(id);
-    if (priority === 'low') speculativeTemplates.add(templates[id]);
+    if (priority === 'low') speculativeTemplates.add(t);
   }
   unready.set(url, new Set(freshIds));
   const waits: PromiseLike<unknown>[] = [];
@@ -266,7 +265,7 @@ async function install(region: string, url: string, priority: Priority): Promise
       detail: {
         templates: fresh,
         componentStyles: pack.componentStyles,
-        waitUntil: (ready: PromiseLike<unknown>) => { waits.push(ready); },
+        waitUntil: (ready: PromiseLike<unknown>) => waits.push(ready),
       },
     }));
   }
@@ -310,14 +309,10 @@ export function activate(
   styles?: readonly string[],
   prepare?: (meta: TemplateMeta) => Promise<unknown> | undefined,
 ): boolean {
-  if (terminal.has(handle)) return true;
-  return !!track(host, handle, () => {
-    const region = handle.region;
-    if (prepare) {
-      const meta = url && installing(url) ? undefined : resolve(region, host.localName, !!url);
-      if (meta && (!url || !loadScripts(region)?.catch(noop))) return prepare(meta);
-    }
-    if (url) return load(region, url, 'high', styles);
+  return terminal.has(handle) || !!track(host, handle, () => {
+    const region = handle.r;
+    const meta = prepare && !(url && installing(url)) ? resolve(region, host.localName, !!url) : undefined;
+    return meta && (!url || !loadScripts(region)?.catch(noop)) ? prepare!(meta) : url ? load(region, url, 'high', styles) : undefined;
   });
 }
 
@@ -362,7 +357,7 @@ function track(
       const handle = typeof key === 'string' ? undefined : key;
       if (error) {
         const value = error.value;
-        const box = loadScripts(handle ? handle.region : key as string, error) as ScriptFailure | undefined;
+        const box = loadScripts(handle ? handle.r : key as string, error) as ScriptFailure | undefined;
         const permanent = box ? !!box[1] : terminal.has(value as object);
         if (permanent && handle) terminal.add(handle);
         const seen = mapEntry(
@@ -441,8 +436,8 @@ export function joinHydratedMount(
   if (!observingRender || !hydrating.size) return false;
   let associated = false;
   for (const entry of hydrating) {
-    if (entry.element === host) continue;
-    for (const instance of entry.i ?? []) {
+    if (entry.element === host || !entry.i) continue;
+    for (const instance of entry.i) {
       let node: Node | null = instance.nodes[0] ?? null;
       const end = lastNode(instance);
       while (node && !inScope(host, node)) node = node === end ? null : node.nextSibling;
@@ -465,8 +460,9 @@ export function blockOwner(meta: TemplateBlockMeta): TemplateMeta | undefined {
   if ((meta as TemplateMeta).lp && !armable.has(meta)) {
     armable.set(meta, undefined);
     regions(meta as TemplateMeta, (block, [, region, , trigger], url, styles) => {
-      if (!trigger || trigger === DEMAND) return;
-      (mapEntry(armable, block, () => []) as Armed[]).push([region as string, url, trigger, styles]);
+      if (trigger && trigger !== DEMAND) {
+        (mapEntry(armable, block, () => []) as Armed[]).push([region as string, url, trigger, styles]);
+      }
     });
   }
   const triggered = armable.get(meta);
@@ -482,7 +478,8 @@ function regions(
   const packs = template?.lp;
   if (!packs) return;
   forEachBlock(template, block => {
-    for (const cond of block.c ?? []) {
+    if (!block.c) return;
+    for (const cond of block.c) {
       const url = packs[cond[1]];
       if (url) visit(block, cond, url, template.lc?.[cond[1]]);
     }
@@ -498,9 +495,9 @@ export function prefetchRegions(template: TemplateMeta | undefined, path?: strin
   const table = template?.p;
   regions(template, (_block, [[, paths], region], url, styles) => {
     if (path === undefined || paths.some(ref => {
-      const spec = table![ref];
-      const read = typeof spec === 'string' ? spec : spec.join('.');
-      return read.startsWith(path) && (read[path.length] ?? '.') === '.';
+      const s = table![ref];
+      const r = typeof s === 'string' ? s : s.join('.');
+      return r.startsWith(path) && (r[path.length] ?? '.') === '.';
     })) prefetch(region as string, url, styles);
   });
 }
@@ -535,23 +532,16 @@ function arm(list: readonly Armed[]): void {
       listen(document);
     }
     // Region identities start with their owner's tag.
-    const key = isIntent ? region.split('::', 1)[0] : trigger;
+    const key = isIntent ? region.slice(0, region.indexOf(':')) : trigger;
     let queue = queues.get(key);
     if (!queue) {
       queues.set(key, queue = new Map());
       const flush = (): void => flushQueue(key, true);
       if (isIntent) {
-        // Focus that entered the owner before anything listened, such as
-        // autofocus, is no gesture, so it prefetches once the loaded page is
-        // idle; a real event before then still prefetches at once.
-        for (let focused: Element | null | undefined = document.activeElement; focused; focused = focused.shadowRoot?.activeElement) {
-          if (focused.closest(key as string)) {
-            afterLoad(flush);
-            break;
-          }
+        for (let f = document.activeElement; f; f = f.shadowRoot?.activeElement ?? null) {
+          if (f.closest(key as string)) { afterLoad(flush); break; }
         }
       } else if (trigger === EAGER) {
-        // Eager prefetch runs after the current hydration task; idle prefetch once the loaded page is idle.
         setTimeout(flush, 0);
       } else {
         afterLoad(flush);
@@ -636,9 +626,8 @@ function releaseInactive(): void {
     if (handles.size) continue;
     views.delete(region);
     const record = registered.get(region);
-    if (!record) continue;
     registered.delete(region);
-    const template = runtime?.templates?.[region];
+    const template = record && runtime?.templates?.[region];
     // Template collection already reset this epoch's registry and inventory.
     if (!template || record[1] !== runtime!.inventoryEpoch) continue;
     delete runtime!.templates![region];

@@ -341,15 +341,15 @@ export function whenRendered<T>(
 
 /** Install render-completion tracking and `$whenRendered()` support. */
 export function installRenderCompletionRuntime(): void {
-  installRenderCompletionOps({
-    queue: queueRenderWork,
-    finish: finishRenderWork,
-    invoke: invokeRenderCallback,
-    block: blockRenderWork,
-    unblock: unblockRenderWork,
-    destroy: destroyRenderWork,
+  installRenderCompletionOps([
+    queueRenderWork,
+    finishRenderWork,
+    invokeRenderCallback,
+    blockRenderWork,
+    unblockRenderWork,
+    destroyRenderWork,
     whenRendered,
-  });
+  ]);
   syncContract();
 }
 

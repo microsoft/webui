@@ -30,9 +30,9 @@ import type {
 /** Mutable ownership state for one raw HTML (`{{{...}}}`) text binding. */
 export interface RawTextState {
   /** Closing ownership anchor for a raw HTML binding. */
-  end: Comment;
+  e: Comment;
   /** Last client-patched value, used to avoid repeat HTML parsing. */
-  value?: string;
+  v?: string;
 }
 
 /** Attribute binding kind constants (matches compiled metadata). */
@@ -97,8 +97,8 @@ export interface TemplateInstance {
 
 /** A removable direct listener; the listener record is also its DOM callback. */
 export interface TemplateEventListener extends EventListenerObject {
-  readonly target: EventTarget;
-  readonly eventName: string;
+  readonly t: EventTarget;
+  readonly e: string;
 }
 
 /**

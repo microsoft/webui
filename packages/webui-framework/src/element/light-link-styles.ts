@@ -67,7 +67,7 @@ export function prepareLightComponentLinks(
 /** Install only the Document-level Link stylesheet engine (`--dom light --css link`). */
 export function installLightLinkStylesRuntime(): void {
   const runtime = enableLinkStyleEngine(prepareLightComponentLinks);
-  runtime.prepareStyleLinks ??= prepareLightComponentLinks;
+  runtime.ps ??= prepareLightComponentLinks;
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.__webuiPrepareResources ??= prepareLightLinkRoots;
     window.__webuiPreloadStyles ??= preloadLightLinkStyles;

@@ -1,0 +1,260 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+import { strict as assert } from 'node:assert';
+import { test } from 'node:test';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const root = resolve(here, '..', '..', '..');
+const require = createRequire(resolve(root, 'packages/webui-delivery/package.json'));
+const { build } = require('esbuild') as {
+  build: (opts: Record<string, unknown>) => Promise<{ outputFiles: Array<{ text: string }> }>;
+};
+
+let isolatedSeq = 0;
+
+async function loadIsolated(entryCode: string, dev = true): Promise<Record<string, unknown>> {
+  const result = await build({
+    absWorkingDir: root,
+    stdin: {
+      contents: `${entryCode}\nexport const __seq = ${++isolatedSeq};`,
+      resolveDir: resolve(root, 'packages/webui-framework/dist'),
+      loader: 'js',
+    },
+    bundle: true,
+    format: 'esm',
+    write: false,
+    platform: 'browser',
+    target: 'es2022',
+    define: { __WEBUI_DEV__: String(dev) },
+  });
+  const encoded = Buffer.from(result.outputFiles[0].text).toString('base64');
+  return import(`data:text/javascript;base64,${encoded}`);
+}
+
+function installBrowserMocks(
+  webuiData?: Record<string, unknown>,
+  domFlags?: { streaming?: boolean; hasSpan?: boolean; hasStyle?: boolean },
+) {
+  const saved = ['HTMLElement', 'window', 'document', 'customElements', 'performance'].map(
+    (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
+  );
+  const errors: string[] = [];
+  const prevError = console.error;
+  console.error = (...args: unknown[]) => errors.push(args.map(String).join(' '));
+
+  let dataElement: { textContent: string; remove(): void } | null = webuiData
+    ? { textContent: JSON.stringify(webuiData), remove() { dataElement = null; } }
+    : null;
+  const defined = new Map<string, CustomElementConstructor>();
+  const mockWin = Object.assign(new EventTarget(), {});
+  const mockDoc = {
+    readyState: 'complete',
+    baseURI: 'http://localhost/',
+    head: { childElementCount: 0, children: [], appendChild: (n: unknown) => n },
+    body: null,
+    getElementById: (id: string) => (id === 'webui-data' ? dataElement : null),
+    querySelector: (sel: string) => {
+      if (sel.includes('webui-streaming')) return domFlags?.streaming ? { getAttribute: () => '1' } : null;
+      if (sel === '[data-ws-span]') return domFlags?.hasSpan ? {} : null;
+      if (sel === 'style[data-ws-style]') return domFlags?.hasStyle ? {} : null;
+      return null;
+    },
+    querySelectorAll: () => [],
+    addEventListener() {},
+    createElement: (tag: string) => ({ tagName: tag.toUpperCase(), localName: tag, remove() {} }),
+  };
+
+  Object.defineProperties(globalThis, {
+    HTMLElement: { configurable: true, value: class {} },
+    window: { configurable: true, value: mockWin },
+    document: { configurable: true, value: mockDoc },
+    customElements: {
+      configurable: true,
+      value: {
+        get: (tag: string) => defined.get(tag),
+        define: (tag: string, ctor: CustomElementConstructor) => { defined.set(tag, ctor); },
+        whenDefined: () => new Promise<CustomElementConstructor>(() => {}),
+      },
+    },
+    performance: {
+      configurable: true,
+      value: { mark() {}, measure() {}, getEntriesByType: () => [] },
+    },
+  });
+
+  return {
+    errors,
+    restore() {
+      console.error = prevError;
+      for (const [name, desc] of saved) {
+        if (desc) Object.defineProperty(globalThis, name, desc);
+        else Reflect.deleteProperty(globalThis, name);
+      }
+    },
+  };
+}
+
+test('bare startRuntime() fails immediately at startup when #webui-data declares Shadow or client-mounted styles', async () => {
+  const env = installBrowserMocks({
+    state: {},
+    templates: { 'styled-card': { v: 8, h: '', sd: 1 } },
+    componentStyles: {
+      version: 1,
+      strategy: 'link',
+      resources: { 'styled-card': { kind: 'link', href: '/styled-card.css' } },
+      closures: { 'styled-card': ['styled-card'] },
+    },
+  });
+  try {
+    const mod = await loadIsolated(`export { startRuntime } from './runtime.js';`);
+    assert.throws(
+      () => (mod.startRuntime as () => void)(),
+      /Pass \{ styles \} to startRuntime\(\) before mounting styled <styled-card>.*linkStyles/,
+    );
+  } finally {
+    env.restore();
+  }
+});
+
+test('startRuntime({ styles: lightLinkStyles }) fails immediately when #webui-data contains Shadow DOM link styles', async () => {
+  const env = installBrowserMocks({
+    state: {},
+    templates: { 'shadow-card': { v: 8, h: '<p></p>', sd: 1 } },
+    componentStyles: {
+      version: 1,
+      strategy: 'link',
+      resources: { 'shadow-card': { kind: 'link', href: '/shadow-card.css' } },
+      closures: { 'shadow-card': ['shadow-card'] },
+    },
+  });
+  try {
+    const mod = await loadIsolated(`
+      export { startRuntime } from './runtime.js';
+      export { lightLinkStyles } from './styles/light-link.js';
+    `);
+    assert.throws(
+      () => (mod.startRuntime as (o: unknown) => void)({ styles: mod.lightLinkStyles }),
+      /linkStyles.*@microsoft\/webui-framework\/styles\/link\.js/,
+    );
+  } finally {
+    env.restore();
+  }
+});
+
+test('bare startRuntime() succeeds on Light DOM SSR-only Link/Style pages (0 B CSS runtime)', async () => {
+  const env = installBrowserMocks({
+    state: {},
+    templates: { 'ssr-island': { v: 8, h: '' } },
+    componentStyles: {
+      version: 1,
+      strategy: 'link',
+      resources: { 'ssr-island': { kind: 'link', href: '/ssr-island.css' } },
+      closures: { 'ssr-island': ['ssr-island'] },
+    },
+  });
+  try {
+    const mod = await loadIsolated(`export { startRuntime } from './runtime.js';`);
+    assert.doesNotThrow(() => (mod.startRuntime as () => void)());
+  } finally {
+    env.restore();
+  }
+});
+
+test('bare startRuntime() fails at startup when routed chain references a scriptless th:1 component without staticHosts', async () => {
+  const env = installBrowserMocks({
+    state: {},
+    chain: [{ component: 'route-shell' }],
+    templates: { 'route-shell': { v: 8, h: '<slot></slot>', th: 1 } },
+  });
+  try {
+    const mod = await loadIsolated(`export { startRuntime } from './runtime.js';`);
+    assert.throws(
+      () => (mod.startRuntime as () => void)(),
+      /Pass \{ staticHosts \} from '@microsoft\/webui-framework\/static-hosts\.js' to startRuntime\(\) before mounting scriptless <route-shell>/,
+    );
+  } finally {
+    env.restore();
+  }
+});
+
+test('bare startStreaming() fails immediately at startup on pre-existing [data-ws-span] or style[data-ws-style]', async () => {
+  const spanEnv = installBrowserMocks(undefined, { streaming: true, hasSpan: true });
+  try {
+    const mod = await loadIsolated(`export { startStreaming } from './streaming-runtime.js';`);
+    assert.throws(
+      () => (mod.startStreaming as () => void)(),
+      /streamingSpans.*@microsoft\/webui-framework\/streaming\/spans\.js/,
+    );
+    assert.ok(spanEnv.errors.some((e) => e.includes('streamingSpans')));
+  } finally {
+    spanEnv.restore();
+  }
+
+  const styleEnv = installBrowserMocks(undefined, { streaming: true, hasStyle: true });
+  try {
+    const mod = await loadIsolated(`export { startStreaming } from './streaming-runtime.js';`);
+    assert.throws(
+      () => (mod.startStreaming as () => void)(),
+      /streamingStyles.*@microsoft\/webui-framework\/streaming\/styles\.js/,
+    );
+    assert.ok(styleEnv.errors.some((e) => e.includes('streamingStyles')));
+  } finally {
+    styleEnv.restore();
+  }
+});
+
+test('activateRootsBetween fails immediately on scriptless th:1 [data-ws] host without streamingStaticHosts', async () => {
+  const env = installBrowserMocks();
+  try {
+    (globalThis.window as unknown as { __webui: unknown }).__webui = {
+      templates: { 'static-shell': { v: 8, h: '<div></div>', th: 1 } },
+    };
+    const parent: Record<string, unknown> = { nodeType: 1 };
+    const end: Record<string, unknown> = { nodeType: 8, data: '/wb:0', parentNode: parent, nextSibling: null };
+    const host: Record<string, unknown> = {
+      nodeType: 1,
+      localName: 'static-shell',
+      tagName: 'STATIC-SHELL',
+      parentNode: parent,
+      firstChild: null,
+      nextSibling: end,
+      hasAttribute: (n: string) => n === 'data-ws',
+      removeAttribute() {},
+    };
+    const start: Record<string, unknown> = { nodeType: 8, data: 'wb:0', parentNode: parent, nextSibling: host };
+    parent.firstChild = start;
+
+    const mod = await loadIsolated(`export { activateRootsBetween } from './streaming-deferred.js';`);
+    assert.throws(
+      () => (mod.activateRootsBetween as (s: unknown, e: unknown, st: unknown) => void)(start, end, {}),
+      /scriptless <static-shell> requires \{ staticHosts: streamingStaticHosts\(\.\.\.\) \} from '@microsoft\/webui-framework\/streaming\/static-hosts\.js'/,
+    );
+  } finally {
+    env.restore();
+  }
+});
+
+test('applyBoundaryBootstrap fails immediately on pending inline style without streamingStyles', async () => {
+  const env = installBrowserMocks();
+  try {
+    const mod = await loadIsolated(`export { applyBoundaryBootstrap } from './streaming-bootstrap.js';`);
+    assert.throws(
+      () => (mod.applyBoundaryBootstrap as (b: unknown) => void)({
+        declarationId: 0,
+        componentStyles: {
+          version: 1,
+          strategy: 'style',
+          resources: { 'inline-card': { kind: 'style', css: null } },
+          closures: { 'inline-card': ['inline-card'] },
+        },
+      }),
+      /streamingStyles.*@microsoft\/webui-framework\/streaming\/styles\.js/,
+    );
+  } finally {
+    env.restore();
+  }
+});

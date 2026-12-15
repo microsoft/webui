@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
-import { linkStyles } from '../../../src/styles/link.js';
+import { inlineStyles } from '../../../src/styles/style.js';
 import '../../../src/template-cache-entry.js';
 import { registerGeneratedLazyScripts } from '../../../src/lazy-entry.js';
 import { attr, getTemplate, observable, WebUIElement } from '../../../src/index.js';
@@ -22,7 +22,7 @@ registerGeneratedLazyScripts({
   },
 });
 
-startRuntime({ styles: linkStyles });
+startRuntime({ styles: inlineStyles });
 
 export class LazyOwner extends WebUIElement {
   @attr label = '';

@@ -56,10 +56,10 @@ test('template-owned links also require the stylesheet runtime', () => {
 test('one installed runtime is shared without allocating per-component adapters', () => {
   const runtime: ComponentStyleRuntime = {
     install: () => undefined,
-    prepareTemplate: () => undefined,
-    hasTemplateLinks: () => false,
-    installTemplateLinks: () => false,
-    cancelTemplateMount: () => false,
+    pt: () => undefined,
+    hl: () => false,
+    il: () => false,
+    cm: () => false,
   };
   installComponentStyleRuntime(runtime);
   installComponentStyleRuntime(runtime);

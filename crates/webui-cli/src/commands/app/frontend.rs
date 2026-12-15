@@ -107,6 +107,7 @@ pub(super) async fn build_frontend(
                 ..Default::default()
             }) => result.map_err(NativeError::Build)?,
         };
+        verify_client_capabilities(&prepared, &client.membership)?;
         let manifest_path = Path::new(STAGE).join("projection.json");
         for warning in &client.warnings {
             output::native_build_warning(&warning.code, &warning.message);
@@ -167,6 +168,36 @@ pub(super) async fn build_frontend(
     write_outputs(project, &outputs)?;
     for warning in &result.warnings {
         output::warning_diagnostic(warning);
+    }
+    Ok(())
+}
+
+fn verify_client_capabilities(
+    prepared: &webui::PreparedBuild,
+    membership: &BTreeMap<PathBuf, Vec<String>>,
+) -> Result<()> {
+    let mut required = prepared.required_capabilities().clone();
+    if required.static_hosts {
+        let has_client_router = membership.values().flatten().any(|path| {
+            let normalized: std::borrow::Cow<'_, str> = if path.contains('\\') {
+                std::borrow::Cow::Owned(path.replace('\\', "/"))
+            } else {
+                std::borrow::Cow::Borrowed(path.as_str())
+            };
+            normalized.contains("webui-delivery/")
+                || normalized.ends_with("/router.js")
+                || normalized.ends_with("/router.ts")
+        });
+        if !has_client_router {
+            required.static_hosts = prepared.has_non_route_static_hosts();
+        }
+    }
+    let missing = webui::verify_retained_client_modules(
+        &required,
+        membership.values().flatten().map(String::as_str),
+    );
+    if !missing.is_empty() {
+        return Err(NativeError::Assets(missing.join("\n")).into());
     }
     Ok(())
 }

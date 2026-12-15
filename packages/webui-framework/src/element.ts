@@ -121,14 +121,14 @@ export class WebUIElement extends TemplateElement {
   // original old values, and disconnect clears LIVE without discarding them.
   declare private $ap: number | undefined;
   declare private $pc: Map<string, unknown> | undefined;
-  declare private $preUpgradeProperties: Map<string, unknown> | undefined;
+  declare private $pu: Map<string, unknown> | undefined;
 
   constructor() {
     super();
     const names = getObservableNames(this.constructor as Function);
     for (const name of names) {
       if (!Object.hasOwn(this, name)) continue;
-      (this.$preUpgradeProperties ??= new Map()).set(
+      (this.$pu ??= new Map()).set(
         name, (this as Record<string, unknown>)[name],
       );
       delete (this as Record<string, unknown>)[name];
@@ -136,9 +136,9 @@ export class WebUIElement extends TemplateElement {
   }
 
   override connectedCallback(): void {
-    const properties = this.$preUpgradeProperties;
+    const properties = this.$pu;
     if (properties) {
-      this.$preUpgradeProperties = undefined;
+      this.$pu = undefined;
       for (const [name, value] of properties) {
         (this as Record<string, unknown>)[name] = value;
       }
@@ -151,7 +151,7 @@ export class WebUIElement extends TemplateElement {
     super.$destroy();
   }
 
-  $recordPropertyChange(name: string, oldValue: unknown): void {
+  $rc(name: string, oldValue: unknown): void {
     if (this.$ap === undefined) return;
     const changes = this.$pc;
     if ((this.$ap & AUTHORED_LIVE) && this.$canRunAuthoredEffects()) {
@@ -216,12 +216,12 @@ export class WebUIElement extends TemplateElement {
     }
   }
 
-  protected override $didDeferStreamedSSRHydration(
+  protected override $dds(
     state: Record<string, unknown> | undefined,
   ): void {
     const mode = this.$lm;
     if (mode === undefined) {
-      super.$didDeferStreamedSSRHydration(state);
+      super.$dds(state);
       return;
     }
     observeStreamedLazyHydration(this, state, mode);
@@ -232,7 +232,7 @@ export class WebUIElement extends TemplateElement {
   ): void {
     if (isStreamedLazyActivation(this)) {
       this.$lm = undefined;
-      super.$activateDeferredSSRFromBoundary(state);
+      super.$adb(state);
       return;
     }
     const mode = this.$lm ??
@@ -271,7 +271,7 @@ export class WebUIElement extends TemplateElement {
     return getObservableNames(this.constructor as Function);
   }
 
-  protected override $shouldApplySSRState(key: string): boolean {
+  protected override $sas(key: string): boolean {
     const attribute = attributeNameForProperty(
       this.constructor as Function,
       key,
@@ -279,7 +279,7 @@ export class WebUIElement extends TemplateElement {
     return attribute === undefined || !this.hasAttribute(attribute);
   }
 
-  protected override $syncAuthoredAttributes(): void {
+  protected override $sa(): void {
     if (this.isConnected) syncAttrProperties(this, this.constructor as Function);
   }
 
@@ -307,7 +307,7 @@ export class WebUIElement extends TemplateElement {
     if (meta.rf) wireRefs(this as Record<string, unknown>, instance, meta, elements);
   }
 
-  protected override $usesDefaultFinalizer(): boolean {
+  protected override $uf(): boolean {
     return this.$finalize === interactiveFinalizer;
   }
 }
@@ -431,7 +431,7 @@ function addEvent(
   const method = (host as unknown as Record<string, unknown>)[handlerName];
   if (typeof method !== 'function') return;
   const listener: BoundTemplateEvent = {
-    o: host, target, eventName, m: method as EventHandler, a: args, s: scope,
+    o: host, t: target, e: eventName, m: method as EventHandler, a: args, s: scope,
     handleEvent: handleTemplateEvent,
   };
   target.addEventListener(eventName, listener);

@@ -33,6 +33,9 @@ import {
 } from './streaming-mode.js';
 import { applyStateUpdate } from './streaming-state.js';
 import { streamingHooks } from './streaming-hooks.js';
+import { staticHostsInstalled } from './element/style-catalog-contract.js';
+
+declare const __WEBUI_DEV__: boolean;
 
 // Coordinator-internal walk results, deliberately in a decade disjoint from the
 // shared `ACTIVATION_*` outcomes (1..4) declared in `streaming-mode.ts`. Both
@@ -45,6 +48,7 @@ export const ELEMENT_ACTIVATED_FROM_PENDING = 13;
 export const ELEMENT_BARRIER_LIMIT_FAILURE = 14;
 /** A hook returned something outside the shared activation contract. */
 export const ELEMENT_INVALID_OUTCOME = 15;
+export const ELEMENT_MISSING_STATIC_HOSTS = 16;
 const MAX_PENDING_UNDEFINED_ROOTS = MAX_MARKER_SCAN_NODES;
 const MAX_PENDING_BARRIER_ROOTS = MAX_MARKER_SCAN_NODES;
 
@@ -137,13 +141,17 @@ function fail(reason: string): void {
 function outcomeFailure(tag: string, outcome: number): string | null {
   return outcome === ACTIVATION_MISSING_TEMPLATE
     ? `missing template for <${tag}>`
-    : outcome === ELEMENT_INVALID_OUTCOME
-      ? `<${tag}> returned unrecognized streaming activation outcome ${String(invalidActivationOutcome)}`
-      : outcome === ELEMENT_LIMIT_FAILURE
-        ? `pending roots exceed ${MAX_PENDING_UNDEFINED_ROOTS}`
-        : outcome === ELEMENT_BARRIER_LIMIT_FAILURE
-          ? `barrier roots exceed ${MAX_PENDING_BARRIER_ROOTS}`
-          : null;
+    : outcome === ELEMENT_MISSING_STATIC_HOSTS
+      ? (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? `scriptless <${tag}> requires { staticHosts: streamingStaticHosts(...) } from '@microsoft/webui-framework/streaming/static-hosts.js' in startStreaming()`
+        : `streamingStaticHosts required: <${tag}>`)
+      : outcome === ELEMENT_INVALID_OUTCOME
+        ? `<${tag}> returned unrecognized streaming activation outcome ${String(invalidActivationOutcome)}`
+        : outcome === ELEMENT_LIMIT_FAILURE
+          ? `> ${MAX_PENDING_UNDEFINED_ROOTS} pending`
+          : outcome === ELEMENT_BARRIER_LIMIT_FAILURE
+            ? `> ${MAX_PENDING_BARRIER_ROOTS} barriers`
+            : null;
 }
 
 function joinBoundaryUpdates(
@@ -182,6 +190,15 @@ function activateMarkedElement(
     pendingBarrierRoots.add(el);
     return ELEMENT_DEFERRED;
   } else {
+    const runtime = (typeof window < 'u' ? window : undefined)?.__webui;
+    if (
+      !streamingHooks.h &&
+      !staticHostsInstalled &&
+      runtime?.templates?.[tag]?.th &&
+      !runtime.templateHostExclusions?.has(tag)
+    ) {
+      return ELEMENT_MISSING_STATIC_HOSTS;
+    }
     if (pendingUndefinedRoots >= MAX_PENDING_UNDEFINED_ROOTS) return ELEMENT_LIMIT_FAILURE;
     stashPendingRecord(el, state, updates, bypass);
   }
@@ -191,8 +208,8 @@ function activateMarkedElement(
     markLateActivationPending();
     const generation = activationGeneration;
     customElements.whenDefined(tag).then(() => onTagDefined(tag, generation));
-    if (!templateHostRuntimeRequested && streamingHooks.staticHosts) {
-      templateHostRuntimeRequested = streamingHooks.staticHosts[0](tag, (error: unknown) => {
+    if (!templateHostRuntimeRequested && streamingHooks.h) {
+      templateHostRuntimeRequested = streamingHooks.h[0](tag, (error: unknown) => {
         if (generation === activationGeneration) {
           fail(`failed to load template-host runtime: ${streamingErrorMessage(error)}`);
         }
@@ -328,7 +345,7 @@ export function activateRootsBetween(
   bypass?: SpanBypass,
 ): void {
   const root = startMarker.parentNode;
-  if (!root) throwStreamingError('detached boundary start marker');
+  if (!root) throwStreamingError('detached start');
   const failure = activateDeferredTree(
     startMarker.nextSibling,
     root,
@@ -363,13 +380,11 @@ function activateDeferredTree(
   let visited = 0;
   let elements = 0;
   while (node && node !== end) {
-    if (visited++ >= MAX_MARKER_SCAN_NODES) return `walk exceeds ${MAX_MARKER_SCAN_NODES}`;
+    if (visited++ >= MAX_MARKER_SCAN_NODES) return `walk > ${MAX_MARKER_SCAN_NODES}`;
     const isElement = node.nodeType === 1;
     const marked = isElement && (node as Element).hasAttribute(STREAMED_HOST_ATTR);
     if (count && marked) {
-      if (updates[2] >= MAX_ELEMENTS_PER_BOUNDARY) {
-        return `boundary exceeds ${MAX_ELEMENTS_PER_BOUNDARY} roots`;
-      }
+      if (updates[2] >= MAX_ELEMENTS_PER_BOUNDARY) return `> ${MAX_ELEMENTS_PER_BOUNDARY} roots`;
       updates[2]++;
     }
     if (skipping && node !== resumeAfterDeferred) {
@@ -378,9 +393,7 @@ function activateDeferredTree(
     }
     skipping = false;
     if (isElement) {
-      if (elements++ >= MAX_ELEMENTS_PER_BOUNDARY) {
-        return `boundary exceeds ${MAX_ELEMENTS_PER_BOUNDARY} elements`;
-      }
+      if (elements++ >= MAX_ELEMENTS_PER_BOUNDARY) return `> ${MAX_ELEMENTS_PER_BOUNDARY} elements`;
       if (marked) {
         const el = node as Element;
         try {
@@ -400,7 +413,7 @@ function activateDeferredTree(
     }
     node = nextWithinRoot(node, root);
   }
-  return end && node !== end ? 'boundary end marker unreachable' : null;
+  return end && node !== end ? 'end unreachable' : null;
 }
 
 function reportActivationFailure(tag: string, error: unknown): void {
@@ -420,7 +433,7 @@ function abandonDeferredTree(el: Element): void {
 /** Balance and clear every pending undefined-tag waiter exactly once. */
 export function abandonPendingWaiters(): void {
   activationGeneration++;
-  streamingHooks.staticHosts?.[1]();
+  streamingHooks.h?.[1]();
   const clear = (el: Element): void => {
     takePending(el);
     abandonDeferredTree(el);
@@ -487,7 +500,7 @@ function invokeActivationHook(
 export function resetDeferredActivationForTests(): void {
   abandonPendingWaiters();
   templateHostRuntimeRequested = false;
-  streamingHooks.staticHosts?.[1](true);
+  streamingHooks.h?.[1](true);
 }
 
 export function pendingTagWaiterCountForTests(): number {

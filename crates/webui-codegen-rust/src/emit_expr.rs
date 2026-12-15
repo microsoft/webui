@@ -23,6 +23,8 @@ pub(crate) struct LexicalLoopVar {
 /// Lexical scope active at a point inside a generated render function.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LexicalScope<'a> {
+    /// Owning entry or component template ID for condition diagnostics.
+    pub(crate) owner_id: &'a str,
     /// Active loop variables (outermost -> innermost) in the current component/entry.
     pub(crate) loops: Vec<LexicalLoopVar>,
     /// Props struct fields of the enclosing component (empty for entries/routes).
@@ -215,6 +217,71 @@ pub(crate) enum CompiledCondition {
     FallibleBool(String),
 }
 
+#[cold]
+#[inline(never)]
+fn format_condition_for_diag(condition: &ConditionExpr) -> String {
+    use std::fmt::Write as _;
+    enum FmtOp<'a> {
+        Node(&'a ConditionExpr),
+        Lit(&'static str),
+    }
+    let mut out = String::new();
+    let mut stack = vec![FmtOp::Node(condition)];
+    while let Some(op) = stack.pop() {
+        match op {
+            FmtOp::Lit(s) => out.push_str(s),
+            FmtOp::Node(node) => match node.expr.as_ref() {
+                Some(condition_expr::Expr::Identifier(id)) => out.push_str(&id.value),
+                Some(condition_expr::Expr::Predicate(pred)) => {
+                    let op_str = match ComparisonOperator::try_from(pred.operator) {
+                        Ok(ComparisonOperator::Equal) => "==",
+                        Ok(ComparisonOperator::NotEqual) => "!=",
+                        Ok(ComparisonOperator::GreaterThan) => ">",
+                        Ok(ComparisonOperator::LessThan) => "<",
+                        Ok(ComparisonOperator::GreaterThanOrEqual) => ">=",
+                        Ok(ComparisonOperator::LessThanOrEqual) => "<=",
+                        _ => "?",
+                    };
+                    let _ = write!(out, "{} {op_str} {}", pred.left, pred.right);
+                }
+                Some(condition_expr::Expr::Not(not)) => {
+                    out.push('!');
+                    if let Some(inner) = not.condition.as_deref() {
+                        stack.push(FmtOp::Node(inner));
+                    }
+                }
+                Some(condition_expr::Expr::Compound(c)) => {
+                    let op_str = match LogicalOperator::try_from(c.op) {
+                        Ok(LogicalOperator::And) => " && ",
+                        Ok(LogicalOperator::Or) => " || ",
+                        _ => " ? ",
+                    };
+                    if let Some(right) = c.right.as_deref() {
+                        stack.push(FmtOp::Node(right));
+                    }
+                    stack.push(FmtOp::Lit(op_str));
+                    if let Some(left) = c.left.as_deref() {
+                        stack.push(FmtOp::Node(left));
+                    }
+                }
+                None => out.push_str("<empty>"),
+            },
+        }
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn format_condition_diag_suffix(condition: &ConditionExpr, owner_id: &str) -> String {
+    let expr = format_condition_for_diag(condition);
+    if owner_id.is_empty() {
+        format!(" (`{expr}`)")
+    } else {
+        format!(" in `{owner_id}` (`{expr}`)")
+    }
+}
+
 /// Compile a `ConditionExpr` AST iteratively into a native Rust boolean expression.
 ///
 /// Enforces the exact same validation limits (`<= 5` logical ops, no mixed `AND`/`OR`),
@@ -227,8 +294,9 @@ pub(crate) fn emit_condition_expr(
     let stats = inspect_condition(condition);
 
     if stats.logical_op_count > 5 {
+        let suffix = format_condition_diag_suffix(condition, scope.owner_id);
         let msg = format!(
-            "Too many logical operators: Maximum of 5 allowed, found {}",
+            "Too many logical operators: Maximum of 5 allowed, found {}{suffix}",
             stats.logical_op_count
         );
         return CompiledCondition::FallibleBool(format!(
@@ -237,16 +305,20 @@ pub(crate) fn emit_condition_expr(
         ));
     }
     if stats.has_mixed_ops {
-        return CompiledCondition::FallibleBool(
-            "Err::<bool, aot::HandlerError>(aot::eval_error(\"Mixed logical operators: Cannot mix AND and OR operators\"))?"
-                .to_owned(),
-        );
+        let suffix = format_condition_diag_suffix(condition, scope.owner_id);
+        let msg = format!("Mixed logical operators: Cannot mix AND and OR operators{suffix}");
+        return CompiledCondition::FallibleBool(format!(
+            "Err::<bool, aot::HandlerError>(aot::eval_error({}))?",
+            rust_str_lit(&msg)
+        ));
     }
     if stats.has_invalid_structure {
-        return CompiledCondition::FallibleBool(
-            "Err::<bool, aot::HandlerError>(aot::eval_error(\"Evaluation error: Invalid condition expression\"))?"
-                .to_owned(),
-        );
+        let suffix = format_condition_diag_suffix(condition, scope.owner_id);
+        let msg = format!("Evaluation error: Invalid condition expression{suffix}");
+        return CompiledCondition::FallibleBool(format!(
+            "Err::<bool, aot::HandlerError>(aot::eval_error({}))?",
+            rust_str_lit(&msg)
+        ));
     }
 
     // Fast path: identifier-only trees (no Predicate) never produce MissingValue or TypeError!

@@ -90,9 +90,6 @@ export function setImportMapContent(
   css: string,
   view: Window | null,
 ): void {
-  if (script.type !== 'importmap') {
-    throw new TypeError('[WebUI] CSS data requires a script with type="importmap".');
-  }
   setScriptContent(script, JSON.stringify({
     imports: { [specifier]: `data:text/css,${encodeURIComponent(css)}` },
   }), view);
@@ -104,14 +101,14 @@ export function setImportMapJson(
   json: string,
   view: Window | null,
 ): void {
-  if (script.type !== 'importmap') {
-    throw new TypeError('[WebUI] CSS data requires a script with type="importmap".');
-  }
-  JSON.parse(json);
+  if (script.type === 'importmap') JSON.parse(json);
   setScriptContent(script, json, view);
 }
 
 function setScriptContent(script: HTMLScriptElement, source: string, view: Window | null): void {
+  if (script.type !== 'importmap') {
+    throw new TypeError('[WebUI] CSS data requires a script with type="importmap".');
+  }
   const policy = getDocumentPolicy(view);
   script.textContent = policy?.createScript(source, compilerCapability) as string & TrustedValue ?? source;
 }

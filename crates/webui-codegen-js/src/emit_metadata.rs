@@ -668,7 +668,8 @@ fn emit_static_bootstrap_cache(out: &mut String, analyzed: &AnalyzedProtocol<'_>
     if (_isStyleRoot(reach[i])) styleRoots.push(reach[i]);
   }
   const templatesJson = _buildBootstrapTemplatesJson(reach);
-  plan = { reach, surf, reads, cssHrefs, styleSpecs, styleRoots, templatesJson, stylesByBis: Object.create(null), stylesByBisCount: 0 };
+  const keyPrefixes = surf.keys.map((k) => JSON.stringify(k) + ":");
+  plan = { reach, surf, keyPrefixes, reads, cssHrefs, styleSpecs, styleRoots, templatesJson, stylesByBis: Object.create(null), stylesByBisCount: 0 };
   _STATIC_CACHE[entryId] = plan;
   return plan;
 }

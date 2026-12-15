@@ -20,16 +20,21 @@ use crate::analyze::{
     component_prop_name, fragment_list_has_routes, structural_signal_value, AnalyzedProtocol,
 };
 use crate::emit_render::{build_dynamic_loop_arg, MAX_INLINE_DEPTH};
-use crate::expr::{emit_condition_expr, emit_resolve_expr, LexicalScope};
+use crate::expr::{
+    emit_condition_expr, emit_resolve_expr, ConditionDirective, ConditionSite, LexicalScope,
+};
 use crate::js_str::{html_escape, push_js_string};
 use crate::CodegenError;
 
 /// Shared mutable state while emitting a streaming generator function.
 struct StreamGen<'a, 'b> {
     out: &'b mut String,
+    deferred_helpers: &'b mut String,
     analyzed: &'b AnalyzedProtocol<'a>,
     needed: &'b mut BTreeSet<&'a str>,
-    temp_id: usize,
+    temp_id: &'b mut usize,
+    has_routes: bool,
+    route_counter: &'b mut usize,
 }
 
 /// Emit the streaming runtime, per-fragment generators, and public `streamResponse`.
@@ -118,6 +123,9 @@ export function streamResponse(options) {
     advance() {
       if (failed) throw new Error("the session is poisoned by a previous failure");
       throw new Error(done ? "the streaming response has already completed" : "advance called out of order");
+    },
+    deferredCount() {
+      return 0;
     },
     update() {
       if (failed) throw new Error("the session is poisoned by a previous failure");
@@ -300,7 +308,7 @@ function _walkValBytes(root, maxVisits, reqComplete) {
     const t = typeof v;
     if (t === "boolean") { total += v ? 4 : 5; continue; }
     if (t === "number" || t === "bigint") { total += reqComplete ? 24 : 1; continue; }
-    if (t === "string") { total += _enc(v).length + 2; continue; }
+    if (t === "string") { total += _byteLen(v) + 2; continue; }
     if (Array.isArray(v)) {
       const len = v.length;
       total += 2 + (len > 0 ? len - 1 : 0);
@@ -320,7 +328,7 @@ function _walkValBytes(root, maxVisits, reqComplete) {
       for (let i = 0; i < ks.length && pushed < lim; i++) {
         const k = ks[i];
         if (v[k] === undefined) continue;
-        total += _enc(k).length + 3;
+        total += _byteLen(k) + 3;
         stack.push(v[k]);
         pushed++;
       }
@@ -328,13 +336,15 @@ function _walkValBytes(root, maxVisits, reqComplete) {
   }
   return total;
 }
-function _estSavedBytes(k, v) {
+function _estSavedBytes(k, v, keyJson) {
+  if (keyJson !== null && keyJson[k] !== undefined) return _byteLen(k) + 4 + _byteLen(keyJson[k]);
   const w = _walkValBytes(v, 4096, false);
-  return _enc(k).length + 4 + (w === null ? 0 : w);
+  return _byteLen(k) + 4 + (w === null ? 0 : w);
 }
-function _boundExtraBytes(k, v) {
+function _boundExtraBytes(k, v, keyJson) {
+  if (keyJson !== null && keyJson[k] !== undefined) return _byteLen(k) + 4 + _byteLen(keyJson[k]);
   const w = _walkValBytes(v, 1024, true);
-  return w === null ? null : _enc(k).length + 4 + w;
+  return w === null ? null : _byteLen(k) + 4 + w;
 }
 function _ownerForTag(name) {
   const cf = _CFRAG[name];
@@ -374,7 +384,7 @@ function _narrowShapeMatches(prevTags, curTags, key) {
 function _canReuseNarrow(rs, curNarrowTags, key) {
   return _binHas(rs.narrow, key) && !_rsChanged(rs, key) && _narrowShapeMatches(rs.narrowTags, curNarrowTags, key);
 }
-function _planRangeStateRef(rs, s, curWhole, reqFull, reads, curNarrowKeys, curNarrowTags) {
+function _planRangeStateRef(rs, s, curWhole, reqFull, reads, curNarrowKeys, curNarrowTags, keyJson) {
   if (rs.seq === null || !_isObj(s) || rs.chgAll) return null;
   let objNonEmpty = false;
   const sKeys = Object.keys(s);
@@ -391,7 +401,7 @@ function _planRangeStateRef(rs, s, curWhole, reqFull, reads, curNarrowKeys, curN
       }
       if (!hasUnchanged) return null;
       _sortKeys(rs.chgKeys);
-      return { seq: rs.seq, delta: _writeSelectedState(s, 1, rs.chgKeys, null), resultFull: true, nextWhole: [] };
+      return { seq: rs.seq, delta: _writeSelectedState(s, 1, rs.chgKeys, null, keyJson), resultFull: true, nextWhole: [] };
     }
     const retained = [];
     for (let i = 0; i < rs.whole.length; i++) {
@@ -399,7 +409,7 @@ function _planRangeStateRef(rs, s, curWhole, reqFull, reads, curNarrowKeys, curN
       if (k !== "$webui" && !_rsChanged(rs, k) && _h(s, k) && s[k] !== undefined) retained.push(k);
     }
     if (retained.length === 0) return null;
-    return { seq: rs.seq, delta: _writeSelectedState(s, 2, retained, null), resultFull: true, nextWhole: [] };
+    return { seq: rs.seq, delta: _writeSelectedState(s, 2, retained, null, keyJson), resultFull: true, nextWhole: [] };
   }
   if (rs.full) {
     if (reads !== null) return null;
@@ -411,9 +421,9 @@ function _planRangeStateRef(rs, s, curWhole, reqFull, reads, curNarrowKeys, curN
       const k = sKeys[i];
       if (k === "$webui" || s[k] === undefined) continue;
       if (_binHas(curWhole, k)) {
-        if (!_rsChanged(rs, k)) savedBytes += _estSavedBytes(k, s[k]);
+        if (!_rsChanged(rs, k)) savedBytes += _estSavedBytes(k, s[k], keyJson);
       } else {
-        const eb = _boundExtraBytes(k, s[k]);
+        const eb = _boundExtraBytes(k, s[k], keyJson);
         if (eb === null) return null;
         extraBytes += eb;
       }
@@ -421,7 +431,7 @@ function _planRangeStateRef(rs, s, curWhole, reqFull, reads, curNarrowKeys, curN
     if (savedBytes < 256 || savedBytes < extraBytes) return null;
     const dk = [];
     for (let i = 0; i < curWhole.length; i++) if (_rsChanged(rs, curWhole[i])) dk.push(curWhole[i]);
-    return { seq: rs.seq, delta: dk.length === 0 ? null : _writeSelectedState(s, 1, dk, null), resultFull: true, nextWhole: [] };
+    return { seq: rs.seq, delta: dk.length === 0 ? null : _writeSelectedState(s, 1, dk, null, keyJson), resultFull: true, nextWhole: [] };
   }
   for (let i = 0; i < rs.narrow.length; i++) {
     const nk = rs.narrow[i];
@@ -437,7 +447,7 @@ function _planRangeStateRef(rs, s, curWhole, reqFull, reads, curNarrowKeys, curN
       nextWhole.push(k);
       if (_h(s, k) && s[k] !== undefined) {
         hasExtra = true;
-        const eb = _boundExtraBytes(k, s[k]);
+        const eb = _boundExtraBytes(k, s[k], keyJson);
         if (eb === null) return null;
         extraBytes += eb;
       }
@@ -465,7 +475,7 @@ function _planRangeStateRef(rs, s, curWhole, reqFull, reads, curNarrowKeys, curN
         const k = curWhole[c2++];
         p2++;
         if (_rsChanged(rs, k) || !_h(s, k) || s[k] === undefined) continue;
-        savedBytes += _estSavedBytes(k, s[k]);
+        savedBytes += _estSavedBytes(k, s[k], keyJson);
         if (savedBytes >= target) break;
       }
     }
@@ -492,8 +502,8 @@ function _planRangeStateRef(rs, s, curWhole, reqFull, reads, curNarrowKeys, curN
   }
   const hasNarrowDelta = remNarrow > 0 && reads !== null && reads.keys.length > 0;
   let delta = null;
-  if (hasNarrowDelta) delta = _writeSelectedState(s, 1, deltaKeys, reads);
-  else if (deltaKeys.length > 0) delta = _writeSelectedState(s, 1, deltaKeys, null);
+  if (hasNarrowDelta) delta = _writeSelectedState(s, 1, deltaKeys, reads, keyJson);
+  else if (deltaKeys.length > 0) delta = _writeSelectedState(s, 1, deltaKeys, null, keyJson);
   return { seq: rs.seq, delta, resultFull: false, nextWhole };
 }
 function _strScriptOpen(ctx) {
@@ -554,13 +564,13 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
     curNarrowTags.length = w;
   }
   const seq = st.nextSeq;
-  const planned = _planRangeStateRef(st.rs, ctx.s, surf.keys, reqFull, reads, curNarrowKeys, curNarrowTags);
+  const planned = _planRangeStateRef(st.rs, ctx.s, surf.keys, reqFull, reads, curNarrowKeys, curNarrowTags, st.keyJson);
   let stateRef = null, stateDelta = null, stateJson = null;
   if (planned !== null) {
     stateRef = planned.seq;
     stateDelta = planned.delta;
   } else {
-    stateJson = _writeSelectedState(ctx.s, surf.mode, surf.keys, reads);
+    stateJson = _writeSelectedState(ctx.s, surf.mode, surf.keys, reads, st.keyJson);
   }
   let chainJson = [];
   if (firstCheckpoint && _HAS_ROUTES) {
@@ -709,59 +719,120 @@ fn emit_streaming_generator<'a>(
         LexicalScope::dynamic_fragment()
     };
 
-    let _ = writeln!(out, "function* _sf{slot}(ctx, loc, lp) {{");
+    let mut deferred_helpers = String::new();
+    let mut fn_body = String::new();
+    let _ = writeln!(fn_body, "function* _sf{slot}(ctx, loc, lp) {{");
     if scope.has_locals {
-        out.push_str("  const _lo = loc !== null;\n");
+        fn_body.push_str("  const _lo = loc !== null;\n");
     }
-    out.push_str("  let s = ctx.s, _so = ctx._so;\n");
+    fn_body.push_str("  let s = ctx.s, _so = ctx._so;\n");
     if has_routes {
-        out.push_str("  const _br = _bestRoute(_FGRAPH[");
-        push_js_string(out, frag_id);
-        out.push_str("].r, ctx.reqPath, ctx.routeBase);\n");
+        fn_body.push_str("  const _br = _bestRoute(_FGRAPH[");
+        push_js_string(&mut fn_body, frag_id);
+        fn_body.push_str("].r, ctx.reqPath, ctx.routeBase);\n");
     }
 
-    let mut g = StreamGen {
-        out,
-        analyzed,
-        needed,
-        temp_id: 0,
-    };
+    let mut temp_id = 0usize;
     let mut route_counter = 0usize;
+    emit_streaming_slice(
+        &mut StreamGen {
+            out: &mut fn_body,
+            deferred_helpers: &mut deferred_helpers,
+            analyzed,
+            needed,
+            temp_id: &mut temp_id,
+            has_routes,
+            route_counter: &mut route_counter,
+        },
+        frag_id,
+        fragments,
+        &scope,
+    )?;
 
-    for item in fragments {
+    fn_body.push_str("}\n");
+    if !deferred_helpers.is_empty() {
+        out.push_str(&deferred_helpers);
+    }
+    out.push_str(&fn_body);
+    Ok(())
+}
+
+fn emit_streaming_slice<'a>(
+    g: &mut StreamGen<'a, '_>,
+    frag_id: &'a str,
+    fragments: &'a [WebUIFragment],
+    scope: &LexicalScope<'a>,
+) -> Result<(), CodegenError> {
+    let mut idx = 0usize;
+    while idx < fragments.len() {
+        let item = &fragments[idx];
         match item.fragment.as_ref() {
             Some(Fragment::Raw(raw)) => {
                 g.out.push_str("  _strWrite(ctx, ");
                 push_js_string(g.out, &raw.value);
                 g.out.push_str(");\n");
+                idx += 1;
             }
             Some(Fragment::Signal(sig)) => {
-                emit_streaming_signal(g.out, g.analyzed, sig, &scope, &mut g.temp_id);
+                emit_streaming_signal(g.out, g.analyzed, sig, scope, g.temp_id);
+                idx += 1;
             }
             Some(Fragment::Attribute(attr)) => {
-                emit_streaming_attribute(g.out, g.analyzed, attr, &scope, &mut g.temp_id)?;
+                emit_streaming_attribute(g, frag_id, attr, scope)?;
+                idx += 1;
             }
             Some(Fragment::Component(comp)) => {
-                emit_streaming_component(g.out, g.analyzed, comp, &mut g.temp_id)?;
+                emit_streaming_component(g.out, g.analyzed, comp, g.temp_id)?;
+                idx += 1;
             }
             Some(Fragment::IfCond(if_cond)) => {
-                emit_streaming_if(&mut g, if_cond, &scope)?;
+                emit_streaming_if(g, frag_id, if_cond, scope)?;
+                idx += 1;
             }
             Some(Fragment::ForLoop(for_loop)) => {
-                emit_streaming_for(&mut g, for_loop, &scope)?;
+                emit_streaming_for(g, frag_id, for_loop, scope)?;
+                idx += 1;
+            }
+            Some(Fragment::Boundary(boundary)) if boundary.deferrable => {
+                let end_offset = fragments[idx + 1..]
+                    .iter()
+                    .position(|f| {
+                        matches!(
+                            f.fragment.as_ref(),
+                            Some(Fragment::BoundaryEnd(id)) if *id == boundary.declaration_id
+                        )
+                    })
+                    .ok_or_else(|| {
+                        CodegenError::InvalidProtocol(format!(
+                            "deferrable boundary `{}` in `{frag_id}` is missing its matching end marker",
+                            boundary.name
+                        ))
+                    })?;
+                let end_idx = idx + 1 + end_offset;
+                emit_deferrable_streaming_boundary(
+                    g,
+                    frag_id,
+                    boundary,
+                    &fragments[idx + 1..end_idx],
+                    scope,
+                )?;
+                idx = end_idx + 1;
             }
             Some(Fragment::Boundary(boundary)) => {
-                emit_streaming_boundary(g.out, boundary, &scope, &mut g.temp_id)?;
+                emit_streaming_boundary(g.out, boundary, scope, g.temp_id)?;
+                idx += 1;
             }
             Some(Fragment::BoundaryEnd(declaration_id)) => {
                 emit_streaming_boundary_end(g.out, *declaration_id);
+                idx += 1;
             }
             Some(Fragment::Route(_)) => {
-                let ri = route_counter;
-                route_counter += 1;
+                let ri = *g.route_counter;
+                *g.route_counter += 1;
                 g.out.push_str("  yield* _strRenderRoute(ctx, _FGRAPH[");
                 push_js_string(g.out, frag_id);
                 let _ = writeln!(g.out, "].r[{ri}], _br); s = ctx.s; _so = ctx._so;");
+                idx += 1;
             }
             Some(Fragment::Outlet(outlet)) => {
                 let _ = writeln!(
@@ -769,12 +840,117 @@ fn emit_streaming_generator<'a>(
                     "  yield* _strRenderOutlet(ctx, {}); s = ctx.s; _so = ctx._so;",
                     outlet.streaming_style_source
                 );
+                idx += 1;
             }
-            Some(Fragment::Plugin(_)) | None => {}
+            Some(Fragment::Plugin(_)) | None => {
+                idx += 1;
+            }
         }
     }
+    Ok(())
+}
 
-    g.out.push_str("}\n");
+fn emit_deferrable_streaming_boundary<'a>(
+    g: &mut StreamGen<'a, '_>,
+    frag_id: &'a str,
+    boundary: &'a WebUIFragmentBoundary,
+    body_fragments: &'a [WebUIFragment],
+    scope: &LexicalScope<'a>,
+) -> Result<(), CodegenError> {
+    let has_routes = g.has_routes;
+    let decl_id = boundary.declaration_id;
+    let helper_id = *g.temp_id;
+    *g.temp_id += 1;
+    let helper_name = format!("_sbd{decl_id}_{helper_id}");
+
+    let mut body_code = String::new();
+    let _ = writeln!(body_code, "function* {helper_name}(ctx, loc, lp, _br) {{");
+    if scope.has_locals {
+        body_code.push_str("  const _lo = loc !== null;\n");
+    }
+    body_code.push_str("  let s = ctx.s, _so = ctx._so;\n");
+    let mut nested_helpers = String::new();
+    emit_streaming_slice(
+        &mut StreamGen {
+            out: &mut body_code,
+            deferred_helpers: &mut nested_helpers,
+            analyzed: g.analyzed,
+            needed: g.needed,
+            temp_id: g.temp_id,
+            has_routes,
+            route_counter: g.route_counter,
+        },
+        frag_id,
+        body_fragments,
+        scope,
+    )?;
+    body_code.push_str("}\n");
+    g.deferred_helpers.push_str(&nested_helpers);
+    g.deferred_helpers.push_str(&body_code);
+
+    let loc_arg = if scope.has_locals { "loc" } else { "null" };
+    let lp_arg = scope.dynamic_loop_var.unwrap_or("null");
+    let br_arg = if has_routes { "_br" } else { "null" };
+
+    let fallback_expr = if boundary.fallback_fragment_id.is_empty() {
+        "null".to_owned()
+    } else {
+        let fb_id = boundary.fallback_fragment_id.as_str();
+        let fb_slot = g
+            .analyzed
+            .fragment_slots
+            .get(fb_id)
+            .copied()
+            .ok_or_else(|| {
+                CodegenError::InvalidProtocol(format!(
+                    "missing fallback fragment `{fb_id}` for boundary `{}`",
+                    boundary.name
+                ))
+            })?;
+        g.needed.insert(fb_id);
+        format!("() => _f{fb_slot}(ctx, ctx.s, ctx._so, {loc_arg}, {lp_arg})")
+    };
+
+    let key_expr = match boundary.key.as_deref() {
+        Some(raw) => {
+            let trimmed = raw
+                .trim()
+                .strip_prefix("{{")
+                .and_then(|s| s.strip_suffix("}}"))
+                .unwrap_or(raw)
+                .trim();
+            emit_resolve_expr(trimmed, scope)
+        }
+        None => "undefined".to_owned(),
+    };
+    let dvar = format!("_bd{}", *g.temp_id);
+    *g.temp_id += 1;
+    let _ = write!(
+        g.out,
+        "  const {dvar} = _strDiscoverBoundary(ctx, {decl_id}, "
+    );
+    push_js_string(g.out, &boundary.owner_fragment_id);
+    g.out.push(',');
+    push_js_string(g.out, &boundary.name);
+    let _ = writeln!(
+        g.out,
+        ", {}, {}, {key_expr}, true, {fallback_expr}, () => {helper_name}(ctx, {loc_arg}, {lp_arg}, {br_arg}));",
+        boundary.key.is_some(),
+        boundary.may_repeat
+    );
+    let _ = writeln!(
+        g.out,
+        "  if (!(yield {{ type: \"boundary\", boundary: {dvar} }})) {{"
+    );
+    g.out.push_str("    s = ctx.s; _so = ctx._so;\n");
+    let _ = writeln!(
+        g.out,
+        "    yield* {helper_name}(ctx, {loc_arg}, {lp_arg}, {br_arg});"
+    );
+    let _ = writeln!(g.out, "    _strFinishBoundary(ctx, {decl_id});");
+    g.out.push_str("    yield { type: \"committed\" };\n");
+    g.out.push_str("  }\n");
+    g.out.push_str("  s = ctx.s; _so = ctx._so;\n");
     Ok(())
 }
 
@@ -805,8 +981,19 @@ fn emit_streaming_signal(
         if structural == "body_end" {
             out.push_str("  _strRequireHead(ctx.str, \"body_end\");\n");
             out.push_str("  if (ctx.str.activeBoundary !== null) throw new Error(\"body_end while boundary active\");\n");
-            out.push_str("  if (ctx.bodyInject !== null) ctx.out += ctx.bodyInject;\n");
-            out.push_str("  if (ctx.inj.be !== null) ctx.out += ctx.inj.be;\n");
+            out.push_str("  if (ctx.str.openSpans.length > 0) throw new Error(\"body ended before every component span closed\");\n");
+            out.push_str("  if (!ctx.str.bodyInjectEmitted) {\n");
+            out.push_str("    if (ctx.bodyInject !== null) ctx.out += ctx.bodyInject;\n");
+            out.push_str("    if (ctx.inj.be !== null) ctx.out += ctx.inj.be;\n");
+            out.push_str("    ctx.str.bodyInjectEmitted = true;\n");
+            out.push_str("  }\n");
+            if analyzed.flags.has_deferrable_boundaries {
+                out.push_str("  while (ctx.str.deferredCount > 0) {\n");
+                out.push_str("    ctx.str.atBodyEnd = true;\n");
+                out.push_str("    yield { type: \"bodyEndPause\" };\n");
+                out.push_str("  }\n");
+                out.push_str("  ctx.str.atBodyEnd = false;\n");
+            }
             out.push_str("  _strEmitTerminal(ctx);\n");
             out.push_str("  ctx.bodyEndEmitted = true;\n");
             return;
@@ -860,18 +1047,28 @@ fn emit_streaming_signal(
 }
 
 fn emit_streaming_attribute(
-    out: &mut String,
-    analyzed: &AnalyzedProtocol<'_>,
+    g: &mut StreamGen<'_, '_>,
+    frag_id: &str,
     attr: &WebUIFragmentAttribute,
     scope: &LexicalScope<'_>,
-    temp_id: &mut usize,
 ) -> Result<(), CodegenError> {
+    let out = &mut *g.out;
+    let analyzed = g.analyzed;
+    let temp_id = &mut *g.temp_id;
     if attr.attr_start {
         out.push_str("  ctx.ca = Object.create(null); ctx.col = true;\n");
     }
 
     if let Some(cond) = attr.condition_tree.as_ref() {
-        let cond_expr = emit_condition_expr(cond, scope)?;
+        let cond_expr = emit_condition_expr(
+            cond,
+            scope,
+            ConditionSite {
+                protocol: analyzed.protocol,
+                frag_id,
+                directive: ConditionDirective::BooleanAttr(&attr.name),
+            },
+        )?;
         let bvar = format!("_sb{}", *temp_id);
         *temp_id += 1;
         let _ = writeln!(out, "  const {bvar} = {cond_expr};");
@@ -1085,17 +1282,27 @@ fn emit_streaming_component(
 
 fn emit_streaming_if<'a>(
     g: &mut StreamGen<'a, '_>,
+    frag_id: &'a str,
     if_cond: &'a WebUIFragmentIf,
     scope: &LexicalScope<'a>,
 ) -> Result<(), CodegenError> {
     let analyzed = g.analyzed;
     let cond = if_cond.condition.as_ref().ok_or_else(|| {
+        let owner = crate::analyze::describe_fragment_owner(analyzed.protocol, frag_id);
         CodegenError::InvalidProtocol(format!(
-            "if fragment `{}` missing condition",
+            "if fragment `{}` in {owner} missing condition",
             if_cond.fragment_id
         ))
     })?;
-    let cond_expr = emit_condition_expr(cond, scope)?;
+    let cond_expr = emit_condition_expr(
+        cond,
+        scope,
+        ConditionSite {
+            protocol: analyzed.protocol,
+            frag_id,
+            directive: ConditionDirective::If,
+        },
+    )?;
     let target_list = analyzed
         .protocol
         .fragments
@@ -1135,8 +1342,13 @@ fn emit_streaming_if<'a>(
         .contains(if_cond.fragment_id.as_str())
     {
         // Inline non-boundary sub-fragment inside streaming generator.
-        let inner_slot_body =
-            emit_inline_streaming_non_boundary(analyzed, &target_list.fragments, scope, g.needed)?;
+        let inner_slot_body = emit_inline_streaming_non_boundary(
+            analyzed,
+            &if_cond.fragment_id,
+            &target_list.fragments,
+            scope,
+            g.needed,
+        )?;
         g.out.push_str("    _strRunBoundaryFree(ctx, () => {\n");
         g.out.push_str(&inner_slot_body);
         g.out.push_str("    });\n");
@@ -1165,6 +1377,7 @@ fn emit_streaming_if<'a>(
 
 fn emit_streaming_for<'a>(
     g: &mut StreamGen<'a, '_>,
+    frag_id: &'a str,
     for_loop: &'a WebUIFragmentFor,
     scope: &LexicalScope<'a>,
 ) -> Result<(), CodegenError> {
@@ -1175,12 +1388,16 @@ fn emit_streaming_for<'a>(
         .fragments
         .get(&for_loop.fragment_id)
         .ok_or_else(|| {
-            CodegenError::InvalidProtocol(format!("missing for target `{}`", for_loop.fragment_id))
+            let owner = crate::analyze::describe_fragment_owner(analyzed.protocol, frag_id);
+            CodegenError::InvalidProtocol(format!(
+                "missing for target `{}` in {owner}",
+                for_loop.fragment_id
+            ))
         })?;
-    let arr_var = format!("_sa{}", g.temp_id);
-    let idx_var = format!("_si{}", g.temp_id);
-    let val_var = format!("_sl{}", g.temp_id);
-    g.temp_id += 1;
+    let arr_var = format!("_sa{}", *g.temp_id);
+    let idx_var = format!("_si{}", *g.temp_id);
+    let val_var = format!("_sl{}", *g.temp_id);
+    *g.temp_id += 1;
 
     if analyzed.hydration {
         g.out.push_str("  _strWrite(ctx, \"<!--wr-->\");\n");
@@ -1208,8 +1425,8 @@ fn emit_streaming_for<'a>(
         .contains(for_loop.fragment_id.as_str())
     {
         let mut inner_scope = scope.clone();
-        let obj_var = format!("_slo{}", g.temp_id);
-        g.temp_id += 1;
+        let obj_var = format!("_slo{}", *g.temp_id);
+        *g.temp_id += 1;
         let _ = writeln!(
             g.out,
             "    const {obj_var} = {val_var} !== null && typeof {val_var} === \"object\" && !Array.isArray({val_var});"
@@ -1217,6 +1434,7 @@ fn emit_streaming_for<'a>(
         inner_scope.push_loop(&for_loop.item, val_var, obj_var);
         let body = emit_inline_streaming_non_boundary(
             analyzed,
+            &for_loop.fragment_id,
             &target_list.fragments,
             &inner_scope,
             g.needed,
@@ -1252,6 +1470,7 @@ fn emit_streaming_for<'a>(
 /// stopping inlining at cyclic, shared, or depth-capped edges).
 fn emit_inline_streaming_non_boundary<'a>(
     analyzed: &AnalyzedProtocol<'a>,
+    root_id: &'a str,
     fragments: &'a [WebUIFragment],
     scope: &LexicalScope<'a>,
     needed: &mut BTreeSet<&'a str>,
@@ -1259,11 +1478,11 @@ fn emit_inline_streaming_non_boundary<'a>(
     let mut buf = String::new();
     let mut temp_id = 1000usize;
     enum Step<'a> {
-        Slice(&'a [WebUIFragment], usize, LexicalScope<'a>, usize),
+        Slice(&'a str, &'a [WebUIFragment], usize, LexicalScope<'a>, usize),
         CloseIf,
         CloseFor,
     }
-    let mut stack = vec![Step::Slice(fragments, 0, scope.clone(), 1)];
+    let mut stack = vec![Step::Slice(root_id, fragments, 0, scope.clone(), 1)];
     while let Some(step) = stack.pop() {
         match step {
             Step::CloseIf => {
@@ -1278,7 +1497,7 @@ fn emit_inline_streaming_non_boundary<'a>(
                     buf.push_str("    _strWrite(ctx, \"<!--/wr-->\");\n");
                 }
             }
-            Step::Slice(frags, idx, cur_scope, depth) => {
+            Step::Slice(cur_id, frags, idx, cur_scope, depth) => {
                 let mut i = idx;
                 while i < frags.len() {
                     match frags[i].fragment.as_ref() {
@@ -1293,12 +1512,21 @@ fn emit_inline_streaming_non_boundary<'a>(
                             i += 1;
                         }
                         Some(Fragment::Attribute(a)) => {
+                            let mut unused_helpers = String::new();
+                            let mut unused_routes = 0usize;
                             emit_streaming_attribute(
-                                &mut buf,
-                                analyzed,
+                                &mut StreamGen {
+                                    out: &mut buf,
+                                    deferred_helpers: &mut unused_helpers,
+                                    analyzed,
+                                    needed,
+                                    temp_id: &mut temp_id,
+                                    has_routes: false,
+                                    route_counter: &mut unused_routes,
+                                },
+                                cur_id,
                                 a,
                                 &cur_scope,
-                                &mut temp_id,
                             )?;
                             i += 1;
                         }
@@ -1308,9 +1536,24 @@ fn emit_inline_streaming_non_boundary<'a>(
                         }
                         Some(Fragment::IfCond(ic)) => {
                             let cond = ic.condition.as_ref().ok_or_else(|| {
-                                CodegenError::InvalidProtocol("if missing condition".to_owned())
+                                let owner = crate::analyze::describe_fragment_owner(
+                                    analyzed.protocol,
+                                    cur_id,
+                                );
+                                CodegenError::InvalidProtocol(format!(
+                                    "if fragment `{}` in {owner} missing condition",
+                                    ic.fragment_id
+                                ))
                             })?;
-                            let ce = emit_condition_expr(cond, &cur_scope)?;
+                            let ce = emit_condition_expr(
+                                cond,
+                                &cur_scope,
+                                ConditionSite {
+                                    protocol: analyzed.protocol,
+                                    frag_id: cur_id,
+                                    directive: ConditionDirective::If,
+                                },
+                            )?;
                             if analyzed.hydration {
                                 buf.push_str("      _strWrite(ctx, \"<!--wc-->\");\n");
                             }
@@ -1323,9 +1566,21 @@ fn emit_inline_streaming_non_boundary<'a>(
                                 None
                             };
                             if let Some(body) = inline_body {
-                                stack.push(Step::Slice(frags, i + 1, cur_scope.clone(), depth));
+                                stack.push(Step::Slice(
+                                    cur_id,
+                                    frags,
+                                    i + 1,
+                                    cur_scope.clone(),
+                                    depth,
+                                ));
                                 stack.push(Step::CloseIf);
-                                stack.push(Step::Slice(&body.fragments, 0, cur_scope, depth + 1));
+                                stack.push(Step::Slice(
+                                    &ic.fragment_id,
+                                    &body.fragments,
+                                    0,
+                                    cur_scope,
+                                    depth + 1,
+                                ));
                                 break;
                             }
                             let slot = analyzed
@@ -1385,9 +1640,15 @@ fn emit_inline_streaming_non_boundary<'a>(
                                 );
                                 let mut next_scope = cur_scope.clone();
                                 next_scope.push_loop(&fl.item, vv, ov);
-                                stack.push(Step::Slice(frags, i + 1, cur_scope, depth));
+                                stack.push(Step::Slice(cur_id, frags, i + 1, cur_scope, depth));
                                 stack.push(Step::CloseFor);
-                                stack.push(Step::Slice(&body.fragments, 0, next_scope, depth + 1));
+                                stack.push(Step::Slice(
+                                    &fl.fragment_id,
+                                    &body.fragments,
+                                    0,
+                                    next_scope,
+                                    depth + 1,
+                                ));
                                 break;
                             }
                             let slot = analyzed
@@ -1462,7 +1723,7 @@ fn emit_streaming_boundary(
     push_js_string(out, &boundary.name);
     let _ = writeln!(
         out,
-        ", {}, {}, {key_expr});",
+        ", {}, {}, {key_expr}, false, null, null);",
         boundary.key.is_some(),
         boundary.may_repeat
     );
@@ -1473,7 +1734,7 @@ fn emit_streaming_boundary(
 
 fn emit_streaming_session_class(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     out.push_str(
-        r#"function _strDiscoverBoundary(ctx, declId, owner, name, hasKey, mayRepeat, keyVal) {
+        r#"function _strDiscoverBoundary(ctx, declId, owner, name, hasKey, mayRepeat, keyVal, declDeferrable, fallbackFn, runDeferred) {
   const st = ctx.str;
   if (st.pending !== null || st.activeBoundary !== null) {
     throw new Error("nested boundary occurrence is not valid");
@@ -1510,9 +1771,10 @@ fn emit_streaming_session_class(out: &mut String, analyzed: &AnalyzedProtocol<'_
     set.add(ktag);
     st.keyedCount++;
   }
-  const desc = { instanceId, declarationId: declId, owner, name };
+  const deferrable = !!(declDeferrable && ctx.ssr.length === 0 && st.openSpans.length === 0);
+  const desc = { instanceId, declarationId: declId, owner, name, deferrable };
   if (key !== undefined) desc.key = key;
-  st.pending = { instanceId, declarationId: declId };
+  st.pending = { instanceId, declarationId: declId, deferrable, fallbackFn, runDeferred };
   return desc;
 }
 function _strFinishBoundary(ctx, declId) {
@@ -1685,13 +1947,27 @@ function* _strRenderOutlet(ctx) {
     } else {
         "false"
     };
+    if analyzed.flags.has_deferrable_boundaries {
+        emit_deferred_patch_helpers(out);
+    }
+    out.push_str("const _SNAP = Symbol();\nconst _SROOTS = new Set([");
+    for (i, &root) in analyzed.server_read_roots.keys().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_js_string(out, root);
+    }
+    out.push_str("]);\n");
     out.push_str(&format!(
         r#"function _copyOwnObj(obj) {{
   const out = {{}}, ks = Object.keys(obj);
   for (let i = 0; i < ks.length; i++) _setOwn(out, ks[i], obj[ks[i]]);
   return out;
 }}
-function _cloneJson(root) {{
+function _parseClonedJson(j) {{
+  return _jsonHadBigInt ? _parseJsonStr(j) : JSON.parse(j);
+}}
+function _cloneJsonSlow(root) {{
   if (root === null || typeof root !== "object") return root;
   const out = Array.isArray(root) ? new Array(root.length) : {{}};
   const anc = new Set();
@@ -1733,6 +2009,33 @@ function _cloneJson(root) {{
   }}
   return out;
 }}
+function _cloneJson(root) {{
+  if (root === null || typeof root !== "object") return root;
+  try {{ return JSON.parse(JSON.stringify(root)); }}
+  catch {{ return _cloneJsonSlow(root); }}
+}}
+function _initStreamState(rawState) {{
+  if (typeof rawState === "string" || rawState instanceof Uint8Array) {{
+    return {{ state: _parseState(rawState), keyJson: Object.create(null) }};
+  }}
+  if (!_isObj(rawState)) {{
+    return {{ state: _cloneJson(rawState), keyJson: Object.create(null) }};
+  }}
+  const owned = {{}}, keyJson = Object.create(null), ks = Object.keys(rawState);
+  for (let i = 0; i < ks.length; i++) {{
+    const k = ks[i], v = rawState[k];
+    if (v === undefined) continue;
+    if (v === null || typeof v !== "object") {{
+      _setOwn(owned, k, v);
+    }} else {{
+      const j = _json(v);
+      if (j === undefined) continue;
+      keyJson[k] = j;
+      _setOwn(owned, k, _SROOTS.has(k) ? _parseClonedJson(j) : _SNAP);
+    }}
+  }}
+  return {{ state: owned, keyJson }};
+}}
 function _jeq(a, b) {{
   if (a === b) return true;
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
@@ -1766,27 +2069,57 @@ function _jeq(a, b) {{
   }}
   return true;
 }}
-function _overlayState(cur, next, clone) {{
-  if (!_isObj(next)) return {{ state: clone ? _cloneJson(next) : next, changed: true, chgAll: true, chgKeys: [] }};
-  if (!_isObj(cur)) return {{ state: clone ? _cloneJson(next) : _copyOwnObj(next), changed: true, chgAll: true, chgKeys: [] }};
+function _overlayState(cur, next, clone, curKeyJson) {{
+  if (!_isObj(next)) return {{ state: clone ? _cloneJson(next) : next, keyJson: Object.create(null), changed: true, chgAll: true, chgKeys: [] }};
+  if (!_isObj(cur)) {{
+    const init = clone ? _initStreamState(next) : {{ state: _copyOwnObj(next), keyJson: Object.create(null) }};
+    return {{ state: init.state, keyJson: init.keyJson, changed: true, chgAll: true, chgKeys: [] }};
+  }}
   const keys = Object.keys(next);
   let changed = false;
   const merged = _copyOwnObj(cur);
+  const nextKeyJson = Object.assign(Object.create(null), curKeyJson);
   const chgKeys = [];
   let chgAll = false;
   for (let i = 0; i < keys.length; i++) {{
     const k = keys[i], nv = next[k];
     if (nv === undefined) continue;
-    if (!_h(cur, k) || !_jeq(cur[k], nv)) {{
-      changed = true;
-      _setOwn(merged, k, clone ? _cloneJson(nv) : nv);
-      if (!chgAll) {{
-        if (chgKeys.length >= 32) {{ chgAll = true; chgKeys.length = 0; }}
-        else chgKeys.push(k);
+    const had = _h(cur, k);
+    const cv = had ? cur[k] : undefined;
+    if (nv === null || typeof nv !== "object") {{
+      if (!had || cv !== nv) {{
+        changed = true;
+        _setOwn(merged, k, nv);
+        delete nextKeyJson[k];
+        if (!chgAll) {{
+          if (chgKeys.length >= 32) {{ chgAll = true; chgKeys.length = 0; }}
+          else chgKeys.push(k);
+        }}
       }}
+      continue;
+    }}
+    if (had && cv === nv && !clone) continue;
+    const nj = _json(nv);
+    const njBig = _jsonHadBigInt;
+    if (nj === undefined) continue;
+    const cj = nextKeyJson[k];
+    if (had && (
+      (cj !== undefined && cj === nj) ||
+      (cj === undefined && cv !== _SNAP && _jeq(cv, nv)) ||
+      (cj !== undefined && cj.length === nj.length && _jeq(cv === _SNAP ? _parseJsonStr(cj) : cv, nv))
+    )) {{
+      if (cj === undefined) nextKeyJson[k] = nj;
+      continue;
+    }}
+    changed = true;
+    nextKeyJson[k] = nj;
+    _setOwn(merged, k, clone ? (_SROOTS.has(k) ? (njBig ? _parseJsonStr(nj) : JSON.parse(nj)) : _SNAP) : nv);
+    if (!chgAll) {{
+      if (chgKeys.length >= 32) {{ chgAll = true; chgKeys.length = 0; }}
+      else chgKeys.push(k);
     }}
   }}
-  return {{ state: merged, changed, chgAll, chgKeys }};
+  return {{ state: merged, keyJson: nextKeyJson, changed, chgAll, chgKeys }};
 }}
 export function streamResponse(options) {{
   const entryId = (options && options.entry) || _DEF_ENTRY;
@@ -1816,8 +2149,13 @@ export function streamResponse(options) {{
     nextSpanId: 0,
     nextSeq: 0,
     stateRev: 0,
+    keyJson: Object.create(null),
     rs: {{ seq: null, full: false, whole: [], narrow: [], narrowTags: [], chgAll: false, chgKeys: [] }},
     bootstrapSent: false,
+    bodyInjectEmitted: false,
+    atBodyEnd: false,
+    deferred: Object.create(null),
+    deferredCount: 0,
     bodyEnded: false,
     inventory: [],
     sentTmpl: [],
@@ -1842,22 +2180,28 @@ export function streamResponse(options) {{
     bodyEndEmitted: false, casEmitted: false, chainPlan: null, reach: null,
     hasLazy: {has_lazy}, activeLazy: null, str: st,
   }};
-  function stepGen() {{
+  function stepGen(arg) {{
     try {{
-      const res = gen.next();
+      const res = gen.next(arg);
       const bytes = _enc(ctx.out);
       ctx.out = "";
       if (res.done) {{
+        if (st.deferredCount !== 0) throw new Error("pending boundary lost its continuation");
+        if (st.openSpans.length !== 0 || st.pendingSpanTag !== null) throw new Error("traversal completed before every component span closed");
         if (!st.headMarker) throw new Error("streaming protocol is missing the required `head_start` signal before `terminal`");
         if (!st.bodyEnded) throw new Error("streaming render ended before `body_end`; no terminal boundary record was emitted");
         done = true;
         gen = null;
         ctx.s = null;
         ctx._so = false;
+        st.keyJson = Object.create(null);
         return {{ bytes, done: true }};
       }}
       if (res.value.type === "boundary") {{
         return {{ bytes, done: false, boundary: res.value.boundary }};
+      }}
+      if (res.value.type === "bodyEndPause") {{
+        return {{ bytes, done: false }};
       }}
       awaitingAdvance = true;
       return {{ bytes, done: false }};
@@ -1867,6 +2211,7 @@ export function streamResponse(options) {{
       ctx.s = null;
       ctx._so = false;
       ctx.out = "";
+      st.keyJson = Object.create(null);
       throw err;
     }}
   }}
@@ -1875,41 +2220,66 @@ export function streamResponse(options) {{
     if (m !== "final" && m !== "updatable") throw new Error("Invalid boundary mode: " + m);
     return m;
   }}
+  function classifyResume(instanceId) {{
+    if (st.pending !== null && st.pending.instanceId === instanceId) return 0;
+    if (_h(st.deferred, instanceId)) {{
+      if (st.atBodyEnd) return 1;
+      throw new Error("deferred boundary " + instanceId + " cannot resume before body_end");
+    }}
+    if (st.pending === null) throw new Error("there is no pending boundary occurrence");
+    throw new Error("stale or unexpected boundary instanceId: " + instanceId);
+  }}
   return {{
     start(state) {{
       if (failed) throw new Error("the session is poisoned by a previous failure");
       if (started) throw new Error("the streaming response has already started");
-      const parsed = _parseState(state);
-      const owned = (typeof state === "string" || state instanceof Uint8Array) ? parsed : _cloneJson(parsed);
-      const inj = _resolveInject(owned);
+      const init = _initStreamState(state);
+      const inj = _resolveInject(init.state);
       const ab = _effBase(inj);
-      ctx.s = owned;
+      ctx.s = init.state;
       ctx._so = _isObj(ctx.s);
+      st.keyJson = init.keyJson;
       ctx.inj = inj;
       ctx.ab = ab;
       started = true;
       const entryGen = _SFNS[entryId];
       gen = entryGen ? entryGen(ctx, null, null) : (function*() {{ ctx.out += _FNS[entryId](ctx, ctx.s, ctx._so, null, null); }})();
-      return stepGen();
+      return stepGen(false);
     }},
     resume(instanceId, state, mode) {{
       if (failed) throw new Error("the session is poisoned by a previous failure");
       if (!started || done || awaitingAdvance) throw new Error("resume called out of order");
-      if (st.pending === null || st.pending.instanceId !== instanceId) throw new Error("stale or unexpected boundary instanceId: " + instanceId);
+      const kind = classifyResume(instanceId);
       const m = parseMode(mode);
       if (m === "updatable" && st.updatableCount >= _MAX_UPDATABLE) throw new Error("updatable boundary limit exceeded (" + _MAX_UPDATABLE + ")");
       const parsed = _parseState(state);
-      const ov = _overlayState(ctx.s, parsed, typeof state !== "string" && !(state instanceof Uint8Array));
+      const ov = _overlayState(ctx.s, parsed, typeof state !== "string" && !(state instanceof Uint8Array), st.keyJson);
       const inj = _resolveInject(ov.state);
       const ab = _effBase(inj);
       ctx.s = ov.state;
       ctx._so = _isObj(ctx.s);
+      st.keyJson = ov.keyJson;
       ctx.inj = inj;
       ctx.ab = ab;
       if (ov.changed) {{
         st.stateRev++;
         if (ov.chgAll) {{ st.rs.chgAll = true; st.rs.chgKeys = []; }}
         else for (let i = 0; i < ov.chgKeys.length; i++) _rsRecord(st.rs, ov.chgKeys[i]);
+      }}
+      if (kind === 1) {{
+        const def = st.deferred[instanceId];
+        delete st.deferred[instanceId];
+        st.deferredCount--;
+        try {{
+          return {_commit_deferred}(ctx, def, m);
+        }} catch (err) {{
+          failed = true;
+          gen = null;
+          ctx.s = null;
+          ctx._so = false;
+          ctx.out = "";
+          throw err;
+        }}
       }}
       const p = st.pending;
       st.pending = null;
@@ -1919,14 +2289,29 @@ export function streamResponse(options) {{
       st.capTags = [];
       st.capSeen = new Set();
       ctx.out += "<!--wb:" + p.instanceId + "-->";
-      return stepGen();
+      return stepGen(false);
     }},
     resumeCurrent(instanceId, mode) {{
       if (failed) throw new Error("the session is poisoned by a previous failure");
       if (!started || done || awaitingAdvance) throw new Error("resumeCurrent called out of order");
-      if (st.pending === null || st.pending.instanceId !== instanceId) throw new Error("stale or unexpected boundary instanceId: " + instanceId);
+      const kind = classifyResume(instanceId);
       const m = parseMode(mode);
       if (m === "updatable" && st.updatableCount >= _MAX_UPDATABLE) throw new Error("updatable boundary limit exceeded (" + _MAX_UPDATABLE + ")");
+      if (kind === 1) {{
+        const def = st.deferred[instanceId];
+        delete st.deferred[instanceId];
+        st.deferredCount--;
+        try {{
+          return {_commit_deferred}(ctx, def, m);
+        }} catch (err) {{
+          failed = true;
+          gen = null;
+          ctx.s = null;
+          ctx._so = false;
+          ctx.out = "";
+          throw err;
+        }}
+      }}
       const p = st.pending;
       st.pending = null;
       st.activeBoundary = p.instanceId;
@@ -1935,13 +2320,58 @@ export function streamResponse(options) {{
       st.capTags = [];
       st.capSeen = new Set();
       ctx.out += "<!--wb:" + p.instanceId + "-->";
-      return stepGen();
+      return stepGen(false);
     }},
     advance() {{
       if (failed) throw new Error("the session is poisoned by a previous failure");
-      if (!started || done || !awaitingAdvance) throw new Error("advance called out of order");
-      awaitingAdvance = false;
-      return stepGen();
+      if (!started || done) throw new Error(done ? "the streaming response has already completed" : "advance called out of order");
+      if (awaitingAdvance) {{
+        awaitingAdvance = false;
+        return stepGen(false);
+      }}
+      if (st.pending !== null) {{
+        if (!st.pending.deferrable || ctx.ssr.length > 0 || st.openSpans.length > 0) {{
+          throw new Error("boundary declaration " + st.pending.declarationId + " is not deferrable out of order");
+        }}
+        try {{
+          const p = st.pending;
+          st.pending = null;
+          if (p.fallbackFn === null) {{
+            ctx.out += '<?marker name="wb' + p.instanceId + '">';
+          }} else {{
+            ctx.out += '<?start name="wb' + p.instanceId + '">';
+            _strRunBoundaryFree(ctx, () => {{ ctx.out += p.fallbackFn(); }});
+            ctx.out += "<?end>";
+          }}
+          st.deferred[p.instanceId] = {{
+            instanceId: p.instanceId,
+            declarationId: p.declarationId,
+            run: p.runDeferred,
+            routeBase: ctx.routeBase,
+            routeChildren: ctx.routeChildren.slice(),
+            styleSrcScope: st.styleSrcScope,
+          }};
+          st.deferredCount++;
+        }} catch (err) {{
+          failed = true;
+          gen = null;
+          ctx.s = null;
+          ctx._so = false;
+          ctx.out = "";
+          throw err;
+        }}
+        return stepGen(true);
+      }}
+      if (st.atBodyEnd) {{
+        if (st.deferredCount > 0) {{
+          throw new Error("streaming response cannot complete with " + st.deferredCount + " unresolved deferred boundary occurrence(s)");
+        }}
+        return stepGen(false);
+      }}
+      throw new Error("advance called out of order");
+    }},
+    deferredCount() {{
+      return st.deferredCount;
     }},
     update(instanceId, patch) {{
       if (failed) throw new Error("the session is poisoned by a previous failure");
@@ -1966,10 +2396,385 @@ export function streamResponse(options) {{
   }};
 }}
 "#,
+        _commit_deferred = if analyzed.flags.has_deferrable_boundaries {
+            "_strCommitDeferred"
+        } else {
+            "null"
+        },
         _update_reads = if analyzed.flags.has_hydration_reads {
             "_selectReadPlans(plan.tags, plan.keys, true)"
         } else {
             "null"
         }
     ));
+}
+
+/// Emit HTML5 preload hoisting and `<template for="wb{id}">` deferred patch helpers
+/// matching `webui_handler::streaming::preload_hoist` and `emit_deferred_patch`.
+fn emit_deferred_patch_helpers(out: &mut String) {
+    out.push_str(
+        r#"function _isHtmlWs(c) { return c === 32 || c === 9 || c === 10 || c === 13 || c === 12; }
+function _isTagDelim(c) { return c === 62 || c === 47 || _isHtmlWs(c); }
+function _findTagClose(s, pos) {
+  const n = s.length;
+  while (pos < n) {
+    const c = s.charCodeAt(pos);
+    if (c === 62) return pos;
+    if (c === 34 || c === 39) {
+      const q = s.indexOf(c === 34 ? '"' : "'", pos + 1);
+      if (q === -1) return -1;
+      pos = q + 1;
+    } else pos++;
+  }
+  return -1;
+}
+function _hasSelfCloseSlash(s, attrStart, close) {
+  if (close <= attrStart || s.charCodeAt(close - 1) !== 47) return false;
+  let st = 0, q = 0;
+  for (let i = attrStart; i < close - 1; i++) {
+    const b = s.charCodeAt(i);
+    if (st === 0) { if (!_isHtmlWs(b) && b !== 47) st = 1; }
+    else if (st === 1) { if (b === 61) st = 3; else if (_isHtmlWs(b)) st = 2; else if (b === 47) st = 0; }
+    else if (st === 2) { if (b === 61) st = 3; else if (!_isHtmlWs(b) && b !== 47) st = 1; }
+    else if (st === 3) { if (!_isHtmlWs(b)) { if (b === 34 || b === 39) { st = 4; q = b; } else st = 5; } }
+    else if (st === 4) { if (b === q) st = 0; }
+    else { if (_isHtmlWs(b)) st = 0; }
+  }
+  return st < 3;
+}
+function _parseHtmlTag(s, start) {
+  const n = s.length;
+  if (start >= n || s.charCodeAt(start) !== 60) return null;
+  let cur = start + 1;
+  const closing = cur < n && s.charCodeAt(cur) === 47;
+  if (closing) cur++;
+  if (cur >= n) return null;
+  const c0 = s.charCodeAt(cur);
+  if (!((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122))) return null;
+  const nameStart = cur++;
+  while (cur < n && !_isTagDelim(s.charCodeAt(cur))) cur++;
+  const name = s.slice(nameStart, cur);
+  const close = _findTagClose(s, cur);
+  if (close === -1) return null;
+  const selfClosing = !closing && _hasSelfCloseSlash(s, cur, close);
+  const attrs = closing ? "" : s.slice(cur, selfClosing ? close - 1 : close);
+  return { name, lower: name.toLowerCase(), attrs, closing, selfClosing, end: close + 1 };
+}
+function _iterAttrs(attrs, cb) {
+  const n = attrs.length;
+  let cur = 0;
+  while (cur < n) {
+    while (cur < n && (_isHtmlWs(attrs.charCodeAt(cur)) || attrs.charCodeAt(cur) === 47 || attrs.charCodeAt(cur) === 61)) cur++;
+    if (cur >= n) break;
+    const ns = cur;
+    while (cur < n && !_isHtmlWs(attrs.charCodeAt(cur)) && attrs.charCodeAt(cur) !== 61 && attrs.charCodeAt(cur) !== 47) cur++;
+    const name = attrs.slice(ns, cur).toLowerCase();
+    while (cur < n && _isHtmlWs(attrs.charCodeAt(cur))) cur++;
+    let val = undefined;
+    if (cur < n && attrs.charCodeAt(cur) === 61) {
+      cur++;
+      while (cur < n && _isHtmlWs(attrs.charCodeAt(cur))) cur++;
+      if (cur >= n) val = "";
+      else if (attrs.charCodeAt(cur) === 34 || attrs.charCodeAt(cur) === 39) {
+        const qc = attrs.charCodeAt(cur++);
+        const vs = cur;
+        const ve = attrs.indexOf(qc === 34 ? '"' : "'", vs);
+        if (ve === -1) { val = attrs.slice(vs); cur = n; }
+        else { val = attrs.slice(vs, ve); cur = ve + 1; }
+      } else {
+        const vs = cur;
+        while (cur < n && !_isHtmlWs(attrs.charCodeAt(cur))) cur++;
+        val = attrs.slice(vs, cur);
+      }
+    }
+    cb(name, val);
+  }
+}
+const _VOID_TAGS = new Set(["area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"]);
+const _RAW_TAGS = new Set(["script","style","textarea","title","xmp","iframe","noembed","noframes","noscript","plaintext"]);
+function _finishEscDashes(s, cur) {
+  const n = s.length;
+  while (cur < n && s.charCodeAt(cur) === 45) cur++;
+  return cur < n && s.charCodeAt(cur) === 62 ? [cur + 1, true] : [cur, false];
+}
+function _matchScriptTag(s, ns) {
+  const ne = ns + 6;
+  return ne < s.length && s.slice(ns, ne).toLowerCase() === "script" && _isTagDelim(s.charCodeAt(ne)) ? ne : -1;
+}
+function _findScriptClose(s, start) {
+  const n = s.length;
+  let st = 0, cur = start;
+  while (cur < n) {
+    if (st === 0) {
+      const pos = s.indexOf("<", cur);
+      if (pos === -1) break;
+      if (s.startsWith("<!--", pos)) {
+        const r = _finishEscDashes(s, pos + 4);
+        cur = r[0];
+        if (!r[1]) st = 1;
+        continue;
+      }
+      if (pos + 1 < n && s.charCodeAt(pos + 1) === 47) {
+        const ne = _matchScriptTag(s, pos + 2);
+        if (ne !== -1) {
+          const gt = _findTagClose(s, ne);
+          return gt === -1 ? n : gt + 1;
+        }
+      }
+      cur = pos + 1;
+    } else {
+      let pos = cur;
+      while (pos < n && s.charCodeAt(pos) !== 60 && s.charCodeAt(pos) !== 45) pos++;
+      if (pos >= n) break;
+      if (s.charCodeAt(pos) === 45) {
+        if (pos + 1 < n && s.charCodeAt(pos + 1) === 45) {
+          const r = _finishEscDashes(s, pos + 2);
+          if (r[1]) st = 0;
+          cur = r[0];
+        } else cur = pos + 1;
+      } else if (pos + 1 < n && s.charCodeAt(pos + 1) === 47) {
+        const ne = _matchScriptTag(s, pos + 2);
+        if (ne !== -1) {
+          if (st === 1) {
+            const gt = _findTagClose(s, ne);
+            return gt === -1 ? n : gt + 1;
+          }
+          st = 1;
+          cur = ne + 1;
+        } else cur = pos + 1;
+      } else if (st === 1) {
+        const ne = _matchScriptTag(s, pos + 1);
+        if (ne !== -1) { st = 2; cur = ne + 1; }
+        else cur = pos + 1;
+      } else cur = pos + 1;
+    }
+  }
+  return n;
+}
+function _findRawTextClose(s, start, tagLower) {
+  if (tagLower === "script") return _findScriptClose(s, start);
+  if (tagLower === "plaintext") return s.length;
+  const n = s.length, tlen = tagLower.length;
+  let cur = start;
+  while (cur < n) {
+    const pos = s.indexOf("<", cur);
+    if (pos === -1) break;
+    const ns = pos + 2, ne = ns + tlen;
+    if (ne < n && s.charCodeAt(pos + 1) === 47 && s.slice(ns, ne).toLowerCase() === tagLower && _isTagDelim(s.charCodeAt(ne))) {
+      const gt = _findTagClose(s, ne);
+      return gt === -1 ? n : gt + 1;
+    }
+    cur = pos + 1;
+  }
+  return n;
+}
+function _mayContainLink(s) {
+  const n = s.length;
+  let pos = 0;
+  while (pos < n) {
+    const lt = s.indexOf("<", pos);
+    if (lt === -1) return false;
+    const st = lt + 1;
+    if (st + 4 <= n && s.slice(st, st + 4).toLowerCase() === "link" && (st + 4 === n || _isTagDelim(s.charCodeAt(st + 4)))) {
+      return true;
+    }
+    pos = st;
+  }
+  return false;
+}
+function _dqAttr(name, val) {
+  return " " + name + '="' + (val.indexOf('"') === -1 ? val : val.replaceAll('"', "&quot;")) + '"';
+}
+function _hoistPreloadLinks(html, respNonce) {
+  if (!_mayContainLink(html)) return { hoisted: "", body: html };
+  const n = html.length;
+  let idx = 0, shadowDepth = 0, inertDepth = 0, hoisted = "";
+  const tplStack = [], nsFrames = [], omitted = [], seenStyles = new Set();
+  while (idx < n) {
+    const lt = html.indexOf("<", idx);
+    if (lt === -1) break;
+    idx = lt;
+    if (html.startsWith("<!--", idx)) {
+      const ce = html.indexOf("-->", idx + 4);
+      idx = ce === -1 ? n : ce + 3;
+      continue;
+    }
+    const inForeign = nsFrames.length > 0 && nsFrames[nsFrames.length - 1].ownForeign;
+    if (inForeign && html.startsWith("<![CDATA[", idx)) {
+      const ce = html.indexOf("]]>", idx + 9);
+      idx = ce === -1 ? n : ce + 3;
+      continue;
+    }
+    const c1 = idx + 1 < n ? html.charCodeAt(idx + 1) : 0;
+    if (c1 === 33 || c1 === 63) {
+      const gt = html.indexOf(">", idx + 2);
+      idx = gt === -1 ? n : gt + 1;
+      continue;
+    }
+    const tag = _parseHtmlTag(html, idx);
+    if (tag === null) { idx++; continue; }
+    const curNs = nsFrames.length > 0 ? nsFrames[nsFrames.length - 1].ns : 0;
+    const inHtml = curNs === 0 || curNs === 3;
+    if (tag.closing) {
+      if (inHtml && tag.lower === "template" && tplStack.length > 0) {
+        if (tplStack.pop()) shadowDepth--;
+        else inertDepth--;
+      }
+      if (nsFrames.length > 0) {
+        for (let k = nsFrames.length - 1; k >= 0; k--) {
+          if (nsFrames[k].tag === tag.lower) { nsFrames.length = k; break; }
+        }
+      }
+      idx = tag.end;
+      continue;
+    }
+    if (inHtml && _RAW_TAGS.has(tag.lower)) {
+      idx = _findRawTextClose(html, tag.end, tag.lower);
+      continue;
+    }
+    if (inHtml && tag.lower === "template") {
+      let isShadow = false;
+      _iterAttrs(tag.attrs, (an) => { if (an === "shadowrootmode") isShadow = true; });
+      tplStack.push(isShadow);
+      if (isShadow) shadowDepth++; else inertDepth++;
+      idx = tag.end;
+      continue;
+    }
+    if (inHtml && inertDepth === 0 && tag.lower === "link") {
+      let isPre = false, isStyle = false, isAlt = false, dis = false, isWRes = false;
+      let href, nonce, cross, hasCross = false, integ, refpol, fprio, media;
+      _iterAttrs(tag.attrs, (an, av) => {
+        if (an === "rel" && av !== undefined) {
+          let p = 0;
+          while (p < av.length) {
+            while (p < av.length && _isHtmlWs(av.charCodeAt(p))) p++;
+            if (p >= av.length) break;
+            const ts = p;
+            while (p < av.length && !_isHtmlWs(av.charCodeAt(p))) p++;
+            const tok = av.slice(ts, p).toLowerCase();
+            if (tok === "stylesheet") isStyle = true;
+            else if (tok === "alternate") isAlt = true;
+            else if (tok === "preload" || tok === "modulepreload") isPre = true;
+          }
+        } else if (an === "href") href = av;
+        else if (an === "nonce") nonce = av;
+        else if (an === "crossorigin") { hasCross = true; cross = av; }
+        else if (an === "integrity") integ = av;
+        else if (an === "referrerpolicy") refpol = av;
+        else if (an === "fetchpriority") fprio = av;
+        else if (an === "media") media = av;
+        else if (an === "disabled") dis = true;
+        else if (an === "data-webui-resource") isWRes = true;
+      });
+      if (isStyle && !isAlt && !dis && href) {
+        const dkey = href + "\0" + (media === undefined ? "\x01" : media) + "\0" + (!hasCross ? "\x01" : (cross === undefined ? "\x02" : cross));
+        if (!seenStyles.has(dkey)) {
+          seenStyles.add(dkey);
+          let h = '<link rel="preload" as="style"' + _dqAttr("href", href);
+          if (hasCross) h += cross !== undefined ? _dqAttr("crossorigin", cross) : " crossorigin";
+          if (integ !== undefined) h += _dqAttr("integrity", integ);
+          if (refpol !== undefined) h += _dqAttr("referrerpolicy", refpol);
+          if (fprio !== undefined) h += _dqAttr("fetchpriority", fprio);
+          if (media !== undefined) h += _dqAttr("media", media);
+          if (nonce !== undefined) h += _dqAttr("nonce", nonce);
+          else if (isWRes && respNonce !== null) h += ' nonce="' + _e(respNonce) + '"';
+          hoisted += h + ">";
+        }
+      } else if (shadowDepth === 0 && isPre) {
+        hoisted += html.slice(idx, tag.end);
+        omitted.push(idx, tag.end);
+      }
+    }
+    if (!tag.selfClosing && !(inHtml && _VOID_TAGS.has(tag.lower))) {
+      let nextNs = 0, ownF = false;
+      if (curNs === 0) {
+        if (tag.lower === "svg") { nextNs = 1; ownF = true; }
+        else if (tag.lower === "math") { nextNs = 2; ownF = true; }
+      } else if (curNs === 1) {
+        ownF = true;
+        nextNs = (tag.lower === "foreignobject" || tag.lower === "desc" || tag.lower === "title") ? 0 : 1;
+      } else if (curNs === 2) {
+        ownF = true;
+        if (tag.lower === "mi" || tag.lower === "mo" || tag.lower === "mn" || tag.lower === "ms" || tag.lower === "mtext") nextNs = 3;
+        else if (tag.lower === "annotation-xml") {
+          let htmlEnc = false;
+          _iterAttrs(tag.attrs, (an, av) => {
+            if (an === "encoding" && av !== undefined) {
+              const ev = av.toLowerCase();
+              if (ev === "text/html" || ev === "application/xhtml+xml") htmlEnc = true;
+            }
+          });
+          nextNs = htmlEnc ? 0 : 2;
+        } else nextNs = 2;
+      } else {
+        if (tag.lower === "mglyph" || tag.lower === "malignmark") { nextNs = 2; ownF = true; }
+        else if (tag.lower === "svg") { nextNs = 1; ownF = true; }
+        else if (tag.lower === "math") { nextNs = 2; ownF = true; }
+      }
+      if (nsFrames.length > 0 || ownF || nextNs !== 0) {
+        nsFrames.push({ tag: tag.lower, ns: nextNs, ownForeign: ownF });
+      }
+    }
+    idx = tag.end;
+  }
+  if (omitted.length === 0) return { hoisted, body: html };
+  let stripped = "", cur = 0;
+  for (let i = 0; i < omitted.length; i += 2) {
+    if (omitted[i] > cur) stripped += html.slice(cur, omitted[i]);
+    cur = omitted[i + 1];
+  }
+  if (cur < n) stripped += html.slice(cur);
+  return { hoisted, body: stripped };
+}
+function _strCommitDeferred(ctx, def, mode) {
+  const st = ctx.str;
+  const savedOut = ctx.out, savedBase = ctx.routeBase, savedCh = ctx.routeChildren, savedSs = st.styleSrcScope;
+  ctx.out = "";
+  ctx.routeBase = def.routeBase;
+  ctx.routeChildren = def.routeChildren;
+  st.styleSrcScope = def.styleSrcScope;
+  st.activeBoundary = def.instanceId;
+  st.activeDeclId = def.declarationId;
+  st.activeMode = mode;
+  st.capTags = [];
+  st.capSeen = new Set();
+  st.inlineStyleSrcs = [];
+  let rawBody;
+  try {
+    const subGen = def.run();
+    const subRes = subGen.next();
+    if (!subRes.done) throw new Error("deferred boundary body did not stop at its end marker");
+    rawBody = ctx.out;
+  } finally {
+    ctx.out = savedOut;
+    ctx.routeBase = savedBase;
+    ctx.routeChildren = savedCh;
+    st.styleSrcScope = savedSs;
+  }
+  const h = _hoistPreloadLinks(rawBody, ctx.nonce);
+  const id = def.instanceId;
+  const updatable = mode === "updatable";
+  const scriptless = !updatable && st.capTags.length === 0;
+  if (h.hoisted.length > 0) ctx.out += h.hoisted;
+  ctx.out += '<template for="wb' + id + '">';
+  if (scriptless) {
+    ctx.out += h.body + "</template>\n";
+    st.inlineStyleSrcs = [];
+    st.activeBoundary = null;
+    st.activeDeclId = null;
+  } else {
+    ctx.out += "<!--wb:" + id + "-->" + h.body + "<!--/wb:" + id + "-->";
+    _strEmitRangeRecord(ctx, updatable ? 1 : 0, id, def.declarationId, null, updatable);
+    ctx.out += "</template>\n";
+    if (updatable) st.updatableCount++;
+    st.activeBoundary = null;
+    st.activeDeclId = null;
+  }
+  st.committedModes[id] = mode;
+  const bytes = _enc(ctx.out);
+  ctx.out = "";
+  return { bytes, done: false };
+}
+"#,
+    );
 }

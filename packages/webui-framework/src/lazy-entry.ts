@@ -102,30 +102,29 @@ Object.assign(element, {
     const region = entry[1];
     const slot = owner.conds[index];
     if (typeof region !== 'string' || (slot && (slot as TemplateInstance).meta)) return toggle.call(this, owner, index, rk, cs);
-    const ownerMeta = owner.fragment ?? this.$meta;
-    // A closed region needs its template only once its condition holds.
-    if (!evalCondition(this as unknown as TemplateElement, entry[0], owner.scope, ownerMeta?.p)) {
+    const m = owner.fragment ?? this.$meta;
+    if (!evalCondition(this as unknown as TemplateElement, entry[0], owner.scope, m?.p)) {
       return cancelActivation(this, findLazyHandle(owner, index));
     }
     const handle = getLazyHandle(owner, index, region);
-    const container = (slot as Comment | undefined)?.parentNode ? ownerMeta : undefined;
-    if (activate(this, handle, container?.lp?.[region], container?.lc?.[region], meta => (
-      requireComponentStyleRuntime(region, meta, this.ownerDocument)
-        ?.installLazy?.(region, styleTargetFor(this), this, waitLazyLinks)
+    const c = (slot as Comment | undefined)?.parentNode ? m : undefined;
+    if (activate(this, handle, c?.lp?.[region], c?.lc?.[region], pm => (
+      requireComponentStyleRuntime(region, pm, this.ownerDocument)
+        ?.lz?.(region, styleTargetFor(this), this, waitLazyLinks)
     ))) return;
     toggle.call(this, owner, index, rk, cs);
     if ((owner.conds[index] as TemplateInstance | undefined)?.meta) opened(region, handle);
   },
   $mount(this: Host, ...args: unknown[]): void {
     const previous = mounting;
-    const associated = joinHydratedMount(this, lastInstanceNode);
-    const previousRender = associated ? renderWork?.enter(this) : undefined;
+    const w = joinHydratedMount(this, lastInstanceNode) ? renderWork : undefined;
+    const previousRender = w?.enter(this);
     mounting = this;
     try {
       mount.apply(this, args);
     } finally {
       mounting = previous;
-      if (associated) renderWork?.leave(this, previousRender);
+      w?.leave(this, previousRender);
     }
     watch(this);
   },
@@ -160,14 +159,13 @@ function waitLazyLinks(
 ): Promise<void> {
   return Promise.all(links.map(link => new Promise<void>((resolve, reject) => {
     const settled: EventListener = event => {
-      link.removeEventListener('load', settled);
-      link.removeEventListener('error', settled);
-      if (event.type === 'load') return resolve();
+      const ok = event.type === 'load';
+      link.removeEventListener(ok ? 'error' : 'load', settled);
+      if (ok) return resolve();
       onError(link);
       reject(new Error(`[WebUI] Stylesheet failed to load: ${link.href}`));
     };
-    link.addEventListener('load', settled, { once: true });
-    link.addEventListener('error', settled, { once: true });
+    for (const type of ['load', 'error']) link.addEventListener(type, settled, { once: true });
   }))).then(done);
 }
 

@@ -44,8 +44,9 @@ mount immediately. Existing repeated content remains in place until its
 collection is explicitly supplied; supplying an empty array removes it.
 
 An app that remains static after SSR does not need the framework. An app that
-wants HTML-only soft navigation or browser-applied template updates imports
-`@microsoft/webui-framework` once in its browser entry.
+wants HTML-only soft navigation or browser-applied template updates calls
+`startRuntime({ staticHosts })` (plus any matching `styles` installer) in its
+browser entry; see [Starting the Runtime](#starting-the-runtime).
 
 ## Authored Components
 
@@ -88,6 +89,60 @@ remove, or reorder its server-rendered nodes.
 Components using `@event` must be authored because the compiler needs a real
 handler implementation. Do not add an empty class merely to make template
 bindings or routing work.
+
+## Starting the Runtime
+
+`@microsoft/webui-framework` is side-effect-free at the package root. Import
+your authored component modules, then call `startRuntime(options?)` from
+`@microsoft/webui-framework/runtime.js` with only the capabilities your
+application needs so standard ES module bundlers tree-shake unused subsystems:
+
+```ts
+// Minimal tree-shaken entry for Shadow + Light `--css link`
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import './user-card.js';
+
+startRuntime({ styles: linkStyles });
+```
+
+Choose or omit each option to tree-shake unused bytes:
+
+- `styles: linkStyles` (`@microsoft/webui-framework/styles/link.js`) for Shadow + Light `--css link` builds.
+- `styles: lightLinkStyles` (`@microsoft/webui-framework/styles/light-link.js`) for Light-only `--dom light --css link` builds.
+- `styles: inlineStyles` (`@microsoft/webui-framework/styles/style.js`) for `--css style` builds.
+- `styles: moduleStyles` (`@microsoft/webui-framework/styles/module.js`) for `--css module` builds.
+- Bare `startRuntime()` (omit `styles`) for styleless apps or Light DOM SSR-only Link/Style pages where `<head>` owns CSS.
+- `staticHosts` (`@microsoft/webui-framework/static-hosts.js`) only when scriptless components mount dynamically in routes, `<if>`, or `<for>` (or via imperative client creation or browser-applied state updates).
+- `renderCompletion` (`@microsoft/webui-framework/render-completion.js`) only when application code calls `$whenRendered()` directly (auto-enabled when `@microsoft/webui-framework/lazy.js` or `@microsoft/webui-framework/virtual/*` is imported).
+
+If you are migrating from the removed side-effect `import '@microsoft/webui-framework'`
+and want a drop-in **full 1:1 equivalent** with every capability enabled before
+trimming unused imports:
+
+```ts
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
+import { moduleStyles } from '@microsoft/webui-framework/styles/module.js';
+import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
+
+startRuntime({
+  styles: [linkStyles, inlineStyles, moduleStyles],
+  staticHosts,
+  renderCompletion,
+});
+```
+
+`startRuntime()` validates `#webui-data` capabilities immediately at startup and
+throws an actionable error naming the exact missing import if a required style
+strategy (or routed scriptless `staticHosts` in development) is omitted. Native
+`webui app build` also verifies client capabilities automatically at build time,
+and custom Node pipelines can verify bundles ahead of deployment with
+`built.requiredCapabilities`, `verifyRuntimeCapabilities()`, and
+`assertClientCapabilities()` from `@microsoft/webui/build.js`; see
+[Build-time capability verification](/build/integrations/node#build-time-capability-verification).
 
 <a id="lazy-hydration"></a>
 
@@ -345,16 +400,16 @@ startStreaming();
 `startStreaming(options?)` mirrors `startRuntime(options?)`: omitted streaming
 capabilities are tree-shaken automatically by standard ES module bundlers:
 
-| Option | Subpath export | Needed when |
-|---|---|---|
-| `spans` | `@microsoft/webui-framework/streaming/spans.js` (`streamingSpans`) | `<boundary>` declarations live inside reusable component templates |
-| `styles` | `@microsoft/webui-framework/streaming/styles.js` (`streamingStyles`) | `--css style` builds or Shadow DOM checkpoints with inline `<style data-ws-style>` |
-| `staticHosts` | `@microsoft/webui-framework/streaming/static-hosts.js` (`streamingStaticHosts`) | Streamed boundaries contain scriptless components needing dormant custom-element hosts |
+- Bare `startStreaming()` when `<boundary>` is only in the entry document with external `<link>` or no CSS and scripted or native elements.
+- `spans: streamingSpans` (`@microsoft/webui-framework/streaming/spans.js`) when `<boundary>` lives inside reusable component templates.
+- `styles: streamingStyles` (`@microsoft/webui-framework/streaming/styles.js`) when streaming `--css style` inline stylesheets (or Shadow DOM checkpoints with inline `<style data-ws-style>`).
+- `staticHosts: streamingStaticHosts(...)` (`@microsoft/webui-framework/streaming/static-hosts.js`) when boundaries stream scriptless `th: 1` custom-element hosts.
 
-For applications that use all three capabilities, pass them explicitly:
+For applications that use all three capabilities - or as a drop-in **full 1:1
+equivalent** when migrating from the removed side-effect
+`import '@microsoft/webui-framework/streaming.js'`:
 
-```typescript
-// src/streaming.ts - full opt-in (~11 KB gzip)
+```ts
 import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js';
 import { streamingSpans } from '@microsoft/webui-framework/streaming/spans.js';
 import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js';
@@ -363,18 +418,19 @@ import { streamingStaticHosts } from '@microsoft/webui-framework/streaming/stati
 startStreaming({
   spans: streamingSpans,
   styles: streamingStyles,
-  staticHosts: streamingStaticHosts(async () => {
-    await import('./streaming-hosts.js');
-  }),
+  staticHosts: streamingStaticHosts(() =>
+    import('@microsoft/webui-framework/static-hosts.js').then((m) => m.staticHosts()),
+  ),
 });
 ```
 
-```typescript
-// src/streaming-hosts.ts - lazy host chunk loaded only when a streamed boundary needs static hosts
-import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
-
-staticHosts();
-```
+`startStreaming()` validates pre-existing DOM markers at startup and streamed
+records on arrival, failing immediately and loudly with exact import
+instructions if span markers/records, inline style markers/records, or
+scriptless `th: 1` custom-element hosts are encountered without the matching
+capability. You can also verify streaming coordinator bundles at build time via
+`webui app build` or `assertClientCapabilities()` in
+[`@microsoft/webui/build.js`](/build/integrations/node#build-time-capability-verification).
 
 Register this file as a normal entry in your bundler, alongside the application
 entry. WebUI does not create entries, inject this import, or provide a streaming

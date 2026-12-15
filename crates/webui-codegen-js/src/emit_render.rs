@@ -23,7 +23,9 @@ use crate::analyze::{
     component_prop_name, doctype_prefix_end, fragment_list_has_routes, structural_signal_value,
     AnalyzedProtocol,
 };
-use crate::expr::{emit_condition_expr, emit_resolve_expr, LexicalScope};
+use crate::expr::{
+    emit_condition_expr, emit_resolve_expr, ConditionDirective, ConditionSite, LexicalScope,
+};
 use crate::js_str::{html_escape, is_js_ident, push_js_string};
 use crate::CodegenError;
 
@@ -330,7 +332,7 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
       plan.stylesByBisCount++;
     }
   }
-  const stateJson = _writeSelectedState(s, plan.surf.mode, plan.surf.keys, plan.reads);
+  const stateJson = _writeSelectedState(s, plan.surf.mode, plan.surf.keys, plan.reads, null, plan.keyPrefixes);
   res += '<script type="application/json" id="webui-data"';
   if (ctx.nonce !== null) res += ' nonce="' + ctx.nonce + '"';
   res += ">" + _writeBootstrapJson({
@@ -587,15 +589,22 @@ struct RenderEmitter<'a> {
     analyzed: &'a AnalyzedProtocol<'a>,
     chunks: ChunkEmitter,
     temp_id: usize,
+    hydration: bool,
 }
 
 impl<'a> RenderEmitter<'a> {
-    fn new(out: &'a mut String, analyzed: &'a AnalyzedProtocol<'a>, indent: usize) -> Self {
+    fn new(
+        out: &'a mut String,
+        analyzed: &'a AnalyzedProtocol<'a>,
+        indent: usize,
+        hydration: bool,
+    ) -> Self {
         Self {
             out,
             analyzed,
             chunks: ChunkEmitter::new(indent),
             temp_id: 0,
+            hydration,
         }
     }
 
@@ -640,7 +649,8 @@ fn emit_fragment_function<'a>(
         out.push_str("].r, ctx.reqPath, ctx.routeBase);\n");
     }
 
-    let mut em = RenderEmitter::new(out, analyzed, 1);
+    let emit_hydration = analyzed.hydration && !analyzed.plain_ssr_fragments.contains(frag_id);
+    let mut em = RenderEmitter::new(out, analyzed, 1, emit_hydration);
     let mut open_attr_start = false;
     let mut stack = vec![EmitFrame::Slice {
         frag_id,
@@ -658,7 +668,7 @@ fn emit_fragment_function<'a>(
                 em.chunks.indent -= 1;
                 push_indent(em.out, em.chunks.indent);
                 em.out.push_str("}\n");
-                if analyzed.hydration {
+                if em.hydration {
                     let _ = if_id;
                     em.chunks.push_static("<!--/wc-->");
                 }
@@ -669,7 +679,7 @@ fn emit_fragment_function<'a>(
                 push_indent(em.out, em.chunks.indent);
                 em.out.push_str("}\n");
                 scope.pop_loop();
-                if analyzed.hydration {
+                if em.hydration {
                     let _ = for_id;
                     em.chunks.push_static("<!--/wr-->");
                 }
@@ -698,6 +708,7 @@ fn emit_fragment_function<'a>(
                             if attr.attr_start {
                                 if let Some(comp_idx) = find_straight_line_component(frags, i) {
                                     em.emit_monomorphic_component_call(
+                                        cur_id,
                                         &frags[i..=comp_idx],
                                         &scope,
                                     )?;
@@ -706,7 +717,7 @@ fn emit_fragment_function<'a>(
                                 }
                                 open_attr_start = true;
                             }
-                            em.emit_attribute(attr, &scope, open_attr_start)?;
+                            em.emit_attribute(cur_id, attr, &scope, open_attr_start)?;
                             i += 1;
                         }
                         Some(Fragment::Component(comp)) => {
@@ -715,8 +726,9 @@ fn emit_fragment_function<'a>(
                             i += 1;
                         }
                         Some(Fragment::IfCond(if_cond)) => {
-                            let cond_expr = emit_if_condition(if_cond, &scope)?;
-                            if analyzed.hydration {
+                            let cond_expr =
+                                emit_if_condition(analyzed.protocol, cur_id, if_cond, &scope)?;
+                            if em.hydration {
                                 em.chunks.push_static("<!--wc-->");
                             }
                             let inline_body = if depth < MAX_INLINE_DEPTH
@@ -787,14 +799,14 @@ fn emit_fragment_function<'a>(
                             em.chunks.indent -= 1;
                             push_indent(em.out, em.chunks.indent);
                             em.out.push_str("}\n");
-                            if analyzed.hydration {
+                            if em.hydration {
                                 em.chunks.push_static("<!--/wc-->");
                             }
                             i += 1;
                         }
                         Some(Fragment::ForLoop(for_loop)) => {
                             let collection_expr = emit_resolve_expr(&for_loop.collection, &scope);
-                            if analyzed.hydration {
+                            if em.hydration {
                                 em.chunks.push_static("<!--wr-->");
                             }
                             let inline_body = if depth < MAX_INLINE_DEPTH
@@ -826,7 +838,7 @@ fn emit_fragment_function<'a>(
                             em.chunks.indent += 1;
                             push_indent(em.out, em.chunks.indent);
                             let _ = writeln!(em.out, "const {val_var} = {arr_var}[{idx_var}];");
-                            if analyzed.hydration {
+                            if em.hydration {
                                 em.chunks.push_static("<!--wi-->");
                             }
 
@@ -883,7 +895,7 @@ fn emit_fragment_function<'a>(
                             em.chunks.indent -= 1;
                             push_indent(em.out, em.chunks.indent);
                             em.out.push_str("}\n");
-                            if analyzed.hydration {
+                            if em.hydration {
                                 em.chunks.push_static("<!--/wr-->");
                             }
                             i += 1;
@@ -956,6 +968,7 @@ impl RenderEmitter<'_> {
     /// its props.
     fn emit_monomorphic_component_call(
         &mut self,
+        frag_id: &str,
         slice: &[WebUIFragment],
         scope: &LexicalScope<'_>,
     ) -> Result<(), CodegenError> {
@@ -993,7 +1006,15 @@ impl RenderEmitter<'_> {
                 Some(Fragment::Attribute(attr)) => {
                     let capture = !attr.attr_skip;
                     if let Some(cond) = attr.condition_tree.as_ref() {
-                        let cond_expr = emit_condition_expr(cond, scope)?;
+                        let cond_expr = emit_condition_expr(
+                            cond,
+                            scope,
+                            ConditionSite {
+                                protocol: self.analyzed.protocol,
+                                frag_id,
+                                directive: ConditionDirective::BooleanAttr(&attr.name),
+                            },
+                        )?;
                         let mut attr_lit = String::with_capacity(attr.name.len() + 4);
                         push_js_string(&mut attr_lit, &format!(" {}", attr.name));
                         if capture {
@@ -1129,6 +1150,7 @@ impl RenderEmitter<'_> {
 
     fn emit_attribute(
         &mut self,
+        frag_id: &str,
         attr: &WebUIFragmentAttribute,
         scope: &LexicalScope<'_>,
         can_collect_component_props: bool,
@@ -1142,7 +1164,15 @@ impl RenderEmitter<'_> {
         let maybe_collect = can_collect_component_props && !attr.attr_skip;
 
         if let Some(cond) = attr.condition_tree.as_ref() {
-            let cond_expr = emit_condition_expr(cond, scope)?;
+            let cond_expr = emit_condition_expr(
+                cond,
+                scope,
+                ConditionSite {
+                    protocol: self.analyzed.protocol,
+                    frag_id,
+                    directive: ConditionDirective::BooleanAttr(&attr.name),
+                },
+            )?;
             let mut attr_lit = String::with_capacity(attr.name.len() + 4);
             push_js_string(&mut attr_lit, &format!(" {}", attr.name));
             if maybe_collect {
@@ -1250,7 +1280,7 @@ impl RenderEmitter<'_> {
 
         let resolved = emit_resolve_expr(&sig.value, scope);
         if sig.raw {
-            if self.analyzed.hydration && !sig.raw_text_context {
+            if self.hydration && !sig.raw_text_context {
                 self.chunks.flush(self.out);
                 let rvar = format!("_ri{}", self.next_id());
                 push_indent(self.out, self.chunks.indent);
@@ -1512,16 +1542,27 @@ fn emit_template_attr_expr(
 }
 
 fn emit_if_condition(
+    protocol: &webui_protocol::WebUIProtocol,
+    frag_id: &str,
     if_cond: &WebUIFragmentIf,
     scope: &LexicalScope<'_>,
 ) -> Result<String, CodegenError> {
     let cond = if_cond.condition.as_ref().ok_or_else(|| {
+        let owner = crate::analyze::describe_fragment_owner(protocol, frag_id);
         CodegenError::InvalidProtocol(format!(
-            "if fragment `{}` missing condition",
+            "if fragment `{}` in {owner} missing condition",
             if_cond.fragment_id
         ))
     })?;
-    emit_condition_expr(cond, scope)
+    emit_condition_expr(
+        cond,
+        scope,
+        ConditionSite {
+            protocol,
+            frag_id,
+            directive: ConditionDirective::If,
+        },
+    )
 }
 
 pub(crate) fn build_dynamic_loop_arg(scope: &LexicalScope<'_>) -> String {

@@ -1892,16 +1892,16 @@ describe('streaming coordinator pipeline', () => {
   });
 
   test('bare startStreaming() hydrates entry-document out-of-order boundaries without optional hooks and fails closed on span records', async () => {
-    const savedSpans = streamingHooks.spans;
-    const savedStyles = streamingHooks.styles;
-    const savedStaticHosts = streamingHooks.staticHosts;
+    const savedSpans = streamingHooks.p;
+    const savedStyles = streamingHooks.y;
+    const savedStaticHosts = streamingHooks.h;
     const previousError = console.error;
     const errors: string[] = [];
     console.error = (...args: unknown[]) => errors.push(args.map(String).join(' '));
     try {
-      streamingHooks.spans = undefined;
-      streamingHooks.styles = undefined;
-      streamingHooks.staticHosts = undefined;
+      streamingHooks.p = undefined;
+      streamingHooks.y = undefined;
+      streamingHooks.h = undefined;
 
       const hydrated: string[] = [];
       const b2Root = element('lite-fast', { hook() { hydrated.push('fast'); } });
@@ -1929,17 +1929,17 @@ describe('streaming coordinator pipeline', () => {
       assert.ok(errors.some((m) => m.includes('spans disabled')), `expected spans disabled error, got: ${errors.join('; ')}`);
     } finally {
       console.error = previousError;
-      streamingHooks.spans = savedSpans;
-      streamingHooks.styles = savedStyles;
-      streamingHooks.staticHosts = savedStaticHosts;
+      streamingHooks.p = savedSpans;
+      streamingHooks.y = savedStyles;
+      streamingHooks.h = savedStaticHosts;
     }
   });
 
   test('streaming bootstrap skips well-formed empty style deltas while preserving non-empty and malformed payloads', async () => {
     const { applyBoundaryBootstrap } = await import('./streaming-bootstrap.js');
-    const savedStyles = streamingHooks.styles;
+    const savedStyles = streamingHooks.y;
     const previousBridge = styleCatalogContract.styleCatalogBridge;
-    streamingHooks.styles = undefined;
+    streamingHooks.y = undefined;
     if (styleCatalogContract.pendingCatalogStyles) styleCatalogContract.pendingCatalogStyles.length = 0;
     styleCatalogContract.installStyleCatalogBridge(undefined as never);
     try {
@@ -1965,14 +1965,14 @@ describe('streaming coordinator pipeline', () => {
     } finally {
       if (styleCatalogContract.pendingCatalogStyles) styleCatalogContract.pendingCatalogStyles.length = 0;
       styleCatalogContract.installStyleCatalogBridge(previousBridge as never);
-      streamingHooks.styles = savedStyles;
+      streamingHooks.y = savedStyles;
     }
   });
 
   test('nonempty queued componentStyles survive terminal for a late style installer', async () => {
-    const savedStyles = streamingHooks.styles;
+    const savedStyles = streamingHooks.y;
     const previousBridge = styleCatalogContract.styleCatalogBridge;
-    streamingHooks.styles = undefined;
+    streamingHooks.y = undefined;
     if (styleCatalogContract.pendingCatalogStyles) styleCatalogContract.pendingCatalogStyles.length = 0;
     styleCatalogContract.installStyleCatalogBridge(undefined as never);
     const panel = element('late-link-card', { hook() {} });
@@ -2021,7 +2021,7 @@ describe('streaming coordinator pipeline', () => {
     } finally {
       if (styleCatalogContract.pendingCatalogStyles) styleCatalogContract.pendingCatalogStyles.length = 0;
       styleCatalogContract.installStyleCatalogBridge(previousBridge as never);
-      streamingHooks.styles = savedStyles;
+      streamingHooks.y = savedStyles;
     }
   });
 

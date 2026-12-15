@@ -25,6 +25,30 @@ pub struct JsBuildStats {
     pub token_count: u32,
 }
 
+/// Exact opt-in browser runtime capabilities required by a compiled protocol.
+#[napi(object)]
+pub struct JsRequiredCapabilities {
+    /// Required stylesheet runtime strategy (`"link"`, `"light-link"`,
+    /// `"style"`, or `"module"`), or `None` when no client CSS runtime is
+    /// required.
+    pub styles: Option<String>,
+    /// Whether `startRuntime({ staticHosts })` is required for dynamically
+    /// instantiated dormant scriptless custom-element hosts.
+    pub static_hosts: bool,
+    /// Whether `startStreaming(...)` is required for progressive streaming
+    /// hydration.
+    pub streaming: bool,
+    /// Whether `startStreaming({ spans: streamingSpans })` is required for
+    /// component-owned `<boundary>` spans.
+    pub streaming_spans: bool,
+    /// Whether `startStreaming({ styles: streamingStyles })` is required for
+    /// inline `<style>` resolution inside streamed boundaries.
+    pub streaming_styles: bool,
+    /// Whether `startStreaming({ staticHosts: streamingStaticHosts(...) })` is
+    /// required for dormant scriptless hosts inside streamed boundaries.
+    pub streaming_static_hosts: bool,
+}
+
 /// Result of a successful build operation.
 #[napi(object)]
 pub struct JsBuildResult {
@@ -44,14 +68,43 @@ pub struct JsBuildResult {
     /// Derived browser runtime feature bitmask (`__WEBUI_FEATURES__`) for
     /// dead-code elimination in client bundlers.
     pub runtime_features: u32,
+    /// Exact opt-in browser runtime capabilities required by this protocol.
+    pub required_capabilities: JsRequiredCapabilities,
     /// Build metafile JSON when requested and the build emits component assets
     /// or lazy packs.
     pub metafile: Option<String>,
+    /// Ahead-of-time JavaScript ESM SSR module source (`*.ssr.mjs`) when
+    /// `emitJsSsr: true` was requested.
+    pub js_ssr: Option<String>,
+    /// Static TypeScript declaration source (`*.ssr.d.mts`) accompanying
+    /// `js_ssr` when `emitJsSsr: true` was requested.
+    pub js_ssr_declaration: Option<String>,
     /// Non-fatal build advisories (plain text), e.g. CSS tokens used only with a
     /// literal `var()` fallback and absent from every theme.
     pub warnings: Vec<String>,
     /// Build statistics.
     pub stats: JsBuildStats,
+}
+
+/// Options for standalone AOT JavaScript ESM SSR emission from `protocol.bin`.
+#[derive(Default)]
+#[napi(object)]
+pub struct JsSsrOptions {
+    /// Default entry fragment ID used when callers omit `options.entry`
+    /// (defaults to `"index.html"`).
+    pub default_entry: Option<String>,
+    /// Handler plugin semantics compiled into the generated module:
+    /// `"webui"` (default) or `"none"`.
+    pub plugin: Option<String>,
+}
+
+/// Self-contained AOT JavaScript ESM SSR module and its TypeScript declaration.
+#[napi(object)]
+pub struct JsSsrOutput {
+    /// Generated ESM SSR module source (`*.ssr.mjs`).
+    pub code: String,
+    /// Static TypeScript declaration source (`*.ssr.d.mts`).
+    pub declaration: String,
 }
 
 /// One lazy-region template pack and its cost report.
@@ -141,6 +194,7 @@ pub struct JsProjectionManifest {
 }
 
 /// Build options for the webui build API.
+#[derive(Default)]
 #[napi(object)]
 pub struct JsBuildOptions {
     /// Path to the application folder containing templates.
@@ -189,4 +243,7 @@ pub struct JsBuildOptions {
     /// Preserve root `TemplateMeta.h` static HTML in initial `#webui-data`
     /// even for components proven SSR-only.
     pub keep_client_templates: Option<bool>,
+    /// Emit an ahead-of-time JavaScript ESM SSR module (`jsSsr` and
+    /// `jsSsrDeclaration`) directly from the compiled protocol in memory.
+    pub emit_js_ssr: Option<bool>,
 }

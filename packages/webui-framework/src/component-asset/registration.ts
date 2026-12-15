@@ -63,8 +63,8 @@ export async function registerComponentAssetGraph(
   for (let i = 0; i < graph.length; i++) {
     const prepared = graph[i];
     const payload = prepared.payload;
-    const templateLinks = payload && componentStyleRuntime?.prepareRegisteredLinks?.(payload.templates);
-    const componentLinks = componentStyleRuntime?.prepareStyleLinks?.(prepared.componentStyles);
+    const templateLinks = payload && componentStyleRuntime?.pr?.(payload.templates);
+    const componentLinks = componentStyleRuntime?.ps?.(prepared.componentStyles);
     if (templateLinks) pendingStyles.push(templateLinks);
     if (componentLinks) pendingStyles.push(componentLinks);
   }

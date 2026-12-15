@@ -80,15 +80,15 @@ interface InstalledGuard {
   readonly s: HTMLStyleElement;
 }
 
-interface DeferredContentCallbacks {
-  readonly afterAppend?: () => void;
-  readonly beforeAppend?: () => void;
-  readonly hasAuthorHydrationLifecycle?: boolean;
-  readonly run?: (append: () => void) => void;
-  readonly failed?: (error: Error) => void;
-  readonly guarded?: () => void;
-  readonly settled?: () => void;
-}
+export type DeferredContentCallbacks = readonly [
+  guarded?: () => void,
+  settled?: () => void,
+  run?: (append: () => void) => void,
+  failed?: (error: Error) => void,
+  hasAuthorHydrationLifecycle?: boolean,
+  beforeAppend?: () => void,
+  afterAppend?: () => void,
+];
 
 /**
  * One compiler-owned component stylesheet URL within a Document.
@@ -479,7 +479,7 @@ export function installTemplateLinkStyles(
   if (
     !nativeOnly &&
     state.sh &&
-    !deferredCallbacks?.hasAuthorHydrationLifecycle &&
+    !deferredCallbacks?.[4] &&
     !hasAuthorStyle(root, stagingRoot)
   ) {
     if (state.sh.length === links.length && adoptPreparedSheets(root, state.sh)) {
@@ -552,22 +552,22 @@ export function installTemplateLinkStyles(
 
   function finishMount(reconcileLinks: boolean, failure?: Error): void {
     const finish = (): void => {
-      if (failure) deferredCallbacks?.failed?.(failure);
+      if (failure) deferredCallbacks?.[3]?.(failure);
       commitMount(reconcileLinks);
     };
-    if (deferredCallbacks?.run) deferredCallbacks.run(finish);
+    if (deferredCallbacks?.[2]) deferredCallbacks[2](finish);
     else finish();
   }
 
   function commitMount(reconcileLinks: boolean): void {
     if (deferContent && !contentAppended) {
       const loadKeys = reconcileLinks ? links.map(nativeLoadKey) : undefined;
-      deferredCallbacks?.beforeAppend?.();
+      deferredCallbacks?.[5]?.();
       if (loadKeys && rearmChangedLinks(loadKeys)) return;
       contentAppended = true;
       while (stagingRoot.firstChild) root.appendChild(stagingRoot.firstChild);
       try {
-        deferredCallbacks?.afterAppend?.();
+        deferredCallbacks?.[6]?.();
       } finally {
         finishStyleMount();
       }
@@ -590,7 +590,7 @@ export function installTemplateLinkStyles(
         nativeOnly = true;
       }
     }
-    deferredCallbacks?.settled?.();
+    deferredCallbacks?.[1]?.();
   }
 
   const cancel = (discardRoot = false): void => {
@@ -602,7 +602,7 @@ export function installTemplateLinkStyles(
     removeStylesheetPreloads(state);
     if (discardRoot) root.replaceChildren();
     clearActiveMount();
-    if (!discardRoot) deferredCallbacks?.settled?.();
+    if (!discardRoot) deferredCallbacks?.[1]?.();
   };
   activeStyleMounts.set(root, cancel);
 
@@ -610,7 +610,7 @@ export function installTemplateLinkStyles(
   guardStyle = guard.s;
   releaseGuard = guard.r;
   deferContent = !guard.e;
-  deferredCallbacks?.guarded?.();
+  deferredCallbacks?.[0]?.();
   for (let i = 0; i < links.length; i++) {
     if (settled[i] === 0) listeners[i] = addLinkListener(links[i], i, settle, fail);
   }

@@ -172,6 +172,7 @@ export interface BoundaryDescriptor {
   owner: string;
   name: string;
   key?: string | number;
+  deferrable: boolean;
 }
 
 export interface StreamStep {
@@ -189,6 +190,7 @@ export interface StreamingSession {
   ): StreamStep;
   resumeCurrent(instanceId: number, mode?: BoundaryMode): StreamStep;
   advance(): StreamStep;
+  deferredCount(): number;
   update(instanceId: number, patch: object | string | Uint8Array): Uint8Array;
 }
 
@@ -229,7 +231,7 @@ export function tokens(): string[];
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use webui_protocol::{ComponentData, FragmentList, WebUIFragment};
+    use webui_protocol::{ComponentData, ConditionExpr, FragmentList, WebUIFragment};
 
     #[test]
     fn emit_produces_zero_eval_esm_with_all_exports() {
@@ -376,5 +378,103 @@ mod tests {
         );
         let err = emit(&bad_ref, &JsSsrOptions::default()).unwrap_err();
         assert!(matches!(err, CodegenError::Protocol(_)));
+    }
+
+    #[test]
+    fn emit_reports_exact_template_directive_and_condition_on_mixed_and_excessive_operators() {
+        // 1. Mixed `&&` and `||` inside a nested `<if>` fragment owned by `<site-header>`
+        let mut proto = WebUIProtocol::default();
+        proto
+            .components
+            .insert("site-header".to_owned(), ComponentData::default());
+        proto.fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::component("site-header")],
+                contains_boundary: false,
+            },
+        );
+        proto.fragments.insert(
+            "site-header".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::if_cond(
+                    ConditionExpr::identifier("outerOpen"),
+                    "if_0",
+                )],
+                contains_boundary: false,
+            },
+        );
+        proto.fragments.insert(
+            "if_0".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::if_cond(
+                    ConditionExpr::compound(
+                        ConditionExpr::identifier("isSignedIn"),
+                        webui_protocol::LogicalOperator::And,
+                        ConditionExpr::compound(
+                            ConditionExpr::identifier("hasUnread"),
+                            webui_protocol::LogicalOperator::Or,
+                            ConditionExpr::identifier("forceBadge"),
+                        ),
+                    ),
+                    "if_1",
+                )],
+                contains_boundary: false,
+            },
+        );
+        proto.fragments.insert(
+            "if_1".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<span>!</span>")],
+                contains_boundary: false,
+            },
+        );
+
+        let err = emit(&proto, &JsSsrOptions::default()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("component <site-header>"), "msg: {msg}");
+        assert!(msg.contains("fragment `if_0`"), "msg: {msg}");
+        assert!(
+            msg.contains("<if condition=\"isSignedIn && hasUnread || forceBadge\">"),
+            "msg: {msg}"
+        );
+        assert!(msg.contains("mixed AND (`&&`) and OR (`||`)"), "msg: {msg}");
+
+        // 2. Boolean attribute `?disabled` with >5 logical operators in `article.html`
+        let mut many = ConditionExpr::identifier("f0");
+        for i in 1..=6 {
+            many = ConditionExpr::compound(
+                many,
+                webui_protocol::LogicalOperator::And,
+                ConditionExpr::identifier(format!("f{i}")),
+            );
+        }
+        let mut proto2 = WebUIProtocol::default();
+        proto2.fragments.insert(
+            "article.html".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::attribute_boolean("disabled", many)],
+                contains_boundary: false,
+            },
+        );
+        let err2 = emit(
+            &proto2,
+            &JsSsrOptions {
+                default_entry: "article.html".to_owned(),
+                plugin: JsSsrPlugin::WebUI,
+            },
+        )
+        .unwrap_err();
+        let msg2 = err2.to_string();
+        assert!(msg2.contains("template `article.html`"), "msg2: {msg2}");
+        assert!(
+            msg2.contains("boolean attribute `?disabled`"),
+            "msg2: {msg2}"
+        );
+        assert!(
+            msg2.contains("f0 && f1 && f2 && f3 && f4 && f5 && f6"),
+            "msg2: {msg2}"
+        );
+        assert!(msg2.contains("found 6, maximum 5"), "msg2: {msg2}");
     }
 }

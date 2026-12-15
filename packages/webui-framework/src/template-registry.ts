@@ -52,6 +52,7 @@ import {
 import { fail } from './fail.js';
 import type { ComponentStyles } from './element/style-catalog.js';
 import {
+  noteStaticHosts,
   queueCatalogStyles,
   styleCatalogBridge,
 } from './element/style-catalog-contract.js';
@@ -119,6 +120,7 @@ export function installTemplateResourcePreparation(
 export function installTemplateDefinitionPreparation(
   prepare: DefinitionPreparation | null,
 ): void {
+  noteStaticHosts();
   if (prepareDefinitions !== null) prepareDefinitions = prepare;
 }
 
@@ -344,6 +346,7 @@ export function hasPendingTemplateDefinition(tagName: string): boolean {
 function loadWebUIDataBlock(): void {
   if (webuiDataLoaded || window.__webui?.state !== undefined || typeof document === 'undefined') return;
   const el = document.getElementById(WEBUI_DATA_ID);
+  if (!el && document.readyState === 'loading') return;
   const text = el?.textContent;
   let componentStyles: ComponentStyles | undefined;
   if (text) {
@@ -378,6 +381,7 @@ export function staticBootstrapState(): Record<string, unknown> | undefined {
 
 /** Hold or clear the one-shot bootstrap state across startup for deferred static hosts. */
 export function setStaticBootstrapHold(hold: boolean): void {
+  if (hold) noteStaticHosts();
   holdStaticBootstrap = hold;
   if (!hold) heldStaticBootstrap = undefined;
 }
@@ -402,8 +406,14 @@ export function releaseNonRoutedSSRBootstrapState(): void {
   else { delete runtime._rb; releaseSSRBootstrapState(); }
 }
 
+declare const __WEBUI_DEV__: boolean;
+
 function invalidTemplate(message: string): never {
-  fail(`${message}. Rebuild matching artifacts.`);
+  fail(
+    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? `${message}. Rebuild matching artifacts.`
+      : `${message}.`,
+  );
 }
 
 function normalizeTemplate(name: string, meta: TemplateMeta): void {

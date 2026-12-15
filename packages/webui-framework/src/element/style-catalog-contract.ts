@@ -21,6 +21,17 @@ export type StyleCatalogBridge = readonly [
 
 export let styleCatalogBridge: StyleCatalogBridge | undefined;
 export let pendingCatalogStyles: Array<readonly [unknown, Document | undefined]> | undefined;
+/** Bitmask of installed CSS engines: 1=light-link, 2=shadow-link, 4=style, 8=module. */
+export let installedStyleCaps = 0;
+export let staticHostsInstalled = false;
+
+export function noteStyleCap(bits: number): void {
+  installedStyleCaps |= bits;
+}
+
+export function noteStaticHosts(): void {
+  staticHostsInstalled = true;
+}
 
 export function installStyleCatalogBridge(next: StyleCatalogBridge): void {
   if (styleCatalogBridge === next) return;

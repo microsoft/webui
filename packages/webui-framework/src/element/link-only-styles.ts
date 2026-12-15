@@ -35,13 +35,13 @@ export function installLinkStylesRuntime(): void {
     [isNativeOnlyComponentLink, isSettledNativeComponentLink, promotedComponentLinkSheet, installComponentLinkStyles],
     templateMayContainAuthorStyles,
   );
-  runtime.prepareTemplate = prepareTemplateLinkStyles;
-  runtime.prepareRegisteredLinks = prepareRegisteredLinkStyles;
-  runtime.prepareStyleLinks = prepareComponentStyleLinks;
-  runtime.hasTemplateLinks = templateMayContainLinkStyles;
-  runtime.installTemplateLinks = installTemplateLinkStyles;
-  runtime.cancelTemplateMount = cancelTemplateLinkStyleMount;
-  runtime.observeLinkGuard = setLinkGuardHook;
+  runtime.pt = prepareTemplateLinkStyles;
+  runtime.pr = prepareRegisteredLinkStyles;
+  runtime.ps = prepareComponentStyleLinks;
+  runtime.hl = templateMayContainLinkStyles;
+  runtime.il = installTemplateLinkStyles;
+  runtime.cm = cancelTemplateLinkStyleMount;
+  runtime.og = setLinkGuardHook;
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.__webuiPrepareResources = prepareComponentStyleRoots;
     window.__webuiPreloadStyles = preloadComponentAssetStyles;

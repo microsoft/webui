@@ -2,10 +2,10 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
-import { linkStyles } from '../../../src/styles/link.js';
+import { inlineStyles } from '../../../src/styles/style.js';
 import { WebUIElement, observable } from '../../../src/index.js';
 
-startRuntime({ styles: linkStyles });
+startRuntime({ styles: inlineStyles });
 
 /**
  * A host-interactive component: the host element *is* the control. The shadow

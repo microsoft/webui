@@ -67,7 +67,7 @@ introduced it.
    git --no-pager log --reverse --format='%s%x09%H' "${previous_tag}..HEAD"
    ```
 
-7. Build the PR release notes by grouping all commits into user-facing buckets and attributing every supporting PR to its contributor.
+7. Build the PR release notes by grouping all commits into user-facing buckets, writing complete before/after migration guides for any breaking changes, and attributing every supporting PR to its contributor.
 8. Commit the version bump with an imperative message:
 
    ```text
@@ -84,7 +84,17 @@ introduced it.
 
 ## Release notes bucketing
 
-Use these buckets, omitting empty buckets:
+Whenever any commit since `<previous_tag>` introduces a breaking change (`feat!:`, `fix!:`, a `BREAKING CHANGE` note, or removed/changed public package subpaths, exports, CLI flags, or API options), you MUST include a dedicated `### Breaking changes & migration` section at the top of `## Changes since \`<previous_tag>\`` (above `Features:`). Omit `### Breaking changes & migration` only when no breaking changes exist in the range.
+
+Every breaking item in `### Breaking changes & migration` MUST include:
+
+1. A clear summary of what changed or was removed, with supporting PR attribution (`(<PR title> #<number> by @<contributor>)`).
+2. **Complete, copy-pasteable before/after code blocks** - never just a one-line prose summary:
+   - **Before:** the legacy import, API call, option, or CLI command being replaced.
+   - **After (full 1:1 equivalent):** the complete feature-equivalent replacement preserving identical behavior for existing callers.
+   - **After (minimal tree-shaken form):** the minimal recommended setup when callers only need a subset of capabilities, noting when each optional import or option can be omitted.
+
+Use these buckets for all changes (breaking PRs may also appear in `Features` or `Fixes` if they add capabilities or fix bugs, or live solely under `### Breaking changes & migration`), omitting empty buckets:
 
 | Bucket | Include |
 |--------|---------|
@@ -116,6 +126,28 @@ Previous release tag: `<previous_tag>`
 
 ## Changes since `<previous_tag>`
 
+### Breaking changes & migration
+
+- <breaking change summary> (<PR title> #<number> by @<contributor>).
+
+  Before:
+
+  ```ts
+  <legacy import, option, or command>
+  ```
+
+  After (full 1:1 equivalent):
+
+  ```ts
+  <complete feature-equivalent replacement>
+  ```
+
+  After (minimal tree-shaken form):
+
+  ```ts
+  <minimal common-case replacement>
+  ```
+
 Features:
 
 - <feature summary> (<PR title> #<number> by @<contributor>).
@@ -137,7 +169,7 @@ Maintenance:
 - `cargo xtask check`
 ```
 
-Remove empty buckets before opening or updating the PR.
+Remove empty sections and buckets (including `### Breaking changes & migration` when there are no breaking changes) before opening or updating the PR.
 
 ## Example style
 

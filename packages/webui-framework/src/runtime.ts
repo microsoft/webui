@@ -3,12 +3,61 @@
 
 import {
   activateTemplateDefinitions,
+  getTemplateRegistry,
+  hasPendingTemplateDefinition,
   installTemplateRegistry,
   setStaticBootstrapHold,
   templateRuntimeReady,
+  type TemplateMeta,
 } from './template-registry.js';
+import { fail } from './fail.js';
+import {
+  installedStyleCaps,
+  pendingCatalogStyles,
+  staticHostsInstalled,
+} from './element/style-catalog-contract.js';
+import type { ComponentStyles } from './element/style-catalog.js';
 import { installHydrationLifecycle } from './lifecycle.js';
 import { runHydrationBatch } from './hydration-batch.js';
+
+declare const __WEBUI_DEV__: boolean;
+
+function checkStyleBag(styles: unknown, t?: Record<string, TemplateMeta>): void {
+  const cat = styles as ComponentStyles | undefined;
+  const s = cat?.strategy;
+  const closures = cat?.closures;
+  if (s && closures) {
+    for (const tag in closures) {
+      if (!closures[tag]?.length) continue;
+      const m = t?.[tag];
+      const i = s === 'module' ? 3 : m?.sd && s === 'link' ? 1 : (m && (m.sd || m.h)) || installedStyleCaps ? (s === 'style' ? 2 : s === 'link' ? 0 : -1) : -1;
+      if (i >= 0 && !(installedStyleCaps & (1 << i))) {
+        let hint = '';
+        if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+          const [fn, sub] = [['lightLinkStyles', 'light-link'], ['linkStyles', 'link'], ['inlineStyles', 'style'], ['moduleStyles', 'module']][i];
+          hint = ` (import { ${fn} } from '@microsoft/webui-framework/styles/${sub}.js')`;
+        }
+        fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>${hint}.`);
+      }
+    }
+  }
+}
+
+function checkStartupCapabilities(): void {
+  if (typeof window > 'u') return;
+  const t = getTemplateRegistry();
+  const bag = window.__webui;
+  checkStyleBag(bag?.componentStyles, t);
+  if (pendingCatalogStyles) for (const e of pendingCatalogStyles) checkStyleBag(e[0], t);
+  if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && !staticHostsInstalled && Array.isArray(bag?.chain) && t) {
+    for (const s of bag.chain as Array<{ component?: string }>) {
+      const tag = s?.component;
+      if (tag && t[tag]?.th && !bag.templateHostExclusions?.has(tag) && !hasPendingTemplateDefinition(tag) && (typeof customElements > 'u' || !customElements.get(tag))) {
+        fail(`Pass { staticHosts } from '@microsoft/webui-framework/static-hosts.js' to startRuntime() before mounting scriptless <${tag}>.`);
+      }
+    }
+  }
+}
 
 /** A single CSS strategy installer (e.g. `linkStyles`, `lightLinkStyles`, `inlineStyles`, `moduleStyles`). */
 export type StyleInstaller = () => void;
@@ -63,6 +112,7 @@ export function startRuntime(options?: RuntimeOptions): void {
   if (staticHosts) setStaticBootstrapHold(true);
   let ready = false;
   try {
+    checkStartupCapabilities();
     ready = runHydrationBatch(activateTemplateDefinitions);
   } finally {
     if (staticHosts) {

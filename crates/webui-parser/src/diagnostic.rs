@@ -277,6 +277,9 @@ pub mod codes {
     /// attribute is dynamically bound, so its HTML vs MathML namespace cannot be
     /// determined statically at compile time.
     pub const DYNAMIC_ANNOTATION_XML_NOSCRIPT: &str = "dynamic-annotation-xml-noscript";
+    /// A condition expression mixes `&&` and `||` operators or exceeds the
+    /// 5-operator limit, which fails at render/codegen time. Severity: warning.
+    pub const UNSUPPORTED_CONDITION_OPERATORS: &str = "unsupported-condition-operators";
 }
 
 /// A build-time template-authoring diagnostic.

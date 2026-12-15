@@ -16,7 +16,7 @@ let documentBase: string | undefined;
 let base: string | undefined;
 /** Each document's asset base meta, read once. */
 const published = new WeakMap<Document, string | undefined>();
-const resolvedStyles = new WeakMap<object, { base: string | undefined; path: string; href: string }>();
+const resolvedStyles = new WeakMap<object, readonly [string | undefined, string, string]>();
 
 /**
  * Resolve a compiler-emitted, base-relative asset path to an absolute URL.
@@ -27,28 +27,24 @@ const resolvedStyles = new WeakMap<object, { base: string | undefined; path: str
 export function resolveAsset(path: string, owner?: Document, stylesheet?: object): string {
   try {
     owner ??= document;
-    const value = (owner.defaultView ?? globalThis.window)?.__webui?.assetBase ?? publishedBase(owner);
+    const value = (owner.defaultView ?? globalThis.window)?.__webui?.assetBase ?? (
+      published.has(owner)
+        ? published.get(owner)
+        : (published.set(owner, owner.querySelector<HTMLMetaElement>('meta[name="webui-asset-base"]')?.content), published.get(owner))
+    );
     const baseURI = owner.baseURI;
     if (value !== configured || baseURI !== documentBase) {
-      // The configured base may itself be relative to the document.
       base = value ? new URL(value, baseURI).href : baseURI;
       configured = value;
       documentBase = baseURI;
     }
     if (!stylesheet) return new URL(path, base).href;
     const cached = resolvedStyles.get(stylesheet);
-    if (cached && cached.base === base && cached.path === path) return cached.href;
+    if (cached && cached[0] === base && cached[1] === path) return cached[2];
     const href = new URL(path, base).href;
-    resolvedStyles.set(stylesheet, { base, path, href });
+    resolvedStyles.set(stylesheet, [base, path, href]);
     return href;
   } catch {
     return path;
   }
-}
-
-function publishedBase(owner: Document): string | undefined {
-  if (!published.has(owner)) {
-    published.set(owner, owner.querySelector<HTMLMetaElement>('meta[name="webui-asset-base"]')?.content);
-  }
-  return published.get(owner);
 }
