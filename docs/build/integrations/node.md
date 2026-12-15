@@ -383,18 +383,23 @@ capabilities your app uses to `startRuntime()` and `startStreaming()` so unused
 engines tree-shake automatically, or start from the **full 1:1 equivalents**
 when migrating from legacy side-effect imports:
 
-**Full 1:1 equivalent for legacy side-effect `import '@microsoft/webui-framework'`:**
+**Full-featured replacement for legacy side-effect `import '@microsoft/webui-framework'`:**
+
+Each WebUI build compiles with one `--css` strategy (`link`, `style`, or
+`module`), so pass only the single matching style installer rather than bundling
+multiple CSS engines together:
 
 ```ts
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+// Match your build's --css flag: linkStyles (styles/link.js),
+// lightLinkStyles (styles/light-link.js), inlineStyles (styles/style.js),
+// or moduleStyles (styles/module.js).
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
-import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
-import { moduleStyles } from '@microsoft/webui-framework/styles/module.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
 
 startRuntime({
-  styles: [linkStyles, inlineStyles, moduleStyles],
+  styles: linkStyles,
   staticHosts,
   renderCompletion,
 });

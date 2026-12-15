@@ -117,19 +117,21 @@ Choose or omit each option to tree-shake unused bytes:
 - `renderCompletion` (`@microsoft/webui-framework/render-completion.js`) only when application code calls `$whenRendered()` directly (auto-enabled when `@microsoft/webui-framework/lazy.js` or `@microsoft/webui-framework/virtual/*` is imported).
 
 If you are migrating from the removed side-effect `import '@microsoft/webui-framework'`
-and want a drop-in **full 1:1 equivalent** with every capability enabled before
-trimming unused imports:
+and want all runtime features enabled before trimming unused imports, pass the
+**single** CSS strategy matching your build's `--css` flag (a WebUI build uses
+one CSS strategy, so do not bundle multiple style engines together):
 
 ```ts
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+// Match your build's --css flag: linkStyles (styles/link.js),
+// lightLinkStyles (styles/light-link.js), inlineStyles (styles/style.js),
+// or moduleStyles (styles/module.js).
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
-import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
-import { moduleStyles } from '@microsoft/webui-framework/styles/module.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
 
 startRuntime({
-  styles: [linkStyles, inlineStyles, moduleStyles],
+  styles: linkStyles,
   staticHosts,
   renderCompletion,
 });

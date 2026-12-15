@@ -1141,8 +1141,8 @@ entry, opting into only the capabilities your app uses:
   Light-only `--dom light --css link`), `inlineStyles`
   (`@microsoft/webui-framework/styles/style.js` for `--css style`), or
   `moduleStyles` (`@microsoft/webui-framework/styles/module.js` for
-  `--css module`), or an array to compose multiple strategies on one shared
-  adapter. Initial hydration, lazy packs, component assets, and router responses
+  `--css module`). Pass only the single strategy matching your build's `--css`
+  flag; initial hydration, lazy packs, component assets, and router responses
   all share that installed style engine and document-owned catalog.
 - **`staticHosts`** (`@microsoft/webui-framework/static-hosts.js`) - opt in
   only when scriptless components mount dynamically in routes, `<if>`, or `<for>`
@@ -1155,19 +1155,22 @@ entry, opting into only the capabilities your app uses:
 throws an actionable error naming the exact missing import if a required style
 strategy is omitted.
 
-Full 1:1 equivalent for the removed side-effect `import '@microsoft/webui-framework'`
-(include all capabilities, then drop unused options to tree-shake):
+Full-featured replacement for the removed side-effect `import '@microsoft/webui-framework'`
+(always pass only the **single** CSS strategy matching your build's `--css` flag —
+never bundle multiple CSS strategies together — then drop `staticHosts` /
+`renderCompletion` if unused):
 
 ```typescript
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+// Pick the one strategy matching your build's --css flag:
+// linkStyles (styles/link.js), lightLinkStyles (styles/light-link.js),
+// inlineStyles (styles/style.js), or moduleStyles (styles/module.js).
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
-import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
-import { moduleStyles } from '@microsoft/webui-framework/styles/module.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
 
 startRuntime({
-  styles: [linkStyles, inlineStyles, moduleStyles],
+  styles: linkStyles,
   staticHosts,
   renderCompletion,
 });
