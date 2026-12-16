@@ -4725,4 +4725,57 @@ test('captured undecorated meta.tr own property preserves own-property identity 
   hostH.label = 'After Reconnect';
   hostH[FLUSH_UPDATES]();
   assert.equal(textH.data, 'After Reconnect', '@observable write after destroy + reconnect must still update DOM');
+
+  // 8. Deferred @attr write via setAttribute() before $destroy() must not be overwritten by stale $pu.
+  const { attr } = await import('./decorators.js');
+  let deferI = true;
+  class DeferredAttrEl extends TemplateElement {
+    declare label: string;
+    protected override $observableNames(): Set<string> { return new Set(['label']); }
+    protected override $shouldDeferSSRHydration(): boolean { return deferI; }
+  }
+  attr(DeferredAttrEl.prototype, 'label');
+  const textI = { nodeType: 3, data: 'SSR', nextSibling: null };
+  const spanI = { nodeType: 1, localName: 'span', firstChild: textI, lastChild: textI, childNodes: [textI], nextSibling: null };
+  const attrsI = new Map<string, string>([['label', 'A']]);
+  const hostI = new DeferredAttrEl();
+  const rawI = hostI as unknown as Record<string, unknown> & {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    matches(sel: string): boolean;
+    getAttribute(n: string): string | null;
+    setAttribute(n: string, v: string): void;
+    hasAttribute(n: string): boolean;
+    removeAttribute(n: string): void;
+  };
+  rawI.localName = tag;
+  rawI.tagName = tag.toUpperCase();
+  rawI.isConnected = true;
+  rawI.matches = () => true;
+  rawI.childNodes.push(spanI);
+  rawI.getAttribute = (n: string) => attrsI.get(n) ?? null;
+  rawI.hasAttribute = (n: string) => attrsI.has(n);
+  rawI.setAttribute = (n: string, v: string) => {
+    const prev = attrsI.get(n) ?? null;
+    attrsI.set(n, v);
+    hostI.attributeChangedCallback(n, prev, v);
+  };
+  rawI.removeAttribute = (n: string) => {
+    const prev = attrsI.get(n) ?? null;
+    attrsI.delete(n);
+    hostI.attributeChangedCallback(n, prev, null);
+  };
+  Object.defineProperty(hostI, 'label', { value: 'A', configurable: true, writable: true, enumerable: true });
+  capturePreUpgrade(hostI, new Set(['label']));
+  hostI.connectedCallback(); // defers SSR hydration
+  rawI.setAttribute('label', 'B'); // deferred @attr write while $pu still holds 'A'
+  assert.equal(hostI.label, 'B');
+  hostI.$destroy();
+  assert.equal(hostI.label, 'B', '$destroy must not overwrite newer deferred @attr write with stale $pu');
+  assert.equal(attrsI.get('label'), 'B', '$destroy must not reflect stale $pu back onto the attribute');
+  deferI = false;
+  hostI.connectedCallback(); // reconnect and hydrate
+  assert.equal(hostI.label, 'B');
+  hostI.label = 'C';
+  hostI[FLUSH_UPDATES]();
+  assert.equal(textI.data, 'C', '@attr remains reactive after deferred write + destroy + reconnect');
 });

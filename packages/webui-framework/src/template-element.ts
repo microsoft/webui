@@ -2414,13 +2414,14 @@ function takePreUpgrade(host: TemplateElement, mode?: 1 | 2): Record<string, unk
   if (mode === 1) blockRenderWork(host, DEFERRED_REASON);
   else host.$pu = undefined;
   const rec = host as unknown as Record<string, unknown>;
+  const dr = host['$dr'];
   for (const k in pu) {
     const d = Object.getOwnPropertyDescriptor(rec, k);
     const data = d && 'value' in d;
     if (data && !connected) pu[k] = d.value;
     if (mode === 2) {
       if (d) definePreUpgrade(host, pu, k, 2);
-      else rec[k] = pu[k];
+      else if (!dr?.has(k)) rec[k] = pu[k];
     } else if (!mode) delete rec[k];
     else if (data) definePreUpgrade(host, pu, k);
   }
@@ -2429,7 +2430,7 @@ function takePreUpgrade(host: TemplateElement, mode?: 1 | 2): Record<string, unk
 
 function applyLiveMap(
   host: TemplateElement,
-  src: Record<string, unknown>,
+  src: Record<string, unknown> | undefined,
   skip?: ReadonlySet<string>,
   own?: boolean,
 ): void {
@@ -2529,7 +2530,7 @@ function mountTemplate(
         host['$dw'] = undefined;
         liveParentDelta = host['$pp'](isSSR);
       }
-      if (!isSSR && preUpgrade) applyLiveMap(host, preUpgrade, undefined, true);
+      if (!isSSR) applyLiveMap(host, preUpgrade, undefined, true);
 
       if (isSSR) {
         host['$root'] = host['$hydrate'](root, meta);
@@ -2562,8 +2563,8 @@ function mountTemplate(
       if (isSSR && (liveParentDelta || preUpgrade || reconnecting)) {
         invalidateRawValues(host['$root']);
         const deferred = host['$dr'];
-        if (liveParentDelta) applyLiveMap(host, liveParentDelta, deferred);
-        if (preUpgrade) applyLiveMap(host, preUpgrade, deferred, true);
+        applyLiveMap(host, liveParentDelta, deferred);
+        applyLiveMap(host, preUpgrade, deferred, true);
       }
       host['$sa']();
       if (isSSR) {
