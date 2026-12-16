@@ -3966,7 +3966,7 @@ fn parse_for_block<'a>(
         let plan = CompiledVirtualPlan::from_parsed(0, &attrs, &analysis, range_handler);
         (Some(analysis.key_path), Some(plan))
     } else if let Some(fk) = for_key {
-        reject_duplicate_for_and_child_key(component, item_var, body.html())?;
+        reject_duplicate_for_and_child_key(component, body.html())?;
         body.repeat_keys.clear();
         body.sticky_offsets.clear();
         (Some(fk), None)
@@ -4069,13 +4069,46 @@ fn first_child_repeat_key(
     }
 }
 
-pub(crate) fn reject_duplicate_for_and_child_key(
-    component: &str,
-    item_var: &str,
-    body: &str,
-) -> Result<()> {
-    if first_child_repeat_key(component, item_var, body)?.is_some() {
-        return Err(duplicate_repeat_key(component).into());
+pub(crate) fn reject_duplicate_for_and_child_key(component: &str, body: &str) -> Result<()> {
+    let mut stack = vec![body];
+    while let Some(mut remaining) = stack.pop() {
+        let mut offset = 0usize;
+        while let Some(trimmed) = skip_repeat_key_trivia(remaining, &mut offset) {
+            let Some(tag) = parse_tag(trimmed) else {
+                let Some(lt) = trimmed.find('<') else {
+                    break;
+                };
+                remaining = &trimmed[lt..];
+                continue;
+            };
+            let after_tag = tag.close + 1;
+            if tag.closing {
+                remaining = &trimmed[after_tag..];
+                continue;
+            }
+            if tag.name == "for" {
+                if tag.self_closing {
+                    remaining = &trimmed[after_tag..];
+                } else if let Some((_, close_end)) = find_matching_end(trimmed, "for", after_tag) {
+                    remaining = &trimmed[close_end..];
+                } else {
+                    break;
+                }
+                continue;
+            }
+            if tag.attrs().any(|attr| attr.name == "key") {
+                return Err(duplicate_repeat_key(component).into());
+            }
+            if tag.name == "if" && !tag.self_closing {
+                if let Some((body_end, close_end)) = find_matching_end(trimmed, "if", after_tag) {
+                    stack.push(&trimmed[after_tag..body_end]);
+                    remaining = &trimmed[close_end..];
+                    continue;
+                }
+                break;
+            }
+            remaining = &trimmed[after_tag..];
+        }
     }
     Ok(())
 }

@@ -970,7 +970,7 @@ export class LiveTranscript extends WebUIElement {
     if (this.isConnected && this.outputEl && stream.node?.parentNode !== this.outputEl) {
       const pending = stream.pending;
       stream.attach(this.outputEl);
-      if (this.transcript && stream.node && !stream.node.data) {
+      if (this.transcript && stream.node) {
         stream.reset(this.transcript);
         if (pending) stream.append(pending);
       }

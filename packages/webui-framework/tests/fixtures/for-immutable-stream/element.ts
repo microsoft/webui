@@ -79,7 +79,7 @@ export class TestForImmutableStream extends WebUIElement {
     if (this.isConnected && this.streamTarget && stream.node?.parentNode !== this.streamTarget) {
       const pending = stream.pending;
       stream.attach(this.streamTarget);
-      if (this.savedTranscript && stream.node && !stream.node.data) {
+      if (this.savedTranscript && stream.node) {
         stream.reset(this.savedTranscript);
         if (pending) stream.append(pending);
       }

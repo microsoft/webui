@@ -541,12 +541,12 @@ impl<'a> FragCtx<'a> {
 
     fn rewrite_for(&mut self, el: &Element<'a>, ops: &mut Vec<Op<'a>>) -> Result<()> {
         for attr in el.attrs() {
-            if attr.name != "each" {
+            if !matches!(attr.name, "each" | "key") {
                 return Err(fragment_call_error(
                     self.input.caller_tag,
                     self.input.callee_tag,
                     format!(
-                        "`<for>` attribute `{}` is not supported inside `<template w-inline>` (only `each` is allowed)",
+                        "`<for>` attribute `{}` is not supported inside `<template w-inline>` (only `each` and `key` are allowed)",
                         attr.name
                     ),
                 ));
@@ -566,6 +566,8 @@ impl<'a> FragCtx<'a> {
                 format!("invalid `<for each=\"{each}\">`"),
             )
         })?;
+        let _validated_key =
+            crate::parse_for_tag_key(self.input.callee_tag, item, &el.tag, el.self_closing())?;
         let Some(rewritten_coll) = self.rewrite_path_opt(coll)? else {
             return Ok(());
         };
@@ -581,6 +583,11 @@ impl<'a> FragCtx<'a> {
         self.output.push_str(" in ");
         self.output.push_str(&rewritten_coll);
         self.output.push('"');
+        if let Some(raw_key) = el.attr("key") {
+            self.output.push_str(" key=\"");
+            self.output.push_str(raw_key);
+            self.output.push('"');
+        }
         if el.self_closing() {
             self.output.push_str("/>");
             return Ok(());

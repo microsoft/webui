@@ -197,8 +197,13 @@ class StreamTextImpl implements StreamText {
   }
 
   finalize(): string {
-    while (this.p && this.n) this.flush();
-    return this.n ? this.n.data : this.p;
+    let last = this.n;
+    while (this.p && this.n) {
+      last = this.n;
+      this.flush();
+    }
+    const node = this.n ?? last;
+    return node ? node.data : this.p;
   }
 
   dispose(): void {

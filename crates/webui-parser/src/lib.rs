@@ -5058,7 +5058,6 @@ impl HtmlParser {
             if for_key.is_some() {
                 plugin::webui::reject_duplicate_for_and_child_key(
                     &self.current_fragment_id,
-                    item,
                     &element.source()[element.inner()],
                 )
                 .map_err(|error| locate_for_error(error, element))?;
@@ -10777,12 +10776,32 @@ mod tests {
             "expected duplicate repeat key diagnostic, got: {diag}"
         );
 
-        // Nested <for key="{{child.id}}"> inside outer <for key="{{item.id}}"> remains valid in plain-SSR mode.
+        // Duplicate key on a later `<if>` branch must also fail in plain-SSR mode.
+        let mut branch_parser = HtmlParser::new();
+        let branch_err = branch_parser
+            .parse(
+                "index.html",
+                r#"<for each="item in items" key="{{item.id}}"><if condition="item.primary"><span>{{item.name}}</span></if><if condition="!item.primary"><span key="{{item.id}}">{{item.name}}</span></if></for>"#,
+            )
+            .expect_err("duplicate key on a later <if> branch must fail in plain-SSR mode");
+        let ParserError::Template(branch_diag) = branch_err else {
+            panic!("expected template diagnostic, got {branch_err:?}");
+        };
+        assert_eq!(
+            branch_diag.error_code(),
+            Some(diagnostic::codes::INVALID_FOR_KEY)
+        );
+        assert!(
+            branch_diag.to_string().contains("duplicate repeat key"),
+            "expected duplicate repeat key diagnostic, got: {branch_diag}"
+        );
+
+        // Nested <for key="{{child.id}}"> inside outer <for key="{{item.id}}"> (including under <if>) remains valid.
         let mut ok_parser = HtmlParser::new();
         ok_parser
             .parse(
                 "index.html",
-                r#"<for each="item in items" key="{{item.id}}"><for each="child in item.children" key="{{child.id}}"><span>{{child.name}}</span></for></for>"#,
+                r#"<for each="item in items" key="{{item.id}}"><if condition="item.children"><for each="child in item.children" key="{{child.id}}"><span>{{child.name}}</span></for></if></for>"#,
             )
             .expect("distinct direct keys on nested <for> elements should parse cleanly");
     }

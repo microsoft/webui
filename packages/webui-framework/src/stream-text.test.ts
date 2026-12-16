@@ -328,6 +328,18 @@ describe('createStreamText', () => {
     stream.dispose();
     assert.equal(result, 'body [done]');
     assert.equal(text.data, 'body [done]');
+
+    // If onFlush calls dispose() or attach(null), finalize() still returns the committed text.
+    const selfDisposing = createStreamText({
+      onFlush: () => {
+        selfDisposing.dispose();
+      },
+    });
+    const text2 = new MockText('prefix:');
+    selfDisposing.attach(text2 as unknown as Text);
+    selfDisposing.append(' tail');
+    assert.equal(selfDisposing.finalize(), 'prefix: tail');
+    assert.equal(selfDisposing.node, null);
   });
 
   test('non-cancellable rAF and microtask fallback keep scheduled flag instead of queueing duplicate drains', async () => {
