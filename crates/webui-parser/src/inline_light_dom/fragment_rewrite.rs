@@ -451,6 +451,16 @@ impl<'a> FragCtx<'a> {
                 if is_opaque_raw_text_tag(el.name()) {
                     self.flush_styles_up_to(inner.end.saturating_sub(1));
                     let raw_inner = &self.input.body_html[inner];
+                    if HtmlParser::contains_handlebars(raw_inner) {
+                        return Err(fragment_call_error(
+                            self.input.caller_tag,
+                            self.input.callee_tag,
+                            format!(
+                                "`{{{{...}}}}` bindings inside `<{}>` are not supported in `<template w-inline>` fragments",
+                                el.name()
+                            ),
+                        ));
+                    }
                     self.check_budget(0, raw_inner.len())?;
                     self.output.push_str(raw_inner);
                 } else if is_text_interpolated_raw_tag(el.name()) {

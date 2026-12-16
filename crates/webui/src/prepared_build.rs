@@ -348,6 +348,7 @@ impl PreparedBuild {
         if !colliding_leaves.is_empty() {
             colliding_leaves.sort_unstable();
             let prev_runtime_features = self.runtime_features;
+            let prev_capabilities = self.raw.required_capabilities.clone();
             let late_owned: Vec<String> = loaded.snapshot.components.keys().cloned().collect();
             let retained = self.raw.retained_sources.take().ok_or_else(|| {
                 WebUIError::InvalidBuildOptions(
@@ -368,6 +369,13 @@ impl PreparedBuild {
                 return Err(WebUIError::InvalidBuildOptions(format!(
                     "late projection manifest dematerialized inlined Light DOM component(s) ({}) that require additional runtime feature bits (0x{widened:x}) absent from `prepared.runtime_defines()` (0x{prev_runtime_features:x}); declare those components in `component_modules`, pass the projection manifest before bundling, or set `keep_client_templates: true`",
                     colliding_leaves.join(", ")
+                )));
+            }
+            if capabilities_widened(&prev_capabilities, &self.raw.required_capabilities) {
+                return Err(WebUIError::InvalidBuildOptions(format!(
+                    "late projection manifest dematerialized inlined Light DOM component(s) ({}) that require additional runtime capabilities ({:?}) absent from `prepared.required_capabilities()` ({prev_capabilities:?}); declare those components in `component_modules`, pass the projection manifest before bundling, or set `keep_client_templates: true`",
+                    colliding_leaves.join(", "),
+                    self.raw.required_capabilities,
                 )));
             }
             self.raw.preloaded_projection = Some(loaded);
@@ -401,6 +409,32 @@ impl PreparedBuild {
         }
         Ok(())
     }
+}
+
+fn capabilities_widened(prev: &RequiredCapabilities, next: &RequiredCapabilities) -> bool {
+    let RequiredCapabilities {
+        styles: next_styles,
+        static_hosts: next_static_hosts,
+        streaming: next_streaming,
+        streaming_spans: next_streaming_spans,
+        streaming_styles: next_streaming_styles,
+        streaming_static_hosts: next_streaming_static_hosts,
+    } = next;
+    let styles_widened = match (prev.styles, *next_styles) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(p), Some(n)) => {
+            p != n
+                && !(p == crate::RequiredStyleCapability::Link
+                    && n == crate::RequiredStyleCapability::LightLink)
+        }
+    };
+    styles_widened
+        || (*next_static_hosts && !prev.static_hosts)
+        || (*next_streaming && !prev.streaming)
+        || (*next_streaming_spans && !prev.streaming_spans)
+        || (*next_streaming_styles && !prev.streaming_styles)
+        || (*next_streaming_static_hosts && !prev.streaming_static_hosts)
 }
 
 fn apply_projection(
@@ -667,5 +701,29 @@ mod tests {
             .unwrap_err()
             .chain_message();
         assert!(err.contains(projection::codes::STALE_INPUT), "{err}");
+    }
+
+    #[test]
+    fn capabilities_widened_detects_new_static_hosts_and_style_upgrades() {
+        let base = RequiredCapabilities::default();
+        assert!(!capabilities_widened(&base, &base));
+
+        let with_static = RequiredCapabilities {
+            static_hosts: true,
+            ..base.clone()
+        };
+        assert!(capabilities_widened(&base, &with_static));
+        assert!(!capabilities_widened(&with_static, &base));
+
+        let link = RequiredCapabilities {
+            styles: Some(crate::RequiredStyleCapability::Link),
+            ..base.clone()
+        };
+        let light_link = RequiredCapabilities {
+            styles: Some(crate::RequiredStyleCapability::LightLink),
+            ..base
+        };
+        assert!(!capabilities_widened(&link, &light_link));
+        assert!(capabilities_widened(&light_link, &link));
     }
 }

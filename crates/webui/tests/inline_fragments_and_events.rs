@@ -1959,4 +1959,18 @@ fn round4_regressions_mixed_braces_inline_style_missing_preds_events_and_split_d
         !strip_webui_data(&ws_html).contains("FALLBACK"),
         "{ws_html}"
     );
+
+    // 16. `{{...}}` inside opaque `<style>` in `<template w-inline>` is rejected so caller state cannot leak!
+    let opaque_binding_app = create_app(&[
+        ("index.html", "<ob-host></ob-host>"),
+        ("ob-host.html", r#"<ob-frag tone="red"></ob-frag>"#),
+        (
+            "ob-frag.html",
+            "<template w-inline><div><style>.x { color: {{tone}}; }</style><span>x</span></div></template>",
+        ),
+    ]);
+    assert_template_code(
+        build(light_options(opaque_binding_app.path())),
+        webui_parser::codes::INVALID_INLINE_FRAGMENT,
+    );
 }
