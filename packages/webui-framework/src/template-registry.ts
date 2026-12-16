@@ -362,7 +362,7 @@ function buildMismatch(): never {
   fail(
     typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
       ? 'Resources use different builds. Reload the document.'
-      : 'Mismatch.',
+      : 'Invalid.',
   );
 }
 
@@ -461,6 +461,7 @@ export function retainSSRState(
     _sl?: number;
     _rb?: () => void;
     _sc?: () => void;
+    _ib?: number;
   } | undefined);
   if (!bag || (bag.state === undefined && !loading)) return noopRelease;
   const leases = activeLeases ??= new Set();
@@ -473,7 +474,7 @@ export function retainSSRState(
       delete bag._sl;
       delete bag._sc;
       if (bag._rb) bag._rb();
-      else if (timedOut === noopRelease && !templateRuntimeReady && bag.chain === undefined && !bag.templateHostExclusions) {
+      else if (timedOut === noopRelease && !templateRuntimeReady && bag.chain === undefined && !bag.templateHostExclusions && !bag._ib) {
         delete bag.state;
       }
     }

@@ -443,7 +443,7 @@ test('late first interaction after early getSSRState() and 15s lease timeout ret
       writable: true,
     });
 
-    const { getSSRState, releaseNonRoutedSSRBootstrapState } = await import('./template-registry.js');
+    const { getSSRState, retainSSRState, releaseNonRoutedSSRBootstrapState } = await import('./template-registry.js');
     const root = new FakeElement();
     let hydratedValue: unknown;
     install(root, async () => {
@@ -451,19 +451,25 @@ test('late first interaction after early getSSRState() and 15s lease timeout ret
       releaseNonRoutedSSRBootstrapState();
     });
 
-    // Early read parses and removes #webui-data before any interaction.
+    // Early read + concurrent retainSSRState() lease before any interaction.
     assert.equal(getSSRState('greeting'), 'from-ssr');
     assert.equal(dataElRemoved, true);
+    retainSSRState(undefined, 20_000);
 
-    // First interaction occurs more than 15s later: timeout releases the lease without wiping unconsumed SSR state.
+    // Interaction lease expires at 15s, then retainSSRState() expires at 20s as the last `_sl` holder:
+    // the armed interaction boundary must still prevent timed-out deletion of unconsumed SSR state.
     t.mock.timers.tick(15_000);
-    assert.equal(bag._sl, undefined, 'lease count cleared on timeout');
-    assert.deepEqual(bag.state, { greeting: 'from-ssr' }, 'unconsumed SSR state must survive until boundary hydrates');
+    assert.equal(bag._sl, 1);
+    assert.deepEqual(bag.state, { greeting: 'from-ssr' });
+    t.mock.timers.tick(5_000);
+    assert.equal(bag._sl, undefined, 'lease count cleared after both leases expire');
+    assert.deepEqual(bag.state, { greeting: 'from-ssr' }, 'unconsumed SSR state must survive until armed interaction boundary hydrates');
 
     root.click();
     await settle();
     assert.equal(hydratedValue, 'from-ssr', 'late interaction mount must still see SSR state');
     assert.equal(bag.state, undefined, 'SSR state is released once hydration completes');
+    assert.equal(bag._ib, undefined, 'interaction boundary count cleared after load');
   } finally {
     t.mock.timers.reset();
     if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);

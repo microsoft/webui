@@ -2418,8 +2418,10 @@ function takePreUpgrade(host: TemplateElement, mode?: 1 | 2): Record<string, unk
     const d = Object.getOwnPropertyDescriptor(rec, k);
     const data = d && 'value' in d;
     if (data && !connected) pu[k] = d.value;
-    if (mode === 2) definePreUpgrade(host, pu, k, 2);
-    else if (!mode) delete rec[k];
+    if (mode === 2) {
+      if (d) definePreUpgrade(host, pu, k, 2);
+      else rec[k] = pu[k];
+    } else if (!mode) delete rec[k];
     else if (data) definePreUpgrade(host, pu, k);
   }
   return pu;

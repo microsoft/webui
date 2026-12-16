@@ -153,7 +153,7 @@ export function installInteractionHydration(
   };
 
   const bag = typeof window < 'u'
-    ? (window.__webui ??= {}) as { _sl?: number; _rb?: () => void }
+    ? (window.__webui ??= {}) as { _sl?: number; _rb?: () => void; _ib?: number }
     : undefined;
   let leaseHeld = false;
   let leaseTimer: ReturnType<typeof setTimeout> | undefined;
@@ -172,6 +172,7 @@ export function installInteractionHydration(
   if (bag) {
     leaseHeld = true;
     bag._sl = (bag._sl ?? 0) + 1;
+    bag._ib = (bag._ib ?? 0) + 1;
     leaseTimer = setTimeout(releaseLease, 15_000);
     (leaseTimer as { unref?: () => void }).unref?.();
   }
@@ -193,6 +194,7 @@ export function installInteractionHydration(
     root.removeEventListener('click', replay, true);
     installedBoundaries.delete(root);
     disposal.callback = undefined;
+    if (bag && bag._ib && !--bag._ib) delete bag._ib;
     releaseLease();
   };
 
