@@ -159,7 +159,7 @@ function invalidState(element: Element, reason: string): DOMException {
   return new DOMException(
     typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
       ? `[WebUI] Cannot complete rendering for <${element.localName}>: ${reason}. Wait for component readiness before requesting render completion.`
-      : `[WebUI] Cannot complete rendering for <${element.localName}>: ${reason}.`,
+      : `[WebUI] <${element.localName}>: ${reason}.`,
     'InvalidStateError',
   );
 }

@@ -8,6 +8,50 @@ import { getSSRState, getTemplate, registerTemplateData } from './template.js';
 
 // Runs in its own process so `loadWebUIDataBlock`'s one-shot latch starts clean.
 describe('SSR data block lossless merge', () => {
+  test('rejects incompatible overlapping templates without buildId before mutating window.__webui', () => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    const previousDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    let removed = 0;
+
+    try {
+      const preloaded = { v: 8, h: '<div>Stale</div>', p: ['oldPath'] };
+      Object.defineProperty(globalThis, 'window', {
+        value: { __webui: { templates: { 'conflict-card': preloaded } } },
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(globalThis, 'document', {
+        value: {
+          readyState: 'complete',
+          getElementById(id: string) {
+            if (id !== 'webui-data') return null;
+            return {
+              textContent: JSON.stringify({
+                state: { title: 'Mismatch' },
+                templates: {
+                  'conflict-card': { v: 8, h: '', se: 1, p: ['newPath'] },
+                },
+              }),
+              remove() { removed++; },
+            };
+          },
+        },
+        configurable: true,
+        writable: true,
+      });
+
+      assert.throws(() => getSSRState('title'), /Resources use different builds/);
+      assert.equal(removed, 0, 'failed bootstrap merge must not remove #webui-data');
+      assert.equal(window.__webui!.state, undefined, 'failed merge must not mutate state');
+      assert.equal(window.__webui!.templates!['conflict-card'], preloaded);
+    } finally {
+      if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+      else Reflect.deleteProperty(globalThis, 'window');
+      if (previousDocument) Object.defineProperty(globalThis, 'document', previousDocument);
+      else Reflect.deleteProperty(globalThis, 'document');
+    }
+  });
+
   test('merges pre-registered templates, preserves full client HTML over se:1, and ORs inventory bits', () => {
     const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
     const previousDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');

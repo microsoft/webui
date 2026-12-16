@@ -11,6 +11,30 @@ export type RuntimeBootstrap = WebUIRuntimeGlobal & {
 
 let loaded = false;
 
+function sameBootstrapTemplate(
+  a: { se?: 1; h?: unknown; [key: string]: unknown },
+  b: { se?: 1; h?: unknown; [key: string]: unknown },
+): boolean {
+  const el = !!a.se !== !!b.se;
+  if (el) {
+    const e = a.se ? a : b;
+    if (e.se !== 1 || e.h !== '') return false;
+  }
+  const ser = (root: Record<string, unknown>): string => JSON.stringify(root, (_k, v) => {
+    if (typeof v === 'function') return String(v);
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return v;
+    const o: Record<string, unknown> = {};
+    const ks = Object.keys(v).sort();
+    for (let i = 0; i < ks.length; i++) {
+      const key = ks[i];
+      if ((v === root && key === 'ta') || (el && (key === 'h' || key === 'se'))) continue;
+      o[key] = (v as Record<string, unknown>)[key];
+    }
+    return o;
+  });
+  return ser(a) === ser(b);
+}
+
 export function loadRuntimeBootstrap(): void {
   const runtime = window.__webui as RuntimeBootstrap | undefined;
   if (loaded || runtime?.state !== undefined) return;
@@ -24,11 +48,22 @@ export function loadRuntimeBootstrap(): void {
     }
     if (runtime) {
       const { templates: pt, inventory: pi, styleInventory: psi, componentStyles: ps } = runtime;
+      const incoming = parsed.templates;
+      const incomingTags = pt && incoming ? Object.keys(incoming) : undefined;
+      if (incomingTags) {
+        for (let i = 0; i < incomingTags.length; i++) {
+          const t = incomingTags[i];
+          if (Object.hasOwn(pt!, t) && !sameBootstrapTemplate(pt![t], incoming![t])) {
+            throw new Error(`[WebUI] Template <${t}> conflicts with a live compiled template. Reload the document.`);
+          }
+        }
+      }
       Object.assign(runtime, parsed);
       if (pt) {
-        if (parsed.templates) {
-          for (const t of Object.keys(parsed.templates)) {
-            if (!pt[t] || (pt[t].se && !parsed.templates[t].se)) pt[t] = parsed.templates[t];
+        if (incomingTags) {
+          for (let i = 0; i < incomingTags.length; i++) {
+            const t = incomingTags[i];
+            if (!Object.hasOwn(pt, t) || (pt[t].se && !incoming![t].se)) pt[t] = incoming![t];
           }
         }
         runtime.templates = pt;

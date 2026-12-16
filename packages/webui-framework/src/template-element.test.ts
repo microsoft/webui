@@ -4467,3 +4467,110 @@ test('hydration mismatch snapshot captures nested object leaf values synchronous
 
   assert.deepEqual(warnings, [], 'mutating nested object properties after hydration must not trigger a false mismatch');
 });
+
+test('captured undecorated meta.tr own property preserves own-property identity on immediate and deferred SSR and respects detached native field writes', async () => {
+  const { capturePreUpgrade } = await import('./template-element.js');
+  const tag = 'test-own-prop-identity';
+  registerTemplateData({
+    [tag]: {
+      v: TEMPLATE_META_VERSION,
+      h: '<span></span>',
+      l: [2, 1],
+      tx: [[[1, 0], [0]]],
+      dp: { label: [0] },
+      p: ['label'],
+      tr: ['label'],
+    },
+  });
+
+  // 1. Immediate SSR mount: captured own property is restored onto `this.label` (not buried in $ts).
+  const textA = { nodeType: 3, data: 'SSR', nextSibling: null };
+  const spanA = { nodeType: 1, localName: 'span', firstChild: textA, lastChild: textA, childNodes: [textA], nextSibling: null };
+  let seenInHydrated: unknown;
+  class OwnRootEl extends TemplateElement {
+    protected override hydratedCallback(): void {
+      seenInHydrated = (this as unknown as { label?: unknown }).label;
+    }
+  }
+  const hostA = new OwnRootEl();
+  const rawA = hostA as unknown as Record<string, unknown> & {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    matches(sel: string): boolean;
+  };
+  rawA.localName = tag;
+  rawA.tagName = tag.toUpperCase();
+  rawA.isConnected = true;
+  rawA.matches = () => false;
+  rawA.childNodes.push(spanA);
+  rawA.label = 'Pre-Upgrade Own';
+  capturePreUpgrade(hostA, new Set());
+  hostA.connectedCallback();
+  assert.equal(seenInHydrated, 'Pre-Upgrade Own', 'hydratedCallback must read restored own property on `this`');
+  assert.equal(Object.hasOwn(hostA, 'label'), true);
+  assert.equal(textA.data, 'Pre-Upgrade Own');
+
+  // 2. Detached native class-field replacement + post-upgrade detached write preserves newer write on connect!
+  const textB = { nodeType: 3, data: 'SSR', nextSibling: null };
+  const spanB = { nodeType: 1, localName: 'span', firstChild: textB, lastChild: textB, childNodes: [textB], nextSibling: null };
+  const hostB = new OwnRootEl();
+  const rawB = hostB as unknown as Record<string, unknown> & {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    matches(sel: string): boolean;
+  };
+  rawB.localName = tag;
+  rawB.tagName = tag.toUpperCase();
+  rawB.isConnected = false; // Detached upgrade!
+  rawB.matches = () => false;
+  rawB.childNodes.push(spanB);
+  rawB.label = 'Stale Pre-Upgrade';
+  capturePreUpgrade(hostB, new Set());
+  // Native JS class field initializer replaces temporary accessor via [[DefineOwnProperty]].
+  Object.defineProperty(rawB, 'label', { value: 'Class Default', writable: true, enumerable: true, configurable: true });
+  // Post-upgrade detached assignment updates the data property before connection.
+  rawB.label = 'Post-Upgrade Detached';
+  rawB.isConnected = true;
+  hostB.connectedCallback();
+  assert.equal(rawB.label, 'Post-Upgrade Detached');
+  assert.equal(textB.data, 'Post-Upgrade Detached');
+
+  // 3. Client mount: newer pre-upgrade expando wins over older queued live :prop!
+  const clientTag = 'test-client-expando-order';
+  registerTemplateData({ [clientTag]: { v: TEMPLATE_META_VERSION, h: '<p></p>', l: [2, 0], tr: ['label'] } });
+  const fakeDoc = globalThis.document as unknown as {
+    createElement?: () => unknown;
+    createDocumentFragment?: () => unknown;
+    importNode?: () => unknown;
+  };
+  const origCE = fakeDoc.createElement;
+  const origDF = fakeDoc.createDocumentFragment;
+  const origIN = fakeDoc.importNode;
+  const fakeCustom = globalThis.customElements as unknown as { upgrade?: () => void };
+  const origUp = fakeCustom.upgrade;
+  fakeDoc.createElement = () => ({ innerHTML: '', content: { childNodes: [], firstChild: null } });
+  fakeDoc.createDocumentFragment = () => ({ childNodes: [], firstChild: null, appendChild() {} });
+  fakeDoc.importNode = () => ({ childNodes: [], firstChild: null });
+  fakeCustom.upgrade = () => {};
+  try {
+    const hostC = new OwnRootEl();
+    const rawC = hostC as unknown as Record<string, unknown> & {
+      localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+      matches(sel: string): boolean; appendChild(n: unknown): unknown;
+    };
+    rawC.localName = clientTag;
+    rawC.tagName = clientTag.toUpperCase();
+    rawC.isConnected = true;
+    rawC.matches = () => false;
+    rawC.appendChild = (n: unknown) => (rawC.childNodes.push(n), n);
+    // Queue older live :prop FIRST, then write newer expando SECOND.
+    writeComplexProperty(hostC, 'label', 'older-prop', true);
+    rawC.label = 'newer-expando';
+    capturePreUpgrade(hostC, new Set());
+    hostC.connectedCallback();
+    assert.equal(rawC.label, 'newer-expando', 'client mount must apply pre-upgrade expando after older queued :prop');
+  } finally {
+    fakeDoc.createElement = origCE;
+    fakeDoc.createDocumentFragment = origDF;
+    fakeDoc.importNode = origIN;
+    fakeCustom.upgrade = origUp;
+  }
+});

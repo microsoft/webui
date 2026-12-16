@@ -116,27 +116,19 @@ export function getLazyHandle(owner: TemplateInstance, index: number, r: string)
 interface Activation extends RenderTask {
   readonly element: LazyHost;
   i?: Set<TemplateInstance>;
+  l?: () => void;
 }
 
 /** In-flight lazy activations, keyed by the particular active region. */
 const pending = new WeakMap<Element, Map<ActivationKey, Activation>>();
 /** SSR-open fragments whose scripts can upgrade existing descendants. */
 const hydrating = new Set<Activation>();
-let hydratingLease: ReturnType<typeof setTimeout> | undefined;
-
-function dropHydratingLease(): void {
-  if (!hydratingLease) return;
-  clearTimeout(hydratingLease);
-  hydratingLease = undefined;
-  const bag = window.__webui as ({ _sl?: number; _rb?: () => void } | undefined);
-  if (bag?._sl && !--bag._sl) {
-    delete bag._sl;
-    bag._rb?.();
-  }
-}
 
 function dropHydrating(entry: Activation): void {
-  if (hydrating.delete(entry) && !hydrating.size) dropHydratingLease();
+  if (hydrating.delete(entry)) {
+    entry.l?.();
+    entry.l = undefined;
+  }
 }
 /** Terminal pack promises, pack errors, and failed activation handles. */
 const terminal = new WeakSet<object>();
@@ -262,7 +254,9 @@ async function install(region: string, url: string, priority: Priority): Promise
   let fresh: Record<string, TemplateMeta> | undefined;
   const freshIds = new Set<string>();
   if (templates) {
-    for (const id in templates) {
+    const ids = Object.keys(templates);
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
       if (
         !stale?.has(id)
         && (registry?.[id] || revive(id) || window.__webuiRetainTemplate?.(id))
@@ -335,12 +329,23 @@ export function hydrated(host: LazyHost, region: string, instance?: TemplateInst
   const active = track(host, region, () => loadScripts(region));
   if (!active) return;
   if (instance) (active.i ??= new Set()).add(instance);
-  if (!hydrating.size && !hydratingLease) {
-    const bag = window.__webui as ({ state?: unknown; _sl?: number } | undefined);
+  if (!active.l) {
+    const bag = window.__webui as ({ state?: unknown; _sl?: number; _rb?: () => void } | undefined);
     if (bag?.state !== undefined) {
       bag._sl = (bag._sl ?? 0) + 1;
-      hydratingLease = setTimeout(dropHydratingLease, 15_000);
-      (hydratingLease as { unref?: () => void }).unref?.();
+      let t: ReturnType<typeof setTimeout> | undefined;
+      const drop = (): void => {
+        if (!t) return;
+        clearTimeout(t);
+        t = undefined;
+        if (bag._sl && !--bag._sl) {
+          delete bag._sl;
+          bag._rb?.();
+        }
+      };
+      t = setTimeout(drop, 15_000);
+      (t as { unref?: () => void }).unref?.();
+      active.l = drop;
     }
   }
   hydrating.add(active);

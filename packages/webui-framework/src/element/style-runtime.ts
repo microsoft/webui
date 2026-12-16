@@ -62,7 +62,7 @@ export function installComponentStyleRuntime(runtime: ComponentStyleRuntime): vo
     fail(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? 'A component style runtime is already installed. Import one shared framework instance.'
-        : 'Style runtime already installed.',
+        : 'Duplicate styles.',
     );
   }
   componentStyleRuntime = runtime;
@@ -117,7 +117,7 @@ export function requireComponentStyleRuntime(
         : '';
       fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>${h}.`);
     }
-    fail(`Missing styles for <${tag}>.`);
+    fail('Missing styles.');
   }
   return componentStyleRuntime;
 }

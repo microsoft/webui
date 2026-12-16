@@ -1149,3 +1149,73 @@ test('SSR-open lazy region lease times out independently of a stalled script loa
     else Reflect.deleteProperty(globalThis, 'customElements');
   }
 });
+
+test('overlapping SSR-open lazy activations each get an independent 15s state lease', async (t) => {
+  const { addScripts } = await import('./lazy-scripts.js');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const prevCE = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
+  Object.defineProperty(globalThis, 'customElements', {
+    configurable: true,
+    writable: true,
+    value: { get: () => undefined },
+  });
+  const firstId = region('independent-lease-a');
+  const secondId = region('independent-lease-b');
+  const tagA = `ind-lease-a-${Date.now()}`;
+  const tagB = `ind-lease-b-${Date.now()}`;
+  const defA = Promise.withResolvers<void>();
+  const defB = Promise.withResolvers<void>();
+  addScripts({ [firstId]: [tagA], [secondId]: [tagB] }, {
+    [tagA]: () => defA.promise,
+    [tagB]: () => defB.promise,
+  });
+
+  let released = 0;
+  const webui = browser.__webui as Record<string, unknown>;
+  const prevState = webui.state;
+  const prevRb = webui._rb;
+  webui.state = { shared: true };
+  webui._rb = () => {
+    released++;
+    delete webui.state;
+  };
+  const makeHost = (name: string) => Object.assign(new EventTarget(), {
+    isConnected: true,
+    localName: name,
+    $toggleCond(): void {},
+  }) as unknown as import('./lazy-runtime.js').LazyHost;
+
+  try {
+    runtime.hydrated(makeHost('ind-a'), firstId);
+    assert.equal(webui._sl, 1);
+
+    // Second region starts 14s later -> gets its own full 15s deadline (t = 29s).
+    t.mock.timers.tick(14_000);
+    runtime.hydrated(makeHost('ind-b'), secondId);
+    assert.equal(webui._sl, 2);
+
+    // At t = 15s, first lease expires, but second lease still holds state!
+    t.mock.timers.tick(1_000);
+    assert.equal(webui._sl, 1);
+    assert.notEqual(webui.state, undefined);
+    assert.equal(released, 0);
+
+    // At t = 29s, second lease expires and releases state cleanly.
+    t.mock.timers.tick(14_000);
+    assert.equal(webui._sl, undefined);
+    assert.equal(webui.state, undefined);
+    assert.equal(released, 1);
+
+    defA.resolve();
+    defB.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  } finally {
+    t.mock.timers.reset();
+    webui.state = prevState;
+    webui._rb = prevRb;
+    delete webui._sl;
+    if (prevCE) Object.defineProperty(globalThis, 'customElements', prevCE);
+    else Reflect.deleteProperty(globalThis, 'customElements');
+  }
+});

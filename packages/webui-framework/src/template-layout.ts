@@ -48,6 +48,6 @@ function invalidLayout(): never {
   fail(
     typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
       ? 'Invalid compiled SSR layout. Rebuild templates with a compatible WebUI compiler.'
-      : 'Invalid layout.',
+      : 'Invalid.',
   );
 }

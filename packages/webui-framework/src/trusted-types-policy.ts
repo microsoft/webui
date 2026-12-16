@@ -56,8 +56,8 @@ function getDocumentPolicy(view: BrowserWindow | null): BrowserPolicy | undefine
   } catch (cause) {
     throw new Error(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-        ? '[WebUI] Could not create Trusted Types policy. Allow "webui" in CSP and share one framework module.'
-        : '[WebUI] Trusted Types.',
+        ? '[WebUI] Could not create Trusted Types policy "webui". Allow "webui" in CSP and share one framework module.'
+        : '[WebUI] Cannot create Trusted Types policy "webui" (allow in CSP / share one module).',
       { cause },
     );
   }
@@ -92,7 +92,7 @@ function getTemplatePolicy(meta: TemplateBlockMeta): BrowserPolicy | undefined {
     throw new Error(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? '[WebUI] Unregistered or modified template. Register immutable compiler output.'
-        : '[WebUI] Trusted Types.',
+        : '[WebUI] Invalid.',
     );
   }
   return policy;

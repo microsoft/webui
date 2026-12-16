@@ -15,7 +15,7 @@
  * templates with no DOM, reactive, or CSS work use a minimal HTMLElement host.
  */
 
-import { TemplateElement } from './template-element.js';
+import { capturePreUpgrade, TemplateElement } from './template-element.js';
 import { invokeRenderCallback } from './render-completion-contract.js';
 import { FLUSH_UPDATES } from './render-scheduler.js';
 import {
@@ -64,7 +64,7 @@ function resolveEventArg(owner: TemplateElement, arg: CompiledEventArg, event: E
   switch (arg[0]) {
     case 'e': return event;
     case 'p': return owner.$resolveValue(arg[1], scope);
-    case 's': return arg[1];
+    case 's':
     case 'n': return arg[1];
     case 'b': return !!arg[1];
     case 'z': return null;
@@ -124,21 +124,7 @@ export class WebUIElement extends TemplateElement {
 
   constructor() {
     super();
-    const names = getObservableNames(this.constructor as Function);
-    const rec = this as Record<string, unknown>;
-    let tr: readonly string[] | undefined;
-    for (const name of Object.getOwnPropertyNames(this)) {
-      const isObs = names.has(name);
-      if (!isObs && !(tr ??= this.$cm()?.tr)?.includes(name)) continue;
-      const pu = (this.$pu ??= Object.create(null) as Record<string, unknown>);
-      pu[name] = rec[name];
-      if (isObs) delete rec[name];
-      else Object.defineProperty(this, name, {
-        configurable: true,
-        get: () => pu[name],
-        set: (v: unknown) => { if (this.matches(':defined')) pu[name] = v; },
-      });
-    }
+    capturePreUpgrade(this, getObservableNames(this.constructor as Function));
   }
 
   override $destroy(): void {
@@ -200,11 +186,7 @@ export class WebUIElement extends TemplateElement {
 
   protected override $dd(): void {
     // A streamed host cannot hydrate until its boundary-local state arrives.
-    if (
-      (typeof __WEBUI_FEATURES__ !== 'undefined' && !(__WEBUI_FEATURES__ & 8)) ||
-      !isStreamingHydrationMode() ||
-      !this.hasAttribute(STREAMED_HOST_ATTR)
-    ) {
+    if (!isStreamedHost(this)) {
       this.$primeSSRStateForDeferral();
       const mode = this.$lm;
       if (mode !== undefined) observeLazyHydration(this, mode);
@@ -232,12 +214,7 @@ export class WebUIElement extends TemplateElement {
     }
     const mode = this.$lm ??
       resolveLazyHydrationMode(this, this.$cm());
-    if (
-      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) &&
-      isStreamingHydrationMode() &&
-      this.hasAttribute(STREAMED_HOST_ATTR) &&
-      mode !== undefined
-    ) {
+    if (mode !== undefined && isStreamedHost(this)) {
       this.$lm = mode;
       observeStreamedLazyHydration(this, state, mode);
       return;
@@ -307,6 +284,12 @@ export class WebUIElement extends TemplateElement {
   }
 }
 
+function isStreamedHost(host: Element): boolean {
+  return !!((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) &&
+    isStreamingHydrationMode() &&
+    host.hasAttribute(STREAMED_HOST_ATTR));
+}
+
 const interactiveFinalizer = WebUIElement.prototype['$finalize'];
 
 function flushAuthoredChanges(host: WebUIElement): void {
@@ -339,10 +322,7 @@ function invokePropertyChange(host: WebUIElement, name: string, oldValue: unknow
 }
 
 function releasePropertyChanges(host: WebUIElement): void {
-  const phase = host['$ap'];
-  if (phase !== undefined && host['$pc']?.size === 0 && !(phase & AUTHORED_FLUSHING)) {
-    host['$pc'] = undefined;
-  }
+  if (!host['$pc']?.size && !((host['$ap'] ?? 0) & AUTHORED_FLUSHING)) host['$pc'] = undefined;
 }
 
 function resolveLazyHydrationMode(
@@ -351,14 +331,10 @@ function resolveLazyHydrationMode(
 ): LazyHydrationMode | undefined {
   const policy = meta?.wp;
   if (
-    policy !== LAZY_HYDRATION_VIEWPORT
-    && policy !== LAZY_HYDRATION_CONTENT_VISIBILITY
+    (policy !== LAZY_HYDRATION_VIEWPORT && policy !== LAZY_HYDRATION_CONTENT_VISIBILITY) ||
+    (policy === LAZY_HYDRATION_CONTENT_VISIBILITY && host.getAttribute(RENDER_ATTR) === HYDRATE_EAGER) ||
+    host.getAttribute(HYDRATE_ATTR) === HYDRATE_EAGER
   ) return undefined;
-  if (
-    policy === LAZY_HYDRATION_CONTENT_VISIBILITY &&
-    host.getAttribute(RENDER_ATTR) === HYDRATE_EAGER
-  ) return undefined;
-  if (host.getAttribute(HYDRATE_ATTR) === HYDRATE_EAGER) return undefined;
   if (!isLazyHydrationCoordinatorInstalled()) {
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
       warnMissingLazyHydrationEntry(host.tagName, policy);
@@ -383,30 +359,25 @@ function wireEvents(
   if (!capacity) return;
   const listeners = capacity > 1 ? new Array<TemplateEventListener>(capacity) : undefined;
   let count = 0;
+  const push = (listener?: BoundTemplateEvent): void => {
+    if (!listener) return;
+    if (listeners) listeners[count++] = listener;
+    else instance.listeners = listener;
+  };
   if (groups) {
     for (let i = 0; i < groups.length; i++) {
       const [eventName, bindings] = groups[i];
       for (let j = 0; j < bindings.length; j++) {
         const [handlerName, args, target] = bindings[j];
         const el = elements[target];
-        if (el && el.nodeType === 1) {
-          const listener = addEvent(host, el, eventName, handlerName, args, instance.scope);
-          if (listener) {
-            if (listeners) listeners[count++] = listener;
-            else instance.listeners = listener;
-          }
-        }
+        if (el?.nodeType === 1) push(addEvent(host, el, eventName, handlerName, args, instance.scope));
       }
     }
   }
   // Only composed inner events reach these host listeners.
   if (rootEvents) {
     for (let i = 0; i < rootEvents.length; i++) {
-      const listener = addEvent(host, host, rootEvents[i][0], rootEvents[i][1], rootEvents[i][2]);
-      if (listener) {
-        if (listeners) listeners[count++] = listener;
-        else instance.listeners = listener;
-      }
+      push(addEvent(host, host, rootEvents[i][0], rootEvents[i][1], rootEvents[i][2]));
     }
   }
   if (listeners && count) {
@@ -439,17 +410,17 @@ function wireRefs(
   meta: TemplateBlockMeta,
   elements: readonly (Node | undefined)[],
 ): void {
-  const refs = meta.rf;
-  if (!refs) return;
+  const refs = meta.rf!;
   // Component roots retain their DOM; only removable views release refs.
   const removable = !(meta as TemplateMeta).v || !!meta.f;
   let tracked: (string | Node)[] | undefined;
   for (let i = 0; i < refs.length; i++) {
     const [name, target] = refs[i];
     const node = elements[target];
-    if (!node || node.nodeType !== 1) continue;
-    owner[name] = node;
-    if (removable) (tracked ??= []).push(name, node);
+    if (node?.nodeType === 1) {
+      owner[name] = node;
+      if (removable) (tracked ??= []).push(name, node);
+    }
   }
   if (tracked) instance.refs = tracked;
 }

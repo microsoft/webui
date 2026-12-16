@@ -524,4 +524,27 @@ describe('template registry helpers', () => {
       }
     }
   });
+
+  test('retainSSRState falls back to the 15s safety cap for 0, negative, NaN, and Infinity timeouts', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    try {
+      for (const badTimeout of [0, -100, Number.NaN, Number.POSITIVE_INFINITY]) {
+        Object.defineProperty(globalThis, 'window', {
+          value: { __webui: { state: { badTimeout } } },
+          configurable: true,
+          writable: true,
+        });
+        retainSSRState(undefined, badTimeout);
+        releaseNonRoutedSSRBootstrapState();
+        assert.notEqual(getSSRState(), undefined, `lease should stay open before timeout (${String(badTimeout)})`);
+        t.mock.timers.tick(15_000);
+        assert.equal(getSSRState(), undefined, `invalid timeout ${String(badTimeout)} must fall back to 15s cap`);
+      }
+    } finally {
+      t.mock.timers.reset();
+      if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+      else Reflect.deleteProperty(globalThis, 'window');
+    }
+  });
 });

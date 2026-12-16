@@ -165,19 +165,12 @@ function reflectPropertyToAttribute(
 ): void {
   const element = instance as unknown as HTMLElement;
   const attrName = definition.a;
-  let attrValue: string | null;
-
-  if (definition.b) {
-    const shouldHaveAttribute = Boolean(value);
-    if (element.hasAttribute(attrName) === shouldHaveAttribute) return;
-    attrValue = shouldHaveAttribute ? '' : null;
-  } else if (value == null) {
-    if (!element.hasAttribute(attrName)) return;
-    attrValue = null;
-  } else {
-    attrValue = typeof value === 'string' ? value : String(value);
-    if (element.getAttribute(attrName) === attrValue) return;
-  }
+  const attrValue = definition.b
+    ? (value ? '' : null)
+    : value == null ? null : String(value);
+  if (definition.b
+    ? element.hasAttribute(attrName) === !!value
+    : attrValue === null ? !element.hasAttribute(attrName) : element.getAttribute(attrName) === attrValue) return;
   instance[reflectingAttribute] = attrName;
   try {
     if (attrValue === null) element.removeAttribute(attrName);

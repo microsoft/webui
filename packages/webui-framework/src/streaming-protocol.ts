@@ -103,13 +103,25 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
+declare const __WEBUI_DEV__: boolean;
+
 export function parseBoundaryEnvelope(text: string): ParseBoundaryEnvelopeResult {
   try {
     const parsed: unknown = JSON.parse(text);
     return Array.isArray(parsed) && parsed.length === 4
       ? { ok: true, envelope: parsed as unknown as BoundaryEnvelope }
-      : { ok: false, reason: 'boundary envelope must be a 4-element array' };
+      : {
+          ok: false,
+          reason: typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+            ? 'boundary envelope must be a 4-element array'
+            : 'invalid envelope',
+        };
   } catch {
-    return { ok: false, reason: 'boundary payload is not valid JSON' };
+    return {
+      ok: false,
+      reason: typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? 'boundary payload is not valid JSON'
+        : 'invalid JSON',
+    };
   }
 }

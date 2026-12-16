@@ -17,7 +17,7 @@ function invalidRoots(): Error {
   return new Error(
     typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
       ? '[WebUI] Invalid compiled attribute roots. Rebuild matching artifacts.'
-      : '[WebUI] Invalid roots.',
+      : '[WebUI] Invalid.',
   );
 }
 

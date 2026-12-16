@@ -54,6 +54,7 @@ import {
   templateRuntimeReady,
 } from './template-registry.js';
 import { lazyBlockOwner, findLazyFragment, requireLazyFragment } from './lazy-contract.js';
+import { fail } from './fail.js';
 import { templateCacheHooks } from './template-cache-contract.js';
 import { cloneTemplateContent, createTemplateContainer } from './template-content.js';
 import { getTemplateSSRLayout } from './template-layout.js';
@@ -204,10 +205,6 @@ interface PendingSlot {
   e?: Comment;
 }
 
-function comparePendingSlots(left: PendingSlot, right: PendingSlot): number {
-  return left.o - right.o;
-}
-
 function pendingSlot(elements: readonly (Node | undefined)[], slot: TemplateSlot): PendingSlot | undefined {
   const [index, before, order = 0] = slot;
   const parent = elements[index];
@@ -223,7 +220,7 @@ function insertPendingSlots(
   for (let i = 0; i < count; i++) {
     if (slots[i].o > 0) {
       slots.length = count;
-      slots.sort(comparePendingSlots);
+      slots.sort((left, right) => left.o - right.o);
       break;
     }
   }
@@ -418,7 +415,6 @@ function queuePendingParentState(
   if (!pending) pendingParentStateByElement.set(element, pending = {});
   if (replayAfterHydration) {
     if (Object.hasOwn(element, name)) delete (element as unknown as Record<string, unknown>)[name];
-    (pending.d ??= Object.create(null) as Record<string, unknown>)[name] = value;
     // SSR seeding supplies values for DOM that has already rendered.
     blockRenderWork(
       element,
@@ -426,9 +422,8 @@ function queuePendingParentState(
         ? 'the component definition has not loaded'
         : 'blocked',
     );
-  } else {
-    (pending.s ??= Object.create(null) as Record<string, unknown>)[name] = value;
   }
+  (pending[replayAfterHydration ? 'd' : 's'] ??= Object.create(null) as Record<string, unknown>)[name] = value;
 }
 
 /** Internal seam for compiler-owned hosts defined after a parent state write. */
@@ -569,7 +564,7 @@ export class TemplateElement extends HTMLElement {
   declare private $mp: number | undefined;
   declare private $deferredSSR: boolean;
   declare private $ad: boolean | undefined;
-  declare private $ssr: boolean | undefined;
+  declare private $sr: boolean | undefined;
   /** Opt-in class-level form-preservation marker (set on `WebUIFormElement`). */
   protected declare readonly $fc: 1 | undefined;
   /** True once a repeat produced an SSR item scope whose collection state is
@@ -595,6 +590,7 @@ export class TemplateElement extends HTMLElement {
    *  from replacing them and requests one synchronous replay after wiring. */
   declare private $dr: Set<string> | undefined;
   declare $pu: Record<string, unknown> | undefined;
+  declare $pk: boolean | undefined;
   /** Keep unavailable template-only roots from being replaced by empty values
    *  after a deferred SSR activation. */
   declare private $gu: boolean | undefined;
@@ -628,7 +624,7 @@ export class TemplateElement extends HTMLElement {
    * mount to avoid double-fetching immediately after SSR hydration.
    */
   get $hydratedFromSSR(): boolean {
-    return this.$ssr || this.$deferredSSR;
+    return this.$sr || this.$deferredSSR;
   }
 
   /** Internal single-key state hook used by compiled parent-to-child bindings. */
@@ -701,7 +697,7 @@ export class TemplateElement extends HTMLElement {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
       detachDeferredAncestor(this, true);
       drainDeferredDescendants(this);
-      if (!this.$mp) this.$ssr = false;
+      if (!this.$mp) this.$sr = false;
       this.$deferredSSR = this.$ad = this.$ready = false;
       if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) this.$pw = undefined;
       this.$dw = this.$dr = undefined;
@@ -752,7 +748,7 @@ export class TemplateElement extends HTMLElement {
       isStreamingHydrationMode() &&
       this.hasAttribute(STREAMED_HOST_ATTR)
     ) {
-      stashPreUpgrade(this);
+      takePreUpgrade(this, true);
       this.$deferredSSR = this.$ready = true;
       if (resumeStreamingRoot?.(this)) return;
       this.$dd();
@@ -762,11 +758,11 @@ export class TemplateElement extends HTMLElement {
     const meta = templateMeta(this);
     if (!meta) {
       blockRenderWork(this, MISSING_TEMPLATE);
-      console.warn(
-        typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-          ? `[WebUI] Template metadata for <${this.localName}> not found. Ensure the component is included in the SSR output or registered via __webui.templates.`
-          : `[WebUI] Missing <${this.localName}>.`,
-      );
+      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+        console.warn(
+          `[WebUI] Template metadata for <${this.localName}> not found. Ensure the component is included in the SSR output or registered via __webui.templates.`,
+        );
+      }
       return;
     }
     this.$meta = meta;
@@ -834,6 +830,7 @@ export class TemplateElement extends HTMLElement {
     const hasStyleGuard = styleGuarded.delete(this);
     destroyRenderWork(this);
     pendingParentStateByElement.delete(this);
+    this.$pu = this.$pk = undefined;
     const shadowRoot = this.shadowRoot;
     if (
       (shadowRoot || hasStyleGuard) &&
@@ -845,7 +842,7 @@ export class TemplateElement extends HTMLElement {
     if (!this.$root) {
       detachDeferredAncestor(this, true);
       drainDeferredDescendants(this);
-      if (this.$deferredSSR) this.$ssr = true;
+      if (this.$deferredSSR) this.$sr = true;
       this.$deferredSSR = false;
       this.$dr = undefined;
       return;
@@ -935,6 +932,7 @@ export class TemplateElement extends HTMLElement {
   /** True when deferred live writes are waiting to replay on activation. */
   protected $hw(): boolean {
     return this.$dr !== undefined ||
+      this.$pu !== undefined ||
       pendingParentStateByElement.get(this)?.d !== undefined;
   }
 
@@ -1051,10 +1049,10 @@ export class TemplateElement extends HTMLElement {
    * properties. Newer writes made while deferred take precedence over both.
    * Neither source schedules updates before bindings are wired.
    */
-  private $ai(state: Record<string, unknown> | undefined, fromParent = false, force = false): void {
+  private $ai(state: Record<string, unknown> | undefined, fromParent = false): void {
     if (!state || typeof state !== 'object') return;
     const observableNames = this.$observableNames();
-    const deferredWrites = force ? undefined : this.$dr;
+    const deferredWrites = this.$dr;
     const keys = Object.keys(state);
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i];
@@ -1730,10 +1728,10 @@ export class TemplateElement extends HTMLElement {
         : requireLazyFragment(blockIndex, this.localName);
       if (!bm) {
         if (typeof blockIndex === 'number' && blockIndex < 0) {
-          throw new Error(
+          fail(
             typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-              ? '[WebUI] Missing lazy block. Reload matching resources.'
-              : '[WebUI] Missing lazy block.',
+              ? 'Missing lazy block. Reload matching resources.'
+              : 'Missing.',
           );
         }
         return null;
@@ -1968,21 +1966,16 @@ function usesTemplateState(host: TemplateElement, key: string): boolean {
   return !!meta && templateHasRoot(meta, key) && !hasAuthoredMember(host, key);
 }
 
-function setStateKey(host: TemplateElement, key: string, value: unknown): boolean {
-  if (host['$observableNames']().has(key)) {
-    const rec = host as unknown as Record<string, unknown>;
-    if (key in host) rec[key] = value;
-    else {
-      rec[`_${key}`] = value;
-      host[REQUEST_UPDATE](key);
-    }
+function setStateKey(host: TemplateElement, key: string, value: unknown, own?: boolean): boolean {
+  const rec = host as unknown as Record<string, unknown>;
+  const isObs = host['$observableNames']().has(key);
+  if (isObs && key in host) return (rec[key] = value, true);
+  if (isObs || own) {
+    rec[isObs ? `_${key}` : key] = value;
+    host[REQUEST_UPDATE](key);
     return true;
   }
-  if (usesTemplateState(host, key)) {
-    host['$st'](key, value);
-    return true;
-  }
-  return false;
+  return usesTemplateState(host, key) && (host['$st'](key, value), true);
 }
 
 function wireAttrs(
@@ -2015,11 +2008,19 @@ function wireAttrs(
 
 let mismatchModule: typeof import('./hydration-mismatch.js') | undefined;
 
-function freezeMismatchLeaf(v: unknown): unknown {
+function freezeMismatchLeaf(v: unknown, asText?: boolean): unknown {
   if (v == null || typeof v !== 'object') return v;
-  if (Array.isArray(v)) return new Array(v.length);
-  for (const k in v) if (Object.hasOwn(v, k)) return { _: 1 };
-  return {};
+  let snap: object;
+  if (Array.isArray(v)) snap = new Array(v.length);
+  else {
+    snap = {};
+    for (const k in v) if (Object.hasOwn(v, k)) { (snap as { _?: 1 })._ = 1; break; }
+  }
+  if (asText) {
+    const text = String(v);
+    Object.defineProperty(snap, 'toString', { value: () => text });
+  }
+  return snap;
 }
 
 function snapshotHydrationMismatch(
@@ -2122,7 +2123,11 @@ function snapshotHydrationMismatch(
           hasAttribute: (n: string) => n === attrName && has,
           getAttribute: (n: string) => (n === attrName ? val : null),
         };
-        if (attrName in el) snapEl[attrName] = typeof el[attrName] === 'object' ? undefined : el[attrName];
+        if (
+          kind === 0 &&
+          (attrName === 'value' || attrName === 'checked' || attrName === 'selected') &&
+          attrName in el
+        ) snapEl[attrName] = undefined;
         targets[txLen + ai] = snapEl as unknown as Node;
         if (kind === ATTR_KIND_BOOLEAN) {
           saveCond(snapScope, operand as CompiledCondition, paths, src.scope);
@@ -2130,8 +2135,7 @@ function snapshotHydrationMismatch(
           saveParts(snapScope, operand as CompiledAttrPart[], paths, src.scope);
         } else if (kind === 0 && paths) {
           const p = paths[operand as PathRef];
-          const v = host.$resolveValue(p, src.scope);
-          saveVal(snapScope, p, v == null ? null : String(v));
+          saveVal(snapScope, p, freezeMismatchLeaf(host.$resolveValue(p, src.scope), true));
         }
       }
     }
@@ -2217,11 +2221,11 @@ function installStyles(
   }
   void styles.install(
     tag,
-    root?.nodeType === 11 && 'host' in root ? root as ShadowRoot : styleTargetFor(host),
+    root?.nodeType === 11 ? root as ShadowRoot : styleTargetFor(host),
     host,
     freshShadow,
     meta,
-  )?.catch((error) => { console.error(error); });
+  )?.catch(console.error);
 }
 
 function deliverHydration(this: TemplateElement): void {
@@ -2231,6 +2235,11 @@ function deliverHydration(this: TemplateElement): void {
     this['$mp'] = HYDRATION_NOTIFIED;
     this['hydratedCallback']();
   }
+}
+
+function throwHydrationErrors(errors: unknown[], devMessage?: string): never {
+  if (errors.length === 1) throw errors[0];
+  throw new AggregateError(errors, devMessage ?? '');
 }
 
 function finishHydration(host: TemplateElement): void {
@@ -2248,11 +2257,11 @@ function finishHydration(host: TemplateElement): void {
     releaseDeferredDescendants(host);
   } catch (releaseError) {
     if (callbackFailed) {
-      throw new AggregateError(
+      throwHydrationErrors(
         [callbackError, releaseError],
         typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
           ? 'component callback and deferred descendant hydration failed'
-          : 'hydration failed',
+          : undefined,
       );
     }
     throw releaseError;
@@ -2286,27 +2295,62 @@ function activateDeferredSSRWithState(
   }
 }
 
-function takePreUpgrade(host: TemplateElement): Record<string, unknown> | undefined {
-  const pu = host.$pu;
-  if (!pu) return undefined;
-  host.$pu = undefined;
-  const rec = host as unknown as Record<string, unknown>;
-  for (const k in pu) delete rec[k];
-  return pu;
+function installPreUpgradeAccessor(
+  host: Element,
+  pu: Record<string, unknown>,
+  k: string,
+  guard?: boolean,
+): void {
+  Object.defineProperty(host, k, {
+    configurable: true,
+    get: () => pu[k],
+    set: (v: unknown) => { if (!guard || host.matches(':defined')) pu[k] = v; },
+  });
 }
 
-function stashPreUpgrade(host: TemplateElement): void {
-  const pu = takePreUpgrade(host);
-  if (pu) for (const k in pu) queuePendingParentState(host, k, pu[k], true);
+/** Capture pre-upgrade own properties matching `@observable` or template roots. */
+export function capturePreUpgrade(
+  host: TemplateElement,
+  observables: ReadonlySet<string>,
+): void {
+  const rec = host as unknown as Record<string, unknown>;
+  let tr: readonly string[] | undefined;
+  for (const name of Object.getOwnPropertyNames(host)) {
+    const isObs = observables.has(name);
+    if (!isObs && !(tr ??= templateMeta(host)?.tr)?.includes(name)) continue;
+    const pu = (host.$pu ??= (host.$pk = host.isConnected, Object.create(null) as Record<string, unknown>));
+    pu[name] = rec[name];
+    if (isObs) delete rec[name];
+    else installPreUpgradeAccessor(host, pu, name, true);
+  }
+}
+
+function takePreUpgrade(host: TemplateElement, defer?: boolean): Record<string, unknown> | undefined {
+  const pu = host.$pu;
+  if (!pu) return undefined;
+  const connected = host.$pk;
+  host.$pk = undefined;
+  if (defer) blockRenderWork(host, DEFERRED_REASON);
+  else host.$pu = undefined;
+  const rec = host as unknown as Record<string, unknown>;
+  for (const k in pu) {
+    const d = Object.getOwnPropertyDescriptor(rec, k);
+    const data = d && 'value' in d;
+    if (data && !connected) pu[k] = d.value;
+    if (!defer) delete rec[k];
+    else if (data) installPreUpgradeAccessor(host, pu, k);
+  }
+  return pu;
 }
 
 function applyLiveMap(
   host: TemplateElement,
   src: Record<string, unknown>,
   skip?: ReadonlySet<string>,
+  own?: boolean,
 ): void {
   for (const k in src) {
-    if (!skip?.has(k) && !setStateKey(host, k, src[k])) {
+    if (!skip?.has(k) && !setStateKey(host, k, src[k], own)) {
       (host as unknown as Record<string, unknown>)[k] = src[k];
     }
   }
@@ -2356,14 +2400,14 @@ function mountTemplate(
     root = renderShadow;
   }
 
-  if ((isSSR || forceSSR) && !reconnecting) host['$ssr'] = true;
+  if ((isSSR || forceSSR) && !reconnecting) host['$sr'] = true;
 
   installStyles(host, meta, freshShadow, root, (isSSR || forceSSR) && !renderShadow);
 
   if (isSSR && !forceSSR && !reconnecting) {
     const ancestor = nearestHydrationBarrier(host);
     if (ancestor || host['$shouldDeferSSRHydration'](meta)) {
-      stashPreUpgrade(host);
+      takePreUpgrade(host, true);
       host['$meta'] = meta;
       host['$deferredSSR'] = host['$ready'] = true;
       if (ancestor) {
@@ -2388,7 +2432,6 @@ function mountTemplate(
   hydrationStart();
   try {
     const preUpgrade = takePreUpgrade(host);
-    if (!isSSR && preUpgrade) applyLiveMap(host, preUpgrade);
     let liveParentDelta: Record<string, unknown> | undefined;
     try {
       if (!reconnecting) {
@@ -2401,6 +2444,7 @@ function mountTemplate(
         host['$dw'] = undefined;
         liveParentDelta = host['$pp'](isSSR);
       }
+      if (!isSSR && preUpgrade) applyLiveMap(host, preUpgrade, undefined, true);
 
       if (isSSR) {
         host['$root'] = host['$hydrate'](root, meta);
@@ -2433,7 +2477,7 @@ function mountTemplate(
       if (isSSR) {
         const deferred = host['$dr'];
         if (liveParentDelta) applyLiveMap(host, liveParentDelta, deferred);
-        if (preUpgrade) applyLiveMap(host, preUpgrade, deferred);
+        if (preUpgrade) applyLiveMap(host, preUpgrade, deferred, true);
       }
       host['$sa']();
       if (isSSR) {
@@ -2522,6 +2566,7 @@ function deferClientTemplate(
   stagingRoot: Element | DocumentFragment,
   instance: TemplateInstance,
 ): boolean {
+  const ok = (): boolean => host['$root'] === instance && host['$hydrated'];
   return componentStyleRuntime!.il!(
     host, meta, host.shadowRoot, stagingRoot, instance.targets,
     [
@@ -2541,12 +2586,9 @@ function deferClientTemplate(
       },
       (error) => { renderWork?.fail(host, error); },
       host['hydratedCallback'] !== TemplateElement.prototype['hydratedCallback'],
+      () => { if (ok()) host.$updateInstance(instance); },
       () => {
-        if (host['$root'] !== instance || !host['$hydrated']) return;
-        host.$updateInstance(instance);
-      },
-      () => {
-        if (host['$root'] !== instance || !host['$hydrated']) return;
+        if (!ok()) return;
         replaceInstanceContainer(instance, stagingRoot, root);
         instance.container = root;
         host['$dm'] = false;
@@ -2977,12 +3019,11 @@ function releaseDeferredDescendants(ancestor: TemplateElement): void {
     ancestorReleaseActive = false;
   }
   if (errors) {
-    if (errors.length === 1) throw errors[0];
-    throw new AggregateError(
+    throwHydrationErrors(
       errors,
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? 'multiple deferred descendants failed to hydrate'
-        : 'hydration failed',
+        : undefined,
     );
   }
 }
@@ -3008,11 +3049,10 @@ function drainDestroy(): void {
       pendingDestroy.length = destroyCursor = 0;
     } else if (!destroyQueued) {
       destroyQueued = 2;
-      const s = (globalThis as {
+      const p = (globalThis as {
         scheduler?: { postTask?: (cb: () => void, o: { priority: string }) => unknown };
-      }).scheduler;
-      if (s && s.postTask) void s.postTask(drainDestroy, { priority: 'background' });
-      else setTimeout(drainDestroy);
+      }).scheduler?.postTask?.(drainDestroy, { priority: 'background' });
+      if (!p) setTimeout(drainDestroy);
     }
   }
 }

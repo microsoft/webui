@@ -125,10 +125,6 @@ export function installTemplateDefinitionPreparation(
   if (prepareDefinitions !== null) prepareDefinitions = prepare;
 }
 
-function prepareStyles(value: unknown): ComponentStyles | undefined {
-  return styleCatalogBridge ? styleCatalogBridge[0](value) : value as ComponentStyles | undefined;
-}
-
 function registerStyles(value: unknown): void {
   if (styleCatalogBridge) styleCatalogBridge[3](value);
   else queueCatalogStyles(value);
@@ -166,7 +162,9 @@ export function installTemplateRegistry(): void {
   registryInstalled = true;
   if (window.__webui?.componentStyles) registerStyles(window.__webui.componentStyles);
   onTemplatesRegistered((detail) => {
-    const styles = prepareStyles(detail.componentStyles);
+    const styles = styleCatalogBridge
+      ? styleCatalogBridge[0](detail.componentStyles)
+      : detail.componentStyles as ComponentStyles | undefined;
     const templates = detail.templates;
     const names = acceptTemplateData(templates, styles);
     const definitions = detail.waitUntil
@@ -259,7 +257,7 @@ export function getTemplate(name: string): TemplateMeta | undefined {
     loadWebUIDataBlock();
     meta = window.__webui?.templates?.[name];
   }
-  if (!meta) meta = templateCacheHooks?.lookup(name);
+  meta ??= templateCacheHooks?.lookup(name);
   if (meta) {
     normalizeTemplate(name, meta);
     noteTemplateRead();
@@ -291,10 +289,12 @@ export function registerTemplateData(
     fail(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? 'Pass component styles as the second argument.'
-        : 'Invalid arguments.',
+        : 'Invalid.',
     );
   }
-  const componentStyles = prepareStyles(componentStylesValue);
+  const componentStyles = styleCatalogBridge
+    ? styleCatalogBridge[0](componentStylesValue)
+    : componentStylesValue as ComponentStyles | undefined;
   if (acceptTemplateData(templates, componentStyles).length > 0) {
     // Styles were already accepted above; listeners only need the templates.
     dispatchTemplatesRegistered(templates);
@@ -337,7 +337,7 @@ export function deferTemplateDefinition(
     fail(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? `<${tagName}> ${pending[0] === ctor ? 'is already pending definition.' : 'already has a pending authored definition.'}`
-        : `<${tagName}> already pending.`,
+        : 'Pending.',
     );
   }
   pendingTemplateDefinitions.set(tagName, [ctor, define]);
@@ -361,6 +361,18 @@ export function mergeInventoryBits(current = '', delta = ''): string {
   return merged;
 }
 
+function buildMismatch(): never {
+  fail(
+    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? 'Resources use different builds. Reload the document.'
+      : 'Build mismatch.',
+  );
+}
+
+function normTemplate(x: TemplateMeta, e: boolean): string {
+  return JSON.stringify(x, (k, v) => (k === 'ta' || (e && (k === 'h' || k === 'se')) ? undefined : v));
+}
+
 function loadWebUIDataBlock(): void {
   if (webuiDataLoaded || window.__webui?.state !== undefined || typeof document > 'u') return;
   const el = document.getElementById(WEBUI_DATA_ID);
@@ -370,32 +382,38 @@ function loadWebUIDataBlock(): void {
   if (text) {
     const prev = window.__webui;
     const parsed = JSON.parse(text) as NonNullable<Window['__webui']>;
-    if (prev?.buildId && parsed.buildId && prev.buildId !== parsed.buildId) {
-      fail(
-        typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-          ? 'Resources use different builds. Reload the document.'
-          : 'Build mismatch.',
-      );
-    }
+    if (prev?.buildId && parsed.buildId && prev.buildId !== parsed.buildId) buildMismatch();
     if (prev) {
       const { templates: pt, inventory: pi, styleInventory: psi, componentStyles: ps } = prev;
       const incoming = parsed.templates;
-      Object.assign(prev, parsed);
-      if (pt) {
-        if (incoming) {
-          for (const t in incoming) if (!pt[t] || (pt[t].se && !incoming[t].se)) pt[t] = incoming[t];
+      let mergedTemplates = pt;
+      if (pt && incoming) {
+        mergedTemplates = { ...pt };
+        const tags = Object.keys(incoming);
+        for (let i = 0; i < tags.length; i++) {
+          const t = tags[i], cur = pt[t], next = incoming[t];
+          if (cur && cur !== next) {
+            const e = cur.se !== next.se;
+            if ((e && (cur.se ? cur : next).h) || normTemplate(cur, e) !== normTemplate(next, e)) buildMismatch();
+          }
+          if (!cur || (cur.se && !next.se)) mergedTemplates[t] = next;
         }
-        prev.templates = pt;
       }
+      Object.assign(prev, parsed);
+      if (mergedTemplates) prev.templates = mergedTemplates;
       if (pi) prev.inventory = mergeInventoryBits(pi, parsed.inventory);
       if (psi) prev.styleInventory = mergeInventoryBits(psi, parsed.styleInventory);
       if (ps && !styleCatalogBridge && !window.__webuiRegisterComponentStyles) {
         const ns = parsed.componentStyles;
         if (ns) {
           const nr = ns.resources;
-          for (const id in ps.resources) {
+          const ids = Object.keys(ps.resources);
+          for (let i = 0; i < ids.length; i++) {
+            const id = ids[i];
             const p = ps.resources[id];
-            if (!nr[id] || ((nr[id] as { css?: unknown }).css === null && (p as { css?: unknown }).css != null)) nr[id] = p;
+            if (!Object.hasOwn(nr, id) || ((nr[id] as { css?: unknown }).css === null && (p as { css?: unknown }).css != null)) {
+              nr[id] = p;
+            }
           }
           Object.assign(ns.closures, ps.closures);
         } else prev.componentStyles = ps;
@@ -428,6 +446,11 @@ let activeLeases: Set<() => void> | undefined;
 /**
  * Hold `window.__webui.state` open across an asynchronous component-definition
  * import so late-upgrading SSR elements receive their server state.
+ *
+ * When `work` is given, the lease releases automatically once `work` settles.
+ * Every lease is always bounded by a finite safety timeout (`timeoutMs`,
+ * defaulting to `15_000` ms whenever omitted, non-positive, or non-finite).
+ * Returns an idempotent manual release function.
  */
 export function retainSSRState(
   work?: PromiseLike<unknown>,
@@ -456,10 +479,8 @@ export function retainSSRState(
     }
   };
   leases.add(release);
-  if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
-    timer = setTimeout(release, timeoutMs);
-    (timer as { unref?: () => void }).unref?.();
-  }
+  timer = setTimeout(release, timeoutMs > 0 && Number.isFinite(timeoutMs) ? timeoutMs : 15_000);
+  (timer as { unref?: () => void }).unref?.();
   work?.then(release, release);
   return release;
 }
@@ -500,32 +521,16 @@ export function releaseNonRoutedSSRBootstrapState(): void {
 
 declare const __WEBUI_DEV__: boolean;
 
-function invalidTemplate(message?: string): never {
-  fail(
-    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-      ? `${message}. Rebuild matching artifacts.`
-      : 'Invalid template.',
-  );
-}
-
 function normalizeTemplate(name: string, meta: TemplateMeta): void {
   if (meta?.f && (meta.f !== name || typeof meta.o !== 'string' || meta.sd || meta.th)) {
-    invalidTemplate(
-      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid fragment "${name}"` : undefined,
-    );
+    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid fragment "${name}". Rebuild matching artifacts.` : 'Invalid.');
   }
   if (normalizedTemplates.has(meta)) return;
   if (typeof meta !== 'object' || typeof meta?.h !== 'string') {
-    invalidTemplate(
-      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid compiled template <${name}>` : undefined,
-    );
+    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid compiled template <${name}>. Rebuild matching artifacts.` : 'Invalid.');
   }
   if (meta.v !== TEMPLATE_META_VERSION) {
-    invalidTemplate(
-      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-        ? `Unsupported template metadata version for <${name}>`
-        : undefined,
-    );
+    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Unsupported template metadata version for <${name}>. Rebuild matching artifacts.` : 'Invalid.');
   }
   if (meta.tr !== undefined && meta.ta === undefined) validateTemplateAttributeRoots(meta);
   registerTrustedTemplateBlock(meta);
