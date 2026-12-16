@@ -217,8 +217,12 @@ function createReactiveProperty(
       const captured = this['$pu'] as Record<string, unknown> | undefined;
       // :defined stays false during an upgrade's constructor and field initializers.
       if (captured && name in captured && (this as unknown as HTMLElement).matches(':defined')) {
-        delete captured[name];
-        if (!Object.keys(captured).length) this['$pu'] = undefined;
+        if ((this as unknown as HTMLElement).isConnected) {
+          delete captured[name];
+          if (!Object.keys(captured).length) this['$pu'] = undefined;
+        } else {
+          captured[name] = newValue;
+        }
       }
       const oldValue = this[backingKey];
       if (Object.is(oldValue, newValue)) {

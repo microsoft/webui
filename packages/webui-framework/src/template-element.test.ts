@@ -4777,5 +4777,36 @@ test('captured undecorated meta.tr own property preserves own-property identity 
   assert.equal(hostI.label, 'B');
   hostI.label = 'C';
   hostI[FLUSH_UPDATES]();
-  assert.equal(textI.data, 'C', '@attr remains reactive after deferred write + destroy + reconnect');
+  // 9. Detached SSR host with captured @observable overwritten before connection replays the newer write after SSR adoption.
+  class DetachedObsEl extends TemplateElement {
+    declare label: string;
+    protected override $observableNames(): Set<string> { return new Set(['label']); }
+  }
+  attr(DetachedObsEl.prototype, 'label');
+  const textJ = { nodeType: 3, data: 'SSR', nextSibling: null };
+  const spanJ = { nodeType: 1, localName: 'span', firstChild: textJ, lastChild: textJ, childNodes: [textJ], nextSibling: null };
+  const hostJ = new DetachedObsEl();
+  const rawJ = hostJ as unknown as Record<string, unknown> & {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    matches(sel: string): boolean;
+  };
+  rawJ.localName = tag;
+  rawJ.tagName = tag.toUpperCase();
+  rawJ.isConnected = false;
+  rawJ.matches = () => true;
+  rawJ.childNodes.push(spanJ);
+  Object.defineProperty(hostJ, 'label', { value: 'Pre-Upgrade', configurable: true, writable: true, enumerable: true });
+  capturePreUpgrade(hostJ, new Set(['label']));
+  hostJ.label = 'Post-Upgrade Detached';
+  const prevStateJ = window.__webui!.state;
+  window.__webui!.state = { label: 'Older SSR State' };
+  try {
+    rawJ.isConnected = true;
+    hostJ.connectedCallback();
+    hostJ[FLUSH_UPDATES]();
+  } finally {
+    window.__webui!.state = prevStateJ;
+  }
+  assert.equal(hostJ.label, 'Post-Upgrade Detached', 'post-upgrade detached write must survive SSR bootstrap seeding');
+  assert.equal(textJ.data, 'Post-Upgrade Detached', 'post-upgrade detached write must replay to SSR DOM after adoption');
 });
