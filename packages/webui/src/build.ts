@@ -352,7 +352,7 @@ export interface PreparedBuild {
   readonly lazyScriptsModule?: GeneratedModule;
   /** Generated component modules, as filename/content pairs. */
   readonly componentAssetFiles: string[];
-  /** Projection-independent packs and their region metadata. */
+  /** Pre-projection pack metadata for inspection; publish final pack payloads from `finish().lazyPackFiles`. */
   readonly lazyPackFiles: LazyPackFile[];
   /** Projection-independent route and lazy-pack component groups for external bundlers. */
   readonly chunkGroups: ChunkGroup[];

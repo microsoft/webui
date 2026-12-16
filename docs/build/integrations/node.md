@@ -208,7 +208,7 @@ Bun.serve({
 | `protocol.streamResponse(options?)` | Open a [progressive streaming session](#progressive-streaming) that returns one `Buffer` per host call |
 | `protocol.renderPartial(state, entry, requestPath, inventory)` | Produce a complete partial-navigation JSON response |
 | `protocol.renderComponentTemplates(tags, inventory)` | Return on-demand template payloads |
-| `protocol.renderSharedTemplatesModule(entry?)` | Emit a content-addressed ES module (`{ fileName, content, buildId, inventory, cookieValue, components }`) registering compiled component templates for warm-load HTTP caching; memoize per `(buildId, entry)` or by `fileName` |
+| `protocol.renderSharedTemplatesModule(entry?)` | Emit a content-addressed ES module (`{ fileName, content, buildId, inventory, cookieValue, components }`) registering compiled component templates for warm-load HTTP caching; bundle it (or map `@microsoft/webui-framework/templates.js` via `<script type="importmap">`), include `<script type="module" src="...">` before hydration on pages using `inventory`, persist `cookieValue` in a cookie/header, and memoize per `(buildId, entry)` or `fileName` |
 | `protocol.tokens()` | Return CSS token names in build order |
 | `inspect(protocol)` | Convert protocol to JSON for debugging |
 | `partialContentType(accept, options?)` | Negotiate partial-navigation `Content-Type` (`application/json` when accepted for buffered partials; `application/x-ndjson` when `{ streaming: true }` and accepted) |
@@ -225,7 +225,7 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 | API | Description |
 |----------|-------------|
 | `build(options)` | Build templates into a protocol. Returns `{ protocol, cssFiles, componentAssetFiles, lazyPackFiles, lazyScriptsModule?, chunkGroups, runtimeFeatures, requiredCapabilities, jsSsr?, jsSsrDeclaration?, metafile?, warnings, stats }` |
-| `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `chunkGroups`, `runtimeFeatures`, `requiredCapabilities`, `lazyPackFiles`, and `lazyScriptsModule` |
+| `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `chunkGroups`, `runtimeFeatures`, `requiredCapabilities`, `lazyScriptsModule`, and pre-projection `lazyPackFiles` (publish final pack files from `finish().lazyPackFiles`) |
 | `emitJsSsr(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into `{ code, declaration }` (`.ssr.mjs` and `.ssr.d.mts`) |
 | `verifyRuntimeCapabilities(built, options)` | Verify client bundle evidence (`{ metafile }`, `{ modules }`, or `{ sources }`) against `built.requiredCapabilities` without throwing |
 | `assertClientCapabilities(built, options)` | Verify client bundle evidence against `built.requiredCapabilities` and throw an actionable error if any required capability import is missing |

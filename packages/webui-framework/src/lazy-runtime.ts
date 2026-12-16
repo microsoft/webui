@@ -336,7 +336,7 @@ function track(
         }
       } else if (handle && handle[0].conds[handle[1]] !== undefined) {
         host.$toggleCond(handle[0], handle[1]);
-        if (!pending.get(host)?.has(handle)) {
+        if (!pending.get(host)?.has(handle) && (handle[0].conds[handle[1]] as TemplateInstance | undefined)?.meta) {
           host.dispatchEvent?.(lazyEvent<LazyLoadDetail>('lazyload', { region, url, recovered: failed.delete(handle) }));
         }
       }

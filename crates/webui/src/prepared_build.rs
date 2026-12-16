@@ -186,7 +186,11 @@ impl PreparedBuild {
         &self.raw.component_asset_files
     }
 
-    /// Projection-independent pack payloads and region metadata.
+    /// Pre-projection pack metadata for inspection before bundling.
+    ///
+    /// Publish final pack payloads from [`BuildResult::lazy_pack_files`]
+    /// returned by [`Self::finish`], which updates pack hashes and nested `lp`
+    /// references when projection adds `lm` module-chunk hints.
     #[must_use]
     pub fn lazy_pack_files(&self) -> &[LazyPackFile] {
         &self.lazy_pack_files

@@ -357,7 +357,7 @@ function loadWebUIDataBlock(): void {
     const prev = window.__webui;
     const parsed = JSON.parse(text) as NonNullable<Window['__webui']>;
     if (prev?.buildId && parsed.buildId && prev.buildId !== parsed.buildId) {
-      invalidTemplate('Resources use different builds');
+      fail('Resources use different builds. Reload the document.');
     }
     // Publish before registering styles. A malformed present `componentStyles` throws,
     // and doing it the other way round loses the templates and state that

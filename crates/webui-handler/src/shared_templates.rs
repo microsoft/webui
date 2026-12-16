@@ -39,6 +39,12 @@ impl Protocol {
     /// into the shared module. Root HTML elision (`ssr_only_html` -> `"se":1`)
     /// matches initial `#webui-data` bootstrap semantics.
     ///
+    /// Bundle the emitted module with your application bundler (or resolve
+    /// `@microsoft/webui-framework/templates.js` via the document's import map
+    /// to the same framework instance), include `<script type="module" src="...">`
+    /// on pages rendered with `inventory`, and persist [`SharedTemplatesModule::cookie_value`]
+    /// in a cookie or client hint for subsequent requests.
+    ///
     /// # Errors
     ///
     /// Returns [`HandlerError::MissingFragment`] if `entry_id` does not exist
@@ -97,7 +103,7 @@ impl Protocol {
         push_js_str(&mut js, &inventory);
         js.push_str(";\nexport const COOKIE_VALUE = ");
         push_js_str(&mut js, &cookie_value);
-        js.push_str(";\n{\n  const g = globalThis.window;\n  if (g && BUILD_ID) {\n    const w = g.__webui ??= {};\n    if (w.buildId && w.buildId !== BUILD_ID) {\n      throw new Error('[WebUI] Resources use different builds.');\n    }\n    w.buildId = BUILD_ID;\n  }\n}\nregisterTemplateData({");
+        js.push_str(";\n{\n  const g = globalThis.window;\n  if (g && BUILD_ID) {\n    const w = g.__webui ??= {};\n    if (w.buildId && w.buildId !== BUILD_ID) {\n      throw new Error('[WebUI] Resources use different builds. Reload the document.');\n    }\n    w.buildId = BUILD_ID;\n  }\n}\nregisterTemplateData({");
 
         let mut elided_scratch = String::new();
         for (pos, &(tag, json, elide_root)) in selected.iter().enumerate() {

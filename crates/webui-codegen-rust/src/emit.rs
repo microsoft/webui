@@ -486,6 +486,14 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
         out,
         "        let state_inject = aot::AotStateInject::resolve(root)?;"
     );
+    let _ = writeln!(
+        out,
+        "        let _ = aot::routes::resolve_client_inventory(BUILD_ID, options.inventory)?;"
+    );
+    let _ = writeln!(
+        out,
+        "        let _ = aot::routes::resolve_client_inventory(BUILD_ID, options.style_inventory)?;"
+    );
     let _ = writeln!(out, "        Ok(Self {{");
     let _ = writeln!(out, "            root,");
     let _ = writeln!(out, "            root_obj: root.as_object(),");

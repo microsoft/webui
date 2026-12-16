@@ -2050,16 +2050,13 @@ pub(crate) fn set_component(inventory: &mut Vec<u8>, index: u32) {
 /// or [`crate::streaming::SessionOptions`].
 ///
 /// Accepts two formats:
-/// - **Build-guarded token (`"<build_id>:<hex>"`):** Safe to pass directly from an
-///   HTTP cookie or request header. If `protocol_build_id` is empty, `build_id`
 /// - **Build-guarded token (`"<build_id>:<hex>"`):** Recommended for all
-///   HTTP-derived cookies or headers. When `<build_id>` does not match
-///   `protocol_build_id` (for example right after a deployment), or `<hex>` is
-///   malformed, returns an empty `Vec` so the response degrades gracefully to a
-///   cold render instead of failing the page.
+///   HTTP-derived cookies or headers. When `protocol_build_id` is empty, `<build_id>`
+///   does not match `protocol_build_id` (for example right after a deployment), or
+///   `<hex>` is malformed, returns an empty `Vec` so the response degrades
+///   gracefully to a cold render instead of failing the page.
 /// - **Raw hex bitset (`"<hex>"`):** For trusted in-process callers; validated
-///   strictly with [`parse_inventory`] before rendering or streaming starts,
-///   matching [`Protocol::render_partial`].
+///   strictly with [`parse_inventory`], matching [`Protocol::render_partial`].
 pub fn resolve_client_inventory(
     protocol_build_id: &str,
     raw: Option<&str>,

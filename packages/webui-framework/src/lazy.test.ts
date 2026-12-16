@@ -1108,6 +1108,7 @@ test('structured lazyerror and lazyload events report transient failure, recover
     $toggleCond(owner: TemplateInstance, index: number): void {
       const h = runtime.getLazyHandle(owner, index, id);
       if (!runtime.resolve(id, 'events-owner', true)) runtime.activate(host, h, url);
+      else owner.conds[index] = { meta: { h: '' } } as TemplateInstance;
     },
   }) as unknown as import('./lazy-runtime.js').LazyHost;
   host.addEventListener('lazyerror', ev => {
@@ -1160,6 +1161,8 @@ test('structured lazyerror and lazyload events report transient failure, recover
             undefined,
             () => styleReady.promise,
           );
+        } else {
+          owner.conds[index] = { meta: { h: '' } } as TemplateInstance;
         }
       },
     }) as unknown as import('./lazy-runtime.js').LazyHost;
@@ -1187,7 +1190,9 @@ test('structured lazyerror and lazyload events report transient failure, recover
     const cleanHost = Object.assign(new EventTarget(), {
       isConnected: true,
       localName: 'events-clean',
-      $toggleCond(): void {},
+      $toggleCond(owner: TemplateInstance, index: number): void {
+        owner.conds[index] = { meta: { h: '' } } as TemplateInstance;
+      },
     }) as unknown as import('./lazy-runtime.js').LazyHost;
     cleanHost.addEventListener('lazyload', ev => {
       loadsSeen.push((ev as CustomEvent<import('./lazy-runtime.js').LazyLoadDetail>).detail);
@@ -1195,6 +1200,38 @@ test('structured lazyerror and lazyload events report transient failure, recover
     runtime.activate(cleanHost, cleanHandle, cleanUrl);
     await whenRendered(cleanHost);
     assert.deepEqual<unknown>(loadsSeen, [{ region: cleanId, url: cleanUrl, recovered: false }]);
+
+    // If the condition turns false before completion so $toggleCond leaves the comment anchor unmounted,
+    // lazyload must NOT dispatch and prior recovery history must stay intact!
+    const unmountedId = region('events-unmounted');
+    const unmountedUrl = '_webui/packs/events-unmounted.json';
+    const unmountedHandle = bindingFor(unmountedId);
+    let allowMount = false;
+    const unmountedHost = Object.assign(new EventTarget(), {
+      isConnected: true,
+      localName: 'events-unmounted',
+      $toggleCond(owner: TemplateInstance, index: number): void {
+        if (allowMount) owner.conds[index] = { meta: { h: '' } } as TemplateInstance;
+      },
+    }) as unknown as import('./lazy-runtime.js').LazyHost;
+    unmountedHost.addEventListener('lazyerror', ev => { ev.preventDefault(); });
+    loadsSeen.length = 0;
+    unmountedHost.addEventListener('lazyload', ev => {
+      loadsSeen.push((ev as CustomEvent<import('./lazy-runtime.js').LazyLoadDetail>).detail);
+    });
+    responses.set(unmountedUrl, () => new Response('unavailable', { status: 503 }));
+    runtime.activate(unmountedHost, unmountedHandle, unmountedUrl);
+    await assert.rejects(whenRendered(unmountedHost), /failed with HTTP 503/);
+    serve(unmountedUrl, pack('events-unmounted'));
+    runtime.activate(unmountedHost, unmountedHandle, unmountedUrl);
+    await whenRendered(unmountedHost);
+    assert.deepEqual(loadsSeen, [], 'lazyload must not dispatch when $toggleCond did not mount');
+    allowMount = true;
+    delete registry()[unmountedId];
+    runtime.activate(unmountedHost, unmountedHandle, unmountedUrl);
+    await whenRendered(unmountedHost);
+    assert.deepEqual<unknown>(loadsSeen, [{ region: unmountedId, url: unmountedUrl, recovered: true }]);
+    responses.delete(unmountedUrl);
   } finally {
     responses.delete(cleanUrl);
   }

@@ -38,19 +38,20 @@ pub struct SplitScriptsModules {
     pub sidecars: Vec<(String, String)>,
 }
 
-/// Deterministic sidecar module file name for a lazy-only owner tag.
+/// Deterministic, injective sidecar module file name for a lazy-only owner tag.
 #[must_use]
 pub fn sidecar_module_name(owner: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut name = String::with_capacity(owner.len() + 14);
     name.push_str("lazy.");
-    for ch in owner.chars() {
-        name.push(
-            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_') {
-                ch
-            } else {
-                '_'
-            },
-        );
+    for &byte in owner.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.') {
+            name.push(char::from(byte));
+        } else {
+            name.push('_');
+            name.push(char::from(HEX[usize::from(byte >> 4)]));
+            name.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
     }
     name.push_str(".webui.js");
     name
@@ -504,6 +505,17 @@ mod tests {
             pack.scripts.reverse();
         }
         assert_eq!(render_scripts_module(&reversed).as_deref(), Some(expected));
+        assert_ne!(
+            sidecar_module_name("page-é"),
+            sidecar_module_name("page-ø"),
+            "non-ASCII owner names must map injectively"
+        );
+        assert_ne!(
+            sidecar_module_name("page-_"),
+            sidecar_module_name("page-_5f"),
+            "underscore escape must map injectively"
+        );
+        assert!(is_sidecar_module_name(&sidecar_module_name("page-é")));
     }
 
     #[test]

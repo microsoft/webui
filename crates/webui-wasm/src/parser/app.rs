@@ -63,11 +63,12 @@ pub(crate) struct App {
 /// Returns `{ protocol, lazyPackFiles, lazyScriptsModule?, warnings }`.
 /// `protocol` is a `Uint8Array`. Each `lazyPackFiles` item has `fileName`,
 /// `content`, `path`, `region`, `owner`, `trigger`, `hash`, `bytes`,
-/// `scripts`, and `stylesheets`; publish its content at `path` in the output
-/// directory. WASM builds inline component CSS, so `stylesheets` is always
-/// empty, and they do not measure brotli sizes. `lazyScriptsModule` is
-/// `{ fileName, content, declaration: { fileName, content } }`, the generated
-/// `lazy.webui.js` and its `lazy.webui.d.ts`, when the build has lazy regions.
+/// `scripts`, `stylesheets`, `sharedPacks`, and `moduleChunks`; publish its
+/// content at `path` in the output directory. WASM builds inline component CSS,
+/// so `stylesheets` is always empty, and they do not measure brotli sizes.
+/// `lazyScriptsModule` is `{ fileName, content, declaration: { fileName, content }, sidecars: [{ fileName, content }] }`
+/// when the build has lazy regions; write `fileName`, `declaration`, and each
+/// entry in `sidecars` into `modulesOut` before bundling or serving.
 #[wasm_bindgen(js_name = buildApp)]
 pub fn build_app(
     files: JsValue,
