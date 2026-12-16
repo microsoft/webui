@@ -240,3 +240,132 @@ test("documented esbuild workflow proves nested sources, generated lazy modules,
   assert.deepEqual(JSON.parse(payload[1]!).state, { count: 7, open: false });
   assert.match(html, /<link rel="modulepreload" href="\/chunk-[^"]+\.js">/);
 });
+
+test("prepareBuild() + compileProjection() inlines #762 Light leaves, expands w-inline fragments, and unwraps Light root @event", async t => {
+  const project = await realpath(await mkdtemp(path.join(tmpdir(), "webui-prepare-inline-")));
+  t.after(() => rm(project, { recursive: true, force: true }));
+
+  await mkdir(path.join(project, "src/row-list"), { recursive: true });
+  await mkdir(path.join(project, "src/status-leaf"), { recursive: true });
+  await mkdir(path.join(project, "src/ui-btn"), { recursive: true });
+  await mkdir(path.join(project, "dist"), { recursive: true });
+
+  await writeFile(
+    path.join(project, "src/index.html"),
+    '<!doctype html><html><head></head><body><row-list></row-list><script type="module" src="/index.js"></script></body></html>',
+  );
+  await writeFile(
+    path.join(project, "src/row-list/row-list.html"),
+    '<template @click="{onRowClick($event)}"><div class="bar"><ui-btn variant="primary" class="extra">Run</ui-btn></div><status-leaf label="{{status}}"></status-leaf></template>',
+  );
+  const rowListTs = `import { WebUIElement, observable } from '${framework}';
+export class RowList extends WebUIElement {
+  @observable status = '';
+  onRowClick(_e: Event): void {}
+}
+RowList.define('row-list');`;
+  const entryTs = "import './row-list/row-list.js';\n";
+  await writeFile(path.join(project, "src/row-list/row-list.ts"), rowListTs);
+  await writeFile(path.join(project, "src/index.ts"), entryTs);
+  await writeFile(
+    path.join(project, "src/status-leaf/status-leaf.html"),
+    '<span class="status-text">{{label}}</span>',
+  );
+  await writeFile(
+    path.join(project, "src/status-leaf/status-leaf.css"),
+    "status-leaf .status-text { font-weight: 600; }",
+  );
+  await writeFile(
+    path.join(project, "src/ui-btn/ui-btn.html"),
+    '<template w-inline><button type="button" class="btn btn--{{variant}}"><slot>Default</slot></button></template>',
+  );
+
+  const prepared = prepareBuild({
+    appDir: path.join(project, "src"),
+    dom: "light",
+    css: "style",
+    plugin: "webui",
+  });
+
+  const captured = new Map<string, string>();
+  const builtBundle = await bundle({
+    absWorkingDir: project,
+    entryPoints: ["src/index.ts"],
+    outdir: "dist",
+    bundle: true,
+    format: "esm",
+    metafile: true,
+    write: false,
+    external: [framework],
+    tsconfigRaw: { compilerOptions: { experimentalDecorators: true, useDefineForClassFields: false } },
+    plugins: [{
+      name: "capture",
+      setup(b) {
+        b.onLoad({ filter: /\.ts$/ }, async ({ path: file }) => {
+          const contents = await readFile(file);
+          const rel = path.relative(project, await realpath(file)).replaceAll("\\", "/");
+          captured.set(rel, hash(contents));
+          return { loader: "ts", contents };
+        });
+      },
+    }],
+  });
+
+  const outputs = await Promise.all(
+    Object.entries(builtBundle.metafile.outputs).map(async ([outKey, outMeta]) => {
+      const file = builtBundle.outputFiles.find(f => path.basename(f.path) === path.basename(outKey))!;
+      await writeFile(file.path, file.contents);
+      return {
+        path: outKey.replaceAll("\\", "/"),
+        hash: hash(file.contents),
+        modules: Object.keys(outMeta.inputs).map(k => k.replaceAll("\\", "/")),
+      };
+    }),
+  );
+
+  const proof = await compileProjection({
+    schema: "webui.projection-input/v1",
+    project,
+    manifestPath: "dist/projection.json",
+    adapter: { name: "esbuild", bundler: `esbuild@${version}` },
+    entries: ["src/index.ts"],
+    modules: Object.entries(builtBundle.metafile.inputs).map(([rawId, mod]) => {
+      const id = rawId.replaceAll("\\", "/");
+      return {
+        id,
+        hash: captured.get(id),
+        imports: mod.imports.map(edge => ({
+          specifier: edge.original ?? edge.path,
+          resolved: edge.external ? undefined : edge.path.replaceAll("\\", "/"),
+          dynamic: edge.kind === "dynamic-import",
+          external: edge.external,
+          packageName: edge.external && edge.path === framework ? framework : undefined,
+        })),
+      };
+    }),
+    outputs,
+  });
+
+  const result = prepared.finish({
+    projectionManifestObjects: [{ path: proof.manifestPath, manifest: proof.manifest }],
+  });
+
+  const html = new Protocol(result.protocol, { plugin: "webui" })
+    .render({ status: "Ready", ignored: "secret" })
+    .toString();
+  const dataMatch = html.match(/id="webui-data"[^>]*>(.*?)<\/script>/s);
+  assert.ok(dataMatch);
+  const data = JSON.parse(dataMatch[1]!);
+
+  // 1. Exact state projection preserved
+  assert.deepEqual(data.state, { status: "Ready" });
+  // 2. Both `#762` `status-leaf` AND `<template w-inline>` `ui-btn` omitted from client templates!
+  assert.equal(data.templates["status-leaf"], undefined);
+  assert.equal(data.templates["ui-btn"], undefined);
+  // 3. Root `<template @click>` unwrapped into `re` on `row-list`!
+  assert.deepEqual(data.templates["row-list"].re, [["click", "onRowClick", [["e"]]]]);
+  assert.ok(!html.replace(dataMatch[0], "").includes("<template"));
+  assert.ok(!html.includes("<ui-btn"));
+  assert.match(html, /<button type="button" class="btn btn--primary extra">Run<\/button>/);
+  assert.match(html, /<status-leaf[^>]*><span class="status-text">Ready<\/span><\/status-leaf>/);
+});

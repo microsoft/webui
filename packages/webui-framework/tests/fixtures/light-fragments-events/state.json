@@ -1,0 +1,11 @@
+{
+  "actionLabel": "Save Changes",
+  "selectedId": "none",
+  "focusedId": "none",
+  "submittedCount": 0,
+  "items": [
+    { "id": "r0", "label": "Alpha" },
+    { "id": "r1", "label": "Beta" },
+    { "id": "r2", "label": "Gamma" }
+  ]
+}

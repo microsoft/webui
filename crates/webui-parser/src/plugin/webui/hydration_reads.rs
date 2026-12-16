@@ -223,7 +223,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn add_events(&mut self, section: usize, events: &'a [EventBinding]) -> Option<()> {
-        for (_, _, args) in events {
+        for (_, _, args, _) in events {
             for arg in args {
                 if let EventArg::Path(path) = arg {
                     self.read_ref(section, path, false, true)?;

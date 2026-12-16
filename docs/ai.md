@@ -541,24 +541,35 @@ updates through the live binding.
 ```html
 <button @click="{handleClick()}">Click me</button>
 <input @keydown="{onKeydown(e)}" />
-<button @click="{selectItem(item.id, 'details', e)}">Select</button>
-<div @mouseenter="{onHover()}" @mouseleave="{onLeave()}">Hover</div>
+<button @click="{selectItem(item.id, 'details', $event)}">Select</button>
+<div @focus.capture="{onFocusCapture(e)}" @wheel.passive="{onWheel()}">Track</div>
+<div @focusin="{onFocusIn(e)}" @focusout="{onFocusOut(e)}">Bubbling focus</div>
 ```
 
-Handler arguments can be `e`, dotted component or repeat-scope paths, or
-string/number/boolean/null literals. Nested JavaScript expressions are not
-parsed in templates. An `@event` requires a `.ts` file on that component.
+Handler arguments can be `e` (or `$event`), dotted component or repeat-scope
+paths, or string/number/boolean/null literals. Nested JavaScript expressions
+are not parsed in templates. An `@event` requires a `.ts` file on that
+component.
+
+Event names accept optional `.capture` and `.passive` listener modifiers (which
+can be combined as `@scroll.capture.passive="{onScroll(e)}"`; unknown or
+duplicate modifiers fail the build with `invalid-event-modifier`). Because `.`
+is reserved for modifiers, name custom events with hyphens (`cart-updated`) or
+colons (`cart:updated`) rather than dots. Prefer
+`@focusin` / `@focusout` when bubbling focus events suffice, or `@focus.capture`
+/ `@blur.capture` when capturing non-bubbling events on an ancestor or host.
 
 Each `@event` attaches directly to the element it is written on rather than
 delegating to a global or per-block root listener. Listeners use a shared
 `EventListenerObject` dispatch function (no per-binding closure allocations),
 exact-capacity per-block tracking arrays, and deterministic
-`removeEventListener` cleanup on block removal and component disconnect. Direct
-dispatch invokes only the bound element's listener with native
-`event.currentTarget`, preserves `stopPropagation()`, and supports non-bubbling
-events (`@focus`, `@blur`, `@mouseenter`, `@load`, `@error`, `@toggle`). For
-very long lists, use root host events on `<template shadowrootmode="open">`
-with `e.composedPath()[0]` to trade per-row listeners for one handler, or defer
+`removeEventListener` cleanup (with matching capture flag) on block removal and
+component disconnect. Direct dispatch invokes only the bound element's listener
+with native `event.currentTarget`, preserves `stopPropagation()`, and supports
+non-bubbling events (`@focus`, `@blur`, `@mouseenter`, `@load`, `@error`,
+`@toggle`). For very long lists, use root host events on either a Light DOM
+`<template @click="{...}">` or `<template shadowrootmode="open" @click="{...}">`
+to trade per-row listeners for one handler on the host element, or defer
 listener attachment until activation with `w-hydrate="lazy"`,
 `w-render="lazy"`, or `w-hydrate="interaction"`.
 
@@ -594,9 +605,13 @@ Unwrapped components default to Shadow. In a `--dom light` build they use
 authored/global Light DOM:
 
 A sole bare top-level `<template>` is also an explicit Light wrapper and is
-unwrapped, even when the build fallback is Shadow. Templates with attributes or
-`w-render`/`w-hydrate` are not mode selectors; nested templates remain inert
-template content.
+unwrapped, even when the build fallback is Shadow. A sole top-level `<template>`
+carrying only root directives (`@event*`, `w-render`, `w-hydrate`,
+`w-reserve-block-size`) unwraps cleanly in Light DOM and registers its `@event`
+bindings as host-root listeners. Mixing root directives with arbitrary HTML
+attributes on the root `<template>` fails the build with
+`invalid-root-template-attribute`; nested templates remain inert template
+content.
 
 ```html
 <!-- my-card.html -->
@@ -604,44 +619,61 @@ template content.
 <p>{{description}}</p>
 ```
 
+**Compile-time Light DOM fragments and static `<slot>` (`<template w-inline>`):**
+Wrap a scriptless Light DOM primitive in `<template w-inline>` to expand it
+directly into its caller at build time with zero custom-element wrapper tags,
+zero `customElements.define` registrations, and zero client template bytes
+(preserving native `<button>`/`<dialog>` form association, ARIA, and CSS `>`
+child combinators), or use `<template w-inline="host">` to keep the outer host
+tag while still projecting static `<slot>` / `<slot name="...">` content at
+compile time:
+
+```html
+<!-- ui-button.html (no .ts file) -->
+<template w-inline>
+  <button type="button" class="ui-btn ui-btn--{{variant}}">
+    <span class="ui-btn__icon"><slot name="icon"></slot></span>
+    <span class="ui-btn__label"><slot>Submit</slot></span>
+  </button>
+</template>
+```
+
+- Caller slotted children evaluate in the **caller's** scope; `<slot>` fallback
+  markup evaluates in the **fragment's** prop scope. Omitted fragment props
+  never inherit same-named caller fields.
+- Unmatched caller attributes (`class` and `style` merged, other attributes
+  overriding defaults, plus `@event` and `w-ref`) pass through onto the sole
+  root element, or onto the element marked `w-attrs` in a multi-root fragment.
+- Paired `.css` stays in the owning CSS tree's cascade order.
+
 In a Light build, use a sole top-level
-`<template shadowrootmode="open">` when the component must remain Shadow for a
-native `<slot>`, native isolation, CSS-heavy frequent restyling, or root host
+`<template shadowrootmode="open">` when the component must remain Shadow for
+runtime `<slot>` projection, native isolation, or CSS-heavy frequent restyling.
+Use a top-level `<template @click="{...}">` in Light DOM (or
+`<template shadowrootmode="open" @click="{...}">` in Shadow DOM) for root host
 events:
 
 ```html
-<!-- todo-app.html -->
-<template shadowrootmode="open"
-  @toggle-item="{onToggleItem(e)}"
-  @delete-item="{onDeleteItem(e)}"
->
+<!-- row-list.html (Light DOM host-root delegation) -->
+<template @click="{onRowClick(e)}" @focus.capture="{onRowFocus(e)}">
   <for each="item in items">
-    <todo-item id="{{item.id}}"></todo-item>
+    <li data-id="{{item.id}}">{{item.title}}</li>
   </for>
 </template>
 ```
 
-The wrapper must contain the complete component. `closed`, a dynamic or invalid
-value, placement on another element, multiple declarations, or extra top-level
-content fails the build. `<slot>` is a build error only when the effective mode
-is Light.
+The Shadow wrapper must contain the complete component. `closed`, a dynamic or
+invalid value, placement on another element, multiple declarations, or extra
+top-level content fails the build. `<slot>` is a build error on standalone
+Light DOM components that are neither Shadow nor `<template w-inline>`.
 
-Root host events catch custom events bubbling up from child components. To
-cross any Shadow boundary between the child and the listener, an event must
-bubble and be `composed`; `this.$emit()` always sets both so Light components
-nested in a Shadow tree work too. A hand-built `new CustomEvent(name)` defaults
-to neither and will never reach the root - pass
-`{ bubbles: true, composed: true }` or bind it on the child element.
-
-The binding sits on the host element, so it also catches events targeted at the
-host itself - what host-interactive components (host `tabindex`, presentational
-shadow content) rely on. It does not see non-composed events (`change`,
-`submit`, `select`, media); bind those per element.
-
-One root listener also serves an arbitrarily large `<for>`, so this is the way
-to trade per-row listeners for a single handler on a very long list. For rows
-inside the shadow tree `e.target` is the host, so use `e.composedPath()[0]` to
-find the element that was hit.
+Root host events attach directly to the host element. In Shadow DOM, events
+from inside the shadow tree must bubble and be `composed` (`this.$emit()` sets
+both) and `e.target` is retargeted to the host, so inspect `e.composedPath()[0]`.
+In Light DOM, there is no shadow boundary: bubbling events and `.capture`
+listeners on `<template>` see real inner `e.target` elements directly. One root
+listener serves an arbitrarily large `<for>` list instead of attaching one
+listener per row.
 
 ### Outlet
 
@@ -1193,13 +1225,13 @@ styleless Light DOM SSR-only scriptless components omit their
 `protocol.bin` for partial navigation (opt out of SSR-only elision with
 `--keep-client-templates` on `webui build`/`webui serve`; `webui app build`
 preserves elided templates automatically when source calls `createElement`).
-One-shot builds (`webui build`, `webui serve`, and `webui::build()` without
-`--keep-client-templates` or a pending projection manifest) also automatically
-inline eligible pure Light-DOM scriptless leaf components into their enclosing
-templates with zero configuration, keeping the outer `<leaf-tag>`, parent
-bindings, and CSS cascade intact without `customElements.define()` upgrades
-(split `webui app build`/`webui app dev` and `prepare_build`/`prepareBuild`
-keep standalone templates).
+WebUI builds (`webui build`, `webui serve`, `webui app build`, `webui::build()`,
+and `prepare_build`/`prepareBuild` without `--keep-client-templates` or a
+pending projection manifest barrier) also automatically inline eligible pure
+Light-DOM scriptless leaf components into their enclosing templates with zero
+configuration, keeping the outer `<leaf-tag>`, parent bindings, and CSS cascade
+intact without `customElements.define()` upgrades (split builds pre-scan local
+registrations and dematerialize any tag claimed by a late projection manifest).
 For O(interacted) startup on multi-island pages, `installIslandDelegation()`
 from `@microsoft/webui-framework/island-delegation.js` (~1.8 KB gzip) defers
 loading and hydrating each island until first interaction (with ancestor-first
@@ -1739,10 +1771,13 @@ Before emitting WebUI code, confirm:
 - [ ] `::view-transition-*` rules are in the entry template, not component CSS.
 - [ ] `prefers-reduced-motion` is honored wherever motion is used.
 - [ ] No conditions mix `&&` with `||`, use parentheses, or use a ternary.
-- [ ] Every native `<slot>` resolves to Shadow DOM; in a `--dom light` build its
-      component authors a sole top-level `<template shadowrootmode="open">`.
+- [ ] Every runtime native `<slot>` resolves to Shadow DOM (`<template shadowrootmode="open">`
+      in a `--dom light` build); Light DOM static `<slot>` projection uses
+      `<template w-inline>` or `<template w-inline="host">`.
 - [ ] A sole bare top-level `<template>` is an explicit Light wrapper and is
-      unwrapped even when the build fallback is Shadow.
+      unwrapped even when the build fallback is Shadow; a directive-bearing
+      `<template @event>` without `shadowrootmode` follows the build fallback
+      (unwrapped in Light builds, Shadow in Shadow builds).
 
 ## Build and run
 

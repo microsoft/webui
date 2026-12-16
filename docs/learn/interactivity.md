@@ -253,18 +253,23 @@ fail in effective Light CSS.
 ```
 
 The open template must be the sole top-level element and wrap the complete
-component. Use it when the component needs native `<slot>` composition, a
-native Shadow boundary, or **root host events** - listeners on the component
-root that catch events bubbling up from child components (`@toggle-item`,
-`@delete-item` above). `closed`, another value, invalid placement, multiple
-wrappers, or extra top-level content fails the build. A native `<slot>` fails
-only when the component's effective mode is Light.
+component. Use it when the component needs runtime Shadow `<slot>` composition
+or a native Shadow boundary. **Root host events** - listeners on the component
+root that catch events from child elements (`@toggle-item`, `@delete-item`,
+`@click`, `@focus.capture`) - work on both `<template shadowrootmode="open">`
+in Shadow DOM and a sole top-level `<template @event="{...}">` in Light DOM.
+For stateless Light DOM primitives that need compile-time `<slot>` projection
+and zero wrapper elements, wrap the template in `<template w-inline>` (or
+`<template w-inline="host">` to keep the host tag). `closed`, another value,
+invalid placement, multiple wrappers, or extra top-level content fails the
+build. A native `<slot>` fails only on standalone Light DOM components that are
+neither Shadow nor `<template w-inline>`.
 
-To reach a root binding from a **child component**, an event must **bubble** and be **composed** whenever any Shadow boundary exists between the child and the listener. `this.$emit()` always sets both, including for a Light component nested in another component's Shadow tree. A hand-built `new CustomEvent('my-event')` defaults to neither and will never arrive - bind it on the child element instead, or pass `{ bubbles: true, composed: true }` yourself.
+To reach a root binding from a **child component** across a Shadow boundary, an event must **bubble** and be **composed** (`this.$emit()` always sets both, including for a Light component nested in another component's Shadow tree). A hand-built `new CustomEvent('my-event')` defaults to neither - bind it on the child element instead, or pass `{ bubbles: true, composed: true }` yourself. In Light DOM, there is no shadow boundary, so bubbling events and `.capture` listeners on `<template>` see inner `e.target` elements directly.
 
-A root binding lives on the **host element**, so it also catches events targeted at the host itself - what host-interactive components (host `tabindex`, presentational shadow content) rely on. It does not see non-composed events (`change`, `submit`, `select`, media events), which stop at the shadow boundary because they identify one specific inner element; bind those per element - `<input @change="{onChange(e)}">`.
+A root binding lives on the **host element**, so it also catches events targeted at the host itself - what host-interactive components (host `tabindex`, presentational shadow content) rely on. Across a shadow boundary it does not see non-composed events (`change`, `submit`, `select`, media events); bind those per element - `<input @change="{onChange(e)}">`.
 
-Since the listener is on the host, `e.target` is the host for events raised inside the shadow tree. Use `e.composedPath()[0]` to get the element that was actually hit.
+In Shadow DOM, `e.target` is retargeted to the host for events raised inside the shadow tree; use `e.composedPath()[0]` to get the element that was actually hit.
 
 Decorators define how properties behave and how they connect to the template.
 
@@ -722,10 +727,15 @@ Direct listeners also preserve standard DOM semantics:
 
 When you want even fewer startup or per-row listeners:
 
-- **Single-listener root host events:** on very long lists, bind bubbling,
-  composed events (such as `this.$emit()`) on `<template shadowrootmode="open">`
-  and inspect `e.composedPath()[0]`. Direct bindings remain simpler when a
-  handler needs loop-item state or non-composed events (`change`, `submit`).
+- **Single-listener root host events:** on very long lists, bind events on a
+  top-level Light DOM `<template @click="{...}" @focus.capture="{...}">` (reading
+  `e.target` directly) or on `<template shadowrootmode="open">` (inspecting
+  `e.composedPath()[0]`). Use `.capture` and `.passive` modifiers on any
+  element or root `@event` binding when capture-phase interception or passive
+  scroll/wheel listeners are needed. Because `.` is reserved for listener
+  modifiers, name custom events with hyphens (`cart-updated`) or colons
+  (`cart:updated`) rather than dots. Direct bindings remain simpler when a
+  handler needs loop-item state or non-composed events across a shadow boundary.
 - **Deferred listener attachment:** components using `w-hydrate="lazy"`,
   `w-render="lazy"`, or `w-hydrate="interaction"` do not attach event listeners
   until they activate, keeping offscreen or unused listener counts at zero
