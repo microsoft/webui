@@ -55,7 +55,10 @@ export function loadScripts(
   failure?: { readonly value: unknown },
 ): Promise<unknown> | undefined {
   const entry = loaders.get(region);
-  if (!entry) return;
+  if (!entry) {
+    const k = !failure && 'lazy:' + region.split(':')[0];
+    return k ? loaders.get(k)?.[1][k]?.().then(() => loadScripts(region)) : undefined;
+  }
   let waits: Promise<unknown>[] | undefined;
   for (const tag of entry[0]) {
     const cur = loads.get(tag);

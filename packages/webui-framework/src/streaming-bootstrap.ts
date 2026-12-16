@@ -19,11 +19,7 @@ const SKIP_BOOTSTRAP_KEYS = new Set(
   'templates,state,stateRef,stateDelta,componentStyles,declarationId,enclosingSpanInstanceId'.split(','),
 );
 
-const isEmptyObj = (v: unknown): boolean => {
-  if (!isPlainObject(v)) return false;
-  for (const k in v) if (Object.hasOwn(v, k)) return false;
-  return true;
-};
+const isEmptyObj = (v: unknown): boolean => isPlainObject(v) && !Object.keys(v).length;
 
 /** Register template data and merge response-scoped checkpoint metadata. */
 export function applyBoundaryBootstrap(
@@ -36,10 +32,20 @@ export function applyBoundaryBootstrap(
     typeof buildId !== 'string' || !buildId ||
     (expected !== undefined && expected !== buildId)
   )) {
-    fail('Resources use a different document build. Reload the document.');
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? 'Resources use a different document build. Reload the document.'
+        : 'buildId',
+    );
   }
   const styles = bootstrap.componentStyles;
-  if (styles === undefined) fail('componentStyles is required.');
+  if (styles === undefined) {
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? 'componentStyles is required.'
+        : 'styles',
+    );
+  }
   if (streamingHooks.y) {
     streamingHooks.y(styles, range);
   } else if (isPlainObject(styles) && styles.strategy === 'style' && isPlainObject(styles.resources)) {
@@ -58,7 +64,7 @@ export function applyBoundaryBootstrap(
     !styleCatalogBridge
       && isPlainObject(styles)
       && styles.version === 1
-      && (styles.strategy === 'link' || styles.strategy === 'style' || styles.strategy === 'module')
+      && ['link', 'style', 'module'].includes(styles.strategy as string)
       && isEmptyObj(styles.resources)
       && isEmptyObj(styles.closures)
       ? undefined
@@ -80,12 +86,9 @@ export function applyBoundaryBootstrap(
     } else if (key === 'virtualSeeds' && Array.isArray(val) && val.length) {
       if (Array.isArray(cur)) {
         for (const s of val as Array<{ id?: unknown } | undefined>) {
-          const sid = s?.id;
-          const lid = (cur.at(-1) as { id?: unknown } | undefined)?.id;
-          const i = typeof sid === 'number' && typeof lid === 'number' && sid > lid
-            ? -1 : cur.findIndex((x: { id?: unknown } | undefined) => x?.id === sid);
-          if (i >= 0) cur[i] = s;
-          else cur.push(s);
+          const i = cur.findIndex((x: { id?: unknown } | undefined) => x?.id === s?.id);
+          if (i < 0) cur.push(s);
+          else cur[i] = s;
         }
       } else runtime[key] = val.slice();
     } else {

@@ -14,9 +14,10 @@
 
 import { resolveAsset } from './asset-base.js';
 import { load, regions, resolve } from './lazy-runtime.js';
+import { loadScripts } from './lazy-scripts.js';
 import { hasPendingRenderTasks } from './render-completion.js';
 import { idle } from './speculation.js';
-import { getTemplate } from './template-registry.js';
+import { getTemplate, getTemplateRegistry } from './template-registry.js';
 import type { TemplateMeta } from './template-types.js';
 
 export type LazyPrefetchMode = 'assets-only' | 'compile' | 'ready';
@@ -28,7 +29,12 @@ export interface LazyPrefetchOptions {
   readonly mode?: LazyPrefetchMode;
   /** Maximum concurrent background prefetch tasks (`1..6`, default `2`). */
   readonly concurrency?: number;
-  /** Optional cancellation signal for queued and in-flight work. */
+  /**
+   * Optional cancellation signal for queued and in-flight work.
+   * Aborting rejects the returned `prefetchLazy()` promise immediately; in
+   * `'ready'` mode any shared runtime pack/script load already started is
+   * detached without tearing down shared registry state.
+   */
   readonly signal?: AbortSignal;
   /** Bypass `navigator.connection.saveData` on explicit user intent. */
   readonly ignoreSaveData?: boolean;
@@ -50,18 +56,46 @@ interface QueuedTask {
   readonly limit: number;
   readonly signal?: AbortSignal;
   readonly run: () => Promise<void>;
-  readonly resolve: () => void;
-  readonly reject: (reason: unknown) => void;
+  readonly settle: (ok: boolean, reason?: unknown) => void;
 }
 
 const MAX_WARMED_URLS = 512;
 const warmedAssets = new Set<string>();
+const inFlightAssets = new Map<string, Promise<void>>();
 const queue: QueuedTask[] = [];
 let activeCount = 0;
 let yieldScheduled = false;
 
 function abortReason(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+}
+
+function raceSignal<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  if (signal.aborted) return Promise.reject(abortReason(signal));
+  return new Promise<T>((res, rej) => {
+    const onAbort = (): void => { rej(abortReason(signal)); };
+    signal.addEventListener('abort', onAbort, { once: true });
+    work.then(
+      val => {
+        signal.removeEventListener('abort', onAbort);
+        res(val);
+      },
+      err => {
+        signal.removeEventListener('abort', onAbort);
+        rej(err);
+      },
+    );
+  });
+}
+
+function shareInFlight(key: string, start: () => Promise<void>, signal?: AbortSignal): Promise<void> {
+  let shared = inFlightAssets.get(key);
+  if (!shared) {
+    shared = start().finally(() => { inFlightAssets.delete(key); });
+    inFlightAssets.set(key, shared);
+  }
+  return raceSignal(shared, signal);
 }
 
 function recordWarmed(href: string): void {
@@ -95,61 +129,83 @@ async function waitIfPreempted(signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) throw abortReason(signal);
 }
 
-async function warmUrl(rawPath: string, signal?: AbortSignal, inspectPack?: boolean): Promise<void> {
-  const href = resolveAsset(rawPath);
-  if (warmedAssets.has(href)) return;
-  await waitIfPreempted(signal);
-  const response = await fetch(href, { priority: 'low', signal } as RequestInit);
-  if (!response.ok) return;
-  const body = await response.arrayBuffer();
-  recordWarmed(href);
-  if (inspectPack && body.byteLength > 0) {
-    for (const shared of extractSharedPackHeader(body)) {
-      await warmUrl(shared, signal, false);
-    }
+function resolveDocumentUrl(rawPath: string): string {
+  try {
+    return typeof document !== 'undefined' && document.baseURI
+      ? new URL(rawPath, document.baseURI).href
+      : rawPath;
+  } catch {
+    return rawPath;
   }
 }
 
+type WarmKind = 'pack' | 'style' | 'module';
+
+async function warmUrl(rawPath: string, signal: AbortSignal | undefined, kind: WarmKind): Promise<void> {
+  const href = kind === 'module' ? resolveDocumentUrl(rawPath) : resolveAsset(rawPath);
+  if (warmedAssets.has(href)) return;
+  await waitIfPreempted(signal);
+  if (warmedAssets.has(href)) return;
+  await shareInFlight(href, async () => {
+    const init: RequestInit & { priority?: string } = { priority: 'low' };
+    if (kind === 'style') init.mode = 'no-cors';
+    const response = await fetch(href, init);
+    if (!response.ok && response.type !== 'opaque') {
+      throw new Error(`Prefetch failed with HTTP ${response.status}: ${href}`);
+    }
+    const body = response.type === 'opaque' ? undefined : await response.arrayBuffer();
+    if (kind === 'pack' && body && body.byteLength > 0) {
+      await Promise.all(extractSharedPackHeader(body).map(shared => warmUrl(shared, undefined, 'pack')));
+    }
+    recordWarmed(href);
+  }, signal);
+}
+
 async function preloadModuleLink(rawPath: string, signal?: AbortSignal): Promise<void> {
-  const href = resolveAsset(rawPath);
+  const href = resolveDocumentUrl(rawPath);
   await waitIfPreempted(signal);
   const head = typeof document !== 'undefined' ? document.head : undefined;
   if (!head?.appendChild || typeof document.createElement !== 'function') {
-    await warmUrl(rawPath, signal, false);
+    await warmUrl(rawPath, signal, 'module');
     return;
   }
-  if (warmedAssets.has(`mp:${href}`)) return;
-  recordWarmed(`mp:${href}`);
-  const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(href) : href.replaceAll('"', '\\"');
-  const existing = head.querySelector?.(`link[rel="modulepreload"][href="${escaped}"]`);
-  if (existing) return;
-  await new Promise<void>((res, rej) => {
-    if (signal?.aborted) {
-      rej(abortReason(signal));
-      return;
+  const key = `mp:${href}`;
+  if (warmedAssets.has(key)) return;
+  const existing = head.querySelectorAll?.<HTMLLinkElement>('link[rel="modulepreload"]');
+  if (existing) {
+    for (let i = 0; i < existing.length; i++) {
+      if (existing[i].href === href) {
+        recordWarmed(key);
+        return;
+      }
     }
+  }
+  await shareInFlight(key, () => new Promise<void>((res, rej) => {
     const link = document.createElement('link');
     link.rel = 'modulepreload';
+    link.fetchPriority = 'low';
+    const nonce = window.__webui?.nonce
+      || document.querySelector?.<HTMLMetaElement>('meta[name="webui-nonce"]')?.content;
+    if (nonce) link.nonce = nonce;
     link.href = href;
     const cleanup = (): void => {
-      link.removeEventListener('load', done);
-      link.removeEventListener('error', done);
-      signal?.removeEventListener('abort', onAbort);
+      link.removeEventListener('load', onLoad);
+      link.removeEventListener('error', onError);
     };
-    const done = (): void => {
+    const onLoad = (): void => {
       cleanup();
+      recordWarmed(key);
       res();
     };
-    const onAbort = (): void => {
+    const onError = (): void => {
       cleanup();
       link.remove?.();
-      rej(abortReason(signal!));
+      rej(new Error(`Modulepreload failed: ${href}`));
     };
-    link.addEventListener('load', done, { once: true });
-    link.addEventListener('error', done, { once: true });
-    signal?.addEventListener('abort', onAbort, { once: true });
+    link.addEventListener('load', onLoad, { once: true });
+    link.addEventListener('error', onError, { once: true });
     head.appendChild(link);
-  });
+  }), signal);
 }
 
 function collectTargetRegions(
@@ -178,19 +234,40 @@ function collectTargetRegions(
       exactRegion === undefined ? path : undefined,
     );
   };
+  const addOwnerAndLoadedFragments = (owner: string, rootMeta?: TemplateMeta, exactRegion?: string): void => {
+    const ownerMeta = rootMeta ?? getTemplate(owner);
+    addFromMeta(ownerMeta, exactRegion);
+    if (!ownerMeta?.lp) return;
+    const registry = getTemplateRegistry();
+    if (registry) {
+      for (const id in registry) {
+        const frag = registry[id];
+        if (frag?.o === owner) {
+          addFromMeta({
+            ...frag,
+            lp: ownerMeta.lp,
+            lc: ownerMeta.lc,
+            lm: ownerMeta.lm,
+            p: frag.p ?? ownerMeta.p,
+          }, exactRegion);
+        }
+      }
+    }
+  };
 
   for (const item of items) {
     if (typeof item === 'string') {
       const sep = item.indexOf('::');
       if (sep > 0) {
-        addFromMeta(getTemplate(item.slice(0, sep)), item);
+        addOwnerAndLoadedFragments(item.slice(0, sep), undefined, item);
       } else {
-        addFromMeta(getTemplate(item));
+        addOwnerAndLoadedFragments(item);
       }
     } else if (item) {
       const hostMeta = (item as unknown as { $meta?: TemplateMeta }).$meta
         ?? (item.localName ? getTemplate(item.localName) : undefined);
-      addFromMeta(hostMeta);
+      if (item.localName) addOwnerAndLoadedFragments(item.localName, hostMeta);
+      else addFromMeta(hostMeta);
     }
   }
   return out;
@@ -212,7 +289,7 @@ function pump(): void {
     const next = queue[0];
     if (next.signal?.aborted) {
       queue.shift();
-      next.reject(abortReason(next.signal));
+      next.settle(false, abortReason(next.signal));
       continue;
     }
     if (activeCount >= next.limit) break;
@@ -221,12 +298,12 @@ function pump(): void {
     next.run().then(
       () => {
         activeCount--;
-        next.resolve();
+        next.settle(true);
         pump();
       },
       (err: unknown) => {
         activeCount--;
-        next.reject(err);
+        next.settle(false, err);
         pump();
       },
     );
@@ -236,19 +313,43 @@ function pump(): void {
 function enqueue(limit: number, signal: AbortSignal | undefined, run: () => Promise<void>): Promise<void> {
   if (signal?.aborted) return Promise.reject(abortReason(signal));
   return new Promise<void>((res, rej) => {
-    const task: QueuedTask = { limit, signal, run, resolve: res, reject: rej };
-    if (signal) {
-      const onAbort = (): void => {
-        const idx = queue.indexOf(task);
-        if (idx >= 0) {
-          queue.splice(idx, 1);
-          rej(abortReason(signal));
-        }
-      };
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
+    let settled = false;
+    const settle = (ok: boolean, reason?: unknown): void => {
+      if (settled) return;
+      settled = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (ok) res();
+      else rej(reason);
+    };
+    const onAbort = (): void => {
+      const idx = queue.indexOf(task);
+      if (idx >= 0) queue.splice(idx, 1);
+      settle(false, abortReason(signal!));
+    };
+    const task: QueuedTask = { limit, signal, run, settle };
+    signal?.addEventListener('abort', onAbort, { once: true });
     queue.push(task);
     pump();
+  });
+}
+
+async function waitForWindowLoad(signal?: AbortSignal): Promise<void> {
+  if (typeof document === 'undefined' || document.readyState === 'complete') return;
+  await new Promise<void>((res, rej) => {
+    if (signal?.aborted) {
+      rej(abortReason(signal));
+      return;
+    }
+    const onLoad = (): void => {
+      signal?.removeEventListener('abort', onAbort);
+      res();
+    };
+    const onAbort = (): void => {
+      window.removeEventListener('load', onLoad);
+      rej(abortReason(signal!));
+    };
+    window.addEventListener('load', onLoad, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -257,7 +358,10 @@ function enqueue(limit: number, signal: AbortSignal | undefined, run: () => Prom
  *
  * Defaults to `mode: 'assets-only'`, warming HTTP/disk cache for `.json` packs,
  * Link CSS stylesheets, and `lm` JS chunks without parsing `TemplateMeta`
- * objects onto the V8 heap or executing custom-element modules.
+ * objects onto the V8 heap or executing custom-element modules. Aborting
+ * `options.signal` rejects the returned promise; in `'ready'` mode, shared
+ * in-flight runtime `load()` work detaches rather than tearing down concurrent
+ * activations.
  */
 export async function prefetchLazy(
   target: LazyPrefetchTarget,
@@ -281,19 +385,30 @@ export async function prefetchLazy(
   await Promise.all(descriptors.map(desc => enqueue(limit, signal, async () => {
     await waitIfPreempted(signal);
     if (mode === 'ready') {
+      const wasLoading = typeof document !== 'undefined' && document.readyState !== 'complete';
       await load(desc.region, desc.url, 'low', desc.styles);
+      if (wasLoading) {
+        await waitForWindowLoad(signal);
+        await waitIfPreempted(signal);
+        await Promise.all([
+          loadScripts(desc.region),
+          desc.styles ? window.__webuiPreloadStyles?.(desc.styles, 'low') : undefined,
+          window.__webuiPrepareResources?.([desc.region], 'low'),
+        ]);
+      }
+      if (signal?.aborted) throw abortReason(signal);
       return;
     }
     const jobs: Promise<void>[] = [];
     if (!resolve(desc.region)) {
-      jobs.push(warmUrl(desc.url, signal, true));
+      jobs.push(warmUrl(desc.url, signal, 'pack'));
     }
     if (desc.styles) {
-      for (const css of desc.styles) jobs.push(warmUrl(css, signal, false));
+      for (const css of desc.styles) jobs.push(warmUrl(css, signal, 'style'));
     }
     if (desc.modules) {
       for (const mod of desc.modules) {
-        jobs.push(mode === 'compile' ? preloadModuleLink(mod, signal) : warmUrl(mod, signal, false));
+        jobs.push(mode === 'compile' ? preloadModuleLink(mod, signal) : warmUrl(mod, signal, 'module'));
       }
     }
     await Promise.all(jobs);
@@ -303,5 +418,6 @@ export async function prefetchLazy(
 /** @internal Reset warmed URL deduplication state between isolated unit tests. */
 export function resetPrefetchLazyStateForTests(): void {
   warmedAssets.clear();
+  inFlightAssets.clear();
   queue.length = 0;
 }

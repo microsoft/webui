@@ -175,7 +175,6 @@ where
 
 fn is_root_file(file: &OutputFile<'_>) -> bool {
     !file.name.starts_with("components/")
-        && !webui_handler::lazy_packs::is_sidecar_module_name(file.name)
 }
 
 fn is_owned_file_name(name: &str) -> bool {
@@ -546,6 +545,40 @@ mod tests {
                 use std::os::unix::fs::MetadataExt;
                 fs::metadata(path).unwrap().ino()
             })
+        );
+
+        // Rebuilding a modified lazy.<owner>.webui.js sidecar into the same directory
+        // replaces the sidecar cleanly and rolls back on finalizer error.
+        let with_sidecar = |entry: &str, sidecar: &str| {
+            GeneratedModule::lazy_scripts(webui_handler::lazy_packs::SplitScriptsModules {
+                entry: entry.to_string(),
+                sidecars: vec![(
+                    "lazy.settings-page.webui.js".to_string(),
+                    sidecar.to_string(),
+                )],
+            })
+        };
+        publish_modules_with(output.path(), &[], &[with_sidecar("e1", "s1")], || Ok(())).unwrap();
+        assert_eq!(
+            fs::read_to_string(output.path().join("lazy.settings-page.webui.js")).unwrap(),
+            "s1"
+        );
+        publish_modules_with(output.path(), &[], &[with_sidecar("e2", "s2")], || Ok(())).unwrap();
+        assert_eq!(
+            fs::read_to_string(output.path().join("lazy.settings-page.webui.js")).unwrap(),
+            "s2"
+        );
+        assert!(
+            publish_modules_with(output.path(), &[], &[with_sidecar("e3", "s3")], || {
+                Err(WebUIError::InvalidBuildOptions(
+                    "rollback sidecar".to_string(),
+                ))
+            })
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(output.path().join("lazy.settings-page.webui.js")).unwrap(),
+            "s2"
         );
     }
 

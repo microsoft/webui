@@ -141,6 +141,26 @@ impl WebUIHandler {
                             })
                     });
                 }
+                if first_checkpoint {
+                    let progress = &mut *streaming_state(context)?.progress;
+                    crate::route_handler::merge_inventory_bytes(
+                        &mut progress.inventory,
+                        &known_inv,
+                    );
+                    crate::route_handler::merge_inventory_bytes(
+                        &mut progress.inventory_delta,
+                        &known_inv,
+                    );
+                    let byte_count = progress
+                        .inventory_delta
+                        .iter()
+                        .rposition(|byte| *byte != 0)
+                        .map_or(0, |index| index + 1);
+                    crate::route_handler::encode_inventory_into(
+                        &progress.inventory_delta[..byte_count],
+                        &mut progress.inventory_hex,
+                    );
+                }
             }
         }
         if first_checkpoint {

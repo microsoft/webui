@@ -32,20 +32,19 @@ mod shared;
 mod startup;
 
 use crate::{HandlerError, Protocol, Result};
-use references::{collect_references, finalize, References, Rendered};
+use references::{collect_references, finalize, strip_appended_references, References, Rendered};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use webui_protocol::WebUIProtocol;
 
-pub use references::write_module_chunks;
 pub use scripts::{
     is_sidecar_module_name, module_specifier, render_scripts_module, render_split_scripts_modules,
     sidecar_module_name, SplitScriptsModules, LAZY_SCRIPTS_DECLARATION,
     LAZY_SCRIPTS_DECLARATION_SOURCE, LAZY_SCRIPTS_MODULE,
 };
 pub use shared::{MIN_SHARED_PACK_BYTES, MIN_SHARED_PACK_CONSUMERS, SHARED_PACK_OWNER};
-pub use startup::startup_components;
+pub use startup::{non_lazy_components, startup_components};
 
 /// Output directory for pack files, relative to the build output directory.
 ///
@@ -111,8 +110,12 @@ pub struct LazyPackFile {
     pub owner: String,
     /// When the pack may be fetched before the region opens.
     pub trigger: LazyTrigger,
-    /// Component tags whose templates the pack carries, sorted: the
-    /// components the region introduces beyond those its owner guarantees.
+    /// Logical component membership of the region, sorted: the component
+    /// tags the region introduces beyond those its owner guarantees.
+    ///
+    /// Includes components whose template payloads were extracted into
+    /// [`Self::shared_packs`], because script discovery and defeat checks
+    /// depend on the region's full component set.
     pub components: Vec<String>,
     /// Stylesheet paths, relative to the asset base, that the pack registers
     /// in a Link build, in the order its style closures first name them,
@@ -181,6 +184,23 @@ impl LazyPackFile {
 /// Returns [`HandlerError::Rendering`] when lazy regions reference each other
 /// in a cycle and [`HandlerError::Invariant`] for malformed compiled metadata.
 pub fn emit(protocol: &mut WebUIProtocol) -> Result<Vec<LazyPackFile>> {
+    emit_with_module_chunks(protocol, &HashMap::new())
+}
+
+/// Re-emit every lazy-region pack in dependency order with resolved
+/// `module_chunks` (`TemplateMeta.lm`) so nested owner templates inside parent
+/// packs carry updated `lm`, pack hashes, and `lp` references.
+///
+/// # Errors
+///
+/// Returns the same errors as [`emit`].
+pub fn emit_with_module_chunks(
+    protocol: &mut WebUIProtocol,
+    module_chunks: &HashMap<String, Vec<String>>,
+) -> Result<Vec<LazyPackFile>> {
+    if !module_chunks.is_empty() {
+        strip_appended_references(protocol);
+    }
     let mut regions: Vec<String> = protocol
         .client_fragments
         .iter()
@@ -252,7 +272,7 @@ pub fn emit(protocol: &mut WebUIProtocol) -> Result<Vec<LazyPackFile>> {
                 stylesheets: stylesheets.into_iter().map(str::to_owned).collect(),
                 scripts: Vec::new(),
                 shared_packs: shared_paths.to_vec(),
-                module_chunks: Vec::new(),
+                module_chunks: module_chunks.get(region).cloned().unwrap_or_default(),
                 brotli_bytes: None,
             });
         }

@@ -1214,6 +1214,63 @@ test('a repeated NaN script rejection becomes terminal while differing rejection
   assert.ok(defined.has('varying-reason-card'), 'differing rejection reasons remain retryable until recovery');
 });
 
+test('sidecar hooks register nested region loaders when the owner is pre-declared or hydrates SSR-open', async () => {
+  const nestedRegion = 'sidecar-owner::lazy:@0';
+  const nestedUrl = '_webui/packs/sidecar-owner.0001.json';
+  // Pre-declare the owner before any region load runs!
+  defined.set('sidecar-owner', class {});
+  let sidecarLoads = 0;
+  let leafLoads = 0;
+
+  registerLazyScripts({
+    'test-shell::lazy:@900': ['sidecar-owner'],
+    'lazy:sidecar-owner': [],
+  }, {
+    'lazy:sidecar-owner': async () => {
+      sidecarLoads++;
+      registerLazyScripts({
+        [nestedRegion]: ['sidecar-leaf'],
+      }, {
+        'sidecar-leaf': async () => {
+          leafLoads++;
+          defined.set('sidecar-leaf', class {});
+        },
+      });
+    },
+    'sidecar-owner': async () => {
+      throw new Error('pre-declared owner loader should be skipped');
+    },
+  });
+
+  // Case 1: SSR-open nested region hydration resolves sidecar and loads nested leaf script.
+  const ssrHost = shell({});
+  ssrHost.$mount({ v: 8, f: nestedRegion, o: 'sidecar-owner', h: '<p></p>' });
+  await ssrHost.$whenRendered();
+  assert.equal(sidecarLoads, 1, 'sidecar hook loaded despite pre-declared owner');
+  assert.equal(leafLoads, 1, 'nested leaf script loaded during SSR hydration');
+  assert.ok(defined.has('sidecar-leaf'));
+
+  // Case 2: Client activation of a second nested region on another pre-declared owner.
+  const nestedRegion2 = 'sidecar-owner-b::lazy:@0';
+  defined.set('sidecar-owner-b', class {});
+  let leafBLoads = 0;
+  registerLazyScripts({ 'lazy:sidecar-owner-b': [] }, {
+    'lazy:sidecar-owner-b': async () => {
+      registerLazyScripts({
+        [nestedRegion2]: ['sidecar-leaf-b'],
+      }, {
+        'sidecar-leaf-b': async () => {
+          leafBLoads++;
+          defined.set('sidecar-leaf-b', class {});
+        },
+      });
+    },
+  });
+  await scripts.loadScripts(nestedRegion2);
+  assert.equal(leafBLoads, 1);
+  assert.ok(defined.has('sidecar-leaf-b'));
+});
+
 test('a failed application resource preparation retries even after declaring its tag', async () => {
   const id = region(106);
   const failure = new Error('stylesheet failed');

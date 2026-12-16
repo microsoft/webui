@@ -233,9 +233,9 @@ async function install(region: string, url: string, priority: Priority): Promise
     (fresh ??= {})[id] = templates[id];
     if (priority === 'low') speculativeTemplates.add(templates[id]);
   }
-  if (fresh) unready.set(url, new Set(Object.keys(fresh)));
   const waits: unknown[] = pack.shared?.map(u => load(u, u, priority)) ?? [];
   if (fresh) {
+    unready.set(url, new Set(Object.keys(fresh)));
     installTemplateRegistry();
     window.dispatchEvent(lazyEvent(TEMPLATES_REGISTERED_EVENT, {
       templates: fresh,
@@ -249,7 +249,7 @@ async function install(region: string, url: string, priority: Priority): Promise
     if (fresh) warnUnscriptedComponents(region, fresh, hasPendingTemplateDefinition);
   }
   if (!resolve(region)) mismatch(url, region);
-  if (fresh?.[region] && region.includes('::')) {
+  if (fresh?.[region] && region.includes(':')) {
     registered.set(region, [pack.bits?.[region], epoch]);
   }
   if (epoch === runtime.inventoryEpoch) {
@@ -258,16 +258,6 @@ async function install(region: string, url: string, priority: Priority): Promise
   }
   unready.delete(url);
   loads.delete(url);
-}
-
-function mismatch(url: string, region: string): never {
-  unready.delete(url);
-  terminal.add(loads.get(url)!);
-  fail(
-    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-      ? `${url} is not the template pack for lazy region "${region}". Serve packs from the same build as the page.`
-      : url,
-  );
 }
 
 /** Load an active region or wait for `prepare` once its template is ready; returns whether mounting waits. */
@@ -345,9 +335,10 @@ function track(
           (globalThis.reportError ?? console.error)(value);
         }
       } else if (handle && handle[0].conds[handle[1]] !== undefined) {
-        const recovered = failed.delete(handle);
         host.$toggleCond(handle[0], handle[1]);
-        host.dispatchEvent?.(lazyEvent<LazyLoadDetail>('lazyload', { region, url, recovered }));
+        if (!pending.get(host)?.has(handle)) {
+          host.dispatchEvent?.(lazyEvent<LazyLoadDetail>('lazyload', { region, url, recovered: failed.delete(handle) }));
+        }
       }
     } catch (thrown) {
       error ??= { value: thrown };
@@ -364,7 +355,6 @@ function track(
 export function cancelActivation(host: LazyHost, handle: LazyCondHandle | undefined): void {
   if (!handle) return;
   terminal.delete(handle);
-  failed.delete(handle);
   const entries = pending.get(host);
   const entry = entries?.get(handle);
   if (!entry) return;
@@ -483,7 +473,7 @@ function arm(list: readonly Armed[]): void {
       listening = true;
       listen(document);
     }
-    const key = isIntent ? region.slice(0, region.indexOf(':')) : trigger;
+    const key = isIntent ? region.split(':')[0] : trigger;
     mapEntry(queues, key, () => {
       const flush = (): void => flushQueue(key, true);
       let focused: Element | null | undefined = isIntent ? document.activeElement : null;
@@ -567,4 +557,14 @@ function writeBit(runtime: WebUIRuntimeGlobal, bit: number | undefined, set: boo
     const m = 1 << (bit & 3);
     runtime.inventory = t.slice(0, i) + ((+('0x' + t[i]) & ~m) | (set ? m : 0)).toString(16) + t.slice(i + 1);
   }
+}
+
+function mismatch(url: string, region: string): never {
+  unready.delete(url);
+  terminal.add(loads.get(url)!);
+  fail(
+    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? `${url} is not the template pack for lazy region "${region}". Serve packs from the same build as the page.`
+      : url,
+  );
 }

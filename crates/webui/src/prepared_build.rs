@@ -234,10 +234,32 @@ impl PreparedBuild {
             .extend(projection_manifests);
         let attr_properties =
             apply_projection(&mut self.raw, &self.options, &mut self.lazy_pack_files)?;
-        let _ = webui_handler::lazy_packs::write_module_chunks(
-            &mut self.raw.protocol,
-            &self.lazy_pack_files,
-        )?;
+        let module_chunks: std::collections::HashMap<String, Vec<String>> = self
+            .lazy_pack_files
+            .iter()
+            .filter(|pack| !pack.is_shared_chunk() && !pack.module_chunks.is_empty())
+            .map(|pack| (pack.region.clone(), pack.module_chunks.clone()))
+            .collect();
+        if !module_chunks.is_empty() {
+            let mut scripts_by_region: std::collections::HashMap<
+                String,
+                Vec<webui_handler::lazy_packs::LazyScript>,
+            > = self
+                .lazy_pack_files
+                .drain(..)
+                .filter(|pack| !pack.is_shared_chunk())
+                .map(|pack| (pack.region, pack.scripts))
+                .collect();
+            self.lazy_pack_files = webui_handler::lazy_packs::emit_with_module_chunks(
+                &mut self.raw.protocol,
+                &module_chunks,
+            )?;
+            for pack in &mut self.lazy_pack_files {
+                if let Some(scripts) = scripts_by_region.remove(&pack.region) {
+                    pack.scripts = scripts;
+                }
+            }
+        }
         finalize_hydration_reads(&mut self.raw);
         // Prune always-serialized `@attr` keys AFTER `finalize_hydration_reads`
         // so reactive read seeds retain the full authored `@attr` surface (e.g.
@@ -349,7 +371,14 @@ fn apply_projection(
     let mut preloads = module_preload::resolve(&merged.entry_closures, &raw.module_entry_srcs);
     raw.protocol.module_preloads = preloads.hrefs;
     raw.warnings.append(&mut preloads.warnings);
-    module_preload::resolve_lazy_pack_chunks(&merged, &raw.module_entry_srcs, lazy_pack_files);
+    if merged.uses_lazy_prefetch {
+        module_preload::resolve_lazy_pack_chunks(
+            &merged,
+            &raw.module_entry_srcs,
+            lazy_pack_files,
+            &mut raw.warnings,
+        );
+    }
     lazy_defeats::detect_manifest_defeats(
         &lazy_defeats::ManifestDefeatInput {
             protocol: &raw.protocol,

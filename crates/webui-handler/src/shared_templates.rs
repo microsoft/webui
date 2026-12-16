@@ -103,7 +103,7 @@ impl Protocol {
         push_js_str(&mut js, &inventory);
         js.push_str(";\nexport const COOKIE_VALUE = ");
         push_js_str(&mut js, &cookie_value);
-        js.push_str(";\nregisterTemplateData({");
+        js.push_str(";\n{\n  const g = globalThis.window;\n  if (g && BUILD_ID) {\n    const w = g.__webui ??= {};\n    if (w.buildId && w.buildId !== BUILD_ID) {\n      throw new Error('[WebUI] Resources use different builds.');\n    }\n    w.buildId = BUILD_ID;\n  }\n}\nregisterTemplateData({");
 
         let mut writer = StringResponseWriter(&mut js);
         for (pos, &(tag, json, elide_root)) in selected.iter().enumerate() {
@@ -348,6 +348,34 @@ mod tests {
         assert!(
             chunk.contains(r#""delta-box":{"h""#),
             "uncached delta-box template must still be delivered: {chunk}"
+        );
+
+        // Also verify off-checkpoint supplied inventory bits (e.g. bit 7 = "80") are preserved
+        // in the first checkpoint's advertised inventory!
+        let handler2 = Arc::new(WebUIHandler::with_plugin(|| {
+            Box::new(WebUIHydrationPlugin::new())
+        }));
+        let protocol2 = compile_test_protocol(
+            "<!doctype html><html><head></head><body><boundary name=\"main\"><delta-box></delta-box></boundary></body></html>",
+            &[
+                ("shell-box", "<div>shell</div>"),
+                ("delta-box", "<div>delta</div>"),
+            ],
+            "sha256:stream_b2",
+        );
+        let opts2 = SessionOptions::new("index.html", "/").with_inventory("sha256:stream_b2:80");
+        let mut session2 = StreamingSession::new(handler2, protocol2, opts2).unwrap();
+        let s1 = session2.start(&state).unwrap();
+        let b2 = s1.boundary.unwrap();
+        let s2 = session2
+            .resume(b2.instance_id, &state, BoundaryMode::Final)
+            .unwrap();
+        let chunk2 = String::from_utf8(s2.bytes).unwrap();
+        assert!(
+            chunk2.contains(r#""inventory":"8"#)
+                || chunk2.contains(r#""inventory":"9"#)
+                || chunk2.contains(r#""inventory":"c"#),
+            "first checkpoint must merge supplied off-checkpoint inventory bits: {chunk2}"
         );
     }
 }

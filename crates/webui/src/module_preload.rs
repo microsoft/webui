@@ -124,6 +124,7 @@ pub(crate) fn resolve_lazy_pack_chunks(
     snapshot: &crate::projection::ProjectionSnapshot,
     entry_srcs: &[String],
     packs: &mut [webui_handler::lazy_packs::LazyPackFile],
+    warnings: &mut Vec<Diagnostic>,
 ) {
     if snapshot.entry_closures.is_empty() || entry_srcs.is_empty() || packs.is_empty() {
         return;
@@ -162,7 +163,9 @@ pub(crate) fn resolve_lazy_pack_chunks(
 
     for pack in packs.iter_mut().filter(|pack| !pack.is_shared_chunk()) {
         let mut chunks = Vec::new();
-        for script in &pack.scripts {
+        let mut seen = HashSet::new();
+        let mut capped = false;
+        'scripts: for script in &pack.scripts {
             let Some(component) = snapshot.components.get(&script.tag) else {
                 continue;
             };
@@ -172,10 +175,23 @@ pub(crate) fn resolve_lazy_pack_chunks(
                 }
                 let relative = relative_member_path(&closure.entry_key, &member.key);
                 let href = concat_href(src_dir, &relative);
-                if is_attribute_safe(&href) && !chunks.contains(&href) {
-                    chunks.push(href);
+                if !is_attribute_safe(&href) {
+                    warnings.push(unsafe_href_warning(&href));
+                    continue;
                 }
+                if seen.contains(&href) {
+                    continue;
+                }
+                if chunks.len() == MAX_HINTS {
+                    capped = true;
+                    break 'scripts;
+                }
+                seen.insert(href.clone());
+                chunks.push(href);
             }
+        }
+        if capped {
+            warnings.push(too_many_hints_warning(&pack.region));
         }
         pack.module_chunks = chunks;
     }

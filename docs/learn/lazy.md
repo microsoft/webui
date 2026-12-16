@@ -159,11 +159,14 @@ await prefetchLazy(this, {
     executing custom-element modules.
   - `'compile'`: `'assets-only'` plus `<link rel="modulepreload">` for JS chunks.
   - `'ready'`: full template registration and dynamic `import()` evaluation.
-- `concurrency`: bounded background worker limit (`1..6`, default `2`) that
-  automatically yields whenever a real user activation or streaming render task
-  is in flight.
+- `concurrency`: positive integer limit on concurrent region prefetch tasks
+  (default `2`); each started task warms that region's pack, stylesheets, and
+  module chunks, and new task starts yield while an in-flight lazy activation
+  render task is pending.
 - `signal` / `ignoreSaveData`: cancel queued or in-flight work via `AbortSignal`
-  and optionally bypass `navigator.connection.saveData` on explicit user intent.
+  (in `'ready'` mode, aborting rejects the returned promise while shared runtime
+  installs finish cleanly) and optionally bypass `navigator.connection.saveData`
+  on explicit user intent.
 
 ## Placeholder UI (`<if lazy><fallback>`)
 
@@ -455,10 +458,9 @@ lifetime.
 ## Build and host packs
 
 `webui build` writes packs to `<out>/_webui/packs/<owner>.<hash>.json` (plus
-content-addressed `<out>/_webui/packs/shared.<hash>.json` chunks when three or
-more lazy regions share at least 2 KB of ordinary component templates and
-styles, and co-imported `lazy.<owner>.webui.js` sidecars when a lazy-only
-component owns nested lazy regions), and
+content-addressed `<out>/_webui/packs/shared.<hash>.json` chunks when sibling
+lazy regions share component payloads, and co-imported `lazy.<owner>.webui.js`
+sidecars when a lazy-only component owns nested lazy regions), and
 `webui serve` serves them during development. Serve them as static files
 beside the page:
 

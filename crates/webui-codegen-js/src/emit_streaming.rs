@@ -97,6 +97,8 @@ function _strRecordTag() {}
 export function streamResponse(options) {
   const entryId = (options && options.entry) || _DEF_ENTRY;
   if (!_FNS[entryId]) throw new Error("Missing fragment: " + entryId);
+  if (options && options.inventory) _resolveClientInv(options.inventory);
+  if (options && options.styleInventory) _resolveClientInv(options.styleInventory);
   let started = false, done = false, failed = false;
   return {
     start(state) {
@@ -616,6 +618,10 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
   }
   const styleInv = _styleInvHex(styles.resNames);
   const knownInv = ctx.invOpt ? _resolveClientInv(ctx.invOpt) : null;
+  if (firstCheckpoint && knownInv && knownInv.length > 0) {
+    _mergeInvBytes(st.inventory, knownInv);
+    _mergeInvBytes(invDelta, knownInv);
+  }
   const templatesJson = _HYDRATION ? _buildBootstrapTemplatesJson(newTmplTags, knownInv) : null;
   const invHex = _encTrimInv(invDelta);
   ctx.out += _strScriptOpen(ctx) + ">[" + seq + "," + kind + "," + target + "," + _writeBootstrapJson({
@@ -2146,6 +2152,8 @@ export function streamResponse(options) {{
   const bodyInject = (options && options.bodyInject) ? options.bodyInject : null;
   const invOpt = (options && options.inventory) ? options.inventory : null;
   const sInvOpt = (options && options.styleInventory) ? options.styleInventory : null;
+  if (invOpt) _resolveClientInv(invOpt);
+  if (sInvOpt) _resolveClientInv(sInvOpt);
   let started = false, done = false, failed = false, awaitingAdvance = false, gen = null;
   const st = {{
     headMarker: false,

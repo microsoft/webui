@@ -160,6 +160,8 @@ pub(crate) struct ProjectionSnapshot {
     /// Kept verbatim because only the bundler knows output sizes; resolving
     /// these to servable URLs is [`crate::module_preload`]'s job.
     pub(crate) entry_closures: BTreeMap<PathBuf, EntryClosure>,
+    /// True when any manifest input retains `@microsoft/webui-framework/lazy-prefetch.js`.
+    pub(crate) uses_lazy_prefetch: bool,
     artifacts: BTreeMap<ArtifactIdentity, String>,
 }
 
@@ -191,9 +193,11 @@ pub(crate) fn load_and_merge_preloaded(
     let mut components = BTreeMap::new();
     let mut artifacts = BTreeMap::new();
     let mut entry_closures: BTreeMap<PathBuf, EntryClosure> = BTreeMap::new();
+    let mut uses_lazy_prefetch = false;
     let mut physical_checks = Vec::new();
     for source in sources {
         let (fragment, fragment_checks) = load_source_with_checks(source)?;
+        uses_lazy_prefetch |= fragment.uses_lazy_prefetch;
         for (tag, entry) in &fragment.components {
             if components.insert(tag.clone(), entry.clone()).is_some() {
                 return Err(projection_error(
@@ -226,6 +230,7 @@ pub(crate) fn load_and_merge_preloaded(
         snapshot: Arc::new(ProjectionSnapshot {
             components,
             entry_closures,
+            uses_lazy_prefetch,
             artifacts,
         }),
         physical_checks,
@@ -318,6 +323,11 @@ fn load_fragment_bytes(
         &outputs.manifest_values,
     )?;
 
+    let uses_lazy_prefetch = inputs.manifest_values.keys().any(|key| {
+        key.ends_with("/lazy-prefetch-entry.js")
+            || key.ends_with("/lazy-prefetch-entry.ts")
+            || key.ends_with("/lazy-prefetch.js")
+    });
     let mut artifacts = inputs.identities;
     merge_artifacts(&mut artifacts, outputs.identities)?;
     let mut physical_checks =
@@ -354,6 +364,7 @@ fn load_fragment_bytes(
         ProjectionSnapshot {
             components: runtime_components,
             entry_closures,
+            uses_lazy_prefetch,
             artifacts,
         },
         physical_checks,

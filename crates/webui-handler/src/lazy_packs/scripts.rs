@@ -90,6 +90,7 @@ pub fn render_scripts_module(packs: &[LazyPackFile]) -> Option<String> {
         &region_packs,
         &std::collections::BTreeSet::new(),
         None,
+        false,
     ))
 }
 
@@ -122,7 +123,7 @@ pub fn render_split_scripts_modules(
         .collect();
     if candidates.is_empty() {
         return Some(SplitScriptsModules {
-            entry: render_partition(&region_packs, &candidates, None),
+            entry: render_partition(&region_packs, &candidates, None, false),
             sidecars: Vec::new(),
         });
     }
@@ -144,7 +145,7 @@ pub fn render_split_scripts_modules(
     }
     if confirmed.is_empty() {
         return Some(SplitScriptsModules {
-            entry: render_partition(&region_packs, &confirmed, None),
+            entry: render_partition(&region_packs, &confirmed, None, false),
             sidecars: Vec::new(),
         });
     }
@@ -154,7 +155,7 @@ pub fn render_split_scripts_modules(
         .copied()
         .filter(|pack| !confirmed.contains(pack.owner.as_str()))
         .collect();
-    let entry = render_partition(&root_packs, &confirmed, None);
+    let entry = render_partition(&root_packs, &confirmed, None, true);
     let mut sidecars = Vec::with_capacity(confirmed.len());
     for &owner in &confirmed {
         let owner_packs: Vec<&LazyPackFile> = region_packs
@@ -164,7 +165,7 @@ pub fn render_split_scripts_modules(
             .collect();
         sidecars.push((
             sidecar_module_name(owner),
-            render_partition(&owner_packs, &confirmed, Some(owner)),
+            render_partition(&owner_packs, &confirmed, Some(owner), false),
         ));
     }
     sidecars.sort_unstable_by(|left, right| left.0.cmp(&right.0));
@@ -175,6 +176,7 @@ fn render_partition(
     packs: &[&LazyPackFile],
     sidecars: &std::collections::BTreeSet<&str>,
     self_owner: Option<&str>,
+    register_sidecar_hooks: bool,
 ) -> String {
     let mut scripts = std::collections::BTreeMap::new();
     for pack in packs {
@@ -187,12 +189,36 @@ fn render_partition(
     let estimate: usize = scripts
         .iter()
         .map(|(tag, path)| tag.len() + path.len() + 48)
-        .sum();
+        .sum::<usize>()
+        + if register_sidecar_hooks {
+            sidecars.len() * 48
+        } else {
+            0
+        };
     let mut module = String::with_capacity(HEADER.len() + 40 + estimate);
     module.push_str(HEADER);
     module.push_str("registerGeneratedLazyScripts({\n");
     append_regions(packs, &mut module);
+    if register_sidecar_hooks {
+        for &owner in sidecars {
+            let key = format!("lazy:{owner}");
+            module.push_str("  ");
+            push_json_string(&mut module, &key);
+            module.push_str(": [],\n");
+        }
+    }
     module.push_str("}, {\n");
+    if register_sidecar_hooks {
+        for &owner in sidecars {
+            let key = format!("lazy:{owner}");
+            let sidecar = format!("./{}", sidecar_module_name(owner));
+            module.push_str("  ");
+            push_json_string(&mut module, &key);
+            module.push_str(": () => import(");
+            push_json_string(&mut module, &sidecar);
+            module.push_str("),\n");
+        }
+    }
     for (tag, specifier) in scripts {
         module.push_str("  ");
         push_json_string(&mut module, tag);

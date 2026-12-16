@@ -208,7 +208,7 @@ Bun.serve({
 | `protocol.streamResponse(options?)` | Open a [progressive streaming session](#progressive-streaming) that returns one `Buffer` per host call |
 | `protocol.renderPartial(state, entry, requestPath, inventory)` | Produce a complete partial-navigation JSON response |
 | `protocol.renderComponentTemplates(tags, inventory)` | Return on-demand template payloads |
-| `protocol.renderSharedTemplatesModule(entry?)` | Emit a content-addressed ES module (`{ fileName, content, buildId, inventory, cookieValue }`) registering compiled component templates for warm-load HTTP caching |
+| `protocol.renderSharedTemplatesModule(entry?)` | Emit a content-addressed ES module (`{ fileName, content, buildId, inventory, cookieValue, components }`) registering compiled component templates for warm-load HTTP caching; memoize per `(buildId, entry)` or by `fileName` |
 | `protocol.tokens()` | Return CSS token names in build order |
 | `inspect(protocol)` | Convert protocol to JSON for debugging |
 | `partialContentType(accept, options?)` | Negotiate partial-navigation `Content-Type` (`application/json` when accepted for buffered partials; `application/x-ndjson` when `{ streaming: true }` and accepted) |
@@ -243,8 +243,8 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 | `nonce` | `string` | - | CSP nonce written onto framework `<script>` and `<style>` elements |
 | `headInject` | `string` | - | Raw HTML injected immediately before `</head>` |
 | `bodyInject` | `string` | - | Raw HTML injected immediately before `</body>` |
-| `inventory` | `string` | - | Client component template inventory (`"<buildId>:<hex>"` or `"<hex>"`) omitting already-cached `templates` from `#webui-data` (stale `buildId` safely falls back to full cold emission) |
-| `styleInventory` | `string` | - | Client style resource inventory (`"<buildId>:<hex>"` or `"<hex>"`) omitting already-cached `componentStyles` resources |
+| `inventory` | `string` | - | Client component template inventory (`"<buildId>:<hex>"` recommended for HTTP-derived cookies/headers, or strict `"<hex>"` for trusted callers) omitting already-cached `templates` from `#webui-data` when a preloaded shared template module already registered them in the document (stale or malformed `<buildId>:<hex>` tokens safely fall back to full cold emission). Responses rendered with `inventory` or `styleInventory` must use `Cache-Control: private` / `no-store` (or `Vary` on the header/cookie carrying the inventory) so shared CDN caches never serve warm HTML to cold clients, while the content-addressed `templates.<hash>.js` module stays immutable-cacheable |
+| `styleInventory` | `string` | - | Client style resource inventory (`"<buildId>:<hex>"` or `"<hex>"`) omitting `componentStyles` resources already registered in the current document (do not pass across a fresh full-page navigation from HTTP-cached `.css` files alone, because `link`, `style`, and `module` strategies still need `componentStyles` resource entries registered in the new `Document`) |
 `state` accepts a JavaScript object (auto-serialized), a pre-stringified JSON
 string, or a UTF-8 `Buffer` / `Uint8Array` (borrowed zero-copy across N-API into
 a flat JSON tape).
@@ -724,6 +724,9 @@ const lazy = result.lazyScriptsModule;
 if (lazy) {
   writeFileSync(join('.webui', lazy.fileName), lazy.content);
   writeFileSync(join('.webui', lazy.declaration.fileName), lazy.declaration.content);
+  for (const sidecar of lazy.sidecars) {
+    writeFileSync(join('.webui', sidecar.fileName), sidecar.content);
+  }
 }
 ```
 
@@ -748,9 +751,11 @@ Each `lazyPackFiles` item reports its pack:
 | `brotliBytes` | `number` | Brotli size at quality 11; present only when `metafile: true` |
 | `scripts` | `string[]` | Module specifiers `lazy.webui.js` loads with the region |
 | `stylesheets` | `string[]` | Stylesheet paths, relative to the asset base, that the region loads with its pack in a `css: "link"` build: entries of `cssFiles`, including bundled chunks. Always present; empty for `"style"` and `"module"` builds, whose packs carry the CSS |
+| `sharedPacks` | `string[]` | Content-addressed shared component pack paths (`_webui/packs/shared.<hash>.json`), relative to the asset base, loaded alongside this pack |
+| `moduleChunks` | `string[]` | Browser-servable JS module chunk URLs recorded when `prefetchLazy()` is bundled with projection manifests |
 
-To precache a region in a service worker, cache its `path`, its `stylesheets`,
-and the bundler outputs for its `scripts`.
+To precache a region in a service worker, cache its `path`, its `sharedPacks`,
+its `stylesheets`, and the bundler outputs for its `scripts` (or `moduleChunks`).
 
 Templates reference packs by the path `_webui/packs/<file>`, relative to the
 asset base. To publish the output elsewhere, such as a CDN, pass `assetBase`

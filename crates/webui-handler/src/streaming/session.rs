@@ -245,6 +245,14 @@ impl WebUIHandler {
         writer: &'a mut W,
     ) -> Result<StreamingResponse<'a, W>> {
         protocol.ensure_style_metadata()?;
+        let _ = crate::route_handler::resolve_client_inventory(
+            &protocol.protocol().build_id,
+            options.inventory,
+        )?;
+        let _ = crate::route_handler::resolve_client_inventory(
+            &protocol.protocol().build_id,
+            options.style_inventory,
+        )?;
         let core = SessionCore::new(self, protocol, options.entry_id)?;
         Ok(StreamingResponse {
             handler: self,

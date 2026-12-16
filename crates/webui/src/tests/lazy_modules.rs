@@ -521,3 +521,79 @@ fn lazy_only_region_owners_emit_sidecar_script_modules() {
     assert!(out.path().join("lazy.billing-page.webui.js").is_file());
     assert!(out.path().join(LAZY_SCRIPTS_MODULE).is_file());
 }
+
+#[test]
+fn emit_with_module_chunks_propagates_nested_lm_and_rehashes_parent_packs() {
+    let app = create_app_dir(&[
+        ("index.html", SHELL_INDEX),
+        (
+            "app-shell/app-shell.html",
+            r#"<if condition="open" lazy><outer-panel></outer-panel></if>"#,
+        ),
+        ("app-shell/app-shell.ts", "export {};"),
+        (
+            "outer-panel/outer-panel.html",
+            r#"<section><if condition="deep" lazy><deep-leaf></deep-leaf></if></section>"#,
+        ),
+        ("outer-panel/outer-panel.ts", "export {};"),
+        (
+            "deep-leaf/deep-leaf.html",
+            r#"<p>Leaf<if condition="leaf" lazy><leaf-badge></leaf-badge></if></p>"#,
+        ),
+        ("deep-leaf/deep-leaf.ts", "export {};"),
+        ("leaf-badge/leaf-badge.html", "<span>B</span>"),
+        ("leaf-badge/leaf-badge.ts", "export {};"),
+    ]);
+    let base = build(lazy_options(app.path())).unwrap();
+    let base_outer = pack(&base, "app-shell::lazy:@0");
+    let base_inner = pack(&base, "outer-panel::lazy:@0");
+
+    // Re-emit with module_chunks across 3 levels: inner pack (`outer-panel::lazy:@0`, carrying `deep-leaf`)
+    // gets `deep-leaf.lm` and rehashes, AND outer pack (`app-shell::lazy:@0`, carrying `outer-panel`)
+    // embeds both `outer-panel.lm` and the rehashed `outer-panel.lp` URL!
+    let mut raw = build_protocol_inner(&lazy_options(app.path()), false).unwrap();
+    let initial = webui_handler::lazy_packs::emit(&mut raw.protocol).unwrap();
+    assert_eq!(initial.len(), 3);
+    let module_chunks = std::collections::HashMap::from([
+        (
+            "app-shell::lazy:@0".to_string(),
+            vec!["/dist/outer-chunk.js".to_string()],
+        ),
+        (
+            "outer-panel::lazy:@0".to_string(),
+            vec!["/dist/deep-chunk.js".to_string()],
+        ),
+        (
+            "deep-leaf::lazy:@0".to_string(),
+            vec!["/dist/leaf-chunk.js".to_string()],
+        ),
+    ]);
+    let regenerated =
+        webui_handler::lazy_packs::emit_with_module_chunks(&mut raw.protocol, &module_chunks)
+            .unwrap();
+    let regen_inner = regenerated
+        .iter()
+        .find(|p| p.region == "outer-panel::lazy:@0")
+        .unwrap();
+    let regen_outer = regenerated
+        .iter()
+        .find(|p| p.region == "app-shell::lazy:@0")
+        .unwrap();
+    assert_ne!(
+        regen_inner.file_name, base_inner.file_name,
+        "inner pack hash must reflect lm metadata"
+    );
+    assert_ne!(
+        regen_outer.file_name, base_outer.file_name,
+        "outer pack hash must update when nested outer-panel template carries inner lm + rehashed lp"
+    );
+    let outer_json: serde_json::Value = serde_json::from_str(&regen_outer.content).unwrap();
+    assert_eq!(
+        outer_json["templates"]["outer-panel"]["lm"]["outer-panel::lazy:@0"],
+        serde_json::json!(["/dist/deep-chunk.js"])
+    );
+    assert_eq!(
+        outer_json["templates"]["outer-panel"]["lp"]["outer-panel::lazy:@0"],
+        serde_json::json!(regen_inner.path())
+    );
+}

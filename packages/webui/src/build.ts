@@ -261,7 +261,7 @@ export interface GeneratedModule {
   content: string;
   /** TypeScript declarations written beside the module. */
   declaration: GeneratedDeclaration;
-  /** Co-imported per-owner sidecar modules (`lazy.<owner>.webui.js`). */
+  /** Co-imported per-owner sidecar modules (`lazy.<owner>.webui.js`) that must also be written to `modulesOut` when publishing manually. */
   sidecars: GeneratedSidecar[];
 }
 

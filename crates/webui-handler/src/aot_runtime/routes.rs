@@ -532,17 +532,22 @@ pub fn write_dynamic_component_styles_filtered<W: ResponseWriter + ?Sized>(
         unique_roots.push(entry);
     }
 
+    if meta.has_style_chunks && !known_style_inventory.is_empty() {
+        for res in meta.style_resources {
+            if !res.members.is_empty()
+                && crate::route_handler::has_component(known_style_inventory, res.style_bit)
+            {
+                covered.extend(res.members.iter().copied());
+            }
+        }
+    }
+
     let mut closures: Vec<(&str, &[u32])> = Vec::with_capacity(unique_roots.len());
     let mut resource_indices: Vec<u32> = Vec::new();
     let mut seen_resources: HashSet<u32> = HashSet::new();
 
     for entry in unique_roots {
         if is_closure_covered(entry.uses_chunks, entry.component_tags, &covered) {
-            continue;
-        }
-        if !known_style_inventory.is_empty()
-            && is_closure_delivered(entry.units, meta.style_resources, known_style_inventory)
-        {
             continue;
         }
         closures.push((entry.root, entry.units));
@@ -626,20 +631,6 @@ pub fn write_dynamic_component_styles_filtered<W: ResponseWriter + ?Sized>(
         style_inventory: encode_inventory(&style_inv_bytes),
         inlined_style_resources,
     })
-}
-
-#[inline]
-fn is_closure_delivered(
-    units: &[u32],
-    style_resources: &[StaticStyleResourceMeta],
-    known_style_inventory: &[u8],
-) -> bool {
-    !units.is_empty()
-        && units.iter().all(|&res_idx| {
-            style_resources.get(res_idx as usize).is_some_and(|res| {
-                crate::route_handler::has_component(known_style_inventory, res.style_bit)
-            })
-        })
 }
 
 #[inline]

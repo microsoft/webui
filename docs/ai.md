@@ -351,12 +351,18 @@ this.settingsDialog.showModal();
   interactions anywhere in the owner. Add an optional first-child
   `<fallback>...</fallback>` inside `<if condition="..." lazy>` for synchronous
   client placeholder UI (no attributes or custom elements inside `<fallback>`).
-- Sibling lazy packs automatically deduplicate shared components (`>= 3`
-  regions, `>= 2 KB`) into `_webui/packs/shared.<hash>.json`, and nested lazy
+- Sibling lazy packs automatically extract shared component payloads into
+  content-addressed `_webui/packs/shared.<hash>.json` chunks, and nested lazy
   owners split into co-imported `lazy.<owner>.webui.js` sidecars. For warm
-  full-page loads, pass `inventory` / `styleInventory` (`"<buildId>:<hex>"`) on
-  `RenderOptions` / `StreamOptions` alongside `protocol.renderSharedTemplatesModule()`
-  so `#webui-data` omits already-cached templates.
+  full-page loads, pass build-guarded `inventory` (`"<buildId>:<hex>"`) on
+  `RenderOptions` / `StreamOptions` alongside
+  `protocol.renderSharedTemplatesModule()` so `#webui-data` omits
+  already-registered templates (pass `styleInventory` only when those
+  `componentStyles` definitions are already registered in the current document).
+  Full-page HTML rendered with `inventory` / `styleInventory` depends on
+  per-client state: serve the HTML with `Cache-Control: private` / `no-store`
+  (or `Vary` on the header or cookie carrying the inventory), while keeping the
+  content-addressed `templates.<hash>.js` module immutable-cacheable.
 - Inline bodies do not split their owner's JavaScript. Put expensive behavior
   in independently loadable child components and enable bundler code splitting.
   The integration loads templates and component scripts before rendering.

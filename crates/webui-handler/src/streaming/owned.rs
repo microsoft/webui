@@ -153,6 +153,14 @@ impl StreamingSession {
         protocol: Arc<Protocol>,
         options: SessionOptions,
     ) -> Result<Self> {
+        let _ = crate::route_handler::resolve_client_inventory(
+            &protocol.protocol().build_id,
+            options.inventory.as_deref(),
+        )?;
+        let _ = crate::route_handler::resolve_client_inventory(
+            &protocol.protocol().build_id,
+            options.style_inventory.as_deref(),
+        )?;
         let core = SessionCore::new(&handler, &protocol, &options.entry_id)?;
         Ok(Self {
             handler,

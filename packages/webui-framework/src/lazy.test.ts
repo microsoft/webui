@@ -1129,11 +1129,52 @@ test('structured lazyerror and lazyload events report transient failure, recover
     assert.equal(loadsSeen.length, 0);
 
     serve(url, pack('events-owner'));
+    // Close and reopen before retry: cancelActivation must preserve failed history so recovery reports recovered: true.
+    runtime.cancelActivation(host, handle);
     host.$toggleCond(handle[0], handle[1]);
     await whenRendered(host);
     assert.deepEqual<unknown>(loadsSeen, [{ region: id, url, recovered: true }]);
   } finally {
     responses.delete(url);
+  }
+
+  // Intermediate settle while region stays in pending (e.g. two-phase Shadow Link style wait) must NOT emit premature/duplicate lazyload.
+  const twoPhaseId = region('events-two-phase');
+  const twoPhaseUrl = '_webui/packs/events-two-phase.json';
+  serve(twoPhaseUrl, pack('events-two-phase'));
+  loadsSeen.length = 0;
+  let togglePhase = 0;
+  const styleReady = Promise.withResolvers<void>();
+  try {
+    const twoPhaseHandle = bindingFor(twoPhaseId);
+    const twoPhaseHost = Object.assign(new EventTarget(), {
+      isConnected: true,
+      localName: 'events-two-phase',
+      $toggleCond(owner: TemplateInstance, index: number): void {
+        if (++togglePhase === 1) {
+          // Simulate Shadow Link two-phase activate(..., prepare) re-queuing the handle while styles load.
+          runtime.activate(
+            twoPhaseHost,
+            runtime.getLazyHandle(owner, index, twoPhaseId),
+            twoPhaseUrl,
+            undefined,
+            () => styleReady.promise,
+          );
+        }
+      },
+    }) as unknown as import('./lazy-runtime.js').LazyHost;
+    twoPhaseHost.addEventListener('lazyload', ev => {
+      loadsSeen.push((ev as CustomEvent<import('./lazy-runtime.js').LazyLoadDetail>).detail);
+    });
+    runtime.activate(twoPhaseHost, twoPhaseHandle, twoPhaseUrl);
+    await until(() => togglePhase === 1);
+    await tick();
+    assert.equal(loadsSeen.length, 0, 'lazyload must wait until pending Shadow Link stylesheet wait completes');
+    styleReady.resolve();
+    await whenRendered(twoPhaseHost);
+    assert.deepEqual<unknown>(loadsSeen, [{ region: twoPhaseId, url: twoPhaseUrl, recovered: false }]);
+  } finally {
+    responses.delete(twoPhaseUrl);
   }
 
   // Fresh region succeeding on first try reports recovered: false; terminal 404 reports transient: false.

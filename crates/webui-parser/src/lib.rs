@@ -815,6 +815,7 @@ enum ParseOp<'a> {
     },
     CompleteLazyFallback {
         parent: ParseContext,
+        prior_records: HashSet<String>,
     },
     /// Restore [`HtmlParser::foster_context_depth`] to the saved value when
     /// leaving an element that changed it.
@@ -3990,7 +3991,10 @@ impl HtmlParser {
                         } else {
                             next
                         };
-                        if Self::should_emit_text_content(&remaining[..text_end]) {
+                        if !remaining[..text_end]
+                            .bytes()
+                            .all(|b| b.is_ascii_whitespace())
+                        {
                             if let Some(if_scope) = self.active_if_scopes.last_mut() {
                                 if if_scope.body_depth == depth {
                                     if_scope.seen_body_element = true;
@@ -4059,12 +4063,17 @@ impl HtmlParser {
                         }
                     }
                 }
-                ParseOp::CompleteLazyFallback { parent } => {
+                ParseOp::CompleteLazyFallback {
+                    parent,
+                    prior_records,
+                } => {
                     self.in_fallback = false;
                     self.in_lazy_fallback = false;
                     self.raw_buffer.clear();
                     *fragments = parent.fragments;
                     self.raw_buffer = parent.raw_buffer;
+                    self.fragment_records
+                        .retain(|key, _| prior_records.contains(key));
                 }
                 ParseOp::RestoreFosterDepth(previous) => {
                     self.foster_context_depth = previous;
@@ -4971,6 +4980,13 @@ impl HtmlParser {
         depth: usize,
         ops: &mut Vec<ParseOp<'a>>,
     ) -> Result<()> {
+        if self.in_lazy_fallback {
+            return Err(self.invalid_lazy_fallback_error(
+                element,
+                "<boundary> is not allowed inside <if lazy><fallback>",
+                "remove <boundary> from <fallback>, or move it into the <if lazy> body",
+            ));
+        }
         if let Some(scope) = self.boundary_parent_scope {
             return Err(self.boundary_scope_error(element, scope));
         }
@@ -5237,9 +5253,13 @@ impl HtmlParser {
             fragments: std::mem::take(fragments),
             raw_buffer: std::mem::take(&mut self.raw_buffer),
         };
+        let prior_records: HashSet<String> = self.fragment_records.keys().cloned().collect();
         self.in_fallback = true;
         self.in_lazy_fallback = true;
-        ops.push(ParseOp::CompleteLazyFallback { parent });
+        ops.push(ParseOp::CompleteLazyFallback {
+            parent,
+            prior_records,
+        });
         ops.push(ParseOp::Parse {
             range: element.inner(),
             depth: depth + 1,
@@ -5660,13 +5680,20 @@ impl HtmlParser {
         ops: &mut Vec<ParseOp<'a>>,
     ) -> Result<()> {
         if self.in_fallback {
+            let body_target = if self.in_lazy_fallback {
+                "the <if lazy> body"
+            } else {
+                "the boundary body"
+            };
             return Err(self.invalid_boundary_fallback_error(
                 element,
                 &format!(
                     "component <{}> is not allowed inside <fallback>",
                     element.name()
                 ),
-                "keep <fallback> to static HTML, {{bindings}}, <if>, and <for>; component hosts belong in the boundary body",
+                &format!(
+                    "keep <fallback> to static HTML, {{{{bindings}}}}, <if>, and <for>; component hosts belong in {body_target}"
+                ),
             ));
         }
         if self.shadow_template_depth > 0 {
@@ -13010,8 +13037,8 @@ mod tests {
             })
             .unwrap();
         let panel_html = concat!(
-            r#"<section><if condition="open" lazy>"#,
-            r#"<fallback><div class="sk">{{placeholder}}</div></fallback>"#,
+            r#"<section><if condition="open" lazy> "#,
+            r#"<fallback><div class="sk">{{placeholder}}<if condition="busy"><span>Wait</span></if></div></fallback>"#,
             r#"<lazy-leaf></lazy-leaf>"#,
             r#"</if></section>"#,
         );
@@ -13029,12 +13056,12 @@ mod tests {
             .parse("index.html", "<body><panel-host></panel-host></body>")
             .unwrap();
         let records = parser.into_fragment_records();
-        for (_, list) in &records {
+        for (id, list) in &records {
             for frag in &list.fragments {
                 if let Some(Fragment::Raw(raw)) = &frag.fragment {
                     assert!(
-                        !raw.value.contains("class=\"sk\""),
-                        "SSR fragment records must not emit client <if lazy><fallback> markup: {}",
+                        !raw.value.contains("class=\"sk\"") && !raw.value.contains("Wait"),
+                        "SSR fragment records ({id}) must not retain <if lazy><fallback> or nested fallback records: {}",
                         raw.value
                     );
                 }
@@ -13062,6 +13089,7 @@ mod tests {
             r#"<div><if condition="open" lazy><p>first</p><fallback>after</fallback></if></div>"#,
             r#"<div><if condition="open" lazy><fallback class="bad">1</fallback><p>x</p></if></div>"#,
             r#"<div><if condition="open" lazy><span><fallback>nested</fallback></span></if></div>"#,
+            r#"<div><if condition="open" lazy><fallback><boundary name="b"><p>x</p></boundary></fallback><p>y</p></if></div>"#,
         ] {
             let mut bad = HtmlParser::new();
             bad.component_registry_mut()

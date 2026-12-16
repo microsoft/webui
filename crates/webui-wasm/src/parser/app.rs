@@ -12,8 +12,9 @@ use std::path::Path;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use webui_handler::lazy_packs::{
-    emit, module_specifier, render_scripts_module, startup_components, LazyPackFile, LazyScript,
-    LAZY_SCRIPTS_DECLARATION, LAZY_SCRIPTS_DECLARATION_SOURCE, LAZY_SCRIPTS_MODULE,
+    emit, module_specifier, non_lazy_components, render_split_scripts_modules, startup_components,
+    LazyPackFile, LazyScript, LAZY_SCRIPTS_DECLARATION, LAZY_SCRIPTS_DECLARATION_SOURCE,
+    LAZY_SCRIPTS_MODULE,
 };
 use webui_parser::component_modules;
 use webui_protocol::projection_manifest::ProjectionManifest;
@@ -45,6 +46,7 @@ pub(crate) struct App {
     pub(crate) protocol: Vec<u8>,
     pub(crate) packs: Vec<LazyPackFile>,
     pub(crate) lazy_scripts_module: Option<String>,
+    pub(crate) lazy_scripts_sidecars: Vec<(String, String)>,
     pub(crate) warnings: Vec<String>,
 }
 
@@ -146,10 +148,19 @@ pub(crate) fn build_app_inner(
     let mut packs = emit(&mut protocol).map_err(|error| WasmError::LazyPacks(error.to_string()))?;
     protocol.assign_build_id().map_err(WasmError::Protocol)?;
     let modules_dir = Path::new(options.modules_out.as_deref().unwrap_or_default());
-    let startup = if packs.is_empty() {
-        HashSet::new()
+    let (startup, lazy_only_owners) = if packs.is_empty() {
+        (HashSet::new(), std::collections::BTreeSet::new())
     } else {
-        startup_components(&protocol, entry)
+        let startup = startup_components(&protocol, entry);
+        let non_lazy = non_lazy_components(&protocol, entry);
+        let owners: std::collections::BTreeSet<String> = packs
+            .iter()
+            .filter(|pack| !pack.is_shared_chunk())
+            .map(|pack| pack.owner.as_str())
+            .filter(|owner| !non_lazy.contains(owner))
+            .map(str::to_owned)
+            .collect();
+        (startup, owners)
     };
     attach_scripts(
         &mut packs,
@@ -158,9 +169,17 @@ pub(crate) fn build_app_inner(
         modules_dir,
         &startup,
     )?;
+    let owner_refs: std::collections::BTreeSet<&str> =
+        lazy_only_owners.iter().map(String::as_str).collect();
+    let (lazy_scripts_module, lazy_scripts_sidecars) =
+        match render_split_scripts_modules(&packs, &owner_refs) {
+            Some(split) => (Some(split.entry), split.sidecars),
+            None => (None, Vec::new()),
+        };
     Ok(App {
         protocol: protocol.to_protobuf().map_err(WasmError::Protocol)?,
-        lazy_scripts_module: render_scripts_module(&packs),
+        lazy_scripts_module,
+        lazy_scripts_sidecars,
         packs,
         warnings,
     })
@@ -207,6 +226,9 @@ fn attach_scripts(
     startup: &HashSet<&str>,
 ) -> Result<(), WasmError> {
     for pack in packs {
+        if pack.is_shared_chunk() {
+            continue;
+        }
         let mut scripts = Vec::new();
         for tag in &pack.components {
             if startup.contains(tag.as_str()) {
@@ -254,6 +276,15 @@ struct JsPack<'a> {
     bytes: usize,
     scripts: Vec<&'a str>,
     stylesheets: &'a [String],
+    shared_packs: &'a [String],
+    module_chunks: &'a [String],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsSidecar<'a> {
+    file_name: &'a str,
+    content: &'a str,
 }
 
 /// The generated module and its declarations as a JavaScript object.
@@ -263,6 +294,7 @@ struct JsModule<'a> {
     file_name: &'static str,
     content: &'a str,
     declaration: JsDeclaration,
+    sidecars: Vec<JsSidecar<'a>>,
 }
 
 /// `lazy.webui.d.ts` as a JavaScript object.
@@ -292,6 +324,8 @@ fn to_js(app: &App) -> Result<JsValue, JsValue> {
                 .map(|script| script.specifier.as_str())
                 .collect(),
             stylesheets: &pack.stylesheets,
+            shared_packs: &pack.shared_packs,
+            module_chunks: &pack.module_chunks,
         })
         .collect();
     let result = js_sys::Object::new();
@@ -309,6 +343,11 @@ fn to_js(app: &App) -> Result<JsValue, JsValue> {
                 file_name: LAZY_SCRIPTS_DECLARATION,
                 content: LAZY_SCRIPTS_DECLARATION_SOURCE,
             },
+            sidecars: app
+                .lazy_scripts_sidecars
+                .iter()
+                .map(|(file_name, content)| JsSidecar { file_name, content })
+                .collect(),
         };
         js_sys::Reflect::set(&result, &"lazyScriptsModule".into(), &serialize(&module)?)?;
     }
