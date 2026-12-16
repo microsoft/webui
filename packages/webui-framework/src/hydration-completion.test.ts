@@ -1130,34 +1130,119 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
   midMount.connectedCallback();
   assert.equal(await midMountWait, 'after-notify');
 
-  // Ancestor mount failure propagates to barrier-deferred children (existing and late waits)
-  // without affecting independently hydrated descendants.
+  // Barrier-blocking ancestor failure (e.g. missing template / pre-finishHydration mount error)
+  // propagates to stranded barrier-deferred children (existing and late waits).
   registerTemplateData({
-    'hyd-fail-parent': { v: 8, h: '' },
-    'hyd-deferred-child': { v: 8, h: '', l: [0] },
+    'hyd-blocked-child': { v: 8, h: '', l: [0] },
   });
-  const parentBoom = new Error('parent mount failed');
-  class HydFailParent extends TemplateElement {
-    protected override hydratedCallback(): void { throw parentBoom; }
+  class HydMissingParent extends TemplateElement {}
+  class HydBlockedChild extends TemplateElement {}
+  HydMissingParent.define('hyd-missing-parent');
+  HydBlockedChild.define('hyd-blocked-child');
+  const missingParent = new HydMissingParent();
+  (missingParent as unknown as MockElement).localName = 'hyd-missing-parent';
+  (missingParent as unknown as MockElement).isConnected = false;
+  const blockedChild = new HydBlockedChild();
+  (blockedChild as unknown as MockElement).localName = 'hyd-blocked-child';
+  (blockedChild as unknown as MockElement).parentNode = missingParent;
+  (blockedChild as unknown as MockElement).parentElement = missingParent;
+  (blockedChild as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
+  blockedChild.connectedCallback();
+  const blockedChildWait = blockedChild.$whenHydrated();
+  const origWarn2 = console.warn;
+  console.warn = () => {};
+  try {
+    (missingParent as unknown as MockElement).isConnected = true;
+    missingParent.connectedCallback();
+  } finally {
+    console.warn = origWarn2;
   }
-  class HydDeferredChild extends TemplateElement {
+  await assert.rejects(blockedChildWait, { name: 'InvalidStateError' });
+  await assert.rejects(blockedChild.$whenHydrated(), { name: 'InvalidStateError' });
+
+  // Host-local callback error (hydratedCallback / initial @observable xxxChanged) rejects the
+  // parent only — finishHydration still runs releaseDeferredDescendants(), so released children
+  // hydrate and resolve (or remain pending under their own deferral policy) instead of rejecting.
+  registerTemplateData({
+    'hyd-cb-fail-parent': { v: 8, h: '' },
+    'hyd-released-child': { v: 8, h: '', l: [0] },
+    'hyd-self-deferred-child': { v: 8, h: '', l: [0] },
+  });
+  const parentCbBoom = new Error('parent hydratedCallback failed');
+  class HydCbFailParent extends TemplateElement {
+    protected override hydratedCallback(): void { throw parentCbBoom; }
+  }
+  class HydReleasedChild extends TemplateElement {
+    hydratedCount = 0;
+    protected override hydratedCallback(): void { this.hydratedCount++; }
+  }
+  class HydSelfDeferredChild extends TemplateElement {
     protected override $shouldDeferSSRHydration(): boolean { return true; }
+    activate(): void { this.$activateDeferredSSR(); }
   }
-  HydFailParent.define('hyd-fail-parent');
-  HydDeferredChild.define('hyd-deferred-child');
-  const failParent = new HydFailParent();
-  (failParent as unknown as MockElement).localName = 'hyd-fail-parent';
-  (failParent as unknown as MockElement).isConnected = false;
-  const deferredChild = new HydDeferredChild();
-  (deferredChild as unknown as MockElement).localName = 'hyd-deferred-child';
-  (deferredChild as unknown as MockElement).parentNode = failParent;
-  (deferredChild as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
-  deferredChild.connectedCallback();
-  const childWaitBefore = deferredChild.$whenHydrated();
-  (failParent as unknown as MockElement).isConnected = true;
-  assert.throws(() => failParent.connectedCallback(), err => err === parentBoom);
-  await assert.rejects(childWaitBefore, err => err === parentBoom);
-  await assert.rejects(deferredChild.$whenHydrated(), err => err === parentBoom);
+  HydCbFailParent.define('hyd-cb-fail-parent');
+  HydReleasedChild.define('hyd-released-child');
+  HydSelfDeferredChild.define('hyd-self-deferred-child');
+  const cbFailParent = new HydCbFailParent();
+  (cbFailParent as unknown as MockElement).localName = 'hyd-cb-fail-parent';
+  (cbFailParent as unknown as MockElement).isConnected = false;
+  const releasedChild = new HydReleasedChild();
+  (releasedChild as unknown as MockElement).localName = 'hyd-released-child';
+  (releasedChild as unknown as MockElement).parentNode = cbFailParent;
+  (releasedChild as unknown as MockElement).parentElement = cbFailParent;
+  (releasedChild as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
+  releasedChild.connectedCallback();
+  const selfDeferredChild = new HydSelfDeferredChild();
+  (selfDeferredChild as unknown as MockElement).localName = 'hyd-self-deferred-child';
+  (selfDeferredChild as unknown as MockElement).parentNode = cbFailParent;
+  (selfDeferredChild as unknown as MockElement).parentElement = cbFailParent;
+  (selfDeferredChild as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
+  selfDeferredChild.connectedCallback();
+
+  const parentCbWait = cbFailParent.$whenHydrated();
+  const releasedChildWait = releasedChild.$whenHydrated(() => releasedChild.hydratedCount);
+  let selfDeferredSettled = false;
+  const selfDeferredWait = selfDeferredChild.$whenHydrated(() => {
+    selfDeferredSettled = true;
+    return 'self-deferred-ok';
+  });
+  (cbFailParent as unknown as MockElement).isConnected = true;
+  assert.throws(() => cbFailParent.connectedCallback(), err => err === parentCbBoom);
+  await assert.rejects(parentCbWait, err => err === parentCbBoom);
+  await assert.rejects(cbFailParent.$whenHydrated(), err => err === parentCbBoom);
+  assert.equal(await releasedChildWait, 1);
+  assert.equal(await releasedChild.$whenHydrated(() => 'late-released-ok'), 'late-released-ok');
+  assert.equal(selfDeferredSettled, false, 'own-deferral child must not reject with parent callback error');
+  const lateSelfDeferredWait = selfDeferredChild.$whenHydrated(() => 'late-self-deferred-ok');
+  selfDeferredChild.activate();
+  assert.equal(await selfDeferredWait, 'self-deferred-ok');
+  assert.equal(await lateSelfDeferredWait, 'late-self-deferred-ok');
+
+  // Same host-local isolation when an initial $reconcileAuthoredState() callback throws at $mountPhase=1.
+  registerTemplateData({ 'hyd-reconcile-fail-parent': { v: 8, h: '' } });
+  const reconcileBoom = new Error('initial observable callback failed');
+  class HydReconcileFailParent extends TemplateElement {
+    protected override $reconcileAuthoredState(): boolean {
+      contract.invokeRenderCallback(this, () => { throw reconcileBoom; });
+      return true;
+    }
+  }
+  HydReconcileFailParent.define('hyd-reconcile-fail-parent');
+  const recParent = new HydReconcileFailParent();
+  (recParent as unknown as MockElement).localName = 'hyd-reconcile-fail-parent';
+  (recParent as unknown as MockElement).isConnected = false;
+  const recChild = new HydReleasedChild();
+  (recChild as unknown as MockElement).localName = 'hyd-released-child';
+  (recChild as unknown as MockElement).parentNode = recParent;
+  (recChild as unknown as MockElement).parentElement = recParent;
+  (recChild as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
+  recChild.connectedCallback();
+  const recParentWait = recParent.$whenHydrated();
+  const recChildWait = recChild.$whenHydrated(() => recChild.hydratedCount);
+  (recParent as unknown as MockElement).isConnected = true;
+  assert.throws(() => recParent.connectedCallback(), err => err === reconcileBoom);
+  await assert.rejects(recParentWait, err => err === reconcileBoom);
+  assert.equal(await recChildWait, 1);
 
   // Atomic connectedMoveCallback() releases a barrier-deferred child moved out of a deferred parent.
   registerTemplateData({

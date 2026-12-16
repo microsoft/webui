@@ -87,7 +87,13 @@ interface WaiterToken {
 
 type WaiterEntry = [Set<HydrationWaiter>, WaiterToken?];
 
-const elementFailures = new WeakMap<Element, { readonly e: unknown }>();
+interface RecordedFailure {
+  readonly e: unknown;
+  /** `1` when the failure prevents barrier-deferred descendants from activating. */
+  readonly p?: 1;
+}
+
+const elementFailures = new WeakMap<Element, RecordedFailure>();
 const waitersByElement = new WeakMap<Element, WaiterEntry>();
 const activeWaiterRefs = new Set<WeakRef<Element>>();
 const pendingDefinedTags = new WeakMap<CustomElementRegistry, Map<string, Set<WeakRef<Element>>>>();
@@ -323,7 +329,7 @@ function storedOrMissingFailure(el: HydratableElement): { readonly e: unknown } 
   if (el.$deferredSSR && hasFailures) {
     for (let cur = nextScopeNode(el); cur; cur = nextScopeNode(cur)) {
       const anc = elementFailures.get(cur as Element);
-      if (anc) return anc;
+      if (anc?.p) return anc;
     }
   }
   if (
@@ -443,11 +449,11 @@ function isPostHydration(el: Element): boolean {
   return h.$mountPhase === 2 && isAlreadyHydrated(h);
 }
 
-function recordFailure(el: Element, error: unknown): void {
+function recordFailure(el: Element, error: unknown, propagate?: boolean): void {
   hasFailures = true;
-  elementFailures.set(el, { e: error });
+  elementFailures.set(el, propagate ? { e: error, p: 1 } : { e: error });
   if (activeWaiterCount || deliveryCount) settlePending(el, 2, error);
-  if (activeWaiterCount) {
+  if (propagate && activeWaiterCount) {
     for (const ref of activeWaiterRefs) {
       const target = ref.deref() as HydratableElement | undefined;
       if (!target) activeWaiterRefs.delete(ref);
@@ -479,7 +485,10 @@ function wrapRenderObserver(base?: RenderObserverLike): RenderObserverLike {
     n(el, queued) { return base?.n(el, queued); },
     l(el, prev) { base?.l(el, prev); },
     x(el, error) {
-      if (!isPostHydration(el)) recordFailure(el, error);
+      if (!isPostHydration(el)) {
+        const propagate = !(el as HydratableElement).$mountPhase;
+        if (propagate || !elementFailures.has(el)) recordFailure(el, error, propagate);
+      }
       base?.x(el, error);
     },
     c(el) {
@@ -512,7 +521,7 @@ function wrapOps(base: RenderCompletionOps): RenderCompletionOps {
     (el, reason) => {
       base[3](el, reason);
       if (isTerminalBlockReason(reason)) {
-        recordFailure(el, hydrationInvalidState(el, reason));
+        recordFailure(el, hydrationInvalidState(el, reason), true);
       }
     },
     base[4],
@@ -528,7 +537,7 @@ function wrapOps(base: RenderCompletionOps): RenderCompletionOps {
 function onHydrationEvent(el: Element, event: HydrationEvent, error?: unknown): void {
   if (event === HYDRATION_DISCONNECTED) { if (!el.isConnected) resetElement(el); }
   else if (event === HYDRATION_INTERACTION_FAILED) rejectWaitersInScope(el, { e: error });
-  else if (!event) recordFailure(el, hydrationInvalidState(el, 'streaming boundary was abandoned'));
+  else if (!event) recordFailure(el, hydrationInvalidState(el, 'streaming boundary was abandoned'), true);
   else if (event === HYDRATION_READY) settleIfReady(el);
 }
 
