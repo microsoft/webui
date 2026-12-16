@@ -4,6 +4,12 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import {
+  enqueueRender,
+  finishRender,
+  flushRender,
+  RENDER,
+} from './render-scheduler.js';
+import {
   associateRenderTask,
   blockRenderWork,
   cancelRenderTask,
@@ -27,13 +33,13 @@ import {
   whenRendered,
 } from './render-completion.js';
 
-const enterRenderWork = (element: Element) => renderWork?.enter(element);
+const enterRenderWork = (element: Element) => renderWork?.n(element);
 const leaveRenderWork = (element: Element, previous: ReturnType<typeof enterRenderWork>) =>
-  renderWork?.leave(element, previous);
-const failRenderWork = (element: Element, error: unknown) => renderWork?.fail(element, error);
-const disconnectRenderWork = (element: Element) => renderWork?.disconnect(element);
-const expectRenderRemoval = (node: Node, end?: Node) => renderWork?.remove(node, end);
-const finishRenderRemoval = (previous: readonly Node[] | undefined) => renderWork?.restoreRemoval(previous);
+  renderWork?.l(element, previous);
+const failRenderWork = (element: Element, error: unknown) => renderWork?.x(element, error);
+const disconnectRenderWork = (element: Element) => renderWork?.c(element);
+const expectRenderRemoval = (node: Node, end?: Node) => renderWork?.m(node, end);
+const finishRenderRemoval = (previous: readonly Node[] | undefined) => renderWork?.u(previous);
 
 Object.defineProperty(globalThis, 'HTMLElement', {
   value: class {},
@@ -41,6 +47,7 @@ Object.defineProperty(globalThis, 'HTMLElement', {
 });
 
 class Host extends HTMLElement {
+  override readonly nodeType: number = 1;
   parent: Host | null = null;
   connected = true;
   override get parentElement(): Host | null { return this.parent; }
@@ -1283,3 +1290,628 @@ test('guarded callback releases roots and closures for garbage collection', asyn
   assert.equal(doneRoot.deref(), undefined);
   assert.equal(doneCaptured.deref(), undefined);
 });
+
+test('400 concurrent sibling waits scale in O(depth) without quadratic contains scans', async () => {
+  let parentReads = 0;
+  let containsCalls = 0;
+  class CountedHost extends Host {
+    override get parentNode(): ParentNode | null {
+      parentReads++;
+      return this.parent;
+    }
+    override contains(other: Node | null): boolean {
+      containsCalls++;
+      return other === this;
+    }
+  }
+
+  // Build a depth-10 ancestor chain above 400 sibling items, each with 2 leaves.
+  let top: CountedHost = new CountedHost();
+  for (let d = 0; d < 9; d++) {
+    const next = new CountedHost();
+    next.parent = top;
+    top = next;
+  }
+  const container = top;
+
+  const items: CountedHost[] = [];
+  const leaves: CountedHost[] = [];
+  const waits: Promise<number | undefined>[] = [];
+
+  for (let i = 0; i < 400; i++) {
+    const item = new CountedHost();
+    item.parent = container;
+    const leafA = new CountedHost();
+    leafA.parent = item;
+    const leafB = new CountedHost();
+    leafB.parent = item;
+    items.push(item);
+    leaves.push(leafA, leafB);
+
+    const prev = enterRenderWork(item);
+    queueRenderWork(item, UPDATE_WORK);
+    queueRenderWork(leafA, UPDATE_WORK);
+    queueRenderWork(leafB, UPDATE_WORK);
+    waits.push(whenRendered(item, undefined, () => i));
+    leaveRenderWork(item, prev);
+  }
+
+  // Enrollment of 400 items + 800 leaves across 400 open sibling waits must avoid
+  // quadratic negative `contains()` scans (at most the W=1 first wait's own leaves)
+  // and keep parent walks O((W + M) * depth) (~15k, never >50k).
+  try {
+    assert.ok(containsCalls <= 10, `expected <=10 contains calls, saw ${containsCalls}`);
+    assert.ok(parentReads < 50_000, `expected O(depth) parent reads, saw ${parentReads}`);
+  } finally {
+    for (const item of items) finish(item);
+    for (const leaf of leaves) finish(leaf);
+  }
+
+  const results = await Promise.all(waits);
+  assert.equal(results.length, 400);
+  assert.equal(results[0], 0);
+  assert.equal(results[399], 399);
+  assert.equal(observingRender, false);
+});
+
+test('overlapping same-root and nested ancestor waits enroll in one walk and settle independently', async () => {
+  const shell = new Host();
+  const section = new Host();
+  const itemA = new Host();
+  const itemB = new Host();
+  section.parent = shell;
+  itemA.parent = section;
+  itemB.parent = section;
+
+  const shellWait = whenRendered(shell, undefined, () => 'shell');
+  const sectionWait1 = whenRendered(section, undefined, () => 'section-1');
+  const sectionWait2 = whenRendered(section, undefined, () => 'section-2');
+  const itemAWait = whenRendered(itemA, undefined, () => 'item-a');
+
+  queueRenderWork(itemA, UPDATE_WORK);
+  queueRenderWork(itemB, UPDATE_WORK);
+
+  finish(itemA);
+  assert.equal(await itemAWait, 'item-a');
+
+  let sectionDone = false;
+  void sectionWait1.then(() => { sectionDone = true; });
+  await Promise.resolve();
+  assert.equal(sectionDone, false);
+
+  finish(itemB);
+  assert.deepEqual(await Promise.all([sectionWait1, sectionWait2, shellWait]), [
+    'section-1',
+    'section-2',
+    'shell',
+  ]);
+  assert.equal(observingRender, false);
+});
+
+test('synchronous connected DOM moves preserve own waits and prune out-of-scope ancestor tasks', async () => {
+  const parentA = new Host();
+  const parentB = new Host();
+  const child = new Host();
+  child.parent = parentA;
+
+  // 1. Synchronous move within the same ancestor scope (e.g. <for> insertBefore fallback):
+  // `[CEReactions]` runs disconnectedCallback after insertion (`child.connected === true`).
+  queueRenderWork(child, UPDATE_WORK);
+  const parentWait1 = whenRendered(parentA, undefined, () => 'parent-ok');
+  const childPlain1 = whenRendered(child);
+  const childCb1 = whenRendered(child, undefined, () => 'child-ok');
+
+  disconnectRenderWork(child); // child.connected is still true inside parentA
+  finish(child);
+  await childPlain1;
+  assert.deepEqual(await Promise.all([parentWait1, childCb1]), ['parent-ok', 'child-ok']);
+
+  // 2. Synchronous reparent out of `parentA` into `parentB` while holding only an open RenderTask:
+  // `parentA`'s wait must abandon immediately, while `child`'s own wait survives!
+  const task = startRenderTask(child);
+  const parentAbandoned = assertAbandoned(whenRendered(parentA));
+  const parentCbSkipped = whenRendered(parentA, undefined, () => 'should-skip');
+  const childSurvived = whenRendered(child, undefined, () => 'survived-reparent');
+
+  child.parent = parentB; // now connected under parentB
+  disconnectRenderWork(child);
+  assert.equal(await parentCbSkipped, undefined);
+
+  finishRenderTask(task);
+  assert.equal(await childSurvived, 'survived-reparent');
+  await parentAbandoned;
+  assert.equal(observingRender, false);
+});
+
+test('same-turn slot reassignment updates rendered scope across concurrent snapshot waits', async () => {
+  class SlotHost extends Host {
+    slotTarget: HTMLSlotElement | null = null;
+    override get assignedSlot(): HTMLSlotElement | null { return this.slotTarget; }
+  }
+  const outer = new Host();
+  const shadowHost = new Host();
+  shadowHost.parent = outer;
+  const fakeShadow = new Host();
+  Object.defineProperty(shadowHost, 'shadowRoot', { value: fakeShadow, configurable: true });
+  const slotA = new Host();
+  const slotB = new Host();
+  const panelA = new Host();
+  const panelB = new Host();
+  panelA.parent = fakeShadow;
+  panelB.parent = fakeShadow;
+  slotA.parent = panelA;
+  slotB.parent = panelB;
+
+  const child = new SlotHost();
+  child.parent = shadowHost;
+  child.slotTarget = slotA as unknown as HTMLSlotElement;
+
+  queueRenderWork(child, UPDATE_WORK);
+  // Open two waits so the turn-scoped pending snapshot is materialized while child is in slotA.
+  const unrelatedWait = whenRendered(outer, undefined, () => 'outer');
+  const firstPanelWait = whenRendered(panelA, undefined, () => 'panelA-initial');
+
+  // Reassign child from slotA -> slotB synchronously in the same turn without disconnecting.
+  child.slotTarget = slotB as unknown as HTMLSlotElement;
+
+  let panelBSettled = false;
+  const panelBWait = whenRendered(panelB, undefined, () => {
+    panelBSettled = true;
+    return 'panelB-reassigned';
+  });
+
+  // panelA opened AFTER reassignment must NOT capture child; panelB MUST capture child.
+  const panelAAfter = whenRendered(panelA, undefined, () => 'panelA-empty');
+  assert.equal(await panelAAfter, 'panelA-empty');
+  assert.equal(panelBSettled, false, 'new slot ancestor must capture pending reassigned child');
+
+  finish(child);
+  assert.equal(await panelBWait, 'panelB-reassigned');
+  assert.equal(await unrelatedWait, 'outer');
+  // Original panelA wait loses scope when child finishes under panelB.
+  assert.equal(await firstPanelWait, undefined);
+  assert.equal(observingRender, false);
+});
+
+test('snapshot lookup never invokes user-defined element getters on pending components', async () => {
+  let getterCalls = 0;
+  class HostWithElementGetter extends Host {
+    get element(): never {
+      getterCalls++;
+      throw new Error('app element getter must not run');
+    }
+  }
+  const container = new Host();
+  const sibling = new Host();
+  const child = new HostWithElementGetter();
+  child.parent = container;
+
+  queueRenderWork(child, UPDATE_WORK);
+  // Open two waits so the second wait materializes and reads from the per-turn snapshot.
+  const firstWait = whenRendered(sibling, undefined, () => 'sibling');
+  const containerWait = whenRendered(container, undefined, () => 'container');
+
+  finish(child);
+  assert.deepEqual(await Promise.all([firstWait, containerWait]), ['sibling', 'container']);
+  assert.equal(getterCalls, 0);
+  assert.equal(observingRender, false);
+});
+
+test('same-turn reattachment of a detached gated child invalidates the opening snapshot', async () => {
+  const parent = new Host();
+  const otherA = new Host();
+  const otherB = new Host();
+  const gatedChild = new Host();
+
+  // Child is stylesheet-gated, then temporarily detached.
+  queueRenderWork(gatedChild, STYLE_WORK);
+  gatedChild.connected = false;
+  disconnectRenderWork(gatedChild);
+
+  // Two concurrent waits build the shared per-turn snapshot while gatedChild is detached.
+  const waitA = whenRendered(otherA, undefined, () => 'a');
+  const waitB = whenRendered(otherB, undefined, () => 'b');
+
+  // Re-append gatedChild under parent in the same turn (connectedCallback invokes renderWork.c).
+  gatedChild.parent = parent;
+  gatedChild.connected = true;
+  disconnectRenderWork(gatedChild);
+
+  let parentSettled = false;
+  const parentWait = whenRendered(parent, undefined, () => {
+    parentSettled = true;
+    return 'parent-waited';
+  });
+
+  assert.deepEqual(await Promise.all([waitA, waitB]), ['a', 'b']);
+  assert.equal(parentSettled, false, 'parent wait must capture reattached gated child');
+
+  finish(gatedChild, STYLE_WORK);
+  assert.equal(await parentWait, 'parent-waited');
+  assert.equal(observingRender, false);
+});
+
+test('destroyRenderWork retires root waits before cancelling active tasks', async () => {
+  const host = new Host();
+  const task = startRenderTask(host);
+  const plainWait = assertAbandoned(whenRendered(host));
+  const cbWait = whenRendered(host, undefined, () => 'must-not-run');
+
+  // Close initial enrollment first so the test fails if cancelRenderTask runs before cancelRoot.
+  await Promise.resolve();
+
+  // Simulate a lazyerror listener calling $destroy() while `host`'s task is active.
+  const prev = enterRenderTask(task);
+  try {
+    destroyRenderWork(host);
+  } finally {
+    leaveRenderTask(prev);
+  }
+
+  assert.equal(await cbWait, undefined);
+  await plainWait;
+  assert.equal(observingRender, false);
+});
+
+test('a single pending slotted target does not degrade 400 non-slotted sibling waits to O(W*N)', async () => {
+  class CountingHost extends Host {
+    containsCalls = 0;
+    override contains(other: Node | null): boolean {
+      this.containsCalls++;
+      return super.contains(other);
+    }
+  }
+  class SlotTarget extends Host {
+    slotTarget: HTMLSlotElement | null = null;
+    override get assignedSlot(): HTMLSlotElement | null { return this.slotTarget; }
+  }
+  const container = new CountingHost();
+  const slotted = new SlotTarget();
+  const slot = new Host();
+  slot.parent = container;
+  slotted.parent = container;
+  slotted.slotTarget = slot as unknown as HTMLSlotElement;
+  queueRenderWork(slotted, UPDATE_WORK);
+
+  const siblings: CountingHost[] = [];
+  for (let i = 0; i < 400; i++) {
+    const s = new CountingHost();
+    s.parent = container;
+    siblings.push(s);
+    queueRenderWork(s, UPDATE_WORK);
+  }
+
+  const waits = siblings.map((s, i) => whenRendered(s, undefined, () => i));
+  const totalContains = siblings.reduce((acc, s) => acc + s.containsCalls, 0);
+  // With slotted work isolated in snapshot[1], 400 sibling waits check only the 1 slotted target,
+  // not all 401 pending items (400 * 401 = 160,400).
+  assert.ok(totalContains < 4_000, `expected O(W) contains calls, got ${totalContains}`);
+
+  finish(slotted);
+  for (const s of siblings) finish(s);
+  const res = await Promise.all(waits);
+  assert.equal(res[0], 0);
+  assert.equal(res[399], 399);
+  assert.equal(observingRender, false);
+});
+
+test('late shadow root attachment after snapshot build still captures newly slotted pending light work', async () => {
+  class SlotHost extends Host {
+    slotTarget: HTMLSlotElement | null = null;
+    override get assignedSlot(): HTMLSlotElement | null { return this.slotTarget; }
+  }
+  const nativeParent = new Host();
+  const lightChild = new SlotHost();
+  lightChild.parent = nativeParent;
+  const siblingA = new Host();
+  const siblingB = new Host();
+
+  queueRenderWork(lightChild, UPDATE_WORK);
+  // Open two waits to materialize the turn-scoped snapshot before nativeParent gets a ShadowRoot.
+  const waitA = whenRendered(siblingA, undefined, () => 'a');
+  const waitB = whenRendered(siblingB, undefined, () => 'b');
+
+  // Attach a late ShadowRoot to nativeParent and slot lightChild inside `section`.
+  const fakeShadow = new Host();
+  Object.defineProperty(fakeShadow, 'nodeType', { value: 11, configurable: true });
+  Object.defineProperty(fakeShadow, 'host', { value: nativeParent, configurable: true });
+  Object.defineProperty(nativeParent, 'shadowRoot', { value: fakeShadow, configurable: true });
+  const section = new Host();
+  section.parent = fakeShadow;
+  section.getRootNode = () => fakeShadow;
+  const slot = new Host();
+  slot.parent = section;
+  slot.getRootNode = () => fakeShadow;
+  lightChild.slotTarget = slot as unknown as HTMLSlotElement;
+
+  let sectionSettled = false;
+  const sectionWait = whenRendered(section, undefined, () => {
+    sectionSettled = true;
+    return 'captured-late-shadow';
+  });
+
+  assert.deepEqual(await Promise.all([waitA, waitB]), ['a', 'b']);
+  assert.equal(sectionSettled, false, 'section inside late ShadowRoot must wait for slotted lightChild');
+
+  finish(lightChild);
+  assert.equal(await sectionWait, 'captured-late-shadow');
+  assert.equal(observingRender, false);
+});
+
+test('queuing new work inside a late ShadowRoot invalidates the snapshot so older slotted light work is captured', async () => {
+  class SlotHost extends Host {
+    slotTarget: HTMLSlotElement | null = null;
+    override get assignedSlot(): HTMLSlotElement | null { return this.slotTarget; }
+  }
+  const nativeParent = new Host();
+  const lightChild = new SlotHost();
+  lightChild.parent = nativeParent;
+  const siblingA = new Host();
+  const siblingB = new Host();
+
+  queueRenderWork(lightChild, UPDATE_WORK);
+  const waitA = whenRendered(siblingA, undefined, () => 'a');
+  const waitB = whenRendered(siblingB, undefined, () => 'b');
+
+  // Attach late ShadowRoot and queue a new shadow child BEFORE opening the wait on `section`.
+  const fakeShadow = new Host();
+  Object.defineProperty(fakeShadow, 'nodeType', { value: 11, configurable: true });
+  Object.defineProperty(fakeShadow, 'host', { value: nativeParent, configurable: true });
+  Object.defineProperty(nativeParent, 'shadowRoot', { value: fakeShadow, configurable: true });
+  const section = new Host();
+  section.parent = fakeShadow;
+  section.getRootNode = () => fakeShadow;
+  const slot = new Host();
+  slot.parent = section;
+  slot.getRootNode = () => fakeShadow;
+  lightChild.slotTarget = slot as unknown as HTMLSlotElement;
+
+  const shadowChild = new Host();
+  shadowChild.parent = fakeShadow;
+  shadowChild.getRootNode = () => fakeShadow;
+  queueRenderWork(shadowChild, UPDATE_WORK);
+
+  let sectionSettled = false;
+  const sectionWait = whenRendered(section, undefined, () => {
+    sectionSettled = true;
+    return 'captured-after-shadow-queue';
+  });
+
+  finish(shadowChild);
+  assert.deepEqual(await Promise.all([waitA, waitB]), ['a', 'b']);
+  assert.equal(sectionSettled, false, 'section must still wait for older slotted lightChild');
+
+  finish(lightChild);
+  assert.equal(await sectionWait, 'captured-after-shadow-queue');
+  assert.equal(observingRender, false);
+
+  // Host-queued variant: queuing work directly on nativeParent after late attachShadow()
+  // must not mark the new ShadowRoot covered when nativeParent was already indexed in snapshot.
+  const host2 = new Host();
+  const light2 = new SlotHost();
+  light2.parent = host2;
+  queueRenderWork(light2, UPDATE_WORK);
+  const w1 = whenRendered(siblingA, undefined, () => 'a2');
+  const w2 = whenRendered(siblingB, undefined, () => 'b2');
+
+  const shadow2 = new Host();
+  Object.defineProperty(shadow2, 'nodeType', { value: 11, configurable: true });
+  Object.defineProperty(shadow2, 'host', { value: host2, configurable: true });
+  Object.defineProperty(host2, 'shadowRoot', { value: shadow2, configurable: true });
+  const section2 = new Host();
+  section2.parent = shadow2;
+  section2.getRootNode = () => shadow2;
+  const slot2 = new Host();
+  slot2.parent = section2;
+  slot2.getRootNode = () => shadow2;
+  light2.slotTarget = slot2 as unknown as HTMLSlotElement;
+
+  queueRenderWork(host2, UPDATE_WORK);
+  let section2Settled = false;
+  const section2Wait = whenRendered(section2, undefined, () => {
+    section2Settled = true;
+    return 'captured-after-host-queue';
+  });
+
+  finish(host2);
+  assert.deepEqual(await Promise.all([w1, w2]), ['a2', 'b2']);
+  assert.equal(section2Settled, false, 'section inside late ShadowRoot must still wait for light2 after host work');
+
+  finish(light2);
+  assert.equal(await section2Wait, 'captured-after-host-queue');
+  assert.equal(observingRender, false);
+
+  // Nested-shadow variant: queuing work inside a nested shadow root under a late-attached
+  // outer ShadowRoot must invalidate the snapshot instead of marking the outer root covered.
+  const outerHost = new Host();
+  const outerLight = new SlotHost();
+  outerLight.parent = outerHost;
+  queueRenderWork(outerLight, UPDATE_WORK);
+  const w3 = whenRendered(siblingA, undefined, () => 'a3');
+  const w4 = whenRendered(siblingB, undefined, () => 'b3');
+
+  const outerShadow = new Host();
+  Object.defineProperty(outerShadow, 'nodeType', { value: 11, configurable: true });
+  Object.defineProperty(outerShadow, 'host', { value: outerHost, configurable: true });
+  Object.defineProperty(outerHost, 'shadowRoot', { value: outerShadow, configurable: true });
+  const outerSection = new Host();
+  outerSection.parent = outerShadow;
+  outerSection.getRootNode = () => outerShadow;
+  const outerSlot = new Host();
+  outerSlot.parent = outerSection;
+  outerSlot.getRootNode = () => outerShadow;
+  outerLight.slotTarget = outerSlot as unknown as HTMLSlotElement;
+
+  const innerHost = new Host();
+  innerHost.parent = outerShadow;
+  innerHost.getRootNode = () => outerShadow;
+  const innerShadow = new Host();
+  Object.defineProperty(innerShadow, 'nodeType', { value: 11, configurable: true });
+  Object.defineProperty(innerShadow, 'host', { value: innerHost, configurable: true });
+  Object.defineProperty(innerHost, 'shadowRoot', { value: innerShadow, configurable: true });
+  const innerChild = new Host();
+  innerChild.parent = innerShadow;
+  innerChild.getRootNode = () => innerShadow;
+  queueRenderWork(innerChild, UPDATE_WORK);
+
+  let outerSectionSettled = false;
+  const outerSectionWait = whenRendered(outerSection, undefined, () => {
+    outerSectionSettled = true;
+    return 'captured-after-nested-shadow-queue';
+  });
+
+  finish(innerChild);
+  assert.deepEqual(await Promise.all([w3, w4]), ['a3', 'b3']);
+  assert.equal(outerSectionSettled, false, 'outer section must still wait for slotted light work after nested shadow work');
+
+  finish(outerLight);
+  assert.equal(await outerSectionWait, 'captured-after-nested-shadow-queue');
+  assert.equal(observingRender, false);
+
+  // Closed-shadow variant: pending light child + pending closed-shadow child (host.shadowRoot === null)
+  // invalidates snapshot during construction and falls back cleanly without throwing TypeError.
+  const closedHost = new Host();
+  const closedLight = new SlotHost();
+  closedLight.parent = closedHost;
+  const closedShadow = new Host();
+  Object.defineProperty(closedShadow, 'nodeType', { value: 11, configurable: true });
+  Object.defineProperty(closedShadow, 'host', { value: closedHost, configurable: true });
+  const closedSection = new Host();
+  closedSection.parent = closedShadow;
+  closedSection.getRootNode = () => closedShadow;
+  const closedSlot = new Host();
+  closedSlot.parent = closedSection;
+  closedSlot.getRootNode = () => closedShadow;
+  const closedInner = new Host();
+  closedInner.parent = closedShadow;
+  closedInner.getRootNode = () => closedShadow;
+  queueRenderWork(closedLight, UPDATE_WORK);
+  queueRenderWork(closedInner, UPDATE_WORK);
+
+  const unrelatedA = new Host();
+  const unrelatedB = new Host();
+  const uWaitA = whenRendered(unrelatedA, undefined, () => 'ua');
+  const uWaitB = whenRendered(unrelatedB, undefined, () => 'ub');
+  closedLight.slotTarget = closedSlot as unknown as HTMLSlotElement;
+  let closedSectionSettled = false;
+  const closedWait = whenRendered(closedSection, undefined, () => {
+    closedSectionSettled = true;
+    return 'closed-ok';
+  });
+
+  assert.deepEqual(await Promise.all([uWaitA, uWaitB]), ['ua', 'ub']);
+  assert.equal(closedSectionSettled, false, 'section inside closed shadow root must wait for slotted light work');
+  finish(closedInner);
+  assert.equal(closedSectionSettled, false);
+  finish(closedLight);
+  assert.equal(await closedWait, 'closed-ok');
+  assert.equal(observingRender, false);
+});
+
+test('no-op callback exits do not invalidate the shared turn snapshot across sibling waits', async () => {
+  class CountingHost extends Host {
+    containsCalls = 0;
+    override contains(other: Node | null): boolean {
+      this.containsCalls++;
+      return super.contains(other);
+    }
+  }
+  const container = new CountingHost();
+  const siblings: CountingHost[] = [];
+  for (let i = 0; i < 200; i++) {
+    const s = new CountingHost();
+    s.parent = container;
+    siblings.push(s);
+    queueRenderWork(s, UPDATE_WORK);
+  }
+  const waits: Array<Promise<number | undefined>> = [];
+  for (let i = 0; i < siblings.length; i++) {
+    const cbHost = new Host(); // has no pending render work of its own
+    invokeRenderCallback(cbHost, () => {
+      waits.push(whenRendered(siblings[i], undefined, () => i));
+    });
+  }
+  const totalContains = siblings.reduce((acc, s) => acc + s.containsCalls, 0);
+  // If no-op callback detach() cleared the snapshot, 200 waits would scan ~20,000+ pending items.
+  assert.ok(totalContains < 1_000, `expected preserved snapshot, got ${totalContains} contains calls`);
+
+  for (const s of siblings) finish(s);
+  const res = await Promise.all(waits);
+  assert.equal(res[0], 0);
+  assert.equal(res[199], 199);
+  assert.equal(observingRender, false);
+});
+
+test('pre-existing shadow roots receiving their first pending job do not rebuild the turn snapshot', async () => {
+  let parentReads = 0;
+  class ShadowTurn extends Host {
+    override get parentNode(): ParentNode | null {
+      parentReads++;
+      return this.parent;
+    }
+  }
+  const list = new Host();
+  const turns: ShadowTurn[] = [];
+  const shadowChildren: ShadowTurn[] = [];
+  const waits: Array<Promise<number | undefined>> = [];
+
+  for (let i = 0; i < 400; i++) {
+    const turn = new ShadowTurn();
+    turn.parent = list;
+    const sr = new Host();
+    Object.defineProperty(sr, 'nodeType', { value: 11, configurable: true });
+    Object.defineProperty(sr, 'host', { value: turn, configurable: true });
+    Object.defineProperty(turn, 'shadowRoot', { value: sr, configurable: true });
+    const inner = new ShadowTurn();
+    inner.parent = sr;
+    inner.getRootNode = () => sr;
+    turns.push(turn);
+    shadowChildren.push(inner);
+
+    // Queue host first, then shadow descendant, then open wait (common shadow-turn pattern).
+    queueRenderWork(turn, UPDATE_WORK);
+    queueRenderWork(inner, UPDATE_WORK);
+    waits.push(whenRendered(turn, undefined, () => i));
+  }
+
+  // If queuing `inner` rebuilt the snapshot 399 times, parentReads would be > 150,000.
+  assert.ok(parentReads < 20_000, `expected O(depth) parent reads without rebuilds, got ${parentReads}`);
+
+  for (let i = 0; i < turns.length; i++) {
+    finish(turns[i]);
+    finish(shadowChildren[i]);
+  }
+  const res = await Promise.all(waits);
+  assert.equal(res[0], 0);
+  assert.equal(res[399], 399);
+  assert.equal(observingRender, false);
+});
+
+test('synchronously flushed unobserved enqueueRender work is skipped in turn snapshot lookup', async () => {
+  class RenderHost extends Host {
+    rendered = 0;
+    [RENDER](): void {
+      this.rendered++;
+      finishRender(this);
+    }
+  }
+  const parent = new Host();
+  const child = new RenderHost();
+  child.parent = parent;
+  const siblingA = new Host();
+  const siblingB = new Host();
+
+  enqueueRender(child);
+  // Two unrelated waits build the snapshot while `child` has no observers.
+  const waitA = whenRendered(siblingA, undefined, () => 'a');
+  const waitB = whenRendered(siblingB, undefined, () => 'b');
+
+  // Synchronously flush `child` before waiting on `parent` in the same turn.
+  flushRender(child);
+  assert.equal(child.rendered, 1);
+
+  const parentWait = whenRendered(parent, undefined, () => 'parent-settled');
+  assert.deepEqual(await Promise.all([waitA, waitB, parentWait]), ['a', 'b', 'parent-settled']);
+  assert.equal(observingRender, false);
+});
+

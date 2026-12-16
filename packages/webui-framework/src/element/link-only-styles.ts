@@ -23,7 +23,6 @@ import {
   templateMayContainLinkStyles,
   tryAppendNativeComponentLink,
 } from './link-styles.js';
-import { resolveAsset } from '../asset-base.js';
 import { documentLinks, enableLinkCommon } from './style-common.js';
 import { enableLinkStyleEngine } from './styles.js';
 import { installTemplateResourcePreparation } from '../template-registry.js';
@@ -35,7 +34,7 @@ export function installLinkStylesRuntime(): void {
     prepareComponentStyleLinks,
     [
       tryAppendNativeComponentLink,
-      (owner, resource) => promotedComponentLinkSheet(owner, resolveAsset(resource.href, owner, resource)),
+      promotedComponentLinkSheet,
       installComponentLinkStyles,
     ],
     templateMayContainAuthorStyles,

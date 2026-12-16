@@ -90,7 +90,8 @@ and [State management](https://microsoft.github.io/webui/learn/state-management/
 | `@attr` | Reactive state reflected to an HTML attribute |
 | `static define(tagName)` | Register the class as a custom element |
 | `$emit(name, detail?)` | Dispatch a bubbling, composed custom event |
-| `$whenRendered(callback?)` | Await pending DOM updates and affected WebUI descendants (with a callback, runs only while the same connection stays active and resolves `undefined` on cancel) |
+| `$whenRendered(callback?)` | Await pending DOM updates and affected WebUI descendants (survives synchronous connected DOM moves; with a callback, runs only while the same connection stays active and resolves `undefined` on cancel) |
+| `$whenHydrated(callback?)` | Opt-in (`@microsoft/webui-framework/hydration.js`): passively await custom-element upgrade and initial hydration/mount without forcing deferred hydration (also exported as standalone `whenHydrated(el, callback?)`) |
 | `<property>Changed(oldValue, newValue)` | Respond to initial and subsequent reactive property values |
 | `protected hydratedCallback()` | Run once when this component's DOM and refs are ready |
 | `$hydratedFromSSR` | Read-only boolean: `true` if initial mount hydrated SSR DOM (eager, deferred, or streamed), `false` for client-created mounts |

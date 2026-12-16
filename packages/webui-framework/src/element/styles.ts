@@ -119,17 +119,11 @@ const sharedStyleRuntime: ComponentStyleRuntime = {
     tag,
     target,
     host,
-    (meta.lp ? COMPONENT_LAZY_OWNER : 0) | (opShadow || opStyle
-      ? (!freshShadow
-        ? COMPONENT_LINKS_EAGER
-        : checkAuthorStyles?.(meta)
-          ? COMPONENT_ROOT_FRESH | COMPONENT_LINKS_EAGER
-          : COMPONENT_ROOT_FRESH)
-      : (freshShadow ? COMPONENT_ROOT_FRESH : 0)),
+    (meta.lp ? COMPONENT_LAZY_OWNER : 0)
+      | (freshShadow ? COMPONENT_ROOT_FRESH : 0)
+      | ((opShadow || opStyle) && (!freshShadow || checkAuthorStyles?.(meta)) ? COMPONENT_LINKS_EAGER : 0),
   ),
-  lz: (rootId, target, host, waitLinks) =>
-    installStyles(rootId, target, host, 0, false, (r, t, c, cl, s, h, els) =>
-      finalizeLazyStyles(r, t, c, cl, s, h, waitLinks, els)),
+  lz: (rootId, target, host, waitLinks) => installStyles(rootId, target, host, 0, false, waitLinks),
 };
 
 function registerStyleBridge(
@@ -196,12 +190,11 @@ function appendResource(
   before: Element | null = null,
   staged = false,
 ): Element | undefined {
-  if (opLink && resource.kind === 'link') {
-    return opLink(target, id, resource, before, staged);
-  }
-  return opStyle && resource.kind === 'style' && !staged
-    ? opStyle[0](target, catalog, id, resource, before)
-    : undefined;
+  return opLink && resource.kind === 'link'
+    ? opLink(target, id, resource, before, staged)
+    : opStyle && resource.kind === 'style' && !staged
+      ? opStyle[0](target, catalog, id, resource, before)
+      : undefined;
 }
 
 /**
@@ -241,16 +234,6 @@ function adoptPromotedClosure(
   }
   return true;
 }
-
-type LazyStyleFinalizer = (
-  rootId: string,
-  target: StyleTarget,
-  catalog: DocumentCatalog,
-  closure: readonly string[],
-  state: TargetStyleState,
-  host: HTMLElement,
-  linkElements?: HTMLLinkElement[],
-) => Promise<void> | undefined;
 
 function finalizeLazyStyles(
   rootId: string,
@@ -343,8 +326,7 @@ export function installLazyComponentStyles(
   target: StyleTarget,
   host: HTMLElement,
 ): Promise<void> | undefined {
-  return installStyles(rootId, target, host, 0, false, (r, t, c, cl, s, h, els) =>
-    finalizeLazyStyles(r, t, c, cl, s, h, defaultWaitLazyLinks, els));
+  return installStyles(rootId, target, host, 0, false, defaultWaitLazyLinks);
 }
 
 /** Install the only resource in a fresh ShadowRoot, avoiding a record when possible. */
@@ -388,7 +370,7 @@ function installStyles(
   host: HTMLElement | undefined,
   flags: number,
   mounting = false,
-  onLazy?: LazyStyleFinalizer,
+  waitLinks?: LazyLinkWaiter,
 ): Promise<void> | undefined {
   const catalog = catalogFor(owningDocument(target));
   const closure = catalog.closures.get(rootId);
@@ -440,10 +422,10 @@ function installStyles(
 
   let linkElements: HTMLLinkElement[] | undefined;
   if (hasElementWork) {
-    const markers = onLazy
+    const markers = waitLinks
       ? undefined
       : directResourceMarkers(target, state, catalog);
-    const isShadowMount = !onLazy && !ord && host !== undefined && !isDocument(target);
+    const isShadowMount = !waitLinks && !ord && host !== undefined && !isDocument(target);
     const adopted =
       isShadowMount &&
       markers === undefined &&
@@ -468,10 +450,11 @@ function installStyles(
   state.dl?.record(host, closure);
 
   const ready = modules && opMod
-    ? opMod[0](target, catalog, modules, onLazy ? undefined : rootId, state)
+    ? opMod[0](target, catalog, modules, waitLinks ? undefined : rootId, state)
     : undefined;
-  if (onLazy) {
-    const finish = (): Promise<void> | undefined => onLazy(rootId, target, catalog, closure, state, host!, linkElements);
+  if (waitLinks) {
+    const finish = (): Promise<void> | undefined =>
+      finalizeLazyStyles(rootId, target, catalog, closure, state, host!, waitLinks, linkElements);
     return ready ? ready.then(finish) : finish();
   }
   if (!ready) markClosureComplete(state, rootId);

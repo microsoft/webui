@@ -81,18 +81,20 @@ export const targetStates = new WeakMap<StyleTarget, TargetStyleState | string>(
 
 let createLinkSource: typeof linkSource | undefined;
 
-export function enableLinkCommon(): (
+function appendStyleLink(
   target: StyleTarget,
   id: string,
   resource: { href: string; base?: string },
   before: Element | null,
   staged: boolean,
-) => HTMLLinkElement {
+): HTMLLinkElement {
+  const doc = owningDocument(target);
+  return appendLinkResource(doc, markerScope(target), id, resolveAsset(resource.href, doc, resource), before, staged);
+}
+
+export function enableLinkCommon(): typeof appendStyleLink {
   createLinkSource = linkSource;
-  return (target, id, resource, before, staged) => {
-    const doc = owningDocument(target);
-    return appendLinkResource(doc, markerScope(target), id, resolveAsset(resource.href, doc, resource), before, staged);
-  };
+  return appendStyleLink;
 }
 
 function linkSource(doc: Document, state: TargetStyleState, catalog: DocumentCatalog): DocumentLinks {
@@ -108,7 +110,7 @@ function linkSource(doc: Document, state: TargetStyleState, catalog: DocumentCat
     },
     install(ids) {
       installOrderedElements(doc, catalog, ids, state, directResourceMarkers(doc, state, catalog), (_t, _c, id, r, b, s) =>
-        r.kind === 'link' ? appendLinkResource(doc, doc.head, id, resolveAsset(r.href, doc, r), b, s) : undefined,
+        r.kind === 'link' ? appendStyleLink(doc, id, r, b, s) : undefined,
       );
     },
   };

@@ -263,8 +263,12 @@ export function preloadComponentAssetStyles(
   return pending ? Promise.all(pending).then(() => {}) : undefined;
 }
 
-/** Return an already-promoted or promotable shared sheet for one component link URL. */
-export function promotedComponentLinkSheet(owner: Document, href: string): CSSStyleSheet | undefined {
+/** Return an already-promoted or promotable shared sheet for one component link resource or URL. */
+export function promotedComponentLinkSheet(
+  owner: Document,
+  resource: string | { href: string; base?: string },
+): CSSStyleSheet | undefined {
+  const href = typeof resource === 'string' ? resource : resolveAsset(resource.href, owner, resource);
   const record = componentLinkRecords.get(owner)?.get(href);
   return record && (record.sh ?? promoteSource(record));
 }

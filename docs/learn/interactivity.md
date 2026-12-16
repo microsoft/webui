@@ -60,6 +60,7 @@ wait for it to arrive. Repeated startup calls do not repeat installation.
 | `styles/module.js` | `moduleStyles` — CSS Modules import-map and `with { type: 'css' }` loader (`--css module`) |
 | `static-hosts.js` | `staticHosts` — compiler-owned dormant custom-element host runtime for scriptless components |
 | `render-completion.js` | `renderCompletion` — opt-in `$whenRendered()` observer (auto-enabled by `lazy.js` and `virtual/*`) |
+| `hydration.js` | `hydrationCompletion` and `whenHydrated()` — opt-in `$whenHydrated()` / pre-upgrade hydration completion |
 | `templates.js` | `getTemplate()` and `registerTemplateData(templates, componentStyles?)` without installing a renderer |
 | `template-cache.js` | Optional lifetime-aware template collection |
 | `lazy.js` | Loads `<if lazy>` packs and releases inactive regions; import through generated `lazy.webui.js`. Bare lazy is activation-only; use selective idle or path prefetch for warming |
@@ -381,14 +382,18 @@ user callbacks, or non-WebUI rendering. Completion does not imply layout or
 paint, loaded images or fonts, or finished animations. Use this method instead
 of timers or counting microtasks.
 
-Call it after the component mounts. If it disconnects or is destroyed while
-the wait is pending, the framework abandons that wait by default: it neither
-rejects nor resumes the code after `await`. Reconnecting does not revive an old
-wait; new interactions can await rendering normally. A call made while
-disconnected is also abandoned. The same cancellation behavior applies if
-captured descendant work is removed, moves outside the component, or an
-activated lazy region is cancelled independently. Structural removal performed
-by the captured render still completes normally for the parent.
+Call it after the component mounts. If it genuinely disconnects or is destroyed
+while the wait is pending, the framework abandons that wait by default: it
+neither rejects nor resumes the code after `await`. Reconnecting after removal
+does not revive an old wait; new interactions can await rendering normally. A
+call made while disconnected is also abandoned. Synchronous connected DOM moves
+(such as `<for>` reorders via `moveBefore()` or fallback `insertBefore()`, or
+reparenting a connected element with `insertBefore()` / `appendChild()`) keep
+the moved element's own waits alive and prune only ancestor waits whose scope
+it left. The same cancellation behavior applies if captured descendant work is
+removed, moves outside the component, or an activated lazy region is cancelled
+independently. Structural removal performed by the captured render still
+completes normally for the parent.
 Abandoned promises stay pending, so do not use plain `$whenRendered()` as a
 general-purpose task or teardown signal.
 
@@ -430,6 +435,41 @@ Genuine failures still reject and belong at your application's error boundary:
 Stylesheet waits have no deadline. Once a promise has settled, later teardown
 cannot cancel its continuation. The DOM can change again before your code
 resumes; focus selection and avoiding focus theft remain application policy.
+
+### Wait for Hydration or Upgrade (`$whenHydrated()` / `whenHydrated()`)
+
+`$whenRendered()` observes reactive updates on an already-mounted component and
+rejects with `InvalidStateError` when called before mount or while hydration is
+deferred. When application code needs to wait passively for a component to
+upgrade and finish its initial hydration or mount - for example a
+`w-hydrate="lazy"`, `w-render="lazy"`, `w-hydrate="interaction"`, streamed
+`<boundary>`, pre-mount `createElement()`, or not-yet-upgraded custom element -
+opt into `@microsoft/webui-framework/hydration.js`:
+
+```typescript
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { hydrationCompletion, whenHydrated } from '@microsoft/webui-framework/hydration.js';
+
+// Installs both $whenRendered() and $whenHydrated() on TemplateElement:
+startRuntime({ renderCompletion: hydrationCompletion });
+
+// Works even before the custom element's class has upgraded:
+const panel = document.querySelector('my-lazy-panel')!;
+await whenHydrated(panel);
+
+// Guarded callback form (skips and resolves undefined if disconnected before delivery):
+const height = await whenHydrated(panel, () => panel.offsetHeight);
+
+// Inside a TemplateElement subclass method, you can also call this.$whenHydrated():
+// const height = await this.$whenHydrated(() => this.panelEl.offsetHeight);
+```
+
+`$whenHydrated()` / `whenHydrated()` never forces deferred hydration to run
+early, survives synchronous connected DOM moves, skips guarded callbacks on
+disconnect (`undefined`), and rejects without hanging on missing template
+metadata, mount or `hydratedCallback()` errors, abandoned streaming boundaries,
+or enclosing `lazyerror` failures. Apps that do not import
+`@microsoft/webui-framework/hydration.js` ship zero bytes for it.
 
 ### Migrating render calls
 

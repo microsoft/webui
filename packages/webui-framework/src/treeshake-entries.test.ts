@@ -61,13 +61,28 @@ test('pure-ESM startRuntime installs only opted-in style, static-host, and rende
   try {
     const { startRuntime } = await import('./runtime.js');
     const { staticHosts } = await import('./static-hosts.js');
+    const {
+      hydrationCompletion,
+      installHydrationCompletionRuntime,
+      whenHydrated,
+    } = await import('./hydration-completion.js');
     startRuntime();
     assert.equal(componentStyleRuntime, undefined, 'bare startRuntime() installs no CSS engine');
 
-    for (const installer of [lightLinkStyles, linkStyles, inlineStyles, moduleStyles, staticHosts, renderCompletion]) {
+    for (const installer of [
+      lightLinkStyles,
+      linkStyles,
+      inlineStyles,
+      moduleStyles,
+      staticHosts,
+      renderCompletion,
+      hydrationCompletion,
+    ]) {
       assert.equal(typeof installer, 'function');
     }
-    startRuntime({ styles: inlineStyles, renderCompletion });
+    assert.equal(installHydrationCompletionRuntime, hydrationCompletion);
+    assert.equal(typeof whenHydrated, 'function');
+    startRuntime({ styles: inlineStyles, renderCompletion: hydrationCompletion });
     assert.ok(componentStyleRuntime, 'selected strategy installer activates the style runtime');
     assert.equal(typeof window.__webuiRegisterComponentStyles, 'function');
   } finally {
