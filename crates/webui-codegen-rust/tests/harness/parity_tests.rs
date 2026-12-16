@@ -1409,3 +1409,63 @@ fn parity_component_route_boundary_content_preserves_props_and_loops() {
         assert_eq!(aot_loop_partial.contains("scoped-loop-lazy"), slot_lazy);
     }
 }
+
+#[test]
+fn parity_warm_inventory_and_style_inventory_static_and_routed() {
+    let state = json!({
+        "title": "Warm Parity",
+        "items": [{ "label": "one" }],
+    });
+    // Route-free styled fixtures across all 3 CSS strategies (exercises static_entry_bootstraps fast path).
+    for (name, proto_bytes, render_fn) in [
+        (
+            "dom_css_style",
+            fx::DOM_CSS_STYLE_PROTO,
+            fx::dom_css_style::render_to_bytes
+                as fn(&serde_json::Value, &RenderOptions<'_>) -> webui_handler::Result<Vec<u8>>,
+        ),
+        (
+            "dom_css_link",
+            fx::DOM_CSS_LINK_PROTO,
+            fx::dom_css_link::render_to_bytes,
+        ),
+        (
+            "dom_css_module",
+            fx::DOM_CSS_MODULE_PROTO,
+            fx::dom_css_module::render_to_bytes,
+        ),
+    ] {
+        let raw_proto = webui_protocol::WebUIProtocol::from_protobuf(proto_bytes).unwrap();
+        let bid = &raw_proto.build_id;
+        for (inv, sinv) in [
+            (Some(format!("{bid}:01")), None),
+            (None, Some(format!("{bid}:01"))),
+            (Some(format!("{bid}:ff")), Some(format!("{bid}:ff"))),
+            (Some("stale:ff".to_string()), Some("stale:ff".to_string())),
+        ] {
+            let mut opts = RenderOptions::new("index.html", "/");
+            if let Some(ref i) = inv {
+                opts = opts.with_inventory(i);
+            }
+            if let Some(ref si) = sinv {
+                opts = opts.with_style_inventory(si);
+            }
+            let rt = render_runtime(proto_bytes, true, &state, &opts).unwrap();
+            let aot = render_fn(&state, &opts).unwrap();
+            assert_bytes_eq(&format!("{name}/inv={inv:?},sinv={sinv:?}"), &aot, &rt);
+        }
+    }
+
+    // Routed fixture (exercises dynamic write_dynamic_component_styles_filtered closure preservation).
+    let routing_raw = webui_protocol::WebUIProtocol::from_protobuf(fx::ROUTING_PROTO).unwrap();
+    let rbid = &routing_raw.build_id;
+    let rtok = format!("{rbid}:01");
+    for path in ["/", "/about"] {
+        let opts = RenderOptions::new("index.html", path)
+            .with_inventory(&rtok)
+            .with_style_inventory(&rtok);
+        let rt = render_runtime(fx::ROUTING_PROTO, true, &state, &opts).unwrap();
+        let aot = fx::routing::render_to_bytes(&state, &opts).unwrap();
+        assert_bytes_eq(&format!("routing_warm/{path}"), &aot, &rt);
+    }
+}

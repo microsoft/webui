@@ -118,6 +118,38 @@ try {
     () => combined.buildApp(files, 'index.html', { assetbase: '/static/' }),
     error => String(error).includes('invalid buildApp options'),
   );
+  // Verify nested owner sidecars and shared pack chunks match Node build() verbatim.
+  const sharedBody = `<article>${'<span>Shared row</span>'.repeat(90)}</article>`;
+  const splitFiles = {
+    'index.html': '<html><head></head><body><test-owner></test-owner></body></html>',
+    'test-owner.html': [
+      '<if condition="a" lazy><shared-card></shared-card><nested-owner></nested-owner></if>',
+      '<if condition="b" lazy><shared-card></shared-card><leaf-b></leaf-b></if>',
+      '<if condition="c" lazy><shared-card></shared-card><leaf-c></leaf-c></if>',
+    ].join(''),
+    'shared-card.html': sharedBody,
+    'nested-owner.html': '<section><if condition="deep" lazy><deep-leaf></deep-leaf></if></section>',
+    'nested-owner.ts': 'export {};',
+    'deep-leaf.html': '<p>Deep</p>',
+    'deep-leaf.ts': 'export {};',
+    'leaf-b.html': '<p>B</p>',
+    'leaf-c.html': '<p>C</p>',
+  };
+  const splitDir = mkdtempSync(join(tmpdir(), 'webui-wasm-lazy-split-'));
+  try {
+    for (const [name, content] of Object.entries(splitFiles)) {
+      writeFileSync(join(splitDir, name), content);
+    }
+    const nativeSplit = build({ appDir: splitDir, plugin: 'webui', css: 'style' });
+    const wasmSplit = combined.buildApp(splitFiles, 'index.html');
+    assert.ok(nativeSplit.lazyPackFiles.some(p => p.sharedPacks.length > 0), 'expected shared pack chunk');
+    assert.equal(nativeSplit.lazyScriptsModule.sidecars.length, 1, 'expected nested owner sidecar');
+    assert.deepEqual(wasmSplit.lazyPackFiles.map(portable), nativeSplit.lazyPackFiles.map(portable));
+    assert.deepEqual(wasmSplit.lazyScriptsModule, nativeSplit.lazyScriptsModule);
+  } finally {
+    rmSync(splitDir, { recursive: true, force: true });
+  }
+
   console.log('WASM buildApp emits the same packs and lazy.webui.js as the native build.');
 } finally {
   rmSync(directory, { recursive: true, force: true });

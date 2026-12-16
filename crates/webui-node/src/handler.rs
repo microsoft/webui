@@ -613,10 +613,12 @@ impl Protocol {
         state_json: StateJsonInput<'_>,
         entry: SmallUtf8Input,
         request_path: SmallUtf8Input,
+        options: Option<JsRenderExtraOptions>,
     ) -> napi::Result<Buffer> {
         let state_str = state_json.as_utf8_str()?;
-        let options = RenderOptions::new(entry.as_str(), request_path.as_str());
-        with_parsed_tape(state_str, |tape| self.render_buffer(tape, &options))
+        let render_opts =
+            build_render_options(entry.as_str(), request_path.as_str(), options.as_ref());
+        with_parsed_tape(state_str, |tape| self.render_buffer(tape, &render_opts))
     }
 
     /// Parse and retain an immutable, process-local flat JSON tape snapshot.
@@ -643,10 +645,12 @@ impl Protocol {
         state: &PreparedState,
         entry: SmallUtf8Input,
         request_path: SmallUtf8Input,
+        options: Option<JsRenderExtraOptions>,
     ) -> napi::Result<Buffer> {
-        let options = RenderOptions::new(entry.as_str(), request_path.as_str());
+        let render_opts =
+            build_render_options(entry.as_str(), request_path.as_str(), options.as_ref());
         let tape = state.tape.as_tape();
-        self.render_buffer(&tape, &options)
+        self.render_buffer(&tape, &render_opts)
     }
 
     /// Render a prepared state snapshot overlaid with a small per-request JSON patch.
@@ -658,8 +662,31 @@ impl Protocol {
         entry: SmallUtf8Input,
         request_path: SmallUtf8Input,
     ) -> napi::Result<Buffer> {
+        let render_opts = build_render_options(entry.as_str(), request_path.as_str(), None);
+        self.render_patched_impl(state, patch_json, &render_opts)
+    }
+
+    /// Render a prepared state snapshot with patch and extra render options.
+    #[napi]
+    pub fn render_prepared_with_patch_ext(
+        &self,
+        state: &PreparedState,
+        patch_json: StateJsonInput<'_>,
+        entry: SmallUtf8Input,
+        options: JsRenderExtraOptions,
+    ) -> napi::Result<Buffer> {
+        let req_path = options.request_path.as_deref().unwrap_or("/");
+        let render_opts = build_render_options(entry.as_str(), req_path, Some(&options));
+        self.render_patched_impl(state, patch_json, &render_opts)
+    }
+
+    fn render_patched_impl(
+        &self,
+        state: &PreparedState,
+        patch_json: StateJsonInput<'_>,
+        render_opts: &RenderOptions<'_>,
+    ) -> napi::Result<Buffer> {
         let patch_str = patch_json.as_utf8_str()?;
-        let options = RenderOptions::new(entry.as_str(), request_path.as_str());
         let base_tape = state.tape.as_tape();
         let base_obj = base_tape.root().as_object().ok_or_else(|| {
             NapiError::new(
@@ -675,10 +702,10 @@ impl Protocol {
                 )
             })?;
             if patch_obj.is_empty() {
-                return self.render_buffer(&base_tape, &options);
+                return self.render_buffer(&base_tape, render_opts);
             }
             let patched = PatchedStateObject::new(base_obj, patch_obj);
-            self.render_buffer(&patched, &options)
+            self.render_buffer(&patched, render_opts)
         })
     }
 
@@ -691,13 +718,27 @@ impl Protocol {
         request_path: SmallUtf8Input,
         on_chunk: Function<String>,
     ) -> napi::Result<()> {
-        // `on_chunk` runs arbitrary JavaScript while the tape borrows `state_str`.
-        // Copy Buffer input into Rust-owned storage before parsing so callback
-        // mutations to the caller's JS Buffer cannot alias or invalidate `&str`.
         let owned_json = state_json.into_owned_utf8()?;
-        let options = RenderOptions::new(entry.as_str(), request_path.as_str());
+        let render_opts = build_render_options(entry.as_str(), request_path.as_str(), None);
         with_parsed_tape(&owned_json, |tape| {
-            render_to_callback(&self.handler, &self.inner, tape, &options, &on_chunk)
+            render_to_callback(&self.handler, &self.inner, tape, &render_opts, &on_chunk)
+        })
+    }
+
+    /// Stream an existing JSON string or UTF-8 Buffer/Uint8Array with extra render options.
+    #[napi]
+    pub fn render_stream_ext(
+        &self,
+        state_json: StateJsonInput<'_>,
+        entry: SmallUtf8Input,
+        on_chunk: Function<String>,
+        options: JsRenderExtraOptions,
+    ) -> napi::Result<()> {
+        let owned_json = state_json.into_owned_utf8()?;
+        let req_path = options.request_path.as_deref().unwrap_or("/");
+        let render_opts = build_render_options(entry.as_str(), req_path, Some(&options));
+        with_parsed_tape(&owned_json, |tape| {
+            render_to_callback(&self.handler, &self.inner, tape, &render_opts, &on_chunk)
         })
     }
 
@@ -739,6 +780,30 @@ impl Protocol {
             .map_err(|e| NapiError::from_reason(format!("JSON serialize error: {e}")))
     }
 
+    /// Render an immutable ES module registering all non-lazy component templates
+    /// reachable from `entry_id` and its routes.
+    #[napi]
+    pub fn render_shared_templates_module(
+        &self,
+        entry_id: Option<String>,
+    ) -> napi::Result<JsSharedTemplatesModule> {
+        let entry = entry_id.as_deref().unwrap_or("index.html");
+        let module = self
+            .inner
+            .render_shared_templates_module(entry)
+            .map_err(|e| {
+                NapiError::from_reason(format!("render_shared_templates_module failed: {e}"))
+            })?;
+        Ok(JsSharedTemplatesModule {
+            file_name: module.file_name,
+            content: module.content,
+            build_id: module.build_id,
+            inventory: module.inventory,
+            cookie_value: module.cookie_value,
+            components: module.components,
+        })
+    }
+
     /// Return CSS token names in build order.
     #[napi]
     pub fn tokens(&self) -> Vec<String> {
@@ -762,6 +827,8 @@ impl Protocol {
         session_options.nonce = options.nonce;
         session_options.head_inject = options.head_inject;
         session_options.body_inject = options.body_inject;
+        session_options.inventory = options.inventory;
+        session_options.style_inventory = options.style_inventory;
         let inner = HandlerStreamingSession::new(
             Arc::clone(&self.handler),
             Arc::clone(&self.inner),
@@ -770,6 +837,67 @@ impl Protocol {
         .map_err(streaming_error)?;
         Ok(StreamingSession { inner })
     }
+}
+
+fn build_render_options<'a>(
+    entry: &'a str,
+    request_path: &'a str,
+    extra: Option<&'a JsRenderExtraOptions>,
+) -> RenderOptions<'a> {
+    let mut opts = RenderOptions::new(entry, request_path);
+    if let Some(extra) = extra {
+        if let Some(nonce) = extra.nonce.as_deref() {
+            opts = opts.with_nonce(nonce);
+        }
+        if let Some(head) = extra.head_inject.as_deref() {
+            opts = opts.with_head_inject(head);
+        }
+        if let Some(body) = extra.body_inject.as_deref() {
+            opts = opts.with_body_inject(body);
+        }
+        if let Some(inv) = extra.inventory.as_deref() {
+            opts = opts.with_inventory(inv);
+        }
+        if let Some(sinv) = extra.style_inventory.as_deref() {
+            opts = opts.with_style_inventory(sinv);
+        }
+    }
+    opts
+}
+
+/// Optional per-render settings for buffered HTML rendering.
+#[napi(object)]
+#[derive(Default)]
+pub struct JsRenderExtraOptions {
+    /// Request URL path when not passed positionally (defaults to `"/"`).
+    pub request_path: Option<String>,
+    /// CSP nonce applied to generated scripts, styles, and preload hints.
+    pub nonce: Option<String>,
+    /// Trusted HTML injected at the structural `head_end` boundary.
+    pub head_inject: Option<String>,
+    /// Trusted HTML injected at the structural `body_end` boundary.
+    pub body_inject: Option<String>,
+    /// Client template inventory (`"<buildId>:<hex>"` or raw `"<hex>"`).
+    pub inventory: Option<String>,
+    /// Client style-resource inventory (`"<buildId>:<hex>"` or raw `"<hex>"`).
+    pub style_inventory: Option<String>,
+}
+
+/// Immutable ES module registering a protocol's non-lazy component templates.
+#[napi(object)]
+pub struct JsSharedTemplatesModule {
+    /// Content-addressed file name (e.g. `"templates.8f3a91c204b7e6d1.js"`).
+    pub file_name: String,
+    /// ES module source text calling `registerTemplateData(...)`.
+    pub content: String,
+    /// Protocol `buildId` bound to `inventory`.
+    pub build_id: String,
+    /// Canonical hex bitset of component templates registered by this module.
+    pub inventory: String,
+    /// Ready-to-store `"<buildId>:<inventory>"` token accepted by `RenderOptions.inventory`.
+    pub cookie_value: String,
+    /// Sorted component tag names included in this module.
+    pub components: Vec<String>,
 }
 
 impl Protocol {
@@ -803,6 +931,10 @@ pub struct JsStreamOptions {
     pub head_inject: Option<String>,
     /// HTML injected at the structural `body_end` boundary.
     pub body_inject: Option<String>,
+    /// Client template inventory (`"<buildId>:<hex>"` or raw `"<hex>"`).
+    pub inventory: Option<String>,
+    /// Client style-resource inventory (`"<buildId>:<hex>"` or raw `"<hex>"`).
+    pub style_inventory: Option<String>,
 }
 
 /// A progressive HTML response driven one semantic step at a time from Node.
@@ -1226,6 +1358,7 @@ mod tests {
                 StateJsonInput::Owned(r#"{"name":"WebUI"}"#.to_string()),
                 SmallUtf8Input::from_test_str("index.html"),
                 SmallUtf8Input::from_test_str("/"),
+                None,
             )
         };
         assert_eq!(render("fast")?.as_ref(), render("fast-v2")?.as_ref());
@@ -1300,6 +1433,7 @@ mod tests {
             StateJsonInput::Borrowed(full_json.as_bytes()),
             SmallUtf8Input::from_test_str("index.html"),
             SmallUtf8Input::from_test_str("/"),
+            None,
         )?;
         assert_eq!(patched_html.as_ref(), full_html.as_ref());
 
@@ -1314,6 +1448,7 @@ mod tests {
             &prepared,
             SmallUtf8Input::from_test_str("index.html"),
             SmallUtf8Input::from_test_str("/"),
+            None,
         )?;
         assert_eq!(empty_patched.as_ref(), unpatched.as_ref());
 
@@ -1442,6 +1577,7 @@ mod tests {
                 StateJsonInput::Owned(r#"{"name":"First"}"#.to_string()),
                 SmallUtf8Input::from_test_str("index.html"),
                 SmallUtf8Input::from_test_str("/"),
+                None,
             )
             .expect("first render should succeed");
         let long_path = format!("/{}", "segment/".repeat(24));
@@ -1450,6 +1586,7 @@ mod tests {
                 StateJsonInput::Owned(r#"{"name":"世界"}"#.to_string()),
                 SmallUtf8Input::from_test_str("index.html"),
                 SmallUtf8Input::from_test_str(&long_path),
+                None,
             )
             .expect("second render should succeed");
 

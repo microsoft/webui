@@ -35,6 +35,12 @@
         "default": "./dist/lazy-entry.js"
       }
     },
+    "./lazy-prefetch.js": {
+      "import": {
+        "types": "./dist/lazy-prefetch-entry.d.ts",
+        "default": "./dist/lazy-prefetch-entry.js"
+      }
+    },
     "./template-cache.js": {
       "import": {
         "types": "./dist/template-cache-entry.d.ts",

@@ -16,13 +16,9 @@ export const waitForLoad = (callback: () => void): boolean =>
   document.readyState !== 'complete' && (window.addEventListener('load', callback, { once: true }), true);
 
 /** Yield background template work to browser idle time. */
-export function idle(callback: () => void): void {
-  if (typeof requestIdleCallback === 'function') requestIdleCallback(callback, { timeout: 5000 });
-  else setTimeout(callback, 200);
-}
+export const idle = (callback: () => void): unknown =>
+  typeof requestIdleCallback === 'function' ? requestIdleCallback(callback, { timeout: 5000 }) : setTimeout(callback, 200);
 
 /** Run once the window has loaded and the browser is idle. */
-export function afterLoad(callback: () => void): void {
-  const run = (): void => idle(callback);
-  if (!waitForLoad(run)) run();
-}
+export const afterLoad = (callback: () => void): unknown =>
+  waitForLoad(() => idle(callback)) || idle(callback);

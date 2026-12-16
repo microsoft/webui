@@ -22,6 +22,7 @@ mod response_writer;
 pub mod route_handler;
 pub mod route_matcher;
 pub(crate) mod route_renderer;
+pub mod shared_templates;
 pub(crate) mod streaming;
 mod template_assets;
 pub(crate) mod virtual_ssr;
@@ -43,6 +44,7 @@ pub use mpa::{
     SpeculationAction, SpeculationEagerness,
 };
 pub use route_handler::Protocol;
+pub use shared_templates::SharedTemplatesModule;
 #[doc(hidden)]
 pub use webui_state::__derive::WebUIStateFacade;
 pub use webui_state::__derive::WebUIStateHandler as WebUIState;
@@ -409,6 +411,15 @@ pub struct RenderOptions<'a> {
     /// Rules scoped to declared GET `<route>` patterns + optional
     /// `@view-transition { navigation: auto; }`) for pages without `WebUIRouter`.
     pub mpa_navigation: Option<&'a MpaNavigationConfig>,
+    /// Optional client template inventory (`"<build_id>:<hex>"` or raw `"<hex>"`).
+    ///
+    /// Templates whose bit is set are omitted from `#webui-data.templates` while
+    /// preserving full SSR HTML, CSS links, and per-request `state`. Build-guarded
+    /// `"<build_id>:<hex>"` tokens with a mismatched build ID fall back cleanly to
+    /// a cold render.
+    pub inventory: Option<&'a str>,
+    /// Optional client style-resource inventory (`"<build_id>:<hex>"` or raw `"<hex>"`).
+    pub style_inventory: Option<&'a str>,
 }
 
 /// Reserved top-level state key carrying host-supplied render metadata.
@@ -571,6 +582,8 @@ impl<'a> RenderOptions<'a> {
             head_inject: None,
             body_inject: None,
             mpa_navigation: None,
+            inventory: None,
+            style_inventory: None,
         }
     }
 
@@ -623,6 +636,30 @@ impl<'a> RenderOptions<'a> {
     #[must_use]
     pub fn with_mpa_navigation(mut self, config: &'a MpaNavigationConfig) -> Self {
         self.mpa_navigation = Some(config);
+        self
+    }
+
+    /// Set the client template inventory (`"<build_id>:<hex>"` or raw `"<hex>"`)
+    /// to omit already-cached templates from `#webui-data`.
+    #[must_use]
+    pub fn with_inventory(mut self, inventory: &'a str) -> Self {
+        self.inventory = if inventory.is_empty() {
+            None
+        } else {
+            Some(inventory)
+        };
+        self
+    }
+
+    /// Set the client style-resource inventory (`"<build_id>:<hex>"` or raw `"<hex>"`)
+    /// to omit already-cached style definitions from `#webui-data.componentStyles`.
+    #[must_use]
+    pub fn with_style_inventory(mut self, style_inventory: &'a str) -> Self {
+        self.style_inventory = if style_inventory.is_empty() {
+            None
+        } else {
+            Some(style_inventory)
+        };
         self
     }
 }
@@ -1478,6 +1515,8 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// Placed at the tail of the context so hot-path field offsets stay intact.
     pub(crate) mpa_navigation: Option<&'protocol MpaNavigationConfig>,
     pub(crate) mpa_route_patterns: Option<&'protocol mpa::MpaRoutePatterns>,
+    pub(crate) client_inventory: Option<&'protocol str>,
+    pub(crate) client_style_inventory: Option<&'protocol str>,
     /// True only when the protocol carries style-only compile-time inlined
     /// Light-DOM leaf CSS entries (no `fragments` record), keeping the common
     /// `body_end` / streaming checkpoint path zero-overhead.
@@ -4818,7 +4857,7 @@ impl WebUIHandler {
                 // Try to collect split WebUI template payloads. If the plugin
                 // returns None (non-WebUI templates, e.g. FAST), fall back to
                 // separate emission.
-                let template_payloads = context
+                let mut template_payloads = context
                     .plugin
                     .as_ref()
                     .and_then(|p| p.collect_template_payloads(context.protocol, &reachable));
@@ -4834,12 +4873,33 @@ impl WebUIHandler {
                     }
                 }
 
-                // Compute the inventory hex from actually rendered components.
+                let known_inventory = route_handler::resolve_client_inventory(
+                    &context.protocol.build_id,
+                    context.client_inventory,
+                )?;
+                let known_style_inventory = route_handler::resolve_client_inventory(
+                    &context.protocol.build_id,
+                    context.client_style_inventory,
+                )?;
+                if !known_inventory.is_empty() {
+                    if let Some(ref mut list) = template_payloads {
+                        list.retain(|payload| {
+                            context
+                                .component_index
+                                .get(payload.tag_name)
+                                .is_none_or(|&idx| {
+                                    !route_handler::has_component(&known_inventory, idx)
+                                })
+                        });
+                    }
+                }
+
+                // Compute the inventory hex from actually rendered components (+ known client inventory).
                 let mut inventory_hex = crate::route_handler::encode_component_inventory(
                     &context.rendered_components,
                     context.component_index,
                 );
-                if !context.protocol.client_fragments.is_empty() {
+                if !context.protocol.client_fragments.is_empty() || !known_inventory.is_empty() {
                     let mut inventory = route_handler::parse_inventory(&inventory_hex)?;
                     for name in &reachable {
                         if context.protocol.client_fragments.contains_key(name) {
@@ -4848,6 +4908,7 @@ impl WebUIHandler {
                             }
                         }
                     }
+                    route_handler::merge_inventory_bytes(&mut inventory, &known_inventory);
                     inventory_hex = route_handler::encode_inventory(&inventory);
                 }
 
@@ -4919,7 +4980,7 @@ impl WebUIHandler {
                     crate::route_handler::collect_borrowed_component_style_delta(
                         context.protocol,
                         style_roots,
-                        &[],
+                        &known_style_inventory,
                         context.style_resource_index,
                         &context.style_chunk_index,
                     )?;
@@ -4949,11 +5010,22 @@ impl WebUIHandler {
                 }
                 let style_inventory = if context.protocol.build_id.is_empty() {
                     String::new()
-                } else {
+                } else if known_style_inventory.is_empty() {
                     route_handler::borrowed_style_inventory(
                         &component_styles,
                         context.style_resource_index,
                     )?
+                } else {
+                    let mut style_bits = Vec::new();
+                    let mut style_hex = String::new();
+                    route_handler::borrowed_style_inventory_into(
+                        &component_styles,
+                        context.style_resource_index,
+                        &mut style_bits,
+                        &mut style_hex,
+                    )?;
+                    route_handler::merge_inventory_bytes(&mut style_bits, &known_style_inventory);
+                    route_handler::encode_inventory(&style_bits)
                 };
                 if !deferred_inlined_modules.is_empty() {
                     for (tag, css) in deferred_inlined_modules {
@@ -5455,8 +5527,11 @@ impl WebUIHandler {
         })
         .flatten();
         let component_asset_style_manifest = protocol.component_asset_style_manifest()?;
-        // Reject an invalid `$webui.assetBase` before writing any byte.
+        // Reject an invalid `$webui.assetBase` or raw-hex inventory before writing any byte.
         let state_inject = StateInject::resolve(state)?;
+        let _ = route_handler::resolve_client_inventory(&document.build_id, options.inventory)?;
+        let _ =
+            route_handler::resolve_client_inventory(&document.build_id, options.style_inventory)?;
         let plugin = self.plugin_factory.map(|f| f());
         let plugin_hooks = plugin.as_ref().map_or(0, |p| p.active_hooks());
         let mut context = WebUIProcessContext {
@@ -5496,6 +5571,8 @@ impl WebUIHandler {
             } else {
                 None
             },
+            client_inventory: options.inventory.filter(|s| !s.is_empty()),
+            client_style_inventory: options.style_inventory.filter(|s| !s.is_empty()),
             has_style_only_inlined: protocol.has_style_only_inlined(),
             state_inject,
             head_end_emitted: false,

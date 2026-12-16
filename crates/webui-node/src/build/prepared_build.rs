@@ -6,8 +6,8 @@ use napi_derive::napi;
 
 use super::{
     build_options, js_build_result, js_chunk_group, js_required_capabilities, projection_sources,
-    JsBuildOptions, JsBuildResult, JsChunkGroup, JsGeneratedDeclaration, JsGeneratedModule,
-    JsLazyPackFile, JsProjectionManifest, JsRequiredCapabilities,
+    JsBuildOptions, JsBuildResult, JsChunkGroup, JsGeneratedModule, JsLazyPackFile,
+    JsProjectionManifest, JsRequiredCapabilities,
 };
 
 /// Completed client manifests for a retained compilation.
@@ -60,14 +60,8 @@ impl JsPreparedBuild {
         Ok(self
             .active()?
             .lazy_scripts_module()
-            .map(|module| JsGeneratedModule {
-                file_name: module.file_name.clone(),
-                content: module.content.clone(),
-                declaration: JsGeneratedDeclaration {
-                    file_name: module.declaration.file_name.clone(),
-                    content: module.declaration.content.clone(),
-                },
-            }))
+            .cloned()
+            .map(super::js_generated_module))
     }
 
     /// Component modules as alternating [filename, content, ...] bundler inputs.

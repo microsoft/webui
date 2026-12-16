@@ -85,8 +85,8 @@ const result = build({
 // result.protocol  - Buffer containing the compiled protocol
 // result.cssFiles  - Array of [filename, content, ...] pairs
 // result.componentAssetFiles - Array of [filename, ESM content, ...] pairs
-// result.lazyPackFiles - Lazy template packs: { fileName, content, path, region, owner, trigger, hash, bytes, brotliBytes?, scripts, stylesheets }
-// result.lazyScriptsModule - Optional { fileName: "lazy.webui.js", content, declaration: { fileName: "lazy.webui.d.ts", content } } loader for lazy region scripts
+// result.lazyPackFiles - Lazy template packs and shared chunks (`owner === "_shared"`): { fileName, content, path, region, owner, trigger, hash, bytes, brotliBytes?, scripts, stylesheets, sharedPacks, moduleChunks }
+// result.lazyScriptsModule - Optional { fileName: "lazy.webui.js", content, declaration: { fileName: "lazy.webui.d.ts", content }, sidecars: [{ fileName, content }] } loader for lazy region scripts
 // result.chunkGroups - Bundler-agnostic route and lazy-pack component groups (also exposed on prepareBuild().chunkGroups)
 // result.requiredCapabilities - { styles, staticHosts, streaming, streamingSpans, streamingStyles, streamingStaticHosts }
 // result.jsSsr / result.jsSsrDeclaration - Optional AOT ESM SSR module (.ssr.mjs) and declaration (.ssr.d.mts) when emitJsSsr: true
@@ -97,7 +97,8 @@ const result = build({
 
 When the application has `<if lazy>` regions, write each `lazyPackFiles` item's
 `content` to its `path` under the output directory, and write
-`lazyScriptsModule` and its `declaration` to `modulesOut`. Import
+`lazyScriptsModule`, its `declaration`, and each entry in
+`lazyScriptsModule.sidecars` to `modulesOut`. Import
 `lazy.webui.js` before `startRuntime()`. Bare `lazy` is activation-only; use
 selective `lazy="idle"` or `$prefetch(path)` to warm without opening a region.
 Your bundler owns splitting and public paths. The generated declaration types the import without

@@ -292,6 +292,8 @@ export interface TemplateMeta extends TemplateBlockMeta {
    * paths its pack registers, so they can download beside the pack.
    */
   lc?: Readonly<Record<string, readonly string[]>>;
+  /** Bundled JS module chunk hrefs for `assets-only` / `compile` lazy prefetch. */
+  lm?: Readonly<Record<string, readonly string[]>>;
   /** Flat table of local conditional and repeat bodies, indexed from this owner. */
   b?: TemplateBlockMeta[];
   re?: [string, string, CompiledEventArgs, EventListenerFlags?][];

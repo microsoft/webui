@@ -412,3 +412,188 @@ fn build_to_disk_publishes_the_generated_module_to_the_modules_directory() {
     assert!(!separate_out.path().join(LAZY_SCRIPTS_DECLARATION).exists());
     assert!(separate_out.path().join(PACK_OUTPUT_DIR).is_dir());
 }
+
+#[test]
+fn sibling_lazy_packs_extract_shared_component_chunk() {
+    let large_body = format!(
+        "<article class=\"shared-card\">{}</article>",
+        "<span>Shared control row</span>".repeat(90)
+    );
+    let app = create_app_dir(&[
+        ("index.html", SHELL_INDEX),
+        (
+            "app-shell/app-shell.html",
+            concat!(
+                r#"<if condition="tab == 'a'" lazy><shared-card></shared-card><panel-a></panel-a></if>"#,
+                r#"<if condition="tab == 'b'" lazy><shared-card></shared-card><panel-b></panel-b></if>"#,
+                r#"<if condition="tab == 'c'" lazy><shared-card></shared-card><panel-c></panel-c></if>"#,
+            ),
+        ),
+        ("app-shell/app-shell.ts", "export {};"),
+        ("shared-card/shared-card.html", &large_body),
+        ("panel-a/panel-a.html", "<p>A</p>"),
+        ("panel-b/panel-b.html", "<p>B</p>"),
+        ("panel-c/panel-c.html", "<p>C</p>"),
+    ]);
+    let result = build(lazy_options(app.path())).unwrap();
+    let shared: Vec<&LazyPackFile> = result
+        .lazy_pack_files
+        .iter()
+        .filter(|pack| pack.is_shared_chunk())
+        .collect();
+    assert_eq!(shared.len(), 1, "expected exactly 1 shared pack chunk");
+    assert_eq!(shared[0].components, ["shared-card"]);
+    let shared_path = shared[0].path();
+    let shared_json: serde_json::Value = serde_json::from_str(&shared[0].content).unwrap();
+    assert_eq!(shared_json["type"], "webui-pack");
+    assert_eq!(shared_json["fragment"], shared_path);
+    assert!(shared_json["templates"][&shared_path].is_object());
+    assert!(shared_json["templates"]["shared-card"].is_object());
+
+    for idx in 0..3 {
+        let region_pack = pack(&result, &format!("app-shell::lazy:@{idx}"));
+        assert_eq!(region_pack.shared_packs, [shared_path.as_str()]);
+        let parsed: serde_json::Value = serde_json::from_str(&region_pack.content).unwrap();
+        assert_eq!(parsed["shared"], serde_json::json!([shared_path]));
+        assert!(
+            parsed["templates"]["shared-card"].is_null(),
+            "region pack must omit shared-card template payload: {}",
+            region_pack.content
+        );
+    }
+}
+
+#[test]
+fn lazy_only_region_owners_emit_sidecar_script_modules() {
+    let app = create_app_dir(&[
+        ("index.html", SHELL_INDEX),
+        (
+            "app-shell/app-shell.html",
+            concat!(
+                r#"<if condition="page == 'settings'" lazy><settings-page></settings-page></if>"#,
+                r#"<if condition="page == 'billing'" lazy><billing-page></billing-page></if>"#,
+            ),
+        ),
+        ("app-shell/app-shell.ts", "export {};"),
+        (
+            "settings-page/settings-page.html",
+            r#"<section><if condition="adv" lazy><settings-drawer></settings-drawer></if></section>"#,
+        ),
+        ("settings-page/settings-page.ts", "export {};"),
+        ("settings-drawer/settings-drawer.html", "<p>Drawer</p>"),
+        ("settings-drawer/settings-drawer.ts", "export {};"),
+        (
+            "billing-page/billing-page.html",
+            r#"<section><if condition="inv" lazy><invoice-modal></invoice-modal></if></section>"#,
+        ),
+        ("billing-page/billing-page.ts", "export {};"),
+        ("invoice-modal/invoice-modal.html", "<p>Invoice</p>"),
+        ("invoice-modal/invoice-modal.ts", "export {};"),
+    ]);
+
+    let out = TempDir::new().unwrap();
+    let mut options = lazy_options(app.path());
+    options.modules_out = Some(out.path().to_path_buf());
+    let result = build(options.clone()).unwrap();
+    let module = result.lazy_scripts_module.as_ref().unwrap();
+    assert_eq!(module.sidecars.len(), 2);
+    assert_eq!(module.sidecars[0].file_name, "lazy.billing-page.webui.js");
+    assert_eq!(module.sidecars[1].file_name, "lazy.settings-page.webui.js");
+    assert!(
+        !module.content.contains("settings-drawer") && !module.content.contains("invoice-modal"),
+        "startup lazy.webui.js must exclude nested lazy-owner leaf imports: {}",
+        module.content
+    );
+    assert!(
+        module.content.contains("lazy.settings-page.webui.js")
+            && module.content.contains("lazy.billing-page.webui.js"),
+        "root loader must co-import owner sidecars: {}",
+        module.content
+    );
+    assert!(module.sidecars[1]
+        .content
+        .contains("settings-page::lazy:@0"));
+    assert!(module.sidecars[1].content.contains("settings-drawer"));
+
+    let disk_out = TempDir::new().unwrap();
+    build_to_disk(options, disk_out.path()).unwrap();
+    assert!(out.path().join("lazy.settings-page.webui.js").is_file());
+    assert!(out.path().join("lazy.billing-page.webui.js").is_file());
+    assert!(out.path().join(LAZY_SCRIPTS_MODULE).is_file());
+}
+
+#[test]
+fn emit_with_module_chunks_propagates_nested_lm_and_rehashes_parent_packs() {
+    let app = create_app_dir(&[
+        ("index.html", SHELL_INDEX),
+        (
+            "app-shell/app-shell.html",
+            r#"<if condition="open" lazy><outer-panel></outer-panel></if>"#,
+        ),
+        ("app-shell/app-shell.ts", "export {};"),
+        (
+            "outer-panel/outer-panel.html",
+            r#"<section><if condition="deep" lazy><deep-leaf></deep-leaf></if></section>"#,
+        ),
+        ("outer-panel/outer-panel.ts", "export {};"),
+        (
+            "deep-leaf/deep-leaf.html",
+            r#"<p>Leaf<if condition="leaf" lazy><leaf-badge></leaf-badge></if></p>"#,
+        ),
+        ("deep-leaf/deep-leaf.ts", "export {};"),
+        ("leaf-badge/leaf-badge.html", "<span>B</span>"),
+        ("leaf-badge/leaf-badge.ts", "export {};"),
+    ]);
+    let base = build(lazy_options(app.path())).unwrap();
+    let base_outer = pack(&base, "app-shell::lazy:@0");
+    let base_inner = pack(&base, "outer-panel::lazy:@0");
+
+    // Re-emit with module_chunks across 3 levels: inner pack (`outer-panel::lazy:@0`, carrying `deep-leaf`)
+    // gets `deep-leaf.lm` and rehashes, AND outer pack (`app-shell::lazy:@0`, carrying `outer-panel`)
+    // embeds both `outer-panel.lm` and the rehashed `outer-panel.lp` URL!
+    let mut raw = build_protocol_inner(&lazy_options(app.path()), false).unwrap();
+    let initial = webui_handler::lazy_packs::emit(&mut raw.protocol).unwrap();
+    assert_eq!(initial.len(), 3);
+    let module_chunks = std::collections::HashMap::from([
+        (
+            "app-shell::lazy:@0".to_string(),
+            vec!["/dist/outer-chunk.js".to_string()],
+        ),
+        (
+            "outer-panel::lazy:@0".to_string(),
+            vec!["/dist/deep-chunk.js".to_string()],
+        ),
+        (
+            "deep-leaf::lazy:@0".to_string(),
+            vec!["/dist/leaf-chunk.js".to_string()],
+        ),
+    ]);
+    let regenerated =
+        webui_handler::lazy_packs::emit_with_module_chunks(&mut raw.protocol, &module_chunks)
+            .unwrap();
+    let regen_inner = regenerated
+        .iter()
+        .find(|p| p.region == "outer-panel::lazy:@0")
+        .unwrap();
+    let regen_outer = regenerated
+        .iter()
+        .find(|p| p.region == "app-shell::lazy:@0")
+        .unwrap();
+    assert_ne!(
+        regen_inner.file_name, base_inner.file_name,
+        "inner pack hash must reflect lm metadata"
+    );
+    assert_ne!(
+        regen_outer.file_name, base_outer.file_name,
+        "outer pack hash must update when nested outer-panel template carries inner lm + rehashed lp"
+    );
+    let outer_json: serde_json::Value = serde_json::from_str(&regen_outer.content).unwrap();
+    assert_eq!(
+        outer_json["templates"]["outer-panel"]["lm"]["outer-panel::lazy:@0"],
+        serde_json::json!(["/dist/deep-chunk.js"])
+    );
+    assert_eq!(
+        outer_json["templates"]["outer-panel"]["lp"]["outer-panel::lazy:@0"],
+        serde_json::json!(regen_inner.path())
+    );
+}

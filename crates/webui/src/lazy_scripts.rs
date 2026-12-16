@@ -13,13 +13,22 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use webui_handler::lazy_packs::{
-    module_specifier, render_scripts_module, LazyPackFile, LazyScript, LAZY_SCRIPTS_DECLARATION,
-    LAZY_SCRIPTS_DECLARATION_SOURCE, LAZY_SCRIPTS_MODULE,
+    module_specifier, render_split_scripts_modules, LazyPackFile, LazyScript, SplitScriptsModules,
+    LAZY_SCRIPTS_DECLARATION, LAZY_SCRIPTS_DECLARATION_SOURCE, LAZY_SCRIPTS_MODULE,
 };
 use webui_parser::component_modules;
 use webui_parser::{ComponentRegistry, Diagnostic};
 
 use crate::WebUIError;
+
+/// A co-bundled per-owner lazy script registration sidecar (`lazy.<owner>.webui.js`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedSidecar {
+    /// File name inside the generated-modules directory.
+    pub file_name: String,
+    /// JavaScript module source.
+    pub content: String,
+}
 
 /// A generated ES module written to the generated-modules directory for the
 /// application bundler, with TypeScript declarations written next to it.
@@ -31,6 +40,9 @@ pub struct GeneratedModule {
     pub content: String,
     /// TypeScript declarations for the module, published beside it.
     pub declaration: GeneratedDeclaration,
+    /// Co-imported per-owner sidecar modules (`lazy.<owner>.webui.js`) for
+    /// owners reachable only through `<if lazy>`.
+    pub sidecars: Vec<GeneratedSidecar>,
 }
 
 /// TypeScript declarations for a [`GeneratedModule`], such as
@@ -49,28 +61,43 @@ pub struct GeneratedDeclaration {
 }
 
 impl GeneratedModule {
-    /// Declaration and entry in publication order.
+    /// Sidecars, declaration, and entry in dependency-safe publication order.
     pub fn files(&self) -> impl Iterator<Item = (&str, &str)> {
-        [
-            (
-                self.declaration.file_name.as_str(),
-                self.declaration.content.as_str(),
-            ),
-            (self.file_name.as_str(), self.content.as_str()),
-        ]
-        .into_iter()
+        self.sidecars
+            .iter()
+            .map(|sidecar| (sidecar.file_name.as_str(), sidecar.content.as_str()))
+            .chain([
+                (
+                    self.declaration.file_name.as_str(),
+                    self.declaration.content.as_str(),
+                ),
+                (self.file_name.as_str(), self.content.as_str()),
+            ])
     }
 
-    /// [`LAZY_SCRIPTS_MODULE`] with `content`, and its declarations.
-    pub(crate) fn lazy_scripts(content: String) -> Self {
+    /// [`LAZY_SCRIPTS_MODULE`] with `split` entry + sidecars, and its declarations.
+    pub(crate) fn lazy_scripts(split: SplitScriptsModules) -> Self {
         Self {
             file_name: LAZY_SCRIPTS_MODULE.to_owned(),
-            content,
+            content: split.entry,
             declaration: GeneratedDeclaration {
                 file_name: LAZY_SCRIPTS_DECLARATION.to_owned(),
                 content: LAZY_SCRIPTS_DECLARATION_SOURCE.to_owned(),
             },
+            sidecars: split
+                .sidecars
+                .into_iter()
+                .map(|(file_name, content)| GeneratedSidecar { file_name, content })
+                .collect(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lazy_scripts_entry(content: String) -> Self {
+        Self::lazy_scripts(SplitScriptsModules {
+            entry: content,
+            sidecars: Vec::new(),
+        })
     }
 }
 
@@ -138,6 +165,9 @@ pub(crate) struct ScriptSources<'a> {
     /// [`webui_handler::lazy_packs::startup_components`]. Regions never list
     /// them: their code is already loaded.
     pub(crate) startup: &'a HashSet<&'a str>,
+    /// Region owners reachable only through `<if lazy>`, eligible for
+    /// co-imported `lazy.<owner>.webui.js` sidecars.
+    pub(crate) lazy_only_owners: &'a std::collections::BTreeSet<&'a str>,
 }
 
 /// Fill each pack's scripts and render `lazy.webui.js` with its declarations.
@@ -162,7 +192,10 @@ pub(crate) fn resolve(
     for (pack, scripts) in packs.iter_mut().zip(resolved) {
         pack.scripts = scripts;
     }
-    Ok(render_scripts_module(packs).map(GeneratedModule::lazy_scripts))
+    Ok(
+        render_split_scripts_modules(packs, sources.lazy_only_owners)
+            .map(GeneratedModule::lazy_scripts),
+    )
 }
 
 /// Resolve the scripts of every pack, in pack order.
@@ -177,6 +210,10 @@ fn region_scripts(
     let mut missing: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut resolved = Vec::with_capacity(packs.len());
     for pack in packs {
+        if pack.is_shared_chunk() {
+            resolved.push(Vec::new());
+            continue;
+        }
         let mut scripts = Vec::new();
         for tag in &pack.components {
             if sources.startup.contains(tag.as_str()) {
@@ -268,6 +305,8 @@ mod tests {
             components: components.iter().map(|tag| (*tag).to_owned()).collect(),
             stylesheets: Vec::new(),
             scripts: Vec::new(),
+            shared_packs: Vec::new(),
+            module_chunks: Vec::new(),
             brotli_bytes: None,
         }
     }
@@ -306,6 +345,7 @@ mod tests {
             pack("app-shell::lazy:@0", &["settings-panel", "vendor-picker"]),
         ];
         let mut warnings = Vec::new();
+        let empty_owners = std::collections::BTreeSet::new();
         let module = resolve(
             &mut packs,
             &ScriptSources {
@@ -313,6 +353,7 @@ mod tests {
                 mappings: &mappings,
                 modules_dir: &root.join("dist"),
                 startup: &HashSet::new(),
+                lazy_only_owners: &empty_owners,
             },
             &mut warnings,
         )
@@ -377,6 +418,7 @@ mod tests {
             &["settings-panel", "theme-picker", "vendor-picker"],
         )];
         let mut warnings = Vec::new();
+        let empty_owners = std::collections::BTreeSet::new();
         let module = resolve(
             &mut packs,
             &ScriptSources {
@@ -384,6 +426,7 @@ mod tests {
                 mappings: &mappings,
                 modules_dir: &root.join("dist"),
                 startup: &startup,
+                lazy_only_owners: &empty_owners,
             },
             &mut warnings,
         )
@@ -419,6 +462,7 @@ mod tests {
         )]);
         let mappings = BTreeMap::new();
         let mut packs = [pack("app-shell::lazy:@0", &["settings-panel"])];
+        let empty_owners = std::collections::BTreeSet::new();
         let error = resolve(
             &mut packs,
             &ScriptSources {
@@ -426,6 +470,7 @@ mod tests {
                 mappings: &mappings,
                 modules_dir: Path::new(r"R:\app\dist"),
                 startup: &HashSet::new(),
+                lazy_only_owners: &empty_owners,
             },
             &mut Vec::new(),
         )

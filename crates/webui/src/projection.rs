@@ -47,6 +47,7 @@ const HASH_BUFFER_BYTES: usize = 16 * 1024;
 /// One component's exact, validated client projection surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ComponentEntry {
+    pub manifest_id: Arc<Path>,
     pub module: String,
     pub outputs: Vec<EntryClosureMember>,
     pub hydration_keys: Vec<String>,
@@ -148,6 +149,7 @@ impl PreloadedProjection {
 /// manifests may use identical relative names without colliding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EntryClosure {
+    pub(crate) manifest_id: Arc<Path>,
     pub(crate) entry_key: String,
     pub(crate) members: Vec<EntryClosureMember>,
 }
@@ -167,6 +169,8 @@ pub(crate) struct ProjectionSnapshot {
     /// Kept verbatim because only the bundler knows output sizes; resolving
     /// these to servable URLs is [`crate::module_preload`]'s job.
     pub(crate) entry_closures: BTreeMap<PathBuf, EntryClosure>,
+    /// True when any manifest input retains `@microsoft/webui-framework/lazy-prefetch.js`.
+    pub(crate) uses_lazy_prefetch: bool,
     artifacts: BTreeMap<ArtifactIdentity, String>,
 }
 
@@ -198,9 +202,11 @@ pub(crate) fn load_and_merge_preloaded(
     let mut components = BTreeMap::new();
     let mut artifacts = BTreeMap::new();
     let mut entry_closures: BTreeMap<PathBuf, EntryClosure> = BTreeMap::new();
+    let mut uses_lazy_prefetch = false;
     let mut physical_checks = Vec::new();
     for source in sources {
         let (fragment, fragment_checks) = load_source_with_checks(source)?;
+        uses_lazy_prefetch |= fragment.uses_lazy_prefetch;
         for (tag, entry) in &fragment.components {
             if components.insert(tag.clone(), entry.clone()).is_some() {
                 return Err(projection_error(
@@ -233,6 +239,7 @@ pub(crate) fn load_and_merge_preloaded(
         snapshot: Arc::new(ProjectionSnapshot {
             components,
             entry_closures,
+            uses_lazy_prefetch,
             artifacts,
         }),
         physical_checks,
@@ -317,7 +324,13 @@ fn load_fragment_bytes(
         raw.outputs,
         ArtifactKind::Output,
     )?;
-    let entry_closures = qualify_entry_closures(path, raw.entry_closures, &outputs.physical_paths)?;
+    let manifest_id: Arc<Path> = Arc::from(manifest_path.as_path());
+    let entry_closures = qualify_entry_closures(
+        path,
+        &manifest_id,
+        raw.entry_closures,
+        &outputs.physical_paths,
+    )?;
     let components = validate_components(
         path,
         raw.components,
@@ -325,6 +338,11 @@ fn load_fragment_bytes(
         &outputs.manifest_values,
     )?;
 
+    let uses_lazy_prefetch = inputs.manifest_values.keys().any(|key| {
+        key.ends_with("/lazy-prefetch-entry.js")
+            || key.ends_with("/lazy-prefetch-entry.ts")
+            || key.ends_with("/lazy-prefetch.js")
+    });
     let mut artifacts = inputs.identities;
     merge_artifacts(&mut artifacts, outputs.identities)?;
     let mut physical_checks =
@@ -348,6 +366,7 @@ fn load_fragment_bytes(
             (
                 tag,
                 ComponentEntry {
+                    manifest_id: Arc::clone(&manifest_id),
                     module: entry.module,
                     outputs: qualified_outputs,
                     hydration_keys: entry.hydration_keys,
@@ -361,6 +380,7 @@ fn load_fragment_bytes(
         ProjectionSnapshot {
             components: runtime_components,
             entry_closures,
+            uses_lazy_prefetch,
             artifacts,
         },
         physical_checks,
@@ -507,6 +527,7 @@ fn validate_files(
 
 fn qualify_entry_closures(
     manifest_path: &Path,
+    manifest_id: &Arc<Path>,
     declared: BTreeMap<String, Vec<String>>,
     outputs: &BTreeMap<String, PathBuf>,
 ) -> Result<BTreeMap<PathBuf, EntryClosure>, WebUIError> {
@@ -534,6 +555,7 @@ fn qualify_entry_closures(
         qualified.insert(
             entry_identity.clone(),
             EntryClosure {
+                manifest_id: Arc::clone(manifest_id),
                 entry_key,
                 members: qualified_members,
             },
@@ -1229,6 +1251,7 @@ mod tests {
         let merged = BTreeMap::from([(
             "demo-card".to_string(),
             ComponentEntry {
+                manifest_id: Arc::from(Path::new("manifest.json")),
                 module: "demo-card.ts".to_string(),
                 outputs: vec![EntryClosureMember {
                     key: "dist/index.js".to_string(),

@@ -151,6 +151,10 @@ export interface RenderOptions {
   headInject?: string;
   /** Trusted HTML emitted immediately before `</body>`. */
   bodyInject?: string;
+  /** Client template inventory (`"<buildId>:<hex>"` or raw `"<hex>"`) omitted from `#webui-data`. */
+  inventory?: string;
+  /** Client style-resource inventory (`"<buildId>:<hex>"` or raw `"<hex>"`). */
+  styleInventory?: string;
 }
 
 export interface StreamOptions {
@@ -164,6 +168,10 @@ export interface StreamOptions {
   headInject?: string;
   /** Trusted HTML emitted immediately before `</body>`. */
   bodyInject?: string;
+  /** Client template inventory (`"<buildId>:<hex>"` or raw `"<hex>"`) omitted from checkpoints. */
+  inventory?: string;
+  /** Client style-resource inventory (`"<buildId>:<hex>"` or raw `"<hex>"`). */
+  styleInventory?: string;
 }
 
 export interface BoundaryDescriptor {
