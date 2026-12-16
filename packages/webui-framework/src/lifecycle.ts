@@ -56,23 +56,20 @@ let phase = HydrationPhase.DocumentReady;
 export function installHydrationLifecycle(): void {
   if (phase & HydrationPhase.Installed) return;
   phase |= HydrationPhase.Installed;
-  const hasBrowserDocument =
-    typeof document < 'u' && !!document.addEventListener;
+  const hasDoc = typeof document < 'u' && !!document.addEventListener;
   // The head marker precedes runtime startup, even when the independent
   // streaming coordinator arrives later. Reserve its completion gate once.
-  if (hasBrowserDocument && isStreamingHydrationMode()) beginStreamingGate();
-  const navigationTiming = hasBrowserDocument
-    ? performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined
-    : undefined;
-  if (!hasBrowserDocument ||
+  if (hasDoc && isStreamingHydrationMode()) beginStreamingGate();
+  if (!hasDoc ||
     document.readyState === 'complete' ||
-    (navigationTiming?.domContentLoadedEventStart ?? 0) > 0) return;
+    ((performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined)?.domContentLoadedEventStart ?? 0) > 0) return;
   phase &= ~HydrationPhase.DocumentReady;
-  document.addEventListener('DOMContentLoaded', markDocumentReady, { once: true });
+  const o = { once: true };
+  document.addEventListener('DOMContentLoaded', markDocumentReady, o);
   // A late-loaded module can miss DOMContentLoaded when navigation timing is
   // unavailable. `load` is the next authoritative signal and cannot race
   // parser module startup.
-  window.addEventListener('load', markDocumentReady, { once: true });
+  window.addEventListener('load', markDocumentReady, o);
 }
 
 function markDocumentReady(): void {

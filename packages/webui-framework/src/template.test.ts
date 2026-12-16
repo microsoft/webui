@@ -565,6 +565,28 @@ describe('template registry helpers', () => {
       retainSSRState(undefined, 15_000);
       t.mock.timers.tick(15_000);
       assert.equal(window.__webui!.state, undefined, 'pre-runtime safety timeout must free state when _rb was never installed');
+
+      // Routed startup that already deleted `chain` and installed its own `_rb` while retaining
+      // an empty `templateHostExclusions` Set must not have its `_rb` overwritten by `hydration-complete`.
+      const routerBag: Record<string, unknown> = {
+        state: { routed: true },
+        templateHostExclusions: new Set<string>(),
+      };
+      Object.defineProperty(globalThis, 'window', {
+        value: { __webui: routerBag },
+        configurable: true,
+        writable: true,
+      });
+      const releaseRouted = retainSSRState(undefined, 15_000);
+      let routerRbCalls = 0;
+      routerBag._rb = () => {
+        routerRbCalls++;
+        if (!routerBag._sl) delete routerBag.state;
+      };
+      releaseNonRoutedSSRBootstrapState();
+      releaseRouted();
+      assert.equal(routerRbCalls, 1, 'existing router _rb callback must be preserved');
+      assert.equal(routerBag.state, undefined, 'router _rb must release state once final lease settles');
     } finally {
       t.mock.timers.reset();
       if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);

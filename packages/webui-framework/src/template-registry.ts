@@ -499,7 +499,7 @@ export function releaseSSRBootstrapState(): void {
 export function releaseNonRoutedSSRBootstrapState(): void {
   const runtime = window.__webui;
   if (!runtime || runtime.chain !== undefined) return;
-  if (runtime._sl || runtime.templateHostExclusions) runtime._rb = releaseNonRoutedSSRBootstrapState;
+  if (runtime._sl || runtime.templateHostExclusions) runtime._rb ||= releaseNonRoutedSSRBootstrapState;
   else { delete runtime._rb; releaseSSRBootstrapState(); }
 }
 

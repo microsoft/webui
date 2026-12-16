@@ -173,7 +173,7 @@ export function resolve(id: string, owner?: string, mount?: boolean): TemplateMe
     fail(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? `"${id}" does not belong to <${owner}>. Reload matching resources.`
-        : 'Invalid.',
+        : id,
     );
   }
   if (!owners.has(template)) forEachBlock(template, block => owners.set(block, template));
@@ -576,6 +576,6 @@ function mismatch(url: string, region: string): never {
   fail(
     typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
       ? `${url} is not the template pack for lazy region "${region}". Serve packs from the same build as the page.`
-      : 'Invalid.',
+      : url,
   );
 }
