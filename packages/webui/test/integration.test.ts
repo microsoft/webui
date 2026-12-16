@@ -1060,6 +1060,50 @@ describe('streamResponse', () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+
+  test('renderSharedTemplatesModule and RenderOptions.inventory omit cached templates on warm renders', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'webui-warm-inventory-'));
+    try {
+      writeFileSync(
+        join(directory, 'index.html'),
+        '<html><head></head><body><warm-card></warm-card></body></html>',
+      );
+      writeFileSync(
+        join(directory, 'warm-card.html'),
+        '<article class="warm-card"><h2>{{heading}}</h2></article>',
+      );
+      writeFileSync(
+        join(directory, 'warm-card.ts'),
+        'import { WebUIElement, observable } from "@microsoft/webui-framework";\n' +
+          'export class WarmCard extends WebUIElement { @observable heading = ""; }\n' +
+          'WarmCard.define("warm-card");\n',
+      );
+
+      const compiled = build({ appDir: directory, plugin: 'webui' });
+      const protocol = new Protocol(compiled.protocol, { plugin: 'webui' });
+      const sharedMod = protocol.renderSharedTemplatesModule();
+      assert.match(sharedMod.fileName, /^templates\.[0-9a-f]{16}\.js$/);
+      assert.ok(sharedMod.content.includes('registerTemplateData('));
+      assert.ok(sharedMod.components.includes('warm-card'));
+      assert.equal(sharedMod.cookieValue, `${sharedMod.buildId}:${sharedMod.inventory}`);
+
+      const coldHtml = protocol.render({ heading: 'Hello' }).toString('utf8');
+      const warmHtml = protocol
+        .render({ heading: 'Hello' }, { inventory: sharedMod.cookieValue })
+        .toString('utf8');
+      assert.ok(coldHtml.includes('"warm-card":'), 'cold render embeds warm-card template');
+      assert.ok(!warmHtml.includes('"warm-card":{"h"'), 'warm render omits cached template');
+      assert.ok(warmHtml.length < coldHtml.length, 'warm render shrinks #webui-data');
+
+      // Stale buildId falls back cleanly to cold emission.
+      const staleHtml = protocol
+        .render({ heading: 'Hello' }, { inventory: 'stale-build-id:ffff' })
+        .toString('utf8');
+      assert.equal(staleHtml, coldHtml);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('streamResponse over node:http', () => {

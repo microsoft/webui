@@ -249,12 +249,9 @@ declare global {
  * without every app eagerly parsing route/template metadata at startup.
  */
 export function getTemplate(name: string): TemplateMeta | undefined {
-  let meta = window.__webui?.templates?.[name];
-  if (!meta) {
-    loadWebUIDataBlock();
-    meta = window.__webui?.templates?.[name];
-  }
-  meta ??= templateCacheHooks?.lookup(name);
+  const meta = window.__webui?.templates?.[name]
+    ?? (loadWebUIDataBlock(), window.__webui?.templates?.[name])
+    ?? templateCacheHooks?.lookup(name);
   if (meta) {
     normalizeTemplate(name, meta);
     noteTemplateRead();
@@ -350,12 +347,11 @@ export function hasPendingTemplateDefinition(tagName: string): boolean {
 
 /** Merge a compiler-emitted hexadecimal inventory delta without clearing existing bits. */
 export function mergeInventoryBits(current = '', delta = ''): string {
-  if (!delta) return current;
   let merged = '';
-  for (let i = 0; i < current.length || i < delta.length; i++) {
-    merged += (parseInt(current[i], 16) | parseInt(delta[i], 16)).toString(16);
+  for (let i = 0; delta && (i < current.length || i < delta.length); i++) {
+    merged += (+('0x' + (current[i] || 0)) | +('0x' + (delta[i] || 0))).toString(16);
   }
-  return merged;
+  return delta ? merged : current;
 }
 
 function buildMismatch(): never {
@@ -364,10 +360,6 @@ function buildMismatch(): never {
       ? 'Resources use different builds. Reload the document.'
       : 'Invalid.',
   );
-}
-
-function normTemplate(x: TemplateMeta, e: boolean): string {
-  return JSON.stringify(e ? Object.assign({ h: 0, se: 0 }, x, { h: 0, se: 0 }) : x);
 }
 
 function loadWebUIDataBlock(): void {
@@ -382,32 +374,25 @@ function loadWebUIDataBlock(): void {
     if (prev?.buildId && parsed.buildId && prev.buildId !== parsed.buildId) buildMismatch();
     if (prev) {
       const { templates: pt, inventory: pi, styleInventory: psi, componentStyles: ps } = prev;
-      const incoming = parsed.templates;
-      let mergedTemplates = pt;
-      if (pt && incoming) {
-        mergedTemplates = { ...pt };
-        for (const t of Object.keys(incoming)) {
-          const cur = pt[t], next = incoming[t];
-          if (cur && cur !== next) {
-            const e = cur.se !== next.se;
-            if ((e && (cur.se ? cur : next).h) || normTemplate(cur, e) !== normTemplate(next, e)) buildMismatch();
-          }
-          if (!cur || (cur.se && !next.se)) mergedTemplates[t] = next;
-        }
-      }
-      const ns = parsed.componentStyles;
+      const incoming = parsed.templates, ns = parsed.componentStyles;
       const mergeStyles = ps && !styleCatalogBridge && !window.__webuiRegisterComponentStyles;
       if (mergeStyles && ns && ps.strategy !== ns.strategy) buildMismatch();
       Object.assign(prev, parsed);
-      if (mergedTemplates) prev.templates = mergedTemplates;
+      if (pt) {
+        if (incoming) {
+          for (const t in incoming) {
+            if (!Object.hasOwn(pt, t) || (pt[t].se && !incoming[t].se)) pt[t] = incoming[t];
+          }
+        }
+        prev.templates = pt;
+      }
       if (pi) prev.inventory = mergeInventoryBits(pi, parsed.inventory);
       if (psi) prev.styleInventory = mergeInventoryBits(psi, parsed.styleInventory);
       if (mergeStyles) {
         if (ns) {
           const nr = ns.resources, pr = ps.resources;
-          for (const id of Object.keys(pr)) {
-            const p = pr[id];
-            if (!Object.hasOwn(nr, id) || ((nr[id] as { css?: unknown }).css === null && (p as { css?: unknown }).css != null)) nr[id] = p;
+          for (const id in pr) {
+            if (!Object.hasOwn(nr, id) || ((nr[id] as { css?: unknown }).css === null && (pr[id] as { css?: unknown }).css != null)) nr[id] = pr[id];
           }
           Object.assign(ns.closures, ps.closures);
         } else prev.componentStyles = ps;

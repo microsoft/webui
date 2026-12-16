@@ -150,7 +150,7 @@ pub(crate) fn detect_manifest_defeats(
     }
 
     let mut regions_by_tag: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for pack in input.packs {
+    for pack in input.packs.iter().filter(|pack| !pack.is_shared_chunk()) {
         for tag in &pack.components {
             if !eager_components.contains(tag.as_str()) {
                 regions_by_tag
@@ -278,67 +278,7 @@ pub(crate) fn non_lazy_template_components<'a>(
     protocol: &'a WebUIProtocol,
     entry: &str,
 ) -> HashSet<&'a str> {
-    let mut components = HashSet::new();
-    let Some((entry_key, _)) = protocol.fragments.get_key_value(entry) else {
-        return components;
-    };
-    let mut visited = HashSet::new();
-    let mut pending = vec![entry_key.as_str()];
-    while let Some(id) = pending.pop() {
-        if !visited.insert(id) {
-            continue;
-        }
-        let Some(list) = protocol.fragments.get(id) else {
-            continue;
-        };
-        for fragment in &list.fragments {
-            match fragment.fragment.as_ref() {
-                Some(Fragment::Component(component)) => {
-                    components.insert(component.fragment_id.as_str());
-                    pending.push(component.fragment_id.as_str());
-                }
-                Some(Fragment::ForLoop(repeat)) => pending.push(repeat.fragment_id.as_str()),
-                Some(Fragment::IfCond(condition)) if !condition.lazy => {
-                    pending.push(condition.fragment_id.as_str());
-                }
-                Some(Fragment::Attribute(attribute)) if !attribute.template.is_empty() => {
-                    pending.push(attribute.template.as_str());
-                }
-                Some(Fragment::Route(route)) => {
-                    push_route_fragments(protocol, route, &mut components, &mut pending);
-                }
-                _ => {}
-            }
-        }
-    }
-    components
-}
-
-fn push_route_fragments<'a>(
-    protocol: &'a WebUIProtocol,
-    root: &'a webui_protocol::WebUIFragmentRoute,
-    components: &mut HashSet<&'a str>,
-    pending: &mut Vec<&'a str>,
-) {
-    let mut routes = vec![root];
-    while let Some(route) = routes.pop() {
-        for candidate in [
-            route.fragment_id.as_str(),
-            route.pending_component.as_str(),
-            route.error_component.as_str(),
-        ] {
-            if !candidate.is_empty() {
-                if protocol.fragments.contains_key(candidate) {
-                    components.insert(candidate);
-                }
-                pending.push(candidate);
-            }
-        }
-        if !route.content_fragment_id.is_empty() {
-            pending.push(route.content_fragment_id.as_str());
-        }
-        routes.extend(route.children.iter());
-    }
+    webui_handler::lazy_packs::non_lazy_components(protocol, entry)
 }
 
 /// Components reachable from a single component root without crossing `<if lazy>`
@@ -381,7 +321,7 @@ fn lazy_only_scripted_regions<'a>(
     component_modules: &BTreeMap<String, String>,
 ) -> BTreeMap<&'a str, Vec<&'a str>> {
     let mut map: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
-    for pack in packs {
+    for pack in packs.iter().filter(|pack| !pack.is_shared_chunk()) {
         for tag in &pack.components {
             if eager_components.contains(tag.as_str()) {
                 continue;
@@ -619,6 +559,13 @@ impl ScanCache {
         file: &Path,
         scanner: &mut StaticImportScanner,
     ) -> &[webui_projection::StaticImport] {
+        if file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(webui_handler::lazy_packs::is_sidecar_module_name)
+        {
+            return &[];
+        }
         if !self.imports.contains_key(file) {
             let parsed = self
                 .read_bounded(file)
@@ -801,7 +748,7 @@ fn detect_nested_lazy_defeats<'a>(
     warnings: &mut Vec<Diagnostic>,
 ) {
     let mut nested_by_owner: BTreeMap<&str, Vec<&LazyPackFile>> = BTreeMap::new();
-    for pack in input.packs {
+    for pack in input.packs.iter().filter(|pack| !pack.is_shared_chunk()) {
         if !eager_components.contains(pack.owner.as_str()) {
             nested_by_owner
                 .entry(pack.owner.as_str())

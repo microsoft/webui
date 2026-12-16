@@ -223,29 +223,21 @@ function createReactiveProperty(
       const oldValue = this[backingKey];
       if (Object.is(oldValue, newValue)) {
         if (this['$deferredSSR'] === true) {
-          const update = this[REQUEST_UPDATE] as
-            | ((path?: string) => void)
-            | undefined;
-          if (update) update.call(this, name);
+          (this[REQUEST_UPDATE] as ((path?: string) => void) | undefined)?.call(this, name);
         }
         return;
       }
       this[backingKey] = newValue;
 
-      if (attrDefinition) {
-        const checkReflection = this['$ce'];
-        if (typeof checkReflection === 'function' &&
-            (checkReflection as () => boolean).call(this)) {
-          reflectPropertyToAttribute(this, attrDefinition, newValue);
-        }
+      if (attrDefinition && (this['$ce'] as (() => boolean) | undefined)?.()) {
+        reflectPropertyToAttribute(this, attrDefinition, newValue);
       }
 
       const callback = this[changedKey];
       if (typeof callback === 'function') {
         const record = this['$rc'];
         if (typeof record === 'function') {
-          (record as (name: string, old: unknown) => void)
-            .call(this, name, oldValue);
+          (record as (name: string, old: unknown) => void).call(this, name, oldValue);
         } else {
           invokeRenderCallback(
             this as unknown as HTMLElement,
@@ -257,8 +249,7 @@ function createReactiveProperty(
       }
 
       if (this['$ready'] === true || (this as unknown as HTMLElement).isConnected) {
-        const upd = this[REQUEST_UPDATE] as ((path?: string) => void) | undefined;
-        if (upd) upd.call(this, name);
+        (this[REQUEST_UPDATE] as ((path?: string) => void) | undefined)?.call(this, name);
       }
     },
     enumerable: true,

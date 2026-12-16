@@ -63,11 +63,27 @@ fn derive_prepared_artifacts(
     raw: &mut RawBuildOutput,
 ) -> Result<PreparedArtifacts, WebUIError> {
     let mut lazy_pack_files = webui_handler::lazy_packs::emit(&mut raw.protocol)?;
-    let startup = if lazy_pack_files.is_empty() {
-        HashSet::new()
+    let (startup, lazy_only_owners) = if lazy_pack_files.is_empty() {
+        (HashSet::new(), std::collections::BTreeSet::new())
     } else {
-        webui_handler::lazy_packs::startup_components(&raw.protocol, &options.entry)
+        let startup = webui_handler::lazy_packs::startup_components(&raw.protocol, &options.entry);
+        let non_lazy = lazy_defeats::non_lazy_template_components(&raw.protocol, &options.entry);
+        let asset_roots: HashSet<&str> = options
+            .component_asset_roots
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let owners: std::collections::BTreeSet<String> = lazy_pack_files
+            .iter()
+            .filter(|pack| !pack.is_shared_chunk())
+            .map(|pack| pack.owner.as_str())
+            .filter(|owner| !non_lazy.contains(owner) && !asset_roots.contains(owner))
+            .map(str::to_owned)
+            .collect();
+        (startup, owners)
     };
+    let owner_refs: std::collections::BTreeSet<&str> =
+        lazy_only_owners.iter().map(String::as_str).collect();
     let modules_dir = options.modules_out.as_deref().unwrap_or(&options.app_dir);
     let lazy_scripts_module = lazy_scripts::resolve(
         &mut lazy_pack_files,
@@ -76,6 +92,7 @@ fn derive_prepared_artifacts(
             mappings: &options.component_modules,
             modules_dir,
             startup: &startup,
+            lazy_only_owners: &owner_refs,
         },
         &mut raw.warnings,
     )?;
@@ -219,7 +236,11 @@ impl PreparedBuild {
         &self.raw.component_asset_files
     }
 
-    /// Projection-independent pack payloads and region metadata.
+    /// Pre-projection pack metadata for inspection before bundling.
+    ///
+    /// Publish final pack payloads from [`BuildResult::lazy_pack_files`]
+    /// returned by [`Self::finish`], which updates pack hashes and nested `lp`
+    /// references when projection adds `lm` module-chunk hints.
     #[must_use]
     pub fn lazy_pack_files(&self) -> &[LazyPackFile] {
         &self.lazy_pack_files
@@ -267,7 +288,33 @@ impl PreparedBuild {
             .extend(projection_manifests);
         self.dematerialize_late_manifest_leaves_if_needed()?;
         let attr_properties =
-            apply_projection(&mut self.raw, &self.options, &self.lazy_pack_files)?;
+            apply_projection(&mut self.raw, &self.options, &mut self.lazy_pack_files)?;
+        let module_chunks: std::collections::HashMap<String, Vec<String>> = self
+            .lazy_pack_files
+            .iter()
+            .filter(|pack| !pack.is_shared_chunk() && !pack.module_chunks.is_empty())
+            .map(|pack| (pack.region.clone(), pack.module_chunks.clone()))
+            .collect();
+        if !module_chunks.is_empty() {
+            let mut scripts_by_region: std::collections::HashMap<
+                String,
+                Vec<webui_handler::lazy_packs::LazyScript>,
+            > = self
+                .lazy_pack_files
+                .drain(..)
+                .filter(|pack| !pack.is_shared_chunk())
+                .map(|pack| (pack.region, pack.scripts))
+                .collect();
+            self.lazy_pack_files = webui_handler::lazy_packs::emit_with_module_chunks(
+                &mut self.raw.protocol,
+                &module_chunks,
+            )?;
+            for pack in &mut self.lazy_pack_files {
+                if let Some(scripts) = scripts_by_region.remove(&pack.region) {
+                    pack.scripts = scripts;
+                }
+            }
+        }
         finalize_hydration_reads(&mut self.raw);
         // Prune always-serialized `@attr` keys AFTER `finalize_hydration_reads`
         // so reactive read seeds retain the full authored `@attr` surface (e.g.
@@ -467,7 +514,7 @@ fn capabilities_widened(prev: &RequiredCapabilities, next: &RequiredCapabilities
 fn apply_projection(
     raw: &mut RawBuildOutput,
     options: &BuildOptions,
-    lazy_pack_files: &[LazyPackFile],
+    lazy_pack_files: &mut [LazyPackFile],
 ) -> Result<BTreeMap<String, BTreeMap<String, String>>, WebUIError> {
     if options.plugin != Some(Plugin::WebUI) {
         return if options.projection_manifests.is_empty() {
@@ -517,6 +564,14 @@ fn apply_projection(
     let mut preloads = module_preload::resolve(&merged.entry_closures, &raw.module_entry_srcs);
     raw.protocol.module_preloads = preloads.hrefs;
     raw.warnings.append(&mut preloads.warnings);
+    if merged.uses_lazy_prefetch {
+        module_preload::resolve_lazy_pack_chunks(
+            &merged,
+            &raw.module_entry_srcs,
+            lazy_pack_files,
+            &mut raw.warnings,
+        );
+    }
     lazy_defeats::detect_manifest_defeats(
         &lazy_defeats::ManifestDefeatInput {
             protocol: &raw.protocol,

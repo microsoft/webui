@@ -82,3 +82,8 @@ export function loadRuntimeBootstrap(): void {
   element.remove();
   loaded = true;
 }
+
+/** @internal Reset module-local bootstrap flag between isolated unit tests. */
+export function resetRuntimeBootstrapForTests(): void {
+  loaded = false;
+}

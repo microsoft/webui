@@ -137,6 +137,7 @@ describe('default entry decoupling', () => {
       './streaming-coordinator.js',
       './lazy-hydration-coordinator.js',
       './form.js',
+      './stream-text.js',
     ]) {
       assert.equal(visited.has(forbidden), false, `${forbidden} must not reach default runtime.js`);
     }
@@ -360,6 +361,10 @@ describe('default entry decoupling', () => {
       false,
       'the normal runtime entry must not reach ./form.js',
     );
+
+    assert.ok(existsSync(resolve(distDir, 'stream-text.js')), 'the opt-in stream-text module must be emitted');
+    assert.equal(indexVisited.has('./stream-text.js'), false, 'the default index entry must not reach ./stream-text.js');
+    assert.equal(runtimeVisited.has('./stream-text.js'), false, 'the normal runtime entry must not reach ./stream-text.js');
   });
 
   test('exports startStreaming on ./streaming-runtime.js and removes legacy side-effect ./streaming.js', () => {

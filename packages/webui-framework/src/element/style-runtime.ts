@@ -79,8 +79,8 @@ export function hasCatalogStyleWork(
     (!onlyModule || styles?.strategy === 'module') && (styles?.closures?.[rootId]?.length ?? 0) > 0;
   if (has((document?.defaultView ?? globalThis.window)?.__webui?.componentStyles)) return true;
   if (pendingCatalogStyles) {
-    for (const entry of pendingCatalogStyles) {
-      if ((entry[1] ?? globalThis.document) === document && has(entry[0] as ComponentStyles | undefined)) return true;
+    for (const [s, d = globalThis.document] of pendingCatalogStyles) {
+      if (d === document && has(s as ComponentStyles | undefined)) return true;
     }
   }
   return false;

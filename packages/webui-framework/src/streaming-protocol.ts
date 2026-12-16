@@ -114,14 +114,14 @@ export function parseBoundaryEnvelope(text: string): ParseBoundaryEnvelopeResult
           ok: false,
           reason: typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
             ? 'boundary envelope must be a 4-element array'
-            : 'invalid envelope',
+            : 'envelope',
         };
   } catch {
     return {
       ok: false,
       reason: typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? 'boundary payload is not valid JSON'
-        : 'invalid JSON',
+        : 'json',
     };
   }
 }

@@ -25,14 +25,11 @@ export class MpVariantSelector extends WebUIElement {
     const value = btn.getAttribute('data-value') ?? '';
     if (!groupName || !value) return;
 
-    // Update the group's selected value — the template condition
+    // Replace the updated group so the template condition
     // `opt.value == group.selected` reactively updates the ?active attr.
-    for (const g of this.optionGroups) {
-      if (g.name === groupName) {
-        g.selected = value;
-      }
-    }
-    this.optionGroups = [...this.optionGroups];
+    this.optionGroups = this.optionGroups.map(g =>
+      g.name === groupName ? { ...g, selected: value } : g,
+    );
 
     this.$emit('variant-select', { group: groupName, value });
   }

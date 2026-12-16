@@ -99,6 +99,8 @@ mod tests {
             components: Vec::new(),
             stylesheets: Vec::new(),
             scripts: Vec::new(),
+            shared_packs: Vec::new(),
+            module_chunks: Vec::new(),
             brotli_bytes: None,
         }];
         measure(&mut packs).unwrap();

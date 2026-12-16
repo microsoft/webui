@@ -215,9 +215,9 @@ export interface LazyPackFile {
   content: string;
   /** Asset-base-relative _webui/packs/<fileName> path. */
   path: string;
-  /** Region identity, <owner>::lazy:@<n>. */
+  /** Region identity (`<owner>::lazy:@<n>`), or the `_webui/packs/shared.<hash>.json` path for shared chunks (`owner === "_shared"`). */
   region: string;
-  /** Owning component. */
+  /** Owning component tag, or `"_shared"` for deduplicated shared component chunks (filter `pack.owner !== "_shared"` when indexing regions). */
   owner: string;
   /** Prefetch trigger. */
   trigger: "intent" | "idle" | "eager" | "demand";
@@ -231,6 +231,18 @@ export interface LazyPackFile {
   scripts: string[];
   /** Asset-base-relative Link stylesheets; empty for Style and Module CSS. */
   stylesheets: string[];
+  /** Shared component-only pack paths referenced via `"shared"`. */
+  sharedPacks: string[];
+  /** Bundled JS module chunk URLs for `assets-only` / `compile` lazy prefetch. */
+  moduleChunks: string[];
+}
+
+/** Co-imported per-owner lazy script registration sidecar (`lazy.<owner>.webui.js`). */
+export interface GeneratedSidecar {
+  /** File name in modulesOut. */
+  fileName: string;
+  /** JavaScript source. */
+  content: string;
 }
 
 /** Declarations accompanying a generated browser module. */
@@ -249,6 +261,8 @@ export interface GeneratedModule {
   content: string;
   /** TypeScript declarations written beside the module. */
   declaration: GeneratedDeclaration;
+  /** Co-imported per-owner sidecar modules (`lazy.<owner>.webui.js`) that must also be written to `modulesOut` when publishing manually. */
+  sidecars: GeneratedSidecar[];
 }
 
 /** Component stylesheet runtime strategy required by a compiled protocol. */
@@ -338,7 +352,7 @@ export interface PreparedBuild {
   readonly lazyScriptsModule?: GeneratedModule;
   /** Generated component modules, as filename/content pairs. */
   readonly componentAssetFiles: string[];
-  /** Projection-independent packs and their region metadata. */
+  /** Pre-projection pack metadata for inspection; publish final pack payloads from `finish().lazyPackFiles`. */
   readonly lazyPackFiles: LazyPackFile[];
   /** Projection-independent route and lazy-pack component groups for external bundlers. */
   readonly chunkGroups: ChunkGroup[];

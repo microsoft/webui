@@ -8,7 +8,7 @@ import { getSSRState, getTemplate, registerTemplateData } from './template.js';
 
 // Runs in its own process so `loadWebUIDataBlock`'s one-shot latch starts clean.
 describe('SSR data block lossless merge', () => {
-  test('rejects incompatible overlapping templates without buildId before mutating window.__webui', () => {
+  test('rejects mismatched buildId before mutating window.__webui', () => {
     const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
     const previousDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
     let removed = 0;
@@ -16,7 +16,7 @@ describe('SSR data block lossless merge', () => {
     try {
       const preloaded = { v: 8, h: '<div>Stale</div>', p: ['oldPath'] };
       Object.defineProperty(globalThis, 'window', {
-        value: { __webui: { templates: { 'conflict-card': preloaded } } },
+        value: { __webui: { buildId: 'build-old', templates: { 'conflict-card': preloaded } } },
         configurable: true,
         writable: true,
       });
@@ -27,6 +27,7 @@ describe('SSR data block lossless merge', () => {
             if (id !== 'webui-data') return null;
             return {
               textContent: JSON.stringify({
+                buildId: 'build-new',
                 state: { title: 'Mismatch' },
                 templates: {
                   'conflict-card': { v: 8, h: '', se: 1, p: ['newPath'] },

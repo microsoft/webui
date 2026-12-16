@@ -400,10 +400,11 @@ fn run(args: &BuildArgs) -> Result<()> {
     }
 
     if let Some(module) = &result.lazy_scripts_module {
+        let supporting = module.files().count().saturating_sub(1);
         output::success(&format!(
             "Wrote {} and {} supporting files to {}",
             console::style(&module.file_name).bold(),
-            console::style(1).bold(),
+            console::style(supporting).bold(),
             console::style(modules_out.display()).bold()
         ));
     }
