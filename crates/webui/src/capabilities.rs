@@ -274,14 +274,18 @@ fn derive_style_capabilities(
         }
     }
 
-    for id in protocol.client_fragments.keys() {
-        record_closure_strategies(protocol, id, false, false, &mut needs);
-    }
-    for preload in &protocol.component_asset_style_preloads {
+    for (id, fragment) in &protocol.client_fragments {
         let is_shadow = protocol
             .components
-            .get(&preload.root)
+            .get(&fragment.owner)
             .is_some_and(|c| c.uses_shadow_dom);
+        record_closure_strategies(protocol, id, is_shadow, false, &mut needs);
+    }
+    for preload in &protocol.component_asset_style_preloads {
+        let is_shadow = !protocol
+            .components
+            .get(&preload.root)
+            .is_some_and(|c| !c.uses_shadow_dom);
         needs.record(CssStrategy::Link, is_shadow);
     }
 
@@ -1483,5 +1487,73 @@ mod tests {
         );
         assert_eq!(caps.styles, Some(RequiredStyleCapability::Style));
         assert_eq!(caps.style_strategies, vec![RequiredStyleCapability::Style]);
+    }
+
+    #[test]
+    fn shadow_client_fragment_owner_requires_shadow_link_styles() {
+        let mut protocol = WebUIProtocol {
+            css_strategy: CssStrategy::Style as i32,
+            ..Default::default()
+        };
+        protocol.components.insert(
+            "shadow-host".to_string(),
+            ComponentData {
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+        protocol.components.insert(
+            "lazy-link-child".to_string(),
+            ComponentData {
+                css_href: "/lazy-link-child.css".to_string(),
+                css_strategy: Some(CssStrategy::Link as i32),
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+        protocol.client_fragments.insert(
+            "lazy-frag-0".to_string(),
+            webui_protocol::ClientFragmentData {
+                owner: "shadow-host".to_string(),
+                entry: true,
+                ..Default::default()
+            },
+        );
+        protocol.style_closures.insert(
+            "lazy-frag-0".to_string(),
+            ComponentStyleClosure {
+                component_tags: vec!["lazy-link-child".to_string()],
+                ..Default::default()
+            },
+        );
+
+        let caps = derive_required_capabilities(&protocol, false);
+        assert_eq!(
+            caps.style_strategies,
+            vec![RequiredStyleCapability::Link],
+            "Shadow owner of client_fragments must require Shadow Link, not LightLink"
+        );
+    }
+
+    #[test]
+    fn pruned_component_asset_style_preload_defaults_to_shadow_link() {
+        let mut protocol = WebUIProtocol {
+            css_strategy: CssStrategy::Style as i32,
+            ..Default::default()
+        };
+        // Root component was pruned by retain_entry_protocol, leaving only the preload entry.
+        protocol
+            .component_asset_style_preloads
+            .push(webui_protocol::ComponentAssetStylePreload {
+                root: "pruned-asset".to_string(),
+                style_hrefs: vec!["pruned-asset.css".to_string()],
+            });
+
+        let caps = derive_required_capabilities(&protocol, false);
+        assert_eq!(
+            caps.style_strategies,
+            vec![RequiredStyleCapability::Link],
+            "pruned component asset preload must conservatively default to Shadow Link"
+        );
     }
 }

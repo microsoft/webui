@@ -29,7 +29,7 @@ function checkStyleBag(styles: unknown, t?: Record<string, TemplateMeta>): void 
     const m = t?.[tag];
     for (const id of closures[tag]) {
       const i = 'l_sm'.indexOf((cat.resources?.[id]?.kind || cat.strategy)[0]) || (m?.sd ? 1 : 0);
-      if (i >= 0 && (i > 2 || m?.sd || m?.h || installedStyleCaps) && !(installedStyleCaps & (1 << i))) {
+      if (i >= 0 && (i > 2 || m?.sd || m?.h) && !(installedStyleCaps & (1 << i))) {
         let h = '';
         if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
           const [fn, sub] = [['lightLinkStyles', 'light-link'], ['linkStyles', 'link'], ['inlineStyles', 'style'], ['moduleStyles', 'module']][i];
@@ -39,15 +39,6 @@ function checkStyleBag(styles: unknown, t?: Record<string, TemplateMeta>): void 
       }
     }
   }
-}
-
-function checkStartupCapabilities(): void {
-  if (typeof window > 'u') return;
-  const t = getTemplateRegistry();
-  const bag = window.__webui;
-  checkStyleBag(bag?.componentStyles, t);
-  if (pendingCatalogStyles) for (const e of pendingCatalogStyles) checkStyleBag(e[0], t);
-  (bag as { __sh?: () => void } | undefined)?.__sh?.();
 }
 
 /** A single CSS strategy installer (e.g. `linkStyles`, `lightLinkStyles`, `inlineStyles`, `moduleStyles`). */
@@ -102,7 +93,13 @@ export function startRuntime(options?: RuntimeOptions): void {
   }
   let ready = false;
   try {
-    checkStartupCapabilities();
+    if (typeof window < 'u') {
+      const t = getTemplateRegistry();
+      const bag = window.__webui;
+      checkStyleBag(bag?.componentStyles, t);
+      if (pendingCatalogStyles) for (const e of pendingCatalogStyles) checkStyleBag(e[0], t);
+      (bag as { __sh?: () => void } | undefined)?.__sh?.();
+    }
     ready = runHydrationBatch(activateTemplateDefinitions);
   } finally {
     if (staticHosts) {

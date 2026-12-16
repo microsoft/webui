@@ -12,6 +12,7 @@ import {
   COMPONENT_LINKS_EAGER,
   COMPONENT_ROOT_FRESH,
   COMPONENT_LAZY_OWNER,
+  activateSharedStyleRuntime,
   documentLinks,
   enableLazyComponentStyles,
   installComponentStyles,
@@ -2273,5 +2274,138 @@ describe('inline style CSSStyleSheet promotion', () => {
       1,
     );
     void host;
+  });
+
+  test('shadow mount with mixed module and link closure still passes shadow mode to link installer', () => {
+    const doc = fakeDocument();
+    const root = fakeShadow(doc);
+    const host = {} as HTMLElement;
+    const modSheet = { cssRules: [] } as unknown as CSSStyleSheet;
+    setCssModuleLoaderForTests(() => Promise.resolve({ default: modSheet }));
+    try {
+      registerComponentStyles({
+        version: 1,
+        strategy: 'link',
+        resources: {
+          'mix-mod': { kind: 'module', specifier: '#webui-style/mix-mod', css: '.m{color:green}' },
+          'mix-link': { kind: 'link', href: '/mix-link.css' },
+        },
+        closures: {
+          'mix-host': ['mix-mod', 'mix-link'],
+        },
+      }, doc);
+      installComponentStyles('mix-host', root, host);
+      const shadowLinks = (root as unknown as FakeParent).children.filter(
+        (child) => child.localName === 'link',
+      );
+      assert.equal(shadowLinks.length, 1, 'link resource in mixed module+link shadow closure must mount in shadow root');
+      assert.equal(shadowLinks[0].getAttribute('data-webui-resource'), 'mix-link');
+      assert.equal(
+        (doc.head as unknown as FakeParent).children.filter((c) => c.localName === 'link').length,
+        0,
+        'shadow mixed closure link must not be appended into document.head',
+      );
+    } finally {
+      setCssModuleLoaderForTests(undefined);
+    }
+  });
+
+  test('preserves Light-DOM SSR cascade order when an SSR module marker precedes a non-module resource marker', async () => {
+    const doc = fakeDocument() as Document & { adoptedStyleSheets: CSSStyleSheet[] };
+    doc.adoptedStyleSheets = [];
+    const head = doc.head as unknown as FakeParent;
+    const host = {} as HTMLElement;
+
+    const ssrMod = new FakeElement('style');
+    ssrMod.setAttribute('data-webui-resource', 'mod-a');
+    ssrMod.setAttribute('data-webui-strategy', 'module');
+    ssrMod.textContent = '.a{color:red}';
+    head.appendChild(ssrMod);
+
+    const ssrLink = new FakeElement('link');
+    ssrLink.setAttribute('rel', 'stylesheet');
+    ssrLink.setAttribute('href', 'https://example.test/link-b.css');
+    ssrLink.setAttribute('data-webui-resource', 'link-b');
+    ssrLink.setAttribute('data-webui-strategy', 'link');
+    head.appendChild(ssrLink);
+
+    const sheetA = { cssRules: [] } as unknown as CSSStyleSheet;
+    const sheetC = { cssRules: [] } as unknown as CSSStyleSheet;
+    setCssModuleLoaderForTests((specifier) => Promise.resolve({
+      default: specifier.endsWith('/mod-a') ? sheetA : sheetC,
+    }));
+    try {
+      registerComponentStyles({
+        version: 1,
+        strategy: 'link',
+        resources: {
+          'mod-a': { kind: 'module', specifier: '#webui-style/mod-a', css: '.a{color:red}' },
+          'link-b': { kind: 'link', href: '/link-b.css' },
+          'mod-c': { kind: 'module', specifier: '#webui-style/mod-c', css: '.c{color:blue}' },
+        },
+        closures: {
+          'mix-light': ['mod-a', 'link-b', 'mod-c'],
+        },
+      }, doc);
+      await installComponentStyles('mix-light', doc, host);
+      const headResources = head.children
+        .map((child) => child.getAttribute('data-webui-resource'))
+        .filter((id): id is string => id !== null);
+      assert.deepEqual(
+        headResources,
+        ['mod-a', 'link-b'],
+        'SSR module marker mod-a must remain in <head> before link-b instead of being promoted after it',
+      );
+      assert.deepEqual(
+        doc.adoptedStyleSheets,
+        [sheetC],
+        'only trailing module mod-c after link-b should be adopted into document.adoptedStyleSheets',
+      );
+    } finally {
+      setCssModuleLoaderForTests(undefined);
+    }
+  });
+
+  test('activateSharedStyleRuntime latches window bridge registration across composed engines', () => {
+    const prevWin = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    try {
+      const doc = fakeDocument();
+      let componentStylesReads = 0;
+      const catalog = {
+        version: 1,
+        strategy: 'style' as const,
+        resources: { 'latched-card': { kind: 'style' as const, css: '.l{display:block}' } },
+        closures: { 'latched-card': ['latched-card'] },
+      };
+      const webuiBag: Record<string, unknown> = {};
+      Object.defineProperty(webuiBag, 'componentStyles', {
+        enumerable: true,
+        get() {
+          componentStylesReads += 1;
+          return catalog;
+        },
+      });
+      const fakeWin = Object.assign(new EventTarget(), { __webui: webuiBag });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: doc, writable: true });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: fakeWin, writable: true });
+
+      activateSharedStyleRuntime();
+      const readsAfterFirst = componentStylesReads;
+      assert.ok(readsAfterFirst > 0, 'first activation should register initial window.__webui.componentStyles');
+
+      activateSharedStyleRuntime();
+      activateSharedStyleRuntime();
+      assert.equal(
+        componentStylesReads,
+        readsAfterFirst,
+        'repeated activations must not re-read or re-register window.__webui.componentStyles',
+      );
+    } finally {
+      if (prevWin) Object.defineProperty(globalThis, 'window', prevWin);
+      else Reflect.deleteProperty(globalThis, 'window');
+      if (prevDoc) Object.defineProperty(globalThis, 'document', prevDoc);
+      else Reflect.deleteProperty(globalThis, 'document');
+    }
   });
 });

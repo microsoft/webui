@@ -301,10 +301,5 @@ export function hasComponentStyleWork(
 ): boolean {
   const catalog = existingCatalogFor(document);
   const closure = catalog?.closures.get(rootId);
-  if (!closure || closure.length === 0) return false;
-  if (!onlyModule) return true;
-  for (let i = 0; i < closure.length; i++) {
-    if (catalog!.resources.get(closure[i])?.kind === 'module') return true;
-  }
-  return false;
+  return !!closure?.length && (!onlyModule || closure.some(id => catalog!.resources.get(id)?.kind === 'module'));
 }

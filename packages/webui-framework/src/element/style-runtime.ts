@@ -64,51 +64,48 @@ export function installComponentStyleRuntime(runtime: ComponentStyleRuntime): vo
   componentStyleRuntime = runtime;
 }
 
-function rawHasStyleWork(
-  styles: ComponentStyles | undefined,
-  rootId: string,
-  onlyModule: boolean,
-): boolean {
-  const c = styles?.closures?.[rootId];
-  return !!c?.length && (!onlyModule || c.some(id => styles!.resources?.[id]?.kind === 'module'));
-}
-
 /** Whether one component has registered or pre-startup queued style work. */
 export function hasCatalogStyleWork(
   rootId: string,
-  document: Document = globalThis.document,
-  onlyModule = false,
+  doc: Document = globalThis.document,
+  onlyModule?: boolean,
 ): boolean {
-  return styleCatalogBridge
-    ? styleCatalogBridge[4](rootId, document, onlyModule)
-    : rawHasStyleWork(
-        (document?.defaultView ?? globalThis.window)?.__webui?.componentStyles,
-        rootId,
-        onlyModule,
-      ) ||
-      !!pendingCatalogStyles?.some(
-        e =>
-          (e[1] ?? globalThis.document) === document &&
-          rawHasStyleWork(e[0] as ComponentStyles | undefined, rootId, onlyModule),
-      );
+  if (styleCatalogBridge) return styleCatalogBridge[4](rootId, doc, onlyModule);
+  const has = (styles: ComponentStyles | undefined): boolean => {
+    const c = styles?.closures?.[rootId];
+    return !!c?.length && (!onlyModule || c.some(id => styles!.resources?.[id]?.kind === 'module'));
+  };
+  return has((doc?.defaultView ?? globalThis.window)?.__webui?.componentStyles) ||
+    !!pendingCatalogStyles?.some(
+      e => (e[1] ?? globalThis.document) === doc && has(e[0] as ComponentStyles | undefined),
+    );
 }
 
 export function requireComponentStyleRuntime(
   tag: string,
   meta: TemplateMeta,
   ownerDocument: Document = globalThis.document,
-  ssrLight = false,
+  ssrLight?: boolean,
 ): ComponentStyleRuntime | undefined {
-  if (componentStyleRuntime && (!meta.sd || installedStyleCaps !== 1)) return componentStyleRuntime;
-  const links = containsTemplateLinks(meta);
-  if (links || hasCatalogStyleWork(tag, ownerDocument, ssrLight && !componentStyleRuntime)) {
+  if (componentStyleRuntime && (installedStyleCaps & 2)) return componentStyleRuntime;
+  if (
+    containsTemplateLinks(meta) ||
+    (!componentStyleRuntime && hasCatalogStyleWork(tag, ownerDocument, ssrLight))
+  ) {
     let h = '';
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-      const s = links ? 'link' : (ownerDocument?.defaultView ?? globalThis.window)?.__webui?.componentStyles?.strategy;
-      h = s === 'module' ? " (import { moduleStyles } from '@microsoft/webui-framework/styles/module.js')"
-        : s === 'style' ? " (import { inlineStyles } from '@microsoft/webui-framework/styles/style.js')"
-        : s === 'link' ? (meta.sd || links ? " (import { linkStyles } from '@microsoft/webui-framework/styles/link.js')" : " (import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js')")
-        : '';
+      const links = !!componentStyleRuntime || containsTemplateLinks(meta);
+      const s = (ownerDocument?.defaultView ?? globalThis.window)?.__webui?.componentStyles;
+      const k = links
+        ? 'l'
+        : ssrLight
+          ? 'm'
+          : s?.resources?.[s.closures?.[tag]?.[0] ?? '']?.kind || s?.strategy || '';
+      const i = k ? 'l_sm'.indexOf(k[0]) || (meta.sd || links ? 1 : 0) : -1;
+      if (i >= 0) {
+        const [fn, sub] = [['lightLinkStyles', 'light-link'], ['linkStyles', 'link'], ['inlineStyles', 'style'], ['moduleStyles', 'module']][i];
+        h = ` (import { ${fn} } from '@microsoft/webui-framework/styles/${sub}.js')`;
+      }
     }
     fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>${h}.`);
   }
@@ -122,8 +119,6 @@ export function styleTargetFor(host: HTMLElement): Document | ShadowRoot {
 }
 
 function containsTemplateLinks(meta: TemplateMeta): boolean {
-  if (templatesWithoutLinks.has(meta)) return false;
-  if (templateHasMarkup(meta, templateHtmlMayContainLink)) return true;
-  templatesWithoutLinks.add(meta);
-  return false;
+  return !templatesWithoutLinks.has(meta) &&
+    (templateHasMarkup(meta, templateHtmlMayContainLink) || (templatesWithoutLinks.add(meta), false));
 }

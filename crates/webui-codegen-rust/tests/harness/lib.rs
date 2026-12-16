@@ -194,6 +194,14 @@ pub const ROUTE_CONTENT_IN_LOOP_PROTO: &[u8] = include_bytes!(concat!(
     "/route_content_in_loop.protocol.bin"
 ));
 
+pub mod mixed_css_strategies {
+    include!(concat!(env!("OUT_DIR"), "/mixed_css_strategies_aot.rs"));
+}
+pub const MIXED_CSS_STRATEGIES_PROTO: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/mixed_css_strategies.protocol.bin"
+));
+
 // ── Shared 100-item x 25-field native WebUIState domain model ───────────
 
 #[derive(Clone, Debug, Serialize, WebUIState)]

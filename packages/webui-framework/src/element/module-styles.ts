@@ -183,6 +183,22 @@ function prepareOrderedModules(
   fallback: ResourceAppender,
 ): readonly [readonly string[], ResourceAppender] | undefined {
   const res = catalog.resources;
+  if (state.me?.size) {
+    let nonMod = false;
+    for (let k = markerScope(target).children, i = k.length; i--; ) {
+      const el = k[i];
+      const id = el.getAttribute('data-webui-resource');
+      if (!id) continue;
+      if (state.me.get(id) !== el) nonMod = true;
+      else if (nonMod) {
+        const r = res.get(id);
+        if (r) {
+          state.me.delete(id);
+          markResourceInstalled(state, id, r, el);
+        }
+      }
+    }
+  }
   let end = 0;
   for (let i = closure.length; i--; ) {
     const r = res.get(closure[i]);

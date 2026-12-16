@@ -122,15 +122,14 @@ export function awaitPreloadLink<T>(
   finish: (reason?: string) => T,
 ): Promise<T> {
   return new Promise(resolve => {
-    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | 0 = setTimeout(() => done('preload timeout'), 3_000);
     const done = (reason?: string): void => {
-      if (settled) return;
-      settled = true;
+      if (!timer) return;
       clearTimeout(timer);
+      timer = 0;
       link.onload = link.onerror = null;
       resolve(finish(reason));
     };
-    const timer = setTimeout(() => done('preload timeout'), 3_000);
     link.onload = () => done();
     link.onerror = () => done('preload failed');
     try {
@@ -241,7 +240,7 @@ export function createNonced<K extends 'style' | 'script'>(
 }
 
 export function hasCompactId(ids: CompactIds, id: string): boolean {
-  return typeof ids === 'string' ? ids === id : ids?.has(id) === true;
+  return ids === id || (typeof ids === 'object' && ids.has(id));
 }
 
 export function addCompactId(ids: CompactIds, id: string): string | Set<string> {
@@ -270,9 +269,9 @@ export function markResourceInstalled(
   if (index) index.set(id, element as HTMLLinkElement);
   const members = resource?.members;
   if (!members) return;
-  for (let i = 0; i < members.length; i++) {
-    state.i = addCompactId(state.i, members[i]);
-    if (index) index.set(members[i], element as HTMLLinkElement);
+  for (const m of members) {
+    state.i = addCompactId(state.i, m);
+    if (index) index.set(m, element as HTMLLinkElement);
   }
 }
 
@@ -281,10 +280,8 @@ function isMatchingResourceMarker(
   resource: ComponentStyleResource,
 ): boolean {
   const strategy = candidate.getAttribute('data-webui-strategy');
-  if (strategy !== null && strategy !== resource.kind) return false;
-  return resource.kind === 'link'
-    ? candidate.localName === 'link'
-    : candidate.localName === 'style';
+  return (strategy === null || strategy === resource.kind) &&
+    candidate.localName === (resource.kind === 'link' ? 'link' : 'style');
 }
 
 export function scanSsrMarkerElements(
@@ -300,20 +297,23 @@ export function scanSsrMarkerElements(
     if (id === null) continue;
     const resource = catalog.resources.get(id);
     if (!resource || !isMatchingResourceMarker(candidate, resource)) continue;
-    if (resource.kind === 'style') {
+    const kind = resource.kind;
+    if (kind === 'style') {
       if (resource.css === null) resolveInlineStyle(catalog, id, candidate.textContent ?? '');
       candidate.removeAttribute('data-ws-style');
     }
-    if (resource.kind !== 'module') markResourceInstalled(state, id, resource, candidate);
+    if (kind !== 'module') markResourceInstalled(state, id, resource, candidate);
     if (direct) {
       if (!direct.has(id)) direct.set(id, candidate);
-    } else if (lazyComponentStylesRequested) {
-      claimLazySsrNode(candidate, target, state);
-      if (candidates[i] !== candidate) i--;
-    }
-    if (!direct && resource.kind === 'module') {
-      const modules = state.me ??= new Map();
-      if (!modules.has(id)) modules.set(id, candidate);
+    } else {
+      if (lazyComponentStylesRequested) {
+        claimLazySsrNode(candidate, target, state);
+        if (candidates[i] !== candidate) i--;
+      }
+      if (kind === 'module') {
+        const modules = state.me ??= new Map();
+        if (!modules.has(id)) modules.set(id, candidate);
+      }
     }
   }
 }
@@ -334,12 +334,12 @@ export function targetStyleState(
   if (isDocument(target) && styleGlobal(target)?.documentLinkRoot && createLinkSource) {
     state.dl = createLinkSource(target, state, catalog);
   }
-  if (existing !== undefined) return state;
-  if (freshShadow && !isDocument(target) && target.firstChild === null) return state;
-  scanSsrMarkerElements(
-    target.querySelectorAll('link[data-webui-resource],style[data-webui-resource]'),
-    catalog, state, target,
-  );
+  if (existing === undefined && !(freshShadow && !isDocument(target) && target.firstChild === null)) {
+    scanSsrMarkerElements(
+      target.querySelectorAll('link[data-webui-resource],style[data-webui-resource]'),
+      catalog, state, target,
+    );
+  }
   return state;
 }
 
@@ -369,18 +369,14 @@ export function directResourceMarkers(
 ): Map<string, Element> | undefined {
   const scope = markerScope(target);
   const cached = state.m;
-  if (cached && cached.c === scope.childElementCount) {
-    return cached.m.size > 0 ? cached.m : undefined;
-  }
-  if (!isDocument(target) && scope.childElementCount === 0) {
-    state.m = undefined;
-    return undefined;
-  }
+  const count = scope.childElementCount;
+  if (cached && cached.c === count) return cached.m.size ? cached.m : undefined;
+  if (!isDocument(target) && !count) return state.m = undefined;
   const candidates = scope.children;
   const markers = new Map<string, Element>();
   scanSsrMarkerElements(candidates, catalog, state, target, markers);
   state.m = { c: candidates.length, m: markers };
-  return markers.size > 0 ? markers : undefined;
+  return markers.size ? markers : undefined;
 }
 
 export function insertMarker<T extends Element>(

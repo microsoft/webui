@@ -1285,9 +1285,10 @@ fn build_protocol_inner_with_sources(
         derived_runtime_features |= runtime_features::FEATURE_CLIENT_MOUNT;
     }
 
-    component_asset_graph.retain_entry_protocol(&mut protocol)?;
     let required_capabilities =
         capabilities::derive_required_capabilities(&protocol, options.keep_client_templates);
+
+    component_asset_graph.retain_entry_protocol(&mut protocol)?;
     let fragment_count = protocol
         .fragments
         .values()
@@ -7107,5 +7108,276 @@ mod tests {
         assert!(js_ssr.contains(&result.protocol.components["nav-link"].css_href));
         assert!(js_ssr.contains("section { color: crimson; }"));
         assert!(js_ssr.contains("span { color: purple; }"));
+    }
+
+    #[test]
+    fn mixed_strategy_lazy_packs_preserve_link_preloads_and_override_kinds() {
+        // 1. `.link.css` override inside `<if lazy>` under `--css style` must emit a
+        //    preload entry in the lazy pack's `Meta.lc` and mark Link capability.
+        let style_app = create_app_dir(&[
+            (
+                "index.html",
+                r#"<!doctype html><html><head><title>Lazy Link</title></head><body><lazy-host></lazy-host></body></html>"#,
+            ),
+            (
+                "lazy-host/lazy-host.html",
+                r#"<template shadowrootmode="open"><if condition="open" lazy><lazy-linked></lazy-linked></if></template>"#,
+            ),
+            ("lazy-host/lazy-host.css", ".host { display: block; }"),
+            (
+                "lazy-linked/lazy-linked.html",
+                r#"<template shadowrootmode="open"><p class="ll">Linked Lazy</p></template>"#,
+            ),
+            ("lazy-linked/lazy-linked.link.css", ".ll { color: teal; }"),
+        ]);
+        let mut style_opts = default_options(style_app.path());
+        style_opts.plugin = Some(Plugin::WebUI);
+        style_opts.css = CssStrategy::Style;
+        let style_result = build(style_opts).expect("build lazy .link.css under --css style");
+
+        assert!(
+            style_result
+                .css_files
+                .iter()
+                .any(|(name, _)| name.contains("lazy-linked") && name.ends_with(".css")),
+            "expected emitted CSS file for lazy-linked.link.css"
+        );
+        assert!(
+            style_result
+                .required_capabilities
+                .style_strategies
+                .contains(&RequiredStyleCapability::Link),
+            "lazy .link.css inside Shadow host must require Shadow Link capability: {:?}",
+            style_result.required_capabilities.style_strategies
+        );
+        let href = &style_result.protocol.components["lazy-linked"].css_href;
+        assert!(!href.is_empty(), "lazy-linked must have css_href");
+        let owner_template = &style_result.protocol.components["lazy-host"].template_json;
+        let all_style_packs: String = style_result
+            .lazy_pack_files
+            .iter()
+            .map(|p| p.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            owner_template.contains(r#""lc""#) && owner_template.contains(href),
+            "lazy owner metadata must embed Meta.lc preload for {href}, template: {owner_template}"
+        );
+        assert!(
+            all_style_packs.contains(href),
+            "lazy pack must include link resource {href}, packs: {all_style_packs}"
+        );
+
+        // 2. `.style.css` and `.module.css` overrides inside `<if lazy>` under `--css link`.
+        let link_app = create_app_dir(&[
+            (
+                "index.html",
+                r#"<!doctype html><html><head><title>Lazy Overrides</title></head><body><lazy-host></lazy-host></body></html>"#,
+            ),
+            (
+                "lazy-host/lazy-host.html",
+                r#"<template shadowrootmode="open"><if condition="open" lazy><lazy-styled></lazy-styled><lazy-mod></lazy-mod></if></template>"#,
+            ),
+            ("lazy-host/lazy-host.css", ".host { display: block; }"),
+            (
+                "lazy-styled/lazy-styled.html",
+                r#"<template shadowrootmode="open"><p class="ls">Styled</p></template>"#,
+            ),
+            (
+                "lazy-styled/lazy-styled.style.css",
+                ".ls { color: crimson; }",
+            ),
+            (
+                "lazy-mod/lazy-mod.html",
+                r#"<template shadowrootmode="open"><p class="lm">Mod</p></template>"#,
+            ),
+            ("lazy-mod/lazy-mod.module.css", ".lm { color: purple; }"),
+        ]);
+        let mut link_opts = default_options(link_app.path());
+        link_opts.plugin = Some(Plugin::WebUI);
+        link_opts.css = CssStrategy::Link;
+        let link_result =
+            build(link_opts).expect("build lazy .style.css/.module.css under --css link");
+
+        assert!(
+            link_result
+                .required_capabilities
+                .style_strategies
+                .contains(&RequiredStyleCapability::Style)
+                && link_result
+                    .required_capabilities
+                    .style_strategies
+                    .contains(&RequiredStyleCapability::Module)
+                && link_result
+                    .required_capabilities
+                    .style_strategies
+                    .contains(&RequiredStyleCapability::Link),
+            "expected Link + Style + Module capabilities, got {:?}",
+            link_result.required_capabilities.style_strategies
+        );
+        let all_packs_js: String = link_result
+            .lazy_pack_files
+            .iter()
+            .map(|p| p.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all_packs_js.contains(".ls { color: crimson; }")
+                || all_packs_js.contains(".ls{color:crimson}"),
+            "lazy pack must carry .style.css override CSS: {all_packs_js}"
+        );
+        assert!(
+            all_packs_js.contains(".lm { color: purple; }")
+                || all_packs_js.contains(".lm{color:purple}"),
+            "lazy pack must carry .module.css override CSS: {all_packs_js}"
+        );
+        assert!(
+            all_packs_js.contains(r#""kind":"style""#)
+                && all_packs_js.contains(r#""kind":"module""#),
+            "lazy pack style catalog must record per-resource override kinds: {all_packs_js}"
+        );
+    }
+
+    #[test]
+    fn mixed_strategy_standalone_component_assets_preserve_capabilities_and_preloads() {
+        // 1. Standalone `.webui.js` component asset with `.link.css` under `--css style`
+        //    (not referenced from entry HTML, so `retain_entry_protocol` prunes its ComponentData).
+        let style_app = create_app_dir(&[
+            (
+                "index.html",
+                r#"<!doctype html><html><head><title>Entry</title></head><body><entry-box></entry-box></body></html>"#,
+            ),
+            (
+                "entry-box/entry-box.html",
+                r#"<template shadowrootmode="open"><p>Entry</p></template>"#,
+            ),
+            ("entry-box/entry-box.css", "p { margin: 0; }"),
+            (
+                "remote-card/remote-card.html",
+                r#"<template shadowrootmode="open"><article>Remote</article></template>"#,
+            ),
+            (
+                "remote-card/remote-card.link.css",
+                "article { color: navy; }",
+            ),
+        ]);
+        let mut style_opts = default_options(style_app.path());
+        style_opts.plugin = Some(Plugin::WebUI);
+        style_opts.css = CssStrategy::Style;
+        style_opts.component_asset_roots = vec!["remote-card".to_string()];
+
+        let style_result = build(style_opts).expect("build standalone .link.css asset");
+        assert!(
+            !style_result
+                .protocol
+                .component_asset_style_preloads
+                .is_empty(),
+            "expected component_asset_style_preloads for remote-card.link.css"
+        );
+        assert!(
+            style_result
+                .protocol
+                .uses_css_strategy(webui_protocol::CssStrategy::Link),
+            "uses_css_strategy(Link) must be true for component_asset_style_preloads under --css style"
+        );
+        assert!(
+            style_result
+                .required_capabilities
+                .style_strategies
+                .contains(&RequiredStyleCapability::Link)
+                && style_result
+                    .required_capabilities
+                    .style_strategies
+                    .contains(&RequiredStyleCapability::Style),
+            "required_capabilities must retain Link + Style even after entry protocol pruning: {:?}",
+            style_result.required_capabilities.style_strategies
+        );
+
+        let rt_proto = Protocol::new(style_result.protocol.clone());
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let mut writer = StringWriter { buf: String::new() };
+        handler
+            .render(
+                &rt_proto,
+                &serde_json::json!({}),
+                &RenderOptions::new("index.html", "/"),
+                &mut writer,
+            )
+            .expect("render entry with component asset preload");
+        assert!(
+            writer.buf.contains(r#""remote-card":["remote-card.css"]"#),
+            "Protocol::new() must emit component asset style manifest for Shadow .link.css override: {}",
+            writer.buf
+        );
+        let remote_js = &style_result.component_asset_files[1].content;
+        assert!(
+            remote_js.contains(r#""remote-card":{"kind":"link","href":"remote-card.css""#),
+            "emitted .webui.js must declare link resource for remote-card: {remote_js}"
+        );
+
+        // 2. Standalone `.webui.js` component assets with `.style.css` and `.module.css`
+        //    under `--css link`: required_capabilities must include Style + Module even after
+        //    entry protocol pruning, and emitted `.webui.js` must carry the override kinds.
+        let link_app = create_app_dir(&[
+            (
+                "index.html",
+                r#"<!doctype html><html><head><title>Entry</title></head><body><entry-box></entry-box></body></html>"#,
+            ),
+            (
+                "entry-box/entry-box.html",
+                r#"<template shadowrootmode="open"><p>Entry</p></template>"#,
+            ),
+            ("entry-box/entry-box.css", "p { margin: 0; }"),
+            (
+                "remote-style/remote-style.html",
+                r#"<template shadowrootmode="open"><div>S</div></template>"#,
+            ),
+            (
+                "remote-style/remote-style.style.css",
+                "div { color: crimson; }",
+            ),
+            (
+                "remote-mod/remote-mod.html",
+                r#"<template shadowrootmode="open"><span>M</span></template>"#,
+            ),
+            (
+                "remote-mod/remote-mod.module.css",
+                "span { color: purple; }",
+            ),
+        ]);
+        let mut link_opts = default_options(link_app.path());
+        link_opts.plugin = Some(Plugin::WebUI);
+        link_opts.css = CssStrategy::Link;
+        link_opts.component_asset_roots =
+            vec!["remote-style".to_string(), "remote-mod".to_string()];
+
+        let link_result = build(link_opts).expect("build standalone .style.css/.module.css assets");
+        assert!(
+            link_result
+                .required_capabilities
+                .style_strategies
+                .contains(&RequiredStyleCapability::Style)
+                && link_result
+                    .required_capabilities
+                    .style_strategies
+                    .contains(&RequiredStyleCapability::Module)
+                && link_result
+                    .required_capabilities
+                    .style_strategies
+                    .contains(&RequiredStyleCapability::Link),
+            "required_capabilities must capture pruned asset .style.css/.module.css overrides: {:?}",
+            link_result.required_capabilities.style_strategies
+        );
+        let all_assets: String = link_result
+            .component_asset_files
+            .iter()
+            .map(|f| f.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all_assets.contains(r#""remote-style":{"kind":"style""#)
+                && all_assets.contains(r#""remote-mod":{"kind":"module""#),
+            "emitted .webui.js assets must record per-resource override kinds: {all_assets}"
+        );
     }
 }

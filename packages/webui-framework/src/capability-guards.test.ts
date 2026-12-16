@@ -400,3 +400,138 @@ test('startRuntime validates every resource kind in a mixed-strategy closure and
     composedEnv.restore();
   }
 });
+
+test('dynamic mixed-strategy closures fail fast when a resource strategy engine is missing', async () => {
+  const docTarget = () => ({ nodeType: 9, head: { children: [] }, querySelectorAll: () => [] });
+
+  // Missing inlineStyles for a dynamic .style.css override under linkStyles.
+  const styleEnv = installBrowserMocks({ state: {}, templates: {} });
+  try {
+    const doc = docTarget();
+    const mod = await loadIsolated(`
+      export { startRuntime } from './runtime.js';
+      export { linkStyles } from './styles/link.js';
+      export { registerComponentStyles, installComponentStyles } from './element/styles.js';
+    `);
+    (mod.startRuntime as (o: unknown) => void)({ styles: mod.linkStyles });
+    (mod.registerComponentStyles as (v: unknown, d: unknown) => void)({
+      version: 1,
+      strategy: 'link',
+      resources: {
+        'dyn-card': { kind: 'link', href: '/dyn-card.css' },
+        'dyn-inline': { kind: 'style', css: '.dyn-inline { color: red; }' },
+      },
+      closures: { 'dyn-card': ['dyn-card', 'dyn-inline'] },
+    }, doc);
+    assert.throws(
+      () => (mod.installComponentStyles as (r: string, t: unknown, h: unknown) => void)(
+        'dyn-card',
+        doc,
+        {},
+      ),
+      /inlineStyles.*@microsoft\/webui-framework\/styles\/style\.js/,
+    );
+  } finally {
+    styleEnv.restore();
+  }
+
+  // Missing moduleStyles for a dynamic .module.css override under linkStyles.
+  const moduleEnv = installBrowserMocks({ state: {}, templates: {} });
+  try {
+    const doc = docTarget();
+    const mod = await loadIsolated(`
+      export { startRuntime } from './runtime.js';
+      export { linkStyles } from './styles/link.js';
+      export { registerComponentStyles, installComponentStyles } from './element/styles.js';
+    `);
+    (mod.startRuntime as (o: unknown) => void)({ styles: mod.linkStyles });
+    (mod.registerComponentStyles as (v: unknown, d: unknown) => void)({
+      version: 1,
+      strategy: 'link',
+      resources: {
+        'dyn-mod': { kind: 'module', specifier: '#webui-style/dyn-mod', css: '.m{color:blue}' },
+      },
+      closures: { 'dyn-mod': ['dyn-mod'] },
+    }, doc);
+    assert.throws(
+      () => (mod.installComponentStyles as (r: string, t: unknown, h: unknown) => void)(
+        'dyn-mod',
+        doc,
+        {},
+      ),
+      /moduleStyles.*@microsoft\/webui-framework\/styles\/module\.js/,
+    );
+  } finally {
+    moduleEnv.restore();
+  }
+
+  // Missing Shadow linkStyles for a dynamic Shadow root under lightLinkStyles.
+  const shadowEnv = installBrowserMocks({ state: {}, templates: {} });
+  try {
+    const doc = docTarget();
+    const mod = await loadIsolated(`
+      export { startRuntime } from './runtime.js';
+      export { lightLinkStyles } from './styles/light-link.js';
+      export { registerComponentStyles, installComponentStyles } from './element/styles.js';
+    `);
+    (mod.startRuntime as (o: unknown) => void)({ styles: mod.lightLinkStyles });
+    (mod.registerComponentStyles as (v: unknown, d: unknown) => void)({
+      version: 1,
+      strategy: 'link',
+      resources: { 'dyn-shadow': { kind: 'link', href: '/dyn-shadow.css' } },
+      closures: { 'dyn-shadow': ['dyn-shadow'] },
+    }, doc);
+    const fakeShadow = {
+      nodeType: 11,
+      host: {},
+      ownerDocument: doc,
+      children: [],
+      querySelectorAll: () => [],
+    };
+    assert.throws(
+      () => (mod.installComponentStyles as (r: string, t: unknown, h: unknown) => void)(
+        'dyn-shadow',
+        fakeShadow,
+        {},
+      ),
+      /linkStyles.*@microsoft\/webui-framework\/styles\/link\.js/,
+    );
+  } finally {
+    shadowEnv.restore();
+  }
+
+  // Dev hint in requireComponentStyleRuntime names the actual closure resource kind.
+  const hintEnv = installBrowserMocks({
+    state: {},
+    templates: {},
+    componentStyles: {
+      version: 1,
+      strategy: 'link',
+      resources: { 'override-leaf': { kind: 'style', css: '.x{color:red}' } },
+      closures: { 'override-leaf': ['override-leaf'] },
+    },
+  });
+  try {
+    (globalThis.window as unknown as { __webui: unknown }).__webui = {
+      componentStyles: {
+        version: 1,
+        strategy: 'link',
+        resources: { 'override-leaf': { kind: 'style', css: '.x{color:red}' } },
+        closures: { 'override-leaf': ['override-leaf'] },
+      },
+    };
+    const mod = await loadIsolated(`
+      export { requireComponentStyleRuntime } from './element/style-runtime.js';
+    `);
+    assert.throws(
+      () => (mod.requireComponentStyleRuntime as (r: string, m: unknown) => void)(
+        'override-leaf',
+        { v: 8, h: '<p></p>' },
+      ),
+      /inlineStyles.*@microsoft\/webui-framework\/styles\/style\.js/,
+    );
+  } finally {
+    hintEnv.restore();
+  }
+});
+

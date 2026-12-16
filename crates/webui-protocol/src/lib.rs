@@ -672,10 +672,12 @@ impl WebUiProtocol {
             .unwrap_or_else(|| self.css_strategy())
     }
 
-    /// Return whether the protocol default or any component/chunk uses `strategy`.
+    /// Return whether the protocol default, any component/chunk, or any
+    /// component-asset style preload uses `strategy`.
     #[must_use]
     pub fn uses_css_strategy(&self, strategy: CssStrategy) -> bool {
         self.css_strategy() == strategy
+            || (strategy == CssStrategy::Link && !self.component_asset_style_preloads.is_empty())
             || self
                 .components
                 .values()
@@ -686,8 +688,10 @@ impl WebUiProtocol {
                 .any(|c| self.style_chunk_css_strategy(c) == strategy)
     }
 
+    /// Return the stored style resource and effective strategy for `component`.
     #[inline]
-    fn component_data_style_resource<'a>(
+    #[must_use]
+    pub fn component_data_style_resource<'a>(
         &self,
         component: &'a ComponentData,
     ) -> (Option<&'a str>, CssStrategy) {
@@ -3018,5 +3022,26 @@ mod tests {
 
         let decoded = WebUIProtocol::from_protobuf(&bytes_first).expect("decode failed");
         assert_eq!(protocol, decoded);
+    }
+
+    #[test]
+    fn uses_css_strategy_recognizes_component_asset_style_preloads_as_link() {
+        let mut protocol = WebUIProtocol::new(HashMap::new());
+        protocol.set_css_strategy(CssStrategy::Style);
+        assert!(!protocol.uses_css_strategy(CssStrategy::Link));
+
+        protocol
+            .component_asset_style_preloads
+            .push(ComponentAssetStylePreload {
+                root: "remote-card".to_string(),
+                style_hrefs: vec!["remote-card.css".to_string()],
+            });
+
+        assert!(
+            protocol.uses_css_strategy(CssStrategy::Link),
+            "component_asset_style_preloads must count as Link strategy usage even under --css style"
+        );
+        assert!(protocol.uses_css_strategy(CssStrategy::Style));
+        assert!(!protocol.uses_css_strategy(CssStrategy::Module));
     }
 }

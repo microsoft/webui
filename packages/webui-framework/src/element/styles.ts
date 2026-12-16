@@ -31,7 +31,7 @@ import {
   type ComponentStyles,
   type DocumentCatalog,
 } from './style-catalog.js';
-import { noteStyleCap } from './style-catalog-contract.js';
+import { installedStyleCaps, noteStyleCap } from './style-catalog-contract.js';
 import {
   claimSsrComponentStyles,
   directResourceMarkers,
@@ -60,6 +60,8 @@ import {
   type LazyLinkWaiter,
 } from './style-runtime.js';
 
+declare const __WEBUI_DEV__: boolean;
+
 export { isComponentStyleMarker, isComponentStyleResourceMarker } from './style-markers.js';
 export {
   COMPONENT_LAZY_OWNER,
@@ -70,6 +72,7 @@ export {
   hasComponentStyleWork,
   hasRegisteredComponentStyleResource,
   prepareComponentStyles,
+  registerComponentStyles,
   registerPreparedComponentStyles,
   requireComponentStyles,
   sameComponentStyleClosure,
@@ -138,7 +141,11 @@ function registerStyleBridge(
 export function activateSharedStyleRuntime(): ComponentStyleRuntime {
   ensureStyleCatalogBridge();
   installComponentStyleRuntime(sharedStyleRuntime);
-  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  if (
+    typeof window < 'u' &&
+    typeof window.addEventListener === 'function' &&
+    window.__webuiRegisterComponentStyles !== registerStyleBridge
+  ) {
     window.__webuiRegisterComponentStyles = registerStyleBridge;
     if (window.__webui?.componentStyles) {
       registerComponentStyleCatalog(window.__webui.componentStyles);
@@ -177,11 +184,6 @@ export function enableModuleStyleEngine(ops: ModuleStyleOps): ComponentStyleRunt
   return activateSharedStyleRuntime();
 }
 
-/** Validate and publish definitions and ordered closures for one owning Document. */
-export function registerComponentStyles(value: unknown, document?: Document): void {
-  registerComponentStyleCatalog(value, document);
-}
-
 function appendResource(
   target: StyleTarget,
   catalog: DocumentCatalog,
@@ -212,8 +214,7 @@ function adoptPromotedClosure(
   let ids: string[] | undefined;
   let sheets: CSSStyleSheet[] | undefined;
   let covered: Set<string> | undefined;
-  for (let i = 0; i < closure.length; i++) {
-    const id = closure[i];
+  for (const id of closure) {
     if (hasCompactId(state.i, id) || covered?.has(id)) continue;
     const resource = catalog.resources.get(id);
     if (!resource || resource.kind === 'module') continue;
@@ -226,11 +227,11 @@ function adoptPromotedClosure(
     const members = resource.members;
     if (!members) continue;
     covered ??= new Set();
-    for (let m = 0; m < members.length; m++) covered.add(members[m]);
+    for (const m of members) covered.add(m);
   }
   if (!ids || !adoptPreparedSheets(target, sheets!, flags)) return false;
-  for (let i = 0; i < ids.length; i++) {
-    markResourceInstalled(state, ids[i], catalog.resources.get(ids[i]));
+  for (const id of ids) {
+    markResourceInstalled(state, id, catalog.resources.get(id));
   }
   return true;
 }
@@ -374,8 +375,9 @@ function installStyles(
 ): Promise<void> | undefined {
   const catalog = catalogFor(owningDocument(target));
   const closure = catalog.closures.get(rootId);
+  const isShadow = !isDocument(target);
   if (mounting && host && (flags & COMPONENT_ROOT_FRESH) !== 0 &&
-      closure?.length === 1 && !isDocument(target) &&
+      closure?.length === 1 && isShadow &&
       target.firstChild === null && host.parentElement?.localName !== 'webui-route' &&
       !targetStates.has(target)) {
     const id = closure[0];
@@ -385,7 +387,7 @@ function installStyles(
     }
   }
   const singleShadow = mounting && closure?.length === 1 && closure[0] === rootId &&
-    !isDocument(target) && typeof targetStates.get(target) !== 'object';
+    isShadow && typeof targetStates.get(target) !== 'object';
   const claimed = mounting && host && catalog.resources.size !== 0
     ? claimSsrComponentStyles(host, target, catalog, flags)
     : undefined;
@@ -411,13 +413,25 @@ function installStyles(
       if (!hasCompactId(state.i, id)) (modules ??= new Set()).add(id);
     }
   }
+  let miss = modules && !opMod ? 3 : -1;
   for (let i = 0; i < closure.length; i++) {
     const id = closure[i];
     if (hasCompactId(state.i, id)) continue;
     const resource = catalog.resources.get(id);
     if (!resource) fail(`Missing component style resource "${id}" for closure "${rootId}".`);
-    if (resource.kind === 'module' && (!ord || i >= ord[0].length)) (modules ??= new Set()).add(id);
+    const k = resource.kind;
+    if (k === 'module' && (!ord || i >= ord[0].length)) (modules ??= new Set()).add(id);
     else hasElementWork = true;
+    const c = 'l_sm'.indexOf(k[0]) || (isShadow ? 1 : 0);
+    if (miss < 0 && !(installedStyleCaps & (1 << c))) miss = c;
+  }
+  if (miss >= 0) {
+    let h = '';
+    if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+      const [fn, sub] = [['lightLinkStyles', 'light-link'], ['linkStyles', 'link'], ['inlineStyles', 'style'], ['moduleStyles', 'module']][miss];
+      h = ` (import { ${fn} } from '@microsoft/webui-framework/styles/${sub}.js')`;
+    }
+    fail(`Pass { styles } to startRuntime() before mounting styled <${rootId}>${h}.`);
   }
 
   let linkElements: HTMLLinkElement[] | undefined;
@@ -425,9 +439,10 @@ function installStyles(
     const markers = waitLinks
       ? undefined
       : directResourceMarkers(target, state, catalog);
-    const isShadowMount = !waitLinks && !ord && host !== undefined && !isDocument(target);
+    const isShadowMount = !waitLinks && host !== undefined && isShadow;
     const adopted =
       isShadowMount &&
+      !ord &&
       markers === undefined &&
       adoptPromotedClosure(target, catalog, closure, state, flags);
     if (!adopted) {

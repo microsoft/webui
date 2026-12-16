@@ -143,12 +143,13 @@ impl Protocol {
         mut protocol: WebUIProtocol,
         style_metadata_error: Option<String>,
     ) -> Self {
-        let css_strategy_mask = css_strategy_mask(&protocol);
-        let has_link_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Link);
-        let has_style_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Style);
-        let has_module_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Module);
         let component_asset_style_preloads =
             std::mem::take(&mut protocol.component_asset_style_preloads);
+        let style_scan =
+            scan_protocol_styles(&protocol, !component_asset_style_preloads.is_empty());
+        let css_strategy_mask = style_scan.css_strategy_mask;
+        let has_link_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Link);
+        let has_style_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Style);
         let (shadow_preloads, light_preloads) =
             partition_component_asset_style_preloads(&protocol, &component_asset_style_preloads);
         let component_asset_style_hrefs = if has_link_strategy {
@@ -166,7 +167,7 @@ impl Protocol {
             Ok(String::new())
         };
         let component_index = build_component_index(&protocol);
-        let has_style_only_inlined = has_style_only_inlined_components(&protocol);
+        let has_style_only_inlined = style_scan.has_style_only_inlined;
         let style_resource_index =
             build_style_resource_index_with_inlined(&protocol, has_style_only_inlined);
         let effective_style_index = if style_resource_index.is_empty() {
@@ -174,12 +175,18 @@ impl Protocol {
         } else {
             &style_resource_index
         };
-        let (style_resources_requiring_escape, inline_style_source_ineligible) =
-            if has_style_strategy || has_module_strategy {
-                build_style_escape_and_ineligible_resources(&protocol, effective_style_index)
-            } else {
-                (HashSet::new(), Box::default())
-            };
+        let style_resources_requiring_escape = style_scan.style_resources_requiring_escape;
+        let inline_style_source_ineligible = if style_scan.ineligible_names.is_empty() {
+            Box::default()
+        } else {
+            let mut ineligible = Vec::new();
+            for name in style_scan.ineligible_names {
+                if let Some(&index) = effective_style_index.get(name) {
+                    set_component(&mut ineligible, index);
+                }
+            }
+            ineligible.into_boxed_slice()
+        };
         let prepared_shadow_styles = if style_metadata_error.is_none()
             && (has_link_strategy || has_style_strategy)
             && protocol.style_chunks.is_empty()
@@ -571,8 +578,12 @@ impl Protocol {
 
     fn validate_component_style_metadata(protocol: &WebUIProtocol) -> Option<String> {
         if protocol.style_closures.is_empty() {
-            let requires_closures = protocol.components.iter().any(|(tag, component)| {
-                protocol.component_style_resource(tag).is_some() || component.uses_shadow_dom
+            let requires_closures = protocol.components.values().any(|component| {
+                protocol
+                    .component_data_style_resource(component)
+                    .0
+                    .is_some()
+                    || component.uses_shadow_dom
             });
             if requires_closures {
                 return Some(
@@ -1551,8 +1562,12 @@ pub(crate) fn build_component_index(protocol: &WebUIProtocol) -> HashMap<String,
 }
 
 fn has_style_only_inlined_components(protocol: &WebUIProtocol) -> bool {
-    protocol.components.keys().any(|tag| {
-        !protocol.fragments.contains_key(tag) && protocol.component_style_resource(tag).is_some()
+    protocol.components.iter().any(|(tag, component)| {
+        protocol
+            .component_data_style_resource(component)
+            .0
+            .is_some()
+            && !protocol.fragments.contains_key(tag)
     })
 }
 
@@ -1570,9 +1585,14 @@ fn build_style_resource_index_with_inlined(
     }
     let mut sorted: Vec<&str> = protocol
         .components
-        .keys()
-        .filter(|tag| protocol.component_style_resource(tag).is_some())
-        .map(String::as_str)
+        .iter()
+        .filter(|(_, component)| {
+            protocol
+                .component_data_style_resource(component)
+                .0
+                .is_some()
+        })
+        .map(|(tag, _)| tag.as_str())
         .chain(
             protocol
                 .style_chunks
@@ -1609,15 +1629,78 @@ pub(crate) fn css_strategy_mask_has(mask: u8, strategy: CssStrategy) -> bool {
     mask & css_strategy_bit(strategy) != 0
 }
 
-fn css_strategy_mask(protocol: &WebUIProtocol) -> u8 {
-    let mut mask = css_strategy_bit(protocol.css_strategy());
-    for component in protocol.components.values() {
-        mask |= css_strategy_bit(protocol.component_data_css_strategy(component));
+struct ProtocolStyleScan<'a> {
+    css_strategy_mask: u8,
+    has_style_only_inlined: bool,
+    style_resources_requiring_escape: HashSet<String>,
+    ineligible_names: Vec<&'a str>,
+}
+
+#[inline]
+fn scan_inline_css_resource<'a>(
+    name: &'a str,
+    css: &str,
+    escape: &mut HashSet<String>,
+    ineligible: &mut Vec<&'a str>,
+) {
+    if css.is_empty() {
+        return;
+    }
+    let needs_escape = crate::html_encode::style_text_needs_escape(css);
+    if needs_escape {
+        escape.insert(name.to_string());
+    }
+    // HTML raw-text parsing normalizes CR to LF and replaces NUL with U+FFFD,
+    // and `write_style_text` escapes `</style`. Keep catalog text for those.
+    if needs_escape || memchr2(b'\r', 0, css.as_bytes()).is_some() {
+        ineligible.push(name);
+    }
+}
+
+fn scan_protocol_styles(
+    protocol: &WebUIProtocol,
+    has_component_asset_preloads: bool,
+) -> ProtocolStyleScan<'_> {
+    let mut css_strategy_mask = css_strategy_bit(protocol.css_strategy());
+    if has_component_asset_preloads {
+        css_strategy_mask |= CSS_STRATEGY_BIT_LINK;
+    }
+    let mut has_style_only_inlined = false;
+    let mut style_resources_requiring_escape = HashSet::new();
+    let mut ineligible_names = Vec::new();
+    for (tag, component) in &protocol.components {
+        let (resource, strategy) = protocol.component_data_style_resource(component);
+        css_strategy_mask |= css_strategy_bit(strategy);
+        if !has_style_only_inlined && resource.is_some() && !protocol.fragments.contains_key(tag) {
+            has_style_only_inlined = true;
+        }
+        if strategy != CssStrategy::Link {
+            scan_inline_css_resource(
+                tag.as_str(),
+                &component.css,
+                &mut style_resources_requiring_escape,
+                &mut ineligible_names,
+            );
+        }
     }
     for chunk in &protocol.style_chunks {
-        mask |= css_strategy_bit(protocol.style_chunk_css_strategy(chunk));
+        let strategy = protocol.style_chunk_css_strategy(chunk);
+        css_strategy_mask |= css_strategy_bit(strategy);
+        if strategy != CssStrategy::Link {
+            scan_inline_css_resource(
+                chunk.name.as_str(),
+                &chunk.css,
+                &mut style_resources_requiring_escape,
+                &mut ineligible_names,
+            );
+        }
     }
-    mask
+    ProtocolStyleScan {
+        css_strategy_mask,
+        has_style_only_inlined,
+        style_resources_requiring_escape,
+        ineligible_names,
+    }
 }
 
 pub(crate) fn build_style_escape_and_ineligible_resources(
@@ -7672,5 +7755,63 @@ mod tests {
         let tag_strings: Vec<&str> = tags.iter().map(|v| v.as_str().unwrap()).collect();
         assert!(tag_strings.contains(&"thread:42"));
         assert!(tag_strings.contains(&"inbox"));
+    }
+
+    #[test]
+    fn protocol_new_detects_link_strategy_from_component_asset_style_preloads() {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<!doctype html><html><head><title>App</title>"),
+                    WebUIFragment::signal(
+                        format!("{}head_end", crate::STRUCTURAL_SIGNAL_PREFIX),
+                        true,
+                    ),
+                    WebUIFragment::raw("</head><body><p>Hi</p></body></html>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        let mut raw = WebUIProtocol::new(fragments);
+        raw.set_css_strategy(webui_protocol::CssStrategy::Style);
+        raw.component_asset_style_preloads
+            .push(webui_protocol::ComponentAssetStylePreload {
+                root: "remote-widget".to_string(),
+                style_hrefs: vec!["remote-widget.css".to_string()],
+            });
+
+        let protocol = Protocol::new(raw);
+        assert!(
+            css_strategy_mask_has(protocol.css_strategy_mask, CssStrategy::Link),
+            "Protocol::new must set CSS_STRATEGY_BIT_LINK for component_asset_style_preloads"
+        );
+        assert!(
+            protocol
+                .component_asset_style_manifest
+                .as_deref()
+                .is_ok_and(|m| m.contains("remote-widget.css")),
+            "expected remote-widget.css in component_asset_style_manifest: {:?}",
+            protocol.component_asset_style_manifest
+        );
+
+        let handler = crate::WebUIHandler::with_plugin(|| {
+            Box::new(crate::plugin::webui::WebUIHydrationPlugin::new())
+        });
+        let mut html = String::new();
+        let mut out = crate::aot_runtime::StringSink(&mut html);
+        handler
+            .render(
+                &protocol,
+                &serde_json::json!({}),
+                &crate::RenderOptions::new("index.html", "/"),
+                &mut out,
+            )
+            .expect("render");
+        assert!(
+            html.contains("remote-widget.css"),
+            "expected component asset stylesheet preload metadata in rendered HTML: {html}"
+        );
     }
 }

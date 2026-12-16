@@ -776,3 +776,79 @@ fn deferred_resume_preserves_double_escaped_script_and_hoists_following_links() 
 
     assert!(session.advance().unwrap().done);
 }
+
+#[test]
+fn deferred_resume_hoists_link_override_under_style_default() {
+    let options = ParserOptions {
+        css_strategy: CssStrategy::Style,
+        dom_strategy: DomStrategy::Shadow,
+        ..Default::default()
+    };
+    let mut parser =
+        HtmlParser::with_plugin_options(Box::new(WebUIParserPlugin::new()), options.clone());
+    parser
+        .component_registry_mut()
+        .register_component(ComponentRegistration::new(
+            "link-panel",
+            r#"<template shadowrootmode="open"><div class="lp">{{title}}</div></template>"#,
+            Some(".lp { color: teal; }"),
+            false,
+        ))
+        .unwrap();
+    parser
+        .parse(
+            "index.html",
+            &document(
+                r#"<main><boundary name="hero" defer><link-panel></link-panel></boundary></main>"#,
+            ),
+        )
+        .unwrap();
+    let mut raw = WebUIProtocol::new(parser.into_fragment_records());
+    raw.set_css_strategy(webui_protocol::CssStrategy::Style);
+    raw.initial_state_strategy = InitialStateStrategy::Components as i32;
+    raw.build_id = "dpu-mixed-link-override".into();
+    raw.components.insert(
+        "link-panel".to_string(),
+        ComponentData {
+            css: String::new(),
+            css_href: "/link-panel.css".to_string(),
+            css_strategy: Some(webui_protocol::CssStrategy::Link as i32),
+            template_json: r#"{"v":8,"h":"<div class=\"lp\"></div>"}"#.to_string(),
+            uses_shadow_dom: true,
+            hydration_mode: StateProjectionMode::Keys as i32,
+            hydration_keys: vec!["title".to_string()],
+            ..Default::default()
+        },
+    );
+    raw.populate_style_closures(&["index.html"]);
+
+    let protocol = Arc::new(Protocol::new(raw));
+    let mut session = new_session(protocol, None);
+
+    let s0 = session.start(&test_json!({})).unwrap();
+    let b0 = s0.boundary.expect("deferred hero boundary");
+    let s1 = session.advance().unwrap();
+    assert!(!s1.done && s1.boundary.is_none());
+
+    let patch = session
+        .resume(
+            b0.instance_id,
+            &test_json!({ "title": "Hoisted Link" }),
+            BoundaryMode::Final,
+        )
+        .unwrap();
+    let patch_html = utf8(&patch.bytes);
+    assert!(
+        patch_html.starts_with(
+            r#"<link rel="preload" as="style" href="&#x2F;link-panel.css"><template for="wb0">"#
+        ) || patch_html.starts_with(
+            r#"<link rel="preload" as="style" href="/link-panel.css"><template for="wb0">"#
+        ),
+        "expected .link.css override inside <boundary defer> under --css style to hoist preload ahead of <template for=\"wb0\">: {patch_html}"
+    );
+    assert!(
+        patch_html.contains("Hoisted Link"),
+        "deferred patch should render bound content: {patch_html}"
+    );
+    assert!(session.advance().unwrap().done);
+}
