@@ -343,6 +343,9 @@ function createRenderObserver() {
           addByKey(snap, snap, snapWork!);
           snap = undefined;
           if (!open) break;
+        } else if (cur.nodeType === 11 && !snap.has(cur) && snap.has((cur as ShadowRoot).host)) {
+          snapshot = snap = undefined;
+          if (!open) break;
         } else {
           const sr = !snap.has(cur) && (cur as Element).shadowRoot;
           if (sr) snap.set(sr, snap.get(sr));
@@ -469,9 +472,6 @@ function createRenderObserver() {
 
   function enroll(element: WorkElement, work?: Work, queued = false): void {
     if (active) for (const completion of active) include(element, completion, work);
-    if (queued && snapshot?.has(shadowHost(element)!) && !snapshot.has(element.getRootNode())) {
-      snapshot = undefined;
-    }
     forOpeningAt(
       element,
       completion => { includeInScope(element, completion, work); },

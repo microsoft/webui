@@ -1720,6 +1720,53 @@ test('queuing new work inside a late ShadowRoot invalidates the snapshot so olde
   finish(light2);
   assert.equal(await section2Wait, 'captured-after-host-queue');
   assert.equal(observingRender, false);
+
+  // Nested-shadow variant: queuing work inside a nested shadow root under a late-attached
+  // outer ShadowRoot must invalidate the snapshot instead of marking the outer root covered.
+  const outerHost = new Host();
+  const outerLight = new SlotHost();
+  outerLight.parent = outerHost;
+  queueRenderWork(outerLight, UPDATE_WORK);
+  const w3 = whenRendered(siblingA, undefined, () => 'a3');
+  const w4 = whenRendered(siblingB, undefined, () => 'b3');
+
+  const outerShadow = new Host();
+  Object.defineProperty(outerShadow, 'nodeType', { value: 11, configurable: true });
+  Object.defineProperty(outerShadow, 'host', { value: outerHost, configurable: true });
+  Object.defineProperty(outerHost, 'shadowRoot', { value: outerShadow, configurable: true });
+  const outerSection = new Host();
+  outerSection.parent = outerShadow;
+  outerSection.getRootNode = () => outerShadow;
+  const outerSlot = new Host();
+  outerSlot.parent = outerSection;
+  outerSlot.getRootNode = () => outerShadow;
+  outerLight.slotTarget = outerSlot as unknown as HTMLSlotElement;
+
+  const innerHost = new Host();
+  innerHost.parent = outerShadow;
+  innerHost.getRootNode = () => outerShadow;
+  const innerShadow = new Host();
+  Object.defineProperty(innerShadow, 'nodeType', { value: 11, configurable: true });
+  Object.defineProperty(innerShadow, 'host', { value: innerHost, configurable: true });
+  Object.defineProperty(innerHost, 'shadowRoot', { value: innerShadow, configurable: true });
+  const innerChild = new Host();
+  innerChild.parent = innerShadow;
+  innerChild.getRootNode = () => innerShadow;
+  queueRenderWork(innerChild, UPDATE_WORK);
+
+  let outerSectionSettled = false;
+  const outerSectionWait = whenRendered(outerSection, undefined, () => {
+    outerSectionSettled = true;
+    return 'captured-after-nested-shadow-queue';
+  });
+
+  finish(innerChild);
+  assert.deepEqual(await Promise.all([w3, w4]), ['a3', 'b3']);
+  assert.equal(outerSectionSettled, false, 'outer section must still wait for slotted light work after nested shadow work');
+
+  finish(outerLight);
+  assert.equal(await outerSectionWait, 'captured-after-nested-shadow-queue');
+  assert.equal(observingRender, false);
 });
 
 test('no-op callback exits do not invalidate the shared turn snapshot across sibling waits', async () => {
