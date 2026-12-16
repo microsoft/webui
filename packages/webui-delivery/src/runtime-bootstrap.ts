@@ -24,7 +24,7 @@ export function loadRuntimeBootstrap(): void {
     }
     if (!parsed.buildId && runtime?.buildId) parsed.buildId = runtime.buildId;
     if (runtime?.componentAssetStyles) parsed.componentAssetStyles = runtime.componentAssetStyles;
-    window.__webui = parsed;
+    window.__webui = runtime ? Object.assign(runtime, parsed) : parsed;
   }
   element.remove();
   loaded = true;

@@ -1,6 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+import type { HydrationBridge, HydrationEvent } from './hydration-completion-contract.js';
+
+const HYDRATION_INTERACTION_FAILED: HydrationEvent = 2;
+
 export {
   installIslandDelegation,
   isIslandReplay,
@@ -45,6 +49,7 @@ interface DisposalSlot {
 }
 
 const installedBoundaries = new WeakMap<Element, InstalledBoundary>();
+const failedBoundaries = new WeakMap<Element, { readonly e: unknown }>();
 let compilerRoot: WeakRef<Element> | undefined;
 
 interface ReplayTrail {
@@ -107,6 +112,14 @@ export function isInteractionReplay(event: Event): boolean {
   return interactionReplays.has(event);
 }
 
+function publishBridge(): HydrationBridge | undefined {
+  if (typeof window > 'u') return;
+  const w = (window.__webui ??= {}) as HydrationBridge;
+  w._ib = installedBoundaries;
+  w._if = failedBoundaries;
+  return w;
+}
+
 /**
  * Install a small interaction boundary that loads the full component graph on
  * demand. An unmodified primary click is replayed after `load()` resolves.
@@ -119,6 +132,8 @@ export function installInteractionHydration(
   const root = options.root ?? compilerMarkedRoot();
   const existing = installedBoundaries.get(root);
   if (existing) return existing.dispose;
+  failedBoundaries.delete(root);
+  publishBridge();
 
   let loading: Promise<void> | undefined;
   let listening = true;
@@ -201,6 +216,10 @@ export function installInteractionHydration(
       },
       (error) => {
         remove();
+        if (!disposed) {
+          failedBoundaries.set(root, { e: error });
+          publishBridge()?._hc?.(root, HYDRATION_INTERACTION_FAILED, error);
+        }
         reportFailure(error, options.onError);
         throw error;
       },

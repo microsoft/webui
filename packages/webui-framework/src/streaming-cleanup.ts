@@ -16,6 +16,7 @@ import {
   streamingErrorMessage,
 } from './streaming-dom.js';
 import { STREAMED_HOST_ATTR } from './streaming-mode.js';
+import type { HydrationBridge, HydrationEvent } from './hydration-completion-contract.js';
 
 const STREAMING_BOUNDARY_ABANDON = Symbol.for(
   'microsoft.webui.boundaryAbandon',
@@ -49,13 +50,16 @@ export function abandonDeferredElement(el: Element): void {
       `[WebUI] streaming: abandon failed for <${el.localName ?? '?'}>: ${streamingErrorMessage(error)}`,
     );
   } finally {
-    removeStreamingAttributes(el);
+    removeStreamingAttributes(el, 0 satisfies HydrationEvent);
   }
 }
 
 /** Strip every compiler-owned streaming marker from one finished root. */
-export function removeStreamingAttributes(el: Element): void {
+export function removeStreamingAttributes(el: Element, event?: HydrationEvent): void {
   for (const attr of STREAMING_ROOT_ATTRS) safeRemoveAttribute(el, attr);
+  if (event !== undefined && typeof window < 'u') {
+    (window.__webui as HydrationBridge | undefined)?._hc?.(el, event);
+  }
 }
 
 /** Release a retained subtree after its undefined outer fails activation. */

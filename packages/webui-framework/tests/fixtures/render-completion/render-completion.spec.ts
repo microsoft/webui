@@ -1089,3 +1089,271 @@ test('guarded callback skips immediately when disconnected during a stylesheet-g
   });
   expect(errors).toEqual([]);
 });
+
+test('synchronous insertBefore moves preserve $whenRendered waits including <for> fallback without moveBefore', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await page.goto('/render-completion/fixture.html');
+  const result = await page.evaluate(async () => {
+    const root = document.querySelector<RenderHost>('test-completion-root')!;
+    root.rows = [
+      { id: 'a', value: '1' },
+      { id: 'b', value: '2' },
+      { id: 'c', value: '3' },
+    ];
+    await root.$whenRendered();
+
+    // 1. Direct synchronous insertBefore reorder on a connected child keeps its waits alive.
+    const rowA = root.shadowRoot!.querySelector<RenderHost>('[data-row="a"]')!;
+    const container = rowA.parentNode!;
+    rowA.value = '10';
+    let plainSettled = false;
+    const plainWait = rowA.$whenRendered().then(() => { plainSettled = true; });
+    const cbWait = rowA.$whenRendered(() => rowA.shadowRoot!.querySelector('.action')!.textContent);
+    container.insertBefore(rowA, null);
+    await plainWait;
+    const directMoveText = await cbWait;
+
+    // 2. <for> keyed reorder with moveBefore disabled on both Element and DocumentFragment
+    // (ShadowRoot inherits moveBefore from DocumentFragment.prototype) falls back to insertBefore
+    // while preserving child waits.
+    const elProto = Element.prototype as unknown as { moveBefore?: unknown };
+    const fragProto = DocumentFragment.prototype as unknown as { moveBefore?: unknown };
+    const savedElMoveBefore = Object.getOwnPropertyDescriptor(Element.prototype, 'moveBefore');
+    const savedFragMoveBefore = Object.getOwnPropertyDescriptor(DocumentFragment.prototype, 'moveBefore');
+    Object.defineProperty(Element.prototype, 'moveBefore', { value: undefined, configurable: true });
+    Object.defineProperty(DocumentFragment.prototype, 'moveBefore', { value: undefined, configurable: true });
+    let fallbackText: string | null | undefined;
+    let fallbackIds: (string | null)[] = [];
+    try {
+      if (typeof (root.shadowRoot as unknown as { moveBefore?: unknown }).moveBefore === 'function') {
+        throw new Error('Expected ShadowRoot.moveBefore to be disabled for fallback test');
+      }
+      const rowB = root.shadowRoot!.querySelector<RenderHost>('[data-row="b"]')!;
+      rowB.value = '20';
+      const childWait = rowB.$whenRendered(() => rowB.shadowRoot!.querySelector('.action')!.textContent);
+      root.rows = [
+        { id: 'c', value: '3' },
+        { id: 'b', value: '20' },
+        { id: 'a', value: '10' },
+      ];
+      await root.$whenRendered();
+      fallbackText = await childWait;
+      fallbackIds = Array.from(root.shadowRoot!.querySelectorAll('[data-row]'), el => el.getAttribute('data-row'));
+    } finally {
+      if (savedElMoveBefore) Object.defineProperty(Element.prototype, 'moveBefore', savedElMoveBefore);
+      else delete elProto.moveBefore;
+      if (savedFragMoveBefore) Object.defineProperty(DocumentFragment.prototype, 'moveBefore', savedFragMoveBefore);
+      else delete fragProto.moveBefore;
+    }
+
+    // 3. Synchronous reparent out of root abandons root's wait while child's own wait still completes.
+    const escaped = document.createElement('test-completion-child') as RenderHost;
+    root.appendChild(escaped);
+    await root.$whenRendered();
+    escaped.value = '30';
+    let parentSettled = false;
+    void root.$whenRendered().then(() => { parentSettled = true; }, () => { parentSettled = true; });
+    const escapedWait = escaped.$whenRendered(() => escaped.shadowRoot!.querySelector('.action')!.textContent);
+    document.body.insertBefore(escaped, null);
+    const escapedText = await escapedWait;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    escaped.remove();
+
+    return {
+      plainSettled,
+      directMoveText,
+      fallbackText,
+      fallbackIds,
+      parentSettled,
+      escapedText,
+    };
+  });
+
+  expect(result).toEqual({
+    plainSettled: true,
+    directMoveText: '11',
+    fallbackText: '21',
+    fallbackIds: ['c', 'b', 'a'],
+    parentSettled: false,
+    escapedText: '31',
+  });
+  expect(errors).toEqual([]);
+});
+
+test('400 concurrent sibling $whenRendered waits scale in O(depth) without quadratic contains scans', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await page.goto('/render-completion/fixture.html');
+  const result = await page.evaluate(async () => {
+    const root = document.querySelector<RenderHost>('test-completion-root')!;
+    root.rows = Array.from({ length: 400 }, (_, i) => ({ id: String(i), value: '1' }));
+    await root.$whenRendered();
+
+    const rows = Array.from(root.shadowRoot!.querySelectorAll<RenderHost>('[data-row]'));
+    const origContains = Node.prototype.contains;
+    let containsCalls = 0;
+    Node.prototype.contains = function (other: Node | null) {
+      containsCalls++;
+      return origContains.call(this, other);
+    };
+    try {
+      const waits: Promise<string | null | undefined>[] = [];
+      for (let i = 0; i < rows.length; i++) {
+        rows[i].value = String(i + 10);
+        waits.push(rows[i].$whenRendered(() => rows[i].shadowRoot!.querySelector('.action')!.textContent));
+      }
+      const values = await Promise.all(waits);
+      return {
+        count: values.length,
+        first: values[0],
+        last: values[values.length - 1],
+        containsCalls,
+      };
+    } finally {
+      Node.prototype.contains = origContains;
+    }
+  });
+
+  expect(result.count).toBe(400);
+  expect(result.first).toBe('11');
+  expect(result.last).toBe('410');
+  expect(result.containsCalls).toBeLessThan(10_000);
+  expect(errors).toEqual([]);
+});
+
+test('whenHydrated resolves across real browser late upgrades, lazy/interaction deferral, and streaming commits', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await page.addInitScript(() => {
+    const callbacks: Array<() => void> = [];
+    (window as unknown as { __triggerLazyIntersect?: () => void }).__triggerLazyIntersect = () => {
+      for (const fn of callbacks.splice(0)) fn();
+    };
+    Object.defineProperty(window, 'IntersectionObserver', {
+      value: class {
+        private cb: IntersectionObserverCallback;
+        constructor(cb: IntersectionObserverCallback) { this.cb = cb; }
+        observe(target: Element): void {
+          callbacks.push(() => {
+            this.cb([{ isIntersecting: true, target } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+          });
+        }
+        unobserve(): void {}
+        disconnect(): void {}
+      },
+    });
+  });
+  await page.goto('/render-completion/fixture.html');
+
+  const result = await page.evaluate(async () => {
+    const h = window.__hydrationFixture!;
+
+    // 1. Late customElements.define() upgrade.
+    const lateEl = document.createElement('test-completion-unloaded');
+    document.body.appendChild(lateEl);
+    let lateSettled = false;
+    const lateWait = h.whenHydrated(lateEl, () => {
+      lateSettled = true;
+      return lateEl.matches(':defined');
+    });
+    await Promise.resolve();
+    const settledBeforeDefine = lateSettled;
+    window.__defineCompletionUnloaded!();
+    const lateDefined = await lateWait;
+    lateEl.remove();
+
+    // 2. Lazy-hydration deferral waits passively until IntersectionObserver activates it.
+    const root = document.querySelector<RenderHost>('test-completion-root')!;
+    const lazyEl = root.shadowRoot!.querySelector<RenderHost>('test-completion-lazy')!;
+    let lazySettled = false;
+    const lazyWait = h.whenHydrated(lazyEl, () => {
+      lazySettled = true;
+      return (lazyEl as unknown as { $hydrated: boolean }).$hydrated;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    const lazySettledEarly = lazySettled;
+    (window as unknown as { __triggerLazyIntersect: () => void }).__triggerLazyIntersect();
+    const lazyHydrated = await lazyWait;
+
+    // 3. Interaction boundary deferral, failure rejection, and reinstall recovery.
+    const boundaryRoot = document.createElement('div');
+    const interChild = document.createElement('test-inter-child');
+    boundaryRoot.appendChild(interChild);
+    document.body.appendChild(boundaryRoot);
+    const interErr = new Error('interaction bundle failed');
+    h.installInteractionHydration({
+      root: boundaryRoot,
+      load: () => Promise.reject(interErr),
+      onError: () => {},
+    });
+    const interWait = h.whenHydrated(interChild);
+    await h.wakeInteractionHydration(boundaryRoot).catch(() => {});
+    let interExistingErr = '';
+    try { await interWait; } catch (e) { interExistingErr = String(e); }
+    let interLateErr = '';
+    try { await h.whenHydrated(interChild); } catch (e) { interLateErr = String(e); }
+    const disposeRetry = h.installInteractionHydration({
+      root: boundaryRoot,
+      load: () => {
+        customElements.define('test-inter-child', class extends HTMLElement {});
+        return Promise.resolve();
+      },
+    });
+    const interRecoveredWait = h.whenHydrated(interChild, () => interChild.matches(':defined'));
+    await h.wakeInteractionHydration(boundaryRoot);
+    const interRecovered = await interRecoveredWait;
+    disposeRetry();
+    boundaryRoot.remove();
+
+    // 4. Streaming host waits while data-ws is active and settles on boundary commit.
+    const marker = document.createElement('meta');
+    marker.name = 'webui-streaming';
+    marker.content = '1';
+    document.head.appendChild(marker);
+    h.resetStreamingModeForTests();
+    const streamed = document.createElement('test-completion-notice') as HTMLElement & {
+      [k: symbol]: () => unknown;
+    };
+    streamed.setAttribute('data-ws', '');
+    streamed.innerHTML = '<span>streamed</span>';
+    document.body.appendChild(streamed);
+    let streamedSettled = false;
+    const streamedWait = h.whenHydrated(streamed, () => {
+      streamedSettled = true;
+      return 'stream-committed';
+    });
+    await Promise.resolve();
+    const streamedEarly = streamedSettled;
+    streamed.removeAttribute('data-ws');
+    streamed[h.activateBoundary]();
+    const streamedResult = await streamedWait;
+    streamed.remove();
+    marker.remove();
+    h.resetStreamingModeForTests();
+
+    return {
+      settledBeforeDefine,
+      lateDefined,
+      lazySettledEarly,
+      lazyHydrated,
+      interExistingErr,
+      interLateErr,
+      interRecovered,
+      streamedEarly,
+      streamedResult,
+    };
+  });
+
+  expect(result.settledBeforeDefine).toBe(false);
+  expect(result.lateDefined).toBe(true);
+  expect(result.lazySettledEarly).toBe(false);
+  expect(result.lazyHydrated).toBe(true);
+  expect(result.interExistingErr).toContain('interaction bundle failed');
+  expect(result.interLateErr).toContain('interaction bundle failed');
+  expect(result.interRecovered).toBe(true);
+  expect(result.streamedEarly).toBe(false);
+  expect(result.streamedResult).toBe('stream-committed');
+  expect(errors).toEqual([]);
+});

@@ -363,12 +363,12 @@ function handleStyleGuard(host: HTMLElement, state: number, error?: Error): void
   if (!state) { styleGuarded.add(host); queueRenderWork(host, STYLE_WORK); return; }
   if (state > 1) styleGuarded.delete(host);
   const w = observingRender ? renderWork : undefined;
-  const prev = w?.enter(host);
+  const prev = w?.n(host);
   try {
-    if (error) w?.fail(host, error);
+    if (error) renderWork?.x(host, error);
   } finally {
     if (state > 1) finishRenderWork(host, STYLE_WORK);
-    w?.leave(host, prev);
+    w?.l(host, prev);
   }
 }
 
@@ -709,11 +709,9 @@ export class TemplateElement extends HTMLElement {
   // ── Lifecycle ─────────────────────────────────────────────────
 
   connectedCallback(): void {
-    this.$dq &&= 0;
-    if (this.$deferredSSR || (this.$hydrated && this.$root)) {
-      restoreConnection(this);
-      return;
-    }
+    const dq = this.$dq;
+    if (dq) { this.$dq = 0; if (dq === 2) return; }
+    if (this.$deferredSSR || (this.$hydrated && this.$root)) return restoreConnection(this);
 
     // Streamed SSR hosts carry an explicit `data-ws` marker emitted by the
     // server/parser on every streamed component host root (and only those). It
@@ -768,23 +766,24 @@ export class TemplateElement extends HTMLElement {
   ): void {
     if (this.$hydrated) return;
     const w = observingRender ? renderWork : undefined;
-    const prev = w?.enter(this);
+    const prev = w?.n(this);
     try {
       mountTemplate(this, meta, forceSSR, ssrState, hasBoundaryState, reconnecting);
     } catch (error) {
-      renderWork?.fail(this, error);
+      renderWork?.x(this, error);
       if (!this.$hydrated && styleGuarded.delete(this)) {
         componentStyleRuntime?.cm?.(null, this);
         finishRenderWork(this, STYLE_WORK);
       }
       throw error;
     } finally {
-      w?.leave(this, prev);
+      w?.l(this, prev);
     }
   }
 
   disconnectedCallback(): void {
-    renderWork?.disconnect(this);
+    renderWork?.c(this);
+    if (this.isConnected) return void (this.$hydrated && (this.$dq = 2));
     detachDeferredAncestor(this);
     // Coalesce teardown into a shared queue — if re-connected before teardown
     // runs (e.g. repeat reconciliation), connectedCallback clears $dq in O(1).
@@ -804,7 +803,10 @@ export class TemplateElement extends HTMLElement {
   }
 
   /** Preserve live template, listener, and form state across atomic `moveBefore()` reorders. */
-  connectedMoveCallback(): void {}
+  connectedMoveCallback(): void {
+    if (ancestorDeferrals.has(this)) restoreConnection(this);
+    else renderWork?.c(this);
+  }
 
   /**
    * Permanently destroy this component's own bindings and DOM references.
@@ -1112,16 +1114,16 @@ export class TemplateElement extends HTMLElement {
     // Explicit full refresh, not a reactive write.
     this.$dirtyPaths = null;
     const tracked = queueRenderWork(this, UPDATE_WORK, true);
-    const previous = tracked ? renderWork?.enter(this) : undefined;
+    const previous = tracked ? renderWork?.n(this) : undefined;
     try {
       this.$updateInstance(this.$root);
     } catch (error) {
-      renderWork?.fail(this, error);
+      renderWork?.x(this, error);
       throw error;
     } finally {
       if (tracked) {
         finishRenderWork(this, UPDATE_WORK);
-        renderWork?.leave(this, previous);
+        renderWork?.l(this, previous);
       }
     }
   }
@@ -1202,7 +1204,7 @@ export class TemplateElement extends HTMLElement {
         if (wildcards) updateRoot(this, this.$root, wildcards, requireKnownState, full);
       }
     } catch (error) {
-      renderWork?.fail(this, error);
+      renderWork?.x(this, error);
       throw error;
     } finally {
       relaxedPartialHost = previousRelaxed;
@@ -1836,11 +1838,11 @@ function captureConnectedStyles(nodes: ArrayLike<Node>): void {
 }
 
 function withRenderRemoval(start: Node, end: Node | null | undefined, fn: () => void): void {
-  const prev = renderWork?.remove(start, end);
+  const prev = renderWork?.m(start, end);
   try {
     fn();
   } finally {
-    renderWork?.restoreRemoval(prev);
+    renderWork?.u(prev);
   }
 }
 
@@ -2215,19 +2217,15 @@ function mountTemplate(
 }
 
 function restoreConnection(host: TemplateElement): void {
+  renderWork?.c(host);
   if (host['$deferredSSR']) {
     host['$ready'] = true;
     const deferral = ancestorDeferrals.get(host);
-    if (!deferral) {
-      host['$didDeferSSRHydration']();
-      return;
-    }
+    if (!deferral) return host['$didDeferSSRHydration']();
+    detachDeferredAncestor(host);
     const ancestor = nearestHydrationBarrier(host);
     if (ancestor) registerHydrationBarrier(host, ancestor, deferral[1], deferral[2]);
-    else {
-      detachDeferredAncestor(host);
-      releaseAncestorBarrier(host);
-    }
+    else releaseAncestorBarrier(host);
     return;
   }
   if (host['$dm']) return;
@@ -2282,18 +2280,18 @@ function deferClientTemplate(
       () => { queueRenderWork(host, MOUNT_WORK); },
       () => { finishRenderWork(host, MOUNT_WORK); },
       (append) => {
-        const previous = renderWork?.enter(host);
+        const previous = renderWork?.n(host);
         try {
           withBootstrap(host['$ds'], append);
         } catch (error) {
-          renderWork?.fail(host, error);
+          renderWork?.x(host, error);
           finishRenderWork(host, MOUNT_WORK);
           throw error;
         } finally {
-          renderWork?.leave(host, previous);
+          renderWork?.l(host, previous);
         }
       },
-      (error) => { renderWork?.fail(host, error); },
+      (error) => { renderWork?.x(host, error); },
       host['hydratedCallback'] !== TemplateElement.prototype['hydratedCallback'],
       () => {
         if (host['$root'] !== instance || !host['$hydrated']) return;

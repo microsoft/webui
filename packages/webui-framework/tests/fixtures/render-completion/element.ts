@@ -7,6 +7,15 @@ import { startRuntime } from '../../../src/runtime.js';
 import { linkStyles } from '../../../src/styles/link.js';
 import { staticHosts } from '../../../src/static-hosts.js';
 import { renderCompletion } from '../../../src/render-completion-entry.js';
+import { whenHydrated } from '../../../src/hydration-completion.js';
+import {
+  installInteractionHydration,
+  wakeInteractionHydration,
+} from '../../../src/interaction-hydration.js';
+import {
+  resetStreamingModeForTests,
+  STREAMING_BOUNDARY_ACTIVATE,
+} from '../../../src/streaming-mode.js';
 
 class CompletionRoot extends WebUIElement {
   @observable value = '0';
@@ -138,8 +147,23 @@ declare global {
     __beforeEarlyParentDefine?: () => void;
     __onEarlyParentHydrated?: (parent: CompletionEarlyParent) => Promise<void>;
     __afterStartRuntime?: () => void;
+    __hydrationFixture?: {
+      whenHydrated: typeof whenHydrated;
+      installInteractionHydration: typeof installInteractionHydration;
+      wakeInteractionHydration: typeof wakeInteractionHydration;
+      resetStreamingModeForTests: typeof resetStreamingModeForTests;
+      activateBoundary: typeof STREAMING_BOUNDARY_ACTIVATE;
+    };
   }
 }
+
+window.__hydrationFixture = {
+  whenHydrated,
+  installInteractionHydration,
+  wakeInteractionHydration,
+  resetStreamingModeForTests,
+  activateBoundary: STREAMING_BOUNDARY_ACTIVATE,
+};
 
 ((window.__webui ??= {}).templateHostExclusions ??= new Set())
   .add('test-completion-unloaded')

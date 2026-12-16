@@ -78,6 +78,7 @@ const entries = {
   virtualGrid: `import '@microsoft/webui-framework/virtual/grid.js'; ${renderer}`,
   virtualRail: `import '@microsoft/webui-framework/virtual/rail.js'; ${renderer}`,
   bufferedRenderCompletion: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { renderCompletion } from '@microsoft/webui-framework/render-completion.js'; ${component} startRuntime({ renderCompletion });`,
+  bufferedHydration: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { hydrationCompletion } from '@microsoft/webui-framework/hydration.js'; ${component} startRuntime({ renderCompletion: hydrationCompletion });`,
   simpleIslandLightLink: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js'; ${component} startRuntime({ styles: lightLinkStyles });`,
   simpleIslandNoCss: renderer,
   islandDelegation: `import { installIslandDelegation } from '@microsoft/webui-framework/island-delegation.js'; installIslandDelegation({ 'like-button': () => import('@microsoft/webui-framework/runtime.js') });`,
@@ -455,9 +456,15 @@ test('pure-ESM strategy subpaths and 6-bit __WEBUI_FEATURES__ tree-shake unused 
   ]);
   assert.match(moduleOnly.initialText, /import\([\w$]+,\{with:\{type:"css"\}\}\)/);
 
-  // Gap 2: render-completion excluded by default, opt-in via { renderCompletion }
+  // Gap 2: render-completion and hydration excluded by default; opt-in via { renderCompletion }
   assert.equal(core.totalText.includes('FinalizationRegistry'), false);
   assert.equal(withCompletion.totalText.includes('FinalizationRegistry'), true);
+  excludes(core.inputs, ['hydration-completion.js']);
+  excludes(withCompletion.inputs, ['hydration-completion.js']);
+  const withHydration = await bundle('bufferedHydration');
+  assert.ok([...withHydration.inputs].some(input => input.endsWith('/hydration-completion.js')));
+  const hydrationDelta = withHydration.initialBrotli - withCompletion.initialBrotli;
+  assert.ok(hydrationDelta <= 2_300, `hydration.js adds ${hydrationDelta} brotli bytes`);
 
   // Gap 3: 6-bit __WEBUI_FEATURES__=0 eliminates diff.js / template-conditions.js / template-content.js / form-preservation.js
   excludes(islandLight.inputs, [
@@ -654,6 +661,7 @@ const esmImportDepthCeilings: Readonly<Record<string, EsmDepthCeiling>> = {
   '@microsoft/webui-framework/templates.js': { maxWaterfallDepth: 3, maxChainDepth: 3, maxModules: 9 },
   '@microsoft/webui-framework/runtime.js': { maxWaterfallDepth: 3, maxChainDepth: 4, maxModules: 12 },
   '@microsoft/webui-framework/render-completion.js': { maxWaterfallDepth: 3, maxChainDepth: 4, maxModules: 4 },
+  '@microsoft/webui-framework/hydration.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
   '@microsoft/webui-framework/lazy-hydration.js': { maxWaterfallDepth: 4, maxChainDepth: 4, maxModules: 5 },
   '@microsoft/webui-framework/template-cache.js': { maxWaterfallDepth: 4, maxChainDepth: 4, maxModules: 10 },
   // Core element, static host, lazy, form, virtual, and streaming entrypoints
