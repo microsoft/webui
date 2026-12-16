@@ -6,7 +6,7 @@ streaming templates. Requires Dart `3.14+` on Linux (`glibc`, `x64`/`arm64`),
 macOS (`arm64`/`x64`), or Windows (`MSVC`, `x64`/`arm64`), and a matching
 standalone native WebUI SDK (`webuiSdkVersion`).
 
-See the [Dart integration guide](../docs/build/integrations/dart.md) for full
+See the [Dart integration guide](https://microsoft.github.io/webui/build/integrations/dart/) for full
 installation, SDK setup, CSP nonce, partial navigation, and streaming examples.
 
 ## Installation

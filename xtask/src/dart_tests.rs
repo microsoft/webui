@@ -4,13 +4,21 @@
 use crate::native_sdk_test_support::{
     build_native_test_artifacts, checked, stage_and_verify_standalone_sdk, BuiltNativeTestArtifacts,
 };
+use crate::process::{spawn_managed_piped, ManagedChild};
 use crate::util::build_command;
 #[cfg(any(not(windows), test))]
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{ChildStdout, Command};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 const MIN_DART_MAJOR: u64 = 3;
 const MIN_DART_MINOR: u64 = 14;
@@ -169,7 +177,216 @@ fn check_package_tests(
             .current_dir(&dart_pkg)
             .env("WEBUI_DART_TEST_PROTOCOL", protocol),
         "run dart test suite",
-    )
+    )?;
+    check_example_execution(&dart_pkg, protocol)
+}
+
+struct ManagedServerGuard(ManagedChild);
+
+impl Drop for ManagedServerGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn check_example_execution(dart_pkg: &Path, protocol: &Path) -> Result<(), String> {
+    let (mut guard, port, stderr_handle) = spawn_example_server(dart_pkg, protocol)?;
+    verify_example_routes(port)?;
+    shutdown_example_server(&mut guard, stderr_handle)
+}
+
+fn spawn_example_server(
+    dart_pkg: &Path,
+    protocol: &Path,
+) -> Result<(ManagedServerGuard, u16, JoinHandle<String>), String> {
+    let mut command = build_command("dart", &["run", "example/main.dart"]);
+    command
+        .current_dir(dart_pkg)
+        .env("WEBUI_PROTOCOL", protocol)
+        .env("PORT", "0");
+    let (managed, stdout, stderr) = spawn_managed_piped(&mut command)
+        .map_err(|error| format!("cannot spawn dart example/main.dart: {error}"))?;
+    let guard = ManagedServerGuard(managed);
+
+    let port_rx = spawn_listening_port_reader(stdout);
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = BufReader::new(stderr).read_to_string(&mut buf);
+        buf
+    });
+
+    match port_rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(Ok(port)) => Ok((guard, port, stderr_handle)),
+        Ok(Err(error)) => {
+            drop(guard);
+            let err_out = stderr_handle.join().unwrap_or_default();
+            Err(format!("{error}\n{err_out}"))
+        }
+        Err(_) => {
+            drop(guard);
+            let err_out = stderr_handle.join().unwrap_or_default();
+            Err(format!(
+                "timed out waiting 30s for dart example/main.dart to start listening:\n{err_out}"
+            ))
+        }
+    }
+}
+
+fn spawn_listening_port_reader(stdout: ChildStdout) -> mpsc::Receiver<Result<u16, String>> {
+    const MAX_CAPTURED_STDOUT_BYTES: usize = 8 * 1024;
+    let (port_tx, port_rx) = mpsc::channel::<Result<u16, String>>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let mut captured = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    let detail = if captured.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(":\n{}", captured.trim_end())
+                    };
+                    let _ = port_tx.send(Err(format!(
+                        "dart example/main.dart exited before printing listening URL{detail}"
+                    )));
+                    break;
+                }
+                Ok(_) => {
+                    if let Some(rest) = line.trim().strip_prefix("Listening on http://127.0.0.1:") {
+                        let parsed = rest.parse::<u16>().map_err(|error| {
+                            format!("invalid example server port `{rest}`: {error}")
+                        });
+                        let _ = port_tx.send(parsed);
+                        // Drain remaining stdout without allocating so the child never blocks.
+                        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+                        break;
+                    }
+                    for ch in line.chars() {
+                        if captured.len() + ch.len_utf8() > MAX_CAPTURED_STDOUT_BYTES {
+                            break;
+                        }
+                        captured.push(ch);
+                    }
+                }
+                Err(error) => {
+                    let _ = port_tx.send(Err(format!(
+                        "failed reading dart example/main.dart stdout: {error}"
+                    )));
+                    break;
+                }
+            }
+        }
+    });
+    port_rx
+}
+
+fn verify_example_routes(port: u16) -> Result<(), String> {
+    for (path, expected_fragments) in [
+        (
+            "/",
+            &[
+                "HTTP/1.1 200",
+                "<title>Hello from Dart</title>",
+                "Rendered natively through Rust FFI",
+                "home-route",
+                "WebUI Card",
+            ][..],
+        ),
+        ("/about", &["HTTP/1.1 200", "about-route"][..]),
+        (
+            "/stream",
+            &[
+                "HTTP/1.1 200",
+                "Live Feed",
+                "Resolved feed",
+                "Resolved user-card",
+                "Resolved rank-slot",
+                "stream-tail",
+            ][..],
+        ),
+    ] {
+        let response = http_get_loopback(port, path)?;
+        for expected in expected_fragments {
+            if !response.contains(expected) {
+                return Err(format!(
+                    "dart example/main.dart response for {path} missing `{expected}`:\n{response}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn shutdown_example_server(
+    guard: &mut ManagedServerGuard,
+    stderr_handle: JoinHandle<String>,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        guard.0.send_sigint();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut exit_status = None;
+        while Instant::now() < deadline {
+            if let Some(status) = guard
+                .0
+                .try_wait()
+                .map_err(|error| format!("failed polling dart example/main.dart exit: {error}"))?
+            {
+                exit_status = Some(status);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let Some(status) = exit_status else {
+            let _ = guard.0.kill();
+            let _ = guard.0.wait();
+            let err_out = stderr_handle.join().unwrap_or_default();
+            return Err(format!(
+                "dart example/main.dart did not exit within 10s after SIGINT:\n{err_out}"
+            ));
+        };
+        let err_out = stderr_handle.join().unwrap_or_default();
+        if !status.success() {
+            return Err(format!(
+                "dart example/main.dart exited with {status} after SIGINT:\n{err_out}"
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = guard.0.kill();
+        let _ = guard.0.wait();
+        let _ = stderr_handle.join();
+    }
+
+    Ok(())
+}
+
+fn http_get_loopback(port: u16, path: &str) -> Result<String, String> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).map_err(|error| {
+        format!("cannot connect to dart example server on 127.0.0.1:{port}: {error}")
+    })?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .map_err(|error| error.to_string())?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(15)))
+        .map_err(|error| error.to_string())?;
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| format!("failed sending GET {path}: {error}"))?;
+    let mut bytes = Vec::new();
+    stream
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("failed reading GET {path} response: {error}"))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn check_external_consumer(
@@ -268,6 +485,111 @@ fn check_external_consumer(
             "unexpected output from compiled Dart consumer:\n{stdout}"
         ));
     }
+
+    check_publish_dry_run(&dart_clean)
+}
+
+fn check_publish_dry_run(dart_clean: &Path) -> Result<(), String> {
+    // Note: `dart pub publish --dry-run` queries `pub.dev` online to validate
+    // package metadata and existing published versions. Stamp an unpublished
+    // synthetic version on the staged `dart-clean` copy (real `dart/pubspec.yaml`
+    // and `dart/CHANGELOG.md` are gated by `cargo xtask version --check`) so
+    // `--dry-run` never trips `pub.dev`'s "version was already published" check
+    // once `microsoft_webui` is live on `pub.dev` (`dart-lang/pub#3619`).
+    const DRY_RUN_VERSION: &str = "99999.0.0";
+    let pubspec_path = dart_clean.join("pubspec.yaml");
+    let pubspec = fs::read_to_string(&pubspec_path).map_err(|error| error.to_string())?;
+    let mut updated_pubspec = String::with_capacity(pubspec.len() + 16);
+    let mut replaced_version = false;
+    for line in pubspec.lines() {
+        if !replaced_version && line.starts_with("version:") {
+            updated_pubspec.push_str(&format!("version: {DRY_RUN_VERSION}\n"));
+            replaced_version = true;
+        } else {
+            updated_pubspec.push_str(line);
+            updated_pubspec.push('\n');
+        }
+    }
+    if !replaced_version {
+        return Err("missing top-level `version:` in dart/pubspec.yaml".into());
+    }
+    fs::write(&pubspec_path, updated_pubspec).map_err(|error| error.to_string())?;
+
+    let changelog_path = dart_clean.join("CHANGELOG.md");
+    let changelog = fs::read_to_string(&changelog_path).map_err(|error| error.to_string())?;
+    let updated_changelog = changelog.replacen(
+        "# Changelog",
+        &format!("# Changelog\n\n## {DRY_RUN_VERSION}\n\n- Dry-run packaging check."),
+        1,
+    );
+    if updated_changelog == changelog {
+        return Err("missing `# Changelog` heading in dart/CHANGELOG.md".into());
+    }
+    fs::write(&changelog_path, updated_changelog).map_err(|error| error.to_string())?;
+
+    // Materialize `pubspec.lock`, `build/`, `dist/`, and `doc/` artifacts on disk
+    // so `dart/.pubignore` exclusions are actively verified during `--dry-run`.
+    resolve_dart_packages(dart_clean)?;
+    let ignored_build = dart_clean.join("build");
+    let ignored_dist = dart_clean.join("dist");
+    let ignored_doc = dart_clean.join("doc/api");
+    fs::create_dir_all(&ignored_build).map_err(|error| error.to_string())?;
+    fs::create_dir_all(&ignored_dist).map_err(|error| error.to_string())?;
+    fs::create_dir_all(&ignored_doc).map_err(|error| error.to_string())?;
+    fs::write(ignored_build.join("ignored_build_artifact.txt"), b"ignored")
+        .map_err(|error| error.to_string())?;
+    fs::write(ignored_dist.join("ignored_protocol.bin"), b"ignored")
+        .map_err(|error| error.to_string())?;
+    fs::write(ignored_doc.join("ignored_doc.html"), b"ignored")
+        .map_err(|error| error.to_string())?;
+
+    let output = build_command("dart", &["pub", "publish", "--dry-run"])
+        .current_dir(dart_clean)
+        .output()
+        .map_err(|error| format!("cannot run dart pub publish --dry-run: {error}"))?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if !output.status.success() {
+        return Err(format!(
+            "dart pub publish --dry-run failed ({}):\n{combined}",
+            output.status
+        ));
+    }
+
+    for required_entry in [
+        "CHANGELOG.md",
+        "LICENSE",
+        "README.md",
+        "main.dart",
+        "build.dart",
+        "webui_ffi.g.dart",
+        "pubspec.yaml",
+    ] {
+        if !combined.contains(required_entry) {
+            return Err(format!(
+                "dart pub publish --dry-run archive is missing `{required_entry}`:\n{combined}"
+            ));
+        }
+    }
+    for forbidden_entry in [
+        "pubspec.lock",
+        "ignored_build_artifact.txt",
+        "ignored_protocol.bin",
+        "ignored_doc.html",
+        "renderer_test.dart",
+        "render_bench.dart",
+        "ffigen.dart",
+        "testdata",
+    ] {
+        if combined.contains(forbidden_entry) {
+            return Err(format!(
+                "dart pub publish --dry-run archive unexpectedly included `{forbidden_entry}`:\n{combined}"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -293,7 +615,13 @@ fn copy_dart_package_tree(src: &Path, dst: &Path) -> Result<(), String> {
         let name = file_name.to_string_lossy();
         if matches!(
             name.as_ref(),
-            ".dart_tool" | "build" | ".webui" | "pubspec.lock"
+            ".dart_tool"
+                | "build"
+                | "dist"
+                | "doc"
+                | ".webui"
+                | "pubspec.lock"
+                | "pubspec_overrides.yaml"
         ) {
             continue;
         }

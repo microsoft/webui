@@ -68,6 +68,8 @@ enum UpdateStrategy {
     DartPubspec(VersionFormat),
     /// Replace `webuiSdkVersion` in `dart/lib/src/version.dart`.
     DartVersionConst,
+    /// Ensure `dart/CHANGELOG.md` contains a `## <dart_version>` section.
+    DartChangelog,
 }
 
 /// A single file whose version must be updated.
@@ -143,6 +145,15 @@ fn discover_targets(root: &Path) -> Vec<VersionTarget> {
         targets.push(VersionTarget {
             path: dart_version,
             strategy: UpdateStrategy::DartVersionConst,
+            required: true,
+        });
+    }
+
+    let dart_changelog = root.join("dart/CHANGELOG.md");
+    if dart_changelog.exists() {
+        targets.push(VersionTarget {
+            path: dart_changelog,
+            strategy: UpdateStrategy::DartChangelog,
             required: true,
         });
     }
@@ -232,6 +243,9 @@ fn execute_update(
             &versions.release,
             mode,
         ),
+        UpdateStrategy::DartChangelog => {
+            update_dart_changelog(&target.path, &versions.dart, &versions.release, mode)
+        }
     }
 }
 
@@ -687,6 +701,86 @@ fn update_dart_pubspec_version(
     }
 
     Ok(TargetOutcome { matched, drifted })
+}
+
+/// Ensure `dart/CHANGELOG.md` starts with `# Changelog` and has
+/// `## <dart_version>` as its top release section, prepending a synchronized
+/// entry above the first existing `## ` heading when bumping to a new version.
+fn update_dart_changelog(
+    path: &Path,
+    dart_version: &str,
+    release_version: &str,
+    mode: RunMode,
+) -> Result<TargetOutcome, String> {
+    let raw_content =
+        fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let content = raw_content.strip_prefix('\u{feff}').unwrap_or(&raw_content);
+    let first_non_empty = content.lines().map(str::trim).find(|line| !line.is_empty());
+    if first_non_empty != Some("# Changelog") {
+        return Ok(TargetOutcome {
+            matched: false,
+            drifted: false,
+        });
+    }
+
+    let expected_heading = format!("## {dart_version}");
+    let mut release_headings = content
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| line.starts_with("## "));
+    let first_release_heading = release_headings.next();
+    if first_release_heading == Some(expected_heading.as_str()) {
+        return Ok(TargetOutcome {
+            matched: true,
+            drifted: false,
+        });
+    }
+    let appears_below_newer_heading = release_headings.any(|line| line == expected_heading);
+    if appears_below_newer_heading {
+        return Err(format!(
+            "{} already contains `{expected_heading}` below a newer release heading; \
+             remove stale headings above `{expected_heading}`",
+            path.display()
+        ));
+    }
+
+    if mode == RunMode::Write {
+        let newline = detect_newline(&raw_content);
+        let entry = format!(
+            "{expected_heading}{newline}{newline}\
+             - Synchronized with Microsoft WebUI release \
+             [v{release_version}](https://github.com/microsoft/webui/releases/tag/v{release_version}).\
+             {newline}{newline}"
+        );
+
+        let mut result = String::with_capacity(raw_content.len() + entry.len());
+        if raw_content.starts_with('\u{feff}') {
+            result.push('\u{feff}');
+        }
+        let mut inserted = false;
+        for line in content.lines() {
+            if !inserted && line.starts_with("## ") {
+                result.push_str(&entry);
+                inserted = true;
+            }
+            result.push_str(line);
+            result.push_str(newline);
+        }
+        if !inserted {
+            let double_newline = format!("{newline}{newline}");
+            if !result.ends_with(&double_newline) {
+                result.push_str(newline);
+            }
+            result.push_str(entry.strip_suffix(newline).unwrap_or(&entry));
+        }
+
+        fs::write(path, result).map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    }
+
+    Ok(TargetOutcome {
+        matched: true,
+        drifted: true,
+    })
 }
 
 /// Find all package.json files under `packages/`.
@@ -1424,5 +1518,107 @@ microsoft-webui-test-utils = { path = "../webui-test-utils", version = "0.0.1" }
             fs::read_to_string(root.join("dart/lib/src/version.dart")).unwrap(),
             initial_dart_version
         );
+    }
+
+    #[test]
+    fn synchronizes_dart_changelog_across_stable_and_hotfix_releases_preserving_notes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("dart/lib/src")).unwrap();
+
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"3.5.1\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Cargo.lock"),
+            "[[package]]\nname = \"microsoft-webui\"\nversion = \"3.5.1\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("dart/pubspec.yaml"),
+            "name: microsoft_webui\nversion: 3.5.1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("dart/lib/src/version.dart"),
+            "const String webuiSdkVersion = '3.5.1';\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("dart/CHANGELOG.md"),
+            "# Changelog\r\n\r\n## 3.5.1\r\n\r\n- Hand-written initial Dart binding notes.\r\n",
+        )
+        .unwrap();
+
+        assert_eq!(check_workspace(root), Ok("3.5.1".to_string()));
+
+        // Bumping workspace Cargo.toml without updating dart/CHANGELOG.md reports drift.
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"3.6.0\"\n",
+        )
+        .unwrap();
+        let drift_err = check_workspace(root).unwrap_err();
+        assert!(
+            drift_err.contains("dart/CHANGELOG.md"),
+            "expected dart/CHANGELOG.md drift, got: {drift_err}"
+        );
+
+        // `update_workspace` prepends `## 3.6.0` with CRLF preserved and keeps prior notes intact.
+        update_workspace(root, "3.6.0").unwrap();
+        assert_eq!(check_workspace(root), Ok("3.6.0".to_string()));
+        let after_stable = fs::read_to_string(root.join("dart/CHANGELOG.md")).unwrap();
+        assert!(after_stable.starts_with(
+            "# Changelog\r\n\r\n## 3.6.0\r\n\r\n- Synchronized with Microsoft WebUI release [v3.6.0](https://github.com/microsoft/webui/releases/tag/v3.6.0).\r\n\r\n## 3.5.1\r\n"
+        ));
+
+        // Custom release notes edited under `## 3.6.0` are preserved on re-run.
+        let custom_360 =
+            "# Changelog\r\n\r\n## 3.6.0\r\n\r\n- Custom 3.6.0 release notes.\r\n\r\n## 3.5.1\r\n\r\n- Hand-written initial Dart binding notes.\r\n";
+        fs::write(root.join("dart/CHANGELOG.md"), custom_360).unwrap();
+        update_workspace(root, "3.6.0").unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("dart/CHANGELOG.md")).unwrap(),
+            custom_360
+        );
+
+        // Hotfix bump prepends Pub build-metadata heading `## 3.6.0+hotfix.1` linking to tag `v3.6.0-hotfix.1`.
+        update_workspace(root, "3.6.0-hotfix.1").unwrap();
+        assert_eq!(check_workspace(root), Ok("3.6.0-hotfix.1".to_string()));
+        let after_hotfix = fs::read_to_string(root.join("dart/CHANGELOG.md")).unwrap();
+        assert!(after_hotfix.contains("## 3.6.0+hotfix.1\r\n\r\n- Synchronized with Microsoft WebUI release [v3.6.0-hotfix.1](https://github.com/microsoft/webui/releases/tag/v3.6.0-hotfix.1)."));
+
+        // Attempting to bump back to `3.6.0` while `## 3.6.0+hotfix.1` sits above `## 3.6.0`
+        // aborts during `RunMode::Check` preflight without partially modifying `Cargo.toml`.
+        let preflight_err = update_workspace(root, "3.6.0").unwrap_err();
+        assert!(
+            preflight_err.contains("already contains `## 3.6.0` below a newer release heading"),
+            "expected stale-heading preflight error, got: {preflight_err}"
+        );
+        assert!(
+            fs::read_to_string(root.join("Cargo.toml"))
+                .unwrap()
+                .contains("version = \"3.6.0-hotfix.1\""),
+            "Cargo.toml must remain untouched when dart/CHANGELOG.md fails preflight"
+        );
+
+        // Half-reverted workspace version (`3.6.0` in Cargo.toml while `## 3.6.0+hotfix.1` sits above `## 3.6.0`)
+        // is also rejected by `check_workspace` instead of advising a doomed `cargo xtask version 3.6.0`.
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"3.6.0\"\n",
+        )
+        .unwrap();
+        let half_revert_err = check_workspace(root).unwrap_err();
+        assert!(
+            half_revert_err.contains("already contains `## 3.6.0` below a newer release heading"),
+            "expected stale-heading error from check_workspace: {half_revert_err}"
+        );
+
+        // Corrupted CHANGELOG.md without leading `# Changelog` fails closed.
+        fs::write(root.join("dart/CHANGELOG.md"), "## 3.6.0\n\n# Changelog\n").unwrap();
+        assert!(check_workspace(root).is_err());
     }
 }

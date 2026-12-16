@@ -48,6 +48,8 @@ impl<'a> ReservedPort<'a> {
 /// wrapper processes and their descendants are cleaned up on drop.
 pub struct ManagedChild {
     inner: Child,
+    #[cfg(unix)]
+    reaped: bool,
     #[cfg(windows)]
     _job: sys::JobHandle,
     #[cfg(windows)]
@@ -66,6 +68,11 @@ impl ManagedChild {
         }
 
         let status = self.inner.try_wait()?;
+
+        #[cfg(unix)]
+        if status.is_some() {
+            self.reaped = true;
+        }
 
         #[cfg(windows)]
         if let Some(status) = status {
@@ -90,10 +97,17 @@ impl ManagedChild {
         }
 
         #[cfg(not(windows))]
-        self.inner.wait()
+        {
+            let status = self.inner.wait()?;
+            #[cfg(unix)]
+            {
+                self.reaped = true;
+            }
+            Ok(status)
+        }
     }
 
-    /// Force-kill the child process.
+    /// Force-kill the child process (and its process tree / group).
     pub fn kill(&mut self) -> std::io::Result<()> {
         #[cfg(windows)]
         {
@@ -112,8 +126,39 @@ impl ManagedChild {
             }
         }
 
-        #[cfg(not(windows))]
-        self.inner.kill()
+        #[cfg(unix)]
+        {
+            if self.reaped {
+                return Ok(());
+            }
+            sys::kill_process_group(&self.inner);
+            match self.inner.kill() {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                    self.reaped = true;
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        }
+    }
+
+    /// Send a graceful stop signal (`SIGTERM` on Unix, `CTRL_BREAK_EVENT` on Windows).
+    fn send_graceful_stop(&self) {
+        #[cfg(unix)]
+        if self.reaped {
+            return;
+        }
+        sys::send_graceful_stop(&self.inner);
+    }
+
+    /// Send `SIGINT` to the child's process group on Unix (simulating Ctrl+C).
+    #[cfg(unix)]
+    pub(crate) fn send_sigint(&self) {
+        if self.reaped {
+            return;
+        }
+        sys::send_sigint(&self.inner);
     }
 }
 
@@ -132,11 +177,43 @@ fn spawn_managed(command: &mut Command) -> Result<ManagedChild, std::io::Error> 
 
     Ok(ManagedChild {
         inner: child,
+        #[cfg(unix)]
+        reaped: false,
         #[cfg(windows)]
         _job,
         #[cfg(windows)]
         pending_exit: None,
     })
+}
+
+/// Spawn a command in its own process group (and Windows Job Object) with
+/// null `stdin` and piped `stdout` / `stderr`.
+pub(crate) fn spawn_managed_piped(
+    command: &mut Command,
+) -> Result<
+    (
+        ManagedChild,
+        std::process::ChildStdout,
+        std::process::ChildStderr,
+    ),
+    String,
+> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut managed = spawn_managed(command).map_err(|error| error.to_string())?;
+    let stdout = managed
+        .inner
+        .stdout
+        .take()
+        .ok_or("missing piped stdout on managed child")?;
+    let stderr = managed
+        .inner
+        .stderr
+        .take()
+        .ok_or("missing piped stderr on managed child")?;
+    Ok((managed, stdout, stderr))
 }
 
 /// Shared flag to suppress output during shutdown.
@@ -288,7 +365,7 @@ fn is_local_port_available(port: u16) -> bool {
 // Graceful shutdown
 // ---------------------------------------------------------------------------
 pub fn terminate_gracefully(managed: &mut ManagedChild) {
-    sys::send_graceful_stop(&managed.inner);
+    managed.send_graceful_stop();
 
     let deadline = Instant::now() + GRACEFUL_TIMEOUT;
     while Instant::now() < deadline {
@@ -372,7 +449,7 @@ pub fn wait_for_group(children: &mut [(&str, ManagedChild)]) -> ExitCode {
 /// Signal all children gracefully, then force-kill any that don't exit in time.
 fn shutdown_group(children: &mut [(&str, ManagedChild)]) {
     for (_, child) in children.iter_mut() {
-        sys::send_graceful_stop(&child.inner);
+        child.send_graceful_stop();
     }
 
     let deadline = Instant::now() + GRACEFUL_TIMEOUT;
@@ -422,15 +499,33 @@ mod sys {
 
     /// Send SIGTERM to the child's process group, falling back to the child PID
     /// directly if the group signal fails.
-    #[allow(unsafe_code)]
     pub fn send_graceful_stop(child: &Child) {
-        #[allow(clippy::cast_possible_wrap)]
-        let pid = child.id() as i32;
-        // SAFETY: `libc::kill` with a valid pid is safe; we only inspect the
-        // return value.
+        send_signal(child, libc::SIGTERM);
+    }
+
+    /// Send SIGINT to the child's process group, falling back to the child PID.
+    pub fn send_sigint(child: &Child) {
+        send_signal(child, libc::SIGINT);
+    }
+
+    /// Force-kill the child's entire process group with SIGKILL.
+    pub fn kill_process_group(child: &Child) {
+        send_signal(child, libc::SIGKILL);
+    }
+
+    #[allow(unsafe_code)]
+    fn send_signal(child: &Child, signal: libc::c_int) {
+        let Ok(pid) = libc::pid_t::try_from(child.id()) else {
+            return;
+        };
+        if pid <= 1 {
+            return;
+        }
+        // SAFETY: `libc::kill` with a positive pid > 1 and standard signal
+        // number is safe; we only inspect the return value.
         unsafe {
-            if libc::kill(-pid, libc::SIGTERM) != 0 {
-                libc::kill(pid, libc::SIGTERM);
+            if libc::kill(-pid, signal) != 0 {
+                libc::kill(pid, signal);
             }
         }
     }
@@ -708,8 +803,51 @@ mod tests {
                 .unwrap_err();
 
         assert!(error.contains("demo-app"));
-        assert!(error.contains(&format!("server={port}")));
+        assert!(
+            error.contains(&format!("server={port}")),
+            "unexpected error: {error}"
+        );
         drop(listener);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(unsafe_code)]
+    fn test_unix_managed_child_kills_descendant_group_and_noops_after_reap() {
+        use std::io::{BufRead, BufReader};
+
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 30 & echo $!; wait"]);
+        let (mut managed, stdout, _stderr) = spawn_managed_piped(&mut command).unwrap();
+
+        let mut pid_line = String::new();
+        BufReader::new(stdout).read_line(&mut pid_line).unwrap();
+        let descendant_pid: libc::pid_t = pid_line.trim().parse().unwrap();
+        assert!(descendant_pid > 1);
+        assert_eq!(unsafe { libc::kill(descendant_pid, 0) }, 0);
+
+        managed.kill().unwrap();
+        let _ = managed.wait().unwrap();
+        assert!(managed.reaped);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if unsafe { libc::kill(descendant_pid, 0) } != 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_ne!(
+            unsafe { libc::kill(descendant_pid, 0) },
+            0,
+            "descendant in managed process group should be terminated"
+        );
+
+        // Post-reap signal helpers must short-circuit without signalling a recycled PID.
+        managed.kill().unwrap();
+        managed.send_sigint();
+        terminate_gracefully(&mut managed);
+        assert!(managed.try_wait().unwrap().is_some());
     }
 
     #[cfg(windows)]
