@@ -90,7 +90,6 @@ type Released = readonly [bit: number | undefined, template: WeakRef<TemplateMet
  */
 type Armed = readonly [region: string, url: string, trigger: number, styles?: readonly string[]];
 
-const LISTEN = { capture: true, passive: true };
 const noop = (): void => {};
 function mapEntry<K extends object, V>(map: WeakMap<K, V>, key: K, create: () => V): V;
 function mapEntry<K, V>(map: Map<K, V>, key: K, create: () => V): V;
@@ -138,8 +137,14 @@ const terminal = new WeakSet<object>();
 const failed = new WeakSet<LazyCondHandle>();
 /** Owners already notified for a failure key (`host` for `lazyerror`, `notified` for global `reportError`). */
 const notified = new WeakMap<object, WeakSet<object>>();
-const lazyEvent = <T>(type: string, detail: T, cancelable?: boolean): CustomEvent<T> =>
-  new CustomEvent(type, { bubbles: true, composed: true, cancelable, detail });
+const emit = <T>(
+  target: { dispatchEvent?: EventTarget['dispatchEvent'] } | undefined,
+  type: string,
+  detail: T,
+  cancelable?: boolean,
+): boolean => !!target?.dispatchEvent?.(
+  new CustomEvent(type, { bubbles: true, composed: true, cancelable, detail }),
+);
 /** Intent, idle, and eager prefetch queues, keyed by owner tag (intent) or trigger code. */
 const queues = new Map<string | number, Map<string, Armed>>();
 let listening: boolean | undefined;
@@ -176,7 +181,7 @@ export function resolve(id: string, owner?: string, mount?: boolean): TemplateMe
 function revive(id: string): TemplateMeta | undefined {
   const entry = released.get(id);
   const template = entry?.[1].deref();
-  if (entry) released.delete(id);
+  released.delete(id);
   if (!template) return;
   const runtime = window.__webui ??= {};
   (runtime.templates ??= {})[id] = template;
@@ -237,11 +242,11 @@ async function install(region: string, url: string, priority: Priority): Promise
   if (fresh) {
     unready.set(url, new Set(Object.keys(fresh)));
     installTemplateRegistry();
-    window.dispatchEvent(lazyEvent(TEMPLATES_REGISTERED_EVENT, {
+    emit(window, TEMPLATES_REGISTERED_EVENT, {
       templates: fresh,
       componentStyles: pack.componentStyles,
       waitUntil: (ready: PromiseLike<unknown>) => waits.push(ready),
-    }));
+    });
   }
   waits.push(window.__webuiPrepareResources?.(pack.required ?? [], priority));
   await Promise.all(waits);
@@ -280,8 +285,8 @@ export function activate(
 /** Load the scripts of a region whose templates arrived with its open body. */
 export function hydrated(host: LazyHost, region: string, instance?: TemplateInstance): void {
   const active = track(host, region, () => loadScripts(region));
-  if (active) {
-    if (instance) (active.i ??= new Set()).add(instance);
+  if (active && instance) {
+    (active.i ??= new Set()).add(instance);
     hydrating.add(active);
   }
 }
@@ -326,10 +331,10 @@ function track(
           (Object(value) === value ? value as object : box) ?? error,
           () => new WeakSet<object>(),
         );
-        const once = (o: object): boolean => !(permanent && seen.has(o)) && !!seen.add(o);
+        const once = (o: object) => !(permanent && seen.has(o)) && seen.add(o);
         if (
           once(host)
-          && host.dispatchEvent(lazyEvent<LazyErrorDetail>('lazyerror', { region, url, error: value, transient: !permanent }, true))
+          && emit<LazyErrorDetail>(host, 'lazyerror', { region, url, error: value, transient: !permanent }, true)
           && once(notified)
         ) {
           (globalThis.reportError ?? console.error)(value);
@@ -386,15 +391,12 @@ export function joinHydratedMount(
 ): boolean {
   let associated = false;
   if (observingRender) for (const entry of hydrating) {
-    if (entry.element !== host && entry.i) for (const inst of entry.i) {
-      let n: Node | null = inst.nodes[0] ?? null;
-      const end = lastNode(inst);
-      while (n) {
+    if (entry.element !== host) for (const inst of entry.i!) {
+      for (let n: Node | null = inst.nodes[0] ?? null, end = lastNode(inst); n; n = n === end ? null : n.nextSibling) {
         if (inScope(host, n)) {
           associated = associateRenderTask(entry, host) || associated;
           break;
         }
-        n = n === end ? null : n.nextSibling;
       }
     }
   }
@@ -487,7 +489,9 @@ export function watch(host: Element): void {
 }
 
 function listen(target: EventTarget): void {
-  'pointerover,focusin,touchstart,pointerdown'.split(',').map(t => target.addEventListener(t, onIntent, LISTEN));
+  'pointerover,focusin,touchstart,pointerdown'.split(',').map(t =>
+    target.addEventListener(t, onIntent, { capture: true, passive: true }),
+  );
 }
 
 function onIntent(event: Event): void {
@@ -518,7 +522,7 @@ export function opened(region: string, handle: LazyCondHandle, host?: LazyHost, 
   if (registered.has(region)) {
     mapEntry(views, region, () => new Set<WeakRef<LazyCondHandle>>()).add(new WeakRef(handle));
   }
-  host?.dispatchEvent?.(lazyEvent<LazyLoadDetail>('lazyload', { region, url, recovered: failed.delete(handle) }));
+  emit<LazyLoadDetail>(host, 'lazyload', { region, url, recovered: failed.delete(handle) });
 }
 
 export function disposed(): void {
@@ -544,11 +548,11 @@ function releaseInactive(): void {
     if (!tpl) continue;
     delete runtime!.templates![region];
     released.set(region, [rec![0], new WeakRef(tpl)]);
-    writeBit(runtime!, rec![0], false);
+    writeBit(runtime!, rec![0]);
   }
 }
 
-function writeBit(runtime: WebUIRuntimeGlobal, bit: number | undefined, set: boolean): void {
+function writeBit(runtime: WebUIRuntimeGlobal, bit: number | undefined, set?: boolean): void {
   if (bit !== undefined) {
     const i = (bit >> 2) ^ 1;
     const t = (runtime.inventory ?? '').padEnd((i | 1) + 1, '0');
