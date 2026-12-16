@@ -9,7 +9,8 @@ use crate::{
     build_protocol_inner, chunk_groups, component_assets, invalid_asset_base_option, lazy_defeats,
     lazy_report, lazy_scripts, module_preload, projection, runtime_features, source_projection,
     validate_asset_base, BuildOptions, BuildResult, BuildStats, ChunkGroup, ComponentAssetFile,
-    GeneratedModule, LazyPackFile, Plugin, ProjectionManifestSource, RawBuildOutput, WebUIError,
+    GeneratedModule, LazyPackFile, Plugin, ProjectionManifestSource, RawBuildOutput,
+    RequiredCapabilities, WebUIError,
 };
 
 /// A compiled application retained while its generated modules are bundled.
@@ -117,6 +118,24 @@ impl PreparedBuild {
     #[must_use]
     pub fn runtime_features(&self) -> u32 {
         self.runtime_features
+    }
+
+    /// Exact opt-in browser runtime capabilities required by the compiled
+    /// protocol.
+    #[must_use]
+    pub fn required_capabilities(&self) -> &RequiredCapabilities {
+        &self.raw.required_capabilities
+    }
+
+    /// Whether dormant static hosts are instantiated outside `<route>`
+    /// containers (used by managed MPA builds without a client-side router).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_non_route_static_hosts(&self) -> bool {
+        crate::capabilities::has_non_route_static_hosts(
+            &self.raw.protocol,
+            self.options.keep_client_templates,
+        )
     }
 
     /// Compile-time bundler defines (`__WEBUI_FEATURES__`) derived from the
@@ -245,6 +264,7 @@ impl PreparedBuild {
             lazy_scripts_module: self.lazy_scripts_module,
             chunk_groups: self.chunk_groups,
             runtime_features: self.runtime_features,
+            required_capabilities: self.raw.required_capabilities,
             component_templates: self.raw.component_templates,
             warnings: self.raw.warnings,
             stats,

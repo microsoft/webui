@@ -106,7 +106,7 @@ commerce/
 
 ## Docker
 
-Build and run the commerce app as a container. Each container runs a **single CSS strategy** — run one container per strategy. All commands are from the **repository root**.
+Build and run the commerce app as a container. All commands are from the **repository root**.
 
 ```bash
 # Build the image
@@ -118,19 +118,16 @@ docker build --build-arg CARGO_CHEF_VERSION=0.1.75 -t webui-commerce -f examples
 
 ### Running containers
 
-Configure the CSS strategy via the `CSS_STRATEGY` environment variable (`link`, `module`, or `style`). The default is `link`. The server listens on port `3000` inside the container by default (override with `PORT`).
+The server uses the `link` CSS strategy and listens on port `3000` inside the container by default (override with `PORT`).
 
 ```bash
-# One container per CSS strategy
-docker run -d -p 3004:3000 -e CSS_STRATEGY=link   webui-commerce
-docker run -d -p 3003:3000 -e CSS_STRATEGY=module webui-commerce
-docker run -d -p 3002:3000 -e CSS_STRATEGY=style  webui-commerce
+docker run -d -p 3004:3000 webui-commerce
 ```
 
 Or pass flags directly:
 
 ```bash
-docker run -d -p 3004:3000 webui-commerce --css link --port 3000
+docker run -d -p 3004:3000 webui-commerce --port 3000
 ```
 
 These ports serve cleartext HTTP/1.1 and h2c.

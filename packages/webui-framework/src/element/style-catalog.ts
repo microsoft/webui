@@ -12,7 +12,7 @@ export { fail };
 
 export type ComponentStyleResource = (
   | { kind: 'link'; href: string }
-  | { kind: 'style'; css: string | null; sheet?: CSSStyleSheet | false; pending?: string }
+  | { kind: 'style'; css: string | null; sheet?: CSSStyleSheet | false; p?: string }
   | { kind: 'module'; specifier: string; css: string }
 ) & {
   /** Component resource IDs whose rules this bundled resource covers. */
@@ -31,7 +31,7 @@ export interface ComponentStyles {
 export interface DocumentCatalog {
   readonly resources: Map<string, ComponentStyleResource>;
   readonly closures: Map<string, readonly string[]>;
-  pendingInline: number;
+  p: number;
 }
 
 const catalogs = new WeakMap<Document, DocumentCatalog>();
@@ -43,7 +43,7 @@ export function catalogFor(document: Document): DocumentCatalog {
     catalog = {
       resources: new Map(),
       closures: new Map(),
-      pendingInline: 0,
+      p: 0,
     };
     catalogs.set(document, catalog);
   }
@@ -74,7 +74,7 @@ export function setInlineStyleHarvester(harvester?: InlineStyleHarvester): void 
 
 export function isPendingInline(
   r: { kind: string; css?: string | null } | undefined,
-): r is { kind: 'style'; css: null; pending?: string } {
+): r is { kind: 'style'; css: null; p?: string } {
   return r?.kind === 'style' && r.css === null;
 }
 
@@ -82,12 +82,12 @@ export function isPendingInline(
 export function resolveInlineStyle(catalog: DocumentCatalog, id: string, css: string): void {
   const resource = catalog.resources.get(id);
   if (isPendingInline(resource)) {
-    if (resource.pending !== undefined && resource.pending !== css) {
+    if (resource.p !== undefined && resource.p !== css) {
       failStyle('Conflicting', 'resource', id);
     }
     (resource as { css: string | null }).css = css;
-    resource.pending = undefined;
-    catalog.pendingInline--;
+    resource.p = undefined;
+    catalog.p--;
   }
 }
 
@@ -115,7 +115,7 @@ export function sameComponentStyleResource(
     return false;
   }
   if (current.kind === 'style') {
-    const a = current.css ?? current.pending;
+    const a = current.css ?? current.p;
     const b = (next as typeof current).css;
     return a == null || b === null || a === b;
   }
@@ -150,16 +150,26 @@ export function ensureStyleCatalogBridge(): void {
   installStyleCatalogBridge(styleCatalogBridge);
 }
 
+declare const __WEBUI_DEV__: boolean;
+
 /** Validate and detach a componentStyles payload before any registry mutation. */
 export function prepareComponentStyles(value: unknown): ComponentStyles | undefined {
   if (value === undefined) return undefined;
   if (!isObject(value) || value.version !== 1) fail('componentStyles must use version 1.');
   const { strategy, resources: rawResources, closures: rawClosures } = value;
   if (strategy !== 'link' && strategy !== 'style' && strategy !== 'module') {
-    fail('componentStyles strategy must be "link", "style", or "module".');
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? 'componentStyles strategy must be "link", "style", or "module".'
+        : 'Invalid componentStyles strategy.',
+    );
   }
   if (!isObject(rawResources) || !isObject(rawClosures)) {
-    fail('componentStyles resources and closures must be objects.');
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? 'componentStyles resources and closures must be objects.'
+        : 'Invalid componentStyles.',
+    );
   }
 
   const resources: Record<string, ComponentStyleResource> = Object.create(null);
@@ -252,11 +262,11 @@ export function registerPreparedComponentStyles(
     const current = catalog.resources.get(id);
     if (!current) {
       catalog.resources.set(id, incoming);
-      if (isPendingInline(incoming)) catalog.pendingInline++;
+      if (isPendingInline(incoming)) catalog.p++;
     } else if (incoming.kind === 'style' && incoming.css !== null) {
       if (inlineStyleHarvester) resolveInlineStyle(catalog, id, incoming.css);
       else if (isPendingInline(current)) {
-        current.pending = incoming.css;
+        current.p = incoming.css;
         deferred = document;
       }
     }

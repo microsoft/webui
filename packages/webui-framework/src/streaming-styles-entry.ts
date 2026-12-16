@@ -65,7 +65,7 @@ function resolveInlineStyles(
  */
 export function streamingStyles(): void {
   ensureStyleCatalogBridge();
-  streamingHooks.styles = (
+  streamingHooks.y = (
     styles: StreamedComponentStyles | ComponentStyles,
     range?: HydrationRange,
   ): void => {

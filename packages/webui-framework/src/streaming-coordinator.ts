@@ -22,6 +22,7 @@ import {
 import {
   activateRootsBetween,
   abandonPendingWaiters,
+  checkPendingStaticHosts,
   configureStreamingFailureHandler,
   elementHasPendingStateForTests,
   pendingBarrierRootCountForTests,
@@ -246,6 +247,13 @@ function sortSentinels(list: Element[], desc = false): void {
   if (desc) list.reverse();
 }
 
+declare const __WEBUI_DEV__: boolean;
+
+const noSpansMsg = (): string =>
+  typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+    ? "spans disabled; pass { spans: streamingSpans } from '@microsoft/webui-framework/streaming/spans.js' to startStreaming()"
+    : 'spans disabled';
+
 /** Order unconsumed sentinels by wire sequence when `startStreaming()` runs late. */
 export function sortInitialUpgradedQueue(): void {
   sortSentinels(queue);
@@ -260,7 +268,7 @@ function fail(reason: string): void {
   // successful completion event while their failure cleanup drains.
   abortStreamingGate();
   abandonPendingWaiters();
-  streamingHooks.spans?.[3]();
+  streamingHooks.p?.[3]();
   clearUpdatableBoundaries();
   clearRangeState();
   delete (window as { __webui?: { virtualSeeds?: unknown } }).__webui?.virtualSeeds;
@@ -287,10 +295,10 @@ function discardRejectedBoundary(sentinel: Element): void {
 }
 
 function processSentinel(sentinel: Element): boolean {
-  if (terminalCommitted) return failBoundary(sentinel, 'record after terminal');
+  if (terminalCommitted) return failBoundary(sentinel, 'after terminal');
 
   const scriptEl = findBoundaryScript(sentinel);
-  if (!scriptEl) return failBoundary(sentinel, 'missing boundary script');
+  if (!scriptEl) return failBoundary(sentinel, 'no script');
 
   const parsed = parseBoundaryEnvelope(scriptEl.textContent ?? '');
   if (!parsed.ok) return failBoundary(sentinel, parsed.reason);
@@ -306,7 +314,7 @@ function processSentinel(sentinel: Element): boolean {
       return failBoundary(sentinel, `${terminal ? 'terminal' : 'state update'} must be markerless`);
     }
     if (terminal) {
-      if (streamingHooks.spans?.[4]()) return failBoundary(sentinel, 'terminal with open spans');
+      if (streamingHooks.p?.[4]()) return failBoundary(sentinel, 'open spans');
       nextExpectedRecordSequence++;
       markBoundaryPending();
       clearDpuFallback(true);
@@ -319,7 +327,7 @@ function processSentinel(sentinel: Element): boolean {
       return true;
     }
     const boundary = updatableBoundaries.get(target);
-    if (!boundary) return failBoundary(sentinel, `boundary ${target} is not updatable`);
+    if (!boundary) return failBoundary(sentinel, `not updatable: ${target}`);
     if (dpuPaused && !isPlainObject(payload)) return false;
     nextExpectedRecordSequence++;
     try {
@@ -345,16 +353,16 @@ function processSentinel(sentinel: Element): boolean {
 
   const isSpan = kind === RECORD_KIND_SPAN_COMPLETION;
   if (!isSpan && kind !== RECORD_KIND_FINAL_CHECKPOINT && kind !== RECORD_KIND_UPDATABLE_CHECKPOINT) {
-    return failBoundary(sentinel, `unsupported streaming record kind ${kind}`);
+    return failBoundary(sentinel, `bad record kind ${kind}`);
   }
   const word = target >>> 5;
   const bit = 1 << (target & 31);
   if (!isSpan) {
     if ((target >>> 0) !== target || target >= MAX_BOUNDARY_OCCURRENCES) {
-      return failBoundary(sentinel, `invalid boundary instance ${target}`);
+      return failBoundary(sentinel, `bad boundary ${target}`);
     }
     if (committedBoundaries[word] & bit) {
-      return failBoundary(sentinel, `duplicate boundary instance ${target}`);
+      return failBoundary(sentinel, `duplicate boundary ${target}`);
     }
   }
   const range = resolveMarkerRange(scriptEl, target, isSpan);
@@ -377,8 +385,8 @@ function processSentinel(sentinel: Element): boolean {
   let committed = false;
   try {
     const state = resolveRangeState(payload as BoundaryBootstrap | SpanCompletionPayload, sequence);
-    const spans = streamingHooks.spans;
-    const noSpans = 'spans disabled';
+    const spans = streamingHooks.p;
+    const noSpans = noSpansMsg();
     let bypass: SpanBypass | undefined;
     let boundary: UpdatableBoundary | undefined;
     if (isSpan) {
@@ -399,10 +407,10 @@ function processSentinel(sentinel: Element): boolean {
       spans![2](target);
     } else if (boundary) {
       if (updatableBoundaries.size >= MAX_UPDATABLE_BOUNDARIES) {
-        throwStreamingError(`updatable boundaries exceed ${MAX_UPDATABLE_BOUNDARIES}`);
+        throwStreamingError(`> ${MAX_UPDATABLE_BOUNDARIES} updatable`);
       }
       if (retainedUpdateRoots + boundary[2] > MAX_RETAINED_UPDATE_ROOTS) {
-        throwStreamingError(`retained roots exceed ${MAX_RETAINED_UPDATE_ROOTS}`);
+        throwStreamingError(`> ${MAX_RETAINED_UPDATE_ROOTS} retained`);
       }
       retainedUpdateRoots += boundary[2];
       updatableBoundaries.set(target, boundary);
@@ -487,6 +495,17 @@ function settlePendingTerminal(success: boolean): void {
 /** Install the one-shot parser-completion guard for a truncated stream. */
 export function installStreamingTruncationGuard(): void {
   if (typeof document > 'u') return;
+  if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && document.querySelector) {
+    const msg = !streamingHooks.p && document.querySelector('[data-ws-span]')
+      ? noSpansMsg()
+      : !streamingHooks.y && document.querySelector('style[data-ws-style]')
+        ? "Pass { styles: streamingStyles } from '@microsoft/webui-framework/streaming/styles.js' to startStreaming()"
+        : undefined;
+    if (msg) {
+      fail(msg);
+      throwStreamingError(msg);
+    }
+  }
   const g = coordinatorGeneration;
   const run = (): void => {
     if (g !== coordinatorGeneration) return;
@@ -504,12 +523,13 @@ function checkParserCompletion(): void {
   if (!parserCompleted || dpuPaused || slicedDrainActive || pumpScheduled || queueHead < queue.length || replay.length) return;
   if (halted) abandonDeferredDocumentRoots();
   else if (!terminalCommitted) fail('truncated stream before terminal');
+  else checkPendingStaticHosts();
 }
 
 /** Reset coordinator singletons and invalidate queued promise reactions. */
 export function resetStreamingCoordinatorStateForTests(): void {
   resetDeferredActivationForTests();
-  streamingHooks.spans?.[3]();
+  streamingHooks.p?.[3]();
   settlePendingTerminal(false);
   clearUpdatableBoundaries();
   clearRangeState();
@@ -531,7 +551,7 @@ export function streamingRetentionStateForTests(): readonly [number, number] {
 }
 
 export function openSpanCountForTests(): number {
-  return streamingHooks.spans?.[4]() ?? 0;
+  return streamingHooks.p?.[4]() ?? 0;
 }
 
 export {

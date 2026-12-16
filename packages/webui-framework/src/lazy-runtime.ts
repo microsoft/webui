@@ -46,7 +46,7 @@ declare const __WEBUI_DEV__: boolean;
 export interface LazyCondHandle {
   readonly owner: TemplateInstance;
   readonly index: number;
-  readonly region: string;
+  readonly r: string;
 }
 
 /** The element surface the runtime re-enters once a region's pack loads. */
@@ -80,7 +80,6 @@ type Released = readonly [bit: number | undefined, template: WeakRef<TemplateMet
  */
 type Armed = readonly [region: string, url: string, trigger: number, styles?: readonly string[]];
 
-const INTENT_EVENTS = ['pointerover', 'focusin', 'touchstart', 'pointerdown'];
 const LISTEN = { capture: true, passive: true };
 const noop = (): void => {};
 function mapEntry<K extends object, V>(map: WeakMap<K, V>, key: K, create: () => V): V;
@@ -110,8 +109,8 @@ export function findLazyHandle(owner: TemplateInstance, index: number): LazyCond
 }
 
 /** Return (or lazily allocate) the activation handle for one `<if lazy>` slot. */
-export function getLazyHandle(owner: TemplateInstance, index: number, region: string): LazyCondHandle {
-  return mapEntry(lazyHandles, owner, () => [])[index] ??= { owner, index, region };
+export function getLazyHandle(owner: TemplateInstance, index: number, r: string): LazyCondHandle {
+  return mapEntry(lazyHandles, owner, () => [])[index] ??= { owner, index, r };
 }
 
 interface Activation extends RenderTask {
@@ -153,7 +152,7 @@ export function resolve(id: string, owner?: string, mount?: boolean): TemplateMe
   if (!template) return;
   if (owner !== undefined && (template.f !== id || template.o !== owner)) {
     fail(
-      `Template fragment "${id}" does not belong to <${owner}>.` +
+      `"${id}" does not belong to <${owner}>.` +
         (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
           ? ' Reload matching resources.'
           : ''),
@@ -213,10 +212,9 @@ export function load(
       throw error;
     }));
   }
-  let scripts: Promise<unknown> | undefined;
-  if (priority !== 'low' || !waitForLoad(() => { loadScripts(region)?.catch(noop); })) {
-    scripts = loadScripts(region);
-  }
+  const scripts = priority !== 'low' || !waitForLoad(() => { loadScripts(region)?.catch(noop); })
+    ? loadScripts(region)
+    : undefined;
   if (styles && (pack || priority !== 'low')) window.__webuiPreloadStyles?.(styles, priority);
   return Promise.all([pack, scripts]);
 }
@@ -263,7 +261,7 @@ async function install(region: string, url: string, priority: Priority): Promise
       detail: {
         templates: fresh,
         componentStyles: pack.componentStyles,
-        waitUntil: (ready: PromiseLike<unknown>) => { waits.push(ready); },
+        waitUntil: (ready: PromiseLike<unknown>) => waits.push(ready),
       },
     }));
   }
@@ -292,10 +290,9 @@ function mismatch(url: string, region: string): never {
   unready.delete(url);
   terminal.add(loads.get(url)!);
   fail(
-    `${url} is not the template pack for lazy region "${region}".` +
-      (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-        ? ' Serve packs from the same build as the page.'
-        : ''),
+    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? `${url} is not the template pack for lazy region "${region}". Serve packs from the same build as the page.`
+      : `${url} != "${region}"`,
   );
 }
 
@@ -307,14 +304,10 @@ export function activate(
   styles?: readonly string[],
   prepare?: (meta: TemplateMeta) => Promise<unknown> | undefined,
 ): boolean {
-  if (terminal.has(handle)) return true;
-  return !!track(host, handle, () => {
-    const region = handle.region;
-    if (prepare) {
-      const meta = url && installing(url) ? undefined : resolve(region, host.localName, !!url);
-      if (meta && (!url || !loadScripts(region)?.catch(noop))) return prepare(meta);
-    }
-    if (url) return load(region, url, 'high', styles);
+  return terminal.has(handle) || !!track(host, handle, () => {
+    const region = handle.r;
+    const meta = prepare && !(url && installing(url)) ? resolve(region, host.localName, !!url) : undefined;
+    return meta && (!url || !loadScripts(region)?.catch(noop)) ? prepare!(meta) : url ? load(region, url, 'high', styles) : undefined;
   });
 }
 
@@ -363,7 +356,7 @@ function track(
       const handle = typeof key === 'string' ? undefined : key;
       if (error) {
         const value = error.value;
-        const box = loadScripts(handle ? handle.region : key as string, error) as ScriptFailure | undefined;
+        const box = loadScripts(handle ? handle.r : key as string, error) as ScriptFailure | undefined;
         const permanent = box ? !!box[1] : terminal.has(value as object);
         if (permanent && handle) terminal.add(handle);
         const seen = mapEntry(
@@ -497,9 +490,9 @@ export function prefetchRegions(template: TemplateMeta | undefined, path?: strin
   const table = template?.p;
   regions(template, (_block, [[, paths], region], url, styles) => {
     if (path === undefined || paths.some(ref => {
-      const spec = table![ref];
-      const read = typeof spec === 'string' ? spec : spec.join('.');
-      return read.startsWith(path) && (read[path.length] ?? '.') === '.';
+      const s = table![ref];
+      const r = typeof s === 'string' ? s : s.join('.');
+      return r.startsWith(path) && (r[path.length] ?? '.') === '.';
     })) prefetch(region as string, url, styles);
   });
 }
@@ -534,7 +527,7 @@ function arm(list: readonly Armed[]): void {
       listen(document);
     }
     // Region identities start with their owner's tag.
-    const key = isIntent ? region.split('::', 1)[0] : trigger;
+    const key = isIntent ? region.slice(0, region.indexOf(':')) : trigger;
     let queue = queues.get(key);
     if (!queue) {
       queues.set(key, queue = new Map());
@@ -564,7 +557,9 @@ export function watch(host: Element): void {
 }
 
 function listen(target: EventTarget): void {
-  for (const type of INTENT_EVENTS) target.addEventListener(type, onIntent, LISTEN);
+  for (const type of ['pointerover', 'focusin', 'touchstart', 'pointerdown']) {
+    target.addEventListener(type, onIntent, LISTEN);
+  }
 }
 
 /** Prefetch the waiting regions of every owner on the event path. */

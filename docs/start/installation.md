@@ -233,7 +233,9 @@ webui app start
 ```
 
 `start` runs the recorded build without restoring dependencies or compiling
-again. See the [`webui init` reference](/reference/cli/#webui-init) for
+again. `webui app build` also verifies automatically that your browser runtime
+and streaming imports include the capabilities required by your compiled
+templates. See the [`webui init` reference](/reference/cli/#webui-init) for
 automation flags and package-manager options.
 
 <details>
@@ -306,6 +308,96 @@ online version. Website tools and external links still need a network.
 See the [AI authoring reference](/ai) for more detail.
 
 <span id="add-what-your-app-needs"></span>
+
+### Add the optional browser runtime
+
+Static SSR pages need no browser JavaScript. When a page needs client-side
+interactivity or progressive streaming, install `@microsoft/webui-framework` at
+the same version as `@microsoft/webui`:
+
+```bash
+npm install @microsoft/webui-framework
+```
+
+`@microsoft/webui-framework` has no package-root side effects. Import your
+component modules and call `startRuntime(options?)` from
+`@microsoft/webui-framework/runtime.js` with only the capabilities your build
+uses:
+
+```ts
+// Minimal tree-shaken entry (for Shadow + Light `--css link`)
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import './my-counter.js';
+
+startRuntime({ styles: linkStyles });
+```
+
+Choose or omit each `startRuntime()` option to tree-shake unused bytes:
+
+- `styles: linkStyles` from `@microsoft/webui-framework/styles/link.js` for Shadow + Light `--css link`.
+- `styles: lightLinkStyles` from `@microsoft/webui-framework/styles/light-link.js` for Light-only `--dom light --css link`.
+- `styles: inlineStyles` from `@microsoft/webui-framework/styles/style.js` for `--css style`.
+- `styles: moduleStyles` from `@microsoft/webui-framework/styles/module.js` for `--css module`.
+- Bare `startRuntime()` for styleless apps or Light DOM SSR-only Link/Style pages where `<head>` owns CSS.
+- `staticHosts` from `@microsoft/webui-framework/static-hosts.js` only when scriptless components mount dynamically in routes, `<if>`, or `<for>`.
+- `renderCompletion` from `@microsoft/webui-framework/render-completion.js` only when calling `$whenRendered()` directly.
+
+`startRuntime()` validates `#webui-data` capabilities immediately at startup and
+throws an actionable error naming the exact missing import if a required style
+strategy is omitted.
+
+### Migrating legacy side-effect imports
+
+If you are upgrading from the removed side-effect `import '@microsoft/webui-framework'`,
+pass the **single** CSS strategy matching your build's `--css` flag (never
+bundle multiple CSS engines together) and omit `staticHosts` or
+`renderCompletion` if your app does not need them:
+
+```ts
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+// Match your build's --css flag: linkStyles (styles/link.js),
+// lightLinkStyles (styles/light-link.js), inlineStyles (styles/style.js),
+// or moduleStyles (styles/module.js).
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
+
+startRuntime({
+  styles: linkStyles,
+  staticHosts,
+  renderCompletion,
+});
+```
+
+For progressive streaming (`<boundary>`), call bare `startStreaming()` from
+`@microsoft/webui-framework/streaming-runtime.js` when `<boundary>` is only in
+the entry document with external `<link>` or no CSS and scripted/native
+elements, or use this **full 1:1 equivalent** for the removed side-effect
+`import '@microsoft/webui-framework/streaming.js'`:
+
+```ts
+import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js';
+import { streamingSpans } from '@microsoft/webui-framework/streaming/spans.js';
+import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js';
+import { streamingStaticHosts } from '@microsoft/webui-framework/streaming/static-hosts.js';
+
+startStreaming({
+  spans: streamingSpans,
+  styles: streamingStyles,
+  staticHosts: streamingStaticHosts(() =>
+    import('@microsoft/webui-framework/static-hosts.js').then((m) => m.staticHosts()),
+  ),
+});
+```
+
+Include `spans: streamingSpans` when `<boundary>` lives inside reusable
+component templates, `styles: streamingStyles` when streaming `--css style`
+inline stylesheets, and `staticHosts: streamingStaticHosts(...)` when boundaries
+stream scriptless `th: 1` custom-element hosts. `startStreaming()` fails
+immediately and loudly with exact import instructions if any of these markers or
+records are encountered without the matching capability. See
+[Hydration](/build/hydration) for full details.
 
 ## Next steps
 

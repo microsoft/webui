@@ -1035,6 +1035,7 @@ fn emit_shared_subfragments(
             "fn render_sub_{slot}<'scope, 'state: 'scope, W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, 'state>, dyn_props: &[(&'static str, aot::PropValue<'scope>)], dyn_loops: &mut Vec<(&'static str, aot::StateRef<'scope>)>) -> aot::Result<()> {{"
         );
         let scope = LexicalScope {
+            owner_id: sub_id,
             loops: Vec::new(),
             props: &[],
             dyn_loops_param: Some("dyn_loops"),
@@ -1109,6 +1110,7 @@ fn emit_components(
         }
 
         let scope = LexicalScope {
+            owner_id: comp_id,
             loops: Vec::new(),
             props,
             dyn_loops_param: None,
@@ -1221,7 +1223,10 @@ fn emit_entries(
             continue;
         }
 
-        let scope = LexicalScope::default();
+        let scope = LexicalScope {
+            owner_id: entry_id,
+            ..LexicalScope::default()
+        };
         let mut emitter = BodyEmitter::new(out, protocol, analyzed, plugin, entry_id);
         emitter.emit_fragment_slice(entry_id, start_index, 4, scope);
 

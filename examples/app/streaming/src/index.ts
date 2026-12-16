@@ -2,9 +2,7 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
-import { moduleStyles } from '@microsoft/webui-framework/styles/module.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 /**
  * Streaming priority-hydration entry point.
@@ -49,7 +47,7 @@ function logHydrationTiming(): void {
 import './message-composer/message-composer.js';
 import './feed-item/feed-item.js';
 
-startRuntime({ styles: [linkStyles, inlineStyles, moduleStyles], staticHosts });
+startRuntime({ styles: inlineStyles, staticHosts });
 
 // Fallback: if hydration already completed before the listener attached,
 // log now instead of missing the event.

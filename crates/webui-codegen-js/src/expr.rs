@@ -15,11 +15,110 @@
 use std::fmt::Write as _;
 
 use webui_protocol::{
-    condition_expr, ComparisonOperator, ConditionExpr, LogicalOperator, Predicate, PredicateOperand,
+    condition_expr, ComparisonOperator, ConditionExpr, LogicalOperator, Predicate,
+    PredicateOperand, WebUIProtocol,
 };
 
+use crate::analyze::describe_fragment_owner;
 use crate::js_str::{push_js_string, push_prop_access};
 use crate::CodegenError;
+
+/// Authoring directive hosting a compiled `ConditionExpr`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ConditionDirective<'a> {
+    /// `<if condition="...">`
+    If,
+    /// Boolean attribute `?attr="{{...}}"` (or boolean native `:prop="{{...}}"`)
+    BooleanAttr(&'a str),
+}
+
+/// Zero-allocation provenance descriptor passed to condition codegen.
+#[derive(Clone, Copy)]
+pub(crate) struct ConditionSite<'a> {
+    pub(crate) protocol: &'a WebUIProtocol,
+    pub(crate) frag_id: &'a str,
+    pub(crate) directive: ConditionDirective<'a>,
+}
+
+/// Format a `ConditionExpr` AST back into human-readable WebUI condition syntax
+/// iteratively (zero recursion, cold error path only).
+#[cold]
+#[inline(never)]
+#[must_use]
+pub(crate) fn format_condition_expr(condition: &ConditionExpr) -> String {
+    enum FmtOp<'a> {
+        Node(&'a ConditionExpr),
+        Lit(&'static str),
+    }
+    let mut out = String::new();
+    let mut stack = vec![FmtOp::Node(condition)];
+    while let Some(op) = stack.pop() {
+        match op {
+            FmtOp::Lit(s) => out.push_str(s),
+            FmtOp::Node(node) => match node.expr.as_ref() {
+                Some(condition_expr::Expr::Identifier(id)) => out.push_str(&id.value),
+                Some(condition_expr::Expr::Predicate(pred)) => {
+                    let op_str = match ComparisonOperator::try_from(pred.operator) {
+                        Ok(ComparisonOperator::Equal) => "==",
+                        Ok(ComparisonOperator::NotEqual) => "!=",
+                        Ok(ComparisonOperator::GreaterThan) => ">",
+                        Ok(ComparisonOperator::LessThan) => "<",
+                        Ok(ComparisonOperator::GreaterThanOrEqual) => ">=",
+                        Ok(ComparisonOperator::LessThanOrEqual) => "<=",
+                        _ => "?",
+                    };
+                    let _ = write!(out, "{} {op_str} {}", pred.left, pred.right);
+                }
+                Some(condition_expr::Expr::Not(not)) => {
+                    out.push('!');
+                    if let Some(inner) = not.condition.as_deref() {
+                        stack.push(FmtOp::Node(inner));
+                    }
+                }
+                Some(condition_expr::Expr::Compound(c)) => {
+                    let op_str = match LogicalOperator::try_from(c.op) {
+                        Ok(LogicalOperator::And) => " && ",
+                        Ok(LogicalOperator::Or) => " || ",
+                        _ => " ? ",
+                    };
+                    if let Some(right) = c.right.as_deref() {
+                        stack.push(FmtOp::Node(right));
+                    }
+                    stack.push(FmtOp::Lit(op_str));
+                    if let Some(left) = c.left.as_deref() {
+                        stack.push(FmtOp::Node(left));
+                    }
+                }
+                None => out.push_str("<empty>"),
+            },
+        }
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn condition_site_error(
+    site: ConditionSite<'_>,
+    condition: &ConditionExpr,
+    reason: &str,
+    help: Option<&str>,
+) -> CodegenError {
+    let owner = describe_fragment_owner(site.protocol, site.frag_id);
+    let formatted = format_condition_expr(condition);
+    let context = match site.directive {
+        ConditionDirective::If => format!("`<if condition=\"{formatted}\">`"),
+        ConditionDirective::BooleanAttr(attr) => {
+            format!("boolean attribute `?{attr}` (`{formatted}`)")
+        }
+    };
+    match help {
+        Some(hint) => {
+            CodegenError::InvalidProtocol(format!("{reason} in {context} in {owner}; {hint}"))
+        }
+        None => CodegenError::InvalidProtocol(format!("{reason} in {context} in {owner}")),
+    }
+}
 
 /// Static lexical scope known at a codegen emission site.
 #[derive(Clone, Debug)]
@@ -303,26 +402,23 @@ fn push_full_key_array(out: &mut String, first: &str, rest: &[&str]) {
 
 /// Validate a `ConditionExpr` against WebUI's logical-operator constraints
 /// (max 5 logical operators, no mixing `&&` and `||`) iteratively.
-fn validate_condition(condition: &ConditionExpr) -> Result<bool, CodegenError> {
+fn validate_condition(
+    condition: &ConditionExpr,
+    site: ConditionSite<'_>,
+) -> Result<bool, CodegenError> {
     let mut stack = vec![condition];
     let mut op_count = 0usize;
     let mut last_op: Option<i32> = None;
+    let mut has_mixed = false;
     let mut has_predicate = false;
 
     while let Some(node) = stack.pop() {
         match node.expr.as_ref() {
             Some(condition_expr::Expr::Compound(c)) => {
                 op_count += 1;
-                if op_count > 5 {
-                    return Err(CodegenError::InvalidProtocol(
-                        "too many logical operators in condition (found > 5)".to_owned(),
-                    ));
-                }
                 if let Some(prev) = last_op {
                     if prev != c.op {
-                        return Err(CodegenError::InvalidProtocol(
-                            "mixed AND and OR operators in condition".to_owned(),
-                        ));
+                        has_mixed = true;
                     }
                 } else {
                     last_op = Some(c.op);
@@ -344,11 +440,31 @@ fn validate_condition(condition: &ConditionExpr) -> Result<bool, CodegenError> {
             }
             Some(condition_expr::Expr::Identifier(_)) => {}
             None => {
-                return Err(CodegenError::InvalidProtocol(
-                    "empty condition expression".to_owned(),
+                return Err(condition_site_error(
+                    site,
+                    condition,
+                    "empty condition expression",
+                    None,
                 ));
             }
         }
+    }
+
+    if has_mixed {
+        return Err(condition_site_error(
+            site,
+            condition,
+            "mixed AND (`&&`) and OR (`||`) operators in condition",
+            Some("WebUI conditions cannot mix `&&` and `||` in one expression — split into nested `<if>` blocks"),
+        ));
+    }
+    if op_count > 5 {
+        return Err(condition_site_error(
+            site,
+            condition,
+            &format!("too many logical operators in condition (found {op_count}, maximum 5)"),
+            Some("split complex conditions into nested `<if>` blocks or precompute a boolean in server state"),
+        ));
     }
 
     Ok(has_predicate)
@@ -370,8 +486,9 @@ enum EmitStep<'a> {
 pub(crate) fn emit_condition_expr(
     condition: &ConditionExpr,
     scope: &LexicalScope<'_>,
+    site: ConditionSite<'_>,
 ) -> Result<String, CodegenError> {
-    let has_predicate = validate_condition(condition)?;
+    let has_predicate = validate_condition(condition, site)?;
 
     // Fast path: standalone Identifier or standalone Predicate needs no 3-state wrapper.
     match condition.expr.as_ref() {
@@ -379,7 +496,12 @@ pub(crate) fn emit_condition_expr(
             return Ok(emit_identifier_bool(&id.value, scope));
         }
         Some(condition_expr::Expr::Predicate(pred)) => {
-            return emit_predicate_expr(pred, scope, false);
+            return emit_predicate_expr(pred, scope, false).map_err(|err| match err {
+                CodegenError::InvalidProtocol(msg) => {
+                    condition_site_error(site, condition, &msg, None)
+                }
+                other => other,
+            });
         }
         _ => {}
     }
@@ -387,12 +509,18 @@ pub(crate) fn emit_condition_expr(
     // If no predicates appear anywhere in the tree, missing identifiers simply
     // evaluate to `false` so standard JS `!`, `&&`, `||` are 100% exact!
     if !has_predicate {
-        return emit_boolean_tree(condition, scope);
+        return emit_boolean_tree(condition, scope).map_err(|err| match err {
+            CodegenError::InvalidProtocol(msg) => condition_site_error(site, condition, &msg, None),
+            other => other,
+        });
     }
 
     // Tree contains predicates inside Not/Compound: evaluate in 3-state mode
     // (`0` = false, `1` = true, `-1` = missing operand), then compare `=== 1`.
-    let tri = emit_tristate_tree(condition, scope)?;
+    let tri = emit_tristate_tree(condition, scope).map_err(|err| match err {
+        CodegenError::InvalidProtocol(msg) => condition_site_error(site, condition, &msg, None),
+        other => other,
+    })?;
     Ok(format!("({tri}===1)"))
 }
 

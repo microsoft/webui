@@ -13,11 +13,6 @@ export default defineConfig({
     screenshot: 'only-on-failure',
     launchOptions: {
       channel: process.env['COMMERCE_BROWSER_CHANNEL'],
-      // The Module CSS strategy emits `<style type="module" specifier="…">`
-      // pairs with `shadowrootadoptedstylesheets` on declarative shadow roots.
-      // This relies on the Declarative CSS Modules proposal, which is currently
-      // behind a Blink feature flag.
-      args: ['--enable-blink-features=DeclarativeCSSModules'],
     },
   },
   projects: [

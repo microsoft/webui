@@ -3,10 +3,9 @@
 
 import { startRuntime } from '../../../src/runtime.js';
 import { linkStyles } from '../../../src/styles/link.js';
-import { inlineStyles } from '../../../src/styles/style.js';
 import { WebUIElement, attr, observable } from '../../../src/index.js';
 
-startRuntime({ styles: [linkStyles, inlineStyles] });
+startRuntime({ styles: linkStyles });
 
 interface SidebarGroup {
   className: string;

@@ -2,9 +2,7 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '../../../src/runtime.js';
-import { linkStyles } from '../../../src/styles/link.js';
 import { inlineStyles } from '../../../src/styles/style.js';
-import { moduleStyles } from '../../../src/styles/module.js';
 import { renderCompletion } from '../../../src/render-completion-entry.js';
 import { registerComponentStyles } from '../../../src/element/style-catalog.js';
 import type { TemplateInstance } from '../../../src/element/types.js';
@@ -17,7 +15,7 @@ import {
   type TemplateMeta,
 } from '../../../src/index.js';
 
-startRuntime({ styles: [linkStyles, inlineStyles, moduleStyles], renderCompletion });
+startRuntime({ styles: inlineStyles, renderCompletion });
 
 const templates: Record<string, TemplateMeta> = {
   'test-runtime-life': {

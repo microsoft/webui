@@ -69,6 +69,7 @@ fn projection_build_options(app_dir: &std::path::Path) -> JsBuildOptions {
         projection_manifests: None,
         projection_manifest_objects: None,
         keep_client_templates: None,
+        ..Default::default()
     }
 }
 
@@ -82,10 +83,7 @@ fn prepared_build_retains_snapshot_and_rejects_reuse() -> Result<(), Box<dyn std
     assert!(prepared.lazy_pack_files()?.is_empty());
     prepared.write_modules()?;
     std::fs::write(dir.path().join("index.html"), "<h1>Changed</h1>")?;
-    let finish_options = || JsFinishBuildOptions {
-        projection_manifests: None,
-        projection_manifest_objects: None,
-    };
+    let finish_options = JsFinishBuildOptions::default;
     let result = prepared.finish(finish_options())?;
     let json = inspect(result.protocol)?;
     assert!(json.contains("Retained"));
@@ -121,6 +119,7 @@ fn prepared_build_validates_projection_and_consumes_failed_finish(
                 .to_string(),
             json: projection_manifest_json(),
         }]),
+        ..Default::default()
     };
 
     let mut prepared = prepare_build(projection_build_options(dir.path()))?;
@@ -185,25 +184,7 @@ fn test_build_simple_app() {
 
     let options = JsBuildOptions {
         app_dir: dir.path().to_string_lossy().to_string(),
-        entry: None,
-        css: None,
-        dom: None,
-        css_bundle: None,
-        plugin: None,
-        components: None,
-        component_asset_roots: None,
-        metafile: None,
-        css_file_name_template: None,
-        asset_base: None,
-        component_modules: None,
-        modules_out: None,
-        legal_comments: None,
-
-        minify: None,
-        theme: None,
-        projection_manifests: None,
-        projection_manifest_objects: None,
-        keep_client_templates: None,
+        ..Default::default()
     };
 
     let result = build(options).unwrap();
@@ -221,24 +202,7 @@ fn test_build_with_custom_entry() {
     let options = JsBuildOptions {
         app_dir: dir.path().to_string_lossy().to_string(),
         entry: Some("page.html".to_string()),
-        css: None,
-        dom: None,
-        css_bundle: None,
-        plugin: None,
-        components: None,
-        component_asset_roots: None,
-        metafile: None,
-        css_file_name_template: None,
-        asset_base: None,
-        component_modules: None,
-        modules_out: None,
-        legal_comments: None,
-
-        minify: None,
-        theme: None,
-        projection_manifests: None,
-        projection_manifest_objects: None,
-        keep_client_templates: None,
+        ..Default::default()
     };
 
     let result = build(options).unwrap();
@@ -249,25 +213,7 @@ fn test_build_with_custom_entry() {
 fn test_build_missing_app_dir() {
     let options = JsBuildOptions {
         app_dir: "/nonexistent/path".to_string(),
-        entry: None,
-        css: None,
-        dom: None,
-        css_bundle: None,
-        plugin: None,
-        components: None,
-        component_asset_roots: None,
-        metafile: None,
-        css_file_name_template: None,
-        asset_base: None,
-        component_modules: None,
-        modules_out: None,
-        legal_comments: None,
-
-        minify: None,
-        theme: None,
-        projection_manifests: None,
-        projection_manifest_objects: None,
-        keep_client_templates: None,
+        ..Default::default()
     };
 
     let result = build(options);
@@ -281,25 +227,8 @@ fn test_build_invalid_css() {
 
     let options = JsBuildOptions {
         app_dir: dir.path().to_string_lossy().to_string(),
-        entry: None,
         css: Some("bogus".to_string()),
-        dom: None,
-        css_bundle: None,
-        plugin: None,
-        components: None,
-        component_asset_roots: None,
-        metafile: None,
-        css_file_name_template: None,
-        asset_base: None,
-        component_modules: None,
-        modules_out: None,
-        legal_comments: None,
-
-        minify: None,
-        theme: None,
-        projection_manifests: None,
-        projection_manifest_objects: None,
-        keep_client_templates: None,
+        ..Default::default()
     };
 
     let result = build(options);
@@ -313,25 +242,8 @@ fn test_build_invalid_dom_strategy() {
 
     let options = JsBuildOptions {
         app_dir: dir.path().to_string_lossy().to_string(),
-        entry: None,
-        css: None,
         dom: Some("closed".to_string()),
-        css_bundle: None,
-        plugin: None,
-        components: None,
-        component_asset_roots: None,
-        metafile: None,
-        css_file_name_template: None,
-        asset_base: None,
-        component_modules: None,
-        modules_out: None,
-        legal_comments: None,
-
-        minify: None,
-        theme: None,
-        projection_manifests: None,
-        projection_manifest_objects: None,
-        keep_client_templates: None,
+        ..Default::default()
     };
 
     assert!(build(options).is_err());
@@ -346,25 +258,8 @@ fn test_build_with_components_css() {
 
     let options = JsBuildOptions {
         app_dir: dir.path().to_string_lossy().to_string(),
-        entry: None,
         css: Some("link".to_string()),
-        dom: None,
-        css_bundle: None,
-        plugin: None,
-        components: None,
-        component_asset_roots: None,
-        metafile: None,
-        css_file_name_template: None,
-        asset_base: None,
-        component_modules: None,
-        modules_out: None,
-        legal_comments: None,
-
-        minify: None,
-        theme: None,
-        projection_manifests: None,
-        projection_manifest_objects: None,
-        keep_client_templates: None,
+        ..Default::default()
     };
 
     let result = build(options).unwrap();
@@ -390,25 +285,9 @@ fn test_build_with_theme_missing_token_errors() {
 
     let options = JsBuildOptions {
         app_dir: dir.path().to_string_lossy().to_string(),
-        entry: None,
         css: Some("link".to_string()),
-        dom: None,
-        css_bundle: None,
-        plugin: None,
-        components: None,
-        component_asset_roots: None,
-        metafile: None,
-        css_file_name_template: None,
-        asset_base: None,
-        component_modules: None,
-        modules_out: None,
-        legal_comments: None,
-
-        minify: None,
         theme: Some(theme_path.to_string_lossy().to_string()),
-        projection_manifests: None,
-        projection_manifest_objects: None,
-        keep_client_templates: None,
+        ..Default::default()
     };
 
     let Err(err) = build(options) else {
@@ -434,25 +313,11 @@ fn test_build_reports_lazy_packs_and_the_generated_scripts_module() {
 
     let options = |metafile: bool, modules: Option<HashMap<String, String>>| JsBuildOptions {
         app_dir: dir.path().to_string_lossy().to_string(),
-        entry: None,
-        css: None,
-        dom: None,
-        css_bundle: None,
         plugin: Some("webui".to_string()),
-        components: None,
-        component_asset_roots: None,
         metafile: Some(metafile),
-        css_file_name_template: None,
-        asset_base: None,
         component_modules: modules,
         modules_out: Some(dir.path().join("generated").to_string_lossy().to_string()),
-        legal_comments: None,
-
-        minify: None,
-        theme: None,
-        projection_manifests: None,
-        projection_manifest_objects: None,
-        keep_client_templates: None,
+        ..Default::default()
     };
 
     let result = build(options(true, None)).unwrap();
@@ -534,25 +399,11 @@ fn test_build_returns_component_asset_files() {
 
     let options = JsBuildOptions {
         app_dir: dir.path().to_string_lossy().to_string(),
-        entry: None,
         css: Some("link".to_string()),
-        dom: None,
-        css_bundle: None,
         plugin: Some("webui".to_string()),
-        components: None,
         component_asset_roots: Some(vec!["lazy-panel".to_string()]),
         metafile: Some(true),
-        css_file_name_template: None,
-        asset_base: None,
-        component_modules: None,
-        modules_out: None,
-        legal_comments: None,
-
-        minify: None,
-        theme: None,
-        projection_manifests: None,
-        projection_manifest_objects: None,
-        keep_client_templates: None,
+        ..Default::default()
     };
 
     let result = build(options).unwrap();
@@ -591,24 +442,9 @@ fn test_build_legal_comments_none_strips_legal_css() {
 
     let options = JsBuildOptions {
         app_dir: dir.path().to_string_lossy().to_string(),
-        entry: None,
         css: Some("link".to_string()),
-        dom: None,
-        css_bundle: None,
-        plugin: None,
-        components: None,
-        component_asset_roots: None,
-        metafile: None,
-        css_file_name_template: None,
-        asset_base: None,
-        component_modules: None,
-        modules_out: None,
         legal_comments: Some("none".to_string()),
-        minify: None,
-        theme: None,
-        projection_manifests: None,
-        projection_manifest_objects: None,
-        keep_client_templates: None,
+        ..Default::default()
     };
 
     let result = build(options).unwrap();
@@ -622,24 +458,8 @@ fn test_build_invalid_legal_comments() {
 
     let options = JsBuildOptions {
         app_dir: dir.path().to_string_lossy().to_string(),
-        entry: None,
-        css: None,
-        dom: None,
-        css_bundle: None,
-        plugin: None,
-        components: None,
-        component_asset_roots: None,
-        metafile: None,
-        css_file_name_template: None,
-        asset_base: None,
-        component_modules: None,
-        modules_out: None,
         legal_comments: Some("linked".to_string()),
-        minify: None,
-        theme: None,
-        projection_manifests: None,
-        projection_manifest_objects: None,
-        keep_client_templates: None,
+        ..Default::default()
     };
 
     let result = build(options);
@@ -654,25 +474,7 @@ fn test_build_with_unwrapped_component_defaults_to_shadow() {
 
     let options = JsBuildOptions {
         app_dir: dir.path().to_string_lossy().to_string(),
-        entry: None,
-        css: None,
-        dom: None,
-        css_bundle: None,
-        plugin: None,
-        components: None,
-        component_asset_roots: None,
-        metafile: None,
-        css_file_name_template: None,
-        asset_base: None,
-        component_modules: None,
-        modules_out: None,
-        legal_comments: None,
-
-        minify: None,
-        theme: None,
-        projection_manifests: None,
-        projection_manifest_objects: None,
-        keep_client_templates: None,
+        ..Default::default()
     };
 
     let result = build(options).unwrap();
@@ -688,25 +490,8 @@ fn test_build_with_light_dom_omits_generated_shadow_root() {
 
     let options = JsBuildOptions {
         app_dir: dir.path().to_string_lossy().to_string(),
-        entry: None,
-        css: None,
         dom: Some("light".to_string()),
-        css_bundle: None,
-        plugin: None,
-        components: None,
-        component_asset_roots: None,
-        metafile: None,
-        css_file_name_template: None,
-        asset_base: None,
-        component_modules: None,
-        modules_out: None,
-        legal_comments: None,
-
-        minify: None,
-        theme: None,
-        projection_manifests: None,
-        projection_manifest_objects: None,
-        keep_client_templates: None,
+        ..Default::default()
     };
 
     let result = build(options).unwrap();
@@ -726,25 +511,7 @@ fn test_build_with_authored_shadow_dom_preserves_shadow_root_template() {
 
     let options = JsBuildOptions {
         app_dir: dir.path().to_string_lossy().to_string(),
-        entry: None,
-        css: None,
-        dom: None,
-        css_bundle: None,
-        plugin: None,
-        components: None,
-        component_asset_roots: None,
-        metafile: None,
-        css_file_name_template: None,
-        asset_base: None,
-        component_modules: None,
-        modules_out: None,
-        legal_comments: None,
-
-        minify: None,
-        theme: None,
-        projection_manifests: None,
-        projection_manifest_objects: None,
-        keep_client_templates: None,
+        ..Default::default()
     };
 
     let result = build(options).unwrap();
@@ -767,24 +534,7 @@ fn test_build_rejects_invalid_shadow_wrapper() {
 
     let options = JsBuildOptions {
         app_dir: dir.path().to_string_lossy().to_string(),
-        entry: None,
-        css: None,
-        dom: None,
-        css_bundle: None,
-        plugin: None,
-        components: None,
-        component_asset_roots: None,
-        metafile: None,
-        css_file_name_template: None,
-        asset_base: None,
-        component_modules: None,
-        modules_out: None,
-        legal_comments: None,
-        minify: None,
-        theme: None,
-        projection_manifests: None,
-        projection_manifest_objects: None,
-        keep_client_templates: None,
+        ..Default::default()
     };
 
     let result = build(options);
@@ -868,12 +618,7 @@ fn prepared_build_and_build_expose_chunk_groups_and_lazy_defeat_warnings() {
     let names: Vec<&str> = prepared_groups.iter().map(|g| g.name.as_str()).collect();
     assert_eq!(names, ["entry", "route-chats", "lazy-chats-page-0"]);
 
-    let result = prepared
-        .finish(JsFinishBuildOptions {
-            projection_manifests: None,
-            projection_manifest_objects: None,
-        })
-        .unwrap();
+    let result = prepared.finish(JsFinishBuildOptions::default()).unwrap();
     assert_eq!(result.chunk_groups.len(), 3);
     assert!(
         result
@@ -883,4 +628,140 @@ fn prepared_build_and_build_expose_chunk_groups_and_lazy_defeat_warnings() {
         "expected lazy-static-import-defeat warning: {:?}",
         result.warnings
     );
+}
+
+#[test]
+fn build_prepared_build_and_emit_js_ssr_produce_identical_modules() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("index.html"),
+        "<!DOCTYPE html><html><head><title>{{title}}</title></head><body><demo-card></demo-card></body></html>",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("demo-card.html"), "<p>{{name}}</p>").unwrap();
+
+    let mut build_opts = projection_build_options(dir.path());
+    build_opts.emit_js_ssr = Some(true);
+    let built = build(build_opts).unwrap();
+    let code = built.js_ssr.as_deref().expect("build js_ssr");
+    let decl = built
+        .js_ssr_declaration
+        .as_deref()
+        .expect("build js_ssr_declaration");
+    assert!(code.contains("export function render("));
+    assert!(decl.contains("export function render("));
+
+    let standalone = emit_js_ssr(built.protocol, None).unwrap();
+    assert_eq!(standalone.code, code);
+    assert_eq!(standalone.declaration, decl);
+
+    let mut prep_opts = projection_build_options(dir.path());
+    prep_opts.emit_js_ssr = Some(true);
+    let mut prepared = prepare_build(prep_opts).unwrap();
+    let finished = prepared.finish(JsFinishBuildOptions::default()).unwrap();
+    assert_eq!(finished.js_ssr.as_deref(), Some(code));
+    assert_eq!(finished.js_ssr_declaration.as_deref(), Some(decl));
+
+    // Also support enabling emitJsSsr at finish() time when omitted in prepareBuild().
+    let mut prepared2 = prepare_build(projection_build_options(dir.path())).unwrap();
+    let finished2 = prepared2
+        .finish(JsFinishBuildOptions {
+            emit_js_ssr: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(finished2.js_ssr.as_deref(), Some(code));
+
+    // Reject unsupported FAST plugin cleanly.
+    let mut fast_opts = projection_build_options(dir.path());
+    fast_opts.plugin = Some("fast".to_string());
+    fast_opts.emit_js_ssr = Some(true);
+    let err = build(fast_opts).err().expect("fast emit_js_ssr must fail");
+    assert!(err.reason.contains("emitJsSsr"), "{err}");
+}
+
+#[test]
+fn build_and_prepared_build_expose_required_capabilities() -> Result<(), Box<dyn std::error::Error>>
+{
+    // 1. Light DOM SSR-only link app -> styles: None, static_hosts: false, streaming: false.
+    let ssr_dir = tempfile::TempDir::new()?;
+    std::fs::write(
+        ssr_dir.path().join("index.html"),
+        "<!DOCTYPE html><html><head></head><body><ssr-banner></ssr-banner></body></html>",
+    )?;
+    std::fs::write(
+        ssr_dir.path().join("ssr-banner.html"),
+        "<template><header>{{title}}</header></template>",
+    )?;
+    std::fs::write(
+        ssr_dir.path().join("ssr-banner.css"),
+        "ssr-banner header { color: navy; }",
+    )?;
+    let mut ssr_opts = projection_build_options(ssr_dir.path());
+    ssr_opts.css = Some("link".to_string());
+    ssr_opts.dom = Some("light".to_string());
+    let mut ssr_prepared = prepare_build(ssr_opts)?;
+    let ssr_caps = ssr_prepared.required_capabilities()?;
+    assert_eq!(ssr_caps.styles, None);
+    assert!(!ssr_caps.static_hosts);
+    assert!(!ssr_caps.streaming);
+    let ssr_result = ssr_prepared.finish(JsFinishBuildOptions::default())?;
+    assert_eq!(ssr_result.required_capabilities.styles, None);
+    assert!(ssr_prepared.required_capabilities().is_err());
+
+    // 2. Shadow DOM --css link + scriptless component inside <if> -> styles: "link", static_hosts: true.
+    let shadow_dir = tempfile::TempDir::new()?;
+    std::fs::write(
+        shadow_dir.path().join("index.html"),
+        "<!DOCTYPE html><html><body><if condition=\"open\"><alert-card></alert-card></if></body></html>",
+    )?;
+    std::fs::write(
+        shadow_dir.path().join("alert-card.html"),
+        r#"<template shadowrootmode="open"><p>{{message}}</p></template>"#,
+    )?;
+    std::fs::write(
+        shadow_dir.path().join("alert-card.css"),
+        ":host { display: block; }",
+    )?;
+    let mut shadow_opts = projection_build_options(shadow_dir.path());
+    shadow_opts.css = Some("link".to_string());
+    let shadow_res = build(shadow_opts)?;
+    assert_eq!(
+        shadow_res.required_capabilities.styles.as_deref(),
+        Some("link")
+    );
+    assert!(shadow_res.required_capabilities.static_hosts);
+    assert!(!shadow_res.required_capabilities.streaming);
+
+    // 3. Component-owned <boundary> + --css style + scriptless static host -> all streaming flags true.
+    let stream_dir = tempfile::TempDir::new()?;
+    std::fs::write(
+        stream_dir.path().join("index.html"),
+        "<!DOCTYPE html><html><body><page-shell></page-shell></body></html>",
+    )?;
+    std::fs::write(
+        stream_dir.path().join("page-shell.html"),
+        r#"<template><main><boundary name="panel"><detail-panel></detail-panel></boundary></main></template>"#,
+    )?;
+    std::fs::write(
+        stream_dir.path().join("page-shell.ts"),
+        "import { WebUIElement } from '@microsoft/webui-framework'; class P extends WebUIElement {} P.define('page-shell');",
+    )?;
+    std::fs::write(
+        stream_dir.path().join("detail-panel.html"),
+        "<template><section class=\"panel\">{{summary}}</section></template>",
+    )?;
+    std::fs::write(
+        stream_dir.path().join("detail-panel.css"),
+        ".panel { padding: 12px; }",
+    )?;
+    let mut stream_opts = projection_build_options(stream_dir.path());
+    stream_opts.css = Some("style".to_string());
+    stream_opts.dom = Some("light".to_string());
+    let stream_res = build(stream_opts)?;
+    assert!(stream_res.required_capabilities.streaming);
+    assert!(stream_res.required_capabilities.streaming_spans);
+    assert!(stream_res.required_capabilities.streaming_styles);
+    assert!(stream_res.required_capabilities.streaming_static_hosts);
+    Ok(())
 }

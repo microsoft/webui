@@ -3,7 +3,6 @@
 
 import { startRuntime } from '../../../src/runtime.js';
 import { linkStyles } from '../../../src/styles/link.js';
-import { inlineStyles } from '../../../src/styles/style.js';
 import { renderCompletion } from '../../../src/render-completion-entry.js';
 import {
   registerComponentStyles,
@@ -11,7 +10,7 @@ import {
 } from '../../../src/element/styles.js';
 import { observable, registerTemplateData, WebUIElement } from '../../../src/index.js';
 
-startRuntime({ styles: [linkStyles, inlineStyles], renderCompletion });
+startRuntime({ styles: linkStyles, renderCompletion });
 
 const STYLESHEETS: Record<string, string> = {
   'test-shared-link-card': '/component-link-sharing/shared.css',

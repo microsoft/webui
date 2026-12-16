@@ -35,6 +35,7 @@ import {
   type ComponentStyles,
   type DocumentCatalog,
 } from './style-catalog.js';
+import { noteStyleCap } from './style-catalog-contract.js';
 import {
   appendLinkResource,
   claimSsrComponentStyles,
@@ -118,7 +119,7 @@ const sharedStyleRuntime: ComponentStyleRuntime = {
           : COMPONENT_ROOT_FRESH)
       : (freshShadow ? COMPONENT_ROOT_FRESH : 0)),
   ),
-  installLazy: (rootId, target, host, waitLinks) =>
+  lz: (rootId, target, host, waitLinks) =>
     installStyles(rootId, target, host, 0, false, (r, t, c, cl, s, h, els) =>
       finalizeLazyStyles(r, t, c, cl, s, h, waitLinks, els)),
 };
@@ -151,6 +152,7 @@ export function enableLinkStyleEngine(
   checkAuthor?: typeof templateMayContainAuthorStyles,
 ): ComponentStyleRuntime {
   opLink = true;
+  noteStyleCap(shadowOps ? 3 : 1);
   if (shadowOps) opShadow = shadowOps;
   if (checkAuthor) checkAuthorStyles = checkAuthor;
   // Shadow Link preloader takes precedence if both light and shadow are composed.
@@ -161,12 +163,14 @@ export function enableLinkStyleEngine(
 /** Additively enable inline `<style>` harvesting and shared-sheet promotion. */
 export function enableInlineStyleEngine(ops: InlineStyleOps): ComponentStyleRuntime {
   opStyle = ops;
+  noteStyleCap(4);
   return activateSharedStyleRuntime();
 }
 
 /** Additively enable CSS Modules (`--css module`) import-map loading and adoption. */
 export function enableModuleStyleEngine(op: ModuleStyleOp): ComponentStyleRuntime {
   opMod = op;
+  noteStyleCap(8);
   return activateSharedStyleRuntime();
 }
 

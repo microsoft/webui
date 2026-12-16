@@ -84,11 +84,11 @@ class StaticTemplateHost extends TemplateElement {
     super.$primeSSRStateForDeferral();
   }
 
-  protected override $didDeferStreamedSSRHydration(
+  protected override $dds(
     state: Record<string, unknown> | undefined,
   ): void {
     this.$pb(state, true);
-    if (this.$hasDeferredWrites()) this.$activateDeferredSSRFromBoundary(state);
+    if (this.$hasDeferredWrites()) this.$adb(state);
   }
 
   protected $shouldApplySSRBootstrapState(): boolean {

@@ -46,7 +46,7 @@ export function abandonDeferredElement(el: Element): void {
     if (typeof hook === 'function') hook.call(el);
   } catch (error) {
     console.error(
-      `[WebUI] streaming: abandon failed for <${el.tagName?.toLowerCase?.() ?? '?'}>: ${streamingErrorMessage(error)}`,
+      `[WebUI] streaming: abandon failed for <${el.localName ?? '?'}>: ${streamingErrorMessage(error)}`,
     );
   } finally {
     removeStreamingAttributes(el);

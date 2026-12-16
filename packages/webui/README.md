@@ -79,6 +79,7 @@ const result = build({
   cssFileNameTemplate: "[name]-[hash].[ext]", // CSS/component asset filename template
   assetBase: "https://cdn.example.com/assets/", // Optional public URL or path for the output
   theme: "./themes/brand.json", // Optional design-token theme validation
+  emitJsSsr: true,       // Optional: also emit AOT ESM SSR module + declaration in memory
 });
 
 // result.protocol  - Buffer containing the compiled protocol
@@ -87,8 +88,10 @@ const result = build({
 // result.lazyPackFiles - Lazy template packs: { fileName, content, path, region, owner, trigger, hash, bytes, brotliBytes?, scripts, stylesheets }
 // result.lazyScriptsModule - Optional { fileName: "lazy.webui.js", content, declaration: { fileName: "lazy.webui.d.ts", content } } loader for lazy region scripts
 // result.chunkGroups - Bundler-agnostic route and lazy-pack component groups (also exposed on prepareBuild().chunkGroups)
+// result.requiredCapabilities - { styles, staticHosts, streaming, streamingSpans, streamingStyles, streamingStaticHosts }
+// result.jsSsr / result.jsSsrDeclaration - Optional AOT ESM SSR module (.ssr.mjs) and declaration (.ssr.d.mts) when emitJsSsr: true
 // result.metafile - Optional metafile JSON: esbuild-compatible graph plus lazyPacks and chunkGroups
-// result.warnings  - Array of non-fatal build advisory diagnostics (including lazy-static-import-defeat)
+// result.warnings  - Array of non-fatal build advisory diagnostics (including lazy-static-import-defeat, native-control-attribute, and unsupported-condition-operators)
 // result.stats     - { durationMs, fragmentCount, componentCount, cssFileCount, protocolSizeBytes, tokenCount }
 ```
 
@@ -170,6 +173,29 @@ const rollupOutput = {
 // Rolldown / Vite 8:
 const rolldownOutput = { codeSplitting: createAdvancedChunks(prepared.chunkGroups) };
 ```
+
+### AOT JS SSR codegen and capability verification
+
+`@microsoft/webui/build.js` also exports standalone `emitJsSsr()` and client
+capability verification helpers:
+
+```js
+import { build, emitJsSsr, assertClientCapabilities } from "@microsoft/webui/build.js";
+
+const built = build({ appDir: "./src", plugin: "webui", emitJsSsr: true });
+const { code, declaration } = emitJsSsr(built.protocol, { plugin: "webui", defaultEntry: "index.html" });
+assertClientCapabilities(built, { metafile: clientBundle.metafile });
+```
+
+`verifyRuntimeCapabilities(built, options)` and `assertClientCapabilities(built, options)`
+accept `{ metafile }`, `{ modules }`, or `{ sources }` (plus optional
+`{ checkRuntime, checkStreaming }`) and verify that bundled
+`@microsoft/webui-framework` `startRuntime()` / `startStreaming()` imports match
+`built.requiredCapabilities`. See
+[Programmatic AOT JS SSR codegen](https://microsoft.github.io/webui/build/integrations/node#programmatic-aot-js-ssr-codegen),
+[Build-time capability verification](https://microsoft.github.io/webui/build/integrations/node#build-time-capability-verification),
+and [Hydration](https://microsoft.github.io/webui/build/hydration#starting-the-runtime)
+for options and 1:1 migration recipes from legacy side-effect imports.
 
 ### `new Protocol(protocol: Buffer, options?: ProtocolOptions)`
 

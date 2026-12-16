@@ -35,7 +35,8 @@ const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml';
 const MATH_NAMESPACE = 'http://www.w3.org/1998/Math/MathML';
 const HTML_ENCODING = 'text/html';
 const XHTML_ENCODING = 'application/xhtml+xml';
-const EMPTY_STYLESHEETS: readonly TemplateStylesheetDescriptor[] = Object.freeze([]);
+let emptyStylesheets: readonly TemplateStylesheetDescriptor[] | undefined;
+let supportedLinkAttrs: Set<string> | undefined;
 const templateFragmentCache = new WeakMap<TemplateBlockMeta, DocumentFragment>();
 let foreignTemplateContentCache: WeakMap<TemplateBlockMeta, ForeignTemplateContent[]> | undefined;
 
@@ -205,17 +206,16 @@ function collectStylesheetDescriptors(
       typ: link.type,
     });
   }
-  return stylesheets ?? (hasLink ? EMPTY_STYLESHEETS : undefined);
+  return stylesheets ?? (hasLink ? (emptyStylesheets ??= Object.freeze([])) : undefined);
 }
 
-const SUPPORTED_LINK_ATTRS = new Set([
-  'crossorigin', 'disabled', 'href', 'integrity',
-  'media', 'referrerpolicy', 'rel', 'title', 'type',
-]);
-
 function containsUnsupportedAttributes(link: HTMLLinkElement): boolean {
+  const allowed = supportedLinkAttrs ??= new Set([
+    'crossorigin', 'disabled', 'href', 'integrity',
+    'media', 'referrerpolicy', 'rel', 'title', 'type',
+  ]);
   for (const attr of link.attributes) {
-    if (!SUPPORTED_LINK_ATTRS.has(attr.name)) return true;
+    if (!allowed.has(attr.name)) return true;
   }
   return false;
 }

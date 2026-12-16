@@ -28,24 +28,24 @@ export interface RenderObserverLike {
   restoreRemoval(previous: readonly Node[] | undefined): void;
 }
 
-export interface RenderCompletionOps {
-  queue(element: WorkElement, kind: number, immediate?: boolean): boolean;
-  finish(element: WorkElement, kind: number): void;
-  invoke(
+export type RenderCompletionOps = readonly [
+  queue: (element: WorkElement, kind: number, immediate?: boolean) => boolean,
+  finish: (element: WorkElement, kind: number) => void,
+  invoke: (
     element: Element,
     callback: (oldValue: unknown, newValue: unknown) => void,
     oldValue?: unknown,
     newValue?: unknown,
-  ): void;
-  block(element: Element, reason: string): void;
-  unblock(element: Element): void;
-  destroy(element: WorkElement): void;
-  whenRendered<T>(
+  ) => void,
+  block: (element: Element, reason: string) => void,
+  unblock: (element: Element) => void,
+  destroy: (element: WorkElement) => void,
+  whenRendered: <T>(
     element: Element,
     unavailable?: string,
     callback?: () => T,
-  ): Promise<Awaited<T> | undefined | void>;
-}
+  ) => Promise<Awaited<T> | undefined | void>,
+];
 
 export const UPDATE_WORK = 1;
 export const MOUNT_WORK = 2;
@@ -69,11 +69,11 @@ export function setRenderCompletionState(
 }
 
 export function queueRenderWork(element: WorkElement, kind: number, immediate = false): boolean {
-  return ops ? ops.queue(element, kind, immediate) : false;
+  return ops ? ops[0](element, kind, immediate) : false;
 }
 
 export function finishRenderWork(element: WorkElement, kind: number): void {
-  ops?.finish(element, kind);
+  ops?.[1](element, kind);
 }
 
 export function invokeRenderCallback(
@@ -82,20 +82,20 @@ export function invokeRenderCallback(
   oldValue?: unknown,
   newValue?: unknown,
 ): void {
-  if (ops) ops.invoke(element, callback, oldValue, newValue);
+  if (ops) ops[2](element, callback, oldValue, newValue);
   else callback.call(element, oldValue, newValue);
 }
 
 export function blockRenderWork(element: Element, reason: string): void {
-  ops?.block(element, reason);
+  ops?.[3](element, reason);
 }
 
 export function unblockRenderWork(element: Element): void {
-  ops?.unblock(element);
+  ops?.[4](element);
 }
 
 export function destroyRenderWork(element: WorkElement): void {
-  if (ops) ops.destroy(element);
+  if (ops) ops[5](element);
   else finishRender(element);
 }
 
@@ -104,7 +104,7 @@ export function requestWhenRendered<T>(
   unavailable?: string,
   callback?: () => T,
 ): Promise<Awaited<T> | undefined | void> {
-  if (ops) return ops.whenRendered(element, unavailable, callback);
+  if (ops) return ops[6](element, unavailable, callback);
   return Promise.reject(new Error(
     typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
       ? '[WebUI] $whenRendered() requires renderCompletion — pass { renderCompletion } to startRuntime({ renderCompletion }) from "@microsoft/webui-framework/render-completion.js".'

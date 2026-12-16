@@ -25,7 +25,7 @@ export type StreamingStaticHostsBridge = readonly [
 ];
 
 export const streamingHooks: {
-  spans?: StreamingSpansBridge;
-  styles?: StreamingStyleResolver;
-  staticHosts?: StreamingStaticHostsBridge;
+  p?: StreamingSpansBridge;
+  y?: StreamingStyleResolver;
+  h?: StreamingStaticHostsBridge;
 } = {};

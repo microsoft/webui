@@ -3,12 +3,52 @@
 
 import {
   activateTemplateDefinitions,
+  getTemplateRegistry,
   installTemplateRegistry,
   setStaticBootstrapHold,
   templateRuntimeReady,
+  type TemplateMeta,
 } from './template-registry.js';
+import { fail } from './fail.js';
+import {
+  installedStyleCaps,
+  noteStaticHosts,
+  pendingCatalogStyles,
+} from './element/style-catalog-contract.js';
+import type { ComponentStyles } from './element/style-catalog.js';
 import { installHydrationLifecycle } from './lifecycle.js';
 import { runHydrationBatch } from './hydration-batch.js';
+
+declare const __WEBUI_DEV__: boolean;
+
+function checkStyleBag(styles: unknown, t?: Record<string, TemplateMeta>): void {
+  const cat = styles as ComponentStyles | undefined;
+  const c = cat?.strategy?.[0];
+  const closures = cat?.closures;
+  if (!c || !closures) return;
+  for (const tag in closures) {
+    if (!closures[tag]?.length) continue;
+    const m = t?.[tag];
+    const i = c === 'm' ? 3 : c === 'l' && m?.sd ? 1 : m?.sd || m?.h || installedStyleCaps ? (c === 's' ? 2 : c === 'l' ? 0 : -1) : -1;
+    if (i >= 0 && !(installedStyleCaps & (1 << i))) {
+      let h = '';
+      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+        const [fn, sub] = [['lightLinkStyles', 'light-link'], ['linkStyles', 'link'], ['inlineStyles', 'style'], ['moduleStyles', 'module']][i];
+        h = ` (import { ${fn} } from '@microsoft/webui-framework/styles/${sub}.js')`;
+      }
+      fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>${h}.`);
+    }
+  }
+}
+
+function checkStartupCapabilities(): void {
+  if (typeof window > 'u') return;
+  const t = getTemplateRegistry();
+  const bag = window.__webui;
+  checkStyleBag(bag?.componentStyles, t);
+  if (pendingCatalogStyles) for (const e of pendingCatalogStyles) checkStyleBag(e[0], t);
+  (bag as { __sh?: () => void } | undefined)?.__sh?.();
+}
 
 /** A single CSS strategy installer (e.g. `linkStyles`, `lightLinkStyles`, `inlineStyles`, `moduleStyles`). */
 export type StyleInstaller = () => void;
@@ -16,7 +56,7 @@ export type StyleInstaller = () => void;
 /** Composable opt-in capabilities for {@link startRuntime}. */
 export interface RuntimeOptions {
   /**
-   * Component stylesheet strategy matching your build's `--css` / `--dom` flags:
+   * Single component stylesheet strategy matching your build's `--css` / `--dom` flags:
    * - `linkStyles` (`@microsoft/webui-framework/styles/link.js`) — Shadow + Light `<link>`
    * - `lightLinkStyles` (`@microsoft/webui-framework/styles/light-link.js`) — Light-only `<link>`
    * - `inlineStyles` (`@microsoft/webui-framework/styles/style.js`) — `--css style`
@@ -24,7 +64,7 @@ export interface RuntimeOptions {
    *
    * Omit for styleless apps or Light DOM SSR-only apps whose CSS is owned by `<head>`.
    */
-  styles?: StyleInstaller | readonly StyleInstaller[];
+  styles?: StyleInstaller;
   /**
    * Dormant scriptless custom-element host runtime (`staticHosts` from
    * `@microsoft/webui-framework/static-hosts.js`).
@@ -47,22 +87,20 @@ export interface RuntimeOptions {
  * tree-shaken by standard ES module bundlers with zero extra configuration.
  */
 export function startRuntime(options?: RuntimeOptions): void {
-  const styles = options?.styles;
-  if (styles) {
-    if (Array.isArray(styles)) {
-      for (let i = 0; i < styles.length; i++) styles[i]();
-    } else {
-      (styles as StyleInstaller)();
-    }
-  }
+  options?.styles?.();
   options?.renderCompletion?.();
   installTemplateRegistry();
   installHydrationLifecycle();
   if (templateRuntimeReady) return;
   const staticHosts = options?.staticHosts;
-  if (staticHosts) setStaticBootstrapHold(true);
+  if (staticHosts) {
+    noteStaticHosts();
+    if (typeof window < 'u') ((window.__webui ??= {}) as { __th?: number }).__th = 1;
+    setStaticBootstrapHold(true);
+  }
   let ready = false;
   try {
+    checkStartupCapabilities();
     ready = runHydrationBatch(activateTemplateDefinitions);
   } finally {
     if (staticHosts) {

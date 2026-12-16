@@ -20,6 +20,8 @@
  */
 
 import { buildNavigationTarget, prependBasePath } from './navigation-path.js';
+
+declare const __WEBUI_DEV__: boolean;
 import {
   canInterceptNavigations,
   fallbackPush,
@@ -238,6 +240,29 @@ export class WebUIRouter {
     if (!meta.inventory) meta.inventory = '';
     if (!meta.nonce) meta.nonce = '';
     if (!meta.css) meta.css = [];
+    if (
+      (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) &&
+      !(meta as { __th?: number }).__th &&
+      Array.isArray(meta.chain) &&
+      meta.templates
+    ) {
+      const tmpl = meta.templates as Record<string, { th?: number } | undefined>;
+      const excl = (meta as { templateHostExclusions?: Set<string> }).templateHostExclusions;
+      for (const entry of meta.chain as Array<{ component?: string }>) {
+        const tag = entry?.component;
+        if (
+          tag &&
+          tmpl[tag]?.th &&
+          !this.loaders[tag] &&
+          !excl?.has(tag) &&
+          (typeof customElements > 'u' || !customElements.get(tag))
+        ) {
+          throw new Error(
+            `[WebUI] Pass { staticHosts } to startRuntime() before mounting scriptless <${tag}>.`,
+          );
+        }
+      }
+    }
     if (!meta.styles) meta.styles = [];
     if (!meta.templates) meta.templates = {};
     if (!meta.templateHostExclusions) meta.templateHostExclusions = new Set();

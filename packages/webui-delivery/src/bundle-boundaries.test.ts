@@ -48,7 +48,7 @@ const entries = {
   bufferedShadowLink: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { linkStyles } from '@microsoft/webui-framework/styles/link.js'; ${component} startRuntime({ styles: linkStyles });`,
   bufferedStyleOnly: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { inlineStyles } from '@microsoft/webui-framework/styles/style.js'; ${component} startRuntime({ styles: inlineStyles });`,
   bufferedModuleOnly: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { moduleStyles } from '@microsoft/webui-framework/styles/module.js'; ${component} startRuntime({ styles: moduleStyles });`,
-  bufferedFull: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { linkStyles } from '@microsoft/webui-framework/styles/link.js'; import { inlineStyles } from '@microsoft/webui-framework/styles/style.js'; import { moduleStyles } from '@microsoft/webui-framework/styles/module.js'; import { staticHosts } from '@microsoft/webui-framework/static-hosts.js'; import { renderCompletion } from '@microsoft/webui-framework/render-completion.js'; ${component} startRuntime({ styles: [linkStyles, inlineStyles, moduleStyles], staticHosts, renderCompletion });`,
+  bufferedFull: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { linkStyles } from '@microsoft/webui-framework/styles/link.js'; import { staticHosts } from '@microsoft/webui-framework/static-hosts.js'; import { renderCompletion } from '@microsoft/webui-framework/render-completion.js'; ${component} startRuntime({ styles: linkStyles, staticHosts, renderCompletion });`,
   templates: `export { getTemplate, registerTemplateData } from '@microsoft/webui-framework/templates.js';`,
   progressive: `import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js'; import { streamingSpans } from '@microsoft/webui-framework/streaming/spans.js'; import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js'; import { streamingStaticHosts } from '@microsoft/webui-framework/streaming/static-hosts.js'; startStreaming({ spans: streamingSpans, styles: streamingStyles, staticHosts: streamingStaticHosts(() => import('@microsoft/webui-framework/static-hosts.js').then((m) => m.staticHosts())) });`,
   progressiveLite: `import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js'; startStreaming();`,
@@ -219,14 +219,15 @@ test('default startRuntime excludes CSS engines, static hosts, render completion
     assert.ok(bytes <= limit, `default startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
   assert.equal(/import\([\w$]+,\{with:\{type:"css"\}\}\)/.test(core.totalText), false);
-  // Composing all three CSS engines + staticHosts + renderCompletion together stays bounded
-  // and keeps the native CSS module import intact.
+  // Full single-strategy startup (linkStyles + staticHosts + renderCompletion) stays bounded
+  // and keeps unused inline/module CSS engines out of the bundle.
+  excludes(full.inputs, ['element/inline-styles.js', 'element/module-styles.js']);
   for (const [encoding, bytes, limit] of [
-    ['raw', full.initialBytes, 89_350], ['gzip', full.initialGzip, 32_450],
+    ['raw', full.initialBytes, 85_500], ['gzip', full.initialGzip, 31_500],
   ] as const) {
     assert.ok(bytes <= limit, `full opt-in startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
-  assert.match(full.initialText, /import\([\w$]+,\{with:\{type:"css"\}\}\)/);
+  assert.equal(/import\([\w$]+,\{with:\{type:"css"\}\}\)/.test(full.initialText), false);
 });
 
 test('production rendering excludes development diagnostics from every chunk', async () => {

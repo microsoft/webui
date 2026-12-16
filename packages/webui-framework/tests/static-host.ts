@@ -9,9 +9,7 @@
  */
 
 import { startRuntime } from '../src/runtime.js';
-import { linkStyles } from '../src/styles/link.js';
 import { inlineStyles } from '../src/styles/style.js';
-import { moduleStyles } from '../src/styles/module.js';
 import { staticHosts } from '../src/static-hosts.js';
 
-startRuntime({ styles: [linkStyles, inlineStyles, moduleStyles], staticHosts });
+startRuntime({ styles: inlineStyles, staticHosts });

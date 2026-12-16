@@ -288,3 +288,25 @@ test('the JSON resource reader validates shape and respects cancellation', async
     null,
   );
 });
+
+test('router.start() fails in dev when SSR chain contains a scriptless th:1 route component without staticHosts', () => {
+  const previous = window.__webui;
+  try {
+    window.__webui = {
+      chain: [{ component: 'scriptless-route', path: '/', params: {} }],
+      templates: { 'scriptless-route': { v: 8, h: '<main></main>', th: 1 } },
+    };
+    const router = new WebUIRouter();
+    assert.throws(
+      () => router.start(),
+      /Pass \{ staticHosts \} to startRuntime\(\) before mounting scriptless <scriptless-route>/,
+    );
+
+    // Succeeds once staticHosts has registered itself (__th).
+    (window.__webui as { __th?: number }).__th = 1;
+    assert.doesNotThrow(() => router.start());
+    router.destroy();
+  } finally {
+    window.__webui = previous;
+  }
+});

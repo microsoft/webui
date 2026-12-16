@@ -1,0 +1,393 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+import { strict as assert } from 'node:assert';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { build as bundle } from 'esbuild';
+import { Protocol } from '@microsoft/webui';
+import {
+  assertClientCapabilities,
+  build,
+  emitJsSsr,
+  prepareBuild,
+  verifyRuntimeCapabilities,
+} from '@microsoft/webui/build.js';
+
+interface EmittedSsrModule {
+  render(state: object | string | Uint8Array, options?: { entry?: string; requestPath?: string; nonce?: string }): string;
+  renderToBytes(state: object | string | Uint8Array, options?: { entry?: string; requestPath?: string; nonce?: string }): Uint8Array;
+  streamResponse(options?: { entry?: string; requestPath?: string; nonce?: string }): {
+    start(state: object | string | Uint8Array): { bytes: Uint8Array; done: boolean; boundary?: { instanceId: number; name: string; deferrable: boolean } };
+    resume(id: number, state: object | string | Uint8Array, mode?: 'final' | 'updatable'): { bytes: Uint8Array; done: boolean };
+    resumeCurrent(id: number, mode?: 'final' | 'updatable'): { bytes: Uint8Array; done: boolean };
+    advance(): { bytes: Uint8Array; done: boolean; boundary?: { instanceId: number; name: string; deferrable: boolean } };
+    deferredCount(): number;
+    update(id: number, patch: object | string | Uint8Array): Uint8Array;
+  };
+  tokens(): string[];
+}
+
+test('emitJsSsr, build({ emitJsSsr }), and prepareBuild({ emitJsSsr }) emit byte-identical SSR and DPU streaming', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'webui-emit-js-ssr-'));
+  try {
+    writeFileSync(
+      join(dir, 'index.html'),
+      [
+        '<!DOCTYPE html><html><head><title>{{title}}</title></head><body>',
+        '<boundary name="hero" defer><fallback><div class="skel">Loading...</div></fallback><summary-card></summary-card></boundary>',
+        '<boundary name="inline-slot"><summary-card></summary-card></boundary>',
+        '</body></html>',
+      ].join(''),
+    );
+    writeFileSync(
+      join(dir, 'summary-card.html'),
+      '<template shadowrootmode="open"><article class="card"><h1>{{heading}}</h1></article></template>',
+    );
+    writeFileSync(join(dir, 'summary-card.css'), '.card { color: var(--brand-accent, #123456); }');
+    writeFileSync(
+      join(dir, 'summary-card.ts'),
+      `import { WebUIElement, observable } from '@microsoft/webui-framework';
+       export class SummaryCard extends WebUIElement { @observable heading = ''; }
+       SummaryCard.define('summary-card');`,
+    );
+
+    const built = build({
+      appDir: dir,
+      plugin: 'webui',
+      css: 'style',
+      dom: 'shadow',
+      emitJsSsr: true,
+    });
+    assert.equal(typeof built.jsSsr, 'string');
+    assert.equal(typeof built.jsSsrDeclaration, 'string');
+    assert.ok(built.jsSsrDeclaration!.includes('deferredCount(): number;'));
+    assert.ok(built.jsSsrDeclaration!.includes('deferrable: boolean;'));
+
+    // Subarray Uint8Array and SharedArrayBuffer views both work with standalone emitJsSsr().
+    const padded = new Uint8Array(built.protocol.length + 8);
+    padded.set(built.protocol, 4);
+    const subView = padded.subarray(4, 4 + built.protocol.length);
+    const fromSub = emitJsSsr(subView);
+    assert.equal(fromSub.code, built.jsSsr);
+    assert.equal(fromSub.declaration, built.jsSsrDeclaration);
+
+    const sab = new SharedArrayBuffer(built.protocol.length);
+    const sabView = new Uint8Array(sab);
+    sabView.set(built.protocol);
+    const fromSab = emitJsSsr(sabView);
+    assert.equal(fromSab.code, built.jsSsr);
+
+    // Retained prepareBuild().finish() supports emitJsSsr both at prepare and finish time.
+    const prepared = prepareBuild({ appDir: dir, plugin: 'webui', css: 'style', dom: 'shadow' });
+    const finished = prepared.finish({ emitJsSsr: true });
+    assert.equal(finished.jsSsr, built.jsSsr);
+
+    const ssrPath = join(dir, 'protocol.ssr.mjs');
+    writeFileSync(ssrPath, built.jsSsr!);
+    const aot = (await import(pathToFileURL(ssrPath).href)) as EmittedSsrModule;
+    const native = new Protocol(built.protocol, { plugin: 'webui' });
+
+    const state = { title: 'AOT Node Build', heading: 'Hello from ESM' };
+    const nativeHtml = native.render(state).toString('utf8');
+    assert.equal(aot.render(state), nativeHtml);
+    assert.equal(Buffer.from(aot.renderToBytes(state)).toString('utf8'), nativeHtml);
+    assert.deepEqual(aot.tokens(), native.tokens());
+
+    // Verify Hybrid DPU out-of-order streaming parity against native Protocol.streamResponse()
+    const nSess = native.streamResponse({ nonce: 'n123' });
+    const jSess = aot.streamResponse({ nonce: 'n123' });
+
+    const ns0 = nSess.start({ title: 'Stream' });
+    const js0 = jSess.start({ title: 'Stream' });
+    assert.equal(Buffer.from(js0.bytes).toString('utf8'), ns0.bytes.toString('utf8'));
+    assert.equal(js0.boundary?.deferrable, true);
+    assert.equal(jSess.deferredCount(), 0);
+
+    // Defer hero (b0) -> advance to inline-slot (b1)
+    const ns1 = nSess.advance();
+    const js1 = jSess.advance();
+    assert.equal(Buffer.from(js1.bytes).toString('utf8'), ns1.bytes.toString('utf8'));
+    assert.equal(jSess.deferredCount(), 1);
+
+    // Stream b1 inline, advance to body_end pause, then resolve deferred b0 out of order
+    const ns2 = nSess.resume(ns1.boundary!.instanceId, { heading: 'Inline Card' }, 'final');
+    const js2 = jSess.resume(js1.boundary!.instanceId, { heading: 'Inline Card' }, 'final');
+    assert.equal(Buffer.from(js2.bytes).toString('utf8'), ns2.bytes.toString('utf8'));
+
+    const ns3 = nSess.advance();
+    const js3 = jSess.advance();
+    assert.equal(Buffer.from(js3.bytes).toString('utf8'), ns3.bytes.toString('utf8'));
+    assert.equal(js3.done, false);
+
+    const ns4 = nSess.resume(ns0.boundary!.instanceId, { heading: 'Deferred Hero' }, 'final');
+    const js4 = jSess.resume(js0.boundary!.instanceId, { heading: 'Deferred Hero' }, 'final');
+    assert.equal(Buffer.from(js4.bytes).toString('utf8'), ns4.bytes.toString('utf8'));
+    assert.equal(jSess.deferredCount(), 0);
+
+    const ns5 = nSess.advance();
+    const js5 = jSess.advance();
+    assert.equal(Buffer.from(js5.bytes).toString('utf8'), ns5.bytes.toString('utf8'));
+    assert.equal(js5.done, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function bundleClientMetafile(entrySource: string) {
+  const output = await bundle({
+    stdin: {
+      contents: entrySource,
+      resolveDir: resolve(process.cwd(), '..', 'webui-delivery'),
+      loader: 'ts',
+    },
+    bundle: true,
+    format: 'esm',
+    write: false,
+    metafile: true,
+    minify: true,
+    platform: 'browser',
+    define: { __WEBUI_DEV__: 'false' },
+  });
+  return output.metafile;
+}
+
+test('requiredCapabilities, verifyRuntimeCapabilities, and assertClientCapabilities validate esbuild metafiles', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'webui-capabilities-'));
+  try {
+    // 1. Light DOM SSR-only link build needs 0 B client CSS runtime.
+    const lightSsrDir = mkdtempSync(join(tmpdir(), 'webui-cap-ssr-'));
+    try {
+      writeFileSync(
+        join(lightSsrDir, 'index.html'),
+        '<!DOCTYPE html><html><head></head><body><ssr-banner></ssr-banner></body></html>',
+      );
+      writeFileSync(
+        join(lightSsrDir, 'ssr-banner.html'),
+        '<template><header>{{title}}</header></template>',
+      );
+      writeFileSync(join(lightSsrDir, 'ssr-banner.css'), 'ssr-banner header { color: navy; }');
+
+      const ssrPrepared = prepareBuild({
+        appDir: lightSsrDir,
+        plugin: 'webui',
+        css: 'link',
+        dom: 'light',
+      });
+      assert.deepEqual(ssrPrepared.requiredCapabilities(), {
+        styles: null,
+        staticHosts: false,
+        streaming: false,
+        streamingSpans: false,
+        streamingStyles: false,
+        streamingStaticHosts: false,
+      });
+      const ssrBuilt = ssrPrepared.finish();
+      assert.equal(ssrBuilt.requiredCapabilities.styles, null);
+      const bareRuntimeMeta = await bundleClientMetafile(
+        `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; startRuntime();`,
+      );
+      assert.doesNotThrow(() => assertClientCapabilities(ssrBuilt, { metafile: bareRuntimeMeta }));
+    } finally {
+      rmSync(lightSsrDir, { recursive: true, force: true });
+    }
+
+    // 2. Shadow DOM --css link + scriptless host inside <if> catches bare startRuntime() and underpowered lightLinkStyles.
+    writeFileSync(
+      join(dir, 'index.html'),
+      '<!DOCTYPE html><html><body><if condition="open"><alert-card></alert-card></if></body></html>',
+    );
+    writeFileSync(
+      join(dir, 'alert-card.html'),
+      '<template shadowrootmode="open"><p>{{message}}</p></template>',
+    );
+    writeFileSync(join(dir, 'alert-card.css'), ':host { display: block; }');
+
+    const shadowBuilt = build({ appDir: dir, plugin: 'webui', css: 'link' });
+    assert.equal(shadowBuilt.requiredCapabilities.styles, 'link');
+    assert.equal(shadowBuilt.requiredCapabilities.staticHosts, true);
+    assert.equal(shadowBuilt.requiredCapabilities.streaming, false);
+
+    const bareMeta = await bundleClientMetafile(
+      `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; startRuntime();`,
+    );
+    const bareCheck = verifyRuntimeCapabilities(shadowBuilt, { metafile: bareMeta });
+    assert.equal(bareCheck.ok, false);
+    assert.deepEqual(
+      bareCheck.missing.map((m) => m.capability),
+      ['styles', 'staticHosts'],
+    );
+    assert.throws(
+      () => assertClientCapabilities(shadowBuilt, { metafile: bareMeta }),
+      {
+        message:
+          /^\[WebUI\] Missing client runtime capabilities:\n[\s\S]*linkStyles[\s\S]*staticHosts/,
+      },
+    );
+
+    // lightLinkStyles must NOT satisfy Shadow DOM Link requirement.
+    const lightOnlyMeta = await bundleClientMetafile(`
+      import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+      import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js';
+      import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+      startRuntime({ styles: lightLinkStyles, staticHosts });
+    `);
+    const lightOnlyCheck = verifyRuntimeCapabilities(shadowBuilt, { metafile: lightOnlyMeta });
+    assert.equal(lightOnlyCheck.ok, false);
+    assert.equal(lightOnlyCheck.missing.length, 1);
+    assert.equal(lightOnlyCheck.missing[0].importName, 'linkStyles');
+
+    // Full linkStyles + staticHosts passes cleanly.
+    const fullRuntimeMeta = await bundleClientMetafile(`
+      import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+      import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+      import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+      startRuntime({ styles: linkStyles, staticHosts });
+    `);
+    assert.doesNotThrow(() => assertClientCapabilities(shadowBuilt, { metafile: fullRuntimeMeta }));
+
+    // Verify { sources } and Windows-separator { modules } inputs as well.
+    assert.equal(
+      verifyRuntimeCapabilities(shadowBuilt.requiredCapabilities, {
+        sources: `
+          import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+          import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+        `,
+      }).ok,
+      true,
+    );
+    assert.equal(
+      verifyRuntimeCapabilities(shadowBuilt.requiredCapabilities, {
+        modules: [
+          'packages\\webui-framework\\dist\\styles\\link.js',
+          'packages\\webui-framework\\dist\\static-hosts.js',
+        ],
+      }).ok,
+      true,
+    );
+
+    // 3. Component-owned <boundary> + --css style + scriptless host catches bare startStreaming().
+    const streamDir = mkdtempSync(join(tmpdir(), 'webui-cap-stream-'));
+    try {
+      writeFileSync(
+        join(streamDir, 'index.html'),
+        '<!DOCTYPE html><html><body><page-shell></page-shell></body></html>',
+      );
+      writeFileSync(
+        join(streamDir, 'page-shell.html'),
+        '<template><main><boundary name="panel"><detail-panel></detail-panel></boundary></main></template>',
+      );
+      writeFileSync(
+        join(streamDir, 'page-shell.ts'),
+        `import { WebUIElement } from '@microsoft/webui-framework';
+         export class PageShell extends WebUIElement {}
+         PageShell.define('page-shell');`,
+      );
+      writeFileSync(
+        join(streamDir, 'detail-panel.html'),
+        '<template><section class="panel">{{summary}}</section></template>',
+      );
+      writeFileSync(join(streamDir, 'detail-panel.css'), '.panel { padding: 12px; }');
+
+      const streamBuilt = build({
+        appDir: streamDir,
+        plugin: 'webui',
+        css: 'style',
+        dom: 'light',
+      });
+      assert.equal(streamBuilt.requiredCapabilities.streaming, true);
+      assert.equal(streamBuilt.requiredCapabilities.streamingSpans, true);
+      assert.equal(streamBuilt.requiredCapabilities.streamingStyles, true);
+      assert.equal(streamBuilt.requiredCapabilities.streamingStaticHosts, true);
+
+      const bareStreamMeta = await bundleClientMetafile(`
+        import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+        import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
+        import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js';
+        startRuntime({ styles: inlineStyles });
+        startStreaming();
+      `);
+      const bareStreamCheck = verifyRuntimeCapabilities(streamBuilt, { metafile: bareStreamMeta });
+      assert.equal(bareStreamCheck.ok, false);
+      assert.deepEqual(
+        bareStreamCheck.missing.map((m) => m.capability),
+        ['streamingSpans', 'streamingStyles', 'streamingStaticHosts'],
+      );
+      assert.throws(
+        () => assertClientCapabilities(streamBuilt, { metafile: bareStreamMeta }),
+        {
+          message:
+            /^\[WebUI\] Missing client runtime capabilities:\n[\s\S]*streamingSpans[\s\S]*streamingStyles[\s\S]*streamingStaticHosts/,
+        },
+      );
+
+      const fullStreamMeta = await bundleClientMetafile(`
+        import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+        import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
+        import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js';
+        import { streamingSpans } from '@microsoft/webui-framework/streaming/spans.js';
+        import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js';
+        import { streamingStaticHosts } from '@microsoft/webui-framework/streaming/static-hosts.js';
+        startRuntime({ styles: inlineStyles });
+        startStreaming({
+          spans: streamingSpans,
+          styles: streamingStyles,
+          staticHosts: streamingStaticHosts(() => {}),
+        });
+      `);
+      assert.doesNotThrow(() => assertClientCapabilities(streamBuilt, { metafile: fullStreamMeta }));
+    } finally {
+      rmSync(streamDir, { recursive: true, force: true });
+    }
+
+    // 4. PreparedBuild can be passed directly to verifyRuntimeCapabilities / assertClientCapabilities.
+    const preparedCheck = prepareBuild({ appDir: dir, plugin: 'webui', css: 'link' });
+    const preparedBare = verifyRuntimeCapabilities(preparedCheck, { metafile: bareMeta });
+    assert.equal(preparedBare.ok, false);
+    assert.deepEqual(
+      preparedBare.missing.map((m) => m.capability),
+      ['styles', 'staticHosts'],
+    );
+    assert.doesNotThrow(() =>
+      assertClientCapabilities(preparedCheck, { metafile: fullRuntimeMeta }),
+    );
+    preparedCheck.finish();
+
+    // 5. App-owned files sharing path suffixes (src/styles/link.ts, src/static-hosts.ts)
+    // and unbundled metafile.inputs must NOT satisfy framework capability checks.
+    const appCollisionCheck = verifyRuntimeCapabilities(shadowBuilt, {
+      modules: ['src/styles/link.ts', 'src/static-hosts.ts'],
+      sources: "import './styles/link.js'; import './static-hosts.js';",
+      metafile: {
+        inputs: {
+          'node_modules/@microsoft/webui-framework/dist/styles/link.js': {},
+          'node_modules/@microsoft/webui-framework/dist/static-hosts.js': {},
+        },
+        outputs: {
+          'dist/app.js': {
+            inputs: {
+              'src/styles/link.ts': {},
+              'src/static-hosts.ts': {},
+            },
+          },
+        },
+      },
+    });
+    assert.equal(appCollisionCheck.ok, false);
+    assert.deepEqual(
+      appCollisionCheck.missing.map((m) => m.capability),
+      ['styles', 'staticHosts'],
+    );
+
+    // 6. PreparedBuild.finish({ emitJsSsr: true }) rejects unsupported plugins BEFORE consuming the handle.
+    const fastPrepared = prepareBuild({ appDir: dir, plugin: 'fast', css: 'link' });
+    assert.throws(() => fastPrepared.finish({ emitJsSsr: true }), /plugin/i);
+    const fastFinished = fastPrepared.finish();
+    assert.ok(fastFinished.protocol.length > 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -19,6 +19,7 @@ pub use prepared_build::{prepare_build, JsFinishBuildOptions, JsPreparedBuild};
 pub use types::{
     JsBuildOptions, JsBuildResult, JsBuildStats, JsChunkGroup, JsChunkGroupComponent,
     JsGeneratedDeclaration, JsGeneratedModule, JsLazyPackFile, JsProjectionManifest,
+    JsRequiredCapabilities, JsSsrOptions, JsSsrOutput,
 };
 
 /// Build a WebUI application from an app directory.
@@ -26,9 +27,56 @@ pub use types::{
 /// Returns the compiled protocol bytes, CSS files, and build statistics.
 #[napi]
 pub fn build(options: JsBuildOptions) -> napi::Result<JsBuildResult> {
-    let result = webui::build(build_options(options)?)
+    let emit_ssr = options.emit_js_ssr.unwrap_or(false);
+    let opts = build_options(options)?;
+    let entry = opts.entry.clone();
+    let plugin = opts.plugin;
+    let result = webui::build(opts)
         .map_err(|e| NapiError::from_reason(format!("Build error: {}", e.chain_message())))?;
-    Ok(js_build_result(result))
+    js_build_result(result, emit_ssr, &entry, plugin)
+}
+
+/// Compile serialized `protocol.bin` bytes into a self-contained AOT JavaScript
+/// ESM SSR module (`*.ssr.mjs`) and its TypeScript declaration (`*.ssr.d.mts`).
+#[napi]
+pub fn emit_js_ssr(protocol: Buffer, options: Option<JsSsrOptions>) -> napi::Result<JsSsrOutput> {
+    let default_entry = options
+        .as_ref()
+        .and_then(|o| o.default_entry.clone())
+        .unwrap_or_else(|| "index.html".to_string());
+    let plugin = match options.as_ref().and_then(|o| o.plugin.as_deref()) {
+        None | Some("webui") => webui::JsSsrPlugin::WebUI,
+        Some("none" | "") => webui::JsSsrPlugin::None,
+        Some(other) => {
+            return Err(NapiError::from_reason(format!(
+                "Invalid JS SSR plugin '{other}': expected \"webui\" or \"none\"."
+            )));
+        }
+    };
+    let code = webui::emit_js_ssr_from_protobuf(
+        &protocol,
+        &webui::JsSsrOptions {
+            default_entry,
+            plugin,
+        },
+    )
+    .map_err(|e| NapiError::from_reason(format!("JS SSR codegen error: {e}")))?;
+    Ok(JsSsrOutput {
+        code,
+        declaration: webui::emit_js_ssr_declaration().to_string(),
+    })
+}
+
+pub(super) fn resolve_build_js_ssr_plugin(
+    plugin: Option<webui::Plugin>,
+) -> napi::Result<webui::JsSsrPlugin> {
+    match plugin {
+        None => Ok(webui::JsSsrPlugin::None),
+        Some(webui::Plugin::WebUI) => Ok(webui::JsSsrPlugin::WebUI),
+        Some(other) => Err(NapiError::from_reason(format!(
+            "Build error: emitJsSsr is supported for plain SSR and plugin: \"webui\", not plugin: \"{other}\"."
+        ))),
+    }
 }
 
 fn build_options(options: JsBuildOptions) -> napi::Result<webui::BuildOptions> {
@@ -119,7 +167,30 @@ fn projection_sources(
 }
 
 #[allow(clippy::cast_possible_truncation)] // stats are bounded by component/file counts
-fn js_build_result(result: webui::BuildResult) -> JsBuildResult {
+pub(super) fn js_build_result(
+    result: webui::BuildResult,
+    emit_ssr: bool,
+    default_entry: &str,
+    plugin: Option<webui::Plugin>,
+) -> napi::Result<JsBuildResult> {
+    let (js_ssr, js_ssr_declaration) = if emit_ssr {
+        let ssr_plugin = resolve_build_js_ssr_plugin(plugin)?;
+        let code = webui::emit_js_ssr(
+            &result.protocol,
+            &webui::JsSsrOptions {
+                default_entry: default_entry.to_string(),
+                plugin: ssr_plugin,
+            },
+        )
+        .map_err(|e| NapiError::from_reason(format!("JS SSR codegen error: {e}")))?;
+        (
+            Some(code),
+            Some(webui::emit_js_ssr_declaration().to_string()),
+        )
+    } else {
+        (None, None)
+    };
+
     // Flatten css_files into alternating [filename, content, ...] for JS interop
     let css_files: Vec<String> = result
         .css_files
@@ -141,9 +212,10 @@ fn js_build_result(result: webui::BuildResult) -> JsBuildResult {
         .into_iter()
         .map(js_chunk_group)
         .collect();
+    let required_capabilities = js_required_capabilities(&result.required_capabilities);
     let warnings: Vec<String> = result.warnings.iter().map(|d| d.to_string()).collect();
 
-    JsBuildResult {
+    Ok(JsBuildResult {
         protocol: Buffer::from(result.protocol_bytes),
         css_files,
         component_asset_files,
@@ -158,7 +230,10 @@ fn js_build_result(result: webui::BuildResult) -> JsBuildResult {
         }),
         chunk_groups,
         runtime_features: result.runtime_features,
+        required_capabilities,
         metafile: result.metafile,
+        js_ssr,
+        js_ssr_declaration,
         warnings,
         stats: JsBuildStats {
             duration_ms: result.stats.duration.as_secs_f64() * 1000.0,
@@ -168,6 +243,19 @@ fn js_build_result(result: webui::BuildResult) -> JsBuildResult {
             protocol_size_bytes: result.stats.protocol_size_bytes as u32,
             token_count: result.stats.token_count as u32,
         },
+    })
+}
+
+pub(super) fn js_required_capabilities(
+    caps: &webui::RequiredCapabilities,
+) -> JsRequiredCapabilities {
+    JsRequiredCapabilities {
+        styles: caps.styles.map(|style| style.as_str().to_string()),
+        static_hosts: caps.static_hosts,
+        streaming: caps.streaming,
+        streaming_spans: caps.streaming_spans,
+        streaming_styles: caps.streaming_styles,
+        streaming_static_hosts: caps.streaming_static_hosts,
     }
 }
 

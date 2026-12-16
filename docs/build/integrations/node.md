@@ -70,17 +70,23 @@ and hydrated state, while its `stateRef`/`stateDelta` wire-compression
 heuristic may choose differently from native `JsonTape` raw-length gating on
 non-subset checkpoints). Protocols using `<if lazy>` or virtualized `<for>`
 repeats are rejected by `--emit-js-ssr` before outputs are written; omit the
-flag and use native `Protocol` SSR for those templates. See the
-[build CLI reference](/reference/cli/#webui-build).
+flag and use native `Protocol` SSR for those templates. Custom Node build
+scripts can also emit `.ssr.mjs` and `.ssr.d.mts` programmatically via
+`build({ appDir, emitJsSsr: true })`, `prepared.finish({ emitJsSsr: true })`, or
+`emitJsSsr(protocolBytes, options?)` from `@microsoft/webui/build.js` (see
+[Programmatic AOT JS SSR codegen](#programmatic-aot-js-ssr-codegen) and the
+[build CLI reference](/reference/cli/#webui-build)).
 
 ### Choose an entry point
 
 One npm package ships both native addons. Import runtime APIs (`Protocol`,
-streaming, and `inspect`) from `@microsoft/webui`. Import compiler APIs
-(`build`, `prepareBuild`, `compileProjection`, `createManualChunks`, and
-`createAdvancedChunks`) from `@microsoft/webui/build.js`; the root does not
-export them. Bundler configs that consume a pre-generated `--metafile` JSON can
-import `createManualChunks` and `createAdvancedChunks` directly from
+streaming, and `inspect`) from `@microsoft/webui`. Import compiler and
+verification APIs (`build`, `prepareBuild`, `emitJsSsr`, `compileProjection`,
+`verifyRuntimeCapabilities`, `assertClientCapabilities`, `createRuntimeDefines`,
+`createManualChunks`, and `createAdvancedChunks`) from
+`@microsoft/webui/build.js`; the root does not export them. Bundler configs that
+consume a pre-generated `--metafile` JSON can import `createManualChunks`,
+`createAdvancedChunks`, and `createRuntimeDefines` directly from
 `@microsoft/webui/chunks.js` without loading any native addon.
 
 ```typescript
@@ -125,9 +131,10 @@ the native addon, a root runtime `package.json`, and `server/http.mjs`.
 Application templates and browser sources live in `web/`; `webui.toml`
 selects the host. There is no `scripts/` build orchestration.
 
-Use `webui app build` then `webui app start` for production. Start verifies the
-recorded host entry and protocol and does not restore packages or compile.
-Serve only `dist/public/` as static files. See
+Use `webui app build` then `webui app start` for production. `webui app build`
+automatically verifies bundled client runtime capabilities against the compiled
+protocol. Start verifies the recorded host entry and protocol and does not
+restore packages or compile. Serve only `dist/public/` as static files. See
 [app commands](/reference/cli/#webui-app).
 
 ## Examples
@@ -216,9 +223,13 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 
 | API | Description |
 |----------|-------------|
-| `build(options)` | Build templates into a protocol. Returns `{ protocol, cssFiles, componentAssetFiles, lazyPackFiles, lazyScriptsModule?, chunkGroups, metafile?, warnings, stats }` |
-| `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `chunkGroups`, `lazyPackFiles`, and `lazyScriptsModule` |
+| `build(options)` | Build templates into a protocol. Returns `{ protocol, cssFiles, componentAssetFiles, lazyPackFiles, lazyScriptsModule?, chunkGroups, runtimeFeatures, requiredCapabilities, jsSsr?, jsSsrDeclaration?, metafile?, warnings, stats }` |
+| `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `chunkGroups`, `runtimeFeatures`, `requiredCapabilities`, `lazyPackFiles`, and `lazyScriptsModule` |
+| `emitJsSsr(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into `{ code, declaration }` (`.ssr.mjs` and `.ssr.d.mts`) |
+| `verifyRuntimeCapabilities(built, options)` | Verify client bundle evidence (`{ metafile }`, `{ modules }`, or `{ sources }`) against `built.requiredCapabilities` without throwing |
+| `assertClientCapabilities(built, options)` | Verify client bundle evidence against `built.requiredCapabilities` and throw an actionable error if any required capability import is missing |
 | `compileProjection(input)` | Generate a validated manifest from captured external bundle evidence |
+| `createRuntimeDefines(input?, overrides?)` | Build `__WEBUI_DEV__` and `__WEBUI_FEATURES__` bundler defines from a `PreparedBuild`, `BuildResult`, or metafile |
 | `createManualChunks(input, options?)` | Create a Rollup / Vite `output.manualChunks` function from WebUI `chunkGroups` without crossing `<if lazy>` boundaries |
 | `createAdvancedChunks(input, options?)` | Create a Rolldown / Vite 8 `output.codeSplitting` (or `output.advancedChunks`) config from WebUI `chunkGroups` |
 
@@ -266,16 +277,175 @@ entry modules. For virtual bundler inputs, read `componentAssetFiles` and
 requested compression measurements are available in the final result.
 
 `prepareBuild()` accepts `BuildOptions`. `finish()` accepts
-`projectionManifests` and `projectionManifestObjects`, merged with any supplied
-during preparation. Omitting both uses automatic source projection with the
-WebUI plugin. Supplied proof is checked for matching hashes and scripted-component
-coverage before finalization.
+`projectionManifests`, `projectionManifestObjects`, and `emitJsSsr` (emitting
+`result.jsSsr` and `result.jsSsrDeclaration` directly from the retained
+protocol), merged with any supplied during preparation. Omitting projection
+manifests uses automatic source projection with the WebUI plugin. Supplied proof
+is checked for matching hashes and scripted-component coverage before
+finalization.
 The retained templates/CSS are a snapshot: start a new preparation when editing
 them. A `finish()` attempt consumes the handle, even if manifest validation
 fails; subsequent methods or getters throw. Native retained data is released
 when consumed, or when an abandoned handle is garbage-collected.
 `stats.durationMs` counts WebUI preparation and finalization, not time spent
 in your client bundler.
+
+## Programmatic AOT JS SSR codegen
+
+Custom Node build pipelines can generate the zero-addon ESM SSR module
+(`.ssr.mjs`) and its static TypeScript declaration (`.ssr.d.mts`) directly from
+`@microsoft/webui/build.js`:
+
+```ts
+import { build, emitJsSsr, assertClientCapabilities } from '@microsoft/webui/build.js';
+
+// Option A: emit directly during build() without re-decoding protocol.bin
+const built = build({ appDir: './src', plugin: 'webui', emitJsSsr: true });
+// built.jsSsr, built.jsSsrDeclaration, built.requiredCapabilities
+
+// Option B: emit from existing protocol.bin bytes
+const { code, declaration } = emitJsSsr(built.protocol, {
+  plugin: 'webui',
+  defaultEntry: 'index.html',
+});
+```
+
+- **Integrated emission (`emitJsSsr: true`):** Pass `emitJsSsr: true` to
+  `build({ appDir, emitJsSsr: true })` or `prepared.finish({ emitJsSsr: true })`
+  to generate `result.jsSsr` (the ESM `.ssr.mjs` source string) and
+  `result.jsSsrDeclaration` (the `.ssr.d.mts` TypeScript declaration string)
+  directly from the in-memory compiled protocol without re-decoding
+  `protocol.bin`.
+- **Standalone emission (`emitJsSsr(protocolBytes, options?)`):** Accepts any
+  `Uint8Array` or `Buffer` of compiled `protocol.bin` bytes plus optional
+  `{ plugin?: 'webui' | 'none' | null, defaultEntry?: string }` (defaults:
+  `plugin: 'webui'`, `defaultEntry: 'index.html'`) and returns
+  `{ code, declaration }`.
+- Supported for plain SSR (`plugin: 'none'` / `null`) and `plugin: 'webui'`.
+  Protocols using `<if lazy>` or virtualized `<for>` repeats are rejected; use
+  native `Protocol` SSR for those templates.
+
+## Build-time capability verification
+
+Every `build()` and `prepareBuild()` result exposes `requiredCapabilities`
+describing which optional `@microsoft/webui-framework` runtime and streaming
+subpaths the compiled templates require:
+
+```ts
+// built.requiredCapabilities
+{
+  styles: 'link' | 'light-link' | 'style' | 'module' | null,
+  staticHosts: boolean,
+  streaming: boolean,
+  streamingSpans: boolean,
+  streamingStyles: boolean,
+  streamingStaticHosts: boolean,
+}
+```
+
+Native `webui app build` checks these capabilities automatically. In custom
+bundler pipelines (esbuild, Rollup, Rolldown, Vite, Rspack, or Webpack), verify
+your client bundle at build time with `verifyRuntimeCapabilities()` (returns
+the check result without throwing) or `assertClientCapabilities()` (throws an
+actionable error naming the exact missing imports):
+
+```ts
+import {
+  assertClientCapabilities,
+  build,
+  verifyRuntimeCapabilities,
+} from '@microsoft/webui/build.js';
+
+const built = build({ appDir: './src', plugin: 'webui' });
+
+// Accepts { metafile }, { modules }, or { sources }, plus optional
+// { checkRuntime?: boolean, checkStreaming?: boolean }:
+assertClientCapabilities(built, { metafile: clientBundle.metafile });
+
+// When bundling a separate early streaming coordinator entry:
+assertClientCapabilities(built, {
+  metafile: appBundle.metafile,
+  checkStreaming: false,
+});
+assertClientCapabilities(built, {
+  metafile: streamingBundle.metafile,
+  checkRuntime: false,
+});
+
+// Or inspect programmatically without throwing:
+const report = verifyRuntimeCapabilities(built, { modules: bundledModuleIds });
+```
+
+### Client runtime capabilities and 1:1 migration equivalents
+
+`@microsoft/webui-framework` has no package-root side effects. Pass only the
+capabilities your app uses to `startRuntime()` and `startStreaming()` so unused
+engines tree-shake automatically, or start from the **full 1:1 equivalents**
+when migrating from legacy side-effect imports:
+
+**Full-featured replacement for legacy side-effect `import '@microsoft/webui-framework'`:**
+
+Each WebUI build compiles with one `--css` strategy (`link`, `style`, or
+`module`), so pass only the single matching style installer rather than bundling
+multiple CSS engines together:
+
+```ts
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+// Match your build's --css flag: linkStyles (styles/link.js),
+// lightLinkStyles (styles/light-link.js), inlineStyles (styles/style.js),
+// or moduleStyles (styles/module.js).
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
+
+startRuntime({
+  styles: linkStyles,
+  staticHosts,
+  renderCompletion,
+});
+```
+
+Omit unused options to tree-shake bytes:
+
+- `styles: linkStyles` (`@microsoft/webui-framework/styles/link.js`) for Shadow + Light `--css link`.
+- `styles: lightLinkStyles` (`@microsoft/webui-framework/styles/light-link.js`) for Light-only `--dom light --css link`.
+- `styles: inlineStyles` (`@microsoft/webui-framework/styles/style.js`) for `--css style`.
+- `styles: moduleStyles` (`@microsoft/webui-framework/styles/module.js`) for `--css module`.
+- Bare `startRuntime()` for styleless apps or Light DOM SSR-only Link/Style pages where `<head>` owns CSS.
+- `staticHosts` (`@microsoft/webui-framework/static-hosts.js`) only when scriptless components mount dynamically in routes, `<if>`, or `<for>`.
+- `renderCompletion` (`@microsoft/webui-framework/render-completion.js`) only when calling `$whenRendered()` directly (auto-enabled by `lazy.js` and `virtual/*`).
+
+`startRuntime()` also validates `#webui-data` capabilities immediately at
+startup and throws an actionable error naming the exact missing import if a
+required style strategy is omitted.
+
+**Full 1:1 equivalent for legacy side-effect `import '@microsoft/webui-framework/streaming.js'`:**
+
+```ts
+import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js';
+import { streamingSpans } from '@microsoft/webui-framework/streaming/spans.js';
+import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js';
+import { streamingStaticHosts } from '@microsoft/webui-framework/streaming/static-hosts.js';
+
+startStreaming({
+  spans: streamingSpans,
+  styles: streamingStyles,
+  staticHosts: streamingStaticHosts(() =>
+    import('@microsoft/webui-framework/static-hosts.js').then((m) => m.staticHosts()),
+  ),
+});
+```
+
+Omit unused streaming options to tree-shake bytes:
+
+- Bare `startStreaming()` when `<boundary>` is only in the entry document with external `<link>` or no CSS and scripted/native elements.
+- `spans: streamingSpans` when `<boundary>` lives inside reusable component templates.
+- `styles: streamingStyles` when streaming `--css style` inline stylesheets.
+- `staticHosts: streamingStaticHosts(...)` when boundaries stream scriptless `th: 1` custom-element hosts.
+
+`startStreaming()` also fails immediately and loudly at runtime with exact
+import instructions if any of these markers or records are encountered without
+the matching capability. See [Hydration](/build/hydration#starting-the-runtime).
 
 ## Route and lazy-pack chunk grouping
 
@@ -857,6 +1027,7 @@ Import this type from `@microsoft/webui/build.js`.
 | `legalComments` | `"inline" \| "none"` | `"inline"` | Preserve legal CSS comments inline, or strip all comments |
 | `minify` | `boolean` | `false` | Minify component `.css` files and inline `<style>` tags during build |
 | `theme` | `string` | - | Design token theme JSON path or npm package name. Missing required CSS tokens fail the build (literal `var()` fallbacks are exempt) |
+| `emitJsSsr` | `boolean` | `false` | Also emit `result.jsSsr` (`.ssr.mjs`) and `result.jsSsrDeclaration` (`.ssr.d.mts`) from the compiled protocol in memory without re-decoding `protocol.bin` |
 
 Unwrapped components default to generated open Shadow roots. Set `dom: "light"`
 to make them global Light DOM; authored sole open Shadow roots remain Shadow.

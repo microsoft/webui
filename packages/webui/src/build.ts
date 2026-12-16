@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+import { types } from "node:util";
 import { addonInstallHelp, loadBinding } from "./binding.js";
 import type { ChunkGroup } from "./chunks.js";
 
@@ -163,6 +164,31 @@ export interface BuildOptions {
    * streaming checkpoints even for components proven SSR-only.
    */
   keepClientTemplates?: boolean;
+  /**
+   * Emit a self-contained AOT JavaScript ESM SSR module (`jsSsr`) and its
+   * TypeScript declaration (`jsSsrDeclaration`) directly from the compiled
+   * protocol in memory without re-decoding protobuf bytes.
+   */
+  emitJsSsr?: boolean;
+}
+
+/** Handler plugin semantics compiled into an AOT JavaScript ESM SSR module. */
+export type JsSsrPlugin = "webui" | "none";
+
+/** Options controlling standalone AOT JavaScript ESM SSR code generation. */
+export interface JsSsrOptions {
+  /** Default entry fragment ID when `render()` / `streamResponse()` omits `entry` (default: "index.html"). */
+  defaultEntry?: string;
+  /** Handler plugin semantics compiled into the generated module (default: "webui"; pass "none" or null for plain SSR). */
+  plugin?: JsSsrPlugin | null;
+}
+
+/** Self-contained AOT JavaScript ESM SSR module and its TypeScript declaration. */
+export interface JsSsrOutput {
+  /** Generated ESM SSR module source (`*.ssr.mjs`). */
+  code: string;
+  /** Static TypeScript declaration source (`*.ssr.d.mts`). */
+  declaration: string;
 }
 
 /** Native compilation statistics. */
@@ -225,6 +251,51 @@ export interface GeneratedModule {
   declaration: GeneratedDeclaration;
 }
 
+/** Component stylesheet runtime strategy required by a compiled protocol. */
+export type RequiredStyleCapability = "link" | "light-link" | "style" | "module";
+
+/** Exact opt-in browser runtime capabilities required by a compiled protocol. */
+export interface RequiredCapabilities {
+  styles: RequiredStyleCapability | null;
+  staticHosts: boolean;
+  streaming: boolean;
+  streamingSpans: boolean;
+  streamingStyles: boolean;
+  streamingStaticHosts: boolean;
+}
+
+/** Client bundle inspection input for {@link verifyRuntimeCapabilities} and {@link assertClientCapabilities}. */
+export interface ClientCapabilityInput {
+  modules?: Iterable<string>;
+  metafile?: {
+    inputs?: Record<string, unknown>;
+    outputs?: Record<string, { inputs?: Record<string, unknown> }>;
+  };
+  sources?: string | Iterable<string>;
+  checkRuntime?: boolean;
+  checkStreaming?: boolean;
+}
+
+/** One missing browser runtime capability detected during bundle verification. */
+export interface MissingCapability {
+  capability:
+    | "styles"
+    | "staticHosts"
+    | "streaming"
+    | "streamingSpans"
+    | "streamingStyles"
+    | "streamingStaticHosts";
+  importName: string;
+  importSpecifier: string;
+  message: string;
+}
+
+/** Result returned by {@link verifyRuntimeCapabilities}. */
+export interface CapabilityCheckResult {
+  ok: boolean;
+  missing: MissingCapability[];
+}
+
 /** Compiler output to publish with the browser bundle. */
 export interface BuildResult {
   /** Serialized protobuf protocol. */
@@ -241,18 +312,24 @@ export interface BuildResult {
   chunkGroups: ChunkGroup[];
   /** Derived browser runtime feature bitmask (`__WEBUI_FEATURES__`). */
   runtimeFeatures: number;
+  /** Exact opt-in browser runtime capabilities required by this protocol. */
+  requiredCapabilities: RequiredCapabilities;
   /** Component asset and lazy-pack metafile JSON, when requested. */
   metafile?: string;
+  /** Self-contained AOT JS ESM SSR module source (`*.ssr.mjs`), when `emitJsSsr` was enabled. */
+  jsSsr?: string;
+  /** TypeScript declaration source (`*.ssr.d.mts`), when `emitJsSsr` was enabled. */
+  jsSsrDeclaration?: string;
   /** Nonfatal plain-text compiler advisories. */
   warnings: string[];
   /** Native build statistics. */
   stats: BuildStats;
 }
 
-/** Optional v1 projection proof used to finalize retained templates. */
+/** Optional v1 projection proof and AOT JS SSR settings used to finalize retained templates. */
 export type FinishBuildOptions = Pick<
   BuildOptions,
-  "projectionManifests" | "projectionManifestObjects"
+  "projectionManifests" | "projectionManifestObjects" | "emitJsSsr"
 >;
 
 /** Single-use compilation retained while its generated modules are bundled. */
@@ -267,6 +344,8 @@ export interface PreparedBuild {
   readonly chunkGroups: ChunkGroup[];
   /** Derived browser runtime feature bitmask (`__WEBUI_FEATURES__`). */
   readonly runtimeFeatures: number;
+  /** Return exact opt-in browser runtime capabilities required by this protocol. */
+  requiredCapabilities(): RequiredCapabilities;
   /** Atomically publish compiler-generated inputs into modulesOut. */
   writeModules(): void;
   /** Consume this snapshot, validate completed proofs and serialize it. */
@@ -277,22 +356,420 @@ type NativeBuildOptions = Omit<BuildOptions, "projectionManifestObjects"> & {
   projectionManifestObjects?: Array<{ path: string; json: string }>;
 };
 
+interface NativeRequiredCapabilities {
+  styles?: string | null;
+  staticHosts: boolean;
+  streaming: boolean;
+  streamingSpans: boolean;
+  streamingStyles: boolean;
+  streamingStaticHosts: boolean;
+}
+
+type NativeBuildResult = Omit<BuildResult, "requiredCapabilities"> & {
+  requiredCapabilities: NativeRequiredCapabilities;
+};
+
 interface NativePreparedBuild {
   readonly lazyScriptsModule: GeneratedModule | null;
   readonly componentAssetFiles: string[];
   readonly lazyPackFiles: LazyPackFile[];
   readonly chunkGroups: ChunkGroup[];
   readonly runtimeFeatures: number;
+  requiredCapabilities(): NativeRequiredCapabilities;
   writeModules(): void;
   finish(options: Pick<
     NativeBuildOptions,
-    "projectionManifests" | "projectionManifestObjects"
-  >): BuildResult;
+    "projectionManifests" | "projectionManifestObjects" | "emitJsSsr"
+  >): NativeBuildResult;
 }
 
 interface NativeBuildAddon {
-  build(options: NativeBuildOptions): BuildResult;
+  build(options: NativeBuildOptions): NativeBuildResult;
   prepareBuild(options: NativeBuildOptions): NativePreparedBuild;
+  emitJsSsr(
+    protocol: Buffer,
+    options?: { defaultEntry?: string; plugin?: string },
+  ): JsSsrOutput;
+}
+
+function normalizeRequiredCapabilities(raw: NativeRequiredCapabilities): RequiredCapabilities {
+  return {
+    styles: (raw.styles ?? null) as RequiredStyleCapability | null,
+    staticHosts: Boolean(raw.staticHosts),
+    streaming: Boolean(raw.streaming),
+    streamingSpans: Boolean(raw.streamingSpans),
+    streamingStyles: Boolean(raw.streamingStyles),
+    streamingStaticHosts: Boolean(raw.streamingStaticHosts),
+  };
+}
+
+function normalizeBuildResult(raw: NativeBuildResult): BuildResult {
+  return {
+    ...raw,
+    requiredCapabilities: normalizeRequiredCapabilities(raw.requiredCapabilities),
+  };
+}
+
+export type CapabilityTarget =
+  | RequiredCapabilities
+  | { requiredCapabilities: RequiredCapabilities | (() => RequiredCapabilities) };
+
+function unwrapRequiredCapabilities(target: CapabilityTarget): RequiredCapabilities {
+  if (!target || typeof target !== "object") {
+    throw new TypeError("Expected RequiredCapabilities, BuildResult, or PreparedBuild.");
+  }
+  const resolved =
+    "requiredCapabilities" in target
+      ? typeof target.requiredCapabilities === "function"
+        ? target.requiredCapabilities()
+        : target.requiredCapabilities
+      : target;
+  if (!resolved || typeof resolved !== "object" || Array.isArray(resolved)) {
+    throw new TypeError("Expected RequiredCapabilities object.");
+  }
+  return resolved;
+}
+
+function isMarkerBoundary(ch: string | undefined): boolean {
+  return ch === undefined || ch === "/" || ch === "'" || ch === '"' || ch === "`";
+}
+
+function hasMarker(text: string, marker: string, excludedPrefix?: string): boolean {
+  let offset = 0;
+  while (offset <= text.length - marker.length) {
+    const index = text.indexOf(marker, offset);
+    if (index === -1) return false;
+    const prev = index === 0 ? undefined : text[index - 1];
+    if (isMarkerBoundary(prev)) {
+      if (
+        excludedPrefix === undefined ||
+        index < excludedPrefix.length ||
+        text.slice(index - excludedPrefix.length, index) !== excludedPrefix
+      ) {
+        return true;
+      }
+    }
+    offset = index + 1;
+  }
+  return false;
+}
+
+function isFrameworkModulePath(path: string): boolean {
+  if (
+    hasMarker(path, "@microsoft/webui-framework/") ||
+    hasMarker(path, "webui-framework/") ||
+    hasMarker(path, ".webui/framework/")
+  ) {
+    return true;
+  }
+  const tc = path.indexOf(".webui/toolchain/");
+  if (tc !== -1 && (tc === 0 || path[tc - 1] === "/")) {
+    return path.indexOf("/framework/", tc + ".webui/toolchain/".length) !== -1;
+  }
+  return false;
+}
+
+interface ScannedCapabilities {
+  hasLinkStyles: boolean;
+  hasLightLinkStyles: boolean;
+  hasInlineStyles: boolean;
+  hasModuleStyles: boolean;
+  hasStaticHosts: boolean;
+  hasStreamingRuntime: boolean;
+  hasStreamingSpans: boolean;
+  hasStreamingStyles: boolean;
+  hasStreamingStaticHosts: boolean;
+}
+
+function scanCapabilityModulePath(raw: string, flags: ScannedCapabilities): void {
+  const text = raw.includes("\\") ? raw.replaceAll("\\", "/") : raw;
+  if (!isFrameworkModulePath(text)) return;
+  if (
+    hasMarker(text, "styles/link.") ||
+    hasMarker(text, "element/link-only-styles.") ||
+    hasMarker(text, "element/link-styles.")
+  ) {
+    flags.hasLinkStyles = true;
+  }
+  if (
+    hasMarker(text, "styles/light-link.") ||
+    hasMarker(text, "element/light-link-styles.")
+  ) {
+    flags.hasLightLinkStyles = true;
+  }
+  if (
+    hasMarker(text, "styles/style.") ||
+    hasMarker(text, "element/inline-styles.")
+  ) {
+    flags.hasInlineStyles = true;
+  }
+  if (
+    hasMarker(text, "styles/module.") ||
+    hasMarker(text, "element/module-styles.")
+  ) {
+    flags.hasModuleStyles = true;
+  }
+  if (
+    hasMarker(text, "static-hosts.", "streaming/") ||
+    hasMarker(text, "static-host.")
+  ) {
+    flags.hasStaticHosts = true;
+  }
+  if (
+    hasMarker(text, "streaming-runtime.") ||
+    hasMarker(text, "streaming-install.")
+  ) {
+    flags.hasStreamingRuntime = true;
+  }
+  if (
+    hasMarker(text, "streaming/spans.") ||
+    hasMarker(text, "streaming-spans.")
+  ) {
+    flags.hasStreamingSpans = true;
+  }
+  if (
+    hasMarker(text, "streaming/styles.") ||
+    hasMarker(text, "streaming-styles-entry.")
+  ) {
+    flags.hasStreamingStyles = true;
+  }
+  if (
+    hasMarker(text, "streaming/static-hosts.") ||
+    hasMarker(text, "streaming-template-hosts.")
+  ) {
+    flags.hasStreamingStaticHosts = true;
+  }
+}
+
+const FRAMEWORK_SPECIFIER_PREFIX = "@microsoft/webui-framework/";
+
+function scanCapabilitySource(raw: string, flags: ScannedCapabilities): void {
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}styles/link.`)) {
+    flags.hasLinkStyles = true;
+  }
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}styles/light-link.`)) {
+    flags.hasLightLinkStyles = true;
+  }
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}styles/style.`)) {
+    flags.hasInlineStyles = true;
+  }
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}styles/module.`)) {
+    flags.hasModuleStyles = true;
+  }
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}static-hosts.`)) {
+    flags.hasStaticHosts = true;
+  }
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}streaming-runtime.`)) {
+    flags.hasStreamingRuntime = true;
+  }
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}streaming/spans.`)) {
+    flags.hasStreamingSpans = true;
+  }
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}streaming/styles.`)) {
+    flags.hasStreamingStyles = true;
+  }
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}streaming/static-hosts.`)) {
+    flags.hasStreamingStaticHosts = true;
+  }
+}
+
+function scanClientCapabilities(input: ClientCapabilityInput): ScannedCapabilities {
+  const flags: ScannedCapabilities = {
+    hasLinkStyles: false,
+    hasLightLinkStyles: false,
+    hasInlineStyles: false,
+    hasModuleStyles: false,
+    hasStaticHosts: false,
+    hasStreamingRuntime: false,
+    hasStreamingSpans: false,
+    hasStreamingStyles: false,
+    hasStreamingStaticHosts: false,
+  };
+  if (input.modules) {
+    for (const mod of input.modules) {
+      scanCapabilityModulePath(mod, flags);
+    }
+  }
+  if (input.metafile) {
+    const outputs = input.metafile.outputs ? Object.values(input.metafile.outputs) : [];
+    const outputInputs = outputs.filter((output) => output?.inputs);
+    if (outputInputs.length > 0) {
+      for (const output of outputInputs) {
+        for (const key of Object.keys(output.inputs!)) {
+          scanCapabilityModulePath(key, flags);
+        }
+      }
+    } else if (input.metafile.inputs) {
+      for (const key of Object.keys(input.metafile.inputs)) {
+        scanCapabilityModulePath(key, flags);
+      }
+    }
+  }
+  if (typeof input.sources === "string") {
+    scanCapabilitySource(input.sources, flags);
+  } else if (input.sources) {
+    for (const source of input.sources) {
+      scanCapabilitySource(source, flags);
+    }
+  }
+  return flags;
+}
+
+/**
+ * Verify that a client bundle (`metafile`, `modules`, or `sources`) wires every
+ * opt-in runtime capability required by a compiled WebUI protocol.
+ */
+export function verifyRuntimeCapabilities(
+  target: CapabilityTarget,
+  input: ClientCapabilityInput,
+): CapabilityCheckResult {
+  const required = unwrapRequiredCapabilities(target);
+  const flags = scanClientCapabilities(input);
+  const checkRuntime = input.checkRuntime ?? true;
+  const checkStreaming = input.checkStreaming ?? required.streaming;
+  const missing: MissingCapability[] = [];
+
+  if (checkRuntime) {
+    if (required.styles === "link" && !flags.hasLinkStyles) {
+      missing.push({
+        capability: "styles",
+        importName: "linkStyles",
+        importSpecifier: "@microsoft/webui-framework/styles/link.js",
+        message:
+          "Missing client stylesheet capability: import { linkStyles } from '@microsoft/webui-framework/styles/link.js' and pass startRuntime({ styles: linkStyles }).",
+      });
+    } else if (
+      required.styles === "light-link" &&
+      !(flags.hasLinkStyles || flags.hasLightLinkStyles)
+    ) {
+      missing.push({
+        capability: "styles",
+        importName: "lightLinkStyles",
+        importSpecifier: "@microsoft/webui-framework/styles/light-link.js",
+        message:
+          "Missing client stylesheet capability: import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js' (or { linkStyles } from '@microsoft/webui-framework/styles/link.js') and pass startRuntime({ styles: lightLinkStyles }).",
+      });
+    } else if (required.styles === "style" && !flags.hasInlineStyles) {
+      missing.push({
+        capability: "styles",
+        importName: "inlineStyles",
+        importSpecifier: "@microsoft/webui-framework/styles/style.js",
+        message:
+          "Missing client stylesheet capability: import { inlineStyles } from '@microsoft/webui-framework/styles/style.js' and pass startRuntime({ styles: inlineStyles }).",
+      });
+    } else if (required.styles === "module" && !flags.hasModuleStyles) {
+      missing.push({
+        capability: "styles",
+        importName: "moduleStyles",
+        importSpecifier: "@microsoft/webui-framework/styles/module.js",
+        message:
+          "Missing client stylesheet capability: import { moduleStyles } from '@microsoft/webui-framework/styles/module.js' and pass startRuntime({ styles: moduleStyles }).",
+      });
+    }
+
+    if (required.staticHosts && !flags.hasStaticHosts) {
+      missing.push({
+        capability: "staticHosts",
+        importName: "staticHosts",
+        importSpecifier: "@microsoft/webui-framework/static-hosts.js",
+        message:
+          "Missing dormant static-host capability: import { staticHosts } from '@microsoft/webui-framework/static-hosts.js' and pass startRuntime({ staticHosts }).",
+      });
+    }
+  }
+
+  if (checkStreaming) {
+    if (required.streaming && !flags.hasStreamingRuntime) {
+      missing.push({
+        capability: "streaming",
+        importName: "startStreaming",
+        importSpecifier: "@microsoft/webui-framework/streaming-runtime.js",
+        message:
+          "Missing progressive streaming runtime: import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js' and call startStreaming(...).",
+      });
+    }
+    if (required.streamingSpans && !flags.hasStreamingSpans) {
+      missing.push({
+        capability: "streamingSpans",
+        importName: "streamingSpans",
+        importSpecifier: "@microsoft/webui-framework/streaming/spans.js",
+        message:
+          "Missing streaming span capability: import { streamingSpans } from '@microsoft/webui-framework/streaming/spans.js' and pass startStreaming({ spans: streamingSpans }).",
+      });
+    }
+    if (required.streamingStyles && !flags.hasStreamingStyles) {
+      missing.push({
+        capability: "streamingStyles",
+        importName: "streamingStyles",
+        importSpecifier: "@microsoft/webui-framework/streaming/styles.js",
+        message:
+          "Missing streaming stylesheet capability: import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js' and pass startStreaming({ styles: streamingStyles }).",
+      });
+    }
+    if (
+      required.streamingStaticHosts &&
+      !(flags.hasStreamingStaticHosts || flags.hasStaticHosts)
+    ) {
+      missing.push({
+        capability: "streamingStaticHosts",
+        importName: "streamingStaticHosts",
+        importSpecifier: "@microsoft/webui-framework/streaming/static-hosts.js",
+        message:
+          "Missing streaming static-host capability: import { streamingStaticHosts } from '@microsoft/webui-framework/streaming/static-hosts.js' and pass startStreaming({ staticHosts: streamingStaticHosts(...) }) (or pass staticHosts to startRuntime({ staticHosts })).",
+      });
+    }
+  }
+
+  return { ok: missing.length === 0, missing };
+}
+
+/**
+ * Assert that a client bundle provides every opt-in runtime capability required
+ * by a compiled WebUI protocol, throwing an actionable error otherwise.
+ */
+export function assertClientCapabilities(
+  target: CapabilityTarget,
+  input: ClientCapabilityInput,
+): void {
+  const result = verifyRuntimeCapabilities(target, input);
+  if (!result.ok) {
+    throw new Error(
+      `[WebUI] Missing client runtime capabilities:\n${result.missing.map((m) => m.message).join("\n")}`,
+    );
+  }
+}
+
+function toUnsharedBuffer(bytes: Uint8Array): Buffer {
+  if (!types.isUint8Array(bytes)) {
+    throw new TypeError("[webui] emitJsSsr() expects a Uint8Array or Buffer of compiled protocol bytes.");
+  }
+  if (types.isSharedArrayBuffer(bytes.buffer)) {
+    return Buffer.from(Uint8Array.prototype.slice.call(bytes));
+  }
+  if (Buffer.isBuffer(bytes)) {
+    return bytes;
+  }
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+/**
+ * Compile serialized `protocol.bin` bytes into a self-contained, zero-addon
+ * AOT JavaScript ESM SSR module (`code`) and its TypeScript declaration (`declaration`).
+ */
+export function emitJsSsr(protocol: Uint8Array, options?: JsSsrOptions): JsSsrOutput {
+  const native = loadBinding<Partial<NativeBuildAddon>>("build-addon");
+  if (typeof native.emitJsSsr !== "function") {
+    throw new Error(
+      `[webui] Native build addon is incompatible: emitJsSsr() is required. ${addonInstallHelp("build-addon")}`,
+    );
+  }
+  const nativeOptions = options
+    ? {
+        defaultEntry: options.defaultEntry,
+        plugin: options.plugin === null ? "none" : options.plugin,
+      }
+    : undefined;
+  return native.emitJsSsr(toUnsharedBuffer(protocol), nativeOptions);
 }
 
 function nativeBuildOptions<T extends FinishBuildOptions>(options: T) {
@@ -314,7 +791,7 @@ export function build(options: BuildOptions): BuildResult {
       `[webui] Native build addon is incompatible: build() is required. ${addonInstallHelp("build-addon")}`,
     );
   }
-  return native.build(nativeBuildOptions(options));
+  return normalizeBuildResult(native.build(nativeBuildOptions(options)));
 }
 
 /** Compile once, publish generated inputs, then finalize after native bundling. */
@@ -332,9 +809,12 @@ export function prepareBuild(options: BuildOptions): PreparedBuild {
     get lazyPackFiles() { return prepared.lazyPackFiles; },
     get chunkGroups() { return prepared.chunkGroups; },
     get runtimeFeatures() { return prepared.runtimeFeatures; },
+    requiredCapabilities() {
+      return normalizeRequiredCapabilities(prepared.requiredCapabilities());
+    },
     writeModules() { prepared.writeModules(); },
     finish(options = {}) {
-      return prepared.finish(nativeBuildOptions(options));
+      return normalizeBuildResult(prepared.finish(nativeBuildOptions(options)));
     },
   };
 }

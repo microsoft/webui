@@ -3,7 +3,6 @@
 
 import { startRuntime } from '../../../src/runtime.js';
 import { linkStyles } from '../../../src/styles/link.js';
-import { inlineStyles } from '../../../src/styles/style.js';
 import {
   registerTemplateData,
   WebUIElement,
@@ -12,7 +11,7 @@ import {
   preloadComponentAssetStyles,
 } from '../../../src/element/link-styles.js';
 
-startRuntime({ styles: [linkStyles, inlineStyles] });
+startRuntime({ styles: linkStyles });
 
 const TAG_NAME = 'test-preloaded-stylesheet';
 const STYLESHEET_HREF = '/stylesheet-preload/early.css';

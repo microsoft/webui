@@ -361,13 +361,13 @@ export function evalCondition(
 function handleStyleGuard(host: HTMLElement, state: number, error?: Error): void {
   if (!state) { styleGuarded.add(host); queueRenderWork(host, STYLE_WORK); return; }
   if (state > 1) styleGuarded.delete(host);
-  const observed = observingRender;
-  const previous = observed ? renderWork?.enter(host) : undefined;
+  const w = observingRender ? renderWork : undefined;
+  const prev = w?.enter(host);
   try {
-    if (observed && error) renderWork?.fail(host, error);
+    if (error) w?.fail(host, error);
   } finally {
     if (state > 1) finishRenderWork(host, STYLE_WORK);
-    if (observed) renderWork?.leave(host, previous);
+    w?.leave(host, prev);
   }
 }
 
@@ -494,7 +494,7 @@ function defineTemplateConstructor(
       configurable: true,
     });
   }
-  void requireComponentStyleRuntime(tagName, meta, globalThis.document, !meta.sd)?.prepareTemplate?.(meta);
+  void requireComponentStyleRuntime(tagName, meta, globalThis.document, !meta.sd)?.pt?.(meta);
   customElements.define(tagName, ctor);
 }
 
@@ -766,19 +766,19 @@ export class TemplateElement extends HTMLElement {
     reconnecting = false,
   ): void {
     if (this.$hydrated) return;
-    const observed = observingRender;
-    const previous = observed ? renderWork?.enter(this) : undefined;
+    const w = observingRender ? renderWork : undefined;
+    const prev = w?.enter(this);
     try {
       mountTemplate(this, meta, forceSSR, ssrState, hasBoundaryState, reconnecting);
     } catch (error) {
       renderWork?.fail(this, error);
       if (!this.$hydrated && styleGuarded.delete(this)) {
-        componentStyleRuntime?.cancelTemplateMount?.(null, this);
+        componentStyleRuntime?.cm?.(null, this);
         finishRenderWork(this, STYLE_WORK);
       }
       throw error;
     } finally {
-      if (observed) renderWork?.leave(this, previous);
+      w?.leave(this, prev);
     }
   }
 
@@ -818,7 +818,7 @@ export class TemplateElement extends HTMLElement {
     const shadowRoot = this.shadowRoot;
     if (
       (shadowRoot || hasStyleGuard) &&
-      componentStyleRuntime?.cancelTemplateMount?.(shadowRoot, hasStyleGuard ? this : undefined)
+      componentStyleRuntime?.cm?.(shadowRoot, hasStyleGuard ? this : undefined)
     ) {
       this.$rs = true;
     }
@@ -908,7 +908,7 @@ export class TemplateElement extends HTMLElement {
   }
 
   /** Retain boundary-local state when a streamed child remains visibility-deferred. */
-  protected $didDeferStreamedSSRHydration(
+  protected $dds(
     _state: Record<string, unknown> | undefined,
   ): void {
     this.$didDeferSSRHydration();
@@ -947,8 +947,8 @@ export class TemplateElement extends HTMLElement {
       if (ds) for (const k of Object.keys(ds)) if (!this.$dw?.has(k)) delete ds[k];
       const ts = this.$templateState;
       if (ts) {
-        for (const k of Object.keys(ts)) {
-          if (!this.$deferredWrites?.has(k) && this.$shouldApplyTemplateStateFromSSR(k)) {
+        for (const k in ts) {
+          if (!this.$deferredWrites?.has(k) && shouldApplyTemplateSSR(this, k)) {
             delete ts[k];
             this.$pr?.delete(k);
           }
@@ -979,7 +979,7 @@ export class TemplateElement extends HTMLElement {
    * Activate deferred SSR using retained boundary-local state after the
    * streaming coordinator has released its boundary record.
    */
-  protected $activateDeferredSSRFromBoundary(
+  protected $adb(
     state?: Record<string, unknown>,
   ): void {
     activateDeferredSSRWithState(this, state, true);
@@ -991,12 +991,12 @@ export class TemplateElement extends HTMLElement {
   }
 
   /** Decide whether a decorated property should be initialized from SSR state. */
-  protected $shouldApplySSRState(_key: string): boolean {
+  protected $sas(_key: string): boolean {
     return true;
   }
 
   /** Sync authored attribute-backed properties after mount. */
-  protected $syncAuthoredAttributes(): void {
+  protected $sa(): void {
   }
 
   /**
@@ -1010,13 +1010,6 @@ export class TemplateElement extends HTMLElement {
 
   protected $notifyHydrated(): void {
     invokeRenderCallback(this, deliverHydration);
-  }
-
-  /** Decide whether hidden template state should be initialized from SSR state. */
-  protected $shouldApplyTemplateStateFromSSR(key: string): boolean {
-    const meta = templateMeta(this);
-    const attr = meta?.tr && templateAttributes(meta)?.[meta.tr.indexOf(key)];
-    return !attr || !this.hasAttribute(attr);
   }
 
   /** Write hidden template state and update bindings that read this root. */
@@ -1055,11 +1048,11 @@ export class TemplateElement extends HTMLElement {
       if (deferredWrites?.has(key)) continue;
       const value = state[key];
       if (observableNames.has(key)) {
-        if (fromParent || this.$shouldApplySSRState(key)) {
+        if (fromParent || this.$sas(key)) {
           (this as Record<string, unknown>)[`_${key}`] = value;
         }
       } else if (usesTemplateState(this, key)) {
-        if (fromParent || this.$shouldApplyTemplateStateFromSSR(key)) {
+        if (fromParent || shouldApplyTemplateSSR(this, key)) {
           writeTemplateState(this, key, value);
           if (fromParent) this.$pr?.delete(key);
           else if (value && typeof value === 'object') {
@@ -1249,10 +1242,10 @@ export class TemplateElement extends HTMLElement {
           if (!pending) continue;
           if (entry[2] === 1) {
             const index = rawIndex++;
-            const end = ownerDocument.createComment(rawMarker(index, true));
+            const e = ownerDocument.createComment(rawMarker(index, true));
             targets[i] = pending.n = ownerDocument.createComment(rawMarker(index));
-            (instance.raws ??= bindingArray(texts.length))[i] = { end };
-            pending.e = end;
+            (instance.raws ??= bindingArray(texts.length))[i] = { e };
+            pending.e = e;
           } else {
             targets[i] = pending.n = ownerDocument.createTextNode('');
           }
@@ -1380,8 +1373,8 @@ export class TemplateElement extends HTMLElement {
             if (!rawRange) continue;
             targets[i] = rawRange[0];
             (instance.raws ??= bindingArray(meta.tx.length))[i] = {
-              end: rawRange[1],
-              value: (!scope || scopeIsKnown(scope)) && pathsAreKnown(this, parts, paths, scope)
+              e: rawRange[1],
+              v: (!scope || scopeIsKnown(scope)) && pathsAreKnown(this, parts, paths, scope)
                 ? resolveParts(this, parts, paths, scope)
                 : undefined,
             };
@@ -1568,7 +1561,7 @@ export class TemplateElement extends HTMLElement {
   ): void {}
 
   /** Whether binding-free client templates can omit wiring for this host. */
-  protected $usesDefaultFinalizer(): boolean {
+  protected $uf(): boolean {
     return this.$finalize === defaultFinalizer;
   }
 
@@ -1780,14 +1773,18 @@ export class TemplateElement extends HTMLElement {
   $insertInstanceBefore(ref: Node | null, container: ParentNode & Node, instance: TemplateInstance): void {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 17)) {
       replaceInstanceContainer(instance, instance.container, container);
-      const previous = activeBootstrapState;
-      activeBootstrapState = this.$ds;
-      try {
-        moveInstanceBefore(ref, container, instance);
-      } finally {
-        activeBootstrapState = previous;
-      }
+      withBootstrap(this.$ds, () => moveInstanceBefore(ref, container, instance));
     }
+  }
+}
+
+function withBootstrap(state: Record<string, unknown> | undefined, fn: () => void): void {
+  const prev = activeBootstrapState;
+  activeBootstrapState = state;
+  try {
+    fn();
+  } finally {
+    activeBootstrapState = prev;
   }
 }
 
@@ -1838,28 +1835,26 @@ function appendStagedChildren(root: Node, stagingRoot: Node, host: TemplateEleme
       while (stagingRoot.firstChild) node.appendChild(stagingRoot.firstChild);
     }
   }
-  const previous = activeBootstrapState;
-  activeBootstrapState = host['$ds'];
-  try {
-    root.appendChild(node);
-  } finally {
-    activeBootstrapState = previous;
-  }
+  withBootstrap(host['$ds'], () => { root.appendChild(node); });
 }
 
 function captureConnectedStyles(nodes: ArrayLike<Node>): void {
-  componentStyleRuntime?.captureBeforeRemove?.(nodes);
+  componentStyleRuntime?.cb?.(nodes);
+}
+
+function withRenderRemoval(start: Node, end: Node | null | undefined, fn: () => void): void {
+  const prev = renderWork?.remove(start, end);
+  try {
+    fn();
+  } finally {
+    renderWork?.restoreRemoval(prev);
+  }
 }
 
 function removeInstanceNodes(nodes: readonly Node[]): void {
   captureConnectedStyles(nodes);
   for (const node of nodes) {
-    const previous = renderWork?.remove(node);
-    try {
-      node.parentNode?.removeChild(node);
-    } finally {
-      renderWork?.restoreRemoval(previous);
-    }
+    withRenderRemoval(node, undefined, () => { node.parentNode?.removeChild(node); });
   }
 }
 
@@ -1910,7 +1905,7 @@ function hydrateAnchor(
 }
 
 function removeListener(listener: TemplateEventListener): void {
-  listener.target.removeEventListener(listener.eventName, listener);
+  listener.t.removeEventListener(listener.e, listener);
 }
 
 function disposeInstanceEffects(
@@ -2004,7 +1999,7 @@ function checkHydrationMismatch(host: TemplateElement): void {
       resolveValue: (path, scope) => host.$resolveValue(path, scope),
       ownerMeta: host['$meta'],
     };
-    const tag = host.tagName.toLowerCase();
+    const tag = host.localName;
     void import('./hydration-mismatch.js').then((m) =>
       m.reportHydrationMismatch(tag, writes, root, ctx),
     );
@@ -2023,7 +2018,7 @@ function installStyles(
   if (!styles) return;
   if (observedStyleRuntime !== styles) {
     observedStyleRuntime = styles;
-    styles.observeLinkGuard?.(handleStyleGuard);
+    styles.og?.(handleStyleGuard);
   }
   void styles.install(
     tag,
@@ -2185,7 +2180,7 @@ function mountTemplate(
       } else if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 4)) && !meta.se) {
         clientRoot = createStagingRoot(host.ownerDocument, meta);
         host['$root'] = freshShadow && !hasInnerBindings(meta) && !meta.re && !meta.f &&
-            host['$usesDefaultFinalizer']()
+            host['$uf']()
           ? STATIC_CLIENT_VIEW
           : host['$wire'](clientRoot, meta);
       } else {
@@ -2200,7 +2195,7 @@ function mountTemplate(
       host['$meta'] = meta;
       host['$hydrated'] = host['$ready'] = true;
       unblockRenderWork(host);
-      host['$syncAuthoredAttributes']();
+      host['$sa']();
       if (isSSR && host['$deferredWrites']) replayDeferredWrites(host);
       if (isSSR && reconnecting) {
         invalidateRawValues(host['$root']);
@@ -2250,7 +2245,7 @@ function restoreConnection(host: TemplateElement): void {
   hydrationStart();
   try {
     host['$ready'] = true;
-    host['$syncAuthoredAttributes']();
+    host['$sa']();
     host['$notifyHydrated']();
     if (host[RENDER_PENDING]) flushRender(host);
   } finally {
@@ -2265,7 +2260,7 @@ function mountClientTemplate(
   stagingRoot: Element | DocumentFragment,
   instance: TemplateInstance,
 ): boolean {
-  const hasLinks = !!componentStyleRuntime?.hasTemplateLinks?.(meta);
+  const hasLinks = !!componentStyleRuntime?.hl?.(meta);
   if (hasLinks) {
     if (instance === STATIC_CLIENT_VIEW) {
       instance = host['$root'] = createTemplateInstance(stagingRoot, meta);
@@ -2292,34 +2287,30 @@ function deferClientTemplate(
   stagingRoot: Element | DocumentFragment,
   instance: TemplateInstance,
 ): boolean {
-  return componentStyleRuntime!.installTemplateLinks!(
+  return componentStyleRuntime!.il!(
     host, meta, host.shadowRoot, stagingRoot, instance.targets,
-    {
-      guarded: () => { queueRenderWork(host, MOUNT_WORK); },
-      settled: () => { finishRenderWork(host, MOUNT_WORK); },
-      run: (append) => {
+    [
+      () => { queueRenderWork(host, MOUNT_WORK); },
+      () => { finishRenderWork(host, MOUNT_WORK); },
+      (append) => {
         const previous = renderWork?.enter(host);
-        const previousBootstrap = activeBootstrapState;
-        activeBootstrapState = host['$ds'];
         try {
-          append();
+          withBootstrap(host['$ds'], append);
         } catch (error) {
           renderWork?.fail(host, error);
           finishRenderWork(host, MOUNT_WORK);
           throw error;
         } finally {
-          activeBootstrapState = previousBootstrap;
           renderWork?.leave(host, previous);
         }
       },
-      failed: (error) => { renderWork?.fail(host, error); },
-      hasAuthorHydrationLifecycle:
-        host['hydratedCallback'] !== TemplateElement.prototype['hydratedCallback'],
-      beforeAppend: () => {
+      (error) => { renderWork?.fail(host, error); },
+      host['hydratedCallback'] !== TemplateElement.prototype['hydratedCallback'],
+      () => {
         if (host['$root'] !== instance || !host['$hydrated']) return;
         host.$updateInstance(instance);
       },
-      afterAppend: () => {
+      () => {
         if (host['$root'] !== instance || !host['$hydrated']) return;
         replaceInstanceContainer(instance, stagingRoot, root);
         instance.container = root;
@@ -2327,7 +2318,7 @@ function deferClientTemplate(
         host['$ready'] = true;
         finishHydration(host);
       },
-    },
+    ],
   );
 }
 
@@ -2590,19 +2581,14 @@ function patchRawText(
   value: string,
   ownerInstance: TemplateInstance,
 ): void {
-  if (state.value === value) return;
-  const end = state.end;
+  if (state.v === value) return;
+  const end = state.e;
   const range = document.createRange();
   range.setStartAfter(start);
   range.setEndBefore(end);
   // Raw state is not compiler output. Enforce Trusted Types before removing DOM.
   const fragment = value !== '' ? range.createContextualFragment(value) : undefined;
-  const previousRemoval = renderWork?.remove(start, end);
-  try {
-    range.deleteContents();
-  } finally {
-    renderWork?.restoreRemoval(previousRemoval);
-  }
+  withRenderRemoval(start, end, () => range.deleteContents());
   const container = start.parentNode;
   const rawNodes = container === ownerInstance.container
     ? (fragment ? childNodesArray(fragment) : EMPTY_ARR)
@@ -2618,7 +2604,7 @@ function patchRawText(
       }
     }
   }
-  state.value = value;
+  state.v = value;
 }
 
 const defaultFinalizer = TemplateElement.prototype['$finalize'];
@@ -2660,7 +2646,7 @@ function nearestHydrationBarrier(
       if (parent['$currentTemplateMetadata']()?.th) continue;
       if (parent['$deferredSSR'] || !parent['$hydrated']) return parent;
     } else {
-      const parentMeta = getTemplate(parent.tagName.toLowerCase());
+      const parentMeta = getTemplate(parent.localName);
       if (parentMeta && !parentMeta.th) return parent;
     }
   }
@@ -2707,6 +2693,12 @@ function drainDeferredDescendants(ancestor: Element, out?: TemplateElement[]): v
   }
 }
 
+function shouldApplyTemplateSSR(host: TemplateElement, key: string): boolean {
+  const meta = templateMeta(host);
+  const attr = meta?.tr && templateAttributes(meta)?.[meta.tr.indexOf(key)];
+  return !attr || !host.hasAttribute(attr);
+}
+
 function releaseAncestorBarrier(host: TemplateElement): void {
   const deferral = ancestorDeferrals.get(host);
   if (!deferral || !host.isConnected) return;
@@ -2715,10 +2707,10 @@ function releaseAncestorBarrier(host: TemplateElement): void {
   if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) && resumeStreamingRoot?.(host)) return;
   const meta = host['$meta'];
   if (meta && host['$shouldDeferSSRHydration'](meta)) {
-    if (hasBoundaryState) host['$didDeferStreamedSSRHydration'](boundaryState);
+    if (hasBoundaryState) host['$dds'](boundaryState);
     else host['$didDeferSSRHydration']();
   } else if (hasBoundaryState) {
-    host['$activateDeferredSSRFromBoundary'](boundaryState);
+    host['$adb'](boundaryState);
   } else {
     host['$activateDeferredSSR']();
   }
@@ -2835,7 +2827,7 @@ function findSSRSlotRef(
 
 function invalidateRawValues(root: TemplateInstance): void {
   walkInstances(root, current => {
-    if (current.raws) for (const raw of current.raws) if (raw) raw.value = undefined;
+    if (current.raws) for (const raw of current.raws) if (raw) raw.v = undefined;
   });
 }
 

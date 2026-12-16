@@ -27,7 +27,7 @@ export function streamingStaticHosts(
       if (installed) return;
       const current = generation;
       return (pending ??= Promise.resolve().then(loadHostRuntime).then(() => {
-        if (current !== generation) fail('Template-host activation was abandoned.');
+        if (current !== generation) fail('abandoned');
         installed = true;
         pending = undefined;
       }));
@@ -37,7 +37,7 @@ export function streamingStaticHosts(
         if (needsStaticHost(templates[tag], tag) && !customElements.get(tag)) return load();
       }
     });
-    streamingHooks.staticHosts = [
+    streamingHooks.h = [
       (tag, onFailure) => {
         if (!needsStaticHost(window.__webui?.templates?.[tag], tag)) return false;
         void load()?.catch(onFailure);

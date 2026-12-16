@@ -1013,6 +1013,9 @@ pub struct HtmlParser {
     /// Set when a transformed component template triggers at least one
     /// `native-control-attribute` warning during `parse_range`.
     component_native_control_warning: bool,
+    /// Byte cursor into the authored HTML of a transformed component so
+    /// repeated condition warnings resolve to their respective source offsets.
+    authored_condition_warning_offset: usize,
 
     /// `src` of every authored `<script type="module">` outside any
     /// `<boundary>`, in document order, from the current top-level parse.
@@ -2093,6 +2096,7 @@ impl HtmlParser {
             warning_line_cursor: diagnostic::LineCursor::new(),
             parsing_transformed_component: false,
             component_native_control_warning: false,
+            authored_condition_warning_offset: 0,
             module_entry_srcs: Vec::new(),
             all_module_entry_srcs: Vec::new(),
             component_asset_roots: HashSet::new(),
@@ -3570,6 +3574,8 @@ impl HtmlParser {
         );
         let previous_component_warning =
             std::mem::replace(&mut self.component_native_control_warning, false);
+        let previous_authored_condition_offset =
+            std::mem::replace(&mut self.authored_condition_warning_offset, 0);
         let previous_named_for_loops = std::mem::take(&mut self.named_for_loops);
         let owner_index = self.loop_owner_indices.len() + 1;
         self.loop_owner_indices
@@ -3607,6 +3613,7 @@ impl HtmlParser {
         self.warning_line_cursor = previous_warning_cursor;
         self.parsing_transformed_component = previous_parsing_transformed;
         self.component_native_control_warning = previous_component_warning;
+        self.authored_condition_warning_offset = previous_authored_condition_offset;
         self.named_for_loops = previous_named_for_loops;
         self.in_progress_fragments.remove(&fragment_key);
         self.current_fragment_id = previous_fragment_id;
@@ -4732,6 +4739,12 @@ impl HtmlParser {
             .condition_parser
             .parse(strip_condition_braces(condition_str))
             .map_err(|_| self.if_condition_invalid_error(element, condition_str))?;
+        self.check_condition_operators(
+            &condition,
+            element,
+            &format!("condition=\"{condition_str}\""),
+            element.start,
+        );
 
         let lazy = element.has_attr("lazy");
         if lazy {
@@ -5837,6 +5850,12 @@ impl HtmlParser {
             if let Some(bool_name) = attr_name.strip_prefix('?') {
                 if is_component {
                     if let Some(condition) = self.parse_boolean_condition(attr_value) {
+                        self.check_condition_operators(
+                            &condition,
+                            element,
+                            attr.raw,
+                            element.start + attr.raw_range.start,
+                        );
                         let frag = Self::maybe_mark_attr_start(
                             WebUIFragment::attribute_boolean(bool_name, condition),
                             &mut first_dynamic_emitted,
@@ -5844,7 +5863,17 @@ impl HtmlParser {
                         self.add_fragment(frag, fragments);
                         result.binding_count += 1;
                     }
-                } else if self.process_boolean_attribute(bool_name, attr_value, fragments)? {
+                } else if let Some(condition) = self.parse_boolean_condition(attr_value) {
+                    self.check_condition_operators(
+                        &condition,
+                        element,
+                        attr.raw,
+                        element.start + attr.raw_range.start,
+                    );
+                    self.add_fragment(
+                        WebUIFragment::attribute_boolean(bool_name, condition),
+                        fragments,
+                    );
                     result.binding_count += 1;
                 }
             } else if let Some(prop_name) = attr_name.strip_prefix(':') {
@@ -6016,9 +6045,16 @@ impl HtmlParser {
         };
         self.check_native_property_conflicts(element, attr, spec)?;
         let parsed_condition = if spec.kind == native_property::NativePropertyKind::Boolean {
-            Some(self.condition_parser.parse(expr_str).map_err(|err| {
+            let cond = self.condition_parser.parse(expr_str).map_err(|err| {
                 self.invalid_native_property_condition_error(element, attr, prop_name, &err)
-            })?)
+            })?;
+            self.check_condition_operators(
+                &cond,
+                element,
+                attr.raw,
+                element.start + attr.raw_range.start,
+            );
+            Some(cond)
         } else {
             None
         };
@@ -6319,6 +6355,138 @@ impl HtmlParser {
         frag
     }
 
+    #[inline]
+    fn check_condition_operators(
+        &mut self,
+        condition: &ConditionExpr,
+        element: &Element<'_>,
+        snippet: &str,
+        offset: usize,
+    ) {
+        if matches!(
+            condition.expr,
+            Some(
+                webui_protocol::condition_expr::Expr::Identifier(_)
+                    | webui_protocol::condition_expr::Expr::Predicate(_)
+            ) | None
+        ) {
+            return;
+        }
+        self.scan_compound_condition_operators(condition, element, snippet, offset);
+    }
+
+    fn scan_compound_condition_operators(
+        &mut self,
+        condition: &ConditionExpr,
+        element: &Element<'_>,
+        snippet: &str,
+        offset: usize,
+    ) {
+        let mut inline: [Option<&ConditionExpr>; 8] = [None; 8];
+        inline[0] = Some(condition);
+        let mut inline_len = 1usize;
+        let mut overflow: Vec<&ConditionExpr> = Vec::new();
+        let mut count = 0usize;
+        let mut last_op: Option<i32> = None;
+        let mut has_mixed = false;
+
+        loop {
+            let next = if let Some(node) = overflow.pop() {
+                Some(node)
+            } else if inline_len > 0 {
+                inline_len -= 1;
+                inline[inline_len].take()
+            } else {
+                None
+            };
+            let Some(expr) = next else { break };
+            match &expr.expr {
+                Some(webui_protocol::condition_expr::Expr::Compound(c)) => {
+                    count += 1;
+                    if let Some(prev) = last_op {
+                        if prev != c.op {
+                            has_mixed = true;
+                        }
+                    } else {
+                        last_op = Some(c.op);
+                    }
+                    for child in [c.right.as_deref(), c.left.as_deref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if inline_len < inline.len() {
+                            inline[inline_len] = Some(child);
+                            inline_len += 1;
+                        } else {
+                            overflow.push(child);
+                        }
+                    }
+                }
+                Some(webui_protocol::condition_expr::Expr::Not(n)) => {
+                    if let Some(inner) = n.condition.as_deref() {
+                        if inline_len < inline.len() {
+                            inline[inline_len] = Some(inner);
+                            inline_len += 1;
+                        } else {
+                            overflow.push(inner);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if has_mixed || count > 5 {
+            self.push_condition_operator_warning(element, snippet, offset, (has_mixed, count));
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_condition_operator_warning(
+        &mut self,
+        element: &Element<'_>,
+        snippet: &str,
+        offset: usize,
+        (has_mixed, op_count): (bool, usize),
+    ) {
+        let (title, help) = if has_mixed {
+            (
+                "condition mixes `&&` and `||` logical operators".to_owned(),
+                "WebUI conditions do not support mixing `&&` and `||` or parentheses for grouping; split into nested `<if>` blocks or precompute a boolean in server state".to_owned(),
+            )
+        } else {
+            (
+                format!("condition has {op_count} logical operators (maximum 5)"),
+                "split complex conditions into nested `<if>` blocks or precompute a boolean in server state".to_owned(),
+            )
+        };
+        let mut diag = Diagnostic::warning(title)
+            .code(codes::UNSUPPORTED_CONDITION_OPERATORS)
+            .element(element.name())
+            .snippet(snippet.to_owned())
+            .help(help);
+        if !self.current_fragment_id.is_empty() {
+            diag = diag.component(self.current_fragment_id.clone());
+        }
+        if self.parsing_transformed_component {
+            if let Some(comp) = self.component_registry.get(&self.current_fragment_id) {
+                if let Some((authored_off, next_cursor)) = find_authored_condition_offset(
+                    &comp.html_content,
+                    element.name(),
+                    snippet,
+                    self.authored_condition_warning_offset,
+                ) {
+                    self.authored_condition_warning_offset = next_cursor;
+                    diag = diag.at_offset(&comp.html_content, authored_off);
+                }
+            }
+        } else {
+            diag = diag.at_offset(element.source(), offset);
+        }
+        self.warnings.push(diag);
+    }
+
     /// Process a boolean attribute (?prefix). Silently drops if value is not a
     /// pure handlebars expression.
     fn parse_boolean_condition(&self, value: Option<&str>) -> Option<ConditionExpr> {
@@ -6333,20 +6501,6 @@ impl HtmlParser {
         }
 
         None
-    }
-
-    fn process_boolean_attribute(
-        &mut self,
-        name: &str,
-        value: Option<&str>,
-        fragments: &mut Vec<WebUIFragment>,
-    ) -> Result<bool> {
-        if let Some(condition) = self.parse_boolean_condition(value) {
-            self.add_fragment(WebUIFragment::attribute_boolean(name, condition), fragments);
-            return Ok(true);
-        }
-        // Invalid boolean attribute — silently drop (no output at all)
-        Ok(false)
     }
 
     /// Process a dynamic attribute (regular name with handlebars in value).
@@ -7529,6 +7683,66 @@ impl HtmlParser {
         result.push_str(&html[pos..]);
         result
     }
+}
+
+#[cold]
+#[inline(never)]
+fn find_authored_condition_offset(
+    html: &str,
+    elem_name: &str,
+    snippet: &str,
+    from_offset: usize,
+) -> Option<(usize, usize)> {
+    let mut stack = Vec::with_capacity(4);
+    stack.push(0..html.len());
+    while let Some(range) = stack.pop() {
+        let mut children = Vec::new();
+        for event in html::Walker::new_range(html, range.start, range.end) {
+            let html::Event::Element(el) = event else {
+                continue;
+            };
+            if el.close_end <= from_offset {
+                continue;
+            }
+            if el.name().eq_ignore_ascii_case(elem_name) {
+                if let Some(found) = match_element_condition_attr(&el, snippet, from_offset) {
+                    return Some(found);
+                }
+            }
+            if el.content_start < el.content_end {
+                children.push(el.content_start..el.content_end);
+            }
+        }
+        // Push children in reverse so document order is preserved on LIFO stack.
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    None
+}
+
+fn match_element_condition_attr(
+    el: &Element<'_>,
+    snippet: &str,
+    from_offset: usize,
+) -> Option<(usize, usize)> {
+    let cond_val = snippet
+        .strip_prefix("condition=\"")
+        .and_then(|s| s.strip_suffix('"'));
+    for attr in el.attrs() {
+        let attr_start = el.start + attr.raw_range.start;
+        if attr_start < from_offset {
+            continue;
+        }
+        let is_if_cond = cond_val.is_some()
+            && attr.name.eq_ignore_ascii_case("condition")
+            && attr.value == cond_val;
+        if attr.raw == snippet || is_if_cond {
+            let diag_off = if is_if_cond { el.start } else { attr_start };
+            return Some((diag_off, el.start + attr.raw_range.end));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -14086,6 +14300,69 @@ mod tests {
                 "outlet should NOT be inside for-loop body: {for_frags:?}"
             );
         }
+    }
+
+    #[test]
+    fn mixed_and_excessive_condition_operators_emit_source_located_warnings() {
+        let mut parser = HtmlParser::with_plugin(Box::new(plugin::webui::WebUIParserPlugin::new()));
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                "site-header",
+                "<header>\n  <if condition=\"a && b || c\"><span>bad</span></if>\n  <button ?disabled=\"{{f0 && f1 && f2 && f3 && f4 && f5 && f6}}\">Go</button>\n</header>",
+                None,
+                false,
+            ))
+            .expect("register component");
+        parser
+            .parse("index.html", "<body><site-header></site-header></body>")
+            .expect("parse succeeds with advisories");
+
+        let warnings = parser.take_warnings();
+        assert_eq!(warnings.len(), 2, "warnings: {warnings:?}");
+        assert_eq!(
+            warnings[0].error_code(),
+            Some(codes::UNSUPPORTED_CONDITION_OPERATORS)
+        );
+        assert_eq!(warnings[0].component_name(), Some("site-header"));
+        assert!(warnings[0].position_line_column().is_some());
+        assert_eq!(
+            warnings[0].snippet_text(),
+            Some("condition=\"a && b || c\"")
+        );
+        assert_eq!(
+            warnings[1].error_code(),
+            Some(codes::UNSUPPORTED_CONDITION_OPERATORS)
+        );
+        assert_eq!(warnings[1].component_name(), Some("site-header"));
+        assert!(warnings[1].position_line_column().is_some());
+
+        // Duplicate conditions and earlier text containing the same snippet must
+        // each resolve to their respective authored element line numbers.
+        let mut dup_parser =
+            HtmlParser::with_plugin(Box::new(plugin::webui::WebUIParserPlugin::new()));
+        dup_parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                "dup-cond",
+                "<section>\n  <p>condition=\"a && b || c\"</p>\n  <if condition=\"a && b || c\"><span>first</span></if>\n  <if condition=\"a && b || c\"><span>second</span></if>\n</section>",
+                None,
+                false,
+            ))
+            .expect("register dup component");
+        dup_parser
+            .parse("index.html", "<body><dup-cond></dup-cond></body>")
+            .expect("parse dup component");
+        let dup_warnings = dup_parser.take_warnings();
+        assert_eq!(dup_warnings.len(), 2, "warnings: {dup_warnings:?}");
+        assert_eq!(
+            dup_warnings[0].position_line_column().map(|(l, _)| l),
+            Some(3)
+        );
+        assert_eq!(
+            dup_warnings[1].position_line_column().map(|(l, _)| l),
+            Some(4)
+        );
     }
 
     #[test]

@@ -171,12 +171,15 @@ test("runtime and compiler imports load only their own native binaries", t => {
       'RUNTIME_FEATURE_FORMS',
       'RUNTIME_FEATURE_RAW_HTML',
       'RUNTIME_FEATURE_STREAMING',
+      'assertClientCapabilities',
       'build',
       'compileProjection',
       'createAdvancedChunks',
       'createManualChunks',
       'createRuntimeDefines',
+      'emitJsSsr',
       'prepareBuild',
+      'verifyRuntimeCapabilities',
     ]);
     assert.deepEqual(Object.keys(chunks).sort(), [
       'RUNTIME_FEATURE_ALL',

@@ -71,9 +71,9 @@ RUN chmod 0755 /usr/local/bin/commerce-entrypoint.sh && \
 USER app
 EXPOSE 3000
 
-# Configure the CSS strategy and port at runtime:
-#   docker run -e CSS_STRATEGY=module -e PORT=3000 ...
-#   docker run ... -- --css module --port 3000
+# Configure the port at runtime:
+#   docker run -e PORT=3000 ...
+#   docker run ... -- --port 3000
 #
 # Cart cookies are signed with HMAC-SHA256. Pass CART_COOKIE_SECRET at runtime:
 #   docker run -e CART_COOKIE_SECRET=<your-secret> ...

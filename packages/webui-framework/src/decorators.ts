@@ -223,11 +223,11 @@ function createReactiveProperty(
       return this[backingKey];
     },
     set(this: ReactiveInstance, newValue: unknown) {
-      const captured = this['$preUpgradeProperties'] as Map<string, unknown> | undefined;
+      const captured = this['$pu'] as Map<string, unknown> | undefined;
       // :defined stays false during an upgrade's constructor and field initializers.
       if (captured?.has(name) && (this as unknown as HTMLElement).matches(':defined')) {
         captured.delete(name);
-        if (captured.size === 0) this['$preUpgradeProperties'] = undefined;
+        if (captured.size === 0) this['$pu'] = undefined;
       }
       const oldValue = this[backingKey];
       if (Object.is(oldValue, newValue)) {
@@ -251,7 +251,7 @@ function createReactiveProperty(
 
       const callback = this[changedKey];
       if (typeof callback === 'function') {
-        const record = this['$recordPropertyChange'];
+        const record = this['$rc'];
         if (typeof record === 'function') {
           (record as (name: string, old: unknown) => void)
             .call(this, name, oldValue);
@@ -362,12 +362,12 @@ function applyAttr(
         (this as ReactiveInstance)[reflectingAttribute] !== attribute
       ) {
         // Initial attribute reactions must not replace pre-upgrade own properties.
-        const captured = this['$preUpgradeProperties'];
-        if (captured) this['$preUpgradeProperties'] = undefined;
+        const captured = this['$pu'];
+        if (captured) this['$pu'] = undefined;
         try {
           this[definition.p] = definition.b ? newVal !== null : newVal;
         } finally {
-          if (captured) this['$preUpgradeProperties'] = captured;
+          if (captured) this['$pu'] = captured;
         }
       }
 

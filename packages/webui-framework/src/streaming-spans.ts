@@ -51,11 +51,9 @@ function registerEnclosingSpans(
       if (t === 1) {
         const id = spanIdOf(current as Element);
         if (id !== NOT_A_SPAN_HOST) {
-          if (scratch.length >= MAX_SPAN_NESTING) return `span nesting exceeds ${MAX_SPAN_NESTING}`;
-          if (id === INVALID_SPAN_ID) return `invalid ${STREAMING_SPAN_HOST_ATTR}`;
-          if (!scratch.length && id !== enclosingSpanInstanceId) {
-            return `enclosing span ${enclosingSpanInstanceId} mismatch (${id})`;
-          }
+          if (scratch.length >= MAX_SPAN_NESTING) return `span depth > ${MAX_SPAN_NESTING}`;
+          if (id === INVALID_SPAN_ID) return `bad ${STREAMING_SPAN_HOST_ATTR}`;
+          if (!scratch.length && id !== enclosingSpanInstanceId) return `span ${enclosingSpanInstanceId} != ${id}`;
           scratch.push([current as Element, id]);
         }
       }
@@ -64,24 +62,24 @@ function registerEnclosingSpans(
         : (current as Element).assignedSlot || current.parentNode;
     }
 
-    if (!scratch.length) return `missing enclosing span ${enclosingSpanInstanceId}`;
-    if (current) return `span ancestor walk exceeds ${MAX_MARKER_SCAN_NODES}`;
+    if (!scratch.length) return `no span ${enclosingSpanInstanceId}`;
+    if (current) return `span walk > ${MAX_MARKER_SCAN_NODES}`;
 
     for (let i = scratch.length - 1; i >= 0; i--) {
       const [host, id] = scratch[i];
       const parentId = scratch[i + 1]?.[1];
       const existing = openSpans.get(id);
       if (existing) {
-        if (existing[0] !== host || existing[2] !== parentId) return `span ${id} ancestry mismatch`;
+        if (existing[0] !== host || existing[2] !== parentId) return `bad span ${id}`;
         continue;
       }
-      if (id !== nextExpectedSpanInstanceId) return `expected span ${nextExpectedSpanInstanceId}, got ${id}`;
+      if (id !== nextExpectedSpanInstanceId) return `span ${id} != ${nextExpectedSpanInstanceId}`;
       const marker = host.previousSibling;
       if (marker?.nodeType !== 8 || (marker as Comment).data !== `${SPAN_START_PREFIX}${id}`) {
-        return `missing start marker for span ${id}`;
+        return `no start ${id}`;
       }
       const parent = openSpans.get(parentId!);
-      if (parentId !== undefined && !parent) return `parent span ${parentId} not open`;
+      if (parentId !== undefined && !parent) return `closed parent ${parentId}`;
       openSpans.set(id, [host, marker as Comment, parentId, 0]);
       if (parent) parent[3]++;
       nextExpectedSpanInstanceId++;
@@ -108,18 +106,18 @@ function prepareSpanCompletion(
 
   let host: Element | undefined;
   for (let hops = 0, node = start.nextSibling; node && node !== end; node = node.nextSibling) {
-    if (hops++ >= MAX_MARKER_SCAN_NODES) return `span ${id} scan exceeds ${MAX_MARKER_SCAN_NODES}`;
+    if (hops++ >= MAX_MARKER_SCAN_NODES) return `span ${id} > ${MAX_MARKER_SCAN_NODES}`;
     if (node.nodeType === 1) {
       const hostId = spanIdOf(node as Element);
-      if (hostId === INVALID_SPAN_ID) return `invalid ${STREAMING_SPAN_HOST_ATTR}`;
+      if (hostId === INVALID_SPAN_ID) return `bad ${STREAMING_SPAN_HOST_ATTR}`;
       if (hostId !== NOT_A_SPAN_HOST) {
-        if (hostId !== id) return `span ${id} host mismatch (${hostId})`;
+        if (hostId !== id) return `span ${id} != ${hostId}`;
         host = node as Element;
         break;
       }
     }
   }
-  if (!host) return `missing host for span ${id}`;
+  if (!host) return `no host ${id}`;
 
   let span = openSpans.get(id);
   if (!span) {
@@ -127,10 +125,10 @@ function prepareSpanCompletion(
     if (typeof res === 'string') return res;
     span = openSpans.get(id)!;
   }
-  if (span[3]) return `span ${id} has open children`;
+  if (span[3]) return `open child ${id}`;
   return span[0] === host && span[1] === start && host.parentNode === start.parentNode
     ? null
-    : `mismatched markers for span ${id}`;
+    : `bad span ${id}`;
 }
 
 /** Release one successfully completed span and its ancestry accounting. */
@@ -159,7 +157,7 @@ function abandonOpenSpans(): void {
  * declarations live inside reusable component templates.
  */
 export function streamingSpans(): void {
-  streamingHooks.spans = [
+  streamingHooks.p = [
     registerEnclosingSpans,
     prepareSpanCompletion,
     completeSpan,
