@@ -46,12 +46,10 @@ Future<void> main() async {
     var shuttingDown = false;
 
     Future<void> initiateShutdown() async {
-      if (shuttingDown) {
-        return;
-      }
+      final force = shuttingDown;
       shuttingDown = true;
       try {
-        await server.close();
+        await server.close(force: force);
       } on Object {
         // Ignore errors if the server socket is already closing.
       }
@@ -60,25 +58,63 @@ Future<void> main() async {
     Future<void> handleRequest(HttpRequest request) async {
       var responseCommitted = false;
       try {
-        if (request.uri.path == '/stream') {
+        if (request.method != 'GET' && request.method != 'HEAD') {
           request.response
-            ..bufferOutput = false
-            ..headers.contentType = ContentType.html;
+            ..statusCode = HttpStatus.methodNotAllowed
+            ..headers.set(HttpHeaders.allowHeader, 'GET, HEAD')
+            ..headers.contentType = ContentType.text
+            ..write('Method Not Allowed');
           responseCommitted = true;
-          await request.response.addStream(
-            renderer.streamBytes(
-              RenderState.fromMap(<String, Object?>{
-                'title': 'Streaming',
-                'heading': 'Live Feed',
-                'userKey': 'u-42',
-                'rankKey': 1,
-              }),
-              options: const RenderOptions(requestPath: '/stream'),
-              onBoundary: (boundary) async => RenderState.fromMap(
-                <String, Object?>{'label': 'Resolved ${boundary.name}'},
-              ),
-            ),
+          return;
+        }
+
+        if (request.uri.path == '/stream') {
+          final chunks = renderer.streamBytes(
+            RenderState.fromMap(<String, Object?>{
+              'title': 'Streaming',
+              'message': 'Streamed progressively through Rust FFI',
+              'heading': 'Live Feed',
+              'userKey': 'u-42',
+              'rankKey': 1,
+            }),
+            options: const RenderOptions(requestPath: '/stream'),
+            onBoundary: (boundary) async {
+              await Future<void>.delayed(const Duration(milliseconds: 25));
+              return RenderState.fromMap(<String, Object?>{
+                'label': 'Resolved ${boundary.name}',
+              });
+            },
           );
+          await for (final chunk in chunks) {
+            if (!responseCommitted) {
+              request.response
+                ..statusCode = HttpStatus.ok
+                ..bufferOutput = false
+                ..headers.contentType = ContentType.html;
+              responseCommitted = true;
+              if (request.method == 'HEAD') {
+                break;
+              }
+            }
+            request.response.add(chunk);
+            await request.response.flush();
+          }
+          if (!responseCommitted) {
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..headers.contentType = ContentType.html
+              ..contentLength = 0;
+            responseCommitted = true;
+          }
+          return;
+        }
+
+        if (request.uri.path != '/' && request.uri.path != '/about') {
+          request.response
+            ..statusCode = HttpStatus.notFound
+            ..headers.contentType = ContentType.text
+            ..write('Not Found');
+          responseCommitted = true;
           return;
         }
 
@@ -96,15 +132,26 @@ Future<void> main() async {
           ..contentLength = htmlBytes.length;
         responseCommitted = true;
         request.response.add(htmlBytes);
-      } catch (error) {
-        stderr.writeln(error);
+      } catch (error, stackTrace) {
+        try {
+          stderr.writeln(error);
+        } on Object {
+          // Ignore broken stderr pipe.
+        }
         if (!responseCommitted) {
           try {
             request.response
               ..statusCode = HttpStatus.internalServerError
+              ..headers.contentType = ContentType.text
               ..write('Internal Server Error');
           } on Object {
             // Headers were already committed or the client disconnected.
+          }
+        } else {
+          try {
+            request.response.addError(error, stackTrace);
+          } on Object {
+            // Response sink was already faulted or closed.
           }
         }
       } finally {
@@ -116,11 +163,15 @@ Future<void> main() async {
       }
     }
 
-    server.listen((request) {
-      late final Future<void> task;
-      task = handleRequest(request).whenComplete(() => inFlight.remove(task));
-      inFlight.add(task);
-    }, onDone: serverDone.complete);
+    server.listen(
+      (request) {
+        late final Future<void> task;
+        task = handleRequest(request).whenComplete(() => inFlight.remove(task));
+        inFlight.add(task);
+      },
+      onError: (Object _) {},
+      onDone: serverDone.complete,
+    );
 
     signalSubscriptions.add(
       ProcessSignal.sigint.watch().listen((_) {

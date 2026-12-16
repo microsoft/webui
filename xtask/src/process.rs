@@ -48,39 +48,14 @@ impl<'a> ReservedPort<'a> {
 /// wrapper processes and their descendants are cleaned up on drop.
 pub struct ManagedChild {
     inner: Child,
-    #[cfg(unix)]
-    leader_reaped: bool,
-    #[cfg(unix)]
-    group_finished: bool,
-    #[cfg(unix)]
-    sigkill_sent_at: Option<Instant>,
     #[cfg(windows)]
     _job: sys::JobHandle,
+    #[cfg(windows)]
     pending_exit: Option<std::process::ExitStatus>,
 }
 
 impl ManagedChild {
-    #[cfg(unix)]
-    fn refresh_group_finished(&mut self) -> bool {
-        if !self.group_finished {
-            let timed_out_after_sigkill = self
-                .sigkill_sent_at
-                .is_some_and(|sent| sent.elapsed() >= Duration::from_secs(2));
-            if timed_out_after_sigkill || !sys::is_process_group_alive(&self.inner) {
-                self.group_finished = true;
-            }
-        }
-        self.group_finished
-    }
-
-    #[cfg(unix)]
-    fn should_skip_signal(&mut self) -> bool {
-        self.group_finished
-            || self.sigkill_sent_at.is_some()
-            || (self.leader_reaped && self.refresh_group_finished())
-    }
-
-    /// Check if the child (and its managed process group / job) has exited without blocking.
+    /// Check if the child has exited without blocking.
     pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         #[cfg(windows)]
         if self.pending_exit.is_some() {
@@ -90,25 +65,7 @@ impl ManagedChild {
             return Ok(self.pending_exit.take());
         }
 
-        #[cfg(unix)]
-        if self.pending_exit.is_some() {
-            if !self.refresh_group_finished() {
-                return Ok(None);
-            }
-            return Ok(self.pending_exit.take());
-        }
-
         let status = self.inner.try_wait()?;
-
-        #[cfg(unix)]
-        if let Some(status) = status {
-            self.leader_reaped = true;
-            if !self.refresh_group_finished() {
-                self.pending_exit = Some(status);
-                return Ok(None);
-            }
-            return Ok(Some(status));
-        }
 
         #[cfg(windows)]
         if let Some(status) = status {
@@ -122,7 +79,7 @@ impl ManagedChild {
         Ok(status)
     }
 
-    /// Block until the child (and its managed process group / job) exits and return its status.
+    /// Block until the child exits and return its status.
     pub fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         #[cfg(windows)]
         loop {
@@ -132,24 +89,11 @@ impl ManagedChild {
             thread::sleep(Duration::from_millis(50));
         }
 
-        #[cfg(unix)]
-        {
-            let status = match self.pending_exit.take() {
-                Some(status) => status,
-                None => {
-                    let status = self.inner.wait()?;
-                    self.leader_reaped = true;
-                    status
-                }
-            };
-            while !self.refresh_group_finished() {
-                thread::sleep(Duration::from_millis(50));
-            }
-            Ok(status)
-        }
+        #[cfg(not(windows))]
+        self.inner.wait()
     }
 
-    /// Force-kill the child process (and its process tree / group).
+    /// Force-kill the child process.
     pub fn kill(&mut self) -> std::io::Result<()> {
         #[cfg(windows)]
         {
@@ -168,49 +112,8 @@ impl ManagedChild {
             }
         }
 
-        #[cfg(unix)]
-        {
-            if self.should_skip_signal() {
-                return Ok(());
-            }
-            sys::kill_process_group(&self.inner, self.leader_reaped);
-            self.sigkill_sent_at = Some(Instant::now());
-            if self.leader_reaped {
-                let _ = self.refresh_group_finished();
-                return Ok(());
-            }
-            match self.inner.kill() {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
-                    self.leader_reaped = true;
-                    let _ = self.refresh_group_finished();
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            }
-        }
-    }
-
-    /// Send a graceful stop signal (`SIGTERM` on Unix, `CTRL_BREAK_EVENT` on Windows).
-    fn send_graceful_stop(&mut self) {
-        #[cfg(unix)]
-        {
-            if self.should_skip_signal() {
-                return;
-            }
-            sys::send_graceful_stop(&self.inner, self.leader_reaped);
-        }
-        #[cfg(windows)]
-        sys::send_graceful_stop(&self.inner);
-    }
-
-    /// Send `SIGINT` to the child's process group on Unix (simulating Ctrl+C).
-    #[cfg(unix)]
-    pub(crate) fn send_sigint(&mut self) {
-        if self.should_skip_signal() {
-            return;
-        }
-        sys::send_sigint(&self.inner, self.leader_reaped);
+        #[cfg(not(windows))]
+        self.inner.kill()
     }
 }
 
@@ -229,46 +132,11 @@ fn spawn_managed(command: &mut Command) -> Result<ManagedChild, std::io::Error> 
 
     Ok(ManagedChild {
         inner: child,
-        #[cfg(unix)]
-        leader_reaped: false,
-        #[cfg(unix)]
-        group_finished: false,
-        #[cfg(unix)]
-        sigkill_sent_at: None,
         #[cfg(windows)]
         _job,
+        #[cfg(windows)]
         pending_exit: None,
     })
-}
-
-/// Spawn a command in its own process group (and Windows Job Object) with
-/// null `stdin` and piped `stdout` / `stderr`.
-pub(crate) fn spawn_managed_piped(
-    command: &mut Command,
-) -> Result<
-    (
-        ManagedChild,
-        std::process::ChildStdout,
-        std::process::ChildStderr,
-    ),
-    String,
-> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut managed = spawn_managed(command).map_err(|error| error.to_string())?;
-    let stdout = managed
-        .inner
-        .stdout
-        .take()
-        .ok_or("missing piped stdout on managed child")?;
-    let stderr = managed
-        .inner
-        .stderr
-        .take()
-        .ok_or("missing piped stderr on managed child")?;
-    Ok((managed, stdout, stderr))
 }
 
 /// Shared flag to suppress output during shutdown.
@@ -420,7 +288,7 @@ fn is_local_port_available(port: u16) -> bool {
 // Graceful shutdown
 // ---------------------------------------------------------------------------
 pub fn terminate_gracefully(managed: &mut ManagedChild) {
-    managed.send_graceful_stop();
+    sys::send_graceful_stop(&managed.inner);
 
     let deadline = Instant::now() + GRACEFUL_TIMEOUT;
     while Instant::now() < deadline {
@@ -504,7 +372,7 @@ pub fn wait_for_group(children: &mut [(&str, ManagedChild)]) -> ExitCode {
 /// Signal all children gracefully, then force-kill any that don't exit in time.
 fn shutdown_group(children: &mut [(&str, ManagedChild)]) {
     for (_, child) in children.iter_mut() {
-        child.send_graceful_stop();
+        sys::send_graceful_stop(&child.inner);
     }
 
     let deadline = Instant::now() + GRACEFUL_TIMEOUT;
@@ -552,136 +420,17 @@ mod sys {
         }
     }
 
-    /// Check whether any non-zombie process remains in the child's process group.
-    pub fn is_process_group_alive(child: &Child) -> bool {
-        let Ok(pid) = libc::pid_t::try_from(child.id()) else {
-            return false;
-        };
-        if pid <= 1 || !kill_zero_process_group(pid) {
-            return false;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            has_live_non_zombie_member(pid)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            true
-        }
-    }
-
-    #[allow(unsafe_code)]
-    fn kill_zero_process_group(pid: libc::pid_t) -> bool {
-        // SAFETY: `libc::kill(-pid, 0)` performs an existence check on process
-        // group `pid` without delivering a signal.
-        let rc = unsafe { libc::kill(-pid, 0) };
-        if rc == 0 {
-            return true;
-        }
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
-
-    #[cfg(any(target_os = "linux", test))]
-    pub(super) fn parse_proc_stat_state_and_pgrp(stat: &str) -> Option<(&str, libc::pid_t)> {
-        let close = stat.rfind(')')?;
-        let mut fields = stat.get(close + 1..)?.split_whitespace();
-        let state = fields.next()?;
-        let _ppid = fields.next()?;
-        let pgrp = fields.next()?.parse::<libc::pid_t>().ok()?;
-        Some((state, pgrp))
-    }
-
-    #[cfg(target_os = "linux")]
-    enum ProcGroupScan {
-        HasLive,
-        OnlyZombies(Vec<u32>),
-        Empty,
-        Unreadable,
-    }
-
-    #[cfg(target_os = "linux")]
-    fn inspect_proc_entry(
-        entry: &std::fs::DirEntry,
-        target_pgrp: libc::pid_t,
-    ) -> Option<(u32, bool)> {
-        let entry_pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
-        let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
-        let (state, pgrp) = parse_proc_stat_state_and_pgrp(&stat)?;
-        if pgrp != target_pgrp {
-            return None;
-        }
-        let is_live = !matches!(state, "Z" | "X" | "x");
-        Some((entry_pid, is_live))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn scan_proc_group(target_pgrp: libc::pid_t) -> ProcGroupScan {
-        let Ok(entries) = std::fs::read_dir("/proc") else {
-            return ProcGroupScan::Unreadable;
-        };
-        let mut zombies = Vec::new();
-        for entry in entries.flatten() {
-            if let Some((entry_pid, is_live)) = inspect_proc_entry(&entry, target_pgrp) {
-                if is_live {
-                    return ProcGroupScan::HasLive;
-                }
-                zombies.push(entry_pid);
-            }
-        }
-        if zombies.is_empty() {
-            ProcGroupScan::Empty
-        } else {
-            zombies.sort_unstable();
-            ProcGroupScan::OnlyZombies(zombies)
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn has_live_non_zombie_member(pid: libc::pid_t) -> bool {
-        match scan_proc_group(pid) {
-            ProcGroupScan::HasLive => true,
-            ProcGroupScan::OnlyZombies(first_zombies) => match scan_proc_group(pid) {
-                ProcGroupScan::HasLive => true,
-                ProcGroupScan::OnlyZombies(second_zombies) => !second_zombies
-                    .iter()
-                    .all(|z| first_zombies.binary_search(z).is_ok()),
-                ProcGroupScan::Empty | ProcGroupScan::Unreadable => kill_zero_process_group(pid),
-            },
-            ProcGroupScan::Empty | ProcGroupScan::Unreadable => kill_zero_process_group(pid),
-        }
-    }
-
     /// Send SIGTERM to the child's process group, falling back to the child PID
-    /// directly only when the leader has not yet been reaped.
-    pub fn send_graceful_stop(child: &Child, leader_reaped: bool) {
-        send_signal(child, libc::SIGTERM, leader_reaped);
-    }
-
-    /// Send SIGINT to the child's process group, falling back to the child PID
-    /// only when the leader has not yet been reaped.
-    pub fn send_sigint(child: &Child, leader_reaped: bool) {
-        send_signal(child, libc::SIGINT, leader_reaped);
-    }
-
-    /// Force-kill the child's entire process group with SIGKILL.
-    pub fn kill_process_group(child: &Child, leader_reaped: bool) {
-        send_signal(child, libc::SIGKILL, leader_reaped);
-    }
-
+    /// directly if the group signal fails.
     #[allow(unsafe_code)]
-    fn send_signal(child: &Child, signal: libc::c_int, leader_reaped: bool) {
-        let Ok(pid) = libc::pid_t::try_from(child.id()) else {
-            return;
-        };
-        if pid <= 1 {
-            return;
-        }
-        // SAFETY: `libc::kill` with a positive pid > 1 and standard signal
-        // number is safe; we only inspect the return value. Once the group
-        // leader has been reaped, never target single-PID `pid` directly.
+    pub fn send_graceful_stop(child: &Child) {
+        #[allow(clippy::cast_possible_wrap)]
+        let pid = child.id() as i32;
+        // SAFETY: `libc::kill` with a valid pid is safe; we only inspect the
+        // return value.
         unsafe {
-            if libc::kill(-pid, signal) != 0 && !leader_reaped {
-                libc::kill(pid, signal);
+            if libc::kill(-pid, libc::SIGTERM) != 0 {
+                libc::kill(pid, libc::SIGTERM);
             }
         }
     }
@@ -959,131 +708,8 @@ mod tests {
                 .unwrap_err();
 
         assert!(error.contains("demo-app"));
-        assert!(
-            error.contains(&format!("server={port}")),
-            "unexpected error: {error}"
-        );
+        assert!(error.contains(&format!("server={port}")));
         drop(listener);
-    }
-
-    #[cfg(unix)]
-    fn assert_pipe_reaches_eof<R: std::io::Read + Send + 'static>(mut pipe: R) {
-        let (eof_tx, eof_rx) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let result = pipe.read_to_end(&mut buf);
-            let _ = eof_tx.send(result.map(|_| buf.len()));
-        });
-        let read_len = eof_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("inherited pipe did not reach EOF after group kill")
-            .unwrap();
-        assert_eq!(read_len, 0);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_unix_managed_child_kills_descendant_group_and_noops_after_reap() {
-        use std::io::{BufRead, BufReader};
-
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", "sleep 30 & echo ready; wait"]);
-        let (mut managed, stdout, stderr) = spawn_managed_piped(&mut command).unwrap();
-
-        let mut line = String::new();
-        BufReader::new(stdout).read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "ready");
-
-        managed.kill().unwrap();
-        let _ = managed.wait().unwrap();
-        assert!(managed.leader_reaped);
-        assert!(managed.group_finished);
-
-        // Inherited stderr reaching EOF proves the descendant terminated (independent of zombie reaping).
-        assert_pipe_reaches_eof(stderr);
-
-        // Post-completion signal helpers must short-circuit without signalling a recycled PID.
-        managed.kill().unwrap();
-        managed.send_sigint();
-        terminate_gracefully(&mut managed);
-        assert!(managed.try_wait().unwrap().is_some());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_unix_try_wait_tracks_surviving_group_after_wrapper_exits() {
-        use std::io::{BufRead, BufReader};
-
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", "sleep 30 & echo ready; exit 0"]);
-        let (mut managed, stdout, stderr) = spawn_managed_piped(&mut command).unwrap();
-
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "ready");
-        drop(reader);
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !managed.leader_reaped && Instant::now() < deadline {
-            assert!(
-                managed.try_wait().unwrap().is_none(),
-                "try_wait must remain pending while descendant in process group is alive"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(
-            managed.leader_reaped,
-            "wrapper process should have exited and been reaped"
-        );
-        assert!(!managed.group_finished);
-        assert!(managed.try_wait().unwrap().is_none());
-
-        // Killing after the wrapper exited must still terminate the surviving process group.
-        managed.kill().unwrap();
-        let status = managed.wait().unwrap();
-        assert!(status.success());
-        assert!(managed.group_finished);
-        assert_pipe_reaches_eof(stderr);
-        assert!(managed.try_wait().unwrap().is_some());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_unix_wait_completes_naturally_after_wrapper_exits_first() {
-        use std::io::{BufRead, BufReader};
-
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", "sleep 0.25 & echo ready; exit 0"]);
-        let (mut managed, stdout, stderr) = spawn_managed_piped(&mut command).unwrap();
-
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "ready");
-        drop(reader);
-
-        assert!(managed.try_wait().unwrap().is_none());
-
-        // `wait()` without `kill()` must wait for the descendant to exit naturally and then finish cleanly.
-        let status = managed.wait().unwrap();
-        assert!(status.success());
-        assert!(managed.leader_reaped);
-        assert!(managed.group_finished);
-        assert_pipe_reaches_eof(stderr);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_parse_proc_stat_handles_comm_with_spaces_and_parentheses() {
-        assert_eq!(
-            sys::parse_proc_stat_state_and_pgrp("4242 (weird (comm) Z) S 1 9001 9001 0 -1"),
-            Some(("S", 9001))
-        );
-        assert_eq!(
-            sys::parse_proc_stat_state_and_pgrp("4242 (sleep) Z 1 9001 9001 0 -1"),
-            Some(("Z", 9001))
-        );
     }
 
     #[cfg(windows)]

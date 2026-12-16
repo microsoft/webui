@@ -4,7 +4,6 @@
 use crate::native_sdk_test_support::{
     build_native_test_artifacts, checked, stage_and_verify_standalone_sdk, BuiltNativeTestArtifacts,
 };
-use crate::process::{spawn_managed_piped, ManagedChild};
 use crate::util::build_command;
 #[cfg(any(not(windows), test))]
 use std::ffi::OsStr;
@@ -13,7 +12,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdout, Command};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -179,47 +178,135 @@ fn check_package_tests(
             .env("WEBUI_DART_TEST_PROTOCOL", protocol),
         "run dart test suite",
     )?;
-    check_example_execution(&dart_pkg, cli)
+    check_example_execution(&dart_pkg, &root.join("example-out"), cli)
 }
 
-struct ManagedServerGuard(ManagedChild);
+struct ExampleServerGuard {
+    child: Child,
+    reaped: bool,
+}
 
-impl Drop for ManagedServerGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+impl ExampleServerGuard {
+    fn new(child: Child) -> Self {
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.reaped = true;
+        }
+        Ok(status)
+    }
+
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    fn send_sigint(&self) {
+        if self.reaped {
+            return;
+        }
+        let Ok(pid) = libc::pid_t::try_from(self.child.id()) else {
+            return;
+        };
+        if pid <= 1 {
+            return;
+        }
+        // SAFETY: `self.child` is a direct single-process compiled binary that
+        // has not yet been reaped (`!self.reaped`), so `pid` cannot have been
+        // recycled by the kernel.
+        unsafe {
+            libc::kill(pid, libc::SIGINT);
+        }
+    }
+
+    fn kill_and_wait(&mut self) {
+        if self.reaped {
+            return;
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.reaped = true;
     }
 }
 
-fn check_example_execution(dart_pkg: &Path, cli: &Path) -> Result<(), String> {
+impl Drop for ExampleServerGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+fn check_example_execution(dart_pkg: &Path, example_out: &Path, cli: &Path) -> Result<(), String> {
     checked(
         Command::new(cli)
             .args(["build", "example/src", "--plugin", "webui", "--out", "dist"])
             .current_dir(dart_pkg),
         "compile Dart example/src templates",
     )?;
-    let (mut guard, port, stderr_handle) = spawn_example_server(dart_pkg)?;
-    verify_example_routes(port)?;
+    let example_out_str = example_out
+        .to_str()
+        .ok_or("Example CLI output path must be valid UTF-8")?;
+    checked(
+        build_command(
+            "dart",
+            &[
+                "build",
+                "cli",
+                "-t",
+                "example/main.dart",
+                "-o",
+                example_out_str,
+            ],
+        )
+        .current_dir(dart_pkg),
+        "compile Dart example/main.dart CLI binary",
+    )?;
+    let binary_name = if cfg!(windows) { "main.exe" } else { "main" };
+    let compiled_example = example_out.join("bundle/bin").join(binary_name);
+
+    let (mut guard, port, stderr_handle) = spawn_example_server(dart_pkg, &compiled_example)?;
+    if let Err(error) = verify_example_routes(port) {
+        drop(guard);
+        let err_out = stderr_handle.join().unwrap_or_default();
+        return if err_out.trim().is_empty() {
+            Err(error)
+        } else {
+            Err(format!("{error}\nexample server stderr:\n{err_out}"))
+        };
+    }
     shutdown_example_server(&mut guard, stderr_handle)
 }
 
 fn spawn_example_server(
     dart_pkg: &Path,
-) -> Result<(ManagedServerGuard, u16, JoinHandle<String>), String> {
-    let mut command = build_command("dart", &["run", "example/main.dart"]);
-    command
+    compiled_example: &Path,
+) -> Result<(ExampleServerGuard, u16, JoinHandle<String>), String> {
+    let mut child = Command::new(compiled_example)
         .current_dir(dart_pkg)
         .env_remove("WEBUI_PROTOCOL")
-        .env("PORT", "0");
-    let (managed, stdout, stderr) = spawn_managed_piped(&mut command)
-        .map_err(|error| format!("cannot spawn dart example/main.dart: {error}"))?;
-    let guard = ManagedServerGuard(managed);
+        .env("PORT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("cannot spawn compiled dart example/main.dart: {error}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("missing piped stdout on compiled dart example")?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or("missing piped stderr on compiled dart example")?;
+    let guard = ExampleServerGuard::new(child);
 
     let port_rx = spawn_listening_port_reader(stdout);
     let stderr_handle = std::thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = BufReader::new(stderr).read_to_string(&mut buf);
-        buf
+        let mut buf = Vec::new();
+        let _ = BufReader::new(stderr).read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
     });
 
     match port_rx.recv_timeout(Duration::from_secs(30)) {
@@ -290,8 +377,9 @@ fn spawn_listening_port_reader(stdout: ChildStdout) -> mpsc::Receiver<Result<u16
 }
 
 fn verify_example_routes(port: u16) -> Result<(), String> {
-    for (path, expected_fragments) in [
+    for (method, path, expected_fragments) in [
         (
+            "GET",
             "/",
             &[
                 "HTTP/1.1 200",
@@ -301,43 +389,199 @@ fn verify_example_routes(port: u16) -> Result<(), String> {
                 "WebUI Card",
             ][..],
         ),
-        ("/about", &["HTTP/1.1 200", "about-route"][..]),
+        ("GET", "/about", &["HTTP/1.1 200", "about-route"][..]),
+        ("HEAD", "/stream", &["HTTP/1.1 200", "text/html"][..]),
+        ("GET", "/missing", &["HTTP/1.1 404", "Not Found"][..]),
         (
-            "/stream",
-            &[
-                "HTTP/1.1 200",
-                "Live Feed",
-                "Resolved feed",
-                "Resolved user-card",
-                "Resolved rank-slot",
-                "stream-tail",
-            ][..],
+            "POST",
+            "/",
+            &["HTTP/1.1 405", "allow: GET, HEAD", "Method Not Allowed"][..],
         ),
     ] {
-        let response = http_get_loopback(port, path)?;
+        let raw = http_request_loopback(port, method, path)?;
+        let response = String::from_utf8_lossy(&raw);
         for expected in expected_fragments {
             if !response.contains(expected) {
                 return Err(format!(
-                    "dart example/main.dart response for {path} missing `{expected}`:\n{response}"
+                    "dart example/main.dart response for {method} {path} missing `{expected}`:\n{response}"
                 ));
             }
+        }
+    }
+
+    verify_example_stream_route(port)
+}
+
+fn verify_example_stream_route(port: u16) -> Result<(), String> {
+    let mut stream = connect_example_loopback(port)?;
+    let request =
+        format!("GET /stream HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| format!("failed sending GET /stream: {error}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let raw_headers = read_http_headers(&mut reader)?;
+    if !raw_headers.starts_with("HTTP/1.1 200") {
+        return Err(format!(
+            "expected HTTP/1.1 200 for /stream, got:\n{raw_headers}"
+        ));
+    }
+    if !raw_headers
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        return Err(format!(
+            "expected chunked transfer-encoding on /stream, got headers:\n{raw_headers}"
+        ));
+    }
+
+    // Read chunk 0 off the live socket while async `<boundary>` callbacks are pending.
+    let first_chunk_bytes =
+        read_next_http_chunk(&mut reader)?.ok_or("GET /stream returned 0 HTTP chunks")?;
+    let first_chunk = String::from_utf8_lossy(&first_chunk_bytes);
+    for shell_expected in [
+        "<title>Streaming</title>",
+        "Streamed progressively through Rust FFI",
+        "Live Feed",
+    ] {
+        if !first_chunk.contains(shell_expected) {
+            return Err(format!(
+                "initial flushed chunk for /stream missing `{shell_expected}`:\n{first_chunk}"
+            ));
+        }
+    }
+    for deferred_fragment in [
+        "Resolved feed",
+        "Resolved user-card",
+        "Resolved rank-slot",
+        "stream-tail",
+    ] {
+        if first_chunk.contains(deferred_fragment) {
+            return Err(format!(
+                "initial chunk for /stream unexpectedly buffered `{deferred_fragment}` before boundary flush:\n{first_chunk}"
+            ));
+        }
+    }
+
+    let mut all_chunks = vec![first_chunk_bytes];
+    while let Some(chunk) = read_next_http_chunk(&mut reader)? {
+        all_chunks.push(chunk);
+    }
+    if all_chunks.len() < 2 {
+        return Err(format!(
+            "expected progressive multi-chunk response on /stream, got {} chunk(s)",
+            all_chunks.len()
+        ));
+    }
+    let assembled_bytes = all_chunks.concat();
+    let assembled = String::from_utf8(assembled_bytes)
+        .map_err(|error| format!("invalid UTF-8 in assembled /stream response: {error}"))?;
+    for expected in [
+        "Resolved feed",
+        "Resolved user-card",
+        "Resolved rank-slot",
+        "stream-tail",
+    ] {
+        if !assembled.contains(expected) {
+            return Err(format!(
+                "assembled /stream body missing `{expected}`:\n{assembled}"
+            ));
         }
     }
     Ok(())
 }
 
+fn read_http_headers<R: BufRead>(reader: &mut R) -> Result<String, String> {
+    let mut headers = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|error| format!("failed reading HTTP headers: {error}"))?;
+        if read == 0 {
+            return Err("unexpected EOF before end of HTTP headers".into());
+        }
+        if line == b"\r\n" {
+            break;
+        }
+        headers.extend_from_slice(&line);
+    }
+    Ok(String::from_utf8_lossy(&headers).into_owned())
+}
+
+fn read_next_http_chunk<R: BufRead>(reader: &mut R) -> Result<Option<Vec<u8>>, String> {
+    let mut size_buf = Vec::new();
+    let read = reader
+        .read_until(b'\n', &mut size_buf)
+        .map_err(|error| format!("failed reading HTTP chunk size line: {error}"))?;
+    if read == 0 {
+        return Err("truncated HTTP chunk stream before 0-length terminator".into());
+    }
+    let Some(size_line_bytes) = size_buf.strip_suffix(b"\r\n") else {
+        return Err("HTTP chunk size line missing CRLF terminator".into());
+    };
+    let size_line = std::str::from_utf8(size_line_bytes)
+        .map_err(|error| format!("non-ASCII HTTP chunk size line: {error}"))?;
+    let size_hex = size_line.split(';').next().unwrap_or("").trim();
+    if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid HTTP chunk size `{size_hex}`"));
+    }
+    let size = usize::from_str_radix(size_hex, 16)
+        .map_err(|error| format!("invalid HTTP chunk size `{size_hex}`: {error}"))?;
+    if size == 0 {
+        loop {
+            let mut trailer = Vec::new();
+            let n = reader
+                .read_until(b'\n', &mut trailer)
+                .map_err(|error| format!("failed reading HTTP chunk trailer: {error}"))?;
+            if n == 0 {
+                return Err("missing final CRLF after 0-length HTTP chunk".into());
+            }
+            if trailer == b"\r\n" {
+                return Ok(None);
+            }
+            if !trailer.ends_with(b"\r\n") {
+                return Err("malformed HTTP chunk trailer missing CRLF".into());
+            }
+        }
+    }
+
+    let mut payload = vec![0u8; size];
+    reader
+        .read_exact(&mut payload)
+        .map_err(|error| format!("truncated {size}-byte HTTP chunk payload: {error}"))?;
+    let mut crlf = [0u8; 2];
+    reader
+        .read_exact(&mut crlf)
+        .map_err(|error| format!("missing CRLF terminator after HTTP chunk payload: {error}"))?;
+    if &crlf != b"\r\n" {
+        return Err("missing CRLF terminator after HTTP chunk payload".into());
+    }
+    Ok(Some(payload))
+}
+
+#[cfg(test)]
+fn parse_http_chunked_frames(mut body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let mut chunks = Vec::new();
+    while let Some(chunk) = read_next_http_chunk(&mut body)? {
+        chunks.push(chunk);
+    }
+    Ok(chunks)
+}
+
 fn shutdown_example_server(
-    guard: &mut ManagedServerGuard,
+    guard: &mut ExampleServerGuard,
     stderr_handle: JoinHandle<String>,
 ) -> Result<(), String> {
     #[cfg(unix)]
     {
-        guard.0.send_sigint();
+        guard.send_sigint();
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut exit_status = None;
         while Instant::now() < deadline {
             if let Some(status) = guard
-                .0
                 .try_wait()
                 .map_err(|error| format!("failed polling dart example/main.dart exit: {error}"))?
             {
@@ -348,8 +592,7 @@ fn shutdown_example_server(
         }
 
         let Some(status) = exit_status else {
-            let _ = guard.0.kill();
-            let _ = guard.0.wait();
+            guard.kill_and_wait();
             let err_out = stderr_handle.join().unwrap_or_default();
             return Err(format!(
                 "dart example/main.dart did not exit within 10s after SIGINT:\n{err_out}"
@@ -365,16 +608,24 @@ fn shutdown_example_server(
 
     #[cfg(windows)]
     {
-        let _ = guard.0.kill();
-        let _ = guard.0.wait();
+        if let Some(status) = guard
+            .try_wait()
+            .map_err(|error| format!("failed polling dart example/main.dart exit: {error}"))?
+        {
+            let err_out = stderr_handle.join().unwrap_or_default();
+            return Err(format!(
+                "dart example/main.dart exited unexpectedly ({status}) before shutdown:\n{err_out}"
+            ));
+        }
+        guard.kill_and_wait();
         let _ = stderr_handle.join();
     }
 
     Ok(())
 }
 
-fn http_get_loopback(port: u16, path: &str) -> Result<String, String> {
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).map_err(|error| {
+fn connect_example_loopback(port: u16) -> Result<TcpStream, String> {
+    let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).map_err(|error| {
         format!("cannot connect to dart example server on 127.0.0.1:{port}: {error}")
     })?;
     stream
@@ -383,16 +634,22 @@ fn http_get_loopback(port: u16, path: &str) -> Result<String, String> {
     stream
         .set_write_timeout(Some(Duration::from_secs(15)))
         .map_err(|error| error.to_string())?;
-    let request =
-        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    Ok(stream)
+}
+
+fn http_request_loopback(port: u16, method: &str, path: &str) -> Result<Vec<u8>, String> {
+    let mut stream = connect_example_loopback(port)?;
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    );
     stream
         .write_all(request.as_bytes())
-        .map_err(|error| format!("failed sending GET {path}: {error}"))?;
+        .map_err(|error| format!("failed sending {method} {path}: {error}"))?;
     let mut bytes = Vec::new();
     stream
         .read_to_end(&mut bytes)
-        .map_err(|error| format!("failed reading GET {path} response: {error}"))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+        .map_err(|error| format!("failed reading {method} {path} response: {error}"))?;
+    Ok(bytes)
 }
 
 fn check_external_consumer(
@@ -505,49 +762,28 @@ fn check_publish_dry_run(dart_clean: &Path) -> Result<(), String> {
     const DRY_RUN_VERSION: &str = "99999.0.0";
     let pubspec_path = dart_clean.join("pubspec.yaml");
     let pubspec = fs::read_to_string(&pubspec_path).map_err(|error| error.to_string())?;
-    let mut updated_pubspec = String::with_capacity(pubspec.len() + 16);
-    let mut replaced_version = false;
-    for line in pubspec.lines() {
-        if !replaced_version && line.starts_with("version:") {
-            updated_pubspec.push_str(&format!("version: {DRY_RUN_VERSION}\n"));
-            replaced_version = true;
-        } else {
-            updated_pubspec.push_str(line);
-            updated_pubspec.push('\n');
-        }
-    }
-    if !replaced_version {
-        return Err("missing top-level `version:` in dart/pubspec.yaml".into());
-    }
-    fs::write(&pubspec_path, updated_pubspec).map_err(|error| error.to_string())?;
-
     let changelog_path = dart_clean.join("CHANGELOG.md");
     let changelog = fs::read_to_string(&changelog_path).map_err(|error| error.to_string())?;
-    let updated_changelog = changelog.replacen(
-        "# Changelog",
-        &format!("# Changelog\n\n## {DRY_RUN_VERSION}\n\n- Dry-run packaging check."),
-        1,
-    );
-    if updated_changelog == changelog {
-        return Err("missing `# Changelog` heading in dart/CHANGELOG.md".into());
-    }
+    let (updated_pubspec, updated_changelog) =
+        stamp_dry_run_package_metadata(&pubspec, &changelog, DRY_RUN_VERSION)?;
+    fs::write(&pubspec_path, updated_pubspec).map_err(|error| error.to_string())?;
     fs::write(&changelog_path, updated_changelog).map_err(|error| error.to_string())?;
 
-    // Materialize `pubspec.lock`, `build/`, `dist/`, and `doc/` artifacts on disk
-    // so `dart/.pubignore` exclusions are actively verified during `--dry-run`.
+    // Materialize `pubspec.lock`, `build/`, `coverage/`, `dist/`, and `doc/`
+    // artifacts on disk so `dart/.pubignore` exclusions are verified during `--dry-run`.
     resolve_dart_packages(dart_clean)?;
-    let ignored_build = dart_clean.join("build");
-    let ignored_dist = dart_clean.join("dist");
-    let ignored_doc = dart_clean.join("doc/api");
-    fs::create_dir_all(&ignored_build).map_err(|error| error.to_string())?;
-    fs::create_dir_all(&ignored_dist).map_err(|error| error.to_string())?;
-    fs::create_dir_all(&ignored_doc).map_err(|error| error.to_string())?;
-    fs::write(ignored_build.join("ignored_build_artifact.txt"), b"ignored")
-        .map_err(|error| error.to_string())?;
-    fs::write(ignored_dist.join("ignored_protocol.bin"), b"ignored")
-        .map_err(|error| error.to_string())?;
-    fs::write(ignored_doc.join("ignored_doc.html"), b"ignored")
-        .map_err(|error| error.to_string())?;
+    for rel_artifact in [
+        "build/ignored_build_artifact.txt",
+        "coverage/ignored_coverage.lcov",
+        "dist/ignored_protocol.bin",
+        "doc/api/ignored_doc.html",
+    ] {
+        let artifact_path = dart_clean.join(rel_artifact);
+        if let Some(parent) = artifact_path.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        fs::write(artifact_path, b"ignored").map_err(|error| error.to_string())?;
+    }
 
     let output = build_command("dart", &["pub", "publish", "--dry-run"])
         .current_dir(dart_clean)
@@ -590,6 +826,7 @@ fn check_publish_dry_run(dart_clean: &Path) -> Result<(), String> {
     for forbidden_entry in [
         "pubspec.lock",
         "ignored_build_artifact.txt",
+        "ignored_coverage.lcov",
         "ignored_protocol.bin",
         "ignored_doc.html",
         "renderer_test.dart",
@@ -604,6 +841,64 @@ fn check_publish_dry_run(dart_clean: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn stamp_dry_run_package_metadata(
+    pubspec: &str,
+    changelog: &str,
+    dry_run_version: &str,
+) -> Result<(String, String), String> {
+    let pubspec_nl = if pubspec.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut updated_pubspec = String::with_capacity(pubspec.len() + 16);
+    let mut replaced_version = false;
+    for line in pubspec.lines() {
+        if !replaced_version && line.starts_with("version:") {
+            updated_pubspec.push_str(&format!("version: {dry_run_version}{pubspec_nl}"));
+            replaced_version = true;
+        } else {
+            updated_pubspec.push_str(line);
+            updated_pubspec.push_str(pubspec_nl);
+        }
+    }
+    if !replaced_version {
+        return Err("missing top-level `version:` in dart/pubspec.yaml".into());
+    }
+
+    let changelog_nl = if changelog.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let changelog_body = changelog.strip_prefix('\u{feff}').unwrap_or(changelog);
+    if changelog_body
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        != Some("# Changelog")
+    {
+        return Err("missing `# Changelog` heading in dart/CHANGELOG.md".into());
+    }
+    let mut updated_changelog = String::with_capacity(changelog.len() + 64);
+    if changelog.starts_with('\u{feff}') {
+        updated_changelog.push('\u{feff}');
+    }
+    let mut inserted_heading = false;
+    for line in changelog_body.lines() {
+        updated_changelog.push_str(line);
+        updated_changelog.push_str(changelog_nl);
+        if !inserted_heading && line.trim() == "# Changelog" {
+            updated_changelog.push_str(&format!(
+                "{changelog_nl}## {dry_run_version}{changelog_nl}{changelog_nl}- Dry-run packaging check."
+            ));
+            updated_changelog.push_str(changelog_nl);
+            inserted_heading = true;
+        }
+    }
+    Ok((updated_pubspec, updated_changelog))
 }
 
 fn resolve_dart_packages(pkg_dir: &Path) -> Result<(), String> {
@@ -630,6 +925,7 @@ fn copy_dart_package_tree(src: &Path, dst: &Path) -> Result<(), String> {
             name.as_ref(),
             ".dart_tool"
                 | "build"
+                | "coverage"
                 | "dist"
                 | "doc"
                 | ".webui"
@@ -1053,5 +1349,64 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn stamps_dry_run_metadata_preserving_crlf_and_nested_versions() {
+        let pubspec = "name: microsoft_webui\r\nversion: 3.5.1\r\ndependencies:\r\n  hooks:\r\n    version: ^1.0.0\r\n";
+        let changelog = "# Changelog\r\n\r\n## 3.5.1\r\n\r\n- Initial release.\r\n";
+
+        let (stamped_pubspec, stamped_changelog) =
+            stamp_dry_run_package_metadata(pubspec, changelog, "99999.0.0").unwrap();
+        assert_eq!(
+            stamped_pubspec,
+            "name: microsoft_webui\r\nversion: 99999.0.0\r\ndependencies:\r\n  hooks:\r\n    version: ^1.0.0\r\n"
+        );
+        assert_eq!(
+            stamped_changelog,
+            "# Changelog\r\n\r\n## 99999.0.0\r\n\r\n- Dry-run packaging check.\r\n\r\n## 3.5.1\r\n\r\n- Initial release.\r\n"
+        );
+
+        let missing_version = stamp_dry_run_package_metadata(
+            "name: microsoft_webui\ndependencies:\n  hooks:\n    version: ^1.0.0\n",
+            changelog,
+            "99999.0.0",
+        )
+        .unwrap_err();
+        assert!(missing_version.contains("missing top-level `version:`"));
+
+        let missing_heading =
+            stamp_dry_run_package_metadata(pubspec, "## 3.5.1\n", "99999.0.0").unwrap_err();
+        assert!(missing_heading.contains("missing `# Changelog` heading"));
+
+        assert!(
+            stamp_dry_run_package_metadata(pubspec, "# Changelog Extra\n", "99999.0.0").is_err(),
+            "whole-line `# Changelog` title check must reject `# Changelog Extra`"
+        );
+        assert!(
+            stamp_dry_run_package_metadata(pubspec, "## 3.5.1\n\n# Changelog\n", "99999.0.0")
+                .is_err(),
+            "`# Changelog` below a release section must be rejected"
+        );
+    }
+
+    #[test]
+    fn parses_http_chunked_frames_across_utf8_boundaries_and_rejects_malformed_frames() {
+        // Multi-byte UTF-8 (`🚀` = F0 9F 9A 80) split directly across two chunk frames.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(b"9;ext=1\r\nhello \xF0\x9F\x9A\r\n");
+        wire.extend_from_slice(b"2\r\n\x80!\r\n");
+        wire.extend_from_slice(b"0\r\n\r\n");
+        let parsed = parse_http_chunked_frames(&wire).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            String::from_utf8(parsed.concat()).unwrap(),
+            "hello \u{1F680}!"
+        );
+
+        // Reject leading `+` in hex size, missing payload CRLF, and truncated `0\r\n` without final `\r\n`.
+        assert!(parse_http_chunked_frames(b"+4\r\ntest\r\n0\r\n\r\n").is_err());
+        assert!(parse_http_chunked_frames(b"4\r\ntestXX0\r\n\r\n").is_err());
+        assert!(parse_http_chunked_frames(b"4\r\ntest\r\n0\r\n").is_err());
     }
 }

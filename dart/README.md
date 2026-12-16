@@ -75,19 +75,35 @@ Future<void> main() async {
     var responseCommitted = false;
     try {
       if (request.uri.path == '/stream') {
-        request.response
-          ..bufferOutput = false
-          ..headers.contentType = ContentType.html;
-        responseCommitted = true;
-        await request.response.addStream(
-          renderer.streamBytes(
-            RenderState.fromMap({'title': 'Streaming', 'heading': 'Live'}),
-            options: const RenderOptions(requestPath: '/stream'),
-            onBoundary: (boundary) async => RenderState.fromMap({
-              'label': 'Resolved ${boundary.name}',
-            }),
-          ),
+        final chunks = renderer.streamBytes(
+          RenderState.fromMap({
+            'title': 'Streaming',
+            'message': 'Dart & WebUI',
+            'heading': 'Live',
+          }),
+          options: const RenderOptions(requestPath: '/stream'),
+          onBoundary: (boundary) async => RenderState.fromMap({
+            'label': 'Resolved ${boundary.name}',
+          }),
         );
+        await for (final chunk in chunks) {
+          if (!responseCommitted) {
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..bufferOutput = false
+              ..headers.contentType = ContentType.html;
+            responseCommitted = true;
+          }
+          request.response.add(chunk);
+          await request.response.flush();
+        }
+        if (!responseCommitted) {
+          request.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.html
+            ..contentLength = 0;
+          responseCommitted = true;
+        }
         return;
       }
 
@@ -104,15 +120,26 @@ Future<void> main() async {
         ..contentLength = htmlBytes.length;
       responseCommitted = true;
       request.response.add(htmlBytes);
-    } catch (error) {
-      stderr.writeln(error);
+    } catch (error, stackTrace) {
+      try {
+        stderr.writeln(error);
+      } on Object {
+        // Ignore broken stderr pipe.
+      }
       if (!responseCommitted) {
         try {
           request.response
             ..statusCode = HttpStatus.internalServerError
+            ..headers.contentType = ContentType.text
             ..write('Internal Server Error');
         } on Object {
           // Headers were already committed or the client disconnected.
+        }
+      } else {
+        try {
+          request.response.addError(error, stackTrace);
+        } on Object {
+          // Response sink was already faulted or closed.
         }
       }
     } finally {
