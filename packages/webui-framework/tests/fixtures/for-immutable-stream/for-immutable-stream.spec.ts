@@ -369,12 +369,11 @@ test.describe('for immutable, direct key, DocumentFragment batching, and stream-
       const newCountAfterRetry = root.querySelectorAll('.vcell[data-id="vc-new"]').length;
       const nextCellAfterRetry = root.querySelector(`.vcell[data-id="${nextCellId}"]`)?.textContent;
 
-      // 4. Partial-SSR-to-authoritative setState() promotion reusing identical row/cell objects
-      // must reconcile omitted fields across fixed rows, visible grid cells, and leased vc0.
+      // 4. Scheduled render replay while projected state is partial must preserve SSR text for
+      // omitted fields in both virtual fixed rows and 2D grid cells (including leased vc0), and
+      // promoting to authoritative state while reusing identical objects must reconcile them.
       const hostInternal = host as unknown as {
         $pr?: Set<string>;
-        $root: { repeats: unknown[] };
-        $ur(rep: unknown, full?: boolean): void;
         setState(s: Record<string, unknown>): void;
       };
       const partialRow = { id: 'vr0' } as unknown as { id: string; meta: { label: string } };
@@ -387,9 +386,10 @@ test.describe('for immutable, direct key, DocumentFragment batching, and stream-
       host.vrows = pRows;
       host.vcells = pCells;
       hostInternal.$pr = new Set(['vrows', 'vcells']);
-      // Sync with strict partial checking (matching SSR hydration when projected state is active).
-      for (const rep of hostInternal.$root.repeats) hostInternal.$ur(rep);
-      // While partial, omitted `meta.label` preserved existing DOM text.
+      // Trigger a scheduled render flush + outer-state full replay while `$pr` is active.
+      host.vTheme = 'dim';
+      await Promise.resolve();
+      // While partial, omitted `meta.label` preserved existing DOM text across scheduled replay.
       const partialRowTextBefore = root.querySelector('.vrow[data-id="vr0"]')?.textContent;
       const partialLeasedTextBefore = root.querySelector('.vcell[data-id="vc0"]')?.textContent;
       const partialVisTextBefore = root.querySelector(`.vcell[data-id="${nextCellId}"]`)?.textContent;

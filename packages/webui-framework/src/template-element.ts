@@ -1812,6 +1812,16 @@ export function isPartialScope(host: TemplateElement, path: PathSpec, scope?: Sc
   return !!(frame ? frame.partial : host['$pr']?.has(root));
 }
 
+export function runStrictPartial(fn: () => void): void {
+  const prev = relaxedPartialHost;
+  relaxedPartialHost = null;
+  try {
+    fn();
+  } finally {
+    relaxedPartialHost = prev;
+  }
+}
+
 function createStagingRoot(
   owner: Document,
   meta: TemplateBlockMeta,

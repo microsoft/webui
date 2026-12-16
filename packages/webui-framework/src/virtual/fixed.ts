@@ -16,7 +16,7 @@ import type {
   ScopeFrame,
   TemplateInstance,
 } from '../element/types.js';
-import { evalCondition, isPartialScope, TemplateElement } from '../template-element.js';
+import { evalCondition, isPartialScope, runStrictPartial, TemplateElement } from '../template-element.js';
 import type {
   PathSpec,
   TemplateBlockMeta,
@@ -1359,7 +1359,7 @@ function installVirtualRuntime(): void {
   proto.$ur = function (this: VirtualHostElement, binding, full) {
     const st = bindingStates.get(binding);
     if (st !== undefined) {
-      if (st) syncData(st, full);
+      if (st) runStrictPartial(() => syncData(st, full));
       return;
     }
     origUpdateRepeat.call(this, binding, full);
