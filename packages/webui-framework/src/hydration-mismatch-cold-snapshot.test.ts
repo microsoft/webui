@@ -267,4 +267,52 @@ test('condition snapshot short-circuits unreachable operands and contains throwi
   (throwHost as unknown as Record<symbol, (p: string) => void>)[REQUEST_UPDATE]('broken');
   assert.doesNotThrow(() => throwHost.connectedCallback());
   assert.equal(throwRaw.$hydrated, true, 'diagnostic failure must never abort hydration');
+
+  // Scoped snapshot: unrelated computed getters outside `dp[writtenKey]` must never be invoked.
+  const scopedTag = 'test-scoped-mismatch-snapshot';
+  registerTemplateData({
+    [scopedTag]: {
+      v: TEMPLATE_META_VERSION,
+      h: '<div><span></span><em></em></div>',
+      l: [2, 4, 1, 1],
+      tx: [[[2, 0], [0]], [[3, 0], [1]]],
+      dp: { count: [0], unrelated: [1] },
+      p: ['count', 'unrelated'],
+      tr: ['count', 'unrelated'],
+    },
+  });
+  let unrelatedReads = 0;
+  const countText = { nodeType: 3, data: '1', nextSibling: null };
+  const unrelatedText = { nodeType: 3, data: 'init', nextSibling: null };
+  const span = { nodeType: 1, localName: 'span', firstChild: countText, lastChild: countText, childNodes: [countText], nextSibling: null as unknown };
+  const em = { nodeType: 1, localName: 'em', firstChild: unrelatedText, lastChild: unrelatedText, childNodes: [unrelatedText], nextSibling: null };
+  span.nextSibling = em;
+  const scopedDiv = {
+    nodeType: 1, localName: 'div', firstChild: span, lastChild: em, childNodes: [span, em], nextSibling: null,
+    hasAttribute: () => false, getAttribute: () => null, setAttribute() {}, removeAttribute() {},
+  };
+  class ScopedHost extends TemplateElement {
+    count = 1;
+    get unrelated(): string {
+      unrelatedReads++;
+      throw new Error('unrelated getter must not be read when only count changed');
+    }
+    protected override $observableNames(): Set<string> {
+      return new Set(['count']);
+    }
+  }
+  const scopedHost = new ScopedHost();
+  const scopedRaw = scopedHost as unknown as {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    $hydrated: boolean;
+  };
+  scopedRaw.localName = scopedTag;
+  scopedRaw.tagName = scopedTag.toUpperCase();
+  scopedRaw.isConnected = true;
+  scopedRaw.childNodes.push(scopedDiv);
+  (scopedHost as unknown as Record<symbol, (p: string) => void>)[REQUEST_UPDATE]('count');
+  scopedHost.connectedCallback();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(scopedRaw.$hydrated, true);
+  assert.equal(unrelatedReads, 0, 'cold mismatch snapshot must only resolve bindings affected by recorded writes');
 });

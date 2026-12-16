@@ -78,7 +78,7 @@ export function loadScripts(
           fail(
             typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
               ? `Lazy module did not declare <${tag}>. Rebuild matching lazy.webui.js and component modules.`
-              : `Missing <${tag}>.`,
+              : 'Missing.',
           );
         }
         loads.delete(tag);

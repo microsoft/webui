@@ -27,7 +27,7 @@ function sameBootstrapTemplate(
     const ks = Object.keys(v).sort();
     for (let i = 0; i < ks.length; i++) {
       const key = ks[i];
-      if ((v === root && key === 'ta') || (el && (key === 'h' || key === 'se'))) continue;
+      if (v === root && el && (key === 'h' || key === 'se')) continue;
       o[key] = (v as Record<string, unknown>)[key];
     }
     return o;
@@ -58,6 +58,9 @@ export function loadRuntimeBootstrap(): void {
           }
         }
       }
+      const mergedStyles = ps && !window.__webuiRegisterComponentStyles
+        ? (parsed.componentStyles ? mergeFallbackComponentStyles(ps, parsed.componentStyles) : ps)
+        : undefined;
       Object.assign(runtime, parsed);
       if (pt) {
         if (incomingTags) {
@@ -71,11 +74,7 @@ export function loadRuntimeBootstrap(): void {
       const epoch = inventoryEpoch();
       if (pi) acceptInventory(pi, epoch);
       if (psi) acceptStyleInventory(psi, epoch);
-      if (ps && !window.__webuiRegisterComponentStyles) {
-        runtime.componentStyles = parsed.componentStyles
-          ? mergeFallbackComponentStyles(ps, parsed.componentStyles)
-          : ps;
-      }
+      if (mergedStyles) runtime.componentStyles = mergedStyles;
     } else {
       window.__webui = parsed;
     }

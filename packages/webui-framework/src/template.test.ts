@@ -541,6 +541,29 @@ describe('template registry helpers', () => {
         t.mock.timers.tick(15_000);
         assert.equal(getSSRState(), undefined, `invalid timeout ${String(badTimeout)} must fall back to 15s cap`);
       }
+
+      // Clamping to signed 32-bit timer max prevents immediate overflow on Number.MAX_SAFE_INTEGER.
+      Object.defineProperty(globalThis, 'window', {
+        value: { __webui: { state: { clamped: true } } },
+        configurable: true,
+        writable: true,
+      });
+      const releaseClamped = retainSSRState(undefined, Number.MAX_SAFE_INTEGER);
+      releaseNonRoutedSSRBootstrapState();
+      t.mock.timers.tick(60_000);
+      assert.deepEqual(getSSRState(), { clamped: true }, 'clamped large timeout must not expire immediately');
+      releaseClamped();
+      assert.equal(getSSRState(), undefined);
+
+      // Pre-runtime timeout deletes state even when startRuntime() never installed _rb.
+      Object.defineProperty(globalThis, 'window', {
+        value: { __webui: { state: { preRuntime: true } } },
+        configurable: true,
+        writable: true,
+      });
+      retainSSRState(undefined, 15_000);
+      t.mock.timers.tick(15_000);
+      assert.equal(window.__webui!.state, undefined, 'pre-runtime safety timeout must free state when _rb was never installed');
     } finally {
       t.mock.timers.reset();
       if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);

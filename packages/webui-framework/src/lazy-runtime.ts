@@ -116,7 +116,7 @@ export function getLazyHandle(owner: TemplateInstance, index: number, r: string)
 interface Activation extends RenderTask {
   readonly element: LazyHost;
   i?: Set<TemplateInstance>;
-  l?: () => void;
+  l?: ReturnType<typeof setTimeout>;
 }
 
 /** In-flight lazy activations, keyed by the particular active region. */
@@ -124,11 +124,20 @@ const pending = new WeakMap<Element, Map<ActivationKey, Activation>>();
 /** SSR-open fragments whose scripts can upgrade existing descendants. */
 const hydrating = new Set<Activation>();
 
-function dropHydrating(entry: Activation): void {
-  if (hydrating.delete(entry)) {
-    entry.l?.();
-    entry.l = undefined;
+function releaseLease(entry: Activation): void {
+  const t = entry.l;
+  if (!t) return;
+  entry.l = undefined;
+  clearTimeout(t);
+  const bag = window.__webui as ({ _sl?: number; _rb?: () => void } | undefined);
+  if (bag?._sl && !--bag._sl) {
+    delete bag._sl;
+    bag._rb?.();
   }
+}
+
+function dropHydrating(entry: Activation): void {
+  if (hydrating.delete(entry)) releaseLease(entry);
 }
 /** Terminal pack promises, pack errors, and failed activation handles. */
 const terminal = new WeakSet<object>();
@@ -162,7 +171,7 @@ export function resolve(id: string, owner?: string, mount?: boolean): TemplateMe
     fail(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? `"${id}" does not belong to <${owner}>. Reload matching resources.`
-        : `"${id}" != <${owner}>`,
+        : 'Invalid.',
     );
   }
   if (!owners.has(template)) {
@@ -241,7 +250,7 @@ async function install(region: string, url: string, priority: Priority): Promise
     fail(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? `Lazy region pack ${url} failed with HTTP ${response.status}.`
-        : `HTTP ${response.status}: ${url}`,
+        : `HTTP ${response.status}`,
     );
   }
   const pack = await response.json() as TemplatePack;
@@ -305,7 +314,7 @@ function mismatch(url: string, region: string): never {
   fail(
     typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
       ? `${url} is not the template pack for lazy region "${region}". Serve packs from the same build as the page.`
-      : `${url} != "${region}"`,
+      : 'Invalid.',
   );
 }
 
@@ -329,24 +338,12 @@ export function hydrated(host: LazyHost, region: string, instance?: TemplateInst
   const active = track(host, region, () => loadScripts(region));
   if (!active) return;
   if (instance) (active.i ??= new Set()).add(instance);
-  if (!active.l) {
-    const bag = window.__webui as ({ state?: unknown; _sl?: number; _rb?: () => void } | undefined);
-    if (bag?.state !== undefined) {
-      bag._sl = (bag._sl ?? 0) + 1;
-      let t: ReturnType<typeof setTimeout> | undefined;
-      const drop = (): void => {
-        if (!t) return;
-        clearTimeout(t);
-        t = undefined;
-        if (bag._sl && !--bag._sl) {
-          delete bag._sl;
-          bag._rb?.();
-        }
-      };
-      t = setTimeout(drop, 15_000);
-      (t as { unref?: () => void }).unref?.();
-      active.l = drop;
-    }
+  const bag = window.__webui as ({ state?: unknown; _sl?: number } | undefined);
+  if (!active.l && bag?.state !== undefined) {
+    bag._sl = (bag._sl ?? 0) + 1;
+    const t = setTimeout(releaseLease, 15_000, active);
+    (t as { unref?: () => void }).unref?.();
+    active.l = t;
   }
   hydrating.add(active);
 }

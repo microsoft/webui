@@ -155,6 +155,10 @@ pub fn refine_runtime_features_for_source(
 }
 
 /// Convert a derived feature bitmask into a production Rolldown/esbuild define map.
+///
+/// Always inserts `"__WEBUI_DEV__": "false"`, which overrides
+/// `ClientBuildOptions.development` because bundlers only default `__WEBUI_DEV__`
+/// when absent. Use [`runtime_defines_with_mode`] for development builds.
 #[must_use]
 pub fn runtime_defines(features: u32) -> BTreeMap<String, String> {
     runtime_defines_with_mode(features, false)

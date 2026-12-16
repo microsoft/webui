@@ -208,8 +208,9 @@ interface PendingSlot {
 function pendingSlot(elements: readonly (Node | undefined)[], slot: TemplateSlot): PendingSlot | undefined {
   const [index, before, order = 0] = slot;
   const parent = elements[index];
-  if (parent && (parent.nodeType === 1 || parent.nodeType === 11)) {
-    return { p: parent, b: before ? parent.childNodes[before] ?? null : parent.firstChild, o: order, n: undefined };
+  const type = parent?.nodeType;
+  if (type === 1 || type === 11) {
+    return { p: parent!, b: before ? parent!.childNodes[before] ?? null : parent!.firstChild, o: order, n: undefined };
   }
 }
 
@@ -830,7 +831,8 @@ export class TemplateElement extends HTMLElement {
     const hasStyleGuard = styleGuarded.delete(this);
     destroyRenderWork(this);
     pendingParentStateByElement.delete(this);
-    this.$pu = this.$pk = undefined;
+    const pu = takePreUpgrade(this);
+    if (pu) Object.assign(this, pu);
     const shadowRoot = this.shadowRoot;
     if (
       (shadowRoot || hasStyleGuard) &&
@@ -1072,7 +1074,7 @@ export class TemplateElement extends HTMLElement {
           }
           if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && !this.$ad) this.$pw?.delete(key);
         }
-      } else if (fromParent) {
+      } else if (fromParent && !(this.$pu && key in this.$pu)) {
         (this as Record<string, unknown>)[key] = value;
       }
     }
@@ -2094,11 +2096,38 @@ function snapshotHydrationMismatch(
     const paths = (src.fragment ?? ownerMeta)?.p;
     const snapScope = cloneScope(src.scope);
     const txLen = m.tx?.length ?? 0;
+    const attrLen = m.a?.length ?? 0;
+    const condLen = m.c?.length ?? 0;
+    const dp = m.dp;
+    let visitAll = !dp && src !== root;
+    let hitText: Set<number> | undefined;
+    let hitAttr: Set<number> | undefined;
+    let hitCond: Set<number> | undefined;
+    let hitRep: Set<number> | undefined;
+    if (dp) {
+      const attrEnd = txLen + attrLen;
+      const condDescEnd = attrEnd + condLen * 2;
+      for (const w of writes) {
+        if (!Object.hasOwn(dp, w)) continue;
+        const slots = dp[w];
+        for (let si = 0; si < slots.length; si++) {
+          const slot = slots[si];
+          if (slot < 0) continue;
+          if (slot < txLen) (hitText ??= new Set()).add(slot);
+          else if (slot < attrEnd) (hitAttr ??= new Set()).add(slot - txLen);
+          else if (slot < condDescEnd) {
+            const ci = slot - (slot >= attrEnd + condLen ? attrEnd + condLen : attrEnd);
+            (hitCond ??= new Set()).add(ci);
+          } else (hitRep ??= new Set()).add(slot - condDescEnd);
+        }
+      }
+    }
     const targets = new Array<Node | undefined>(src.targets.length);
     let snapA: TemplateBlockMeta['a'];
     let snapC: TemplateBlockMeta['c'];
-    if (m.tx) {
+    if (m.tx && (visitAll || hitText)) {
       for (let t = 0; t < txLen; t++) {
+        if (!visitAll && !hitText!.has(t)) continue;
         const entry = m.tx[t];
         const node = src.targets[t];
         if (!node) continue;
@@ -2106,8 +2135,9 @@ function snapshotHydrationMismatch(
         if (entry[2] !== 1) saveParts(snapScope, entry[1], paths, src.scope);
       }
     }
-    if (m.a) {
-      for (let ai = 0; ai < m.a.length; ai++) {
+    if (m.a && (visitAll || hitAttr)) {
+      for (let ai = 0; ai < attrLen; ai++) {
+        if (!visitAll && !hitAttr!.has(ai)) continue;
         const attr = m.a[ai];
         const node = src.targets[txLen + ai];
         if (!node) continue;
@@ -2137,16 +2167,23 @@ function snapshotHydrationMismatch(
         }
       }
     }
-    if (m.c) {
-      snapC = m.c.map(([cond, blockIdx, slot]) => [snapCond(cond, paths, src.scope), blockIdx, slot]);
+    if (m.c && (visitAll || hitCond)) {
+      snapC = m.c.slice();
+      for (let ci = 0; ci < condLen; ci++) {
+        if (!visitAll && !hitCond!.has(ci)) continue;
+        const [cond, blockIdx, slot] = m.c[ci];
+        snapC[ci] = [snapCond(cond, paths, src.scope), blockIdx, slot];
+      }
     }
     const conds = src.conds.map(s => (s && (s as TemplateInstance).meta
       ? clonedMap.get(s as TemplateInstance)
       : undefined)) as TemplateInstance['conds'];
-    const repeats = src.repeats.map(rep => {
+    const repeats = src.repeats.map((rep, ri) => {
       const repScope = cloneScope(rep.scope);
-      const col = host.$resolveValue(rep.collection, rep.scope);
-      saveVal(repScope, rep.collection, Array.isArray(col) ? new Array(col.length) : undefined);
+      if (visitAll || hitRep?.has(ri)) {
+        const col = host.$resolveValue(rep.collection, rep.scope);
+        saveVal(repScope, rep.collection, Array.isArray(col) ? new Array(col.length) : undefined);
+      }
       return {
         ...rep,
         scope: repScope,
@@ -3124,11 +3161,10 @@ function findScope(root: string, scope?: ScopeFrame): ScopeFrame | undefined {
   return scope;
 }
 
-function scopeIsKnown(scope: ScopeFrame): boolean {
-  let frame: ScopeFrame | undefined = scope;
-  while (frame) {
-    if (frame.known === false) return false;
-    frame = frame.parent;
+function scopeIsKnown(scope?: ScopeFrame): boolean {
+  while (scope) {
+    if (scope.known === false) return false;
+    scope = scope.parent;
   }
   return true;
 }

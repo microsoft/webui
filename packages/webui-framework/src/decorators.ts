@@ -168,9 +168,7 @@ function reflectPropertyToAttribute(
   const attrValue = definition.b
     ? (value ? '' : null)
     : value == null ? null : String(value);
-  if (definition.b
-    ? element.hasAttribute(attrName) === !!value
-    : attrValue === null ? !element.hasAttribute(attrName) : element.getAttribute(attrName) === attrValue) return;
+  if (definition.b ? element.hasAttribute(attrName) === !!value : element.getAttribute(attrName) === attrValue) return;
   instance[reflectingAttribute] = attrName;
   try {
     if (attrValue === null) element.removeAttribute(attrName);
@@ -220,6 +218,7 @@ function createReactiveProperty(
       // :defined stays false during an upgrade's constructor and field initializers.
       if (captured && Object.hasOwn(captured, name) && (this as unknown as HTMLElement).matches(':defined')) {
         delete captured[name];
+        if (!Object.keys(captured).length) this['$pu'] = undefined;
       }
       const oldValue = this[backingKey];
       if (Object.is(oldValue, newValue)) {

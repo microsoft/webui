@@ -138,15 +138,32 @@ impl PreparedBuild {
         )
     }
 
-    /// Compile-time bundler defines (`__WEBUI_FEATURES__`) derived from the
-    /// compiled protocol.
+    /// Compile-time bundler defines (`__WEBUI_DEV__ = "false"` and
+    /// `__WEBUI_FEATURES__`) derived from the compiled protocol.
+    ///
+    /// Always emits the production `__WEBUI_DEV__ = "false"` default, which takes
+    /// precedence over `ClientBuildOptions.development` because bundlers only
+    /// supply `__WEBUI_DEV__` when absent. Development callers should use
+    /// [`Self::runtime_defines_with_mode`] or
+    /// [`Self::runtime_defines_for_source_with_mode`].
     #[must_use]
     pub fn runtime_defines(&self) -> BTreeMap<String, String> {
         runtime_features::runtime_defines(self.runtime_features)
     }
 
     /// Compile-time bundler defines (`__WEBUI_DEV__` and `__WEBUI_FEATURES__`)
-    /// narrowed by bounded static inspection of authored browser scripts under `source_dir`.
+    /// derived from the compiled protocol with explicit development mode.
+    #[must_use]
+    pub fn runtime_defines_with_mode(&self, development: bool) -> BTreeMap<String, String> {
+        runtime_features::runtime_defines_with_mode(self.runtime_features, development)
+    }
+
+    /// Production compile-time bundler defines (`__WEBUI_DEV__ = "false"` and
+    /// `__WEBUI_FEATURES__`) narrowed by bounded static inspection of authored
+    /// browser scripts under `source_dir`.
+    ///
+    /// Development callers should use
+    /// [`Self::runtime_defines_for_source_with_mode`].
     #[must_use]
     pub fn runtime_defines_for_source(&self, source_dir: &Path) -> BTreeMap<String, String> {
         self.runtime_defines_for_source_with_mode(source_dir, false)

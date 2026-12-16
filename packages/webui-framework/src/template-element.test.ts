@@ -4573,4 +4573,50 @@ test('captured undecorated meta.tr own property preserves own-property identity 
     fakeDoc.importNode = origIN;
     fakeCustom.upgrade = origUp;
   }
+
+  // 4. Deferred SSR child with captured undecorated root: pending.s SSR priming must not overwrite $pu,
+  //    and $destroy() before mount must restore an ordinary own data property without leaving an orphaned accessor.
+  class DeferredOwnRootEl extends TemplateElement {
+    protected override $shouldDeferSSRHydration(): boolean { return true; }
+  }
+  const textD = { nodeType: 3, data: 'SSR', nextSibling: null };
+  const spanD = { nodeType: 1, localName: 'span', firstChild: textD, lastChild: textD, childNodes: [textD], nextSibling: null };
+  const hostD = new DeferredOwnRootEl();
+  const rawD = hostD as unknown as Record<string, unknown> & {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    matches(sel: string): boolean; $activateDeferredSSR(): void;
+  };
+  rawD.localName = tag;
+  rawD.tagName = tag.toUpperCase();
+  rawD.isConnected = true;
+  rawD.matches = () => true;
+  rawD.childNodes.push(spanD);
+  rawD.label = 'Captured Pre-Upgrade';
+  capturePreUpgrade(hostD, new Set());
+  // Queue an older SSR seed (replayAfterHydration = false) before deferred mount.
+  writeComplexProperty(hostD, 'label', 'Older SSR Seed', false);
+  hostD.connectedCallback();
+  // Activate deferred SSR: captured pre-upgrade value must survive pending.s priming!
+  rawD.$activateDeferredSSR();
+  assert.equal(rawD.label, 'Captured Pre-Upgrade', 'pending.s SSR seed must not overwrite captured $pu value');
+  assert.equal(textD.data, 'Captured Pre-Upgrade');
+
+  // Destroying a never-mounted deferred host must remove the temporary accessor and restore a plain own property.
+  const hostE = new DeferredOwnRootEl();
+  const rawE = hostE as unknown as Record<string, unknown> & {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    matches(sel: string): boolean;
+  };
+  rawE.localName = tag;
+  rawE.tagName = tag.toUpperCase();
+  rawE.isConnected = true;
+  rawE.matches = () => true;
+  rawE.childNodes.push({ nodeType: 1, localName: 'span', firstChild: null, lastChild: null, childNodes: [], nextSibling: null });
+  rawE.label = 'Restored On Destroy';
+  capturePreUpgrade(hostE, new Set());
+  hostE.connectedCallback();
+  hostE.$destroy();
+  const descAfterDestroy = Object.getOwnPropertyDescriptor(hostE, 'label');
+  assert.ok(descAfterDestroy && 'value' in descAfterDestroy, '$destroy must replace temporary accessor with plain own data property');
+  assert.equal(descAfterDestroy.value, 'Restored On Destroy');
 });

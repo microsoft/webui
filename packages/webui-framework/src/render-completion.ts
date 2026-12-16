@@ -315,7 +315,11 @@ export function whenRendered<T>(
   callback?: () => T,
 ): Promise<Awaited<T> | undefined | void> {
   if (callback !== undefined && typeof callback !== 'function') {
-    return Promise.reject(new TypeError('Expected a function callback.'));
+    return Promise.reject(new TypeError(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? 'Expected a function callback.'
+        : 'Callback.',
+    ));
   }
   // Each abandoned wait is independent so no shared promise retains callers.
   if (!element.isConnected) {

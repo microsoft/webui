@@ -356,7 +356,7 @@ export function mergeInventoryBits(current = '', delta = ''): string {
   if (!delta) return current;
   let merged = '';
   for (let i = 0; i < current.length || i < delta.length; i++) {
-    merged += (parseInt(current[i] || '0', 16) | parseInt(delta[i] || '0', 16)).toString(16);
+    merged += (parseInt(current[i], 16) | parseInt(delta[i], 16)).toString(16);
   }
   return merged;
 }
@@ -370,7 +370,7 @@ function buildMismatch(): never {
 }
 
 function normTemplate(x: TemplateMeta, e: boolean): string {
-  return JSON.stringify(x, (k, v) => (k === 'ta' || (e && (k === 'h' || k === 'se')) ? undefined : v));
+  return JSON.stringify(e ? Object.assign({ h: 0, se: 0 }, x, { h: 0, se: 0 }) : x);
 }
 
 function loadWebUIDataBlock(): void {
@@ -399,21 +399,19 @@ function loadWebUIDataBlock(): void {
           if (!cur || (cur.se && !next.se)) mergedTemplates[t] = next;
         }
       }
+      const ns = parsed.componentStyles;
+      const mergeStyles = ps && !styleCatalogBridge && !window.__webuiRegisterComponentStyles;
+      if (mergeStyles && ns && ps.strategy !== ns.strategy) buildMismatch();
       Object.assign(prev, parsed);
       if (mergedTemplates) prev.templates = mergedTemplates;
       if (pi) prev.inventory = mergeInventoryBits(pi, parsed.inventory);
       if (psi) prev.styleInventory = mergeInventoryBits(psi, parsed.styleInventory);
-      if (ps && !styleCatalogBridge && !window.__webuiRegisterComponentStyles) {
-        const ns = parsed.componentStyles;
+      if (mergeStyles) {
         if (ns) {
-          const nr = ns.resources;
-          const ids = Object.keys(ps.resources);
+          const nr = ns.resources, pr = ps.resources, ids = Object.keys(pr);
           for (let i = 0; i < ids.length; i++) {
-            const id = ids[i];
-            const p = ps.resources[id];
-            if (!Object.hasOwn(nr, id) || ((nr[id] as { css?: unknown }).css === null && (p as { css?: unknown }).css != null)) {
-              nr[id] = p;
-            }
+            const id = ids[i], p = pr[id];
+            if (!Object.hasOwn(nr, id) || ((nr[id] as { css?: unknown }).css === null && (p as { css?: unknown }).css != null)) nr[id] = p;
           }
           Object.assign(ns.closures, ps.closures);
         } else prev.componentStyles = ps;
@@ -449,8 +447,9 @@ let activeLeases: Set<() => void> | undefined;
  *
  * When `work` is given, the lease releases automatically once `work` settles.
  * Every lease is always bounded by a finite safety timeout (`timeoutMs`,
- * defaulting to `15_000` ms whenever omitted, non-positive, or non-finite).
- * Returns an idempotent manual release function.
+ * defaulting to `15_000` ms whenever omitted, non-positive, or non-finite, and
+ * clamped to the 32-bit timer limit). Returns an idempotent manual release
+ * function.
  */
 export function retainSSRState(
   work?: PromiseLike<unknown>,
@@ -458,28 +457,33 @@ export function retainSSRState(
 ): () => void {
   if (typeof window > 'u') return noopRelease;
   loadWebUIDataBlock();
-  const bag = window.__webui as ({
+  const loading = typeof document < 'u' && document.readyState === 'loading' && !webuiDataLoaded;
+  const bag = (loading ? (window.__webui ??= {}) : window.__webui) as ({
     state?: Record<string, unknown>;
+    chain?: unknown;
     _sl?: number;
     _rb?: () => void;
     _sc?: () => void;
   } | undefined);
-  if (bag?.state === undefined) return noopRelease;
+  if (!bag || (bag.state === undefined && !loading)) return noopRelease;
   const leases = activeLeases ??= new Set();
   bag._sl = (bag._sl ?? 0) + 1;
   bag._sc ??= () => { for (const fn of [...leases]) fn(); };
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const release = (): void => {
+  const finish = (timedOut?: boolean): void => {
     if (!leases.delete(release)) return;
     if (timer !== undefined) clearTimeout(timer);
     if (bag._sl && !--bag._sl) {
       delete bag._sl;
       delete bag._sc;
-      bag._rb?.();
+      if (bag._rb) bag._rb();
+      else if (timedOut && bag.chain === undefined) delete bag.state;
     }
   };
+  const release = (): void => finish();
   leases.add(release);
-  timer = setTimeout(release, timeoutMs > 0 && Number.isFinite(timeoutMs) ? timeoutMs : 15_000);
+  const delay = Math.min(timeoutMs > 0 && Number.isFinite(timeoutMs) ? timeoutMs : 15_000, 2_147_483_647);
+  timer = setTimeout(() => finish(true), delay);
   (timer as { unref?: () => void }).unref?.();
   work?.then(release, release);
   return release;
