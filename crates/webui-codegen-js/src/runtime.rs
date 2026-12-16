@@ -616,6 +616,31 @@ function _parseInv(hex) {
   }
   return out;
 }
+function _resolveClientInv(raw) {
+  if (!raw) return [];
+  const c = raw.lastIndexOf(":");
+  if (c >= 0) {
+    if (!_BUILD_ID || raw.slice(0, c) !== _BUILD_ID) return [];
+    const hex = raw.slice(c + 1);
+    if (!hex || (hex.length & 1) !== 0) return [];
+    const out = new Array(hex.length >> 1);
+    for (let i = 0, j = 0; i < hex.length; i += 2, j++) {
+      const hi = _hexVal(hex.charCodeAt(i)), lo = _hexVal(hex.charCodeAt(i + 1));
+      if (hi < 0 || lo < 0) return [];
+      out[j] = (hi << 4) | lo;
+    }
+    return out;
+  }
+  return _parseInv(raw);
+}
+function _mergeInvBytes(target, extra) {
+  for (let i = 0; i < extra.length; i++) {
+    const b = extra[i];
+    if (!b) continue;
+    while (target.length <= i) target.push(0);
+    target[i] |= b;
+  }
+}
 function _isBaseRel(href) {
   if (href.startsWith("/")) return false;
   for (let i = 0; i < href.length; i++) {
@@ -1406,13 +1431,14 @@ function _collectStyleDelta(roots, styleInvBits, inlineSourceBits, chunksIndexed
   json += '},"strategy":"' + strat + '","version":1}';
   return { json, resNames: resKeys };
 }
-function _styleInvHex(resNames) {
+function _styleInvHex(resNames, extra) {
   if (!_BUILD_ID) return "";
   const bits = [];
   for (let i = 0; i < resNames.length; i++) {
     const si = _SIDX[resNames[i]];
     if (si !== undefined) _setBit(bits, si);
   }
+  if (extra && extra.length > 0) _mergeInvBytes(bits, extra);
   return _encInv(bits);
 }
 function _collectStateSurface(tags, isHydration) {
@@ -1481,10 +1507,14 @@ function _writeBootstrapJson(b) {
   if (b.virtualSeeds && b.virtualSeeds.length > 0) f("virtualSeeds", _jstr(b.virtualSeeds));
   return out + "}";
 }
-function _buildBootstrapTemplatesJson(tags) {
+function _buildBootstrapTemplatesJson(tags, knownInv) {
   let out = "{", wrote = false;
   for (let i = 0; i < tags.length; i++) {
     const tag = tags[i];
+    if (knownInv && knownInv.length > 0) {
+      const idx = _CIDX[tag];
+      if (idx !== undefined && _hasBit(knownInv, idx)) continue;
+    }
     const c = _COMP[tag];
     if (c) {
       if (!c.btj || c.inert) continue;

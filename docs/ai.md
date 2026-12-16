@@ -165,6 +165,7 @@ Prefer a built-in HTML element or modern CSS feature over a hand-built one.
 | Text that never changes on the client | server state JSON | `@observable` |
 | Focus / scroll / measure | `w-ref="{el}"` + a `.ts` file | `querySelector` |
 | Custom form control (FACE) | `WebUIFormElement` from `@microsoft/webui-framework/form.js` | Manual `attachInternals()` + hand-rolled disabled/validity plumbing |
+| High-frequency token streaming | `createStreamText()` from `@microsoft/webui-framework/stream-text.js` + `w-ref` | Reassigning a growing `@observable` string on every token |
 
 ## Mental model
 
@@ -343,9 +344,24 @@ this.settingsDialog.showModal();
   (default `--out`).
   Never edit generated files or register custom loaders. Without lazy regions,
   skip the integration.
-- Bare `lazy` is demand-loaded. Use `$prefetch(path?)` for selective warming;
-  `lazy="intent"` warms on interactions anywhere in the owner. Read the guide
-  before choosing owner-wide intent, idle, or eager prefetch.
+- Bare `lazy` is demand-loaded. Use `$prefetch(path?)` for selective warming, or
+  `prefetchLazy(target, { path?, mode?: 'assets-only' | 'compile' | 'ready', concurrency?, signal? })`
+  from `@microsoft/webui-framework/lazy-prefetch.js` to warm packs, stylesheets,
+  and module chunks in HTTP cache without retaining `TemplateMeta` objects or
+  evaluating custom-element modules (`'assets-only'`). `lazy="intent"` warms on
+  interactions anywhere in the owner.
+- Sibling lazy packs automatically extract shared component payloads into
+  content-addressed `_webui/packs/shared.<hash>.json` chunks, and nested lazy
+  owners split into co-imported `lazy.<owner>.webui.js` sidecars. For warm
+  full-page loads, pass build-guarded `inventory` (`"<buildId>:<hex>"`) on
+  `RenderOptions` / `StreamOptions` alongside
+  `protocol.renderSharedTemplatesModule()` so `#webui-data` omits
+  already-registered templates (pass `styleInventory` only when those
+  `componentStyles` definitions are already registered in the current document).
+  Full-page HTML rendered with `inventory` / `styleInventory` depends on
+  per-client state: serve the HTML with `Cache-Control: private` / `no-store`
+  (or `Vary` on the header or cookie carrying the inventory), while keeping the
+  content-addressed `templates.<hash>.js` module immutable-cacheable.
 - Inline bodies do not split their owner's JavaScript. Put expensive behavior
   in independently loadable child components and enable bundler code splitting.
   The integration loads templates and component scripts before rendering.
@@ -359,7 +375,8 @@ this.settingsDialog.showModal();
 - State remains application-owned; lazy regions never fetch it. Await
   `$whenRendered()` only before using body DOM; it is a pure completion observer
   and never retries failed regions. Handle activation failures through its
-  rejection or the owner's `lazyerror` event; reset and re-enable the condition
+  rejection or the owner's `lazyerror` (`{ region, url, error, transient }`) and
+  `lazyload` (`{ region, url, recovered }`) events; reset and re-enable the condition
   to retry transient failures. Terminal failures (HTTP `404`/`410` packs, pack
   mismatches, missing script declarations, and native `import()` fetch/parse
   failures) are not retried and are reported at most once per owner (and once
@@ -387,8 +404,8 @@ setup, module mapping, prefetch behavior, and error handling.
   <div>{{item.name}} - {{item.price}}</div>
 </for>
 
-<for each="item in reorderableItems">
-  <todo-row key="{{item.id}}" title="{{item.title}}"></todo-row>
+<for each="item in reorderableItems" key="{{item.id}}">
+  <todo-row title="{{item.title}}"></todo-row>
 </for>
 ```
 
@@ -418,9 +435,23 @@ setup, module mapping, prefetch behavior, and error handling.
   validation and keys.
 - Repeats reconcile by array position by default; item attributes never act as
   keys, and `data-key` is an ordinary application attribute.
-- Add compiler-only `key="{{item.id}}"` to the first concrete child to preserve
-  identity across reorder. Leading `<if>` wrappers are transparent; `key`
-  directly on `<if>`, `<for>`, or `<outlet>` is invalid.
+- Add compiler-only `key="{{item.id}}"` directly on `<for>` (recommended,
+  especially for multi-element bodies and `<if>` branches) or on the first
+  concrete child element to preserve identity across reorder. Leading `<if>`
+  wrappers are transparent; putting `key` on `<if>`, `<outlet>`, a self-closing
+  `<for id="..." />` reference, or both `<for>` and a child element fails with
+  `invalid-for-key`.
+- **Immutable row updates (default `Object.is` skipping):** `<for>` skips
+  reconciling reused rows whose item reference satisfies
+  `Object.is(prevItem, nextItem)` (for primitives and objects alike, including
+  nested paths, `:prop` bindings, and nested `<for>` loops; rows binding native
+  live form-control properties like `:value` or `:checked` to the item always
+  reconcile). Always replace the changed item object when updating a row
+  (`this.items = this.items.map(i => i.id === id ? { ...i, done: true } : i)`)
+  and keep unchanged item references intact when appending or editing so
+  untouched rows skip in O(1). Never mutate an item in place and shallow-copy
+  the array (`item.done = true; this.items = [...this.items]`) — unchanged
+  references will be skipped.
 - `key="{{item}}"` supports arrays of unique string or finite-number primitives.
   Key paths must be rooted at the loop variable or the build fails with
   `invalid-for-key`. Duplicate or invalid runtime keys warn once and fall back
@@ -1730,6 +1761,44 @@ const value = this.shadowRoot.querySelector('.count').textContent;
 Use `@observable` for state TypeScript changes, template bindings for output,
 and `w-ref` only for imperative APIs.
 
+### Mutating `<for>` items in place (Dos and Don'ts)
+
+Both `@observable` and `<for>` compare references with `Object.is`. When an
+array updates, `<for>` skips any reused row whose item reference is unchanged.
+
+```typescript
+// DON'T: mutates an item in place — Object.is(oldItem, newItem) is true, so the row skips!
+const item = this.items.find(i => i.id === id);
+if (item) {
+  item.done = !item.done;
+  this.items = [...this.items];
+}
+
+// DON'T: mutates a nested object in place — same outer item reference, so the row skips!
+item.author.name = 'New Name';
+this.items = [...this.items];
+
+// DON'T: clones every item unconditionally — defeats O(1) row skipping on unchanged rows!
+this.items = this.items.map(i => ({ ...i }));
+
+// DO: replace only the changed item (and any edited nested object along its path)
+this.items = this.items.map(i =>
+  i.id === id ? { ...i, done: !i.done } : i,
+);
+
+// DO: replace the item when updating a nested field
+this.items = this.items.map(i =>
+  i.id === id ? { ...i, author: { ...i.author, name: 'New Name' } } : i,
+);
+
+// DO: append/prepend while keeping existing item references unchanged (O(1) skip for existing rows)
+this.items = [...this.items, newItem];
+```
+
+Outer `@observable` changes (for example `this.activeId = id` or
+`this.theme = 'dark'`) still update every row that reads them automatically —
+you do **not** need to clone list items when only outer state changes.
+
 ### Hand-built platform primitives
 
 ```html
@@ -1774,6 +1843,9 @@ Before emitting WebUI code, confirm:
       fetch, or public API - not by default.
 - [ ] Every `@observable` / `@attr` is read or written by TypeScript, or is
       public API. Otherwise it moved to the state JSON.
+- [ ] List updates replace changed item objects (`items.map(i => i.id === id ? { ...i, done: true } : i)`)
+      instead of mutating items in place before `[...items]`, and reuse
+      unchanged item references when appending or editing.
 - [ ] No observable mirrors an expression the template can evaluate.
 - [ ] Every `{{binding}}`, `<if>`, and `<for>` path exists in the state JSON.
 - [ ] Every `w-ref` uses braces.

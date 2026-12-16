@@ -138,6 +138,7 @@ import {
   ATTR_KIND_PROP_STRING,
   ATTR_KIND_TEMPLATE,
 } from './element/types.js';
+import { fail } from './fail.js';
 import { templateHasRoot } from './template-roots.js';
 import { templateAttributes, templateRootForAttribute } from './attribute-name.js';
 import { evaluateCondition } from './template-conditions.js';
@@ -302,13 +303,13 @@ interface PendingParentState {
   r?: Set<string>;
 }
 
-interface SSRHydrationContext {
-  readonly root: Node;
-  readonly index: SSRIndex;
-  readonly start: Node | undefined;
-  readonly end: Node | null;
-  readonly stale: Node[];
-}
+type SSRHydrationContext = readonly [
+  root: Node,
+  index: SSRIndex,
+  start: Node | undefined,
+  end: Node | null,
+  stale: Node[],
+];
 
 const pendingParentStateByElement = new WeakMap<Element, PendingParentState>();
 const styleGuarded = new WeakSet<Element>();
@@ -920,7 +921,7 @@ export class TemplateElement extends HTMLElement {
   }
 
   /** True when deferred live writes are waiting to replay on activation. */
-  protected $hasDeferredWrites(): boolean {
+  protected $hdw(): boolean {
     return this.$deferredWrites !== undefined ||
       pendingParentStateByElement.get(this)?.r !== undefined;
   }
@@ -1008,7 +1009,7 @@ export class TemplateElement extends HTMLElement {
   protected hydratedCallback(): void {
   }
 
-  protected $notifyHydrated(): void {
+  protected $nh(): void {
     invokeRenderCallback(this, deliverHydration);
   }
 
@@ -1126,7 +1127,7 @@ export class TemplateElement extends HTMLElement {
   }
 
   [FLUSH_UPDATES](): void {
-    if (this.$mountPhase === MOUNTED) this.$notifyHydrated();
+    if (this.$mountPhase === MOUNTED) this.$nh();
     if (this[RENDER_PENDING]) flushRender(this);
   }
 
@@ -1411,9 +1412,9 @@ export class TemplateElement extends HTMLElement {
       if (hasStructural) {
         const staleBase = staleMarkerStack.length;
         try {
-          const context: SSRHydrationContext = {
-            root: ssrRoot, index: ssrIndex, start: rangeStart, end: rangeEnd, stale: staleMarkerStack,
-          };
+          const context: SSRHydrationContext = [
+            ssrRoot, ssrIndex, rangeStart, rangeEnd, staleMarkerStack,
+          ];
           if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) && meta.c) {
             const condsMeta = meta.c;
             const condMarkers = ssrIndex.conds.length === condsMeta.length * 2 ? ssrIndex.conds : null;
@@ -1468,7 +1469,7 @@ export class TemplateElement extends HTMLElement {
     context: SSRHydrationContext,
   ): void {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) {
-      const { root: ssrRoot, index: ssrIndex, stale: staleMarkers } = context;
+      const [ssrRoot, ssrIndex, , , staleMarkers] = context;
       const scope = instance.scope;
       const paths = pathsOf(this, instance);
       const repMarkers = ssrIndex.repeats.length === repeats.length ? ssrIndex.repeats : null;
@@ -1714,7 +1715,7 @@ export class TemplateElement extends HTMLElement {
         : requireLazyFragment(blockIndex, this.localName);
       if (!bm) {
         if (typeof blockIndex === 'number' && blockIndex < 0) {
-          throw new Error('[WebUI] Missing lazy block. Reload matching resources.');
+          fail('Missing lazy block. Reload matching resources.');
         }
         return null;
       }
@@ -1816,7 +1817,7 @@ function createStagingRoot(
   meta: TemplateBlockMeta,
   context?: Element,
 ): Element | DocumentFragment {
-  const staging = (!context || context instanceof HTMLElement) && !meta.c && !meta.r
+  const staging = !context || context instanceof HTMLElement
     ? cloneTemplateContent(meta, owner)
     : createTemplateContainer(owner, context);
   if (staging.nodeType === 1) staging.appendChild(cloneTemplateContent(meta, owner, staging as Element));
@@ -1825,17 +1826,9 @@ function createStagingRoot(
 }
 
 function appendStagedChildren(root: Node, stagingRoot: Node, host: TemplateElement): void {
-  const first = stagingRoot.firstChild;
-  if (!first) return;
-  let node: Node = stagingRoot;
-  if (stagingRoot.nodeType !== 11) {
-    if (!first.nextSibling) node = first;
-    else {
-      node = host.ownerDocument.createDocumentFragment();
-      while (stagingRoot.firstChild) node.appendChild(stagingRoot.firstChild);
-    }
+  if (stagingRoot.firstChild) {
+    withBootstrap(host['$ds'], () => { root.appendChild(stagingRoot); });
   }
-  withBootstrap(host['$ds'], () => { root.appendChild(node); });
 }
 
 function captureConnectedStyles(nodes: ArrayLike<Node>): void {
@@ -1893,12 +1886,12 @@ function hydrateAnchor(
   context: SSRHydrationContext,
   slot: TemplateSlot,
 ): Comment {
-  const parent = context.index.elements[slot[0]] ?? context.root;
-  const start = parent === context.root ? context.start : undefined;
+  const parent = context[1].elements[slot[0]] ?? context[0];
+  const start = parent === context[0] ? context[2] : undefined;
   const anchor = ownerDocument.createComment('');
   parent.insertBefore(anchor, rangeChildAt(
     start ? start.nextSibling : parent.firstChild,
-    start ? context.end : null,
+    start ? context[3] : null,
     slot[1],
   ));
   return anchor;
@@ -2044,7 +2037,7 @@ function finishHydration(host: TemplateElement): void {
   let callbackFailed = false;
   let callbackError: unknown;
   try {
-    host['$notifyHydrated']();
+    host['$nh']();
   } catch (error) {
     callbackFailed = true;
     callbackError = error;
@@ -2052,13 +2045,9 @@ function finishHydration(host: TemplateElement): void {
   try {
     releaseDeferredDescendants(host);
   } catch (releaseError) {
-    if (callbackFailed) {
-      throw new AggregateError(
-        [callbackError, releaseError],
-        'component callback and deferred descendant hydration failed',
-      );
-    }
-    throw releaseError;
+    throw callbackFailed
+      ? new AggregateError([callbackError, releaseError], 'component callback and deferred descendant hydration failed')
+      : releaseError;
   }
   if (callbackFailed) throw callbackError;
 }
@@ -2246,7 +2235,7 @@ function restoreConnection(host: TemplateElement): void {
   try {
     host['$ready'] = true;
     host['$sa']();
-    host['$notifyHydrated']();
+    host['$nh']();
     if (host[RENDER_PENDING]) flushRender(host);
   } finally {
     hydrationEnd();

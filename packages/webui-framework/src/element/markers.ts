@@ -137,25 +137,19 @@ export function rangeChildAt(first: ChildNode | null, end: Node | null, index: n
  */
 export function collectTemplateElements(root: Node): Array<Node | undefined> {
   const elements: Array<Node | undefined> = [root];
-  const stack: Array<ChildNode | null> = [root.firstChild];
-
-  while (stack.length > 0) {
-    const node = stack.pop();
-    let child = node ?? null;
-    while (child) {
-      if (child.nodeType === 1 /* ELEMENT_NODE */) {
-        elements.push(child);
-        if (child.firstChild) {
-          // Depth first: finish this element's subtree before its siblings.
-          stack.push(child.nextSibling);
-          child = child.firstChild;
-          continue;
-        }
+  const stack: ChildNode[] = [];
+  let child = root.firstChild;
+  while (child) {
+    if (child.nodeType === 1) {
+      elements.push(child);
+      if (child.firstChild) {
+        if (child.nextSibling) stack.push(child.nextSibling);
+        child = child.firstChild;
+        continue;
       }
-      child = child.nextSibling;
     }
+    child = child.nextSibling ?? stack.pop() ?? null;
   }
-
   return elements;
 }
 
@@ -393,11 +387,8 @@ export function findByOrdinal(
         continue;
       }
     }
-    const isStyleResource = child.nodeType === 1 &&
-      isComponentStyleResourceMarker(child as Element);
-    if (child.nodeType === nodeType && !isStyleResource) {
-      if (count === ordinal) return child;
-      count++;
+    if (child.nodeType === nodeType && (nodeType !== 1 || !isComponentStyleResourceMarker(child as Element)) && count++ === ordinal) {
+      return child;
     }
     child = child.nextSibling;
   }

@@ -18,9 +18,9 @@ import {
 } from '@microsoft/webui/build.js';
 
 interface EmittedSsrModule {
-  render(state: object | string | Uint8Array, options?: { entry?: string; requestPath?: string; nonce?: string }): string;
-  renderToBytes(state: object | string | Uint8Array, options?: { entry?: string; requestPath?: string; nonce?: string }): Uint8Array;
-  streamResponse(options?: { entry?: string; requestPath?: string; nonce?: string }): {
+  render(state: object | string | Uint8Array, options?: { entry?: string; requestPath?: string; nonce?: string; inventory?: string; styleInventory?: string }): string;
+  renderToBytes(state: object | string | Uint8Array, options?: { entry?: string; requestPath?: string; nonce?: string; inventory?: string; styleInventory?: string }): Uint8Array;
+  streamResponse(options?: { entry?: string; requestPath?: string; nonce?: string; inventory?: string; styleInventory?: string }): {
     start(state: object | string | Uint8Array): { bytes: Uint8Array; done: boolean; boundary?: { instanceId: number; name: string; deferrable: boolean } };
     resume(id: number, state: object | string | Uint8Array, mode?: 'final' | 'updatable'): { bytes: Uint8Array; done: boolean };
     resumeCurrent(id: number, mode?: 'final' | 'updatable'): { bytes: Uint8Array; done: boolean };
@@ -96,6 +96,23 @@ test('emitJsSsr, build({ emitJsSsr }), and prepareBuild({ emitJsSsr }) emit byte
     assert.equal(aot.render(state), nativeHtml);
     assert.equal(Buffer.from(aot.renderToBytes(state)).toString('utf8'), nativeHtml);
     assert.deepEqual(aot.tokens(), native.tokens());
+
+    // Matching and stale build-qualified template/style inventories match byte-for-byte on buffered and streaming renders.
+    const sharedMod = native.renderSharedTemplatesModule();
+    for (const invOpts of [
+      { inventory: sharedMod.cookieValue, styleInventory: `${sharedMod.buildId}:01` },
+      { inventory: 'sha256:stale-build:ffff', styleInventory: 'sha256:stale-build:ffff' },
+    ]) {
+      assert.equal(aot.render(state, invOpts), native.render(state, invOpts).toString('utf8'));
+      const nw = native.streamResponse({ nonce: 'n123', ...invOpts });
+      const jw = aot.streamResponse({ nonce: 'n123', ...invOpts });
+      const nw0 = nw.start(state);
+      const jw0 = jw.start(state);
+      assert.equal(Buffer.from(jw0.bytes).toString('utf8'), nw0.bytes.toString('utf8'));
+      const nw1 = nw.resume(nw0.boundary!.instanceId, state, 'final');
+      const jw1 = jw.resume(jw0.boundary!.instanceId, state, 'final');
+      assert.equal(Buffer.from(jw1.bytes).toString('utf8'), nw1.bytes.toString('utf8'));
+    }
 
     // Verify Hybrid DPU out-of-order streaming parity against native Protocol.streamResponse()
     const nSess = native.streamResponse({ nonce: 'n123' });

@@ -625,6 +625,121 @@ fn strip_condition_braces(value: &str) -> &str {
         .map_or(value, str::trim)
 }
 
+pub(crate) fn is_valid_js_identifier(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
+pub(crate) fn is_ascii_digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn is_valid_dotted_member_path(path: &str) -> bool {
+    let mut parts = path.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !is_valid_js_identifier(first) {
+        return false;
+    }
+    parts.all(|part| is_valid_js_identifier(part) || is_ascii_digits(part))
+}
+
+pub(crate) fn is_valid_repeat_key_subpath(path: &str) -> bool {
+    !path.is_empty()
+        && path
+            .split('.')
+            .all(|part| is_valid_js_identifier(part) || is_ascii_digits(part))
+}
+
+pub(crate) fn parse_relative_repeat_key_expr(
+    owner: &str,
+    item_var: &str,
+    raw: &str,
+) -> Result<String> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix("{{")
+        .and_then(|v| v.strip_suffix("}}"))
+        .filter(|v| !v.starts_with('{') && !v.ends_with('}'))
+        .map(str::trim);
+    let Some(key) = inner else {
+        return Err(for_key_expr_error(owner, item_var, raw).into());
+    };
+    if key == item_var {
+        return Ok(String::new());
+    }
+    if let Some(rel) = key.strip_prefix(item_var).and_then(|r| r.strip_prefix('.')) {
+        if is_valid_repeat_key_subpath(rel) {
+            return Ok(rel.to_string());
+        }
+    }
+    Err(for_key_expr_error(owner, item_var, raw).into())
+}
+
+pub(crate) fn parse_for_tag_key(
+    owner: &str,
+    item_var: &str,
+    tag: &html::Tag<'_>,
+    is_reference: bool,
+) -> Result<Option<String>> {
+    let mut found = None;
+    for attr in tag.attrs() {
+        if attr.name != "key" {
+            continue;
+        }
+        if found.is_some() {
+            return Err(duplicate_for_tag_key_error(owner).into());
+        }
+        if is_reference {
+            return Err(reference_for_key_error(owner).into());
+        }
+        let raw = attr.value.unwrap_or_default();
+        found = Some(parse_relative_repeat_key_expr(owner, item_var, raw)?);
+    }
+    Ok(found)
+}
+
+#[cold]
+#[inline(never)]
+fn for_key_expr_error(owner: &str, item_var: &str, key: &str) -> Diagnostic {
+    Diagnostic::error("invalid repeat key expression")
+        .code(codes::INVALID_FOR_KEY)
+        .component(owner)
+        .snippet(key)
+        .help(format!(
+            "use key=\"{{{{{item_var}}}}}\" or key=\"{{{{{item_var}.id}}}}\" on <for> or on its first concrete child element"
+        ))
+}
+
+#[cold]
+#[inline(never)]
+fn duplicate_for_tag_key_error(owner: &str) -> Diagnostic {
+    Diagnostic::error("duplicate key attribute on <for>")
+        .code(codes::INVALID_FOR_KEY)
+        .component(owner)
+        .element("for")
+        .snippet("key")
+        .help("specify at most one key attribute on <for>")
+}
+
+#[cold]
+#[inline(never)]
+fn reference_for_key_error(owner: &str) -> Diagnostic {
+    Diagnostic::error("key is not allowed on a self-closing <for> reference")
+        .code(codes::INVALID_FOR_KEY)
+        .component(owner)
+        .element("for")
+        .snippet("key")
+        .help("place key on the <for id=\"...\"> definition; references inherit it automatically")
+}
+
 /// Returns true for whitespace-only text that contains a line break.
 ///
 /// SSR drops these formatting runs, while inline spaces and tabs remain
@@ -4891,6 +5006,10 @@ impl HtmlParser {
 
         let named_id = validate_for_id(&self.current_fragment_id, &element.tag)
             .map_err(|error| locate_for_error(error, element))?;
+        let is_reference = named_id.is_some() && element.self_closing();
+        let for_key =
+            parse_for_tag_key(&self.current_fragment_id, item, &element.tag, is_reference)
+                .map_err(|error| locate_for_error(error, element))?;
         let virtual_attrs =
             virtual_repeat::parse_virtual_for_attrs(&self.current_fragment_id, &element.tag)
                 .map_err(|error| virtual_repeat::locate_virtual_error(error, element))?;
@@ -4927,8 +5046,11 @@ impl HtmlParser {
                 &self.current_fragment_id,
                 item,
                 body_html,
-                container_kind,
-                &attrs,
+                &virtual_repeat::VirtualBodyContext {
+                    container_kind,
+                    attrs: &attrs,
+                    for_key_path: for_key.as_deref(),
+                },
             )
             .map_err(|error| virtual_repeat::locate_virtual_error(error, element))?;
             self.virtual_owners.insert(self.current_fragment_id.clone());
@@ -4940,6 +5062,13 @@ impl HtmlParser {
                 is_aria_grid,
             )))
         } else {
+            if for_key.is_some() {
+                plugin::webui::reject_duplicate_for_and_child_key(
+                    &self.current_fragment_id,
+                    &element.source()[element.inner()],
+                )
+                .map_err(|error| locate_for_error(error, element))?;
+            }
             None
         };
         let fragment_id = if let Some(id) = named_id {
@@ -10650,6 +10779,83 @@ mod tests {
             parse_and_get_fragments(r#"<for each="item in items"><p>hello</p><p>world</p></for>"#);
         assert_fragments!(fragments, [for_loop("item", "items", "for-1"),]);
         assert_stream!(records, "for-1", [raw("<p>hello</p><p>world</p>"),]);
+    }
+
+    #[test]
+    fn test_for_plain_ssr_rejects_duplicate_for_and_child_key() {
+        let mut parser = HtmlParser::new();
+        let err = parser
+            .parse(
+                "index.html",
+                r#"<for each="item in items" key="{{item.id}}"><li key="{{item.id}}">{{item.name}}</li></for>"#,
+            )
+            .expect_err("duplicate key on <for> and first child must fail in plain-SSR mode");
+        let ParserError::Template(diag) = err else {
+            panic!("expected template diagnostic, got {err:?}");
+        };
+        assert_eq!(diag.error_code(), Some(diagnostic::codes::INVALID_FOR_KEY));
+        assert!(
+            diag.to_string().contains("duplicate repeat key"),
+            "expected duplicate repeat key diagnostic, got: {diag}"
+        );
+
+        // Duplicate key on a later `<if>` branch must also fail in plain-SSR mode.
+        let mut branch_parser = HtmlParser::new();
+        let branch_err = branch_parser
+            .parse(
+                "index.html",
+                r#"<for each="item in items" key="{{item.id}}"><if condition="item.primary"><span>{{item.name}}</span></if><if condition="!item.primary"><span key="{{item.id}}">{{item.name}}</span></if></for>"#,
+            )
+            .expect_err("duplicate key on a later <if> branch must fail in plain-SSR mode");
+        let ParserError::Template(branch_diag) = branch_err else {
+            panic!("expected template diagnostic, got {branch_err:?}");
+        };
+        assert_eq!(
+            branch_diag.error_code(),
+            Some(diagnostic::codes::INVALID_FOR_KEY)
+        );
+        assert!(
+            branch_diag.to_string().contains("duplicate repeat key"),
+            "expected duplicate repeat key diagnostic, got: {branch_diag}"
+        );
+
+        // Nested <for key="{{child.id}}"> inside outer <for key="{{item.id}}"> (including under <if>) remains valid.
+        let mut ok_parser = HtmlParser::new();
+        ok_parser
+            .parse(
+                "index.html",
+                r#"<for each="item in items" key="{{item.id}}"><if condition="item.children"><for each="child in item.children" key="{{child.id}}"><span>{{child.name}}</span></for></if></for>"#,
+            )
+            .expect("distinct direct keys on nested <for> elements should parse cleanly");
+
+        // Raw-text `<style>` containing a literal `key="..."` string must not falsely trigger `invalid-for-key`.
+        let raw_style = r#"<for each="item in items" key="{{item.id}}"><span>{{item.name}}</span><style>.x::before { content: '<i key="literal">'; }</style></for>"#;
+        let mut raw_parser = HtmlParser::new();
+        raw_parser
+            .parse("index.html", raw_style)
+            .expect("raw-text <style> inside <for key> must parse cleanly in plain SSR");
+        plugin::webui::generate_compiled_template("test-raw-key", raw_style)
+            .expect("raw-text <style> inside <for key> must compile cleanly");
+
+        // Literal `<>` text inside `<for key>` must terminate cleanly (no infinite loop in duplicate-key scan).
+        let literal_lt =
+            r#"<for each="item in items" key="{{item.id}}"><span>Use <> brackets</span></for>"#;
+        plugin::webui::reject_duplicate_for_and_child_key(
+            "index.html",
+            "<span>Use <> brackets</span>",
+        )
+        .expect("literal <> must not hang or report duplicate key");
+        let mut lt_parser = HtmlParser::new();
+        let lt_err = lt_parser
+            .parse("index.html", literal_lt)
+            .expect_err("malformed <> should fail with malformed-html-tag instead of hanging");
+        let ParserError::Template(lt_diag) = lt_err else {
+            panic!("expected template diagnostic, got {lt_err:?}");
+        };
+        assert_eq!(
+            lt_diag.error_code(),
+            Some(diagnostic::codes::MALFORMED_HTML_TAG)
+        );
     }
 
     // ── Feature 3: Handlebars at beginning/end of text ──────────────────

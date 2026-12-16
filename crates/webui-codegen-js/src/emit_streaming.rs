@@ -97,6 +97,8 @@ function _strRecordTag() {}
 export function streamResponse(options) {
   const entryId = (options && options.entry) || _DEF_ENTRY;
   if (!_FNS[entryId]) throw new Error("Missing fragment: " + entryId);
+  if (options && options.inventory) _resolveClientInv(options.inventory);
+  if (options && options.styleInventory) _resolveClientInv(options.styleInventory);
   let started = false, done = false, failed = false;
   return {
     start(state) {
@@ -593,6 +595,8 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
       }
     }
   }
+  const ksi = firstCheckpoint ? st.knownStyle : null;
+  if (ksi && ksi.length > 0) _mergeInvBytes(st.sentStyles, ksi);
   const styleRoots = firstCheckpoint ? [ctx.entryId].concat(newTmplTags) : newTmplTags;
   const styles = _collectStyleDelta(styleRoots, st.sentStyles, st.inlineStyleSrcs, true);
   st.inlineStyleSrcs = [];
@@ -610,8 +614,13 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
     const si = _SIDX[styles.resNames[i]];
     if (si !== undefined) _setBit(st.sentStyles, si);
   }
-  const styleInv = _styleInvHex(styles.resNames);
-  const templatesJson = _HYDRATION ? _buildBootstrapTemplatesJson(newTmplTags) : null;
+  const styleInv = _styleInvHex(styles.resNames, ksi);
+  const knownInv = st.knownInv;
+  if (firstCheckpoint && knownInv && knownInv.length > 0) {
+    _mergeInvBytes(st.inventory, knownInv);
+    _mergeInvBytes(invDelta, knownInv);
+  }
+  const templatesJson = _HYDRATION ? _buildBootstrapTemplatesJson(newTmplTags, knownInv) : null;
   const invHex = _encTrimInv(invDelta);
   ctx.out += _strScriptOpen(ctx) + ">[" + seq + "," + kind + "," + target + "," + _writeBootstrapJson({
     styleInv,
@@ -2147,6 +2156,10 @@ export function streamResponse(options) {{
   const nonce = (options && options.nonce) ? options.nonce : null;
   const headInject = (options && options.headInject) ? options.headInject : null;
   const bodyInject = (options && options.bodyInject) ? options.bodyInject : null;
+  const invOpt = (options && options.inventory) ? options.inventory : null;
+  const sInvOpt = (options && options.styleInventory) ? options.styleInventory : null;
+  const knownInv = invOpt ? _resolveClientInv(invOpt) : null;
+  const knownStyle = sInvOpt ? _resolveClientInv(sInvOpt) : null;
   let started = false, done = false, failed = false, awaitingAdvance = false, gen = null;
   const st = {{
     headMarker: false,
@@ -2178,6 +2191,8 @@ export function streamResponse(options) {{
     deferredCount: 0,
     bodyEnded: false,
     inventory: [],
+    knownInv,
+    knownStyle,
     sentTmpl: [],
     sentStyles: [],
     styleSrcScope: true,
@@ -2193,7 +2208,7 @@ export function streamResponse(options) {{
   }};
   const ctx = {{
     out: "", s: null, _so: false, entryId, reqPath, routeBase: "/", routeChildren: [],
-    routeChainIdx: 0, nonce, headInject, bodyInject, inj: {{ he: null, bs: null, be: null, ab: null }},
+    routeChainIdx: 0, nonce, headInject, bodyInject, invOpt, sInvOpt, inj: {{ he: null, bs: null, be: null, ab: null }},
     ab: _DEF_BASE || null, fastShadow: false, rc: new Uint8Array(_RC_BYTES),
     bis: new Uint8Array(_BIS_BYTES), bss: false, ssr: [], dsr: new Set(),
     ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false,

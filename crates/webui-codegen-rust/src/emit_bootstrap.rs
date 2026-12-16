@@ -464,7 +464,7 @@ pub(crate) fn emit_body_end_hook(
 
     if plugin == CodegenPlugin::WebUI {
         if let Some(sb) = analyzed.static_entry_bootstraps.get(entry_id) {
-            emit_static_body_end_bootstrap(out, &inner, protocol, analyzed, sb);
+            emit_static_body_end_bootstrap(out, &inner, entry_id, protocol, analyzed, sb);
         } else {
             let entry_lit = rust_str_lit(entry_id);
             let _ = writeln!(
@@ -490,9 +490,11 @@ pub(crate) fn emit_body_end_hook(
 /// Constant-folds `buildId`, `styleInventory`, `componentStyles` (when Link/Module),
 /// `css`, `styles`, `templates` (already root-HTML-elided & script-escaped), and
 /// sorted `hydration_keys` into static `&'static str` literals.
+#[allow(clippy::too_many_arguments)]
 fn emit_static_body_end_bootstrap(
     out: &mut String,
     indent: &str,
+    entry_id: &str,
     protocol: &WebUIProtocol,
     analyzed: &AnalyzedProtocol,
     sb: &StaticEntryBootstrap,
@@ -515,10 +517,19 @@ fn emit_static_body_end_bootstrap(
                 }
             }
         }
+    }
+
+    let _ = writeln!(
+        out,
+        "{indent}let __known_style_inv = if ctx.client_style_inventory.is_some() {{ aot::routes::resolve_client_inventory(BUILD_ID, ctx.client_style_inventory)? }} else {{ Vec::new() }};"
+    );
+    let _ = writeln!(out, "{indent}if __known_style_inv.is_empty() {{");
+    let cold_indent = format!("{indent}    ");
+    if analyzed.uses_module {
         for (tag, css) in &sb.inlined_module_importmaps {
             let _ = writeln!(
                 out,
-                "{indent}aot::write_css_module_importmap(out, {}, {}, ctx.nonce)?;",
+                "{cold_indent}aot::write_css_module_importmap(out, {}, {}, ctx.nonce)?;",
                 rust_str_lit(tag),
                 rust_str_lit(css)
             );
@@ -528,11 +539,11 @@ fn emit_static_body_end_bootstrap(
     // Opening `<script type="application/json" id="webui-data"[ nonce="..."]>{`
     let _ = writeln!(
         out,
-        "{indent}out.write(\"<script type=\\\"application/json\\\" id=\\\"webui-data\\\"\")?;"
+        "{cold_indent}out.write(\"<script type=\\\"application/json\\\" id=\\\"webui-data\\\"\")?;"
     );
     let _ = writeln!(
         out,
-        "{indent}if let Some(__n) = ctx.nonce {{ out.write(\" nonce=\\\"\")?; out.write(__n)?; out.write(\"\\\"\")?; }}"
+        "{cold_indent}if let Some(__n) = ctx.nonce {{ out.write(\" nonce=\\\"\")?; out.write(__n)?; out.write(\"\\\"\")?; }}"
     );
 
     // Build prefix up through `"buildId"`, `"styleInventory"`, `"assetBase"`, `"componentStyles"`.
@@ -548,20 +559,20 @@ fn emit_static_body_end_bootstrap(
         wrote_field = true;
     }
 
-    let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&prefix));
+    let _ = writeln!(out, "{cold_indent}out.write({})?;", rust_str_lit(&prefix));
 
     // Dynamic `assetBase` if effective asset base is present.
     let comma = if wrote_field { "," } else { "" };
     if wrote_field {
         let _ = writeln!(
             out,
-            "{indent}if let Some(__base) = ctx.effective_asset_base() {{ out.write(\",\\\"assetBase\\\":\")?; aot::write_script_safe_json(out, &mut ctx.scratch, __base)?; }}"
+            "{cold_indent}if let Some(__base) = ctx.effective_asset_base() {{ out.write(\",\\\"assetBase\\\":\")?; aot::write_script_safe_json(out, &mut ctx.scratch, __base)?; }}"
         );
     } else {
-        let _ = writeln!(out, "{indent}let mut __wf = false;");
+        let _ = writeln!(out, "{cold_indent}let mut __wf = false;");
         let _ = writeln!(
             out,
-            "{indent}if let Some(__base) = ctx.effective_asset_base() {{ out.write(\"\\\"assetBase\\\":\")?; aot::write_script_safe_json(out, &mut ctx.scratch, __base)?; __wf = true; }}"
+            "{cold_indent}if let Some(__base) = ctx.effective_asset_base() {{ out.write(\"\\\"assetBase\\\":\")?; aot::write_script_safe_json(out, &mut ctx.scratch, __base)?; __wf = true; }}"
         );
     }
 
@@ -574,20 +585,23 @@ fn emit_static_body_end_bootstrap(
                 chunk.push_str(&sb.css_hrefs_json);
             }
             chunk.push_str(",\"inventory\":\"");
-            let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&chunk));
+            let _ = writeln!(out, "{cold_indent}out.write({})?;", rust_str_lit(&chunk));
         } else {
-            let _ = writeln!(out, "{indent}out.write(\",\\\"componentStyles\\\":\")?;");
-            emit_style_component_styles_with_inline_check(out, indent, sb, analyzed);
+            let _ = writeln!(
+                out,
+                "{cold_indent}out.write(\",\\\"componentStyles\\\":\")?;"
+            );
+            emit_style_component_styles_with_inline_check(out, &cold_indent, sb, analyzed);
             let mut mid = String::new();
             if !sb.css_hrefs_json.is_empty() {
                 mid.push_str(",\"css\":");
                 mid.push_str(&sb.css_hrefs_json);
             }
             mid.push_str(",\"inventory\":\"");
-            let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&mid));
+            let _ = writeln!(out, "{cold_indent}out.write({})?;", rust_str_lit(&mid));
         }
     } else {
-        let _ = writeln!(out, "{indent}if __wf {{ out.write(\",\")?; }}");
+        let _ = writeln!(out, "{cold_indent}if __wf {{ out.write(\",\")?; }}");
         if let Some(static_styles) = &sb.static_component_styles_json {
             let mut chunk = format!("\"componentStyles\":{static_styles}");
             if !sb.css_hrefs_json.is_empty() {
@@ -595,24 +609,34 @@ fn emit_static_body_end_bootstrap(
                 chunk.push_str(&sb.css_hrefs_json);
             }
             chunk.push_str(",\"inventory\":\"");
-            let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&chunk));
+            let _ = writeln!(out, "{cold_indent}out.write({})?;", rust_str_lit(&chunk));
         } else {
-            let _ = writeln!(out, "{indent}out.write(\"\\\"componentStyles\\\":\")?;");
-            emit_style_component_styles_with_inline_check(out, indent, sb, analyzed);
+            let _ = writeln!(
+                out,
+                "{cold_indent}out.write(\"\\\"componentStyles\\\":\")?;"
+            );
+            emit_style_component_styles_with_inline_check(out, &cold_indent, sb, analyzed);
             let mut mid = String::new();
             if !sb.css_hrefs_json.is_empty() {
                 mid.push_str(",\"css\":");
                 mid.push_str(&sb.css_hrefs_json);
             }
             mid.push_str(",\"inventory\":\"");
-            let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&mid));
+            let _ = writeln!(out, "{cold_indent}out.write({})?;", rust_str_lit(&mid));
         }
     }
+    let _ = writeln!(out, "{indent}}} else {{");
+    emit_static_filtered_style_prefix(out, &cold_indent, entry_id, protocol, analyzed, sb);
+    let _ = writeln!(out, "{indent}}}");
 
-    // `inventory` hex directly from stack bitset (ZERO allocation!)
+    // `inventory` hex directly from stack bitset (ZERO allocation on cold path!)
     let _ = writeln!(
         out,
-        "{indent}aot::write_inventory_hex(out, &ctx.rendered_bits)?;"
+        "{indent}let __known_inv = aot::routes::resolve_client_inventory(BUILD_ID, ctx.client_inventory)?;"
+    );
+    let _ = writeln!(
+        out,
+        "{indent}aot::routes::write_merged_inventory_hex(out, &ctx.rendered_bits, &__known_inv)?;"
     );
     let _ = writeln!(out, "{indent}out.write(\"\\\"\")?;");
 
@@ -634,13 +658,72 @@ fn emit_static_body_end_bootstrap(
     }
     suffix.push_str("}</script>\n");
 
+    let mut style_specs_only_suffix = String::new();
+    if !sb.style_specs_json.is_empty() {
+        style_specs_only_suffix.push_str(",\"styles\":");
+        style_specs_only_suffix.push_str(&sb.style_specs_json);
+    }
+    let reach_indices: Vec<usize> = sb
+        .reachable_components
+        .iter()
+        .filter_map(|t| analyzed.component_by_name.get(t).copied())
+        .collect();
+    let emit_tail = |out: &mut String, indent: &str| {
+        let _ = writeln!(out, "{indent}if __known_inv.is_empty() {{");
+        let _ = writeln!(out, "{indent}    out.write({})?;", rust_str_lit(&suffix));
+        let _ = writeln!(out, "{indent}}} else {{");
+        if !style_specs_only_suffix.is_empty() {
+            let _ = writeln!(
+                out,
+                "{indent}    out.write({})?;",
+                rust_str_lit(&style_specs_only_suffix)
+            );
+        }
+        if !reach_indices.is_empty() {
+            let _ = writeln!(out, "{indent}    let mut __wt = false;");
+            let idx_lits: Vec<String> = reach_indices.iter().map(|i| format!("{i}usize")).collect();
+            let _ = writeln!(
+                out,
+                "{indent}    for __cidx in [{}] {{",
+                idx_lits.join(", ")
+            );
+            let _ = writeln!(
+                out,
+                "{indent}        if let Some(__comp) = COMPONENTS.get(__cidx) {{"
+            );
+            let _ = writeln!(
+                out,
+                "{indent}            if !__comp.ssr_template_json.is_empty() && !aot::routes::has_inventory_bit(&__known_inv, __comp.component_bit) {{"
+            );
+            let _ = writeln!(
+                out,
+                "{indent}                if !__wt {{ out.write(\",\\\"templates\\\":{{\")?; __wt = true; }} else {{ out.write(\",\")?; }}"
+            );
+            let _ = writeln!(
+                out,
+                "{indent}                aot::write_script_safe_json(out, &mut ctx.scratch, __comp.name)?;"
+            );
+            let _ = writeln!(out, "{indent}                out.write(\":\")?;");
+            let _ = writeln!(
+                out,
+                "{indent}                out.write(__comp.ssr_template_json)?;"
+            );
+            let _ = writeln!(out, "{indent}            }}");
+            let _ = writeln!(out, "{indent}        }}");
+            let _ = writeln!(out, "{indent}    }}");
+            let _ = writeln!(out, "{indent}    if __wt {{ out.write(\"}}\")?; }}");
+        }
+        let _ = writeln!(out, "{indent}    out.write(\"}}</script>\\n\")?;");
+        let _ = writeln!(out, "{indent}}}");
+    };
+
     if sb.full_state {
         let _ = writeln!(out, "{indent}out.write(\",\\\"state\\\":\")?;");
         let _ = writeln!(
             out,
             "{indent}aot::write_full_state(out, &mut ctx.scratch, ctx.root)?;"
         );
-        let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&suffix));
+        emit_tail(out, indent);
     } else if analyzed.has_hydration_reads {
         let keys_lits: Vec<String> = sb.hydration_keys.iter().map(|k| rust_str_lit(k)).collect();
         let tag_lits: Vec<String> = sb
@@ -655,10 +738,10 @@ fn emit_static_body_end_bootstrap(
             keys_lits.join(", "),
             tag_lits.join(", "),
         );
-        let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&suffix));
+        emit_tail(out, indent);
     } else if sb.hydration_keys.is_empty() {
-        let combined = format!(",\"state\":{{}}{suffix}");
-        let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&combined));
+        let _ = writeln!(out, "{indent}out.write(\",\\\"state\\\":{{}}\")?;");
+        emit_tail(out, indent);
     } else {
         let keys_lits: Vec<String> = sb.hydration_keys.iter().map(|k| rust_str_lit(k)).collect();
         let _ = writeln!(out, "{indent}out.write(\",\\\"state\\\":\")?;");
@@ -667,8 +750,119 @@ fn emit_static_body_end_bootstrap(
             "{indent}aot::write_projected_state(out, &mut ctx.scratch, ctx.root, &[{}])?;",
             keys_lits.join(", ")
         );
-        let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&suffix));
+        emit_tail(out, indent);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_static_filtered_style_prefix(
+    out: &mut String,
+    indent: &str,
+    entry_id: &str,
+    protocol: &WebUIProtocol,
+    analyzed: &AnalyzedProtocol,
+    sb: &StaticEntryBootstrap,
+) {
+    let mut root_lits = Vec::new();
+    let candidate_roots =
+        std::iter::once(entry_id).chain(sb.reachable_components.iter().map(String::as_str));
+    for root in candidate_roots {
+        if !webui_handler::aot_runtime::codegen::is_style_root(protocol, root) {
+            continue;
+        }
+        let Some(closure) = analyzed.style_closures.get(root) else {
+            continue;
+        };
+        let units: Vec<String> = closure
+            .unit_indices
+            .iter()
+            .map(|&u| format!("{u}u32"))
+            .collect();
+        let tags: Vec<String> = closure
+            .component_tags
+            .iter()
+            .map(|t| rust_str_lit(t))
+            .collect();
+        let root_lit = rust_str_lit(root);
+        root_lits.push(format!(
+            "aot::routes::StaticStyleRoot {{ root: {root_lit}, units: &[{}], uses_chunks: {}, component_tags: &[{}] }}",
+            units.join(", "),
+            closure.uses_chunks,
+            tags.join(", ")
+        ));
+    }
+    let _ = writeln!(
+        out,
+        "{indent}const __STATIC_STYLE_ROOTS: &[aot::routes::StaticStyleRoot] = &[{}];",
+        root_lits.join(", ")
+    );
+    let _ = writeln!(
+        out,
+        "{indent}let mut __comp_styles_buf = String::with_capacity(256);"
+    );
+    let _ = writeln!(out, "{indent}let __styles_out = {{");
+    let _ = writeln!(
+        out,
+        "{indent}    let mut __cs_sink = aot::StringSink(&mut __comp_styles_buf);"
+    );
+    let _ = writeln!(
+        out,
+        "{indent}    aot::routes::write_dynamic_component_styles_filtered(&mut __cs_sink, &PROTOCOL_META, __STATIC_STYLE_ROOTS, &ctx.inline_style_bits, &__known_style_inv)?"
+    );
+    let _ = writeln!(out, "{indent}}};");
+    if analyzed.uses_module && analyzed.has_style_only_inlined {
+        let _ = writeln!(
+            out,
+            "{indent}for &__ridx in &__styles_out.inlined_style_resources {{"
+        );
+        let _ = writeln!(
+            out,
+            "{indent}    if let Some(__res) = STYLE_RESOURCES.get(__ridx as usize) {{"
+        );
+        let _ = writeln!(
+            out,
+            "{indent}        if __res.css_strategy == aot::routes::StaticCssStrategy::Module && !__res.resource.is_empty() {{ aot::write_css_module_importmap(out, __res.name, __res.resource, ctx.nonce)?; }}"
+        );
+        let _ = writeln!(out, "{indent}    }}");
+        let _ = writeln!(out, "{indent}}}");
+    }
+    let _ = writeln!(
+        out,
+        "{indent}out.write(\"<script type=\\\"application/json\\\" id=\\\"webui-data\\\"\")?;"
+    );
+    let _ = writeln!(
+        out,
+        "{indent}if let Some(__n) = ctx.nonce {{ out.write(\" nonce=\\\"\")?; out.write(__n)?; out.write(\"\\\"\")?; }}"
+    );
+    if !protocol.build_id.is_empty() {
+        let head = format!(
+            ">{{\"buildId\":{},\"styleInventory\":\"",
+            crate::analyze::script_safe_json_string(&protocol.build_id)
+        );
+        let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&head));
+        let _ = writeln!(out, "{indent}out.write(&__styles_out.style_inventory)?;");
+        let _ = writeln!(out, "{indent}out.write(\"\\\"\")?;");
+        let _ = writeln!(
+            out,
+            "{indent}if let Some(__base) = ctx.effective_asset_base() {{ out.write(\",\\\"assetBase\\\":\")?; aot::write_script_safe_json(out, &mut ctx.scratch, __base)?; }}"
+        );
+        let _ = writeln!(out, "{indent}out.write(\",\\\"componentStyles\\\":\")?;");
+    } else {
+        let _ = writeln!(out, "{indent}out.write(\">{{\")?;");
+        let _ = writeln!(
+            out,
+            "{indent}if let Some(__base) = ctx.effective_asset_base() {{ out.write(\"\\\"assetBase\\\":\")?; aot::write_script_safe_json(out, &mut ctx.scratch, __base)?; out.write(\",\")?; }}"
+        );
+        let _ = writeln!(out, "{indent}out.write(\"\\\"componentStyles\\\":\")?;");
+    }
+    let _ = writeln!(out, "{indent}out.write(&__comp_styles_buf)?;");
+    let mut mid = String::new();
+    if !sb.css_hrefs_json.is_empty() {
+        mid.push_str(",\"css\":");
+        mid.push_str(&sb.css_hrefs_json);
+    }
+    mid.push_str(",\"inventory\":\"");
+    let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&mid));
 }
 
 fn emit_style_component_styles_with_inline_check(
@@ -1523,12 +1717,20 @@ fn emit_dynamic_body_end_fn(
         out,
         "    let mut __comp_styles_buf = String::with_capacity(256);"
     );
+    let _ = writeln!(
+        out,
+        "    let __known_inv = aot::routes::resolve_client_inventory(BUILD_ID, ctx.client_inventory)?;"
+    );
+    let _ = writeln!(
+        out,
+        "    let __known_style_inv = aot::routes::resolve_client_inventory(BUILD_ID, ctx.client_style_inventory)?;"
+    );
     let _ = writeln!(out, "    let __styles_out = {{");
     let _ = writeln!(
         out,
         "        let mut __cs_sink = aot::StringSink(&mut __comp_styles_buf);"
     );
-    let _ = writeln!(out, "        aot::routes::write_dynamic_component_styles(&mut __cs_sink, &PROTOCOL_META, &__style_roots, &ctx.inline_style_bits)?");
+    let _ = writeln!(out, "        aot::routes::write_dynamic_component_styles_filtered(&mut __cs_sink, &PROTOCOL_META, &__style_roots, &ctx.inline_style_bits, &__known_style_inv)?");
     let _ = writeln!(out, "    }};");
     let _ = writeln!(out, "    let __style_inv = __styles_out.style_inventory;");
     if is_module && analyzed.has_style_only_inlined {
@@ -1642,7 +1844,10 @@ fn emit_dynamic_body_end_fn(
         let _ = writeln!(out, "    }}");
     }
     let _ = writeln!(out, "    out.write(\",\\\"inventory\\\":\\\"\")?;");
-    let _ = writeln!(out, "    aot::write_inventory_hex(out, &__inv_bits)?;");
+    let _ = writeln!(
+        out,
+        "    aot::routes::write_merged_inventory_hex(out, &__inv_bits, &__known_inv)?;"
+    );
     let _ = writeln!(out, "    out.write(\"\\\"\")?;");
 
     let _ = writeln!(out, "    if let Some(__n) = ctx.nonce {{ out.write(\",\\\"nonce\\\":\")?; aot::write_script_safe_json(out, &mut ctx.scratch, __n)?; }}");
@@ -1748,7 +1953,7 @@ fn emit_dynamic_body_end_fn(
     );
     let _ = writeln!(
         out,
-        "            if !__comp.ssr_template_json.is_empty() {{"
+        "            if !__comp.ssr_template_json.is_empty() && !aot::routes::has_inventory_bit(&__known_inv, __comp.component_bit) {{"
     );
     let _ = writeln!(out, "                if !__wrote_tmpls {{ out.write(\",\\\"templates\\\":{{\")?; __wrote_tmpls = true; }} else {{ out.write(\",\")?; }}");
     let _ = writeln!(

@@ -2090,6 +2090,105 @@ pub(crate) fn set_component(inventory: &mut Vec<u8>, index: u32) {
     inventory[byte_idx] |= 1 << bit_idx;
 }
 
+/// Resolve an optional client template inventory supplied on [`crate::RenderOptions`]
+/// or [`crate::streaming::SessionOptions`].
+///
+/// Accepts two formats:
+/// - **Build-guarded token (`"<build_id>:<hex>"`):** Recommended for all
+///   HTTP-derived cookies or headers. When `protocol_build_id` is empty, `<build_id>`
+///   does not match `protocol_build_id` (for example right after a deployment), or
+///   `<hex>` is malformed, returns an empty `Vec` so the response degrades
+///   gracefully to a cold render instead of failing the page.
+/// - **Raw hex bitset (`"<hex>"`):** For trusted in-process callers; validated
+///   strictly with [`parse_inventory`], matching [`Protocol::render_partial`].
+pub fn resolve_client_inventory(
+    protocol_build_id: &str,
+    raw: Option<&str>,
+) -> Result<Vec<u8>, HandlerError> {
+    let Some(raw) = raw.filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    if let Some((bid, hex)) = raw.rsplit_once(':') {
+        if protocol_build_id.is_empty() || bid != protocol_build_id {
+            return Ok(Vec::new());
+        }
+        return Ok(parse_inventory(hex).unwrap_or_default());
+    }
+    parse_inventory(raw)
+}
+
+/// Bitwise-OR `extra` into `target`, growing `target` only for non-zero bytes
+/// so trailing zero bytes never bloat the encoded hex string.
+pub(crate) fn merge_inventory_bytes(target: &mut Vec<u8>, extra: &[u8]) {
+    for (idx, &byte) in extra.iter().enumerate() {
+        if byte == 0 {
+            continue;
+        }
+        if idx >= target.len() {
+            target.resize(idx + 1, 0);
+        }
+        target[idx] |= byte;
+    }
+}
+
+/// Every component tag reachable from `entry` or any `<route>` without crossing
+/// `<if lazy>`.
+#[must_use]
+pub fn non_lazy_components<'a>(protocol: &'a WebUIProtocol, entry: &str) -> HashSet<&'a str> {
+    let mut components = HashSet::new();
+    let Some((entry_key, _)) = protocol.fragments.get_key_value(entry) else {
+        return components;
+    };
+    let mut visited = HashSet::new();
+    let mut pending = vec![entry_key.as_str()];
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(list) = protocol.fragments.get(id) else {
+            continue;
+        };
+        for fragment in &list.fragments {
+            match fragment.fragment.as_ref() {
+                Some(Fragment::Component(component)) => {
+                    components.insert(component.fragment_id.as_str());
+                    pending.push(&component.fragment_id);
+                }
+                Some(Fragment::ForLoop(repeat)) => pending.push(&repeat.fragment_id),
+                Some(Fragment::IfCond(condition)) if !condition.lazy => {
+                    pending.push(&condition.fragment_id);
+                }
+                Some(Fragment::Attribute(attribute)) if !attribute.template.is_empty() => {
+                    pending.push(&attribute.template);
+                }
+                Some(Fragment::Route(route)) => {
+                    let mut routes = vec![route];
+                    while let Some(r) = routes.pop() {
+                        for candidate in [
+                            r.fragment_id.as_str(),
+                            r.pending_component.as_str(),
+                            r.error_component.as_str(),
+                        ] {
+                            if !candidate.is_empty() {
+                                if protocol.fragments.contains_key(candidate) {
+                                    components.insert(candidate);
+                                }
+                                pending.push(candidate);
+                            }
+                        }
+                        if !r.content_fragment_id.is_empty() {
+                            pending.push(r.content_fragment_id.as_str());
+                        }
+                        routes.extend(r.children.iter());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    components
+}
+
 /// Parse a hex-encoded inventory string into bytes.
 ///
 /// Returns an error if the hex string has odd length or contains non-hex characters.
@@ -2683,7 +2782,7 @@ struct ChildWalkCtx<'a> {
 /// Components are marked `inventoryable` when they have a corresponding entry
 /// in `protocol.components` with a non-empty template payload — these are the
 /// components whose client metadata the browser may need during navigation.
-fn collect_inventoryable_components<'protocol>(
+pub(crate) fn collect_inventoryable_components<'protocol>(
     protocol: &'protocol WebUIProtocol,
     entry_id: &'protocol str,
     request_path: Option<&str>,

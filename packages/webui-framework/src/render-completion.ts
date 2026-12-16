@@ -168,6 +168,9 @@ export function unblockRenderWork(element: Element): void {
   if (blocked) untrackWeakElement(blocked, element);
 }
 
+/** Whether any high-priority activation or boundary render task is currently in flight. */
+export const hasPendingRenderTasks = (): boolean => !!pendingTasks?.size;
+
 export function queueRenderTask(task: RenderTask): void {
   const pending = pendingTasks ??= new Map();
   let tasks = pending.get(task.element);

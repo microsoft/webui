@@ -1402,3 +1402,109 @@ fn low_level_parser_is_opt_in_multi_entry_dematerializes_and_diagnostics_keep_ex
         "plugin error after multi-line inlined leaf must keep exact line 3: {plugin_err}"
     );
 }
+
+#[test]
+fn direct_for_key_works_in_inlined_light_leaves_and_w_inline_fragments_and_rejects_invalid_keys() {
+    let valid_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><key-shell></key-shell><key-host></key-host></body></html>",
+        ),
+        (
+            "key-shell/key-shell.html",
+            "<section><key-leaf></key-leaf><extra-attr-leaf></extra-attr-leaf></section>",
+        ),
+        (
+            "key-host/key-host.html",
+            "<div><key-frag list=\"{{items}}\"></key-frag></div>",
+        ),
+        ("key-host/key-host.ts", "export {};"),
+        (
+            "key-leaf/key-leaf.html",
+            "<ul><for each=\"item in items\" key=\"{{item.id}}\"><li>{{item.name}}</li></for></ul>",
+        ),
+        (
+            "extra-attr-leaf/extra-attr-leaf.html",
+            "<ul><for each=\"item in items\" data-extra=\"1\"><li>{{item.name}}</li></for></ul>",
+        ),
+        (
+            "key-frag/key-frag.html",
+            "<template w-inline><dl><for each=\"entry in list\" key=\"{{entry.id}}\"><dt>{{entry.name}}</dt><dd>{{entry.id}}</dd></for></dl></template>",
+        ),
+    ]);
+    let built =
+        build(light_webui_options(valid_app.path())).expect("valid direct <for key> should build");
+    let html = render_ssr(
+        &built.protocol_bytes,
+        &json!({ "items": [{ "id": "a", "name": "Alpha" }] }),
+    )
+    .expect("render");
+    let data = extract_webui_data(&html);
+    let templates = data["templates"].as_object().expect("templates map");
+    assert!(
+        !templates.contains_key("key-leaf"),
+        "scriptless leaf with valid direct <for key> must be inlined into scriptless parent: {templates:?}"
+    );
+    assert!(
+        templates.contains_key("extra-attr-leaf"),
+        "leaf with unsupported extra <for> attribute must NOT be inlined: {templates:?}"
+    );
+    assert!(
+        !templates.contains_key("key-frag"),
+        "w-inline fragment with valid direct <for key> must be inlined: {templates:?}"
+    );
+    let shell_meta = templates["key-shell"].to_string();
+    assert!(
+        shell_meta.contains(r#""id""#),
+        "inlined leaf repeat metadata must retain key path `id`: {shell_meta}"
+    );
+    let host_meta = templates["key-host"].to_string();
+    assert!(
+        host_meta.contains(r#""id""#),
+        "inlined w-inline repeat metadata must retain key path `id`: {host_meta}"
+    );
+
+    // Invalid direct key inside a leaf must not bypass validation via inlining.
+    let bad_key_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><bad-host></bad-host></body></html>",
+        ),
+        ("bad-host/bad-host.html", "<bad-leaf></bad-leaf>"),
+        (
+            "bad-leaf/bad-leaf.html",
+            "<for each=\"item in items\" key=\"{{other.id}}\"><li>{{item.name}}</li></for>",
+        ),
+    ]);
+    let bad_err = build(light_webui_options(bad_key_app.path()))
+        .unwrap_err()
+        .chain_message();
+    assert!(
+        bad_err.contains("invalid repeat key") || bad_err.contains("invalid-for-key"),
+        "invalid <for key> inside leaf must fail build: {bad_err}"
+    );
+
+    // Unsupported extra attribute on `<for>` in `<template w-inline>` must be rejected.
+    let bad_attr_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><attr-host></attr-host></body></html>",
+        ),
+        (
+            "attr-host/attr-host.html",
+            "<attr-frag list=\"{{items}}\"></attr-frag>",
+        ),
+        ("attr-host/attr-host.ts", "export {};"),
+        (
+            "attr-frag/attr-frag.html",
+            "<template w-inline><for each=\"entry in list\" foo=\"bar\"><span>{{entry.name}}</span></for></template>",
+        ),
+    ]);
+    let attr_err = build(light_webui_options(bad_attr_app.path()))
+        .unwrap_err()
+        .chain_message();
+    assert!(
+        attr_err.contains("not supported inside `<template w-inline>`"),
+        "unsupported <for> attribute in w-inline must fail: {attr_err}"
+    );
+}

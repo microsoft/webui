@@ -87,8 +87,7 @@ impl DepEntry {
 }
 
 const SKIP_NONE: u8 = 0;
-const SKIP_FROZEN_AND_PRIMITIVE: u8 = 1;
-const SKIP_PRIMITIVE_ONLY: u8 = 2;
+const SKIP_BY_IDENTITY: u8 = 3;
 
 /// Per-section multi-root static dependency map emitted as `dp`.
 #[derive(Default)]
@@ -96,12 +95,10 @@ pub(super) struct SectionDepMap {
     entries: Vec<(String, DepEntry)>,
     /// Build-time `<for>` row identity-skip capability emitted as `fs`:
     /// - `0`: none (not a repeat body, or subtree binds a native live property
-    ///   such as `:value` / `:checked` to `item_var`)
-    /// - `1`: shallow item paths only (depth <= 1, no complex `:prop` item
-    ///   bindings, no nested `<for>` over item collections) — safe for
-    ///   primitives and immutable `Object.freeze()` snapshots
-    /// - `2`: no native live-property item bindings, but item paths traverse
-    ///   nested sub-objects/collections — safe for primitives only
+    ///   such as `:value` / `:checked` to `item_var` or a derived nested alias)
+    /// - `3`: compiler-verified safe to skip unchanged rows by
+    ///   `Object.is(prevItem, nextItem)` (distinct from legacy v8 `1` / `2`
+    ///   which did not check nested derived-alias live-input bindings)
     skip_mode: u8,
 }
 
@@ -161,9 +158,11 @@ impl DepPlan {
         let mut reachable: Vec<Vec<u64>> = (0..section_count).map(|_| vec![0u64; words]).collect();
         reachable[0].copy_from_slice(&needs[0]);
         for (child_idx, item_var) in repeat_item_var.iter().enumerate().skip(1) {
-            if let Some(item_id) = item_var.and_then(|name| interns.get(name)) {
-                if has_bit(&needs[child_idx], item_id) {
-                    set_bit(&mut reachable[child_idx], item_id);
+            if let Some(item_var) = item_var {
+                if let Some(item_id) = interns.get(item_var) {
+                    if has_bit(&needs[child_idx], item_id) {
+                        set_bit(&mut reachable[child_idx], item_id);
+                    }
                 }
             }
         }
@@ -511,7 +510,7 @@ fn shares_any_bit_except(a: &[u64], b: &[u64], skip: Option<usize>) -> bool {
 }
 
 fn collect_repeat_item_vars(meta: &TemplateMeta, section_count: usize) -> Vec<Option<&str>> {
-    let mut repeat_item_var = vec![None; section_count];
+    let mut repeat_item_var: Vec<Option<&str>> = vec![None; section_count];
     for s_idx in 0..section_count {
         for repeat in &section_at(meta, s_idx).repeats {
             let child_idx = repeat.block_index + 1;
@@ -664,155 +663,96 @@ fn repeat_needs_parent_dp(
     false
 }
 
-fn is_shallow_item_path(path: &str, item_var: &str) -> bool {
-    if path == item_var {
-        return true;
+fn add_derived_var<'a>(dst: &mut Vec<&'a str>, var: &'a str) -> bool {
+    if dst.contains(&var) {
+        return false;
     }
-    match path
-        .strip_prefix(item_var)
-        .and_then(|rest| rest.strip_prefix('.'))
-    {
-        Some(prop) => !prop.as_bytes().contains(&b'.'),
-        None => true,
+    dst.push(var);
+    true
+}
+
+fn propagate_derived_vars<'a>(
+    section_vars: &mut [Vec<&'a str>],
+    parent_idx: usize,
+    child_idx: usize,
+    shadow_and_alias: Option<(&'a str, &'a str)>,
+) -> bool {
+    if child_idx >= section_vars.len() {
+        return false;
     }
+    if child_idx == parent_idx {
+        if let Some((coll_root, alias)) = shadow_and_alias {
+            if section_vars[parent_idx].contains(&coll_root) {
+                return add_derived_var(&mut section_vars[parent_idx], alias);
+            }
+        }
+        return false;
+    }
+    let (src, dst) = if parent_idx < child_idx {
+        let (left, right) = section_vars.split_at_mut(child_idx);
+        (&left[parent_idx], &mut right[0])
+    } else {
+        let (left, right) = section_vars.split_at_mut(parent_idx);
+        (&right[0], &mut left[child_idx])
+    };
+    let mut changed = false;
+    let shadowed = shadow_and_alias.map(|(_, alias)| alias);
+    for &var in src {
+        if Some(var) != shadowed {
+            changed |= add_derived_var(dst, var);
+        }
+    }
+    if let Some((coll_root, alias)) = shadow_and_alias {
+        if src.contains(&coll_root) {
+            changed |= add_derived_var(dst, alias);
+        }
+    }
+    changed
 }
 
 fn classify_skip_safety(meta: &TemplateMeta, repeat_section_idx: usize, item_var: &str) -> u8 {
     let section_count = 1 + meta.blocks.len();
-    let mut visited = vec![false; section_count];
+    if repeat_section_idx >= section_count {
+        return SKIP_NONE;
+    }
+    let mut section_vars: Vec<Vec<&str>> = vec![Vec::new(); section_count];
     let mut stack = Vec::with_capacity(4);
-    let mut frozen_safe = true;
+    section_vars[repeat_section_idx].push(item_var);
     stack.push(repeat_section_idx);
     while let Some(s_idx) = stack.pop() {
-        if s_idx >= section_count || visited[s_idx] {
-            continue;
-        }
-        visited[s_idx] = true;
         let section = section_at(meta, s_idx);
-        if section_has_item_live_prop(section, item_var) {
+        if section_has_any_live_prop(section, &section_vars[s_idx]) {
             return SKIP_NONE;
         }
-        if frozen_safe && !section_is_frozen_safe(section, item_var) {
-            frozen_safe = false;
-        }
         for &(_, block_idx) in &section.conditionals {
-            stack.push(block_idx + 1);
+            if propagate_derived_vars(&mut section_vars, s_idx, block_idx + 1, None) {
+                stack.push(block_idx + 1);
+            }
         }
         for repeat in &section.repeats {
-            if path_root(&repeat.collection) == item_var {
-                frozen_safe = false;
-            }
-            if repeat.item_var != item_var {
-                stack.push(repeat.block_index + 1);
+            let coll_root = path_root(&repeat.collection);
+            let child_idx = repeat.block_index + 1;
+            if propagate_derived_vars(
+                &mut section_vars,
+                s_idx,
+                child_idx,
+                Some((coll_root, repeat.item_var.as_str())),
+            ) {
+                stack.push(child_idx);
             }
         }
     }
-    if frozen_safe {
-        SKIP_FROZEN_AND_PRIMITIVE
-    } else {
-        SKIP_PRIMITIVE_ONLY
-    }
+    SKIP_BY_IDENTITY
 }
 
-fn section_has_item_live_prop(section: &TemplateSectionMeta, item_var: &str) -> bool {
+fn section_has_any_live_prop(section: &TemplateSectionMeta, vars: &[&str]) -> bool {
     section.attr_bindings.iter().any(|binding| match binding {
-        CompiledAttrBinding::NativeStringProp { value, .. } => path_root(value) == item_var,
+        CompiledAttrBinding::NativeStringProp { value, .. } => vars.contains(&path_root(value)),
         CompiledAttrBinding::NativeBoolProp { condition, .. } => {
-            condition_reads_root(condition, item_var)
+            vars.iter().any(|&var| condition_reads_root(condition, var))
         }
         _ => false,
     })
-}
-
-fn section_is_frozen_safe(section: &TemplateSectionMeta, item_var: &str) -> bool {
-    for (_, parts, _) in &section.text_runs {
-        if !parts_are_frozen_safe(parts, item_var) {
-            return false;
-        }
-    }
-    for binding in &section.attr_bindings {
-        if !attr_is_frozen_safe(binding, item_var) {
-            return false;
-        }
-    }
-    for (cond, _) in &section.conditionals {
-        if !condition_is_frozen_safe(cond, item_var) {
-            return false;
-        }
-    }
-    for plan in &section.virtual_plans {
-        if !virtual_plan_is_frozen_safe(section, plan, item_var) {
-            return false;
-        }
-    }
-    true
-}
-
-fn parts_are_frozen_safe(parts: &[CompiledAttrPart], item_var: &str) -> bool {
-    parts.iter().all(|part| match part {
-        CompiledAttrPart::Dynamic(path) => is_shallow_item_path(path, item_var),
-        CompiledAttrPart::Static(_) => true,
-    })
-}
-
-fn condition_is_frozen_safe(condition: &ConditionExpr, item_var: &str) -> bool {
-    let mut safe = true;
-    condition_plan::visit_paths(condition, |path| {
-        if !is_shallow_item_path(path, item_var) {
-            safe = false;
-            false
-        } else {
-            true
-        }
-    });
-    safe
-}
-
-fn attr_is_frozen_safe(binding: &CompiledAttrBinding, item_var: &str) -> bool {
-    match binding {
-        CompiledAttrBinding::Complex { value, .. } => path_root(value) != item_var,
-        CompiledAttrBinding::Simple { value, .. }
-        | CompiledAttrBinding::NativeStringProp { value, .. } => {
-            is_shallow_item_path(value, item_var)
-        }
-        CompiledAttrBinding::Template { parts, .. } => parts_are_frozen_safe(parts, item_var),
-        CompiledAttrBinding::Boolean { condition, .. }
-        | CompiledAttrBinding::NativeBoolProp { condition, .. } => {
-            condition_is_frozen_safe(condition, item_var)
-        }
-    }
-}
-
-fn virtual_plan_is_frozen_safe(
-    section: &TemplateSectionMeta,
-    plan: &super::CompiledVirtualPlan,
-    item_var: &str,
-) -> bool {
-    if let Some(ct) = &plan.count_path {
-        if !is_shallow_item_path(ct, item_var) {
-            return false;
-        }
-    }
-    if let Some(st) = &plan.start_path {
-        if !is_shallow_item_path(st, item_var) {
-            return false;
-        }
-    }
-    if let Some(VirtualColumns::Path(cp)) = &plan.columns {
-        if !is_shallow_item_path(cp, item_var) {
-            return false;
-        }
-    }
-    if let Some(sticky) = &plan.sticky_condition {
-        let child_item = section
-            .repeats
-            .get(plan.repeat_index)
-            .map(|r| r.item_var.as_str());
-        if child_item != Some(item_var) && !condition_is_frozen_safe(sticky, item_var) {
-            return false;
-        }
-    }
-    true
 }
 
 fn slot_value(index: usize) -> isize {
@@ -987,9 +927,9 @@ mod tests {
             "{json}"
         );
         // Repeat body: T=1 (row.name), A=1 (selected); root dp still excludes shadowed `row`,
-        // while the repeat block emits `dp["row"]` for scoped row updates and `"fs":1` for shallow frozen skips.
+        // while the repeat block emits `dp["row"]` for scoped row updates and `"fs":3` for verified identity skips.
         assert!(
-            json.contains(r#""fs":1,"dp":{"row":[0],"selected":[1]}"#),
+            json.contains(r#""fs":3,"dp":{"row":[0],"selected":[1]}"#),
             "{json}"
         );
     }
@@ -999,7 +939,7 @@ mod tests {
         let html = r#"<ul><for each="item in items"><li>{{item.label}}</li></for></ul>"#;
         let json = generate_compiled_template("test-rep-clean", html).unwrap();
         assert_eq!(json.matches(r#""dp":"#).count(), 1, "{json}");
-        assert!(json.contains(r#""fs":1"#), "{json}");
+        assert!(json.contains(r#""fs":3"#), "{json}");
     }
 
     #[test]
@@ -1008,50 +948,25 @@ mod tests {
         let json = generate_compiled_template("test-rec", html).unwrap();
         assert!(json.contains(r#""dp":{"tree":[0],"theme":[-1]}"#), "{json}");
         // Inside node block: tx[0] reads theme + n, cond[0] reads n and descends into recursive node.
-        // Because a nested <for> iterates `n.children`, `"fs":2` (primitive-only) is emitted instead of `"fs":1`.
+        // Without native live form-control bindings, `"fs":3` (verified default `Object.is` row skip) is emitted.
         assert!(
-            json.contains(r#""fs":2,"dp":{"n":[0,2],"theme":[0,-1]}"#),
+            json.contains(r#""fs":3,"dp":{"n":[0,2],"theme":[0,-1]}"#),
             "{json}"
         );
-        assert!(!json.contains(r#""fs":1"#), "{json}");
     }
 
     #[test]
-    fn frozen_safe_marks_shallow_item_paths_and_rejects_deep_complex_nested_or_live_prop() {
+    fn skip_safety_emits_fs_3_for_ordinary_loops_and_omits_for_live_native_props() {
         let shallow = r#"<ul><for each="row in rows"><li ?data-on="{{row.active}}" data-id="{{row.id}}"><if condition="row.visible"><span>{{row.label}}</span></if></li></for></ul>"#;
         let shallow_json = generate_compiled_template("test-fs-shallow", shallow).unwrap();
-        assert!(shallow_json.contains(r#""fs":1"#), "{shallow_json}");
+        assert!(shallow_json.contains(r#""fs":3"#), "{shallow_json}");
 
-        let deep_text = r#"<ul><for each="row in rows"><li>{{row.meta.count}}</li></for></ul>"#;
-        let deep_json = generate_compiled_template("test-fs-deep", deep_text).unwrap();
-        assert!(deep_json.contains(r#""fs":2"#), "{deep_json}");
-        assert!(!deep_json.contains(r#""fs":1"#), "{deep_json}");
-
-        let nested_len = r#"<ul><for each="row in rows"><li>{{row.tags.length}}</li></for></ul>"#;
-        let len_json = generate_compiled_template("test-fs-len", nested_len).unwrap();
-        assert!(len_json.contains(r#""fs":2"#), "{len_json}");
-        assert!(!len_json.contains(r#""fs":1"#), "{len_json}");
-
-        let deep_in_if = r#"<ul><for each="row in rows"><li><if condition="show">{{row.meta.count}}</if></li></for></ul>"#;
-        let if_json = generate_compiled_template("test-fs-if", deep_in_if).unwrap();
-        assert!(if_json.contains(r#""fs":2"#), "{if_json}");
-        assert!(!if_json.contains(r#""fs":1"#), "{if_json}");
-
-        let complex_prop =
-            r#"<ul><for each="row in rows"><x-card :item="{{row}}"></x-card></for></ul>"#;
-        let complex_json = generate_compiled_template("test-fs-complex", complex_prop).unwrap();
-        assert!(complex_json.contains(r#""fs":2"#), "{complex_json}");
-        assert!(!complex_json.contains(r#""fs":1"#), "{complex_json}");
-
-        let nested_for = r#"<ul><for each="row in rows"><li><for each="tag in row.tags"><span>{{tag}}</span></for></li></for></ul>"#;
-        let nested_json = generate_compiled_template("test-fs-nested", nested_for).unwrap();
-        // Outer row block iterates `row.tags` (`fs: 2`), while inner tag block reads `tag` directly (`fs: 1`).
-        assert_eq!(nested_json.matches(r#""fs":1"#).count(), 1, "{nested_json}");
-        assert_eq!(nested_json.matches(r#""fs":2"#).count(), 1, "{nested_json}");
-        assert!(
-            nested_json.contains(r#""h":"<span></span>","l":[3,1],"tx":[[[1,0],[2]]],"fs":1"#),
-            "{nested_json}"
-        );
+        // Deep paths, `.length`, `:prop`, and nested `<for>` all emit `"fs":3` under default `Object.is` row skipping.
+        let rich = r#"<div><for each="turn in turns" key="{{turn.id}}"><article>{{turn.author.name}} {{turn.tags.length}}<if condition="show">{{turn.meta.count}}</if><x-card :turn="{{turn}}"></x-card><for each="step in turn.steps"><span>{{step.name}}</span></for></article></for></div>"#;
+        let rich_json = generate_compiled_template("test-fs-rich", rich).unwrap();
+        assert_eq!(rich_json.matches(r#""fs":3"#).count(), 2, "{rich_json}");
+        assert!(!rich_json.contains(r#""fs":1"#), "{rich_json}");
+        assert!(!rich_json.contains(r#""fs":2"#), "{rich_json}");
 
         // Native live-property bindings reading `item_var` disable skipping entirely (no `fs`).
         let live_input =
@@ -1062,6 +977,21 @@ mod tests {
         let live_bool = r#"<ul><for each="row in rows"><li><if condition="edit"><input type="checkbox" :checked="{{row.done}}"></if></li></for></ul>"#;
         let live_bool_json = generate_compiled_template("test-fs-live-bool", live_bool).unwrap();
         assert!(!live_bool_json.contains(r#""fs":"#), "{live_bool_json}");
+
+        // Nested item-derived loop variable binding a native live property also disables `fs` on the outer loop.
+        let nested_live = r#"<ul><for each="row in rows"><li><for each="field in row.fields"><input :value="{{field.text}}"></for></li></for></ul>"#;
+        let nested_live_json =
+            generate_compiled_template("test-fs-nested-live", nested_live).unwrap();
+        assert!(!nested_live_json.contains(r#""fs":"#), "{nested_live_json}");
+
+        // An unrelated nested `<for>` that shadows `row` does NOT disable `fs:3` on the outer loop.
+        let shadowed = r#"<ul><for each="row in rows"><li>{{row.name}}<for each="row in other"><input :value="{{row.text}}"></for></li></for></ul>"#;
+        let shadowed_json = generate_compiled_template("test-fs-shadowed", shadowed).unwrap();
+        assert_eq!(
+            shadowed_json.matches(r#""fs":3"#).count(),
+            1,
+            "{shadowed_json}"
+        );
     }
 
     #[test]
@@ -1070,7 +1000,7 @@ mod tests {
         let json = generate_compiled_template("test-shared-root", html).unwrap();
         assert!(json.contains(r#""dp":{"state":[0,-1]}"#), "{json}");
         assert!(
-            json.contains(r#""fs":1,"dp":{"state":[1],"row":[0]}"#),
+            json.contains(r#""fs":3,"dp":{"state":[1],"row":[0]}"#),
             "{json}"
         );
 
@@ -1079,7 +1009,7 @@ mod tests {
         let len_json = generate_compiled_template("test-rows-len", with_len).unwrap();
         assert!(len_json.contains(r#""dp":{"rows":[0,-1]}"#), "{len_json}");
         assert!(
-            len_json.contains(r#""fs":1,"dp":{"rows":[0],"row":[0]}"#),
+            len_json.contains(r#""fs":3,"dp":{"rows":[0],"row":[0]}"#),
             "{len_json}"
         );
     }
@@ -1089,7 +1019,7 @@ mod tests {
         let html = r#"<ul><for each="row in rows"><li class="{{theme}}">Static</li></for></ul>"#;
         let json = generate_compiled_template("test-outer-only", html).unwrap();
         assert!(
-            json.contains(r#""fs":1,"dp":{"theme":[0],"row":[]}"#),
+            json.contains(r#""fs":3,"dp":{"theme":[0],"row":[]}"#),
             "{json}"
         );
     }
@@ -1100,9 +1030,9 @@ mod tests {
         let json = generate_compiled_template("test-nested-scoped", html).unwrap();
         // Outer row block has tx[0] (row.title), r[0] (row.children -> slot 1), and descends `row` into r[0] (-1).
         assert!(json.contains(r#""dp":{"row":[0,1,-1]}"#), "{json}");
-        // Inner child block has tx[0] (child.name), tx[1] (row.badge), and is frozen-safe on `child`.
+        // Inner child block has tx[0] (child.name), tx[1] (row.badge), and is identity-skip-safe on `child`.
         assert!(
-            json.contains(r#""fs":1,"dp":{"row":[1],"child":[0]}"#),
+            json.contains(r#""fs":3,"dp":{"row":[1],"child":[0]}"#),
             "{json}"
         );
     }

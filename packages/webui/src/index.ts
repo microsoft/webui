@@ -12,6 +12,32 @@ export interface RenderOptions {
   entry?: string;
   /** URL path to match routes against (default: "/"). */
   requestPath?: string;
+  /** CSP nonce applied to generated scripts, styles, and preload hints. */
+  nonce?: string;
+  /** Trusted HTML emitted immediately before `</head>`. */
+  headInject?: string;
+  /** Trusted HTML emitted immediately before `</body>`. */
+  bodyInject?: string;
+  /** Client template inventory (`"<buildId>:<hex>"` or raw `"<hex>"`) omitted from `#webui-data`. */
+  inventory?: string;
+  /** Client style-resource inventory (`"<buildId>:<hex>"` or raw `"<hex>"`). */
+  styleInventory?: string;
+}
+
+/** Immutable ES module registering a protocol's non-lazy component templates. */
+export interface SharedTemplatesModule {
+  /** Content-addressed file name (e.g. `"templates.8f3a91c204b7e6d1.js"`). */
+  fileName: string;
+  /** ES module source text calling `registerTemplateData(...)`. */
+  content: string;
+  /** Protocol `buildId` bound to `inventory`. */
+  buildId: string;
+  /** Canonical hex bitset of component templates registered by this module. */
+  inventory: string;
+  /** Ready-to-store `"<buildId>:<inventory>"` token accepted by `RenderOptions.inventory`. */
+  cookieValue: string;
+  /** Sorted component tag names included in this module. */
+  components: string[];
 }
 
 /** Options fixed for the lifetime of a loaded protocol. */
@@ -83,6 +109,10 @@ export interface StreamOptions {
   headInject?: string;
   /** HTML injected at the structural `body_end` boundary. */
   bodyInject?: string;
+  /** Client template inventory (`"<buildId>:<hex>"` or raw `"<hex>"`) omitted from checkpoints. */
+  inventory?: string;
+  /** Client style-resource inventory (`"<buildId>:<hex>"` or raw `"<hex>"`). */
+  styleInventory?: string;
 }
 
 /** Response from `renderComponentTemplates()` for on-demand component loading. */
@@ -132,21 +162,52 @@ interface NativeAddon {
 
 type NativeStateJson = string | Uint8Array;
 
+interface NativeRenderExtraOptions {
+  requestPath?: string;
+  nonce?: string;
+  headInject?: string;
+  bodyInject?: string;
+  inventory?: string;
+  styleInventory?: string;
+}
+
 interface NativeProtocol {
-  render(stateJson: NativeStateJson, entry: string, requestPath: string): Buffer;
+  render(
+    stateJson: NativeStateJson,
+    entry: string,
+    requestPath: string,
+    options?: NativeRenderExtraOptions,
+  ): Buffer;
   prepareState(stateJson: NativeStateJson): PreparedState;
-  renderPrepared(state: PreparedState, entry: string, requestPath: string): Buffer;
+  renderPrepared(
+    state: PreparedState,
+    entry: string,
+    requestPath: string,
+    options?: NativeRenderExtraOptions,
+  ): Buffer;
   renderPreparedWithPatch(
     state: PreparedState,
     patchJson: NativeStateJson,
     entry: string,
     requestPath: string,
   ): Buffer;
+  renderPreparedWithPatchExt(
+    state: PreparedState,
+    patchJson: NativeStateJson,
+    entry: string,
+    options: NativeRenderExtraOptions,
+  ): Buffer;
   renderStream(
     stateJson: NativeStateJson,
     entry: string,
     requestPath: string,
     onChunk: (html: string) => void,
+  ): void;
+  renderStreamExt(
+    stateJson: NativeStateJson,
+    entry: string,
+    onChunk: (html: string) => void,
+    options: NativeRenderExtraOptions,
   ): void;
   streamResponse(
     entry: string,
@@ -155,6 +216,8 @@ interface NativeProtocol {
       nonce?: string;
       headInject?: string;
       bodyInject?: string;
+      inventory?: string;
+      styleInventory?: string;
     },
   ): NativeStreamingSession;
   renderPartial(
@@ -164,6 +227,7 @@ interface NativeProtocol {
     inventoryHex: string,
   ): string;
   renderComponentTemplates(componentTags: string[], inventoryHex: string): string;
+  renderSharedTemplatesModule(entryId?: string): SharedTemplatesModule;
   tokens(): string[];
 }
 
@@ -260,6 +324,23 @@ function encodeStreamingStateInput(
   return encodeStateInput(state);
 }
 
+function extractExtraRenderOptions(
+  options?: RenderOptions,
+): NativeRenderExtraOptions | undefined {
+  if (!options) return undefined;
+  const { nonce, headInject, bodyInject, inventory, styleInventory } = options;
+  if (
+    nonce === undefined &&
+    headInject === undefined &&
+    bodyInject === undefined &&
+    inventory === undefined &&
+    styleInventory === undefined
+  ) {
+    return undefined;
+  }
+  return { nonce, headInject, bodyInject, inventory, styleInventory };
+}
+
 /**
  * A decoded protocol with reusable indices for all runtime operations.
  *
@@ -281,11 +362,19 @@ export class Protocol {
 
   /** Render a complete HTML response as a UTF-8 Node.js buffer. */
   render(state: object | string | Uint8Array, options?: RenderOptions): Buffer {
-    return this.#native.render(
-      encodeStateInput(state),
-      options?.entry ?? "index.html",
-      options?.requestPath ?? "/",
-    );
+    const extra = extractExtraRenderOptions(options);
+    return extra
+      ? this.#native.render(
+          encodeStateInput(state),
+          options?.entry ?? "index.html",
+          options?.requestPath ?? "/",
+          extra,
+        )
+      : this.#native.render(
+          encodeStateInput(state),
+          options?.entry ?? "index.html",
+          options?.requestPath ?? "/",
+        );
   }
 
   /**
@@ -302,11 +391,19 @@ export class Protocol {
 
   /** Render a prepared state snapshot without serializing or parsing it again. */
   renderPrepared(state: PreparedState, options?: RenderOptions): Buffer {
-    return this.#native.renderPrepared(
-      state,
-      options?.entry ?? "index.html",
-      options?.requestPath ?? "/",
-    );
+    const extra = extractExtraRenderOptions(options);
+    return extra
+      ? this.#native.renderPrepared(
+          state,
+          options?.entry ?? "index.html",
+          options?.requestPath ?? "/",
+          extra,
+        )
+      : this.#native.renderPrepared(
+          state,
+          options?.entry ?? "index.html",
+          options?.requestPath ?? "/",
+        );
   }
 
   /**
@@ -321,12 +418,20 @@ export class Protocol {
     patch: object | string | Uint8Array,
     options?: RenderOptions,
   ): Buffer {
-    return this.#native.renderPreparedWithPatch(
-      state,
-      encodeStateInput(patch),
-      options?.entry ?? "index.html",
-      options?.requestPath ?? "/",
-    );
+    const extra = extractExtraRenderOptions(options);
+    return extra
+      ? this.#native.renderPreparedWithPatchExt(
+          state,
+          encodeStateInput(patch),
+          options?.entry ?? "index.html",
+          options?.requestPath !== undefined ? { ...extra, requestPath: options.requestPath } : extra,
+        )
+      : this.#native.renderPreparedWithPatch(
+          state,
+          encodeStateInput(patch),
+          options?.entry ?? "index.html",
+          options?.requestPath ?? "/",
+        );
   }
 
   /** Stream a complete HTML response in chunks around 16 KiB. */
@@ -335,12 +440,22 @@ export class Protocol {
     onChunk: (html: string) => void,
     options?: RenderOptions,
   ): void {
-    this.#native.renderStream(
-      encodeStateInput(state),
-      options?.entry ?? "index.html",
-      options?.requestPath ?? "/",
-      onChunk,
-    );
+    const extra = extractExtraRenderOptions(options);
+    if (extra) {
+      this.#native.renderStreamExt(
+        encodeStateInput(state),
+        options?.entry ?? "index.html",
+        onChunk,
+        options?.requestPath !== undefined ? { ...extra, requestPath: options.requestPath } : extra,
+      );
+    } else {
+      this.#native.renderStream(
+        encodeStateInput(state),
+        options?.entry ?? "index.html",
+        options?.requestPath ?? "/",
+        onChunk,
+      );
+    }
   }
 
   /** Produce a complete JSON partial-navigation response. */
@@ -366,6 +481,14 @@ export class Protocol {
     return this.#native.renderComponentTemplates(componentTags, inventoryHex);
   }
 
+  /**
+   * Render an immutable ES module registering all non-lazy component templates
+   * reachable from `entryId` and its routes.
+   */
+  renderSharedTemplatesModule(entryId?: string): SharedTemplatesModule {
+    return this.#native.renderSharedTemplatesModule(entryId);
+  }
+
   /** Return CSS token names in build order. */
   tokens(): string[] {
     return this.#native.tokens();
@@ -387,6 +510,8 @@ export class Protocol {
           nonce: options?.nonce,
           headInject: options?.headInject,
           bodyInject: options?.bodyInject,
+          inventory: options?.inventory,
+          styleInventory: options?.styleInventory,
         },
       ),
     );

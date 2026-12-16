@@ -220,14 +220,7 @@ pub(super) fn js_build_result(
         css_files,
         component_asset_files,
         lazy_pack_files,
-        lazy_scripts_module: result.lazy_scripts_module.map(|module| JsGeneratedModule {
-            file_name: module.file_name,
-            content: module.content,
-            declaration: JsGeneratedDeclaration {
-                file_name: module.declaration.file_name,
-                content: module.declaration.content,
-            },
-        }),
+        lazy_scripts_module: result.lazy_scripts_module.map(js_generated_module),
         chunk_groups,
         runtime_features: result.runtime_features,
         required_capabilities,
@@ -283,6 +276,25 @@ pub(super) fn js_chunk_group(group: webui::ChunkGroup) -> JsChunkGroup {
     }
 }
 
+pub(super) fn js_generated_module(module: webui::GeneratedModule) -> JsGeneratedModule {
+    JsGeneratedModule {
+        file_name: module.file_name,
+        content: module.content,
+        declaration: JsGeneratedDeclaration {
+            file_name: module.declaration.file_name,
+            content: module.declaration.content,
+        },
+        sidecars: module
+            .sidecars
+            .into_iter()
+            .map(|sidecar| types::JsGeneratedSidecar {
+                file_name: sidecar.file_name,
+                content: sidecar.content,
+            })
+            .collect(),
+    }
+}
+
 fn js_lazy_pack_file(pack: webui::LazyPackFile) -> JsLazyPackFile {
     let path = pack.path();
     let hash = pack.hash().to_string();
@@ -296,6 +308,8 @@ fn js_lazy_pack_file(pack: webui::LazyPackFile) -> JsLazyPackFile {
             .map(|script| script.specifier)
             .collect(),
         stylesheets: pack.stylesheets,
+        shared_packs: pack.shared_packs,
+        module_chunks: pack.module_chunks,
         trigger: pack.trigger.as_str().to_string(),
         file_name: pack.file_name,
         content: pack.content,

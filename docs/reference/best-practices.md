@@ -118,24 +118,25 @@ These are WebUI-specific rules, not rules against React. Immutable state
 updates are valid in WebUI too. Choose the update that matches the observable
 contract and the operation.
 
-### 1. Array Rebuild for Single-Property Toggle
+### 1. Updating One Item in an Observable Array
 
-`@observable` observes assignments to the property; it does not automatically
-observe arbitrary nested mutations. This update changes one item and then
-notifies the setter:
+Both `@observable` and `<for>` compare references with `Object.is` — reassigning
+an array skips any reused row whose item reference is unchanged. Replace the
+changed item object while keeping untouched item references intact:
 
 ```typescript
 toggleItem(id: string): void {
-  const item = this.items.find(item => item.id === id);
-  if (!item) return;
-  item.selected = !item.selected;
-  this.items = [...this.items];
+  this.items = this.items.map(item =>
+    item.id === id ? { ...item, selected: !item.selected } : item,
+  );
 }
 ```
 
-An immutable `.map()` replacement also works. Do not remove the reassignment
-and assume the nested write is reactive. Use stable repeat keys to preserve
-row identity when membership or order changes.
+Do **not** mutate `item.selected = !item.selected` in place before
+`this.items = [...this.items]` — because `item` keeps the same object reference,
+`<for>` skips reconciling that row. Equally, do not clone every item in the
+array unconditionally, or unchanged rows cannot skip in O(1). Use stable repeat
+keys to preserve row identity when membership or order changes.
 
 ### 2. Changed-Callback Chains
 

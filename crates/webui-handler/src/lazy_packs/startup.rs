@@ -49,6 +49,8 @@ pub fn startup_components<'a>(protocol: &'a WebUIProtocol, entry: &str) -> HashS
     components
 }
 
+pub use crate::route_handler::non_lazy_components;
+
 #[cfg(test)]
 mod tests {
     use super::*;

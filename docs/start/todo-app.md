@@ -321,10 +321,12 @@ export class TodoApp extends WebUIElement {
   }
 
   onToggleItem(e: CustomEvent<{ id: string }>): void {
-    const item = this.items.find(item => item.id === e.detail.id);
-    if (!item) return;
-    item.state = item.state === 'done' ? 'pending' : 'done';
-    this.items = [...this.items];
+    if (!this.items.some(item => item.id === e.detail.id)) return;
+    this.items = this.items.map(item =>
+      item.id === e.detail.id
+        ? { ...item, state: item.state === 'done' ? 'pending' : 'done' }
+        : item,
+    );
     this.updateRemaining();
   }
 

@@ -116,7 +116,7 @@ parent:
 | --- | --- | --- | --- |
 | `virtual-row-size="<length>"` | `<for>` | One of `row-size` or `estimate-size` | Fixed row pitch as a positive CSS length (bare number = `px`, or `px`, `rem`, `em`, `lh`, `vh`, etc.). Mutually exclusive with `virtual-estimate-size`. |
 | `virtual-estimate-size="<length>"` | `<for>` | One of `row-size` or `estimate-size` | Estimated row pitch (CSS length: `px`, `rem`, `em`, `lh`, etc.) for measured variable-height rows (`virtual/measured.js`). Mutually exclusive with `virtual-row-size`. |
-| `key="{{item.id}}"` | Row root element | **Required** on virtualized `<for>` | Compiler-only stable identity (string or finite number) for keyed retention, leases, SSR adoption, and `$scrollToKey`. |
+| `key="{{item.id}}"` | `<for>` or row root element (not both) | **Required** on virtualized `<for>` | Compiler-only stable identity (string or finite number) for keyed retention, leases, SSR adoption, and `$scrollToKey`. |
 | `virtual-scroll-root="#id" \| "window"` | `<for>` | Optional (default: immediate parent) | Identifies the scrollport when it is an ancestor above the immediate parent, or the document window. |
 | `virtual-anchor="start" \| "end"` | `<for>` | Optional (default: `"start"`) | `"end"` pins timelines/logs to the bottom with auto-follow, scroll-up detach, bottom reattach, and prepend anchor preservation. |
 | `virtual-count="{{total}}"` | `<for>` | Optional (enables sparse mode) | Total logical item count when the client/SSR holds only a bounded slice (`O(K)` heap and SSR). |
@@ -368,7 +368,7 @@ at build time with source-located diagnostics and actionable `help:` lines
 | `missing-virtual-sizing` | Any supported `virtual-*` attribute or `@virtual-range` is present without `virtual-row-size` or `virtual-estimate-size`. |
 | `unknown-virtual-attribute` | An unrecognized `virtual-*` or `@virtual-*` attribute is authored on `<for>`. |
 | `invalid-virtual-size` | `virtual-row-size`, `virtual-estimate-size`, or `virtual-column-size` is not a positive finite CSS length literal (bare `px` number or supported unit like `px`, `rem`, `em`, `lh`, `vh`; rejects `<= 0`, `%`, unknown units, or dynamic `{{...}}`). |
-| `missing-virtual-key` | A virtualized `<for>` lacks compiler-only `key="..."` on its first concrete child (or consistent `key="..."` expressions across mutually exclusive top-level `<if>` branches). |
+| `missing-virtual-key` | A virtualized `<for>` lacks compiler-only `key="..."` on `<for>` or on its row root element (or consistent `key="..."` expressions across mutually exclusive top-level `<if>` branches when `key` is not placed on `<for>`). Specifying `key` on both `<for>` and a row element fails with `invalid-for-key`. |
 | `invalid-virtual-scroll-root` | `virtual-scroll-root` is dynamic, empty, neither `"window"` nor `#<id>`, or `#<id>` does not match a static ancestor element in the same template section. |
 | `invalid-virtual-anchor` | `virtual-anchor` is not `"start"` or `"end"`, or `"end"` is combined with a 2D grid. |
 | `invalid-virtual-sparse` | Partial or malformed sparse configuration: `virtual-start` or `@virtual-range` without `virtual-count`; `virtual-count` without both `virtual-start` and `@virtual-range`; non-path binding in `virtual-count` or `virtual-start`; or `@virtual-range` in a scriptless component without a sibling `.ts`/`.js`. |
