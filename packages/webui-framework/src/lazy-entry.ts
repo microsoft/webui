@@ -32,6 +32,7 @@ import {
   type LazyErrorDetail,
   type LazyLoadDetail,
 } from './lazy-runtime.js';
+import { addScripts, lazyScriptState } from './lazy-scripts.js';
 import {
   installRenderCompletionRuntime,
   renderWork,
@@ -194,8 +195,3 @@ installLazyResolver(resolve, (meta, instance) => {
  * Registration starts no loads. This is not an application loader API.
  */
 export { addScripts as registerGeneratedLazyScripts };
-
-import {
-  addScripts,
-  lazyScriptState,
-} from './lazy-scripts.js';
