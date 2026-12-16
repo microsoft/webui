@@ -23,7 +23,7 @@ function sameBootstrapTemplate(
   const ser = (root: Record<string, unknown>): string => JSON.stringify(root, (_k, v) => {
     if (typeof v === 'function') return String(v);
     if (!v || typeof v !== 'object' || Array.isArray(v)) return v;
-    const o: Record<string, unknown> = {};
+    const o = Object.create(null) as Record<string, unknown>;
     const ks = Object.keys(v).sort();
     for (let i = 0; i < ks.length; i++) {
       const key = ks[i];

@@ -529,11 +529,13 @@ export class WebUIRouter {
       delete window.__webui!.chain;
 
       try {
-        await Promise.all(
+        const results = await Promise.allSettled(
           this.activeChain
             .filter(entry => entry.component)
             .map(entry => ensureComponentLoaded(entry.component, this.loaders, this.loaderPromises)),
         );
+        const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+        if (failed) throw failed.reason;
         if (thisGen !== this.navGeneration) return;
 
         const ssrFresh = this.config.ssrFresh !== false;

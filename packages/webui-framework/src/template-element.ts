@@ -1890,12 +1890,8 @@ export function writeComplexProperty(
   if (typeof setStateKey === 'function') {
     const host = element as TemplateElement;
     if (!host['$hydrated'] && !host['$mp'] && (!replayAfterHydration || !element.isConnected)) {
-      const pu = host.$pu;
-      if (replayAfterHydration && pu && name in pu) {
-        delete pu[name];
-        delete target[name];
-      }
-      return queuePendingParentState(element, name, value, false);
+      if (replayAfterHydration) delete host.$pu?.[name];
+      return queuePendingParentState(element, name, value, replayAfterHydration);
     }
     if ((setStateKey as (key: string, value: unknown) => boolean).call(element, name, value)) {
       if (!batchingRender) host[FLUSH_UPDATES]?.();
