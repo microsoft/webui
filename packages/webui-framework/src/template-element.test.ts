@@ -4809,4 +4809,76 @@ test('captured undecorated meta.tr own property preserves own-property identity 
   }
   assert.equal(hostJ.label, 'Post-Upgrade Detached', 'post-upgrade detached write must survive SSR bootstrap seeding');
   assert.equal(textJ.data, 'Post-Upgrade Detached', 'post-upgrade detached write must replay to SSR DOM after adoption');
+
+  // 10. Detached upgrade -> property write -> setAttribute -> connect: the later explicit setAttribute
+  //     must win across property, attribute, and bound DOM (both without and with an initial SSR attribute),
+  //     while an upgrade-time attribute reaction alone still preserves the pre-upgrade capture.
+  const { syncAttrProperties } = await import('./decorators.js');
+  class DetachedAttrOrderEl extends TemplateElement {
+    declare label: string;
+    protected override $observableNames(): Set<string> { return new Set(['label']); }
+    protected override $sas(key: string): boolean { return !this.hasAttribute(key); }
+    protected override $sa(): void { if (this.isConnected) syncAttrProperties(this, this.constructor as Function); }
+  }
+  attr(DetachedAttrOrderEl.prototype, 'label');
+
+  const runDetachedAttrCase = (initialAttr: string | null, propWrite: string | null, attrWrite: string | null) => {
+    const textNode = { nodeType: 3, data: 'SSR', nextSibling: null };
+    const spanNode = { nodeType: 1, localName: 'span', firstChild: textNode, lastChild: textNode, childNodes: [textNode], nextSibling: null };
+    const attrs = new Map<string, string>(initialAttr !== null ? [['label', initialAttr]] : []);
+    const el = new DetachedAttrOrderEl();
+    const raw = el as unknown as Record<string, unknown> & {
+      localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+      matches(sel: string): boolean;
+      getAttribute(n: string): string | null;
+      setAttribute(n: string, v: string): void;
+      hasAttribute(n: string): boolean;
+      removeAttribute(n: string): void;
+    };
+    raw.localName = tag;
+    raw.tagName = tag.toUpperCase();
+    raw.isConnected = false;
+    raw.matches = () => true;
+    raw.childNodes.push(spanNode);
+    raw.getAttribute = (n: string) => attrs.get(n) ?? null;
+    raw.hasAttribute = (n: string) => attrs.has(n);
+    raw.setAttribute = (n: string, v: string) => {
+      const prev = attrs.get(n) ?? null;
+      attrs.set(n, v);
+      el.attributeChangedCallback(n, prev, v);
+    };
+    raw.removeAttribute = (n: string) => {
+      const prev = attrs.get(n) ?? null;
+      attrs.delete(n);
+      el.attributeChangedCallback(n, prev, null);
+    };
+    Object.defineProperty(el, 'label', { value: 'A', configurable: true, writable: true, enumerable: true });
+    capturePreUpgrade(el, new Set(['label']));
+    if (initialAttr !== null) el.attributeChangedCallback('label', null, initialAttr);
+    if (propWrite !== null) el.label = propWrite;
+    if (attrWrite !== null) raw.setAttribute('label', attrWrite);
+    raw.isConnected = true;
+    el.connectedCallback();
+    el[FLUSH_UPDATES]();
+    return { prop: el.label, attr: attrs.get('label') ?? null, dom: textNode.data };
+  };
+
+  // Without initial attribute: pre-upgrade 'A' -> prop 'B' -> setAttribute 'C' -> connect => 'C' everywhere.
+  assert.deepEqual(
+    runDetachedAttrCase(null, 'B', 'C'),
+    { prop: 'C', attr: 'C', dom: 'C' },
+    'detached prop write followed by setAttribute (no initial attr) must end at setAttribute value',
+  );
+  // With initial attribute: pre-upgrade 'A' -> upgrade attr 'init' -> prop 'B' -> setAttribute 'C' -> connect => 'C'.
+  assert.deepEqual(
+    runDetachedAttrCase('init', 'B', 'C'),
+    { prop: 'C', attr: 'C', dom: 'C' },
+    'detached prop write followed by setAttribute (with initial attr) must end at setAttribute value',
+  );
+  // Upgrade-time reaction alone must still preserve pre-upgrade capture 'A' over initial attribute 'init'.
+  assert.deepEqual(
+    runDetachedAttrCase('init', null, null),
+    { prop: 'A', attr: 'A', dom: 'A' },
+    'upgrade-time attribute reaction must not overwrite pre-upgrade own property capture',
+  );
 });

@@ -2427,10 +2427,9 @@ function applyLiveMap(
   own?: boolean,
 ): void {
   for (const k in src) {
-    if (!skip?.has(k) && !setStateKey(host, k, src[k], own)) {
-      (host as unknown as Record<string, unknown>)[k] = src[k];
-      host[REQUEST_UPDATE](k);
-    }
+    if (skip?.has(k)) continue;
+    if (!setStateKey(host, k, src[k], own)) (host as unknown as Record<string, unknown>)[k] = src[k];
+    host[REQUEST_UPDATE](k);
   }
 }
 

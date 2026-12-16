@@ -136,9 +136,10 @@ const hydrating = new Set<Activation>();
 
 function releaseLease(entry: Activation): void {
   const b = window.__webui as ({ _sl?: number; _rb?: () => void } | undefined);
-  if (entry.l && (clearTimeout(entry.l), entry.l = undefined, b?._sl && !--b._sl)) {
-    delete b!._sl;
-    b!._rb?.();
+  if (entry.l) {
+    clearTimeout(entry.l);
+    entry.l = undefined;
+    if (b?._sl && !--b._sl) { delete b._sl; b._rb?.(); }
   }
 }
 /** Terminal pack promises, pack errors, and failed activation handles. */
@@ -327,7 +328,8 @@ function track(
   const done = (error?: { readonly value: unknown }): void => {
     if (entries.get(key) !== entry) return;
     dropPending(host, entries, key);
-    if (hydrating.delete(entry)) releaseLease(entry);
+    hydrating.delete(entry);
+    releaseLease(entry);
     const before = enterRenderTask(entry);
     try {
       const handle = typeof key === 'string' ? undefined : key;
@@ -388,7 +390,8 @@ export function disposeActivations(host: LazyHost, root: TemplateInstance): void
       if (!entry.i) continue;
       for (const instance of entry.i) if (within(instance, root)) entry.i.delete(instance);
       if (entry.i.size) continue;
-      if (hydrating.delete(entry)) releaseLease(entry);
+      hydrating.delete(entry);
+      releaseLease(entry);
     } else if (!within(key[0], root)) continue;
     dropPending(host, entries, key);
     cancelRenderTask(entry);

@@ -82,6 +82,9 @@ interface AttrDefinition {
 /** Marks the attribute currently being reflected so the reverse
  *  attributeChangedCallback path does not echo it back into the property. */
 const reflectingAttribute = Symbol('webui.reflectingAttribute');
+/** Tracks captured `$pu` keys superseded by an explicit detached post-upgrade write. */
+const detachedWritten = Symbol();
+type CapturedPreUpgrade = Record<string, unknown> & { [detachedWritten]?: Set<string> };
 
 const EMPTY_SET: Set<string> = Object.freeze(new Set<string>()) as Set<string>;
 
@@ -214,7 +217,7 @@ function createReactiveProperty(
       return this[backingKey];
     },
     set(this: ReactiveInstance, newValue: unknown) {
-      const captured = this['$pu'] as Record<string, unknown> | undefined;
+      const captured = this['$pu'] as CapturedPreUpgrade | undefined;
       // :defined stays false during an upgrade's constructor and field initializers.
       if (captured && name in captured && (this as unknown as HTMLElement).matches(':defined')) {
         if ((this as unknown as HTMLElement).isConnected) {
@@ -222,6 +225,7 @@ function createReactiveProperty(
           if (!Object.keys(captured).length) this['$pu'] = undefined;
         } else {
           captured[name] = newValue;
+          (captured[detachedWritten] ??= new Set()).add(name);
         }
       }
       const oldValue = this[backingKey];
@@ -348,10 +352,15 @@ function applyAttr(
         (this as ReactiveInstance)[reflectingAttribute] !== attribute
       ) {
         // Initial attribute reactions must not replace pre-upgrade own properties.
-        const captured = this['$pu'];
+        const p = definition.p;
+        const captured = this['$pu'] as CapturedPreUpgrade | undefined;
         if (captured) this['$pu'] = undefined;
         try {
-          this[definition.p] = definition.b ? newVal !== null : newVal;
+          const val = definition.b ? newVal !== null : newVal;
+          this[p] = val;
+          if (captured && p in captured && (oldVal !== null || captured[detachedWritten]?.has(p))) {
+            captured[p] = val;
+          }
         } finally {
           if (captured) this['$pu'] = captured;
         }
