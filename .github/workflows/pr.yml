@@ -108,6 +108,9 @@ jobs:
       - name: Test native Dart binding
         run: cargo xtask test-dart
 
+      - name: Test native npm packages
+        run: cargo xtask test-npm-package --prebuilt
+
   build-macos:
     name: Build (macOS)
     # Use Apple Silicon (M2 Pro, 5 vCPU + GPU, 14 GB RAM) instead of the
@@ -139,6 +142,9 @@ jobs:
       - name: Test native Dart binding
         run: cargo xtask test-dart
 
+      - name: Test native npm packages
+        run: cargo xtask test-npm-package --prebuilt
+
   build-windows:
     name: Build (Windows)
     runs-on: windows-latest
@@ -168,107 +174,8 @@ jobs:
       - name: Test native Dart binding
         run: cargo xtask test-dart
 
-  npm-native:
-    name: Native npm packages (${{ matrix.platform.target }})
-    runs-on: ${{ matrix.platform.os }}
-    needs: lint
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, platform: linux-x64, consumer: true, profile: release }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-latest, platform: linux-arm64, consumer: false, profile: release }
-          - { target: x86_64-apple-darwin, os: macos-latest-large, platform: darwin-x64, consumer: true }
-          - { target: aarch64-apple-darwin, os: macos-latest, platform: darwin-arm64, consumer: true }
-          - { target: x86_64-pc-windows-msvc, os: windows-latest, platform: win32-x64, consumer: true }
-          - { target: aarch64-pc-windows-msvc, os: windows-latest, platform: win32-arm64, consumer: false }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/build
-        with:
-          skip-build: 'true'
-          rust-targets: ${{ matrix.platform.target }}
-          save-rust-cache: 'false'
-
-      - name: Build and export native packages
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "${{ matrix.platform.target }}" == "aarch64-unknown-linux-gnu" ]]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
-            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-            export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
-            export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
-          fi
-          cargo xtask publish-build --target "${{ matrix.platform.target }}" \
-            --profile "${{ matrix.platform.profile || 'debug' }}" --output "$WEBUI_NATIVE_EXPORT_ROOT"
-        env:
-          WEBUI_NATIVE_EXPORT_ROOT: ${{ runner.temp }}/npm-native-${{ matrix.platform.platform }}
-
-      - name: Build and export Windows native packages
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          cargo xtask publish-build --target "${{ matrix.platform.target }}" `
-            --profile debug --output "$env:WEBUI_NATIVE_EXPORT_ROOT"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        env:
-          WEBUI_NATIVE_EXPORT_ROOT: ${{ runner.temp }}/npm-native-${{ matrix.platform.platform }}
-
-      - name: Verify staged and exported npm platform artifacts
-        shell: bash
-        run: |
-          set -euo pipefail
-          for name in "webui-$NATIVE_PLATFORM" "webui-press-$NATIVE_PLATFORM"; do
-            package="packages/$name"
-            pnpm --dir "$package" pack --pack-destination "$WEBUI_NATIVE_EXPORT_ROOT"
-            while IFS= read -r file; do
-              test -s "$package/$file"
-              cmp "$package/$file" "$WEBUI_NATIVE_EXPORT_ROOT/$package/$file"
-            done < <(jq -r '.files[]' "$package/package.json" | tr -d '\r')
-          done
-          version="$(jq -r .version packages/webui/package.json | tr -d '\r')"
-          node scripts/validate-node-packages.mjs \
-            "$WEBUI_NATIVE_EXPORT_ROOT/microsoft-webui-$NATIVE_PLATFORM-$version.tgz"
-        env:
-          WEBUI_NATIVE_EXPORT_ROOT: ${{ runner.temp }}/npm-native-${{ matrix.platform.platform }}
-          NATIVE_PLATFORM: ${{ matrix.platform.platform }}
-
-      - name: Verify fresh native CLI consumer
-        if: matrix.platform.consumer
-        shell: bash
-        run: |
-          set -euo pipefail
-          pnpm --filter @microsoft/webui build
-          project="$(mktemp -d)"
-          version="$(jq -r .version packages/webui/package.json | tr -d '\r')"
-          for name in webui "webui-$NATIVE_PLATFORM" webui-press "webui-press-$NATIVE_PLATFORM"; do
-            pnpm --dir "packages/$name" pack --pack-destination "$project"
-          done
-          powershell=""
-          if [[ "$RUNNER_OS" == Windows ]]; then powershell="$(command -v pwsh)"; fi
-          node_smoke="$PWD/scripts/test-node-package.mjs"
-          cd "$project"
-          printf '{"private":true}\n' > package.json
-          npm install --offline --omit=optional --no-audit --no-fund \
-            "./microsoft-webui-$version.tgz" "./microsoft-webui-$NATIVE_PLATFORM-$version.tgz" \
-            "./microsoft-webui-press-$version.tgz" "./microsoft-webui-press-$NATIVE_PLATFORM-$version.tgz"
-          node "$node_smoke"
-          cli="./node_modules/@microsoft/webui/bin/webui"
-          if [[ "$RUNNER_OS" == Windows ]]; then cli="$cli.exe"; fi
-          unset WEBUI_BINARY_PATH WEBUI_PRESS_BINARY_PATH
-          export PATH=/usr/bin:/bin
-          if command -v node; then echo "Node is still on PATH" >&2; exit 1; fi
-          "$cli" press --version
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            "$powershell" -NoProfile -Command "& ./node_modules/.bin/webui.cmd press --version; exit \$LASTEXITCODE"
-          else
-            ./node_modules/.bin/webui press --version
-          fi
-        env:
-          NATIVE_PLATFORM: ${{ matrix.platform.platform }}
+      - name: Test native npm packages
+        run: cargo xtask test-npm-package --prebuilt
 
   # ── Phase 3: E2E (Ubuntu, after Linux build) ───────────────────────
   e2e:
@@ -409,16 +316,14 @@ jobs:
       - build-linux
       - build-macos
       - build-windows
-      - npm-native
       - e2e
       - wasm
       - docs
       - ffi
     steps:
-      # `needs` collapses each matrix to a single result, so this covers every
-      # wheel and interpreter leg too. Skipped counts as failure: nothing here
-      # is conditionally skipped, so a skip only happens when a dependency
-      # failed and took its dependents with it.
+      # `needs` collapses any matrix to a single result. Skipped counts as
+      # failure: nothing here is conditionally skipped, so a skip only happens
+      # when a dependency failed and took its dependents with it.
       - name: Verify every job succeeded
         if: >-
           contains(needs.*.result, 'failure') ||
