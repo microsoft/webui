@@ -4777,6 +4777,9 @@ test('captured undecorated meta.tr own property preserves own-property identity 
   assert.equal(hostI.label, 'B');
   hostI.label = 'C';
   hostI[FLUSH_UPDATES]();
+  assert.equal(textI.data, 'C', '@attr remains reactive after deferred write + destroy + reconnect');
+  assert.equal(attrsI.get('label'), 'C', '@attr continues reflecting to its attribute after destroy + reconnect');
+
   // 9. Detached SSR host with captured @observable overwritten before connection replays the newer write after SSR adoption.
   class DetachedObsEl extends TemplateElement {
     declare label: string;
