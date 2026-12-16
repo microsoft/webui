@@ -280,9 +280,6 @@ pub mod codes {
     /// A condition expression mixes `&&` and `||` operators or exceeds the
     /// 5-operator limit, which fails at render/codegen time. Severity: warning.
     pub const UNSUPPORTED_CONDITION_OPERATORS: &str = "unsupported-condition-operators";
-    /// A `<fallback>` directive inside `<if>` is misplaced, duplicated, carries
-    /// attributes, lacks `lazy` on `<if>`, or contains forbidden directives.
-    pub const INVALID_LAZY_FALLBACK: &str = "invalid-lazy-fallback";
 }
 
 /// A build-time template-authoring diagnostic.

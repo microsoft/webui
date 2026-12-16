@@ -73,8 +73,8 @@ beforeEach(() => {
       get readyState() { return mockReadyState; },
       head: mockHead,
       getElementById: () => null,
-      querySelector: (sel: string) => sel === 'meta[name="webui-nonce"]' && mockNonceMeta
-        ? { getAttribute: (name: string) => (name === 'content' ? mockNonceMeta : null) }
+      querySelector: (sel: string) => sel === 'meta[name="webui-nonce"]' && mockNonceMeta !== null
+        ? { content: mockNonceMeta }
         : null,
       createElement(tag: string) {
         const listeners = new Map<string, () => void>();
@@ -348,8 +348,11 @@ test('retries failed shared chunks/preloads, honors CSP nonce & baseURI/no-cors,
   assert.equal(preloadElements[0]?.removed, true, 'failed modulepreload link removed from DOM');
 
   autoFirePreload = 'load';
+  delete mockBrowser.__webui.nonce;
+  mockNonceMeta = 'meta-nonce-456';
   await prefetchLazy(inner, { mode: 'compile' });
   assert.equal(preloadElements.length, 2, 'retry injected a fresh modulepreload link');
+  assert.equal(preloadElements[1]?.nonce, 'meta-nonce-456', 'falls back to meta[name="webui-nonce"]');
   assert.equal(preloadElements[1]?.removed, false);
 
   // 3) Long-lived AbortSignal removes its listener once prefetchLazy settles.

@@ -94,8 +94,6 @@ export type CompiledConditionalMeta = [
   slot: TemplateSlot,
   /** Present only on lazy regions, whose `blockIndex` is the region identity. */
   trigger?: LazyTrigger,
-  /** Optional local eager block index in `owner.b` for `<if lazy><fallback>`. */
-  fallbackBlock?: number,
 ];
 
 export type CompiledAttrMeta =

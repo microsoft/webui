@@ -150,13 +150,6 @@ pub(super) fn compile(owner: &str, meta: &TemplateMeta) -> Result<CompiledHydrat
                 repeat: None,
                 lazy,
             });
-            if let Some(fb_idx) = section.lazy_fallback(position) {
-                compiler.incoming[fb_idx + 1].push(Incoming {
-                    section: index,
-                    repeat: None,
-                    lazy: None,
-                });
-            }
         }
         for repeat in &section.repeats {
             compiler.incoming[repeat.block_index + 1].push(Incoming {
@@ -353,14 +346,6 @@ impl<'a> Compiler<'a> {
         }
         for (position, (condition, block_index)) in section.conditionals.iter().enumerate() {
             self.add_condition(index, condition, false, &mut binding_reads)?;
-            if let Some(fb_idx) = section.lazy_fallback(position) {
-                self.conditionals.push(ReactiveConditionalEdge {
-                    section: section_u32,
-                    child_section: u32::try_from(fb_idx + 1).ok()?,
-                    cond_reads: binding_reads.clone(),
-                    is_lazy: false,
-                });
-            }
             self.conditionals.push(ReactiveConditionalEdge {
                 section: section_u32,
                 child_section: u32::try_from(block_index + 1).ok()?,

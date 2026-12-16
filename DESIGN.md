@@ -135,10 +135,8 @@ become typed instructions or references. `<if>`, `<for>`, `<route>`,
 parser rejects invalid structure and unsupported syntax with source-located
 diagnostics, rather than trying to repair arbitrary browser HTML.
 
-A lazy `<if>` is an ordinary conditional with a delivery annotation, an
-optional prefetch trigger (intent, idle, eager, or demand), and an optional
-direct-child `<fallback>` block compiled into the owner's eager client metadata
-for synchronous placeholder rendering while a cold pack or script loads. Its
+A lazy `<if>` is an ordinary conditional with a delivery annotation and an
+optional prefetch trigger (intent, idle, eager, or demand). Its
 body retains the enclosing template's state, lexical scope, refs, and event
 ownership; identities are compiler-owned. Compilation separates that body's
 client payload from eager owner metadata without introducing a custom-element

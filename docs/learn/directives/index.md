@@ -24,11 +24,11 @@ syntax, not JavaScript expressions or custom elements you register yourself.
 
 Choose the directive for the task:
 
-- [**`<if>` Conditional Rendering**](./if) - Conditionally render content based on expressions (including `lazy` regions and `<fallback>`)
+- [**`<if>` Conditional Rendering**](./if) - Conditionally render content based on expressions (including `lazy` regions)
 - [**`<for>` Loop Iteration**](./for) - Iterate over collections to generate repeated content
 - [**`<route>` Routing**](./route) - Map URL paths to components for SSR and optional client navigation
 - [**`<boundary>` Streaming Boundary**](./boundary) - Discover and hydrate complete regions inside entries and reusable components
-- [**`<fallback>` Placeholder**](./if#placeholder-fallback) - Optional pending markup inside [`<if lazy>`](./if#placeholder-fallback) or out-of-order [`<boundary>`](./boundary#fallback-markup) (omitting `<fallback>` defaults to an empty marker placeholder)
+- [**`<fallback>` Streaming Placeholder**](./boundary#fallback-markup) - Optional pending markup inside an out-of-order [`<boundary>`](./boundary#fallback-markup) (omitting `<fallback>` defaults to an empty marker placeholder)
 - [**Lazy Component Policy**](./lazy) - Defer offscreen rendering and hydration with root-template attributes
 - [**`{{}}` Signal Binding**](./signals) - Insert dynamic values with automatic HTML escaping
 - [**`{{{}}}` Raw Signal Binding**](./signals#raw-signals) - Insert unescaped HTML content

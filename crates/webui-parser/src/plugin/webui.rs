@@ -873,8 +873,8 @@ struct TemplateSectionMeta {
     conditionals: Vec<(ConditionExpr, usize)>,
     /// Client conditional anchor slots aligned to `conditionals`.
     condition_slots: Vec<SlotLocator>,
-    /// Lazy conditional positions paired with `(trigger_code, optional_fallback_block_index)`.
-    lazy_conditions: Vec<(usize, u8, Option<usize>)>,
+    /// Lazy conditional positions paired with their client prefetch trigger codes.
+    lazy_conditions: Vec<(usize, u8)>,
     /// For-loop blocks and their optional first-child key paths.
     repeats: Vec<CompiledRepeat>,
     /// Client repeat anchor slots aligned to `repeats`.
@@ -904,20 +904,15 @@ struct ChildElementUse {
 }
 
 impl TemplateSectionMeta {
-    /// Client prefetch trigger and optional eager fallback block for a lazy conditional at `position`.
-    fn lazy_condition(&self, position: usize) -> Option<(u8, Option<usize>)> {
+    /// Client prefetch trigger for a lazy conditional at `position`.
+    fn lazy_trigger(&self, position: usize) -> Option<u8> {
         self.lazy_conditions
             .iter()
-            .find_map(|&(index, trigger, fb)| (index == position).then_some((trigger, fb)))
-    }
-
-    /// Optional eager `<fallback>` block index for a lazy conditional at `position`.
-    fn lazy_fallback(&self, position: usize) -> Option<usize> {
-        self.lazy_condition(position).and_then(|(_, fb)| fb)
+            .find_map(|&(index, trigger)| (index == position).then_some(trigger))
     }
 
     fn is_lazy_condition(&self, position: usize) -> bool {
-        self.lazy_condition(position).is_some()
+        self.lazy_trigger(position).is_some()
     }
 }
 
@@ -1755,14 +1750,6 @@ fn collect_template_roots<const SHARED: bool, const STOP_LAZY: bool>(
 
         for (position, (condition, block_index)) in block.conditionals.iter().enumerate() {
             add_condition_roots(&mut roots, condition, &scopes, visit.scope);
-            if let Some(fb_idx) = block.lazy_fallback(position) {
-                if let Some(fb_child) = blocks.get(fb_idx) {
-                    stack.push(RootVisit {
-                        block: fb_child,
-                        scope: visit.scope,
-                    });
-                }
-            }
             if STOP_LAZY && block.is_lazy_condition(position) {
                 continue;
             }
@@ -2075,12 +2062,8 @@ fn emit_json_template_section(
             emit_block_reference(*block_index, ctx.references, out);
             out.push(',');
             emit_js_slot(slot, out);
-            if let Some((trigger, fallback)) = meta.lazy_condition(i) {
+            if let Some(trigger) = meta.lazy_trigger(i) {
                 let _ = write!(out, ",{trigger}");
-                if let Some(fb_idx) = fallback {
-                    out.push(',');
-                    emit_block_reference(fb_idx, ctx.references, out);
-                }
             }
             out.push(']');
         }
@@ -2175,15 +2158,14 @@ fn compile_to_metadata_with_dom(
         finalize_template_section(component, &mut root, &root_ctx, has_any_virtual)?;
     if has_any_virtual {
         let mut finalized = vec![false; blocks.blocks.len()];
-        let mut worklist: Vec<(usize, InheritedVirtualContext)> = Vec::new();
-        for (cond_idx, ctx) in root_cond_contexts {
-            if let Some(&(_, block_idx)) = root.conditionals.get(cond_idx) {
-                if let Some(fb_idx) = root.lazy_fallback(cond_idx) {
-                    worklist.push((fb_idx, ctx.clone()));
-                }
-                worklist.push((block_idx, ctx));
-            }
-        }
+        let mut worklist: Vec<(usize, InheritedVirtualContext)> = root_cond_contexts
+            .into_iter()
+            .filter_map(|(cond_idx, ctx)| {
+                root.conditionals
+                    .get(cond_idx)
+                    .map(|&(_, block_idx)| (block_idx, ctx))
+            })
+            .collect();
         while let Some((block_idx, ctx)) = worklist.pop() {
             if block_idx >= blocks.blocks.len() || finalized[block_idx] {
                 continue;
@@ -2193,9 +2175,6 @@ fn compile_to_metadata_with_dom(
             let child_conds = finalize_template_section(component, block, &ctx, true)?;
             for (cond_idx, child_ctx) in child_conds {
                 if let Some(&(_, child_block_idx)) = block.conditionals.get(cond_idx) {
-                    if let Some(fb_idx) = block.lazy_fallback(cond_idx) {
-                        worklist.push((fb_idx, child_ctx.clone()));
-                    }
                     worklist.push((child_block_idx, child_ctx));
                 }
             }
@@ -2292,21 +2271,10 @@ fn compile_section<'a>(
                         .slice(i..len)
                         .locate_error(error.component(component).into()));
                 }
-                if let Some((cond, mut body, consumed)) = parse_if_block(source.slice(i..len)) {
+                if let Some((cond, body, consumed)) = parse_if_block(source.slice(i..len)) {
                     let trigger = match opening_tag.filter(|tag| tag.has_attr("lazy")) {
                         Some(tag) => Some(lazy_trigger(component, tag, &source.slice(i..len))?),
                         None => None,
-                    };
-                    let fb_block_index = if trigger.is_some() {
-                        compile_lazy_fallback_if_present(
-                            component,
-                            &mut body,
-                            blocks,
-                            namespaces.current(),
-                            is_inert,
-                        )?
-                    } else {
-                        None
                     };
                     let block_index = blocks.reserve();
                     if trigger.is_some() {
@@ -2320,7 +2288,7 @@ fn compile_section<'a>(
                     blocks.blocks[block_index] = block;
                     let idx = meta.conditionals.len();
                     if let Some(trigger) = trigger {
-                        meta.lazy_conditions.push((idx, trigger, fb_block_index));
+                        meta.lazy_conditions.push((idx, trigger));
                     }
                     if is_inert {
                         meta.inert_conditionals.push(idx);
@@ -2543,9 +2511,6 @@ fn visit_live_child_blocks(section: &TemplateSectionMeta, mut visit: impl FnMut(
     for (pos, &(_, idx)) in section.conditionals.iter().enumerate() {
         if inert_conds.is_empty() || inert_conds.binary_search(&pos).is_err() {
             visit(idx);
-            if let Some(fb_idx) = section.lazy_fallback(pos) {
-                visit(fb_idx);
-            }
         }
     }
     for repeat in &section.repeats {
@@ -3809,66 +3774,6 @@ fn parse_if_block(
             .slice(body_start..body_end)
             .trim_boundary_formatting(),
         close_end,
-    ))
-}
-
-/// Out-of-line helper so `compile_section` adds zero stack-frame bytes on
-/// ordinary non-lazy `<if>` chains.
-#[inline(never)]
-fn compile_lazy_fallback_if_present<'a>(
-    component: &str,
-    body: &mut TemplateSource<'a>,
-    blocks: &mut CompileBlocks<'a>,
-    namespace: MarkupNamespace,
-    is_inert: bool,
-) -> Result<Option<usize>> {
-    let Some((fb_src, rest)) = split_leading_fallback_block(body.clone()) else {
-        return Ok(None);
-    };
-    *body = rest;
-    let fb_idx = blocks.reserve();
-    let fb_section = compile_section(component, fb_src, blocks, namespace, is_inert)?;
-    blocks.blocks[fb_idx] = fb_section;
-    Ok(Some(fb_idx))
-}
-
-/// Extract a leading direct `<fallback>...</fallback>` child from an `<if lazy>` body.
-fn split_leading_fallback_block(
-    body: TemplateSource<'_>,
-) -> Option<(TemplateSource<'_>, TemplateSource<'_>)> {
-    let html = body.html();
-    let len = html.len();
-    let mut pos = 0;
-    loop {
-        while pos < len && html.as_bytes()[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if html[pos..].starts_with("<!--") {
-            let close = html[pos..].find("-->")?;
-            pos += close + 3;
-        } else {
-            break;
-        }
-    }
-    let tag = parse_tag(&html[pos..])?;
-    if tag.closing || tag.name != "fallback" || tag.attrs().next().is_some() {
-        return None;
-    }
-    let inner_rel_start = tag.close + 1;
-    if tag.self_closing {
-        return Some((
-            body.slice(pos + inner_rel_start..pos + inner_rel_start),
-            body.slice(pos + inner_rel_start..len)
-                .trim_boundary_formatting(),
-        ));
-    }
-    let (inner_rel_end, close_rel_end) =
-        find_matching_end(&html[pos..], "fallback", inner_rel_start)?;
-    Some((
-        body.slice(pos + inner_rel_start..pos + inner_rel_end)
-            .trim_boundary_formatting(),
-        body.slice(pos + close_rel_end..len)
-            .trim_boundary_formatting(),
     ))
 }
 

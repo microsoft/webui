@@ -168,31 +168,6 @@ await prefetchLazy(this, {
   installs finish cleanly) and optionally bypass `navigator.connection.saveData`
   on explicit user intent.
 
-## Placeholder UI (`<if lazy><fallback>`)
-
-Add a direct-child `<fallback>` as the first element inside `<if condition="..." lazy>`
-to render lightweight placeholder markup synchronously on the client while the
-pack, stylesheets, or component scripts are loading:
-
-```html
-<if condition="settingsOpen" lazy>
-  <fallback>
-    <div class="skeleton" aria-busy="true">Loading {{sectionTitle}}...</div>
-  </fallback>
-  <settings-panel></settings-panel>
-</if>
-```
-
-- `<fallback>` is compiled into the owner's eager template metadata, so it
-  mounts in zero round-trips as soon as `settingsOpen` becomes `true` and swaps
-  atomically to the region body once ready.
-- `<fallback>` may read owner state and use non-lazy `<if>` / `<for>` bindings,
-  but cannot carry attributes or contain custom elements, `<route>`, `<outlet>`,
-  `<boundary>`, or nested `<if lazy>`. Misplaced or duplicate `<fallback>` tags
-  fail the build with `invalid-lazy-fallback`.
-- On initial SSR, `false` renders nothing and `true` renders the real body
-  directly without emitting `<fallback>`.
-
 ## Set up the runtime
 
 `webui build` writes `lazy.webui.js` next to its other generated modules (the
@@ -366,9 +341,8 @@ shadow roots with typed `CustomEvent` details:
 
 - `lazyerror`: `{ region, url, error, transient }` (`transient` is `true` for
   retryable HTTP `5xx` / timeout / network errors and `false` for terminal
-  failures). Cancel it (`event.preventDefault()`) to handle the failure yourself,
-  or leave an `<if lazy><fallback>` mounted while showing retry UI; otherwise
-  `detail.error` is passed to `reportError()`.
+  failures). Cancel it (`event.preventDefault()`) to handle the failure yourself
+  and show retry UI; otherwise `detail.error` is passed to `reportError()`.
 - `lazyload`: `{ region, url, recovered }` (`recovered` is `true` when the
   region succeeded after a prior transient `lazyerror` on the same slot).
 

@@ -348,9 +348,7 @@ this.settingsDialog.showModal();
   from `@microsoft/webui-framework/lazy-prefetch.js` to warm packs, stylesheets,
   and module chunks in HTTP cache without retaining `TemplateMeta` objects or
   evaluating custom-element modules (`'assets-only'`). `lazy="intent"` warms on
-  interactions anywhere in the owner. Add an optional first-child
-  `<fallback>...</fallback>` inside `<if condition="..." lazy>` for synchronous
-  client placeholder UI (no attributes or custom elements inside `<fallback>`).
+  interactions anywhere in the owner.
 - Sibling lazy packs automatically extract shared component payloads into
   content-addressed `_webui/packs/shared.<hash>.json` chunks, and nested lazy
   owners split into co-imported `lazy.<owner>.webui.js` sidecars. For warm

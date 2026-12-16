@@ -1216,7 +1216,6 @@ test('a repeated NaN script rejection becomes terminal while differing rejection
 
 test('sidecar hooks register nested region loaders when the owner is pre-declared or hydrates SSR-open', async () => {
   const nestedRegion = 'sidecar-owner::lazy:@0';
-  const nestedUrl = '_webui/packs/sidecar-owner.0001.json';
   // Pre-declare the owner before any region load runs!
   defined.set('sidecar-owner', class {});
   let sidecarLoads = 0;

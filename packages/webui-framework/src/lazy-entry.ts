@@ -44,7 +44,7 @@ import {
   styleTargetFor,
 } from './element/style-runtime.js';
 import type { TemplateInstance } from './element/types.js';
-import type { TemplateBlockReference, TemplateMeta } from './template-types.js';
+import type { TemplateMeta } from './template-types.js';
 
 export type { LazyErrorDetail, LazyLoadDetail };
 
@@ -76,13 +76,7 @@ declare global {
 
 /** Element internals this runtime extends. */
 interface Host extends HTMLElement {
-  $toggleCond(
-    owner: TemplateInstance,
-    index: number,
-    requireKnown?: boolean,
-    cascade?: boolean,
-    fbBlock?: TemplateBlockReference | false,
-  ): void;
+  $toggleCond(owner: TemplateInstance, index: number, requireKnown?: boolean, cascade?: boolean): void;
   $meta?: TemplateMeta;
   $changeStructure(): void;
   $disposeInstance(root: TemplateInstance, removeNodes: boolean, retainFragments?: boolean): void;
@@ -105,38 +99,23 @@ const {
 let mounting: Host | undefined;
 
 Object.assign(element, {
-  $toggleCond(
-    this: Host,
-    owner: TemplateInstance,
-    index: number,
-    rk?: boolean,
-    cs?: boolean,
-    fb?: TemplateBlockReference | false,
-  ): void {
-    const go = (b?: TemplateBlockReference | false): void => toggle.call(this, owner, index, rk, cs, b);
+  $toggleCond(this: Host, owner: TemplateInstance, index: number, rk?: boolean, cs?: boolean): void {
     const entry = owner.meta.c?.[index];
     if (!entry) return;
     const region = entry[1];
-    const slot = owner.conds[index] as TemplateInstance | undefined;
-    const isFb = !!slot?.meta && !slot.meta.f;
-    if (fb !== undefined || typeof region !== 'string' || (slot?.meta && !isFb)) return go(fb);
+    const slot = owner.conds[index];
+    if (typeof region !== 'string' || (slot && (slot as TemplateInstance).meta)) return toggle.call(this, owner, index, rk, cs);
     const m = owner.fragment ?? this.$meta;
     if (!evalCondition(this as unknown as TemplateElement, entry[0], owner.scope, m?.p)) {
-      cancelActivation(this, findLazyHandle(owner, index));
-      if (isFb) go();
-      return;
+      return cancelActivation(this, findLazyHandle(owner, index));
     }
     const handle = getLazyHandle(owner, index, region);
-    const c = isFb || (slot as Comment | undefined)?.parentNode ? m : undefined;
+    const c = (slot as Comment | undefined)?.parentNode ? m : undefined;
     if (activate(this, handle, c?.lp?.[region], c?.lc?.[region], pm => (
       requireComponentStyleRuntime(region, pm, this.ownerDocument)
         ?.lz?.(region, styleTargetFor(this), this, waitLazyLinks)
-    ))) {
-      if (isFb || entry[4] !== undefined) go(entry[4]);
-      return;
-    }
-    if (isFb) go(false);
-    go();
+    ))) return;
+    toggle.call(this, owner, index, rk, cs);
     if ((owner.conds[index] as TemplateInstance | undefined)?.meta) opened(region, handle);
   },
   $mount(this: Host, ...args: unknown[]): void {

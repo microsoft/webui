@@ -1607,20 +1607,14 @@ export class TemplateElement extends HTMLElement {
     }
   }
 
-  private $toggleCond(
-    owner: TemplateInstance,
-    index: number,
-    requireKnown = false,
-    cascade = true,
-    fbBlock?: TemplateBlockReference | false,
-  ): void {
+  private $toggleCond(owner: TemplateInstance, index: number, requireKnown = false, cascade = true): void {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) {
       const entry = owner.meta.c?.[index];
       if (!entry) return;
       const slot = owner.conds[index];
       const active = slot && (slot as TemplateInstance).meta ? slot as TemplateInstance : undefined;
       const scope = owner.scope;
-      if (fbBlock !== false && evalCondition(this, entry[0], scope, pathsOf(this, owner))) {
+      if (evalCondition(this, entry[0], scope, pathsOf(this, owner))) {
         if (active) {
           if (cascade) this.$updateInstance(active, requireKnown || undefined);
           return;
@@ -1630,7 +1624,7 @@ export class TemplateElement extends HTMLElement {
         const container = anchor?.parentNode as (ParentNode & Node) | null;
         if (!anchor || !container) return;
         const instance = this.$createBlockInstance(
-          fbBlock !== undefined ? fbBlock : entry[1],
+          entry[1],
           scope,
           owner,
           container,

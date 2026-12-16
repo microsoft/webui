@@ -45,31 +45,6 @@ condition on before you use refs inside the body. See
 [lazy template bodies](../lazy) for setup, triggers, prefetching from code,
 failures, styles, and hosting packs.
 
-### Placeholder fallback
-
-By default, omitting `<fallback>` renders nothing (an empty comment anchor)
-while a lazy region's pack, stylesheets, or component scripts are loading. Add
-an optional direct-child `<fallback>` at the start of `<if condition="..." lazy>`
-to mount lightweight placeholder HTML synchronously on the client with zero
-network round-trips, then swap atomically once the region is ready:
-
-```html
-<if condition="settingsReady" lazy>
-  <fallback>
-    <div class="skeleton" aria-busy="true">Loading {{displayName}}...</div>
-  </fallback>
-  <h2>Settings</h2>
-  <p>{{displayName}}</p>
-</if>
-```
-
-- `<fallback>` may contain static HTML, `{{bindings}}`, non-lazy `<if>`, and
-  `<for>`, but cannot accept attributes or contain custom elements, `<route>`,
-  `<outlet>`, `<boundary>`, or nested `<if lazy>` (`invalid-lazy-fallback`).
-- On initial SSR, `false` renders nothing and `true` renders the body directly
-  without emitting `<fallback>`. Streaming [`<boundary>`](./boundary#fallback-markup)
-  supports the same `<fallback>` child for out-of-order server deferral.
-
 ## Condition Expressions
 
 Write the expression directly in `condition`, without binding braces:
