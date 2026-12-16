@@ -114,7 +114,7 @@ Choose or omit each option to tree-shake unused bytes:
 - `styles: moduleStyles` (`@microsoft/webui-framework/styles/module.js`) for `--css module` builds.
 - Bare `startRuntime()` (omit `styles`) for styleless apps or Light DOM SSR-only Link/Style pages where `<head>` owns CSS.
 - `staticHosts` (`@microsoft/webui-framework/static-hosts.js`) only when scriptless components mount dynamically in routes, `<if>`, or `<for>` (or via imperative client creation or browser-applied state updates).
-- `renderCompletion` (`@microsoft/webui-framework/render-completion.js`) only when application code calls `$whenRendered()` directly (auto-enabled when `@microsoft/webui-framework/lazy.js` or `@microsoft/webui-framework/virtual/*` is imported).
+- `renderCompletion` (`@microsoft/webui-framework/render-completion.js`) only when application code calls `$whenRendered()` directly (auto-enabled when `@microsoft/webui-framework/lazy.js` or `@microsoft/webui-framework/virtual/*` is imported). Pass `renderCompletion: hydrationCompletion` from `@microsoft/webui-framework/hydration.js` instead when you also need `$whenHydrated()` / `whenHydrated()`.
 
 If you are migrating from the removed side-effect `import '@microsoft/webui-framework'`
 and want all runtime features enabled before trimming unused imports, pass the
@@ -163,7 +163,9 @@ discovery.
 - Client-created components, successfully hydrated reconnects, and eager
   instance overrides mount eagerly.
 - `hydratedCallback()` is the cross-policy signal for work that requires
-  bindings or `w-ref` values.
+  bindings or `w-ref` values. External callers can passively await upgrade and
+  initial hydration with `whenHydrated(el)` or `el.$whenHydrated()` from
+  `@microsoft/webui-framework/hydration.js` without forcing deferred hydration.
 - `this.$hydratedFromSSR` is a read-only boolean reporting whether the instance's
   initial mount hydrated existing SSR DOM (`true` across eager, lazy-deferred,
   and streamed SSR, including while still deferred, and sticky across

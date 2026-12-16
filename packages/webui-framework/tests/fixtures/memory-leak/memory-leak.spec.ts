@@ -251,4 +251,19 @@ test.describe('WeakRef memory-leak gate (--expose-gc)', () => {
       `SSR bootstrap state lease retained ${stateGc.alive}/${stateGc.total} WeakRefs`,
     ).toBe(0);
   });
+
+  test('8. 400 concurrent $whenRendered() and $whenHydrated() waits retain zero roots or closures after disconnect', async ({ page }) => {
+    const res = await page.evaluate(() =>
+      window.__leakHarness.runRenderAndHydrationWaitsScenario(400),
+    );
+    expect(res.preMountHydrated).toBe(true);
+    expect(res.resolvedWaits).toBe(400);
+    expect(res.tracked).toBe(1_303);
+
+    const gc = await waitForCollection(page, cdp, 'when-rendered-hydrated');
+    expect(
+      gc.alive,
+      `concurrent $whenRendered()/$whenHydrated() retained ${gc.alive}/${gc.total} WeakRefs`,
+    ).toBe(0);
+  });
 });

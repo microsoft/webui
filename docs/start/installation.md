@@ -342,6 +342,7 @@ Choose or omit each `startRuntime()` option to tree-shake unused bytes:
 - Bare `startRuntime()` for styleless apps or Light DOM SSR-only Link/Style pages where `<head>` owns CSS.
 - `staticHosts` from `@microsoft/webui-framework/static-hosts.js` only when scriptless components mount dynamically in routes, `<if>`, or `<for>`.
 - `renderCompletion` from `@microsoft/webui-framework/render-completion.js` only when calling `$whenRendered()` directly.
+- `renderCompletion: hydrationCompletion` (and standalone `whenHydrated()`) from `@microsoft/webui-framework/hydration.js` when awaiting pre-upgrade or deferred component hydration via `$whenHydrated()` / `whenHydrated()`.
 
 `startRuntime()` validates `#webui-data` capabilities immediately at startup and
 throws an actionable error naming the exact missing import if a required style

@@ -23,25 +23,24 @@ export function getTemplateSSRLayout(meta: TemplateBlockMeta): CompiledSSRLayout
 
 function validateLayout(meta: TemplateBlockMeta): void {
   const layout = meta.l;
-  if (!Array.isArray(layout) || layout.length === 0) invalidLayout();
+  if (!Array.isArray(layout) || !layout.length) invalidLayout();
   // Every shape claims its element children; the root is the one unclaimed shape.
   let remaining = 1;
-  for (let i = 0; i < layout.length; i++) {
-    const shape = layout[i];
-    if (!validInteger(shape) || remaining === 0) invalidLayout();
+  for (const shape of layout) {
+    if (!validInteger(shape) || !remaining) invalidLayout();
     remaining += (shape >> 1) - 1;
   }
-  if (remaining !== 0) invalidLayout();
+  if (remaining) invalidLayout();
   if (meta.tx) {
-    for (let i = 0; i < meta.tx.length; i++) {
-      const ref = meta.tx[i][3];
-      if (ref !== undefined && (!validInteger(ref) || (ref & 3) === 0)) invalidLayout();
+    for (const tx of meta.tx) {
+      const ref = tx[3];
+      if (ref !== undefined && (!validInteger(ref) || !(ref & 3))) invalidLayout();
     }
   }
 }
 
 function validInteger(value: number): boolean {
-  return Number.isInteger(value) && value >= 0 && value <= 0x7fffffff;
+  return (value | 0) === value && value >= 0;
 }
 
 function invalidLayout(): never {

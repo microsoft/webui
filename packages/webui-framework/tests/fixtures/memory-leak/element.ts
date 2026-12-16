@@ -3,6 +3,7 @@
 
 import { startRuntime } from '../../../src/runtime.js';
 import '../../../src/lazy-entry.js';
+import { hydrationCompletion, whenHydrated } from '../../../src/hydration-completion.js';
 import { FLUSH_UPDATES } from '../../../src/render-scheduler.js';
 import {
   WebUIElement,
@@ -14,7 +15,7 @@ import {
 } from '../../../src/index.js';
 import { releaseNonRoutedSSRBootstrapState } from '../../../src/template-registry.js';
 
-startRuntime();
+startRuntime({ renderCompletion: hydrationCompletion });
 
 export interface LeakPayload {
   readonly id: number;
@@ -187,6 +188,11 @@ export interface LeakHarness {
   runSSRStateLeaseScenario(): Promise<{
     visibleWhileLeased: boolean;
     clearedAfterRelease: boolean;
+    tracked: number;
+  }>;
+  runRenderAndHydrationWaitsScenario(count: number): Promise<{
+    resolvedWaits: number;
+    preMountHydrated: boolean;
     tracked: number;
   }>;
 }
@@ -707,6 +713,63 @@ window.__leakHarness = {
     return {
       visibleWhileLeased,
       clearedAfterRelease,
+      tracked: buckets.get(bucket)?.length ?? 0,
+    };
+  },
+
+  async runRenderAndHydrationWaitsScenario(count: number) {
+    const bucket = 'when-rendered-hydrated';
+    buckets.delete(bucket);
+    const mount = getMount();
+    mount.replaceChildren();
+
+    // 1. Pre-mount $whenHydrated() resolves once connected.
+    const preEl = document.createElement('leak-item') as LeakItem;
+    const prePayload = makePayload(999_001);
+    preEl.payload = prePayload;
+    const preWait = preEl.$whenHydrated(() => preEl.isConnected && Boolean(prePayload));
+    mount.appendChild(preEl);
+    const preMountHydrated = (await preWait) === true;
+    track(bucket, preEl);
+    track(bucket, prePayload);
+
+    // 2. 400 concurrent $whenRendered() waits that resolve, then 400 abandoned waits + pre-mount unmounted waits.
+    const settledWaits: Promise<number | undefined>[] = [];
+    for (let i = 0; i < count; i++) {
+      const el = document.createElement('leak-item') as LeakItem;
+      const payload = makePayload(i);
+      el.payload = payload;
+      mount.appendChild(el);
+      el.title = `wait-${i}`;
+      settledWaits.push(el.$whenRendered(() => payload.id));
+      track(bucket, el);
+      track(bucket, payload);
+    }
+    const resolved = await Promise.all(settledWaits);
+
+    // Open fresh waits and immediately disconnect so completionsByRoot / callbacks / waiters release cleanly.
+    const children = Array.from(mount.children) as LeakItem[];
+    for (let i = 0; i < children.length; i++) {
+      const el = children[i];
+      el.title = `abandoned-${i}`;
+      const cap = makePayload(500_000 + i);
+      track(bucket, cap);
+      void el.$whenRendered();
+      void el.$whenRendered(() => cap.id);
+    }
+    // Also create detached unmounted whenHydrated() waits that never connect.
+    for (let i = 0; i < 50; i++) {
+      const orphan = document.createElement('leak-item') as LeakItem;
+      const cap = makePayload(600_000 + i);
+      track(bucket, orphan);
+      track(bucket, cap);
+      void whenHydrated(orphan, () => cap.id);
+    }
+    mount.replaceChildren();
+
+    return {
+      resolvedWaits: resolved.length,
+      preMountHydrated,
       tracked: buckets.get(bucket)?.length ?? 0,
     };
   },

@@ -21,10 +21,10 @@ import {
   RENDER_PENDING,
 } from './render-scheduler.js';
 
-const enterRenderWork = (element: Element) => renderWork?.enter(element);
+const enterRenderWork = (element: Element) => renderWork?.n(element);
 const leaveRenderWork = (element: Element, previous: ReturnType<typeof enterRenderWork>) =>
-  renderWork?.leave(element, previous);
-const disconnectRenderWork = (element: Element) => renderWork?.disconnect(element);
+  renderWork?.l(element, previous);
+const disconnectRenderWork = (element: Element) => renderWork?.c(element);
 
 Object.defineProperty(globalThis, 'HTMLElement', {
   value: class {},

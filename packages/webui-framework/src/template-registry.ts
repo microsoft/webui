@@ -299,10 +299,7 @@ function prepareTemplateData(
   templates: Record<string, TemplateMeta>,
 ): string[] {
   const names = Object.keys(templates);
-  for (let i = 0; i < names.length; i++) {
-    const name = names[i];
-    normalizeTemplate(name, templates[name]);
-  }
+  for (const name of names) normalizeTemplate(name, templates[name]);
   return names;
 }
 
@@ -375,28 +372,25 @@ function loadWebUIDataBlock(): void {
     if (prev) {
       const { templates: pt, inventory: pi, styleInventory: psi, componentStyles: ps } = prev;
       const incoming = parsed.templates, ns = parsed.componentStyles;
-      const mergeStyles = ps && !styleCatalogBridge && !window.__webuiRegisterComponentStyles;
-      if (mergeStyles && ns && ps.strategy !== ns.strategy) buildMismatch();
-      Object.assign(prev, parsed);
-      if (pt) {
-        if (incoming) {
-          for (const t in incoming) {
-            if (!Object.hasOwn(pt, t) || (pt[t].se && !incoming[t].se)) pt[t] = incoming[t];
-          }
-        }
-        prev.templates = pt;
-      }
-      if (pi) prev.inventory = mergeInventoryBits(pi, parsed.inventory);
-      if (psi) prev.styleInventory = mergeInventoryBits(psi, parsed.styleInventory);
-      if (mergeStyles) {
+      if (ps && !styleCatalogBridge && !window.__webuiRegisterComponentStyles) {
         if (ns) {
+          if (ps.strategy !== ns.strategy) buildMismatch();
           const nr = ns.resources, pr = ps.resources;
           for (const id in pr) {
             if (!Object.hasOwn(nr, id) || ((nr[id] as { css?: unknown }).css === null && (pr[id] as { css?: unknown }).css != null)) nr[id] = pr[id];
           }
           Object.assign(ns.closures, ps.closures);
-        } else prev.componentStyles = ps;
+        } else parsed.componentStyles = ps;
       }
+      if (pt) {
+        for (const t in incoming) {
+          if (!Object.hasOwn(pt, t) || (pt[t].se && !incoming[t].se)) pt[t] = incoming[t];
+        }
+        parsed.templates = pt;
+      }
+      if (pi) parsed.inventory = mergeInventoryBits(pi, parsed.inventory);
+      if (psi) parsed.styleInventory = mergeInventoryBits(psi, parsed.styleInventory);
+      Object.assign(prev, parsed);
     } else {
       window.__webui = parsed;
     }
@@ -446,7 +440,7 @@ export function retainSSRState(
     _sl?: number;
     _rb?: () => void;
     _sc?: () => void;
-    _ib?: number;
+    _ic?: number;
   } | undefined);
   if (!bag || (bag.state === undefined && !loading)) return noopRelease;
   const leases = activeLeases ??= new Set();
@@ -459,7 +453,7 @@ export function retainSSRState(
       delete bag._sl;
       delete bag._sc;
       if (bag._rb) bag._rb();
-      else if (timedOut === noopRelease && !templateRuntimeReady && bag.chain === undefined && !bag.templateHostExclusions && !bag._ib) {
+      else if (timedOut === noopRelease && !templateRuntimeReady && bag.chain === undefined && !bag.templateHostExclusions && !bag._ic) {
         delete bag.state;
       }
     }
@@ -516,15 +510,14 @@ function normalizeTemplate(name: string, meta: TemplateMeta): void {
     fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid fragment "${name}". Rebuild matching artifacts.` : 'Invalid.');
   }
   if (normalizedTemplates.has(meta)) return;
-  if (typeof meta !== 'object' || typeof meta?.h !== 'string') {
-    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid compiled template <${name}>. Rebuild matching artifacts.` : 'Invalid.');
-  }
-  if (meta.v !== TEMPLATE_META_VERSION) {
-    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Unsupported template metadata version for <${name}>. Rebuild matching artifacts.` : 'Invalid.');
+  const badMeta = typeof meta !== 'object' || typeof meta?.h !== 'string';
+  if (badMeta || meta.v !== TEMPLATE_META_VERSION) {
+    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? `${badMeta ? `Invalid compiled template <${name}>` : `Unsupported template metadata version for <${name}>`}. Rebuild matching artifacts.`
+      : 'Invalid.');
   }
   if (meta.tr !== undefined && meta.ta === undefined) validateTemplateAttributeRoots(meta);
   registerTrustedTemplateBlock(meta);
-  const blocks = meta.b;
-  if (blocks) for (let i = 0; i < blocks.length; i++) registerTrustedTemplateBlock(blocks[i]);
+  if (meta.b) for (const b of meta.b) registerTrustedTemplateBlock(b);
   normalizedTemplates.add(meta);
 }

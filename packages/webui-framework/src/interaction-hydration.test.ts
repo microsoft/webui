@@ -469,7 +469,7 @@ test('late first interaction after early getSSRState() and 15s lease timeout ret
     await settle();
     assert.equal(hydratedValue, 'from-ssr', 'late interaction mount must still see SSR state');
     assert.equal(bag.state, undefined, 'SSR state is released once hydration completes');
-    assert.equal(bag._ib, undefined, 'interaction boundary count cleared after load');
+    assert.equal(bag._ic, undefined, 'interaction boundary count cleared after load');
   } finally {
     t.mock.timers.reset();
     if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);

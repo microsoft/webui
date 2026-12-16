@@ -114,14 +114,12 @@ const views = new Map<string, Set<WeakRef<LazyCondHandle>>>();
 type ActivationKey = LazyCondHandle | string;
 
 /** Return an existing lazy activation handle for `(owner, index)`, if one was allocated. */
-export function findLazyHandle(owner: TemplateInstance, index: number): LazyCondHandle | undefined {
-  return lazyHandles.get(owner)?.[index];
-}
+export const findLazyHandle = (owner: TemplateInstance, index: number): LazyCondHandle | undefined =>
+  lazyHandles.get(owner)?.[index];
 
 /** Return (or lazily allocate) the activation handle for one `<if lazy>` slot. */
-export function getLazyHandle(owner: TemplateInstance, index: number, r: string): LazyCondHandle {
-  return mapEntry(lazyHandles, owner, () => [])[index] ??= [owner, index, r];
-}
+export const getLazyHandle = (owner: TemplateInstance, index: number, r: string): LazyCondHandle =>
+  mapEntry(lazyHandles, owner, () => [])[index] ??= [owner, index, r];
 
 interface Activation extends RenderTask {
   readonly element: LazyHost;
@@ -171,7 +169,7 @@ function forEachBlock(template: TemplateMeta, visit: (block: TemplateBlockMeta) 
 export function resolve(id: string, owner?: string, mount?: boolean): TemplateMeta | undefined {
   const template = (mount ? revive(id) : undefined) ?? getTemplate(id);
   if (!template) return;
-  if (owner !== undefined && (template.f !== id || template.o !== owner)) {
+  if (owner && (template.f !== id || template.o !== owner)) {
     fail(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? `"${id}" does not belong to <${owner}>. Reload matching resources.`
@@ -297,15 +295,25 @@ export function hydrated(host: LazyHost, region: string, instance?: TemplateInst
     const bag = window.__webui as ({ state?: unknown; _sl?: number } | undefined);
     if (!active.l && bag?.state) {
       bag._sl = (bag._sl ?? 0) + 1;
-      (active.l = setTimeout(releaseLease, 15_000, active) as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
+      active.l = setTimeout(releaseLease, 15_000, active);
+      (active.l as { unref?: () => void }).unref?.();
     }
     hydrating.add(active);
   }
 }
 
-function dropPending(host: LazyHost, entries: Map<ActivationKey, Activation>, key: ActivationKey): void {
+function dropPending(
+  host: LazyHost,
+  entries: Map<ActivationKey, Activation>,
+  key: ActivationKey,
+  entry: Activation,
+  cancel?: boolean,
+): void {
   entries.delete(key);
   if (!entries.size) pending.delete(host);
+  hydrating.delete(entry);
+  releaseLease(entry);
+  if (cancel) cancelRenderTask(entry);
 }
 
 function track(
@@ -327,9 +335,7 @@ function track(
   queueRenderTask(entry);
   const done = (error?: { readonly value: unknown }): void => {
     if (entries.get(key) !== entry) return;
-    dropPending(host, entries, key);
-    hydrating.delete(entry);
-    releaseLease(entry);
+    dropPending(host, entries, key, entry);
     const before = enterRenderTask(entry);
     try {
       const handle = typeof key === 'string' ? undefined : key;
@@ -372,9 +378,7 @@ export function cancelActivation(host: LazyHost, handle: LazyCondHandle | undefi
   terminal.delete(handle);
   const entries = pending.get(host);
   const entry = entries?.get(handle);
-  if (!entry) return;
-  dropPending(host, entries!, handle);
-  cancelRenderTask(entry);
+  if (entry) dropPending(host, entries!, handle, entry, true);
 }
 
 function within(inst: TemplateInstance | undefined, root: TemplateInstance): boolean {
@@ -390,11 +394,8 @@ export function disposeActivations(host: LazyHost, root: TemplateInstance): void
       if (!entry.i) continue;
       for (const instance of entry.i) if (within(instance, root)) entry.i.delete(instance);
       if (entry.i.size) continue;
-      hydrating.delete(entry);
-      releaseLease(entry);
     } else if (!within(key[0], root)) continue;
-    dropPending(host, entries, key);
-    cancelRenderTask(entry);
+    dropPending(host, entries, key, entry, true);
   }
 }
 
@@ -406,14 +407,8 @@ export function joinHydratedMount(
   let associated = false;
   if (observingRender) for (const entry of hydrating) {
     if (entry.element !== host && entry.i) for (const inst of entry.i) {
-      let n: Node | null = inst.nodes[0] ?? null;
-      const end = lastNode(inst);
-      while (n) {
-        if (inScope(host, n)) {
-          associated = associateRenderTask(entry, host) || associated;
-          break;
-        }
-        n = n === end ? null : n.nextSibling;
+      for (let n: Node | null = inst.nodes[0] ?? null, end = lastNode(inst); n; n = n === end ? null : n.nextSibling) {
+        if (inScope(host, n)) { associated = associateRenderTask(entry, host) || associated; break; }
       }
     }
   }
@@ -463,22 +458,20 @@ export function regions(
   });
 }
 
-export function prefetchRegions(template: TemplateMeta | undefined, path?: string): void {
+export const prefetchRegions = (template: TemplateMeta | undefined, path?: string): void =>
   regions(template, (_b, [, region], url, styles) => prefetch(region as string, url, styles), path);
-}
 
-function backgroundBlocked(region: string): boolean {
-  return released.has(region)
+const backgroundBlocked = (region: string): boolean =>
+  released.has(region)
     || !!(navigator as { connection?: { saveData?: boolean } }).connection?.saveData;
-}
 
-export function warmTemplatePack(
+export const warmTemplatePack = (
   region: string,
   url: string,
   styles?: readonly string[],
-): void {
+): void => {
   if (!backgroundBlocked(region)) prefetch(region, url, styles, true);
-}
+};
 
 function arm(list: readonly Armed[]): void {
   for (const armed of list) {
@@ -501,23 +494,24 @@ function arm(list: readonly Armed[]): void {
   }
 }
 
-export function watch(host: Element): void {
+export const watch = (host: Element): void => {
   if (queues.has(host.localName)) listen(host);
-}
+};
 
-function listen(target: EventTarget): void {
+const listen = (target: EventTarget): void => {
   'pointerover,focusin,touchstart,pointerdown'.split(',').map(t => target.addEventListener(t, onIntent, LISTEN));
-}
+};
 
-function onIntent(event: Event): void {
+const onIntent = (event: Event): void => {
   for (const target of event.composedPath()) flushQueue((target as Element).localName);
-}
+};
 
 function flushQueue(key: string | number, background?: boolean): void {
   const waiting = queues.get(key);
-  if (!waiting) return;
-  queues.delete(key);
-  for (const [region, url, , styles] of waiting.values()) prefetch(region, url, styles, background);
+  if (waiting) {
+    queues.delete(key);
+    for (const [region, url, , styles] of waiting.values()) prefetch(region, url, styles, background);
+  }
 }
 
 function prefetch(

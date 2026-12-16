@@ -1149,6 +1149,7 @@ fn build_aliases(opts: &BundleOptions<'_>) -> Result<BTreeMap<String, String>> {
                 ("styles/module", "styles/module"),
                 ("static-hosts", "static-hosts"),
                 ("render-completion", "render-completion-entry"),
+                ("hydration", "hydration-completion"),
             ] {
                 aliases.insert(
                     format!("@microsoft/webui-framework/{entry}.js$"),

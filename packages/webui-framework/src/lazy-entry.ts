@@ -32,6 +32,7 @@ import {
   type LazyErrorDetail,
   type LazyLoadDetail,
 } from './lazy-runtime.js';
+import { addScripts, lazyScriptState } from './lazy-scripts.js';
 import {
   installRenderCompletionRuntime,
   renderWork,
@@ -45,6 +46,7 @@ import {
 } from './element/style-runtime.js';
 import type { TemplateInstance } from './element/types.js';
 import type { TemplateMeta } from './template-types.js';
+import type { HydrationBridge } from './hydration-completion-contract.js';
 
 export type { LazyErrorDetail, LazyLoadDetail };
 
@@ -104,7 +106,7 @@ Object.assign(element, {
     if (!entry) return;
     const region = entry[1];
     const slot = owner.conds[index];
-    if (typeof region !== 'string' || (slot && (slot as TemplateInstance).meta)) return toggle.call(this, owner, index, rk, cs);
+    if (typeof region !== 'string' || (slot as TemplateInstance | undefined)?.meta) return toggle.call(this, owner, index, rk, cs);
     const m = owner.fragment ?? this.$meta;
     if (!evalCondition(this as unknown as TemplateElement, entry[0], owner.scope, m?.p)) {
       return cancelActivation(this, findLazyHandle(owner, index));
@@ -122,13 +124,13 @@ Object.assign(element, {
   $mount(this: Host, ...args: unknown[]): void {
     const prev = mounting;
     const w = joinHydratedMount(this, lastInstanceNode) ? renderWork : undefined;
-    const r = w?.enter(this);
+    const r = w?.n(this);
     mounting = this;
     try {
       mount.apply(this, args);
     } finally {
       mounting = prev;
-      w?.leave(this, r);
+      w?.l(this, r);
     }
     watch(this);
   },
@@ -165,13 +167,15 @@ function waitLazyLinks(
     const settled: EventListener = event => {
       const ok = event.type === 'load';
       link.removeEventListener(ok ? 'error' : 'load', settled);
-      if (ok) return resolve();
-      onError(link);
-      reject(new Error(
-        typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-          ? `[WebUI] Stylesheet failed to load: ${link.href}`
-          : link.href,
-      ));
+      if (ok) resolve();
+      else {
+        onError(link);
+        reject(new Error(
+          typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+            ? `[WebUI] Stylesheet failed to load: ${link.href}`
+            : link.href,
+        ));
+      }
     };
     const o = { once: true };
     link.addEventListener('load', settled, o);
@@ -180,6 +184,7 @@ function waitLazyLinks(
 }
 
 installRenderCompletionRuntime();
+((window.__webui ??= {}) as HydrationBridge)._ls = lazyScriptState;
 window.__webuiPrefetchLazy = warmTemplatePack;
 installLazyResolver(resolve, (meta, instance) => {
   // A region body rendered by the server hydrates with its templates but not
@@ -193,4 +198,4 @@ installLazyResolver(resolve, (meta, instance) => {
  * @internal Compiler-to-runtime bridge for generated `lazy.webui.js` only.
  * Registration starts no loads. This is not an application loader API.
  */
-export { addScripts as registerGeneratedLazyScripts } from './lazy-scripts.js';
+export { addScripts as registerGeneratedLazyScripts };

@@ -40,7 +40,7 @@ function evaluateBranches(plan: ConditionPlan, paths: readonly PathRef[], resolv
     const offset = node * 5;
     const next = plan[offset + (evaluateTest(plan, offset, paths, resolve, scope) ? 3 : 4)] as number;
     if (next === -2 || next === -1) return next === -2;
-    if (!Number.isInteger(next) || next < -2 || next >= node) invalidPlan();
+    if ((next | 0) !== next || next < -2 || next >= node) invalidPlan();
     node = next;
   }
 }
