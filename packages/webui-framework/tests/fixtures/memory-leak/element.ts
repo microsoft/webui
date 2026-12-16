@@ -5,7 +5,15 @@ import { startRuntime } from '../../../src/runtime.js';
 import '../../../src/lazy-entry.js';
 import { hydrationCompletion, whenHydrated } from '../../../src/hydration-completion.js';
 import { FLUSH_UPDATES } from '../../../src/render-scheduler.js';
-import { WebUIElement, attr, getTemplate, observable } from '../../../src/index.js';
+import {
+  WebUIElement,
+  attr,
+  getSSRState,
+  getTemplate,
+  observable,
+  retainSSRState,
+} from '../../../src/index.js';
+import { releaseNonRoutedSSRBootstrapState } from '../../../src/template-registry.js';
 
 startRuntime({ renderCompletion: hydrationCompletion });
 
@@ -175,6 +183,11 @@ export interface LeakHarness {
   reopenAndCloseSingleLazy(): Promise<{ reopened: boolean; closedAgain: boolean }>;
   runBulkLazyUnmountScenario(count: number): Promise<{
     mounted: number;
+    tracked: number;
+  }>;
+  runSSRStateLeaseScenario(): Promise<{
+    visibleWhileLeased: boolean;
+    clearedAfterRelease: boolean;
     tracked: number;
   }>;
   runRenderAndHydrationWaitsScenario(count: number): Promise<{
@@ -668,6 +681,38 @@ window.__leakHarness = {
 
     return {
       mounted,
+      tracked: buckets.get(bucket)?.length ?? 0,
+    };
+  },
+
+  async runSSRStateLeaseScenario() {
+    const bucket = 'ssr-state-lease';
+    buckets.delete(bucket);
+    const bag = window.__webui ??= {};
+    let stateObj: Record<string, unknown> | undefined = {
+      blob: new Uint8Array(64 * 1024),
+      marker: 'leased-ssr-state',
+    };
+    bag.state = stateObj;
+    track(bucket, stateObj);
+    track(bucket, stateObj.blob as object);
+
+    let finishChunk!: () => void;
+    const chunkPromise = new Promise<void>((resolve) => { finishChunk = resolve; });
+    retainSSRState(chunkPromise, 5_000);
+    // Simulate startup hydration completion firing while async chunk is still in flight.
+    releaseNonRoutedSSRBootstrapState();
+    const visibleWhileLeased = getSSRState<string>('marker') === 'leased-ssr-state';
+
+    stateObj = undefined;
+    finishChunk();
+    await chunkPromise;
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
+    const clearedAfterRelease = getSSRState() === undefined && bag.state === undefined;
+
+    return {
+      visibleWhileLeased,
+      clearedAfterRelease,
       tracked: buckets.get(bucket)?.length ?? 0,
     };
   },

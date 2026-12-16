@@ -1,11 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { registerTemplateData } from './template-registry.js';
+import { mergeInventoryBits, registerTemplateData } from './template-registry.js';
 import { fail } from './fail.js';
 import { isPendingInline, styleCatalogBridge } from './element/style-catalog-contract.js';
 import { streamingHooks } from './streaming-hooks.js';
-import { mergeInventoryBits } from './inventory-bits.js';
 import type { HydrationRange } from './streaming-dom.js';
 import {
   isPlainObject,
@@ -38,6 +37,7 @@ export function applyBoundaryBootstrap(
         : 'buildId',
     );
   }
+
   const styles = bootstrap.componentStyles;
   if (styles === undefined) {
     fail(

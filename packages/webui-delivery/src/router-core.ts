@@ -528,34 +528,43 @@ export class WebUIRouter {
       // Chain was one-shot SSR data — free it now that we've hydrated
       delete window.__webui!.chain;
 
-      await Promise.all(
-        this.activeChain
-          .filter(entry => entry.component)
-          .map(entry => ensureComponentLoaded(entry.component, this.loaders, this.loaderPromises)),
-      );
-      if (thisGen !== this.navGeneration) return;
+      try {
+        const results = await Promise.allSettled(
+          this.activeChain
+            .filter(entry => entry.component)
+            .map(entry => ensureComponentLoaded(entry.component, this.loaders, this.loaderPromises)),
+        );
+        const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+        if (failed) throw failed.reason;
+        if (thisGen !== this.navGeneration) return;
 
-      const ssrFresh = this.config.ssrFresh !== false;
-      const loaderStates = await resolveLoaders(this.activeChain, query, undefined, ssrFresh);
-      if (thisGen !== this.navGeneration) return;
+        const ssrFresh = this.config.ssrFresh !== false;
+        const loaderStates = await resolveLoaders(this.activeChain, query, undefined, ssrFresh);
+        if (thisGen !== this.navGeneration) return;
 
-      for (const entry of this.activeChain) {
-        const state = loaderStates.get(entry);
-        if (state && state !== LOADER_FAILED && entry.el) {
-          const compEl = entry.compEl ?? mountedRouteComponent(entry.el, entry.component);
-          if (compEl) entry.compEl = compEl;
-          if (compEl && isStateful(compEl)) {
-            compEl.setState(state);
+        for (const entry of this.activeChain) {
+          const state = loaderStates.get(entry);
+          if (state && state !== LOADER_FAILED && entry.el) {
+            const compEl = entry.compEl ?? mountedRouteComponent(entry.el, entry.component);
+            if (compEl) entry.compEl = compEl;
+            if (compEl && isStateful(compEl)) {
+              compEl.setState(state);
+            }
           }
         }
+
+        this.config.diagnostics?.(this.activeChain);
+      } finally {
+        // SSR state was consumed by framework $applySSRState() during
+        // DOMContentLoaded — free it (or arm _rb) even if a soft navigation
+        // superseded startup before loaders settled.
+        const rt = window.__webui as (RouterRuntimeGlobal & { _sl?: number; _rb?: () => void }) | undefined;
+        if (rt) {
+          if (rt._sl) rt._rb = () => { if (!rt._sl) delete rt.state; };
+          else delete rt.state;
+          delete (rt as Record<string, unknown>).virtualSeeds;
+        }
       }
-
-      // SSR state was consumed by framework $applySSRState() during
-      // DOMContentLoaded — free it to reduce memory.
-      delete window.__webui!.state;
-      delete (window.__webui as Record<string, unknown>).virtualSeeds;
-
-      this.config.diagnostics?.(this.activeChain);
     } else {
       this.clearSsrPreloads();
       this.actionController?.abort();
@@ -1033,6 +1042,19 @@ export class WebUIRouter {
         this.invalidateBoundaryState(boundaryGeneration) === null
       ) {
         return;
+      }
+
+      // Release initial SSR bootstrap state and active leases once a route
+      // swap actually commits (true query-only updates keep the active chain intact).
+      if (!isQueryOnlyChange || this.activeChain.length !== newChain.length) {
+        const rt = window.__webui as (RouterRuntimeGlobal & { _sc?: () => void; _sl?: number; _rb?: () => void }) | undefined;
+        if (rt) {
+          rt._sc?.();
+          delete rt._sc;
+          delete rt._sl;
+          delete rt._rb;
+          delete rt.state;
+        }
       }
 
       // Deactivate old chain from leaf up. Preserve route-owned style markers,

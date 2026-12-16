@@ -59,7 +59,11 @@ export function requestLazyComponentStyles(): void {
 
 export function installComponentStyleRuntime(runtime: ComponentStyleRuntime): void {
   if (componentStyleRuntime && componentStyleRuntime !== runtime) {
-    fail('A component style runtime is already installed. Import one shared framework instance.');
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? 'A component style runtime is already installed. Import one shared framework instance.'
+        : 'Invalid.',
+    );
   }
   componentStyleRuntime = runtime;
 }
@@ -71,14 +75,18 @@ export function hasCatalogStyleWork(
   onlyModule?: boolean,
 ): boolean {
   if (styleCatalogBridge) return styleCatalogBridge[4](rootId, doc, onlyModule);
-  const has = (styles: ComponentStyles | undefined): boolean => {
-    const c = styles?.closures?.[rootId];
-    return !!c?.length && (!onlyModule || c.some(id => styles!.resources?.[id]?.kind === 'module'));
+  const has = (s: ComponentStyles | undefined): boolean => {
+    const c = s?.closures?.[rootId];
+    if (c) for (const id of c) if (!onlyModule || s.resources?.[id]?.kind === 'module') return true;
+    return false;
   };
-  return has((doc?.defaultView ?? globalThis.window)?.__webui?.componentStyles) ||
-    !!pendingCatalogStyles?.some(
-      e => (e[1] ?? globalThis.document) === doc && has(e[0] as ComponentStyles | undefined),
-    );
+  if (has((doc?.defaultView ?? globalThis.window)?.__webui?.componentStyles)) return true;
+  if (pendingCatalogStyles) {
+    for (const e of pendingCatalogStyles) {
+      if ((e[1] ?? globalThis.document) === doc && has(e[0] as ComponentStyles | undefined)) return true;
+    }
+  }
+  return false;
 }
 
 export function requireComponentStyleRuntime(
@@ -92,7 +100,6 @@ export function requireComponentStyleRuntime(
     containsTemplateLinks(meta) ||
     (!componentStyleRuntime && hasCatalogStyleWork(tag, ownerDocument, ssrLight))
   ) {
-    let h = '';
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
       const links = !!componentStyleRuntime || containsTemplateLinks(meta);
       const s = (ownerDocument?.defaultView ?? globalThis.window)?.__webui?.componentStyles;
@@ -102,12 +109,14 @@ export function requireComponentStyleRuntime(
           ? 'm'
           : s?.resources?.[s.closures?.[tag]?.[0] ?? '']?.kind || s?.strategy || '';
       const i = k ? 'l_sm'.indexOf(k[0]) || (meta.sd || links ? 1 : 0) : -1;
+      let h = '';
       if (i >= 0) {
         const [fn, sub] = [['lightLinkStyles', 'light-link'], ['linkStyles', 'link'], ['inlineStyles', 'style'], ['moduleStyles', 'module']][i];
         h = ` (import { ${fn} } from '@microsoft/webui-framework/styles/${sub}.js')`;
       }
+      fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>${h}.`);
     }
-    fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>${h}.`);
+    fail('Missing.');
   }
   return componentStyleRuntime;
 }

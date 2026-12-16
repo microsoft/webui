@@ -82,6 +82,9 @@ interface AttrDefinition {
 /** Marks the attribute currently being reflected so the reverse
  *  attributeChangedCallback path does not echo it back into the property. */
 const reflectingAttribute = Symbol('webui.reflectingAttribute');
+/** Tracks captured `$pu` keys superseded by an explicit detached post-upgrade write. */
+const detachedWritten = Symbol();
+type CapturedPreUpgrade = Record<string, unknown> & { [detachedWritten]?: Set<string> };
 
 const EMPTY_SET: Set<string> = Object.freeze(new Set<string>()) as Set<string>;
 
@@ -165,18 +168,10 @@ function reflectPropertyToAttribute(
 ): void {
   const element = instance as unknown as HTMLElement;
   const attrName = definition.a;
-  let attrValue: string | null;
-
-  if (definition.b) {
-    if (element.hasAttribute(attrName) === !!value) return;
-    attrValue = value ? '' : null;
-  } else if (value == null) {
-    if (!element.hasAttribute(attrName)) return;
-    attrValue = null;
-  } else {
-    attrValue = typeof value === 'string' ? value : String(value);
-    if (element.getAttribute(attrName) === attrValue) return;
-  }
+  const attrValue = definition.b
+    ? (value ? '' : null)
+    : value == null ? null : String(value);
+  if (definition.b ? element.hasAttribute(attrName) === !!value : element.getAttribute(attrName) === attrValue) return;
   instance[reflectingAttribute] = attrName;
   try {
     if (attrValue === null) element.removeAttribute(attrName);
@@ -222,11 +217,16 @@ function createReactiveProperty(
       return this[backingKey];
     },
     set(this: ReactiveInstance, newValue: unknown) {
-      const captured = this['$pu'] as Map<string, unknown> | undefined;
+      const captured = this['$pu'] as CapturedPreUpgrade | undefined;
       // :defined stays false during an upgrade's constructor and field initializers.
-      if (captured?.has(name) && (this as unknown as HTMLElement).matches(':defined')) {
-        captured.delete(name);
-        if (captured.size === 0) this['$pu'] = undefined;
+      if (captured && name in captured && (this as unknown as HTMLElement).matches(':defined')) {
+        if ((this as unknown as HTMLElement).isConnected) {
+          delete captured[name];
+          if (!Object.keys(captured).length) this['$pu'] = undefined;
+        } else {
+          captured[name] = newValue;
+          (captured[detachedWritten] ??= new Set()).add(name);
+        }
       }
       const oldValue = this[backingKey];
       if (Object.is(oldValue, newValue)) {
@@ -237,7 +237,7 @@ function createReactiveProperty(
       }
       this[backingKey] = newValue;
 
-      if (attrDefinition && (this['$canRunAuthoredEffects'] as (() => boolean) | undefined)?.()) {
+      if (attrDefinition && (this['$ce'] as (() => boolean) | undefined)?.()) {
         reflectPropertyToAttribute(this, attrDefinition, newValue);
       }
 
@@ -352,10 +352,15 @@ function applyAttr(
         (this as ReactiveInstance)[reflectingAttribute] !== attribute
       ) {
         // Initial attribute reactions must not replace pre-upgrade own properties.
-        const captured = this['$pu'];
+        const p = definition.p;
+        const captured = this['$pu'] as CapturedPreUpgrade | undefined;
         if (captured) this['$pu'] = undefined;
         try {
-          this[definition.p] = definition.b ? newVal !== null : newVal;
+          const val = definition.b ? newVal !== null : newVal;
+          this[p] = val;
+          if (captured && p in captured && (oldVal !== null || captured[detachedWritten]?.has(p))) {
+            captured[p] = val;
+          }
         } finally {
           if (captured) this['$pu'] = captured;
         }

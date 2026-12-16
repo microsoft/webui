@@ -89,7 +89,21 @@ completion.
 
 Captured pre-upgrade own properties survive constructor defaults and initial
 attribute reactions. An explicit property assignment after upgrade supersedes
-the captured value, including while the element remains detached.
+the captured value, including while the element remains detached. On SSR hosts,
+captured pre-upgrade properties and post-hydration parent complex-property
+updates (`replay = true`) are kept separate from initial SSR priming
+(`replay = false`) so the child adopts server-rendered DOM against SSR state
+first and replays live deltas immediately after hydration.
+
+Bootstrap metadata loaded from `#webui-data` merges losslessly with any
+templates, inventory bits, and fallback styles pre-registered before startup,
+preserving full client HTML over `"se": 1` SSR-elided entries. Bootstrap state
+(`window.__webui.state`) stays readable via `getSSRState(key?)` while active
+SSR-open lazy script loads, interaction boundaries, or explicit
+`retainSSRState()` leases are open, and releases automatically once every lease
+settles, times out, or a soft navigation replaces the page. Development-only
+hydration-mismatch checks snapshot state and DOM synchronously at hydration so
+asynchronous post-hydration updates never produce false positives.
 
 ### Affected-render completion
 

@@ -3,12 +3,16 @@
 
 import {
   activateTemplateDefinitions,
+  getSSRState,
   getTemplateRegistry,
   installTemplateRegistry,
+  retainSSRState,
   setStaticBootstrapHold,
   templateRuntimeReady,
   type TemplateMeta,
 } from './template-registry.js';
+
+export { getSSRState, retainSSRState };
 import { fail } from './fail.js';
 import {
   installedStyleCaps,
@@ -23,19 +27,21 @@ declare const __WEBUI_DEV__: boolean;
 
 function checkStyleBag(styles: unknown, t?: Record<string, TemplateMeta>): void {
   const cat = styles as ComponentStyles | undefined;
+  const def = cat?.strategy;
   const closures = cat?.closures;
-  if (!cat?.strategy || !closures) return;
+  if (!def || !closures) return;
+  const r = cat.resources;
   for (const tag of Object.keys(closures)) {
     const m = t?.[tag];
+    const sd = m?.sd;
     for (const id of closures[tag]) {
-      const i = 'l_sm'.indexOf((cat.resources?.[id]?.kind || cat.strategy)[0]) || (m?.sd ? 1 : 0);
-      if (i >= 0 && (i > 2 || m?.sd || m?.h) && !(installedStyleCaps & (1 << i))) {
-        let h = '';
+      const i = 'l_sm'.indexOf((r?.[id]?.kind || def)[0]) || (sd ? 1 : 0);
+      if (i >= 0 && (i > 2 || sd || m?.h) && !(installedStyleCaps & (1 << i))) {
         if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
           const [fn, sub] = [['lightLinkStyles', 'light-link'], ['linkStyles', 'link'], ['inlineStyles', 'style'], ['moduleStyles', 'module']][i];
-          h = ` (import { ${fn} } from '@microsoft/webui-framework/styles/${sub}.js')`;
+          fail(`Pass { styles } to startRuntime() before mounting styled <${tag}> (import { ${fn} } from '@microsoft/webui-framework/styles/${sub}.js').`);
         }
-        fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>${h}.`);
+        fail('Missing.');
       }
     }
   }
@@ -80,7 +86,8 @@ export interface RuntimeOptions {
  */
 export function startRuntime(options?: RuntimeOptions): void {
   const s = options?.styles;
-  if (s) for (const f of Array.isArray(s) ? s : [s]) f();
+  if (typeof s === 'function') s();
+  else if (s) for (const f of s) f();
   options?.renderCompletion?.();
   installTemplateRegistry();
   installHydrationLifecycle();

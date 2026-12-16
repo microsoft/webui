@@ -13,11 +13,11 @@ import {
   getTemplateRegistry,
   hasPendingTemplateDefinition,
   installTemplateRegistry,
+  mergeInventoryBits,
 } from './template-registry.js';
 import { TEMPLATES_REGISTERED_EVENT } from './template-events.js';
 import { fail } from './fail.js';
 import { resolveAsset } from './asset-base.js';
-import { mergeInventoryBits } from './inventory-bits.js';
 import {
   loadScripts,
   warnUnscriptedComponents,
@@ -123,12 +123,22 @@ export const getLazyHandle = (owner: TemplateInstance, index: number, r: string)
 interface Activation extends RenderTask {
   readonly element: LazyHost;
   i?: Set<TemplateInstance>;
+  l?: ReturnType<typeof setTimeout>;
 }
 
 /** In-flight lazy activations, keyed by the particular active region. */
 const pending = new WeakMap<Element, Map<ActivationKey, Activation>>();
 /** SSR-open fragments whose scripts can upgrade existing descendants. */
 const hydrating = new Set<Activation>();
+
+function releaseLease(entry: Activation): void {
+  const b = window.__webui as ({ _sl?: number; _rb?: () => void } | undefined);
+  if (entry.l) {
+    clearTimeout(entry.l);
+    entry.l = undefined;
+    if (b?._sl && !--b._sl) { delete b._sl; b._rb?.(); }
+  }
+}
 /** Terminal pack promises, pack errors, and failed activation handles. */
 const terminal = new WeakSet<object>();
 /** Handles whose last activation suffered a transient failure, so recovery sets `recovered: true`. */
@@ -217,7 +227,9 @@ async function install(region: string, url: string, priority: Priority): Promise
   if (!response.ok) {
     const s = response.status;
     if (s === 404 || s === 410) terminal.add(loads.get(url)!);
-    fail(`${typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'Lazy region pack ' : ''}${url} failed with HTTP ${s}.`);
+    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? `Lazy region pack ${url} failed with HTTP ${s}.`
+      : `HTTP ${s}`);
   }
   const pack = await response.json() as TemplatePack;
   if (pack?.type !== 'webui-pack' || pack.version !== 1 || pack.fragment !== region) mismatch(url, region);
@@ -281,6 +293,12 @@ export function hydrated(host: LazyHost, region: string, instance?: TemplateInst
   const active = track(host, region, () => loadScripts(region));
   if (active) {
     if (instance) (active.i ??= new Set()).add(instance);
+    const bag = window.__webui as ({ state?: unknown; _sl?: number } | undefined);
+    if (!active.l && bag?.state) {
+      bag._sl = (bag._sl ?? 0) + 1;
+      active.l = setTimeout(releaseLease, 15_000, active);
+      (active.l as { unref?: () => void }).unref?.();
+    }
     hydrating.add(active);
   }
 }
@@ -295,6 +313,7 @@ function dropPending(
   entries.delete(key);
   if (!entries.size) pending.delete(host);
   hydrating.delete(entry);
+  releaseLease(entry);
   if (cancel) cancelRenderTask(entry);
 }
 
@@ -386,14 +405,8 @@ export function joinHydratedMount(
   let associated = false;
   if (observingRender) for (const entry of hydrating) {
     if (entry.element !== host && entry.i) for (const inst of entry.i) {
-      let n: Node | null = inst.nodes[0] ?? null;
-      const end = lastNode(inst);
-      while (n) {
-        if (inScope(host, n)) {
-          associated = associateRenderTask(entry, host) || associated;
-          break;
-        }
-        n = n === end ? null : n.nextSibling;
+      for (let n: Node | null = inst.nodes[0] ?? null, end = lastNode(inst); n; n = n === end ? null : n.nextSibling) {
+        if (inScope(host, n)) { associated = associateRenderTask(entry, host) || associated; break; }
       }
     }
   }

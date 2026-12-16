@@ -17,16 +17,14 @@ function invalidRoots(): Error {
   return new Error(
     typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
       ? '[WebUI] Invalid compiled attribute roots. Rebuild matching artifacts.'
-      : '[WebUI] Invalid compiled attribute roots.',
+      : '[WebUI] Invalid.',
   );
 }
 
 /** Reject malformed implicit attribute metadata before registration. */
 export function validateTemplateAttributeRoots(meta: TemplateMeta): void {
   const roots = meta.tr;
-  if (!Array.isArray(roots) || roots.length === 0 || meta.f) {
-    throw invalidRoots();
-  }
+  if (!Array.isArray(roots) || roots.length === 0 || meta.f) throw invalidRoots();
   for (const root of roots) {
     if (typeof root !== 'string' || !root) throw invalidRoots();
     for (let i = 0; i < root.length; i++) {

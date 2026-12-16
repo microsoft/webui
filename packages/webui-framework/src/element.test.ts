@@ -296,6 +296,60 @@ describe('WebUIElement.$whenRendered', () => {
   });
 });
 
+describe('WebUIElement — pre-upgrade own property capture', () => {
+  test('captures non-enumerable own properties and tracks detached post-upgrade writes on undecorated template roots', () => {
+    const tag = 'pre-upgrade-non-enum';
+    window.__webui!.templates![tag] = { v: 8, h: '<p></p>', tr: ['title', 'hiddenProp'] };
+
+    let isDefined = false;
+    const BaseHTMLElement = globalThis.HTMLElement;
+    let seedOnConstruct: ((inst: Record<string, unknown>) => void) | undefined;
+    const origCtor = BaseHTMLElement;
+
+    // Seed pre-upgrade own properties on `this` inside `HTMLElement` before `WebUIElement`'s constructor body runs,
+    // matching how the browser upgrades an existing DOM node carrying pre-upgrade expandos.
+    const HookedHTMLElement = class extends origCtor {
+      constructor() {
+        super();
+        seedOnConstruct?.(this as unknown as Record<string, unknown>);
+      }
+    };
+    const origProto = Object.getPrototypeOf(WebUIElement);
+    Object.setPrototypeOf(WebUIElement, HookedHTMLElement);
+    try {
+      class PlainRoot extends WebUIElement {
+        title = 'Default Constructor Field';
+      }
+
+      seedOnConstruct = (inst) => {
+        inst.localName = tag;
+        inst.tagName = tag.toUpperCase();
+        inst.matches = (sel: string) => sel === ':defined' && isDefined;
+        inst.title = 'Pre-Upgrade Title';
+        Object.defineProperty(inst, 'hiddenProp', {
+          value: 'Non-Enum Value',
+          enumerable: false,
+          configurable: true,
+          writable: true,
+        });
+      };
+
+      const el = new PlainRoot() as unknown as Record<string, unknown>;
+      const pu = el.$pu as Record<string, unknown>;
+      assert.equal(pu.title, 'Pre-Upgrade Title', 'pre-:defined class field default must not clobber pre-upgrade write');
+      assert.equal(pu.hiddenProp, 'Non-Enum Value', 'non-enumerable own property must be captured in $pu');
+
+      // Once `:defined` is true (detached post-upgrade write before connectedCallback), write MUST win!
+      isDefined = true;
+      el.title = 'Post-Upgrade Detached Write';
+      assert.equal(pu.title, 'Post-Upgrade Detached Write');
+      assert.equal(el.title, 'Post-Upgrade Detached Write');
+    } finally {
+      Object.setPrototypeOf(WebUIElement, origProto);
+    }
+  });
+});
+
 describe('WebUIElement — event listener modifiers and Light DOM root events', () => {
   test('wires default, capture, passive, and capture+passive element and root listeners and removes with matching capture flag', () => {
     type RecordedCall = { type: string; listener: EventListenerObject; options: unknown };
@@ -386,4 +440,3 @@ describe('WebUIElement — event listener modifiers and Light DOM root events', 
     assert.equal(removed[4].options, true);
   });
 });
-

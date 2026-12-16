@@ -25,13 +25,19 @@ interface BrowserWindow extends Window {
   readonly trustedTypes?: BrowserTrustedTypes;
 }
 
+declare const __WEBUI_DEV__: boolean;
+
 const compilerCapability = {};
 let documentPolicies: WeakMap<Window, BrowserPolicy> | undefined;
 let templateHTML: WeakMap<TemplateBlockMeta, string> | undefined;
 
 function authorize(input: string, token: object): string {
   if (token !== compilerCapability) {
-    throw new TypeError('[WebUI] Only the compiled-template runtime may use this policy.');
+    throw new TypeError(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? '[WebUI] Only the compiled-template runtime may use this policy.'
+        : '[WebUI] Invalid.',
+    );
   }
   return input;
 }
@@ -48,7 +54,12 @@ function getDocumentPolicy(view: BrowserWindow | null): BrowserPolicy | undefine
       createScript: authorize,
     });
   } catch (cause) {
-    throw new Error('[WebUI] Could not create Trusted Types policy. Allow "webui" in CSP and share one framework module.', { cause });
+    throw new Error(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? '[WebUI] Could not create Trusted Types policy "webui". Allow "webui" in CSP and share one framework module.'
+        : '[WebUI] Cannot create Trusted Types policy "webui" (allow in CSP / share one module).',
+      { cause },
+    );
   }
   (documentPolicies ??= new WeakMap()).set(view, policy);
   return policy;
@@ -78,7 +89,11 @@ function getTemplatePolicy(meta: TemplateBlockMeta): BrowserPolicy | undefined {
   if (!policy) return;
   const html = templateHTML?.get(meta);
   if (html === undefined || html !== meta.h) {
-    throw new Error('[WebUI] Unregistered or modified template. Register immutable compiler output.');
+    throw new Error(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? '[WebUI] Unregistered or modified template. Register immutable compiler output.'
+        : '[WebUI] Invalid.',
+    );
   }
   return policy;
 }

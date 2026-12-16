@@ -418,6 +418,67 @@ test('captures and replays non-composed change from open shadowRoot and cleans u
   assert.equal(shadowListeners, 0, 'shadowRoot change listener removed after load completes');
 });
 
+test('late first interaction after early getSSRState() and 15s lease timeout retains SSR state until hydration completes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  try {
+    let dataElRemoved = false;
+    const dataEl = {
+      textContent: JSON.stringify({ state: { greeting: 'from-ssr' } }),
+      remove() { dataElRemoved = true; },
+    };
+    const bag: Record<string, unknown> = {};
+    Object.defineProperty(globalThis, 'window', {
+      value: { __webui: bag },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, 'document', {
+      value: {
+        readyState: 'complete',
+        getElementById: (id: string) => (id === 'webui-data' && !dataElRemoved ? dataEl : null),
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    const { getSSRState, retainSSRState, releaseNonRoutedSSRBootstrapState } = await import('./template-registry.js');
+    const root = new FakeElement();
+    let hydratedValue: unknown;
+    install(root, async () => {
+      hydratedValue = (window.__webui?.state as { greeting?: string } | undefined)?.greeting;
+      releaseNonRoutedSSRBootstrapState();
+    });
+
+    // Early read + concurrent retainSSRState() lease before any interaction.
+    assert.equal(getSSRState('greeting'), 'from-ssr');
+    assert.equal(dataElRemoved, true);
+    retainSSRState(undefined, 20_000);
+
+    // Interaction lease expires at 15s, then retainSSRState() expires at 20s as the last `_sl` holder:
+    // the armed interaction boundary must still prevent timed-out deletion of unconsumed SSR state.
+    t.mock.timers.tick(15_000);
+    assert.equal(bag._sl, 1);
+    assert.deepEqual(bag.state, { greeting: 'from-ssr' });
+    t.mock.timers.tick(5_000);
+    assert.equal(bag._sl, undefined, 'lease count cleared after both leases expire');
+    assert.deepEqual(bag.state, { greeting: 'from-ssr' }, 'unconsumed SSR state must survive until armed interaction boundary hydrates');
+
+    root.click();
+    await settle();
+    assert.equal(hydratedValue, 'from-ssr', 'late interaction mount must still see SSR state');
+    assert.equal(bag.state, undefined, 'SSR state is released once hydration completes');
+    assert.equal(bag._ic, undefined, 'interaction boundary count cleared after load');
+  } finally {
+    t.mock.timers.reset();
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (prevDocument) Object.defineProperty(globalThis, 'document', prevDocument);
+    else Reflect.deleteProperty(globalThis, 'document');
+  }
+});
+
 test('replays edits in last-edit order, preserves InputEvent payload, and deduplicates nested boundaries', async () => {
   class FakeInputEvent extends Event {
     readonly data: string | null;
@@ -496,6 +557,45 @@ test('replays edits in last-edit order, preserves InputEvent payload, and dedupl
     { target: 'B', data: 'y', inputType: 'insertText', isComposing: false, replayed: true },
     { target: 'A', data: 'z', inputType: 'insertCompositionText', isComposing: true, replayed: true },
   ]);
+});
+
+test('interaction hydration releases its SSR state lease on safety timeout without disabling later clicks', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  let released = 0;
+  const bag: { state?: Record<string, unknown>; _sl?: number; _rb?: () => void } = {
+    state: { k: 'v' },
+    _rb() {
+      released++;
+      delete bag.state;
+    },
+  };
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    writable: true,
+    value: { __webui: bag },
+  });
+  try {
+    const root = new FakeElement();
+    let loads = 0;
+    install(root, async () => { loads++; });
+    assert.equal(bag._sl, 1, 'boundary acquires an SSR state lease while state is live');
+
+    t.mock.timers.tick(15_000);
+    assert.equal(bag._sl, undefined, 'safety timeout releases _sl without waiting for interaction');
+    assert.equal(bag.state, undefined, 'bootstrap state releases when the last lease times out');
+    assert.equal(released, 1);
+
+    // Boundary listeners must remain active after the state lease expires.
+    root.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(loads, 1, 'interaction boundary still hydrates when clicked after lease timeout');
+  } finally {
+    t.mock.timers.reset();
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
 });
 
 test('disposing a loading boundary releases its pending edit ownership immediately and ignores late settlement', async () => {
@@ -607,6 +707,45 @@ test('disposing a loading boundary releases its pending edit ownership immediate
   releaseStale();
   await settle();
   assert.equal(freshReplays, 1, 'late settlement of disposed loader is a no-op');
+});
+
+test('retains SSR bootstrap state while an interaction boundary is active and releases on wake or dispose', async () => {
+  const prevWin = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const bag: Record<string, unknown> = { state: { greeting: 'hi' } };
+  let released = 0;
+  bag._rb = () => {
+    if (!bag._sl) {
+      delete bag.state;
+      released++;
+    }
+  };
+  Object.defineProperty(globalThis, 'window', {
+    value: { __webui: bag },
+    configurable: true,
+    writable: true,
+  });
+  try {
+    const rootA = new FakeElement();
+    const rootB = new FakeElement();
+    const disposeA = install(rootA, async () => undefined);
+    const disposeB = install(rootB, async () => undefined);
+    assert.equal(bag._sl, 2);
+
+    disposeA();
+    assert.equal(bag._sl, 1);
+    assert.equal(released, 0);
+    assert.deepEqual(bag.state, { greeting: 'hi' });
+
+    rootB.click();
+    await settle();
+    assert.equal(bag._sl, undefined);
+    assert.equal(released, 1);
+    assert.equal(bag.state, undefined);
+    disposeB();
+  } finally {
+    if (prevWin) Object.defineProperty(globalThis, 'window', prevWin);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
 });
 
 test('bounds pending subscriptions to one per control per installation across repeated edits', async () => {
