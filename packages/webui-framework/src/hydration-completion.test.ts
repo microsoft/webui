@@ -614,13 +614,34 @@ test('whenHydrated handles late upgrades, GC, non-HTML/invalid hyphenated tags, 
   (stuckUnupgraded as unknown as MockElement).localName = 'hyd-mid-define';
   await assert.rejects(whenHydrated(stuckUnupgraded), { name: 'InvalidStateError' });
 
-  // Constructor that threw after super(): instanceof ctor is true, but :defined does not match.
+  // Constructor that threw after super(): instanceof ctor is true, but native :defined does not match.
+  // Also verify own component `matches()` methods cannot shadow Element.prototype.matches.
   class NativeFailedAfterSuper extends HTMLElement {}
   customElements.define('hyd-failed-after-super', NativeFailedAfterSuper);
   const failedAfterSuper = new NativeFailedAfterSuper() as unknown as Element;
   (failedAfterSuper as unknown as MockElement).localName = 'hyd-failed-after-super';
-  (failedAfterSuper as unknown as { matches?: (sel: string) => boolean }).matches = () => false;
-  await assert.rejects(whenHydrated(failedAfterSuper), { name: 'InvalidStateError' });
+  const origProtoMatches = (Element.prototype as { matches?: (sel: string) => boolean }).matches;
+  (Element.prototype as { matches?: (sel: string) => boolean }).matches = function (sel: string) {
+    return this !== failedAfterSuper && sel === ':defined';
+  };
+  try {
+    await assert.rejects(whenHydrated(failedAfterSuper), { name: 'InvalidStateError' });
+
+    class NativeWithMatches extends HTMLElement {}
+    customElements.define('hyd-domain-matches', NativeWithMatches);
+    const domainMatchesEl = new NativeWithMatches() as unknown as Element;
+    (domainMatchesEl as unknown as MockElement).localName = 'hyd-domain-matches';
+    (domainMatchesEl as unknown as Record<string, unknown>).matches = () => {
+      throw new Error('domain matches() must not be called');
+    };
+    assert.equal(await whenHydrated(domainMatchesEl, () => 'matches-safe'), 'matches-safe');
+  } finally {
+    if (origProtoMatches === undefined) {
+      delete (Element.prototype as { matches?: (sel: string) => boolean }).matches;
+    } else {
+      (Element.prototype as { matches?: (sel: string) => boolean }).matches = origProtoMatches;
+    }
+  }
 
   // Same-origin iframe element uses its own ownerDocument.defaultView.customElements registry.
   const iframeDefs = new Map<string, CustomElementConstructor>();
@@ -915,6 +936,75 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
   Object.setPrototypeOf(ssrLazyChild, customElements.get('hyd-ssr-lazy-child')!.prototype);
   (ssrLazyChild as unknown as InstanceType<typeof TemplateElement>).connectedCallback();
   assert.deepEqual(await Promise.all([existingLazyChildWait, lateLazyChildWait]), ['existing-ok', 'late-ok']);
+
+  // Late whenHydrated() on a child inside a deferred owner's SSR-open lazy region STILL rejects
+  // when an outer barrier ancestor's lazy module failed terminally.
+  const outerTermErr = new SyntaxError('outer barrier module broken');
+  const nestedLazyRegion = 'hyd-inner-y::lazy:@0';
+  registerTemplateData({
+    'hyd-outer-x': { v: 8, h: '', l: [0] },
+    'hyd-inner-y': { v: 8, h: '', l: [0], lp: { [nestedLazyRegion]: '/packs/y.js' } },
+    [nestedLazyRegion]: { v: 8, h: '', f: nestedLazyRegion, o: 'hyd-inner-y' },
+    'hyd-child-z': { v: 8, h: '' },
+  });
+  addScripts({
+    'root::lazy:@outer': ['hyd-outer-x'],
+    [nestedLazyRegion]: ['hyd-child-z'],
+  }, {
+    'hyd-outer-x': () => Promise.reject(outerTermErr),
+    'hyd-child-z': () => Promise.resolve(),
+  });
+  await assert.rejects(loadScripts('root::lazy:@outer')!, err => err === outerTermErr);
+  class HydInnerY extends TemplateElement {
+    protected override $shouldDeferSSRHydration(): boolean { return true; }
+  }
+  HydInnerY.define('hyd-inner-y');
+  const outerX = new MockElement() as unknown as Element;
+  (outerX as unknown as MockElement).localName = 'hyd-outer-x';
+  const innerY = new HydInnerY();
+  (innerY as unknown as MockElement).localName = 'hyd-inner-y';
+  (innerY as unknown as MockElement).parentNode = outerX;
+  (innerY as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
+  innerY.connectedCallback();
+  const childZ = new MockElement() as unknown as Element;
+  (childZ as unknown as MockElement).localName = 'hyd-child-z';
+  (childZ as unknown as MockElement).parentNode = innerY;
+  await assert.rejects(whenHydrated(childZ), err => err === outerTermErr);
+
+  // Non-barrier undefined wrapper (e.g. CSS-only <page-section>) between an interaction root and a
+  // child whose own lazy script is in flight does not cause a false rejection when interaction load fails.
+  let resolveInFlight!: () => void;
+  registerTemplateData({ 'hyd-inflight-child': { v: 8, h: '' } });
+  addScripts({ 'owner::lazy:@inflight': ['hyd-inflight-child'] }, {
+    'hyd-inflight-child': () => new Promise<void>(ok => {
+      resolveInFlight = () => {
+        class HydInFlightChild extends TemplateElement {}
+        HydInFlightChild.define('hyd-inflight-child');
+        ok();
+      };
+    }),
+  });
+  const inFlightLoad = loadScripts('owner::lazy:@inflight')!;
+  const wrapInteractionRoot = new MockElement() as unknown as Element;
+  (wrapInteractionRoot as unknown as MockElement).localName = 'div';
+  const cssOnlyWrapper = new MockElement() as unknown as Element;
+  (cssOnlyWrapper as unknown as MockElement).localName = 'page-section';
+  (cssOnlyWrapper as unknown as MockElement).parentNode = wrapInteractionRoot;
+  const inFlightChild = new MockElement() as unknown as Element;
+  (inFlightChild as unknown as MockElement).localName = 'hyd-inflight-child';
+  (inFlightChild as unknown as MockElement).parentNode = cssOnlyWrapper;
+  installInteractionHydration({
+    root: wrapInteractionRoot,
+    load: () => Promise.reject(new Error('interaction root failed')),
+    onError: () => {},
+  });
+  const inFlightWait = whenHydrated(inFlightChild, () => 'inflight-survived');
+  await wakeInteractionHydration(wrapInteractionRoot).catch(() => {});
+  resolveInFlight();
+  await inFlightLoad;
+  Object.setPrototypeOf(inFlightChild, customElements.get('hyd-inflight-child')!.prototype);
+  (inFlightChild as unknown as InstanceType<typeof TemplateElement>).connectedCallback();
+  assert.equal(await inFlightWait, 'inflight-survived');
 
   // Pre-mount wait on an already-defined dormant StaticTemplateHost with SSR children resolves on connect without activating.
   const { installTemplateElementRuntime } = await import('./static-host.js');

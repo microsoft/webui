@@ -129,7 +129,8 @@ function registryFor(el: Element): CustomElementRegistry {
 }
 
 function isNativeDefined(el: Element, ctor: CustomElementConstructor): boolean {
-  return el instanceof ctor && (typeof el.matches !== 'function' || el.matches(':defined'));
+  const nativeMatches = typeof Element < 'u' ? Element.prototype.matches : undefined;
+  return el instanceof ctor && (typeof nativeMatches !== 'function' || nativeMatches.call(el, ':defined'));
 }
 
 function isStreamedHost(el: Element): boolean {
@@ -211,7 +212,7 @@ function findPendingLoadFailure(
             const body = getTemplate(region);
             const entry = body?.f === region && body.o === tag ? loaders.get(region) : undefined;
             if (entry) pendingTags = pendingTags.filter(t => !entry[0].includes(t));
-            if (!pendingTags.length) return 0;
+            if (!pendingTags.length) { sawManaged = true; break; }
           }
         }
       }
@@ -221,7 +222,10 @@ function findPendingLoadFailure(
           if (status && (!terminalOnly || status[1])) return { e: status[0] };
           sawManaged = true;
         } else {
-          (pendingTags ??= []).push(tag);
+          const meta = target === el ? undefined : getTemplate(tag);
+          if (target === el || (meta && meta.th !== 1)) {
+            (pendingTags ??= []).push(tag);
+          }
         }
       }
       if (!stop && pendingTags?.length) {
