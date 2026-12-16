@@ -301,6 +301,39 @@ fn assert_route_html_parity(label: &str, js_html: &str, rust_html: &str) {
     }
 }
 
+/// Assert byte-for-byte parity for streamed chunks that may contain routed
+/// `data-webui-boundary` JSON records (splitting embedded record JSON comparison
+/// when workspace feature unification enables `serde_json/preserve_order`).
+fn assert_route_stream_chunk_parity(label: &str, js_chunk: &str, rust_chunk: &str) {
+    if !webui_handler::serde_json_preserves_order() {
+        assert_html_eq(label, js_chunk, rust_chunk);
+        return;
+    }
+    const OPEN: &str = "<script type=\"application/json\" data-webui-boundary";
+    const CLOSE: &str = "</script>";
+    let mut j_rem = js_chunk;
+    let mut r_rem = rust_chunk;
+    let mut rec = 0usize;
+    while let Some((j_pre, j_after_open)) = j_rem.split_once(OPEN) {
+        let (r_pre, r_after_open) = r_rem
+            .split_once(OPEN)
+            .unwrap_or_else(|| panic!("missing streaming boundary record {rec} in rust [{label}]"));
+        assert_html_eq(&format!("{label} pre-{rec}"), j_pre, r_pre);
+        let (j_attrs, j_after_gt) = j_after_open.split_once('>').expect("js script open close");
+        let (r_attrs, r_after_gt) = r_after_open
+            .split_once('>')
+            .expect("rust script open close");
+        assert_html_eq(&format!("{label} attrs-{rec}"), j_attrs, r_attrs);
+        let (j_json, j_rest) = j_after_gt.split_once(CLOSE).expect("js script close");
+        let (r_json, r_rest) = r_after_gt.split_once(CLOSE).expect("rust script close");
+        assert_json_parity(&format!("{label} record-{rec}"), j_json, r_json);
+        j_rem = j_rest;
+        r_rem = r_rest;
+        rec += 1;
+    }
+    assert_html_eq(&format!("{label} tail"), j_rem, r_rem);
+}
+
 #[test]
 fn parity_escaping_xss_and_raw_bindings() {
     let files = [(
@@ -3464,7 +3497,7 @@ fn parity_mixed_css_strategy_overrides_render_partial_and_stream() {
     let js_steps = res[4]["steps"].as_array().unwrap();
     assert_eq!(js_steps.len(), rust_steps.len());
     for (i, rust_chunk) in rust_steps.iter().enumerate() {
-        assert_html_eq(
+        assert_route_stream_chunk_parity(
             &format!("mixed CSS stream step {i}"),
             js_steps[i]["bytes"].as_str().unwrap(),
             rust_chunk,
