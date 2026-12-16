@@ -761,7 +761,8 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   assert.equal(await afterReinstallWait, 'cleared-on-reinstall');
   disposeReinstalled();
 
-  // 18. NoopTemplateHost disconnect cancels queued delivery before microtask runs
+  // 18. NoopTemplateHost disconnect cancels queued delivery before microtask runs,
+  // and wrapped NoopTemplateHost does not throw when an own `hasAttribute` property shadows Element.prototype.hasAttribute.
   const noopEl = new MockElement() as unknown as Element;
   (noopEl as unknown as MockElement).localName = 'hyd-noop-host';
   class HydNoopHost extends HTMLElement {}
@@ -778,6 +779,101 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   (noopEl as unknown as MockElement).isConnected = true;
   assert.equal(await noopWait, undefined);
   assert.equal(noopRan, 0);
+
+  // Wrapped NoopTemplateHost with own shadowed `hasAttribute` value in streaming mode must not throw.
+  const wrapNoop = (mockWindow.__webui as { _hn?: (b: CustomElementConstructor) => CustomElementConstructor })._hn;
+  assert.ok(wrapNoop, 'hydration.js installs _hn wrapper');
+  class FakeBaseNoop extends HTMLElement {
+    connectedCallback(): void {
+      // Simulate `:has-attribute="{{v}}"` applied by applyPendingNoopHostState()
+      (this as unknown as Record<string, unknown>).hasAttribute = 'shadowed';
+    }
+  }
+  const WrappedNoop = wrapNoop!(FakeBaseNoop as unknown as CustomElementConstructor);
+  customElements.define('hyd-shadowed-noop', WrappedNoop);
+  const origQuery2 = mockDocument.querySelector;
+  mockDocument.querySelector = () => ({}) as never;
+  resetStreamingModeForTests();
+  try {
+    const shadowedHost = new WrappedNoop() as unknown as HTMLElement & { connectedCallback(): void };
+    (shadowedHost as unknown as MockElement).localName = 'hyd-shadowed-noop';
+    (shadowedHost as unknown as MockElement).isConnected = false;
+    const shadowedWait = whenHydrated(shadowedHost, () => 'shadowed-ok');
+    (shadowedHost as unknown as MockElement).isConnected = true;
+    shadowedHost.connectedCallback();
+    assert.equal(await shadowedWait, 'shadowed-ok');
+    assert.equal(await whenHydrated(shadowedHost, () => 'shadowed-again'), 'shadowed-again');
+  } finally {
+    mockDocument.querySelector = origQuery2;
+    resetStreamingModeForTests();
+  }
+
+  // 19. Child inside an SSR-open <if lazy> body whose owner is a defined, deferred component under a
+  // failed interaction boundary is NOT rejected (both existing and late waits resolve when owner activates).
+  const ssrLazyRegion = 'hyd-defer-lazy-owner::lazy:@0';
+  registerTemplateData({
+    'hyd-defer-lazy-owner': { v: 8, h: '', l: [0], lp: { [ssrLazyRegion]: '/packs/0.js' } },
+    [ssrLazyRegion]: { v: 8, h: '', f: ssrLazyRegion, o: 'hyd-defer-lazy-owner' },
+    'hyd-ssr-lazy-child': { v: 8, h: '' },
+  });
+  addScripts({ [ssrLazyRegion]: ['hyd-ssr-lazy-child'] }, {
+    'hyd-ssr-lazy-child': () => {
+      class HydSsrLazyChild extends TemplateElement {}
+      HydSsrLazyChild.define('hyd-ssr-lazy-child');
+      return Promise.resolve();
+    },
+  });
+  class HydDeferLazyOwner extends TemplateElement {
+    protected override $shouldDeferSSRHydration(): boolean { return true; }
+    activate(): void { this.$activateDeferredSSR(); }
+  }
+  HydDeferLazyOwner.define('hyd-defer-lazy-owner');
+  const deferOwnerHost = new MockElement() as unknown as Element;
+  (deferOwnerHost as unknown as MockElement).localName = 'hyd-outer-interaction-owner';
+  const deferOwner = new HydDeferLazyOwner();
+  (deferOwner as unknown as MockElement).localName = 'hyd-defer-lazy-owner';
+  (deferOwner as unknown as MockElement).parentNode = deferOwnerHost;
+  (deferOwner as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
+  deferOwner.connectedCallback();
+
+  const ssrLazyChild = new MockElement() as unknown as Element;
+  (ssrLazyChild as unknown as MockElement).localName = 'hyd-ssr-lazy-child';
+  (ssrLazyChild as unknown as MockElement).parentNode = deferOwner;
+
+  const deferInteractionErr = new Error('outer interaction load failed');
+  installInteractionHydration({
+    root: deferOwnerHost,
+    load: () => Promise.reject(deferInteractionErr),
+    onError: () => {},
+  });
+  const existingLazyChildWait = whenHydrated(ssrLazyChild, () => 'existing-ok');
+  await wakeInteractionHydration(deferOwnerHost).catch(() => {});
+  // Late wait after outer interaction failure must also stay pending, not reject!
+  const lateLazyChildWait = whenHydrated(ssrLazyChild, () => 'late-ok');
+
+  // Now the deferred owner activates and loads its SSR-open lazy region script independently.
+  deferOwner.activate();
+  await loadScripts(ssrLazyRegion);
+  Object.setPrototypeOf(ssrLazyChild, customElements.get('hyd-ssr-lazy-child')!.prototype);
+  (ssrLazyChild as unknown as InstanceType<typeof TemplateElement>).connectedCallback();
+  assert.deepEqual(await Promise.all([existingLazyChildWait, lateLazyChildWait]), ['existing-ok', 'late-ok']);
+
+  // 20. Already-hydrated fast path installs zero window 'lazyerror' listeners
+  let readyLazyAdds = 0;
+  const origAddReady = mockWindow.addEventListener.bind(mockWindow);
+  mockWindow.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject | null, opts?: boolean | AddEventListenerOptions) => {
+    if (type === 'lazyerror') readyLazyAdds++;
+    return origAddReady(type, listener, opts);
+  }) as typeof mockWindow.addEventListener;
+  try {
+    const fastEl = new HydPostError();
+    (fastEl as unknown as MockElement).localName = 'hyd-post-error';
+    fastEl.connectedCallback();
+    assert.equal(await fastEl.$whenHydrated(() => 'fast-ok'), 'fast-ok');
+    assert.equal(readyLazyAdds, 0, 'already-hydrated wait must not attach window lazyerror listener');
+  } finally {
+    mockWindow.addEventListener = origAddReady;
+  }
 
   // Ensure live contract.renderWork binding stays active
   assert.ok(contract.renderWork !== undefined);

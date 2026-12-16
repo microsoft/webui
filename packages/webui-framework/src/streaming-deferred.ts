@@ -5,7 +5,7 @@ import {
   markLateActivationPending,
   settleLateActivation,
 } from './lifecycle.js';
-import { HYDRATION_READY, notifyHydrationEvent } from './hydration-completion-contract.js';
+import type { HydrationEvent } from './hydration-completion-contract.js';
 import {
   abandonDeferredDescendants,
   abandonDeferredElement,
@@ -498,8 +498,7 @@ function invokeActivationHook(
     throw error;
   }
   if (outcome === ACTIVATION_ACTIVATED || outcome === ACTIVATION_STATIC_HOST_OPT_OUT) {
-    removeStreamingAttributes(el);
-    notifyHydrationEvent(el, HYDRATION_READY);
+    removeStreamingAttributes(el, 1 satisfies HydrationEvent);
     return outcome;
   }
   return outcome === ACTIVATION_ANCESTOR_BARRIER || outcome === ACTIVATION_MISSING_TEMPLATE

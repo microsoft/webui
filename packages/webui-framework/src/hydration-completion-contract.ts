@@ -38,19 +38,3 @@ export interface HydrationBridge {
   /** Opt-in `NoopTemplateHost` subclass wrapper registered by `hydration.js` so `static-host.ts` stays zero-cost when unused. */
   _hn?: (base: CustomElementConstructor) => CustomElementConstructor;
 }
-
-/** Return the installed hydration-completion event hook, if `hydration.js` is active. */
-export function getHydrationHook(): HydrationHook | undefined {
-  return typeof window < 'u'
-    ? (window.__webui as HydrationBridge | undefined)?._hc
-    : undefined;
-}
-
-/** Forward a hydration lifecycle event to `hydration.js` when installed. */
-export function notifyHydrationEvent(
-  element: Element,
-  event: HydrationEvent,
-  error?: unknown,
-): void {
-  getHydrationHook()?.(element, event, error);
-}
