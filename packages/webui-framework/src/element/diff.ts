@@ -188,7 +188,7 @@ export function containsAcrossShadow(ancestor: Node, descendant: Node | null): b
 
 /** Progressive `ParentNode.prototype.moveBefore()` with focus-preserving `insertBefore` fallback. */
 export function moveNodeBefore(container: ParentNode & Node, node: Node, ref: Node | null): void {
-  if (node.parentNode === container && node.nextSibling === ref) return;
+  if (node === ref || (node.parentNode === container && node.nextSibling === ref)) return;
   const connected = node.isConnected;
   const mb = connected && container.isConnected && (container as ParentNode & { moveBefore?: (n: Node, r: Node | null) => void }).moveBefore;
   if (typeof mb === 'function') {

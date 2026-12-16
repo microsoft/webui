@@ -52,6 +52,7 @@ let queue: StreamTextImpl[] = [];
 let spare: StreamTextImpl[] = [];
 let scheduled = 0;
 let usingRaf = false;
+let gen = 1;
 
 function scheduleQueue(): void {
   if (scheduled) return;
@@ -66,23 +67,27 @@ function scheduleQueue(): void {
 }
 
 function dequeue(target: StreamTextImpl): void {
-  if (!target.q) return;
-  target.q = false;
-  const idx = queue.indexOf(target);
-  if (idx >= 0) {
-    const last = queue.pop()!;
-    if (idx < queue.length) queue[idx] = last;
-  }
-  if (!queue.length && scheduled) {
-    if (usingRaf && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(scheduled);
+  const queuedGen = target.g;
+  if (!queuedGen) return;
+  target.g = 0;
+  if (queuedGen === gen) {
+    const idx = queue.indexOf(target);
+    if (idx >= 0) {
+      const last = queue.pop()!;
+      if (idx < queue.length) queue[idx] = last;
     }
-    scheduled = 0;
+    if (!queue.length && scheduled) {
+      if (usingRaf && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(scheduled);
+      }
+      scheduled = 0;
+    }
   }
 }
 
 function drainQueue(): void {
   scheduled = 0;
+  const activeGen = gen++;
   const batch = queue;
   queue = spare;
   spare = batch;
@@ -90,7 +95,8 @@ function drainQueue(): void {
   let hasErr = false;
   for (let i = 0; i < batch.length; i++) {
     const item = batch[i];
-    item.q = false;
+    if (item.g !== activeGen) continue;
+    item.g = 0;
     const delta = item.p;
     const node = item.n;
     if (!delta || !node) continue;
@@ -114,8 +120,8 @@ class StreamTextImpl implements StreamText {
   n: Text | null = null;
   /** Pending unflushed delta (or pre-attach initial buffer). */
   p = '';
-  /** True while present in `queue`. */
-  q = false;
+  /** Queued batch generation (`0` when unqueued). */
+  g = 0;
   /** Optional `onFlush` callback. */
   readonly f: ((delta: string, totalLength: number) => void) | undefined;
 
@@ -154,8 +160,8 @@ class StreamTextImpl implements StreamText {
       }
     }
     this.n = textNode;
-    if (this.p && !this.q) {
-      this.q = true;
+    if (this.p && !this.g) {
+      this.g = gen;
       queue.push(this);
       scheduleQueue();
     }
@@ -165,8 +171,8 @@ class StreamTextImpl implements StreamText {
   append(chunk: string): void {
     if (!chunk) return;
     this.p = this.p ? this.p + chunk : chunk;
-    if (this.n && !this.q) {
-      this.q = true;
+    if (this.n && !this.g) {
+      this.g = gen;
       queue.push(this);
       scheduleQueue();
     }
@@ -193,7 +199,7 @@ class StreamTextImpl implements StreamText {
   }
 
   finalize(): string {
-    this.flush();
+    while (this.p && this.n) this.flush();
     return this.n ? this.n.data : this.p;
   }
 

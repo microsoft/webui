@@ -255,4 +255,78 @@ describe('createStreamText', () => {
       globalThis.cancelAnimationFrame = prevCancel;
     }
   });
+
+  test('reentrant reset+append to a sibling controller during drain commits once in the next frame', () => {
+    const callbacks: FrameRequestCallback[] = [];
+    const prevRaf = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      callbacks.push(cb);
+      return callbacks.length;
+    }) as typeof requestAnimationFrame;
+
+    try {
+      const textA = new MockText();
+      const textB = new MockText();
+      let bFlushes = 0;
+      const b = createStreamText({
+        onFlush: () => {
+          bFlushes++;
+          if (bFlushes === 1) b.append(' after');
+        },
+      });
+      const a = createStreamText({
+        onFlush: () => {
+          b.reset('seed:');
+          b.append(' next');
+        },
+      });
+      a.attach(textA as unknown as Text);
+      b.attach(textB as unknown as Text);
+
+      a.append('go');
+      b.append('stale');
+      assert.equal(callbacks.length, 1);
+
+      // Frame 1: A flushes and resets+appends to B; B's stale batch entry must NOT consume ' next'.
+      callbacks.shift()!(16);
+      assert.equal(textA.data, 'go');
+      assert.equal(textB.data, 'seed:');
+      assert.equal(bFlushes, 0);
+      assert.equal(callbacks.length, 1);
+
+      // Frame 2: B flushes ' next' exactly once; B's reentrant append schedules Frame 3.
+      callbacks.shift()!(32);
+      assert.equal(textB.data, 'seed: next');
+      assert.equal(bFlushes, 1);
+      assert.equal(callbacks.length, 1);
+
+      // Frame 3: B flushes ' after' cleanly.
+      callbacks.shift()!(48);
+      assert.equal(textB.data, 'seed: next after');
+      assert.equal(bFlushes, 2);
+      assert.equal(callbacks.length, 0);
+    } finally {
+      globalThis.requestAnimationFrame = prevRaf;
+    }
+  });
+
+  test('finalize drains reentrant chunks appended from onFlush before returning', () => {
+    let addedTail = false;
+    const stream = createStreamText({
+      onFlush: () => {
+        if (!addedTail) {
+          addedTail = true;
+          stream.append(' [done]');
+        }
+      },
+    });
+    const text = new MockText();
+    stream.attach(text as unknown as Text);
+    stream.append('body');
+
+    const result = stream.finalize();
+    stream.dispose();
+    assert.equal(result, 'body [done]');
+    assert.equal(text.data, 'body [done]');
+  });
 });

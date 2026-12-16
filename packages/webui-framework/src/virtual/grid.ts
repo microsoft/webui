@@ -286,8 +286,8 @@ const gridStrategyImpl: GridStrategy = {
     if (dataChanged && cells.size > 0) {
       byKey = new Map<RepeatKey, RenderedRow>();
       for (const row of cells.values()) byKey.set(row.key, row);
-      cells.clear();
     }
+    const next = byKey ? new Map<number, RenderedRow>() : cells;
 
     const desired = new Set<number>();
     for (let r = win.rowStart; r < win.rowEnd; r++) {
@@ -316,11 +316,14 @@ const gridStrategyImpl: GridStrategy = {
           byKey.delete(key);
           row.index = g;
           const scope = row.instance.scope;
-          const skip = dataChanged !== 2 && row.instance.meta.fs === 3 && scope?.known && Object.is(scope.value, val);
-          if (scope) { scope.value = val; scope.known = true; }
-          if (!skip) host.$updateInstance(row.instance);
+          const skip = dataChanged !== 2 && row.instance.meta.fs === 3 && scope?.known && !scope.u && Object.is(scope.value, val);
+          if (scope) { scope.value = val; scope.known = true; if (!skip) scope.u = 2; }
+          if (!skip) {
+            host.$updateInstance(row.instance);
+            if (scope) scope.u = 0;
+          }
           if (amMask < 0) row.element = firstRowElement(row.instance);
-          cells.set(g, row);
+          next.set(g, row);
         }
         if (isAria && row.element && (resolveInstanceAriaPosMask(host, row.instance, amMask, binding.owner.fragment) & 4) === 0) {
           setAttr(row.element, 'aria-colindex', String(c + 1));
@@ -334,7 +337,7 @@ const gridStrategyImpl: GridStrategy = {
         setAttr(el, 'aria-colindex', String(c + 1));
       }
       row = { index: g, key, instance: inst, element: el };
-      cells.set(g, row);
+      next.set(g, row);
       return row;
     };
 
@@ -349,17 +352,20 @@ const gridStrategyImpl: GridStrategy = {
           if (extractItemKey(items[i], keyPath, g) === k) {
             ng = g;
             const scope = row.instance.scope;
-            const skip = dataChanged !== 2 && row.instance.meta.fs === 3 && scope?.known && Object.is(scope.value, items[i]);
-            if (scope) { scope.value = items[i]; scope.known = true; }
-            if (!skip) host.$updateInstance(row.instance);
+            const skip = dataChanged !== 2 && row.instance.meta.fs === 3 && scope?.known && !scope.u && Object.is(scope.value, items[i]);
+            if (scope) { scope.value = items[i]; scope.known = true; if (!skip) scope.u = 2; }
+            if (!skip) {
+              host.$updateInstance(row.instance);
+              if (scope) scope.u = 0;
+            }
             break;
           }
         }
         if (ng >= 0) {
           row.index = ng;
-          if (!desired.has(ng)) { byKey.delete(k); cells.set(ng, row); leasedCells.set(ng, row); }
+          if (!desired.has(ng)) { byKey.delete(k); next.set(ng, row); leasedCells.set(ng, row); }
         } else if (isSparse && row.index < totalItems) {
-          byKey.delete(k); cells.set(row.index, row); leasedCells.set(row.index, row);
+          byKey.delete(k); next.set(row.index, row); leasedCells.set(row.index, row);
         }
       }
     } else {
@@ -516,7 +522,11 @@ const gridStrategyImpl: GridStrategy = {
       setStyle(endSpacer as HTMLElement, 'gridRowStart', String(bands.length + 2));
     }
 
-    if (byKey) for (const row of byKey.values()) host.$removeInstance(row.instance);
+    if (byKey) {
+      for (const row of byKey.values()) host.$removeInstance(row.instance);
+      cells.clear();
+      for (const [idx, row] of next) cells.set(idx, row);
+    }
     while (gapSpacers.length > gu) gapSpacers.pop()!.remove();
     moveNodeBefore(container, endSpacer, cursor ? cursor.nextSibling : null);
     return [firstRow * rs, lastRowEnd * rs];

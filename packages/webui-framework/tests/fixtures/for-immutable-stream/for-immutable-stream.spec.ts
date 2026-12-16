@@ -196,12 +196,15 @@ test.describe('for immutable, direct key, DocumentFragment batching, and stream-
       ctrl.reset('Next block');
       const afterReset = textNode.data;
 
-      // Queue an unflushed chunk right before disconnecting across a microtask ($destroy)
-      // and reconnecting (structural remount): flush-before-dispose preserves both committed
-      // and pending text, and reconnect reattaches cleanly to the newly mounted ref.
+      // Queue an unflushed chunk right before disconnecting, plus an offline chunk
+      // arriving while disconnected: flush-before-dispose + offline buffering preserve
+      // committed, pending, and disconnected chunks across a structural remount.
       const parent = host.parentElement!;
+      const hostWithApi = host as HTMLElement & { pushStreamChunk(delta: string): void };
       ctrl.append(' [pending]');
       host.remove();
+      hostWithApi.pushStreamChunk(' [offline]');
+      const detachedWhileOffline = win.__streamCtrl.node === null;
       await Promise.resolve();
       parent.appendChild(host);
       const liveP = host.shadowRoot!.querySelector('.stream-out')!;
@@ -219,6 +222,7 @@ test.describe('for immutable, direct key, DocumentFragment batching, and stream-
         offsetsPreserved,
         finalized,
         afterReset,
+        detachedWhileOffline,
         afterReconnect,
         reattachedToLiveRef,
       };
@@ -232,7 +236,171 @@ test.describe('for immutable, direct key, DocumentFragment batching, and stream-
     expect(result.offsetsPreserved).toBe(true);
     expect(result.finalized).toBe('SSR Prefix: alpha beta gamma!');
     expect(result.afterReset).toBe('Next block');
+    expect(result.detachedWhileOffline).toBe(true);
     expect(result.reattachedToLiveRef).toBe(true);
-    expect(result.afterReconnect).toBe('Next block [pending] + reconnected');
+    expect(result.afterReconnect).toBe('Next block [pending] [offline] + reconnected');
+  });
+
+  test('applies <for immutable> skipping across virtual fixed lists and 2D grids including leased cells, outer state, full refresh, and error retry', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const host = document.querySelector('test-for-immutable-stream') as HTMLElement & {
+        vTheme: string;
+        vrows: Array<{ id: string; meta: { label: string } }>;
+        vcells: Array<{ id: string; meta: { label: string } }>;
+        flushNow(): void;
+        forceFullRefresh(): void;
+      };
+      const root = host.shadowRoot!;
+      const hostAny = host as unknown as {
+        $updateInstance(inst: { scope?: { value?: { id?: string } } }, rk?: boolean, rootKey?: string): void;
+      };
+      const origUpdate = hostAny.$updateInstance.bind(host);
+      const updatedIds: string[] = [];
+      let failId: string | null = null;
+      hostAny.$updateInstance = (inst, rk, rootKey) => {
+        const id = inst.scope?.value?.id;
+        if (id) updatedIds.push(id);
+        if (id && id === failId) {
+          failId = null;
+          throw new Error('injected-virtual-failure');
+        }
+        origUpdate(inst, rk, rootKey);
+      };
+
+      const waitFrame = () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+      await waitFrame();
+
+      // 1. Virtual fixed list: unchanged snapshots skip, replaced snapshot updates.
+      updatedIds.length = 0;
+      host.vrows = [...host.vrows];
+      await Promise.resolve();
+      const fixedUnchanged = [...updatedIds];
+
+      updatedIds.length = 0;
+      host.vrows = [
+        host.vrows[0],
+        { id: 'vr1', meta: { label: 'VRow 1 Updated' } },
+        ...host.vrows.slice(2),
+      ];
+      await Promise.resolve();
+      const fixedReplaced = [...updatedIds];
+      const vr1Text = root.querySelector('.vrow[data-id="vr1"]')?.textContent;
+
+      // 2. Virtual fixed list error retry: failed update must NOT skip when retrying the same snapshot.
+      const failingSnap = { id: 'vr0', meta: { label: 'VRow 0 Retried' } };
+      failId = 'vr0';
+      updatedIds.length = 0;
+      let caught = false;
+      try {
+        host.vrows = [failingSnap, ...host.vrows.slice(1)];
+        host.flushNow();
+      } catch {
+        caught = true;
+      }
+      // Retry with the exact same `failingSnap` object reference: must still run `$updateInstance`!
+      updatedIds.length = 0;
+      host.vrows = [failingSnap, ...host.vrows.slice(1)];
+      host.flushNow();
+      const fixedRetryIds = [...updatedIds];
+      const vr0AfterRetry = root.querySelector('.vrow[data-id="vr0"]')?.textContent;
+
+      // 3. Virtual 2D grid: focus vc0 (creates interaction lease), scroll down so vc0 is off-viewport leased.
+      const gridVp = root.querySelector('.imm-grid-vp') as HTMLElement;
+      (root.querySelector('.vcell[data-id="vc0"]') as HTMLElement).focus({ preventScroll: true });
+      await waitFrame();
+      gridVp.scrollTop = 280;
+      await waitFrame();
+      const gridScrollTop = gridVp.scrollTop;
+      const vc1Unmounted = root.querySelector('.vcell[data-id="vc1"]') === null;
+
+      // Unchanged grid snapshots skip both visible cells and leased vc0.
+      updatedIds.length = 0;
+      host.vcells = [...host.vcells];
+      await Promise.resolve();
+      const gridUnchanged = [...updatedIds];
+
+      // Replace leased vc0 + one visible cell: only those two flush.
+      const visibleCellId = root.querySelector('.vcell:not([data-id="vc0"])')!.getAttribute('data-id')!;
+      const visIdx = Number(visibleCellId.slice(2));
+      updatedIds.length = 0;
+      const nextCells = [...host.vcells];
+      nextCells[0] = { id: 'vc0', meta: { label: 'Leased Updated' } };
+      nextCells[visIdx] = { id: visibleCellId, meta: { label: 'Visible Updated' } };
+      host.vcells = nextCells;
+      await Promise.resolve();
+      const gridReplaced = [...updatedIds];
+      const leasedText = root.querySelector('.vcell[data-id="vc0"]')?.textContent;
+      const visibleText = root.querySelector(`.vcell[data-id="${visibleCellId}"]`)?.textContent;
+
+      // Grid error retry on leased vc0: thrown update must NOT skip on retry with the same snapshot.
+      const failingCellSnap = { id: 'vc0', meta: { label: 'Leased Retried' } };
+      failId = 'vc0';
+      let gridCaught = false;
+      try {
+        host.vcells = [failingCellSnap, ...host.vcells.slice(1)];
+        host.flushNow();
+      } catch {
+        gridCaught = true;
+      }
+      updatedIds.length = 0;
+      host.vcells = [failingCellSnap, ...host.vcells.slice(1)];
+      host.flushNow();
+      const gridRetryIds = [...updatedIds];
+      const leasedAfterRetry = root.querySelector('.vcell[data-id="vc0"]')?.textContent;
+
+      // 4. Outer-state update propagates into both immutable virtual fixed rows and grid cells.
+      host.vTheme = 'dark';
+      await Promise.resolve();
+      const fixedTheme = root.querySelector('.vrow[data-id="vr0"]')?.getAttribute('data-theme');
+      const gridTheme = root.querySelector(`.vcell[data-id="${visibleCellId}"]`)?.getAttribute('data-theme');
+
+      // 5. Explicit full refresh reconciles unchanged immutable virtual rows & cells.
+      updatedIds.length = 0;
+      host.forceFullRefresh();
+      const fullRefreshIds = [...updatedIds];
+
+      return {
+        fixedUnchanged,
+        fixedReplaced,
+        vr1Text,
+        caught,
+        fixedRetryIds,
+        vr0AfterRetry,
+        gridScrollTop,
+        vc1Unmounted,
+        gridUnchanged,
+        gridReplaced,
+        visibleCellId,
+        leasedText,
+        visibleText,
+        gridCaught,
+        gridRetryIds,
+        leasedAfterRetry,
+        fixedTheme,
+        gridTheme,
+        fullRefreshCount: fullRefreshIds.length,
+        fullRefreshHasVr0: fullRefreshIds.includes('vr0'),
+        fullRefreshHasVc0: fullRefreshIds.includes('vc0'),
+      };
+    });
+
+    expect(result.fixedUnchanged).toEqual([]);
+    expect(result.fixedReplaced).toEqual(['vr1']);
+    expect(result.vr1Text).toBe('VRow 1 Updated');
+    expect(result.fixedRetryIds).toEqual(['vr0']);
+    expect(result.vr0AfterRetry).toBe('VRow 0 Retried');
+    expect(result.gridScrollTop).toBeGreaterThanOrEqual(200);
+    expect(result.vc1Unmounted).toBe(true);
+    expect(result.gridUnchanged).toEqual([]);
+    expect(result.gridReplaced.sort()).toEqual(['vc0', result.visibleCellId].sort());
+    expect(result.leasedText).toBe('Leased Updated');
+    expect(result.visibleText).toBe('Visible Updated');
+    expect(result.gridCaught).toBe(true);
+    expect(result.gridRetryIds).toEqual(['vc0']);
+    expect(result.leasedAfterRetry).toBe('Leased Retried');
+    expect(result.fixedTheme).toBe('dark');
+    expect(result.gridTheme).toBe('dark');
+    expect(result.fullRefreshHasVr0).toBe(true);
+    expect(result.fullRefreshHasVc0).toBe(true);
   });
 });

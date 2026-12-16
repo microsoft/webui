@@ -955,12 +955,14 @@ export class LiveTranscript extends WebUIElement {
         // Optional post-commit hook (for example auto-scroll when pinned).
       },
     }));
-    // Adopts an existing trailing SSR Text node in place, or appends one.
-    // Pre-attach chunks buffered before hydration flush automatically here.
-    if (this.outputEl && stream.node?.parentNode !== this.outputEl) {
+    // Keep detached while disconnected so offline chunks stay buffered in `pending`;
+    // on connect/remount, restore saved text without discarding buffered chunks.
+    if (this.isConnected && this.outputEl && stream.node?.parentNode !== this.outputEl) {
+      const pending = stream.pending;
       stream.attach(this.outputEl);
       if (this.transcript && stream.node && !stream.node.data) {
         stream.reset(this.transcript);
+        if (pending) stream.append(pending);
       }
     }
     return stream;

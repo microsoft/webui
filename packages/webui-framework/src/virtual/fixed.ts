@@ -298,9 +298,12 @@ function updateRow(s: VState, r: RenderedRow, g: number, val: unknown, key: Repe
   r.index = g;
   r.key = key;
   const scope = r.instance.scope;
-  const skip = !full && r.instance.meta.fs === 3 && scope?.known && Object.is(scope.value, val);
-  if (scope) { scope.value = val; scope.known = true; }
-  if (!skip) s.h.$updateInstance(r.instance);
+  const skip = !full && r.instance.meta.fs === 3 && scope?.known && !scope.u && Object.is(scope.value, val);
+  if (scope) { scope.value = val; scope.known = true; if (!skip) scope.u = 2; }
+  if (!skip) {
+    s.h.$updateInstance(r.instance);
+    if (scope) scope.u = 0;
+  }
   if (s.am < 0) r.element = firstRowElement(r.instance);
   rowAria(s, r, g);
 }
