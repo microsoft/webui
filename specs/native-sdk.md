@@ -116,9 +116,11 @@ and archive contracts live in release staging.
 ## Dart package consumption
 
 The `package:microsoft_webui` package in `dart/` distributes the Dart 3.14+ FFI
-binding, Native Assets build hook, and source tests, without checked-in native
-libraries or generated protocols. Until `pub.dev` publication is enabled,
-consumers pin the `dart` subdirectory via a Pub `git:` dependency.
+binding, Native Assets build hook, and runnable `example/` sources, without
+checked-in native libraries or generated protocols; tests, fixtures, benchmarks,
+and the `ffigen` binding generator stay monorepo-only via `dart/.pubignore`.
+Until `pub.dev` publication is enabled, consumers pin the `dart` subdirectory
+via a Pub `git:` dependency.
 
 Its `webuiSdkVersion` constant matches the exact compiler and native SDK release
 identity, including `-hotfix.N` suffixes. Stable Pub package versions in
