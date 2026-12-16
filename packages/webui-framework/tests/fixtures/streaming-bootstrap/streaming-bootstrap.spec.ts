@@ -64,7 +64,7 @@ for (const trustedTypes of [false, true]) {
       const gzipBytes = payloads.reduce((sum, body) => sum + gzipSync(body).length, 0);
       console.log(JSON.stringify({ earlyStreaming: { trustedTypes, rawBytes, gzipBytes, scripts } }));
       expect(rawBytes).toBeLessThanOrEqual(32 * 1024);
-      expect(gzipBytes).toBeLessThanOrEqual(11_300);
+      expect(gzipBytes).toBeLessThanOrEqual(11 * 1024);
       await expect(page.locator('script[data-webui-boundary], webui-hydrate')).toHaveCount(0);
 
       await request.post(`/streaming-bootstrap/release?id=${id}`);

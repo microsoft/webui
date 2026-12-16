@@ -168,8 +168,7 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
   }
 
   const resources: Record<string, ComponentStyleResource> = Object.create(null);
-  for (const id in rawResources) {
-    if (!Object.hasOwn(rawResources, id)) continue;
+  for (const id of Object.keys(rawResources)) {
     const resource = rawResources[id];
     let prepared: ComponentStyleResource | undefined;
     if (id && isObject(resource) && resource.kind === strategy) {
@@ -201,8 +200,7 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
   }
 
   const closures: Record<string, string[]> = Object.create(null);
-  for (const root in rawClosures) {
-    if (!Object.hasOwn(rawClosures, root)) continue;
+  for (const root of Object.keys(rawClosures)) {
     const closure = rawClosures[root];
     if (!root || !Array.isArray(closure) || !closure.every(isNonEmptyString)) {
       failStyle('Invalid', 'closure', root);

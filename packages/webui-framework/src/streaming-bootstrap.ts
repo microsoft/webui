@@ -19,11 +19,7 @@ const SKIP_BOOTSTRAP_KEYS = new Set(
   'templates,state,stateRef,stateDelta,componentStyles,declarationId,enclosingSpanInstanceId'.split(','),
 );
 
-const isEmptyObj = (v: unknown): boolean => {
-  if (!isPlainObject(v)) return false;
-  for (const k in v) if (Object.hasOwn(v, k)) return false;
-  return true;
-};
+const isEmptyObj = (v: unknown): boolean => isPlainObject(v) && !Object.keys(v).length;
 
 /** Register template data and merge response-scoped checkpoint metadata. */
 export function applyBoundaryBootstrap(
@@ -66,8 +62,8 @@ export function applyBoundaryBootstrap(
   );
 
   const runtime = window.__webui ??= {};
-  for (const key in bootstrap) {
-    if (!Object.hasOwn(bootstrap, key) || SKIP_BOOTSTRAP_KEYS.has(key)) continue;
+  for (const key of Object.keys(bootstrap)) {
+    if (SKIP_BOOTSTRAP_KEYS.has(key)) continue;
     const val = (bootstrap as Record<string, unknown>)[key];
     const cur = runtime[key];
     if (key === 'inventory' || key === 'styleInventory') {
