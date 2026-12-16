@@ -147,7 +147,7 @@ export class WebUIElement extends TemplateElement {
   }
 
   override $destroy(): void {
-    if (this.$ap !== undefined) this.$ap &= ~AUTHORED_LIVE;
+    if (this.$ap) this.$ap &= ~AUTHORED_LIVE;
     super.$destroy();
   }
 
@@ -211,20 +211,15 @@ export class WebUIElement extends TemplateElement {
       !this.hasAttribute(STREAMED_HOST_ATTR)
     ) {
       this.$primeSSRStateForDeferral();
-      const mode = this.$lm;
-      if (mode !== undefined) observeLazyHydration(this, mode);
+      if (this.$lm) observeLazyHydration(this, this.$lm);
     }
   }
 
   protected override $dds(
     state: Record<string, unknown> | undefined,
   ): void {
-    const mode = this.$lm;
-    if (mode === undefined) {
-      super.$dds(state);
-      return;
-    }
-    observeStreamedLazyHydration(this, state, mode);
+    if (this.$lm) observeStreamedLazyHydration(this, state, this.$lm);
+    else super.$dds(state);
   }
 
   protected override $activateDeferredSSR(
@@ -241,7 +236,7 @@ export class WebUIElement extends TemplateElement {
       (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) &&
       isStreamingHydrationMode() &&
       this.hasAttribute(STREAMED_HOST_ATTR) &&
-      mode !== undefined
+      mode
     ) {
       this.$lm = mode;
       observeStreamedLazyHydration(this, state, mode);
@@ -260,9 +255,9 @@ export class WebUIElement extends TemplateElement {
   }
 
   override disconnectedCallback(): void {
-    if (this.$ap !== undefined) this.$ap &= ~AUTHORED_LIVE;
-    if (this.$lm !== undefined) {
-      disconnectLazyHydration(this);
+    if (!this.isConnected) {
+      if (this.$ap) this.$ap &= ~AUTHORED_LIVE;
+      if (this.$lm) disconnectLazyHydration(this);
     }
     super.disconnectedCallback();
   }

@@ -1089,3 +1089,125 @@ test('guarded callback skips immediately when disconnected during a stylesheet-g
   });
   expect(errors).toEqual([]);
 });
+
+test('synchronous insertBefore moves preserve $whenRendered waits including <for> fallback without moveBefore', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await page.goto('/render-completion/fixture.html');
+  const result = await page.evaluate(async () => {
+    const root = document.querySelector<RenderHost>('test-completion-root')!;
+    root.rows = [
+      { id: 'a', value: '1' },
+      { id: 'b', value: '2' },
+      { id: 'c', value: '3' },
+    ];
+    await root.$whenRendered();
+
+    // 1. Direct synchronous insertBefore reorder on a connected child keeps its waits alive.
+    const rowA = root.shadowRoot!.querySelector<RenderHost>('[data-row="a"]')!;
+    const container = rowA.parentNode!;
+    rowA.value = '10';
+    let plainSettled = false;
+    const plainWait = rowA.$whenRendered().then(() => { plainSettled = true; });
+    const cbWait = rowA.$whenRendered(() => rowA.shadowRoot!.querySelector('.action')!.textContent);
+    container.insertBefore(rowA, null);
+    await plainWait;
+    const directMoveText = await cbWait;
+
+    // 2. <for> keyed reorder with moveBefore disabled falls back to insertBefore while preserving child waits.
+    const proto = Element.prototype as unknown as { moveBefore?: unknown };
+    const savedMoveBefore = Object.getOwnPropertyDescriptor(Element.prototype, 'moveBefore');
+    Object.defineProperty(Element.prototype, 'moveBefore', { value: undefined, configurable: true });
+    let fallbackText: string | null | undefined;
+    let fallbackIds: (string | null)[] = [];
+    try {
+      const rowB = root.shadowRoot!.querySelector<RenderHost>('[data-row="b"]')!;
+      rowB.value = '20';
+      const childWait = rowB.$whenRendered(() => rowB.shadowRoot!.querySelector('.action')!.textContent);
+      root.rows = [
+        { id: 'c', value: '3' },
+        { id: 'b', value: '20' },
+        { id: 'a', value: '10' },
+      ];
+      await root.$whenRendered();
+      fallbackText = await childWait;
+      fallbackIds = Array.from(root.shadowRoot!.querySelectorAll('[data-row]'), el => el.getAttribute('data-row'));
+    } finally {
+      if (savedMoveBefore) Object.defineProperty(Element.prototype, 'moveBefore', savedMoveBefore);
+      else delete proto.moveBefore;
+    }
+
+    // 3. Synchronous reparent out of root abandons root's wait while child's own wait still completes.
+    const escaped = document.createElement('test-completion-child') as RenderHost;
+    root.appendChild(escaped);
+    await root.$whenRendered();
+    escaped.value = '30';
+    let parentSettled = false;
+    void root.$whenRendered().then(() => { parentSettled = true; }, () => { parentSettled = true; });
+    const escapedWait = escaped.$whenRendered(() => escaped.shadowRoot!.querySelector('.action')!.textContent);
+    document.body.insertBefore(escaped, null);
+    const escapedText = await escapedWait;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    escaped.remove();
+
+    return {
+      plainSettled,
+      directMoveText,
+      fallbackText,
+      fallbackIds,
+      parentSettled,
+      escapedText,
+    };
+  });
+
+  expect(result).toEqual({
+    plainSettled: true,
+    directMoveText: '11',
+    fallbackText: '21',
+    fallbackIds: ['c', 'b', 'a'],
+    parentSettled: false,
+    escapedText: '31',
+  });
+  expect(errors).toEqual([]);
+});
+
+test('400 concurrent sibling $whenRendered waits scale in O(depth) without quadratic contains scans', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await page.goto('/render-completion/fixture.html');
+  const result = await page.evaluate(async () => {
+    const root = document.querySelector<RenderHost>('test-completion-root')!;
+    root.rows = Array.from({ length: 400 }, (_, i) => ({ id: String(i), value: '1' }));
+    await root.$whenRendered();
+
+    const rows = Array.from(root.shadowRoot!.querySelectorAll<RenderHost>('[data-row]'));
+    const origContains = Node.prototype.contains;
+    let containsCalls = 0;
+    Node.prototype.contains = function (other: Node | null) {
+      containsCalls++;
+      return origContains.call(this, other);
+    };
+    try {
+      const waits: Promise<string | null | undefined>[] = [];
+      for (let i = 0; i < rows.length; i++) {
+        rows[i].value = String(i + 10);
+        waits.push(rows[i].$whenRendered(() => rows[i].shadowRoot!.querySelector('.action')!.textContent));
+      }
+      const values = await Promise.all(waits);
+      return {
+        count: values.length,
+        first: values[0],
+        last: values[values.length - 1],
+        containsCalls,
+      };
+    } finally {
+      Node.prototype.contains = origContains;
+    }
+  });
+
+  expect(result.count).toBe(400);
+  expect(result.first).toBe('11');
+  expect(result.last).toBe('410');
+  expect(result.containsCalls).toBeLessThan(10_000);
+  expect(errors).toEqual([]);
+});

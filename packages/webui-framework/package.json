@@ -59,6 +59,12 @@
         "default": "./dist/render-completion-entry.js"
       }
     },
+    "./hydration.js": {
+      "import": {
+        "types": "./dist/hydration-completion.d.ts",
+        "default": "./dist/hydration-completion.js"
+      }
+    },
     "./templates.js": {
       "import": {
         "types": "./dist/templates-entry.d.ts",

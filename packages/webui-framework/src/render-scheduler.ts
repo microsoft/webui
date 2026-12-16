@@ -11,11 +11,11 @@ export interface RenderTarget extends Element {
   [RENDER](): void;
 }
 
-interface RenderObserver {
-  queued(element: Element): void;
-  render(element: RenderTarget): void;
-  finished(element: Element): void;
-}
+type RenderObserver = readonly [
+  queued: (element: Element) => void,
+  render: (element: RenderTarget) => void,
+  finished: (element: Element) => void,
+];
 
 export const pendingRenders: Array<RenderTarget | undefined> = [];
 export let batchingRender = false;
@@ -36,7 +36,7 @@ export function enqueueRender(element: RenderTarget): void {
       queueMicrotask(drain);
     }
   }
-  observer?.queued(element);
+  observer?.[0](element);
 }
 
 export function finishRender(element: Element & { [RENDER_PENDING]?: number }): void {
@@ -45,7 +45,7 @@ export function finishRender(element: Element & { [RENDER_PENDING]?: number }): 
     pendingRenders[index - 1] = undefined;
     element[RENDER_PENDING] = 0;
   }
-  observer?.finished(element);
+  observer?.[2](element);
 }
 
 export function flushRender(element: RenderTarget): void {
@@ -59,7 +59,7 @@ export function flushRender(element: RenderTarget): void {
 }
 
 function render(element: RenderTarget): void {
-  if (observer) observer.render(element);
+  if (observer) observer[1](element);
   else element[RENDER]();
 }
 

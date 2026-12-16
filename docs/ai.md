@@ -1149,7 +1149,10 @@ entry, opting into only the capabilities your app uses:
   (or imperatively on the client).
 - **`renderCompletion`** (`@microsoft/webui-framework/render-completion.js`) -
   opt in only when app code calls `$whenRendered()` directly (auto-enabled by
-  `lazy.js` and `virtual/*`).
+  `lazy.js` and `virtual/*`). Pass `renderCompletion: hydrationCompletion` from
+  `@microsoft/webui-framework/hydration.js` (or call standalone `whenHydrated(el)`)
+  when code needs to passively await custom-element upgrade or deferred/pre-mount
+  hydration via `$whenHydrated()` without forcing activation.
 
 `startRuntime()` validates `#webui-data` capabilities immediately at startup and
 throws an actionable error naming the exact missing import if a required style

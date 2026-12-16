@@ -19,13 +19,13 @@ export interface WorkElement extends Element {
 }
 
 export interface RenderObserverLike {
-  readonly delivering: boolean;
-  enter(element: WorkElement, queued?: boolean): unknown;
-  leave(element: WorkElement, previous: unknown): void;
-  fail(element: Element, error: unknown): void;
-  disconnect(element: Element): void;
-  remove(start: Node, end?: Node | null): readonly Node[] | undefined;
-  restoreRemoval(previous: readonly Node[] | undefined): void;
+  readonly g: boolean;
+  n(element: WorkElement, queued?: boolean): unknown;
+  l(element: WorkElement, previous: unknown): void;
+  x(element: Element, error: unknown): void;
+  c(element: Element): void;
+  m(start: Node, end?: Node | null): readonly Node[] | undefined;
+  u(previous: readonly Node[] | undefined): void;
 }
 
 export type RenderCompletionOps = readonly [

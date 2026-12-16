@@ -27,13 +27,13 @@ import {
   whenRendered,
 } from './render-completion.js';
 
-const enterRenderWork = (element: Element) => renderWork?.enter(element);
+const enterRenderWork = (element: Element) => renderWork?.n(element);
 const leaveRenderWork = (element: Element, previous: ReturnType<typeof enterRenderWork>) =>
-  renderWork?.leave(element, previous);
-const failRenderWork = (element: Element, error: unknown) => renderWork?.fail(element, error);
-const disconnectRenderWork = (element: Element) => renderWork?.disconnect(element);
-const expectRenderRemoval = (node: Node, end?: Node) => renderWork?.remove(node, end);
-const finishRenderRemoval = (previous: readonly Node[] | undefined) => renderWork?.restoreRemoval(previous);
+  renderWork?.l(element, previous);
+const failRenderWork = (element: Element, error: unknown) => renderWork?.x(element, error);
+const disconnectRenderWork = (element: Element) => renderWork?.c(element);
+const expectRenderRemoval = (node: Node, end?: Node) => renderWork?.m(node, end);
+const finishRenderRemoval = (previous: readonly Node[] | undefined) => renderWork?.u(previous);
 
 Object.defineProperty(globalThis, 'HTMLElement', {
   value: class {},
@@ -1283,3 +1283,136 @@ test('guarded callback releases roots and closures for garbage collection', asyn
   assert.equal(doneRoot.deref(), undefined);
   assert.equal(doneCaptured.deref(), undefined);
 });
+
+test('400 concurrent sibling waits scale in O(depth) without quadratic contains scans', async () => {
+  let parentReads = 0;
+  let containsCalls = 0;
+  class CountedHost extends Host {
+    override get parentNode(): ParentNode | null {
+      parentReads++;
+      return this.parent;
+    }
+    override contains(other: Node | null): boolean {
+      containsCalls++;
+      return other === this;
+    }
+  }
+
+  // Build a depth-10 ancestor chain above 400 sibling items, each with 2 leaves.
+  let top: CountedHost = new CountedHost();
+  for (let d = 0; d < 9; d++) {
+    const next = new CountedHost();
+    next.parent = top;
+    top = next;
+  }
+  const container = top;
+
+  const items: CountedHost[] = [];
+  const leaves: CountedHost[] = [];
+  const waits: Promise<number | undefined>[] = [];
+
+  for (let i = 0; i < 400; i++) {
+    const item = new CountedHost();
+    item.parent = container;
+    const leafA = new CountedHost();
+    leafA.parent = item;
+    const leafB = new CountedHost();
+    leafB.parent = item;
+    items.push(item);
+    leaves.push(leafA, leafB);
+
+    const prev = enterRenderWork(item);
+    queueRenderWork(item, UPDATE_WORK);
+    queueRenderWork(leafA, UPDATE_WORK);
+    queueRenderWork(leafB, UPDATE_WORK);
+    waits.push(whenRendered(item, undefined, () => i));
+    leaveRenderWork(item, prev);
+  }
+
+  // Enrollment of 400 items + 800 leaves across 400 open sibling waits must avoid
+  // quadratic negative `contains()` scans (at most the W=1 first wait's own leaves)
+  // and keep parent walks O((W + M) * depth) (~15k, never >50k).
+  try {
+    assert.ok(containsCalls <= 10, `expected <=10 contains calls, saw ${containsCalls}`);
+    assert.ok(parentReads < 50_000, `expected O(depth) parent reads, saw ${parentReads}`);
+  } finally {
+    for (const item of items) finish(item);
+    for (const leaf of leaves) finish(leaf);
+  }
+
+  const results = await Promise.all(waits);
+  assert.equal(results.length, 400);
+  assert.equal(results[0], 0);
+  assert.equal(results[399], 399);
+  assert.equal(observingRender, false);
+});
+
+test('overlapping same-root and nested ancestor waits enroll in one walk and settle independently', async () => {
+  const shell = new Host();
+  const section = new Host();
+  const itemA = new Host();
+  const itemB = new Host();
+  section.parent = shell;
+  itemA.parent = section;
+  itemB.parent = section;
+
+  const shellWait = whenRendered(shell, undefined, () => 'shell');
+  const sectionWait1 = whenRendered(section, undefined, () => 'section-1');
+  const sectionWait2 = whenRendered(section, undefined, () => 'section-2');
+  const itemAWait = whenRendered(itemA, undefined, () => 'item-a');
+
+  queueRenderWork(itemA, UPDATE_WORK);
+  queueRenderWork(itemB, UPDATE_WORK);
+
+  finish(itemA);
+  assert.equal(await itemAWait, 'item-a');
+
+  let sectionDone = false;
+  void sectionWait1.then(() => { sectionDone = true; });
+  await Promise.resolve();
+  assert.equal(sectionDone, false);
+
+  finish(itemB);
+  assert.deepEqual(await Promise.all([sectionWait1, sectionWait2, shellWait]), [
+    'section-1',
+    'section-2',
+    'shell',
+  ]);
+  assert.equal(observingRender, false);
+});
+
+test('synchronous connected DOM moves preserve own waits and prune out-of-scope ancestor tasks', async () => {
+  const parentA = new Host();
+  const parentB = new Host();
+  const child = new Host();
+  child.parent = parentA;
+
+  // 1. Synchronous move within the same ancestor scope (e.g. <for> insertBefore fallback):
+  // `[CEReactions]` runs disconnectedCallback after insertion (`child.connected === true`).
+  queueRenderWork(child, UPDATE_WORK);
+  const parentWait1 = whenRendered(parentA, undefined, () => 'parent-ok');
+  const childPlain1 = whenRendered(child);
+  const childCb1 = whenRendered(child, undefined, () => 'child-ok');
+
+  disconnectRenderWork(child); // child.connected is still true inside parentA
+  finish(child);
+  await childPlain1;
+  assert.deepEqual(await Promise.all([parentWait1, childCb1]), ['parent-ok', 'child-ok']);
+
+  // 2. Synchronous reparent out of `parentA` into `parentB` while holding only an open RenderTask:
+  // `parentA`'s wait must abandon immediately, while `child`'s own wait survives!
+  const task = startRenderTask(child);
+  const parentAbandoned = assertAbandoned(whenRendered(parentA));
+  const parentCbSkipped = whenRendered(parentA, undefined, () => 'should-skip');
+  const childSurvived = whenRendered(child, undefined, () => 'survived-reparent');
+
+  child.parent = parentB; // now connected under parentB
+  disconnectRenderWork(child);
+  assert.equal(await parentCbSkipped, undefined);
+
+  finishRenderTask(task);
+  assert.equal(await childSurvived, 'survived-reparent');
+  await parentAbandoned;
+  assert.equal(observingRender, false);
+});
+

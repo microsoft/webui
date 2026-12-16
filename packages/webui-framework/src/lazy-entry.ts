@@ -118,13 +118,13 @@ Object.assign(element, {
   $mount(this: Host, ...args: unknown[]): void {
     const previous = mounting;
     const w = joinHydratedMount(this, lastInstanceNode) ? renderWork : undefined;
-    const previousRender = w?.enter(this);
+    const previousRender = w?.n(this);
     mounting = this;
     try {
       mount.apply(this, args);
     } finally {
       mounting = previous;
-      w?.leave(this, previousRender);
+      w?.l(this, previousRender);
     }
     watch(this);
   },

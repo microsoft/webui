@@ -134,19 +134,20 @@ do not mirror updates in a second pending index. Cleared queue slots release
 completed targets. Explicit resource-gated mount work remains separate from
 the ready queue and does not block its drain. Neither path allocates per-job
 wrapper objects or eager promises. Blocked targets use weak
-references and retain no copied state or strong subtree ownership. Initial
-discovery scales with outstanding work and ancestry depth, not just affected
-bindings. Waiter membership exists only for requested boundaries: jobs share a
-single observer set unless requests overlap; allocate that set only when the
-first job enrolls. The opening set also owns the enrollment checkpoint rather
-than a second per-observation flag. Release membership on settlement,
-and bypass observer-scope bookkeeping when no boundary is requested. Allocate
-observation indexes on demand and weakly cache idle machinery so collection
-does not retain completed observer callbacks or lose pending mounts and tasks.
-Retire active hooks after the current stack has unwound; a callback can request
-a new boundary after an earlier boundary fails. Do not
-equate an empty instance queue or the startup hydration
-event with affected-descendant completion.
+references and retain no copied state or strong subtree ownership. Open
+boundaries are indexed by their root element (`completionsByRoot`), and
+opening enrollment and initial discovery share a turn-scoped ancestor index so
+enrollment and discovery scale as `O(depth)` per pending target rather than
+`O(W * depth)` across open sibling waits. Waiter membership exists only for
+requested boundaries: jobs share a single observer set unless requests overlap;
+allocate that set only when the first job enrolls. Release membership on
+settlement, and bypass observer-scope bookkeeping when no boundary is
+requested. Allocate observation indexes on demand and weakly cache idle
+machinery so collection does not retain completed observer callbacks or lose
+pending mounts and tasks. Retire active hooks after the current stack has
+unwound; a callback can request a new boundary after an earlier boundary fails.
+Do not equate an empty instance queue or the startup hydration event with
+affected-descendant completion.
 
 Untouched dormant descendants do not participate. Seeding a child's property
 from an SSR parent is not pending render work: the server has already rendered
@@ -163,25 +164,29 @@ failure may preserve native-link fallback rendering while releasing the guard
 and rejecting the boundary. This does not impose a resource deadline or wait
 for all CSS on the page.
 
-Structural disposal retires removed descendant jobs. By default, root
-disconnection or explicit root destruction abandons that root's pending
-boundaries without fulfillment or rejection, including on same-stack reconnect.
-Calls made while disconnected return independent pending promises without
-starting observation. Reconnection requires a new boundary; it never revives
-old continuations. Abandonment releases observer membership and callbacks just
-like settlement, without keeping an application continuation alive in
-framework-owned storage. Loss or independent cancellation of captured
-descendant work also abandons the affected boundary rather than creating a
-synthetic error. When a `callback` is passed, completion stays cancellable until
-the delivery microtask enters `callback`: if the root stays connected in the
-same connection, `callback` runs synchronously with its result (or thrown
-error) settling the returned promise; across all cancellation paths (including
-calls made while disconnected, without starting observation, and disconnects or
-same-turn reconnects before delivery), `callback` is skipped and the promise
-resolves `undefined` so callers with `try/finally` cleanup or return values
-settle without sprinkling `isConnected` checks, allocating errors, or
-conflicting with plain overlapping waiters. Same-stack
-descendant moves that restore the scope remain valid.
+Structural disposal retires removed descendant jobs. Genuine disconnection
+(`!element.isConnected`) or explicit root destruction abandons that root's
+pending boundaries without fulfillment or rejection, including on same-stack
+`remove()` + `appendChild()` reconnect. Synchronous connected DOM moves
+(`insertBefore()`, `appendChild()`, `before()`, `after()`, and atomic
+`moveBefore()`) keep the moved element's own pending waits and live bindings
+intact without flushing mid-`[CEReactions]`, while pruning any ancestor waits
+whose rendered scope the moved element left. Calls made while disconnected
+return independent pending promises without starting observation. Reconnection
+requires a new boundary; it never revives old continuations. Abandonment
+releases observer membership and callbacks just like settlement, without
+keeping an application continuation alive in framework-owned storage. Loss or
+independent cancellation of captured descendant work also abandons the affected
+boundary rather than creating a synthetic error. When a `callback` is passed,
+completion stays cancellable until the delivery microtask enters `callback`: if
+the root stays connected in the same connection, `callback` runs synchronously
+with its result (or thrown error) settling the returned promise; across all
+cancellation paths (including calls made while disconnected, without starting
+observation, and genuine disconnects or same-turn remove/reconnect before
+delivery), `callback` is skipped and the promise resolves `undefined` so
+callers with `try/finally` cleanup or return values settle without sprinkling
+`isConnected` checks, allocating errors, or conflicting with plain overlapping
+waiters. Same-stack descendant moves that restore the scope remain valid.
 Destruction clears pending and weak blocked entries.
 Failures reject affected waiters with the original error without changing
 existing callback retry or unprocessed-path recovery behavior. Overlapping
@@ -189,6 +194,29 @@ waiters settle independently and exactly once; a settled boundary is never
 reopened. A genuine failure, including an original `AbortError`, is not
 reclassified as teardown cancellation. DOM is not frozen between settlement
 and an await continuation, and already-settled promises cannot be cancelled.
+
+### Component hydration and upgrade completion
+
+The opt-in `@microsoft/webui-framework/hydration.js` subpath provides
+`hydrationCompletion` (passed as `startRuntime({ renderCompletion: hydrationCompletion })`
+to install both `$whenRendered()` and `$whenHydrated()`) and the standalone
+`whenHydrated(element, callback?)` helper for elements whose custom-element
+class has not upgraded yet. Applications that do not import this subpath ship
+zero bytes of hydration-completion tracking.
+
+Unlike `$whenRendered()`, which observes pending reactive render batches on an
+already-mounted component and rejects while hydration is deferred or unmounted,
+`$whenHydrated()` / `whenHydrated()` passively awaits the element's own
+custom-element upgrade (`customElements.whenDefined`) and initial hydration or
+client mount (covering `w-hydrate="lazy"`, `w-render="lazy"`,
+`w-hydrate="interaction"`, ancestor hydration barriers, `<boundary>` commits,
+stylesheet-gated client mounts, and pre-mount `createElement()` instances).
+It never forces deferred hydration, survives synchronous connected DOM moves,
+uses weak element ownership so never-connected elements remain GC-eligible,
+abandons or skips guarded callbacks on post-mount disconnect/destruction, and
+rejects without hanging on missing template metadata, mount or
+`hydratedCallback` exceptions, abandoned streaming boundaries, or enclosing
+`lazyerror` failures.
 
 There is no flash of content, because the HTML was already on screen at step 2. There is no first render, because the framework never re-renders the DOM that SSR emitted.
 
