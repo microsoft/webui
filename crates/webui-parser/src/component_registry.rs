@@ -156,55 +156,53 @@ pub struct ComponentRegistry {
 }
 
 #[cfg(feature = "fs")]
-const STYLE_SUFFIXES: [(&str, Option<CssStrategy>); 4] = [
-    (".css", None),
-    (".link.css", Some(CssStrategy::Link)),
-    (".style.css", Some(CssStrategy::Style)),
-    (".module.css", Some(CssStrategy::Module)),
-];
+fn parse_style_filename(name: &str) -> Option<(&str, Option<CssStrategy>)> {
+    let base = name.strip_suffix(".css")?;
+    let (stem, strategy) = if let Some(stem) = base.strip_suffix(".link") {
+        (stem, Some(CssStrategy::Link))
+    } else if let Some(stem) = base.strip_suffix(".style") {
+        (stem, Some(CssStrategy::Style))
+    } else if let Some(stem) = base.strip_suffix(".module") {
+        (stem, Some(CssStrategy::Module))
+    } else {
+        (base, None)
+    };
+    (!stem.is_empty()).then_some((stem, strategy))
+}
 
 #[cfg(feature = "fs")]
 fn css_strategy_from_path(path: &Path) -> Option<CssStrategy> {
     let name = path.file_name()?.to_str()?;
-    if name.ends_with(".link.css") {
-        Some(CssStrategy::Link)
-    } else if name.ends_with(".style.css") {
-        Some(CssStrategy::Style)
-    } else if name.ends_with(".module.css") {
-        Some(CssStrategy::Module)
-    } else {
-        None
-    }
+    parse_style_filename(name).and_then(|(_, strategy)| strategy)
 }
 
 #[cfg(feature = "fs")]
-fn component_styles(html_path: &Path) -> Result<Option<(PathBuf, Option<CssStrategy>)>> {
-    let Some(stem) = html_path.file_stem().and_then(|s| s.to_str()) else {
-        return Ok(None);
+type DiscoveredStyleEntry = std::result::Result<(PathBuf, Option<CssStrategy>), (PathBuf, PathBuf)>;
+
+#[cfg(feature = "fs")]
+fn record_discovered_style(
+    styles: &mut HashMap<(PathBuf, String), DiscoveredStyleEntry>,
+    path: &Path,
+) {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return;
     };
-    let Some(parent) = html_path.parent() else {
-        return Ok(None);
+    let Some((stem, strategy)) = parse_style_filename(name) else {
+        return;
     };
-    let mut found: Option<(PathBuf, Option<CssStrategy>)> = None;
-    for (suffix, strategy) in STYLE_SUFFIXES {
-        let mut name = String::with_capacity(stem.len() + suffix.len());
-        name.push_str(stem);
-        name.push_str(suffix);
-        let candidate = parent.join(name);
-        if candidate.try_exists().map_err(|source| ParserError::IO {
-            context: format!(
-                "Failed to inspect component styles: {}",
-                candidate.display()
-            ),
-            source,
-        })? {
-            if let Some((first, _)) = found {
-                return Err(conflicting_stylesheets(stem, &first, &candidate));
+    let parent = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+    let key = (parent, stem.to_string());
+    match styles.entry(key) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(Ok((path.to_path_buf(), strategy)));
+        }
+        std::collections::hash_map::Entry::Occupied(mut slot) => {
+            if let Ok((first, _)) = slot.get() {
+                let first = first.clone();
+                let _ = slot.insert(Err((first, path.to_path_buf())));
             }
-            found = Some((candidate, strategy));
         }
     }
-    Ok(found)
 }
 
 #[cfg(feature = "fs")]
@@ -296,17 +294,28 @@ impl ComponentRegistry {
     /// Register multiple components from directories recursively.
     #[cfg(feature = "fs")]
     pub fn register_from_paths<P: AsRef<Path>>(&mut self, directories: &[P]) -> Result<&mut Self> {
+        let mut html_files: Vec<PathBuf> = Vec::new();
+        let mut styles: HashMap<(PathBuf, String), DiscoveredStyleEntry> = HashMap::new();
         for dir in directories {
+            html_files.clear();
+            styles.clear();
             for entry in WalkDir::new(dir.as_ref())
                 .into_iter()
                 .filter_map(|e| e.ok())
             {
+                let file_type = entry.file_type();
                 let path = entry.path();
-                if !path.is_file() {
+                if !file_type.is_file() && !(file_type.is_symlink() && path.is_file()) {
                     continue;
                 }
-                // Only process HTML files
-                if !path.extension().is_some_and(|ext| ext == "html") {
+                let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                    continue;
+                };
+                if ext == "css" {
+                    record_discovered_style(&mut styles, path);
+                    continue;
+                }
+                if ext != "html" {
                     continue;
                 }
                 let Some(filename) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -316,18 +325,22 @@ impl ComponentRegistry {
                 if !filename.contains('-') && self.source_transform.is_none() {
                     continue;
                 }
-                let styles = component_styles(path)?;
-                let (css_path, css_strategy) = match styles {
-                    Some((css_path, strategy)) => (Some(css_path), strategy),
+                html_files.push(entry.into_path());
+            }
+            for path in &html_files {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let parent = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+                let (css_path, css_strategy) = match styles.get(&(parent, stem.to_string())) {
+                    Some(Ok((css_path, strategy))) => (Some(css_path.as_path()), *strategy),
+                    Some(Err((first, second))) => {
+                        return Err(conflicting_stylesheets(stem, first, second));
+                    }
                     None => (None, None),
                 };
                 // Ignore non-component files the transform does not claim.
-                self.register_component_from_paths_inner(
-                    path,
-                    css_path.as_deref(),
-                    css_strategy,
-                    true,
-                )?;
+                self.register_component_from_paths_inner(path, css_path, css_strategy, true)?;
             }
         }
         Ok(self)

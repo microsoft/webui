@@ -69,11 +69,8 @@ function rawHasStyleWork(
   rootId: string,
   onlyModule: boolean,
 ): boolean {
-  const closure = styles?.closures?.[rootId];
-  return !!closure?.length && (
-    !onlyModule ||
-    closure.some(id => styles!.resources?.[id]?.kind === 'module')
-  );
+  const c = styles?.closures?.[rootId];
+  return !!c?.length && (!onlyModule || c.some(id => styles!.resources?.[id]?.kind === 'module'));
 }
 
 /** Whether one component has registered or pre-startup queued style work. */
@@ -82,21 +79,18 @@ export function hasCatalogStyleWork(
   document: Document = globalThis.document,
   onlyModule = false,
 ): boolean {
-  if (styleCatalogBridge) return styleCatalogBridge[4](rootId, document, onlyModule);
-  const bag = (document?.defaultView ?? globalThis.window)?.__webui;
-  if (rawHasStyleWork(bag?.componentStyles, rootId, onlyModule)) return true;
-  if (pendingCatalogStyles) {
-    for (let i = 0; i < pendingCatalogStyles.length; i++) {
-      const entry = pendingCatalogStyles[i];
-      if (
-        (entry[1] ?? globalThis.document) === document &&
-        rawHasStyleWork(entry[0] as ComponentStyles | undefined, rootId, onlyModule)
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return styleCatalogBridge
+    ? styleCatalogBridge[4](rootId, document, onlyModule)
+    : rawHasStyleWork(
+        (document?.defaultView ?? globalThis.window)?.__webui?.componentStyles,
+        rootId,
+        onlyModule,
+      ) ||
+      !!pendingCatalogStyles?.some(
+        e =>
+          (e[1] ?? globalThis.document) === document &&
+          rawHasStyleWork(e[0] as ComponentStyles | undefined, rootId, onlyModule),
+      );
 }
 
 export function requireComponentStyleRuntime(

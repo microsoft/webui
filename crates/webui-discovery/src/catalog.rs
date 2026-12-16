@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,7 +10,8 @@ use walkdir::{DirEntry, WalkDir};
 
 use crate::npm::{read_required_file, validate_package_asset_path};
 use crate::{
-    sibling_script, sibling_styles, ComponentFile, ComponentFileSource, DiscoveredComponent,
+    conflicting_stylesheets, parse_style_filename, sibling_script, ComponentFile,
+    ComponentFileSource, CssStrategy, DiscoveredComponent,
 };
 
 mod package;
@@ -94,18 +96,104 @@ fn catalog_template_for_asset(path: &Path) -> PathBuf {
     path.with_extension("html")
 }
 
+type CatalogStyleEntry = std::result::Result<(PathBuf, Option<CssStrategy>), (PathBuf, PathBuf)>;
+
+struct ScannedCatalog {
+    templates: Vec<PathBuf>,
+    styles: HashMap<(PathBuf, String), CatalogStyleEntry>,
+}
+
+fn scan_catalog(
+    root: &Path,
+    include: impl Fn(&Path) -> bool,
+    package_root: Option<&Path>,
+) -> Result<ScannedCatalog> {
+    let mut templates = Vec::new();
+    let mut styles: HashMap<(PathBuf, String), CatalogStyleEntry> = HashMap::new();
+    for entry in WalkDir::new(root)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || (entry.file_name() != "node_modules"
+                    && !entry.file_name().to_string_lossy().starts_with('.'))
+        })
+    {
+        let entry = entry.with_context(|| format!("Cannot scan {}", root.display()))?;
+        let path = entry.path();
+        let is_symlink = entry.file_type().is_symlink();
+        if is_symlink {
+            if let Some(pkg_root) = package_root {
+                validate_catalog_link(path, pkg_root, &include)?;
+            }
+            if !path.is_file() {
+                continue;
+            }
+        } else if !entry.file_type().is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if ext == "html" {
+            if template_tag(path).is_some() && include(path) {
+                templates.push(entry.into_path());
+            }
+        } else if ext == "css" {
+            if let Some((stem, strategy)) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(parse_style_filename)
+            {
+                let parent = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+                let key = (parent, stem.to_string());
+                match styles.entry(key) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(Ok((entry.into_path(), strategy)));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        if let Ok((first, _)) = slot.get() {
+                            let first = first.clone();
+                            let _ = slot.insert(Err((first, entry.into_path())));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(ScannedCatalog { templates, styles })
+}
+
+fn lookup_scanned_style<'a>(
+    styles: &'a HashMap<(PathBuf, String), CatalogStyleEntry>,
+    template: &Path,
+) -> Result<Option<(&'a Path, Option<CssStrategy>)>> {
+    let Some(stem) = template.file_stem().and_then(|value| value.to_str()) else {
+        return Ok(None);
+    };
+    let parent = template
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .to_path_buf();
+    match styles.get(&(parent, stem.to_string())) {
+        Some(Ok((path, strategy))) => Ok(Some((path.as_path(), *strategy))),
+        Some(Err((first, second))) => Err(conflicting_stylesheets(stem, first, second)),
+        None => Ok(None),
+    }
+}
+
 fn prepare_components(
     root: &Path,
     include: impl Fn(&Path) -> bool,
     package_root: &Arc<Path>,
     components: &mut Vec<ComponentFileSource>,
 ) -> Result<()> {
+    let scanned = scan_catalog(root, include, Some(package_root))?;
     let mut sibling = PathBuf::new();
-    for template in templates(root, include, Some(package_root)) {
-        let template = template?;
-        let (css, css_strategy) = match sibling_styles(&template, Some(package_root))? {
+    for template in scanned.templates {
+        let (css, css_strategy) = match lookup_scanned_style(&scanned.styles, &template)? {
             Some((css_path, strategy)) => (
-                Some(ComponentFile::new(Arc::clone(package_root), &css_path)?),
+                Some(ComponentFile::new(Arc::clone(package_root), css_path)?),
                 strategy,
             ),
             None => (None, None),
@@ -152,17 +240,17 @@ fn append_components(
     package_root: Option<&Path>,
     components: &mut Vec<DiscoveredComponent>,
 ) -> Result<()> {
+    let scanned = scan_catalog(root, include, package_root)?;
     let mut sibling = PathBuf::new();
-    for template in templates(root, include, package_root) {
-        let template = template?;
+    for template in scanned.templates {
         let tag_name = template
             .file_stem()
             .and_then(|stem| stem.to_str())
             .context("Component template has no valid tag name")?;
         let html_content = read_required_file(&template, "component template")?;
-        let (css_content, css_strategy) = match sibling_styles(&template, package_root)? {
+        let (css_content, css_strategy) = match lookup_scanned_style(&scanned.styles, &template)? {
             Some((css_path, strategy)) => (
-                Some(read_required_file(&css_path, "component styles")?),
+                Some(read_required_file(css_path, "component styles")?),
                 strategy,
             ),
             None => (None, None),

@@ -146,6 +146,7 @@ impl Protocol {
         let css_strategy_mask = css_strategy_mask(&protocol);
         let has_link_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Link);
         let has_style_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Style);
+        let has_module_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Module);
         let component_asset_style_preloads =
             std::mem::take(&mut protocol.component_asset_style_preloads);
         let (shadow_preloads, light_preloads) =
@@ -174,7 +175,11 @@ impl Protocol {
             &style_resource_index
         };
         let (style_resources_requiring_escape, inline_style_source_ineligible) =
-            build_style_escape_and_ineligible_resources(&protocol, effective_style_index);
+            if has_style_strategy || has_module_strategy {
+                build_style_escape_and_ineligible_resources(&protocol, effective_style_index)
+            } else {
+                (HashSet::new(), Box::default())
+            };
         let prepared_shadow_styles = if style_metadata_error.is_none()
             && (has_link_strategy || has_style_strategy)
             && protocol.style_chunks.is_empty()
@@ -1619,12 +1624,6 @@ pub(crate) fn build_style_escape_and_ineligible_resources(
     protocol: &WebUIProtocol,
     style_resource_index: &HashMap<String, u32>,
 ) -> (HashSet<String>, Box<[u8]>) {
-    if !protocol.uses_css_strategy(CssStrategy::Style)
-        && !protocol.uses_css_strategy(CssStrategy::Module)
-    {
-        return (HashSet::new(), Box::default());
-    }
-
     let mut escape = HashSet::new();
     let mut ineligible = Vec::new();
     let mut check = |name: &str, css: &str| {

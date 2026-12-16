@@ -60,6 +60,21 @@ pub(crate) const STYLE_SUFFIXES: [(&str, Option<CssStrategy>); 4] = [
     (".module.css", Some(CssStrategy::Module)),
 ];
 
+/// Parse a stylesheet filename into `(component_stem, css_strategy_override)`.
+pub(crate) fn parse_style_filename(name: &str) -> Option<(&str, Option<CssStrategy>)> {
+    let base = name.strip_suffix(".css")?;
+    let (stem, strategy) = if let Some(stem) = base.strip_suffix(".link") {
+        (stem, Some(CssStrategy::Link))
+    } else if let Some(stem) = base.strip_suffix(".style") {
+        (stem, Some(CssStrategy::Style))
+    } else if let Some(stem) = base.strip_suffix(".module") {
+        (stem, Some(CssStrategy::Module))
+    } else {
+        (base, None)
+    };
+    (!stem.is_empty()).then_some((stem, strategy))
+}
+
 /// Infer a per-component CSS strategy override from a stylesheet filename.
 ///
 /// Returns `Some(strategy)` for `*.link.css`, `*.style.css`, and `*.module.css`,
@@ -67,15 +82,7 @@ pub(crate) const STYLE_SUFFIXES: [(&str, Option<CssStrategy>); 4] = [
 #[must_use]
 pub fn css_strategy_from_path(path: &Path) -> Option<CssStrategy> {
     let name = path.file_name()?.to_str()?;
-    if name.ends_with(".link.css") {
-        Some(CssStrategy::Link)
-    } else if name.ends_with(".style.css") {
-        Some(CssStrategy::Style)
-    } else if name.ends_with(".module.css") {
-        Some(CssStrategy::Module)
-    } else {
-        None
-    }
+    parse_style_filename(name).and_then(|(_, strategy)| strategy)
 }
 
 /// A component discovered from an external source, ready for registration.
@@ -252,7 +259,7 @@ pub(crate) fn sibling_styles_for_stem(
 
 #[cold]
 #[inline(never)]
-fn conflicting_stylesheets(stem: &str, first: &Path, second: &Path) -> anyhow::Error {
+pub(crate) fn conflicting_stylesheets(stem: &str, first: &Path, second: &Path) -> anyhow::Error {
     let first_name = first
         .file_name()
         .and_then(|value| value.to_str())

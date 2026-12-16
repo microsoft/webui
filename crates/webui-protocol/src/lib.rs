@@ -635,6 +635,7 @@ impl WebUiProtocol {
 
     /// Return the effective CSS delivery strategy for `component`, falling
     /// back to the protocol default when no per-component override is set.
+    #[inline]
     #[must_use]
     pub fn component_data_css_strategy(&self, component: &ComponentData) -> CssStrategy {
         component
@@ -645,6 +646,7 @@ impl WebUiProtocol {
 
     /// Return the effective CSS delivery strategy for `tag_name`, falling back
     /// to the protocol default when no per-component override is set.
+    #[inline]
     #[must_use]
     pub fn component_css_strategy(&self, tag_name: &str) -> CssStrategy {
         self.components.get(tag_name).map_or_else(
@@ -655,6 +657,7 @@ impl WebUiProtocol {
 
     /// Return the effective CSS delivery strategy for a bundled `chunk`,
     /// falling back to the protocol default when no override is set.
+    #[inline]
     #[must_use]
     pub fn style_chunk_css_strategy(&self, chunk: &StyleChunk) -> CssStrategy {
         chunk
@@ -690,19 +693,42 @@ impl WebUiProtocol {
                 .any(|c| self.style_chunk_css_strategy(c) != default)
     }
 
+    #[inline]
+    fn component_data_style_resource<'a>(
+        &self,
+        component: &'a ComponentData,
+    ) -> (Option<&'a str>, CssStrategy) {
+        let strategy = self.component_data_css_strategy(component);
+        let resource = match strategy {
+            CssStrategy::Link => component.css_href.as_str(),
+            CssStrategy::Style | CssStrategy::Module => component.css.as_str(),
+        };
+        ((!resource.is_empty()).then_some(resource), strategy)
+    }
+
+    /// Return the stored style resource and effective strategy for a component
+    /// in a single lookup.
+    #[inline]
+    #[must_use]
+    pub fn component_style_resource_with_strategy(
+        &self,
+        tag_name: &str,
+    ) -> Option<(&str, CssStrategy)> {
+        let component = self.components.get(tag_name)?;
+        let (resource, strategy) = self.component_data_style_resource(component);
+        resource.map(|res| (res, strategy))
+    }
+
     /// Return the stored style resource for a component.
     ///
     /// Link components identify a resource by `css_href`; Style and Module
     /// components retain the compiled CSS bytes. An empty field means that the
     /// component has no paired style resource.
+    #[inline]
     #[must_use]
     pub fn component_style_resource(&self, tag_name: &str) -> Option<&str> {
         let component = self.components.get(tag_name)?;
-        let resource = match self.component_data_css_strategy(component) {
-            CssStrategy::Link => component.css_href.as_str(),
-            CssStrategy::Style | CssStrategy::Module => component.css.as_str(),
-        };
-        (!resource.is_empty()).then_some(resource)
+        self.component_data_style_resource(component).0
     }
 
     /// Return a precomputed style closure for `root`.
@@ -760,8 +786,8 @@ impl WebUiProtocol {
 
         let has_style_resources = self
             .components
-            .keys()
-            .any(|tag| self.component_style_resource(tag).is_some());
+            .values()
+            .any(|component| self.component_data_style_resource(component).0.is_some());
         if !has_style_resources {
             self.style_closures = roots
                 .into_iter()
@@ -958,11 +984,15 @@ impl WebUiProtocol {
         let chunk = if closure.style_chunks.is_empty() {
             let tag = closure.component_tags.get(position)?.as_str();
             let fallback = || {
+                let (resource, strategy) = self.components.get(tag).map_or_else(
+                    || (None, self.css_strategy()),
+                    |component| self.component_data_style_resource(component),
+                );
                 Some(StyleClosureUnit {
                     name: tag,
-                    resource: self.component_style_resource(tag),
+                    resource,
                     chunk: None,
-                    strategy: self.component_css_strategy(tag),
+                    strategy,
                 })
             };
             let Some(index) = chunk_index.get(tag).copied() else {
@@ -988,13 +1018,16 @@ impl WebUiProtocol {
             *closure.style_chunks.get(position)?
         };
         let record = self.style_chunks.get(chunk as usize)?;
+        let strategy = self.style_chunk_css_strategy(record);
+        let raw_resource = match strategy {
+            CssStrategy::Link => record.css_href.as_str(),
+            CssStrategy::Style | CssStrategy::Module => record.css.as_str(),
+        };
         Some(StyleClosureUnit {
             name: record.name.as_str(),
-            resource: self
-                .style_chunk_resource(chunk)
-                .map(|(_, resource)| resource),
+            resource: (!raw_resource.is_empty()).then_some(raw_resource),
             chunk: Some(chunk),
-            strategy: self.style_chunk_css_strategy(record),
+            strategy,
         })
     }
 

@@ -939,11 +939,13 @@ fn build_protocol_inner(
             bundle_inputs.push((tag.clone(), css.clone()));
         }
         let effective = override_strategy.unwrap_or(options.css);
-        let entry = protocol.components.entry(tag.clone()).or_default();
-        if effective != options.css {
-            entry.css_strategy = Some(to_proto_css_strategy(effective) as i32);
-        }
+        let override_i32 =
+            (effective != options.css).then(|| to_proto_css_strategy(effective) as i32);
         if effective != CssStrategy::Link {
+            let entry = protocol.components.entry(tag).or_default();
+            if override_i32.is_some() {
+                entry.css_strategy = override_i32;
+            }
             entry.css = css;
         } else {
             let resolved = css_link_options.resolve(&tag, &css);
@@ -954,6 +956,10 @@ fn build_protocol_inner(
                 )));
             }
             // The file name is also the href: a path relative to the asset base.
+            let entry = protocol.components.entry(tag).or_default();
+            if override_i32.is_some() {
+                entry.css_strategy = override_i32;
+            }
             entry.css_href = resolved.filename.clone();
             css_files.push((resolved.filename, css));
         }

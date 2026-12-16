@@ -3930,7 +3930,14 @@ impl WebUIHandler {
         root: &str,
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
-        if !context.prepared_shadow_styles.is_empty() {
+        if !context.prepared_shadow_styles.is_empty()
+            && ((context.streaming.is_none() && context.nonce.is_none())
+                || (context.state_inject.asset_base.is_none()
+                    && route_handler::css_strategy_mask_has(
+                        context.css_strategy_mask,
+                        webui_protocol::CssStrategy::Link,
+                    )))
+        {
             if let Some(active) = context.shadow_style_roots.last_mut() {
                 if let Some(style) = context
                     .prepared_shadow_styles
