@@ -3,7 +3,7 @@
 
 import { mergeInventoryBits, registerTemplateData } from './template-registry.js';
 import { fail } from './fail.js';
-import { styleCatalogBridge } from './element/style-catalog-contract.js';
+import { isPendingInline, styleCatalogBridge } from './element/style-catalog-contract.js';
 import { streamingHooks } from './streaming-hooks.js';
 import type { HydrationRange } from './streaming-dom.js';
 import {
@@ -18,11 +18,7 @@ const SKIP_BOOTSTRAP_KEYS = new Set(
   'templates,state,stateRef,stateDelta,componentStyles,declarationId,enclosingSpanInstanceId'.split(','),
 );
 
-const isEmptyObj = (v: unknown): boolean => {
-  if (!isPlainObject(v)) return false;
-  for (const k in v) if (Object.hasOwn(v, k)) return false;
-  return true;
-};
+const isEmptyObj = (v: unknown): boolean => isPlainObject(v) && !Object.keys(v).length;
 
 /** Register template data and merge response-scoped checkpoint metadata. */
 export function applyBoundaryBootstrap(
@@ -52,9 +48,9 @@ export function applyBoundaryBootstrap(
   }
   if (streamingHooks.y) {
     streamingHooks.y(styles, range);
-  } else if (isPlainObject(styles) && styles.strategy === 'style' && isPlainObject(styles.resources)) {
+  } else if (styles?.strategy === 'style' && styles.resources) {
     for (const id in styles.resources) {
-      if ((styles.resources as Record<string, { css?: unknown }>)[id]?.css === null) {
+      if (isPendingInline(styles.resources[id])) {
         fail(
           typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
             ? "Pass { styles: streamingStyles } from '@microsoft/webui-framework/streaming/styles.js' to startStreaming()."
@@ -76,8 +72,8 @@ export function applyBoundaryBootstrap(
   );
 
   const runtime = window.__webui ??= {};
-  for (const key in bootstrap) {
-    if (!Object.hasOwn(bootstrap, key) || SKIP_BOOTSTRAP_KEYS.has(key)) continue;
+  for (const key of Object.keys(bootstrap)) {
+    if (SKIP_BOOTSTRAP_KEYS.has(key)) continue;
     const val = (bootstrap as Record<string, unknown>)[key];
     const cur = runtime[key];
     if (key === 'inventory' || key === 'styleInventory') {

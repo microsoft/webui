@@ -15,7 +15,7 @@ let lastRangeSequence: number | undefined;
 let lastRangeState: StreamedState;
 
 function cloneState(s: Record<string, unknown>): Record<string, unknown> {
-  for (const k in s) if (Object.hasOwn(s, k) && s[k] && typeof s[k] === 'object') return structuredClone(s);
+  for (const v of Object.values(s)) if (v && typeof v === 'object') return structuredClone(s);
   return { ...s };
 }
 
@@ -33,24 +33,23 @@ export function resolveRangeState(
   payload: RangePayload,
   sequence: number,
 ): StreamedState {
-  const reference = payload.stateRef;
+  const { stateRef: reference, stateDelta: delta, state: incoming } = payload;
   if (reference === undefined) {
-    if (payload.stateDelta !== undefined) {
+    if (delta !== undefined) {
       badState(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'streaming state delta is missing its stateRef' : undefined);
     }
-    const state = payload.state;
-    if (state !== undefined && !isObj(state)) {
+    if (incoming !== undefined && !isObj(incoming)) {
       badState(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'streaming range state must be an object' : undefined);
     }
     lastRangeSequence = sequence;
-    lastRangeState = state && cloneState(state);
-    return state;
+    lastRangeState = incoming && cloneState(incoming);
+    return incoming;
   }
 
   if (!Number.isSafeInteger(reference) || reference < 0 || reference >= sequence) {
     badState(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `invalid streaming state reference ${String(reference)}` : undefined);
   }
-  if (payload.state !== undefined) {
+  if (incoming !== undefined) {
     badState(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'referenced streaming state must not include complete state' : undefined);
   }
   if (reference !== lastRangeSequence) {
@@ -61,7 +60,6 @@ export function resolveRangeState(
     );
   }
 
-  const delta = payload.stateDelta;
   if (delta !== undefined && !isObj(delta)) {
     badState(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'streaming state delta must be an object' : undefined);
   }

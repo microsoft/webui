@@ -42,3 +42,8 @@ export function templateHasRoot(meta: TemplateMeta, root: string): boolean {
 export function templateNeedsStaticHost(meta: TemplateMeta): boolean {
   return !meta.f && !!meta.th;
 }
+
+/** Return true when `tag` needs a dormant host and the page has not excluded it. */
+export function needsStaticHost(meta: TemplateMeta | undefined, tag: string): boolean {
+  return !!meta && templateNeedsStaticHost(meta) && !window.__webui?.templateHostExclusions?.has(tag);
+}

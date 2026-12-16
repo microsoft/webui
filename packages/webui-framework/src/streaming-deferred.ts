@@ -35,6 +35,7 @@ import { applyStateUpdate } from './streaming-state.js';
 import { streamingHooks } from './streaming-hooks.js';
 import { staticHostsInstalled } from './element/style-catalog-contract.js';
 import { templateRuntimeReady } from './template-registry.js';
+import { needsStaticHost } from './template-roots.js';
 
 declare const __WEBUI_DEV__: boolean;
 
@@ -167,22 +168,13 @@ function joinBoundaryUpdates(
 }
 
 function isMissingStaticHostTag(tag: string): boolean {
-  if (streamingHooks.h || staticHostsInstalled) return false;
-  const runtime = (typeof window < 'u' ? window : undefined)?.__webui;
-  return Boolean(
-    runtime?.templates?.[tag]?.th && !runtime.templateHostExclusions?.has(tag),
-  );
+  return !streamingHooks.h && !staticHostsInstalled && needsStaticHost(window.__webui?.templates?.[tag], tag);
 }
 
 /** Fail if any deferred scriptless `th` waiter still lacks a static-host runtime. */
 export function checkPendingStaticHosts(): void {
-  if (streamingHooks.h || staticHostsInstalled) return;
   for (const tag of pendingTagWaiters.keys()) {
-    if (isMissingStaticHostTag(tag)) {
-      const err = outcomeFailure(tag, ELEMENT_MISSING_STATIC_HOSTS);
-      if (err) fail(err);
-      return;
-    }
+    if (isMissingStaticHostTag(tag)) return fail(outcomeFailure(tag, ELEMENT_MISSING_STATIC_HOSTS)!);
   }
 }
 
@@ -215,7 +207,8 @@ function activateMarkedElement(
   } else {
     if (isMissingStaticHostTag(tag)) {
       if (templateRuntimeReady) return ELEMENT_MISSING_STATIC_HOSTS;
-      if (typeof window < 'u') ((window.__webui ??= {}) as { __sh?: () => void }).__sh = checkPendingStaticHosts;
+      // isMissingStaticHostTag() guarantees window.__webui exists.
+      (window.__webui as { __sh?: () => void }).__sh = checkPendingStaticHosts;
     }
     if (pendingUndefinedRoots >= MAX_PENDING_UNDEFINED_ROOTS) return ELEMENT_LIMIT_FAILURE;
     stashPendingRecord(el, state, updates, bypass);
@@ -459,7 +452,6 @@ function abandonDeferredTree(el: Element): void {
 /** Balance and clear every pending undefined-tag waiter exactly once. */
 export function abandonPendingWaiters(): void {
   activationGeneration++;
-  if (typeof window < 'u' && window.__webui) delete (window.__webui as { __sh?: unknown }).__sh;
   streamingHooks.h?.[1]();
   const clear = (el: Element): void => {
     takePending(el);
