@@ -3894,9 +3894,7 @@ fn parse_for_block<'a>(
         let plan = CompiledVirtualPlan::from_parsed(0, &attrs, &analysis, range_handler);
         (Some(analysis.key_path), Some(plan))
     } else if let Some(fk) = for_key {
-        if first_child_repeat_key(component, item_var, body.html())?.is_some() {
-            return Err(duplicate_repeat_key(component).into());
-        }
+        reject_duplicate_for_and_child_key(component, item_var, body.html())?;
         body.repeat_keys.clear();
         body.sticky_offsets.clear();
         (Some(fk), None)
@@ -3998,6 +3996,17 @@ fn first_child_repeat_key(
             attr_range: (offset + attr.raw_range.start)..(offset + attr.raw_range.end),
         }));
     }
+}
+
+pub(crate) fn reject_duplicate_for_and_child_key(
+    component: &str,
+    item_var: &str,
+    body: &str,
+) -> Result<()> {
+    if first_child_repeat_key(component, item_var, body)?.is_some() {
+        return Err(duplicate_repeat_key(component).into());
+    }
+    Ok(())
 }
 
 #[cold]
@@ -5936,7 +5945,6 @@ mod tests {
     fn test_metadata_rejects_key_on_repeat_child_directive() {
         let templates = [
             r#"<for each="item in items"><if key="{{item.id}}" condition="item.visible"><span>{{item.name}}</span></if></for>"#,
-            r#"<for each="item in items"><for key="{{item.id}}" each="child in item.children"><span>{{child}}</span></for></for>"#,
             r#"<for each="item in items"><outlet key="{{item.id}}" /></for>"#,
         ];
 
@@ -5947,7 +5955,27 @@ mod tests {
                 panic!("expected template diagnostic");
             };
             assert_eq!(diag.error_code(), Some(codes::INVALID_FOR_KEY));
+            assert!(
+                diag.to_string().contains("invalid repeat key placement"),
+                "expected placement error, got: {diag}"
+            );
         }
+    }
+
+    #[test]
+    fn test_metadata_rejects_nested_for_key_rooted_at_outer_item() {
+        let template = r#"<for each="item in items"><for key="{{item.id}}" each="child in item.children"><span>{{child}}</span></for></for>"#;
+        let err = super::generate_compiled_template("my-comp", template)
+            .expect_err("nested <for key> rooted at outer item must fail compilation");
+        let crate::ParserError::Template(diag) = err else {
+            panic!("expected template diagnostic");
+        };
+        assert_eq!(diag.error_code(), Some(codes::INVALID_FOR_KEY));
+        let rendered = diag.to_string();
+        assert!(
+            rendered.contains("child"),
+            "expected key-root diagnostic naming inner loop variable `child`, got: {rendered}"
+        );
     }
 
     #[test]

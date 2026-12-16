@@ -4768,6 +4768,14 @@ impl HtmlParser {
                 is_aria_grid,
             )))
         } else {
+            if for_key.is_some() {
+                plugin::webui::reject_duplicate_for_and_child_key(
+                    &self.current_fragment_id,
+                    item,
+                    &element.source()[element.inner()],
+                )
+                .map_err(|error| locate_for_error(error, element))?;
+            }
             None
         };
         let fragment_id = if let Some(id) = named_id {
@@ -10442,6 +10450,34 @@ mod tests {
             parse_and_get_fragments(r#"<for each="item in items"><p>hello</p><p>world</p></for>"#);
         assert_fragments!(fragments, [for_loop("item", "items", "for-1"),]);
         assert_stream!(records, "for-1", [raw("<p>hello</p><p>world</p>"),]);
+    }
+
+    #[test]
+    fn test_for_plain_ssr_rejects_duplicate_for_and_child_key() {
+        let mut parser = HtmlParser::new();
+        let err = parser
+            .parse(
+                "index.html",
+                r#"<for each="item in items" key="{{item.id}}"><li key="{{item.id}}">{{item.name}}</li></for>"#,
+            )
+            .expect_err("duplicate key on <for> and first child must fail in plain-SSR mode");
+        let ParserError::Template(diag) = err else {
+            panic!("expected template diagnostic, got {err:?}");
+        };
+        assert_eq!(diag.error_code(), Some(diagnostic::codes::INVALID_FOR_KEY));
+        assert!(
+            diag.to_string().contains("duplicate repeat key"),
+            "expected duplicate repeat key diagnostic, got: {diag}"
+        );
+
+        // Nested <for key="{{child.id}}"> inside outer <for key="{{item.id}}"> remains valid in plain-SSR mode.
+        let mut ok_parser = HtmlParser::new();
+        ok_parser
+            .parse(
+                "index.html",
+                r#"<for each="item in items" key="{{item.id}}"><for each="child in item.children" key="{{child.id}}"><span>{{child.name}}</span></for></for>"#,
+            )
+            .expect("distinct direct keys on nested <for> elements should parse cleanly");
     }
 
     // ── Feature 3: Handlebars at beginning/end of text ──────────────────
