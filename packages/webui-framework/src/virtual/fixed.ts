@@ -1278,19 +1278,27 @@ function installVirtualRuntime(): void {
     const plans = metaStack[metaStack.length - 1]?.vp;
     if (!plans?.length) { origHydrateRepeats.call(this, instance, repeats, context); return; }
 
-    const ctx = context as {
-      root: Node;
-      index: { elements: readonly (Node | undefined)[]; repeats: { start: Comment; items: Comment[]; end: Comment | null }[] };
-      stale: Node[];
-    };
-    const markers = ctx.index.repeats.length === repeats.length ? ctx.index.repeats : null;
+    const [ctxRoot, ctxIndex, ctxStart, ctxEnd, ctxStale] = context as readonly [
+      Node,
+      { elements: readonly (Node | undefined)[]; repeats: { start: Comment; items: Comment[]; end: Comment | null }[] },
+      Node | undefined,
+      Node | null,
+      Node[],
+    ];
+    const markers = ctxIndex.repeats.length === repeats.length ? ctxIndex.repeats : null;
     const paths = (instance.fragment ?? this.$meta)?.p;
 
     for (let i = 0; i < repeats.length; i++) {
       const plan = plans.find((p) => p.r === i);
       if (!plan) {
         const tmp: TemplateInstance = { ...instance, repeats: [] };
-        origHydrateRepeats.call(this, tmp, [repeats[i]], { ...ctx, index: { ...ctx.index, repeats: markers ? [markers[i]] : [] } });
+        origHydrateRepeats.call(this, tmp, [repeats[i]], [
+          ctxRoot,
+          { ...ctxIndex, repeats: markers ? [markers[i]] : [] },
+          ctxStart,
+          ctxEnd,
+          ctxStale,
+        ]);
         instance.repeats[i] = tmp.repeats[0];
         continue;
       }
@@ -1299,7 +1307,7 @@ function installVirtualRuntime(): void {
       const marker = markers?.[i] ?? null;
       const bm = this.$block(blockIndex, instance.fragment);
       const anchor = marker?.start ?? this.ownerDocument.createComment('');
-      const el = (anchor.parentNode ?? ctx.root) as HTMLElement;
+      const el = (anchor.parentNode ?? ctxRoot) as HTMLElement;
       const binding: RepeatBinding = {
         collection, itemVar, blockIndex, container: el, start: anchor,
         scope: instance.scope, owner: instance, instances: [], synced: true,
@@ -1310,7 +1318,7 @@ function installVirtualRuntime(): void {
       instance.repeats[i] = binding;
 
       if (bm && el.nodeType === 1) {
-        adoptSSR(createState(this, binding, plan, el, resolveAnc(plan, ctx.index.elements)), bm, marker, consumeRepeatSeed(anchor, marker?.end ?? null), ctx.stale);
+        adoptSSR(createState(this, binding, plan, el, resolveAnc(plan, ctxIndex.elements)), bm, marker, consumeRepeatSeed(anchor, marker?.end ?? null), ctxStale);
       }
     }
   };

@@ -53,15 +53,12 @@ export function seedHydratedRepeatKeys(
  * recording whether its bindings must flush (`u = 1` scoped, `u = 2` full) or
  * can skip (`u = 0`).
  *
- * On collection-only updates (`!full`), rows with `meta.fs` skip when identity
- * and scope state are unchanged and the item is a primitive (`fs === 1 | 2`) or
- * an `Object.freeze()` object on a compiler-proven shallow body (`fs === 1`).
- * Frozen rows are treated as immutable value snapshots whose bound properties
- * hold stable immutable values (primitives or frozen objects/arrays — not
- * stateful getters or mutable nested objects/arrays mutated in place); replace
- * the frozen row object or trigger an explicit full refresh when values change.
- * Non-frozen objects, legacy v8 blocks lacking `dp[itemVar]`, unknown-to-known
- * transitions, rows with native live-property item bindings (absent `fs`), and
+ * On collection-only updates (`!full`), rows with `meta.fs === 3` skip when
+ * `Object.is(scope.value, item)` holds and scope state is unchanged (replace
+ * the item object to update a row, matching `@observable`). Legacy v8 blocks
+ * lacking `dp[itemVar]` or carrying pre-verification `fs: 1 | 2`,
+ * unknown-to-known transitions, partial-scope transitions, rows with native
+ * live-property item bindings (absent `fs`), explicit full refreshes, and
  * retries after a failed update always reconcile.
  */
 // Classify `meta.dp[itemVar]` once per repeat sync:
@@ -84,17 +81,15 @@ function rebindRow(
   if (!scope) return;
   const partial = rep.partial || undefined;
   const meta = instance.meta;
-  const fs = meta.fs;
   const kind = meta === m0 ? k0 : dpKind(meta, rep.itemVar);
   const mode: 1 | 2 = full || !scope.known || !kind ? 2 : 1;
   if (
     mode > 1
     || (kind !== 2 && (
       scope.u
-      || !fs
+      || meta.fs !== 3
       || !scope.partial !== !partial
       || !Object.is(scope.value, item)
-      || (item && (typeof item === 'object' || typeof item === 'function') && (fs !== 1 || !Object.isFrozen(item)))
     ))
   ) {
     if (mode > (scope.u ?? 0)) scope.u = mode;
@@ -127,7 +122,6 @@ function lastNonEmpty(
       return inst;
     }
   }
-  return undefined;
 }
 
 /** Return the root-container repeat owning `start`, descending only through active root conditionals. */
@@ -144,7 +138,6 @@ export function findRootRepeat(root: TemplateInstance, start: Node): RepeatBindi
     }
     cur = stack?.pop();
   }
-  return undefined;
 }
 
 /** Return the last live DOM node owned by `instance` in its container, or `null` if empty. */
@@ -190,21 +183,21 @@ export function containsAcrossShadow(ancestor: Node, descendant: Node | null): b
 
 /** Progressive `ParentNode.prototype.moveBefore()` with focus-preserving `insertBefore` fallback. */
 export function moveNodeBefore(container: ParentNode & Node, node: Node, ref: Node | null): void {
-  if (node.parentNode === container && node.nextSibling === ref) return;
+  if (node === ref || (node.parentNode === container && node.nextSibling === ref)) return;
   const connected = node.isConnected;
-  const mb = (container as ParentNode & { moveBefore?: (n: Node, r: Node | null) => void }).moveBefore;
-  if (connected && typeof mb === 'function' && container.isConnected) {
+  const mb = connected && container.isConnected && (container as ParentNode & { moveBefore?: (n: Node, r: Node | null) => void }).moveBefore;
+  if (typeof mb === 'function') {
     try {
       mb.call(container, node, ref);
       return;
     } catch { /* fall through to insertBefore */ }
   }
   const doc = connected && node.nodeType === 1 ? node.ownerDocument : null;
-  let active = doc ? deepActiveElement(doc) : null;
-  if (active && !containsAcrossShadow(node, active)) active = null;
+  const active = doc ? deepActiveElement(doc) : null;
+  const keep = active && containsAcrossShadow(node, active) ? active : null;
   container.insertBefore(node, ref);
-  if (active?.isConnected && deepActiveElement(doc) !== active) {
-    (active as HTMLElement).focus?.({ preventScroll: true });
+  if (keep?.isConnected && deepActiveElement(doc) !== keep) {
+    (keep as HTMLElement).focus?.({ preventScroll: true });
   }
 }
 
@@ -217,14 +210,40 @@ export function moveInstanceBefore(
   const nodes = instance.nodes;
   if (!nodes.length) return null;
   const first = nodes[0];
+  const p = first.parentNode;
+  if (p && p !== container && p.nodeType === 11 && !(p as ShadowRoot).host) {
+    const last = p.lastChild;
+    container.insertBefore(p, ref);
+    return last;
+  }
   const last = lastInstanceNode(instance)!;
-  if (first === ref || (first.parentNode === container && last.nextSibling === ref)) return last;
+  if (first === ref || (p === container && last.nextSibling === ref)) return last;
   for (let node: Node | null = first; node;) {
     const next: Node | null = node === last ? null : node.nextSibling;
     moveNodeBefore(container, node, ref);
     node = next;
   }
   return last;
+}
+
+function insertNewRange(
+  host: RepeatHost,
+  ref: Node | null,
+  container: ParentNode & Node,
+  instances: readonly TemplateInstance[],
+  start: number,
+  end: number,
+): Node | null {
+  const frag = end - start > 1 ? container.ownerDocument?.createDocumentFragment() : undefined;
+  let lead: TemplateInstance | undefined;
+  for (let i = start; i < end; i++) {
+    const inst = instances[i];
+    lead ??= inst.nodes.length ? inst : undefined;
+    if (frag) moveInstanceBefore(null, frag, inst);
+    else host.$insertInstanceBefore(ref, container, inst);
+  }
+  if (frag && lead) host.$insertInstanceBefore(ref, container, lead);
+  return lead?.nodes[0] ?? ref;
 }
 
 function syncPositional(
@@ -260,10 +279,7 @@ function syncPositional(
 
   if (nextCount > reuseCount) {
     const tail = lastRepeatNode(rep, reuseCount);
-    const ref = tail ? tail.nextSibling : container.firstChild;
-    for (let i = reuseCount; i < nextCount; i++) {
-      host.$insertInstanceBefore(ref, container, instances[i]);
-    }
+    insertNewRange(host, tail ? tail.nextSibling : container.firstChild, container, instances, reuseCount, nextCount);
   }
   for (let i = 0; i < reuseCount; i++) {
     flushRow(host, instances[i], rep);
@@ -302,8 +318,7 @@ function collectRepeatKeys(items: readonly unknown[], state: RepeatKeyState): 0 
 function commitKeyIdentity(state: RepeatKeyState): void {
   const oldKeys = state.keys;
   state.keys = state.nextKeys;
-  state.nextKeys = oldKeys;
-  oldKeys.length = 0;
+  (state.nextKeys = oldKeys).length = 0;
 }
 
 /** Release retained keys and scratch indexes when a repeat loses its identity. */
@@ -339,11 +354,7 @@ function computeLis(sources: Int32Array, len: number): number[] {
     tails[lo] = i;
   }
   let k = tails.length;
-  let idx = k > 0 ? tails[k - 1] : -1;
-  while (k > 0) {
-    tails[--k] = idx;
-    idx = prev[idx];
-  }
+  for (let idx = tails[k - 1]; k > 0; idx = prev[idx]) tails[--k] = idx;
   return tails;
 }
 
@@ -394,12 +405,7 @@ function reconcileByKey(
     }
   } else {
     // Capture the anchor immediately after the middle range before any removals or moves.
-    for (let i = oldEnd; i < oldLen; i++) {
-      if (instances[i].nodes.length) {
-        ref = instances[i].nodes[0];
-        break;
-      }
-    }
+    for (let i = oldEnd; i < oldLen && !(ref = instances[i].nodes[0] ?? null); i++);
     if (!ref) {
       const tail = lastRepeatNode(rep);
       ref = tail ? tail.nextSibling : container.firstChild;
@@ -448,13 +454,11 @@ function reconcileByKey(
     instances.copyWithin(start + midCount, oldEnd, oldLen);
   }
   for (let i = 0; i < midCount; i++) instances[start + i] = midInstances![i];
-  instances.length = nextCount;
-  if (start + midCount !== newEnd) {
-    nextKeys.copyWithin(start + midCount, newEnd, newLen);
-  }
-  nextKeys.length = nextCount;
+  if (start + midCount !== newEnd) nextKeys.copyWithin(start + midCount, newEnd, newLen);
+  instances.length = nextKeys.length = nextCount;
 
-  // Place newly created and non-LIS moved middle instances backward before `ref`.
+  // Place newly created and non-LIS moved middle instances backward before `ref`,
+  // coalescing contiguous newly created runs into a single forward batch insertion.
   if (midCount) {
     const lis = moved ? computeLis(sources!, midCount) : undefined;
     let lisIdx = lis ? lis.length - 1 : -1;
@@ -462,7 +466,13 @@ function reconcileByKey(
       const instance = instances[start + i];
       if (lisIdx >= 0 && i === lis![lisIdx]) {
         lisIdx--;
-      } else if (moved || !sources![i]) {
+      } else if (!sources![i]) {
+        let runStart = i;
+        while (runStart > 0 && !sources![runStart - 1]) runStart--;
+        ref = insertNewRange(host, ref, container, instances, start + runStart, start + i + 1);
+        i = runStart;
+        continue;
+      } else if (moved) {
         host.$insertInstanceBefore(ref, container, instance);
       }
       if (instance.nodes.length) ref = instance.nodes[0];

@@ -165,6 +165,7 @@ Prefer a built-in HTML element or modern CSS feature over a hand-built one.
 | Text that never changes on the client | server state JSON | `@observable` |
 | Focus / scroll / measure | `w-ref="{el}"` + a `.ts` file | `querySelector` |
 | Custom form control (FACE) | `WebUIFormElement` from `@microsoft/webui-framework/form.js` | Manual `attachInternals()` + hand-rolled disabled/validity plumbing |
+| High-frequency token streaming | `createStreamText()` from `@microsoft/webui-framework/stream-text.js` + `w-ref` | Reassigning a growing `@observable` string on every token |
 
 ## Mental model
 
@@ -387,8 +388,8 @@ setup, module mapping, prefetch behavior, and error handling.
   <div>{{item.name}} - {{item.price}}</div>
 </for>
 
-<for each="item in reorderableItems">
-  <todo-row key="{{item.id}}" title="{{item.title}}"></todo-row>
+<for each="item in reorderableItems" key="{{item.id}}">
+  <todo-row title="{{item.title}}"></todo-row>
 </for>
 ```
 
@@ -418,9 +419,23 @@ setup, module mapping, prefetch behavior, and error handling.
   validation and keys.
 - Repeats reconcile by array position by default; item attributes never act as
   keys, and `data-key` is an ordinary application attribute.
-- Add compiler-only `key="{{item.id}}"` to the first concrete child to preserve
-  identity across reorder. Leading `<if>` wrappers are transparent; `key`
-  directly on `<if>`, `<for>`, or `<outlet>` is invalid.
+- Add compiler-only `key="{{item.id}}"` directly on `<for>` (recommended,
+  especially for multi-element bodies and `<if>` branches) or on the first
+  concrete child element to preserve identity across reorder. Leading `<if>`
+  wrappers are transparent; putting `key` on `<if>`, `<outlet>`, a self-closing
+  `<for id="..." />` reference, or both `<for>` and a child element fails with
+  `invalid-for-key`.
+- **Immutable row updates (default `Object.is` skipping):** `<for>` skips
+  reconciling reused rows whose item reference satisfies
+  `Object.is(prevItem, nextItem)` (for primitives and objects alike, including
+  nested paths, `:prop` bindings, and nested `<for>` loops; rows binding native
+  live form-control properties like `:value` or `:checked` to the item always
+  reconcile). Always replace the changed item object when updating a row
+  (`this.items = this.items.map(i => i.id === id ? { ...i, done: true } : i)`)
+  and keep unchanged item references intact when appending or editing so
+  untouched rows skip in O(1). Never mutate an item in place and shallow-copy
+  the array (`item.done = true; this.items = [...this.items]`) — unchanged
+  references will be skipped.
 - `key="{{item}}"` supports arrays of unique string or finite-number primitives.
   Key paths must be rooted at the loop variable or the build fails with
   `invalid-for-key`. Duplicate or invalid runtime keys warn once and fall back
@@ -1719,6 +1734,44 @@ const value = this.shadowRoot.querySelector('.count').textContent;
 Use `@observable` for state TypeScript changes, template bindings for output,
 and `w-ref` only for imperative APIs.
 
+### Mutating `<for>` items in place (Dos and Don'ts)
+
+Both `@observable` and `<for>` compare references with `Object.is`. When an
+array updates, `<for>` skips any reused row whose item reference is unchanged.
+
+```typescript
+// DON'T: mutates an item in place — Object.is(oldItem, newItem) is true, so the row skips!
+const item = this.items.find(i => i.id === id);
+if (item) {
+  item.done = !item.done;
+  this.items = [...this.items];
+}
+
+// DON'T: mutates a nested object in place — same outer item reference, so the row skips!
+item.author.name = 'New Name';
+this.items = [...this.items];
+
+// DON'T: clones every item unconditionally — defeats O(1) row skipping on unchanged rows!
+this.items = this.items.map(i => ({ ...i }));
+
+// DO: replace only the changed item (and any edited nested object along its path)
+this.items = this.items.map(i =>
+  i.id === id ? { ...i, done: !i.done } : i,
+);
+
+// DO: replace the item when updating a nested field
+this.items = this.items.map(i =>
+  i.id === id ? { ...i, author: { ...i.author, name: 'New Name' } } : i,
+);
+
+// DO: append/prepend while keeping existing item references unchanged (O(1) skip for existing rows)
+this.items = [...this.items, newItem];
+```
+
+Outer `@observable` changes (for example `this.activeId = id` or
+`this.theme = 'dark'`) still update every row that reads them automatically —
+you do **not** need to clone list items when only outer state changes.
+
 ### Hand-built platform primitives
 
 ```html
@@ -1763,6 +1816,9 @@ Before emitting WebUI code, confirm:
       fetch, or public API - not by default.
 - [ ] Every `@observable` / `@attr` is read or written by TypeScript, or is
       public API. Otherwise it moved to the state JSON.
+- [ ] List updates replace changed item objects (`items.map(i => i.id === id ? { ...i, done: true } : i)`)
+      instead of mutating items in place before `[...items]`, and reuse
+      unchanged item references when appending or editing.
 - [ ] No observable mirrors an expression the template can evaluate.
 - [ ] Every `{{binding}}`, `<if>`, and `<for>` path exists in the state JSON.
 - [ ] Every `w-ref` uses braces.

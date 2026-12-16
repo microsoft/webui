@@ -1,0 +1,15 @@
+{
+  "turns": [
+    { "id": "t1", "author": { "name": "Alice" }, "content": "Hello" },
+    { "id": "t2", "author": { "name": "Bob" }, "content": "World" }
+  ],
+  "activeId": "t1",
+  "pairs": [
+    { "id": "5", "term": "Term 5", "def": "Def 5" },
+    { "id": "6", "term": "Term 6", "def": "Def 6" }
+  ],
+  "liveRows": [
+    { "text": "Initial" }
+  ],
+  "initialStreamText": "SSR Prefix: "
+}

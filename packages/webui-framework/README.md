@@ -137,6 +137,12 @@ For `<if lazy>` regions, import the generated `lazy.webui.js` before
 `startRuntime()`. Use `$prefetch(path?)` to warm a region before activation.
 See [Lazy UI](https://microsoft.github.io/webui/learn/lazy).
 
+For high-frequency token or log streaming, import `createStreamText()` from
+`@microsoft/webui-framework/stream-text.js` (0 B when unused) to coalesce
+incoming deltas into one `Text.appendData()` write per animation frame while
+preserving active user text selection. See
+[Streaming Text](https://microsoft.github.io/webui/learn/interactivity#streaming-text-stream-textjs).
+
 ## Application guides
 
 - [Template directives](https://microsoft.github.io/webui/learn/directives/):

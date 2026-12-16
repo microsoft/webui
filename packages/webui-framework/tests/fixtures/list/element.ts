@@ -56,11 +56,11 @@ export class TestList extends WebUIElement {
   }
 
   toggleItem(e: CustomEvent<{ id: string }>): void {
-    const item = this.items.find(i => i.id === e.detail.id);
-    if (item) {
-      item.state = item.state === 'done' ? 'pending' : 'done';
-      this.items = [...this.items];
-    }
+    this.items = this.items.map(item =>
+      item.id === e.detail.id
+        ? { ...item, state: item.state === 'done' ? 'pending' : 'done' }
+        : item,
+    );
   }
 
   reverseItems(): void {

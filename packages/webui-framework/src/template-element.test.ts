@@ -3137,8 +3137,8 @@ describe('TemplateElement — nested root structural block placement and movemen
     let labelReads = 0;
 
     type Row = { id: string; label: string };
-    // Read-counting spy returning a constant value (frozen rows must expose
-    // stable bound properties under the fs:1 contract).
+    // Read-counting spy returning a constant value (rows must expose
+    // stable bound properties under the fs:3 contract).
     const mkRow = (id: string, label: string): Row => {
       const obj = { id };
       Object.defineProperty(obj, 'label', {
@@ -3158,7 +3158,7 @@ describe('TemplateElement — nested root structural block placement and movemen
         [[1, 0], [1]], // row.label
         [[2, 0], [2]], // theme
       ],
-      fs: 1,
+      fs: 3,
       dp: { row: [0], theme: [1] },
     };
     const meta: TemplateMeta = {
@@ -3278,7 +3278,7 @@ describe('TemplateElement — nested root structural block placement and movemen
         [[1, 0], [1]], // row.name
         [[2, 0], [2]], // state.theme
       ],
-      fs: 1,
+      fs: 3,
       dp: { row: [0], state: [1] },
     };
     const meta: TemplateMeta = {
@@ -3350,7 +3350,7 @@ describe('TemplateElement — nested root structural block placement and movemen
         h: '<li></li>',
         l: [3, 1],
         tx: [[[1, 0], [1]]],
-        fs: 1,
+        fs: 3,
       };
       const meta: TemplateMeta = {
         v: 8,
@@ -3418,7 +3418,7 @@ describe('TemplateElement — nested root structural block placement and movemen
     const rowBlock: TemplateBlockMeta = {
       h: '<li><span></span><em></em></li>',
       tx: [[[1, 0], [1]], [[2, 0], [2]]],
-      fs: 1,
+      fs: 3,
       dp: { row: [0], theme: [1] },
     };
     const meta: TemplateMeta = {
