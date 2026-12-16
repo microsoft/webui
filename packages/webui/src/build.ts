@@ -215,9 +215,9 @@ export interface LazyPackFile {
   content: string;
   /** Asset-base-relative _webui/packs/<fileName> path. */
   path: string;
-  /** Region identity, <owner>::lazy:@<n>. */
+  /** Region identity (`<owner>::lazy:@<n>`), or the `_webui/packs/shared.<hash>.json` path for shared chunks (`owner === "_shared"`). */
   region: string;
-  /** Owning component. */
+  /** Owning component tag, or `"_shared"` for deduplicated shared component chunks (filter `pack.owner !== "_shared"` when indexing regions). */
   owner: string;
   /** Prefetch trigger. */
   trigger: "intent" | "idle" | "eager" | "demand";

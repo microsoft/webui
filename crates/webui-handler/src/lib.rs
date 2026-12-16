@@ -5527,8 +5527,11 @@ impl WebUIHandler {
         })
         .flatten();
         let component_asset_style_manifest = protocol.component_asset_style_manifest()?;
-        // Reject an invalid `$webui.assetBase` before writing any byte.
+        // Reject an invalid `$webui.assetBase` or raw-hex inventory before writing any byte.
         let state_inject = StateInject::resolve(state)?;
+        let _ = route_handler::resolve_client_inventory(&document.build_id, options.inventory)?;
+        let _ =
+            route_handler::resolve_client_inventory(&document.build_id, options.style_inventory)?;
         let plugin = self.plugin_factory.map(|f| f());
         let plugin_hooks = plugin.as_ref().map_or(0, |p| p.active_hooks());
         let mut context = WebUIProcessContext {

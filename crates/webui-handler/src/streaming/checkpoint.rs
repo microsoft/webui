@@ -322,6 +322,20 @@ impl WebUIHandler {
         if context.protocol.build_id.is_empty() {
             streaming_state(context)?.style_inventory_hex.clear();
         } else {
+            let known_style = if first_checkpoint {
+                context
+                    .client_style_inventory
+                    .map(|raw| {
+                        crate::route_handler::resolve_client_inventory(
+                            &context.protocol.build_id,
+                            Some(raw),
+                        )
+                    })
+                    .transpose()?
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let style_resource_index = context.style_resource_index;
             let progress = &mut *streaming_state(context)?.progress;
             crate::route_handler::borrowed_style_inventory_into(
@@ -330,6 +344,16 @@ impl WebUIHandler {
                 &mut progress.style_inventory_bits,
                 &mut progress.style_inventory_hex,
             )?;
+            if !known_style.is_empty() {
+                crate::route_handler::merge_inventory_bytes(
+                    &mut progress.style_inventory_bits,
+                    &known_style,
+                );
+                crate::route_handler::encode_inventory_into(
+                    &progress.style_inventory_bits,
+                    &mut progress.style_inventory_hex,
+                );
+            }
         }
         let (inventory, style_inventory) = context.streaming.as_ref().map_or(("", ""), |s| {
             (s.inventory_hex.as_str(), s.style_inventory_hex.as_str())

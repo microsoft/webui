@@ -47,6 +47,7 @@ const HASH_BUFFER_BYTES: usize = 16 * 1024;
 /// One component's exact, validated client projection surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ComponentEntry {
+    pub manifest_id: Arc<Path>,
     pub module: String,
     pub outputs: Vec<EntryClosureMember>,
     pub hydration_keys: Vec<String>,
@@ -141,6 +142,7 @@ impl PreloadedProjection {
 /// manifests may use identical relative names without colliding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EntryClosure {
+    pub(crate) manifest_id: Arc<Path>,
     pub(crate) entry_key: String,
     pub(crate) members: Vec<EntryClosureMember>,
 }
@@ -315,7 +317,13 @@ fn load_fragment_bytes(
         raw.outputs,
         ArtifactKind::Output,
     )?;
-    let entry_closures = qualify_entry_closures(path, raw.entry_closures, &outputs.physical_paths)?;
+    let manifest_id: Arc<Path> = Arc::from(manifest_path.as_path());
+    let entry_closures = qualify_entry_closures(
+        path,
+        &manifest_id,
+        raw.entry_closures,
+        &outputs.physical_paths,
+    )?;
     let components = validate_components(
         path,
         raw.components,
@@ -351,6 +359,7 @@ fn load_fragment_bytes(
             (
                 tag,
                 ComponentEntry {
+                    manifest_id: Arc::clone(&manifest_id),
                     module: entry.module,
                     outputs: qualified_outputs,
                     hydration_keys: entry.hydration_keys,
@@ -511,6 +520,7 @@ fn validate_files(
 
 fn qualify_entry_closures(
     manifest_path: &Path,
+    manifest_id: &Arc<Path>,
     declared: BTreeMap<String, Vec<String>>,
     outputs: &BTreeMap<String, PathBuf>,
 ) -> Result<BTreeMap<PathBuf, EntryClosure>, WebUIError> {
@@ -538,6 +548,7 @@ fn qualify_entry_closures(
         qualified.insert(
             entry_identity.clone(),
             EntryClosure {
+                manifest_id: Arc::clone(manifest_id),
                 entry_key,
                 members: qualified_members,
             },
@@ -1233,6 +1244,7 @@ mod tests {
         let merged = BTreeMap::from([(
             "demo-card".to_string(),
             ComponentEntry {
+                manifest_id: Arc::from(Path::new("manifest.json")),
                 module: "demo-card.ts".to_string(),
                 outputs: vec![EntryClosureMember {
                     key: "dist/index.js".to_string(),

@@ -49,19 +49,13 @@ impl Protocol {
         if !document.fragments.contains_key(entry_id) {
             return Err(HandlerError::MissingFragment(entry_id.to_owned()));
         }
-        let reachable = route_handler::collect_inventoryable_components(
-            document,
-            entry_id,
-            None,
-            true,
-            self.route_index(),
-        );
+        let reachable = route_handler::non_lazy_components(document, entry_id);
         let comp_index = self.component_index();
         let mut bits: Vec<u8> = Vec::new();
         let mut selected: Vec<(&str, &str, bool)> = Vec::with_capacity(reachable.len());
 
-        for name in &reachable {
-            let Some((tag, comp)) = document.components.get_key_value(name.as_str()) else {
+        for &name in &reachable {
+            let Some((tag, comp)) = document.components.get_key_value(name) else {
                 continue;
             };
             if comp.template_json.is_empty() || comp.inert_ssr_only {
@@ -105,17 +99,20 @@ impl Protocol {
         push_js_str(&mut js, &cookie_value);
         js.push_str(";\n{\n  const g = globalThis.window;\n  if (g && BUILD_ID) {\n    const w = g.__webui ??= {};\n    if (w.buildId && w.buildId !== BUILD_ID) {\n      throw new Error('[WebUI] Resources use different builds.');\n    }\n    w.buildId = BUILD_ID;\n  }\n}\nregisterTemplateData({");
 
-        let mut writer = StringResponseWriter(&mut js);
+        let mut elided_scratch = String::new();
         for (pos, &(tag, json, elide_root)) in selected.iter().enumerate() {
             if pos != 0 {
-                writer.0.push(',');
+                js.push(',');
             }
-            push_js_str(writer.0, tag);
-            writer.0.push(':');
+            push_js_str(&mut js, tag);
+            js.push(':');
             if elide_root {
+                elided_scratch.clear();
+                let mut writer = StringResponseWriter(&mut elided_scratch);
                 crate::write_elided_template_json(&mut writer, json)?;
+                push_js_template_value(&mut js, &elided_scratch);
             } else {
-                writer.0.push_str(json);
+                push_js_template_value(&mut js, json);
             }
         }
         js.push_str("});\n");
@@ -159,6 +156,72 @@ fn fnv1a_64_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(16);
     let _ = write!(out, "{hash:016x}");
     out
+}
+
+/// Emit compiled template JSON into a JS object literal, rewriting any object
+/// key `"__proto__"` to computed property syntax `["__proto__"]` so it defines
+/// an own data property (matching `JSON.parse`) instead of invoking JS
+/// `[[SetPrototypeOf]]`.
+fn push_js_template_value(out: &mut String, template: &str) {
+    if !template.contains("\"__proto__\"") {
+        out.push_str(template);
+        return;
+    }
+    let bytes = template.as_bytes();
+    let len = bytes.len();
+    let mut stack: Vec<bool> = Vec::new();
+    let mut expect_key = false;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        match bytes[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < len {
+                    match bytes[i] {
+                        b'\\' => i += 2,
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if expect_key && &bytes[start..i] == b"\"__proto__\"" {
+                    out.push_str(&template[copied..start]);
+                    out.push_str("[\"__proto__\"]");
+                    copied = i;
+                }
+                expect_key = false;
+            }
+            b'{' => {
+                stack.push(true);
+                expect_key = true;
+                i += 1;
+            }
+            b'[' => {
+                stack.push(false);
+                expect_key = false;
+                i += 1;
+            }
+            b'}' | b']' => {
+                stack.pop();
+                expect_key = false;
+                i += 1;
+            }
+            b',' => {
+                expect_key = stack.last().copied().unwrap_or(false);
+                i += 1;
+            }
+            b':' => {
+                expect_key = false;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&template[copied..]);
 }
 
 fn push_js_str(out: &mut String, s: &str) {
@@ -229,11 +292,14 @@ mod tests {
         doc.set_css_strategy(webui_protocol::CssStrategy::Style);
         doc.initial_state_strategy = InitialStateStrategy::Full as i32;
         doc.build_id = build_id.to_owned();
-        for &(tag, _) in components {
+        for &(tag, html) in components {
             doc.components.insert(
                 tag.to_owned(),
                 ComponentData {
-                    template_json: format!(r#"{{"h":"<div>{tag}</div>","v":8}}"#),
+                    template_json: webui_parser::plugin::webui::generate_compiled_template(
+                        tag, html,
+                    )
+                    .unwrap(),
                     uses_shadow_dom: false,
                     hydration_mode: StateProjectionMode::All as i32,
                     ..Default::default()
@@ -376,6 +442,49 @@ mod tests {
                 || chunk2.contains(r#""inventory":"9"#)
                 || chunk2.contains(r#""inventory":"c"#),
             "first checkpoint must merge supplied off-checkpoint inventory bits: {chunk2}"
+        );
+    }
+
+    #[test]
+    fn shared_templates_module_includes_routes_and_escapes_proto_keys() {
+        let protocol = compile_test_protocol(
+            concat!(
+                "<!doctype html><html><head></head><body>",
+                "<shell-box></shell-box>",
+                r#"<route path="/items" component="route-page" pending="route-pending" />"#,
+                "</body></html>",
+            ),
+            &[
+                ("shell-box", "<div>{{__proto__.label}}</div>"),
+                ("route-page", "<section>Page</section>"),
+                ("route-pending", "<span>Loading</span>"),
+            ],
+            "sha256:routed_b1",
+        );
+        let shared = protocol
+            .render_shared_templates_module("index.html")
+            .unwrap();
+        assert_eq!(
+            shared.components,
+            ["route-page", "route-pending", "shell-box"]
+        );
+        assert!(
+            shared.content.contains(r#"["__proto__"]"#),
+            "__proto__ object key must use computed property syntax: {}",
+            shared.content
+        );
+
+        // Also verify invalid raw hex fails before writing any bytes on buffered render!
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let mut fail_out = StringOut(String::new());
+        let bad_opts = RenderOptions::new("index.html", "/").with_inventory("zz");
+        assert!(handler
+            .render(&protocol, &serde_json::json!({}), &bad_opts, &mut fail_out)
+            .is_err());
+        assert!(
+            fail_out.0.is_empty(),
+            "malformed raw hex must fail before writing HTML: {}",
+            fail_out.0
         );
     }
 }

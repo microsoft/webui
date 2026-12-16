@@ -1268,6 +1268,28 @@ test('sidecar hooks register nested region loaders when the owner is pre-declare
   await scripts.loadScripts(nestedRegion2);
   assert.equal(leafBLoads, 1);
   assert.ok(defined.has('sidecar-leaf-b'));
+
+  // Case 3: Scriptless sibling region on a split owner returns synchronously after sidecar consumption
+  // instead of recursively re-importing the sidecar!
+  const scriptlessSibling = 'sidecar-owner-b::lazy:@1';
+  assert.equal(scripts.loadScripts(scriptlessSibling), undefined);
+
+  // Case 4: Terminal module SyntaxError on a sidecar import caches a terminal ScriptFailure box.
+  const brokenOwnerRegion = 'broken-sidecar-owner::lazy:@0';
+  defined.set('broken-sidecar-owner', class {});
+  let brokenCalls = 0;
+  const syntaxErr = new SyntaxError('Unexpected token in sidecar');
+  registerLazyScripts({ 'lazy:broken-sidecar-owner': [] }, {
+    'lazy:broken-sidecar-owner': async () => {
+      brokenCalls++;
+      throw syntaxErr;
+    },
+  });
+  await assert.rejects(scripts.loadScripts(brokenOwnerRegion)!, /Unexpected token in sidecar/);
+  const failureBox = scripts.loadScripts(brokenOwnerRegion, { value: syntaxErr }) as unknown as [unknown, Promise<void>?];
+  assert.ok(Array.isArray(failureBox) && failureBox[1] !== undefined, 'sidecar SyntaxError must be classified terminal');
+  await assert.rejects(scripts.loadScripts(brokenOwnerRegion)!, /Unexpected token in sidecar/);
+  assert.equal(brokenCalls, 1, 'terminal sidecar failure must not re-invoke loader');
 });
 
 test('a failed application resource preparation retries even after declaring its tag', async () => {

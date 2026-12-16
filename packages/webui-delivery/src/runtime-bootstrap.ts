@@ -19,9 +19,18 @@ export function loadRuntimeBootstrap(): void {
     if (runtime?.buildId && parsed.buildId && runtime.buildId !== parsed.buildId) {
       throw new Error('[WebUI] Resources use different builds. Reload the document.');
     }
+    if (runtime?.templates) {
+      parsed.templates = Object.assign({}, runtime.templates, parsed.templates);
+    }
+    if (!parsed.buildId && runtime?.buildId) parsed.buildId = runtime.buildId;
     if (runtime?.componentAssetStyles) parsed.componentAssetStyles = runtime.componentAssetStyles;
     window.__webui = parsed;
   }
   element.remove();
   loaded = true;
+}
+
+/** @internal Reset module-local bootstrap flag between isolated unit tests. */
+export function resetRuntimeBootstrapForTests(): void {
+  loaded = false;
 }

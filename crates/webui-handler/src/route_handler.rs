@@ -2090,6 +2090,64 @@ pub(crate) fn merge_inventory_bytes(target: &mut Vec<u8>, extra: &[u8]) {
     }
 }
 
+/// Every component tag reachable from `entry` or any `<route>` without crossing
+/// `<if lazy>`.
+#[must_use]
+pub fn non_lazy_components<'a>(protocol: &'a WebUIProtocol, entry: &str) -> HashSet<&'a str> {
+    let mut components = HashSet::new();
+    let Some((entry_key, _)) = protocol.fragments.get_key_value(entry) else {
+        return components;
+    };
+    let mut visited = HashSet::new();
+    let mut pending = vec![entry_key.as_str()];
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(list) = protocol.fragments.get(id) else {
+            continue;
+        };
+        for fragment in &list.fragments {
+            match fragment.fragment.as_ref() {
+                Some(Fragment::Component(component)) => {
+                    components.insert(component.fragment_id.as_str());
+                    pending.push(&component.fragment_id);
+                }
+                Some(Fragment::ForLoop(repeat)) => pending.push(&repeat.fragment_id),
+                Some(Fragment::IfCond(condition)) if !condition.lazy => {
+                    pending.push(&condition.fragment_id);
+                }
+                Some(Fragment::Attribute(attribute)) if !attribute.template.is_empty() => {
+                    pending.push(&attribute.template);
+                }
+                Some(Fragment::Route(route)) => {
+                    let mut routes = vec![route];
+                    while let Some(r) = routes.pop() {
+                        for candidate in [
+                            r.fragment_id.as_str(),
+                            r.pending_component.as_str(),
+                            r.error_component.as_str(),
+                        ] {
+                            if !candidate.is_empty() {
+                                if protocol.fragments.contains_key(candidate) {
+                                    components.insert(candidate);
+                                }
+                                pending.push(candidate);
+                            }
+                        }
+                        if !r.content_fragment_id.is_empty() {
+                            pending.push(r.content_fragment_id.as_str());
+                        }
+                        routes.extend(r.children.iter());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    components
+}
+
 /// Parse a hex-encoded inventory string into bytes.
 ///
 /// Returns an error if the hex string has odd length or contains non-hex characters.

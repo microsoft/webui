@@ -54,27 +54,28 @@ export function loadScripts(
   region: string,
   failure?: { readonly value: unknown },
 ): Promise<unknown> | undefined {
-  const entry = loaders.get(region);
-  if (!entry) {
-    const k = !failure && 'lazy:' + region.split(':')[0];
-    return k ? loaders.get(k)?.[1][k]?.().then(() => loadScripts(region)) : undefined;
-  }
+  let k = '';
+  let entry = loaders.get(region);
+  if (!entry && !(entry = loaders.get(k = 'lazy:' + region.split(':')[0])) && !loads.has(k)) return;
   let waits: Promise<unknown>[] | undefined;
-  for (const tag of entry[0]) {
+  for (const tag of k ? [k] : entry![0]) {
     const cur = loads.get(tag);
     const prev = Array.isArray(cur) ? cur : undefined;
     if (failure) {
       if (prev && Object.is(prev[0], failure.value)) return prev as unknown as Promise<unknown>;
       continue;
     }
-    if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) (requested ??= new Set()).add(tag);
-    if (!cur && declared(tag)) continue;
+    if (!k) {
+      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) (requested ??= new Set()).add(tag);
+      if (!cur && declared(tag)) continue;
+    }
     let loading = prev ? prev[1] : cur as Promise<void> | undefined;
     if (!loading) {
       let missing = false;
       loads.set(tag, loading = (async () => {
-        await entry[1][tag]?.();
-        if (!declared(tag)) {
+        await entry?.[1][tag]?.();
+        if (k) loaders.delete(k);
+        else if (!declared(tag)) {
           missing = true;
           fail(
             typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
@@ -99,7 +100,7 @@ export function loadScripts(
     }
     (waits ??= []).push(loading);
   }
-  return waits && Promise.all(waits);
+  return k ? waits?.[0].then(() => loadScripts(region)) : waits && Promise.all(waits);
 }
 
 function declared(tag: string): boolean {

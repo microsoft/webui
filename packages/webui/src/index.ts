@@ -189,13 +189,25 @@ interface NativeProtocol {
     state: PreparedState,
     patchJson: NativeStateJson,
     entry: string,
-    options?: NativeRenderExtraOptions,
+    requestPath: string,
+  ): Buffer;
+  renderPreparedWithPatchExt(
+    state: PreparedState,
+    patchJson: NativeStateJson,
+    entry: string,
+    options: NativeRenderExtraOptions,
   ): Buffer;
   renderStream(
     stateJson: NativeStateJson,
     entry: string,
+    requestPath: string,
     onChunk: (html: string) => void,
-    options?: NativeRenderExtraOptions,
+  ): void;
+  renderStreamExt(
+    stateJson: NativeStateJson,
+    entry: string,
+    onChunk: (html: string) => void,
+    options: NativeRenderExtraOptions,
   ): void;
   streamResponse(
     entry: string,
@@ -314,13 +326,10 @@ function encodeStreamingStateInput(
 
 function extractExtraRenderOptions(
   options?: RenderOptions,
-  includeRequestPath?: boolean,
 ): NativeRenderExtraOptions | undefined {
   if (!options) return undefined;
-  const { requestPath, nonce, headInject, bodyInject, inventory, styleInventory } = options;
-  const rp = includeRequestPath && requestPath !== undefined && requestPath !== "/" ? requestPath : undefined;
+  const { nonce, headInject, bodyInject, inventory, styleInventory } = options;
   if (
-    rp === undefined &&
     nonce === undefined &&
     headInject === undefined &&
     bodyInject === undefined &&
@@ -329,7 +338,7 @@ function extractExtraRenderOptions(
   ) {
     return undefined;
   }
-  return { requestPath: rp, nonce, headInject, bodyInject, inventory, styleInventory };
+  return { nonce, headInject, bodyInject, inventory, styleInventory };
 }
 
 /**
@@ -409,18 +418,19 @@ export class Protocol {
     patch: object | string | Uint8Array,
     options?: RenderOptions,
   ): Buffer {
-    const extra = extractExtraRenderOptions(options, true);
+    const extra = extractExtraRenderOptions(options);
     return extra
-      ? this.#native.renderPreparedWithPatch(
+      ? this.#native.renderPreparedWithPatchExt(
           state,
           encodeStateInput(patch),
           options?.entry ?? "index.html",
-          extra,
+          options?.requestPath !== undefined ? { ...extra, requestPath: options.requestPath } : extra,
         )
       : this.#native.renderPreparedWithPatch(
           state,
           encodeStateInput(patch),
           options?.entry ?? "index.html",
+          options?.requestPath ?? "/",
         );
   }
 
@@ -430,18 +440,19 @@ export class Protocol {
     onChunk: (html: string) => void,
     options?: RenderOptions,
   ): void {
-    const extra = extractExtraRenderOptions(options, true);
+    const extra = extractExtraRenderOptions(options);
     if (extra) {
-      this.#native.renderStream(
+      this.#native.renderStreamExt(
         encodeStateInput(state),
         options?.entry ?? "index.html",
         onChunk,
-        extra,
+        options?.requestPath !== undefined ? { ...extra, requestPath: options.requestPath } : extra,
       );
     } else {
       this.#native.renderStream(
         encodeStateInput(state),
         options?.entry ?? "index.html",
+        options?.requestPath ?? "/",
         onChunk,
       );
     }

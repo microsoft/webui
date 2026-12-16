@@ -743,8 +743,8 @@ Each `lazyPackFiles` item reports its pack:
 | `fileName` | `string` | Content-addressed file name |
 | `content` | `string` | JSON pack content |
 | `path` | `string` | `_webui/packs/<fileName>`, relative to the asset base |
-| `region` | `string` | Region identity, such as `app-shell::lazy:@0` |
-| `owner` | `string` | Component whose template declares the region |
+| `region` | `string` | Region identity (`app-shell::lazy:@0`), or `_webui/packs/shared.<hash>.json` for deduplicated shared chunks |
+| `owner` | `string` | Component whose template declares the region, or `"_shared"` for shared component chunks (write all entries to disk, and filter `pack.owner !== "_shared"` when indexing region metadata) |
 | `trigger` | `"intent" \| "idle" \| "eager" \| "demand"` | The region's `lazy` value |
 | `hash` | `string` | Content hash from the file name |
 | `bytes` | `number` | Size of `content` in bytes |

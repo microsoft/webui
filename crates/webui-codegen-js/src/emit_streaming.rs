@@ -595,10 +595,8 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
       if (idx === undefined || !_hasBit(ctx.rc, idx)) deferredMods.push([name, c.muri]);
     }
   }
-  if (firstCheckpoint && ctx.sInvOpt) {
-    const ksi = _resolveClientInv(ctx.sInvOpt);
-    _mergeInvBytes(st.sentStyles, ksi);
-  }
+  const ksi = firstCheckpoint && ctx.sInvOpt ? _resolveClientInv(ctx.sInvOpt) : null;
+  if (ksi && ksi.length > 0) _mergeInvBytes(st.sentStyles, ksi);
   const styleRoots = firstCheckpoint ? [ctx.entryId].concat(newTmplTags) : newTmplTags;
   const styles = _collectStyleDelta(styleRoots, st.sentStyles, st.inlineStyleSrcs, true);
   st.inlineStyleSrcs = [];
@@ -616,7 +614,7 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
     const si = _SIDX[styles.resNames[i]];
     if (si !== undefined) _setBit(st.sentStyles, si);
   }
-  const styleInv = _styleInvHex(styles.resNames);
+  const styleInv = _styleInvHex(styles.resNames, ksi);
   const knownInv = ctx.invOpt ? _resolveClientInv(ctx.invOpt) : null;
   if (firstCheckpoint && knownInv && knownInv.length > 0) {
     _mergeInvBytes(st.inventory, knownInv);

@@ -85,7 +85,7 @@ const result = build({
 // result.protocol  - Buffer containing the compiled protocol
 // result.cssFiles  - Array of [filename, content, ...] pairs
 // result.componentAssetFiles - Array of [filename, ESM content, ...] pairs
-// result.lazyPackFiles - Lazy template packs: { fileName, content, path, region, owner, trigger, hash, bytes, brotliBytes?, scripts, stylesheets }
+// result.lazyPackFiles - Lazy template packs and shared chunks (`owner === "_shared"`): { fileName, content, path, region, owner, trigger, hash, bytes, brotliBytes?, scripts, stylesheets, sharedPacks, moduleChunks }
 // result.lazyScriptsModule - Optional { fileName: "lazy.webui.js", content, declaration: { fileName: "lazy.webui.d.ts", content }, sidecars: [{ fileName, content }] } loader for lazy region scripts
 // result.chunkGroups - Bundler-agnostic route and lazy-pack component groups (also exposed on prepareBuild().chunkGroups)
 // result.requiredCapabilities - { styles, staticHosts, streaming, streamingSpans, streamingStyles, streamingStaticHosts }

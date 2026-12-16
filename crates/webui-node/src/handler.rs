@@ -660,14 +660,33 @@ impl Protocol {
         state: &PreparedState,
         patch_json: StateJsonInput<'_>,
         entry: SmallUtf8Input,
-        options: Option<JsRenderExtraOptions>,
+        request_path: SmallUtf8Input,
+    ) -> napi::Result<Buffer> {
+        let render_opts = build_render_options(entry.as_str(), request_path.as_str(), None);
+        self.render_patched_impl(state, patch_json, &render_opts)
+    }
+
+    /// Render a prepared state snapshot with patch and extra render options.
+    #[napi]
+    pub fn render_prepared_with_patch_ext(
+        &self,
+        state: &PreparedState,
+        patch_json: StateJsonInput<'_>,
+        entry: SmallUtf8Input,
+        options: JsRenderExtraOptions,
+    ) -> napi::Result<Buffer> {
+        let req_path = options.request_path.as_deref().unwrap_or("/");
+        let render_opts = build_render_options(entry.as_str(), req_path, Some(&options));
+        self.render_patched_impl(state, patch_json, &render_opts)
+    }
+
+    fn render_patched_impl(
+        &self,
+        state: &PreparedState,
+        patch_json: StateJsonInput<'_>,
+        render_opts: &RenderOptions<'_>,
     ) -> napi::Result<Buffer> {
         let patch_str = patch_json.as_utf8_str()?;
-        let req_path = options
-            .as_ref()
-            .and_then(|o| o.request_path.as_deref())
-            .unwrap_or("/");
-        let render_opts = build_render_options(entry.as_str(), req_path, options.as_ref());
         let base_tape = state.tape.as_tape();
         let base_obj = base_tape.root().as_object().ok_or_else(|| {
             NapiError::new(
@@ -683,10 +702,10 @@ impl Protocol {
                 )
             })?;
             if patch_obj.is_empty() {
-                return self.render_buffer(&base_tape, &render_opts);
+                return self.render_buffer(&base_tape, render_opts);
             }
             let patched = PatchedStateObject::new(base_obj, patch_obj);
-            self.render_buffer(&patched, &render_opts)
+            self.render_buffer(&patched, render_opts)
         })
     }
 
@@ -696,18 +715,28 @@ impl Protocol {
         &self,
         state_json: StateJsonInput<'_>,
         entry: SmallUtf8Input,
+        request_path: SmallUtf8Input,
         on_chunk: Function<String>,
-        options: Option<JsRenderExtraOptions>,
     ) -> napi::Result<()> {
-        // `on_chunk` runs arbitrary JavaScript while the tape borrows `state_str`.
-        // Copy Buffer input into Rust-owned storage before parsing so callback
-        // mutations to the caller's JS Buffer cannot alias or invalidate `&str`.
         let owned_json = state_json.into_owned_utf8()?;
-        let req_path = options
-            .as_ref()
-            .and_then(|o| o.request_path.as_deref())
-            .unwrap_or("/");
-        let render_opts = build_render_options(entry.as_str(), req_path, options.as_ref());
+        let render_opts = build_render_options(entry.as_str(), request_path.as_str(), None);
+        with_parsed_tape(&owned_json, |tape| {
+            render_to_callback(&self.handler, &self.inner, tape, &render_opts, &on_chunk)
+        })
+    }
+
+    /// Stream an existing JSON string or UTF-8 Buffer/Uint8Array with extra render options.
+    #[napi]
+    pub fn render_stream_ext(
+        &self,
+        state_json: StateJsonInput<'_>,
+        entry: SmallUtf8Input,
+        on_chunk: Function<String>,
+        options: JsRenderExtraOptions,
+    ) -> napi::Result<()> {
+        let owned_json = state_json.into_owned_utf8()?;
+        let req_path = options.request_path.as_deref().unwrap_or("/");
+        let render_opts = build_render_options(entry.as_str(), req_path, Some(&options));
         with_parsed_tape(&owned_json, |tape| {
             render_to_callback(&self.handler, &self.inner, tape, &render_opts, &on_chunk)
         })
@@ -1398,7 +1427,7 @@ mod tests {
             &prepared,
             StateJsonInput::Borrowed(patch_json.as_bytes()),
             SmallUtf8Input::from_test_str("index.html"),
-            None,
+            SmallUtf8Input::from_test_str("/"),
         )?;
         let full_html = protocol.render(
             StateJsonInput::Borrowed(full_json.as_bytes()),
@@ -1413,7 +1442,7 @@ mod tests {
             &prepared,
             StateJsonInput::Borrowed(b"{}"),
             SmallUtf8Input::from_test_str("index.html"),
-            None,
+            SmallUtf8Input::from_test_str("/"),
         )?;
         let unpatched = protocol.render_prepared(
             &prepared,
@@ -1429,7 +1458,7 @@ mod tests {
                 &prepared,
                 StateJsonInput::Borrowed(b"[1,2]"),
                 SmallUtf8Input::from_test_str("index.html"),
-                None,
+                SmallUtf8Input::from_test_str("/"),
             )
             .err()
             .expect("array patch should fail");

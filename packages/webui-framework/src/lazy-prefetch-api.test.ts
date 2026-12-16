@@ -288,11 +288,9 @@ test('retries failed shared chunks/preloads, honors CSP nonce & baseURI/no-cors,
     'deep-shell': {
       v: 8,
       h: '<div></div>',
-      lp: { [outer]: '_webui/packs/outer.json', [inner]: '_webui/packs/inner.json' },
-      lc: { [inner]: ['styles/inner.css'] },
-      lm: { [inner]: ['./dist/inner-mod.js'] },
+      lp: { [outer]: '_webui/packs/outer.json' },
     },
-    // Loaded outer fragment belonging to deep-shell introduces nested `inner` in its `c`.
+    // Loaded outer fragment belonging to deep-shell carries its own nested `lp`/`lc`/`lm` maps.
     [outer]: {
       v: 8,
       f: outer,
@@ -300,6 +298,9 @@ test('retries failed shared chunks/preloads, honors CSP nonce & baseURI/no-cors,
       h: '<div><!--webui-if-0--></div>',
       p: ['sub'],
       c: [[[() => false, [0]], inner, [0, 0], 4]],
+      lp: { [inner]: '_webui/packs/inner.json' },
+      lc: { [inner]: ['styles/inner.css'] },
+      lm: { [inner]: ['./dist/inner-mod.js'] },
     },
   });
 
@@ -419,15 +420,18 @@ test('retries failed shared chunks/preloads, honors CSP nonce & baseURI/no-cors,
       lm: { [sibA]: ['./dist/shared-mod.js'], [sibB]: ['./dist/shared-mod.js'] },
     },
   });
-  const sharedCssGate = Promise.withResolvers<Response>();
-  handlers.set('https://cdn.example.test/packs-root/styles/shared.css', () => sharedCssGate.promise);
+  const sharedCssGate = Promise.withResolvers<void>();
+  handlers.set(
+    'https://cdn.example.test/packs-root/styles/shared.css',
+    () => sharedCssGate.promise.then(() => new Response('', { status: 200 })),
+  );
   const cancelA = new AbortController();
   const waitA = prefetchLazy(sibA, { concurrency: 2, signal: cancelA.signal });
   const waitB = prefetchLazy(sibB, { concurrency: 2 });
   await new Promise(res => setTimeout(res, 10));
   cancelA.abort(new Error('caller A cancelled'));
   await assert.rejects(waitA, /caller A cancelled/);
-  sharedCssGate.resolve(new Response('', { status: 200 }));
+  sharedCssGate.resolve();
   await waitB;
   assert.equal(
     requests.filter(r => r.url.endsWith('styles/shared.css')).length,
@@ -439,4 +443,39 @@ test('retries failed shared chunks/preloads, honors CSP nonce & baseURI/no-cors,
     1,
     'shared module chunk fetched once across concurrent tasks',
   );
+
+  // 6) Aborting the sole assets-only caller cancels the underlying fetch signal,
+  // and concurrent compile-mode callers join inFlightAssets rather than prematurely marking DOM links warmed.
+  resetPrefetchLazyStateForTests();
+  let soleSignalAborted = false;
+  handlers.set('https://cdn.example.test/packs-root/_webui/packs/sib-a.json', sig => new Promise<Response>((_res, rej) => {
+    sig?.addEventListener('abort', () => {
+      soleSignalAborted = true;
+      rej(sig.reason ?? new DOMException('Aborted', 'AbortError'));
+    }, { once: true });
+  }));
+  const soleAbort = new AbortController();
+  const solePromise = prefetchLazy(sibA, { signal: soleAbort.signal });
+  await new Promise(res => setTimeout(res, 10));
+  soleAbort.abort(new Error('sole caller aborted'));
+  await assert.rejects(solePromise, /sole caller aborted/);
+  assert.equal(soleSignalAborted, true, 'aborting the last caller must abort the underlying fetch');
+
+  resetPrefetchLazyStateForTests();
+  preloadElements.length = 0;
+  handlers.delete('https://cdn.example.test/packs-root/_webui/packs/sib-a.json');
+  handlers.delete('https://cdn.example.test/packs-root/styles/shared.css');
+  autoFirePreload = 'manual';
+  const c1 = prefetchLazy(sibA, { mode: 'compile', concurrency: 2 });
+  const c2 = prefetchLazy(sibB, { mode: 'compile', concurrency: 2 });
+  await new Promise(res => setTimeout(res, 10));
+  assert.equal(preloadElements.length, 1, 'concurrent compile callers share one modulepreload link');
+  preloadElements[0]!.listeners.get('error')?.();
+  await Promise.all([
+    assert.rejects(c1, /Modulepreload failed/i),
+    assert.rejects(c2, /Modulepreload failed/i),
+  ]);
+  autoFirePreload = 'load';
+  await prefetchLazy(sibA, { mode: 'compile' });
+  assert.equal(preloadElements.length, 2, 'retry after shared compile error injects fresh link');
 });

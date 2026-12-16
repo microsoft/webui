@@ -1427,13 +1427,14 @@ function _collectStyleDelta(roots, styleInvBits, inlineSourceBits, chunksIndexed
   json += '},"strategy":"' + strat + '","version":1}';
   return { json, resNames: resKeys };
 }
-function _styleInvHex(resNames) {
+function _styleInvHex(resNames, extra) {
   if (!_BUILD_ID) return "";
   const bits = [];
   for (let i = 0; i < resNames.length; i++) {
     const si = _SIDX[resNames[i]];
     if (si !== undefined) _setBit(bits, si);
   }
+  if (extra && extra.length > 0) _mergeInvBytes(bits, extra);
   return _encInv(bits);
 }
 function _collectStateSurface(tags, isHydration) {

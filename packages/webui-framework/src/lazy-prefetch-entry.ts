@@ -59,9 +59,16 @@ interface QueuedTask {
   readonly settle: (ok: boolean, reason?: unknown) => void;
 }
 
+interface SharedInFlight {
+  readonly promise: Promise<void>;
+  readonly controller: AbortController;
+  refs: number;
+  settled: boolean;
+}
+
 const MAX_WARMED_URLS = 512;
 const warmedAssets = new Set<string>();
-const inFlightAssets = new Map<string, Promise<void>>();
+const inFlightAssets = new Map<string, SharedInFlight>();
 const queue: QueuedTask[] = [];
 let activeCount = 0;
 let yieldScheduled = false;
@@ -70,32 +77,58 @@ function abortReason(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
 }
 
-function raceSignal<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return work;
-  if (signal.aborted) return Promise.reject(abortReason(signal));
-  return new Promise<T>((res, rej) => {
-    const onAbort = (): void => { rej(abortReason(signal)); };
-    signal.addEventListener('abort', onAbort, { once: true });
-    work.then(
-      val => {
-        signal.removeEventListener('abort', onAbort);
-        res(val);
+function shareInFlight(
+  key: string,
+  start: (sharedSignal: AbortSignal) => Promise<void>,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortReason(signal));
+  let entry = inFlightAssets.get(key);
+  if (!entry) {
+    const controller = new AbortController();
+    const created: SharedInFlight = {
+      controller,
+      refs: 0,
+      settled: false,
+      promise: Promise.resolve().then(() => start(controller.signal)).finally(() => {
+        created.settled = true;
+        inFlightAssets.delete(key);
+      }),
+    };
+    created.promise.catch(() => {});
+    inFlightAssets.set(key, entry = created);
+  }
+  const active = entry;
+  active.refs++;
+  return new Promise<void>((res, rej) => {
+    let released = false;
+    const release = (aborted: boolean): void => {
+      if (released) return;
+      released = true;
+      signal?.removeEventListener('abort', onAbort);
+      active.refs--;
+      if (aborted && active.refs === 0 && !active.settled) {
+        active.controller.abort(signal ? abortReason(signal) : undefined);
+      }
+    };
+    const onAbort = (): void => {
+      release(true);
+      rej(abortReason(signal!));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    active.promise.then(
+      () => {
+        if (released) return;
+        release(false);
+        res();
       },
       err => {
-        signal.removeEventListener('abort', onAbort);
+        if (released) return;
+        release(false);
         rej(err);
       },
     );
   });
-}
-
-function shareInFlight(key: string, start: () => Promise<void>, signal?: AbortSignal): Promise<void> {
-  let shared = inFlightAssets.get(key);
-  if (!shared) {
-    shared = start().finally(() => { inFlightAssets.delete(key); });
-    inFlightAssets.set(key, shared);
-  }
-  return raceSignal(shared, signal);
 }
 
 function recordWarmed(href: string): void {
@@ -146,8 +179,8 @@ async function warmUrl(rawPath: string, signal: AbortSignal | undefined, kind: W
   if (warmedAssets.has(href)) return;
   await waitIfPreempted(signal);
   if (warmedAssets.has(href)) return;
-  await shareInFlight(href, async () => {
-    const init: RequestInit & { priority?: string } = { priority: 'low' };
+  await shareInFlight(href, async sharedSignal => {
+    const init: RequestInit & { priority?: string } = { priority: 'low', signal: sharedSignal };
     if (kind === 'style') init.mode = 'no-cors';
     const response = await fetch(href, init);
     if (!response.ok && response.type !== 'opaque') {
@@ -155,7 +188,7 @@ async function warmUrl(rawPath: string, signal: AbortSignal | undefined, kind: W
     }
     const body = response.type === 'opaque' ? undefined : await response.arrayBuffer();
     if (kind === 'pack' && body && body.byteLength > 0) {
-      await Promise.all(extractSharedPackHeader(body).map(shared => warmUrl(shared, undefined, 'pack')));
+      await Promise.all(extractSharedPackHeader(body).map(shared => warmUrl(shared, sharedSignal, 'pack')));
     }
     recordWarmed(href);
   }, signal);
@@ -171,16 +204,22 @@ async function preloadModuleLink(rawPath: string, signal?: AbortSignal): Promise
   }
   const key = `mp:${href}`;
   if (warmedAssets.has(key)) return;
-  const existing = head.querySelectorAll?.<HTMLLinkElement>('link[rel="modulepreload"]');
-  if (existing) {
-    for (let i = 0; i < existing.length; i++) {
-      if (existing[i].href === href) {
-        recordWarmed(key);
-        return;
+  if (!inFlightAssets.has(key)) {
+    const existing = head.querySelectorAll?.<HTMLLinkElement>('link[rel="modulepreload"]');
+    if (existing) {
+      for (let i = 0; i < existing.length; i++) {
+        if (existing[i].href === href) {
+          recordWarmed(key);
+          return;
+        }
       }
     }
   }
-  await shareInFlight(key, () => new Promise<void>((res, rej) => {
+  await shareInFlight(key, sharedSignal => new Promise<void>((res, rej) => {
+    if (sharedSignal.aborted) {
+      rej(abortReason(sharedSignal));
+      return;
+    }
     const link = document.createElement('link');
     link.rel = 'modulepreload';
     link.fetchPriority = 'low';
@@ -191,6 +230,7 @@ async function preloadModuleLink(rawPath: string, signal?: AbortSignal): Promise
     const cleanup = (): void => {
       link.removeEventListener('load', onLoad);
       link.removeEventListener('error', onError);
+      sharedSignal.removeEventListener('abort', onAbort);
     };
     const onLoad = (): void => {
       cleanup();
@@ -202,8 +242,14 @@ async function preloadModuleLink(rawPath: string, signal?: AbortSignal): Promise
       link.remove?.();
       rej(new Error(`Modulepreload failed: ${href}`));
     };
+    const onAbort = (): void => {
+      cleanup();
+      link.remove?.();
+      rej(abortReason(sharedSignal));
+    };
     link.addEventListener('load', onLoad, { once: true });
     link.addEventListener('error', onError, { once: true });
+    sharedSignal.addEventListener('abort', onAbort, { once: true });
     head.appendChild(link);
   }), signal);
 }
@@ -237,18 +283,19 @@ function collectTargetRegions(
   const addOwnerAndLoadedFragments = (owner: string, rootMeta?: TemplateMeta, exactRegion?: string): void => {
     const ownerMeta = rootMeta ?? getTemplate(owner);
     addFromMeta(ownerMeta, exactRegion);
-    if (!ownerMeta?.lp) return;
     const registry = getTemplateRegistry();
     if (registry) {
       for (const id in registry) {
         const frag = registry[id];
         if (frag?.o === owner) {
+          const lp = frag.lp ? { ...ownerMeta?.lp, ...frag.lp } : ownerMeta?.lp;
+          if (!lp) continue;
           addFromMeta({
             ...frag,
-            lp: ownerMeta.lp,
-            lc: ownerMeta.lc,
-            lm: ownerMeta.lm,
-            p: frag.p ?? ownerMeta.p,
+            lp,
+            lc: frag.lc ? { ...ownerMeta?.lc, ...frag.lc } : ownerMeta?.lc,
+            lm: frag.lm ? { ...ownerMeta?.lm, ...frag.lm } : ownerMeta?.lm,
+            p: frag.p ?? ownerMeta?.p,
           }, exactRegion);
         }
       }
