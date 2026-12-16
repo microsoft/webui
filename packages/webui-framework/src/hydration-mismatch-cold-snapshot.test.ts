@@ -16,6 +16,7 @@ Object.defineProperty(globalThis, 'HTMLElement', {
     isConnected = false;
     childNodes: unknown[] = [];
     shadowRoot = null;
+    ownerDocument = globalThis.document;
     get firstChild() { return this.childNodes[0] ?? null; }
     get lastChild() { return this.childNodes[this.childNodes.length - 1] ?? null; }
     hasAttribute() { return false; }
@@ -151,4 +152,119 @@ test('cold mismatch snapshot separates numeric 0 plain-attr vs <if> condition an
 
   assert.equal(getterInvoked, 0, 'snapshotHydrationMismatch must never invoke child property getters');
   assert.deepEqual(warnings, [], 'count=0 shared by data-count and <if> must not emit a false mismatch');
+});
+
+test('condition snapshot short-circuits unreachable operands and contains throwing getters without aborting hydration', async () => {
+  // Plan for `ready && profile.name`:
+  // node 0 (offset 0): truthy(refs[1] = profile.name) -> true: -2, false: -1
+  // node 1 (offset 5): truthy(refs[0] = ready)        -> true: 0,  false: -1
+  const shortCircuitPlan = [0, 1, 0, -2, -1, 0, 0, 0, 0, -1];
+  const tag = 'test-short-circuit-cond-snapshot';
+  registerTemplateData({
+    [tag]: {
+      v: TEMPLATE_META_VERSION,
+      h: '<div></div>',
+      l: [2, 1],
+      c: [[[shortCircuitPlan, [0, 1]], 0, [1, 0]]],
+      b: [{ h: '<span>Shown</span>', l: [2, 0] }],
+      dp: { ready: [0] },
+      p: ['ready', ['profile', 'name']],
+      tr: ['ready', 'profile'],
+    },
+  });
+
+  let nameGetterCalls = 0;
+  const condStart = { nodeType: 8, data: 'wc', nextSibling: null as unknown, parentNode: null as unknown };
+  const condEnd = { nodeType: 8, data: '/wc', nextSibling: null as unknown, parentNode: null as unknown };
+  condStart.nextSibling = condEnd;
+  const div = {
+    nodeType: 1,
+    localName: 'div',
+    firstChild: condStart,
+    lastChild: condEnd,
+    childNodes: [condStart, condEnd],
+    nextSibling: null,
+    hasAttribute: () => false,
+    getAttribute: () => null,
+    setAttribute() {},
+    removeAttribute() {},
+    removeChild() {},
+  };
+  condStart.parentNode = div;
+  condEnd.parentNode = div;
+
+  class ShortCircuitHost extends TemplateElement {
+    ready = false;
+    profile = Object.defineProperty({}, 'name', {
+      get() {
+        nameGetterCalls++;
+        throw new Error('unreachable getter must not run when ready is false');
+      },
+      enumerable: true,
+    });
+    protected override $observableNames(): Set<string> {
+      return new Set(['ready']);
+    }
+  }
+
+  const host = new ShortCircuitHost();
+  const raw = host as unknown as {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    $hydrated: boolean;
+  };
+  raw.localName = tag;
+  raw.tagName = tag.toUpperCase();
+  raw.isConnected = true;
+  raw.childNodes.push(div);
+  (host as unknown as Record<symbol, (p: string) => void>)[REQUEST_UPDATE]('ready');
+
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (msg?: unknown) => { warnings.push(String(msg)); };
+  try {
+    host.connectedCallback();
+    await new Promise((r) => setTimeout(r, 25));
+  } finally {
+    console.warn = origWarn;
+  }
+
+  assert.equal(raw.$hydrated, true, 'hydration must complete cleanly');
+  assert.equal(nameGetterCalls, 0, 'condition snapshot must short-circuit and skip unreachable right-hand getter');
+  assert.deepEqual(warnings, []);
+
+  // Error containment: even when a reachable getter throws during diagnostic check, hydration still completes!
+  const throwTag = 'test-throwing-mismatch-contained';
+  registerTemplateData({
+    [throwTag]: {
+      v: TEMPLATE_META_VERSION,
+      h: '<div></div>',
+      l: [2, 0],
+      a: [['data-x', 0, 0]],
+      ag: [[1, 0, 1]],
+      dp: { broken: [0] },
+      p: ['broken'],
+      tr: ['broken'],
+    },
+  });
+  class ThrowingDiagnosticHost extends TemplateElement {
+    get broken(): string { throw new Error('diagnostic boom'); }
+    protected override $observableNames(): Set<string> {
+      return new Set(['broken']);
+    }
+  }
+  const throwHost = new ThrowingDiagnosticHost();
+  const throwRaw = throwHost as unknown as {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    $hydrated: boolean;
+  };
+  throwRaw.localName = throwTag;
+  throwRaw.tagName = throwTag.toUpperCase();
+  throwRaw.isConnected = true;
+  throwRaw.childNodes.push({
+    nodeType: 1, localName: 'div', firstChild: null, lastChild: null, childNodes: [], nextSibling: null,
+    hasAttribute: () => false, getAttribute: () => null, setAttribute() {}, removeAttribute() {},
+  });
+  (throwHost as unknown as Record<symbol, (p: string) => void>)[REQUEST_UPDATE]('broken');
+  assert.doesNotThrow(() => throwHost.connectedCallback());
+  assert.equal(throwRaw.$hydrated, true, 'diagnostic failure must never abort hydration');
 });

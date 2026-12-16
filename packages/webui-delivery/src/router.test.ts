@@ -2911,3 +2911,109 @@ describe('filterQuery', () => {
     assert.deepEqual(filterQuery({ action: 'reply' }, allowed), { action: 'reply' });
   });
 });
+
+describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
+  test('keeps active SSR state leases when a soft-navigation fetch fails, and releases them at commit', async (t) => {
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      isInitialNavigation: boolean;
+      handleNavigation(target: { path: string; requestPath: string; query: Record<string, string> }): Promise<void>;
+      commitWithData(
+        data: Record<string, unknown>,
+        requestPath: string,
+        query: Record<string, string>,
+        navGen: number,
+        boundaryGen: number,
+      ): Promise<boolean>;
+      navGeneration: number;
+      boundaryGeneration: number;
+    };
+    priv.isInitialNavigation = false;
+
+    let cancelled = 0;
+    const prevWebui = window.__webui;
+    const prevWarn = console.warn;
+    const prevHead = (globalThis as unknown as { document: { head?: unknown } }).document.head;
+    console.warn = () => {};
+    (globalThis as unknown as { document: { head: unknown } }).document.head = {
+      querySelectorAll: () => [],
+    };
+    t.mock.method(globalThis, 'fetch', async () => new Response('fail', { status: 500 }));
+    const rt: Record<string, unknown> = {
+      state: { hero: 'Initial SSR' },
+      _sl: 1,
+      _sc() {
+        cancelled++;
+        delete rt._sl;
+      },
+      _rb() {},
+      templates: {},
+    };
+    window.__webui = rt as typeof window.__webui;
+
+    try {
+      // 1. Failed soft navigation leaves current page active -> leases & state MUST remain intact.
+      await priv.handleNavigation({ path: '/broken', requestPath: '/broken', query: {} });
+      assert.equal(cancelled, 0, 'failed fetch must not cancel active SSR state leases');
+      assert.equal(rt._sl, 1);
+      assert.deepEqual(rt.state, { hero: 'Initial SSR' });
+
+      // 2. Committing a replacement navigation releases active leases and clears state before DOM swap.
+      const tag = 'test-commit-release-page';
+      if (!customElements.get(tag)) {
+        customElements.define(tag, class extends HTMLElement {} as CustomElementConstructor);
+      }
+      const doc = (globalThis as unknown as { document: Record<string, unknown> }).document;
+      const prevCE = doc.createElement;
+      const prevQS = doc.querySelector;
+      const routeOutlet = {
+        tagName: 'WEBUI-ROUTE',
+        firstChild: null,
+        firstElementChild: null,
+        children: [] as unknown[],
+        getAttribute: () => null,
+        setAttribute() {},
+        appendChild(n: unknown) { routeOutlet.children.push(n); return n; },
+        removeChild() {},
+        querySelector: () => null,
+      };
+      doc.querySelector = () => routeOutlet;
+      doc.createElement = (t: string) => ({
+        tagName: t.toUpperCase(),
+        style: {},
+        firstChild: null,
+        firstElementChild: null,
+        children: [] as unknown[],
+        getAttribute: () => null,
+        setAttribute() {},
+        removeAttribute() {},
+        appendChild() {},
+        removeChild() {},
+        querySelector: () => null,
+      });
+      try {
+        const committed = await priv.commitWithData(
+          { path: '/next', chain: [{ component: tag, path: '/next', params: {} }], state: {} },
+          '/next',
+          {},
+          priv.navGeneration,
+          priv.boundaryGeneration,
+        );
+        assert.equal(committed, true);
+      } finally {
+        doc.createElement = prevCE;
+        doc.querySelector = prevQS;
+      }
+      assert.equal(cancelled, 1, 'committing replacement navigation must release active SSR leases');
+      assert.equal(rt._sl, undefined);
+      assert.equal(rt._sc, undefined);
+      assert.equal(rt._rb, undefined);
+      assert.equal(rt.state, undefined);
+    } finally {
+      console.warn = prevWarn;
+      (globalThis as unknown as { document: { head: unknown } }).document.head = prevHead;
+      window.__webui = prevWebui;
+      router.destroy();
+    }
+  });
+});

@@ -561,14 +561,6 @@ export class WebUIRouter {
 
       this.config.diagnostics?.(this.activeChain);
     } else {
-      const rt = window.__webui as (RouterRuntimeGlobal & { _sc?: () => void; _sl?: number; _rb?: () => void }) | undefined;
-      if (rt) {
-        rt._sc?.();
-        delete rt._sc;
-        delete rt._sl;
-        delete rt._rb;
-        delete rt.state;
-      }
       this.clearSsrPreloads();
       this.actionController?.abort();
       this.actionController = null;
@@ -1045,6 +1037,17 @@ export class WebUIRouter {
         this.invalidateBoundaryState(boundaryGeneration) === null
       ) {
         return;
+      }
+
+      // Release any initial SSR bootstrap state and active leases once the
+      // replacement navigation actually commits and swaps the page.
+      const rt = window.__webui as (RouterRuntimeGlobal & { _sc?: () => void; _sl?: number; _rb?: () => void }) | undefined;
+      if (rt) {
+        rt._sc?.();
+        delete rt._sc;
+        delete rt._sl;
+        delete rt._rb;
+        delete rt.state;
       }
 
       // Deactivate old chain from leaf up. Preserve route-owned style markers,

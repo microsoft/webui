@@ -2055,18 +2055,13 @@ function snapshotHydrationMismatch(
     if (!m) valsByScope.set(snapScope, m = new Map());
     if (!m.has(path)) m.set(path, value);
   };
-  const saveCond = (
-    snapScope: ScopeFrame | undefined,
+  const snapCond = (
     cond: CompiledCondition,
     paths: readonly PathSpec[] | undefined,
     srcScope: ScopeFrame | undefined,
-  ): void => {
-    const refs = cond[1];
-    if (!paths) return;
-    for (let i = 0; i < refs.length; i++) {
-      const p = paths[refs[i]];
-      saveVal(snapScope, p, freezeMismatchLeaf(host.$resolveValue(p, srcScope)));
-    }
+  ): CompiledCondition => {
+    const result = evalCondition(host, cond, srcScope, paths);
+    return [() => result, EMPTY_ARR];
   };
 
   const clonedMap = new Map<TemplateInstance, TemplateInstance>();
@@ -2100,6 +2095,8 @@ function snapshotHydrationMismatch(
     const snapScope = cloneScope(src.scope);
     const txLen = m.tx?.length ?? 0;
     const targets = new Array<Node | undefined>(src.targets.length);
+    let snapA: TemplateBlockMeta['a'];
+    let snapC: TemplateBlockMeta['c'];
     if (m.tx) {
       for (let t = 0; t < txLen; t++) {
         const entry = m.tx[t];
@@ -2130,7 +2127,8 @@ function snapshotHydrationMismatch(
         ) snapEl[attrName] = undefined;
         targets[txLen + ai] = snapEl as unknown as Node;
         if (kind === ATTR_KIND_BOOLEAN) {
-          saveCond(snapScope, operand as CompiledCondition, paths, src.scope);
+          snapA ??= m.a.slice();
+          snapA[ai] = [attrName, kind, snapCond(operand as CompiledCondition, paths, src.scope)];
         } else if (kind === ATTR_KIND_TEMPLATE) {
           saveParts(snapScope, operand as CompiledAttrPart[], paths, src.scope);
         } else if (kind === 0 && paths) {
@@ -2140,9 +2138,7 @@ function snapshotHydrationMismatch(
       }
     }
     if (m.c) {
-      for (let ci = 0; ci < m.c.length; ci++) {
-        saveCond(snapScope, m.c[ci][0], paths, src.scope);
-      }
+      snapC = m.c.map(([cond, blockIdx, slot]) => [snapCond(cond, paths, src.scope), blockIdx, slot]);
     }
     const conds = src.conds.map(s => (s && (s as TemplateInstance).meta
       ? clonedMap.get(s as TemplateInstance)
@@ -2160,7 +2156,7 @@ function snapshotHydrationMismatch(
       };
     });
     clonedMap.set(src, {
-      meta: m,
+      meta: snapA || snapC ? { ...m, a: snapA ?? m.a, c: snapC ?? m.c } : m,
       scope: snapScope,
       fragment: src.fragment,
       container: null,
@@ -2189,19 +2185,23 @@ function checkHydrationMismatch(host: TemplateElement): void {
     const root = host['$root'];
     if (!writes || writes.size === 0 || !root || root === STATIC_CLIENT_VIEW) return;
     const tag = host.localName;
-    if (mismatchModule) {
-      mismatchModule.reportHydrationMismatch(tag, writes, root, {
-        resolveParts: (parts, paths, scope) => resolveParts(host, parts, paths, scope),
-        resolveValue: (path, scope) => host.$resolveValue(path, scope),
-        ownerMeta: host['$meta'],
-      });
-      return;
-    }
-    const snap = snapshotHydrationMismatch(host, writes, root);
-    void import('./hydration-mismatch.js').then((m) => {
-      mismatchModule = m;
-      m.reportHydrationMismatch(tag, snap.writes, snap.root, snap.ctx);
-    });
+    try {
+      if (mismatchModule) {
+        mismatchModule.reportHydrationMismatch(tag, writes, root, {
+          resolveParts: (parts, paths, scope) => resolveParts(host, parts, paths, scope),
+          resolveValue: (path, scope) => host.$resolveValue(path, scope),
+          ownerMeta: host['$meta'],
+        });
+        return;
+      }
+      const snap = snapshotHydrationMismatch(host, writes, root);
+      void import('./hydration-mismatch.js').then((m) => {
+        mismatchModule = m;
+        try {
+          m.reportHydrationMismatch(tag, snap.writes, snap.root, snap.ctx);
+        } catch { /* diagnostic failure must not surface as unhandled rejection */ }
+      }, () => {});
+    } catch { /* dev mismatch diagnostic must never abort hydration */ }
   }
 }
 
