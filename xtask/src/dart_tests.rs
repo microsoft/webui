@@ -5,6 +5,7 @@ use crate::native_sdk_test_support::{
     build_native_test_artifacts, checked, stage_and_verify_standalone_sdk, BuiltNativeTestArtifacts,
 };
 use crate::util::build_command;
+use std::collections::HashSet;
 #[cfg(any(not(windows), test))]
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -664,15 +665,21 @@ fn check_external_consumer(
     let sdk_dir = consumer_dir.join(".webui/sdk");
     stage_and_verify_standalone_sdk(workspace, &root.join("release"), &sdk_dir, cli, library_dir)?;
 
-    // Stage an unmodified copy of `dart/` with zero `hooks.user_defines` so Tier 3
-    // `<workspace_root>/.webui/sdk` discovery executes under the real hooks_runner.
+    // Run `dart pub --verbose publish --dry-run` on an unmodified copy of `dart/`
+    // first, then materialize `dart-published` strictly from the emitted `.tar.gz`
+    // entry list so the Tier 3 `.webui/sdk` consumer builds against the exact
+    // `.pubignore`-filtered package that `pub.dev` consumers receive.
+    let workspace_dart = workspace.join("dart");
     let dart_clean = root.join("dart-clean");
-    copy_dart_package_tree(&workspace.join("dart"), &dart_clean)?;
+    copy_dart_package_tree(&workspace_dart, &dart_clean)?;
+    let published_entries = check_publish_dry_run(&dart_clean)?;
+    let dart_published = root.join("dart-published");
+    stage_published_package(&workspace_dart, &dart_published, &published_entries)?;
 
     let bin_dir = consumer_dir.join("bin");
     fs::create_dir_all(&bin_dir).map_err(|error| error.to_string())?;
 
-    let dart_clean_json = json_quoted_path(&dart_clean)?;
+    let dart_published_json = json_quoted_path(&dart_published)?;
     let consumer_pubspec = format!(
         "name: dart_consumer_smoke\n\
          publish_to: none\n\n\
@@ -680,7 +687,7 @@ fn check_external_consumer(
            sdk: ^3.14.0\n\n\
          dependencies:\n  \
            microsoft_webui:\n    \
-             path: {dart_clean_json}\n"
+             path: {dart_published_json}\n"
     );
     fs::write(consumer_dir.join("pubspec.yaml"), consumer_pubspec)
         .map_err(|error| error.to_string())?;
@@ -749,10 +756,10 @@ fn check_external_consumer(
         ));
     }
 
-    check_publish_dry_run(&dart_clean)
+    Ok(())
 }
 
-fn check_publish_dry_run(dart_clean: &Path) -> Result<(), String> {
+fn check_publish_dry_run(dart_clean: &Path) -> Result<Vec<String>, String> {
     // Note: `dart pub publish --dry-run` queries `pub.dev` online to validate
     // package metadata and existing published versions. Stamp an unpublished
     // synthetic version on the staged `dart-clean` copy (real `dart/pubspec.yaml`
@@ -785,10 +792,10 @@ fn check_publish_dry_run(dart_clean: &Path) -> Result<(), String> {
         fs::write(artifact_path, b"ignored").map_err(|error| error.to_string())?;
     }
 
-    let output = build_command("dart", &["pub", "publish", "--dry-run"])
+    let output = build_command("dart", &["pub", "--verbose", "publish", "--dry-run"])
         .current_dir(dart_clean)
         .output()
-        .map_err(|error| format!("cannot run dart pub publish --dry-run: {error}"))?;
+        .map_err(|error| format!("cannot run dart pub --verbose publish --dry-run: {error}"))?;
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
@@ -801,42 +808,176 @@ fn check_publish_dry_run(dart_clean: &Path) -> Result<(), String> {
         ));
     }
 
-    // Note: `dart pub publish --dry-run` elides directory listings in stdout
-    // once a single directory exceeds 10 entries (`ascii_tree` default limit).
-    for required_entry in [
-        "CHANGELOG.md",
-        "LICENSE",
-        "README.md",
-        "main.dart",
-        "index.html",
-        "home-page.html",
-        "about-page.html",
-        "stream-page.html",
-        "greeting-card.html",
-        "build.dart",
-        "webui_ffi.g.dart",
-        "pubspec.yaml",
-    ] {
-        if !combined.contains(required_entry) {
+    let tar_entries = parse_publish_tar_entries(&combined)?;
+    verify_publish_tar_entries(dart_clean, &tar_entries)?;
+    Ok(tar_entries)
+}
+
+fn is_safe_relative_archive_path(rel: &str) -> bool {
+    !rel.is_empty()
+        && rel
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != ".." && !seg.contains(':'))
+}
+
+fn parse_publish_tar_entries(output: &str) -> Result<Vec<String>, String> {
+    const MARKER: &str = "FINE: Creating .tar.gz stream containing:";
+    let mut lines = output.lines();
+    if !lines.any(|line| line.trim_end() == MARKER) {
+        return Err(format!(
+            "dart pub --verbose publish --dry-run did not emit `{MARKER}`:\n{output}"
+        ));
+    }
+    let Some(first_line) = lines.next() else {
+        return Err("missing archive root line after tar.gz stream marker".into());
+    };
+    let Some(raw_root) = first_line.trim().strip_prefix("| ") else {
+        return Err(format!(
+            "unexpected archive root line `{first_line}` after tar.gz stream marker"
+        ));
+    };
+    let trimmed_root = raw_root
+        .strip_suffix("/.")
+        .or_else(|| raw_root.strip_suffix("\\."))
+        .unwrap_or(raw_root);
+    let root = trimmed_root.trim_end_matches(['/', '\\']);
+    if root.is_empty() {
+        return Err("archive root path in tar.gz stream listing cannot be empty".into());
+    }
+
+    let mut entries = Vec::new();
+    for line in lines {
+        let Some(raw_entry) = line.trim().strip_prefix("| ") else {
+            break;
+        };
+        entries.push(normalize_archive_entry(raw_entry, root)?);
+    }
+    if entries.is_empty() {
+        return Err("parsed zero entries from tar.gz stream listing".into());
+    }
+    Ok(entries)
+}
+
+fn normalize_archive_entry(raw_entry: &str, root: &str) -> Result<String, String> {
+    let rel = if root == "." {
+        raw_entry
+            .strip_prefix("./")
+            .or_else(|| raw_entry.strip_prefix(".\\"))
+            .unwrap_or(raw_entry)
+            .replace('\\', "/")
+    } else {
+        let Some(suffix) = raw_entry.strip_prefix(root) else {
             return Err(format!(
-                "dart pub publish --dry-run archive is missing `{required_entry}`:\n{combined}"
+                "tar.gz entry `{raw_entry}` is outside archive root `{root}`"
+            ));
+        };
+        if !suffix.starts_with(['/', '\\']) {
+            return Err(format!(
+                "tar.gz entry `{raw_entry}` does not sit beneath archive root `{root}`"
+            ));
+        }
+        suffix.trim_start_matches(['/', '\\']).replace('\\', "/")
+    };
+    if !is_safe_relative_archive_path(&rel) {
+        return Err(format!("invalid relative tar.gz entry `{rel}`"));
+    }
+    Ok(rel)
+}
+
+fn collect_relative_files(base: &Path, subdirs: &[&str]) -> Result<Vec<String>, String> {
+    let mut files = Vec::new();
+    let mut stack: Vec<PathBuf> = subdirs.iter().map(|subdir| base.join(subdir)).collect();
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)
+            .map_err(|error| format!("failed reading {}: {error}", dir.display()))?
+        {
+            let entry = entry.map_err(|error| error.to_string())?;
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let file_type = entry.file_type().map_err(|error| error.to_string())?;
+            if file_type.is_dir() {
+                stack.push(path);
+            } else if file_type.is_file() {
+                let rel = path
+                    .strip_prefix(base)
+                    .map_err(|error| error.to_string())?
+                    .to_str()
+                    .ok_or_else(|| format!("non-UTF-8 Dart package path: {}", path.display()))?
+                    .replace('\\', "/");
+                files.push(rel);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn verify_publish_tar_entries(package_dir: &Path, entries: &[String]) -> Result<(), String> {
+    let entry_set: HashSet<&str> = entries.iter().map(String::as_str).collect();
+    for required_meta in ["CHANGELOG.md", "LICENSE", "README.md", "pubspec.yaml"] {
+        if !entry_set.contains(required_meta) {
+            return Err(format!(
+                "dart pub publish --dry-run archive is missing `{required_meta}`:\n{entries:?}"
             ));
         }
     }
-    for forbidden_entry in [
-        "pubspec.lock",
-        "ignored_build_artifact.txt",
-        "ignored_coverage.lcov",
-        "ignored_protocol.bin",
-        "ignored_doc.html",
-        "renderer_test.dart",
-        "render_bench.dart",
-        "ffigen.dart",
-        "testdata",
-    ] {
-        if combined.contains(forbidden_entry) {
+    for required_source in collect_relative_files(package_dir, &["lib", "hook", "example"])? {
+        if !entry_set.contains(required_source.as_str()) {
             return Err(format!(
-                "dart pub publish --dry-run archive unexpectedly included `{forbidden_entry}`:\n{combined}"
+                "dart pub publish --dry-run archive is missing `{required_source}`:\n{entries:?}"
+            ));
+        }
+    }
+    const FORBIDDEN_TOP_LEVEL: &[&str] = &[
+        "benchmark",
+        "build",
+        "coverage",
+        "dist",
+        "doc",
+        "pubspec.lock",
+        "pubspec_overrides.yaml",
+        "test",
+        "testdata",
+        "tool",
+    ];
+    for entry in entries {
+        let top_level = entry.split('/').next().unwrap_or(entry.as_str());
+        if FORBIDDEN_TOP_LEVEL.contains(&top_level) {
+            return Err(format!(
+                "dart pub publish --dry-run archive unexpectedly included `{entry}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn stage_published_package(
+    workspace_dart: &Path,
+    dst: &Path,
+    entries: &[String],
+) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|error| error.to_string())?;
+    for rel in entries {
+        let src = workspace_dart.join(rel);
+        let target = dst.join(rel);
+        let metadata = fs::symlink_metadata(&src).map_err(|error| {
+            format!(
+                "published tar.gz entry `{rel}` missing from {}: {error}",
+                workspace_dart.display()
+            )
+        })?;
+        if metadata.is_dir() {
+            fs::create_dir_all(&target).map_err(|error| error.to_string())?;
+        } else if metadata.is_file() {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            fs::copy(&src, &target).map_err(|error| error.to_string())?;
+        } else {
+            return Err(format!(
+                "unsupported file type for published tar.gz entry `{rel}`"
             ));
         }
     }
@@ -1408,5 +1549,98 @@ mod tests {
         assert!(parse_http_chunked_frames(b"+4\r\ntest\r\n0\r\n\r\n").is_err());
         assert!(parse_http_chunked_frames(b"4\r\ntestXX0\r\n\r\n").is_err());
         assert!(parse_http_chunked_frames(b"4\r\ntest\r\n0\r\n").is_err());
+    }
+
+    #[test]
+    fn parses_and_verifies_verbose_publish_tar_entries_across_platforms() {
+        let win_verbose = concat!(
+            "FINE: Pub 3.14.0\r\n",
+            "FINE: Creating .tar.gz stream containing:\r\n",
+            "    | C:\\Users\\RUNNER~1\\Temp\\dart-clean\r\n",
+            "    | C:\\Users\\RUNNER~1\\Temp\\dart-clean\\lib\r\n",
+            "    | C:\\Users\\RUNNER~1\\Temp\\dart-clean\\lib\\microsoft_webui.dart\r\n",
+            "    | C:\\Users\\RUNNER~1\\Temp\\dart-clean\\lib\\src\\renderer.dart\r\n",
+            "    | C:\\Users\\RUNNER~1\\Temp\\dart-clean\\hook\\build.dart\r\n",
+            "    | C:\\Users\\RUNNER~1\\Temp\\dart-clean\\hook\\src\\sdk_resolver.dart\r\n",
+            "    | C:\\Users\\RUNNER~1\\Temp\\dart-clean\\example\\main.dart\r\n",
+            "    | C:\\Users\\RUNNER~1\\Temp\\dart-clean\\CHANGELOG.md\r\n",
+            "    | C:\\Users\\RUNNER~1\\Temp\\dart-clean\\LICENSE\r\n",
+            "    | C:\\Users\\RUNNER~1\\Temp\\dart-clean\\README.md\r\n",
+            "    | C:\\Users\\RUNNER~1\\Temp\\dart-clean\\pubspec.yaml\r\n",
+            "MSG : Total compressed archive size: 36 KB.\r\n",
+        );
+        let entries = parse_publish_tar_entries(win_verbose).unwrap();
+        assert!(entries.contains(&"lib/src/renderer.dart".to_string()));
+        assert!(entries.contains(&"hook/src/sdk_resolver.dart".to_string()));
+
+        // `dart pub --verbose publish --dry-run` run from `current_dir` emits `./.` / `.\.` as root.
+        let cwd_unix = concat!(
+            "FINE: Creating .tar.gz stream containing:\n",
+            "    | ./.\n",
+            "    | ./lib/microsoft_webui.dart\n",
+            "    | ./hook/build.dart\n",
+        );
+        assert_eq!(
+            parse_publish_tar_entries(cwd_unix).unwrap(),
+            vec!["lib/microsoft_webui.dart", "hook/build.dart"]
+        );
+        let cwd_win = concat!(
+            "FINE: Creating .tar.gz stream containing:\r\n",
+            "    | .\\.\r\n",
+            "    | .\\lib\\microsoft_webui.dart\r\n",
+            "    | .\\hook\\build.dart\r\n",
+        );
+        assert_eq!(
+            parse_publish_tar_entries(cwd_win).unwrap(),
+            vec!["lib/microsoft_webui.dart", "hook/build.dart"]
+        );
+
+        let pkg = tempfile::tempdir().unwrap();
+        for rel in [
+            "CHANGELOG.md",
+            "LICENSE",
+            "README.md",
+            "pubspec.yaml",
+            "lib/microsoft_webui.dart",
+            "lib/src/renderer.dart",
+            "hook/build.dart",
+            "hook/src/sdk_resolver.dart",
+            "example/main.dart",
+        ] {
+            let path = pkg.path().join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, b"stub").unwrap();
+        }
+        verify_publish_tar_entries(pkg.path(), &entries).unwrap();
+
+        // Missing any source file under `lib/` or `hook/` fails verification.
+        let without_renderer: Vec<String> = entries
+            .iter()
+            .filter(|entry| entry.as_str() != "lib/src/renderer.dart")
+            .cloned()
+            .collect();
+        let missing_err = verify_publish_tar_entries(pkg.path(), &without_renderer).unwrap_err();
+        assert!(missing_err.contains("lib/src/renderer.dart"));
+
+        // Any forbidden `.pubignore` path fails verification.
+        let mut with_forbidden = entries;
+        with_forbidden.push("test/renderer_test.dart".into());
+        assert!(verify_publish_tar_entries(pkg.path(), &with_forbidden).is_err());
+
+        // Path traversal or prefix mismatch in tar stream output is rejected.
+        let traversal = concat!(
+            "FINE: Creating .tar.gz stream containing:\n",
+            "    | /tmp/dart-clean\n",
+            "    | /tmp/dart-clean/../outside.dart\n",
+        );
+        assert!(parse_publish_tar_entries(traversal).is_err());
+        let sibling_prefix = concat!(
+            "FINE: Creating .tar.gz stream containing:\n",
+            "    | /tmp/dart-clean\n",
+            "    | /tmp/dart-clean-other/lib/microsoft_webui.dart\n",
+        );
+        assert!(parse_publish_tar_entries(sibling_prefix).is_err());
     }
 }

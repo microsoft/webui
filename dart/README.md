@@ -80,6 +80,8 @@ Future<void> main() async {
             'title': 'Streaming',
             'message': 'Dart & WebUI',
             'heading': 'Live',
+            'userKey': 'u-42',
+            'rankKey': 1,
           }),
           options: const RenderOptions(requestPath: '/stream'),
           onBoundary: (boundary) async => RenderState.fromMap({
@@ -111,6 +113,7 @@ Future<void> main() async {
         RenderState.fromMap({
           'title': 'Hello',
           'message': 'Dart & WebUI',
+          'cardLabel': 'WebUI Card',
         }),
         options: RenderOptions(requestPath: request.uri.path),
       );
