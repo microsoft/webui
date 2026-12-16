@@ -1,0 +1,164 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+import { createStreamText } from './stream-text.js';
+
+class MockText {
+  readonly nodeType = 3;
+  data: string;
+  appendCalls: string[] = [];
+  constructor(initial = '') {
+    this.data = initial;
+  }
+  get length(): number {
+    return this.data.length;
+  }
+  appendData(chunk: string): void {
+    this.appendCalls.push(chunk);
+    this.data += chunk;
+  }
+}
+
+class MockElement {
+  readonly nodeType = 1;
+  childNodes: Array<MockText | MockElement> = [];
+  ownerDocument = {
+    createTextNode: (data: string) => new MockText(data),
+  };
+  get lastChild(): MockText | MockElement | null {
+    return this.childNodes[this.childNodes.length - 1] ?? null;
+  }
+  appendChild<T extends MockText | MockElement>(child: T): T {
+    this.childNodes.push(child);
+    return child;
+  }
+}
+
+describe('createStreamText', () => {
+  test('coalesces bursty appends into one appendData per requestAnimationFrame', () => {
+    const callbacks = new Map<number, FrameRequestCallback>();
+    let nextId = 1;
+    const cancelled: number[] = [];
+    const prevRaf = globalThis.requestAnimationFrame;
+    const prevCancel = globalThis.cancelAnimationFrame;
+
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      const id = nextId++;
+      callbacks.set(id, cb);
+      return id;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = ((id: number) => {
+      cancelled.push(id);
+      callbacks.delete(id);
+    }) as typeof cancelAnimationFrame;
+
+    try {
+      const flushes: Array<[string, number]> = [];
+      const stream = createStreamText({
+        onFlush: (delta, total) => flushes.push([delta, total]),
+      });
+      const el = new MockElement();
+      const text = stream.attach(el as unknown as Element) as unknown as MockText;
+
+      assert.equal(el.childNodes.length, 1);
+      assert.equal(stream.node, text as unknown as Text);
+
+      stream.append('Hello');
+      stream.append(', ');
+      stream.append('world');
+      stream.append('');
+      assert.equal(callbacks.size, 1, 'multiple appends share one rAF');
+      assert.equal(stream.pending, 'Hello, world');
+      assert.equal(stream.length, 12);
+      assert.equal(text.data, '');
+
+      // Run frame callback.
+      const [[id, cb]] = [...callbacks.entries()];
+      callbacks.delete(id);
+      cb(16);
+
+      assert.deepEqual(text.appendCalls, ['Hello, world']);
+      assert.equal(text.data, 'Hello, world');
+      assert.equal(stream.pending, '');
+      assert.equal(stream.length, 12);
+      assert.deepEqual(flushes, [['Hello, world', 12]]);
+
+      // Synchronous flush cancels redundant scheduled rAF when sole queued sink.
+      stream.append('!');
+      assert.equal(callbacks.size, 1);
+      stream.flush();
+      assert.equal(cancelled.length, 1);
+      assert.equal(text.data, 'Hello, world!');
+      assert.equal(stream.finalize(), 'Hello, world!');
+    } finally {
+      globalThis.requestAnimationFrame = prevRaf;
+      globalThis.cancelAnimationFrame = prevCancel;
+    }
+  });
+
+  test('adopts an existing trailing SSR Text node and supports reset, pre-attach buffer, and dispose', async () => {
+    const el = new MockElement();
+    const ssrText = new MockText('SSR prefix: ');
+    el.appendChild(ssrText);
+
+    const stream = createStreamText();
+    // Pre-attach buffering flushes once attached.
+    stream.append('alpha ');
+    const adopted = stream.attach(el as unknown as Element) as unknown as MockText;
+    assert.equal(adopted, ssrText, 'must adopt trailing SSR Text node in place');
+    assert.equal(el.childNodes.length, 1);
+
+    // Without rAF in Node, falls back to queueMicrotask.
+    await Promise.resolve();
+    assert.equal(ssrText.data, 'SSR prefix: alpha ');
+    assert.deepEqual(ssrText.appendCalls, ['alpha ']);
+
+    // reset() discards pending delta and sets initial text synchronously.
+    stream.append('discarded');
+    stream.reset('next tail');
+    assert.equal(stream.pending, '');
+    assert.equal(ssrText.data, 'next tail');
+
+    // dispose() cancels pending work and detaches without mutating DOM.
+    stream.append('never committed');
+    stream.dispose();
+    assert.equal(stream.node, null);
+    assert.equal(stream.pending, '');
+    await Promise.resolve();
+    assert.equal(ssrText.data, 'next tail');
+  });
+
+  test('handles re-entrant append inside onFlush without dropping chunks', () => {
+    const callbacks: FrameRequestCallback[] = [];
+    const prevRaf = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      callbacks.push(cb);
+      return callbacks.length;
+    }) as typeof requestAnimationFrame;
+
+    try {
+      let reentered = false;
+      const stream = createStreamText({
+        onFlush: () => {
+          if (!reentered) {
+            reentered = true;
+            stream.append(' second');
+          }
+        },
+      });
+      const text = new MockText();
+      stream.attach(text as unknown as Text);
+      stream.append('first');
+      assert.equal(callbacks.length, 1);
+      callbacks.shift()!(16);
+      assert.equal(text.data, 'first');
+      assert.equal(callbacks.length, 1, 're-entrant append schedules next frame');
+      callbacks.shift()!(32);
+      assert.equal(text.data, 'first second');
+    } finally {
+      globalThis.requestAnimationFrame = prevRaf;
+    }
+  });
+});

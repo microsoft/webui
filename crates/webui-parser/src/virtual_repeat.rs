@@ -595,6 +595,7 @@ pub(crate) fn classify_container_and_scroll_root(
 struct RootScanAcc {
     key_path: Option<String>,
     key_ranges: Vec<Range<usize>>,
+    missing_branch_key: bool,
     sticky_ranges: Vec<Range<usize>>,
     sticky_condition: Option<ConditionExpr>,
     branch_conditions: Vec<Option<ConditionExpr>>,
@@ -606,8 +607,8 @@ pub(crate) fn analyze_virtual_body(
     owner: &str,
     item_var: &str,
     body: &str,
-    container_kind: VirtualContainerKind,
-    attrs: &ParsedVirtualAttrs,
+    for_key_path: Option<&str>,
+    (container_kind, attrs): (VirtualContainerKind, &ParsedVirtualAttrs),
 ) -> Result<VirtualBodyAnalysis> {
     let mut acc = RootScanAcc::default();
     scan_top_level_row_roots(owner, item_var, body, &mut acc)?;
@@ -618,8 +619,18 @@ pub(crate) fn analyze_virtual_body(
         return Err(non_exclusive_virtual_branches_error(owner).into());
     }
 
-    let Some(key_path) = acc.key_path else {
+    let key_path = if let Some(fk) = for_key_path {
+        if !acc.key_ranges.is_empty() {
+            return Err(duplicate_virtual_key_error(owner).into());
+        }
+        fk.to_owned()
+    } else if acc.missing_branch_key {
         return Err(missing_virtual_key_error(owner, item_var).into());
+    } else {
+        let Some(kp) = acc.key_path else {
+            return Err(missing_virtual_key_error(owner, item_var).into());
+        };
+        kp
     };
 
     let has_nested_sticky = has_nested_virtual_sticky(body, &acc.sticky_ranges);
@@ -772,7 +783,7 @@ fn inspect_root_element_tag(
     if let Some(range) = found_key {
         acc.key_ranges.push(range);
     } else if branch_condition.is_some() {
-        return Err(missing_virtual_key_error(owner, item_var).into());
+        acc.missing_branch_key = true;
     }
     Ok(())
 }
@@ -1133,6 +1144,17 @@ fn mismatched_virtual_branch_key_error(owner: &str, item_var: &str) -> Diagnosti
 
 #[cold]
 #[inline(never)]
+fn duplicate_virtual_key_error(owner: &str) -> Diagnostic {
+    Diagnostic::error("duplicate repeat key on virtualized <for> and child element")
+        .code(codes::INVALID_FOR_KEY)
+        .component(owner)
+        .element("for")
+        .snippet("key")
+        .help("specify key on <for> or on its row element, not both")
+}
+
+#[cold]
+#[inline(never)]
 fn invalid_virtual_key_error(owner: &str, item_var: &str, raw: &str) -> Diagnostic {
     Diagnostic::error("invalid repeat key expression on virtualized <for>")
         .code(codes::INVALID_FOR_KEY)
@@ -1449,6 +1471,31 @@ mod tests {
         assert!(
             sticky_meta.contains(r#"["row","isHeader"]"#),
             "{sticky_meta}"
+        );
+
+        // `key` authored directly on virtualized `<for>` works for both single-root
+        // and multi-branch `<if>` row bodies without repeating `key` on each branch.
+        let direct_key_html = r#"<div><for each="row in rows" key="{{row.id}}" virtual-row-size="44"><if condition="row.isHeader"><h2 virtual-sticky>{{row.title}}</h2></if><if condition="!row.isHeader"><div>{{row.label}}</div></if></for></div>"#;
+        let mut direct_parser = HtmlParser::new();
+        direct_parser
+            .parse("grouped-direct-key", direct_key_html)
+            .expect("virtual direct key server ok");
+        let direct_meta = generate_compiled_template("grouped-direct-key", direct_key_html)
+            .expect("virtual direct key client ok");
+        assert!(
+            direct_meta.contains(r#""r":[[0,"row",0,[1,0],1]]"#),
+            "{direct_meta}"
+        );
+        assert!(
+            direct_meta.contains(r#""p":["rows","id","#),
+            "{direct_meta}"
+        );
+        assert!(direct_meta.contains("data-wv-sticky"), "{direct_meta}");
+
+        // Duplicate `key` on both virtualized `<for>` and its child element fails with `invalid-for-key`.
+        expect_diag_code(
+            r#"<div><for each="x in xs" key="{{x.id}}" virtual-row-size="40"><div key="{{x.id}}">{{x.v}}</div></for></div>"#,
+            codes::INVALID_FOR_KEY,
         );
     }
 

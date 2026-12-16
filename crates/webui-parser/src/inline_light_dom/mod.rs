@@ -683,13 +683,29 @@ fn is_forbidden_leaf_element(el: &Element<'_>) -> bool {
         return el.attr("condition").is_none();
     }
     if name == "for" {
-        if el.has_attr("id") || el.has_attr("template") || el.has_attr("key") {
+        if el.has_attr("id") || el.has_attr("template") {
             return true;
         }
-        if el.attrs().any(|a| a.name.starts_with("virtual-")) {
+        if el
+            .attrs()
+            .any(|a| !matches!(a.name, "each" | "key" | "immutable"))
+        {
             return true;
         }
-        return el.attr("each").and_then(split_for_each).is_none();
+        if let Some(imm) = el.attr("immutable") {
+            if !imm.is_empty() && !imm.eq_ignore_ascii_case("immutable") {
+                return true;
+            }
+        }
+        let Some((item_var, _)) = el.attr("each").and_then(split_for_each) else {
+            return true;
+        };
+        if let Some(raw_key) = el.attr("key") {
+            if crate::parse_relative_repeat_key_expr("", item_var, raw_key).is_err() {
+                return true;
+            }
+        }
+        return false;
     }
     name.eq_ignore_ascii_case("slot")
         || name.eq_ignore_ascii_case("script")

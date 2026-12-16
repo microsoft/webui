@@ -1,0 +1,77 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+import { startRuntime } from '../../../src/runtime.js';
+import { WebUIElement, observable } from '../../../src/index.js';
+import { createStreamText, type StreamText } from '../../../src/stream-text.js';
+
+interface Turn {
+  id: string;
+  author: { name: string };
+  content: string;
+}
+
+interface Pair {
+  id: string;
+  term: string;
+  def: string;
+}
+
+interface MutableRow {
+  meta: { label: string };
+}
+
+declare global {
+  interface Window {
+    __connectOrder?: string[];
+    __cardSetCounts?: Record<string, number>;
+    __streamCtrl?: StreamText;
+    __ssrTextNode?: Node | null;
+  }
+}
+
+window.__connectOrder = [];
+window.__cardSetCounts = {};
+
+class TestConnectProbe extends HTMLElement {
+  connectedCallback(): void {
+    const id = this.getAttribute('data-id');
+    if (id !== null) window.__connectOrder!.push(id);
+  }
+}
+customElements.define('test-connect-probe', TestConnectProbe);
+
+export class TestTurnCard extends WebUIElement {
+  @observable turn: Turn = { id: '', author: { name: '' }, content: '' };
+
+  turnChanged(_old: Turn, value: Turn): void {
+    if (value?.id) {
+      window.__cardSetCounts![value.id] = (window.__cardSetCounts![value.id] ?? 0) + 1;
+    }
+  }
+}
+
+export class TestForImmutableStream extends WebUIElement {
+  @observable turns: Turn[] = [];
+  @observable activeId = '';
+  @observable pairs: Pair[] = [];
+  @observable mutableRows: MutableRow[] = [];
+  streamTarget!: HTMLParagraphElement;
+  private stream?: StreamText;
+
+  protected override hydratedCallback(): void {
+    window.__ssrTextNode = this.streamTarget.firstChild;
+    this.stream = createStreamText();
+    this.stream.attach(this.streamTarget);
+    window.__streamCtrl = this.stream;
+  }
+
+  override disconnectedCallback(): void {
+    this.stream?.dispose();
+    super.disconnectedCallback();
+  }
+}
+
+TestTurnCard.define('test-turn-card');
+TestForImmutableStream.define('test-for-immutable-stream');
+startRuntime();

@@ -89,6 +89,7 @@ impl DepEntry {
 const SKIP_NONE: u8 = 0;
 const SKIP_FROZEN_AND_PRIMITIVE: u8 = 1;
 const SKIP_PRIMITIVE_ONLY: u8 = 2;
+const SKIP_IMMUTABLE: u8 = 3;
 
 /// Per-section multi-root static dependency map emitted as `dp`.
 #[derive(Default)]
@@ -156,27 +157,33 @@ impl DepPlan {
 
         propagate_bottom_up(meta, &interns, &mut needs);
 
-        let repeat_item_var = collect_repeat_item_vars(meta, section_count);
+        let repeat_specs = collect_repeat_item_vars(meta, section_count);
 
         let mut reachable: Vec<Vec<u64>> = (0..section_count).map(|_| vec![0u64; words]).collect();
         reachable[0].copy_from_slice(&needs[0]);
-        for (child_idx, item_var) in repeat_item_var.iter().enumerate().skip(1) {
-            if let Some(item_id) = item_var.and_then(|name| interns.get(name)) {
-                if has_bit(&needs[child_idx], item_id) {
-                    set_bit(&mut reachable[child_idx], item_id);
+        for (child_idx, spec) in repeat_specs.iter().enumerate().skip(1) {
+            if let Some((item_var, _)) = spec {
+                if let Some(item_id) = interns.get(item_var) {
+                    if has_bit(&needs[child_idx], item_id) {
+                        set_bit(&mut reachable[child_idx], item_id);
+                    }
                 }
             }
         }
         propagate_top_down(meta, &interns, &needs, &mut reachable);
 
+        let repeat_item_var: Vec<Option<&str>> = repeat_specs
+            .iter()
+            .map(|spec| spec.map(|(name, _)| name))
+            .collect();
         let emit_dp = compute_emit_dp(meta, &interns, &needs, &reachable, &repeat_item_var);
 
         let root = build_section_map(meta, 0, &interns, &needs, &reachable[0]);
         let mut blocks = Vec::with_capacity(meta.blocks.len());
         for i in 0..meta.blocks.len() {
             let s_idx = i + 1;
-            let skip_mode = repeat_item_var[s_idx].map_or(SKIP_NONE, |item_var| {
-                classify_skip_safety(meta, s_idx, item_var)
+            let skip_mode = repeat_specs[s_idx].map_or(SKIP_NONE, |(item_var, immutable)| {
+                classify_skip_safety(meta, s_idx, item_var, immutable)
             });
             let mut map = if emit_dp[s_idx] {
                 let mut m = build_section_map(meta, s_idx, &interns, &needs, &reachable[s_idx]);
@@ -510,13 +517,18 @@ fn shares_any_bit_except(a: &[u64], b: &[u64], skip: Option<usize>) -> bool {
     false
 }
 
-fn collect_repeat_item_vars(meta: &TemplateMeta, section_count: usize) -> Vec<Option<&str>> {
-    let mut repeat_item_var = vec![None; section_count];
+fn collect_repeat_item_vars(
+    meta: &TemplateMeta,
+    section_count: usize,
+) -> Vec<Option<(&str, bool)>> {
+    let mut repeat_item_var: Vec<Option<(&str, bool)>> = vec![None; section_count];
     for s_idx in 0..section_count {
         for repeat in &section_at(meta, s_idx).repeats {
             let child_idx = repeat.block_index + 1;
             if child_idx < section_count {
-                repeat_item_var[child_idx] = Some(repeat.item_var.as_str());
+                let prev_imm = repeat_item_var[child_idx].is_some_and(|(_, imm)| imm);
+                repeat_item_var[child_idx] =
+                    Some((repeat.item_var.as_str(), prev_imm || repeat.immutable));
             }
         }
     }
@@ -677,11 +689,16 @@ fn is_shallow_item_path(path: &str, item_var: &str) -> bool {
     }
 }
 
-fn classify_skip_safety(meta: &TemplateMeta, repeat_section_idx: usize, item_var: &str) -> u8 {
+fn classify_skip_safety(
+    meta: &TemplateMeta,
+    repeat_section_idx: usize,
+    item_var: &str,
+    immutable: bool,
+) -> u8 {
     let section_count = 1 + meta.blocks.len();
     let mut visited = vec![false; section_count];
     let mut stack = Vec::with_capacity(4);
-    let mut frozen_safe = true;
+    let mut frozen_safe = !immutable;
     stack.push(repeat_section_idx);
     while let Some(s_idx) = stack.pop() {
         if s_idx >= section_count || visited[s_idx] {
@@ -699,7 +716,7 @@ fn classify_skip_safety(meta: &TemplateMeta, repeat_section_idx: usize, item_var
             stack.push(block_idx + 1);
         }
         for repeat in &section.repeats {
-            if path_root(&repeat.collection) == item_var {
+            if frozen_safe && path_root(&repeat.collection) == item_var {
                 frozen_safe = false;
             }
             if repeat.item_var != item_var {
@@ -707,7 +724,9 @@ fn classify_skip_safety(meta: &TemplateMeta, repeat_section_idx: usize, item_var
             }
         }
     }
-    if frozen_safe {
+    if immutable {
+        SKIP_IMMUTABLE
+    } else if frozen_safe {
         SKIP_FROZEN_AND_PRIMITIVE
     } else {
         SKIP_PRIMITIVE_ONLY
@@ -1062,6 +1081,31 @@ mod tests {
         let live_bool = r#"<ul><for each="row in rows"><li><if condition="edit"><input type="checkbox" :checked="{{row.done}}"></if></li></for></ul>"#;
         let live_bool_json = generate_compiled_template("test-fs-live-bool", live_bool).unwrap();
         assert!(!live_bool_json.contains(r#""fs":"#), "{live_bool_json}");
+
+        // Opt-in `<for ... immutable>` emits `"fs":3` across deep paths, `:prop`, and nested `<for>`,
+        // while still omitting `fs` when a native live form property binds to `item_var`.
+        let imm_chat = r#"<div><for each="turn in turns" immutable key="{{turn.id}}"><article>{{turn.author.name}}<x-card :turn="{{turn}}"></x-card><for each="step in turn.steps"><span>{{step.name}}</span></for></article></for></div>"#;
+        let imm_json = generate_compiled_template("test-fs-imm", imm_chat).unwrap();
+        assert!(imm_json.contains(r#""fs":3"#), "{imm_json}");
+
+        let imm_live = r#"<ul><for each="row in rows" immutable><li><input :value="{{row.text}}"></li></for></ul>"#;
+        let imm_live_json = generate_compiled_template("test-fs-imm-live", imm_live).unwrap();
+        assert!(!imm_live_json.contains(r#""fs":"#), "{imm_live_json}");
+
+        let bad_imm = crate::plugin::webui::compile_to_metadata(
+            "test-bad-imm",
+            r#"<for each="row in rows" immutable="false"><span>{{row.name}}</span></for>"#.into(),
+            Vec::new(),
+        )
+        .err()
+        .expect("immutable=\"false\" must fail");
+        let crate::ParserError::Template(diag) = bad_imm else {
+            panic!("expected template diagnostic");
+        };
+        assert_eq!(
+            diag.error_code(),
+            Some(crate::diagnostic::codes::INVALID_FOR_IMMUTABLE)
+        );
     }
 
     #[test]

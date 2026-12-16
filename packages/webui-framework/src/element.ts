@@ -61,14 +61,8 @@ interface BoundTemplateEvent extends TemplateEventListener {
 }
 
 function resolveEventArg(owner: TemplateElement, arg: CompiledEventArg, event: Event, scope?: ScopeFrame): unknown {
-  switch (arg[0]) {
-    case 'e': return event;
-    case 'p': return owner.$resolveValue(arg[1], scope);
-    case 's': return arg[1];
-    case 'n': return arg[1];
-    case 'b': return !!arg[1];
-    case 'z': return null;
-  }
+  const k = arg[0];
+  return k === 'e' ? event : k === 'p' ? owner.$resolveValue(arg[1], scope) : k === 'b' ? !!arg[1] : k === 'z' ? null : arg[1];
 }
 
 /**
@@ -191,7 +185,7 @@ export class WebUIElement extends TemplateElement {
 
   override [FLUSH_UPDATES](): void {
     if (this.$pc) {
-      this.$notifyHydrated();
+      this.$nh();
       // Keep bindings queued until reconnect can deliver the deferred callbacks.
       if (!this.isConnected) return;
     }
@@ -388,30 +382,26 @@ function wireEvents(
   if (!capacity) return;
   const listeners = capacity > 1 ? new Array<TemplateEventListener>(capacity) : undefined;
   let count = 0;
+  const push = (l?: BoundTemplateEvent): void => {
+    if (l) {
+      if (listeners) listeners[count++] = l;
+      else instance.listeners = l;
+    }
+  };
   if (groups) {
     for (let i = 0; i < groups.length; i++) {
       const [eventName, bindings] = groups[i];
       for (let j = 0; j < bindings.length; j++) {
         const [handlerName, args, target] = bindings[j];
         const el = elements[target];
-        if (el && el.nodeType === 1) {
-          const listener = addEvent(host, el, eventName, handlerName, args, instance.scope);
-          if (listener) {
-            if (listeners) listeners[count++] = listener;
-            else instance.listeners = listener;
-          }
-        }
+        if (el?.nodeType === 1) push(addEvent(host, el, eventName, handlerName, args, instance.scope));
       }
     }
   }
   // Only composed inner events reach these host listeners.
   if (rootEvents) {
     for (let i = 0; i < rootEvents.length; i++) {
-      const listener = addEvent(host, host, rootEvents[i][0], rootEvents[i][1], rootEvents[i][2]);
-      if (listener) {
-        if (listeners) listeners[count++] = listener;
-        else instance.listeners = listener;
-      }
+      push(addEvent(host, host, rootEvents[i][0], rootEvents[i][1], rootEvents[i][2]));
     }
   }
   if (listeners && count) {
@@ -460,27 +450,14 @@ function wireRefs(
 }
 
 function handleTemplateEvent(this: BoundTemplateEvent, event: Event): void {
-  const { o: owner, m: method, a: args, s: scope } = this;
-  switch (args.length) {
-    case 0:
-      method.call(owner);
-      return;
-    case 1:
-      method.call(owner, resolveEventArg(owner, args[0], event, scope));
-      return;
-    case 2:
-      method.call(
-        owner,
-        resolveEventArg(owner, args[0], event, scope),
-        resolveEventArg(owner, args[1], event, scope),
-      );
-      return;
-    default: {
-      const values = new Array<unknown>(args.length);
-      for (let i = 0; i < args.length; i++) {
-        values[i] = resolveEventArg(owner, args[i], event, scope);
-      }
-      method.apply(owner, values);
-    }
+  const { o, m, a, s } = this;
+  const n = a.length;
+  if (!n) m.call(o);
+  else if (n === 1) m.call(o, resolveEventArg(o, a[0], event, s));
+  else if (n === 2) m.call(o, resolveEventArg(o, a[0], event, s), resolveEventArg(o, a[1], event, s));
+  else {
+    const values = new Array<unknown>(n);
+    for (let i = 0; i < n; i++) values[i] = resolveEventArg(o, a[i], event, s);
+    m.apply(o, values);
   }
 }

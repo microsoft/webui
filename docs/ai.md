@@ -165,6 +165,7 @@ Prefer a built-in HTML element or modern CSS feature over a hand-built one.
 | Text that never changes on the client | server state JSON | `@observable` |
 | Focus / scroll / measure | `w-ref="{el}"` + a `.ts` file | `querySelector` |
 | Custom form control (FACE) | `WebUIFormElement` from `@microsoft/webui-framework/form.js` | Manual `attachInternals()` + hand-rolled disabled/validity plumbing |
+| High-frequency token streaming | `createStreamText()` from `@microsoft/webui-framework/stream-text.js` + `w-ref` | Reassigning a growing `@observable` string on every token |
 
 ## Mental model
 
@@ -387,8 +388,12 @@ setup, module mapping, prefetch behavior, and error handling.
   <div>{{item.name}} - {{item.price}}</div>
 </for>
 
-<for each="item in reorderableItems">
-  <todo-row key="{{item.id}}" title="{{item.title}}"></todo-row>
+<for each="item in reorderableItems" key="{{item.id}}">
+  <todo-row title="{{item.title}}"></todo-row>
+</for>
+
+<for each="entry in entries" key="{{entry.id}}" immutable>
+  <entry-card :entry="{{entry}}"></entry-card>
 </for>
 ```
 
@@ -418,9 +423,16 @@ setup, module mapping, prefetch behavior, and error handling.
   validation and keys.
 - Repeats reconcile by array position by default; item attributes never act as
   keys, and `data-key` is an ordinary application attribute.
-- Add compiler-only `key="{{item.id}}"` to the first concrete child to preserve
-  identity across reorder. Leading `<if>` wrappers are transparent; `key`
-  directly on `<if>`, `<for>`, or `<outlet>` is invalid.
+- Add compiler-only `key="{{item.id}}"` directly on `<for>` (recommended,
+  especially for multi-element bodies and `<if>` branches) or on the first
+  concrete child element to preserve identity across reorder. Leading `<if>`
+  wrappers are transparent; putting `key` on `<if>`, `<outlet>`, a self-closing
+  `<for id="..." />` reference, or both `<for>` and a child element fails with
+  `invalid-for-key`.
+- Add boolean `immutable` on `<for>` when row objects are replaced rather than
+  mutated in place so unchanged rows skip in O(1) via `Object.is` even for
+  unfrozen objects, nested paths, `:prop` bindings, and nested `<for>` loops.
+  Omit `immutable` to keep default mutable-object reconciliation.
 - `key="{{item}}"` supports arrays of unique string or finite-number primitives.
   Key paths must be rooted at the loop variable or the build fails with
   `invalid-for-key`. Duplicate or invalid runtime keys warn once and fall back

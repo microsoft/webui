@@ -190,6 +190,12 @@
         "types": "./dist/form.d.ts",
         "default": "./dist/form.js"
       }
+    },
+    "./stream-text.js": {
+      "import": {
+        "types": "./dist/stream-text.d.ts",
+        "default": "./dist/stream-text.js"
+      }
     }
   },
   "files": [

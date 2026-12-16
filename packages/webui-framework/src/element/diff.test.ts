@@ -11,6 +11,7 @@ import {
   findRootRepeat,
   lastInstanceNode,
   lastRepeatNode,
+  moveInstanceBefore,
   seedHydratedRepeatKeys,
   syncRepeat,
 } from './diff.js';
@@ -1301,5 +1302,175 @@ describe('syncRepeat scoped dp updates and sound immutable/primitive row skips',
     assert.equal(instances[1].scope?.value, aNext);
     assert.equal(instances[3].scope?.value, s0Next);
     assert.deepEqual(rep.keyState?.keys, ['p0', 'b', 'a', 's0']);
+  });
+
+  test('fs=3 (<for immutable>) skips unchanged non-frozen objects while preserving mutable default and full refresh', () => {
+    const a = { id: 'a', nested: { name: 'Alice' } };
+    const b = { id: 'b', nested: { name: 'Bob' } };
+    const bReplaced = { id: 'b', nested: { name: 'Bobby' } };
+
+    const immA = itemInstance(a);
+    const immB = itemInstance(b);
+    immA.meta = immB.meta = { h: '', fs: 3, dp: { item: [0], outer: [1] } };
+
+    let current: unknown[] = [a, b];
+    const updates: Array<{ item: unknown; root: string | undefined }> = [];
+    const host = repeatHost(current, [], [], [], []);
+    host.$resolveValue = () => current;
+    host.$updateInstance = (inst, _partial, root) => {
+      updates.push({ item: inst.scope?.value, root });
+    };
+
+    const rep = repeatBinding(current, [immA, immB]);
+    // Same non-frozen object references in a new outer array: zero row flushes.
+    current = [a, b];
+    syncRepeat(host, rep);
+    assert.equal(updates.length, 0, 'fs=3 must skip unchanged non-frozen objects via Object.is');
+
+    // Replace only `b`: only `bReplaced` flushes with scoped `item` root.
+    current = [a, bReplaced];
+    syncRepeat(host, rep);
+    assert.deepEqual(updates, [{ item: bReplaced, root: 'item' }]);
+
+    // Explicit full refresh (`full = true`) still reconciles all rows.
+    updates.length = 0;
+    syncRepeat(host, rep, true);
+    assert.deepEqual(updates, [
+      { item: a, root: undefined },
+      { item: bReplaced, root: undefined },
+    ]);
+
+    // Default `fs=2` (mutable contract) still reconciles non-frozen objects.
+    const mutA = itemInstance(a);
+    mutA.meta = { h: '', fs: 2, dp: { item: [0] } };
+    updates.length = 0;
+    current = [a];
+    syncRepeat(host, repeatBinding([a], [mutA]));
+    assert.deepEqual(updates, [{ item: a, root: 'item' }]);
+  });
+
+  test('batches contiguous newly created rows into a single DocumentFragment live insertion in positional and keyed sync', () => {
+    class MockNode {
+      nodeType: number;
+      parentNode: MockNode | null = null;
+      childNodes: MockNode[] = [];
+      isConnected = false;
+      ownerDocument: MockDoc;
+      label: string;
+      liveInserts = 0;
+      constructor(doc: MockDoc, nodeType: number, label: string) {
+        this.ownerDocument = doc;
+        this.nodeType = nodeType;
+        this.label = label;
+      }
+      get firstChild(): MockNode | null { return this.childNodes[0] ?? null; }
+      get lastChild(): MockNode | null { return this.childNodes[this.childNodes.length - 1] ?? null; }
+      get nextSibling(): MockNode | null {
+        if (!this.parentNode) return null;
+        const idx = this.parentNode.childNodes.indexOf(this);
+        return idx >= 0 ? this.parentNode.childNodes[idx + 1] ?? null : null;
+      }
+      insertBefore(node: MockNode, ref: MockNode | null): MockNode {
+        if (this.isConnected) this.liveInserts++;
+        const items = node.nodeType === 11 ? node.childNodes.splice(0) : [node];
+        const refIdx = ref ? this.childNodes.indexOf(ref) : -1;
+        let at = refIdx >= 0 ? refIdx : this.childNodes.length;
+        for (const item of items) {
+          if (item.parentNode) {
+            const oldIdx = item.parentNode.childNodes.indexOf(item);
+            if (oldIdx >= 0) {
+              item.parentNode.childNodes.splice(oldIdx, 1);
+              if (item.parentNode === this && oldIdx < at) at--;
+            }
+          }
+          item.parentNode = this;
+          item.isConnected = this.isConnected;
+          this.childNodes.splice(at++, 0, item);
+        }
+        return node;
+      }
+      removeChild(node: MockNode): MockNode {
+        const idx = this.childNodes.indexOf(node);
+        if (idx >= 0) this.childNodes.splice(idx, 1);
+        node.parentNode = null;
+        node.isConnected = false;
+        return node;
+      }
+    }
+    class MockDoc {
+      createDocumentFragment(): MockNode { return new MockNode(this, 11, '#frag'); }
+    }
+
+    const doc = new MockDoc();
+    const container = new MockNode(doc, 1, 'container');
+    container.isConnected = true;
+    const anchor = new MockNode(doc, 8, 'start');
+    container.insertBefore(anchor, null);
+
+    let items: Array<{ id: string }> = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+    const host: RepeatHost = {
+      $resolveValue: () => items,
+      $hasStateRoot: () => true,
+      $createBlockInstance: (_b, scope, parent, cont) => {
+        const id = (scope!.value as { id: string }).id;
+        const staging = doc.createDocumentFragment();
+        const n1 = new MockNode(doc, 1, `${id}:1`);
+        const n2 = new MockNode(doc, 1, `${id}:2`);
+        staging.insertBefore(n1, null);
+        staging.insertBefore(n2, null);
+        return {
+          meta: { h: '', fs: 3 },
+          scope,
+          parent,
+          container: cont,
+          nodes: [n1 as unknown as Node, n2 as unknown as Node],
+          targets: [],
+          conds: [],
+          repeats: [],
+        };
+      },
+      $updateInstance: () => {},
+      $removeInstance: (inst) => {
+        for (const n of inst.nodes) {
+          const mn = n as unknown as MockNode;
+          mn.parentNode?.removeChild(mn);
+        }
+      },
+      $changeStructure: () => {},
+      $insertInstanceBefore: (ref, cont, inst) => {
+        moveInstanceBefore(ref, cont, inst);
+      },
+    };
+
+    const rep: RepeatBinding = {
+      collection: 'items',
+      itemVar: 'item',
+      blockIndex: 0,
+      container: container as unknown as ParentNode & Node,
+      start: anchor as unknown as Comment,
+      owner: emptyInstance(),
+      instances: [],
+      synced: true,
+      keyState: createRepeatKeyState('id'),
+    };
+
+    // 1. Positional initial mount of 3 multi-node rows -> 1 live insertBefore!
+    container.liveInserts = 0;
+    syncRepeat(host, rep);
+    assert.equal(container.liveInserts, 1, 'positional mount of 3 rows must coalesce into 1 live insertBefore');
+    assert.deepEqual(
+      container.childNodes.slice(1).map(n => n.label),
+      ['a:1', 'a:2', 'b:1', 'b:2', 'c:1', 'c:2'],
+    );
+
+    // 2. Keyed prepend of 2 new rows before existing [a, b, c] -> 1 live insertBefore in forward order!
+    items = [{ id: 'x' }, { id: 'y' }, ...items];
+    container.liveInserts = 0;
+    syncRepeat(host, rep);
+    assert.equal(container.liveInserts, 1, 'keyed prepend of 2 contiguous rows must coalesce into 1 live insertBefore');
+    assert.deepEqual(
+      container.childNodes.slice(1).map(n => n.label),
+      ['x:1', 'x:2', 'y:1', 'y:2', 'a:1', 'a:2', 'b:1', 'b:2', 'c:1', 'c:2'],
+    );
   });
 });

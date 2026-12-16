@@ -625,6 +625,159 @@ fn strip_condition_braces(value: &str) -> &str {
         .map_or(value, str::trim)
 }
 
+pub(crate) fn is_valid_repeat_key_subpath(path: &str) -> bool {
+    !path.is_empty()
+        && path.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+}
+
+pub(crate) fn parse_relative_repeat_key_expr(
+    owner: &str,
+    item_var: &str,
+    raw: &str,
+) -> Result<String> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix("{{")
+        .and_then(|v| v.strip_suffix("}}"))
+        .filter(|v| !v.starts_with('{') && !v.ends_with('}'))
+        .map(str::trim);
+    let Some(key) = inner else {
+        return Err(for_key_expr_error(owner, item_var, raw).into());
+    };
+    if key == item_var {
+        return Ok(String::new());
+    }
+    if let Some(rel) = key.strip_prefix(item_var).and_then(|r| r.strip_prefix('.')) {
+        if is_valid_repeat_key_subpath(rel) {
+            return Ok(rel.to_string());
+        }
+    }
+    Err(for_key_expr_error(owner, item_var, raw).into())
+}
+
+pub(crate) fn parse_for_tag_key(
+    owner: &str,
+    item_var: &str,
+    tag: &html::Tag<'_>,
+    is_reference: bool,
+) -> Result<Option<String>> {
+    let mut found = None;
+    for attr in tag.attrs() {
+        if attr.name != "key" {
+            continue;
+        }
+        if found.is_some() {
+            return Err(duplicate_for_tag_key_error(owner).into());
+        }
+        if is_reference {
+            return Err(reference_for_key_error(owner).into());
+        }
+        let raw = attr.value.unwrap_or_default();
+        found = Some(parse_relative_repeat_key_expr(owner, item_var, raw)?);
+    }
+    Ok(found)
+}
+
+pub(crate) fn parse_for_immutable(
+    owner: &str,
+    tag: &html::Tag<'_>,
+    is_reference: bool,
+) -> Result<bool> {
+    let mut seen = false;
+    for attr in tag.attrs() {
+        if attr.name != "immutable" {
+            continue;
+        }
+        if seen {
+            return Err(invalid_for_immutable_error(
+                owner,
+                None,
+                "duplicate immutable attribute on <for>",
+                "keep at most one boolean immutable attribute on <for>",
+            )
+            .into());
+        }
+        if is_reference {
+            return Err(invalid_for_immutable_error(
+                owner,
+                None,
+                "immutable is not allowed on a self-closing <for> reference",
+                "place immutable on the <for id=\"...\"> definition; references inherit it automatically",
+            )
+            .into());
+        }
+        if let Some(val) = attr.value {
+            if !val.is_empty() && !val.eq_ignore_ascii_case("immutable") {
+                return Err(invalid_for_immutable_error(
+                    owner,
+                    Some(val),
+                    "invalid value for boolean immutable attribute on <for>",
+                    "write boolean immutable without a value, e.g. <for each=\"item in items\" immutable>",
+                )
+                .into());
+            }
+        }
+        seen = true;
+    }
+    Ok(seen)
+}
+
+#[cold]
+#[inline(never)]
+fn for_key_expr_error(owner: &str, item_var: &str, key: &str) -> Diagnostic {
+    Diagnostic::error("invalid repeat key expression")
+        .code(codes::INVALID_FOR_KEY)
+        .component(owner)
+        .snippet(key)
+        .help(format!(
+            "use key=\"{{{{{item_var}}}}}\" or key=\"{{{{{item_var}.id}}}}\" on <for> or on its first concrete child element"
+        ))
+}
+
+#[cold]
+#[inline(never)]
+fn duplicate_for_tag_key_error(owner: &str) -> Diagnostic {
+    Diagnostic::error("duplicate key attribute on <for>")
+        .code(codes::INVALID_FOR_KEY)
+        .component(owner)
+        .element("for")
+        .snippet("key")
+        .help("specify at most one key attribute on <for>")
+}
+
+#[cold]
+#[inline(never)]
+fn reference_for_key_error(owner: &str) -> Diagnostic {
+    Diagnostic::error("key is not allowed on a self-closing <for> reference")
+        .code(codes::INVALID_FOR_KEY)
+        .component(owner)
+        .element("for")
+        .snippet("key")
+        .help("place key on the <for id=\"...\"> definition; references inherit it automatically")
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_for_immutable_error(
+    owner: &str,
+    value: Option<&str>,
+    message: &str,
+    help: &str,
+) -> Diagnostic {
+    let snippet = value.map_or_else(|| "immutable".to_string(), |v| format!("immutable=\"{v}\""));
+    Diagnostic::error(message)
+        .code(codes::INVALID_FOR_IMMUTABLE)
+        .component(owner)
+        .element("for")
+        .snippet(snippet)
+        .help(help)
+}
+
 /// Returns true for whitespace-only text that contains a line break.
 ///
 /// SSR drops these formatting runs, while inline spaces and tabs remain
@@ -4537,6 +4690,12 @@ impl HtmlParser {
 
         let named_id = validate_for_id(&self.current_fragment_id, &element.tag)
             .map_err(|error| locate_for_error(error, element))?;
+        let is_reference = named_id.is_some() && element.self_closing();
+        let _immutable = parse_for_immutable(&self.current_fragment_id, &element.tag, is_reference)
+            .map_err(|error| locate_for_error(error, element))?;
+        let for_key =
+            parse_for_tag_key(&self.current_fragment_id, item, &element.tag, is_reference)
+                .map_err(|error| locate_for_error(error, element))?;
         let virtual_attrs =
             virtual_repeat::parse_virtual_for_attrs(&self.current_fragment_id, &element.tag)
                 .map_err(|error| virtual_repeat::locate_virtual_error(error, element))?;
@@ -4573,8 +4732,8 @@ impl HtmlParser {
                 &self.current_fragment_id,
                 item,
                 body_html,
-                container_kind,
-                &attrs,
+                for_key.as_deref(),
+                (container_kind, &attrs),
             )
             .map_err(|error| virtual_repeat::locate_virtual_error(error, element))?;
             self.virtual_owners.insert(self.current_fragment_id.clone());

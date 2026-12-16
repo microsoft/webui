@@ -253,10 +253,13 @@ export interface TemplateBlockMeta {
    * - `2`: no native live properties reading `itemVar`, but item paths traverse
    *   nested sub-objects/collections — collection-only updates may skip
    *   unchanged primitive rows only.
+   * - `3`: explicit `<for ... immutable>` snapshot contract (no native live
+   *   properties reading `itemVar`) — collection-only updates skip any row
+   *   whose item satisfies `Object.is(prevItem, nextItem)`.
    * - absent: uncompiled/legacy metadata or contains native live-property item
    *   bindings (`:value`, `:checked`, ...) — never skip reused rows.
    */
-  fs?: 1 | 2;
+  fs?: 1 | 2 | 3;
 }
 
 export const TEMPLATE_META_VERSION = 8;

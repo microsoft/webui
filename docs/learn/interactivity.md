@@ -66,6 +66,7 @@ wait for it to arrive. Repeated startup calls do not repeat installation.
 | `interaction-hydration.js` | Interaction-based activation |
 | `island-delegation.js` | ~1.7 KB gzip per-island event-delegated resumable loader |
 | `form.js` | Opt-in `WebUIFormElement` base class for Form-Associated Custom Elements |
+| `stream-text.js` | Opt-in `createStreamText()` rAF-coalesced `Text.appendData()` primitive for high-frequency token streaming (0 B when unused) |
 
 ### Releasing unused templates
 
@@ -928,6 +929,67 @@ Follow these rules whether extending `WebUIFormElement` or calling
   render styled on the server's first paint. Use `internals.states`
   (`:state(dirty)`, `:state(dragging)`) via `$setState()` for internal
   runtime-only states so you avoid mutating host DOM attributes.
+
+## Streaming Text (`stream-text.js`)
+
+For high-frequency text streaming (such as live token or log streams arriving at
+50-200+ chunks/sec), replacing an `@observable` string on every chunk copies the
+full accumulated prefix on each update and resets active user text selection.
+
+Use the opt-in pure-ESM `@microsoft/webui-framework/stream-text.js` subpath
+(**0 B** in `startRuntime()` when unused) to coalesce incoming deltas into a
+single `CharacterData.prototype.appendData(delta)` write per animation frame:
+
+```typescript
+import { WebUIElement } from '@microsoft/webui-framework';
+import { createStreamText, type StreamText } from '@microsoft/webui-framework/stream-text.js';
+
+export class LiveTranscript extends WebUIElement {
+  outputEl!: HTMLParagraphElement;
+  private stream?: StreamText;
+
+  protected override hydratedCallback(): void {
+    this.stream = createStreamText({
+      onFlush: (_delta, _totalLength) => {
+        // Optional post-commit hook (for example auto-scroll when pinned).
+      },
+    });
+    // Adopts an existing trailing SSR Text node in place, or appends one.
+    this.stream.attach(this.outputEl);
+  }
+
+  pushChunk(delta: string): void {
+    this.stream?.append(delta);
+  }
+
+  finishStream(): string {
+    return this.stream?.finalize() ?? '';
+  }
+
+  override disconnectedCallback(): void {
+    this.stream?.dispose();
+    super.disconnectedCallback();
+  }
+}
+
+LiveTranscript.define('live-transcript');
+```
+
+```html
+<!-- live-transcript.html -->
+<p class="output" w-ref="{outputEl}">{{initialText}}</p>
+```
+
+- **`attach(target)`** binds a `Text` node or container `Element`. When given an
+  element whose `lastChild` is already a `Text` node (such as an SSR-rendered
+  prefix), it adopts that node in place without creating extra DOM nodes.
+- **`append(chunk)`** buffers deltas and commits at most one `appendData()` per
+  `requestAnimationFrame` (falling back to `queueMicrotask` when
+  `requestAnimationFrame` is unavailable), preserving active `Selection` ranges
+  inside already-streamed prefix text.
+- **`flush()`**, **`reset(initialText?)`**, **`finalize()`**, and
+  **`dispose()`** provide synchronous commit, tail-block handoff (for promoting
+  completed blocks into `<for immutable>`), final text retrieval, and cleanup.
 
 ## Loading Static Component Assets
 

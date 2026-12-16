@@ -145,14 +145,9 @@ function acceptTemplateData(
     else queueCatalogStyles(componentStyles);
   }
   const registry = (window.__webui ??= {}).templates ??= {};
-  for (let i = 0; i < names.length; i++) {
-    const tag = names[i];
-    registry[tag] = templates[tag];
-  }
+  for (const tag of names) registry[tag] = templates[tag];
   if (templateRuntimeReady) {
-    for (let i = 0; i < names.length; i++) {
-      completeTemplateDefinition(names[i]);
-    }
+    for (const tag of names) completeTemplateDefinition(tag);
   }
   return names;
 }
@@ -161,8 +156,7 @@ let registryInstalled = false;
 
 /** Install this realm's renderer resource bridge once. Pure API imports do not install it. */
 export function installTemplateRegistry(): void {
-  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function' ||
-      registryInstalled) return;
+  if (typeof window > 'u' || typeof window.addEventListener !== 'function' || registryInstalled) return;
   registryInstalled = true;
   if (window.__webui?.componentStyles) registerStyles(window.__webui.componentStyles);
   onTemplatesRegistered((detail) => {
@@ -254,12 +248,9 @@ declare global {
  * without every app eagerly parsing route/template metadata at startup.
  */
 export function getTemplate(name: string): TemplateMeta | undefined {
-  let meta = window.__webui?.templates?.[name];
-  if (!meta) {
-    loadWebUIDataBlock();
-    meta = window.__webui?.templates?.[name];
-  }
-  if (!meta) meta = templateCacheHooks?.lookup(name);
+  const meta = window.__webui?.templates?.[name]
+    ?? (loadWebUIDataBlock(), window.__webui?.templates?.[name])
+    ?? templateCacheHooks?.lookup(name);
   if (meta) {
     normalizeTemplate(name, meta);
     noteTemplateRead();
