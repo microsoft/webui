@@ -259,10 +259,8 @@ export class StreamingSession {
         wasm.__wbg_streamingsession_free(ptr, 0);
     }
     /**
-     * Write the parent bytes after the committed occurrence.
-     *
-     * Valid only after `resume()`. Returns the next boundary occurrence or
-     * completes the document tail.
+     * Advance past a committed boundary, defer a pending boundary out of order,
+     * or emit the terminal record once all deferred boundaries have resumed.
      * @returns {object}
      */
     advance() {
@@ -279,6 +277,14 @@ export class StreamingSession {
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
         }
+    }
+    /**
+     * Number of deferred boundary occurrences still awaiting `resume()` / `resumeCurrent()`.
+     * @returns {number}
+     */
+    deferredCount() {
+        const ret = wasm.streamingsession_deferredCount(this.__wbg_ptr);
+        return ret >>> 0;
     }
     /**
      * Commit the pending occurrence through its checkpoint, then stop.
@@ -298,6 +304,29 @@ export class StreamingSession {
             var ptr1 = isLikeNone(mode) ? 0 : passStringToWasm0(mode, wasm.__wbindgen_export, wasm.__wbindgen_export2);
             var len1 = WASM_VECTOR_LEN;
             wasm.streamingsession_resume(retptr, this.__wbg_ptr, instance_id, ptr0, len0, ptr1, len1);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            if (r2) {
+                throw takeObject(r1);
+            }
+            return takeObject(r0);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * Commit the pending or deferred occurrence against the retained state snapshot.
+     * @param {number} instance_id
+     * @param {string | null} [mode]
+     * @returns {object}
+     */
+    resumeCurrent(instance_id, mode) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            var ptr0 = isLikeNone(mode) ? 0 : passStringToWasm0(mode, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            var len0 = WASM_VECTOR_LEN;
+            wasm.streamingsession_resumeCurrent(retptr, this.__wbg_ptr, instance_id, ptr0, len0);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
             var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
             var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);

@@ -69,12 +69,14 @@ export class StreamingSession {
     free(): void;
     [Symbol.dispose](): void;
     /**
-     * Write the parent bytes after the committed occurrence.
-     *
-     * Valid only after `resume()`. Returns the next boundary occurrence or
-     * completes the document tail.
+     * Advance past a committed boundary, defer a pending boundary out of order,
+     * or emit the terminal record once all deferred boundaries have resumed.
      */
     advance(): object;
+    /**
+     * Number of deferred boundary occurrences still awaiting `resume()` / `resumeCurrent()`.
+     */
+    deferredCount(): number;
     /**
      * Commit the pending occurrence through its checkpoint, then stop.
      *
@@ -82,6 +84,10 @@ export class StreamingSession {
      * boundaries accept later `update()` calls.
      */
     resume(instance_id: number, state_json: string, mode?: string | null): object;
+    /**
+     * Commit the pending or deferred occurrence against the retained state snapshot.
+     */
+    resumeCurrent(instance_id: number, mode?: string | null): object;
     /**
      * Render until the first runtime boundary occurrence or terminal.
      */
@@ -142,7 +148,9 @@ export interface InitOutput {
     readonly protocol_streamResponse: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly protocol_tokens: (a: number, b: number) => void;
     readonly streamingsession_advance: (a: number, b: number) => void;
+    readonly streamingsession_deferredCount: (a: number) => number;
     readonly streamingsession_resume: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
+    readonly streamingsession_resumeCurrent: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly streamingsession_start: (a: number, b: number, c: number, d: number) => void;
     readonly streamingsession_update: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly __wbindgen_export: (a: number, b: number) => number;

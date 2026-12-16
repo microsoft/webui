@@ -1,1 +1,1 @@
-import{a as e,o as t}from"./docs-theme-toggle-B8Pl_qsg.js";import"./webui-press-tab-panel-BEVQicjr.js";import"./code-block-negZ8MTZ.js";import"./docs-outline-1ZfeyXIP.js";t({styles:e});
+import{a as e,o as t}from"./docs-theme-toggle-CcNVDZQg.js";import"./code-block-BpkMNW8Z.js";import"./webui-blockquote-DZl4j3mb.js";import"./docs-outline-O1LpT2LQ.js";t({styles:e});
