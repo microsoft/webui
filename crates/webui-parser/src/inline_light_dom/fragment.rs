@@ -454,8 +454,14 @@ impl<'a> ExpandCallerCtx<'a> {
                         if el.name() == "route" {
                             self.check_route_not_fragment(&el)?;
                         }
-                        let is_self_root =
-                            frame.is_root && el.name() == self.caller_tag && el.start == 0;
+                        let is_self_root = frame.is_root
+                            && el.name() == self.caller_tag
+                            && el.start == 0
+                            && self
+                                .plan
+                                .fragments
+                                .get(el.name())
+                                .is_some_and(|f| f.mode == InlineFragmentMode::Host);
                         if !is_self_root {
                             if let Some(frag) = self.plan.fragments.get(el.name()) {
                                 let attrs = partition_caller_attrs(
@@ -678,10 +684,23 @@ impl<'a> ExpandCallerCtx<'a> {
             self.inlined_tags.push(callee_tag.clone());
         }
 
+        let slotted_bytes = expanded_slots
+            .default_html
+            .as_ref()
+            .map_or(0, String::len)
+            .saturating_add(
+                expanded_slots
+                    .named_html
+                    .values()
+                    .map(String::len)
+                    .sum::<usize>(),
+            );
         let frame_remaining = MAX_CALLER_FRAGMENT_EXPANSION_BYTES.saturating_sub(frame.out.len());
-        let total_remaining =
-            (MAX_CALLER_FRAGMENT_EXPANSION_BYTES * 2).saturating_sub(self.total_emitted_bytes);
-        let max_output_bytes = frame_remaining.min(total_remaining);
+        let work_cap = MAX_CALLER_FRAGMENT_EXPANSION_BYTES * 2;
+        let work_remaining = work_cap
+            .saturating_sub(self.total_emitted_bytes)
+            .saturating_add(slotted_bytes);
+        let max_output_bytes = frame_remaining.min(work_remaining);
 
         let rewritten = rewrite_fragment_body(&FragmentRewriteInput {
             caller_tag: self.caller_tag,
@@ -696,16 +715,22 @@ impl<'a> ExpandCallerCtx<'a> {
             max_output_bytes,
         })?;
 
-        self.total_emitted_bytes = self
-            .total_emitted_bytes
-            .saturating_add(rewritten.html.len());
+        // Charge only the bytes added by this call site so nested slotted
+        // content is not charged once per nesting level.
+        let added_bytes = rewritten.html.len().saturating_sub(slotted_bytes);
+        self.total_emitted_bytes = self.total_emitted_bytes.saturating_add(added_bytes);
         if frame.out.len().saturating_add(rewritten.html.len())
             > MAX_CALLER_FRAGMENT_EXPANSION_BYTES
-            || self.total_emitted_bytes > MAX_CALLER_FRAGMENT_EXPANSION_BYTES * 2
         {
             return Err(invalid_fragment_usage_error(
                 self.caller_tag,
                 "`<template w-inline>` expansion exceeded the 256 KiB per-template safety budget",
+            ));
+        }
+        if self.total_emitted_bytes > work_cap {
+            return Err(invalid_fragment_usage_error(
+                self.caller_tag,
+                "`<template w-inline>` cumulative expansion work exceeded the 512 KiB safety budget",
             ));
         }
 
@@ -845,7 +870,7 @@ fn topological_fragment_order(
     let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut in_degree: BTreeMap<&str, usize> = BTreeMap::new();
 
-    for (tag, (body, _, _)) in raw_bodies {
+    for (tag, (body, _, mode)) in raw_bodies {
         let mut deps = Vec::new();
         let mut stack = Vec::with_capacity(8);
         stack.push(0..body.len());
@@ -854,7 +879,9 @@ fn topological_fragment_order(
                 let Event::Element(el) = event else {
                     continue;
                 };
-                if el.name() != tag.as_str() || el.start > 0 {
+                let is_synthetic_host_wrapper =
+                    *mode == InlineFragmentMode::Host && el.name() == tag.as_str() && el.start == 0;
+                if !is_synthetic_host_wrapper {
                     if let Some((dep_key, _)) = raw_bodies.get_key_value(el.name()) {
                         if !deps.contains(&dep_key.as_str()) {
                             deps.push(dep_key.as_str());

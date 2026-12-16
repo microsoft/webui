@@ -404,10 +404,24 @@ fn scan_element_roots(
     if !el.self_closing() && !el.is_void() {
         let inner = el.inner();
         if !inner.is_empty() {
+            if is_opaque_raw_text_tag(el.name()) {
+                return Some(());
+            }
+            if el.name().eq_ignore_ascii_case("textarea") {
+                collect_handlebars_roots(&el.source()[inner], loop_vars, roots)?;
+                return Some(());
+            }
             ops.push(ScanOp::Range(inner));
         }
     }
     Some(())
+}
+
+pub(super) fn is_opaque_raw_text_tag(name: &str) -> bool {
+    name.eq_ignore_ascii_case("script")
+        || name.eq_ignore_ascii_case("style")
+        || name.eq_ignore_ascii_case("title")
+        || name.eq_ignore_ascii_case("xmp")
 }
 
 // ── Iterative template rewriter ─────────────────────────────────────────

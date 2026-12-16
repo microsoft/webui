@@ -17,10 +17,11 @@ use crate::{ConditionParser, HtmlParser, ParserError, Result};
 
 use super::rewrite::{
     attr_quote, collect_condition_roots, collect_free_roots, collect_handlebars_roots,
-    fold_compound, format_condition_string_literal, is_valid_condition_path,
-    is_valid_for_collection, is_valid_state_path, push_attr_escaped, push_handlebars,
-    push_text_escaped, record_path_root, serialize_and_verify_condition, split_for_each,
-    split_root, strip_condition_braces, substitute_prop_path, PropBinding, RewrittenCond,
+    fold_compound, format_condition_string_literal, is_opaque_raw_text_tag,
+    is_valid_condition_path, is_valid_for_collection, is_valid_state_path, push_attr_escaped,
+    push_handlebars, push_text_escaped, record_path_root, serialize_and_verify_condition,
+    split_for_each, split_root, strip_condition_braces, substitute_prop_path, PropBinding,
+    RewrittenCond,
 };
 use super::slots::{check_slotted_no_loop_capture, CallSiteSlots};
 
@@ -71,7 +72,11 @@ pub(crate) fn collect_fragment_free_roots(
                             }
                         }
                     }
-                    if !el.self_closing() && !el.is_void() {
+                    if !el.self_closing()
+                        && !el.is_void()
+                        && !is_opaque_raw_text_tag(el.name())
+                        && !el.name().eq_ignore_ascii_case("textarea")
+                    {
                         let inner = el.inner();
                         if !inner.is_empty() {
                             ops.push(ScanOp::Range(inner));
@@ -443,7 +448,12 @@ impl<'a> FragCtx<'a> {
             }
             let inner = el.inner();
             if !inner.is_empty() {
-                if el.name().eq_ignore_ascii_case("textarea") {
+                if is_opaque_raw_text_tag(el.name()) {
+                    self.flush_styles_up_to(inner.end.saturating_sub(1));
+                    let raw_inner = &self.input.body_html[inner];
+                    self.check_budget(0, raw_inner.len())?;
+                    self.output.push_str(raw_inner);
+                } else if el.name().eq_ignore_ascii_case("textarea") {
                     self.flush_styles_up_to(inner.end.saturating_sub(1));
                     self.rewrite_text(&self.input.body_html[inner])?;
                 } else {
@@ -456,7 +466,9 @@ impl<'a> FragCtx<'a> {
 
     fn project_slot(&mut self, el: &Element<'a>, ops: &mut Vec<Op<'a>>) -> Result<()> {
         let name = el
-            .attr("name")
+            .attrs()
+            .find(|a| a.name.eq_ignore_ascii_case("name"))
+            .and_then(|a| a.value)
             .map(|v| html_escape::decode_html_entities(v).into_owned());
         let (supplied, slot_styles) = match name.as_deref() {
             None | Some("") => (
@@ -1055,10 +1067,18 @@ impl<'a> FragCtx<'a> {
                 if rest.is_some() {
                     return Ok(());
                 }
+                if raw {
+                    return Err(fragment_call_error(
+                        self.input.caller_tag,
+                        self.input.callee_tag,
+                        format!(
+                            "static prop `{root}` cannot be substituted into raw HTML `{{{{{{{expr}}}}}}}`; bind a state path or project markup through `<slot>`"
+                        ),
+                    ));
+                }
                 self.check_budget(out.len(), lit.len())?;
                 match attr_quote {
                     Some(q) => push_attr_escaped(out, lit, q),
-                    None if raw => out.push_str(lit),
                     None => push_text_escaped(out, lit),
                 }
                 self.check_budget(out.len(), 0)?;
@@ -1192,7 +1212,13 @@ impl<'a> FragCtx<'a> {
                 }
             }
         }
-        Ok(values.pop().unwrap_or(RewrittenCond::Const(false)))
+        let result = values.pop().unwrap_or(RewrittenCond::Const(false));
+        if let RewrittenCond::Expr(ref expr) = result {
+            validate_runtime_condition(expr).map_err(|msg| {
+                fragment_call_error(self.input.caller_tag, self.input.callee_tag, msg)
+            })?;
+        }
+        Ok(result)
     }
 
     fn rewrite_cond_id(&self, path: &str) -> Result<RewrittenCond> {
@@ -1377,11 +1403,16 @@ impl<'a> FragCtx<'a> {
                     }
                     _ => match lit.parse::<f64>() {
                         Ok(a) if a.is_finite() => {
+                            let canonical = canonical_condition_number(a).ok_or_else(|| {
+                                fragment_call_error(
+                                    self.input.caller_tag,
+                                    self.input.callee_tag,
+                                    format!("cannot emit canonical numeric literal for `{lit}` in condition"),
+                                )
+                            })?;
                             let flipped = flip_ordered_op(op);
                             Ok(RewrittenCond::Expr(ConditionExpr::predicate(
-                                new_r,
-                                flipped,
-                                lit.trim().to_string(),
+                                new_r, flipped, canonical,
                             )))
                         }
                         _ => Ok(RewrittenCond::Const(false)),
@@ -1491,6 +1522,18 @@ impl<'a> FragCtx<'a> {
                             format!("cannot rewrite event argument `{arg}` through `{target}`"),
                         )
                     })?;
+                    if matches!(
+                        rewritten.as_str(),
+                        "e" | "$event" | "true" | "false" | "null"
+                    ) {
+                        return Err(fragment_call_error(
+                            self.input.caller_tag,
+                            self.input.callee_tag,
+                            format!(
+                                "forwarded prop `{root}` resolves to reserved `@event` token `{rewritten}`; rename the caller state/loop variable or pass a nested field"
+                            ),
+                        ));
+                    }
                     out.push_str(&rewritten);
                 }
                 PropBinding::StaticString(lit) if rest.is_none() => {
@@ -1732,6 +1775,62 @@ fn compare_static_strings(left: &str, op: ComparisonOperator, right: &str) -> bo
             _ => false,
         },
     }
+}
+
+fn canonical_condition_number(value: f64) -> Option<String> {
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    let text = normalized.to_string();
+    matches!(
+        PredicateOperand::classify(&text),
+        PredicateOperand::Integer(_) | PredicateOperand::Float(_)
+    )
+    .then_some(text)
+}
+
+/// Mirror `webui-expressions`'s runtime grammar guard (at most 5 logical
+/// operators and no mixed `&&` / `||`) so splicing a `?prop` `BooleanCond`
+/// into a fragment `<if>` never produces a condition that fails SSR at runtime.
+fn validate_runtime_condition(root: &ConditionExpr) -> std::result::Result<(), String> {
+    let mut stack = vec![root];
+    let mut logical_ops = 0usize;
+    let mut seen_and = false;
+    let mut seen_or = false;
+    while let Some(node) = stack.pop() {
+        match node.expr.as_ref() {
+            Some(Expr::Compound(comp)) => {
+                logical_ops += 1;
+                match LogicalOperator::try_from(comp.op) {
+                    Ok(LogicalOperator::And) => seen_and = true,
+                    Ok(LogicalOperator::Or) => seen_or = true,
+                    _ => {}
+                }
+                if let Some(r) = comp.right.as_deref() {
+                    stack.push(r);
+                }
+                if let Some(l) = comp.left.as_deref() {
+                    stack.push(l);
+                }
+            }
+            Some(Expr::Not(not)) => {
+                if let Some(inner) = not.condition.as_deref() {
+                    stack.push(inner);
+                }
+            }
+            _ => {}
+        }
+    }
+    if logical_ops > 5 {
+        return Err(format!(
+            "expanded `<if>` condition exceeds the 5-operator runtime limit ({logical_ops} operators)"
+        ));
+    }
+    if seen_and && seen_or {
+        return Err(
+            "expanded `<if>` condition mixes `&&` and `||` operators after splicing a `?prop` condition"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 fn push_js_event_string_literal(lit: &str, attr_q: char, out: &mut String) -> Result<()> {

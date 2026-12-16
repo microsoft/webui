@@ -845,6 +845,16 @@ fn prepare_build_inlines_pure_leaves_and_preserves_shared_or_late_manifest_class
     fs::write(late_root.path().join("external-shared.ts"), ext_ts).unwrap();
     fs::write(late_root.path().join("bundle.js"), out_js).unwrap();
 
+    // Control finish with no late manifest proves `shared-leaf` was inlined at prepare_build().
+    let control = webui::prepare_build(light_webui_options(&app_dir))
+        .unwrap()
+        .finish(Vec::new())
+        .unwrap();
+    assert!(
+        !control.protocol.fragments.contains_key("shared-leaf"),
+        "shared-leaf must be inlined during prepare_build() before late manifest arrives"
+    );
+
     let prepared = webui::prepare_build(light_webui_options(&app_dir)).unwrap();
     let mut manifest = ProjectionManifest {
         schema: SCHEMA_ID.to_string(),

@@ -54,10 +54,12 @@ pub(crate) fn scan_slots(
     enum Op {
         Range(Range<usize>),
         ExitLoop,
+        ExitSlot,
     }
 
     let mut catalog = SlotCatalog::default();
     let mut loop_depth = 0usize;
+    let mut slot_depth = 0usize;
     let mut slot_ordinal = 0usize;
     let mut ops = vec![Op::Range(0..body_html.len())];
 
@@ -65,6 +67,9 @@ pub(crate) fn scan_slots(
         match op {
             Op::ExitLoop => {
                 loop_depth = loop_depth.saturating_sub(1);
+            }
+            Op::ExitSlot => {
+                slot_depth = slot_depth.saturating_sub(1);
             }
             Op::Range(range) => {
                 for event in Walker::new_range(body_html, range.start, range.end) {
@@ -84,6 +89,21 @@ pub(crate) fn scan_slots(
                         break;
                     }
                     if el.name().eq_ignore_ascii_case("slot") {
+                        if slot_depth > 0 {
+                            let (diag_src, diag_off) = resolve_slot_diagnostic_site(
+                                body_html,
+                                authored_source,
+                                el.start,
+                                slot_ordinal,
+                            );
+                            return Err(invalid_light_slot_error(
+                                component_tag,
+                                diag_src,
+                                diag_off,
+                                "nested `<slot>` inside `<slot>` fallback content is not supported",
+                                "move the nested `<slot>` outside the outer `<slot>` fallback or compose separate named slots",
+                            ));
+                        }
                         validate_and_record_slot(
                             component_tag,
                             (body_html, authored_source),
@@ -92,6 +112,14 @@ pub(crate) fn scan_slots(
                             &mut catalog,
                         )?;
                         slot_ordinal += 1;
+                        if !el.self_closing() {
+                            let inner = el.inner();
+                            if !inner.is_empty() {
+                                ops.push(Op::ExitSlot);
+                                ops.push(Op::Range(inner));
+                                slot_depth += 1;
+                            }
+                        }
                         break;
                     }
                     if !el.self_closing() && !el.is_void() && !is_raw_text_tag(el.name()) {

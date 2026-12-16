@@ -693,10 +693,14 @@ fn configure_inlining_and_preload_projection(
     extra_client_owned: &[String],
     retained_scan: Option<(&[String], bool)>,
 ) -> Result<InliningSetup, WebUIError> {
-    let has_pending_barrier = options
-        .projection_manifests
-        .iter()
-        .any(|source| matches!(source, ProjectionManifestSource::Pending(_)));
+    // Pending barriers only block preparation-time inlining; during `finish()`
+    // replanning (`retained_scan.is_some()`), all manifests have already been
+    // resolved into `extra_client_owned`.
+    let has_pending_barrier = retained_scan.is_none()
+        && options
+            .projection_manifests
+            .iter()
+            .any(|source| matches!(source, ProjectionManifestSource::Pending(_)));
     let preloaded = if retained_scan.is_none()
         && options.plugin == Some(Plugin::WebUI)
         && !has_pending_barrier

@@ -553,7 +553,9 @@ component.
 
 Event names accept optional `.capture` and `.passive` listener modifiers (which
 can be combined as `@scroll.capture.passive="{onScroll(e)}"`; unknown or
-duplicate modifiers fail the build with `invalid-event-modifier`). Prefer
+duplicate modifiers fail the build with `invalid-event-modifier`). Because `.`
+is reserved for modifiers, name custom events with hyphens (`cart-updated`) or
+colons (`cart:updated`) rather than dots. Prefer
 `@focusin` / `@focusout` when bubbling focus events suffice, or `@focus.capture`
 / `@blur.capture` when capturing non-bubbling events on an ancestor or host.
 

@@ -732,7 +732,9 @@ When you want even fewer startup or per-row listeners:
   `e.target` directly) or on `<template shadowrootmode="open">` (inspecting
   `e.composedPath()[0]`). Use `.capture` and `.passive` modifiers on any
   element or root `@event` binding when capture-phase interception or passive
-  scroll/wheel listeners are needed. Direct bindings remain simpler when a
+  scroll/wheel listeners are needed. Because `.` is reserved for listener
+  modifiers, name custom events with hyphens (`cart-updated`) or colons
+  (`cart:updated`) rather than dots. Direct bindings remain simpler when a
   handler needs loop-item state or non-composed events across a shadow boundary.
 - **Deferred listener attachment:** components using `w-hydrate="lazy"`,
   `w-render="lazy"`, or `w-hydrate="interaction"` do not attach event listeners

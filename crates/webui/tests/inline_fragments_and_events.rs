@@ -880,6 +880,16 @@ fn review_regressions_css_cascade_event_order_and_ownership() {
     fs::write(late_root.path().join("ext.ts"), ext_ts).unwrap();
     fs::write(late_root.path().join("out.js"), out_js).unwrap();
 
+    // Control finish with no late manifest proves `shared-leaf` was inlined at prepare_build().
+    let control = prepare_build(light_options(&app_dir))
+        .unwrap()
+        .finish(Vec::new())
+        .unwrap();
+    assert!(
+        !control.protocol.fragments.contains_key("shared-leaf"),
+        "shared-leaf must be inlined at prepare_build() before late manifest collision"
+    );
+
     let prepared = prepare_build(light_options(&app_dir)).unwrap();
     // Mutate HTML on disk AFTER prepare_build() — finish() must use the retained snapshot!
     fs::remove_file(app_dir.join("shared-leaf/shared-leaf.html")).unwrap();
@@ -1290,5 +1300,237 @@ fn round2_regressions_fragments_slots_events_styles_and_ownership() {
     assert!(
         matches!(widen_err, webui::WebUIError::InvalidBuildOptions(_)),
         "expected InvalidBuildOptions, got: {widen_err}"
+    );
+}
+
+#[test]
+fn round3_regressions_conditions_slots_raw_text_budgets_and_pending_replan() {
+    let assert_template_code = |res: Result<webui::BuildResult, webui::WebUIError>, code: &str| {
+        let err = res.expect_err("expected template error");
+        match err {
+            webui::WebUIError::Parse {
+                source: webui_parser::ParserError::Template(diag),
+                ..
+            } => {
+                assert_eq!(
+                    diag.error_code(),
+                    Some(code),
+                    "unexpected diagnostic: {diag}"
+                );
+                diag
+            }
+            other => panic!("expected ParserError::Template({code}), got: {other}"),
+        }
+    };
+
+    // 1. Spliced compound `?prop` creating mixed `&&`/`||` fails at compile time (not SSR!)
+    let mixed_op_app = create_app(&[
+        ("index.html", "<m-host></m-host>"),
+        (
+            "m-host.html",
+            r#"<gate-frag :x="{{x}}" ?open="{{a || b}}"></gate-frag>"#,
+        ),
+        (
+            "gate-frag.html",
+            r#"<template w-inline><if condition="x && open"><span>yes</span></if></template>"#,
+        ),
+    ]);
+    assert_template_code(
+        build(light_options(mixed_op_app.path())),
+        webui_parser::codes::INVALID_INLINE_FRAGMENT,
+    );
+
+    // 2. Uppercase `<slot NAME="title">`, canonical numeric literal (`+5`, `.5`) in ordered predicate,
+    //    and raw-text `<style>` with tag-like text inside `<template w-inline>` all work cleanly!
+    let ok_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><body><ok-host></ok-host></body></html>",
+        ),
+        (
+            "ok-host/ok-host.html",
+            concat!(
+                r#"<title-card><h1 slot="title">Hello</h1></title-card>"#,
+                r#"<num-gate limit="+5" :count="{{c1}}"></num-gate>"#,
+                r#"<num-gate limit=".5" :count="{{c2}}"></num-gate>"#,
+                r#"<raw-style-frag></raw-style-frag>"#,
+            ),
+        ),
+        (
+            "title-card/title-card.html",
+            r#"<template w-inline><article><slot NAME="title">Default</slot></article></template>"#,
+        ),
+        (
+            "num-gate/num-gate.html",
+            r#"<template w-inline><if condition="limit > count"><b class="ok">pass</b></if></template>"#,
+        ),
+        (
+            "raw-style-frag/raw-style-frag.html",
+            r#"<template w-inline><style>.a::before { content: "</div>"; }</style><i>styled</i></template>"#,
+        ),
+    ]);
+    let ok_built = build(light_options(ok_app.path())).unwrap();
+    let ok_html = render_rust_ssr(&ok_built.protocol_bytes, &json!({ "c1": 3, "c2": 0.25 }));
+    let ok_body = strip_webui_data(&ok_html);
+    assert!(
+        ok_body.contains("<article><h1>Hello</h1></article>"),
+        "{ok_body}"
+    );
+    assert_eq!(
+        ok_body.matches(r#"<b class="ok">pass</b>"#).count(),
+        2,
+        "{ok_body}"
+    );
+    assert!(ok_body.contains(r#"content: "</div>""#), "{ok_body}");
+
+    // 3. 175 KiB static markup nested 3 levels deep inside slotted fragments succeeds (charged once, not 3x!)
+    let large_body = "a".repeat(175 * 1024);
+    let nested_slot_app = create_app(&[
+        (
+            "index.html",
+            &format!(
+                "<!doctype html><html><body><l-a><l-b><l-c><p>{large_body}</p></l-c></l-b></l-a></body></html>"
+            ),
+        ),
+        ("l-a.html", "<template w-inline><div class=\"a\"><slot></slot></div></template>"),
+        ("l-b.html", "<template w-inline><div class=\"b\"><slot></slot></div></template>"),
+        ("l-c.html", "<template w-inline><div class=\"c\"><slot></slot></div></template>"),
+    ]);
+    assert!(build(light_options(nested_slot_app.path())).is_ok());
+
+    // 4. Nested `<slot>` inside `<slot>` fallback is rejected at declaration time
+    let nested_slot_decl = create_app(&[
+        ("index.html", "<ns-host></ns-host>"),
+        ("ns-host.html", "<bad-slot></bad-slot>"),
+        (
+            "bad-slot.html",
+            r#"<template w-inline><slot name="icon"><slot name="badge"></slot></slot></template>"#,
+        ),
+    ]);
+    assert_template_code(
+        build(light_options(nested_slot_decl.path())),
+        webui_parser::codes::INVALID_LIGHT_SLOT,
+    );
+
+    // 5. Static prop in raw `{{{html}}}` is rejected so caller markup cannot inject WebUI directives
+    let raw_static_app = create_app(&[
+        ("index.html", "<r-host></r-host>"),
+        (
+            "r-host.html",
+            r#"<raw-frag html="&lt;if condition=&quot;secret&quot;&gt;leak&lt;/if&gt;"></raw-frag>"#,
+        ),
+        (
+            "raw-frag.html",
+            "<template w-inline><div>{{{html}}}</div></template>",
+        ),
+    ]);
+    assert_template_code(
+        build(light_options(raw_static_app.path())),
+        webui_parser::codes::INVALID_INLINE_FRAGMENT,
+    );
+
+    // 6. Forwarded prop resolving to reserved event token `e` in inner `@event` arg is rejected
+    let reserved_ev_app = create_app(&[
+        ("index.html", "<e-host></e-host>"),
+        (
+            "e-host/e-host.html",
+            r#"<for each="e in entries"><ev-btn label="{{e}}"></ev-btn></for>"#,
+        ),
+        (
+            "e-host/e-host.ts",
+            "export class EHost extends WebUIElement { choose(_v: unknown) {} }\nEHost.define('e-host');\n",
+        ),
+        (
+            "ev-btn/ev-btn.html",
+            r#"<template w-inline><button @click="{choose(label)}">Go</button></template>"#,
+        ),
+    ]);
+    assert_template_code(
+        build(light_options(reserved_ev_app.path())),
+        webui_parser::codes::INVALID_INLINE_FRAGMENT,
+    );
+
+    // 7. Direct offset-0 self-reference inside hostless `<template w-inline>` is caught as `recursive-template`
+    let self_ref_app = create_app(&[
+        ("index.html", "<self-frag></self-frag>"),
+        (
+            "self-frag.html",
+            "<template w-inline><self-frag></self-frag></template>",
+        ),
+    ]);
+    assert_template_code(
+        build(light_options(self_ref_app.path())),
+        webui_parser::codes::RECURSIVE_TEMPLATE,
+    );
+
+    // 8. Pending manifest supplied to finish() keeps unrelated eligible leaves inlined during replanning
+    use webui_protocol::projection_manifest::{
+        sha256_bytes as sha, ProjectionAdapter, ProjectionComponent, ProjectionManifest,
+        ProjectionProducer, PRODUCER_NAME, SCHEMA_ID,
+    };
+    let pend_root = TempDir::new().unwrap();
+    let p_dir = pend_root.path().join("web");
+    fs::create_dir_all(p_dir.join("p-host")).unwrap();
+    fs::create_dir_all(p_dir.join("keep-leaf")).unwrap();
+    fs::create_dir_all(p_dir.join("ext-leaf")).unwrap();
+    fs::write(
+        p_dir.join("index.html"),
+        "<!doctype html><html><body><p-host></p-host></body></html>",
+    )
+    .unwrap();
+    fs::write(
+        p_dir.join("p-host/p-host.html"),
+        r#"<main><keep-leaf label="{{a}}"></keep-leaf><ext-leaf label="{{b}}"></ext-leaf></main>"#,
+    )
+    .unwrap();
+    fs::write(p_dir.join("keep-leaf/keep-leaf.html"), "<em>{{label}}</em>").unwrap();
+    fs::write(p_dir.join("ext-leaf/ext-leaf.html"), "<b>{{label}}</b>").unwrap();
+    let ext_ts = b"export {};";
+    let out_js = b"bundle";
+    fs::write(pend_root.path().join("ext.ts"), ext_ts).unwrap();
+    fs::write(pend_root.path().join("out.js"), out_js).unwrap();
+    let prepared = prepare_build(light_options(&p_dir)).unwrap();
+    let mut manifest = ProjectionManifest {
+        schema: SCHEMA_ID.to_string(),
+        producer: ProjectionProducer {
+            name: PRODUCER_NAME.to_string(),
+            version: "3.5.1".to_string(),
+        },
+        adapter: ProjectionAdapter {
+            name: "test".to_string(),
+            bundler: "test@1".to_string(),
+        },
+        root: ".".to_string(),
+        analysis_hash: sha(b"analysis"),
+        build_id: String::new(),
+        inputs: std::collections::BTreeMap::from([("ext.ts".to_string(), sha(ext_ts))]),
+        outputs: std::collections::BTreeMap::from([("out.js".to_string(), sha(out_js))]),
+        components: std::collections::BTreeMap::from([(
+            "ext-leaf".to_string(),
+            ProjectionComponent {
+                module: "ext.ts".to_string(),
+                outputs: vec!["out.js".to_string()],
+                hydration_keys: Vec::new(),
+                navigation_keys: Vec::new(),
+                attr_properties: std::collections::BTreeMap::new(),
+            },
+        )]),
+        entry_closures: std::collections::BTreeMap::new(),
+    };
+    manifest.build_id = manifest.compute_build_id();
+    let manifest_path = pend_root.path().join("projection.json");
+    fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+    let prepared_manifests =
+        webui::prepare_projection_manifests(&[webui::ProjectionManifestSource::Path(
+            manifest_path,
+        )])
+        .unwrap();
+    let (pending_source, completer) = webui::projection_manifest_barrier();
+    completer.complete(Ok(prepared_manifests));
+    let finished = prepared.finish(vec![pending_source]).unwrap();
+    assert!(finished.protocol.fragments.contains_key("ext-leaf"));
+    assert!(
+        !finished.protocol.fragments.contains_key("keep-leaf"),
+        "Pending manifest resolved in finish() must keep unrelated eligible leaves inlined"
     );
 }

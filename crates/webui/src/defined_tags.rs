@@ -40,11 +40,15 @@ pub(crate) fn scan_local_defined_tags(
         } else if source.starts_with('.') || source.contains('/') || source.contains('\\') {
             app_dir.join(candidate)
         } else {
-            continue;
+            // Non-path component sources (e.g. npm/scoped packages) cannot be
+            // scanned locally; fail closed unless a projection manifest pins
+            // class ownership.
+            return None;
         };
-        if resolved.is_dir() {
-            scan_dir(&resolved, &mut scanner, &mut tags, &mut scanned_files)?;
+        if !resolved.is_dir() {
+            return None;
         }
+        scan_dir(&resolved, &mut scanner, &mut tags, &mut scanned_files)?;
     }
 
     tags.sort_unstable();
@@ -101,4 +105,17 @@ fn is_script_path(path: &Path) -> bool {
         path.extension().and_then(|ext| ext.to_str()),
         Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "mts" | "cjs" | "cts")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn non_path_component_source_fails_closed() {
+        let dir = TempDir::new().unwrap();
+        assert!(scan_local_defined_tags(dir.path(), &[]).is_some());
+        assert!(scan_local_defined_tags(dir.path(), &["@scope/ui-kit".to_string()]).is_none());
+    }
 }

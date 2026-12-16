@@ -4159,7 +4159,7 @@ fn invalid_event_modifier(
     bad_modifier: &str,
 ) -> Diagnostic {
     let mut help = String::from(
-        "supported @event listener modifiers are `.capture` and `.passive` (for example `@scroll.passive=\"{onScroll(e)}\"`)",
+        "supported @event listener modifiers are `.capture` and `.passive` (for example `@scroll.passive=\"{onScroll(e)}\"`); `.` is reserved for modifiers, so use hyphens or colons (for example `@cart-updated` or `@cart:updated`) for custom event names",
     );
     if !bad_modifier.is_empty() {
         if let Some(suggestion) =
