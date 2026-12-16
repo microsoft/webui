@@ -231,6 +231,18 @@ export interface LazyPackFile {
   scripts: string[];
   /** Asset-base-relative Link stylesheets; empty for Style and Module CSS. */
   stylesheets: string[];
+  /** Shared component-only pack paths referenced via `"shared"`. */
+  sharedPacks: string[];
+  /** Bundled JS module chunk URLs for `assets-only` / `compile` lazy prefetch. */
+  moduleChunks: string[];
+}
+
+/** Co-imported per-owner lazy script registration sidecar (`lazy.<owner>.webui.js`). */
+export interface GeneratedSidecar {
+  /** File name in modulesOut. */
+  fileName: string;
+  /** JavaScript source. */
+  content: string;
 }
 
 /** Declarations accompanying a generated browser module. */
@@ -249,6 +261,8 @@ export interface GeneratedModule {
   content: string;
   /** TypeScript declarations written beside the module. */
   declaration: GeneratedDeclaration;
+  /** Co-imported per-owner sidecar modules (`lazy.<owner>.webui.js`). */
+  sidecars: GeneratedSidecar[];
 }
 
 /** Component stylesheet runtime strategy required by a compiled protocol. */

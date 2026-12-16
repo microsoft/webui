@@ -244,21 +244,21 @@ test('regions no binding shows are released at idle and revived while their meta
   const handle = bindingFor(id);
   const active = { meta: { h: '' } } as TemplateInstance;
   const anchor = {} as Comment;
-  handle.owner.conds[0] = active;
+  handle[0].conds[0] = active;
   runtime.opened(id, handle);
   runtime.opened(id, handle);
   runtime.disposed();
   runIdle();
   assert.equal(registry()[id], template, 'a shown region is kept');
 
-  handle.owner.conds[0] = anchor;
+  handle[0].conds[0] = anchor;
   runtime.disposed();
-  handle.owner.conds[0] = active;
+  handle[0].conds[0] = active;
   runIdle();
   assert.equal(registry()[id], template, 'a region reopened before idle is kept');
 
   // Disposing an owner clears the slot of every conditional it contains.
-  handle.owner.conds[0] = anchor;
+  handle[0].conds[0] = anchor;
   runtime.disposed();
   runIdle();
   assert.equal(registry()[id], undefined);
@@ -273,9 +273,9 @@ test('regions no binding shows are released at idle and revived while their meta
 test('regions the page or a prefetch registered are never tracked or released', () => {
   const id = region('app-shell');
   const handle = bindingFor(id);
-  handle.owner.conds[0] = { meta: { h: '' } } as TemplateInstance;
+  handle[0].conds[0] = { meta: { h: '' } } as TemplateInstance;
   runtime.opened(id, handle);
-  handle.owner.conds[0] = {} as Comment;
+  handle[0].conds[0] = {} as Comment;
   const before = idleCallbacks.length;
   runtime.disposed();
   assert.equal(idleCallbacks.length, before, 'nothing to check');
@@ -301,9 +301,9 @@ test('never-opened packs stay warm; closing releases only the root, not ordinary
     runIdle();
     assert.equal(registry()[id], root, 'never-opened warming is intentional');
     const handle = bindingFor(id);
-    handle.owner.conds[0] = { meta: { h: '' } } as TemplateInstance;
+    handle[0].conds[0] = { meta: { h: '' } } as TemplateInstance;
     runtime.opened(id, handle);
-    handle.owner.conds[0] = {} as Comment;
+    handle[0].conds[0] = {} as Comment;
     runtime.disposed();
     runIdle();
     assert.equal(registry()[id], undefined);
@@ -366,9 +366,9 @@ test('idle and eager triggers prefetch at low priority after startup unless the 
 
   // Show, close, and release the eager region; rendering its block again must not re-pin it.
   const handle = bindingFor(eagerId);
-  handle.owner.conds[0] = { meta: { h: '' } } as TemplateInstance;
+  handle[0].conds[0] = { meta: { h: '' } } as TemplateInstance;
   runtime.opened(eagerId, handle);
-  handle.owner.conds[0] = {} as Comment;
+  handle[0].conds[0] = {} as Comment;
   runtime.disposed();
   runIdle();
   assert.equal(registry()[eagerId], undefined);
@@ -421,8 +421,8 @@ test('activation loads at high priority, does not retry on $whenRendered, and re
   reported.length = 0;
   responses.set(url, () => new Response('unavailable', { status: 503 }));
   try {
-    host.$toggleCond(handle.owner, handle.index);
-    host.$toggleCond(handle.owner, handle.index);
+    host.$toggleCond(handle[0], handle[1]);
+    host.$toggleCond(handle[0], handle[1]);
     await assert.rejects(whenRendered(host), /failed with HTTP 503/);
     assert.deepEqual(mounted, []);
     assert.equal(reported.length, 1, 'the failed activation is reported once');
@@ -435,7 +435,7 @@ test('activation loads at high priority, does not retry on $whenRendered, and re
     assert.deepEqual(requests, [{ url, priority: 'high' }]);
 
     // Explicit reactivation retries the transient failure and mounts the body.
-    host.$toggleCond(handle.owner, handle.index);
+    host.$toggleCond(handle[0], handle[1]);
     await whenRendered(host);
     assert.deepEqual(mounted, [handle]);
     assert.deepEqual(requests, [{ url, priority: 'high' }, { url, priority: 'high' }]);
@@ -519,7 +519,7 @@ test('cancelling one failed region keeps another on the same host explicitly ret
     serve(url, pack('retry-siblings'));
     await whenRendered(host);
     assert.deepEqual(mounted, [], 'whenRendered must not implicitly retry failed siblings');
-    host.$toggleCond(second.owner, second.index);
+    host.$toggleCond(second[0], second[1]);
     await whenRendered(host);
     assert.deepEqual(mounted, [second]);
   } finally {
@@ -793,17 +793,17 @@ test('the element waits for a closed region condition and never mounts into a di
     $whenRendered(): Promise<void>;
   };
   const handle = bindingFor(id);
-  handle.owner.meta.c = [[[() => open, []], id, [0, 0]]];
+  handle[0].meta.c = [[[() => open, []], id, [0, 0]]];
   requests.length = 0;
-  host.$toggleCond(handle.owner, 0);
+  host.$toggleCond(handle[0], 0);
   assert.equal(requests.length, 0, 'a false condition loads nothing');
   open = true;
-  host.$toggleCond(handle.owner, 0);
+  host.$toggleCond(handle[0], 0);
   // Dispose owner slots while pack is in flight.
-  handle.owner.conds.length = 0;
+  handle[0].conds.length = 0;
   await whenRendered(host);
   assert.deepEqual(requests, [{ url, priority: 'high' }]);
-  assert.equal(handle.owner.conds[0], undefined, 'the disposed owner stays unmounted');
+  assert.equal(handle[0].conds[0], undefined, 'the disposed owner stays unmounted');
   assert.ok(registry()[id], 'the pack stays available for the next activation');
   assert.equal(typeof host.$whenRendered, 'function');
   assert.equal(typeof (host as { $prefetch?: unknown }).$prefetch, 'function');
@@ -825,11 +825,11 @@ test('the element joins an installing pack instead of mounting before its resour
     const first = bindingFor(id);
     const second = bindingFor(id);
     requests.length = 0;
-    host.$toggleCond(first.owner, 0);
-    first.owner.conds.length = 0;
+    host.$toggleCond(first[0], 0);
+    first[0].conds.length = 0;
     await until(() => registry()[id]);
-    host.$toggleCond(second.owner, 0);
-    second.owner.conds.length = 0;
+    host.$toggleCond(second[0], 0);
+    second[0].conds.length = 0;
     let settled = false;
     const done = whenRendered(host).then(() => { settled = true; });
     await tick();
@@ -837,7 +837,7 @@ test('the element joins an installing pack instead of mounting before its resour
     resources.release();
     await done;
     assert.deepEqual(requests, [{ url, priority: 'high' }]);
-    assert.equal(second.owner.conds[0], undefined);
+    assert.equal(second[0].conds[0], undefined);
   } finally {
     resources.restore();
   }
@@ -965,7 +965,7 @@ test('ancestor whenRendered never retries failed descendant lazy regions or ampl
 
   requests.length = 0;
   reported.length = 0;
-  child.$toggleCond(handle.owner, handle.index);
+  child.$toggleCond(handle[0], handle[1]);
   await assert.rejects(whenRendered(ancestor), /failed with HTTP 404/);
   assert.equal(requests.length, 1);
   assert.equal(lazyErrors, 1);
@@ -980,7 +980,7 @@ test('ancestor whenRendered never retries failed descendant lazy regions or ampl
   assert.equal(reported.length, 1, 'ancestor whenRendered must never re-invoke reportError');
 
   // Re-evaluating the still-true condition does not refetch, re-report, or reject completion.
-  child.$toggleCond(handle.owner, handle.index);
+  child.$toggleCond(handle[0], handle[1]);
   await whenRendered(ancestor);
   assert.equal(requests.length, 1);
   assert.equal(lazyErrors, 1);
@@ -988,7 +988,7 @@ test('ancestor whenRendered never retries failed descendant lazy regions or ampl
 
   // Explicit close and reopen after a terminal 404 rejects completion without refetching or re-reporting.
   runtime.cancelActivation(child, handle);
-  child.$toggleCond(handle.owner, handle.index);
+  child.$toggleCond(handle[0], handle[1]);
   await assert.rejects(whenRendered(child), /failed with HTTP 404/);
   assert.equal(requests.length, 1, 'terminal 404 must not refetch on reopen');
   assert.equal(lazyErrors, 1, 'terminal 404 must not re-dispatch lazyerror on reopen');
@@ -1094,4 +1094,131 @@ test('two owners sharing a terminal pack failure each receive lazyerror once whi
   assert.equal(requests.length, 1);
   assert.deepEqual(seen, { a: 1, b: 1 }, 'each uncanceled owner receives lazyerror once');
   assert.equal(reported.length, 1, 'global reportError fires at most once across owners');
+});
+
+test('structured lazyerror and lazyload events report transient failure, recovery, and terminal status', async () => {
+  const id = region('events-owner');
+  const url = '_webui/packs/events-owner.json';
+  const handle = bindingFor(id);
+  const errors: import('./lazy-runtime.js').LazyErrorDetail[] = [];
+  const loadsSeen: import('./lazy-runtime.js').LazyLoadDetail[] = [];
+  const host = Object.assign(new EventTarget(), {
+    isConnected: true,
+    localName: 'events-owner',
+    $toggleCond(owner: TemplateInstance, index: number): void {
+      const h = runtime.getLazyHandle(owner, index, id);
+      if (!runtime.resolve(id, 'events-owner', true)) runtime.activate(host, h, url);
+    },
+  }) as unknown as import('./lazy-runtime.js').LazyHost;
+  host.addEventListener('lazyerror', ev => {
+    ev.preventDefault();
+    errors.push((ev as CustomEvent<import('./lazy-runtime.js').LazyErrorDetail>).detail);
+  });
+  host.addEventListener('lazyload', ev => {
+    loadsSeen.push((ev as CustomEvent<import('./lazy-runtime.js').LazyLoadDetail>).detail);
+  });
+
+  responses.set(url, () => new Response('unavailable', { status: 503 }));
+  try {
+    host.$toggleCond(handle[0], handle[1]);
+    await assert.rejects(whenRendered(host), /failed with HTTP 503/);
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].region, id);
+    assert.equal(errors[0].url, url);
+    assert.equal(errors[0].transient, true);
+    assert.equal(loadsSeen.length, 0);
+
+    serve(url, pack('events-owner'));
+    host.$toggleCond(handle[0], handle[1]);
+    await whenRendered(host);
+    assert.deepEqual<unknown>(loadsSeen, [{ region: id, url, recovered: true }]);
+  } finally {
+    responses.delete(url);
+  }
+
+  // Fresh region succeeding on first try reports recovered: false; terminal 404 reports transient: false.
+  const cleanId = region('events-clean');
+  const cleanUrl = '_webui/packs/events-clean.json';
+  serve(cleanUrl, pack('events-clean'));
+  loadsSeen.length = 0;
+  try {
+    const cleanHandle = bindingFor(cleanId);
+    const cleanHost = Object.assign(new EventTarget(), {
+      isConnected: true,
+      localName: 'events-clean',
+      $toggleCond(): void {},
+    }) as unknown as import('./lazy-runtime.js').LazyHost;
+    cleanHost.addEventListener('lazyload', ev => {
+      loadsSeen.push((ev as CustomEvent<import('./lazy-runtime.js').LazyLoadDetail>).detail);
+    });
+    runtime.activate(cleanHost, cleanHandle, cleanUrl);
+    await whenRendered(cleanHost);
+    assert.deepEqual<unknown>(loadsSeen, [{ region: cleanId, url: cleanUrl, recovered: false }]);
+  } finally {
+    responses.delete(cleanUrl);
+  }
+});
+
+test('<if lazy><fallback> mounts fallback synchronously while loading and swaps atomically to region body', async () => {
+  const { TemplateElement } = await import('./template-element.js');
+  const id = region('fallback-owner');
+  const url = '_webui/packs/fallback-owner.json';
+  const deferred = Promise.withResolvers<Response>();
+  responses.set(url, () => deferred.promise);
+
+  let open = true;
+  const calls: Array<number | false | undefined> = [];
+  const fbInstance = { meta: { h: '<div class="sk">Loading</div>' }, nodes: [] } as unknown as TemplateInstance;
+  const bodyInstance = { meta: { h: '<p>Ready</p>', f: id, o: 'fallback-owner' }, nodes: [] } as unknown as TemplateInstance;
+  const anchor = { parentNode: {} } as unknown as Comment;
+  const meta: TemplateMeta = {
+    v: 8,
+    h: '',
+    c: [[[() => open, []], id, [0, 0], undefined, 0]],
+    b: [{ h: '<div class="sk">Loading</div>' }],
+    lp: { [id]: url },
+  };
+  const owner: TemplateInstance = {
+    meta,
+    container: null,
+    nodes: [],
+    targets: [],
+    conds: [anchor],
+    repeats: [],
+  };
+  const proto = Object.create(TemplateElement.prototype) as {
+    $toggleCond(o: TemplateInstance, i: number, rk?: boolean, cs?: boolean, fb?: number | false): void;
+  };
+  // Intercept base toggle via instance-own check or simulate through TemplateElement.$toggleCond.
+  const host = Object.assign(Object.create(proto) as object, {
+    localName: 'fallback-owner',
+    isConnected: true,
+    $meta: meta,
+    $createBlockInstance(ref: number | string): TemplateInstance | undefined {
+      calls.push(typeof ref === 'number' ? ref : undefined);
+      return typeof ref === 'number' ? fbInstance : bodyInstance;
+    },
+    $insertInstanceBefore(): void {},
+    $changeStructure(): void {},
+    $disposeInstance(): void {},
+    $updateInstance(): void {},
+  }) as unknown as import('./lazy-runtime.js').LazyHost & {
+    $toggleCond(o: TemplateInstance, i: number): void;
+  };
+  anchor.remove = () => {};
+
+  try {
+    host.$toggleCond(owner, 0);
+    assert.equal(owner.conds[0], fbInstance, 'fallback mounts synchronously while pack is in flight');
+    assert.deepEqual(calls, [0]);
+
+    deferred.resolve(new Response(JSON.stringify(pack('fallback-owner')), {
+      headers: { 'Content-Type': 'application/json' },
+    }));
+    await whenRendered(host);
+    assert.equal(owner.conds[0], bodyInstance, 'region body replaces fallback once pack resolves');
+    assert.deepEqual(calls, [0, undefined]);
+  } finally {
+    responses.delete(url);
+  }
 });

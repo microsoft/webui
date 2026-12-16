@@ -593,6 +593,10 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
       if (idx === undefined || !_hasBit(ctx.rc, idx)) deferredMods.push([name, c.muri]);
     }
   }
+  if (firstCheckpoint && ctx.sInvOpt) {
+    const ksi = _resolveClientInv(ctx.sInvOpt);
+    _mergeInvBytes(st.sentStyles, ksi);
+  }
   const styleRoots = firstCheckpoint ? [ctx.entryId].concat(newTmplTags) : newTmplTags;
   const styles = _collectStyleDelta(styleRoots, st.sentStyles, st.inlineStyleSrcs, true);
   st.inlineStyleSrcs = [];
@@ -611,7 +615,8 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
     if (si !== undefined) _setBit(st.sentStyles, si);
   }
   const styleInv = _styleInvHex(styles.resNames);
-  const templatesJson = _HYDRATION ? _buildBootstrapTemplatesJson(newTmplTags) : null;
+  const knownInv = ctx.invOpt ? _resolveClientInv(ctx.invOpt) : null;
+  const templatesJson = _HYDRATION ? _buildBootstrapTemplatesJson(newTmplTags, knownInv) : null;
   const invHex = _encTrimInv(invDelta);
   ctx.out += _strScriptOpen(ctx) + ">[" + seq + "," + kind + "," + target + "," + _writeBootstrapJson({
     styleInv,
@@ -2139,6 +2144,8 @@ export function streamResponse(options) {{
   const nonce = (options && options.nonce) ? options.nonce : null;
   const headInject = (options && options.headInject) ? options.headInject : null;
   const bodyInject = (options && options.bodyInject) ? options.bodyInject : null;
+  const invOpt = (options && options.inventory) ? options.inventory : null;
+  const sInvOpt = (options && options.styleInventory) ? options.styleInventory : null;
   let started = false, done = false, failed = false, awaitingAdvance = false, gen = null;
   const st = {{
     headMarker: false,
@@ -2185,7 +2192,7 @@ export function streamResponse(options) {{
   }};
   const ctx = {{
     out: "", s: null, _so: false, entryId, reqPath, routeBase: "/", routeChildren: [],
-    routeChainIdx: 0, nonce, headInject, bodyInject, inj: {{ he: null, bs: null, be: null, ab: null }},
+    routeChainIdx: 0, nonce, headInject, bodyInject, invOpt, sInvOpt, inj: {{ he: null, bs: null, be: null, ab: null }},
     ab: _DEF_BASE || null, fastShadow: false, rc: new Uint8Array(_RC_BYTES),
     bis: new Uint8Array(_BIS_BYTES), bss: false, ssr: [], dsr: new Set(),
     ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false,

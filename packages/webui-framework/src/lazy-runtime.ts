@@ -43,10 +43,19 @@ import type { CompiledConditionalMeta, TemplateBlockMeta, TemplateMeta } from '.
 declare const __WEBUI_DEV__: boolean;
 
 /** Tiny activation handle allocated only for `<if lazy>` regions; ordinary `<if>` allocates none. */
-export interface LazyCondHandle {
-  readonly owner: TemplateInstance;
-  readonly index: number;
-  readonly r: string;
+export type LazyCondHandle = readonly [owner: TemplateInstance, index: number, r: string];
+
+export interface LazyErrorDetail {
+  readonly region: string;
+  readonly url: string | undefined;
+  readonly error: unknown;
+  readonly transient: boolean;
+}
+
+export interface LazyLoadDetail {
+  readonly region: string;
+  readonly url: string | undefined;
+  readonly recovered: boolean;
 }
 
 /** The element surface the runtime re-enters once a region's pack loads. */
@@ -61,6 +70,7 @@ interface TemplatePack {
   type?: unknown;
   version?: unknown;
   fragment?: unknown;
+  shared?: readonly string[];
   required?: readonly string[];
   inventory?: string;
   styleInventory?: string;
@@ -110,7 +120,7 @@ export function findLazyHandle(owner: TemplateInstance, index: number): LazyCond
 
 /** Return (or lazily allocate) the activation handle for one `<if lazy>` slot. */
 export function getLazyHandle(owner: TemplateInstance, index: number, r: string): LazyCondHandle {
-  return mapEntry(lazyHandles, owner, () => [])[index] ??= { owner, index, r };
+  return mapEntry(lazyHandles, owner, () => [])[index] ??= [owner, index, r];
 }
 
 interface Activation extends RenderTask {
@@ -124,77 +134,57 @@ const pending = new WeakMap<Element, Map<ActivationKey, Activation>>();
 const hydrating = new Set<Activation>();
 /** Terminal pack promises, pack errors, and failed activation handles. */
 const terminal = new WeakSet<object>();
+/** Handles whose last activation suffered a transient failure, so recovery sets `recovered: true`. */
+const failed = new WeakSet<LazyCondHandle>();
 /** Owners already notified for a failure key (`host` for `lazyerror`, `notified` for global `reportError`). */
 const notified = new WeakMap<object, WeakSet<object>>();
+const lazyEvent = <T>(type: string, detail: T, cancelable?: boolean): CustomEvent<T> =>
+  new CustomEvent(type, { bubbles: true, composed: true, cancelable, detail });
 /** Intent, idle, and eager prefetch queues, keyed by owner tag (intent) or trigger code. */
 const queues = new Map<string | number, Map<string, Armed>>();
 let listening: boolean | undefined;
 let releasing: boolean | undefined;
 
 /** Ensure hosts with in-flight lazy activations settle at the microtask checkpoint on disconnect. */
-export function disconnectPending(host: LazyHost): void {
+export const disconnectPending = (host: LazyHost): void => {
   if (pending.has(host)) {
-    queueMicrotask(() => { if (!host.isConnected && pending.has(host)) host.$destroy?.(); });
+    queueMicrotask(() => !host.isConnected && pending.has(host) && host.$destroy?.());
   }
-}
+};
 
 function forEachBlock(template: TemplateMeta, visit: (block: TemplateBlockMeta) => void): void {
   visit(template);
-  const blocks = template.b;
-  if (blocks) for (let i = 0; i < blocks.length; i++) visit(blocks[i]);
+  if (template.b) for (const b of template.b) visit(b);
 }
 
 /** A loaded region or shared block, validated against its owner when given. */
 export function resolve(id: string, owner?: string, mount?: boolean): TemplateMeta | undefined {
-  // Only mounting revives a released region, before the template cache's weak
-  // copy can mask it; lookups must not pin it again.
   const template = (mount ? revive(id) : undefined) ?? getTemplate(id);
   if (!template) return;
   if (owner !== undefined && (template.f !== id || template.o !== owner)) {
     fail(
-      `"${id}" does not belong to <${owner}>.` +
-        (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-          ? ' Reload matching resources.'
-          : ''),
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? `"${id}" does not belong to <${owner}>. Reload matching resources.`
+        : id,
     );
   }
-  if (!owners.has(template)) {
-    forEachBlock(template, block => owners.set(block, template));
-  }
+  if (!owners.has(template)) forEachBlock(template, block => owners.set(block, template));
   return template;
 }
 
 /** Reuse a released region template that is still alive instead of refetching it. */
 function revive(id: string): TemplateMeta | undefined {
   const entry = released.get(id);
-  if (!entry) return;
-  released.delete(id);
-  const template = entry[1].deref();
+  const template = entry?.[1].deref();
+  if (entry) released.delete(id);
   if (!template) return;
-  const bit = entry[0];
   const runtime = window.__webui ??= {};
   (runtime.templates ??= {})[id] = template;
-  registered.set(id, [bit, runtime.inventoryEpoch]);
-  writeBit(runtime, bit, true);
+  registered.set(id, [entry![0], runtime.inventoryEpoch]);
+  writeBit(runtime, entry![0], true);
   return template;
 }
 
-/**
- * Load a region's pack and the scripts of its custom elements in parallel.
- *
- * Every caller shares one pack request until it installs, and one load per
- * custom element. The raw pack path stays the key; only the request resolves
- * it against the asset base. In link builds `styles` names the stylesheets the
- * pack registers. A load starts them at its own priority beside the pack, and
- * a non-speculative load starts them even once the pack has installed, since
- * a speculative install before the window loaded left them for later; the
- * shared preload map deduplicates the requests.
- *
- * A bundler's `import()` takes no fetch priority, so a `low` load before the
- * window has loaded fetches only the pack and imports the scripts once it
- * has; the style runtime holds its stylesheets the same way. An activation starts
- * both at once, also when it joins such a load.
- */
 export function load(
   region: string,
   url: string,
@@ -204,8 +194,6 @@ export function load(
   let pack = loads.get(url);
   if (terminal.has(pack as object)) return pack!;
   if (!pack && (unready.has(url) || !resolve(region, undefined, true))) {
-    // Transient failures drop from `loads` so the next activation can retry;
-    // terminal failures stay cached as their rejected promise to avoid refetches.
     loads.set(url, pack = install(region, url, priority).catch((error: unknown) => {
       if (terminal.has(pack!)) terminal.add(error as object);
       else loads.delete(url);
@@ -220,9 +208,7 @@ export function load(
 }
 
 /** Whether a pack has not finished installing, so its region cannot mount yet. */
-export function installing(url: string): boolean {
-  return loads.has(url) || unready.has(url);
-}
+export const installing = (url: string): boolean => loads.has(url) || unready.has(url);
 
 /** Fetch and register a pack's missing templates; resolves once they can mount. */
 async function install(region: string, url: string, priority: Priority): Promise<void> {
@@ -230,8 +216,9 @@ async function install(region: string, url: string, priority: Priority): Promise
     priority, signal: AbortSignal.timeout?.(10_000),
   } as RequestInit);
   if (!response.ok) {
-    if (response.status === 404 || response.status === 410) terminal.add(loads.get(url)!);
-    fail(`Lazy region pack ${url} failed with HTTP ${response.status}.`);
+    const s = response.status;
+    if (s === 404 || s === 410) terminal.add(loads.get(url)!);
+    fail(`${typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'Lazy region pack ' : ''}${url} failed with HTTP ${s}.`);
   }
   const pack = await response.json() as TemplatePack;
   if (pack?.type !== 'webui-pack' || pack.version !== 1 || pack.fragment !== region) mismatch(url, region);
@@ -241,43 +228,30 @@ async function install(region: string, url: string, priority: Priority): Promise
   const templates = pack.templates;
   const stale = unready.get(url);
   let fresh: Record<string, TemplateMeta> | undefined;
-  const freshIds = new Set<string>();
-  if (templates) {
-    for (const id of Object.keys(templates)) {
-      if (
-        !stale?.has(id)
-        && (registry?.[id] || revive(id) || window.__webuiRetainTemplate?.(id))
-      ) continue;
-      (fresh ??= {})[id] = templates[id];
-      freshIds.add(id);
-      if (priority === 'low') speculativeTemplates.add(templates[id]);
-    }
+  for (const id in templates) {
+    if (!stale?.has(id) && (registry?.[id] || revive(id) || window.__webuiRetainTemplate?.(id))) continue;
+    (fresh ??= {})[id] = templates[id];
+    if (priority === 'low') speculativeTemplates.add(templates[id]);
   }
-  unready.set(url, freshIds);
-  const waits: PromiseLike<unknown>[] = [];
+  if (fresh) unready.set(url, new Set(Object.keys(fresh)));
+  const waits: unknown[] = pack.shared?.map(u => load(u, u, priority)) ?? [];
   if (fresh) {
     installTemplateRegistry();
-    window.dispatchEvent(new CustomEvent(TEMPLATES_REGISTERED_EVENT, {
-      detail: {
-        templates: fresh,
-        componentStyles: pack.componentStyles,
-        waitUntil: (ready: PromiseLike<unknown>) => waits.push(ready),
-      },
+    window.dispatchEvent(lazyEvent(TEMPLATES_REGISTERED_EVENT, {
+      templates: fresh,
+      componentStyles: pack.componentStyles,
+      waitUntil: (ready: PromiseLike<unknown>) => waits.push(ready),
     }));
   }
-  // Style preparation returns nothing while speculation waits for window load.
-  const resources = window.__webuiPrepareResources?.(pack.required ?? [], priority);
-  if (resources) waits.push(resources);
-  // Join definition/style readiness once; neither waits for the other to start.
-  if (waits.length) await Promise.all(waits);
+  waits.push(window.__webuiPrepareResources?.(pack.required ?? [], priority));
+  await Promise.all(waits);
   if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
     if (fresh) warnUnscriptedComponents(region, fresh, hasPendingTemplateDefinition);
   }
   if (!resolve(region)) mismatch(url, region);
-  if (fresh?.[region]) {
+  if (fresh?.[region] && region.includes('::')) {
     registered.set(region, [pack.bits?.[region], epoch]);
   }
-  // Collection invalidates the whole publication, including ordinary dependencies.
   if (epoch === runtime.inventoryEpoch) {
     runtime.inventory = mergeInventoryBits(runtime.inventory, pack.inventory);
     runtime.styleInventory = mergeInventoryBits(runtime.styleInventory, pack.styleInventory);
@@ -292,7 +266,7 @@ function mismatch(url: string, region: string): never {
   fail(
     typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
       ? `${url} is not the template pack for lazy region "${region}". Serve packs from the same build as the page.`
-      : `${url} != "${region}"`,
+      : url,
   );
 }
 
@@ -305,27 +279,23 @@ export function activate(
   prepare?: (meta: TemplateMeta) => Promise<unknown> | undefined,
 ): boolean {
   return terminal.has(handle) || !!track(host, handle, () => {
-    const region = handle.r;
+    const region = handle[2];
     const meta = prepare && !(url && installing(url)) ? resolve(region, host.localName, !!url) : undefined;
-    return meta && (!url || !loadScripts(region)?.catch(noop)) ? prepare!(meta) : url ? load(region, url, 'high', styles) : undefined;
-  });
+    return meta && (!url || !loadScripts(region)?.catch(noop))
+      ? prepare!(meta)
+      : url ? load(region, url, 'high', styles) : undefined;
+  }, url);
 }
 
 /** Load the scripts of a region whose templates arrived with its open body. */
 export function hydrated(host: LazyHost, region: string, instance?: TemplateInstance): void {
   const active = track(host, region, () => loadScripts(region));
-  if (!active) return;
-  if (instance) (active.i ??= new Set()).add(instance);
-  hydrating.add(active);
+  if (active) {
+    if (instance) (active.i ??= new Set()).add(instance);
+    hydrating.add(active);
+  }
 }
 
-/**
- * Record work that an active region waits for: a binding's activation, which
- * re-enters its host once loaded, or the scripts of a body that hydrated open.
- * A failure is reported unless a `lazyerror` listener handles it; terminal
- * failures are reported at most once per owner (and globally for uncanceled
- * fallback reporting) and never left in a retryable state.
- */
 function dropPending(host: LazyHost, entries: Map<ActivationKey, Activation>, key: ActivationKey): void {
   entries.delete(key);
   if (!entries.size) pending.delete(host);
@@ -335,6 +305,7 @@ function track(
   host: LazyHost,
   key: ActivationKey,
   start: () => Promise<unknown> | undefined,
+  url?: string,
 ): Activation | undefined {
   const existing = pending.get(host)?.get(key);
   if (existing) {
@@ -354,28 +325,29 @@ function track(
     const before = enterRenderTask(entry);
     try {
       const handle = typeof key === 'string' ? undefined : key;
+      const region = handle ? handle[2] : key as string;
       if (error) {
         const value = error.value;
-        const box = loadScripts(handle ? handle.r : key as string, error) as ScriptFailure | undefined;
+        const box = loadScripts(region, error) as ScriptFailure | undefined;
         const permanent = box ? !!box[1] : terminal.has(value as object);
-        if (permanent && handle) terminal.add(handle);
+        if (handle) (permanent ? terminal : failed).add(handle);
         const seen = mapEntry(
           notified,
           (Object(value) === value ? value as object : box) ?? error,
           () => new WeakSet<object>(),
         );
-        const once = (owner: object): boolean => !(permanent && seen.has(owner)) && !!seen.add(owner);
+        const once = (o: object): boolean => !(permanent && seen.has(o)) && !!seen.add(o);
         if (
           once(host)
-          && host.dispatchEvent(new CustomEvent('lazyerror', {
-            bubbles: true, composed: true, cancelable: true, detail: { error: value },
-          }))
+          && host.dispatchEvent(lazyEvent<LazyErrorDetail>('lazyerror', { region, url, error: value, transient: !permanent }, true))
           && once(notified)
         ) {
           (globalThis.reportError ?? console.error)(value);
         }
-      } else if (handle && handle.owner.conds[handle.index] !== undefined) {
-        host.$toggleCond(handle.owner, handle.index);
+      } else if (handle && handle[0].conds[handle[1]] !== undefined) {
+        const recovered = failed.delete(handle);
+        host.$toggleCond(handle[0], handle[1]);
+        host.dispatchEvent?.(lazyEvent<LazyLoadDetail>('lazyload', { region, url, recovered }));
       }
     } catch (thrown) {
       error ??= { value: thrown };
@@ -392,6 +364,7 @@ function track(
 export function cancelActivation(host: LazyHost, handle: LazyCondHandle | undefined): void {
   if (!handle) return;
   terminal.delete(handle);
+  failed.delete(handle);
   const entries = pending.get(host);
   const entry = entries?.get(handle);
   if (!entry) return;
@@ -399,27 +372,21 @@ export function cancelActivation(host: LazyHost, handle: LazyCondHandle | undefi
   cancelRenderTask(entry);
 }
 
-function within(instance: TemplateInstance | undefined, root: TemplateInstance): boolean {
-  for (; instance; instance = instance.parent) if (instance === root) return true;
-  return false;
+function within(inst: TemplateInstance | undefined, root: TemplateInstance): boolean {
+  while (inst && inst !== root) inst = inst.parent;
+  return !!inst;
 }
 
 /** Forget activations owned by an instance before its bindings are disposed. */
 export function disposeActivations(host: LazyHost, root: TemplateInstance): void {
   const entries = pending.get(host);
-  if (!entries) return;
-  for (const [key, entry] of entries) {
+  if (entries) for (const [key, entry] of entries) {
     if (typeof key === 'string') {
-      const instances = entry.i;
-      if (!instances) continue;
-      for (const instance of instances) {
-        if (within(instance, root)) instances.delete(instance);
-      }
-      if (instances.size) continue;
+      if (!entry.i) continue;
+      for (const instance of entry.i) if (within(instance, root)) entry.i.delete(instance);
+      if (entry.i.size) continue;
       hydrating.delete(entry);
-    } else if (!within(key.owner, root)) {
-      continue;
-    }
+    } else if (!within(key[0], root)) continue;
     dropPending(host, entries, key);
     cancelRenderTask(entry);
   }
@@ -430,17 +397,17 @@ export function joinHydratedMount(
   host: LazyHost,
   lastNode: (instance: TemplateInstance) => Node | null,
 ): boolean {
-  if (!observingRender || !hydrating.size) return false;
   let associated = false;
-  for (const entry of hydrating) {
-    if (entry.element === host || !entry.i) continue;
-    for (const instance of entry.i) {
-      let node: Node | null = instance.nodes[0] ?? null;
-      const end = lastNode(instance);
-      while (node && !inScope(host, node)) node = node === end ? null : node.nextSibling;
-      if (node) {
-        associated = associateRenderTask(entry, host) || associated;
-        break;
+  if (observingRender) for (const entry of hydrating) {
+    if (entry.element !== host && entry.i) for (const inst of entry.i) {
+      let n: Node | null = inst.nodes[0] ?? null;
+      const end = lastNode(inst);
+      while (n) {
+        if (inScope(host, n)) {
+          associated = associateRenderTask(entry, host) || associated;
+          break;
+        }
+        n = n === end ? null : n.nextSibling;
       }
     }
   }
@@ -466,35 +433,32 @@ export function blockOwner(meta: TemplateBlockMeta): TemplateMeta | undefined {
   return owners.get(meta);
 }
 
-/** Visit each lazy region whose condition a template or one of its local blocks contains. */
-function regions(
+export function regions(
   template: TemplateMeta | undefined,
-  visit: (block: TemplateBlockMeta, entry: CompiledConditionalMeta, url: string, styles?: readonly string[]) => void,
+  visit: (
+    block: TemplateBlockMeta,
+    entry: CompiledConditionalMeta,
+    url: string,
+    styles?: readonly string[],
+  ) => void,
+  path?: string,
 ): void {
   const packs = template?.lp;
-  if (!packs) return;
-  forEachBlock(template, block => {
+  if (packs) forEachBlock(template, block => {
     if (block.c) for (const cond of block.c) {
-      const url = packs[cond[1]];
-      if (url) visit(block, cond, url, template.lc?.[cond[1]]);
+      const id = cond[1];
+      const url = packs[id];
+      if (url && (path === undefined || cond[0][1].some(ref => {
+        const s = template.p![ref];
+        const r = typeof s === 'string' ? s : s.join('.');
+        return r === path || r.startsWith(path + '.');
+      }))) visit(block, cond, url, template.lc?.[id]);
     }
   });
 }
 
-/**
- * Prefetch the regions whose conditions a component's own template contains,
- * including demand regions, or only those whose condition reads `path` or a
- * path below it.
- */
 export function prefetchRegions(template: TemplateMeta | undefined, path?: string): void {
-  const table = template?.p;
-  regions(template, (_block, [[, paths], region], url, styles) => {
-    if (path === undefined || paths.some(ref => {
-      const s = table![ref];
-      const r = typeof s === 'string' ? s : s.join('.');
-      return r.startsWith(path) && (r[path.length] ?? '.') === '.';
-    })) prefetch(region as string, url, styles);
-  });
+  regions(template, (_b, [, region], url, styles) => prefetch(region as string, url, styles), path);
 }
 
 function backgroundBlocked(region: string): boolean {
@@ -502,12 +466,6 @@ function backgroundBlocked(region: string): boolean {
     || !!(navigator as { connection?: { saveData?: boolean } }).connection?.saveData;
 }
 
-/**
- * Speculatively warm one eager or idle lazy region at low priority.
- * Honors Save-Data and released-region guards matching `arm()`, while allowing
- * resident regions through so `load()` can warm unloaded scripts without
- * refetching the pack.
- */
 export function warmTemplatePack(
   region: string,
   url: string,
@@ -519,50 +477,32 @@ export function warmTemplatePack(
 function arm(list: readonly Armed[]): void {
   for (const armed of list) {
     const [region, url, trigger] = armed;
-    if (resolve(region)) continue;
     const isIntent = trigger === 1 /* INTENT */;
-    if (!isIntent && backgroundBlocked(region)) continue;
+    if (resolve(region) || (!isIntent && backgroundBlocked(region))) continue;
     if (isIntent && !listening) {
       listening = true;
       listen(document);
     }
-    // Region identities start with their owner's tag.
     const key = isIntent ? region.slice(0, region.indexOf(':')) : trigger;
-    let queue = queues.get(key);
-    if (!queue) {
-      queues.set(key, queue = new Map());
+    mapEntry(queues, key, () => {
       const flush = (): void => flushQueue(key, true);
       let focused: Element | null | undefined = isIntent ? document.activeElement : null;
       while (focused && !focused.closest(key as string)) focused = focused.shadowRoot?.activeElement;
       if (trigger === 3 /* EAGER */) setTimeout(flush, 0);
       else if (!isIntent || focused) afterLoad(flush);
-    }
-    queue.set(url, armed);
+      return new Map();
+    }).set(url, armed);
   }
 }
 
-/**
- * Listen for intent on an owner host whose regions still wait for it.
- *
- * A move between two elements of one shadow tree stops its `pointerover` or
- * `focusin` path before that tree's host, so the document never hears it, but
- * an event that enters a host's subtree from outside always reaches the host.
- * The element calls this after a host mounts and after its structure changes,
- * since a block rendered later can arm regions; registering the same listener
- * again adds nothing. Once the owner's regions are prefetched, its listeners
- * find nothing to do.
- */
 export function watch(host: Element): void {
   if (queues.has(host.localName)) listen(host);
 }
 
 function listen(target: EventTarget): void {
-  for (const type of ['pointerover', 'focusin', 'touchstart', 'pointerdown']) {
-    target.addEventListener(type, onIntent, LISTEN);
-  }
+  'pointerover,focusin,touchstart,pointerdown'.split(',').map(t => target.addEventListener(t, onIntent, LISTEN));
 }
 
-/** Prefetch the waiting regions of every owner on the event path. */
 function onIntent(event: Event): void {
   for (const target of event.composedPath()) flushQueue((target as Element).localName);
 }
@@ -574,15 +514,12 @@ function flushQueue(key: string | number, background?: boolean): void {
   for (const [region, url, , styles] of waiting.values()) prefetch(region, url, styles, background);
 }
 
-/**
- * Load a region speculatively, never while the page is prerendering.
- *
- * Background loads (eager, idle, and focus that predates the runtime) always
- * use low fetch priority. Intent and explicit prefetch stay low until the
- * window has loaded so they never compete with the critical path. Failures
- * are silent: activation reports them and retries.
- */
-function prefetch(region: string, url: string, styles?: readonly string[], background?: boolean): void {
+function prefetch(
+  region: string,
+  url: string,
+  styles?: readonly string[],
+  background?: boolean,
+): void {
   if ((document as { prerendering?: boolean }).prerendering) {
     document.addEventListener('prerenderingchange', () => prefetch(region, url, styles, background), { once: true });
   } else {
@@ -590,51 +527,44 @@ function prefetch(region: string, url: string, styles?: readonly string[], backg
   }
 }
 
-/** Remember a lazy handle that mounted a region this runtime registered. */
 export function opened(region: string, handle: LazyCondHandle): void {
-  if (!registered.has(region)) return;
-  // A reopened handle may appear twice until the next idle check prunes closed ones.
-  mapEntry(views, region, () => new Set<WeakRef<LazyCondHandle>>()).add(new WeakRef(handle));
+  if (registered.has(region)) {
+    mapEntry(views, region, () => new Set<WeakRef<LazyCondHandle>>()).add(new WeakRef(handle));
+  }
 }
 
-/** After instances are removed, check at idle for regions no handle still shows. */
 export function disposed(): void {
-  if (releasing || !views.size) return;
-  releasing = true;
-  idle(releaseInactive);
+  if (!releasing && views.size) {
+    releasing = true;
+    idle(releaseInactive);
+  }
 }
 
-/** Drop unmounted region templates; a reopened region revives or refetches them. */
 function releaseInactive(): void {
   releasing = false;
   const runtime = window.__webui;
   for (const [region, handles] of views) {
-    // Closing or disposing a view clears its slot from an active TemplateInstance.
     for (const ref of handles) {
       const h = ref.deref();
-      if (!(h?.owner.conds[h.index] as TemplateInstance | undefined)?.meta) handles.delete(ref);
+      if (!(h?.[0].conds[h[1]] as TemplateInstance | undefined)?.meta) handles.delete(ref);
     }
     if (handles.size) continue;
     views.delete(region);
-    const record = registered.get(region);
-    if (!record) continue;
+    const rec = registered.get(region);
     registered.delete(region);
-    const [bit, epoch] = record;
-    const template = runtime?.templates?.[region];
-    // Template collection already reset this epoch's registry and inventory.
-    if (!template || epoch !== runtime!.inventoryEpoch) continue;
+    const tpl = rec && rec[1] === runtime?.inventoryEpoch ? runtime!.templates?.[region] : undefined;
+    if (!tpl) continue;
     delete runtime!.templates![region];
-    released.set(region, [bit, new WeakRef(template)]);
-    writeBit(runtime!, bit, false);
+    released.set(region, [rec![0], new WeakRef(tpl)]);
+    writeBit(runtime!, rec![0], false);
   }
 }
 
-/** Byte `bit >> 3` is two hex digits, high nibble first; bit 0 is the low nibble's 1. */
 function writeBit(runtime: WebUIRuntimeGlobal, bit: number | undefined, set: boolean): void {
-  if (bit === undefined) return;
-  const index = (bit >> 2) ^ 1;
-  const text = (runtime.inventory ?? '').padEnd((index | 1) + 1, '0');
-  const digit = parseInt(text[index], 16);
-  const mask = 1 << (bit & 3);
-  runtime.inventory = text.slice(0, index) + (set ? digit | mask : digit & ~mask).toString(16) + text.slice(index + 1);
+  if (bit !== undefined) {
+    const i = (bit >> 2) ^ 1;
+    const t = (runtime.inventory ?? '').padEnd((i | 1) + 1, '0');
+    const m = 1 << (bit & 3);
+    runtime.inventory = t.slice(0, i) + ((+('0x' + t[i]) & ~m) | (set ? m : 0)).toString(16) + t.slice(i + 1);
+  }
 }

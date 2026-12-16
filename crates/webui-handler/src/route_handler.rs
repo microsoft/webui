@@ -2046,6 +2046,47 @@ pub(crate) fn set_component(inventory: &mut Vec<u8>, index: u32) {
     inventory[byte_idx] |= 1 << bit_idx;
 }
 
+/// Resolve an optional client template inventory supplied on [`crate::RenderOptions`]
+/// or [`crate::streaming::SessionOptions`].
+///
+/// Accepts two formats:
+/// - **Build-guarded token (`"<build_id>:<hex>"`):** Safe to pass directly from an
+///   HTTP cookie or request header. If `protocol_build_id` is empty, `build_id`
+///   does not match `protocol_build_id` (for example right after a deployment),
+///   or `<hex>` is malformed, returns an empty `Vec` so the response degrades
+///   gracefully to a cold render instead of failing the page.
+/// - **Raw hex bitset (`"<hex>"`):** Validated strictly with [`parse_inventory`],
+///   matching [`Protocol::render_partial`].
+pub fn resolve_client_inventory(
+    protocol_build_id: &str,
+    raw: Option<&str>,
+) -> Result<Vec<u8>, HandlerError> {
+    let Some(raw) = raw.filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    if let Some((bid, hex)) = raw.rsplit_once(':') {
+        if protocol_build_id.is_empty() || bid != protocol_build_id {
+            return Ok(Vec::new());
+        }
+        return Ok(parse_inventory(hex).unwrap_or_default());
+    }
+    parse_inventory(raw)
+}
+
+/// Bitwise-OR `extra` into `target`, growing `target` only for non-zero bytes
+/// so trailing zero bytes never bloat the encoded hex string.
+pub(crate) fn merge_inventory_bytes(target: &mut Vec<u8>, extra: &[u8]) {
+    for (idx, &byte) in extra.iter().enumerate() {
+        if byte == 0 {
+            continue;
+        }
+        if idx >= target.len() {
+            target.resize(idx + 1, 0);
+        }
+        target[idx] |= byte;
+    }
+}
+
 /// Parse a hex-encoded inventory string into bytes.
 ///
 /// Returns an error if the hex string has odd length or contains non-hex characters.
@@ -2639,7 +2680,7 @@ struct ChildWalkCtx<'a> {
 /// Components are marked `inventoryable` when they have a corresponding entry
 /// in `protocol.components` with a non-empty template payload — these are the
 /// components whose client metadata the browser may need during navigation.
-fn collect_inventoryable_components<'protocol>(
+pub(crate) fn collect_inventoryable_components<'protocol>(
     protocol: &'protocol WebUIProtocol,
     entry_id: &'protocol str,
     request_path: Option<&str>,

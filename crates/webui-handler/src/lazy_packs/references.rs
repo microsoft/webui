@@ -209,6 +209,82 @@ fn append_references(json: &mut String, packs: &[&LazyPackFile]) {
     if wrote {
         json.push('}');
     }
+    append_module_chunks(json, packs);
+}
+
+fn append_module_chunks(json: &mut String, packs: &[&LazyPackFile]) {
+    let mut wrote = false;
+    for pack in packs {
+        if pack.module_chunks.is_empty() {
+            continue;
+        }
+        json.push_str(if wrote { "," } else { ",\"lm\":{" });
+        wrote = true;
+        push_json_string(json, &pack.region);
+        json.push_str(":[");
+        for (position, href) in pack.module_chunks.iter().enumerate() {
+            if position != 0 {
+                json.push(',');
+            }
+            push_json_string(json, href);
+        }
+        json.push(']');
+    }
+    if wrote {
+        json.push('}');
+    }
+}
+
+/// Write `,"lm":{...}` onto compiled template metadata once bundler projection
+/// manifests have resolved [`LazyPackFile::module_chunks`].
+///
+/// Returns `Ok(true)` if any client fragment template (`client_fragments`) was
+/// updated so callers can re-emit dependent packs if needed.
+///
+/// # Errors
+///
+/// Returns [`crate::HandlerError::Invariant`] if compiled template metadata is
+/// malformed.
+pub fn write_module_chunks(protocol: &mut WebUIProtocol, packs: &[LazyPackFile]) -> Result<bool> {
+    let by_region: HashMap<&str, &LazyPackFile> = packs
+        .iter()
+        .filter(|pack| !pack.is_shared_chunk() && !pack.module_chunks.is_empty())
+        .map(|pack| (pack.region.as_str(), pack))
+        .collect();
+    if by_region.is_empty() {
+        return Ok(false);
+    }
+    let References { children, .. } = collect_references(protocol)?;
+    let mut touched_client_fragment = false;
+    for (template, refs) in &children {
+        let matched: Vec<&LazyPackFile> = refs
+            .iter()
+            .filter_map(|region| by_region.get(region.as_str()).copied())
+            .collect();
+        if matched.is_empty() {
+            continue;
+        }
+        let (json, is_fragment) = if let Some(component) = protocol.components.get_mut(template) {
+            (&mut component.template_json, false)
+        } else if let Some(fragment) = protocol.client_fragments.get_mut(template) {
+            (&mut fragment.template_json, true)
+        } else {
+            continue;
+        };
+        if json.contains(",\"lm\":{") {
+            continue;
+        }
+        if !json.ends_with('}') {
+            return Err(invalid_metadata(template, "metadata is not a JSON object"));
+        }
+        json.pop();
+        append_module_chunks(json, &matched);
+        json.push('}');
+        if is_fragment {
+            touched_client_fragment = true;
+        }
+    }
+    Ok(touched_client_fragment)
 }
 
 #[cfg(test)]
@@ -240,6 +316,8 @@ mod tests {
             components: Vec::new(),
             stylesheets: stylesheets.iter().map(|path| (*path).to_owned()).collect(),
             scripts: Vec::new(),
+            shared_packs: Vec::new(),
+            module_chunks: Vec::new(),
             brotli_bytes: None,
         };
         let unstyled = pack("o::lazy:@0", "o.0000000000000000.json", &[]);

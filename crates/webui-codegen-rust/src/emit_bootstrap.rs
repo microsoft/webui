@@ -619,10 +619,14 @@ fn emit_static_body_end_bootstrap(
         }
     }
 
-    // `inventory` hex directly from stack bitset (ZERO allocation!)
+    // `inventory` hex directly from stack bitset (ZERO allocation on cold path!)
     let _ = writeln!(
         out,
-        "{indent}aot::write_inventory_hex(out, &ctx.rendered_bits)?;"
+        "{indent}let __known_inv = aot::routes::resolve_client_inventory(BUILD_ID, ctx.client_inventory)?;"
+    );
+    let _ = writeln!(
+        out,
+        "{indent}aot::routes::write_merged_inventory_hex(out, &ctx.rendered_bits, &__known_inv)?;"
     );
     let _ = writeln!(out, "{indent}out.write(\"\\\"\")?;");
 
@@ -644,13 +648,72 @@ fn emit_static_body_end_bootstrap(
     }
     suffix.push_str("}</script>\n");
 
+    let mut style_specs_only_suffix = String::new();
+    if !sb.style_specs_json.is_empty() {
+        style_specs_only_suffix.push_str(",\"styles\":");
+        style_specs_only_suffix.push_str(&sb.style_specs_json);
+    }
+    let reach_indices: Vec<usize> = sb
+        .reachable_components
+        .iter()
+        .filter_map(|t| analyzed.component_by_name.get(t).copied())
+        .collect();
+    let emit_tail = |out: &mut String, indent: &str| {
+        let _ = writeln!(out, "{indent}if __known_inv.is_empty() {{");
+        let _ = writeln!(out, "{indent}    out.write({})?;", rust_str_lit(&suffix));
+        let _ = writeln!(out, "{indent}}} else {{");
+        if !style_specs_only_suffix.is_empty() {
+            let _ = writeln!(
+                out,
+                "{indent}    out.write({})?;",
+                rust_str_lit(&style_specs_only_suffix)
+            );
+        }
+        if !reach_indices.is_empty() {
+            let _ = writeln!(out, "{indent}    let mut __wt = false;");
+            let idx_lits: Vec<String> = reach_indices.iter().map(|i| format!("{i}usize")).collect();
+            let _ = writeln!(
+                out,
+                "{indent}    for __cidx in [{}] {{",
+                idx_lits.join(", ")
+            );
+            let _ = writeln!(
+                out,
+                "{indent}        if let Some(__comp) = COMPONENTS.get(__cidx) {{"
+            );
+            let _ = writeln!(
+                out,
+                "{indent}            if !__comp.ssr_template_json.is_empty() && !aot::routes::has_inventory_bit(&__known_inv, __comp.component_bit) {{"
+            );
+            let _ = writeln!(
+                out,
+                "{indent}                if !__wt {{ out.write(\",\\\"templates\\\":{{\")?; __wt = true; }} else {{ out.write(\",\")?; }}"
+            );
+            let _ = writeln!(
+                out,
+                "{indent}                aot::write_script_safe_json(out, &mut ctx.scratch, __comp.name)?;"
+            );
+            let _ = writeln!(out, "{indent}                out.write(\":\")?;");
+            let _ = writeln!(
+                out,
+                "{indent}                out.write(__comp.ssr_template_json)?;"
+            );
+            let _ = writeln!(out, "{indent}            }}");
+            let _ = writeln!(out, "{indent}        }}");
+            let _ = writeln!(out, "{indent}    }}");
+            let _ = writeln!(out, "{indent}    if __wt {{ out.write(\"}}\")?; }}");
+        }
+        let _ = writeln!(out, "{indent}    out.write(\"}}</script>\\n\")?;");
+        let _ = writeln!(out, "{indent}}}");
+    };
+
     if sb.full_state {
         let _ = writeln!(out, "{indent}out.write(\",\\\"state\\\":\")?;");
         let _ = writeln!(
             out,
             "{indent}aot::write_full_state(out, &mut ctx.scratch, ctx.root)?;"
         );
-        let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&suffix));
+        emit_tail(out, indent);
     } else if analyzed.has_hydration_reads {
         let keys_lits: Vec<String> = sb.hydration_keys.iter().map(|k| rust_str_lit(k)).collect();
         let tag_lits: Vec<String> = sb
@@ -665,10 +728,10 @@ fn emit_static_body_end_bootstrap(
             keys_lits.join(", "),
             tag_lits.join(", "),
         );
-        let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&suffix));
+        emit_tail(out, indent);
     } else if sb.hydration_keys.is_empty() {
-        let combined = format!(",\"state\":{{}}{suffix}");
-        let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&combined));
+        let _ = writeln!(out, "{indent}out.write(\",\\\"state\\\":{{}}\")?;");
+        emit_tail(out, indent);
     } else {
         let keys_lits: Vec<String> = sb.hydration_keys.iter().map(|k| rust_str_lit(k)).collect();
         let _ = writeln!(out, "{indent}out.write(\",\\\"state\\\":\")?;");
@@ -677,7 +740,7 @@ fn emit_static_body_end_bootstrap(
             "{indent}aot::write_projected_state(out, &mut ctx.scratch, ctx.root, &[{}])?;",
             keys_lits.join(", ")
         );
-        let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&suffix));
+        emit_tail(out, indent);
     }
 }
 
@@ -1472,12 +1535,20 @@ fn emit_dynamic_body_end_fn(
         out,
         "    let mut __comp_styles_buf = String::with_capacity(256);"
     );
+    let _ = writeln!(
+        out,
+        "    let __known_inv = aot::routes::resolve_client_inventory(BUILD_ID, ctx.client_inventory)?;"
+    );
+    let _ = writeln!(
+        out,
+        "    let __known_style_inv = aot::routes::resolve_client_inventory(BUILD_ID, ctx.client_style_inventory)?;"
+    );
     let _ = writeln!(out, "    let __styles_out = {{");
     let _ = writeln!(
         out,
         "        let mut __cs_sink = aot::StringSink(&mut __comp_styles_buf);"
     );
-    let _ = writeln!(out, "        aot::routes::write_dynamic_component_styles(&mut __cs_sink, &PROTOCOL_META, &__style_roots, &ctx.inline_style_bits)?");
+    let _ = writeln!(out, "        aot::routes::write_dynamic_component_styles_filtered(&mut __cs_sink, &PROTOCOL_META, &__style_roots, &ctx.inline_style_bits, &__known_style_inv)?");
     let _ = writeln!(out, "    }};");
     let _ = writeln!(out, "    let __style_inv = __styles_out.style_inventory;");
     if is_module && analyzed.has_style_only_inlined {
@@ -1591,7 +1662,10 @@ fn emit_dynamic_body_end_fn(
         let _ = writeln!(out, "    }}");
     }
     let _ = writeln!(out, "    out.write(\",\\\"inventory\\\":\\\"\")?;");
-    let _ = writeln!(out, "    aot::write_inventory_hex(out, &__inv_bits)?;");
+    let _ = writeln!(
+        out,
+        "    aot::routes::write_merged_inventory_hex(out, &__inv_bits, &__known_inv)?;"
+    );
     let _ = writeln!(out, "    out.write(\"\\\"\")?;");
 
     let _ = writeln!(out, "    if let Some(__n) = ctx.nonce {{ out.write(\",\\\"nonce\\\":\")?; aot::write_script_safe_json(out, &mut ctx.scratch, __n)?; }}");
@@ -1697,7 +1771,7 @@ fn emit_dynamic_body_end_fn(
     );
     let _ = writeln!(
         out,
-        "            if !__comp.ssr_template_json.is_empty() {{"
+        "            if !__comp.ssr_template_json.is_empty() && !aot::routes::has_inventory_bit(&__known_inv, __comp.component_bit) {{"
     );
     let _ = writeln!(out, "                if !__wrote_tmpls {{ out.write(\",\\\"templates\\\":{{\")?; __wrote_tmpls = true; }} else {{ out.write(\",\")?; }}");
     let _ = writeln!(

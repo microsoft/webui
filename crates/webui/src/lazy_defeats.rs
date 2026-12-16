@@ -150,7 +150,7 @@ pub(crate) fn detect_manifest_defeats(
     }
 
     let mut regions_by_tag: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for pack in input.packs {
+    for pack in input.packs.iter().filter(|pack| !pack.is_shared_chunk()) {
         for tag in &pack.components {
             if !eager_components.contains(tag.as_str()) {
                 regions_by_tag
@@ -381,7 +381,7 @@ fn lazy_only_scripted_regions<'a>(
     component_modules: &BTreeMap<String, String>,
 ) -> BTreeMap<&'a str, Vec<&'a str>> {
     let mut map: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
-    for pack in packs {
+    for pack in packs.iter().filter(|pack| !pack.is_shared_chunk()) {
         for tag in &pack.components {
             if eager_components.contains(tag.as_str()) {
                 continue;
@@ -619,6 +619,13 @@ impl ScanCache {
         file: &Path,
         scanner: &mut StaticImportScanner,
     ) -> &[webui_projection::StaticImport] {
+        if file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(webui_handler::lazy_packs::is_sidecar_module_name)
+        {
+            return &[];
+        }
         if !self.imports.contains_key(file) {
             let parsed = self
                 .read_bounded(file)
@@ -801,7 +808,7 @@ fn detect_nested_lazy_defeats<'a>(
     warnings: &mut Vec<Diagnostic>,
 ) {
     let mut nested_by_owner: BTreeMap<&str, Vec<&LazyPackFile>> = BTreeMap::new();
-    for pack in input.packs {
+    for pack in input.packs.iter().filter(|pack| !pack.is_shared_chunk()) {
         if !eager_components.contains(pack.owner.as_str()) {
             nested_by_owner
                 .entry(pack.owner.as_str())

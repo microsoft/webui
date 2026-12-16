@@ -321,17 +321,39 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
   if (_CSS_STRAT === 2) {
     for (let i = 0; i < reach.length; i++) res += _emitCssModule(ctx, reach[i]);
   }
-  const inv = _encTrimInv(ctx.rc);
+  const knownInv = _resolveClientInv(ctx.invOpt);
+  const knownStyleInv = _resolveClientInv(ctx.sInvOpt);
+  let inv;
+  if (knownInv.length > 0) {
+    const invArr = Array.from(ctx.rc);
+    _mergeInvBytes(invArr, knownInv);
+    inv = _encTrimInv(invArr);
+  } else {
+    inv = _encTrimInv(ctx.rc);
+  }
   const bisKey = _CSS_STRAT === 1 ? _encTrimInv(ctx.bis) : "";
-  let cachedStyles = plan.stylesByBis[bisKey];
-  if (cachedStyles === undefined) {
-    const delta = _collectStyleDelta(plan.styleRoots, null, _CSS_STRAT === 1 ? ctx.bis : null, true);
-    cachedStyles = { json: delta.json, styleInv: _styleInvHex(delta.resNames) };
-    if (plan.stylesByBisCount < 64) {
-      plan.stylesByBis[bisKey] = cachedStyles;
-      plan.stylesByBisCount++;
+  let cachedStyles;
+  if (knownStyleInv.length > 0) {
+    const delta = _collectStyleDelta(plan.styleRoots, knownStyleInv, _CSS_STRAT === 1 ? ctx.bis : null, true);
+    let styleInv = "";
+    if (_BUILD_ID) {
+      const sb = _parseInv(_styleInvHex(delta.resNames));
+      _mergeInvBytes(sb, knownStyleInv);
+      styleInv = _encTrimInv(sb);
+    }
+    cachedStyles = { json: delta.json, styleInv };
+  } else {
+    cachedStyles = plan.stylesByBis[bisKey];
+    if (cachedStyles === undefined) {
+      const delta = _collectStyleDelta(plan.styleRoots, null, _CSS_STRAT === 1 ? ctx.bis : null, true);
+      cachedStyles = { json: delta.json, styleInv: _styleInvHex(delta.resNames) };
+      if (plan.stylesByBisCount < 64) {
+        plan.stylesByBis[bisKey] = cachedStyles;
+        plan.stylesByBisCount++;
+      }
     }
   }
+  const templatesJson = knownInv.length > 0 ? _buildBootstrapTemplatesJson(reach, knownInv) : plan.templatesJson;
   const stateJson = _writeSelectedState(s, plan.surf.mode, plan.surf.keys, plan.reads, null, plan.keyPrefixes);
   res += '<script type="application/json" id="webui-data"';
   if (ctx.nonce !== null) res += ' nonce="' + ctx.nonce + '"';
@@ -350,7 +372,7 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
     stateDelta: null,
     stateJson,
     styleSpecs: plan.styleSpecs,
-    templatesJson: plan.templatesJson,
+    templatesJson,
     virtualSeeds: null,
   }) + "</script>\n";
   if (ctx.bodyInject !== null) res += ctx.bodyInject;
@@ -387,6 +409,9 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
       }
     }
   }
+  const knownInv = _resolveClientInv(ctx.invOpt);
+  const knownStyleInv = _resolveClientInv(ctx.sInvOpt);
+  if (knownInv.length > 0) _mergeInvBytes(invArr, knownInv);
   const inv = _encTrimInv(invArr);
   const chainEntries = _ensureChain(ctx).entries;
   const chainJson = new Array(chainEntries.length);
@@ -414,7 +439,7 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
   for (let i = 0; i < reach.length; i++) {
     if (_isStyleRoot(reach[i])) styleRoots.push(reach[i]);
   }
-  const styles = _collectStyleDelta(styleRoots, null, _CSS_STRAT === 1 ? ctx.bis : null, true);
+  const styles = _collectStyleDelta(styleRoots, knownStyleInv.length > 0 ? knownStyleInv : null, _CSS_STRAT === 1 ? ctx.bis : null, true);
 "#,
         );
         if analyzed.flags.has_style_only_inlined && analyzed.css_strategy != CssStrategy::Style {
@@ -426,8 +451,13 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
             );
         }
         out.push_str(
-            r#"  const styleInv = _styleInvHex(styles.resNames);
-  const templatesJson = _buildBootstrapTemplatesJson(reach);
+            r#"  let styleInv = _styleInvHex(styles.resNames);
+  if (_BUILD_ID && knownStyleInv.length > 0) {
+    const sb = _parseInv(styleInv);
+    _mergeInvBytes(sb, knownStyleInv);
+    styleInv = _encTrimInv(sb);
+  }
+  const templatesJson = _buildBootstrapTemplatesJson(reach, knownInv);
   const stateJson = _writeSelectedState(s, surf.mode, surf.keys, reads);
   res += '<script type="application/json" id="webui-data"';
   if (ctx.nonce !== null) res += ' nonce="' + ctx.nonce + '"';
@@ -1660,12 +1690,16 @@ fn emit_public_render(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     out.push_str(
         "  const bodyInject = (options && options.bodyInject) ? options.bodyInject : null;\n",
     );
+    out.push_str("  const invOpt = (options && options.inventory) ? options.inventory : null;\n");
+    out.push_str(
+        "  const sInvOpt = (options && options.styleInventory) ? options.styleInventory : null;\n",
+    );
     out.push_str("  const inj = _resolveInject(s);\n");
     out.push_str("  const ab = _effBase(inj);\n");
     out.push_str("  const _so = _isObj(s);\n");
     let _ = writeln!(
         out,
-        "  const ctx = {{ out: \"\", entryId, reqPath, routeBase: \"/\", routeChildren: [], routeChainIdx: 0, nonce, headInject, bodyInject, inj, ab, fastShadow: {fast_shadow_cond}, rc: new Uint8Array(_RC_BYTES), bis: new Uint8Array(_BIS_BYTES), bss: _HYDRATION && !zstr, ssr: [], dsr: new Set(), ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false, bodyEndEmitted: false, casEmitted: false, chainPlan: null, reach: null, hasLazy: {has_lazy}, activeLazy: null, str: null, zstr, zhead: false, zbody: false }};"
+        "  const ctx = {{ out: \"\", entryId, reqPath, routeBase: \"/\", routeChildren: [], routeChainIdx: 0, nonce, headInject, bodyInject, invOpt, sInvOpt, inj, ab, fastShadow: {fast_shadow_cond}, rc: new Uint8Array(_RC_BYTES), bis: new Uint8Array(_BIS_BYTES), bss: _HYDRATION && !zstr, ssr: [], dsr: new Set(), ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false, bodyEndEmitted: false, casEmitted: false, chainPlan: null, reach: null, hasLazy: {has_lazy}, activeLazy: null, str: null, zstr, zhead: false, zbody: false }};"
     );
     out.push_str(
         r#"  const meta = _ENTRY_META[entryId];

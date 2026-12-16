@@ -280,6 +280,9 @@ fn block_owners(meta: &TemplateMeta) -> Vec<Owner> {
 
 fn push_ordinary(section: &TemplateSectionMeta, pending: &mut Vec<usize>) {
     for (position, (_, index)) in section.conditionals.iter().enumerate() {
+        if let Some(fb_idx) = section.lazy_fallback(position) {
+            pending.push(fb_idx);
+        }
         if !section.is_lazy_condition(position) {
             pending.push(*index);
         }

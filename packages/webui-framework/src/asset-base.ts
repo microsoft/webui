@@ -30,7 +30,7 @@ export function resolveAsset(path: string, owner?: Document, stylesheet?: object
     const value = (owner.defaultView ?? globalThis.window)?.__webui?.assetBase ?? (
       published.has(owner)
         ? published.get(owner)
-        : (published.set(owner, owner.querySelector<HTMLMetaElement>('meta[name="webui-asset-base"]')?.content), published.get(owner))
+        : (published.set(owner, owner.querySelector?.<HTMLMetaElement>('meta[name="webui-asset-base"]')?.content), published.get(owner))
     );
     const baseURI = owner.baseURI;
     if (value !== configured || baseURI !== documentBase) {

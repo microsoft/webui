@@ -377,8 +377,11 @@ fn propagate_bottom_up(meta: &TemplateMeta, interns: &RootInterner<'_>, needs: &
         changed = false;
         for s_idx in 0..section_count {
             let section = section_at(meta, s_idx);
-            for &(_, block_idx) in &section.conditionals {
+            for (pos, &(_, block_idx)) in section.conditionals.iter().enumerate() {
                 changed |= merge_child_needs(needs, s_idx, block_idx + 1, None);
+                if let Some(fb_idx) = section.lazy_fallback(pos) {
+                    changed |= merge_child_needs(needs, s_idx, fb_idx + 1, None);
+                }
             }
             for repeat in &section.repeats {
                 let skip = interns.get(&repeat.item_var);
@@ -418,8 +421,11 @@ fn propagate_top_down(
         changed = false;
         for s_idx in 0..section_count {
             let section = section_at(meta, s_idx);
-            for &(_, block_idx) in &section.conditionals {
+            for (pos, &(_, block_idx)) in section.conditionals.iter().enumerate() {
                 changed |= merge_parent_reachable(reachable, needs, s_idx, block_idx + 1, None);
+                if let Some(fb_idx) = section.lazy_fallback(pos) {
+                    changed |= merge_parent_reachable(reachable, needs, s_idx, fb_idx + 1, None);
+                }
             }
             for repeat in &section.repeats {
                 let skip = interns.get(&repeat.item_var);
@@ -545,9 +551,12 @@ fn compute_has_descendant_repeat(meta: &TemplateMeta, section_count: usize) -> V
             if has_repeat[s_idx] {
                 continue;
             }
-            for &(_, block_idx) in &section_at(meta, s_idx).conditionals {
+            for (pos, &(_, block_idx)) in section_at(meta, s_idx).conditionals.iter().enumerate() {
                 let child_idx = block_idx + 1;
-                if child_idx < section_count && has_repeat[child_idx] {
+                let fb_repeat = section_at(meta, s_idx)
+                    .lazy_fallback(pos)
+                    .is_some_and(|fb| fb + 1 < section_count && has_repeat[fb + 1]);
+                if (child_idx < section_count && has_repeat[child_idx]) || fb_repeat {
                     has_repeat[s_idx] = true;
                     changed = true;
                     break;
@@ -617,28 +626,29 @@ fn propagate_cond_emit_dp(
 ) -> bool {
     let section_count = emit_dp.len();
     let mut changed = false;
-    for &(_, block_idx) in &section.conditionals {
-        let child_idx = block_idx + 1;
-        if child_idx >= section_count {
-            continue;
-        }
-        // A conditional subtree whose bindings all depend on a single root and
-        // contains no nested repeats needs no `dp` map: parent `dp[root]` only
-        // descends when that root changes, so `$updateInstance` updates every
-        // binding directly without redundant per-block `dp` metadata.
-        let child_needs_dp =
-            count_bits_at_least_two(&ctx.needs[child_idx]) || ctx.has_descendant_repeat[child_idx];
-        if emit_dp[s_idx]
-            && !emit_dp[child_idx]
-            && child_needs_dp
-            && has_any_bit(&ctx.reachable[child_idx])
+    for (pos, &(_, block_idx)) in section.conditionals.iter().enumerate() {
+        for child_block in [Some(block_idx), section.lazy_fallback(pos)]
+            .into_iter()
+            .flatten()
         {
-            emit_dp[child_idx] = true;
-            changed = true;
-        }
-        if emit_dp[child_idx] && !emit_dp[s_idx] && has_any_bit(&ctx.reachable[s_idx]) {
-            emit_dp[s_idx] = true;
-            changed = true;
+            let child_idx = child_block + 1;
+            if child_idx >= section_count {
+                continue;
+            }
+            let child_needs_dp = count_bits_at_least_two(&ctx.needs[child_idx])
+                || ctx.has_descendant_repeat[child_idx];
+            if emit_dp[s_idx]
+                && !emit_dp[child_idx]
+                && child_needs_dp
+                && has_any_bit(&ctx.reachable[child_idx])
+            {
+                emit_dp[child_idx] = true;
+                changed = true;
+            }
+            if emit_dp[child_idx] && !emit_dp[s_idx] && has_any_bit(&ctx.reachable[s_idx]) {
+                emit_dp[s_idx] = true;
+                changed = true;
+            }
         }
     }
     changed
@@ -695,8 +705,11 @@ fn classify_skip_safety(meta: &TemplateMeta, repeat_section_idx: usize, item_var
         if frozen_safe && !section_is_frozen_safe(section, item_var) {
             frozen_safe = false;
         }
-        for &(_, block_idx) in &section.conditionals {
+        for (pos, &(_, block_idx)) in section.conditionals.iter().enumerate() {
             stack.push(block_idx + 1);
+            if let Some(fb_idx) = section.lazy_fallback(pos) {
+                stack.push(fb_idx + 1);
+            }
         }
         for repeat in &section.repeats {
             if path_root(&repeat.collection) == item_var {
@@ -852,7 +865,11 @@ fn build_root_entry(
         let cond_reads = condition_reads_root(cond, root);
         let child_needs = needs
             .get(*block_idx + 1)
-            .is_some_and(|bits| has_bit(bits, root_id));
+            .is_some_and(|bits| has_bit(bits, root_id))
+            || section
+                .lazy_fallback(ci)
+                .and_then(|fb| needs.get(fb + 1))
+                .is_some_and(|bits| has_bit(bits, root_id));
         if cond_reads && child_needs {
             slots.push(slot_value(cond_end + ci));
         } else if cond_reads {

@@ -256,6 +256,8 @@ impl WebUIHandler {
                 head_inject: options.head_inject,
                 body_inject: options.body_inject,
                 mpa_navigation: options.mpa_navigation,
+                inventory: options.inventory,
+                style_inventory: options.style_inventory,
             },
             sink: StreamingSink::new(writer),
             core,
@@ -1033,6 +1035,8 @@ impl SessionCore {
             mpa_route_patterns: options
                 .mpa_navigation
                 .and_then(|_| protocol.mpa_route_patterns(options.entry_id)),
+            client_inventory: options.inventory.filter(|s| !s.is_empty()),
+            client_style_inventory: options.style_inventory.filter(|s| !s.is_empty()),
             has_style_only_inlined: protocol.has_style_only_inlined(),
             state_inject,
             head_end_emitted: render.head_end_emitted,

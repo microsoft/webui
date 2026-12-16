@@ -208,6 +208,7 @@ Bun.serve({
 | `protocol.streamResponse(options?)` | Open a [progressive streaming session](#progressive-streaming) that returns one `Buffer` per host call |
 | `protocol.renderPartial(state, entry, requestPath, inventory)` | Produce a complete partial-navigation JSON response |
 | `protocol.renderComponentTemplates(tags, inventory)` | Return on-demand template payloads |
+| `protocol.renderSharedTemplatesModule(entry?)` | Emit a content-addressed ES module (`{ fileName, content, buildId, inventory, cookieValue }`) registering compiled component templates for warm-load HTTP caching |
 | `protocol.tokens()` | Return CSS token names in build order |
 | `inspect(protocol)` | Convert protocol to JSON for debugging |
 | `partialContentType(accept, options?)` | Negotiate partial-navigation `Content-Type` (`application/json` when accepted for buffered partials; `application/x-ndjson` when `{ streaming: true }` and accepted) |
@@ -239,6 +240,11 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 |-------|------|---------|-------------|
 | `entry` | `string` | `"index.html"` | Fragment ID to start rendering from |
 | `requestPath` | `string` | `"/"` | URL path to match routes against |
+| `nonce` | `string` | - | CSP nonce written onto framework `<script>` and `<style>` elements |
+| `headInject` | `string` | - | Raw HTML injected immediately before `</head>` |
+| `bodyInject` | `string` | - | Raw HTML injected immediately before `</body>` |
+| `inventory` | `string` | - | Client component template inventory (`"<buildId>:<hex>"` or `"<hex>"`) omitting already-cached `templates` from `#webui-data` (stale `buildId` safely falls back to full cold emission) |
+| `styleInventory` | `string` | - | Client style resource inventory (`"<buildId>:<hex>"` or `"<hex>"`) omitting already-cached `componentStyles` resources |
 `state` accepts a JavaScript object (auto-serialized), a pre-stringified JSON
 string, or a UTF-8 `Buffer` / `Uint8Array` (borrowed zero-copy across N-API into
 a flat JSON tape).

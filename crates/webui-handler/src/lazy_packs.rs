@@ -28,6 +28,7 @@
 
 mod references;
 mod scripts;
+mod shared;
 mod startup;
 
 use crate::{HandlerError, Protocol, Result};
@@ -37,10 +38,13 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use webui_protocol::WebUIProtocol;
 
+pub use references::write_module_chunks;
 pub use scripts::{
-    module_specifier, render_scripts_module, LAZY_SCRIPTS_DECLARATION,
+    is_sidecar_module_name, module_specifier, render_scripts_module, render_split_scripts_modules,
+    sidecar_module_name, SplitScriptsModules, LAZY_SCRIPTS_DECLARATION,
     LAZY_SCRIPTS_DECLARATION_SOURCE, LAZY_SCRIPTS_MODULE,
 };
+pub use shared::{MIN_SHARED_PACK_BYTES, MIN_SHARED_PACK_CONSUMERS, SHARED_PACK_OWNER};
 pub use startup::startup_components;
 
 /// Output directory for pack files, relative to the build output directory.
@@ -126,12 +130,25 @@ pub struct LazyPackFile {
     /// [`emit`] leaves this empty. Builds fill it from discovered component
     /// modules and explicit module mappings.
     pub scripts: Vec<LazyScript>,
+    /// Content-addressed shared component pack paths (`_webui/packs/shared.<hash>.json`)
+    /// referenced by this pack's `"shared"` field.
+    pub shared_packs: Vec<String>,
+    /// Browser-servable JS module chunk URLs for `assets-only` / `compile`
+    /// lazy prefetch, populated when bundler projection manifests are supplied.
+    pub module_chunks: Vec<String>,
     /// Brotli size of `content` at quality 11, when the build computed a cost
     /// report. [`emit`] leaves this `None`.
     pub brotli_bytes: Option<usize>,
 }
 
 impl LazyPackFile {
+    /// Whether this file is a shared component-only pack chunk rather than a
+    /// region entry pack.
+    #[must_use]
+    pub fn is_shared_chunk(&self) -> bool {
+        self.owner == SHARED_PACK_OWNER
+    }
+
     /// The pack's path relative to the asset base: `_webui/packs/<file>`.
     #[must_use]
     pub fn path(&self) -> String {
@@ -180,11 +197,13 @@ pub fn emit(protocol: &mut WebUIProtocol) -> Result<Vec<LazyPackFile>> {
     for region in &regions {
         contents.insert(region.as_str(), initial.lazy_pack_templates(region)?);
     }
+    let shared_extraction = shared::extract_shared_packs(protocol, &contents, &children, &initial)?;
     drop(initial);
 
     let mut rendered = Rendered::with_capacity(regions.len());
     let mut finalized = HashSet::new();
     let mut pending: Vec<&str> = regions.iter().map(String::as_str).collect();
+    let empty_excluded: HashSet<&str> = HashSet::new();
     while !pending.is_empty() {
         let (ready, blocked): (Vec<&str>, Vec<&str>) = std::mem::take(&mut pending)
             .into_iter()
@@ -201,7 +220,17 @@ pub fn emit(protocol: &mut WebUIProtocol) -> Result<Vec<LazyPackFile>> {
         finalize(protocol, &children, &rendered, &mut finalized)?;
         let view = Protocol::new(protocol.clone());
         for region in ready {
-            let (content, stylesheets) = view.render_lazy_pack_with_stylesheets(region)?;
+            let plan = shared_extraction.by_region.get(region);
+            let excluded_refs: HashSet<&str>;
+            let (excluded, shared_paths): (&HashSet<&str>, &[String]) = match plan {
+                Some(p) => {
+                    excluded_refs = p.excluded.iter().map(String::as_str).collect();
+                    (&excluded_refs, p.shared_paths.as_slice())
+                }
+                None => (&empty_excluded, &[]),
+            };
+            let (content, stylesheets) =
+                view.render_lazy_pack_deduped(region, excluded, shared_paths)?;
             let owner = protocol.client_fragments[region].owner.clone();
             let file_name = file_name(&owner, &content);
             let trigger = triggers
@@ -222,6 +251,8 @@ pub fn emit(protocol: &mut WebUIProtocol) -> Result<Vec<LazyPackFile>> {
                 components,
                 stylesheets: stylesheets.into_iter().map(str::to_owned).collect(),
                 scripts: Vec::new(),
+                shared_packs: shared_paths.to_vec(),
+                module_chunks: Vec::new(),
                 brotli_bytes: None,
             });
         }
@@ -229,6 +260,7 @@ pub fn emit(protocol: &mut WebUIProtocol) -> Result<Vec<LazyPackFile>> {
     }
     finalize(protocol, &children, &rendered, &mut finalized)?;
     let mut files = rendered.into_packs();
+    files.extend(shared_extraction.shared_files);
     files.sort_unstable_by(|left, right| left.file_name.cmp(&right.file_name));
     Ok(files)
 }

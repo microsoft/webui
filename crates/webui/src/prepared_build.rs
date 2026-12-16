@@ -63,11 +63,27 @@ fn prepare_build_inner(
     let mut raw = build_protocol_inner(&options, allow_late_manifests)?;
     // Pack payloads and generated imports do not depend on state projection.
     let mut lazy_pack_files = webui_handler::lazy_packs::emit(&mut raw.protocol)?;
-    let startup = if lazy_pack_files.is_empty() {
-        HashSet::new()
+    let (startup, lazy_only_owners) = if lazy_pack_files.is_empty() {
+        (HashSet::new(), std::collections::BTreeSet::new())
     } else {
-        webui_handler::lazy_packs::startup_components(&raw.protocol, &options.entry)
+        let startup = webui_handler::lazy_packs::startup_components(&raw.protocol, &options.entry);
+        let non_lazy = lazy_defeats::non_lazy_template_components(&raw.protocol, &options.entry);
+        let asset_roots: HashSet<&str> = options
+            .component_asset_roots
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let owners: std::collections::BTreeSet<String> = lazy_pack_files
+            .iter()
+            .filter(|pack| !pack.is_shared_chunk())
+            .map(|pack| pack.owner.as_str())
+            .filter(|owner| !non_lazy.contains(owner) && !asset_roots.contains(owner))
+            .map(str::to_owned)
+            .collect();
+        (startup, owners)
     };
+    let owner_refs: std::collections::BTreeSet<&str> =
+        lazy_only_owners.iter().map(String::as_str).collect();
     let modules_dir = options.modules_out.as_deref().unwrap_or(&options.app_dir);
     let lazy_scripts_module = lazy_scripts::resolve(
         &mut lazy_pack_files,
@@ -76,6 +92,7 @@ fn prepare_build_inner(
             mappings: &options.component_modules,
             modules_dir,
             startup: &startup,
+            lazy_only_owners: &owner_refs,
         },
         &mut raw.warnings,
     )?;
@@ -216,7 +233,11 @@ impl PreparedBuild {
             .projection_manifests
             .extend(projection_manifests);
         let attr_properties =
-            apply_projection(&mut self.raw, &self.options, &self.lazy_pack_files)?;
+            apply_projection(&mut self.raw, &self.options, &mut self.lazy_pack_files)?;
+        let _ = webui_handler::lazy_packs::write_module_chunks(
+            &mut self.raw.protocol,
+            &self.lazy_pack_files,
+        )?;
         finalize_hydration_reads(&mut self.raw);
         // Prune always-serialized `@attr` keys AFTER `finalize_hydration_reads`
         // so reactive read seeds retain the full authored `@attr` surface (e.g.
@@ -275,7 +296,7 @@ impl PreparedBuild {
 fn apply_projection(
     raw: &mut RawBuildOutput,
     options: &BuildOptions,
-    lazy_pack_files: &[LazyPackFile],
+    lazy_pack_files: &mut [LazyPackFile],
 ) -> Result<BTreeMap<String, BTreeMap<String, String>>, WebUIError> {
     if options.plugin != Some(Plugin::WebUI) {
         return if options.projection_manifests.is_empty() {
@@ -328,6 +349,7 @@ fn apply_projection(
     let mut preloads = module_preload::resolve(&merged.entry_closures, &raw.module_entry_srcs);
     raw.protocol.module_preloads = preloads.hrefs;
     raw.warnings.append(&mut preloads.warnings);
+    module_preload::resolve_lazy_pack_chunks(&merged, &raw.module_entry_srcs, lazy_pack_files);
     lazy_defeats::detect_manifest_defeats(
         &lazy_defeats::ManifestDefeatInput {
             protocol: &raw.protocol,

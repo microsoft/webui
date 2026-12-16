@@ -660,6 +660,7 @@ const esmImportDepthCeilings: Readonly<Record<string, EsmDepthCeiling>> = {
   '@microsoft/webui-framework': { maxWaterfallDepth: 4, maxChainDepth: 6 },
   '@microsoft/webui-framework/static-hosts.js': { maxWaterfallDepth: 4, maxChainDepth: 6 },
   '@microsoft/webui-framework/lazy.js': { maxWaterfallDepth: 4, maxChainDepth: 5 },
+  '@microsoft/webui-framework/lazy-prefetch.js': { maxWaterfallDepth: 4, maxChainDepth: 5 },
   '@microsoft/webui-framework/virtual/fixed.js': { maxWaterfallDepth: 4, maxChainDepth: 5 },
   '@microsoft/webui-framework/virtual/measured.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
   '@microsoft/webui-framework/virtual/grid.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },

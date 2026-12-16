@@ -440,6 +440,8 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     let _ = writeln!(out, "    nonce: Option<&'opt str>,");
     let _ = writeln!(out, "    head_inject: Option<&'opt str>,");
     let _ = writeln!(out, "    body_inject: Option<&'opt str>,");
+    let _ = writeln!(out, "    client_inventory: Option<&'opt str>,");
+    let _ = writeln!(out, "    client_style_inventory: Option<&'opt str>,");
     let _ = writeln!(
         out,
         "    mpa_navigation: Option<&'opt aot::MpaNavigationConfig>,"
@@ -499,6 +501,14 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     let _ = writeln!(
         out,
         "            body_inject: options.body_inject.filter(|s| !s.is_empty()),"
+    );
+    let _ = writeln!(
+        out,
+        "            client_inventory: options.inventory.filter(|s| !s.is_empty()),"
+    );
+    let _ = writeln!(
+        out,
+        "            client_style_inventory: options.style_inventory.filter(|s| !s.is_empty()),"
     );
     let _ = writeln!(out, "            mpa_navigation: options.mpa_navigation,");
     let _ = writeln!(out, "            state_inject,");

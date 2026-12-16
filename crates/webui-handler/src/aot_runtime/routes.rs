@@ -449,14 +449,67 @@ pub fn write_dynamic_component_styles<W: ResponseWriter + ?Sized>(
     style_roots: &[StaticStyleRoot],
     inline_source_bits: &[u64],
 ) -> Result<DynamicStylesOutput> {
+    write_dynamic_component_styles_filtered(writer, meta, style_roots, inline_source_bits, &[])
+}
+
+/// Resolve an optional client inventory string (`"<build_id>:<hex>"` or raw `"<hex>"`).
+pub fn resolve_client_inventory(build_id: &str, raw: Option<&str>) -> Result<Vec<u8>> {
+    crate::route_handler::resolve_client_inventory(build_id, raw)
+}
+
+/// Check whether `index` is set in `inv`.
+#[must_use]
+#[inline]
+pub fn has_inventory_bit(inv: &[u8], index: u32) -> bool {
+    crate::route_handler::has_component(inv, index)
+}
+
+/// Write `bits | extra` as canonical hex. Uses the zero-allocation stack fast
+/// path whenever `extra` is empty.
+pub fn write_merged_inventory_hex<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    bits: &[u64],
+    extra: &[u8],
+) -> Result<()> {
+    if extra.is_empty() {
+        return super::write_inventory_hex(writer, bits);
+    }
+    let mut bytes = Vec::with_capacity((bits.len() * 8).max(extra.len()));
+    for &word in bits {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    crate::route_handler::merge_inventory_bytes(&mut bytes, extra);
+    let hex = encode_inventory(&bytes);
+    writer.write(&hex)
+}
+
+/// Variant of [`write_dynamic_component_styles`] that omits style resources
+/// already present in `known_style_inventory`.
+pub fn write_dynamic_component_styles_filtered<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    meta: &StaticProtocolMeta,
+    style_roots: &[StaticStyleRoot],
+    inline_source_bits: &[u64],
+    known_style_inventory: &[u8],
+) -> Result<DynamicStylesOutput> {
     let strategy_wire = meta.css_strategy.wire_name();
 
     if !meta.has_style_closures || style_roots.is_empty() {
         writer.write("{\"closures\":{},\"resources\":{},\"strategy\":\"")?;
         writer.write(strategy_wire)?;
         writer.write("\",\"version\":1}")?;
+        let style_inventory = if !meta.build_id.is_empty() && !known_style_inventory.is_empty() {
+            let mut merged = Vec::new();
+            crate::route_handler::merge_inventory_bytes(&mut merged, known_style_inventory);
+            encode_inventory(&merged)
+        } else {
+            String::new()
+        };
         return Ok(DynamicStylesOutput {
-            style_inventory: String::new(),
+            style_inventory,
             inlined_style_resources: Vec::new(),
         });
     }
@@ -487,8 +540,18 @@ pub fn write_dynamic_component_styles<W: ResponseWriter + ?Sized>(
         if is_closure_covered(entry.uses_chunks, entry.component_tags, &covered) {
             continue;
         }
+        if !known_style_inventory.is_empty()
+            && is_closure_delivered(entry.units, meta.style_resources, known_style_inventory)
+        {
+            continue;
+        }
         closures.push((entry.root, entry.units));
         for &res_idx in entry.units {
+            if let Some(res) = meta.style_resources.get(res_idx as usize) {
+                if crate::route_handler::has_component(known_style_inventory, res.style_bit) {
+                    continue;
+                }
+            }
             if seen_resources.insert(res_idx) {
                 resource_indices.push(res_idx);
             }
@@ -517,6 +580,10 @@ pub fn write_dynamic_component_styles<W: ResponseWriter + ?Sized>(
                 inlined_style_resources.push(res_idx);
             }
         }
+    }
+
+    if !meta.build_id.is_empty() && !known_style_inventory.is_empty() {
+        crate::route_handler::merge_inventory_bytes(&mut style_inv_bytes, known_style_inventory);
     }
 
     writer.write("{\"closures\":{")?;
@@ -559,6 +626,20 @@ pub fn write_dynamic_component_styles<W: ResponseWriter + ?Sized>(
         style_inventory: encode_inventory(&style_inv_bytes),
         inlined_style_resources,
     })
+}
+
+#[inline]
+fn is_closure_delivered(
+    units: &[u32],
+    style_resources: &[StaticStyleResourceMeta],
+    known_style_inventory: &[u8],
+) -> bool {
+    !units.is_empty()
+        && units.iter().all(|&res_idx| {
+            style_resources.get(res_idx as usize).is_some_and(|res| {
+                crate::route_handler::has_component(known_style_inventory, res.style_bit)
+            })
+        })
 }
 
 #[inline]

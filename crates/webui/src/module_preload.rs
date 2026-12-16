@@ -118,6 +118,69 @@ pub(crate) fn resolve(
     result
 }
 
+/// Resolve servable JS module chunk URLs for each lazy region pack from a
+/// validated projection snapshot and the page's module entry URLs.
+pub(crate) fn resolve_lazy_pack_chunks(
+    snapshot: &crate::projection::ProjectionSnapshot,
+    entry_srcs: &[String],
+    packs: &mut [webui_handler::lazy_packs::LazyPackFile],
+) {
+    if snapshot.entry_closures.is_empty() || entry_srcs.is_empty() || packs.is_empty() {
+        return;
+    }
+    let mut base_closure: Option<(&str, &std::path::Path, &EntryClosure)> = None;
+    for src in entry_srcs {
+        let Some((src_dir, src_file)) = split_href(src) else {
+            continue;
+        };
+        let mut matched: Option<(&std::path::Path, &EntryClosure)> = None;
+        for (identity, closure) in &snapshot.entry_closures {
+            if file_name(&closure.entry_key) != src_file {
+                continue;
+            }
+            if matched.is_some() {
+                matched = None;
+                break;
+            }
+            matched = Some((identity.as_path(), closure));
+        }
+        if let Some((identity, closure)) = matched {
+            base_closure = Some((src_dir, identity, closure));
+            break;
+        }
+    }
+    let Some((src_dir, entry_identity, closure)) = base_closure else {
+        return;
+    };
+
+    let mut startup_outputs: HashSet<&std::path::Path> =
+        HashSet::with_capacity(closure.members.len() + 1);
+    startup_outputs.insert(entry_identity);
+    for member in &closure.members {
+        startup_outputs.insert(member.identity.as_path());
+    }
+
+    for pack in packs.iter_mut().filter(|pack| !pack.is_shared_chunk()) {
+        let mut chunks = Vec::new();
+        for script in &pack.scripts {
+            let Some(component) = snapshot.components.get(&script.tag) else {
+                continue;
+            };
+            for member in &component.outputs {
+                if startup_outputs.contains(member.identity.as_path()) {
+                    continue;
+                }
+                let relative = relative_member_path(&closure.entry_key, &member.key);
+                let href = concat_href(src_dir, &relative);
+                if is_attribute_safe(&href) && !chunks.contains(&href) {
+                    chunks.push(href);
+                }
+            }
+        }
+        pack.module_chunks = chunks;
+    }
+}
+
 /// Resolve compiler-generated entries through exact output identities.
 ///
 /// Unlike authored script URLs, generated URLs may carry cache-busting query

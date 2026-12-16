@@ -175,6 +175,7 @@ where
 
 fn is_root_file(file: &OutputFile<'_>) -> bool {
     !file.name.starts_with("components/")
+        && !webui_handler::lazy_packs::is_sidecar_module_name(file.name)
 }
 
 fn is_owned_file_name(name: &str) -> bool {
@@ -217,8 +218,9 @@ fn output_files<'a>(
             ));
         }
         for (name, content) in module.files() {
-            if !matches!(name, LAZY_SCRIPTS_MODULE | LAZY_SCRIPTS_DECLARATION) || !seen.insert(name)
-            {
+            let valid = matches!(name, LAZY_SCRIPTS_MODULE | LAZY_SCRIPTS_DECLARATION)
+                || webui_handler::lazy_packs::is_sidecar_module_name(name);
+            if !valid || !seen.insert(name) {
                 return Err(WebUIError::InvalidBuildOptions(format!(
                     "invalid or duplicate generated module path '{name}'"
                 )));
@@ -413,7 +415,7 @@ mod tests {
     #[test]
     fn generated_modules_are_stable_roots_that_keep_unchanged_times() {
         let output = TempDir::new().unwrap();
-        let module = |content: &str| GeneratedModule::lazy_scripts(content.to_string());
+        let module = |content: &str| GeneratedModule::lazy_scripts_entry(content.to_string());
         let path = output.path().join(LAZY_SCRIPTS_MODULE);
         let declaration = output.path().join(LAZY_SCRIPTS_DECLARATION);
         publish_modules_with(output.path(), &[], &[module("first")], || Ok(())).unwrap();
@@ -473,7 +475,7 @@ mod tests {
     #[test]
     fn failed_first_publication_removes_the_new_module_and_declaration() {
         let output = TempDir::new().unwrap();
-        let module = GeneratedModule::lazy_scripts("first".to_string());
+        let module = GeneratedModule::lazy_scripts_entry("first".to_string());
         let error = publish_modules_with(output.path(), &[], &[module], || {
             Err(WebUIError::InvalidBuildOptions(
                 "metafile commit failed".to_string(),
@@ -488,7 +490,7 @@ mod tests {
     #[test]
     fn generated_modules_roll_back_and_reject_duplicate_paths() {
         let output = TempDir::new().unwrap();
-        let module = |content: &str| GeneratedModule::lazy_scripts(content.to_string());
+        let module = |content: &str| GeneratedModule::lazy_scripts_entry(content.to_string());
         publish_modules_with(output.path(), &[], &[module("first")], || Ok(())).unwrap();
         let path = output.path().join(LAZY_SCRIPTS_MODULE);
         assert!(

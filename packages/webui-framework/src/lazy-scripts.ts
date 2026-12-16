@@ -39,9 +39,7 @@ let warnedUnscripted = false;
 
 /** Register generated dependencies and their dynamic imports. */
 export function addScripts(regions: LazyRegions, scripts: LazyScriptLoaders): void {
-  for (const region in regions) {
-    loaders.set(region, [regions[region], scripts]);
-  }
+  for (const region in regions) loaders.set(region, [regions[region], scripts]);
   if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
     afterLoad(() => warnStartupDefinitions(hasPendingTemplateDefinition));
   }
@@ -76,10 +74,9 @@ export function loadScripts(
         if (!declared(tag)) {
           missing = true;
           fail(
-            `Lazy module did not declare <${tag}>.` +
-              (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-                ? ' Rebuild matching lazy.webui.js and component modules.'
-                : ''),
+            typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+              ? `Lazy module did not declare <${tag}>. Rebuild matching lazy.webui.js and component modules.`
+              : tag,
           );
         }
         loads.delete(tag);

@@ -343,9 +343,20 @@ this.settingsDialog.showModal();
   (default `--out`).
   Never edit generated files or register custom loaders. Without lazy regions,
   skip the integration.
-- Bare `lazy` is demand-loaded. Use `$prefetch(path?)` for selective warming;
-  `lazy="intent"` warms on interactions anywhere in the owner. Read the guide
-  before choosing owner-wide intent, idle, or eager prefetch.
+- Bare `lazy` is demand-loaded. Use `$prefetch(path?)` for selective warming, or
+  `prefetchLazy(target, { path?, mode?: 'assets-only' | 'compile' | 'ready', concurrency?, signal? })`
+  from `@microsoft/webui-framework/lazy-prefetch.js` to warm packs, stylesheets,
+  and module chunks in HTTP cache without retaining `TemplateMeta` objects or
+  evaluating custom-element modules (`'assets-only'`). `lazy="intent"` warms on
+  interactions anywhere in the owner. Add an optional first-child
+  `<fallback>...</fallback>` inside `<if condition="..." lazy>` for synchronous
+  client placeholder UI (no attributes or custom elements inside `<fallback>`).
+- Sibling lazy packs automatically deduplicate shared components (`>= 3`
+  regions, `>= 2 KB`) into `_webui/packs/shared.<hash>.json`, and nested lazy
+  owners split into co-imported `lazy.<owner>.webui.js` sidecars. For warm
+  full-page loads, pass `inventory` / `styleInventory` (`"<buildId>:<hex>"`) on
+  `RenderOptions` / `StreamOptions` alongside `protocol.renderSharedTemplatesModule()`
+  so `#webui-data` omits already-cached templates.
 - Inline bodies do not split their owner's JavaScript. Put expensive behavior
   in independently loadable child components and enable bundler code splitting.
   The integration loads templates and component scripts before rendering.
@@ -359,7 +370,8 @@ this.settingsDialog.showModal();
 - State remains application-owned; lazy regions never fetch it. Await
   `$whenRendered()` only before using body DOM; it is a pure completion observer
   and never retries failed regions. Handle activation failures through its
-  rejection or the owner's `lazyerror` event; reset and re-enable the condition
+  rejection or the owner's `lazyerror` (`{ region, url, error, transient }`) and
+  `lazyload` (`{ region, url, recovered }`) events; reset and re-enable the condition
   to retry transient failures. Terminal failures (HTTP `404`/`410` packs, pack
   mismatches, missing script declarations, and native `import()` fetch/parse
   failures) are not retried and are reported at most once per owner (and once

@@ -133,6 +133,19 @@ pub struct JsLazyPackFile {
     /// Stylesheet paths, relative to the asset base, that the pack registers
     /// in a Link build; empty in Style and Module builds.
     pub stylesheets: Vec<String>,
+    /// Shared component-only pack paths referenced via `"shared"`.
+    pub shared_packs: Vec<String>,
+    /// Bundled JS module chunk URLs for `assets-only` / `compile` lazy prefetch.
+    pub module_chunks: Vec<String>,
+}
+
+/// A co-bundled per-owner lazy script registration sidecar (`lazy.<owner>.webui.js`).
+#[napi(object)]
+pub struct JsGeneratedSidecar {
+    /// File name to write in the generated-modules directory.
+    pub file_name: String,
+    /// JavaScript module source.
+    pub content: String,
 }
 
 /// A generated ES module for the application bundler.
@@ -144,6 +157,8 @@ pub struct JsGeneratedModule {
     pub content: String,
     /// TypeScript declarations to write next to the module.
     pub declaration: JsGeneratedDeclaration,
+    /// Co-imported per-owner sidecar modules (`lazy.<owner>.webui.js`).
+    pub sidecars: Vec<JsGeneratedSidecar>,
 }
 
 /// TypeScript declarations for a generated module, such as `lazy.webui.d.ts`.

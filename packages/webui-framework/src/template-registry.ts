@@ -328,9 +328,13 @@ export function deferTemplateDefinition(
 ): void {
   const pending = pendingTemplateDefinitions.get(tagName);
   if (pending) {
-    fail(`<${tagName}> ${pending[0] === ctor
-      ? 'is already pending definition.'
-      : 'already has a pending authored definition.'}`);
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? `<${tagName}> ${pending[0] === ctor
+          ? 'is already pending definition.'
+          : 'already has a pending authored definition.'}`
+        : `<${tagName}> duplicate.`,
+    );
   }
   pendingTemplateDefinitions.set(tagName, [ctor, define]);
 }
@@ -353,12 +357,15 @@ function loadWebUIDataBlock(): void {
     const prev = window.__webui;
     const parsed = JSON.parse(text) as NonNullable<Window['__webui']>;
     if (prev?.buildId && parsed.buildId && prev.buildId !== parsed.buildId) {
-      fail('Resources use different builds. Reload the document.');
+      invalidTemplate('Resources use different builds');
     }
     // Publish before registering styles. A malformed present `componentStyles` throws,
     // and doing it the other way round loses the templates and state that
     // parsed fine — then re-parses the whole block on the next lookup, because
     // nothing recorded that the work was already done.
+    if (prev?.templates) {
+      parsed.templates = Object.assign(parsed.templates ?? {}, prev.templates);
+    }
     window.__webui = prev ? Object.assign(prev, parsed) : parsed;
     componentStyles = parsed.componentStyles;
   }

@@ -134,8 +134,10 @@ synchronous-flush alias. See
 for existing applications.
 
 For `<if lazy>` regions, import the generated `lazy.webui.js` before
-`startRuntime()`. Use `$prefetch(path?)` to warm a region before activation.
-See [Lazy UI](https://microsoft.github.io/webui/learn/lazy).
+`startRuntime()`. Use `$prefetch(path?)` or `prefetchLazy()` from
+`@microsoft/webui-framework/lazy-prefetch.js` (`mode: 'assets-only'`) to warm a
+region before activation, and optional `<if condition="..." lazy><fallback>...</fallback>...</if>`
+for synchronous placeholder UI. See [Lazy UI](https://microsoft.github.io/webui/learn/lazy).
 
 ## Application guides
 

@@ -135,36 +135,45 @@ become typed instructions or references. `<if>`, `<for>`, `<route>`,
 parser rejects invalid structure and unsupported syntax with source-located
 diagnostics, rather than trying to repair arbitrary browser HTML.
 
-A lazy `<if>` is an ordinary conditional with a delivery annotation and an
-optional prefetch trigger (intent, idle, eager, or demand). Its body retains the
-enclosing template's state, lexical scope, refs, and event ownership; identities
-are compiler-owned. Compilation separates that body's client payload from eager
-owner metadata without introducing a custom-element host. The protocol retains
-both server instructions and independently deliverable client sections; private
-sub-blocks travel together, while genuinely shared blocks remain reusable.
+A lazy `<if>` is an ordinary conditional with a delivery annotation, an
+optional prefetch trigger (intent, idle, eager, or demand), and an optional
+direct-child `<fallback>` block compiled into the owner's eager client metadata
+for synchronous placeholder rendering while a cold pack or script loads. Its
+body retains the enclosing template's state, lexical scope, refs, and event
+ownership; identities are compiler-owned. Compilation separates that body's
+client payload from eager owner metadata without introducing a custom-element
+host. The protocol retains both server instructions and independently
+deliverable client sections; private sub-blocks travel together, while
+genuinely shared blocks remain reusable.
 
 At build time each lazy region becomes an immutable, content-addressed template
 pack: its client closure minus what the owner already guarantees, plus the
-inventory bits that closure sets. Nested regions are separate packs. The
-template containing a region's condition records the pack's path, and in link
-builds the stylesheets the pack registers, so the browser can fetch them in
-parallel instead of discovering them inside the pack. Packs that reference
-other packs are therefore rendered in dependency order and build identity is
-assigned afterwards over final metadata. Packs are static files with no
-per-request rendering, state, or host API.
+inventory bits that closure sets. Ordinary component templates and styles shared
+across sibling lazy packs are extracted into content-addressed shared pack
+chunks referenced by their consuming packs so repeated components are stored and
+transferred once. Nested regions are separate packs. The template containing a
+region's condition records the pack's path, in link builds the stylesheets the
+pack registers, and when bundle projection is supplied the non-startup module
+chunks the region introduces, so the browser can fetch them in parallel instead
+of discovering them inside the pack. Packs that reference other packs are
+therefore rendered in dependency order and build identity is assigned afterwards
+over final metadata. Packs are static files with no per-request rendering,
+state, or host API.
 
 Packs carry template data only. The code of the components a region introduces
-belongs to the application's bundler: the build emits one installer containing
+belongs to the application's bundler: the build emits `lazy.webui.js` containing
 compiler-owned region-to-tag dependencies and dynamic imports of component
-modules the startup page does not already load. Registration starts no imports;
-bare lazy activates only when its condition holds, with explicit per-declaration
-idle warming and dependency-path prefetch available separately. A single build
-registers its complete graph even if page behavior is dynamically imported;
-independently built documents have independent graphs. Region scripts
-therefore follow the bundler's splitting, public path,
-fingerprinting, and manifests, while template data stays a JSON artifact the
-browser can free when the region closes. WebUI never fetches or evaluates
-application JavaScript itself.
+modules the startup page does not already load, partitioning nested regions of
+lazy-only owners into co-imported `lazy.<owner>.webui.js` sidecars so startup
+registration carries only startup- and route-reachable owners. Registration
+starts no imports; bare lazy activates only when its condition holds, with
+explicit per-declaration idle warming, dependency-path prefetch, and an opt-in
+steerable prefetch scheduler (`assets-only`, `compile`, or `ready`) available
+separately. Independently built documents have independent graphs. Region
+scripts therefore follow the bundler's splitting, public path, fingerprinting,
+and manifests, while template data stays a JSON artifact the browser can free
+when the region closes. WebUI never fetches or evaluates application JavaScript
+itself.
 
 Component templates may share named loop bodies without expanding them at each
 callsite. Structural recursion through component templates is invalid; finite
@@ -325,7 +334,12 @@ can choose the appropriate response and log failures after output commits.
 The handler writes response metadata at structural document boundaries
 identified by the compiler, never by scanning rendered HTML for closing tags.
 For non-streaming WebUI pages, inert `#webui-data` contains the startup route
-chain, inventory, styles, templates, and appropriately projected state.
+chain, inventory, styles, templates, and appropriately projected state; when a
+request supplies build-qualified client template or style inventories (for
+example after caching a content-addressed shared template module across visits),
+already-present templates and style resources are omitted from `#webui-data` and
+progressive checkpoints while preserving route chain, stylesheet links, and
+projected state.
 The compiler lowers client condition expressions into data-only plans carried
 with template metadata. Browsers run the plans without parsing expressions or
 executing response text as JavaScript. Server output is useful without these extras when no

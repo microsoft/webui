@@ -122,9 +122,41 @@ impl WebUIHandler {
             }
         }
 
-        let template_payloads = context.plugin.as_ref().and_then(|plugin| {
+        let mut template_payloads = context.plugin.as_ref().and_then(|plugin| {
             plugin.collect_template_payloads_slice(context.protocol, &new_template_tags)
         });
+        if let Some(raw_inv) = context.client_inventory {
+            let known_inv = crate::route_handler::resolve_client_inventory(
+                &context.protocol.build_id,
+                Some(raw_inv),
+            )?;
+            if !known_inv.is_empty() {
+                if let Some(ref mut list) = template_payloads {
+                    list.retain(|payload| {
+                        context
+                            .component_index
+                            .get(payload.tag_name)
+                            .is_none_or(|&idx| {
+                                !crate::route_handler::has_component(&known_inv, idx)
+                            })
+                    });
+                }
+            }
+        }
+        if first_checkpoint {
+            if let Some(raw_style_inv) = context.client_style_inventory {
+                let known_style = crate::route_handler::resolve_client_inventory(
+                    &context.protocol.build_id,
+                    Some(raw_style_inv),
+                )?;
+                let st = streaming_state(context)?;
+                for (i, &b) in known_style.iter().enumerate() {
+                    if let Some(slot) = st.style_resource_inventory.get_mut(i) {
+                        *slot |= b;
+                    }
+                }
+            }
+        }
         let (mut state_key_ids, checkpoint_reachability) = {
             let streaming = streaming_state(context)?;
             (

@@ -73,6 +73,10 @@ pub struct SessionOptions {
     pub head_inject: Option<String>,
     /// Optional trusted HTML injected at body_end.
     pub body_inject: Option<String>,
+    /// Optional client template inventory (`"<build_id>:<hex>"` or raw `"<hex>"`).
+    pub inventory: Option<String>,
+    /// Optional client style-resource inventory (`"<build_id>:<hex>"` or raw `"<hex>"`).
+    pub style_inventory: Option<String>,
 }
 
 impl SessionOptions {
@@ -85,7 +89,25 @@ impl SessionOptions {
             nonce: None,
             head_inject: None,
             body_inject: None,
+            inventory: None,
+            style_inventory: None,
         }
+    }
+
+    /// Set the client template inventory (`"<build_id>:<hex>"` or raw `"<hex>"`).
+    #[must_use]
+    pub fn with_inventory(mut self, inventory: impl Into<String>) -> Self {
+        let inventory = inventory.into();
+        self.inventory = (!inventory.is_empty()).then_some(inventory);
+        self
+    }
+
+    /// Set the client style-resource inventory (`"<build_id>:<hex>"` or raw `"<hex>"`).
+    #[must_use]
+    pub fn with_style_inventory(mut self, style_inventory: impl Into<String>) -> Self {
+        let style_inventory = style_inventory.into();
+        self.style_inventory = (!style_inventory.is_empty()).then_some(style_inventory);
+        self
     }
 }
 
@@ -429,6 +451,8 @@ fn render_options(options: &SessionOptions) -> RenderOptions<'_> {
         head_inject: options.head_inject.as_deref(),
         body_inject: options.body_inject.as_deref(),
         mpa_navigation: None,
+        inventory: options.inventory.as_deref(),
+        style_inventory: options.style_inventory.as_deref(),
     }
 }
 
