@@ -4638,4 +4638,26 @@ test('captured undecorated meta.tr own property preserves own-property identity 
   const descAfterDestroy = Object.getOwnPropertyDescriptor(hostE, 'label');
   assert.ok(descAfterDestroy && 'value' in descAfterDestroy, '$destroy must replace temporary accessor with plain own data property');
   assert.equal(descAfterDestroy.value, 'Restored On Destroy');
+
+  // 5. Upgraded detached child with authored non-observable own field `label = null` receiving a live :prop write
+  //    preserves `this.label` and schedules reactive DOM updates after SSR adoption.
+  class AuthoredFieldEl extends TemplateElement {
+    label: string | null = null;
+  }
+  const textF = { nodeType: 3, data: 'SSR', nextSibling: null };
+  const spanF = { nodeType: 1, localName: 'span', firstChild: textF, lastChild: textF, childNodes: [textF], nextSibling: null };
+  const hostF = new AuthoredFieldEl();
+  const rawF = hostF as unknown as {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+  };
+  rawF.localName = tag;
+  rawF.tagName = tag.toUpperCase();
+  rawF.isConnected = false; // Upgraded and detached
+  rawF.childNodes.push(spanF);
+  writeComplexProperty(hostF, 'label', 'Live Authored Value', true);
+  assert.equal(Object.hasOwn(hostF, 'label'), true, 'live :prop write on upgraded detached host must not delete authored own field');
+  rawF.isConnected = true;
+  hostF.connectedCallback();
+  assert.equal(hostF.label, 'Live Authored Value', 'authored own field must receive live :prop value');
+  assert.equal(textF.data, 'Live Authored Value', 'non-observable authored field replay must request targeted DOM update');
 });

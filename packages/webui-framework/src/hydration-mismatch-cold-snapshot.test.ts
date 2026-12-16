@@ -315,4 +315,60 @@ test('condition snapshot short-circuits unreachable operands and contains throwi
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(scopedRaw.$hydrated, true);
   assert.equal(unrelatedReads, 0, 'cold mismatch snapshot must only resolve bindings affected by recorded writes');
+
+  // Unreachable `dp`-less child subtree must not be visited when `dp[writtenKey]` does not reach that conditional.
+  const childTag = 'test-unreachable-dp-less-child';
+  registerTemplateData({
+    [childTag]: {
+      v: TEMPLATE_META_VERSION,
+      h: '<div><span></span></div>',
+      l: [2, 2, 1],
+      tx: [[[2, 0], [0]]],
+      c: [[[[0], [1]], 0, [1, 1]]],
+      b: [{ h: '<em></em>', l: [2, 1], tx: [[[1, 0], [2]]] }], // no `dp` on child block!
+      dp: { count: [0], show: [1], childVal: [-1] },
+      p: ['count', 'show', 'childVal'],
+      tr: ['count', 'show', 'childVal'],
+    },
+  });
+  let childGetterReads = 0;
+  const cCountText = { nodeType: 3, data: '1', nextSibling: null };
+  const cSpan = { nodeType: 1, localName: 'span', firstChild: cCountText, lastChild: cCountText, childNodes: [cCountText], nextSibling: null as unknown };
+  const cEmText = { nodeType: 3, data: 'ok', nextSibling: null };
+  const cEm = { nodeType: 1, localName: 'em', firstChild: cEmText, lastChild: cEmText, childNodes: [cEmText], nextSibling: null as unknown };
+  const cStart = { nodeType: 8, data: 'wc', nextSibling: cEm as unknown, parentNode: null as unknown };
+  const cEnd = { nodeType: 8, data: '/wc', nextSibling: null as unknown, parentNode: null as unknown };
+  cSpan.nextSibling = cStart;
+  cEm.nextSibling = cEnd;
+  const cDiv = {
+    nodeType: 1, localName: 'div', firstChild: cSpan, lastChild: cEnd, childNodes: [cSpan, cStart, cEm, cEnd], nextSibling: null,
+    hasAttribute: () => false, getAttribute: () => null, setAttribute() {}, removeAttribute() {}, removeChild() {},
+  };
+  cStart.parentNode = cDiv;
+  cEnd.parentNode = cDiv;
+  class UnreachableChildHost extends TemplateElement {
+    count = 1;
+    show = true;
+    get childVal(): string {
+      childGetterReads++;
+      throw new Error('unreachable child getter must not run when only count changed');
+    }
+    protected override $observableNames(): Set<string> {
+      return new Set(['count', 'show']);
+    }
+  }
+  const cHost = new UnreachableChildHost();
+  const cRaw = cHost as unknown as {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    $hydrated: boolean;
+  };
+  cRaw.localName = childTag;
+  cRaw.tagName = childTag.toUpperCase();
+  cRaw.isConnected = true;
+  cRaw.childNodes.push(cDiv);
+  (cHost as unknown as Record<symbol, (p: string) => void>)[REQUEST_UPDATE]('count');
+  cHost.connectedCallback();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(cRaw.$hydrated, true);
+  assert.equal(childGetterReads, 0, 'unreachable dp-less child subtree must not be evaluated during mismatch snapshot');
 });

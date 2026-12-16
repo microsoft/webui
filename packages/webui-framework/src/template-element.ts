@@ -415,7 +415,6 @@ function queuePendingParentState(
   let pending = pendingParentStateByElement.get(element);
   if (!pending) pendingParentStateByElement.set(element, pending = {});
   if (replayAfterHydration) {
-    delete (element as unknown as Record<string, unknown>)[name];
     // SSR seeding supplies values for DOM that has already rendered.
     blockRenderWork(
       element,
@@ -1890,7 +1889,11 @@ export function writeComplexProperty(
   if (typeof setStateKey === 'function') {
     const host = element as TemplateElement;
     if (!host['$hydrated'] && !host['$mp'] && (!replayAfterHydration || !element.isConnected)) {
-      if (replayAfterHydration) delete host.$pu?.[name];
+      const pu = replayAfterHydration && host.$pu;
+      if (pu && name in pu) {
+        delete pu[name];
+        delete target[name];
+      }
       return queuePendingParentState(element, name, value, replayAfterHydration);
     }
     if ((setStateKey as (key: string, value: unknown) => boolean).call(element, name, value)) {
@@ -1898,6 +1901,7 @@ export function writeComplexProperty(
       return;
     }
   } else if (isUnupgradedWebUITarget(element)) {
+    if (replayAfterHydration) delete target[name];
     return queuePendingParentState(element, name, value, replayAfterHydration);
   }
   target[name] = value;
@@ -2070,16 +2074,62 @@ function snapshotHydrationMismatch(
     return out;
   };
 
+  const reachable = new Set<TemplateInstance>([root]);
   const stack: TemplateInstance[] = [root];
   const postOrder: TemplateInstance[] = [];
   while (stack.length > 0) {
     const inst = stack.pop()!;
     postOrder.push(inst);
-    for (const s of inst.conds) {
-      if (s && (s as TemplateInstance).meta) stack.push(s as TemplateInstance);
+    const im = inst.meta;
+    const idp = im.dp;
+    if (!idp) {
+      if (inst !== root) {
+        for (const s of inst.conds) {
+          if (s && (s as TemplateInstance).meta) {
+            reachable.add(s as TemplateInstance);
+            stack.push(s as TemplateInstance);
+          }
+        }
+      }
+      continue;
     }
-    for (const rep of inst.repeats) {
-      for (const child of rep.instances) stack.push(child);
+    const txLen = im.tx?.length ?? 0;
+    const attrLen = im.a?.length ?? 0;
+    const condLen = im.c?.length ?? 0;
+    const condEnd = txLen + attrLen + condLen;
+    const condDescEnd = condEnd + condLen;
+    for (const w of writes) {
+      if (!Object.hasOwn(idp, w)) continue;
+      const slots = idp[w];
+      for (let si = 0; si < slots.length; si++) {
+        const slot = slots[si];
+        if (slot < 0) {
+          const k = ~slot;
+          if (k < condLen) {
+            const s = inst.conds[k];
+            if (s && (s as TemplateInstance).meta && !reachable.has(s as TemplateInstance)) {
+              reachable.add(s as TemplateInstance);
+              stack.push(s as TemplateInstance);
+            }
+          } else {
+            const children = inst.repeats[k - condLen]?.instances;
+            if (children) {
+              for (let j = 0; j < children.length; j++) {
+                if (!reachable.has(children[j])) {
+                  reachable.add(children[j]);
+                  stack.push(children[j]);
+                }
+              }
+            }
+          }
+        } else if (slot >= condEnd && slot < condDescEnd) {
+          const s = inst.conds[slot - condEnd];
+          if (s && (s as TemplateInstance).meta && !reachable.has(s as TemplateInstance)) {
+            reachable.add(s as TemplateInstance);
+            stack.push(s as TemplateInstance);
+          }
+        }
+      }
     }
   }
   for (let i = postOrder.length - 1; i >= 0; i--) {
@@ -2181,7 +2231,7 @@ function snapshotHydrationMismatch(
         scope: repScope,
         container: null,
         start: null,
-        instances: rep.instances.map(c => clonedMap.get(c)!),
+        instances: rep.instances.map(c => clonedMap.get(c)).filter(Boolean) as TemplateInstance[],
       };
     });
     clonedMap.set(src, {
@@ -2381,6 +2431,7 @@ function applyLiveMap(
   for (const k in src) {
     if (!skip?.has(k) && !setStateKey(host, k, src[k], own)) {
       (host as unknown as Record<string, unknown>)[k] = src[k];
+      host[REQUEST_UPDATE](k);
     }
   }
 }

@@ -157,7 +157,7 @@ export function disconnectPending(host: LazyHost): void {
 function forEachBlock(template: TemplateMeta, visit: (block: TemplateBlockMeta) => void): void {
   visit(template);
   const blocks = template.b;
-  if (blocks) for (let i = 0; i < blocks.length; i++) visit(blocks[i]);
+  if (blocks) for (const b of blocks) visit(b);
 }
 
 /** A loaded region or shared block, validated against its owner when given. */
@@ -249,7 +249,7 @@ async function install(region: string, url: string, priority: Priority): Promise
     fail(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? `Lazy region pack ${url} failed with HTTP ${response.status}.`
-        : `${response.status} ${url}`,
+        : `HTTP ${response.status} ${url}`,
     );
   }
   const pack = await response.json() as TemplatePack;
@@ -262,9 +262,7 @@ async function install(region: string, url: string, priority: Priority): Promise
   let fresh: Record<string, TemplateMeta> | undefined;
   const freshIds = new Set<string>();
   if (templates) {
-    const ids = Object.keys(templates);
-    for (let i = 0; i < ids.length; i++) {
-      const id = ids[i];
+    for (const id of Object.keys(templates)) {
       if (
         !stale?.has(id)
         && (registry?.[id] || revive(id) || window.__webuiRetainTemplate?.(id))

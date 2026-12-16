@@ -389,9 +389,8 @@ function loadWebUIDataBlock(): void {
       let mergedTemplates = pt;
       if (pt && incoming) {
         mergedTemplates = { ...pt };
-        const tags = Object.keys(incoming);
-        for (let i = 0; i < tags.length; i++) {
-          const t = tags[i], cur = pt[t], next = incoming[t];
+        for (const t of Object.keys(incoming)) {
+          const cur = pt[t], next = incoming[t];
           if (cur && cur !== next) {
             const e = cur.se !== next.se;
             if ((e && (cur.se ? cur : next).h) || normTemplate(cur, e) !== normTemplate(next, e)) buildMismatch();
@@ -408,9 +407,9 @@ function loadWebUIDataBlock(): void {
       if (psi) prev.styleInventory = mergeInventoryBits(psi, parsed.styleInventory);
       if (mergeStyles) {
         if (ns) {
-          const nr = ns.resources, pr = ps.resources, ids = Object.keys(pr);
-          for (let i = 0; i < ids.length; i++) {
-            const id = ids[i], p = pr[id];
+          const nr = ns.resources, pr = ps.resources;
+          for (const id of Object.keys(pr)) {
+            const p = pr[id];
             if (!Object.hasOwn(nr, id) || ((nr[id] as { css?: unknown }).css === null && (p as { css?: unknown }).css != null)) nr[id] = p;
           }
           Object.assign(ns.closures, ps.closures);
@@ -469,24 +468,25 @@ export function retainSSRState(
   if (!bag || (bag.state === undefined && !loading)) return noopRelease;
   const leases = activeLeases ??= new Set();
   bag._sl = (bag._sl ?? 0) + 1;
-  bag._sc ??= () => { for (const fn of [...leases]) fn(); };
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const finish = (timedOut?: boolean): void => {
+  bag._sc ??= () => leases.forEach(fn => fn());
+  const release = (timedOut?: unknown): void => {
     if (!leases.delete(release)) return;
-    if (timer !== undefined) clearTimeout(timer);
+    clearTimeout(timer);
     if (bag._sl && !--bag._sl) {
       delete bag._sl;
       delete bag._sc;
       if (bag._rb) bag._rb();
-      else if (timedOut && !templateRuntimeReady && bag.chain === undefined && !bag.templateHostExclusions) {
+      else if (timedOut === noopRelease && !templateRuntimeReady && bag.chain === undefined && !bag.templateHostExclusions) {
         delete bag.state;
       }
     }
   };
-  const release = (): void => finish();
   leases.add(release);
-  const delay = Math.min(timeoutMs > 0 && Number.isFinite(timeoutMs) ? timeoutMs : 15_000, 2_147_483_647);
-  timer = setTimeout(() => finish(true), delay);
+  const timer = setTimeout(
+    release,
+    Math.min(timeoutMs > 0 && Number.isFinite(timeoutMs) ? timeoutMs : 15_000, 2_147_483_647),
+    noopRelease,
+  );
   (timer as { unref?: () => void }).unref?.();
   work?.then(release, release);
   return release;
