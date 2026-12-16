@@ -191,8 +191,7 @@ export class WebUIElement extends TemplateElement {
   }
 
   protected override $shouldDeferSSRHydration(meta?: TemplateMeta): boolean {
-    this.$lm = resolveLazyHydrationMode(this, meta);
-    return this.$lm !== undefined;
+    return !!(this.$lm = resolveLazyHydrationMode(this, meta));
   }
 
   protected override $didDeferSSRHydration(): void {
@@ -219,8 +218,7 @@ export class WebUIElement extends TemplateElement {
   ): void {
     if (isStreamedLazyActivation(this)) {
       this.$lm = undefined;
-      super.$adb(state);
-      return;
+      return super.$adb(state);
     }
     const mode = this.$lm ??
       resolveLazyHydrationMode(this, this.$currentTemplateMetadata());
@@ -230,9 +228,7 @@ export class WebUIElement extends TemplateElement {
       this.hasAttribute(STREAMED_HOST_ATTR) &&
       mode
     ) {
-      this.$lm = mode;
-      observeStreamedLazyHydration(this, state, mode);
-      return;
+      return observeStreamedLazyHydration(this, state, this.$lm = mode);
     }
     this.$lm = undefined;
     super.$activateDeferredSSR(state);
@@ -263,7 +259,7 @@ export class WebUIElement extends TemplateElement {
       this.constructor as Function,
       key,
     );
-    return attribute === undefined || !this.hasAttribute(attribute);
+    return !attribute || !this.hasAttribute(attribute);
   }
 
   protected override $sa(): void {

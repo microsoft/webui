@@ -129,10 +129,11 @@ export function requestWhenRendered<T>(
   unavailable?: string,
   callback?: () => T,
 ): Promise<Awaited<T> | undefined | void> {
-  if (ops) return ops[6](element, unavailable, callback);
-  return Promise.reject(new Error(
-    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-      ? '[WebUI] $whenRendered() requires renderCompletion — pass { renderCompletion } to startRuntime({ renderCompletion }) from "@microsoft/webui-framework/render-completion.js".'
-      : '[WebUI] renderCompletion is not installed.',
-  ));
+  return ops
+    ? ops[6](element, unavailable, callback)
+    : Promise.reject(new Error(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? '[WebUI] $whenRendered() requires renderCompletion — pass { renderCompletion } to startRuntime({ renderCompletion }) from "@microsoft/webui-framework/render-completion.js".'
+        : '[WebUI] renderCompletion is not installed.',
+    ));
 }

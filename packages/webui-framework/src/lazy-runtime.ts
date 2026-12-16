@@ -151,7 +151,7 @@ export function resolve(id: string, owner?: string, mount?: boolean): TemplateMe
   // copy can mask it; lookups must not pin it again.
   const template = (mount ? revive(id) : undefined) ?? getTemplate(id);
   if (!template) return;
-  if (owner !== undefined && (template.f !== id || template.o !== owner)) {
+  if (owner && (template.f !== id || template.o !== owner)) {
     fail(
       `"${id}" does not belong to <${owner}>.` +
         (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
@@ -244,7 +244,7 @@ async function install(region: string, url: string, priority: Priority): Promise
   let fresh: Record<string, TemplateMeta> | undefined;
   const freshIds = new Set<string>();
   if (templates) {
-    for (const id of Object.keys(templates)) {
+    for (const id in templates) {
       if (
         !stale?.has(id)
         && (registry?.[id] || revive(id) || window.__webuiRetainTemplate?.(id))
@@ -633,7 +633,7 @@ function releaseInactive(): void {
 
 /** Byte `bit >> 3` is two hex digits, high nibble first; bit 0 is the low nibble's 1. */
 function writeBit(runtime: WebUIRuntimeGlobal, bit: number | undefined, set: boolean): void {
-  if (bit === undefined) return;
+  if (bit == null) return;
   const index = (bit >> 2) ^ 1;
   const text = (runtime.inventory ?? '').padEnd((index | 1) + 1, '0');
   const digit = parseInt(text[index], 16);

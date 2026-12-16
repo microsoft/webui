@@ -315,6 +315,12 @@ function watchTagDefinition(reg: CustomElementRegistry, tag: string, token: Wait
 function storedOrMissingFailure(el: HydratableElement): { readonly e: unknown } | undefined {
   const recorded = elementFailures.get(el);
   if (recorded) return recorded;
+  if (el.$deferredSSR && hasFailures) {
+    for (let cur = nextScopeNode(el); cur; cur = nextScopeNode(cur)) {
+      const anc = elementFailures.get(cur as Element);
+      if (anc) return anc;
+    }
+  }
   if (
     '$hydrated' in el &&
     el.isConnected &&
@@ -335,7 +341,7 @@ function isAlreadyHydrated(element: HydratableElement): boolean {
   const tag = element.localName;
   if ('$hydrated' in element) {
     return Boolean(
-      (element.$hydrated && element.$ready && !element.$deferredSSR && !element.$dm) ||
+      (element.$hydrated && element.$ready && element.$mountPhase === 2 && !element.$deferredSSR && !element.$dm) ||
       (element.$deferredSSR && !streamed && getTemplate(tag)?.th === 1 && !element.$hasDeferredWrites?.()),
     );
   }
@@ -436,6 +442,15 @@ function recordFailure(el: Element, error: unknown): void {
   hasFailures = true;
   elementFailures.set(el, { e: error });
   if (activeWaiterCount || deliveryCount) settlePending(el, 2, error);
+  if (activeWaiterCount) {
+    for (const ref of activeWaiterRefs) {
+      const target = ref.deref() as HydratableElement | undefined;
+      if (!target) activeWaiterRefs.delete(ref);
+      else if (target !== el && target.$deferredSSR && inScope(target, el)) {
+        settlePending(target, 2, error);
+      }
+    }
+  }
 }
 
 function resetElement(el: Element): void {
@@ -516,7 +531,16 @@ function onHydrationEvent(el: Element, event: HydrationEvent, error?: unknown): 
   else settleIfReady(el);
 }
 
-function wrapNoopHost(Base: CustomElementConstructor): CustomElementConstructor {
+function wrapStaticHost(Base: CustomElementConstructor, kind?: 1): CustomElementConstructor {
+  if (kind) {
+    const baseDefer = (Base.prototype as { $didDeferSSRHydration?: () => void }).$didDeferSSRHydration;
+    return class extends Base {
+      $didDeferSSRHydration(): void {
+        baseDefer?.call(this);
+        settleIfReady(this);
+      }
+    };
+  }
   const baseConnect = (Base.prototype as { connectedCallback?: () => void }).connectedCallback;
   return class extends Base {
     connectedCallback(): void {
@@ -536,7 +560,7 @@ function ensureHooks(): void {
   if (typeof window < 'u') {
     const bridge = (window.__webui ??= {}) as HydrationBridge;
     bridge._hc = onHydrationEvent;
-    bridge._hn = wrapNoopHost;
+    bridge._hn = wrapStaticHost;
   }
   installRenderCompletionRuntime();
   wrapRenderCompletionOps(wrapOps);

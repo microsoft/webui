@@ -1632,3 +1632,85 @@ test('late shadow root attachment after snapshot build still captures newly slot
   assert.equal(observingRender, false);
 });
 
+test('queuing new work inside a late ShadowRoot invalidates the snapshot so older slotted light work is captured', async () => {
+  class SlotHost extends Host {
+    slotTarget: HTMLSlotElement | null = null;
+    override get assignedSlot(): HTMLSlotElement | null { return this.slotTarget; }
+  }
+  const nativeParent = new Host();
+  const lightChild = new SlotHost();
+  lightChild.parent = nativeParent;
+  const siblingA = new Host();
+  const siblingB = new Host();
+
+  queueRenderWork(lightChild, UPDATE_WORK);
+  const waitA = whenRendered(siblingA, undefined, () => 'a');
+  const waitB = whenRendered(siblingB, undefined, () => 'b');
+
+  // Attach late ShadowRoot and queue a new shadow child BEFORE opening the wait on `section`.
+  const fakeShadow = new Host();
+  Object.defineProperty(fakeShadow, 'nodeType', { value: 11, configurable: true });
+  Object.defineProperty(fakeShadow, 'host', { value: nativeParent, configurable: true });
+  Object.defineProperty(nativeParent, 'shadowRoot', { value: fakeShadow, configurable: true });
+  const section = new Host();
+  section.parent = fakeShadow;
+  section.getRootNode = () => fakeShadow;
+  const slot = new Host();
+  slot.parent = section;
+  slot.getRootNode = () => fakeShadow;
+  lightChild.slotTarget = slot as unknown as HTMLSlotElement;
+
+  const shadowChild = new Host();
+  shadowChild.parent = fakeShadow;
+  shadowChild.getRootNode = () => fakeShadow;
+  queueRenderWork(shadowChild, UPDATE_WORK);
+
+  let sectionSettled = false;
+  const sectionWait = whenRendered(section, undefined, () => {
+    sectionSettled = true;
+    return 'captured-after-shadow-queue';
+  });
+
+  finish(shadowChild);
+  assert.deepEqual(await Promise.all([waitA, waitB]), ['a', 'b']);
+  assert.equal(sectionSettled, false, 'section must still wait for older slotted lightChild');
+
+  finish(lightChild);
+  assert.equal(await sectionWait, 'captured-after-shadow-queue');
+  assert.equal(observingRender, false);
+});
+
+test('no-op callback exits do not invalidate the shared turn snapshot across sibling waits', async () => {
+  class CountingHost extends Host {
+    containsCalls = 0;
+    override contains(other: Node | null): boolean {
+      this.containsCalls++;
+      return super.contains(other);
+    }
+  }
+  const container = new CountingHost();
+  const siblings: CountingHost[] = [];
+  for (let i = 0; i < 200; i++) {
+    const s = new CountingHost();
+    s.parent = container;
+    siblings.push(s);
+    queueRenderWork(s, UPDATE_WORK);
+  }
+  const waits: Array<Promise<number | undefined>> = [];
+  for (let i = 0; i < siblings.length; i++) {
+    const cbHost = new Host(); // has no pending render work of its own
+    invokeRenderCallback(cbHost, () => {
+      waits.push(whenRendered(siblings[i], undefined, () => i));
+    });
+  }
+  const totalContains = siblings.reduce((acc, s) => acc + s.containsCalls, 0);
+  // If no-op callback detach() cleared the snapshot, 200 waits would scan ~20,000+ pending items.
+  assert.ok(totalContains < 1_000, `expected preserved snapshot, got ${totalContains} contains calls`);
+
+  for (const s of siblings) finish(s);
+  const res = await Promise.all(waits);
+  assert.equal(res[0], 0);
+  assert.equal(res[199], 199);
+  assert.equal(observingRender, false);
+});
+

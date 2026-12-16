@@ -42,11 +42,11 @@ let runtimeInstalled = false;
 // Static hosts are defined in a later task, so parent `:` writes can arrive
 // first. The WeakMap keeps hosts with no queued writes field-free.
 function applyPendingNoopHostState(host: HTMLElement): void {
-  const pending = consumePendingParentState(host);
-  if (!pending) return;
-  const target = host as unknown as Record<string, unknown>;
-  for (const key of Object.keys(pending.v)) {
-    if (!Object.hasOwn(target, key)) target[key] = pending.v[key];
+  const values = consumePendingParentState(host)?.v;
+  if (values) {
+    for (const key of Object.keys(values)) {
+      if (!Object.hasOwn(host, key)) (host as unknown as Record<string, unknown>)[key] = values[key];
+    }
   }
 }
 
@@ -78,7 +78,6 @@ class StaticTemplateHost extends TemplateElement {
       this.$pb(staticBootstrapState());
     }
     if (this.$hasDeferredWrites()) this.$activateDeferredSSR();
-    else (window.__webui as HydrationBridge | undefined)?._hc?.(this, 1);
   }
 
   protected override $primeSSRStateForDeferral(): void {
@@ -105,54 +104,43 @@ class StaticTemplateHost extends TemplateElement {
   }
 }
 
-/** Define the smallest client-rendering element for a compiler-owned template. */
-function defineTemplateHost(tag: string, meta: TemplateMeta): void {
-  const bag = (window as Window).__webui ??= {};
-  const templates = bag.templates ??= {};
-  if (!templates[tag] && templateCacheHooks?.lookup(tag) !== meta) {
-    templates[tag] = meta;
-  }
-
-  if (templateIsNoopHost(meta) && !hasCatalogStyleWork(tag)) {
-    // Prototype-only behavior avoids TemplateElement's per-instance state.
-    // Only wrap with disconnect/hydration hooks when `hydration.js` is active.
-    const wrap = (bag as HydrationBridge)._hn;
-    customElements.define(tag, wrap ? wrap(NoopTemplateHost) : class extends NoopTemplateHost {});
-    return;
-  }
-
-  (class extends StaticTemplateHost {}).define(tag);
-}
-
-/** Whether metadata proves there is no DOM or reactive work. */
-function templateIsNoopHost(meta: TemplateMeta): boolean {
-  return !(meta.h || meta.tx || meta.a || meta.c || meta.r ||
-    meta.eg || meta.b || meta.re || meta.tr || meta.sd);
-}
-
 /** Define a dormant host for one compiler-owned template tag when safe. */
 function defineMissingTemplateHost(tag: string, meta: TemplateMeta): void {
+  const bag = (window as Window).__webui ??= {};
   if (
     !templateNeedsStaticHost(meta) ||
-    window.__webui?.templateHostExclusions?.has(tag) ||
+    bag.templateHostExclusions?.has(tag) ||
     customElements.get(tag)
   ) {
     return;
   }
-  defineTemplateHost(tag, meta);
+  const templates = bag.templates ??= {};
+  if (!templates[tag] && templateCacheHooks?.lookup(tag) !== meta) {
+    templates[tag] = meta;
+  }
+  const wrap = (bag as HydrationBridge)._hn;
+  if (
+    meta.h || meta.tx || meta.a || meta.c || meta.r ||
+    meta.eg || meta.b || meta.re || meta.tr || meta.sd ||
+    hasCatalogStyleWork(tag)
+  ) {
+    ((wrap ? wrap(StaticTemplateHost, 1) : class extends StaticTemplateHost {}) as typeof TemplateElement).define(tag);
+  } else {
+    // Prototype-only behavior avoids TemplateElement's per-instance state.
+    // Only wrap with disconnect/hydration hooks when `hydration.js` is active.
+    customElements.define(tag, wrap ? wrap(NoopTemplateHost) : class extends NoopTemplateHost {});
+  }
 }
 
 /** Claim every eligible template in a registry snapshot. */
 function defineTemplateHosts(templates?: Record<string, TemplateMeta>): void {
-  const includeRetained = !templates;
-  templates ??= getTemplateRegistry();
-  if (templates) {
-    for (const tag in templates) {
-      const meta = templates[tag];
-      if (meta) defineMissingTemplateHost(tag, meta);
+  const source = templates ?? getTemplateRegistry();
+  if (source) {
+    for (const tag of Object.keys(source)) {
+      if (source[tag]) defineMissingTemplateHost(tag, source[tag]);
     }
   }
-  if (includeRetained) templateCacheHooks?.visitRetained(templates, defineMissingTemplateHost);
+  if (!templates) templateCacheHooks?.visitRetained(source, defineMissingTemplateHost);
 }
 
 /**
@@ -163,34 +151,19 @@ function defineTemplateHosts(templates?: Record<string, TemplateMeta>): void {
  */
 export function installTemplateElementRuntime(): void {
   try {
-    if (runtimeInstalled) {
-      defineTemplateHosts();
-      return;
+    if (!runtimeInstalled) {
+      if (typeof window > 'u' || typeof document > 'u') return;
+      installTemplateRegistry();
+      runHydrationBatch(activateTemplateDefinitions);
+      runtimeInstalled = true;
+      installTemplateDefinitionPreparation(null);
+      onTemplatesRegistered(detail => defineTemplateHosts(detail.templates));
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', () => defineTemplateHosts(), { once: true });
+      }
     }
-    if (typeof window > 'u' || typeof document > 'u') return;
-    installTemplateRegistry();
-    runHydrationBatch(activateTemplateDefinitions);
-    runtimeInstalled = true;
-    installTemplateDefinitionPreparation(null);
-
-    onTemplatesRegistered((detail) => {
-      defineTemplateHosts(detail.templates);
-    });
-
-    // Claim whatever templates are already registered immediately — streamed
-    // boundaries register templates (and may need dormant hosts defined) long
-    // before `DOMContentLoaded`. The listener above claims templates that
-    // arrive later; this call claims anything already present right now.
     defineTemplateHosts();
   } finally {
     setStaticBootstrapHold(false);
-  }
-
-  if (document.readyState === 'loading') {
-    document.addEventListener(
-      'DOMContentLoaded',
-      () => defineTemplateHosts(),
-      { once: true },
-    );
   }
 }

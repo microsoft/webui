@@ -932,5 +932,88 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
   assert.equal(await dormantWait, 'dormant-ready');
   assert.equal((dormantStatic as unknown as { $deferredSSR?: boolean }).$deferredSSR, true, 'must stay dormant');
 
+  // Calling whenHydrated() before $mountPhase reaches HYDRATION_NOTIFIED (e.g. during mount-time
+  // attributeChangedCallback before stylesheet gating) must wait until hydration actually finishes.
+  registerTemplateData({ 'hyd-mid-mount': { v: 8, h: '' } });
+  class HydMidMount extends TemplateElement {}
+  HydMidMount.define('hyd-mid-mount');
+  const midMount = new HydMidMount();
+  (midMount as unknown as MockElement).localName = 'hyd-mid-mount';
+  (midMount as unknown as { $hydrated: boolean; $ready: boolean }).$hydrated = true;
+  (midMount as unknown as { $hydrated: boolean; $ready: boolean }).$ready = true;
+  let midMountSettled = false;
+  const midMountWait = midMount.$whenHydrated(() => {
+    midMountSettled = true;
+    return 'after-notify';
+  });
+  await Promise.resolve();
+  assert.equal(midMountSettled, false, 'must not settle while $mountPhase < 2');
+  (midMount as unknown as { $hydrated: boolean; $ready: boolean }).$hydrated = false;
+  (midMount as unknown as { $hydrated: boolean; $ready: boolean }).$ready = false;
+  midMount.connectedCallback();
+  assert.equal(await midMountWait, 'after-notify');
+
+  // Ancestor mount failure propagates to barrier-deferred children (existing and late waits)
+  // without affecting independently hydrated descendants.
+  registerTemplateData({
+    'hyd-fail-parent': { v: 8, h: '' },
+    'hyd-deferred-child': { v: 8, h: '', l: [0] },
+  });
+  const parentBoom = new Error('parent mount failed');
+  class HydFailParent extends TemplateElement {
+    protected override hydratedCallback(): void { throw parentBoom; }
+  }
+  class HydDeferredChild extends TemplateElement {
+    protected override $shouldDeferSSRHydration(): boolean { return true; }
+  }
+  HydFailParent.define('hyd-fail-parent');
+  HydDeferredChild.define('hyd-deferred-child');
+  const failParent = new HydFailParent();
+  (failParent as unknown as MockElement).localName = 'hyd-fail-parent';
+  (failParent as unknown as MockElement).isConnected = false;
+  const deferredChild = new HydDeferredChild();
+  (deferredChild as unknown as MockElement).localName = 'hyd-deferred-child';
+  (deferredChild as unknown as MockElement).parentNode = failParent;
+  (deferredChild as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
+  deferredChild.connectedCallback();
+  const childWaitBefore = deferredChild.$whenHydrated();
+  (failParent as unknown as MockElement).isConnected = true;
+  assert.throws(() => failParent.connectedCallback(), err => err === parentBoom);
+  await assert.rejects(childWaitBefore, err => err === parentBoom);
+  await assert.rejects(deferredChild.$whenHydrated(), err => err === parentBoom);
+
+  // Atomic connectedMoveCallback() releases a barrier-deferred child moved out of a deferred parent.
+  registerTemplateData({
+    'hyd-lazy-barrier': { v: 8, h: '', l: [0] },
+    'hyd-moved-barrier-child': { v: 8, h: '', l: [0] },
+  });
+  class HydLazyBarrier extends TemplateElement {
+    protected override $shouldDeferSSRHydration(): boolean { return true; }
+  }
+  class HydMovedBarrierChild extends TemplateElement {}
+  HydLazyBarrier.define('hyd-lazy-barrier');
+  HydMovedBarrierChild.define('hyd-moved-barrier-child');
+  const lazyBarrier = new HydLazyBarrier();
+  (lazyBarrier as unknown as MockElement).localName = 'hyd-lazy-barrier';
+  (lazyBarrier as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
+  lazyBarrier.connectedCallback();
+  const movedChild = new HydMovedBarrierChild();
+  (movedChild as unknown as MockElement).localName = 'hyd-moved-barrier-child';
+  (movedChild as unknown as MockElement).parentNode = lazyBarrier;
+  (movedChild as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
+  movedChild.connectedCallback();
+  const movedChildWait = movedChild.$whenHydrated(() => 'moved-released');
+  const hydratedParent = new MockElement() as unknown as Element;
+  (movedChild as unknown as MockElement).parentNode = hydratedParent;
+  movedChild.connectedMoveCallback();
+  assert.equal(await movedChildWait, 'moved-released');
+
+  // defineTemplateHosts ignores inherited prototype properties on registered template maps.
+  const protoTemplates = Object.create({ 'invalid inherited': { v: 8, h: '', th: 1 } });
+  protoTemplates['hyd-own-static'] = { v: 8, h: '', th: 1 };
+  registerTemplateData(protoTemplates);
+  assert.ok(customElements.get('hyd-own-static'));
+  assert.equal(customElements.get('invalid inherited'), undefined);
+
   assert.ok(contract.renderWork !== undefined);
 });

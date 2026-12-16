@@ -160,9 +160,10 @@ export function startRenderTask(element: Element): RenderTask {
 
 export function enterRenderTask(task: RenderTask): Set<Completion> | undefined {
   const previous = active;
-  if (!renderState || !observingRender || !pendingTasks?.get(task.element)?.has(task)) return previous;
-  renderState.p(task.element, task);
-  active = renderState.o.get(task);
+  if (renderState && observingRender && pendingTasks?.get(task.element)?.has(task)) {
+    renderState.p(task.element, task);
+    active = renderState.o.get(task);
+  }
   return previous;
 }
 
@@ -172,11 +173,12 @@ export function leaveRenderTask(previous: Set<Completion> | undefined): void {
 
 export function associateRenderTask(task: RenderTask, element: WorkElement): boolean {
   const observers = observingRender ? renderState?.o.get(task) : undefined;
-  if (!observers) return false;
   let associated = false;
-  for (const completion of observers) {
-    renderState!.i(element, completion);
-    associated ||= completion.j.has(element);
+  if (observers) {
+    for (const completion of observers) {
+      renderState!.i(element, completion);
+      associated ||= completion.j.has(element);
+    }
   }
   return associated;
 }
@@ -254,16 +256,15 @@ export function invokeRenderCallback(
 }
 
 export function blockRenderWork(element: Element, reason: string): void {
-  let b = blocked;
-  if (!b) {
-    const set = new Set<BlockedTarget>();
-    b = blocked = [set, new WeakMap(), new FinalizationRegistry(ref => { set.delete(ref); })];
-  }
+  const b = blocked ??= [
+    new Set<BlockedTarget>(),
+    new WeakMap(),
+    new FinalizationRegistry(ref => { b[0].delete(ref); }),
+  ];
   let state = b[1].get(element);
   if (state) state.r = reason;
   else {
-    state = Object.assign(new WeakRef(element), { r: reason });
-    b[1].set(element, state);
+    b[1].set(element, state = Object.assign(new WeakRef(element), { r: reason }));
     b[0].add(state);
     b[2].register(element, state, state);
   }
@@ -306,8 +307,7 @@ export function whenRendered<T>(
   }
   if (unavailable) return Promise.reject(invalidState(element, unavailable));
   if (!renderState) {
-    renderState = cachedState?.deref();
-    if (!renderState) cachedState = new WeakRef(renderState = createRenderObserver());
+    if (!(renderState = cachedState?.deref())) cachedState = new WeakRef(renderState = createRenderObserver());
     syncContract();
   }
   return renderState.w(element, callback) as Promise<Awaited<T> | undefined | void>;
@@ -477,6 +477,9 @@ function createRenderObserver() {
 
   function enroll(element: WorkElement, work?: Work, queued = false): void {
     if (active) for (const completion of active) include(element, completion, work);
+    if (queued && snapshot?.has(shadowHost(element)!) && !snapshot.has(element.getRootNode())) {
+      snapshot = undefined;
+    }
     forOpeningAt(
       element,
       completion => { includeInScope(element, completion, work); },
@@ -494,12 +497,12 @@ function createRenderObserver() {
   }
 
   function detach(element: WorkElement): void {
-    snapshot = undefined;
     if (!observingRender) return;
     const work = observersByWork.get(element);
     const expected = expectedRemovals?.get(element);
     expectedRemovals?.delete(element);
     if (!work) return;
+    snapshot = undefined;
     observersByWork.delete(element);
     for (const completion of work) {
       completion.j.delete(element);
@@ -542,14 +545,7 @@ function createRenderObserver() {
     previous: Set<Completion> | undefined,
   ): void {
     active = previous;
-    if (
-      executing.pop() === element &&
-      !executing.includes(element) &&
-      !element[RENDER_PENDING] &&
-      !gated?.has(element)
-    ) {
-      detach(element);
-    }
+    if (executing.pop() === element && !element[RENDER_PENDING]) schedulerHooks[2](element);
   }
 
   function failRenderWork(element: Element, error: unknown, observedOnly?: boolean): void {
@@ -569,7 +565,7 @@ function createRenderObserver() {
     }
     cancelRoot(element);
     const work = observersByWork.get(element);
-    if ((work || tasks) && active && removing?.some(root => inScope(element, root))) {
+    if (active && removing?.some(root => inScope(element, root))) {
       if (work) {
         for (const completion of work) {
           if (active.has(completion)) {
@@ -608,12 +604,11 @@ function createRenderObserver() {
   function destroyRenderWork(element: WorkElement): void {
     snapshot = undefined;
     cancelRoot(element);
+    const expected = expectedRemovals?.get(element);
     const work = observersByWork.get(element);
     if (work) {
       for (const completion of work) {
-        if (!expectedRemovals?.get(element)?.has(completion)) {
-          release(completion, null);
-        }
+        if (!expected?.has(completion)) release(completion, null);
       }
     }
     // Destroyed frames cannot keep a replacement generation executing.
@@ -695,7 +690,7 @@ function createRenderObserver() {
         for (const reference of blocked[0]) {
           const target = reference.deref();
           if (!target) blocked[0].delete(reference);
-          else if (within(target, completion)) (completion.b ??= new Set()).add(reference);
+          else if (within(target, completion)) addBlocked(completion, reference);
         }
       }
       queueMicrotask(() => {
@@ -711,9 +706,11 @@ function createRenderObserver() {
 
   const schedulerHooks = [
     (target: Element, kind?: number): void => {
-      if (expectedRemovals && observingRender && target.isConnected) expectedRemovals.delete(target);
       queueUnobservedWork(target, kind);
-      if (observingRender) enroll(target, undefined, true);
+      if (observingRender) {
+        if (target.isConnected) expectedRemovals?.delete(target);
+        enroll(target, undefined, true);
+      }
     },
     (target: RenderTarget): void => {
       let previous: Set<Completion> | undefined;
@@ -751,10 +748,14 @@ function createRenderObserver() {
     b: observeBlocked,
   };
 
+  function addBlocked(completion: Completion, state: BlockedTarget): void {
+    (completion.b ??= new Set()).add(state);
+  }
+
   function observeBlocked(element: Element, state: BlockedTarget): void {
     // A write in a captured render or while enrollment is open can unblock synchronously.
-    if (active) for (const completion of active) (completion.b ??= new Set()).add(state);
-    forOpeningAt(element, completion => { (completion.b ??= new Set()).add(state); });
+    if (active) for (const completion of active) addBlocked(completion, state);
+    forOpeningAt(element, completion => { addBlocked(completion, state); });
   }
 
   return renderObserver;

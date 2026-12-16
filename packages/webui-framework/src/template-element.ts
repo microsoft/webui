@@ -708,13 +708,9 @@ export class TemplateElement extends HTMLElement {
   // ── Lifecycle ─────────────────────────────────────────────────
 
   connectedCallback(): void {
-    if (this.$dq === 2) return void (this.$dq = 0);
-    this.$dq &&= 0;
-    if (this.$deferredSSR || (this.$hydrated && this.$root)) {
-      if (observingRender) renderWork?.c(this);
-      restoreConnection(this);
-      return;
-    }
+    const dq = this.$dq;
+    if (dq) { this.$dq = 0; if (dq === 2) return; }
+    if (this.$deferredSSR || (this.$hydrated && this.$root)) return restoreConnection(this);
 
     // Streamed SSR hosts carry an explicit `data-ws` marker emitted by the
     // server/parser on every streamed component host root (and only those). It
@@ -786,8 +782,8 @@ export class TemplateElement extends HTMLElement {
 
   disconnectedCallback(): void {
     renderWork?.c(this);
-    detachDeferredAncestor(this);
     if (this.isConnected) return void (this.$hydrated && (this.$dq = 2));
+    detachDeferredAncestor(this);
     // Coalesce teardown into a shared queue — if re-connected before teardown
     // runs (e.g. repeat reconciliation), connectedCallback clears $dq in O(1).
     const guarded = styleGuarded.has(this);
@@ -807,7 +803,8 @@ export class TemplateElement extends HTMLElement {
 
   /** Preserve live template, listener, and form state across atomic `moveBefore()` reorders. */
   connectedMoveCallback(): void {
-    renderWork?.c(this);
+    if (ancestorDeferrals.has(this)) restoreConnection(this);
+    else renderWork?.c(this);
   }
 
   /**
@@ -2231,19 +2228,15 @@ function mountTemplate(
 }
 
 function restoreConnection(host: TemplateElement): void {
+  renderWork?.c(host);
   if (host['$deferredSSR']) {
     host['$ready'] = true;
     const deferral = ancestorDeferrals.get(host);
-    if (!deferral) {
-      host['$didDeferSSRHydration']();
-      return;
-    }
+    if (!deferral) return host['$didDeferSSRHydration']();
+    detachDeferredAncestor(host);
     const ancestor = nearestHydrationBarrier(host);
     if (ancestor) registerHydrationBarrier(host, ancestor, deferral[1], deferral[2]);
-    else {
-      detachDeferredAncestor(host);
-      releaseAncestorBarrier(host);
-    }
+    else releaseAncestorBarrier(host);
     return;
   }
   if (host['$dm']) return;

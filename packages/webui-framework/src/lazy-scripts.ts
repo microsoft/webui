@@ -42,9 +42,7 @@ export const lazyScriptState = [loads, loaders] as const;
 
 /** Register generated dependencies and their dynamic imports. */
 export function addScripts(regions: LazyRegions, scripts: LazyScriptLoaders): void {
-  for (const region in regions) {
-    loaders.set(region, [regions[region], scripts]);
-  }
+  for (const region in regions) loaders.set(region, [regions[region], scripts]);
   if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
     afterLoad(() => warnStartupDefinitions(hasPendingTemplateDefinition));
   }
