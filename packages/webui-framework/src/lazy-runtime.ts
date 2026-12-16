@@ -122,6 +122,21 @@ interface Activation extends RenderTask {
 const pending = new WeakMap<Element, Map<ActivationKey, Activation>>();
 /** SSR-open fragments whose scripts can upgrade existing descendants. */
 const hydrating = new Set<Activation>();
+
+function bumpHydratingLease(delta: number): void {
+  const bag = window.__webui as ({ _sl?: number; _rb?: () => void } | undefined);
+  if (!bag) return;
+  const next = (bag._sl ?? 0) + delta;
+  if (next > 0) bag._sl = next;
+  else {
+    delete bag._sl;
+    bag._rb?.();
+  }
+}
+
+function dropHydrating(entry: Activation): void {
+  if (hydrating.delete(entry) && !hydrating.size) bumpHydratingLease(-1);
+}
 /** Terminal pack promises, pack errors, and failed activation handles. */
 const terminal = new WeakSet<object>();
 /** Owners already notified for a failure key (`host` for `lazyerror`, `notified` for global `reportError`). */
@@ -316,6 +331,7 @@ export function hydrated(host: LazyHost, region: string, instance?: TemplateInst
   const active = track(host, region, () => loadScripts(region));
   if (!active) return;
   if (instance) (active.i ??= new Set()).add(instance);
+  if (!hydrating.size) bumpHydratingLease(1);
   hydrating.add(active);
 }
 
@@ -350,7 +366,7 @@ function track(
   const done = (error?: { readonly value: unknown }): void => {
     if (entries.get(key) !== entry) return;
     dropPending(host, entries, key);
-    hydrating.delete(entry);
+    dropHydrating(entry);
     const before = enterRenderTask(entry);
     try {
       const handle = typeof key === 'string' ? undefined : key;
@@ -416,7 +432,7 @@ export function disposeActivations(host: LazyHost, root: TemplateInstance): void
         if (within(instance, root)) instances.delete(instance);
       }
       if (instances.size) continue;
-      hydrating.delete(entry);
+      dropHydrating(entry);
     } else if (!within(key.owner, root)) {
       continue;
     }

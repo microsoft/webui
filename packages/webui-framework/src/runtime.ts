@@ -3,12 +3,16 @@
 
 import {
   activateTemplateDefinitions,
+  getSSRState,
   getTemplateRegistry,
   installTemplateRegistry,
+  retainSSRState,
   setStaticBootstrapHold,
   templateRuntimeReady,
   type TemplateMeta,
 } from './template-registry.js';
+
+export { getSSRState, retainSSRState };
 import { fail } from './fail.js';
 import {
   installedStyleCaps,

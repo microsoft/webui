@@ -1,8 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+import { acceptInventory, acceptStyleInventory, inventoryEpoch } from './inventory.js';
+import { mergeFallbackComponentStyles } from './templates.js';
+
 export type RuntimeBootstrap = WebUIRuntimeGlobal & {
-  templates?: Record<string, unknown>;
+  templates?: Record<string, { se?: 1; [key: string]: unknown }>;
   componentAssetStyles?: Record<string, readonly string[]>;
 };
 
@@ -19,8 +22,28 @@ export function loadRuntimeBootstrap(): void {
     if (runtime?.buildId && parsed.buildId && runtime.buildId !== parsed.buildId) {
       throw new Error('[WebUI] Resources use different builds. Reload the document.');
     }
-    if (runtime?.componentAssetStyles) parsed.componentAssetStyles = runtime.componentAssetStyles;
-    window.__webui = parsed;
+    if (runtime) {
+      const { templates: pt, inventory: pi, styleInventory: psi, componentStyles: ps } = runtime;
+      Object.assign(runtime, parsed);
+      if (pt) {
+        if (parsed.templates) {
+          for (const t of Object.keys(parsed.templates)) {
+            if (!pt[t] || (pt[t].se && !parsed.templates[t].se)) pt[t] = parsed.templates[t];
+          }
+        }
+        runtime.templates = pt;
+      }
+      const epoch = inventoryEpoch();
+      if (pi) acceptInventory(pi, epoch);
+      if (psi) acceptStyleInventory(psi, epoch);
+      if (ps && !window.__webuiRegisterComponentStyles) {
+        runtime.componentStyles = parsed.componentStyles
+          ? mergeFallbackComponentStyles(ps, parsed.componentStyles)
+          : ps;
+      }
+    } else {
+      window.__webui = parsed;
+    }
   }
   element.remove();
   loaded = true;

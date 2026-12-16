@@ -44,8 +44,10 @@ function applyPendingNoopHostState(host: HTMLElement): void {
   const pending = consumePendingParentState(host);
   if (!pending) return;
   const target = host as unknown as Record<string, unknown>;
-  for (const key of Object.keys(pending.v)) {
-    if (!Object.hasOwn(target, key)) target[key] = pending.v[key];
+  for (const src of [pending.d, pending.s]) {
+    if (src) for (const key of Object.keys(src)) {
+      if (!Object.hasOwn(target, key)) target[key] = src[key];
+    }
   }
 }
 
@@ -64,7 +66,7 @@ class NoopTemplateHost extends HTMLElement {
 }
 
 class StaticTemplateHost extends TemplateElement {
-  protected $afterExternalStateWrite(applied: boolean): void {
+  protected $ew(applied: boolean): void {
     if (applied) this.$activateDeferredSSR();
   }
 
@@ -72,11 +74,11 @@ class StaticTemplateHost extends TemplateElement {
     return true;
   }
 
-  protected $didDeferSSRHydration(): void {
+  protected $dd(): void {
     if (!isStreamingHydrationMode() || !this.hasAttribute(STREAMED_HOST_ATTR)) {
       this.$pb(staticBootstrapState());
     }
-    if (this.$hasDeferredWrites()) this.$activateDeferredSSR();
+    if (this.$hw()) this.$activateDeferredSSR();
   }
 
   protected override $primeSSRStateForDeferral(): void {
@@ -88,7 +90,7 @@ class StaticTemplateHost extends TemplateElement {
     state: Record<string, unknown> | undefined,
   ): void {
     this.$pb(state, true);
-    if (this.$hasDeferredWrites()) this.$adb(state);
+    if (this.$hw()) this.$adb(state);
   }
 
   protected $shouldApplySSRBootstrapState(): boolean {
@@ -99,7 +101,7 @@ class StaticTemplateHost extends TemplateElement {
   // a committed boundary alone must not wake a compiler-owned host — it
   // stays dormant until an explicit client state write, same as today.
   protected $shouldActivateOnBoundaryCommit(): boolean {
-    return this.$hasDeferredWrites();
+    return this.$hw();
   }
 }
 

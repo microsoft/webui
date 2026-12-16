@@ -152,6 +152,11 @@ export function installInteractionHydration(
     }
   };
 
+  const bag = typeof window < 'u'
+    ? (window.__webui ??= {}) as { _sl?: number; _rb?: () => void }
+    : undefined;
+  if (bag) bag._sl = (bag._sl ?? 0) + 1;
+
   const remove = (): void => {
     if (!listening) return;
     listening = false;
@@ -169,6 +174,10 @@ export function installInteractionHydration(
     root.removeEventListener('click', replay, true);
     installedBoundaries.delete(root);
     disposal.callback = undefined;
+    if (bag && bag._sl && !--bag._sl) {
+      delete bag._sl;
+      bag._rb?.();
+    }
   };
 
   const finishEdit = (item: PendingInteractionEdit, ok: boolean): void => {

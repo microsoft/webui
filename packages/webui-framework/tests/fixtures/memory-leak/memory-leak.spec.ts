@@ -238,4 +238,17 @@ test.describe('WeakRef memory-leak gate (--expose-gc)', () => {
       `bulk lazy unmount retained ${bulkGc.alive}/${bulkGc.total} WeakRefs`,
     ).toBe(0);
   });
+
+  test('7. window.__webui.state held by retainSSRState() is garbage-collected once leases settle', async ({ page }) => {
+    const result = await page.evaluate(() => window.__leakHarness.runSSRStateLeaseScenario());
+    expect(result.visibleWhileLeased).toBe(true);
+    expect(result.clearedAfterRelease).toBe(true);
+    expect(result.tracked).toBe(2);
+
+    const stateGc = await waitForCollection(page, cdp, 'ssr-state-lease');
+    expect(
+      stateGc.alive,
+      `SSR bootstrap state lease retained ${stateGc.alive}/${stateGc.total} WeakRefs`,
+    ).toBe(0);
+  });
 });

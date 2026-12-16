@@ -223,11 +223,10 @@ function createReactiveProperty(
       return this[backingKey];
     },
     set(this: ReactiveInstance, newValue: unknown) {
-      const captured = this['$pu'] as Map<string, unknown> | undefined;
+      const captured = this['$pu'] as Record<string, unknown> | undefined;
       // :defined stays false during an upgrade's constructor and field initializers.
-      if (captured?.has(name) && (this as unknown as HTMLElement).matches(':defined')) {
-        captured.delete(name);
-        if (captured.size === 0) this['$pu'] = undefined;
+      if (captured && Object.hasOwn(captured, name) && (this as unknown as HTMLElement).matches(':defined')) {
+        delete captured[name];
       }
       const oldValue = this[backingKey];
       if (Object.is(oldValue, newValue)) {
@@ -242,7 +241,7 @@ function createReactiveProperty(
       this[backingKey] = newValue;
 
       if (attrDefinition) {
-        const checkReflection = this['$canRunAuthoredEffects'];
+        const checkReflection = this['$ce'];
         if (typeof checkReflection === 'function' &&
             (checkReflection as () => boolean).call(this)) {
           reflectPropertyToAttribute(this, attrDefinition, newValue);

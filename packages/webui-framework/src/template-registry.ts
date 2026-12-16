@@ -68,6 +68,7 @@ import { noteTemplateRead, templateCacheHooks } from './template-cache-contract.
 
 const WEBUI_DATA_ID = 'webui-data';
 const HYDRATION_COMPLETE_EVENT = 'webui:hydration-complete';
+const noopRelease = (): void => {};
 const normalizedTemplates = new WeakSet<TemplateMeta>();
 let webuiDataLoaded = false;
 let holdStaticBootstrap = false;
@@ -328,9 +329,11 @@ export function deferTemplateDefinition(
 ): void {
   const pending = pendingTemplateDefinitions.get(tagName);
   if (pending) {
-    fail(`<${tagName}> ${pending[0] === ctor
-      ? 'is already pending definition.'
-      : 'already has a pending authored definition.'}`);
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? `<${tagName}> ${pending[0] === ctor ? 'is already pending definition.' : 'already has a pending authored definition.'}`
+        : `<${tagName}> already pending.`,
+    );
   }
   pendingTemplateDefinitions.set(tagName, [ctor, define]);
 }
@@ -343,8 +346,24 @@ export function hasPendingTemplateDefinition(tagName: string): boolean {
   return pendingTemplateDefinitions.has(tagName);
 }
 
+/** @internal Whether an un-upgraded custom element tag belongs to WebUI. */
+export function isKnownWebUITag(tag: string): boolean {
+  return getTemplate(tag) !== undefined
+    || pendingTemplateDefinitions.has(tag)
+    || window.__webui?.templateHostExclusions?.has(tag) === true;
+}
+
+function orHex(a: string | undefined, b: string | undefined): string | undefined {
+  if (!a || !b) return a ?? b;
+  let out = '';
+  for (let i = 0; i < a.length || i < b.length; i++) {
+    out += (parseInt(a[i] || '0', 16) | parseInt(b[i] || '0', 16)).toString(16);
+  }
+  return out;
+}
+
 function loadWebUIDataBlock(): void {
-  if (webuiDataLoaded || window.__webui?.state !== undefined || typeof document === 'undefined') return;
+  if (webuiDataLoaded || window.__webui?.state !== undefined || typeof document > 'u') return;
   const el = document.getElementById(WEBUI_DATA_ID);
   if (!el && document.readyState === 'loading') return;
   const text = el?.textContent;
@@ -353,13 +372,30 @@ function loadWebUIDataBlock(): void {
     const prev = window.__webui;
     const parsed = JSON.parse(text) as NonNullable<Window['__webui']>;
     if (prev?.buildId && parsed.buildId && prev.buildId !== parsed.buildId) {
-      fail('Resources use different builds. Reload the document.');
+      fail('Resources use different builds.');
     }
-    // Publish before registering styles. A malformed present `componentStyles` throws,
-    // and doing it the other way round loses the templates and state that
-    // parsed fine — then re-parses the whole block on the next lookup, because
-    // nothing recorded that the work was already done.
-    window.__webui = prev ? Object.assign(prev, parsed) : parsed;
+  if (prev) {
+    const { templates: pt, inventory: pi, styleInventory: psi, componentStyles: ps } = prev;
+    const incoming = parsed.templates;
+    Object.assign(prev, parsed);
+    if (pt) {
+      if (incoming) {
+        for (const t of Object.keys(incoming)) {
+          if (!pt[t] || (pt[t].se && !incoming[t].se)) pt[t] = incoming[t];
+        }
+      }
+      prev.templates = pt;
+    }
+    if (pi) prev.inventory = orHex(pi, parsed.inventory);
+    if (psi) prev.styleInventory = orHex(psi, parsed.styleInventory);
+    if (ps && !styleCatalogBridge && !window.__webuiRegisterComponentStyles) {
+      const ns = parsed.componentStyles;
+      if (ns) Object.assign(ns.resources, ps.resources), Object.assign(ns.closures, ps.closures);
+      else prev.componentStyles = ps;
+    }
+  } else {
+    window.__webui = parsed;
+  }
     componentStyles = parsed.componentStyles;
   }
   el?.remove();
@@ -368,12 +404,59 @@ function loadWebUIDataBlock(): void {
 }
 
 /**
- * Release the one-shot page state after every startup hydration consumer has
- * copied the roots it owns. Template metadata remains available for future
- * client-created blocks and route navigation.
- *
- * @internal
+ * Read initial server-projected state from `#webui-data` while the startup
+ * bootstrap window remains open, or `undefined` once released.
  */
+export function getSSRState<T = Record<string, unknown>>(): Readonly<T> | undefined;
+export function getSSRState<T = unknown>(key: string): T | undefined;
+export function getSSRState(key?: string): unknown {
+  if (typeof window > 'u') return undefined;
+  loadWebUIDataBlock();
+  const s = window.__webui?.state;
+  return !s || key === undefined ? s : Object.hasOwn(s, key) ? s[key] : undefined;
+}
+
+let activeLeases: Set<() => void> | undefined;
+
+/**
+ * Hold `window.__webui.state` open across an asynchronous component-definition
+ * import so late-upgrading SSR elements receive their server state.
+ */
+export function retainSSRState(
+  work?: PromiseLike<unknown>,
+  timeoutMs = 15_000,
+): () => void {
+  if (typeof window > 'u') return noopRelease;
+  loadWebUIDataBlock();
+  const bag = window.__webui as ({
+    state?: Record<string, unknown>;
+    _sl?: number;
+    _rb?: () => void;
+    _sc?: () => void;
+  } | undefined);
+  if (bag?.state === undefined) return noopRelease;
+  const leases = activeLeases ??= new Set();
+  bag._sl = (bag._sl ?? 0) + 1;
+  bag._sc ??= () => { for (const fn of [...leases]) fn(); };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const release = (): void => {
+    if (!leases.delete(release)) return;
+    if (timer !== undefined) clearTimeout(timer);
+    if (bag._sl && !--bag._sl) {
+      delete bag._sl;
+      delete bag._sc;
+      bag._rb?.();
+    }
+  };
+  leases.add(release);
+  if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+    timer = setTimeout(release, timeoutMs);
+    (timer as { unref?: () => void }).unref?.();
+  }
+  work?.then(release, release);
+  return release;
+}
+
 /** Return live SSR bootstrap state, or the one-shot copy held for deferred static hosts. */
 export function staticBootstrapState(): Record<string, unknown> | undefined {
   return window.__webui?.state ?? heldStaticBootstrap;
@@ -387,12 +470,14 @@ export function setStaticBootstrapHold(hold: boolean): void {
 }
 
 export function releaseSSRBootstrapState(): void {
-  const runtime = window.__webui;
+  const runtime = window.__webui as (WebUIRuntimeGlobal & { _sc?: () => void }) | undefined;
   if (!runtime) return;
+  runtime._sc?.();
+  delete runtime._sc;
+  delete runtime._sl;
+  delete runtime._rb;
   if (holdStaticBootstrap) heldStaticBootstrap = runtime.state;
   delete runtime.state;
-  // The installed style bridge owns validated, detached definitions for later
-  // mounts and navigation. The one-shot wire catalog is not a second registry.
   if (window.__webuiRegisterComponentStyles) {
     delete runtime.componentStyles;
   }
@@ -402,30 +487,38 @@ export function releaseSSRBootstrapState(): void {
 export function releaseNonRoutedSSRBootstrapState(): void {
   const runtime = window.__webui;
   if (!runtime || runtime.chain !== undefined) return;
-  if (runtime.templateHostExclusions) runtime._rb = releaseNonRoutedSSRBootstrapState;
+  if (runtime._sl || runtime.templateHostExclusions) runtime._rb = releaseNonRoutedSSRBootstrapState;
   else { delete runtime._rb; releaseSSRBootstrapState(); }
 }
 
 declare const __WEBUI_DEV__: boolean;
 
-function invalidTemplate(message: string): never {
+function invalidTemplate(message?: string): never {
   fail(
     typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
       ? `${message}. Rebuild matching artifacts.`
-      : `${message}.`,
+      : 'Invalid template.',
   );
 }
 
 function normalizeTemplate(name: string, meta: TemplateMeta): void {
   if (meta?.f && (meta.f !== name || typeof meta.o !== 'string' || meta.sd || meta.th)) {
-    invalidTemplate(`Invalid fragment "${name}"`);
+    invalidTemplate(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid fragment "${name}"` : undefined,
+    );
   }
   if (normalizedTemplates.has(meta)) return;
   if (typeof meta !== 'object' || typeof meta?.h !== 'string') {
-    invalidTemplate(`Invalid compiled template <${name}>`);
+    invalidTemplate(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid compiled template <${name}>` : undefined,
+    );
   }
   if (meta.v !== TEMPLATE_META_VERSION) {
-    invalidTemplate(`Unsupported template metadata version for <${name}>`);
+    invalidTemplate(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? `Unsupported template metadata version for <${name}>`
+        : undefined,
+    );
   }
   if (meta.tr !== undefined && meta.ta === undefined) validateTemplateAttributeRoots(meta);
   registerTrustedTemplateBlock(meta);

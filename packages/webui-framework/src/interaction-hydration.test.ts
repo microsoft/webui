@@ -609,6 +609,45 @@ test('disposing a loading boundary releases its pending edit ownership immediate
   assert.equal(freshReplays, 1, 'late settlement of disposed loader is a no-op');
 });
 
+test('retains SSR bootstrap state while an interaction boundary is active and releases on wake or dispose', async () => {
+  const prevWin = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const bag: Record<string, unknown> = { state: { greeting: 'hi' } };
+  let released = 0;
+  bag._rb = () => {
+    if (!bag._sl) {
+      delete bag.state;
+      released++;
+    }
+  };
+  Object.defineProperty(globalThis, 'window', {
+    value: { __webui: bag },
+    configurable: true,
+    writable: true,
+  });
+  try {
+    const rootA = new FakeElement();
+    const rootB = new FakeElement();
+    const disposeA = install(rootA, async () => undefined);
+    const disposeB = install(rootB, async () => undefined);
+    assert.equal(bag._sl, 2);
+
+    disposeA();
+    assert.equal(bag._sl, 1);
+    assert.equal(released, 0);
+    assert.deepEqual(bag.state, { greeting: 'hi' });
+
+    rootB.click();
+    await settle();
+    assert.equal(bag._sl, undefined);
+    assert.equal(released, 1);
+    assert.equal(bag.state, undefined);
+    disposeB();
+  } finally {
+    if (prevWin) Object.defineProperty(globalThis, 'window', prevWin);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
 test('bounds pending subscriptions to one per control per installation across repeated edits', async () => {
   class FakeInputEvent extends Event {
     readonly data: string | null;

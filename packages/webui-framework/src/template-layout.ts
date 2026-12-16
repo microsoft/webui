@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 import type { CompiledSSRLayout, TemplateBlockMeta } from './template-types.js';
+import { fail } from './fail.js';
 import { validateTrustedTemplateBlock } from './trusted-types-policy.js';
 
 declare const __WEBUI_DEV__: boolean;
@@ -11,7 +12,7 @@ const validatedLayouts = new WeakSet<TemplateBlockMeta>();
 /** Require compiler-owned topology before adopting an SSR subtree. */
 export function getTemplateSSRLayout(meta: TemplateBlockMeta): CompiledSSRLayout {
   const layout = meta.l;
-  if (layout === undefined) throw invalidLayout();
+  if (layout === undefined) invalidLayout();
   if (!validatedLayouts.has(meta)) {
     validateLayout(meta);
     validateTrustedTemplateBlock(meta);
@@ -22,19 +23,19 @@ export function getTemplateSSRLayout(meta: TemplateBlockMeta): CompiledSSRLayout
 
 function validateLayout(meta: TemplateBlockMeta): void {
   const layout = meta.l;
-  if (!Array.isArray(layout) || layout.length === 0) throw invalidLayout();
+  if (!Array.isArray(layout) || layout.length === 0) invalidLayout();
   // Every shape claims its element children; the root is the one unclaimed shape.
   let remaining = 1;
   for (let i = 0; i < layout.length; i++) {
     const shape = layout[i];
-    if (!validInteger(shape) || remaining === 0) throw invalidLayout();
+    if (!validInteger(shape) || remaining === 0) invalidLayout();
     remaining += (shape >> 1) - 1;
   }
-  if (remaining !== 0) throw invalidLayout();
+  if (remaining !== 0) invalidLayout();
   if (meta.tx) {
     for (let i = 0; i < meta.tx.length; i++) {
       const ref = meta.tx[i][3];
-      if (ref !== undefined && (!validInteger(ref) || (ref & 3) === 0)) throw invalidLayout();
+      if (ref !== undefined && (!validInteger(ref) || (ref & 3) === 0)) invalidLayout();
     }
   }
 }
@@ -43,10 +44,10 @@ function validInteger(value: number): boolean {
   return Number.isInteger(value) && value >= 0 && value <= 0x7fffffff;
 }
 
-function invalidLayout(): Error {
-  return new Error(
+function invalidLayout(): never {
+  fail(
     typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-      ? '[WebUI] Invalid compiled SSR layout. Rebuild templates with a compatible WebUI compiler.'
-      : '[WebUI] Invalid compiled SSR layout.',
+      ? 'Invalid compiled SSR layout. Rebuild templates with a compatible WebUI compiler.'
+      : 'Invalid layout.',
   );
 }

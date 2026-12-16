@@ -6,11 +6,13 @@ import { describe, test } from 'node:test';
 import { isConditionTruthy } from './template-conditions.js';
 
 import {
+  getSSRState,
   getTemplate,
   registerTemplateData,
   prepareAssetTemplateData,
   releaseNonRoutedSSRBootstrapState,
   releaseSSRBootstrapState,
+  retainSSRState,
   type TemplateMeta,
 } from './template.js';
 import { TEMPLATE_META_VERSION } from './template-types.js';
@@ -456,6 +458,64 @@ describe('template registry helpers', () => {
       delete window.__webui!.templateHostExclusions;
       releaseNonRoutedSSRBootstrapState();
       assert.equal(window.__webui!.state, undefined);
+    } finally {
+      if (previousWindow) {
+        Object.defineProperty(globalThis, 'window', previousWindow);
+      } else {
+        Reflect.deleteProperty(globalThis, 'window');
+      }
+    }
+  });
+
+  test('getSSRState reads bootstrap state and retainSSRState holds it until leases settle or expire', async () => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    try {
+      Object.defineProperty(globalThis, 'window', {
+        value: {
+          __webui: {
+            state: { title: 'Hello', count: 42 },
+          },
+        },
+        configurable: true,
+        writable: true,
+      });
+
+      assert.deepEqual(getSSRState(), { title: 'Hello', count: 42 });
+      assert.equal(getSSRState<string>('title'), 'Hello');
+      assert.equal(getSSRState('toString'), undefined, 'prototype properties must not leak through getSSRState');
+
+      let finishChunk!: () => void;
+      const chunkWork = new Promise<void>((resolve) => { finishChunk = resolve; });
+      const releaseManual = retainSSRState(undefined, 0);
+      retainSSRState(chunkWork, 0);
+
+      releaseNonRoutedSSRBootstrapState();
+      assert.deepEqual(getSSRState(), { title: 'Hello', count: 42 }, 'active leases must defer bootstrap state release');
+
+      finishChunk();
+      await chunkWork;
+      await Promise.resolve();
+      assert.deepEqual(getSSRState(), { title: 'Hello', count: 42 }, 'remaining manual lease must still hold state');
+
+      releaseManual();
+      assert.equal(getSSRState(), undefined, 'state must release immediately when final lease settles');
+      assert.equal((window.__webui as Record<string, unknown>)._sl, undefined);
+      assert.equal((window.__webui as Record<string, unknown>)._rb, undefined);
+
+      // Timeout safety cap releases an abandoned lease automatically.
+      window.__webui!.state = { title: 'Timed' };
+      retainSSRState(undefined, 20);
+      releaseNonRoutedSSRBootstrapState();
+      assert.equal(getSSRState('title'), 'Timed');
+      await new Promise((resolve) => setTimeout(resolve, 45));
+      assert.equal(getSSRState(), undefined, 'abandoned lease must auto-release on timeout');
+
+      // Forced release cancels outstanding leases immediately.
+      window.__webui!.state = { title: 'Forced' };
+      retainSSRState(undefined, 60_000);
+      releaseSSRBootstrapState();
+      assert.equal(getSSRState(), undefined);
+      assert.equal((window.__webui as Record<string, unknown>)._sl, undefined);
     } finally {
       if (previousWindow) {
         Object.defineProperty(globalThis, 'window', previousWindow);

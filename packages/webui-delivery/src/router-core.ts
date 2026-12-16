@@ -551,12 +551,24 @@ export class WebUIRouter {
       }
 
       // SSR state was consumed by framework $applySSRState() during
-      // DOMContentLoaded — free it to reduce memory.
-      delete window.__webui!.state;
-      delete (window.__webui as Record<string, unknown>).virtualSeeds;
+      // DOMContentLoaded — free it once any in-flight SSR-open lazy leases settle.
+      const rt = window.__webui as (RouterRuntimeGlobal & { _sl?: number; _rb?: () => void }) | undefined;
+      if (rt) {
+        if (rt._sl) rt._rb = () => { if (!rt._sl) delete rt.state; };
+        else delete rt.state;
+        delete (rt as Record<string, unknown>).virtualSeeds;
+      }
 
       this.config.diagnostics?.(this.activeChain);
     } else {
+      const rt = window.__webui as (RouterRuntimeGlobal & { _sc?: () => void; _sl?: number; _rb?: () => void }) | undefined;
+      if (rt) {
+        rt._sc?.();
+        delete rt._sc;
+        delete rt._sl;
+        delete rt._rb;
+        delete rt.state;
+      }
       this.clearSsrPreloads();
       this.actionController?.abort();
       this.actionController = null;

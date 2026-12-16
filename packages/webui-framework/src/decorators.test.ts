@@ -18,7 +18,7 @@ class FakeElement {
   isConnected = false;
   private readonly attrs = new Map<string, string>();
 
-  $canRunAuthoredEffects(): boolean {
+  $ce(): boolean {
     return this.$ready;
   }
 

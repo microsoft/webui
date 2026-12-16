@@ -59,7 +59,11 @@ export function requestLazyComponentStyles(): void {
 
 export function installComponentStyleRuntime(runtime: ComponentStyleRuntime): void {
   if (componentStyleRuntime && componentStyleRuntime !== runtime) {
-    fail('A component style runtime is already installed. Import one shared framework instance.');
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? 'A component style runtime is already installed. Import one shared framework instance.'
+        : 'Style runtime already installed.',
+    );
   }
   componentStyleRuntime = runtime;
 }

@@ -145,16 +145,26 @@ impl PreparedBuild {
         runtime_features::runtime_defines(self.runtime_features)
     }
 
-    /// Compile-time bundler defines narrowed by bounded static inspection of
-    /// authored browser scripts under `source_dir`.
+    /// Compile-time bundler defines (`__WEBUI_DEV__` and `__WEBUI_FEATURES__`)
+    /// narrowed by bounded static inspection of authored browser scripts under `source_dir`.
     #[must_use]
     pub fn runtime_defines_for_source(&self, source_dir: &Path) -> BTreeMap<String, String> {
+        self.runtime_defines_for_source_with_mode(source_dir, false)
+    }
+
+    /// Compile-time bundler defines narrowed by `source_dir` with explicit dev mode.
+    #[must_use]
+    pub fn runtime_defines_for_source_with_mode(
+        &self,
+        source_dir: &Path,
+        development: bool,
+    ) -> BTreeMap<String, String> {
         let features = runtime_features::refine_runtime_features_for_source(
             &self.raw.protocol,
             self.runtime_features,
             source_dir,
         );
-        runtime_features::runtime_defines(features)
+        runtime_features::runtime_defines_with_mode(features, development)
     }
 
     /// Generated lazy behavior imports to write before bundling the client.

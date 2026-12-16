@@ -394,27 +394,27 @@ describe('dormant template host runtime', () => {
     const SeededCtor = registry.get(seededTag)!;
     Object.setPrototypeOf(seeded, SeededCtor.prototype);
     const seededHost = seeded as unknown as {
-      $didDeferSSRHydration(): void;
+      $dd(): void;
       $shouldActivateOnBoundaryCommit(): boolean;
       $activateDeferredSSR(): void;
     };
     let seededActivations = 0;
     seededHost.$activateDeferredSSR = () => { seededActivations++; };
-    seededHost.$didDeferSSRHydration();
+    seededHost.$dd();
     assert.equal(seededActivations, 0, 'SSR seeding must keep the static host dormant');
     assert.equal(seededHost.$shouldActivateOnBoundaryCommit(), false);
 
     const LiveCtor = registry.get(liveTag)!;
     Object.setPrototypeOf(live, LiveCtor.prototype);
     const liveHost = live as unknown as {
-      $didDeferSSRHydration(): void;
+      $dd(): void;
       $shouldActivateOnBoundaryCommit(): boolean;
       $activateDeferredSSR(): void;
     };
     let liveActivations = 0;
     liveHost.$activateDeferredSSR = () => { liveActivations++; };
     assert.equal(liveHost.$shouldActivateOnBoundaryCommit(), true);
-    liveHost.$didDeferSSRHydration();
+    liveHost.$dd();
     assert.equal(liveActivations, 1, 'a pre-upgrade live write must wake the static host on upgrade');
   });
 });

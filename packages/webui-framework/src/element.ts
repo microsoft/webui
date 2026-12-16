@@ -121,29 +121,17 @@ export class WebUIElement extends TemplateElement {
   // original old values, and disconnect clears LIVE without discarding them.
   declare private $ap: number | undefined;
   declare private $pc: Map<string, unknown> | undefined;
-  declare private $pu: Map<string, unknown> | undefined;
 
   constructor() {
     super();
     const names = getObservableNames(this.constructor as Function);
-    for (const name of names) {
-      if (!Object.hasOwn(this, name)) continue;
-      (this.$pu ??= new Map()).set(
-        name, (this as Record<string, unknown>)[name],
-      );
+    let tr: readonly string[] | undefined;
+    for (const name of Object.keys(this)) {
+      if (!names.has(name) && !(tr ??= this.$cm()?.tr)?.includes(name)) continue;
+      (this.$pu ??= Object.create(null) as Record<string, unknown>)[name] =
+        (this as Record<string, unknown>)[name];
       delete (this as Record<string, unknown>)[name];
     }
-  }
-
-  override connectedCallback(): void {
-    const properties = this.$pu;
-    if (properties) {
-      this.$pu = undefined;
-      for (const [name, value] of properties) {
-        (this as Record<string, unknown>)[name] = value;
-      }
-    }
-    super.connectedCallback();
   }
 
   override $destroy(): void {
@@ -154,7 +142,7 @@ export class WebUIElement extends TemplateElement {
   $rc(name: string, oldValue: unknown): void {
     if (this.$ap === undefined) return;
     const changes = this.$pc;
-    if ((this.$ap & AUTHORED_LIVE) && this.$canRunAuthoredEffects()) {
+    if ((this.$ap & AUTHORED_LIVE) && this.$ce()) {
       if (changes?.has(name)) {
         oldValue = changes.get(name);
         changes.delete(name);
@@ -170,8 +158,8 @@ export class WebUIElement extends TemplateElement {
     }
   }
 
-  protected override $reconcileAuthoredState(): boolean {
-    if (!this.$canRunAuthoredEffects()) return !this.$pc;
+  protected override $ra(): boolean {
+    if (!this.$ce()) return !this.$pc;
     if (this.$ap === undefined) {
       const names = getObservableNames(this.constructor as Function);
       for (const name of names) {
@@ -191,7 +179,7 @@ export class WebUIElement extends TemplateElement {
 
   override [FLUSH_UPDATES](): void {
     if (this.$pc) {
-      this.$notifyHydrated();
+      this.$nh();
       // Keep bindings queued until reconnect can deliver the deferred callbacks.
       if (!this.isConnected) return;
     }
@@ -203,7 +191,7 @@ export class WebUIElement extends TemplateElement {
     return this.$lm !== undefined;
   }
 
-  protected override $didDeferSSRHydration(): void {
+  protected override $dd(): void {
     // A streamed host cannot hydrate until its boundary-local state arrives.
     if (
       (typeof __WEBUI_FEATURES__ !== 'undefined' && !(__WEBUI_FEATURES__ & 8)) ||
@@ -236,7 +224,7 @@ export class WebUIElement extends TemplateElement {
       return;
     }
     const mode = this.$lm ??
-      resolveLazyHydrationMode(this, this.$currentTemplateMetadata());
+      resolveLazyHydrationMode(this, this.$cm());
     if (
       (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) &&
       isStreamingHydrationMode() &&
@@ -316,11 +304,11 @@ const interactiveFinalizer = WebUIElement.prototype['$finalize'];
 
 function flushAuthoredChanges(host: WebUIElement): void {
   const changes = host['$pc'];
-  if (!changes || !host['$canRunAuthoredEffects']()) return;
+  if (!changes || !host['$ce']()) return;
   host['$ap'] = AUTHORED_LIVE | AUTHORED_FLUSHING;
   try {
     for (const [name, oldValue] of changes) {
-      if (!host['$canRunAuthoredEffects']()) {
+      if (!host['$ce']()) {
         host['$ap'] &= ~AUTHORED_LIVE;
         break;
       }
