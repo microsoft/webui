@@ -407,7 +407,7 @@ fn scan_element_roots(
             if is_opaque_raw_text_tag(el.name()) {
                 return Some(());
             }
-            if el.name().eq_ignore_ascii_case("textarea") {
+            if is_text_interpolated_raw_tag(el.name()) {
                 collect_handlebars_roots(&el.source()[inner], loop_vars, roots)?;
                 return Some(());
             }
@@ -420,8 +420,11 @@ fn scan_element_roots(
 pub(super) fn is_opaque_raw_text_tag(name: &str) -> bool {
     name.eq_ignore_ascii_case("script")
         || name.eq_ignore_ascii_case("style")
-        || name.eq_ignore_ascii_case("title")
         || name.eq_ignore_ascii_case("xmp")
+}
+
+pub(super) fn is_text_interpolated_raw_tag(name: &str) -> bool {
+    name.eq_ignore_ascii_case("textarea") || name.eq_ignore_ascii_case("title")
 }
 
 // ── Iterative template rewriter ─────────────────────────────────────────

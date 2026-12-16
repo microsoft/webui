@@ -376,6 +376,20 @@ impl PreparedBuild {
                 lazy_scripts_module,
                 chunk_groups,
             } = derive_prepared_artifacts(&self.options, &mut self.raw)?;
+            let packs_changed = !self.lazy_pack_files.is_empty()
+                && lazy_pack_files
+                    .iter()
+                    .map(|p| (&p.file_name, &p.content))
+                    .ne(self
+                        .lazy_pack_files
+                        .iter()
+                        .map(|p| (&p.file_name, &p.content)));
+            if packs_changed {
+                return Err(WebUIError::InvalidBuildOptions(format!(
+                    "late projection manifest dematerialized inlined Light DOM component(s) ({}) inside a lazy region, changing already-prepared lazy pack files; declare those components in `component_modules`, pass the projection manifest before bundling, or set `keep_client_templates: true`",
+                    colliding_leaves.join(", ")
+                )));
+            }
             self.lazy_pack_files = lazy_pack_files;
             self.lazy_scripts_module = lazy_scripts_module;
             self.chunk_groups = chunk_groups;

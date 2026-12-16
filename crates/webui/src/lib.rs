@@ -681,7 +681,7 @@ pub(crate) fn unverified_inline_fragment_ownership_error(tags: &HashSet<String>)
     let mut sorted: Vec<&str> = tags.iter().map(String::as_str).collect();
     sorted.sort_unstable();
     WebUIError::InvalidBuildOptions(format!(
-        "cannot verify scriptless ownership for `<template w-inline>` fragment(s) ({}) because local `.define(...)` scanning was incomplete (dynamic/computed `.define(...)`, symlink, or file limit); supply a projection manifest from your bundler or replace dynamic `.define(...)` registrations with static string literals",
+        "cannot verify scriptless ownership for `<template w-inline>` fragment(s) ({}) because local `.define(...)` scanning was incomplete (non-path package `--components` source, dynamic/computed `.define(...)`, symlink, or file limit); supply a projection manifest from your bundler or replace dynamic `.define(...)` registrations with static string literals",
         sorted.join(", ")
     ))
 }
@@ -858,13 +858,17 @@ fn build_protocol_inner_with_sources(
 
     let (html_content, retained_sources) = if let Some(snapshot) = retained_input {
         for component in &snapshot.components {
+            let is_client_owned = component.is_client_owned
+                || extra_client_owned
+                    .iter()
+                    .any(|tag| tag == &component.tag_name);
             parser
                 .component_registry_mut()
                 .register_component(webui_parser::ComponentRegistration {
                     tag_name: &component.tag_name,
                     html_content: &component.html_content,
                     css_content: component.css_content.as_deref(),
-                    is_client_owned: component.is_client_owned,
+                    is_client_owned,
                     script_path: component.script_path.as_deref(),
                 })
                 .map_err(|source| WebUIError::ComponentRegistration {

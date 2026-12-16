@@ -18,10 +18,10 @@ use crate::{ConditionParser, HtmlParser, ParserError, Result};
 use super::rewrite::{
     attr_quote, collect_condition_roots, collect_free_roots, collect_handlebars_roots,
     fold_compound, format_condition_string_literal, is_opaque_raw_text_tag,
-    is_valid_condition_path, is_valid_for_collection, is_valid_state_path, push_attr_escaped,
-    push_handlebars, push_text_escaped, record_path_root, serialize_and_verify_condition,
-    split_for_each, split_root, strip_condition_braces, substitute_prop_path, PropBinding,
-    RewrittenCond,
+    is_text_interpolated_raw_tag, is_valid_condition_path, is_valid_for_collection,
+    is_valid_state_path, push_attr_escaped, push_handlebars, push_text_escaped, record_path_root,
+    serialize_and_verify_condition, split_for_each, split_root, strip_condition_braces,
+    substitute_prop_path, PropBinding, RewrittenCond,
 };
 use super::slots::{check_slotted_no_loop_capture, CallSiteSlots};
 
@@ -75,7 +75,7 @@ pub(crate) fn collect_fragment_free_roots(
                     if !el.self_closing()
                         && !el.is_void()
                         && !is_opaque_raw_text_tag(el.name())
-                        && !el.name().eq_ignore_ascii_case("textarea")
+                        && !is_text_interpolated_raw_tag(el.name())
                     {
                         let inner = el.inner();
                         if !inner.is_empty() {
@@ -453,7 +453,7 @@ impl<'a> FragCtx<'a> {
                     let raw_inner = &self.input.body_html[inner];
                     self.check_budget(0, raw_inner.len())?;
                     self.output.push_str(raw_inner);
-                } else if el.name().eq_ignore_ascii_case("textarea") {
+                } else if is_text_interpolated_raw_tag(el.name()) {
                     self.flush_styles_up_to(inner.end.saturating_sub(1));
                     self.rewrite_text(&self.input.body_html[inner])?;
                 } else {

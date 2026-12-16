@@ -914,8 +914,8 @@ fn review_regressions_css_cascade_event_order_and_ownership() {
             ProjectionComponent {
                 module: "ext.ts".to_string(),
                 outputs: vec!["out.js".to_string()],
-                hydration_keys: Vec::new(),
-                navigation_keys: Vec::new(),
+                hydration_keys: vec!["label".to_string()],
+                navigation_keys: vec!["label".to_string()],
                 attr_properties: std::collections::BTreeMap::new(),
             },
         )]),
@@ -929,6 +929,10 @@ fn review_regressions_css_cascade_event_order_and_ownership() {
         }])
         .unwrap();
     assert!(finished.protocol.fragments.contains_key("shared-leaf"));
+    assert_eq!(
+        finished.protocol.components["shared-leaf"].hydration_keys,
+        vec!["label".to_string()]
+    );
     let rendered = render_rust_ssr(&finished.protocol_bytes, &json!({ "title": "Kept" }));
     assert!(rendered.contains(r#"<span class="orig">Kept</span>"#));
 }
@@ -1774,5 +1778,89 @@ fn round4_regressions_mixed_braces_inline_style_missing_preds_events_and_split_d
     assert_eq!(
         le_data["templates"]["le-host"]["lc"]["le-host::lazy:@0"],
         json!(["empty-lazy.css"])
+    );
+
+    // 9. SVG `<title>{{label}}</title>` inside `<template w-inline>` rewrites passed prop and isolates omitted prop!
+    let svg_title_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><body><svg-host></svg-host></body></html>",
+        ),
+        (
+            "svg-host.html",
+            r#"<icon-frag label="Save"></icon-frag><icon-frag></icon-frag>"#,
+        ),
+        (
+            "icon-frag.html",
+            "<template w-inline><svg><title>{{label}}</title></svg></template>",
+        ),
+    ]);
+    let svg_built = build(light_options(svg_title_app.path())).unwrap();
+    let svg_html = render_rust_ssr(&svg_built.protocol_bytes, &json!({ "label": "LEAKED" }));
+    let svg_body = strip_webui_data(&svg_html);
+    assert!(
+        svg_body.contains("<svg><title>Save</title></svg><svg><title></title></svg>"),
+        "{svg_body}"
+    );
+    assert!(!svg_body.contains("LEAKED"), "{svg_body}");
+
+    // 10. Late-manifest collision inside a lazy region rejects when prepared lazy pack hashes would change!
+    let lazy_col_root = TempDir::new().unwrap();
+    let lc_dir = lazy_col_root.path().join("web");
+    fs::create_dir_all(lc_dir.join("lc-host")).unwrap();
+    fs::create_dir_all(lc_dir.join("lc-leaf")).unwrap();
+    fs::write(
+        lc_dir.join("index.html"),
+        "<!doctype html><html><body><lc-host></lc-host></body></html>",
+    )
+    .unwrap();
+    fs::write(
+        lc_dir.join("lc-host/lc-host.html"),
+        r#"<if condition="open" lazy="intent"><lc-leaf label="{{v}}"></lc-leaf></if>"#,
+    )
+    .unwrap();
+    fs::write(
+        lc_dir.join("lc-host/lc-host.ts"),
+        "export class LcHost extends WebUIElement {}\nLcHost.define('lc-host');\n",
+    )
+    .unwrap();
+    fs::write(
+        lc_dir.join("lc-leaf/lc-leaf.html"),
+        "<span>{{label}}</span>",
+    )
+    .unwrap();
+    let lc_ext_ts = b"export {};";
+    let lc_out_js = b"bundle";
+    fs::write(lazy_col_root.path().join("ext.ts"), lc_ext_ts).unwrap();
+    fs::write(lazy_col_root.path().join("out.js"), lc_out_js).unwrap();
+    let lc_prepared = prepare_build(light_options(&lc_dir)).unwrap();
+    assert!(!lc_prepared.lazy_pack_files().is_empty());
+    let mut lc_manifest = empty_manifest.clone();
+    lc_manifest
+        .inputs
+        .insert("ext.ts".to_string(), sha(lc_ext_ts));
+    lc_manifest
+        .outputs
+        .insert("out.js".to_string(), sha(lc_out_js));
+    lc_manifest.components.insert(
+        "lc-leaf".to_string(),
+        webui_protocol::projection_manifest::ProjectionComponent {
+            module: "ext.ts".to_string(),
+            outputs: vec!["out.js".to_string()],
+            hydration_keys: vec!["label".to_string()],
+            navigation_keys: vec!["label".to_string()],
+            attr_properties: std::collections::BTreeMap::new(),
+        },
+    );
+    lc_manifest.build_id = lc_manifest.compute_build_id();
+    let lc_err = lc_prepared
+        .finish(vec![webui::ProjectionManifestSource::Inline {
+            manifest_path: lazy_col_root.path().join("projection.json"),
+            json: serde_json::to_string(&lc_manifest).unwrap(),
+        }])
+        .expect_err("changing already-prepared lazy pack files on late collision must fail closed");
+    assert!(
+        matches!(lc_err, webui::WebUIError::InvalidBuildOptions(_)),
+        "{lc_err}"
     );
 }
