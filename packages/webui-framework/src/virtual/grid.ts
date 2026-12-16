@@ -11,7 +11,7 @@
  * `aria-rowcount` / `aria-colcount` / `aria-rowindex` / `aria-colindex`.
  */
 
-import type { RepeatBinding, RepeatKey, ScopeFrame } from '../element/types.js';
+import type { RepeatBinding, RepeatKey, ScopeFrame, TemplateInstance } from '../element/types.js';
 import type { PathSpec, TemplateBlockMeta, VirtualPlanV1, VirtualSeedV1 } from '../template-types.js';
 import {
   createSpacerElement,
@@ -22,6 +22,7 @@ import {
   registerGridStrategy,
   resolveInstanceAriaPosMask,
   setSpacerHeight,
+  updateVirtualInstance,
 } from './fixed.js';
 import {
   DEFAULT_REST_OVERSCAN,
@@ -174,7 +175,7 @@ function hydrateCell(
   amMask: number,
 ): RenderedRow {
   const inst = host.$hydrate(parent, blockMeta, {
-    name: binding.itemVar, value: itemVal, parent: binding.scope, known: itemVal !== undefined,
+    name: binding.itemVar, value: itemVal, parent: binding.scope, known: itemVal !== undefined, partial: binding.partial,
   }, marker, boundary);
   inst.parent = binding.owner;
   const el = firstRowElement(inst);
@@ -288,6 +289,8 @@ const gridStrategyImpl: GridStrategy = {
       for (const row of cells.values()) byKey.set(row.key, row);
     }
     const next = byKey ? new Map<number, RenderedRow>() : cells;
+    const created: TemplateInstance[] = [];
+    const partial = binding.partial || undefined;
 
     const desired = new Set<number>();
     for (let r = win.rowStart; r < win.rowEnd; r++) {
@@ -315,13 +318,7 @@ const gridStrategyImpl: GridStrategy = {
         if (byKey) {
           byKey.delete(key);
           row.index = g;
-          const scope = row.instance.scope;
-          const skip = dataChanged !== 2 && row.instance.meta.fs === 3 && scope?.known && !scope.u && Object.is(scope.value, val);
-          if (scope) { scope.value = val; scope.known = true; if (!skip) scope.u = 2; }
-          if (!skip) {
-            host.$updateInstance(row.instance);
-            if (scope) scope.u = 0;
-          }
+          updateVirtualInstance(host, row.instance, val, partial, dataChanged === 2);
           if (amMask < 0) row.element = firstRowElement(row.instance);
           next.set(g, row);
         }
@@ -330,8 +327,9 @@ const gridStrategyImpl: GridStrategy = {
         }
         return row;
       }
-      const inst = host.$createBlockInstance(binding.blockIndex, { name: binding.itemVar, value: val, parent: binding.scope, known: true }, binding.owner, parent);
+      const inst = host.$createBlockInstance(binding.blockIndex, { name: binding.itemVar, value: val, parent: binding.scope, known: true, partial }, binding.owner, parent);
       if (!inst) return null;
+      if (byKey) created.push(inst);
       const el = firstRowElement(inst);
       if (isAria && el && (resolveInstanceAriaPosMask(host, inst, amMask, binding.owner.fragment) & 4) === 0) {
         setAttr(el, 'aria-colindex', String(c + 1));
@@ -351,13 +349,7 @@ const gridStrategyImpl: GridStrategy = {
           if (g >= totalItems) break;
           if (extractItemKey(items[i], keyPath, g) === k) {
             ng = g;
-            const scope = row.instance.scope;
-            const skip = dataChanged !== 2 && row.instance.meta.fs === 3 && scope?.known && !scope.u && Object.is(scope.value, items[i]);
-            if (scope) { scope.value = items[i]; scope.known = true; if (!skip) scope.u = 2; }
-            if (!skip) {
-              host.$updateInstance(row.instance);
-              if (scope) scope.u = 0;
-            }
+            updateVirtualInstance(host, row.instance, items[i], partial, dataChanged === 2);
             break;
           }
         }
@@ -445,81 +437,86 @@ const gridStrategyImpl: GridStrategy = {
       }
     };
 
-    if (isAria) {
-      const keep = new Set<number>(bands.filter(b => b >= 0));
-      for (const [rIdx, w] of rowWrappers) if (!keep.has(rIdx)) { w.remove(); rowWrappers.delete(rIdx); }
-      for (let bi = 0; bi < bands.length; bi++) {
-        const b = bands[bi];
-        if (b < 0) {
-          const g = allocGap(-b * rs);
-          moveNodeBefore(container, g, cursor ? cursor.nextSibling : null);
-          cursor = g;
-          continue;
-        }
-        const off = leasedCols.get(b) ?? [];
-        let w = rowWrappers.get(b);
-        if (!w) {
-          w = host.ownerDocument.createElement('div');
-          w.setAttribute('role', 'row');
-          w.setAttribute('data-wv-row', String(b));
-          rowWrappers.set(b, w);
-        }
-        const minCol = styleAriaRow(w, b, win.colStart, win.colEnd, cs, rs, selfScroll, win.inlineStartPx, off);
-        moveNodeBefore(container, w, cursor ? cursor.nextSibling : null);
-        cursor = w;
-        let cc: Node | null = null;
-        visitRowCells(b, off, w, (c, cell) => {
-          if (cell.element) {
-            if ((resolveInstanceAriaPosMask(host, cell.instance, amMask, binding.owner.fragment) & 4) === 0) {
-              setAttr(cell.element, 'aria-colindex', String(c + 1));
-            }
-            setStyle(cell.element as HTMLElement, 'gridColumnStart', String(c - minCol + 1));
+    try {
+      if (isAria) {
+        const keep = new Set<number>(bands.filter(b => b >= 0));
+        for (const [rIdx, w] of rowWrappers) if (!keep.has(rIdx)) { w.remove(); rowWrappers.delete(rIdx); }
+        for (let bi = 0; bi < bands.length; bi++) {
+          const b = bands[bi];
+          if (b < 0) {
+            const g = allocGap(-b * rs);
+            moveNodeBefore(container, g, cursor ? cursor.nextSibling : null);
+            cursor = g;
+            continue;
           }
-          cc = moveInstanceAfter(cc, w!, cell.instance);
-        });
-      }
-    } else {
-      const tracks = new Array<string>(bands.length + 2);
-      tracks[0] = 'auto';
-      for (let bi = 0; bi < bands.length; bi++) tracks[bi + 1] = bands[bi] < 0 ? 'auto' : `${rs}px`;
-      tracks[bands.length + 1] = 'auto';
-      setStyle(container, 'gridTemplateRows', tracks.join(' '));
-      setStyle(startSpacer as HTMLElement, 'gridRowStart', '1');
-
-      const colSpan = Math.max(1, win.colEnd - win.colStart);
-      const leadTrack = selfScroll && (win.inlineStartPx > 0 || hasLead);
-      const baseCol = leadTrack ? 2 : 1;
-
-      for (let bi = 0; bi < bands.length; bi++) {
-        const tn = String(bi + 2);
-        const b = bands[bi];
-        if (b < 0) {
-          const g = allocGap(-b * rs);
-          setStyle(g, 'gridRowStart', tn);
-          moveNodeBefore(container, g, cursor ? cursor.nextSibling : null);
-          cursor = g;
-          continue;
-        }
-        visitRowCells(b, leasedCols.get(b) ?? [], container, (c, cell) => {
-          const h = cell.element as HTMLElement | null;
-          if (h) {
-            setStyle(h, 'gridRowStart', tn);
-            if (c < win.colStart) {
-              setStyle(h, 'gridColumnStart', '1');
-              setStyle(h, 'marginInlineStart', `${selfScroll ? c * cs : (c - win.colStart) * cs}px`);
-            } else if (c >= win.colEnd) {
-              setStyle(h, 'gridColumnStart', String(baseCol + colSpan));
-              const ox = (c - win.colEnd) * cs;
-              setStyle(h, 'marginInlineStart', ox > 0 ? `${ox}px` : '');
-            } else {
-              setStyle(h, 'gridColumnStart', String(baseCol + (c - win.colStart)));
-              setStyle(h, 'marginInlineStart', '');
-            }
+          const off = leasedCols.get(b) ?? [];
+          let w = rowWrappers.get(b);
+          if (!w) {
+            w = host.ownerDocument.createElement('div');
+            w.setAttribute('role', 'row');
+            w.setAttribute('data-wv-row', String(b));
+            rowWrappers.set(b, w);
           }
-          cursor = moveInstanceAfter(cursor, container, cell.instance);
-        });
+          const minCol = styleAriaRow(w, b, win.colStart, win.colEnd, cs, rs, selfScroll, win.inlineStartPx, off);
+          moveNodeBefore(container, w, cursor ? cursor.nextSibling : null);
+          cursor = w;
+          let cc: Node | null = null;
+          visitRowCells(b, off, w, (c, cell) => {
+            if (cell.element) {
+              if ((resolveInstanceAriaPosMask(host, cell.instance, amMask, binding.owner.fragment) & 4) === 0) {
+                setAttr(cell.element, 'aria-colindex', String(c + 1));
+              }
+              setStyle(cell.element as HTMLElement, 'gridColumnStart', String(c - minCol + 1));
+            }
+            cc = moveInstanceAfter(cc, w!, cell.instance);
+          });
+        }
+      } else {
+        const tracks = new Array<string>(bands.length + 2);
+        tracks[0] = 'auto';
+        for (let bi = 0; bi < bands.length; bi++) tracks[bi + 1] = bands[bi] < 0 ? 'auto' : `${rs}px`;
+        tracks[bands.length + 1] = 'auto';
+        setStyle(container, 'gridTemplateRows', tracks.join(' '));
+        setStyle(startSpacer as HTMLElement, 'gridRowStart', '1');
+
+        const colSpan = Math.max(1, win.colEnd - win.colStart);
+        const leadTrack = selfScroll && (win.inlineStartPx > 0 || hasLead);
+        const baseCol = leadTrack ? 2 : 1;
+
+        for (let bi = 0; bi < bands.length; bi++) {
+          const tn = String(bi + 2);
+          const b = bands[bi];
+          if (b < 0) {
+            const g = allocGap(-b * rs);
+            setStyle(g, 'gridRowStart', tn);
+            moveNodeBefore(container, g, cursor ? cursor.nextSibling : null);
+            cursor = g;
+            continue;
+          }
+          visitRowCells(b, leasedCols.get(b) ?? [], container, (c, cell) => {
+            const h = cell.element as HTMLElement | null;
+            if (h) {
+              setStyle(h, 'gridRowStart', tn);
+              if (c < win.colStart) {
+                setStyle(h, 'gridColumnStart', '1');
+                setStyle(h, 'marginInlineStart', `${selfScroll ? c * cs : (c - win.colStart) * cs}px`);
+              } else if (c >= win.colEnd) {
+                setStyle(h, 'gridColumnStart', String(baseCol + colSpan));
+                const ox = (c - win.colEnd) * cs;
+                setStyle(h, 'marginInlineStart', ox > 0 ? `${ox}px` : '');
+              } else {
+                setStyle(h, 'gridColumnStart', String(baseCol + (c - win.colStart)));
+                setStyle(h, 'marginInlineStart', '');
+              }
+            }
+            cursor = moveInstanceAfter(cursor, container, cell.instance);
+          });
+        }
+        setStyle(endSpacer as HTMLElement, 'gridRowStart', String(bands.length + 2));
       }
-      setStyle(endSpacer as HTMLElement, 'gridRowStart', String(bands.length + 2));
+    } catch (err) {
+      for (const inst of created) host.$removeInstance(inst);
+      throw err;
     }
 
     if (byKey) {

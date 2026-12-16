@@ -294,16 +294,26 @@ function makeRow(s: VState, g: number, val: unknown, inst: TemplateInstance): Re
   return r;
 }
 
+export function updateVirtualInstance(
+  host: VirtualHostElement,
+  inst: TemplateInstance,
+  val: unknown,
+  partial: boolean | undefined,
+  full?: boolean,
+): void {
+  const scope = inst.scope;
+  const skip = !full && inst.meta.fs === 3 && scope?.known && !scope.u && !scope.partial === !partial && Object.is(scope.value, val);
+  if (scope) { scope.value = val; scope.known = true; scope.partial = partial; if (!skip) scope.u = 2; }
+  if (!skip) {
+    host.$updateInstance(inst, partial);
+    if (scope) scope.u = 0;
+  }
+}
+
 function updateRow(s: VState, r: RenderedRow, g: number, val: unknown, key: RepeatKey, full?: boolean): void {
   r.index = g;
   r.key = key;
-  const scope = r.instance.scope;
-  const skip = !full && r.instance.meta.fs === 3 && scope?.known && !scope.u && Object.is(scope.value, val);
-  if (scope) { scope.value = val; scope.known = true; if (!skip) scope.u = 2; }
-  if (!skip) {
-    s.h.$updateInstance(r.instance);
-    if (scope) scope.u = 0;
-  }
+  updateVirtualInstance(s.h, r.instance, val, s.b.partial || undefined, full);
   if (s.am < 0) r.element = firstRowElement(r.instance);
   rowAria(s, r, g);
 }
@@ -690,6 +700,13 @@ function scheduleScroll(s: VState): void {
   });
 }
 
+function isBindingPartial(s: VState): boolean {
+  const p = s.b.collection;
+  const root = typeof p !== 'string' ? p[0] : (p.includes('.') ? p.slice(0, p.indexOf('.')) : p);
+  for (let f = s.b.scope; f; f = f.parent) if (f.name === root) return !!f.partial;
+  return !!(s.h as unknown as { $pr?: Set<string> }).$pr?.has(root);
+}
+
 function loadData(s: VState, seed?: VirtualSeedV1): void {
   const v = resolveVal(s, s.b.collection);
   const items = Array.isArray(v) ? v : EMPTY;
@@ -697,6 +714,7 @@ function loadData(s: VState, seed?: VirtualSeedV1): void {
   s.it = items;
   s.tt = tot;
   s.ds = s.p.st ? min(resolveNonNegativeInt(resolveVal(s, s.p.st), seed?.start ?? 0), tot) : 0;
+  s.b.partial = isBindingPartial(s) || undefined;
 }
 
 function hasItem(s: VState, g: number): boolean {
@@ -769,7 +787,7 @@ function recoverFocus(s: VState, deletedKey: RepeatKey, deletedIdx: number): voi
 }
 
 function mkScope(s: VState, value: unknown, known = true): ScopeFrame {
-  return { name: s.b.itemVar, value, parent: s.b.scope, known };
+  return { name: s.b.itemVar, value, parent: s.b.scope, known, partial: s.b.partial };
 }
 
 function findSticky(s: VState, before: number): number {
