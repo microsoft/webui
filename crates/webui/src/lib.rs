@@ -701,7 +701,12 @@ fn configure_inlining_and_preload_projection(
             .projection_manifests
             .iter()
             .any(|source| matches!(source, ProjectionManifestSource::Pending(_)));
+    // Split `prepare_build()` defers loading `projection_manifests` until
+    // `finish()` because the bundler may not have written or updated those
+    // manifest paths yet. One-shot `build()` (`!allow_late_manifests`) still
+    // preloads them up front to share one validated snapshot.
     let preloaded = if retained_scan.is_none()
+        && !allow_late_manifests
         && options.plugin == Some(Plugin::WebUI)
         && !has_pending_barrier
         && !options.projection_manifests.is_empty()

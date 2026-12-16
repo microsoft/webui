@@ -1534,3 +1534,245 @@ fn round3_regressions_conditions_slots_raw_text_budgets_and_pending_replan() {
         "Pending manifest resolved in finish() must keep unrelated eligible leaves inlined"
     );
 }
+
+#[test]
+fn round4_regressions_mixed_braces_inline_style_missing_preds_events_and_split_defer() {
+    let assert_template_code = |res: Result<webui::BuildResult, webui::WebUIError>, code: &str| {
+        let err = res.expect_err("expected template error");
+        match err {
+            webui::WebUIError::Parse {
+                source: webui_parser::ParserError::Template(diag),
+                ..
+            } => {
+                assert_eq!(
+                    diag.error_code(),
+                    Some(code),
+                    "unexpected diagnostic: {diag}"
+                );
+                diag
+            }
+            other => panic!("expected ParserError::Template({code}), got: {other}"),
+        }
+    };
+
+    // 1. Mixed prop `&#123;{{who}}&#125;` must escape the trailing `{` so it NEVER becomes raw `{{{who}}}`!
+    let brace_mix_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><body><bm-host></bm-host></body></html>",
+        ),
+        (
+            "bm-host.html",
+            r#"<bm-frag label="&#123;{{who}}&#125;"></bm-frag>"#,
+        ),
+        (
+            "bm-frag.html",
+            "<template w-inline><p>{{label}}</p></template>",
+        ),
+    ]);
+    let brace_mix_built = build(light_options(brace_mix_app.path())).unwrap();
+    let brace_mix_html = render_rust_ssr(
+        &brace_mix_built.protocol_bytes,
+        &json!({ "who": "<b>x</b>" }),
+    );
+    let brace_mix_body = strip_webui_data(&brace_mix_html);
+    assert!(
+        !brace_mix_body.contains("<b>x</b>")
+            && brace_mix_body.contains("&#123;&lt;b&gt;x&lt;&#x2F;b&gt;}"),
+        "mixed prop leading literal brace must not turn {{who}} into raw HTML: {brace_mix_body}"
+    );
+
+    // 2. Inline `<style>:host { ... }</style>` inside `<template w-inline>` is validated as Light DOM CSS!
+    let inline_style_app = create_app(&[
+        ("index.html", "<st-host></st-host>"),
+        ("st-host.html", "<bad-style></bad-style>"),
+        (
+            "bad-style.html",
+            "<template w-inline><style>:host { color: red; }</style><span>x</span></template>",
+        ),
+    ]);
+    assert_template_code(
+        build(light_options(inline_style_app.path())),
+        webui_parser::codes::UNSUPPORTED_LIGHT_CSS,
+    );
+
+    // 3. Omitted prop forwarded to nested custom element `<detail-view payload="{{payload}}">` is rejected!
+    let nested_ce_app = create_app(&[
+        ("index.html", "<nc-host></nc-host>"),
+        ("nc-host.html", "<wrap-frag></wrap-frag>"),
+        (
+            "wrap-frag.html",
+            r#"<template w-inline><detail-view payload="{{payload}}"></detail-view></template>"#,
+        ),
+        ("detail-view.html", "<span>{{payload}}</span>"),
+    ]);
+    assert_template_code(
+        build(light_options(nested_ce_app.path())),
+        webui_parser::codes::INVALID_INLINE_FRAGMENT,
+    );
+
+    // 4. Omitted comparison operand `missing > 5 || enabled` preserves `MissingValue` failure (does NOT evaluate to `enabled`!)
+    let missing_pred_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><body><mp-host></mp-host></body></html>",
+        ),
+        (
+            "mp-host.html",
+            r#"<mp-frag :enabled="{{enabled}}"></mp-frag>"#,
+        ),
+        (
+            "mp-frag.html",
+            r#"<template w-inline><if condition="missing > 5 || enabled"><b>WRONG</b></if></template>"#,
+        ),
+    ]);
+    let mp_built = build(light_options(missing_pred_app.path())).unwrap();
+    let mp_html = render_rust_ssr(&mp_built.protocol_bytes, &json!({ "enabled": true }));
+    assert!(
+        !strip_webui_data(&mp_html).contains("WRONG"),
+        "missing > 5 || enabled must fail on missing left operand instead of rendering true branch: {mp_html}"
+    );
+
+    // 5. Entity-encoded `@click="{choose(&quot;fixed&quot;)}"`, root `<template @click = "{go(e)}">` with spaces around `=`,
+    //    and `(target, event)` grouping that does not split different event types!
+    let ev_app = create_app(&[
+        ("index.html", "<!doctype html><html><body><ev4-host></ev4-host></body></html>"),
+        (
+            "ev4-host/ev4-host.html",
+            concat!(
+                r#"<template @click = "{go($event)}">"#,
+                r#"<ev4-frag></ev4-frag>"#,
+                r#"<button @click="{a()}" @focus="{b()}">1</button>"#,
+                r#"<button @focus="{c()}" @click="{d()}">2</button>"#,
+                r#"</template>"#,
+            ),
+        ),
+        (
+            "ev4-host/ev4-host.ts",
+            "export class Ev4Host extends WebUIElement { go() {} choose(_s: string) {} a() {} b() {} c() {} d() {} }\nEv4Host.define('ev4-host');\n",
+        ),
+        (
+            "ev4-frag/ev4-frag.html",
+            r#"<template w-inline><button @click="{choose(&quot;fixed&quot;)}">Fix</button></template>"#,
+        ),
+    ]);
+    let ev_built = build(light_options(ev_app.path())).unwrap();
+    let ev_html = render_rust_ssr(&ev_built.protocol_bytes, &json!({}));
+    let ev_data = extract_webui_data_json(&ev_html);
+    let ev_meta = &ev_data["templates"]["ev4-host"];
+    assert_eq!(
+        ev_meta["re"].as_array().map(Vec::len),
+        Some(1),
+        "root @click = \"...\" must emit re: {ev_meta}"
+    );
+    let eg = ev_meta["eg"].as_array().unwrap();
+    assert_eq!(
+        eg.len(),
+        2,
+        "unmodified click/focus across two buttons must stay in 2 groups: {ev_meta}"
+    );
+    assert_eq!(
+        eg[0][1][0][1][0],
+        json!(["s", "fixed"]),
+        "entity-encoded string arg must stay a string literal: {ev_meta}"
+    );
+
+    // 6. `@click.capture.capture` and `@.capture` must NOT suggest `did you mean .capture?`
+    let dup_mod_app = create_app(&[
+        ("index.html", "<dm-host></dm-host>"),
+        (
+            "dm-host/dm-host.html",
+            r#"<button @click.capture.capture="{go()}">x</button>"#,
+        ),
+        (
+            "dm-host/dm-host.ts",
+            "export class DmHost extends WebUIElement { go() {} }\nDmHost.define('dm-host');\n",
+        ),
+    ]);
+    let dup_diag = assert_template_code(
+        build(light_options(dup_mod_app.path())),
+        webui_parser::codes::INVALID_EVENT_MODIFIER,
+    );
+    assert!(!dup_diag.to_string().contains("did you mean"), "{dup_diag}");
+
+    // 7. Split `prepare_build()` defers loading an absent `projection_manifests` path until `finish()`!
+    let defer_root = TempDir::new().unwrap();
+    let d_dir = defer_root.path().join("web");
+    fs::create_dir_all(d_dir.join("d-host")).unwrap();
+    fs::write(
+        d_dir.join("index.html"),
+        "<!doctype html><html><body><d-host></d-host></body></html>",
+    )
+    .unwrap();
+    fs::write(d_dir.join("d-host/d-host.html"), "<p>ok</p>").unwrap();
+    let future_manifest_path = defer_root.path().join("future-projection.json");
+    let mut d_opts = light_options(&d_dir);
+    d_opts.projection_manifests = vec![webui::ProjectionManifestSource::Path(
+        future_manifest_path.clone(),
+    )];
+    // Must succeed in `prepare_build()` even though `future-projection.json` does not exist on disk yet!
+    let d_prepared = prepare_build(d_opts).unwrap();
+    use webui_protocol::projection_manifest::{
+        sha256_bytes as sha, ProjectionAdapter, ProjectionManifest, ProjectionProducer,
+        PRODUCER_NAME, SCHEMA_ID,
+    };
+    let mut empty_manifest = ProjectionManifest {
+        schema: SCHEMA_ID.to_string(),
+        producer: ProjectionProducer {
+            name: PRODUCER_NAME.to_string(),
+            version: "3.5.1".to_string(),
+        },
+        adapter: ProjectionAdapter {
+            name: "test".to_string(),
+            bundler: "test@1".to_string(),
+        },
+        root: ".".to_string(),
+        analysis_hash: sha(b"empty"),
+        build_id: String::new(),
+        inputs: std::collections::BTreeMap::new(),
+        outputs: std::collections::BTreeMap::new(),
+        components: std::collections::BTreeMap::new(),
+        entry_closures: std::collections::BTreeMap::new(),
+    };
+    empty_manifest.build_id = empty_manifest.compute_build_id();
+    fs::write(
+        &future_manifest_path,
+        serde_json::to_string(&empty_manifest).unwrap(),
+    )
+    .unwrap();
+    assert!(d_prepared.finish(Vec::new()).is_ok());
+
+    // 8. Empty-body CSS fragment inside `<if lazy>` followed by an inlined leaf stays in the lazy closure (not eager!)
+    let lazy_empty_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><le-host></le-host></body></html>",
+        ),
+        (
+            "le-host/le-host.html",
+            r#"<if condition="open" lazy="intent"><empty-lazy></empty-lazy></if><plain-leaf label="hi"></plain-leaf>"#,
+        ),
+        (
+            "le-host/le-host.ts",
+            "export class LeHost extends WebUIElement {}\nLeHost.define('le-host');\n",
+        ),
+        (
+            "empty-lazy/empty-lazy.html",
+            "<template w-inline></template>",
+        ),
+        ("empty-lazy/empty-lazy.css", ".lazy-only { color: purple; }"),
+        ("plain-leaf/plain-leaf.html", "<span>{{label}}</span>"),
+    ]);
+    let le_built = build(light_options(lazy_empty_app.path())).unwrap();
+    let le_closed_html = render_rust_ssr(&le_built.protocol_bytes, &json!({ "open": false }));
+    assert!(
+        !strip_webui_data(&le_closed_html).contains("empty-lazy"),
+        "empty-body CSS fragment inside <if lazy> must NOT emit eager <link> when open=false: {le_closed_html}"
+    );
+    let le_data = extract_webui_data_json(&le_closed_html);
+    assert_eq!(le_data["componentStyles"]["closures"]["le-host"], json!([]));
+    assert_eq!(
+        le_data["templates"]["le-host"]["lc"]["le-host::lazy:@0"],
+        json!(["empty-lazy.css"])
+    );
+}

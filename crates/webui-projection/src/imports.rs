@@ -157,7 +157,8 @@ impl StaticImportScanner {
     /// can fail closed.
     #[must_use]
     pub fn scan_defined_tags(&mut self, path: &Path, source: &str, out: &mut Vec<String>) -> bool {
-        if !source.contains("define") {
+        let has_define_word = source.contains("define");
+        if !has_define_word && !source.contains("customElements") {
             return true;
         }
         self.allocator.reset();
@@ -173,7 +174,7 @@ impl StaticImportScanner {
         let mut complete = true;
         for node in built.semantic.nodes().iter() {
             if let AstKind::CallExpression(call) = node.kind() {
-                if !extract_define_call_tag(call, out) {
+                if !extract_define_call_tag(call, has_define_word, out) {
                     complete = false;
                 }
             }
@@ -206,13 +207,37 @@ fn is_custom_elements_receiver(expr: &Expression<'_>) -> bool {
     }
 }
 
-fn extract_define_call_tag(call: &CallExpression<'_>, out: &mut Vec<String>) -> bool {
+fn is_possible_class_receiver(expr: &Expression<'_>) -> bool {
+    let name = match expr {
+        Expression::Identifier(id) => id.name.as_str(),
+        Expression::StaticMemberExpression(member) => member.property.name.as_str(),
+        _ => return false,
+    };
+    name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+}
+
+fn extract_define_call_tag(
+    call: &CallExpression<'_>,
+    has_define_word: bool,
+    out: &mut Vec<String>,
+) -> bool {
     let is_define = match &call.callee {
         Expression::StaticMemberExpression(member) => member.property.name == "define",
         Expression::ComputedMemberExpression(member) => {
             match static_string_expr(&member.expression) {
                 Some(prop) => prop == "define",
-                None => return !is_custom_elements_receiver(&member.object),
+                None => {
+                    if is_custom_elements_receiver(&member.object) {
+                        return false;
+                    }
+                    if has_define_word
+                        && call.arguments.len() <= 2
+                        && is_possible_class_receiver(&member.object)
+                    {
+                        return false;
+                    }
+                    return true;
+                }
             }
         }
         _ => false,
@@ -454,6 +479,16 @@ const arrow = () => ArrowLeaf.define('arrow-leaf');
         assert!(!scanner.scan_defined_tags(
             Path::new("dynamic-prop.ts"),
             "const m = 'define'; customElements[m]('dyn-prop', DynLeaf);",
+            &mut dynamic_tags,
+        ));
+        assert!(!scanner.scan_defined_tags(
+            Path::new("split-define.ts"),
+            "const m = 'de' + 'fine'; customElements[m]('split-leaf', SplitLeaf);",
+            &mut dynamic_tags,
+        ));
+        assert!(!scanner.scan_defined_tags(
+            Path::new("class-computed.ts"),
+            "const m = 'define'; SharedLeaf[m]('shared-leaf');",
             &mut dynamic_tags,
         ));
     }

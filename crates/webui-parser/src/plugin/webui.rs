@@ -1635,23 +1635,26 @@ fn collect_event_groups<'a>(events: &'a [EventBinding], targets: &[usize]) -> Ve
     let mut groups: Vec<EventGroup<'a>> = Vec::with_capacity(events.len());
     let mut group_indices =
         std::collections::HashMap::<(&'a str, u8), usize>::with_capacity(events.len());
-    let mut last_group_for_target =
-        std::collections::HashMap::<usize, usize>::with_capacity(events.len());
+    let mut last_group_for_target_event =
+        std::collections::HashMap::<(usize, &'a str), usize>::with_capacity(events.len());
 
     for (index, (event, _, _, flags)) in events.iter().enumerate() {
         let key = (event.as_str(), *flags);
-        let target = targets[index];
-        let min_group = last_group_for_target.get(&target).copied().unwrap_or(0);
+        let order_key = (targets[index], event.as_str());
+        let min_group = last_group_for_target_event
+            .get(&order_key)
+            .copied()
+            .unwrap_or(0);
         if let Some(group_index) = group_indices.get(&key).copied() {
             if group_index >= min_group {
                 groups[group_index].bindings.push(index);
-                last_group_for_target.insert(target, group_index);
+                last_group_for_target_event.insert(order_key, group_index);
                 continue;
             }
         }
         let new_index = groups.len();
         group_indices.insert(key, new_index);
-        last_group_for_target.insert(target, new_index);
+        last_group_for_target_event.insert(order_key, new_index);
         groups.push(EventGroup {
             event: event.as_str(),
             flags: *flags,
@@ -4161,7 +4164,7 @@ fn invalid_event_modifier(
     let mut help = String::from(
         "supported @event listener modifiers are `.capture` and `.passive` (for example `@scroll.passive=\"{onScroll(e)}\"`); `.` is reserved for modifiers, so use hyphens or colons (for example `@cart-updated` or `@cart:updated`) for custom event names",
     );
-    if !bad_modifier.is_empty() {
+    if !bad_modifier.is_empty() && !matches!(bad_modifier, "capture" | "passive") {
         if let Some(suggestion) =
             crate::suggest::closest_match(bad_modifier, ["capture", "passive"].into_iter())
         {
@@ -4897,25 +4900,32 @@ fn extract_root_events(component: &str, html: &str) -> Result<Vec<EventBinding>>
     if root.closing || !root.name.eq_ignore_ascii_case("template") {
         return Ok(Vec::new());
     }
-    let tag = &html[..root.close];
     let mut events = Vec::new();
-    let bytes = tag.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        if bytes[i] == b'@' {
-            if let Some((name, handler, args, flags, consumed)) =
-                parse_event_attr(component, tag, i)?
-            {
-                events.push((name, handler, args, flags));
-                i += consumed;
-                continue;
+    for attr in root.attrs() {
+        let Some(raw_event_name) = attr.name.strip_prefix('@') else {
+            continue;
+        };
+        let (base_name, flags) =
+            parse_event_name_and_flags(component, Some("template"), raw_event_name)?;
+        let Some(raw_value) = attr.value else {
+            continue;
+        };
+        match parse_event_handler(raw_value) {
+            EventHandler::Valid(handler_name, args) => {
+                events.push((base_name.to_string(), handler_name, args, flags));
             }
+            EventHandler::Invalid(raw) => {
+                return Err(invalid_event_handler(
+                    component,
+                    Some("template"),
+                    raw_event_name,
+                    &raw,
+                )
+                .into());
+            }
+            EventHandler::Empty => {}
         }
-        i += 1;
     }
-
     Ok(events)
 }
 

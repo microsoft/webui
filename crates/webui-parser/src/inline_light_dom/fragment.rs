@@ -118,6 +118,9 @@ impl FragmentPlan {
                 css_light::validate_global_css(tag, css)?;
             }
             let mut stripped = strip_html_comments(&component.html_content[start..end]);
+            if super::slots::contains_ascii_case_insensitive(&stripped, b"<style") {
+                validate_inline_style_blocks(tag, &stripped)?;
+            }
             if mode == InlineFragmentMode::Host {
                 let mut wrapped = String::with_capacity(stripped.len() + tag.len() * 2 + 5);
                 wrapped.push('<');
@@ -756,6 +759,29 @@ impl<'a> ExpandCallerCtx<'a> {
         }
         Ok(())
     }
+}
+
+fn validate_inline_style_blocks(tag: &str, body_html: &str) -> Result<()> {
+    let mut stack = Vec::with_capacity(8);
+    stack.push(0..body_html.len());
+    while let Some(range) = stack.pop() {
+        for event in Walker::new_range(body_html, range.start, range.end) {
+            let Event::Element(el) = event else {
+                continue;
+            };
+            if el.name().eq_ignore_ascii_case("style") {
+                if !el.self_closing() {
+                    css_light::validate_global_css(tag, &body_html[el.inner()])?;
+                }
+            } else if !el.self_closing() && !el.is_void() && !is_raw_skip(el.name()) {
+                let inner = el.inner();
+                if !inner.is_empty() {
+                    stack.push(inner);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn contains_any_fragment_tag(

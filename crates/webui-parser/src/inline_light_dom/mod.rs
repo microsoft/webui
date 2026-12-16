@@ -1180,7 +1180,7 @@ fn expand_html_with_leaves(
 ) -> Option<(InlinedTemplate, usize)> {
     enum Op<'a> {
         Range(Range<usize>),
-        EmitClose(&'a str),
+        EmitClose(&'a str, usize),
         PopLoop,
         ExitBoundary,
     }
@@ -1208,7 +1208,15 @@ fn expand_html_with_leaves(
 
     while let Some(op) = ops.pop() {
         match op {
-            Op::EmitClose(name) => {
+            Op::EmitClose(name, content_end) => {
+                if !seed_styles.is_empty() {
+                    flush_seed_styles_up_to(
+                        content_end,
+                        output.len(),
+                        &mut seed_style_cursor,
+                        &mut inlined_style_sites,
+                    );
+                }
                 output.push_str("</");
                 output.push_str(name);
                 output.push('>');
@@ -1284,7 +1292,7 @@ fn expand_html_with_leaves(
                                             output.push_str("/>");
                                         } else {
                                             output.push('>');
-                                            ops.push(Op::EmitClose(el.name()));
+                                            ops.push(Op::EmitClose(el.name(), el.content_end()));
                                             let inner = el.inner();
                                             if !inner.is_empty() {
                                                 ops.push(Op::Range(inner));
@@ -1337,7 +1345,7 @@ fn expand_html_with_leaves(
                             output.push_str(el.opening());
                             if !el.self_closing() && !el.is_void() {
                                 if el.close_end() > el.content_end() {
-                                    ops.push(Op::EmitClose(el.name()));
+                                    ops.push(Op::EmitClose(el.name(), el.content_end()));
                                 }
                                 let inner = el.inner();
                                 if el.name() == "boundary" {

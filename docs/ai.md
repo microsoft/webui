@@ -1774,9 +1774,10 @@ Before emitting WebUI code, confirm:
 - [ ] Every runtime native `<slot>` resolves to Shadow DOM (`<template shadowrootmode="open">`
       in a `--dom light` build); Light DOM static `<slot>` projection uses
       `<template w-inline>` or `<template w-inline="host">`.
-- [ ] A sole top-level `<template>` (bare or carrying only `@event` / `w-render` /
-      `w-hydrate` root directives) is an explicit Light wrapper and is unwrapped
-      even when the build fallback is Shadow.
+- [ ] A sole bare top-level `<template>` is an explicit Light wrapper and is
+      unwrapped even when the build fallback is Shadow; a directive-bearing
+      `<template @event>` without `shadowrootmode` follows the build fallback
+      (unwrapped in Light builds, Shadow in Shadow builds).
 
 ## Build and run
 
