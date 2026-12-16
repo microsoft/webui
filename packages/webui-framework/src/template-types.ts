@@ -252,14 +252,16 @@ export interface TemplateBlockMeta {
   fc?: 1;
   /**
    * Build-time `<for>` row identity-skip capability:
-   * - `1`: no native live properties (`:value`, `:checked`, ...) read `itemVar`
-   *   or a derived nested loop alias — collection-only updates skip any reused
-   *   row whose item satisfies `Object.is(prevItem, nextItem)` (WebUI's
-   *   immutable-item contract; replace the item object when its fields change).
+   * - `3`: compiler-verified that no native live properties (`:value`, `:checked`, ...)
+   *   read `itemVar` or any derived nested loop alias — collection-only updates
+   *   skip any reused row whose item satisfies `Object.is(prevItem, nextItem)`
+   *   (WebUI's immutable-item contract; replace the item object when its fields change).
+   * - `1 | 2`: legacy v8 skip hints emitted before nested derived-alias live-input
+   *   verification; reconciled conservatively without object skipping.
    * - absent: uncompiled/legacy metadata or contains native live-property item
    *   bindings — never skip reused rows.
    */
-  fs?: 1;
+  fs?: 1 | 2 | 3;
 }
 
 export const TEMPLATE_META_VERSION = 8;

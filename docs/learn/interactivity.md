@@ -992,7 +992,14 @@ export class LiveTranscript extends WebUIElement {
   }
 
   finishStream(): string {
-    this.transcript = this.ensureStream().finalize();
+    const stream = this.ensureStream();
+    if (stream.node) {
+      this.transcript = stream.finalize();
+    } else {
+      // Disconnected: merge buffered offline deltas into the saved prefix once and clear pending.
+      this.transcript += stream.finalize();
+      stream.dispose();
+    }
     return this.transcript;
   }
 

@@ -87,7 +87,7 @@ impl DepEntry {
 }
 
 const SKIP_NONE: u8 = 0;
-const SKIP_BY_IDENTITY: u8 = 1;
+const SKIP_BY_IDENTITY: u8 = 3;
 
 /// Per-section multi-root static dependency map emitted as `dp`.
 #[derive(Default)]
@@ -96,8 +96,9 @@ pub(super) struct SectionDepMap {
     /// Build-time `<for>` row identity-skip capability emitted as `fs`:
     /// - `0`: none (not a repeat body, or subtree binds a native live property
     ///   such as `:value` / `:checked` to `item_var` or a derived nested alias)
-    /// - `1`: safe to skip unchanged rows by `Object.is(prevItem, nextItem)`
-    ///   (WebUI's immutable-item row contract)
+    /// - `3`: compiler-verified safe to skip unchanged rows by
+    ///   `Object.is(prevItem, nextItem)` (distinct from legacy v8 `1` / `2`
+    ///   which did not check nested derived-alias live-input bindings)
     skip_mode: u8,
 }
 
@@ -926,9 +927,9 @@ mod tests {
             "{json}"
         );
         // Repeat body: T=1 (row.name), A=1 (selected); root dp still excludes shadowed `row`,
-        // while the repeat block emits `dp["row"]` for scoped row updates and `"fs":1` for shallow frozen skips.
+        // while the repeat block emits `dp["row"]` for scoped row updates and `"fs":3` for verified identity skips.
         assert!(
-            json.contains(r#""fs":1,"dp":{"row":[0],"selected":[1]}"#),
+            json.contains(r#""fs":3,"dp":{"row":[0],"selected":[1]}"#),
             "{json}"
         );
     }
@@ -938,7 +939,7 @@ mod tests {
         let html = r#"<ul><for each="item in items"><li>{{item.label}}</li></for></ul>"#;
         let json = generate_compiled_template("test-rep-clean", html).unwrap();
         assert_eq!(json.matches(r#""dp":"#).count(), 1, "{json}");
-        assert!(json.contains(r#""fs":1"#), "{json}");
+        assert!(json.contains(r#""fs":3"#), "{json}");
     }
 
     #[test]
@@ -947,25 +948,25 @@ mod tests {
         let json = generate_compiled_template("test-rec", html).unwrap();
         assert!(json.contains(r#""dp":{"tree":[0],"theme":[-1]}"#), "{json}");
         // Inside node block: tx[0] reads theme + n, cond[0] reads n and descends into recursive node.
-        // Without native live form-control bindings, `"fs":1` (default `Object.is` row skip) is emitted.
+        // Without native live form-control bindings, `"fs":3` (verified default `Object.is` row skip) is emitted.
         assert!(
-            json.contains(r#""fs":1,"dp":{"n":[0,2],"theme":[0,-1]}"#),
+            json.contains(r#""fs":3,"dp":{"n":[0,2],"theme":[0,-1]}"#),
             "{json}"
         );
     }
 
     #[test]
-    fn skip_safety_emits_fs_1_for_ordinary_loops_and_omits_for_live_native_props() {
+    fn skip_safety_emits_fs_3_for_ordinary_loops_and_omits_for_live_native_props() {
         let shallow = r#"<ul><for each="row in rows"><li ?data-on="{{row.active}}" data-id="{{row.id}}"><if condition="row.visible"><span>{{row.label}}</span></if></li></for></ul>"#;
         let shallow_json = generate_compiled_template("test-fs-shallow", shallow).unwrap();
-        assert!(shallow_json.contains(r#""fs":1"#), "{shallow_json}");
+        assert!(shallow_json.contains(r#""fs":3"#), "{shallow_json}");
 
-        // Deep paths, `.length`, `:prop`, and nested `<for>` all emit `"fs":1` under default `Object.is` row skipping.
+        // Deep paths, `.length`, `:prop`, and nested `<for>` all emit `"fs":3` under default `Object.is` row skipping.
         let rich = r#"<div><for each="turn in turns" key="{{turn.id}}"><article>{{turn.author.name}} {{turn.tags.length}}<if condition="show">{{turn.meta.count}}</if><x-card :turn="{{turn}}"></x-card><for each="step in turn.steps"><span>{{step.name}}</span></for></article></for></div>"#;
         let rich_json = generate_compiled_template("test-fs-rich", rich).unwrap();
-        assert_eq!(rich_json.matches(r#""fs":1"#).count(), 2, "{rich_json}");
+        assert_eq!(rich_json.matches(r#""fs":3"#).count(), 2, "{rich_json}");
+        assert!(!rich_json.contains(r#""fs":1"#), "{rich_json}");
         assert!(!rich_json.contains(r#""fs":2"#), "{rich_json}");
-        assert!(!rich_json.contains(r#""fs":3"#), "{rich_json}");
 
         // Native live-property bindings reading `item_var` disable skipping entirely (no `fs`).
         let live_input =
@@ -983,11 +984,11 @@ mod tests {
             generate_compiled_template("test-fs-nested-live", nested_live).unwrap();
         assert!(!nested_live_json.contains(r#""fs":"#), "{nested_live_json}");
 
-        // An unrelated nested `<for>` that shadows `row` does NOT disable `fs:1` on the outer loop.
+        // An unrelated nested `<for>` that shadows `row` does NOT disable `fs:3` on the outer loop.
         let shadowed = r#"<ul><for each="row in rows"><li>{{row.name}}<for each="row in other"><input :value="{{row.text}}"></for></li></for></ul>"#;
         let shadowed_json = generate_compiled_template("test-fs-shadowed", shadowed).unwrap();
         assert_eq!(
-            shadowed_json.matches(r#""fs":1"#).count(),
+            shadowed_json.matches(r#""fs":3"#).count(),
             1,
             "{shadowed_json}"
         );
@@ -999,7 +1000,7 @@ mod tests {
         let json = generate_compiled_template("test-shared-root", html).unwrap();
         assert!(json.contains(r#""dp":{"state":[0,-1]}"#), "{json}");
         assert!(
-            json.contains(r#""fs":1,"dp":{"state":[1],"row":[0]}"#),
+            json.contains(r#""fs":3,"dp":{"state":[1],"row":[0]}"#),
             "{json}"
         );
 
@@ -1008,7 +1009,7 @@ mod tests {
         let len_json = generate_compiled_template("test-rows-len", with_len).unwrap();
         assert!(len_json.contains(r#""dp":{"rows":[0,-1]}"#), "{len_json}");
         assert!(
-            len_json.contains(r#""fs":1,"dp":{"rows":[0],"row":[0]}"#),
+            len_json.contains(r#""fs":3,"dp":{"rows":[0],"row":[0]}"#),
             "{len_json}"
         );
     }
@@ -1018,7 +1019,7 @@ mod tests {
         let html = r#"<ul><for each="row in rows"><li class="{{theme}}">Static</li></for></ul>"#;
         let json = generate_compiled_template("test-outer-only", html).unwrap();
         assert!(
-            json.contains(r#""fs":1,"dp":{"theme":[0],"row":[]}"#),
+            json.contains(r#""fs":3,"dp":{"theme":[0],"row":[]}"#),
             "{json}"
         );
     }
@@ -1029,9 +1030,9 @@ mod tests {
         let json = generate_compiled_template("test-nested-scoped", html).unwrap();
         // Outer row block has tx[0] (row.title), r[0] (row.children -> slot 1), and descends `row` into r[0] (-1).
         assert!(json.contains(r#""dp":{"row":[0,1,-1]}"#), "{json}");
-        // Inner child block has tx[0] (child.name), tx[1] (row.badge), and is frozen-safe on `child`.
+        // Inner child block has tx[0] (child.name), tx[1] (row.badge), and is identity-skip-safe on `child`.
         assert!(
-            json.contains(r#""fs":1,"dp":{"row":[1],"child":[0]}"#),
+            json.contains(r#""fs":3,"dp":{"row":[1],"child":[0]}"#),
             "{json}"
         );
     }

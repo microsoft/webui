@@ -3947,8 +3947,11 @@ fn parse_for_block<'a>(
             component,
             item_var,
             body.html(),
-            for_key.as_deref(),
-            (initial_container, &attrs),
+            &crate::virtual_repeat::VirtualBodyContext {
+                container_kind: initial_container,
+                attrs: &attrs,
+                for_key_path: for_key.as_deref(),
+            },
         )?;
         body.repeat_keys = analysis
             .key_attr_ranges

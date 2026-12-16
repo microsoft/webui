@@ -184,12 +184,14 @@ each reused item against its previous value with `Object.is(prevItem, nextItem)`
   }
   ```
 
-- **Outer state and live form controls always reconcile:** Updating an outer
+- **Outer state, live form controls, and virtualized lists:** Updating an outer
   `@observable` referenced inside a `<for>` body (such as `activeId` or `theme`)
   still updates every row automatically without cloning items. Rows whose
   subtree binds a native live form-control property (`:value`, `:checked`,
   `:selected`, `:indeterminate`) to the loop item (or a derived nested loop
-  alias) always reconcile against live browser state.
+  alias) always reconcile against live browser state. Virtualized `<for>` lists
+  and 2D grids (`virtual-row-size`) already bound mounted DOM to the small
+  visible window and reconcile their retained visible rows unconditionally.
 
 ### Explicit keys
 

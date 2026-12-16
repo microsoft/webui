@@ -76,10 +76,8 @@ function dequeue(target: StreamTextImpl): void {
       const last = queue.pop()!;
       if (idx < queue.length) queue[idx] = last;
     }
-    if (!queue.length && scheduled) {
-      if (usingRaf && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(scheduled);
-      }
+    if (!queue.length && scheduled && usingRaf && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(scheduled);
       scheduled = 0;
     }
   }

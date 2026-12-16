@@ -53,12 +53,13 @@ export function seedHydratedRepeatKeys(
  * recording whether its bindings must flush (`u = 1` scoped, `u = 2` full) or
  * can skip (`u = 0`).
  *
- * On collection-only updates (`!full`), rows with `meta.fs` skip when
+ * On collection-only updates (`!full`), rows with `meta.fs === 3` skip when
  * `Object.is(scope.value, item)` holds and scope state is unchanged (replace
  * the item object to update a row, matching `@observable`). Legacy v8 blocks
- * lacking `dp[itemVar]`, unknown-to-known transitions, partial-scope
- * transitions, rows with native live-property item bindings (absent `fs`),
- * explicit full refreshes, and retries after a failed update always reconcile.
+ * lacking `dp[itemVar]` or carrying pre-verification `fs: 1 | 2`,
+ * unknown-to-known transitions, partial-scope transitions, rows with native
+ * live-property item bindings (absent `fs`), explicit full refreshes, and
+ * retries after a failed update always reconcile.
  */
 // Classify `meta.dp[itemVar]` once per repeat sync:
 // `0` = `dp` missing `itemVar` (force full), `1` = non-empty `dp[itemVar]`,
@@ -86,7 +87,7 @@ function rebindRow(
     mode > 1
     || (kind !== 2 && (
       scope.u
-      || !meta.fs
+      || meta.fs !== 3
       || !scope.partial !== !partial
       || !Object.is(scope.value, item)
     ))

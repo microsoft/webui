@@ -5039,8 +5039,11 @@ impl HtmlParser {
                 &self.current_fragment_id,
                 item,
                 body_html,
-                for_key.as_deref(),
-                (container_kind, &attrs),
+                &virtual_repeat::VirtualBodyContext {
+                    container_kind,
+                    attrs: &attrs,
+                    for_key_path: for_key.as_deref(),
+                },
             )
             .map_err(|error| virtual_repeat::locate_virtual_error(error, element))?;
             self.virtual_owners.insert(self.current_fragment_id.clone());

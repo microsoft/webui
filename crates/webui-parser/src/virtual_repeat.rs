@@ -601,15 +601,26 @@ struct RootScanAcc {
     branch_conditions: Vec<Option<ConditionExpr>>,
 }
 
+/// Context for analyzing a virtualized `<for>` body.
+pub(crate) struct VirtualBodyContext<'a> {
+    pub(crate) container_kind: VirtualContainerKind,
+    pub(crate) attrs: &'a ParsedVirtualAttrs,
+    pub(crate) for_key_path: Option<&'a str>,
+}
+
 /// Iteratively analyze a virtualized `<for>` body for required `key`, optional
 /// `virtual-sticky`, `PURE_FLAT_ROW` eligibility, and table row column count.
 pub(crate) fn analyze_virtual_body(
     owner: &str,
     item_var: &str,
     body: &str,
-    for_key_path: Option<&str>,
-    (container_kind, attrs): (VirtualContainerKind, &ParsedVirtualAttrs),
+    ctx: &VirtualBodyContext<'_>,
 ) -> Result<VirtualBodyAnalysis> {
+    let VirtualBodyContext {
+        container_kind,
+        attrs,
+        for_key_path,
+    } = *ctx;
     let mut acc = RootScanAcc::default();
     scan_top_level_row_roots(owner, item_var, body, &mut acc)?;
 

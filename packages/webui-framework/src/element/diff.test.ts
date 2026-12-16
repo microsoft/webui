@@ -1003,14 +1003,14 @@ describe('syncRepeat nested root <for> reconciliation', () => {
 });
 
 describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
-  test('plain non-frozen objects with fs === 1 skip unchanged rows in positional and keyed paths and update on replacement', () => {
+  test('plain non-frozen objects with fs === 3 skip unchanged rows in positional and keyed paths and update on replacement', () => {
     const r0 = { id: 'a', meta: { label: 'A' } };
     const r1 = { id: 'b', meta: { label: 'B' } };
     const r2 = { id: 'c', meta: { label: 'C' } };
     let items = [r0, r1, r2];
     const instances = items.map((v) => {
       const inst = itemInstance(v);
-      inst.meta = { h: '', fs: 1, dp: { item: [0], theme: [1] } };
+      inst.meta = { h: '', fs: 3, dp: { item: [0], theme: [1] } };
       return inst;
     });
     const calls: Array<{ inst: TemplateInstance; root: string | undefined }> = [];
@@ -1032,7 +1032,7 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
     calls.length = 0;
     items = [r2, r1Next, r0];
     syncRepeat(host, rep);
-    assert.equal(calls.length, 0, 'pure reorder of unchanged fs:1 rows must perform 0 row updates');
+    assert.equal(calls.length, 0, 'pure reorder of unchanged fs:3 rows must perform 0 row updates');
 
     // 3. Full refresh (full = true): NEVER skips rows and dispatches full update (root = undefined).
     calls.length = 0;
@@ -1041,7 +1041,7 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
     assert.deepEqual(calls.map((c) => c.root), [undefined, undefined, undefined]);
   });
 
-  test('rows without fs (native live form-control bindings or uncompiled blocks) always reconcile even when reference is unchanged', () => {
+  test('rows without fs or with legacy v8 fs 1/2 always reconcile even when reference is unchanged', () => {
     const a = { id: 'a', value: '1' };
     const b = { id: 'b', value: '2' };
     const items = [a, b];
@@ -1059,6 +1059,20 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
     assert.equal(calls.length, 2, 'rows without fs must never be skipped');
     assert.deepEqual(calls.map((c) => c.root), ['item', 'item'], 'scoped update dispatches dp[itemVar]');
 
+    // Legacy v8 metadata (`fs: 1` or `fs: 2`, emitted before nested derived-alias live-input checks)
+    // must reconcile conservatively rather than skipping objects.
+    for (const legacyFs of [1, 2] as const) {
+      calls.length = 0;
+      const legacyInstances = items.map((v) => {
+        const inst = itemInstance(v);
+        inst.meta = { h: '', fs: legacyFs, dp: { item: [0], theme: [1] } };
+        return inst;
+      });
+      syncRepeat(host, repeatBinding(items, legacyInstances));
+      assert.equal(calls.length, 2, `legacy v8 fs:${legacyFs} must reconcile conservatively`);
+      assert.deepEqual(calls.map((c) => c.root), ['item', 'item']);
+    }
+
     calls.length = 0;
     const keyedInstances = items.map((v) => {
       const inst = itemInstance(v);
@@ -1074,11 +1088,11 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
     assert.deepEqual(calls.map((c) => c.root), ['item', 'item']);
   });
 
-  test('primitive and function items skip when fs is 1, respect Object.is/known/partial, and never skip when fs is absent', () => {
+  test('primitive and function items skip when fs is 3, respect Object.is/known/partial, and never skip when fs is absent', () => {
     let items: unknown[] = ['alpha', 42, NaN, null, +0, undefined];
     const instances = items.map((v) => {
       const inst = itemInstance(v);
-      inst.meta = { h: '', fs: 1 };
+      inst.meta = { h: '', fs: 3 };
       return inst;
     });
     // Mark index 5 (`undefined`) as previously unknown SSR scope (known: false).
@@ -1110,10 +1124,10 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
     syncRepeat(liveHost, repeatBinding(['123'], [liveInst]));
     assert.deepEqual(liveUpdated, [liveInst], 'rows without fs must always reconcile live properties');
 
-    // Function items with unchanged reference also skip by Object.is under fs: 1.
+    // Function items with unchanged reference also skip by Object.is under fs: 3.
     const fn = () => {};
     const fnInst = itemInstance(fn);
-    fnInst.meta = { h: '', fs: 1 };
+    fnInst.meta = { h: '', fs: 3 };
     const fnUpdated: TemplateInstance[] = [];
     const fnHost = repeatHost([fn], [], fnUpdated, [], []);
     syncRepeat(fnHost, repeatBinding([fn], [fnInst]));
@@ -1126,7 +1140,7 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
 
     // 1. New compiler outer-only row emits `dp: { theme: [0], item: [] }`: collection update calls $updateInstance 0 times.
     const outerOnlyInst = itemInstance(a);
-    outerOnlyInst.meta = { h: '', fs: 1, dp: { theme: [0], item: [] } };
+    outerOnlyInst.meta = { h: '', fs: 3, dp: { theme: [0], item: [] } };
     const calls: Array<{ root: string | undefined }> = [];
     const host = repeatHost([b], [], [], [], []);
     host.$updateInstance = (_inst, _partial, root) => { calls.push({ root }); };
@@ -1160,7 +1174,7 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
     const row = Object.freeze({ id: 'a', label: 'A' });
     const inst = itemInstance(row);
     inst.scope!.known = false;
-    inst.meta = { h: '', fs: 1, dp: { item: [0], theme: [1] } };
+    inst.meta = { h: '', fs: 3, dp: { item: [0], theme: [1] } };
     const calls: Array<{ root: string | undefined }> = [];
     const host = repeatHost([row], [], [], [], []);
     host.$updateInstance = (_inst, _partial, root) => { calls.push({ root }); };
@@ -1170,20 +1184,20 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
     assert.deepEqual(calls, [{ root: undefined }], 'unknown->known transition must force full update');
     assert.equal(inst.scope?.known, true);
 
-    // Subsequent sync with the same frozen row now skips cleanly.
+    // Subsequent sync with the same row now skips cleanly.
     calls.length = 0;
     syncRepeat(host, rep);
     assert.equal(calls.length, 0);
   });
 
-  test('failed row update stays pending so retries with the same primitive or frozen item still reconcile', () => {
-    const frozen = Object.freeze({ id: 'a', label: 'A' });
+  test('failed row update stays pending so retries with the same primitive or object item still reconcile', () => {
+    const row = { id: 'a', label: 'A' };
     const inst = itemInstance('initial');
-    inst.meta = { h: '', fs: 1, dp: { item: [0], theme: [1] } };
+    inst.meta = { h: '', fs: 3, dp: { item: [0], theme: [1] } };
 
     let shouldThrow = true;
     const calls: Array<{ value: unknown; root: string | undefined }> = [];
-    let current: unknown[] = [frozen];
+    let current: unknown[] = [row];
     const host = repeatHost(current, [], [], [], []);
     host.$resolveValue = () => current;
     host.$updateInstance = (target, _partial, root) => {
@@ -1193,16 +1207,16 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
 
     const rep = repeatBinding(['initial'], [inst]);
     assert.throws(() => syncRepeat(host, rep), /boom/);
-    assert.equal(inst.scope?.value, frozen);
+    assert.equal(inst.scope?.value, row);
     assert.equal(calls.length, 1);
 
-    // Retry with the exact same frozen item must NOT skip!
+    // Retry with the exact same item must NOT skip!
     shouldThrow = false;
     syncRepeat(host, rep);
     assert.equal(calls.length, 2, 'retry after throw must re-run update instead of skipping');
     assert.equal(calls[1].root, 'item');
 
-    // After success, the next sync with the same frozen item skips.
+    // After success, the next sync with the same item skips.
     syncRepeat(host, rep);
     assert.equal(calls.length, 2);
 
@@ -1212,7 +1226,7 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
     shouldThrow = false;
     calls.length = 0;
     syncRepeat(host, rep);
-    assert.deepEqual(calls, [{ value: frozen, root: undefined }]);
+    assert.deepEqual(calls, [{ value: row, root: undefined }]);
   });
 
   test('reused scopes are rebound before DOM removals, creations, and moves in both positional and keyed reconciliation', () => {
@@ -1223,7 +1237,7 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
     const newB = { id: 'b', label: 'new-b' };
     const instA = itemInstance(oldA);
     const instB = itemInstance(oldB);
-    instA.meta = instB.meta = { h: '', fs: 1, dp: { item: [0] } };
+    instA.meta = instB.meta = { h: '', fs: 3, dp: { item: [0] } };
 
     const seenDuringMove: unknown[] = [];
     const keyedHost = repeatHost([newB, newA], [], [], [], []);
@@ -1348,7 +1362,7 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
         staging.insertBefore(n1, null);
         staging.insertBefore(n2, null);
         return {
-          meta: { h: '', fs: 1 },
+          meta: { h: '', fs: 3 },
           scope,
           parent,
           container: cont,

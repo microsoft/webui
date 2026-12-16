@@ -329,4 +329,71 @@ describe('createStreamText', () => {
     assert.equal(result, 'body [done]');
     assert.equal(text.data, 'body [done]');
   });
+
+  test('non-cancellable rAF and microtask fallback keep scheduled flag instead of queueing duplicate drains', async () => {
+    // 1. rAF present without cancelAnimationFrame: append -> reset -> append schedules only 1 rAF.
+    const prevRaf = globalThis.requestAnimationFrame;
+    const prevCancel = globalThis.cancelAnimationFrame;
+    const callbacks: FrameRequestCallback[] = [];
+    let nextId = 1;
+    globalThis.requestAnimationFrame = (cb) => { callbacks.push(cb); return nextId++; };
+    (globalThis as unknown as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = undefined;
+    try {
+      let flushes = 0;
+      const stream = createStreamText({
+        onFlush: () => {
+          flushes++;
+          if (flushes === 1) stream.append(' next-frame');
+        },
+      });
+      const text = new MockText();
+      stream.attach(text as unknown as Text);
+      stream.append('stale');
+      stream.reset('fresh:');
+      stream.append(' first');
+      assert.equal(callbacks.length, 1, 'must reuse existing uncancelled rAF instead of scheduling a second');
+
+      // Frame 1 drains only `' first'`; re-entrant `' next-frame'` waits for Frame 2.
+      callbacks.shift()!(16);
+      assert.equal(text.data, 'fresh: first');
+      assert.equal(flushes, 1);
+      assert.equal(callbacks.length, 1);
+
+      callbacks.shift()!(32);
+      assert.equal(text.data, 'fresh: first next-frame');
+      assert.equal(flushes, 2);
+      assert.equal(callbacks.length, 0);
+      stream.dispose();
+    } finally {
+      globalThis.requestAnimationFrame = prevRaf;
+      globalThis.cancelAnimationFrame = prevCancel;
+    }
+
+    // 2. Microtask fallback: append -> reset -> append commits once in the already-scheduled microtask.
+    (globalThis as unknown as { requestAnimationFrame?: unknown }).requestAnimationFrame = undefined;
+    try {
+      let flushes = 0;
+      const stream = createStreamText({
+        onFlush: () => {
+          flushes++;
+          if (flushes === 1) stream.append(' second');
+        },
+      });
+      const text = new MockText();
+      stream.attach(text as unknown as Text);
+      stream.append('drop');
+      stream.reset('mt:');
+      stream.append(' first');
+      await Promise.resolve();
+      assert.equal(text.data, 'mt: first');
+      assert.equal(flushes, 1);
+      await Promise.resolve();
+      assert.equal(text.data, 'mt: first second');
+      assert.equal(flushes, 2);
+      stream.dispose();
+    } finally {
+      globalThis.requestAnimationFrame = prevRaf;
+      globalThis.cancelAnimationFrame = prevCancel;
+    }
+  });
 });
