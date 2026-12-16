@@ -583,7 +583,7 @@ function markHydrated(el: object): void {
     nodes: [],
     container: null,
   };
-  (target['$reconcileAuthoredState'] as () => boolean)();
+  (target['$ra'] as () => boolean)();
 }
 
 function getFakeInternals(el: object): FakeElementInternals {
@@ -718,9 +718,9 @@ describe('WebUIFormElement — formDisabledCallback & pre-hydration deferral', (
     el.formDisabledCallback(true);
     assert.deepEqual(syncCalls, [], 'must not invoke $syncFormDisabled while disconnected');
 
-    // Reconnect triggers $reconcileAuthoredState().
+    // Reconnect triggers $ra().
     (el as unknown as FakeHTMLElement).isConnected = true;
-    (el as unknown as { $reconcileAuthoredState(): boolean }).$reconcileAuthoredState();
+    (el as unknown as { $ra(): boolean }).$ra();
     assert.deepEqual(syncCalls, [true]);
   });
 

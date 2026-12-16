@@ -149,7 +149,9 @@ function outcomeFailure(tag: string, outcome: number): string | null {
         ? `scriptless <${tag}> requires { staticHosts: streamingStaticHosts(...) } from '@microsoft/webui-framework/streaming/static-hosts.js' in startStreaming()`
         : `streamingStaticHosts required: <${tag}>`)
       : outcome === ELEMENT_INVALID_OUTCOME
-        ? `<${tag}> returned unrecognized streaming activation outcome ${String(invalidActivationOutcome)}`
+        ? (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+          ? `<${tag}> returned unrecognized streaming activation outcome ${String(invalidActivationOutcome)}`
+          : `invalid outcome: <${tag}>`)
         : outcome === ELEMENT_LIMIT_FAILURE
           ? `> ${MAX_PENDING_UNDEFINED_ROOTS} pending`
           : outcome === ELEMENT_BARRIER_LIMIT_FAILURE
@@ -294,10 +296,18 @@ function onTagDefined(tag: string, generation: number): void {
       try {
         customElements.upgrade(el);
       } catch (error) {
-        return fail(`detached <${tag}> upgrade: ${streamingErrorMessage(error)}`);
+        return fail(
+          typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+            ? `detached <${tag}> upgrade: ${streamingErrorMessage(error)}`
+            : streamingErrorMessage(error),
+        );
       }
       if (el.hasAttribute(STREAMED_HOST_ATTR) && typeof (el as BoundaryActivatable)[STREAMING_BOUNDARY_ACTIVATE] !== 'function') {
-        return fail(`detached <${tag}> missing activation hook`);
+        return fail(
+          typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+            ? `detached <${tag}> missing activation hook`
+            : `missing hook: <${tag}>`,
+        );
       }
     }
     activatePendingRoot(tag, roots, el);

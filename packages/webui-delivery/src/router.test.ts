@@ -2911,3 +2911,234 @@ describe('filterQuery', () => {
     assert.deepEqual(filterQuery({ action: 'reply' }, allowed), { action: 'reply' });
   });
 });
+
+describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
+  test('keeps active SSR state leases when a soft-navigation fetch fails, and releases them at commit', async (t) => {
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      isInitialNavigation: boolean;
+      handleNavigation(target: { path: string; requestPath: string; query: Record<string, string> }): Promise<void>;
+      commitWithData(
+        data: Record<string, unknown>,
+        requestPath: string,
+        query: Record<string, string>,
+        navGen: number,
+        boundaryGen: number,
+      ): Promise<boolean>;
+      navGeneration: number;
+      boundaryGeneration: number;
+    };
+    priv.isInitialNavigation = false;
+
+    let cancelled = 0;
+    const prevWebui = window.__webui;
+    const prevWarn = console.warn;
+    const prevHead = (globalThis as unknown as { document: { head?: unknown } }).document.head;
+    console.warn = () => {};
+    (globalThis as unknown as { document: { head: unknown } }).document.head = {
+      querySelectorAll: () => [],
+    };
+    t.mock.method(globalThis, 'fetch', async () => new Response('fail', { status: 500 }));
+    const rt: Record<string, unknown> = {
+      state: { hero: 'Initial SSR' },
+      _sl: 1,
+      _sc() {
+        cancelled++;
+        delete rt._sl;
+      },
+      _rb() {},
+      templates: {},
+    };
+    window.__webui = rt as typeof window.__webui;
+
+    try {
+      // 1. Failed soft navigation leaves current page active -> leases & state MUST remain intact.
+      await priv.handleNavigation({ path: '/broken', requestPath: '/broken', query: {} });
+      assert.equal(cancelled, 0, 'failed fetch must not cancel active SSR state leases');
+      assert.equal(rt._sl, 1);
+      assert.deepEqual(rt.state, { hero: 'Initial SSR' });
+
+      // 2. Committing a replacement navigation releases active leases and clears state before DOM swap.
+      const tag = 'test-commit-release-page';
+      if (!customElements.get(tag)) {
+        customElements.define(tag, class extends HTMLElement {} as CustomElementConstructor);
+      }
+      const doc = (globalThis as unknown as { document: Record<string, unknown> }).document;
+      const prevCE = doc.createElement;
+      const prevQS = doc.querySelector;
+      const routeOutlet = {
+        tagName: 'WEBUI-ROUTE',
+        firstChild: null,
+        firstElementChild: null,
+        children: [] as unknown[],
+        getAttribute: () => null,
+        setAttribute() {},
+        appendChild(n: unknown) { routeOutlet.children.push(n); return n; },
+        removeChild() {},
+        querySelector: () => null,
+      };
+      doc.querySelector = () => routeOutlet;
+      doc.createElement = (t: string) => ({
+        tagName: t.toUpperCase(),
+        style: {},
+        firstChild: null,
+        firstElementChild: null,
+        children: [] as unknown[],
+        getAttribute: () => null,
+        setAttribute() {},
+        removeAttribute() {},
+        appendChild() {},
+        removeChild() {},
+        querySelector: () => null,
+      });
+      try {
+        const committed = await priv.commitWithData(
+          { path: '/next', chain: [{ component: tag, path: '/next', params: {} }], state: {} },
+          '/next',
+          {},
+          priv.navGeneration,
+          priv.boundaryGeneration,
+        );
+        assert.equal(committed, true);
+      } finally {
+        doc.createElement = prevCE;
+        doc.querySelector = prevQS;
+      }
+      assert.equal(cancelled, 1, 'committing replacement navigation must release active SSR leases');
+      assert.equal(rt._sl, undefined);
+      assert.equal(rt._sc, undefined);
+      assert.equal(rt._rb, undefined);
+      assert.equal(rt.state, undefined);
+    } finally {
+      console.warn = prevWarn;
+      (globalThis as unknown as { document: { head: unknown } }).document.head = prevHead;
+      window.__webui = prevWebui;
+      router.destroy();
+    }
+  });
+
+  test('installs _rb cleanup even when a soft navigation supersedes initial startup before loaders settle', async (t) => {
+    const tag = `superseded-startup-${Date.now()}`;
+    const loaderGate = Promise.withResolvers<void>();
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      isInitialNavigation: boolean;
+      loaders: Record<string, () => Promise<unknown>>;
+      handleNavigation(target: { path: string; requestPath: string; query: Record<string, string> }): Promise<void>;
+    };
+    priv.loaders = { [tag]: () => loaderGate.promise };
+    priv.isInitialNavigation = true;
+
+    const prevWebui = window.__webui;
+    const prevWarn = console.warn;
+    const prevHead = (globalThis as unknown as { document: { head?: unknown } }).document.head;
+    const prevQS = (globalThis as unknown as { document: { querySelector?: unknown } }).document.querySelector;
+    console.warn = () => {};
+    (globalThis as unknown as { document: { head: unknown; querySelector: unknown } }).document.head = {
+      querySelectorAll: () => [],
+    };
+    (globalThis as unknown as { document: { querySelector: unknown } }).document.querySelector = () => null;
+    t.mock.method(globalThis, 'fetch', async () => new Response('fail', { status: 500 }));
+    const rt: Record<string, unknown> = {
+      chain: [{ component: tag, path: '/', params: {} }],
+      state: { hero: 'Initial SSR' },
+      virtualSeeds: { s: 1 },
+      _sl: 1,
+      templates: {},
+    };
+    window.__webui = rt as typeof window.__webui;
+
+    try {
+      const initial = priv.handleNavigation({ path: '/', requestPath: '/', query: {} });
+      // Soft navigation starts while initial startup is still awaiting the component loader, then fails.
+      await priv.handleNavigation({ path: '/broken', requestPath: '/broken', query: {} });
+      loaderGate.resolve();
+      await initial;
+
+      assert.equal(rt.virtualSeeds, undefined, 'initial finally must clear virtualSeeds even when superseded');
+      assert.equal(typeof rt._rb, 'function', 'initial finally must arm _rb so lease expiry frees SSR state');
+      assert.deepEqual(rt.state, { hero: 'Initial SSR' }, 'state stays live while _sl > 0');
+      delete rt._sl;
+      (rt._rb as () => void)();
+      assert.equal(rt.state, undefined, 'arming _rb in finally frees SSR state once leases settle');
+    } finally {
+      console.warn = prevWarn;
+      (globalThis as unknown as { document: { head: unknown; querySelector: unknown } }).document.head = prevHead;
+      (globalThis as unknown as { document: { querySelector: unknown } }).document.querySelector = prevQS;
+      window.__webui = prevWebui;
+      router.destroy();
+    }
+  });
+
+  test('releases SSR state and active leases on shrinking nested-route navigation (/settings/profile -> /settings)', async () => {
+    const parentTag = `shrink-parent-${Date.now()}`;
+    const leafTag = `shrink-leaf-${Date.now()}`;
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      isInitialNavigation: boolean;
+      navGeneration: number;
+      boundaryGeneration: number;
+      activeChain: Array<{ component: string; path: string; params: Record<string, string>; el?: unknown; compEl?: unknown }>;
+      commitWithData(
+        data: { path: string; chain: Array<{ component: string; path: string; params: Record<string, string> }>; state: Record<string, unknown> },
+        requestPath: string,
+        query: Record<string, string>,
+        navGen: number,
+        boundaryGen: number,
+      ): Promise<boolean>;
+    };
+    priv.isInitialNavigation = false;
+    const makeOutlet = () => ({
+      tagName: 'WEBUI-ROUTE',
+      style: {},
+      firstChild: null,
+      firstElementChild: null,
+      children: [] as unknown[],
+      getAttribute: () => null,
+      setAttribute() {},
+      removeAttribute() {},
+      appendChild(n: unknown) { return n; },
+      removeChild() {},
+      querySelector: () => null,
+    });
+    priv.activeChain = [
+      { component: parentTag, path: '/settings', params: {}, el: makeOutlet() },
+      { component: leafTag, path: '/settings/profile', params: {}, el: makeOutlet() },
+    ];
+
+    const prevWebui = window.__webui;
+    const prevWarn = console.warn;
+    console.warn = () => {};
+    if (!customElements.get(parentTag)) {
+      customElements.define(parentTag, class extends HTMLElement {} as CustomElementConstructor);
+    }
+    let cancelled = 0;
+    const rt: Record<string, unknown> = {
+      state: { section: 'profile' },
+      _sl: 1,
+      _sc() { cancelled++; delete rt._sl; },
+      _rb() {},
+    };
+    window.__webui = rt as typeof window.__webui;
+
+    try {
+      const committed = await priv.commitWithData(
+        { path: '/settings', chain: [{ component: parentTag, path: '/settings', params: {} }], state: {} },
+        '/settings',
+        {},
+        priv.navGeneration,
+        priv.boundaryGeneration,
+      );
+      assert.equal(committed, true);
+      assert.equal(cancelled, 1, 'shrinking navigation must cancel active SSR state leases');
+      assert.equal(rt._sl, undefined);
+      assert.equal(rt._sc, undefined);
+      assert.equal(rt._rb, undefined);
+      assert.equal(rt.state, undefined, 'shrinking navigation must clear initial SSR state');
+    } finally {
+      console.warn = prevWarn;
+      window.__webui = prevWebui;
+      router.destroy();
+    }
+  });
+});

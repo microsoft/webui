@@ -149,7 +149,7 @@ function registerComponentStyleCatalog(componentStyles: ComponentStyles, route: 
   return { bridged: false };
 }
 
-function mergeFallbackComponentStyles(
+export function mergeFallbackComponentStyles(
   current: ComponentStyles | undefined,
   next: ComponentStyles,
 ): ComponentStyles {

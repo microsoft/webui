@@ -3,6 +3,7 @@
 
 import type { TemplateBlockMeta, TemplateMeta } from './template-types.js';
 import type { TemplateInstance } from './element/types.js';
+import { fail } from './fail.js';
 
 // The rendering core only knows that a string block reference names a hostless
 // template resolved here. `lazy.js` installs the resolver and extends the
@@ -27,16 +28,22 @@ export function findLazyFragment(id: string, owner: string): TemplateMeta | unde
   return resolveFragment?.(id, owner);
 }
 
+declare const __WEBUI_DEV__: boolean;
+
 export function requireLazyFragment(id: string, owner: string): TemplateMeta {
   if (!resolveFragment) {
-    throw new Error(
-      '[WebUI] Import lazy.webui.js before activating lazy UI.',
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? 'Import lazy.webui.js before activating lazy UI.'
+        : 'Missing.',
     );
   }
   const template = resolveFragment(id, owner);
   if (!template) {
-    throw new Error(
-      `[WebUI] Fragment "${id}" is missing. Reload matching resources.`,
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? `Fragment "${id}" is missing. Reload matching resources.`
+        : 'Missing.',
     );
   }
   return template;

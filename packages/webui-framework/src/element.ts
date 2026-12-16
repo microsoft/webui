@@ -15,7 +15,7 @@
  * templates with no DOM, reactive, or CSS work use a minimal HTMLElement host.
  */
 
-import { TemplateElement } from './template-element.js';
+import { capturePreUpgrade, TemplateElement } from './template-element.js';
 import { invokeRenderCallback } from './render-completion-contract.js';
 import { FLUSH_UPDATES } from './render-scheduler.js';
 import {
@@ -116,28 +116,10 @@ export class WebUIElement extends TemplateElement {
   // original old values, and disconnect clears LIVE without discarding them.
   declare private $ap: number | undefined;
   declare private $pc: Map<string, unknown> | undefined;
-  declare private $pu: Map<string, unknown> | undefined;
 
   constructor() {
     super();
-    for (const name of getObservableNames(this.constructor as Function)) {
-      if (!Object.hasOwn(this, name)) continue;
-      (this.$pu ??= new Map()).set(
-        name, (this as Record<string, unknown>)[name],
-      );
-      delete (this as Record<string, unknown>)[name];
-    }
-  }
-
-  override connectedCallback(): void {
-    const properties = this.$pu;
-    if (properties) {
-      this.$pu = undefined;
-      for (const [name, value] of properties) {
-        (this as Record<string, unknown>)[name] = value;
-      }
-    }
-    super.connectedCallback();
+    capturePreUpgrade(this, getObservableNames(this.constructor as Function));
   }
 
   override $destroy(): void {
@@ -148,7 +130,7 @@ export class WebUIElement extends TemplateElement {
   $rc(name: string, oldValue: unknown): void {
     if (this.$ap === undefined) return;
     const changes = this.$pc;
-    if ((this.$ap & AUTHORED_LIVE) && this.$canRunAuthoredEffects()) {
+    if ((this.$ap & AUTHORED_LIVE) && this.$ce()) {
       if (changes?.has(name)) {
         oldValue = changes.get(name);
         changes.delete(name);
@@ -163,8 +145,8 @@ export class WebUIElement extends TemplateElement {
     }
   }
 
-  protected override $reconcileAuthoredState(): boolean {
-    if (!this.$canRunAuthoredEffects()) return !this.$pc;
+  protected override $ra(): boolean {
+    if (!this.$ce()) return !this.$pc;
     if (this.$ap === undefined) {
       for (const name of this.$observableNames()) {
         if (typeof (this as Record<string, unknown>)[`${name}Changed`] !== 'function') continue;
@@ -194,13 +176,9 @@ export class WebUIElement extends TemplateElement {
     return !!(this.$lm = resolveLazyHydrationMode(this, meta));
   }
 
-  protected override $didDeferSSRHydration(): void {
+  protected override $dd(): void {
     // A streamed host cannot hydrate until its boundary-local state arrives.
-    if (
-      (typeof __WEBUI_FEATURES__ !== 'undefined' && !(__WEBUI_FEATURES__ & 8)) ||
-      !isStreamingHydrationMode() ||
-      !this.hasAttribute(STREAMED_HOST_ATTR)
-    ) {
+    if (!isStreamedHost(this)) {
       this.$primeSSRStateForDeferral();
       if (this.$lm) observeLazyHydration(this, this.$lm);
     }
@@ -221,7 +199,7 @@ export class WebUIElement extends TemplateElement {
       return super.$adb(state);
     }
     const mode = this.$lm ??
-      resolveLazyHydrationMode(this, this.$currentTemplateMetadata());
+      resolveLazyHydrationMode(this, this.$cm());
     if (
       (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) &&
       isStreamingHydrationMode() &&
@@ -295,15 +273,21 @@ export class WebUIElement extends TemplateElement {
   }
 }
 
+function isStreamedHost(host: Element): boolean {
+  return !!((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) &&
+    isStreamingHydrationMode() &&
+    host.hasAttribute(STREAMED_HOST_ATTR));
+}
+
 const interactiveFinalizer = WebUIElement.prototype['$finalize'];
 
 function flushAuthoredChanges(host: WebUIElement): void {
   const changes = host['$pc'];
-  if (!changes || !host['$canRunAuthoredEffects']()) return;
+  if (!changes || !host['$ce']()) return;
   host['$ap'] = AUTHORED_LIVE | AUTHORED_FLUSHING;
   try {
     for (const [name, oldValue] of changes) {
-      if (!host['$canRunAuthoredEffects']()) {
+      if (!host['$ce']()) {
         host['$ap'] &= ~AUTHORED_LIVE;
         break;
       }
@@ -327,9 +311,7 @@ function invokePropertyChange(host: WebUIElement, name: string, oldValue: unknow
 }
 
 function releasePropertyChanges(host: WebUIElement): void {
-  if (host['$pc']?.size === 0 && !(host['$ap']! & AUTHORED_FLUSHING)) {
-    host['$pc'] = undefined;
-  }
+  if (!host['$pc']?.size && !((host['$ap'] ?? 0) & AUTHORED_FLUSHING)) host['$pc'] = undefined;
 }
 
 function resolveLazyHydrationMode(
@@ -338,9 +320,9 @@ function resolveLazyHydrationMode(
 ): LazyHydrationMode | undefined {
   const policy = meta?.wp;
   if (
-    (policy !== LAZY_HYDRATION_VIEWPORT && policy !== LAZY_HYDRATION_CONTENT_VISIBILITY)
-    || (policy === LAZY_HYDRATION_CONTENT_VISIBILITY && host.getAttribute(RENDER_ATTR) === HYDRATE_EAGER)
-    || host.getAttribute(HYDRATE_ATTR) === HYDRATE_EAGER
+    (policy !== LAZY_HYDRATION_VIEWPORT && policy !== LAZY_HYDRATION_CONTENT_VISIBILITY) ||
+    (policy === LAZY_HYDRATION_CONTENT_VISIBILITY && host.getAttribute(RENDER_ATTR) === HYDRATE_EAGER) ||
+    host.getAttribute(HYDRATE_ATTR) === HYDRATE_EAGER
   ) return undefined;
   if (!isLazyHydrationCoordinatorInstalled()) {
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
@@ -366,16 +348,18 @@ function wireEvents(
   if (!capacity) return;
   const listeners = capacity > 1 ? new Array<TemplateEventListener>(capacity) : undefined;
   let count = 0;
+  const push = (listener?: BoundTemplateEvent): void => {
+    if (!listener) return;
+    if (listeners) listeners[count++] = listener;
+    else instance.listeners = listener;
+  };
   if (groups) {
     for (let i = 0; i < groups.length; i++) {
       const [eventName, bindings, flags] = groups[i];
       for (let j = 0; j < bindings.length; j++) {
         const [handlerName, args, target] = bindings[j];
         const el = elements[target];
-        if (el?.nodeType === 1) {
-          const l = addEvent(host, el, eventName, handlerName, args, flags, instance.scope);
-          if (l) listeners ? (listeners[count++] = l) : (instance.listeners = l);
-        }
+        if (el?.nodeType === 1) push(addEvent(host, el, eventName, handlerName, args, flags, instance.scope));
       }
     }
   }
@@ -383,8 +367,7 @@ function wireEvents(
   if (rootEvents) {
     for (let i = 0; i < rootEvents.length; i++) {
       const r = rootEvents[i];
-      const l = addEvent(host, host, r[0], r[1], r[2], r[3]);
-      if (l) listeners ? (listeners[count++] = l) : (instance.listeners = l);
+      push(addEvent(host, host, r[0], r[1], r[2], r[3]));
     }
   }
   if (listeners && count) {

@@ -89,7 +89,7 @@ pub(super) async fn build_frontend(
         let prepared = webui::prepare_build(options)?;
         native::ensure_directory(&project.root, Path::new(".webui/modules"))?;
         prepared.write_modules()?;
-        let defines = prepared.runtime_defines_for_source(&project.source());
+        let defines = prepared.runtime_defines_for_source_with_mode(&project.source(), development);
         let client = tokio::select! {
             reason = stop.requested() => {
                 reason?;

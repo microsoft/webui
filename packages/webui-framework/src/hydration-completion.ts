@@ -57,8 +57,8 @@ interface HydratableElement extends Element {
   readonly $deferredSSR?: boolean;
   readonly $dm?: boolean;
   readonly $meta?: unknown;
-  readonly $mountPhase?: number;
-  $hdw?(): boolean;
+  readonly $mp?: number;
+  $hw?(): boolean;
 }
 
 interface HydrationWaiter {
@@ -135,9 +135,11 @@ const failUpgrade = (el: Element): void =>
   settlePending(el, 2, hydrationInvalidState(el, 'element upgrade did not complete'));
 
 const isTerminalBlockReason = (reason: string): boolean =>
-  reason !== 'hydration is deferred' &&
-  reason !== 'the component definition has not loaded' &&
-  reason !== 'the component has not upgraded';
+  typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+    ? reason !== 'hydration is deferred' &&
+      reason !== 'the component definition has not loaded' &&
+      reason !== 'the component has not upgraded'
+    : reason !== 'blocked';
 
 function cleanupToken(token: WaiterToken): void {
   activeWaiterRefs.delete(token.ref);
@@ -364,8 +366,8 @@ function isAlreadyHydrated(element: HydratableElement): boolean {
   const tag = element.localName;
   if ('$hydrated' in element) {
     return Boolean(
-      (element.$hydrated && element.$ready && element.$mountPhase === 2 && !element.$deferredSSR && !element.$dm) ||
-      (element.$deferredSSR && !streamed && getTemplate(tag)?.th === 1 && !element.$hdw?.()),
+      (element.$hydrated && element.$ready && element.$mp === 2 && !element.$deferredSSR && !element.$dm) ||
+      (element.$deferredSSR && !streamed && getTemplate(tag)?.th === 1 && !element.$hw?.()),
     );
   }
   if (!isCustomCandidate(element)) return true;
@@ -458,7 +460,7 @@ function settlePending(el: Element, mode: 0 | 1 | 2, error?: unknown): void {
 
 const isPostHydration = (el: Element): boolean => {
   const h = el as HydratableElement;
-  return h.$mountPhase === 2 && isAlreadyHydrated(h);
+  return h.$mp === 2 && isAlreadyHydrated(h);
 };
 
 function recordFailure(el: Element, error: unknown, propagate?: boolean): void {
@@ -503,7 +505,7 @@ function wrapRenderObserver(base?: RenderObserverLike): RenderObserverLike {
     x(el, error) {
       if (!isPostHydration(el)) {
         const h = el as HydratableElement;
-        const propagate = !h.$mountPhase || !h.$hydrated;
+        const propagate = !h.$mp || !h.$hydrated;
         if (propagate || !elementFailures.has(el)) recordFailure(el, error, propagate);
       }
       base?.x(el, error);
@@ -526,7 +528,7 @@ function wrapOps(base: RenderCompletionOps): RenderCompletionOps {
     base[0],
     base[1],
     (el, cb, oldValue, newValue) => {
-      const preHydrated = (el as HydratableElement).$mountPhase === 2;
+      const preHydrated = (el as HydratableElement).$mp === 2;
       try {
         base[2](el, cb, oldValue, newValue);
       } catch (error) {
@@ -633,7 +635,7 @@ export function whenHydrated<T>(
 
   const tag = el.localName;
   const custom = isCustomCandidate(el);
-  if (!el.isConnected && (el.$mountPhase || !custom || seenConnected.has(el))) {
+  if (!el.isConnected && (el.$mp || !custom || seenConnected.has(el))) {
     return callback ? Promise.resolve(undefined) : new Promise<void>(() => {});
   }
 

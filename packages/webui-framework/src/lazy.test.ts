@@ -1096,6 +1096,130 @@ test('two owners sharing a terminal pack failure each receive lazyerror once whi
   assert.equal(reported.length, 1, 'global reportError fires at most once across owners');
 });
 
+test('SSR-open lazy region lease times out independently of a stalled script loader', async (t) => {
+  const { addScripts } = await import('./lazy-scripts.js');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const prevCE = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
+  Object.defineProperty(globalThis, 'customElements', {
+    configurable: true,
+    writable: true,
+    value: { get: () => undefined },
+  });
+  const id = region('stalled-lazy-lease');
+  const tag = `stalled-lease-el-${Date.now()}`;
+  const deferred = Promise.withResolvers<void>();
+  addScripts({ [id]: [tag] }, { [tag]: () => deferred.promise });
+
+  let released = 0;
+  const webui = browser.__webui as Record<string, unknown>;
+  const prevState = webui.state;
+  const prevRb = webui._rb;
+  webui.state = { big: 'payload' };
+  webui._rb = () => {
+    released++;
+    delete webui.state;
+  };
+  const host = Object.assign(new EventTarget(), {
+    isConnected: true,
+    localName: 'stalled-lazy-lease',
+    $toggleCond(): void {},
+  }) as unknown as import('./lazy-runtime.js').LazyHost;
+
+  try {
+    runtime.hydrated(host, id);
+    assert.equal(webui._sl, 1, 'SSR-open lazy region acquires SSR state lease');
+
+    t.mock.timers.tick(15_000);
+    assert.equal(webui._sl, undefined, 'safety timeout releases _sl even if script promise never settles');
+    assert.equal(webui.state, undefined);
+    assert.equal(released, 1);
+
+    // Later script settlement must be a safe no-op for the already-released lease.
+    deferred.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(webui._sl, undefined);
+    assert.equal(released, 1);
+  } finally {
+    t.mock.timers.reset();
+    webui.state = prevState;
+    webui._rb = prevRb;
+    delete webui._sl;
+    if (prevCE) Object.defineProperty(globalThis, 'customElements', prevCE);
+    else Reflect.deleteProperty(globalThis, 'customElements');
+  }
+});
+
+test('overlapping SSR-open lazy activations each get an independent 15s state lease', async (t) => {
+  const { addScripts } = await import('./lazy-scripts.js');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const prevCE = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
+  Object.defineProperty(globalThis, 'customElements', {
+    configurable: true,
+    writable: true,
+    value: { get: () => undefined },
+  });
+  const firstId = region('independent-lease-a');
+  const secondId = region('independent-lease-b');
+  const tagA = `ind-lease-a-${Date.now()}`;
+  const tagB = `ind-lease-b-${Date.now()}`;
+  const defA = Promise.withResolvers<void>();
+  const defB = Promise.withResolvers<void>();
+  addScripts({ [firstId]: [tagA], [secondId]: [tagB] }, {
+    [tagA]: () => defA.promise,
+    [tagB]: () => defB.promise,
+  });
+
+  let released = 0;
+  const webui = browser.__webui as Record<string, unknown>;
+  const prevState = webui.state;
+  const prevRb = webui._rb;
+  webui.state = { shared: true };
+  webui._rb = () => {
+    released++;
+    delete webui.state;
+  };
+  const makeHost = (name: string) => Object.assign(new EventTarget(), {
+    isConnected: true,
+    localName: name,
+    $toggleCond(): void {},
+  }) as unknown as import('./lazy-runtime.js').LazyHost;
+
+  try {
+    runtime.hydrated(makeHost('ind-a'), firstId);
+    assert.equal(webui._sl, 1);
+
+    // Second region starts 14s later -> gets its own full 15s deadline (t = 29s).
+    t.mock.timers.tick(14_000);
+    runtime.hydrated(makeHost('ind-b'), secondId);
+    assert.equal(webui._sl, 2);
+
+    // At t = 15s, first lease expires, but second lease still holds state!
+    t.mock.timers.tick(1_000);
+    assert.equal(webui._sl, 1);
+    assert.notEqual(webui.state, undefined);
+    assert.equal(released, 0);
+
+    // At t = 29s, second lease expires and releases state cleanly.
+    t.mock.timers.tick(14_000);
+    assert.equal(webui._sl, undefined);
+    assert.equal(webui.state, undefined);
+    assert.equal(released, 1);
+
+    defA.resolve();
+    defB.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  } finally {
+    t.mock.timers.reset();
+    webui.state = prevState;
+    webui._rb = prevRb;
+    delete webui._sl;
+    if (prevCE) Object.defineProperty(globalThis, 'customElements', prevCE);
+    else Reflect.deleteProperty(globalThis, 'customElements');
+  }
+});
+
 test('structured lazyerror and lazyload events report transient failure, recovery, and terminal status', async () => {
   const id = region('events-owner');
   const url = '_webui/packs/events-owner.json';

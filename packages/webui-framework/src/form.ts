@@ -201,7 +201,7 @@ export class WebUIFormElement extends WebUIElement {
     if (disabled) this.#flags |= FLAG_FORM_DISABLED;
     else this.#flags &= ~FLAG_FORM_DISABLED;
     this.#applyValidity();
-    if ((this.#flags & FLAG_FORM_HYDRATED) !== 0 && this.$canRunAuthoredEffects()) {
+    if ((this.#flags & FLAG_FORM_HYDRATED) !== 0 && this.$ce()) {
       this.#applyFormDisabled();
     }
   }
@@ -225,8 +225,8 @@ export class WebUIFormElement extends WebUIElement {
     super.$destroy();
   }
 
-  protected override $reconcileAuthoredState(): boolean {
-    if (!super.$reconcileAuthoredState()) return false;
+  protected override $ra(): boolean {
+    if (!super.$ra()) return false;
     this.#flags |= FLAG_FORM_HYDRATED;
     this.#applyFormDisabled();
     if (this.#currentValidationControl() && this.isConnected && !this.#invalidListener) {
@@ -395,7 +395,7 @@ export class WebUIFormElement extends WebUIElement {
   [SYNC_DISABLED](next: boolean): void {
     if (
       this.isConnected &&
-      !this.$canRunAuthoredEffects() &&
+      !this.$ce() &&
       this.matches(':defined') &&
       this.hasAttribute('disabled') !== next
     ) {
@@ -406,7 +406,7 @@ export class WebUIFormElement extends WebUIElement {
     if (this.isDisabled) {
       this.internals.setFormValue(null);
     }
-    if ((this.#flags & FLAG_FORM_HYDRATED) !== 0 && this.$canRunAuthoredEffects()) {
+    if ((this.#flags & FLAG_FORM_HYDRATED) !== 0 && this.$ce()) {
       this.#applyFormDisabled();
     }
   }

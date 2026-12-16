@@ -167,6 +167,31 @@ export function installInteractionHydration(
     }
   };
 
+  const bag = typeof window < 'u'
+    ? (window.__webui ??= {}) as { _sl?: number; _rb?: () => void; _ic?: number }
+    : undefined;
+  let leaseHeld = false;
+  let leaseTimer: ReturnType<typeof setTimeout> | undefined;
+  const releaseLease = (): void => {
+    if (!leaseHeld) return;
+    leaseHeld = false;
+    if (leaseTimer !== undefined) {
+      clearTimeout(leaseTimer);
+      leaseTimer = undefined;
+    }
+    if (bag && bag._sl && !--bag._sl) {
+      delete bag._sl;
+      bag._rb?.();
+    }
+  };
+  if (bag) {
+    leaseHeld = true;
+    bag._sl = (bag._sl ?? 0) + 1;
+    bag._ic = (bag._ic ?? 0) + 1;
+    leaseTimer = setTimeout(releaseLease, 15_000);
+    (leaseTimer as { unref?: () => void }).unref?.();
+  }
+
   const remove = (): void => {
     if (!listening) return;
     listening = false;
@@ -184,6 +209,8 @@ export function installInteractionHydration(
     root.removeEventListener('click', replay, true);
     installedBoundaries.delete(root);
     disposal.callback = undefined;
+    if (bag && bag._ic && !--bag._ic) delete bag._ic;
+    releaseLease();
   };
 
   const finishEdit = (item: PendingInteractionEdit, ok: boolean): void => {

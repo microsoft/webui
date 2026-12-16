@@ -78,7 +78,7 @@ export function resolveInlineStyle(catalog: DocumentCatalog, id: string, css: st
   const resource = catalog.resources.get(id);
   if (isPendingInline(resource)) {
     if (resource.p !== undefined && resource.p !== css) {
-      failStyle('Conflicting', 'resource', id);
+      failStyle(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Conflicting component style resource "${id}".` : undefined);
     }
     (resource as { css: string | null }).css = css;
     resource.p = undefined;
@@ -128,8 +128,8 @@ export function sameComponentStyleClosure(
     (current.length === next.length && current.every((id, index) => id === next[index]));
 }
 
-function failStyle(prefix: string, kind: string, id: string): never {
-  fail(`${prefix} component style ${kind} "${id}".`);
+function failStyle(message?: string): never {
+  fail(message ?? 'Invalid styles.');
 }
 
 const styleCatalogBridge: StyleCatalogBridge = [
@@ -150,21 +150,15 @@ declare const __WEBUI_DEV__: boolean;
 /** Validate and detach a componentStyles payload before any registry mutation. */
 export function prepareComponentStyles(value: unknown): ComponentStyles | undefined {
   if (value === undefined) return undefined;
-  if (!isObject(value) || value.version !== 1) fail('componentStyles must use version 1.');
+  if (!isObject(value) || value.version !== 1) {
+    failStyle(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'componentStyles must use version 1.' : undefined);
+  }
   const { strategy, resources: rawResources, closures: rawClosures } = value;
   if (strategy !== 'link' && strategy !== 'style' && strategy !== 'module') {
-    fail(
-      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-        ? 'componentStyles strategy must be "link", "style", or "module".'
-        : 'Invalid componentStyles strategy.',
-    );
+    failStyle(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'componentStyles strategy must be "link", "style", or "module".' : undefined);
   }
   if (!isObject(rawResources) || !isObject(rawClosures)) {
-    fail(
-      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-        ? 'componentStyles resources and closures must be objects.'
-        : 'Invalid componentStyles.',
-    );
+    failStyle(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'componentStyles resources and closures must be objects.' : undefined);
   }
 
   const resources: Record<string, ComponentStyleResource> = Object.create(null);
@@ -183,7 +177,7 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
               ? { kind: strategy, specifier, css }
               : undefined;
     }
-    if (!prepared) failStyle('Invalid', 'resource', id);
+    if (!prepared) failStyle(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid component style resource "${id}".` : undefined);
     const rawMembers = (resource as Record<string, unknown>).members;
     if (rawMembers !== undefined) {
       if (
@@ -192,7 +186,7 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
         !rawMembers.every(isNonEmptyString) ||
         new Set(rawMembers).size !== rawMembers.length
       ) {
-        failStyle('Invalid', 'resource members', id);
+        failStyle(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid component style resource members "${id}".` : undefined);
       }
       prepared.members = [...rawMembers] as string[];
     }
@@ -203,7 +197,7 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
   for (const root of Object.keys(rawClosures)) {
     const closure = rawClosures[root];
     if (!root || !Array.isArray(closure) || !closure.every(isNonEmptyString)) {
-      failStyle('Invalid', 'closure', root);
+      failStyle(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid component style closure "${root}".` : undefined);
     }
     closures[root] = [...closure] as string[];
   }
@@ -212,7 +206,8 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
 
 /** Validate a required componentStyles payload. */
 export function requireComponentStyles(value: unknown): ComponentStyles {
-  return prepareComponentStyles(value) ?? fail('componentStyles is required.');
+  return prepareComponentStyles(value)
+    ?? failStyle(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'componentStyles is required.' : undefined);
 }
 
 /** Check a prepared payload for conflicts without publishing any definitions. */
@@ -229,12 +224,14 @@ export function validateComponentStylesRegistration(
     if (isPendingInline(current) && next.kind === 'style' && next.css !== null) {
       inlineStyleHarvester?.(document, catalog, current);
     }
-    if (!sameComponentStyleResource(current, next)) failStyle('Conflicting', 'resource', id);
+    if (!sameComponentStyleResource(current, next)) {
+      failStyle(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Conflicting component style resource "${id}".` : undefined);
+    }
   }
   for (const id in styles.closures) {
     const current = catalog.closures.get(id);
     if (current && !sameComponentStyleClosure(current, styles.closures[id])) {
-      failStyle('Conflicting', 'closure', id);
+      failStyle(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Conflicting component style closure "${id}".` : undefined);
     }
   }
 }
