@@ -125,31 +125,27 @@ impl WebUIHandler {
         let mut template_payloads = context.plugin.as_ref().and_then(|plugin| {
             plugin.collect_template_payloads_slice(context.protocol, &new_template_tags)
         });
-        if let Some(raw_inv) = context.client_inventory {
-            let known_inv = crate::route_handler::resolve_client_inventory(
-                &context.protocol.build_id,
-                Some(raw_inv),
-            )?;
+        {
+            let component_index = context.component_index;
+            let progress = &mut *streaming_state(context)?.progress;
+            let known_inv = &progress.client_inventory_bits;
             if !known_inv.is_empty() {
                 if let Some(ref mut list) = template_payloads {
                     list.retain(|payload| {
-                        context
-                            .component_index
+                        component_index
                             .get(payload.tag_name)
-                            .is_none_or(|&idx| {
-                                !crate::route_handler::has_component(&known_inv, idx)
-                            })
+                            .is_none_or(|&idx| !crate::route_handler::has_component(known_inv, idx))
                     });
                 }
                 if first_checkpoint {
-                    let progress = &mut *streaming_state(context)?.progress;
+                    let known_clone = known_inv.clone();
                     crate::route_handler::merge_inventory_bytes(
                         &mut progress.inventory,
-                        &known_inv,
+                        &known_clone,
                     );
                     crate::route_handler::merge_inventory_bytes(
                         &mut progress.inventory_delta,
-                        &known_inv,
+                        &known_clone,
                     );
                     let byte_count = progress
                         .inventory_delta
@@ -162,16 +158,9 @@ impl WebUIHandler {
                     );
                 }
             }
-        }
-        if first_checkpoint {
-            if let Some(raw_style_inv) = context.client_style_inventory {
-                let known_style = crate::route_handler::resolve_client_inventory(
-                    &context.protocol.build_id,
-                    Some(raw_style_inv),
-                )?;
-                let st = streaming_state(context)?;
-                for (i, &b) in known_style.iter().enumerate() {
-                    if let Some(slot) = st.style_resource_inventory.get_mut(i) {
+            if first_checkpoint && !progress.client_style_inventory_bits.is_empty() {
+                for (i, &b) in progress.client_style_inventory_bits.iter().enumerate() {
+                    if let Some(slot) = progress.style_resource_inventory.get_mut(i) {
                         *slot |= b;
                     }
                 }
@@ -322,20 +311,6 @@ impl WebUIHandler {
         if context.protocol.build_id.is_empty() {
             streaming_state(context)?.style_inventory_hex.clear();
         } else {
-            let known_style = if first_checkpoint {
-                context
-                    .client_style_inventory
-                    .map(|raw| {
-                        crate::route_handler::resolve_client_inventory(
-                            &context.protocol.build_id,
-                            Some(raw),
-                        )
-                    })
-                    .transpose()?
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
             let style_resource_index = context.style_resource_index;
             let progress = &mut *streaming_state(context)?.progress;
             crate::route_handler::borrowed_style_inventory_into(
@@ -344,10 +319,10 @@ impl WebUIHandler {
                 &mut progress.style_inventory_bits,
                 &mut progress.style_inventory_hex,
             )?;
-            if !known_style.is_empty() {
+            if first_checkpoint && !progress.client_style_inventory_bits.is_empty() {
                 crate::route_handler::merge_inventory_bytes(
                     &mut progress.style_inventory_bits,
-                    &known_style,
+                    &progress.client_style_inventory_bits,
                 );
                 crate::route_handler::encode_inventory_into(
                     &progress.style_inventory_bits,

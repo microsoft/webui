@@ -595,7 +595,7 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
       if (idx === undefined || !_hasBit(ctx.rc, idx)) deferredMods.push([name, c.muri]);
     }
   }
-  const ksi = firstCheckpoint && ctx.sInvOpt ? _resolveClientInv(ctx.sInvOpt) : null;
+  const ksi = firstCheckpoint ? st.knownStyle : null;
   if (ksi && ksi.length > 0) _mergeInvBytes(st.sentStyles, ksi);
   const styleRoots = firstCheckpoint ? [ctx.entryId].concat(newTmplTags) : newTmplTags;
   const styles = _collectStyleDelta(styleRoots, st.sentStyles, st.inlineStyleSrcs, true);
@@ -615,7 +615,7 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
     if (si !== undefined) _setBit(st.sentStyles, si);
   }
   const styleInv = _styleInvHex(styles.resNames, ksi);
-  const knownInv = ctx.invOpt ? _resolveClientInv(ctx.invOpt) : null;
+  const knownInv = st.knownInv;
   if (firstCheckpoint && knownInv && knownInv.length > 0) {
     _mergeInvBytes(st.inventory, knownInv);
     _mergeInvBytes(invDelta, knownInv);
@@ -2150,8 +2150,8 @@ export function streamResponse(options) {{
   const bodyInject = (options && options.bodyInject) ? options.bodyInject : null;
   const invOpt = (options && options.inventory) ? options.inventory : null;
   const sInvOpt = (options && options.styleInventory) ? options.styleInventory : null;
-  if (invOpt) _resolveClientInv(invOpt);
-  if (sInvOpt) _resolveClientInv(sInvOpt);
+  const knownInv = invOpt ? _resolveClientInv(invOpt) : null;
+  const knownStyle = sInvOpt ? _resolveClientInv(sInvOpt) : null;
   let started = false, done = false, failed = false, awaitingAdvance = false, gen = null;
   const st = {{
     headMarker: false,
@@ -2183,6 +2183,8 @@ export function streamResponse(options) {{
     deferredCount: 0,
     bodyEnded: false,
     inventory: [],
+    knownInv,
+    knownStyle,
     sentTmpl: [],
     sentStyles: [],
     styleSrcScope: true,

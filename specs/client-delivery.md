@@ -86,7 +86,13 @@ is its document-owned declarative template, not a WebUI metadata registry entry.
 This local epoch is distinct from the compiler's deterministic artifact identity.
 Initial and partial payloads carry the identity, and clients validate response
 identity before resource mutation. An old bitset is never reinterpreted against
-a new artifact. Lazy-region packs carry no identity: their URLs are
+a new artifact. Full-page and progressive renders optionally accept
+build-qualified `<buildId>:<hex>` template and style inventories (degrading to
+cold emission when `<buildId>` mismatches or `<hex>` is malformed) alongside a
+content-addressed shared template module (`templates.<hash>.js`) that validates
+and publishes `buildId` before registering templates; both `#webui-data` and
+router bootstrap preserve pre-registered shared-module template identities.
+Lazy-region packs carry no identity: their URLs are
 content-addressed and referenced only by their own build's metadata.
 
 Template-resource and stylesheet-definition inventories are separate. Collection
@@ -227,11 +233,15 @@ compiled substitution point, not a request-time HTML parsing step.
 
 ### Packs
 
-A pack is `{ type: "webui-pack", version: 1, fragment, inventory,
+A pack is `{ type: "webui-pack", version: 1, fragment, shared?, inventory,
 styleInventory, required, bits, componentStyles?, templates? }`.
 `templates` is the region's resource closure minus the
-owner's eager closure; nested regions are separate packs. `required` lists
-everything the region needs, including owner-provided resources. `bits` maps
+owner's eager closure and any ordinary components extracted into content-addressed
+`_webui/packs/shared.<hash>.json` chunks listed in `shared`; nested regions are
+separate packs (and when projection adds `lm` module-chunk hints, packs are
+regenerated in dependency order so parent packs carry nested `lm` and updated
+`lp` hashes). `required` lists
+everything the region needs, including owner-provided and shared-chunk resources. `bits` maps
 each serialized template to its inventory bit. `componentStyles` is omitted
 when the region adds no style resources or closures. Packs follow the build's
 CSS strategy and DOM fallback like route partials: link builds name stylesheet
@@ -310,12 +320,15 @@ rewritten only when their content changes.
 CLI, `build_to_disk`, and watched rebuilds publish the module and declaration
 transactionally, including collision checks and rollback.
 
-One build registers its entire compiled region/tag graph at startup, even when
-page behavior modules are dynamically imported. The maps and callbacks have a
-real startup cost, but neither route code nor closed lazy code is evaluated by
-registration. Independently built MPA documents own independent graphs. Bare
-lazy installs no owner-wide intent listeners. Explicit intent remains owner-wide;
-idle applies to its declaration. Nested lazy boundaries keep independent packs.
+One build registers startup- and route-reachable region/tag mappings in
+`lazy.webui.js`, while nested regions owned by lazy-only components split into
+co-imported `lazy.<owner>.webui.js` sidecars (with `"lazy:<owner>"` hooks in
+`lazy.webui.js` so pre-declared or SSR-open owners still load their sidecar on
+demand and consume the hook once resolved). Neither route code nor closed lazy
+code is evaluated by registration. Independently built MPA documents own
+independent graphs. Bare lazy installs no owner-wide intent listeners. Explicit
+intent remains owner-wide; idle applies to its declaration. Nested lazy
+boundaries keep independent packs.
 
 The build reports every pack with its path, region, owner, trigger, raw size,
 content hash, script specifiers, and stylesheet paths, in the build results

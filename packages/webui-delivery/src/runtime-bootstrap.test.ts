@@ -32,11 +32,12 @@ function installDataElement(json: unknown): { textContent: string; removed: bool
 }
 
 test('loadRuntimeBootstrap merges pre-registered shared-module templates and preserves buildId', () => {
+  const preRegisteredHome = { v: 8 as const, h: '<main>Cached</main>' };
   window.__webui = {
     buildId: 'sha256:warm-build',
     templates: {
       'shell-header': { v: 8, h: '<header>Warm</header>' },
-      'route-home': { v: 8, h: '<main>Cached</main>' },
+      'route-home': preRegisteredHome,
     },
   };
   const el = installDataElement({
@@ -44,6 +45,7 @@ test('loadRuntimeBootstrap merges pre-registered shared-module templates and pre
     chain: [{ component: 'route-home', path: '/', params: {} }],
     inventory: '03',
     templates: {
+      'route-home': { v: 8, h: '<main>Duplicate</main>' },
       'uncached-leaf': { v: 8, h: '<span>Fresh</span>' },
     },
   });
@@ -51,6 +53,11 @@ test('loadRuntimeBootstrap merges pre-registered shared-module templates and pre
   loadRuntimeBootstrap();
 
   assert.equal(window.__webui?.buildId, 'sha256:warm-build');
+  assert.equal(
+    window.__webui?.templates?.['route-home'],
+    preRegisteredHome,
+    'pre-registered TemplateMeta identity must win over duplicate #webui-data entry',
+  );
   assert.deepEqual(Object.keys(window.__webui?.templates ?? {}).sort(), [
     'route-home',
     'shell-header',

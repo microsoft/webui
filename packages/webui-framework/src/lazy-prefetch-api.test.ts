@@ -461,6 +461,29 @@ test('retries failed shared chunks/preloads, honors CSP nonce & baseURI/no-cors,
   await assert.rejects(solePromise, /sole caller aborted/);
   assert.equal(soleSignalAborted, true, 'aborting the last caller must abort the underlying fetch');
 
+  // Immediate retry while the canceled fetch's rejection settles must start a fresh request cleanly.
+  let slowCleanupResolve: (() => void) | undefined;
+  let retryHits = 0;
+  handlers.set('https://cdn.example.test/packs-root/_webui/packs/sib-a.json', sig => {
+    if (++retryHits === 1) {
+      return new Promise<Response>((_res, rej) => {
+        sig?.addEventListener('abort', () => {
+          slowCleanupResolve = () => rej(new DOMException('Aborted', 'AbortError'));
+        }, { once: true });
+      });
+    }
+    return new Response('{}', { status: 200 });
+  });
+  const slowAbort = new AbortController();
+  const slowWait = prefetchLazy(sibA, { signal: slowAbort.signal });
+  await new Promise(res => setTimeout(res, 10));
+  slowAbort.abort(new Error('cancel slow'));
+  await assert.rejects(slowWait, /cancel slow/);
+  await prefetchLazy(sibA);
+  slowCleanupResolve?.();
+  await new Promise(res => setTimeout(res, 5));
+  assert.equal(retryHits, 2, 'retry started a fresh fetch without inheriting aborted entry');
+
   resetPrefetchLazyStateForTests();
   preloadElements.length = 0;
   handlers.delete('https://cdn.example.test/packs-root/_webui/packs/sib-a.json');

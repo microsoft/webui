@@ -84,7 +84,7 @@ function shareInFlight(
 ): Promise<void> {
   if (signal?.aborted) return Promise.reject(abortReason(signal));
   let entry = inFlightAssets.get(key);
-  if (!entry) {
+  if (!entry || entry.controller.signal.aborted) {
     const controller = new AbortController();
     const created: SharedInFlight = {
       controller,
@@ -92,7 +92,7 @@ function shareInFlight(
       settled: false,
       promise: Promise.resolve().then(() => start(controller.signal)).finally(() => {
         created.settled = true;
-        inFlightAssets.delete(key);
+        if (inFlightAssets.get(key) === created) inFlightAssets.delete(key);
       }),
     };
     created.promise.catch(() => {});
@@ -108,6 +108,7 @@ function shareInFlight(
       signal?.removeEventListener('abort', onAbort);
       active.refs--;
       if (aborted && active.refs === 0 && !active.settled) {
+        if (inFlightAssets.get(key) === active) inFlightAssets.delete(key);
         active.controller.abort(signal ? abortReason(signal) : undefined);
       }
     };

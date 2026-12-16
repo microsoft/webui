@@ -245,15 +245,16 @@ impl WebUIHandler {
         writer: &'a mut W,
     ) -> Result<StreamingResponse<'a, W>> {
         protocol.ensure_style_metadata()?;
-        let _ = crate::route_handler::resolve_client_inventory(
+        let client_inventory_bits = crate::route_handler::resolve_client_inventory(
             &protocol.protocol().build_id,
             options.inventory,
         )?;
-        let _ = crate::route_handler::resolve_client_inventory(
+        let client_style_inventory_bits = crate::route_handler::resolve_client_inventory(
             &protocol.protocol().build_id,
             options.style_inventory,
         )?;
-        let core = SessionCore::new(self, protocol, options.entry_id)?;
+        let mut core = SessionCore::new(self, protocol, options.entry_id)?;
+        core.set_client_inventories(client_inventory_bits, client_style_inventory_bits);
         Ok(StreamingResponse {
             handler: self,
             protocol,
@@ -500,6 +501,11 @@ pub(crate) struct SessionCall<'call, 'data> {
 }
 
 impl SessionCore {
+    pub(crate) fn set_client_inventories(&mut self, inv: Vec<u8>, style_inv: Vec<u8>) {
+        self.streaming.client_inventory_bits = inv;
+        self.streaming.client_style_inventory_bits = style_inv;
+    }
+
     pub(crate) fn new(handler: &WebUIHandler, protocol: &Protocol, entry_id: &str) -> Result<Self> {
         if !protocol.protocol().fragments.contains_key(entry_id) {
             return Err(HandlerError::MissingFragment(entry_id.to_string()));

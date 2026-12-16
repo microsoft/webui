@@ -20,7 +20,7 @@ export function loadRuntimeBootstrap(): void {
       throw new Error('[WebUI] Resources use different builds. Reload the document.');
     }
     if (runtime?.templates) {
-      parsed.templates = Object.assign({}, runtime.templates, parsed.templates);
+      parsed.templates = Object.assign(parsed.templates ?? {}, runtime.templates);
     }
     if (!parsed.buildId && runtime?.buildId) parsed.buildId = runtime.buildId;
     if (runtime?.componentAssetStyles) parsed.componentAssetStyles = runtime.componentAssetStyles;
