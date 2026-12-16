@@ -29,13 +29,14 @@ pub(crate) fn scan_local_defined_tags(
     app_dir: &Path,
     component_sources: &[String],
 ) -> Option<Vec<String>> {
-    let mut roots = vec![normalize_lexical(app_dir)];
+    let anchored_app = anchor_and_normalize(app_dir);
+    let mut roots = vec![anchored_app.clone()];
     for source in component_sources {
         let candidate = Path::new(source);
         let resolved = if candidate.is_absolute() {
-            candidate.to_path_buf()
+            normalize_lexical(candidate)
         } else if source.starts_with('.') || source.contains('/') || source.contains('\\') {
-            app_dir.join(candidate)
+            normalize_lexical(&anchored_app.join(candidate))
         } else {
             // Non-path component sources (e.g. npm/scoped packages) cannot be
             // scanned locally; fail closed unless a projection manifest pins
@@ -45,7 +46,7 @@ pub(crate) fn scan_local_defined_tags(
         if !resolved.is_dir() {
             return None;
         }
-        roots.push(normalize_lexical(&resolved));
+        roots.push(resolved);
     }
 
     let mut state = LocalTagScan {
@@ -136,26 +137,40 @@ impl LocalTagScan {
             return None;
         }
         let parent = normalized.parent()?;
-        for edge in self.scanner.scan(&normalized, &text) {
+        self.queue_relative_imports(parent, &normalized, &text)?;
+        Some(())
+    }
+
+    fn queue_relative_imports(
+        &mut self,
+        parent: &Path,
+        source_path: &Path,
+        text: &str,
+    ) -> Option<()> {
+        for edge in self.scanner.scan(source_path, text) {
             if !edge.specifier.starts_with("./") && !edge.specifier.starts_with("../") {
                 continue;
             }
-            let target = resolve_relative_script(parent, &edge.specifier);
-            let Some(resolved) = target else {
-                // Only fail closed when an unresolvable relative import leaves
-                // the scanned roots (`../`); in-root missing files are already
-                // walked if present or handled by the bundler.
-                if edge.specifier.starts_with("../") {
-                    let probe = normalize_lexical(&parent.join(&edge.specifier));
-                    if !self.is_inside_roots(&probe) {
-                        return None;
-                    }
-                }
-                continue;
-            };
-            if !self.is_inside_roots(&resolved) && !self.visited_scripts.contains(&resolved) {
-                self.pending_external_scripts.push(resolved);
+            self.queue_relative_specifier(parent, &edge.specifier)?;
+        }
+        Some(())
+    }
+
+    fn queue_relative_specifier(&mut self, parent: &Path, specifier: &str) -> Option<()> {
+        let target = resolve_relative_script(parent, specifier);
+        let Some(resolved) = target else {
+            let probe = normalize_lexical(&parent.join(specifier));
+            // Exclude existing non-code asset imports (e.g. `../package.json`, `../theme.css`).
+            if probe.is_file() && !is_script_path(&probe) && !is_html_path(&probe) {
+                return Some(());
             }
+            if specifier.starts_with("../") && !self.is_inside_roots(&probe) {
+                return None;
+            }
+            return Some(());
+        };
+        if !self.visited_scripts.contains(&resolved) {
+            self.pending_external_scripts.push(resolved);
         }
         Some(())
     }
@@ -166,6 +181,7 @@ impl LocalTagScan {
         if !contains_ascii_icase(&text, b"<script") {
             return Some(());
         }
+        let html_parent = normalize_lexical(path).parent()?.to_path_buf();
         let bytes = text.as_bytes();
         let mut cursor = 0usize;
         while let Some(rel) = find_ascii_icase(&text[cursor..], b"<script") {
@@ -188,15 +204,25 @@ impl LocalTagScan {
             };
             let body = &text[body_start..body_start + close_rel];
             cursor = body_start + close_rel + b"</script".len();
-            if !body.trim().is_empty()
-                && is_executable_script_attrs(open_attrs)
-                && !self.scanner.scan_defined_tags(
-                    Path::new("inline-script.js"),
-                    body,
-                    &mut self.tags,
-                )
-            {
-                return None;
+            let (is_exec, src_attr) = parse_script_open_attrs(open_attrs);
+            if !is_exec {
+                continue;
+            }
+            if let Some(src) = src_attr {
+                if src.starts_with("./") || src.starts_with("../") {
+                    self.queue_relative_specifier(&html_parent, src)?;
+                }
+                continue;
+            }
+            if !body.trim().is_empty() {
+                let inline_path = Path::new("inline-script.js");
+                if !self
+                    .scanner
+                    .scan_defined_tags(inline_path, body, &mut self.tags)
+                {
+                    return None;
+                }
+                self.queue_relative_imports(&html_parent, inline_path, body)?;
             }
         }
         Some(())
@@ -247,6 +273,16 @@ fn is_html_path(path: &Path) -> bool {
     )
 }
 
+fn anchor_and_normalize(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        normalize_lexical(path)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        normalize_lexical(&cwd.join(path))
+    } else {
+        normalize_lexical(path)
+    }
+}
+
 fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -259,6 +295,9 @@ fn normalize_lexical(path: &Path) -> PathBuf {
             }
             other => out.push(other.as_os_str()),
         }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
     }
     out
 }
@@ -312,29 +351,79 @@ fn find_ascii_icase(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
         .position(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
-fn is_executable_script_attrs(attrs: &str) -> bool {
-    let Some(rel) = find_ascii_icase(attrs, b"type") else {
-        return true;
-    };
-    let rest = attrs[rel + 4..].trim_start();
-    let Some(after_eq) = rest.strip_prefix('=') else {
-        return true;
-    };
-    let val_raw = after_eq.trim_start();
-    let val = if let Some(inner) = val_raw.strip_prefix('"') {
-        inner.split('"').next().unwrap_or("")
-    } else if let Some(inner) = val_raw.strip_prefix('\'') {
-        inner.split('\'').next().unwrap_or("")
-    } else {
-        val_raw.split_whitespace().next().unwrap_or("")
-    };
-    let mime = val.split(';').next().unwrap_or("").trim();
-    mime.is_empty()
-        || mime.eq_ignore_ascii_case("module")
-        || mime.eq_ignore_ascii_case("text/javascript")
-        || mime.eq_ignore_ascii_case("application/javascript")
-        || mime.eq_ignore_ascii_case("text/ecmascript")
-        || mime.eq_ignore_ascii_case("application/ecmascript")
+/// Parse `<script ...>` opening tag attributes with real HTML attribute
+/// boundaries (never mistaking `data-type` or quoted attribute values for
+/// `type` or `src`), returning `(is_executable_js, optional_src)`.
+fn parse_script_open_attrs(attrs: &str) -> (bool, Option<&str>) {
+    let bytes = attrs.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut is_exec = true;
+    let mut src: Option<&str> = None;
+
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let name_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+            i += 1;
+        }
+        let name = &attrs[name_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if i < len && bytes[i] == b'=' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < len && bytes[i] != q {
+                    i += 1;
+                }
+                let v = &attrs[val_start..i];
+                if i < len {
+                    i += 1;
+                }
+                Some(v)
+            } else {
+                let val_start = i;
+                while i < len && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                Some(&attrs[val_start..i])
+            }
+        } else {
+            None
+        };
+
+        if name.eq_ignore_ascii_case("type") {
+            if let Some(v) = value {
+                let mime = v.split(';').next().unwrap_or("").trim();
+                is_exec = mime.is_empty()
+                    || mime.eq_ignore_ascii_case("module")
+                    || mime.eq_ignore_ascii_case("text/javascript")
+                    || mime.eq_ignore_ascii_case("application/javascript")
+                    || mime.eq_ignore_ascii_case("text/ecmascript")
+                    || mime.eq_ignore_ascii_case("application/ecmascript");
+            }
+        } else if name.eq_ignore_ascii_case("src") {
+            if let Some(v) = value {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    src = Some(trimmed);
+                }
+            }
+        }
+    }
+    (is_exec, src)
 }
 
 #[cfg(test)]
@@ -350,29 +439,66 @@ mod tests {
     }
 
     #[test]
-    fn scans_inline_html_scripts_and_relative_imports_outside_app_dir() {
+    fn normalize_dot_does_not_return_empty_path() {
+        assert_eq!(normalize_lexical(Path::new(".")), PathBuf::from("."));
+    }
+
+    #[test]
+    fn scans_inline_html_scripts_data_type_src_hidden_imports_and_non_code_assets() {
         let root = TempDir::new().unwrap();
         let app_dir = root.path().join("src");
-        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(app_dir.join(".generated")).unwrap();
+        fs::write(root.path().join("package.json"), r#"{"name":"demo"}"#).unwrap();
         fs::write(
             root.path().join("shared.ts"),
             "export const ok = true;\nSharedLeaf.define('parent-shared');\n",
         )
         .unwrap();
         fs::write(
+            root.path().join("html-src.js"),
+            "HtmlSrcLeaf.define('html-src-leaf');\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("inline-dep.js"),
+            "InlineDepLeaf.define('inline-dep-leaf');\n",
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join(".generated/reg.js"),
+            "GenLeaf.define('hidden-gen-leaf');\n",
+        )
+        .unwrap();
+        fs::write(
             app_dir.join("entry.ts"),
-            "import { ok } from '../shared.js';\nconsole.log(ok);\n",
+            concat!(
+                "import { ok } from '../shared.js';\n",
+                "import pkg from '../package.json' with { type: 'json' };\n",
+                "import './.generated/reg.js';\n",
+                "console.log(ok, pkg);\n",
+            ),
         )
         .unwrap();
         fs::write(
             app_dir.join("index.html"),
             concat!(
                 "<script type=\"application/json\">{\"define\":\"not-js\"}</script>",
-                "<script>customElements.define('inline-chip', Chip);</script>",
+                "<script data-type=\"application/json\">customElements.define('inline-chip', Chip);</script>",
+                "<script src=\"../html-src.js\"></script>",
+                "<script type=\"module\">import '../inline-dep.js';</script>",
             ),
         )
         .unwrap();
         let tags = scan_local_defined_tags(&app_dir, &[]).unwrap();
-        assert_eq!(tags, ["inline-chip", "parent-shared"]);
+        assert_eq!(
+            tags,
+            [
+                "hidden-gen-leaf",
+                "html-src-leaf",
+                "inline-chip",
+                "inline-dep-leaf",
+                "parent-shared"
+            ]
+        );
     }
 }

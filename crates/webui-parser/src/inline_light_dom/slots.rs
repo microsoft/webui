@@ -288,7 +288,7 @@ pub(crate) fn distribute_call_site_children(
                     &mut default_styles,
                 );
                 default_buf.push_str(text);
-                if !text.trim().is_empty() {
+                if !text.is_empty() && !crate::is_formatting_whitespace(text) {
                     has_non_ws_default = true;
                 }
                 pos = t_end;

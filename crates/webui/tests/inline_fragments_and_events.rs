@@ -1863,4 +1863,100 @@ fn round4_regressions_mixed_braces_inline_style_missing_preds_events_and_split_d
         matches!(lc_err, webui::WebUIError::InvalidBuildOptions(_)),
         "{lc_err}"
     );
+
+    // 11. Slotted `{` + `{{value}}` + `}` must NOT merge into raw HTML `{{{content}}}`!
+    let slot_brace_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><body><sb-host></sb-host></body></html>",
+        ),
+        (
+            "sb-host.html",
+            r#"<sb-frag :value="{{content}}"><template slot="before">{</template><template slot="after">}</template></sb-frag>"#,
+        ),
+        (
+            "sb-frag.html",
+            r#"<template w-inline><p><slot name="before"></slot>{{value}}<slot name="after"></slot></p></template>"#,
+        ),
+    ]);
+    let sb_built = build(light_options(slot_brace_app.path())).unwrap();
+    let sb_html = render_rust_ssr(&sb_built.protocol_bytes, &json!({ "content": "<b>x</b>" }));
+    let sb_body = strip_webui_data(&sb_html);
+    assert!(
+        !sb_body.contains("<b>x</b>") && sb_body.contains("&#123;&lt;b&gt;x&lt;&#x2F;b&gt;}"),
+        "slotted literal braces must never turn {{value}} into raw HTML: {sb_body}"
+    );
+
+    // 12. Negated `?prop` carrying a fallible comparison predicate is rejected to preserve evaluated-boolean boundary!
+    let bool_pred_app = create_app(&[
+        ("index.html", "<bp-host></bp-host>"),
+        (
+            "bp-host.html",
+            r#"<bp-frag ?active="{{count == 1}}"></bp-frag>"#,
+        ),
+        (
+            "bp-frag.html",
+            r#"<template w-inline><if condition="!active">off</if></template>"#,
+        ),
+    ]);
+    assert_template_code(
+        build(light_options(bool_pred_app.path())),
+        webui_parser::codes::INVALID_INLINE_FRAGMENT,
+    );
+
+    // 13. Invalid static numeric operand (`limit="abc"`) in `limit > 5 || enabled` aborts compound condition (does not render `enabled`!)
+    let bad_num_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><body><bn-host></bn-host></body></html>",
+        ),
+        (
+            "bn-host.html",
+            r#"<bn-frag limit="abc" :enabled="{{enabled}}"></bn-frag>"#,
+        ),
+        (
+            "bn-frag.html",
+            r#"<template w-inline><if condition="limit > 5 || enabled"><b>WRONG</b></if></template>"#,
+        ),
+    ]);
+    let bn_built = build(light_options(bad_num_app.path())).unwrap();
+    let bn_html = render_rust_ssr(&bn_built.protocol_bytes, &json!({ "enabled": true }));
+    assert!(!strip_webui_data(&bn_html).contains("WRONG"), "{bn_html}");
+
+    // 14. Invalid fragment `@event` argument expressions (`count + 1`, `other()`) fail with `invalid-event-handler` (never silently become `null`)!
+    let bad_ev_arg_app = create_app(&[
+        ("index.html", "<bea-host></bea-host>"),
+        ("bea-host/bea-host.html", "<bea-frag></bea-frag>"),
+        (
+            "bea-host/bea-host.ts",
+            "export class BeaHost extends WebUIElement { choose(_v: unknown) {} }\nBeaHost.define('bea-host');\n",
+        ),
+        (
+            "bea-frag/bea-frag.html",
+            r#"<template w-inline><button @click="{choose(count + 1)}">Bad</button></template>"#,
+        ),
+    ]);
+    assert_template_code(
+        build(light_options(bad_ev_arg_app.path())),
+        webui_parser::codes::INVALID_EVENT_HANDLER,
+    );
+
+    // 15. Inline space inside `<sp-frag> </sp-frag>` supplies default slot content instead of falling back!
+    let ws_slot_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><body><ws-host></ws-host></body></html>",
+        ),
+        ("ws-host.html", "<sp-frag> </sp-frag>"),
+        (
+            "sp-frag.html",
+            "<template w-inline><span><slot>FALLBACK</slot></span></template>",
+        ),
+    ]);
+    let ws_built = build(light_options(ws_slot_app.path())).unwrap();
+    let ws_html = render_rust_ssr(&ws_built.protocol_bytes, &json!({}));
+    assert!(
+        !strip_webui_data(&ws_html).contains("FALLBACK"),
+        "{ws_html}"
+    );
 }

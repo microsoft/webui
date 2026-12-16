@@ -395,7 +395,9 @@ impl PreparedBuild {
             self.chunk_groups = chunk_groups;
             self.runtime_features = self.raw.runtime_features;
         } else {
-            self.raw.preloaded_projection = Some(loaded);
+            let mut fresh = loaded;
+            fresh.mark_freshly_validated();
+            self.raw.preloaded_projection = Some(fresh);
         }
         Ok(())
     }

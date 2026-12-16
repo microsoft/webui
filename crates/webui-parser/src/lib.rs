@@ -630,7 +630,7 @@ fn strip_condition_braces(value: &str) -> &str {
 /// SSR drops these formatting runs, while inline spaces and tabs remain
 /// content. Compiled block and component edges use the same rule, so
 /// client-created blocks keep exactly the edge text that SSR renders.
-fn is_formatting_whitespace(content: &str) -> bool {
+pub(crate) fn is_formatting_whitespace(content: &str) -> bool {
     let mut line_break = false;
     for ch in content.chars() {
         if !ch.is_whitespace() {

@@ -1087,7 +1087,7 @@ pub(super) enum RewrittenCond {
     Expr(ConditionExpr),
 }
 
-fn expr_cannot_fail(root: &ConditionExpr) -> bool {
+pub(super) fn expr_cannot_fail(root: &ConditionExpr) -> bool {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node.expr.as_ref() {

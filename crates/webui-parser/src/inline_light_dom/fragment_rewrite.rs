@@ -17,7 +17,7 @@ use crate::{ConditionParser, HtmlParser, ParserError, Result};
 
 use super::rewrite::{
     attr_quote, collect_condition_roots, collect_free_roots, collect_handlebars_roots,
-    fold_compound, format_condition_string_literal, is_opaque_raw_text_tag,
+    expr_cannot_fail, fold_compound, format_condition_string_literal, is_opaque_raw_text_tag,
     is_text_interpolated_raw_tag, is_valid_condition_path, is_valid_for_collection,
     is_valid_state_path, push_attr_escaped, push_handlebars, push_text_escaped, record_path_root,
     serialize_and_verify_condition, split_for_each, split_root, strip_condition_braces,
@@ -500,7 +500,15 @@ impl<'a> FragCtx<'a> {
                     "slotted caller expression collides with an inner `<for>` loop variable".into(),
                 ));
             }
-            self.check_budget(0, caller_html.len())?;
+            // Prevent a literal `{` preceding a slot from merging with a
+            // leading `{` inside the slotted content into `{{` or `{{{`.
+            if self.output.ends_with('{') && caller_html.starts_with('{') {
+                self.check_budget(0, caller_html.len() + 5)?;
+                self.output.pop();
+                self.output.push_str("&#123;");
+            } else {
+                self.check_budget(0, caller_html.len())?;
+            }
             let slot_base = self.output.len();
             for (rel, tag) in slot_styles {
                 self.style_sites.push((slot_base + *rel, tag.clone()));
@@ -1060,7 +1068,13 @@ impl<'a> FragCtx<'a> {
     ) -> Result<()> {
         let (root, rest) = split_root(expr);
         if self.is_local_loop_var(root) {
-            self.check_budget(out.len(), expr.len() + 6)?;
+            if !raw && out.ends_with('{') {
+                self.check_budget(out.len(), expr.len() + 11)?;
+                out.pop();
+                out.push_str("&#123;");
+            } else {
+                self.check_budget(out.len(), expr.len() + 6)?;
+            }
             push_handlebars(out, expr, raw);
             return Ok(());
         }
@@ -1078,7 +1092,13 @@ impl<'a> FragCtx<'a> {
                         format!("cannot traverse `{expr}` through bound path `{target}`"),
                     )
                 })?;
-                self.check_budget(out.len(), rewritten.len() + 6)?;
+                if !raw && out.ends_with('{') {
+                    self.check_budget(out.len(), rewritten.len() + 11)?;
+                    out.pop();
+                    out.push_str("&#123;");
+                } else {
+                    self.check_budget(out.len(), rewritten.len() + 6)?;
+                }
                 push_handlebars(out, &rewritten, raw);
                 Ok(())
             }
@@ -1166,6 +1186,7 @@ impl<'a> FragCtx<'a> {
             Not,
             Compound(LogicalOperator),
         }
+        let root_is_sole_id = matches!(root_expr.expr.as_ref(), Some(Expr::Identifier(_)));
         let mut stack = vec![CondOp::Visit(root_expr)];
         let mut values: Vec<FragCond> = Vec::new();
 
@@ -1173,7 +1194,9 @@ impl<'a> FragCtx<'a> {
             match op {
                 CondOp::Visit(node) => match node.expr.as_ref() {
                     Some(Expr::Identifier(id)) => {
-                        values.push(FragCond::from_rewritten(self.rewrite_cond_id(&id.value)?));
+                        values.push(FragCond::from_rewritten(
+                            self.rewrite_cond_id(&id.value, root_is_sole_id)?,
+                        ));
                     }
                     Some(Expr::Predicate(pred)) => {
                         let cmp = ComparisonOperator::try_from(pred.operator).map_err(|_| {
@@ -1243,7 +1266,7 @@ impl<'a> FragCtx<'a> {
         Ok(result)
     }
 
-    fn rewrite_cond_id(&self, path: &str) -> Result<RewrittenCond> {
+    fn rewrite_cond_id(&self, path: &str, is_sole_root: bool) -> Result<RewrittenCond> {
         if path == "true" {
             return Ok(RewrittenCond::Const(true));
         }
@@ -1302,6 +1325,15 @@ impl<'a> FragCtx<'a> {
                     return Ok(RewrittenCond::Const(false));
                 }
                 self.check_cond_no_capture(cond)?;
+                if !is_sole_root && !expr_cannot_fail(cond) {
+                    return Err(fragment_call_error(
+                        self.input.caller_tag,
+                        self.input.callee_tag,
+                        format!(
+                            "boolean prop `{root}` carries a fallible comparison predicate and cannot be negated or compounded inside `<template w-inline>` without altering missing-value semantics"
+                        ),
+                    ));
+                }
                 Ok(RewrittenCond::Expr(cond.clone()))
             }
             PropBinding::AmbiguousHostAttr => Ok(RewrittenCond::Const(false)),
@@ -1369,28 +1401,35 @@ impl<'a> FragCtx<'a> {
         right: &str,
     ) -> Result<FragCond> {
         match PredicateOperand::classify(right) {
-            PredicateOperand::String(r_str) => {
-                Ok(FragCond::Const(compare_static_strings(lit, op, r_str)))
-            }
-            PredicateOperand::Integer(n) => Ok(FragCond::Const(match op {
-                ComparisonOperator::Equal => false,
-                ComparisonOperator::NotEqual => true,
-                _ => lit
-                    .parse::<f64>()
-                    .is_ok_and(|a| eval_ordered_f64(a, op, n as f64)),
-            })),
-            PredicateOperand::Float(n) => Ok(FragCond::Const(match op {
-                ComparisonOperator::Equal => false,
-                ComparisonOperator::NotEqual => true,
-                _ => n.is_finite() && lit.parse::<f64>().is_ok_and(|a| eval_ordered_f64(a, op, n)),
-            })),
-            PredicateOperand::Bool(b) => Ok(FragCond::Const(match op {
-                ComparisonOperator::Equal => false,
-                ComparisonOperator::NotEqual => true,
-                _ => lit
-                    .parse::<f64>()
-                    .is_ok_and(|a| eval_ordered_f64(a, op, if b { 1.0 } else { 0.0 })),
-            })),
+            PredicateOperand::String(r_str) => Ok(compare_static_strings_cond(lit, op, r_str)),
+            PredicateOperand::Integer(n) => Ok(match op {
+                ComparisonOperator::Equal => FragCond::Const(false),
+                ComparisonOperator::NotEqual => FragCond::Const(true),
+                _ => match lit.parse::<f64>() {
+                    Ok(a) if a.is_finite() => FragCond::Const(eval_ordered_f64(a, op, n as f64)),
+                    _ => FragCond::MissingFail,
+                },
+            }),
+            PredicateOperand::Float(n) => Ok(match op {
+                ComparisonOperator::Equal => FragCond::Const(false),
+                ComparisonOperator::NotEqual => FragCond::Const(true),
+                _ => match lit.parse::<f64>() {
+                    Ok(a) if a.is_finite() && n.is_finite() => {
+                        FragCond::Const(eval_ordered_f64(a, op, n))
+                    }
+                    _ => FragCond::MissingFail,
+                },
+            }),
+            PredicateOperand::Bool(b) => Ok(match op {
+                ComparisonOperator::Equal => FragCond::Const(false),
+                ComparisonOperator::NotEqual => FragCond::Const(true),
+                _ => match lit.parse::<f64>() {
+                    Ok(a) if a.is_finite() => {
+                        FragCond::Const(eval_ordered_f64(a, op, if b { 1.0 } else { 0.0 }))
+                    }
+                    _ => FragCond::MissingFail,
+                },
+            }),
             PredicateOperand::Path(rpath) => {
                 let (r_root, r_rest) = split_root(rpath);
                 if !self.is_local_loop_var(r_root) {
@@ -1400,7 +1439,7 @@ impl<'a> FragCtx<'a> {
                             if r_rest.is_some() {
                                 return Ok(FragCond::MissingFail);
                             }
-                            return Ok(FragCond::Const(compare_static_strings(lit, op, r_lit)));
+                            return Ok(compare_static_strings_cond(lit, op, r_lit));
                         }
                         _ => {}
                     }
@@ -1435,7 +1474,7 @@ impl<'a> FragCtx<'a> {
                                 new_r, flipped, canonical,
                             )))
                         }
-                        _ => Ok(FragCond::Const(false)),
+                        _ => Ok(FragCond::MissingFail),
                     },
                 }
             }
@@ -1526,6 +1565,13 @@ impl<'a> FragCtx<'a> {
                 || matches!(arg, "true" | "false" | "null")
                 || is_quoted_or_numeric_event_arg(arg)
             {
+                push_attr_escaped(&mut out, arg, attr_q);
+                continue;
+            }
+            if !is_valid_state_path(arg) {
+                // Preserve malformed/non-path event expressions verbatim so
+                // the downstream event parser reports `invalid-event-handler`
+                // instead of silently turning `count + 1` or `other()` into `null`.
                 push_attr_escaped(&mut out, arg, attr_q);
                 continue;
             }
@@ -1843,13 +1889,15 @@ fn fold_frag_compound(left: FragCond, op: LogicalOperator, right: FragCond) -> O
     }
 }
 
-fn compare_static_strings(left: &str, op: ComparisonOperator, right: &str) -> bool {
+fn compare_static_strings_cond(left: &str, op: ComparisonOperator, right: &str) -> FragCond {
     match op {
-        ComparisonOperator::Equal => left == right,
-        ComparisonOperator::NotEqual => left != right,
+        ComparisonOperator::Equal => FragCond::Const(left == right),
+        ComparisonOperator::NotEqual => FragCond::Const(left != right),
         _ => match (left.parse::<f64>(), right.parse::<f64>()) {
-            (Ok(a), Ok(b)) => eval_ordered_f64(a, op, b),
-            _ => false,
+            (Ok(a), Ok(b)) if a.is_finite() && b.is_finite() => {
+                FragCond::Const(eval_ordered_f64(a, op, b))
+            }
+            _ => FragCond::MissingFail,
         },
     }
 }

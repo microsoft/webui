@@ -3818,9 +3818,7 @@ fn parse_light_root_template_wrapper(html: &str) -> Option<Range<usize>> {
         {
             return None;
         }
-        let is_root_directive = attr.name.starts_with('@')
-            || matches!(attr.name, "w-render" | "w-hydrate" | "w-reserve-block-size");
-        if !is_root_directive {
+        if !crate::is_component_root_directive_attr(attr.name) {
             return None;
         }
     }

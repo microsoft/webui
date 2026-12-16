@@ -892,7 +892,6 @@ fn analyze_attr_target(tag: &str, body_html: &str) -> Result<(FragmentAttrTarget
 fn topological_fragment_order(
     raw_bodies: &BTreeMap<String, (String, bool, InlineFragmentMode)>,
 ) -> Result<Vec<String>> {
-    let mut deps_of: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut in_degree: BTreeMap<&str, usize> = BTreeMap::new();
 
@@ -926,7 +925,6 @@ fn topological_fragment_order(
         for &dep in &deps {
             reverse.entry(dep).or_default().push(tag.as_str());
         }
-        deps_of.insert(tag.as_str(), deps);
     }
 
     let mut ready: BTreeSet<&str> = in_degree
