@@ -138,7 +138,7 @@ export function warnUnscriptedComponents(
 ): void {
   if (warnedUnscripted) return;
   let missing = '';
-  for (const tag of Object.keys(templates)) {
+  for (const tag in templates) {
     // Region bodies and shared blocks are hostless, and scriptless components
     // get compiler-owned hosts.
     if (templates[tag].f || templates[tag].th || customElements.get(tag) || declared(tag)) continue;

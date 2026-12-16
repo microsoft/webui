@@ -120,7 +120,10 @@ that checkpoint must still be accounted for.
 Each observation captures its root's visible ShadowRoot (or the root itself)
 as a positive containment hint. The hint never proves exclusion: live shadow
 host and assigned-slot traversal still determines ownership after movement,
-redistribution, or a late `attachShadow`. No child ancestry is cached.
+redistribution, or a late `attachShadow`. Child ancestry is never cached across
+turns; only a short-lived turn-scoped discovery index may exist while multiple
+boundaries open simultaneously, invalidated on topology mutations and bypassed
+for slotted targets and newly attached shadow roots.
 
 After enrollment closes, propagate membership only through synchronous work
 executing in captured renders and explicitly carried mount continuations.
@@ -130,13 +133,15 @@ are not automatically included. The boundary covers own DOM/refs and
 synchronous lifecycle work, not foreign component schedulers or paint.
 
 The scheduler's actual ready queue discovers work queued before a request;
-do not mirror updates in a second pending index. Cleared queue slots release
+do not mirror updates in a persistent second pending index. Cleared queue slots release
 completed targets. Explicit resource-gated mount work remains separate from
 the ready queue and does not block its drain. Neither path allocates per-job
 wrapper objects or eager promises. Blocked targets use weak
 references and retain no copied state or strong subtree ownership. Open
 boundaries are indexed by their root element (`completionsByRoot`), and
-opening enrollment and initial discovery share a turn-scoped ancestor index so
+opening enrollment and initial discovery share a turn-scoped ancestor index
+(discarded once enrollment closes or on topology changes, with slotted work
+and late `attachShadow()` roots checked live) so
 enrollment and discovery scale as `O(depth)` per pending target rather than
 `O(W * depth)` across open sibling waits. Waiter membership exists only for
 requested boundaries: jobs share a single observer set unless requests overlap;

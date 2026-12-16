@@ -58,7 +58,8 @@ export let observingRender = false;
 let gated: Map<WorkElement, number> | undefined;
 let blocked: BlockedRefs | undefined;
 let pendingTasks: Map<Element, Set<RenderTask>> | undefined;
-let snapshot: Map<Node, Set<Work>> | 0 | undefined;
+let snapshot: Map<object, Set<Work>> | undefined;
+let active: Set<Completion> | undefined;
 type RenderObserverState = ReturnType<typeof createRenderObserver>;
 let renderState: RenderObserverState | undefined;
 export { renderState as renderWork };
@@ -105,17 +106,19 @@ function scheduleRetire(): void {
   });
 }
 
+function shadowHost(node: Node): Element | null {
+  const tree = node.getRootNode();
+  return tree.nodeType === 11 ? (tree as ShadowRoot).host ?? null : null;
+}
+
 export function inScope(
   element: Element, root: Node, renderRoot = (root as Element).shadowRoot ?? root,
 ): boolean {
   // Native containment proves inclusion, not exclusion through assigned slots.
-  let node: Node | null = element;
-  while (node) {
+  for (let node: Node | null = element; node; node = shadowHost(node)) {
     if (node === root || renderRoot.contains(node)) return true;
-    const tree = node.getRootNode();
-    node = tree.nodeType === 11 ? (tree as ShadowRoot).host ?? null : null;
   }
-  for (node = element; node; node = nextScopeNode(node)) {
+  for (let node: Node | null = element; node; node = nextScopeNode(node)) {
     if (node === root) return true;
   }
   return false;
@@ -156,25 +159,23 @@ export function startRenderTask(element: Element): RenderTask {
 }
 
 export function enterRenderTask(task: RenderTask): Set<Completion> | undefined {
-  const state = renderState;
-  const previous = state?.a;
-  if (!state || !observingRender || !pendingTasks?.get(task.element)?.has(task)) return previous;
-  state.p(task.element, task);
-  state.a = state.o.get(task);
+  const previous = active;
+  if (!renderState || !observingRender || !pendingTasks?.get(task.element)?.has(task)) return previous;
+  renderState.p(task.element, task);
+  active = renderState.o.get(task);
   return previous;
 }
 
 export function leaveRenderTask(previous: Set<Completion> | undefined): void {
-  if (renderState) renderState.a = previous;
+  active = previous;
 }
 
 export function associateRenderTask(task: RenderTask, element: WorkElement): boolean {
-  const state = renderState;
-  const observers = observingRender ? state?.o.get(task) : undefined;
-  if (!state || !observers) return false;
+  const observers = observingRender ? renderState?.o.get(task) : undefined;
+  if (!observers) return false;
   let associated = false;
   for (const completion of observers) {
-    state.i(element, completion);
+    renderState!.i(element, completion);
     associated ||= completion.j.has(element);
   }
   return associated;
@@ -186,7 +187,7 @@ function endRenderTask(
   error?: { readonly value: unknown },
 ): void {
   deleteByKey(pendingTasks, task.element, task);
-  if (snapshot) snapshot = undefined;
+  snapshot = undefined;
   const state = renderState;
   const observers = state?.o.get(task);
   if (!state || !observers) return;
@@ -194,7 +195,7 @@ function endRenderTask(
   for (const completion of observers) {
     completion.j.delete(task);
     completion.t--;
-    if (cancel && !state.a?.has(completion)) state.r(completion, null);
+    if (cancel && !active?.has(completion)) state.r(completion, null);
     else if (error) state.r(completion, error);
     else state.s(completion);
   }
@@ -220,7 +221,7 @@ function queueUnobservedWork(element: WorkElement, kind?: number): void {
 }
 
 export function hasRenderWork(element: WorkElement, kind: number): boolean {
-  return !!gated?.size && ((gated.get(element) ?? 0) & kind) !== 0;
+  return !!((gated?.get(element) ?? 0) & kind);
 }
 
 export function finishRenderWork(element: WorkElement, kind: number): void {
@@ -230,7 +231,7 @@ export function finishRenderWork(element: WorkElement, kind: number): void {
     if (remaining) gated.set(element, remaining);
     else {
       gated.delete(element);
-      if (snapshot) snapshot = undefined;
+      snapshot = undefined;
     }
   }
   renderState?.f(element);
@@ -327,7 +328,6 @@ export function installRenderCompletionRuntime(): void {
 }
 
 function createRenderObserver() {
-  let active: Set<Completion> | undefined;
   let openingCount = 0;
   const completionsByRoot = new Map<Element, Set<Completion>>();
   let pendingCallbacks: Set<Completion> | undefined;
@@ -343,14 +343,15 @@ function createRenderObserver() {
     snapWork?: Work,
   ): void {
     const open = visit && openingCount;
-    if (!open && !snapWork) return;
+    let snap = snapWork ? snapshot : undefined;
+    if (!open && !snap) return;
     for (let cur: Node | null = element; cur; cur = nextScopeNode(cur)) {
-      if (snapWork && snapshot) {
+      if (snap) {
         if ((cur as Element).assignedSlot || (cur.parentNode as Element | null)?.shadowRoot) {
-          snapshot = 0;
-        } else {
-          addByKey(snapshot, cur, snapWork);
-        }
+          addByKey(snap, snap, snapWork!);
+          snap = undefined;
+          if (!open) break;
+        } else addByKey(snap, cur, snapWork!);
       }
       if (open) {
         const matches = completionsByRoot.get(cur as Element);
@@ -378,7 +379,7 @@ function createRenderObserver() {
     completion.c = undefined;
     if (!pendingCallbacks?.delete(completion)) return;
     try {
-      completion.y(run && callback && completion.r.isConnected ? callback() : undefined);
+      completion.y(run && completion.r.isConnected ? callback!() : undefined);
     } catch (error) {
       completion.n(error);
     } finally {
@@ -392,10 +393,14 @@ function createRenderObserver() {
     else waiters?.delete(completion);
   }
 
+  function closeOpening(completion: Completion, next: 0 | 1): void {
+    if (completion.s === 2 && !--openingCount) snapshot = undefined;
+    completion.s = next;
+  }
+
   function release(completion: Completion, error?: { readonly value: unknown } | null): void {
     if (!completion.s) return;
-    if (completion.s === 2 && !--openingCount) snapshot = undefined;
-    completion.s = 0;
+    closeOpening(completion, 0);
     deleteByKey(completionsByRoot, completion.r, completion);
     if (!completionsByRoot.size) {
       observingRender = false;
@@ -429,13 +434,13 @@ function createRenderObserver() {
   }
 
   function rejectBlocked(completion: Completion): boolean {
-    if (!completion.b) return false;
-    for (const reference of completion.b) {
-      const element = reference.deref();
-      const state = element && blocked?.[1].get(element);
-      if (element && state === reference && within(element, completion)) {
-        release(completion, { value: invalidState(element, state.r) });
-        return true;
+    if (completion.b) {
+      for (const reference of completion.b) {
+        const element = reference.deref();
+        if (element && blocked?.[1].get(element) === reference && within(element, completion)) {
+          release(completion, { value: invalidState(element, reference.r) });
+          return true;
+        }
       }
     }
     return false;
@@ -471,13 +476,10 @@ function createRenderObserver() {
   }
 
   function enroll(element: WorkElement, work?: Work, queued = false): void {
-    const current = active;
-    if (current) {
-      for (const completion of current) include(element, completion, work);
-    }
+    if (active) for (const completion of active) include(element, completion, work);
     forOpeningAt(
       element,
-      completion => { if (!current?.has(completion)) includeInScope(element, completion, work); },
+      completion => { includeInScope(element, completion, work); },
       queued && snapshot ? (work ?? element) : undefined,
     );
   }
@@ -492,7 +494,7 @@ function createRenderObserver() {
   }
 
   function detach(element: WorkElement): void {
-    if (snapshot) snapshot = undefined;
+    snapshot = undefined;
     if (!observingRender) return;
     const work = observersByWork.get(element);
     const expected = expectedRemovals?.get(element);
@@ -515,13 +517,6 @@ function createRenderObserver() {
     }
   }
 
-  function failObserved(element: Element, error: unknown): void {
-    const work = observersByWork.get(element);
-    if (work) {
-      for (const completion of work) release(completion, { value: error });
-    }
-  }
-
   function enterRenderWork(
     element: WorkElement,
     queued = false,
@@ -536,14 +531,10 @@ function createRenderObserver() {
       active = observersByWork.get(element);
       return previous;
     } catch (error) {
-      unwindRenderWork(element);
-      failObserved(element, error);
+      executing.pop();
+      failRenderWork(element, error, true);
       throw error;
     }
-  }
-
-  function unwindRenderWork(element: WorkElement): boolean {
-    return executing.pop() === element && !executing.includes(element);
   }
 
   function leaveRenderWork(
@@ -551,14 +542,21 @@ function createRenderObserver() {
     previous: Set<Completion> | undefined,
   ): void {
     active = previous;
-    if (unwindRenderWork(element) && !element[RENDER_PENDING] && !gated?.has(element)) {
+    if (
+      executing.pop() === element &&
+      !executing.includes(element) &&
+      !element[RENDER_PENDING] &&
+      !gated?.has(element)
+    ) {
       detach(element);
     }
   }
 
-  function failRenderWork(element: Element, error: unknown): void {
-    failObserved(element, error);
-    forOpeningAt(element, completion => { release(completion, { value: error }); });
+  function failRenderWork(element: Element, error: unknown, observedOnly?: boolean): void {
+    const box = { value: error };
+    const work = observersByWork.get(element);
+    if (work) for (const completion of work) release(completion, box);
+    if (!observedOnly) forOpeningAt(element, completion => { release(completion, box); });
   }
 
   function disconnectRenderWork(element: Element): void {
@@ -633,14 +631,28 @@ function createRenderObserver() {
   ): readonly Node[] | undefined {
     const previous = removing;
     if (observingRender) {
-      removing = end ? [] : [node];
+      const nodes = end ? [] : [node];
       if (end) {
         for (let current = node.nextSibling; current && current !== end; current = current.nextSibling) {
-          (removing as Node[]).push(current);
+          nodes.push(current);
         }
       }
+      removing = nodes;
     }
     return previous;
+  }
+
+  function scanSnapshot(completion: Completion, key: object, direct?: boolean): void {
+    const items = snapshot!.get(key);
+    if (items) {
+      for (const work of items) {
+        (direct ? includeInScope : include)(
+          (work as WorkElement).nodeType ? work as WorkElement : (work as RenderTask).element,
+          completion,
+          work,
+        );
+      }
+    }
   }
 
   function whenRendered(element: Element, callback?: () => unknown): Promise<unknown> {
@@ -665,25 +677,19 @@ function createRenderObserver() {
     try {
       // Only a positive containment shortcut; live ancestry remains authoritative.
       completion.q = element.shadowRoot ?? element;
-      if (openingCount > 1 && snapshot === undefined) {
-        snapshot = new Map();
-        forEachPending((el, work) => { forOpeningAt(el, undefined, work ?? el); });
-      }
-      if (!snapshot) {
-        forEachPending((el, work) => { include(el, completion, work); });
-      } else {
-        const items = snapshot.get(element);
-        if (items) {
-          for (const work of items) {
-            includeInScope(
-              (work as WorkElement)[RENDER_PENDING] || gated?.has(work as WorkElement)
-                ? work as WorkElement
-                : (work as RenderTask).element,
-              completion,
-              work,
-            );
-          }
+      if (openingCount > 1) {
+        if (!snapshot) {
+          snapshot = new Map();
+          forEachPending((el, work) => { forOpeningAt(el, undefined, work ?? el); });
         }
+        scanSnapshot(completion, element, true);
+        // Catch light children newly slotted by a late attachShadow() after snapshot build.
+        for (let node: Node | null = element, host: Element | null; (host = shadowHost(node)); node = host) {
+          if (!snapshot.has(node.getRootNode())) scanSnapshot(completion, host);
+        }
+        scanSnapshot(completion, snapshot);
+      } else {
+        forEachPending((el, work) => { include(el, completion, work); });
       }
       if (blocked) {
         for (const reference of blocked[0]) {
@@ -693,10 +699,7 @@ function createRenderObserver() {
         }
       }
       queueMicrotask(() => {
-        if (completion.s === 2) {
-          completion.s = 1;
-          if (!--openingCount) snapshot = undefined;
-        }
+        if (completion.s === 2) closeOpening(completion, 1);
         if (completion.t || !rejectBlocked(completion)) settle(completion);
       });
     } catch (error) {
@@ -732,12 +735,15 @@ function createRenderObserver() {
     },
   ] as const;
 
+  // Compact observer keys shared with module-level task/work helpers and RenderObserverLike:
+  // b=observeBlocked, c=disconnect, d=destroy, e=enroll, f=finishSchedulerWork,
+  // g=hasPendingCallbacks, i=include, l=leave, m=expectRemoval, n=enter, o=observersByWork,
+  // p=pruneObservers, q=queueSchedulerWork, r=release, s=settle, u=restoreRemoval,
+  // w=whenRendered, x=fail.
   const renderObserver = {
     q: schedulerHooks[0],
     f: schedulerHooks[2],
     e: enroll, i: include, r: release, s: settle, p: pruneObservers, o: observersByWork,
-    get a() { return active; },
-    set a(previous: Set<Completion> | undefined) { active = previous; },
     get g() { return !!pendingCallbacks?.size; },
     n: enterRenderWork, l: leaveRenderWork, x: failRenderWork,
     c: disconnectRenderWork, d: destroyRenderWork,
@@ -747,14 +753,8 @@ function createRenderObserver() {
 
   function observeBlocked(element: Element, state: BlockedTarget): void {
     // A write in a captured render or while enrollment is open can unblock synchronously.
-    if (active) {
-      for (const completion of active) {
-        (completion.b ??= new Set()).add(state);
-      }
-    }
-    forOpeningAt(element, completion => {
-      if (!active?.has(completion)) (completion.b ??= new Set()).add(state);
-    });
+    if (active) for (const completion of active) (completion.b ??= new Set()).add(state);
+    forOpeningAt(element, completion => { (completion.b ??= new Set()).add(state); });
   }
 
   return renderObserver;

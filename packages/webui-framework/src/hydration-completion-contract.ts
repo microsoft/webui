@@ -37,4 +37,8 @@ export interface HydrationBridge {
   _ib?: WeakMap<Element, unknown>;
   /** Opt-in `NoopTemplateHost` subclass wrapper registered by `hydration.js` so `static-host.ts` stays zero-cost when unused. */
   _hn?: (base: CustomElementConstructor) => CustomElementConstructor;
+  /** Flag set by `startRuntime({ staticHosts })` when compiler-owned static host definitions are scheduled. */
+  __th?: number;
+  /** Tags excluded from compiler-owned static host definition. */
+  templateHostExclusions?: ReadonlySet<string>;
 }

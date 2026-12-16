@@ -81,6 +81,7 @@ interface HydrationWaiter {
 interface WaiterToken {
   count: number;
   ref: WeakRef<Element>;
+  reg?: CustomElementRegistry;
   tag?: string;
 }
 
@@ -90,7 +91,7 @@ const elementFailures = new WeakMap<Element, { readonly e: unknown }>();
 const interactionFailures = new WeakMap<Element, { readonly e: unknown }>();
 const waitersByElement = new WeakMap<Element, WaiterEntry>();
 const activeWaiterRefs = new Set<WeakRef<Element>>();
-const pendingDefinedTags = new Map<string, Set<WeakRef<Element>>>();
+const pendingDefinedTags = new WeakMap<CustomElementRegistry, Map<string, Set<WeakRef<Element>>>>();
 const wrappedWorkMap = new WeakMap<RenderObserverLike, RenderObserverLike>();
 const gcRegistry = new FinalizationRegistry<WaiterToken>(finalizeHydrationToken);
 
@@ -123,6 +124,14 @@ function queryLazyScript(tag: string): LazyScriptFailure | 0 | undefined {
   return cur === undefined ? undefined : Array.isArray(cur) ? (cur as LazyScriptFailure) : 0;
 }
 
+function registryFor(el: Element): CustomElementRegistry {
+  return el.ownerDocument?.defaultView?.customElements ?? customElements;
+}
+
+function isNativeDefined(el: Element, ctor: CustomElementConstructor): boolean {
+  return el instanceof ctor && (typeof el.matches !== 'function' || el.matches(':defined'));
+}
+
 function isStreamedHost(el: Element): boolean {
   return isStreamingHydrationMode() &&
     Element.prototype.hasAttribute.call(el, STREAMED_HOST_ATTR);
@@ -149,11 +158,11 @@ function isTerminalBlockReason(reason: string): boolean {
 
 function cleanupToken(token: WaiterToken): void {
   activeWaiterRefs.delete(token.ref);
-  if (token.tag) {
+  if (token.tag && token.reg) {
     // Keep the Set entry until onTagDefined() runs so each unresolved tag only
-    // attaches a single .then() reaction to customElements.whenDefined(tag).
-    pendingDefinedTags.get(token.tag)?.delete(token.ref);
-    token.tag = undefined;
+    // attaches a single .then() reaction to reg.whenDefined(tag).
+    pendingDefinedTags.get(token.reg)?.get(token.tag)?.delete(token.ref);
+    token.tag = token.reg = undefined;
   }
   syncLazyListener();
 }
@@ -206,7 +215,7 @@ function findPendingLoadFailure(
           }
         }
       }
-      if (isCustomCandidate(target) && !customElements.get(tag)) {
+      if (isCustomCandidate(target) && !registryFor(target).get(tag)) {
         const status = queryLazyScript(tag);
         if (status !== undefined) {
           if (status && (!terminalOnly || status[1])) return { e: status[0] };
@@ -245,17 +254,18 @@ function handleLazyError(event: Event): void {
   if (emitter instanceof Element) rejectWaitersInScope(emitter);
 }
 
-function onTagDefined(tag: string, defined: boolean): void {
-  const refs = pendingDefinedTags.get(tag);
+function onTagDefined(reg: CustomElementRegistry, tag: string, defined: boolean): void {
+  const byTag = pendingDefinedTags.get(reg);
+  const refs = byTag?.get(tag);
   if (!refs) return;
-  pendingDefinedTags.delete(tag);
-  const ctor = defined ? customElements.get(tag) : undefined;
+  byTag!.delete(tag);
+  const ctor = defined ? reg.get(tag) : undefined;
   for (const ref of refs) {
     const el = ref.deref() as HydratableElement | undefined;
     if (!el) continue;
     const entry = waitersByElement.get(el);
     if (!entry?.[1]) continue;
-    entry[1].tag = undefined;
+    entry[1].tag = entry[1].reg = undefined;
     if (!el.isConnected) {
       for (const waiter of entry[0]) {
         if (waiter.st === 0 && (waiter.wc || !defined)) releaseWaiter(el, entry, waiter, 0);
@@ -266,14 +276,16 @@ function onTagDefined(tag: string, defined: boolean): void {
       settlePending(el, 1);
       continue;
     }
-    if (ctor && !(el instanceof ctor)) {
-      try {
-        customElements.upgrade(el);
-      } catch (error) {
-        settlePending(el, 2, error);
-        continue;
-      }
+    if (ctor && !isNativeDefined(el, ctor)) {
       if (!(el instanceof ctor)) {
+        try {
+          reg.upgrade(el);
+        } catch (error) {
+          settlePending(el, 2, error);
+          continue;
+        }
+      }
+      if (!isNativeDefined(el, ctor)) {
         failUpgrade(el);
         continue;
       }
@@ -284,14 +296,17 @@ function onTagDefined(tag: string, defined: boolean): void {
   }
 }
 
-function watchTagDefinition(tag: string, token: WaiterToken): void {
+function watchTagDefinition(reg: CustomElementRegistry, tag: string, token: WaiterToken): void {
+  token.reg = reg;
   token.tag = tag;
-  let refs = pendingDefinedTags.get(tag);
+  let byTag = pendingDefinedTags.get(reg);
+  if (!byTag) pendingDefinedTags.set(reg, byTag = new Map());
+  let refs = byTag.get(tag);
   if (!refs) {
-    pendingDefinedTags.set(tag, refs = new Set());
-    void customElements.whenDefined(tag).then(
-      () => { onTagDefined(tag, true); },
-      () => { onTagDefined(tag, false); },
+    byTag.set(tag, refs = new Set());
+    void reg.whenDefined(tag).then(
+      () => { onTagDefined(reg, tag, true); },
+      () => { onTagDefined(reg, tag, false); },
     );
   }
   refs.add(token.ref);
@@ -326,8 +341,11 @@ function isAlreadyHydrated(element: HydratableElement): boolean {
   }
   if (!isCustomCandidate(element)) return true;
   if (streamed) return false;
-  const ctor = customElements.get(tag);
-  return ctor ? element instanceof ctor : getTemplate(tag)?.th === 1 && !hasPendingTemplateDefinition(tag);
+  const ctor = registryFor(element).get(tag);
+  if (ctor) return isNativeDefined(element, ctor);
+  const bridge = getBridge();
+  return getTemplate(tag)?.th === 1 && !hasPendingTemplateDefinition(tag) &&
+    !(bridge?.__th && !bridge.templateHostExclusions?.has(tag));
 }
 
 function detachWaiter(
@@ -507,7 +525,7 @@ function wrapNoopHost(Base: CustomElementConstructor): CustomElementConstructor 
     }
 
     disconnectedCallback(): void {
-      if (!this.isConnected) resetElement(this);
+      onHydrationEvent(this, HYDRATION_DISCONNECTED);
     }
   };
 }
@@ -585,7 +603,8 @@ export function whenHydrated<T>(
     }
   }
 
-  const definedCtor = !ready && custom ? customElements.get(tag) : undefined;
+  const reg = custom ? registryFor(el) : undefined;
+  const definedCtor = !ready && reg ? reg.get(tag) : undefined;
   const unupgraded = !ready && custom && !definedCtor;
   let waiter!: HydrationWaiter;
   const promise = new Promise<Awaited<T> | undefined | void>((ok, no) => {
@@ -603,8 +622,8 @@ export function whenHydrated<T>(
     // Fast path: cancellable until microtask delivery with zero WeakRef/FinalizationRegistry/lazyerror churn.
     queueMicrotask(() => { deliverWaiter(el, waiter); });
   } else if (unupgraded) {
-    watchTagDefinition(tag, token!);
-  } else if (definedCtor && !(el instanceof definedCtor) && el.isConnected) {
+    watchTagDefinition(reg!, tag, token!);
+  } else if (definedCtor && !isNativeDefined(el, definedCtor) && el.isConnected) {
     // Registered constructor whose upgrade for this sibling is still in flight
     // during customElements.define(): after upgrade reactions drain, settle native
     // elements or reject if upgrade failed (e.g. throwing ctor or inert document).
@@ -612,7 +631,7 @@ export function whenHydrated<T>(
     queueMicrotask(() => {
       const target = elRef.deref() as HydratableElement | undefined;
       if (!target) return;
-      if (!(target instanceof definedCtor)) {
+      if (!isNativeDefined(target, definedCtor)) {
         failUpgrade(target);
       } else if (isAlreadyHydrated(target)) {
         settlePending(target, 1);

@@ -78,6 +78,7 @@ class StaticTemplateHost extends TemplateElement {
       this.$pb(staticBootstrapState());
     }
     if (this.$hasDeferredWrites()) this.$activateDeferredSSR();
+    else (window.__webui as HydrationBridge | undefined)?._hc?.(this, 1);
   }
 
   protected override $primeSSRStateForDeferral(): void {
@@ -106,7 +107,8 @@ class StaticTemplateHost extends TemplateElement {
 
 /** Define the smallest client-rendering element for a compiler-owned template. */
 function defineTemplateHost(tag: string, meta: TemplateMeta): void {
-  const templates = ((window as Window).__webui ??= {}).templates ??= {};
+  const bag = (window as Window).__webui ??= {};
+  const templates = bag.templates ??= {};
   if (!templates[tag] && templateCacheHooks?.lookup(tag) !== meta) {
     templates[tag] = meta;
   }
@@ -114,7 +116,7 @@ function defineTemplateHost(tag: string, meta: TemplateMeta): void {
   if (templateIsNoopHost(meta) && !hasCatalogStyleWork(tag)) {
     // Prototype-only behavior avoids TemplateElement's per-instance state.
     // Only wrap with disconnect/hydration hooks when `hydration.js` is active.
-    const wrap = (window.__webui as HydrationBridge | undefined)?._hn;
+    const wrap = (bag as HydrationBridge)._hn;
     customElements.define(tag, wrap ? wrap(NoopTemplateHost) : class extends NoopTemplateHost {});
     return;
   }
@@ -142,10 +144,10 @@ function defineMissingTemplateHost(tag: string, meta: TemplateMeta): void {
 
 /** Claim every eligible template in a registry snapshot. */
 function defineTemplateHosts(templates?: Record<string, TemplateMeta>): void {
-  const includeRetained = templates === undefined;
+  const includeRetained = !templates;
   templates ??= getTemplateRegistry();
   if (templates) {
-    for (const tag of Object.keys(templates)) {
+    for (const tag in templates) {
       const meta = templates[tag];
       if (meta) defineMissingTemplateHost(tag, meta);
     }
@@ -165,7 +167,7 @@ export function installTemplateElementRuntime(): void {
       defineTemplateHosts();
       return;
     }
-    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    if (typeof window > 'u' || typeof document > 'u') return;
     installTemplateRegistry();
     runHydrationBatch(activateTemplateDefinitions);
     runtimeInstalled = true;

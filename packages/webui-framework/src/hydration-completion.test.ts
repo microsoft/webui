@@ -52,6 +52,7 @@ const mockWindow = Object.assign(new EventTarget(), {
 const mockDocument = {
   nodeType: 9,
   readyState: 'loading',
+  addEventListener: () => {},
   getElementById: () => null,
   querySelector: () => null,
   createComment: (data: string) => ({ nodeType: 8, data, parentNode: null }),
@@ -269,8 +270,8 @@ test('whenHydrated supports pre-mount elements, abandons post-mount disconnects,
   assert.equal(closureRef.deref(), undefined);
 });
 
-test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerror, missing templates, or abandoned streams', async () => {
-  // 1. Missing template metadata rejects immediately with InvalidStateError + dev recovery guidance
+test('whenHydrated rejects missing templates, mount/stylesheet failures, and cancels already-hydrated deliveries', async () => {
+  // Missing template metadata rejects immediately with InvalidStateError + dev recovery guidance.
   class HydMissing extends TemplateElement {}
   const missing = new HydMissing();
   (missing as unknown as MockElement).localName = 'hyd-missing';
@@ -286,7 +287,7 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
     err.name === 'InvalidStateError' &&
     err.message.includes('Ensure the component template and script are registered'));
 
-  // 2. Connected child with registered template whose connectedCallback has not run yet waits cleanly (Thread 2)
+  // Connected child with registered template whose connectedCallback has not run yet waits cleanly.
   registerTemplateData({ 'hyd-pending-connect': { v: 8, h: '' } });
   class HydPendingConnect extends TemplateElement {}
   HydPendingConnect.define('hyd-pending-connect');
@@ -298,7 +299,7 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   pendingChild.connectedCallback();
   assert.equal(await pendingChildWait, 'connected-later');
 
-  // 3. Hydrated callback error rejects current AND later whenHydrated calls, then resets on disconnect/retry (Thread 9)
+  // Hydrated callback error rejects current and later whenHydrated calls, then resets on disconnect/retry.
   registerTemplateData({ 'hyd-throws': { v: 8, h: '' } });
   const boom = new Error('hydratedCallback exploded');
   let shouldThrow = true;
@@ -315,9 +316,7 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   (throwing as unknown as MockElement).isConnected = true;
   assert.throws(() => throwing.connectedCallback(), err => err === boom);
   await assert.rejects(throwingWait, err => err === boom);
-  // Later call while still connected still rejects with the retained failure (never falsely succeeds)
   await assert.rejects(whenHydrated(throwing), err => err === boom);
-  // Genuine disconnect + destroy clears the failure so a retry can succeed
   shouldThrow = false;
   (throwing as unknown as MockElement).isConnected = false;
   throwing.disconnectedCallback();
@@ -326,7 +325,7 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   throwing.connectedCallback();
   await whenHydrated(throwing);
 
-  // 4. Stylesheet failure reported via renderWork.x before fallback $notifyHydrated MUST reject, not resolve (Thread 1)
+  // Stylesheet failure reported via renderWork.x before fallback $notifyHydrated rejects without toggling observingRender.
   registerTemplateData({ 'hyd-style-fail': { v: 8, h: '' } });
   class HydStyleFail extends TemplateElement {}
   HydStyleFail.define('hyd-style-fail');
@@ -336,14 +335,12 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   const styleWait = styleHost.$whenHydrated(() => 'must-not-run');
   const cssErr = new Error('child.css 404');
   (styleHost as unknown as MockElement).isConnected = true;
-  // Simulate link-styles.ts: deferredCallbacks[3](failure) then synchronous fallback commit -> $notifyHydrated,
-  // with no active $whenRendered() wait (observingRender stays false — Thread 1 + Thread 8).
   assert.equal(contract.observingRender, false);
   contract.renderWork?.x(styleHost, cssErr);
   styleHost.connectedCallback();
   await assert.rejects(styleWait, err => err === cssErr);
 
-  // 5. Already-hydrated delivery stays cancellable on $destroy() while connected and remove+reinsert (Thread 3)
+  // Already-hydrated delivery stays cancellable on $destroy() while connected and remove+reinsert.
   registerTemplateData({ 'hyd-cancel-delivery': { v: 8, h: '' } });
   class HydCancelDelivery extends TemplateElement {}
   HydCancelDelivery.define('hyd-cancel-delivery');
@@ -352,7 +349,7 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   cancelEl.connectedCallback();
   let ranAfterDestroy = 0;
   const destroyWait = cancelEl.$whenHydrated(() => { ranAfterDestroy++; return 'bad'; });
-  cancelEl.$destroy(); // destroyed while still connected
+  cancelEl.$destroy();
   assert.equal(await destroyWait, undefined);
   assert.equal(ranAfterDestroy, 0);
 
@@ -365,9 +362,9 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   cancelEl.connectedCallback();
   assert.equal(await removeReinsertWait, undefined);
   assert.equal(ranAfterRemoveReinsert, 0);
+});
 
-  // 6. Lazy script failures: terminal retained query (Thread 4), shadow composedPath emitter (Thread 5),
-  // transient retry & sibling region isolation (Thread 6), and upgraded child behind failed ancestor (Thread 12)
+test('whenHydrated handles lazy-script failures, retries, shadow composedPath, and third-party isolation', async () => {
   const termErr = new SyntaxError('broken module');
   const transientErr = new Error('temporary 503');
   let retryCalls = 0;
@@ -387,7 +384,7 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
     'hyd-sibling-ok': () => Promise.resolve(),
   });
 
-  // Trigger terminal failure BEFORE calling whenHydrated (Thread 4)
+  // Retained terminal failure before calling whenHydrated.
   await assert.rejects(loadScripts('owner::lazy:@0')!, err => err === termErr);
   const lazyOwner = new MockElement() as unknown as Element;
   (lazyOwner as unknown as MockElement).localName = 'hyd-lazy-owner';
@@ -396,7 +393,7 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   (termChild as unknown as MockElement).parentNode = lazyOwner;
   await assert.rejects(whenHydrated(termChild), err => err === termErr);
 
-  // Already-upgraded child behind failed undefined ancestor rejects immediately (Thread 12)
+  // Already-upgraded child behind failed undefined ancestor rejects immediately.
   registerTemplateData({ 'hyd-inner-upgraded': { v: 8, h: '' } });
   class HydInnerUpgraded extends TemplateElement {
     protected override $shouldDeferSSRHydration(): boolean { return true; }
@@ -409,7 +406,7 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   innerUpgraded.connectedCallback();
   await assert.rejects(whenHydrated(innerUpgraded), err => err === termErr);
 
-  // Transient failure allows fresh retry wait to succeed, and sibling region is unaffected (Thread 6)
+  // Transient failure allows retry, and shadow composedPath lazyerror does not reject siblings.
   const retryEl = new MockElement() as unknown as Element;
   (retryEl as unknown as MockElement).localName = 'hyd-retry-ok';
   (retryEl as unknown as MockElement).parentNode = lazyOwner;
@@ -417,10 +414,8 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   (siblingEl as unknown as MockElement).localName = 'hyd-sibling-ok';
   (siblingEl as unknown as MockElement).parentNode = lazyOwner;
   await assert.rejects(loadScripts('owner::lazy:@1')!, err => err === transientErr);
-  // Fresh wait during retry succeeds without seeing stale transient error
   const siblingWait = whenHydrated(siblingEl, () => 'sibling-ok');
   const retryWait = whenHydrated(retryEl, () => 'retry-ok');
-  // Dispatching a composed lazyerror from an inner shadow emitter must NOT reject unrelated siblingEl (Thread 5)
   const innerEmitter = new MockElement() as unknown as Element;
   (innerEmitter as unknown as MockElement).localName = 'hyd-inner-emitter';
   const shadowLazyEv = new CustomEvent('lazyerror', { detail: { error: transientErr } });
@@ -435,7 +430,41 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   HydSiblingOk.define('hyd-sibling-ok');
   assert.equal(await siblingWait, 'sibling-ok');
 
-  // 7. Un-upgraded element upgrades and resolves once defined
+  // Sibling lazyerror on owner must not reject an already-defined child waiting behind a barrier.
+  registerTemplateData({ 'hyd-barrier-child': { v: 8, h: '', l: [0] } });
+  class HydBarrierChild extends TemplateElement {
+    protected override $shouldDeferSSRHydration(): boolean { return true; }
+    activate(): void { this.$activateDeferredSSR(); }
+  }
+  HydBarrierChild.define('hyd-barrier-child');
+  const barrierChild = new HydBarrierChild();
+  (barrierChild as unknown as MockElement).localName = 'hyd-barrier-child';
+  (barrierChild as unknown as MockElement).parentNode = lazyOwner;
+  (barrierChild as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
+  barrierChild.connectedCallback();
+  const barrierWait = barrierChild.$whenHydrated(() => 'barrier-survived');
+  const siblingErrEv = new CustomEvent('lazyerror', { detail: { error: new Error('sibling pack 404') } });
+  Object.defineProperty(siblingErrEv, 'target', { value: lazyOwner });
+  mockWindow.dispatchEvent(siblingErrEv);
+  barrierChild.activate();
+  assert.equal(await barrierWait, 'barrier-survived');
+
+  // Third-party undefined element on the same owner is not rejected by an unrelated lazyerror.
+  const thirdParty = new MockElement() as unknown as Element;
+  (thirdParty as unknown as MockElement).localName = 'third-party-widget';
+  (thirdParty as unknown as MockElement).parentNode = lazyOwner;
+  const thirdPartyWait = whenHydrated(thirdParty, () => 'third-party-ok');
+  const unrelatedLazyEv = new CustomEvent('lazyerror', { detail: { error: new Error('unrelated region') } });
+  Object.defineProperty(unrelatedLazyEv, 'target', { value: lazyOwner });
+  mockWindow.dispatchEvent(unrelatedLazyEv);
+  class ThirdPartyWidget extends HTMLElement {}
+  customElements.define('third-party-widget', ThirdPartyWidget);
+  Object.setPrototypeOf(thirdParty, ThirdPartyWidget.prototype);
+  assert.equal(await thirdPartyWait, 'third-party-ok');
+});
+
+test('whenHydrated handles late upgrades, GC, non-HTML/invalid hyphenated tags, failed upgrades, and iframe registries', async () => {
+  // Un-upgraded element upgrades and resolves once defined.
   registerTemplateData({ 'hyd-late-upgrade': { v: 8, h: '' } });
   const lateEl = new MockElement() as unknown as Element;
   (lateEl as unknown as MockElement).localName = 'hyd-late-upgrade';
@@ -445,7 +474,7 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   LateUpgraded.define('hyd-late-upgrade');
   assert.equal(await lateWait, true);
 
-  // 8. Un-upgraded detached element with pending whenDefined + lazyerror is GC-collected (Thread 13)
+  // Un-upgraded detached element with pending whenDefined + lazyerror is GC-collected.
   function createOrphanUndefined(): [WeakRef<Element>, WeakRef<object>] {
     const orphan = new MockElement() as unknown as Element;
     (orphan as unknown as MockElement).localName = 'hyd-orphan-never-defined';
@@ -459,54 +488,7 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   assert.equal(undefRef.deref(), undefined);
   assert.equal(undefPayloadRef.deref(), undefined);
 
-  // 9. Streaming boundary abandonment rejects both defined AND unupgraded roots (Thread 11),
-  // and static host commit settles waiting hydration promises (Thread 7)
-  const origQuery = mockDocument.querySelector;
-  mockDocument.querySelector = () => ({}) as never;
-  resetStreamingModeForTests();
-  try {
-    registerTemplateData({ 'hyd-streamed': { v: 8, h: '' } });
-    class HydStreamed extends TemplateElement {}
-    HydStreamed.define('hyd-streamed');
-
-    const streamed = new HydStreamed();
-    (streamed as unknown as MockElement).localName = 'hyd-streamed';
-    streamed.setAttribute('data-ws', '');
-    streamed.connectedCallback();
-
-    const streamWait = streamed.$whenHydrated();
-    abandonDeferredElement(streamed);
-    await assert.rejects(streamWait, { name: 'InvalidStateError' });
-    await assert.rejects(whenHydrated(streamed), { name: 'InvalidStateError' });
-
-    // Unupgraded streamed element abandoned by streaming cleanup rejects without hanging (Thread 11)
-    const unupgradedStreamed = new MockElement() as unknown as Element;
-    (unupgradedStreamed as unknown as MockElement).localName = 'hyd-stream-unupgraded';
-    unupgradedStreamed.setAttribute('data-ws', '');
-    const unupgradedStreamWait = whenHydrated(unupgradedStreamed);
-    abandonDeferredElement(unupgradedStreamed);
-    await assert.rejects(unupgradedStreamWait, { name: 'InvalidStateError' });
-
-    // Streamed static host boundary commit notifies existing waiter (Thread 7)
-    registerTemplateData({ 'hyd-stream-static': { v: 8, h: '', l: [0], th: 1 } });
-    class HydStreamStatic extends TemplateElement {
-      protected override $shouldDeferSSRHydration(): boolean { return true; }
-    }
-    HydStreamStatic.define('hyd-stream-static');
-    const staticEl = new HydStreamStatic();
-    (staticEl as unknown as MockElement).localName = 'hyd-stream-static';
-    staticEl.setAttribute('data-ws', '');
-    staticEl.connectedCallback();
-    const staticWait = staticEl.$whenHydrated(() => 'static-committed');
-    staticEl.removeAttribute('data-ws');
-    (mockWindow.__webui as { _hc?: (el: Element, ok: number) => void })._hc?.(staticEl, 1);
-    assert.equal(await staticWait, 'static-committed');
-  } finally {
-    mockDocument.querySelector = origQuery;
-    resetStreamingModeForTests();
-  }
-  // 10. Non-HTML-namespace hyphenated tags (e.g. SVG <font-face>) and invalid hyphenated names
-  // where customElements.whenDefined() rejects with SyntaxError must settle cleanly without hanging/leaking.
+  // Non-HTML-namespace hyphenated tags and invalid hyphenated names settle without hanging or leaking.
   const svgFontFace = new MockElement() as unknown as Element;
   (svgFontFace as unknown as MockElement).localName = 'font-face';
   Object.defineProperty(svgFontFace, 'namespaceURI', { value: 'http://www.w3.org/2000/svg' });
@@ -551,7 +533,7 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
     mockWindow.removeEventListener = origRemove;
   }
 
-  // 11. Non-terminal "the component has not upgraded" block must not reject hydration waits
+  // Non-terminal "the component has not upgraded" block must not reject hydration waits.
   const unupgradedAttrEl = new MockElement() as unknown as Element;
   (unupgradedAttrEl as unknown as MockElement).localName = 'hyd-attr-before-upgrade';
   const unupgradedAttrWait = whenHydrated(unupgradedAttrEl, () => 'upgraded-ok');
@@ -563,7 +545,7 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   (unupgradedAttrEl as unknown as HydAttrBeforeUpgrade).connectedCallback();
   assert.equal(await unupgradedAttrWait, 'upgraded-ok');
 
-  // 12. Duplicate whenDefined() reactions are not attached when earlier waiters cancel/GC
+  // Duplicate whenDefined() reactions are not attached when earlier waiters cancel/GC.
   let whenDefinedCalls = 0;
   const origWD2 = customElements.whenDefined;
   customElements.whenDefined = (tag: string) => {
@@ -592,7 +574,7 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
     customElements.whenDefined = origWD2;
   }
 
-  // 13. Post-hydration reactive update errors must not poison subsequent whenHydrated() calls
+  // Post-hydration reactive update errors must not poison subsequent whenHydrated() calls.
   registerTemplateData({ 'hyd-post-error': { v: 8, h: '' } });
   class HydPostError extends TemplateElement {}
   HydPostError.define('hyd-post-error');
@@ -605,27 +587,8 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   assert.throws(() => contract.invokeRenderCallback(postErrEl, () => { throw updateErr; }), err => err === updateErr);
   assert.equal(await postErrEl.$whenHydrated(() => 'still-hydrated'), 'still-hydrated');
 
-  // 14. Sibling lazyerror on owner must not reject an already-defined child waiting behind a barrier
-  registerTemplateData({ 'hyd-barrier-child': { v: 8, h: '', l: [0] } });
-  class HydBarrierChild extends TemplateElement {
-    protected override $shouldDeferSSRHydration(): boolean { return true; }
-    activate(): void { this.$activateDeferredSSR(); }
-  }
-  HydBarrierChild.define('hyd-barrier-child');
-  const barrierChild = new HydBarrierChild();
-  (barrierChild as unknown as MockElement).localName = 'hyd-barrier-child';
-  (barrierChild as unknown as MockElement).parentNode = lazyOwner;
-  (barrierChild as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
-  barrierChild.connectedCallback();
-  const barrierWait = barrierChild.$whenHydrated(() => 'barrier-survived');
-  const siblingErrEv = new CustomEvent('lazyerror', { detail: { error: new Error('sibling pack 404') } });
-  Object.defineProperty(siblingErrEv, 'target', { value: lazyOwner });
-  mockWindow.dispatchEvent(siblingErrEv);
-  barrierChild.activate();
-  assert.equal(await barrierWait, 'barrier-survived');
-
-  // 15. Registered constructor does not mark an unupgraded sibling as already hydrated,
-  // and a failed/inert upgrade rejects with InvalidStateError instead of hanging forever.
+  // Registered constructor does not mark an unupgraded sibling as already hydrated,
+  // and failed upgrades (including throwing after super(), where :defined is false) reject with InvalidStateError.
   registerTemplateData({ 'hyd-mid-define': { v: 8, h: '', l: [0] } });
   class HydMidDefine extends TemplateElement {
     protected override $shouldDeferSSRHydration(): boolean { return true; }
@@ -640,7 +603,6 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
     midDefineRan = true;
     return 'after-defer';
   });
-  // Synchronous upgrade in the same turn (simulating customElements.define() sibling loop).
   Object.setPrototypeOf(notYetUpgraded, HydMidDefine.prototype);
   (notYetUpgraded as unknown as HydMidDefine).connectedCallback();
   await Promise.resolve();
@@ -648,26 +610,135 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   (notYetUpgraded as unknown as HydMidDefine).activate();
   assert.equal(await midDefineWait, 'after-defer');
 
-  // If upgrade fails (e.g. throwing constructor before super() or inert document), reject cleanly.
   const stuckUnupgraded = new MockElement() as unknown as Element;
   (stuckUnupgraded as unknown as MockElement).localName = 'hyd-mid-define';
   await assert.rejects(whenHydrated(stuckUnupgraded), { name: 'InvalidStateError' });
 
-  // 16. Third-party undefined element on the same owner is not rejected by an unrelated lazyerror
-  const thirdParty = new MockElement() as unknown as Element;
-  (thirdParty as unknown as MockElement).localName = 'third-party-widget';
-  (thirdParty as unknown as MockElement).parentNode = lazyOwner;
-  const thirdPartyWait = whenHydrated(thirdParty, () => 'third-party-ok');
-  const unrelatedLazyEv = new CustomEvent('lazyerror', { detail: { error: new Error('unrelated region') } });
-  Object.defineProperty(unrelatedLazyEv, 'target', { value: lazyOwner });
-  mockWindow.dispatchEvent(unrelatedLazyEv);
-  class ThirdPartyWidget extends HTMLElement {}
-  customElements.define('third-party-widget', ThirdPartyWidget);
-  Object.setPrototypeOf(thirdParty, ThirdPartyWidget.prototype);
-  assert.equal(await thirdPartyWait, 'third-party-ok');
+  // Constructor that threw after super(): instanceof ctor is true, but :defined does not match.
+  class NativeFailedAfterSuper extends HTMLElement {}
+  customElements.define('hyd-failed-after-super', NativeFailedAfterSuper);
+  const failedAfterSuper = new NativeFailedAfterSuper() as unknown as Element;
+  (failedAfterSuper as unknown as MockElement).localName = 'hyd-failed-after-super';
+  (failedAfterSuper as unknown as { matches?: (sel: string) => boolean }).matches = () => false;
+  await assert.rejects(whenHydrated(failedAfterSuper), { name: 'InvalidStateError' });
 
-  // 17. Interaction boundary failures: retained for late waits, cleared on reinstall,
-  // disposed old loaders do not reject reinstalled boundaries, and nested active boundaries are isolated.
+  // Same-origin iframe element uses its own ownerDocument.defaultView.customElements registry.
+  const iframeDefs = new Map<string, CustomElementConstructor>();
+  const iframeWaiters = new Map<string, Array<() => void>>();
+  const iframeRegistry = {
+    get: (name: string) => iframeDefs.get(name),
+    define(name: string, ctor: CustomElementConstructor) {
+      iframeDefs.set(name, ctor);
+      const list = iframeWaiters.get(name);
+      if (list) { iframeWaiters.delete(name); for (const fn of list) fn(); }
+    },
+    upgrade() {},
+    whenDefined(name: string) {
+      if (iframeDefs.has(name)) return Promise.resolve(iframeDefs.get(name)!);
+      return new Promise(resolve => {
+        const list = iframeWaiters.get(name) ?? [];
+        list.push(() => resolve(iframeDefs.get(name)!));
+        iframeWaiters.set(name, list);
+      });
+    },
+  } as unknown as CustomElementRegistry;
+  const iframeEl = new MockElement() as unknown as Element;
+  (iframeEl as unknown as MockElement).localName = 'iframe-only-el';
+  (iframeEl as unknown as { ownerDocument: unknown }).ownerDocument = {
+    defaultView: { customElements: iframeRegistry },
+  };
+  class IframeOnlyEl extends HTMLElement {}
+  const iframeWait = whenHydrated(iframeEl, () => 'iframe-ok');
+  iframeRegistry.define('iframe-only-el', IframeOnlyEl);
+  Object.setPrototypeOf(iframeEl, IframeOnlyEl.prototype);
+  assert.equal(await iframeWait, 'iframe-ok');
+
+  // Already-hydrated fast path installs zero window 'lazyerror' listeners.
+  let readyLazyAdds = 0;
+  const origAddReady = mockWindow.addEventListener.bind(mockWindow);
+  mockWindow.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject | null, opts?: boolean | AddEventListenerOptions) => {
+    if (type === 'lazyerror') readyLazyAdds++;
+    return origAddReady(type, listener, opts);
+  }) as typeof mockWindow.addEventListener;
+  try {
+    const fastEl = new HydPostError();
+    (fastEl as unknown as MockElement).localName = 'hyd-post-error';
+    fastEl.connectedCallback();
+    assert.equal(await fastEl.$whenHydrated(() => 'fast-ok'), 'fast-ok');
+    assert.equal(readyLazyAdds, 0, 'already-hydrated wait must not attach window lazyerror listener');
+  } finally {
+    mockWindow.addEventListener = origAddReady;
+  }
+});
+
+test('whenHydrated handles streaming boundaries, static hosts, and interaction boundaries', async () => {
+  // Streaming abandonment rejects defined and unupgraded roots; static commit settles waiters.
+  const origQuery = mockDocument.querySelector;
+  mockDocument.querySelector = () => ({}) as never;
+  resetStreamingModeForTests();
+  try {
+    registerTemplateData({ 'hyd-streamed': { v: 8, h: '' } });
+    class HydStreamed extends TemplateElement {}
+    HydStreamed.define('hyd-streamed');
+
+    const streamed = new HydStreamed();
+    (streamed as unknown as MockElement).localName = 'hyd-streamed';
+    streamed.setAttribute('data-ws', '');
+    streamed.connectedCallback();
+
+    const streamWait = streamed.$whenHydrated();
+    abandonDeferredElement(streamed);
+    await assert.rejects(streamWait, { name: 'InvalidStateError' });
+    await assert.rejects(whenHydrated(streamed), { name: 'InvalidStateError' });
+
+    const unupgradedStreamed = new MockElement() as unknown as Element;
+    (unupgradedStreamed as unknown as MockElement).localName = 'hyd-stream-unupgraded';
+    unupgradedStreamed.setAttribute('data-ws', '');
+    const unupgradedStreamWait = whenHydrated(unupgradedStreamed);
+    abandonDeferredElement(unupgradedStreamed);
+    await assert.rejects(unupgradedStreamWait, { name: 'InvalidStateError' });
+
+    registerTemplateData({ 'hyd-stream-static': { v: 8, h: '', l: [0], th: 1 } });
+    class HydStreamStatic extends TemplateElement {
+      protected override $shouldDeferSSRHydration(): boolean { return true; }
+    }
+    HydStreamStatic.define('hyd-stream-static');
+    const staticEl = new HydStreamStatic();
+    (staticEl as unknown as MockElement).localName = 'hyd-stream-static';
+    staticEl.setAttribute('data-ws', '');
+    staticEl.connectedCallback();
+    const staticWait = staticEl.$whenHydrated(() => 'static-committed');
+    staticEl.removeAttribute('data-ws');
+    (mockWindow.__webui as { _hc?: (el: Element, ok: number) => void })._hc?.(staticEl, 1);
+    assert.equal(await staticWait, 'static-committed');
+  } finally {
+    mockDocument.querySelector = origQuery;
+    resetStreamingModeForTests();
+  }
+
+  // Pending scheduled staticHosts (__th === 1) prevents metadata-only readiness before upgrade.
+  registerTemplateData({ 'hyd-scheduled-static': { v: 8, h: '', th: 1 } });
+  const scheduledStatic = new MockElement() as unknown as Element;
+  (scheduledStatic as unknown as MockElement).localName = 'hyd-scheduled-static';
+  (mockWindow.__webui as { __th?: number }).__th = 1;
+  try {
+    let settledEarly = false;
+    const schedWait = whenHydrated(scheduledStatic, () => {
+      settledEarly = true;
+      return 'after-static-define';
+    });
+    await Promise.resolve();
+    assert.equal(settledEarly, false, 'must wait for scheduled staticHosts definition');
+    class HydScheduledStatic extends HTMLElement {}
+    customElements.define('hyd-scheduled-static', HydScheduledStatic);
+    Object.setPrototypeOf(scheduledStatic, HydScheduledStatic.prototype);
+    assert.equal(await schedWait, 'after-static-define');
+  } finally {
+    delete (mockWindow.__webui as { __th?: number }).__th;
+  }
+
+  // Interaction boundary failures: disposed loaders, nested active boundaries, retained failures,
+  // reinstall clearing, and SSR-open lazy children under deferred owners.
   const { installInteractionHydration, wakeInteractionHydration } = await import('./interaction-hydration.js');
   const interactionHost = new MockElement() as unknown as Element;
   (interactionHost as unknown as MockElement).localName = 'hyd-interaction-root';
@@ -681,7 +752,6 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   (nestedChild as unknown as MockElement).localName = 'hyd-nested-child';
   (nestedChild as unknown as MockElement).parentNode = nestedHost;
 
-  // Dispose an in-flight loader and reinstall: old loader rejection must be a no-op.
   let rejectOldLoader!: (err: unknown) => void;
   let resolveNewLoader!: () => void;
   const disposeOld = installInteractionHydration({
@@ -710,9 +780,6 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   assert.equal(await reinstalledWait, 'reinstalled-ok');
   disposeNew();
 
-  // Outer interaction failure rejects direct undefined descendants (including late waits
-  // and tags listed in lazy-scripts loaders whose lazy load has never started),
-  // ignores nested active boundary descendants, and clears on reinstall.
   addScripts({ 'owner::lazy:@unused': ['hyd-registered-unused'] }, {
     'hyd-registered-unused': () => Promise.resolve(),
   });
@@ -739,17 +806,14 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   await wakeInteractionHydration(interactionHost).catch(() => {});
   await assert.rejects(outerWait, err => err === interactionErr);
   await assert.rejects(unusedLazyWait, err => err === interactionErr);
-  // Late waits after terminal interaction failure also reject immediately instead of hanging.
   await assert.rejects(whenHydrated(outerChild), err => err === interactionErr);
   await assert.rejects(whenHydrated(registeredUnusedChild), err => err === interactionErr);
-  // Nested active boundary child is unaffected by outer failure.
   class HydNestedChild extends HTMLElement {}
   customElements.define('hyd-nested-child', HydNestedChild);
   Object.setPrototypeOf(nestedChild, HydNestedChild.prototype);
   assert.equal(await nestedWait, 'nested-ok');
   disposeNested();
 
-  // Reinstalling clears the retained interaction failure.
   const disposeReinstalled = installInteractionHydration({
     root: interactionHost,
     load: () => Promise.resolve(),
@@ -761,8 +825,7 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   assert.equal(await afterReinstallWait, 'cleared-on-reinstall');
   disposeReinstalled();
 
-  // 18. NoopTemplateHost disconnect cancels queued delivery before microtask runs,
-  // and wrapped NoopTemplateHost does not throw when an own `hasAttribute` property shadows Element.prototype.hasAttribute.
+  // NoopTemplateHost disconnect cancels queued delivery and wrapped host handles shadowed hasAttribute.
   const noopEl = new MockElement() as unknown as Element;
   (noopEl as unknown as MockElement).localName = 'hyd-noop-host';
   class HydNoopHost extends HTMLElement {}
@@ -773,19 +836,16 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   const noopWait = whenHydrated(noopEl, () => { noopRan++; return 'bad'; });
   (noopEl as unknown as MockElement).isConnected = true;
   (mockWindow.__webui as { _hc?: (el: Element, ok: number) => void })._hc?.(noopEl, 1);
-  // Remove and reinsert before delivery microtask: _hc(el, 4) cancels queued delivery.
   (noopEl as unknown as MockElement).isConnected = false;
   (mockWindow.__webui as { _hc?: (el: Element, ok: number) => void })._hc?.(noopEl, 4);
   (noopEl as unknown as MockElement).isConnected = true;
   assert.equal(await noopWait, undefined);
   assert.equal(noopRan, 0);
 
-  // Wrapped NoopTemplateHost with own shadowed `hasAttribute` value in streaming mode must not throw.
   const wrapNoop = (mockWindow.__webui as { _hn?: (b: CustomElementConstructor) => CustomElementConstructor })._hn;
   assert.ok(wrapNoop, 'hydration.js installs _hn wrapper');
   class FakeBaseNoop extends HTMLElement {
     connectedCallback(): void {
-      // Simulate `:has-attribute="{{v}}"` applied by applyPendingNoopHostState()
       (this as unknown as Record<string, unknown>).hasAttribute = 'shadowed';
     }
   }
@@ -808,8 +868,8 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
     resetStreamingModeForTests();
   }
 
-  // 19. Child inside an SSR-open <if lazy> body whose owner is a defined, deferred component under a
-  // failed interaction boundary is NOT rejected (both existing and late waits resolve when owner activates).
+  // Child inside an SSR-open <if lazy> body whose owner is a defined, deferred component under a
+  // failed interaction boundary is not rejected (both existing and late waits resolve on activation).
   const ssrLazyRegion = 'hyd-defer-lazy-owner::lazy:@0';
   registerTemplateData({
     'hyd-defer-lazy-owner': { v: 8, h: '', l: [0], lp: { [ssrLazyRegion]: '/packs/0.js' } },
@@ -848,33 +908,29 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   });
   const existingLazyChildWait = whenHydrated(ssrLazyChild, () => 'existing-ok');
   await wakeInteractionHydration(deferOwnerHost).catch(() => {});
-  // Late wait after outer interaction failure must also stay pending, not reject!
   const lateLazyChildWait = whenHydrated(ssrLazyChild, () => 'late-ok');
 
-  // Now the deferred owner activates and loads its SSR-open lazy region script independently.
   deferOwner.activate();
   await loadScripts(ssrLazyRegion);
   Object.setPrototypeOf(ssrLazyChild, customElements.get('hyd-ssr-lazy-child')!.prototype);
   (ssrLazyChild as unknown as InstanceType<typeof TemplateElement>).connectedCallback();
   assert.deepEqual(await Promise.all([existingLazyChildWait, lateLazyChildWait]), ['existing-ok', 'late-ok']);
 
-  // 20. Already-hydrated fast path installs zero window 'lazyerror' listeners
-  let readyLazyAdds = 0;
-  const origAddReady = mockWindow.addEventListener.bind(mockWindow);
-  mockWindow.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject | null, opts?: boolean | AddEventListenerOptions) => {
-    if (type === 'lazyerror') readyLazyAdds++;
-    return origAddReady(type, listener, opts);
-  }) as typeof mockWindow.addEventListener;
-  try {
-    const fastEl = new HydPostError();
-    (fastEl as unknown as MockElement).localName = 'hyd-post-error';
-    fastEl.connectedCallback();
-    assert.equal(await fastEl.$whenHydrated(() => 'fast-ok'), 'fast-ok');
-    assert.equal(readyLazyAdds, 0, 'already-hydrated wait must not attach window lazyerror listener');
-  } finally {
-    mockWindow.addEventListener = origAddReady;
-  }
+  // Pre-mount wait on an already-defined dormant StaticTemplateHost with SSR children resolves on connect without activating.
+  const { installTemplateElementRuntime } = await import('./static-host.js');
+  registerTemplateData({ 'hyd-dormant-static-host': { v: 8, h: '<span></span>', l: [0], th: 1 } });
+  installTemplateElementRuntime();
+  const DormantCtor = customElements.get('hyd-dormant-static-host')!;
+  assert.ok(DormantCtor, 'staticHosts defines StaticTemplateHost');
+  const dormantStatic = new DormantCtor() as unknown as InstanceType<typeof TemplateElement>;
+  (dormantStatic as unknown as MockElement).localName = 'hyd-dormant-static-host';
+  (dormantStatic as unknown as MockElement).isConnected = false;
+  (dormantStatic as unknown as MockElement).firstChild = { nodeType: 1 } as ChildNode;
+  const dormantWait = whenHydrated(dormantStatic, () => 'dormant-ready');
+  (dormantStatic as unknown as MockElement).isConnected = true;
+  dormantStatic.connectedCallback();
+  assert.equal(await dormantWait, 'dormant-ready');
+  assert.equal((dormantStatic as unknown as { $deferredSSR?: boolean }).$deferredSSR, true, 'must stay dormant');
 
-  // Ensure live contract.renderWork binding stays active
   assert.ok(contract.renderWork !== undefined);
 });
