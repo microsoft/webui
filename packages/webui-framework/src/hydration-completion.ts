@@ -486,7 +486,8 @@ function wrapRenderObserver(base?: RenderObserverLike): RenderObserverLike {
     l(el, prev) { base?.l(el, prev); },
     x(el, error) {
       if (!isPostHydration(el)) {
-        const propagate = !(el as HydratableElement).$mountPhase;
+        const h = el as HydratableElement;
+        const propagate = !h.$mountPhase || !h.$hydrated;
         if (propagate || !elementFailures.has(el)) recordFailure(el, error, propagate);
       }
       base?.x(el, error);

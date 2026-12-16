@@ -1244,6 +1244,47 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
   await assert.rejects(recParentWait, err => err === reconcileBoom);
   assert.equal(await recChildWait, 1);
 
+  // Failed reconnect remount after $destroy() ($mountPhase === 2, $hydrated === false) leaves
+  // the parent as an unreleased hydration barrier and must reject stranded deferred descendants.
+  registerTemplateData({
+    'hyd-remount-fail-parent': { v: 8, h: '', l: [0] },
+    'hyd-remount-stranded-child': { v: 8, h: '', l: [0] },
+  });
+  const remountBoom = new Error('reconnect remount failed');
+  class HydRemountFailParent extends TemplateElement {}
+  class HydRemountStrandedChild extends TemplateElement {}
+  HydRemountFailParent.define('hyd-remount-fail-parent');
+  HydRemountStrandedChild.define('hyd-remount-stranded-child');
+  const remountParent = new HydRemountFailParent();
+  (remountParent as unknown as MockElement).localName = 'hyd-remount-fail-parent';
+  (remountParent as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
+  remountParent.connectedCallback();
+  await remountParent.$whenHydrated();
+
+  (remountParent as unknown as MockElement).isConnected = false;
+  remountParent.$destroy();
+  (remountParent as unknown as { $hydrate: () => never }).$hydrate = () => { throw remountBoom; };
+
+  const strandedEarly = new HydRemountStrandedChild();
+  (strandedEarly as unknown as MockElement).localName = 'hyd-remount-stranded-child';
+  (strandedEarly as unknown as MockElement).parentNode = remountParent;
+  (strandedEarly as unknown as MockElement).parentElement = remountParent;
+  (strandedEarly as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
+  strandedEarly.connectedCallback();
+  const strandedEarlyWait = strandedEarly.$whenHydrated();
+
+  (remountParent as unknown as MockElement).isConnected = true;
+  assert.throws(() => remountParent.connectedCallback(), err => err === remountBoom);
+  await assert.rejects(strandedEarlyWait, err => err === remountBoom);
+
+  const strandedLate = new HydRemountStrandedChild();
+  (strandedLate as unknown as MockElement).localName = 'hyd-remount-stranded-child';
+  (strandedLate as unknown as MockElement).parentNode = remountParent;
+  (strandedLate as unknown as MockElement).parentElement = remountParent;
+  (strandedLate as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
+  strandedLate.connectedCallback();
+  await assert.rejects(strandedLate.$whenHydrated(), err => err === remountBoom);
+
   // Atomic connectedMoveCallback() releases a barrier-deferred child moved out of a deferred parent.
   registerTemplateData({
     'hyd-lazy-barrier': { v: 8, h: '', l: [0] },
