@@ -1684,6 +1684,42 @@ test('queuing new work inside a late ShadowRoot invalidates the snapshot so olde
   finish(lightChild);
   assert.equal(await sectionWait, 'captured-after-shadow-queue');
   assert.equal(observingRender, false);
+
+  // Host-queued variant: queuing work directly on nativeParent after late attachShadow()
+  // must not mark the new ShadowRoot covered when nativeParent was already indexed in snapshot.
+  const host2 = new Host();
+  const light2 = new SlotHost();
+  light2.parent = host2;
+  queueRenderWork(light2, UPDATE_WORK);
+  const w1 = whenRendered(siblingA, undefined, () => 'a2');
+  const w2 = whenRendered(siblingB, undefined, () => 'b2');
+
+  const shadow2 = new Host();
+  Object.defineProperty(shadow2, 'nodeType', { value: 11, configurable: true });
+  Object.defineProperty(shadow2, 'host', { value: host2, configurable: true });
+  Object.defineProperty(host2, 'shadowRoot', { value: shadow2, configurable: true });
+  const section2 = new Host();
+  section2.parent = shadow2;
+  section2.getRootNode = () => shadow2;
+  const slot2 = new Host();
+  slot2.parent = section2;
+  slot2.getRootNode = () => shadow2;
+  light2.slotTarget = slot2 as unknown as HTMLSlotElement;
+
+  queueRenderWork(host2, UPDATE_WORK);
+  let section2Settled = false;
+  const section2Wait = whenRendered(section2, undefined, () => {
+    section2Settled = true;
+    return 'captured-after-host-queue';
+  });
+
+  finish(host2);
+  assert.deepEqual(await Promise.all([w1, w2]), ['a2', 'b2']);
+  assert.equal(section2Settled, false, 'section inside late ShadowRoot must still wait for light2 after host work');
+
+  finish(light2);
+  assert.equal(await section2Wait, 'captured-after-host-queue');
+  assert.equal(observingRender, false);
 });
 
 test('no-op callback exits do not invalidate the shared turn snapshot across sibling waits', async () => {

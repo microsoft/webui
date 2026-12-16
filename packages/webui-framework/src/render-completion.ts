@@ -213,18 +213,18 @@ export function cancelRenderTask(task: RenderTask): void {
 
 export function queueRenderWork(element: WorkElement, kind: number, immediate = false): boolean {
   if (immediate && !observingRender) return false;
-  (gated ??= new Map()).set(element, (gated.get(element) ?? 0) | kind);
+  (gated ??= new Map()).set(element, gated.get(element)! | kind);
   if (observingRender) renderState?.q(element);
   return true;
 }
 
 export function hasRenderWork(element: WorkElement, kind: number): boolean {
-  return !!((gated?.get(element) ?? 0) & kind);
+  return !!(gated?.get(element)! & kind);
 }
 
 export function finishRenderWork(element: WorkElement, kind: number): void {
   if (gated) {
-    const remaining = (gated.get(element) ?? 0) & ~kind;
+    const remaining = gated.get(element)! & ~kind;
     if (remaining) gated.set(element, remaining);
     else gated.delete(element);
   }
@@ -344,7 +344,7 @@ function createRenderObserver() {
           snap = undefined;
           if (!open) break;
         } else {
-          const sr = (cur as Element).shadowRoot;
+          const sr = !snap.has(cur) && (cur as Element).shadowRoot;
           if (sr) snap.set(sr, snap.get(sr));
           addByKey(snap, cur, snapWork!);
         }
