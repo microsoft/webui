@@ -249,10 +249,9 @@ function sortSentinels(list: Element[], desc = false): void {
 
 declare const __WEBUI_DEV__: boolean;
 
-const noSpansMsg = (): string =>
-  typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-    ? "spans disabled; pass { spans: streamingSpans } from '@microsoft/webui-framework/streaming/spans.js' to startStreaming()"
-    : 'spans disabled';
+const NO_SPANS = typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+  ? "spans disabled; pass { spans: streamingSpans } from '@microsoft/webui-framework/streaming/spans.js' to startStreaming()"
+  : 'spans disabled';
 
 /** Order unconsumed sentinels by wire sequence when `startStreaming()` runs late. */
 export function sortInitialUpgradedQueue(): void {
@@ -386,16 +385,15 @@ function processSentinel(sentinel: Element): boolean {
   try {
     const state = resolveRangeState(payload as BoundaryBootstrap | SpanCompletionPayload, sequence);
     const spans = streamingHooks.p;
-    const noSpans = noSpansMsg();
     let bypass: SpanBypass | undefined;
     let boundary: UpdatableBoundary | undefined;
     if (isSpan) {
-      const invalid = spans ? spans[1](target, range as readonly [Comment, Comment]) : noSpans;
+      const invalid = spans ? spans[1](target, range as readonly [Comment, Comment]) : NO_SPANS;
       if (invalid) throwStreamingError(invalid);
     } else {
       const enclosing = (payload as BoundaryBootstrap).enclosingSpanInstanceId;
       if (enclosing !== undefined && rangeStart.parentNode) {
-        const res = spans ? spans[0](rangeStart.parentNode, enclosing) : noSpans;
+        const res = spans ? spans[0](rangeStart.parentNode, enclosing) : NO_SPANS;
         if (typeof res === 'string') throwStreamingError(res);
         bypass = res;
       }
@@ -497,7 +495,7 @@ export function installStreamingTruncationGuard(): void {
   if (typeof document > 'u') return;
   if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && document.querySelector) {
     const msg = !streamingHooks.p && document.querySelector('[data-ws-span]')
-      ? noSpansMsg()
+      ? NO_SPANS
       : !streamingHooks.y && document.querySelector('style[data-ws-style]')
         ? "Pass { styles: streamingStyles } from '@microsoft/webui-framework/streaming/styles.js' to startStreaming()"
         : undefined;

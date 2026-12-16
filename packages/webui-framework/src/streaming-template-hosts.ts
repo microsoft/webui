@@ -4,16 +4,11 @@
 import { fail } from './fail.js';
 import { streamingHooks } from './streaming-hooks.js';
 import { installTemplateDefinitionPreparation } from './template-registry.js';
-import { templateNeedsStaticHost } from './template-roots.js';
-import type { TemplateMeta } from './template-types.js';
+import { needsStaticHost } from './template-roots.js';
 
 let generation = 0;
 let installed = false;
 let pending: Promise<void> | undefined;
-
-function needsStaticHost(meta: TemplateMeta | undefined, tag: string): boolean {
-  return !!meta && templateNeedsStaticHost(meta) && !window.__webui?.templateHostExclusions?.has(tag);
-}
 
 /**
  * Opt-in installer for on-demand dormant custom-element host loading during
