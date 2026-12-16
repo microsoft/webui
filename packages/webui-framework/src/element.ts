@@ -42,6 +42,7 @@ import {
 import type {
   CompiledEventArg,
   CompiledEventArgs,
+  EventListenerFlags,
   TemplateBlockMeta,
   TemplateMeta,
 } from './template.js';
@@ -61,14 +62,8 @@ interface BoundTemplateEvent extends TemplateEventListener {
 }
 
 function resolveEventArg(owner: TemplateElement, arg: CompiledEventArg, event: Event, scope?: ScopeFrame): unknown {
-  switch (arg[0]) {
-    case 'e': return event;
-    case 'p': return owner.$resolveValue(arg[1], scope);
-    case 's':
-    case 'n': return arg[1];
-    case 'b': return !!arg[1];
-    case 'z': return null;
-  }
+  const k = arg[0];
+  return k === 'e' ? event : k === 'p' ? owner.$resolveValue(arg[1], scope) : k === 'b' ? !!arg[1] : k === 'z' ? null : arg[1];
 }
 
 /**
@@ -128,7 +123,7 @@ export class WebUIElement extends TemplateElement {
   }
 
   override $destroy(): void {
-    if (this.$ap !== undefined) this.$ap &= ~AUTHORED_LIVE;
+    if (this.$ap) this.$ap &= ~AUTHORED_LIVE;
     super.$destroy();
   }
 
@@ -145,17 +140,15 @@ export class WebUIElement extends TemplateElement {
       } finally {
         releasePropertyChanges(this);
       }
-    } else {
-      const queued = changes ?? (this.$pc = new Map());
-      if (!queued.has(name)) queued.set(name, oldValue);
+    } else if (!(this.$pc ??= new Map()).has(name)) {
+      this.$pc.set(name, oldValue);
     }
   }
 
   protected override $ra(): boolean {
     if (!this.$ce()) return !this.$pc;
     if (this.$ap === undefined) {
-      const names = getObservableNames(this.constructor as Function);
-      for (const name of names) {
+      for (const name of this.$observableNames()) {
         if (typeof (this as Record<string, unknown>)[`${name}Changed`] !== 'function') continue;
         this.$ap = AUTHORED_LIVE;
         if (Object.hasOwn(this, `_${name}`)) {
@@ -232,7 +225,7 @@ export class WebUIElement extends TemplateElement {
   }
 
   override disconnectedCallback(): void {
-    if (this.$ap !== undefined) this.$ap &= ~AUTHORED_LIVE;
+    if (this.$ap) this.$ap &= ~AUTHORED_LIVE;
     if (this.$lm !== undefined) {
       disconnectLazyHydration(this);
     }
@@ -366,18 +359,19 @@ function wireEvents(
   };
   if (groups) {
     for (let i = 0; i < groups.length; i++) {
-      const [eventName, bindings] = groups[i];
+      const [eventName, bindings, flags] = groups[i];
       for (let j = 0; j < bindings.length; j++) {
         const [handlerName, args, target] = bindings[j];
         const el = elements[target];
-        if (el?.nodeType === 1) push(addEvent(host, el, eventName, handlerName, args, instance.scope));
+        if (el?.nodeType === 1) push(addEvent(host, el, eventName, handlerName, args, flags, instance.scope));
       }
     }
   }
-  // Only composed inner events reach these host listeners.
+  // Root listeners attach directly to the host element (Shadow composed events or Light DOM bubbling/capture events).
   if (rootEvents) {
     for (let i = 0; i < rootEvents.length; i++) {
-      push(addEvent(host, host, rootEvents[i][0], rootEvents[i][1], rootEvents[i][2]));
+      const r = rootEvents[i];
+      push(addEvent(host, host, r[0], r[1], r[2], r[3]));
     }
   }
   if (listeners && count) {
@@ -388,19 +382,21 @@ function wireEvents(
 
 function addEvent(
   host: WebUIElement,
-  target: EventTarget,
-  eventName: string,
+  t: EventTarget,
+  e: string,
   handlerName: string,
-  args: CompiledEventArgs,
-  scope?: ScopeFrame,
+  a: CompiledEventArgs,
+  flags?: EventListenerFlags,
+  s?: ScopeFrame,
 ): BoundTemplateEvent | undefined {
-  const method = (host as unknown as Record<string, unknown>)[handlerName];
-  if (typeof method !== 'function') return;
+  const m = (host as unknown as Record<string, unknown>)[handlerName];
+  if (typeof m !== 'function') return;
+  const c = !!(flags! & 1);
   const listener: BoundTemplateEvent = {
-    o: host, t: target, e: eventName, m: method as EventHandler, a: args, s: scope,
+    o: host, t, e, c, m: m as EventHandler, a, s,
     handleEvent: handleTemplateEvent,
   };
-  target.addEventListener(eventName, listener);
+  t.addEventListener(e, listener, flags! & 2 ? { capture: c, passive: true } : c || undefined);
   return listener;
 }
 
@@ -426,27 +422,14 @@ function wireRefs(
 }
 
 function handleTemplateEvent(this: BoundTemplateEvent, event: Event): void {
-  const { o: owner, m: method, a: args, s: scope } = this;
-  switch (args.length) {
-    case 0:
-      method.call(owner);
-      return;
-    case 1:
-      method.call(owner, resolveEventArg(owner, args[0], event, scope));
-      return;
-    case 2:
-      method.call(
-        owner,
-        resolveEventArg(owner, args[0], event, scope),
-        resolveEventArg(owner, args[1], event, scope),
-      );
-      return;
-    default: {
-      const values = new Array<unknown>(args.length);
-      for (let i = 0; i < args.length; i++) {
-        values[i] = resolveEventArg(owner, args[i], event, scope);
-      }
-      method.apply(owner, values);
-    }
+  const { o, m, a, s } = this;
+  const n = a.length;
+  if (!n) m.call(o);
+  else if (n === 1) m.call(o, resolveEventArg(o, a[0], event, s));
+  else if (n === 2) m.call(o, resolveEventArg(o, a[0], event, s), resolveEventArg(o, a[1], event, s));
+  else {
+    const v = new Array<unknown>(n);
+    for (let i = 0; i < n; i++) v[i] = resolveEventArg(o, a[i], event, s);
+    m.apply(o, v);
   }
 }

@@ -280,6 +280,24 @@ pub mod codes {
     /// A condition expression mixes `&&` and `||` operators or exceeds the
     /// 5-operator limit, which fails at render/codegen time. Severity: warning.
     pub const UNSUPPORTED_CONDITION_OPERATORS: &str = "unsupported-condition-operators";
+    /// An `@event` attribute specifies an unknown, empty, or duplicate listener modifier.
+    pub const INVALID_EVENT_MODIFIER: &str = "invalid-event-modifier";
+    /// A component's top-level `<template>` mixes root directives (`@event`, `w-*`) with unsupported HTML attributes.
+    pub const INVALID_ROOT_TEMPLATE_ATTRIBUTE: &str = "invalid-root-template-attribute";
+    /// A `<template w-inline>` declaration is misplaced, carries a value, or combines incompatible attributes.
+    pub const INVALID_INLINE_FRAGMENT: &str = "invalid-inline-fragment";
+    /// A `<template w-inline>` hostless fragment component defines an authored client script.
+    pub const INLINE_FRAGMENT_WITH_SCRIPT: &str = "inline-fragment-with-script";
+    /// A compile-time Light DOM `<slot>` or `slot="..."` attribute is dynamic or placed inside `<for>`.
+    pub const INVALID_LIGHT_SLOT: &str = "invalid-light-slot";
+    /// Two `<slot>` elements in one Light DOM template declare the same slot name.
+    pub const DUPLICATE_LIGHT_SLOT: &str = "duplicate-light-slot";
+    /// A child element targets `slot="name"` on a Light DOM component that defines no matching `<slot name>`.
+    pub const UNKNOWN_SLOT_NAME: &str = "unknown-slot-name";
+    /// A caller passes default child content to a `<template w-inline>` component with no default `<slot>`.
+    pub const UNSLOTTED_LIGHT_CONTENT: &str = "unslotted-light-content";
+    /// Caller passthrough attributes target a multi-root `<template w-inline>` with no `w-attrs` element (or duplicate `w-attrs`).
+    pub const AMBIGUOUS_FRAGMENT_ATTR_TARGET: &str = "ambiguous-fragment-attr-target";
 }
 
 /// A build-time template-authoring diagnostic.

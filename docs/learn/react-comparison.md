@@ -254,11 +254,12 @@ or supported literals; do calculations in the handler, not in `@input`.
 text back as application state.
 
 WebUI attaches direct DOM listeners with a shared `EventListenerObject`
-dispatch function (no per-binding closures) and deterministic cleanup on block
-unmount or disconnect, so non-bubbling events and `stopPropagation()` behave
-natively. For very large lists, root host events on
-`<template shadowrootmode="open">` let one listener handle bubbling composed
-events across rows; see
+dispatch function (no per-binding closures), optional `.capture` and `.passive`
+modifiers, and deterministic cleanup on block unmount or disconnect, so
+non-bubbling events and `stopPropagation()` behave natively. For very large
+lists, root host events on a Light DOM `<template @click="{...}">` or Shadow
+`<template shadowrootmode="open">` let one listener handle events across all
+rows; see
 [how event bindings are wired](/learn/interactivity#how-event-bindings-are-wired).
 
 ## Parent-Child Communication

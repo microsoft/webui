@@ -310,38 +310,48 @@ Static-position bindings (text, attributes, events) do not have this problem. Th
 
 ### Compile-time inlining of pure Light-DOM scriptless leaves
 
-On one-shot builds with the WebUI plugin (excluding `--keep-client-templates`
-and pending projection manifests), `webui` and `webui-wasm` automatically run a
-bounded, iterative, all-or-nothing build-time inlining pass in `webui-parser`
-for pure Light-DOM scriptless leaf components (effective Light DOM, no authored
-`.ts`/`.js`, `component_modules`, or projection-manifest class, no CSS
-custom-property `--*` definitions, no `w-render`/`w-hydrate` work policy, no
+On `--plugin webui` builds (both one-shot `webui build` / `webui serve` and
+split `prepare_build` / `prepareBuild` workflows used by `webui app build` and
+`webui app dev`, excluding `--keep-client-templates` and explicit
+`ProjectionManifestSource::Pending` barriers), `webui` and `webui-wasm`
+automatically run a bounded, iterative, all-or-nothing build-time inlining pass
+in `webui-parser` for pure Light-DOM scriptless leaf components (effective Light
+DOM, no authored `.ts`/`.js`, `component_modules`, local `.define('tag')`
+registration, or projection-manifest class, no CSS custom-property `--*`
+definitions, no `w-render`/`w-hydrate` work policy, no
 `<slot>`/`<script>`/`<style>`/`<boundary>`/`<route>`/`<outlet>`/`<if lazy>`/
 named `<for id>`/virtual repeat/`@event`/`w-ref`). Direct low-level
 `HtmlParser` callers keep inlining disabled by default so consumers that do not
-forward style-only resources never lose leaf CSS. Split builds
-(`prepare_build` / `prepareBuild`, used by managed `webui app build` and
-`webui app dev`) and builds with `ProjectionManifestSource::Pending` skip this
-inlining pass before template compilation — even when no late manifest arrives
-at `finish()` — so standalone fragments and `TemplateMeta` remain intact if
-late class ownership is discovered during bundling; this is separate from
-SSR-only template elision (`--keep-client-templates`). Eligible leaves expand
-directly inside their preserved outer `<leaf-tag ...>` host element in
+forward style-only resources never lose leaf CSS. When no up-front projection
+manifest is pinned, a bounded Oxc local script scan discovers non-sibling
+`.define('tag')` registrations before compilation (failing closed when scanning
+is incomplete due to dynamic/computed `.define(...)`, symlinks, or file limits).
+In split `prepare_build` workflows, `finish()` checks late projection manifests
+against inlined leaves and dematerializes any colliding tag from retained
+in-memory preparation sources (failing closed if dematerialization would widen
+`__WEBUI_FEATURES__` beyond `prepared.runtime_defines()`). Eligible leaves
+expand directly inside their preserved outer `<leaf-tag ...>` host element in
 enclosing component templates while stripping `:prop` bindings from the host
 opening tag and substituting host inputs into the parent's scope (preserving
 shadowed-absent forwarding, missing-field dotted fallback, evaluated-boolean
 boundaries, and `<for>` variable alpha-capture safety).
 
-Because `window.customElements` is global per tag name, eligibility is
+For explicit hostless composition, `<template w-inline>` (and wrapper-preserving
+`<template w-inline="host">`) scriptless Light DOM fragments expand at compile
+time with static `<slot>` / `<slot name="...">` projection, strict lexical
+scope isolation, and caller attribute/`class`/`style`/`@event`/`w-ref`/`key`
+merging.
+
+Because `window.customElements` is global per tag name, leaf eligibility is
 all-or-nothing across the build: if any call site is top-level in the entry
 document, inside `<boundary>`, a `<route>` target, a component-asset root,
 carries `w-*` attributes, would violate unpassed-root soundness, exceeds the
 size/depth budget, or would inline a `<for>`-owning component into an eagerly
 hydrating scripted parent (defeating dormant `StaticTemplateHost` deferral),
-the tag is not inlined anywhere. Fully inlined leaves emit no `TemplateMeta`
-and never call `customElements.define()`, while any paired `.css` file stays
-registered as a style-only resource in exact cascade order within its enclosing
-`style_closures` and CSS token analysis.
+the tag is not inlined anywhere. Fully inlined leaves and `<template w-inline>`
+fragments emit no `TemplateMeta` and never call `customElements.define()`, while
+any paired `.css` file stays registered as a style-only resource in exact
+cascade order within its enclosing `style_closures` and CSS token analysis.
 
 ### Example
 
@@ -446,10 +456,10 @@ resources deliver the same metadata as JSON.
 | `r` | Repeat blocks with `[collectionRef, itemVar, blockRef, slot, keyPathRef?]`. |
 | `dp` | Per-section compiled multi-root dependency map (`Record<string, number[]>`). Maps each reactive root key to packed signed slot integers targeting this section's `tx`, `a`, `c`, `r` bindings and negative child-block descent indices (`-1 - k` in reverse document order for LIFO stack push) for nested `<if>`/`<for>` blocks whose descendants read that root. On `<for>` blocks that also read outer roots (or contain nested `<for>` blocks), `dp` includes the block's own `itemVar` (empty `[]` when the body reads only outer roots) so collection updates reconcile only item-dependent bindings while legacy v8 blocks omitting `dp[itemVar]` fall back to full row updates; component root `dp` never leaks shadowed `itemVar` keys. |
 | `fs` | Optional build-time `<for>` row skip capability: `1` when the repeat subtree reads only shallow `itemVar` paths (depth ≤ 1, no complex `:prop` item bindings, no nested `<for>` over item collections) and has no native live-property (`:value`, `:checked`, …) bindings reading `itemVar` (safe to skip unchanged primitives and immutable `Object.isFrozen(item)` snapshots whose bound properties hold immutable primitives or frozen objects/arrays); `2` when no native live-property binding reads `itemVar` but item paths traverse nested sub-objects/collections (safe to skip unchanged primitives only); absent on uncompiled/legacy metadata or when any native live property reads `itemVar` (never skip). |
-| `eg` | Event bindings grouped by event name, with handler argument specs and target paths. |
+| `eg` | Event bindings grouped into `[name, bindings, flags?]` tuples, where `flags` is an optional bitmask (`1` = capture, `2` = passive, `3` = both; omitted when `0`). Grouping preserves per-element listener registration order across groups so same-element listeners with different modifier flags attach in authored order. |
 | `b` | Nested block table (sub-templates for conditional/repeat bodies). |
 | `sd` | Shadow DOM configuration when client-created instances attach a shadow root: `1` for a plain open shadow root (using a shared `{ mode: 'open' }` constant), or a pre-compiled `ShadowRootInit` object (`{ mode: 'open', delegatesFocus?, clonable?, serializable?, referenceTarget? }`) passed directly to `attachShadow`. Omitted for Light DOM. |
-| `re` | Root-level host events (attached to the host element; observe events targeted at the host itself plus anything bubbling to it - `composed` is required only to cross a shadow boundary). |
+| `re` | Root-level host events as individual `[name, handler, args, flags?]` tuples (same optional `flags` bitmask as `eg`: `1` = capture, `2` = passive, `3` = both; omitted when `0`), authored on a top-level `<template shadowrootmode="open" @event>` or unwrapped Light DOM `<template @event>` wrapper. Attached once to the custom-element host; observe events targeted at the host itself plus anything bubbling to it (`composed` is required only to cross a shadow boundary). |
 | `v` | Required format `8`, shared by ordinary components and hostless sections (adds per-section multi-root `dp` dependency maps and interned pre-split `p` path tables, replacing single-root `rp` and inline string path references; builds on v7 `ShadowRootInit` on `sd` and v6 native live-property attribute kinds `4..6`). Missing or different versions are rejected. |
 | `tr`, `ta` | Component-level state roots and corresponding observed attributes. When `tr` is present and `ta` is absent, each uppercase ASCII letter after the first character in a root becomes a hyphen and its lowercase form. Registration validates these roots. The renderer derives names at element definition or when resolving an attribute against refreshed metadata. Irregular and non-ASCII mappings use explicit `ta`. |
 | `d` | Sorted direct ordinary resource dependencies. Absence is empty. Route activation and nested lazy edges are excluded. |
@@ -835,10 +845,10 @@ On reactive flip:
 
 Two flavours:
 
-- **Element events** (`@click="{handler(item.id, e)}"`): wired during view finalization. The compiled metadata emits `eg` groups shaped as `[event, [[handler, argSpecs, targetPath, usesEvent?]]]`. Hydration resolves `targetPath` to the real element and retains the active scope frame so `argSpecs` resolve against the same repeat item or component state at dispatch time. Listeners attach to the bound element, so `event.currentTarget` is correct and `stopPropagation()` behaves as authored.
+- **Element events** (`@click="{handler(item.id, e)}"`, plus optional `.capture` / `.passive` modifiers and `$event` alias; `.` in `@event` attribute names is reserved for modifiers, so custom events use hyphens or colons rather than dots): wired during view finalization. The compiled metadata emits `eg` groups shaped as `[event, [[handler, argSpecs, targetPath, usesEvent?]], flags?]`, where optional `flags` is a bitmask (`1` = capture, `2` = passive, `3` = both; omitted when `0` so unmodified events add 0 bytes). Consecutive bindings sharing `(event, flags)` are grouped unless doing so would reorder two listeners targeting the same element with different modifier flags, preserving authored `addEventListener` registration order. Hydration resolves `targetPath` to the real element and retains the active scope frame so `argSpecs` resolve against the same repeat item or component state at dispatch time. Listeners attach to the bound element, so `event.currentTarget` is correct and `stopPropagation()` behaves as authored.
 
-  Bindings are never delegated to the render root. Finalization runs once per block instance and the render root is shared across instances, so delegating would stack one listener per block on the same node and fire all of them per dispatch — O(N) for no reduction in listener count. It would also miss non-bubbling events (`focus`, `blur`, `mouseenter`, `load`, `error`, `toggle`, media) and app-defined events dispatched without `bubbles: true`, which no shipped event-name table can cover.
-- **Root events** (`re` field): used for `@custom-event` on the component's `<template>` root. Attached to the **host element**, the only node that observes both events dispatched on the host itself (which never enter the shadow tree) and `composed` events on their way out of it. Non-composed events (`change`, `submit`, `select`, media) stop at the shadow root by design and are bound per element instead. Because the listener is on the host, `event.target` is retargeted to the host for inner events — use `event.composedPath()[0]` to recover the originating element.
+  Bindings are never delegated to the render root. Finalization runs once per block instance and the render root is shared across instances, so delegating would stack one listener per block on the same node and fire all of them per dispatch - O(N) for no reduction in listener count. It would also miss non-bubbling events (`focus`, `blur`, `mouseenter`, `load`, `error`, `toggle`, media) and app-defined events dispatched without `bubbles: true`, which no shipped event-name table can cover.
+- **Root events** (`re` field): used for `@event` (with optional `.capture` / `.passive` modifiers) on a component's top-level `<template shadowrootmode="open" @event>` or unwrapped Light DOM `<template @event>` wrapper. Emits individual `[event, handler, argSpecs, flags?]` tuples (same optional `flags` bitmask as `eg`, omitted when `0`) and attaches once to the **host element**. In Shadow DOM, the host observes events dispatched on the host itself and `composed` events crossing out of the shadow tree (`event.target` is retargeted to the host - use `event.composedPath()[0]`). In Light DOM, the wrapper is unwrapped (no inert `<template>` is rendered) and the host observes any bubbling event (or non-bubbling event such as `@focus.capture`) from descendant Light DOM nodes with `event.target` preserved, enabling 1-listener host delegation for repeated rows.
 
 Each direct listener is also its removal record and shares dispatch code;
 listeners do not allocate separate dispatch and removal closures. The view sizes

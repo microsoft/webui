@@ -404,10 +404,27 @@ fn scan_element_roots(
     if !el.self_closing() && !el.is_void() {
         let inner = el.inner();
         if !inner.is_empty() {
+            if is_opaque_raw_text_tag(el.name()) {
+                return Some(());
+            }
+            if is_text_interpolated_raw_tag(el.name()) {
+                collect_handlebars_roots(&el.source()[inner], loop_vars, roots)?;
+                return Some(());
+            }
             ops.push(ScanOp::Range(inner));
         }
     }
     Some(())
+}
+
+pub(super) fn is_opaque_raw_text_tag(name: &str) -> bool {
+    name.eq_ignore_ascii_case("script")
+        || name.eq_ignore_ascii_case("style")
+        || name.eq_ignore_ascii_case("xmp")
+}
+
+pub(super) fn is_text_interpolated_raw_tag(name: &str) -> bool {
+    name.eq_ignore_ascii_case("textarea") || name.eq_ignore_ascii_case("title")
 }
 
 // ── Iterative template rewriter ─────────────────────────────────────────
@@ -1065,12 +1082,12 @@ impl<'a> RewriteCtx<'a> {
     }
 }
 
-enum RewrittenCond {
+pub(super) enum RewrittenCond {
     Const(bool),
     Expr(ConditionExpr),
 }
 
-fn expr_cannot_fail(root: &ConditionExpr) -> bool {
+pub(super) fn expr_cannot_fail(root: &ConditionExpr) -> bool {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node.expr.as_ref() {
@@ -1097,7 +1114,7 @@ fn expr_cannot_fail(root: &ConditionExpr) -> bool {
     true
 }
 
-fn fold_compound(
+pub(super) fn fold_compound(
     left: RewrittenCond,
     op: LogicalOperator,
     right: RewrittenCond,
@@ -1138,7 +1155,7 @@ fn fold_compound(
 
 /// Serialize a `ConditionExpr` back to template syntax iteratively and verify
 /// exact AST round-trip equivalence via `ConditionParser`.
-fn serialize_and_verify_condition(
+pub(super) fn serialize_and_verify_condition(
     expr: &ConditionExpr,
     parser: &ConditionParser,
 ) -> Option<String> {
@@ -1207,7 +1224,7 @@ pub(crate) fn split_root(path: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn substitute_prop_path(root: &str, target: &str, rest: Option<&str>) -> Option<String> {
+pub(super) fn substitute_prop_path(root: &str, target: &str, rest: Option<&str>) -> Option<String> {
     match rest {
         Some(rest) => {
             if target != root {
@@ -1223,7 +1240,7 @@ fn substitute_prop_path(root: &str, target: &str, rest: Option<&str>) -> Option<
     }
 }
 
-fn push_handlebars(out: &mut String, expr: &str, raw: bool) {
+pub(super) fn push_handlebars(out: &mut String, expr: &str, raw: bool) {
     if raw {
         out.push_str("{{{");
         out.push_str(expr);
@@ -1235,31 +1252,41 @@ fn push_handlebars(out: &mut String, expr: &str, raw: bool) {
     }
 }
 
-fn push_text_escaped(out: &mut String, value: &str) {
-    for ch in value.chars() {
+pub(super) fn push_text_escaped(out: &mut String, value: &str) {
+    let mut chars = value.chars().peekable();
+    let mut first = true;
+    while let Some(ch) = chars.next() {
+        let prev_open_brace = first && out.ends_with('{');
+        first = false;
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
+            '{' if prev_open_brace || chars.peek() == Some(&'{') => out.push_str("&#123;"),
             _ => out.push(ch),
         }
     }
 }
 
-fn push_attr_escaped(out: &mut String, value: &str, quote: char) {
-    for ch in value.chars() {
+pub(super) fn push_attr_escaped(out: &mut String, value: &str, quote: char) {
+    let mut chars = value.chars().peekable();
+    let mut first = true;
+    while let Some(ch) = chars.next() {
+        let prev_open_brace = first && out.ends_with('{');
+        first = false;
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' if quote == '"' => out.push_str("&quot;"),
             '\'' if quote == '\'' => out.push_str("&#39;"),
+            '{' if prev_open_brace || chars.peek() == Some(&'{') => out.push_str("&#123;"),
             _ => out.push(ch),
         }
     }
 }
 
-fn attr_quote(raw_attr: &str) -> char {
+pub(super) fn attr_quote(raw_attr: &str) -> char {
     let Some((_, rhs)) = raw_attr.split_once('=') else {
         return '"';
     };
@@ -1271,7 +1298,7 @@ fn attr_quote(raw_attr: &str) -> char {
     }
 }
 
-fn format_condition_string_literal(lit: &str) -> Option<String> {
+pub(super) fn format_condition_string_literal(lit: &str) -> Option<String> {
     if lit.contains("{{") {
         return None;
     }
@@ -1292,7 +1319,7 @@ fn format_condition_string_literal(lit: &str) -> Option<String> {
     None
 }
 
-fn is_valid_state_path(path: &str) -> bool {
+pub(super) fn is_valid_state_path(path: &str) -> bool {
     if path.is_empty() || matches!(path, "true" | "false" | "null") {
         return false;
     }
@@ -1308,7 +1335,7 @@ fn is_valid_state_path(path: &str) -> bool {
         && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '$')
 }
 
-fn is_valid_condition_path(path: &str) -> bool {
+pub(super) fn is_valid_condition_path(path: &str) -> bool {
     if path.is_empty() || matches!(path, "true" | "false" | "null") {
         return false;
     }
@@ -1324,7 +1351,7 @@ fn is_valid_condition_path(path: &str) -> bool {
         && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '.')
 }
 
-fn is_valid_for_collection(path: &str) -> bool {
+pub(super) fn is_valid_for_collection(path: &str) -> bool {
     !path.is_empty()
         && path
             .bytes()
@@ -1341,7 +1368,7 @@ pub(crate) fn split_for_each(each: &str) -> Option<(&str, &str)> {
     Some((item, collection))
 }
 
-fn strip_condition_braces(value: &str) -> &str {
+pub(super) fn strip_condition_braces(value: &str) -> &str {
     let value = value.trim();
     value
         .strip_prefix("{{")
@@ -1360,7 +1387,7 @@ pub(crate) fn is_whitespace_or_comments_only(source: &str) -> bool {
     true
 }
 
-fn record_path_root(path: &str, loop_vars: &[String], roots: &mut BTreeSet<String>) {
+pub(super) fn record_path_root(path: &str, loop_vars: &[String], roots: &mut BTreeSet<String>) {
     if matches!(path, "true" | "false" | "null") {
         return;
     }
@@ -1370,7 +1397,7 @@ fn record_path_root(path: &str, loop_vars: &[String], roots: &mut BTreeSet<Strin
     }
 }
 
-fn collect_handlebars_roots(
+pub(super) fn collect_handlebars_roots(
     text: &str,
     loop_vars: &[String],
     roots: &mut BTreeSet<String>,
@@ -1399,7 +1426,7 @@ fn collect_handlebars_roots(
     Some(())
 }
 
-fn collect_condition_roots(
+pub(super) fn collect_condition_roots(
     cond: &ConditionExpr,
     loop_vars: &[String],
     roots: &mut BTreeSet<String>,
