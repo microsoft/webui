@@ -19,6 +19,10 @@ use crate::html_parser::{Element, Event, Walker};
 use crate::native_property::{self, NativePropertyKind};
 use crate::{ConditionParser, HtmlParser};
 
+use super::slots::{
+    check_slotted_no_loop_capture, distribute_call_site_children, CallSiteSlots, SlotCatalog,
+};
+
 /// One call-site attribute mapped onto a component's camelCase prop name.
 #[derive(Debug, Clone)]
 pub(crate) enum PropBinding {
@@ -65,6 +69,7 @@ pub(crate) struct InlineBody<'a> {
     pub(crate) tag_name: &'a str,
     pub(crate) html: &'a str,
     pub(crate) has_css: bool,
+    pub(crate) slots: &'a SlotCatalog,
     pub(crate) inlined_host_offsets: &'a [usize],
     pub(crate) inlined_style_sites: &'a [(usize, String)],
     pub(crate) inlined_tags: &'a [String],
@@ -237,16 +242,27 @@ pub(crate) fn expand_call_site(
         });
     }
 
-    // Non-empty leaf body requires an explicit closing tag and no non-whitespace call-site children.
-    if element.self_closing() || !call_children_empty {
-        return None;
-    }
+    // Non-empty leaf body without `<slot>` requires an explicit closing tag and no non-whitespace call-site children.
+    let distributed_slots = if body.slots.has_any {
+        let inner = if element.self_closing() {
+            ""
+        } else {
+            call_children
+        };
+        distribute_call_site_children("caller", body.tag_name, inner, body.slots, true).ok()?
+    } else {
+        if element.self_closing() || !call_children_empty {
+            return None;
+        }
+        CallSiteSlots::default()
+    };
 
     let mut ctx = RewriteCtx {
         bindings: &call_site.bindings,
         scope,
         condition_parser,
         body,
+        slots: &distributed_slots,
         local_loop_vars: Vec::new(),
         output: String::with_capacity(
             body.html.len() + call_site.host_attrs_html.len() + call_children.len() + 32,
@@ -265,8 +281,10 @@ pub(crate) fn expand_call_site(
     ctx.output.push('>');
 
     ctx.rewrite_range(0..body.html.len())?;
-    // Match `enter_component_directive`: call-site children follow the leaf body.
-    ctx.output.push_str(call_children);
+    if !body.slots.has_any {
+        // Match `enter_component_directive`: call-site children follow the leaf body.
+        ctx.output.push_str(call_children);
+    }
 
     ctx.output.push_str("</");
     ctx.output.push_str(element.name());
@@ -423,6 +441,7 @@ struct RewriteCtx<'a> {
     scope: &'a CallSiteScope<'a>,
     condition_parser: &'a ConditionParser,
     body: &'a InlineBody<'a>,
+    slots: &'a CallSiteSlots,
     local_loop_vars: Vec<String>,
     output: String,
     host_offsets: Vec<usize>,
@@ -478,6 +497,31 @@ impl<'a> RewriteCtx<'a> {
     }
 
     fn rewrite_element(&mut self, el: &Element<'a>, ops: &mut Vec<RewriteOp<'a>>) -> Option<()> {
+        if el.name().eq_ignore_ascii_case("slot") {
+            let name = el
+                .attr("name")
+                .map(|v| html_escape::decode_html_entities(v).into_owned());
+            let supplied = match name.as_deref() {
+                None | Some("") => self.slots.default_html.as_deref(),
+                Some(slot_name) => self.slots.named_html.get(slot_name).map(String::as_str),
+            };
+            if let Some(caller_html) = supplied {
+                if !check_slotted_no_loop_capture(
+                    caller_html,
+                    &self.local_loop_vars,
+                    self.condition_parser,
+                ) {
+                    return None;
+                }
+                self.output.push_str(caller_html);
+            } else if !el.self_closing() {
+                let inner = el.inner();
+                if !inner.is_empty() {
+                    ops.push(RewriteOp::Range(inner));
+                }
+            }
+            return Some(());
+        }
         match el.name() {
             "for" => return self.rewrite_for(el, ops),
             "if" => return self.rewrite_if(el, ops),
@@ -1065,7 +1109,7 @@ impl<'a> RewriteCtx<'a> {
     }
 }
 
-enum RewrittenCond {
+pub(super) enum RewrittenCond {
     Const(bool),
     Expr(ConditionExpr),
 }
@@ -1138,7 +1182,7 @@ fn fold_compound(
 
 /// Serialize a `ConditionExpr` back to template syntax iteratively and verify
 /// exact AST round-trip equivalence via `ConditionParser`.
-fn serialize_and_verify_condition(
+pub(super) fn serialize_and_verify_condition(
     expr: &ConditionExpr,
     parser: &ConditionParser,
 ) -> Option<String> {
@@ -1207,7 +1251,7 @@ pub(crate) fn split_root(path: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn substitute_prop_path(root: &str, target: &str, rest: Option<&str>) -> Option<String> {
+pub(super) fn substitute_prop_path(root: &str, target: &str, rest: Option<&str>) -> Option<String> {
     match rest {
         Some(rest) => {
             if target != root {
@@ -1223,7 +1267,7 @@ fn substitute_prop_path(root: &str, target: &str, rest: Option<&str>) -> Option<
     }
 }
 
-fn push_handlebars(out: &mut String, expr: &str, raw: bool) {
+pub(super) fn push_handlebars(out: &mut String, expr: &str, raw: bool) {
     if raw {
         out.push_str("{{{");
         out.push_str(expr);
@@ -1235,7 +1279,7 @@ fn push_handlebars(out: &mut String, expr: &str, raw: bool) {
     }
 }
 
-fn push_text_escaped(out: &mut String, value: &str) {
+pub(super) fn push_text_escaped(out: &mut String, value: &str) {
     for ch in value.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -1246,7 +1290,7 @@ fn push_text_escaped(out: &mut String, value: &str) {
     }
 }
 
-fn push_attr_escaped(out: &mut String, value: &str, quote: char) {
+pub(super) fn push_attr_escaped(out: &mut String, value: &str, quote: char) {
     for ch in value.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -1259,7 +1303,7 @@ fn push_attr_escaped(out: &mut String, value: &str, quote: char) {
     }
 }
 
-fn attr_quote(raw_attr: &str) -> char {
+pub(super) fn attr_quote(raw_attr: &str) -> char {
     let Some((_, rhs)) = raw_attr.split_once('=') else {
         return '"';
     };
@@ -1271,7 +1315,7 @@ fn attr_quote(raw_attr: &str) -> char {
     }
 }
 
-fn format_condition_string_literal(lit: &str) -> Option<String> {
+pub(super) fn format_condition_string_literal(lit: &str) -> Option<String> {
     if lit.contains("{{") {
         return None;
     }
@@ -1292,7 +1336,7 @@ fn format_condition_string_literal(lit: &str) -> Option<String> {
     None
 }
 
-fn is_valid_state_path(path: &str) -> bool {
+pub(super) fn is_valid_state_path(path: &str) -> bool {
     if path.is_empty() || matches!(path, "true" | "false" | "null") {
         return false;
     }
@@ -1308,7 +1352,7 @@ fn is_valid_state_path(path: &str) -> bool {
         && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '$')
 }
 
-fn is_valid_condition_path(path: &str) -> bool {
+pub(super) fn is_valid_condition_path(path: &str) -> bool {
     if path.is_empty() || matches!(path, "true" | "false" | "null") {
         return false;
     }
@@ -1324,7 +1368,7 @@ fn is_valid_condition_path(path: &str) -> bool {
         && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '.')
 }
 
-fn is_valid_for_collection(path: &str) -> bool {
+pub(super) fn is_valid_for_collection(path: &str) -> bool {
     !path.is_empty()
         && path
             .bytes()
@@ -1341,7 +1385,7 @@ pub(crate) fn split_for_each(each: &str) -> Option<(&str, &str)> {
     Some((item, collection))
 }
 
-fn strip_condition_braces(value: &str) -> &str {
+pub(super) fn strip_condition_braces(value: &str) -> &str {
     let value = value.trim();
     value
         .strip_prefix("{{")

@@ -33,9 +33,10 @@ pub struct PreparedBuild {
 /// Write the generated module and component assets, bundle the client, then
 /// call [`PreparedBuild::finish`], optionally with managed-bundle proof.
 ///
-/// Because managed-bundle class ownership can arrive later in `finish()`,
-/// compile-time Light-DOM leaf inlining is deferred on split builds so a leaf
-/// class declared in a shared module never loses its standalone template.
+/// Local `.define('tag')` registrations are pre-scanned before template
+/// compilation so pure Light-DOM scriptless leaves inline in a single pass,
+/// while late projection manifests claiming an inlined tag deterministically
+/// dematerialize that tag during `finish()`.
 pub fn prepare_build(options: BuildOptions) -> Result<PreparedBuild, WebUIError> {
     prepare_build_inner(options, true)
 }
@@ -215,6 +216,7 @@ impl PreparedBuild {
         self.options
             .projection_manifests
             .extend(projection_manifests);
+        self.dematerialize_late_manifest_leaves_if_needed()?;
         let attr_properties =
             apply_projection(&mut self.raw, &self.options, &self.lazy_pack_files)?;
         finalize_hydration_reads(&mut self.raw);
@@ -269,6 +271,43 @@ impl PreparedBuild {
             warnings: self.raw.warnings,
             stats,
         })
+    }
+
+    fn dematerialize_late_manifest_leaves_if_needed(&mut self) -> Result<(), WebUIError> {
+        if self.options.plugin != Some(Plugin::WebUI)
+            || self.options.projection_manifests.is_empty()
+            || self.raw.preloaded_projection.is_some()
+        {
+            return Ok(());
+        }
+        let has_pending = self
+            .options
+            .projection_manifests
+            .iter()
+            .any(|s| matches!(s, ProjectionManifestSource::Pending(_)));
+        if has_pending {
+            return Ok(());
+        }
+        let preloaded = projection::load_and_merge_preloaded(&self.options.projection_manifests)?;
+        let collides = preloaded.as_ref().is_some_and(|loaded| {
+            loaded.snapshot.components.keys().any(|tag| {
+                self.raw.inlined_leaf_tags.contains(tag)
+                    || self.raw.inlined_fragment_tags.contains(tag)
+            })
+        });
+        if collides {
+            let late_owned: Vec<String> = preloaded
+                .as_ref()
+                .map(|loaded| loaded.snapshot.components.keys().cloned().collect())
+                .unwrap_or_default();
+            self.raw =
+                crate::build_protocol_inner_with_extra_owned(&self.options, false, &late_owned)?;
+            self.lazy_pack_files = webui_handler::lazy_packs::emit(&mut self.raw.protocol)?;
+            self.runtime_features = self.raw.runtime_features;
+        } else {
+            self.raw.preloaded_projection = preloaded;
+        }
+        Ok(())
     }
 }
 

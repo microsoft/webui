@@ -12,7 +12,7 @@
 use std::path::Path;
 
 use oxc::allocator::Allocator;
-use oxc::ast::ast::{ImportDeclarationSpecifier, Statement};
+use oxc::ast::ast::{Argument, Expression, ImportDeclarationSpecifier, Statement};
 use oxc::parser::Parser;
 use oxc::span::SourceType;
 
@@ -139,6 +139,64 @@ impl StaticImportScanner {
             });
         }
         results
+    }
+
+    /// Extract literal custom-element tag names registered via `Class.define('tag')`
+    /// or `customElements.define('tag', Class)` in `source`.
+    ///
+    /// Uses an O(N) substring pre-filter (`"define"`) before invoking the Oxc
+    /// parser on the reused arena allocator. Iterative traversal (no recursion).
+    pub fn scan_defined_tags(&mut self, path: &Path, source: &str, out: &mut Vec<String>) {
+        if !source.contains("define") {
+            return;
+        }
+        self.allocator.reset();
+        let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
+        let parsed = Parser::new(&self.allocator, source, source_type).parse();
+
+        let mut stack: Vec<&[Statement<'_>]> = vec![parsed.program.body.as_slice()];
+        while let Some(stmts) = stack.pop() {
+            for stmt in stmts {
+                match stmt {
+                    Statement::ExpressionStatement(expr_stmt) => {
+                        extract_define_call_tag(&expr_stmt.expression, out);
+                    }
+                    Statement::BlockStatement(block) => {
+                        stack.push(block.body.as_slice());
+                    }
+                    Statement::IfStatement(if_stmt) => {
+                        if let Statement::BlockStatement(b) = &if_stmt.consequent {
+                            stack.push(b.body.as_slice());
+                        } else if let Statement::ExpressionStatement(e) = &if_stmt.consequent {
+                            extract_define_call_tag(&e.expression, out);
+                        }
+                        if let Some(Statement::BlockStatement(b)) = &if_stmt.alternate {
+                            stack.push(b.body.as_slice());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn extract_define_call_tag(expr: &Expression<'_>, out: &mut Vec<String>) {
+    let Expression::CallExpression(call) = expr else {
+        return;
+    };
+    let Expression::StaticMemberExpression(member) = &call.callee else {
+        return;
+    };
+    if member.property.name != "define" {
+        return;
+    }
+    if let Some(Argument::StringLiteral(tag_lit)) = call.arguments.first() {
+        if let Some(tag) = tag_lit.value.as_str() {
+            if tag.contains('-') {
+                out.push(tag.to_owned());
+            }
+        }
     }
 }
 

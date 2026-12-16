@@ -26,6 +26,7 @@ mod chunk_groups;
 mod chunking;
 pub mod component_asset_output;
 mod component_assets;
+mod defined_tags;
 mod error;
 mod external_projection;
 mod lazy_defeats;
@@ -637,6 +638,8 @@ struct RawBuildOutput {
     token_count: usize,
     module_entry_srcs: Vec<String>,
     all_module_entry_srcs: Vec<String>,
+    inlined_leaf_tags: HashSet<String>,
+    inlined_fragment_tags: HashSet<String>,
     /// Validated projection snapshot and physical artifact inventory loaded
     /// before template parsing so compile-time inlining and finalization
     /// always share one ownership snapshot while still re-checking artifact
@@ -648,30 +651,53 @@ fn configure_inlining_and_preload_projection(
     parser: &mut HtmlParser,
     options: &BuildOptions,
     allow_late_manifests: bool,
+    extra_client_owned: &[String],
 ) -> Result<Option<projection::PreloadedProjection>, WebUIError> {
-    if options.plugin != Some(Plugin::WebUI)
-        || options.keep_client_templates
-        || allow_late_manifests
+    let has_pending_barrier = options
+        .projection_manifests
+        .iter()
+        .any(|source| matches!(source, ProjectionManifestSource::Pending(_)));
+    let preloaded = if options.plugin == Some(Plugin::WebUI)
+        && !has_pending_barrier
+        && !options.projection_manifests.is_empty()
     {
-        parser.set_inline_scriptless_light_dom(false);
-        return Ok(None);
-    }
-    parser.set_inline_scriptless_light_dom(true);
-    let preloaded = if !options.projection_manifests.is_empty() {
         projection::load_and_merge_preloaded(&options.projection_manifests)?
     } else {
         None
     };
+
     let mut external_client_owned: Vec<String> = preloaded
         .as_ref()
         .map(|loaded| loaded.snapshot.components.keys().cloned().collect())
         .unwrap_or_default();
     external_client_owned.extend(options.component_modules.keys().cloned());
+    external_client_owned.extend(extra_client_owned.iter().cloned());
+
+    let can_inline_leaves = if options.plugin != Some(Plugin::WebUI)
+        || options.keep_client_templates
+        || has_pending_barrier
+    {
+        false
+    } else if allow_late_manifests {
+        if let Some(local_defined) =
+            defined_tags::scan_local_defined_tags(&options.app_dir, &options.components)
+        {
+            external_client_owned.extend(local_defined);
+            true
+        } else {
+            false
+        }
+    } else {
+        true
+    };
+
     if !external_client_owned.is_empty() {
         external_client_owned.sort_unstable();
         external_client_owned.dedup();
         parser.set_external_client_owned_tags(external_client_owned);
     }
+    parser.set_allow_late_manifests(allow_late_manifests);
+    parser.set_inline_scriptless_light_dom(can_inline_leaves);
     Ok(preloaded)
 }
 
@@ -679,6 +705,14 @@ fn configure_inlining_and_preload_projection(
 fn build_protocol_inner(
     options: &BuildOptions,
     allow_late_manifests: bool,
+) -> Result<RawBuildOutput, WebUIError> {
+    build_protocol_inner_with_extra_owned(options, allow_late_manifests, &[])
+}
+
+pub(crate) fn build_protocol_inner_with_extra_owned(
+    options: &BuildOptions,
+    allow_late_manifests: bool,
+    extra_client_owned: &[String],
 ) -> Result<RawBuildOutput, WebUIError> {
     let projection_enabled = !options.projection_manifests.is_empty();
     if projection_enabled && options.plugin != Some(Plugin::WebUI) {
@@ -718,8 +752,12 @@ fn build_protocol_inner(
     if !options.component_asset_roots.is_empty() {
         parser.set_component_asset_roots(&options.component_asset_roots);
     }
-    let preloaded_projection =
-        configure_inlining_and_preload_projection(&mut parser, options, allow_late_manifests)?;
+    let preloaded_projection = configure_inlining_and_preload_projection(
+        &mut parser,
+        options,
+        allow_late_manifests,
+        extra_client_owned,
+    )?;
     let discovery_plugin: Box<dyn DiscoveryPlugin> = match options.plugin {
         Some(Plugin::Fast | Plugin::FastV2 | Plugin::FastV3) => {
             Box::new(FastDiscoveryPlugin::new())
@@ -889,6 +927,10 @@ fn build_protocol_inner(
     } else {
         lazy_scripts::ComponentScripts::new()
     };
+    let inlined_leaf_tags: HashSet<String> =
+        parser.committed_inlined_leaves().into_iter().collect();
+    let inlined_fragment_tags: HashSet<String> =
+        parser.inline_fragment_tags().into_iter().collect();
     // Build protocol (consumes parser)
     let mut fragment_records = parser.into_fragment_records();
     for fragment_id in synthetic_asset_fragments {
@@ -1090,6 +1132,8 @@ fn build_protocol_inner(
         token_count,
         module_entry_srcs,
         all_module_entry_srcs,
+        inlined_leaf_tags,
+        inlined_fragment_tags,
         preloaded_projection,
     })
 }

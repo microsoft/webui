@@ -119,13 +119,22 @@ export type CompiledEventArg =
   | ['b', number]
   | ['z'];
 export type CompiledEventArgs = CompiledEventArg[];
+/** Bitmask for compiled `@event` listener modifiers (`1` = capture, `2` = passive). */
+export type EventListenerFlags = 1 | 2 | 3;
+export const EVENT_FLAG_CAPTURE = 1;
+export const EVENT_FLAG_PASSIVE = 2;
+
 export type CompiledEventBindingMeta = [
   handler: string,
   args: CompiledEventArgs,
   target: TemplateNodeIndex,
   usesEvent?: 1,
 ];
-export type CompiledEventGroupMeta = [name: string, bindings: CompiledEventBindingMeta[]];
+export type CompiledEventGroupMeta = [
+  name: string,
+  bindings: CompiledEventBindingMeta[],
+  flags?: EventListenerFlags,
+];
 
 /**
  * Pre-order static element topology, starting with the section root. Each
@@ -289,7 +298,7 @@ export interface TemplateMeta extends TemplateBlockMeta {
   lc?: Readonly<Record<string, readonly string[]>>;
   /** Flat table of local conditional and repeat bodies, indexed from this owner. */
   b?: TemplateBlockMeta[];
-  re?: [string, string, CompiledEventArgs][];
+  re?: [string, string, CompiledEventArgs, EventListenerFlags?][];
   /** Component-level state roots referenced by template bindings. */
   tr?: string[];
   /** Descendant state roots captured from bootstrap for client-created children (`1` forwards all bootstrap keys). */

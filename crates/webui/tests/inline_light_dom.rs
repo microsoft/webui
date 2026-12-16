@@ -745,8 +745,43 @@ fn retains_inlined_entry_leaf_css_when_unrelated_component_asset_root_emits_file
 }
 
 #[test]
-fn prepare_build_defers_inlining_when_late_class_ownership_arrives_at_finish() {
-    let app = create_app(&[
+fn prepare_build_inlines_pure_leaves_and_preserves_shared_or_late_manifest_classes() {
+    use webui_protocol::projection_manifest::{
+        sha256_bytes as sha, ProjectionAdapter, ProjectionComponent, ProjectionManifest,
+        ProjectionProducer, PRODUCER_NAME, SCHEMA_ID,
+    };
+
+    // 1. Pure scriptless leaf in `prepare_build()` -> inlined!
+    let pure_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><page-host></page-host></body></html>",
+        ),
+        (
+            "page-host/page-host.html",
+            r#"<main><pure-leaf label="{{title}}"></pure-leaf></main>"#,
+        ),
+        (
+            "pure-leaf/pure-leaf.html",
+            r#"<span class="shared">{{label}}</span>"#,
+        ),
+        ("pure-leaf/pure-leaf.css", ".shared { color: navy; }"),
+    ]);
+    let pure_built = webui::prepare_build(light_webui_options(pure_app.path()))
+        .unwrap()
+        .finish(Vec::new())
+        .unwrap();
+    assert!(
+        !pure_built.protocol.fragments.contains_key("pure-leaf"),
+        "prepare_build() must inline pure scriptless Light-DOM leaves"
+    );
+    assert_eq!(
+        pure_built.protocol.style_closure("index.html").unwrap(),
+        ["pure-leaf"]
+    );
+
+    // 2. Non-sibling shared.ts inside app_dir calling SharedLeaf.define('shared-leaf') -> retained!
+    let local_shared_app = create_app(&[
         (
             "index.html",
             "<!doctype html><html><head></head><body><page-host></page-host></body></html>",
@@ -755,26 +790,105 @@ fn prepare_build_defers_inlining_when_late_class_ownership_arrives_at_finish() {
             "page-host/page-host.html",
             r#"<main><shared-leaf label="{{title}}"></shared-leaf></main>"#,
         ),
-        // No sibling shared-leaf.ts; class is defined in a shared module whose
-        // projection manifest is supplied only to `PreparedBuild::finish(...)`.
+        (
+            "shared.ts",
+            "class SharedLeaf extends HTMLElement { static define(_t: string) {} }\nSharedLeaf.define('shared-leaf');\n",
+        ),
         (
             "shared-leaf/shared-leaf.html",
             r#"<span class="shared">{{label}}</span>"#,
         ),
         ("shared-leaf/shared-leaf.css", ".shared { color: navy; }"),
     ]);
+    let local_shared_built = webui::prepare_build(light_webui_options(local_shared_app.path()))
+        .unwrap()
+        .finish(Vec::new())
+        .unwrap();
+    assert!(
+        local_shared_built
+            .protocol
+            .fragments
+            .contains_key("shared-leaf"),
+        "local shared.ts define('shared-leaf') must retain standalone template"
+    );
+    assert!(!local_shared_built.protocol.components["shared-leaf"]
+        .template_json
+        .is_empty());
 
-    let prepared = webui::prepare_build(light_webui_options(app.path())).unwrap();
-    let built = prepared.finish(Vec::new()).unwrap();
+    // 3. Late manifest supplied only to finish(...) claiming shared-leaf -> dematerialized cleanly!
+    let late_root = TempDir::new().unwrap();
+    let app_dir = late_root.path().join("web");
+    fs::create_dir_all(app_dir.join("page-host")).unwrap();
+    fs::create_dir_all(app_dir.join("shared-leaf")).unwrap();
+    fs::write(
+        app_dir.join("index.html"),
+        "<!doctype html><html><head></head><body><page-host></page-host></body></html>",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("page-host/page-host.html"),
+        r#"<main><shared-leaf label="{{title}}"></shared-leaf></main>"#,
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("shared-leaf/shared-leaf.html"),
+        r#"<span class="shared">{{label}}</span>"#,
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("shared-leaf/shared-leaf.css"),
+        ".shared { color: navy; }",
+    )
+    .unwrap();
+    let ext_ts = b"export {};";
+    let out_js = b"bundle-bytes";
+    fs::write(late_root.path().join("external-shared.ts"), ext_ts).unwrap();
+    fs::write(late_root.path().join("bundle.js"), out_js).unwrap();
+
+    let prepared = webui::prepare_build(light_webui_options(&app_dir)).unwrap();
+    let mut manifest = ProjectionManifest {
+        schema: SCHEMA_ID.to_string(),
+        producer: ProjectionProducer {
+            name: PRODUCER_NAME.to_string(),
+            version: "3.5.1".to_string(),
+        },
+        adapter: ProjectionAdapter {
+            name: "test".to_string(),
+            bundler: "test@1".to_string(),
+        },
+        root: ".".to_string(),
+        analysis_hash: sha(b"analysis"),
+        build_id: String::new(),
+        inputs: std::collections::BTreeMap::from([("external-shared.ts".to_string(), sha(ext_ts))]),
+        outputs: std::collections::BTreeMap::from([("bundle.js".to_string(), sha(out_js))]),
+        components: std::collections::BTreeMap::from([(
+            "shared-leaf".to_string(),
+            ProjectionComponent {
+                module: "external-shared.ts".to_string(),
+                outputs: vec!["bundle.js".to_string()],
+                hydration_keys: Vec::new(),
+                navigation_keys: Vec::new(),
+                attr_properties: std::collections::BTreeMap::new(),
+            },
+        )]),
+        entry_closures: std::collections::BTreeMap::new(),
+    };
+    manifest.build_id = manifest.compute_build_id();
+    let built = prepared
+        .finish(vec![webui::ProjectionManifestSource::Inline {
+            manifest_path: late_root.path().join("projection.json"),
+            json: serde_json::to_string(&manifest).unwrap(),
+        }])
+        .unwrap();
     assert!(
         built.protocol.fragments.contains_key("shared-leaf"),
-        "split prepare_build must retain standalone template for late-owned leaf classes"
+        "late manifest claiming shared-leaf at finish() must dematerialize standalone template"
     );
     assert!(
         !built.protocol.components["shared-leaf"]
             .template_json
             .is_empty(),
-        "split prepare_build must retain TemplateMeta for shared-leaf"
+        "late manifest claiming shared-leaf must retain TemplateMeta"
     );
 }
 

@@ -15,7 +15,10 @@
 //! graph analyses and template rewrites are strictly iterative (no recursion,
 //! no regex) and bounded by explicit depth and byte-growth budgets.
 
+pub(crate) mod fragment;
+mod fragment_rewrite;
 mod rewrite;
+pub(crate) mod slots;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -34,6 +37,7 @@ use rewrite::{
     collect_free_roots, expand_call_site, parse_call_site_attrs, split_for_each, CallSiteScope,
     InlineBody,
 };
+use slots::{scan_slots, SlotCatalog};
 
 /// Maximum transitive inlining nesting depth.
 const MAX_INLINE_DEPTH: usize = 8;
@@ -66,6 +70,7 @@ struct CommittedLeaf {
     html: String,
     has_css: bool,
     contains_for: bool,
+    slots: SlotCatalog,
     depth: usize,
     inlined_host_offsets: Vec<usize>,
     inlined_style_sites: Vec<(usize, String)>,
@@ -116,9 +121,17 @@ pub(crate) struct InlinePlanInput<'a> {
     pub(crate) component_asset_roots: &'a HashSet<String>,
     pub(crate) external_client_owned: &'a HashSet<String>,
     pub(crate) already_materialized: &'a WebUIFragmentRecords,
+    pub(crate) allow_late_manifests: bool,
+    pub(crate) fragment_plan: Option<&'a fragment::FragmentPlan>,
 }
 
 impl InlinePlan {
+    pub(crate) fn committed_leaf_tags(&self) -> Vec<String> {
+        let mut tags: Vec<String> = self.leaves.keys().cloned().collect();
+        tags.sort_unstable();
+        tags
+    }
+
     /// Analyze the reachable component graph from `entry_html` and build an
     /// all-or-nothing inlining plan.
     pub(crate) fn build(input: InlinePlanInput<'_>) -> Self {
@@ -130,6 +143,8 @@ impl InlinePlan {
             component_asset_roots,
             external_client_owned,
             already_materialized,
+            allow_late_manifests,
+            fragment_plan,
         } = input;
         if registry.is_empty() {
             return Self::empty();
@@ -177,13 +192,23 @@ impl InlinePlan {
         let mut infos: BTreeMap<String, ComponentInfo> = BTreeMap::new();
         let mut work = seeds;
         while let Some(tag) = work.pop() {
-            if infos.contains_key(&tag) {
+            if infos.contains_key(&tag) || fragment_plan.is_some_and(|fp| fp.contains(&tag)) {
                 continue;
             }
             let Some(component) = registry.get(&tag) else {
                 continue;
             };
-            let scan = scan_html_graph(&component.html_content, registry, &condition_parser);
+            let expanded_comp_html = fragment_plan
+                .and_then(|fp| {
+                    fp.expand_caller(&tag, &component.html_content, &condition_parser)
+                        .ok()
+                        .flatten()
+                })
+                .map(|exp| exp.html);
+            let comp_source = expanded_comp_html
+                .as_deref()
+                .unwrap_or(&component.html_content);
+            let scan = scan_html_graph(comp_source, registry, &condition_parser);
             for target in &scan.route_targets {
                 non_inlinable.insert(target.clone());
                 work.push(target.clone());
@@ -191,8 +216,13 @@ impl InlinePlan {
             for child in &scan.boundary_children {
                 non_inlinable.insert(child.clone());
             }
-            let (effective_body, leaf_ok, free_roots) =
-                analyze_candidate(component, registry, dom_strategy, &scan, &condition_parser);
+            let (effective_body, leaf_ok, free_roots) = analyze_candidate(
+                component,
+                comp_source,
+                registry,
+                dom_strategy,
+                (&scan, &condition_parser),
+            );
             for (child, props) in scan.passed_props {
                 passed_props_to.entry(child).or_default().extend(props);
             }
@@ -222,9 +252,16 @@ impl InlinePlan {
         }
 
         // Preserve specs/component-assets.md style-coverage contract: CSS-bearing
-        // components reachable from component asset roots stay materialized.
+        // components reachable from component asset roots stay materialized, and
+        // on split builds all asset-root descendants stay materialized so
+        // generated `.webui.js` modules never depend on late manifest ownership.
         if !component_asset_roots.is_empty() {
-            mark_asset_root_css_non_inlinable(component_asset_roots, &infos, &mut non_inlinable);
+            mark_asset_root_css_non_inlinable(
+                component_asset_roots,
+                &infos,
+                allow_late_manifests,
+                &mut non_inlinable,
+            );
         }
 
         // Cycles cannot be inlined; let HtmlParser report RECURSIVE_TEMPLATE.
@@ -313,6 +350,10 @@ impl InlinePlan {
                 continue;
             }
 
+            let candidate_slots = scan_slots(tag, &working_html).ok();
+            let Some(slots) = candidate_slots else {
+                continue;
+            };
             let child_contains_for = info
                 .direct_children
                 .iter()
@@ -321,6 +362,7 @@ impl InlinePlan {
                 html: working_html,
                 has_css: info.has_css,
                 contains_for: info.contains_for || child_contains_for,
+                slots,
                 depth: working_depth,
                 inlined_host_offsets: working_offsets,
                 inlined_style_sites: working_styles,
@@ -436,29 +478,31 @@ fn within_leaf_size_budget(body_len: usize, call_sites: usize) -> bool {
 
 fn analyze_candidate(
     component: &Component,
+    comp_source: &str,
     registry: &ComponentRegistry,
     dom_strategy: DomStrategy,
-    scan: &ComponentScan,
-    condition_parser: &ConditionParser,
+    (scan, condition_parser): (&ComponentScan, &ConditionParser),
 ) -> (String, bool, BTreeSet<String>) {
     let authored = registry.component_authored_source(&component.tag_name);
     let dom = match analyze_component_dom_with_diagnostic_source(
         &component.tag_name,
-        &component.html_content,
+        comp_source,
         dom_strategy,
         authored.as_deref(),
     ) {
         Ok(dom) => dom,
-        Err(_) => return (component.html_content.clone(), false, BTreeSet::new()),
+        Err(_) => return (comp_source.to_string(), false, BTreeSet::new()),
     };
 
-    let policy_authored =
-        match parse_component_render_policy(&component.tag_name, &component.html_content) {
-            Ok(policy) => policy.is_authored(),
-            Err(_) => return (component.html_content.clone(), false, BTreeSet::new()),
-        };
+    let policy_authored = match parse_component_render_policy(&component.tag_name, comp_source) {
+        Ok(policy) => {
+            policy.is_authored() || crate::is_root_directive_template_wrapper(comp_source)
+        }
+        Err(_) => return (comp_source.to_string(), false, BTreeSet::new()),
+    };
 
-    let effective_body = extract_effective_body(&component.html_content, dom.authored_light_root);
+    let effective_body = extract_effective_body(comp_source, dom.authored_light_root);
+    let slots = scan_slots(&component.tag_name, &effective_body);
     let free_roots = collect_free_roots(&effective_body, condition_parser);
     let css_ok = if !dom.uses_shadow_dom {
         component
@@ -471,8 +515,10 @@ fn analyze_candidate(
 
     let leaf_ok = !component.is_client_owned
         && !dom.uses_shadow_dom
+        && dom.inline_fragment_root.is_none()
         && !policy_authored
         && !scan.leaf_disqualified
+        && slots.is_ok()
         && css_ok
         // Keep components defining CSS custom properties (`--*`) materialized
         // so `token_analysis()` preserves their token-definition ancestry scope.
@@ -493,7 +539,7 @@ fn extract_effective_body(html: &str, authored_light_root: Option<(usize, usize)
     strip_html_comments(raw)
 }
 
-fn strip_html_comments(input: &str) -> String {
+pub(crate) fn strip_html_comments(input: &str) -> String {
     if !input.contains("<!--") {
         return input.to_string();
     }
@@ -704,8 +750,15 @@ fn is_forbidden_leaf_element(el: &Element<'_>) -> bool {
 
 fn element_has_forbidden_leaf_attrs(el: &Element<'_>, condition_parser: &ConditionParser) -> bool {
     let is_custom = el.name().contains('-');
+    let is_slot = el.name().eq_ignore_ascii_case("slot");
     for attr in el.attrs() {
         let name = attr.name;
+        if is_slot
+            && (!name.eq_ignore_ascii_case("name")
+                || attr.value.is_some_and(HtmlParser::contains_handlebars))
+        {
+            return true;
+        }
         if name.starts_with('@')
             || name == "w-ref"
             || name == "virtual-sticky"
@@ -809,6 +862,7 @@ fn collect_passed_prop_names(el: &Element<'_>) -> Vec<String> {
 fn mark_asset_root_css_non_inlinable(
     roots: &HashSet<String>,
     infos: &BTreeMap<String, ComponentInfo>,
+    all_descendants: bool,
     non_inlinable: &mut HashSet<String>,
 ) {
     let mut visited = HashSet::new();
@@ -820,7 +874,7 @@ fn mark_asset_root_css_non_inlinable(
         let Some(info) = infos.get(tag) else {
             continue;
         };
-        if info.has_css {
+        if all_descendants || info.has_css {
             non_inlinable.insert(tag.to_string());
         }
         for child in &info.direct_children {
@@ -951,6 +1005,7 @@ fn validate_all_call_sites(
         tag_name: target_tag,
         html: &candidate.html,
         has_css: candidate.has_css,
+        slots: &candidate.slots,
         inlined_host_offsets: &candidate.inlined_host_offsets,
         inlined_style_sites: &candidate.inlined_style_sites,
         inlined_tags: &candidate.inlined_tags,
@@ -1196,30 +1251,99 @@ fn expand_html_with_leaves(
                                         parent_is_scripted,
                                         parent_shadowed_roots,
                                     };
+                                    let mut inner_expanded_call: Option<String> = None;
+                                    let mut inner_extra_hosts = Vec::new();
+                                    let mut inner_extra_styles = Vec::new();
+                                    let mut inner_extra_tags = Vec::new();
+                                    if leaf.slots.has_any
+                                        && !el.self_closing()
+                                        && !el.inner().is_empty()
+                                    {
+                                        let (inner_exp, child_d) = expand_html_with_leaves(
+                                            &source[el.inner()],
+                                            parent_is_scripted,
+                                            parent_shadowed_roots,
+                                            leaves,
+                                            condition_parser,
+                                        )?;
+                                        if !inner_exp.inlined_host_offsets.is_empty()
+                                            || !inner_exp.inlined_style_sites.is_empty()
+                                        {
+                                            max_child_depth = max_child_depth.max(child_d);
+                                            inner_extra_hosts = inner_exp.inlined_host_offsets;
+                                            inner_extra_styles = inner_exp.inlined_style_sites;
+                                            inner_extra_tags = inner_exp.inlined_tags;
+                                            let mut rebuilt = String::with_capacity(
+                                                el.opening().len()
+                                                    + inner_exp.html.len()
+                                                    + el.name().len()
+                                                    + 3,
+                                            );
+                                            rebuilt.push_str(el.opening());
+                                            rebuilt.push_str(&inner_exp.html);
+                                            rebuilt.push_str("</");
+                                            rebuilt.push_str(el.name());
+                                            rebuilt.push('>');
+                                            inner_expanded_call = Some(rebuilt);
+                                        }
+                                    }
                                     let body = InlineBody {
                                         tag_name: el.name(),
                                         html: &leaf.html,
                                         has_css: leaf.has_css,
+                                        slots: &leaf.slots,
                                         inlined_host_offsets: &leaf.inlined_host_offsets,
                                         inlined_style_sites: &leaf.inlined_style_sites,
                                         inlined_tags: &leaf.inlined_tags,
                                     };
-                                    let expanded = expand_call_site(
-                                        &el,
-                                        &call_site,
-                                        &body,
-                                        &scope,
-                                        condition_parser,
-                                    )?;
+                                    let expanded = if let Some(ref syn) = inner_expanded_call {
+                                        let Some(Event::Element(syn_el)) =
+                                            Walker::new_range(syn, 0, syn.len()).next()
+                                        else {
+                                            return None;
+                                        };
+                                        expand_call_site(
+                                            &syn_el,
+                                            &call_site,
+                                            &body,
+                                            &scope,
+                                            condition_parser,
+                                        )?
+                                    } else {
+                                        expand_call_site(
+                                            &el,
+                                            &call_site,
+                                            &body,
+                                            &scope,
+                                            condition_parser,
+                                        )?
+                                    };
                                     let base = output.len();
                                     output.push_str(&expanded.html);
                                     for rel in expanded.host_offsets {
                                         inlined_host_offsets.push(base + rel);
                                     }
+                                    if !inner_extra_hosts.is_empty() {
+                                        // Record any nested inlined hosts projected inside slots by scanning `expanded.html`.
+                                        for ev in
+                                            collect_nested_leaf_offsets(&expanded.html, leaves)
+                                        {
+                                            if !inlined_host_offsets.contains(&(base + ev)) {
+                                                inlined_host_offsets.push(base + ev);
+                                            }
+                                        }
+                                        inlined_host_offsets.sort_unstable();
+                                    }
                                     for (rel, style_tag) in expanded.style_sites {
                                         inlined_style_sites.push((base + rel, style_tag));
                                     }
-                                    for tag in expanded.inlined_tags {
+                                    for (_, style_tag) in inner_extra_styles {
+                                        inlined_style_sites.push((base, style_tag));
+                                    }
+                                    inlined_style_sites.sort_by_key(|(off, _)| *off);
+                                    for tag in
+                                        expanded.inlined_tags.into_iter().chain(inner_extra_tags)
+                                    {
                                         if seen_tags.insert(tag.clone()) {
                                             inlined_tags.push(tag);
                                         }
@@ -1276,6 +1400,32 @@ fn expand_html_with_leaves(
         },
         max_child_depth,
     ))
+}
+
+fn collect_nested_leaf_offsets(
+    source: &str,
+    leaves: &HashMap<String, CommittedLeaf>,
+) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    let mut stack = Vec::with_capacity(8);
+    stack.push(0..source.len());
+    while let Some(range) = stack.pop() {
+        for event in Walker::new_range(source, range.start, range.end) {
+            let Event::Element(el) = event else {
+                continue;
+            };
+            if leaves.contains_key(el.name()) {
+                offsets.push(el.start);
+            }
+            if !el.self_closing() && !el.is_void() && !is_raw_text_scan_skip(el.name()) {
+                let inner = el.inner();
+                if !inner.is_empty() {
+                    stack.push(inner);
+                }
+            }
+        }
+    }
+    offsets
 }
 
 #[cfg(test)]

@@ -1,0 +1,1164 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Strict-lexical-scope template rewriter and attribute merger for
+//! `<template w-inline>` hostless fragment components.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
+
+use webui_protocol::condition_expr::Expr;
+use webui_protocol::{ComparisonOperator, ConditionExpr, LogicalOperator, PredicateOperand};
+
+use crate::diagnostic::{codes, Diagnostic};
+use crate::html_parser::{Element, Event, Walker};
+use crate::native_property::{self, NativePropertyKind};
+use crate::{ConditionParser, HtmlParser, ParserError, Result};
+
+use super::rewrite::{
+    attr_quote, format_condition_string_literal, is_valid_condition_path, is_valid_for_collection,
+    is_valid_state_path, push_attr_escaped, push_handlebars, push_text_escaped,
+    serialize_and_verify_condition, split_for_each, split_root, strip_condition_braces,
+    substitute_prop_path, PropBinding, RewrittenCond,
+};
+use super::slots::{check_slotted_no_loop_capture, CallSiteSlots};
+
+/// Identified target element inside a `<template w-inline>` body for passthrough attrs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FragmentAttrTarget {
+    None,
+    SingleRoot(usize),
+    ExplicitOffset(usize),
+}
+
+/// Caller attributes partitioned into callee prop bindings and passthrough attrs.
+#[derive(Default)]
+pub(crate) struct PartitionedCallerAttrs {
+    pub(crate) prop_bindings: HashMap<String, PropBinding>,
+    pub(crate) passthrough_raw: Vec<(String, String)>,
+    pub(crate) caller_class: Option<(String, char)>,
+    pub(crate) caller_style: Option<(String, char)>,
+    pub(crate) root_key_raw: Option<String>,
+}
+
+impl PartitionedCallerAttrs {
+    pub(crate) fn has_passthrough(&self) -> bool {
+        !self.passthrough_raw.is_empty()
+            || self.caller_class.is_some()
+            || self.caller_style.is_some()
+    }
+}
+
+/// Partition caller attributes on `<frag-tag ...>` against `callee_props`.
+pub(crate) fn partition_caller_attrs(
+    caller_tag: &str,
+    callee_tag: &str,
+    el: &Element<'_>,
+    callee_props: &BTreeSet<String>,
+    condition_parser: &ConditionParser,
+) -> Result<PartitionedCallerAttrs> {
+    let mut out = PartitionedCallerAttrs::default();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for attr in el.attrs() {
+        let name = attr.name;
+        let lower = name.to_ascii_lowercase();
+        if !name.starts_with('@') && !seen.insert(lower.clone()) {
+            return Err(fragment_call_error(
+                caller_tag,
+                callee_tag,
+                format!("duplicate attribute `{name}` on <{callee_tag}>"),
+            ));
+        }
+        if name == "key" {
+            out.root_key_raw = Some(attr.raw.to_string());
+            continue;
+        }
+        if name == "w-ref" || name.starts_with('@') {
+            out.passthrough_raw
+                .push((String::new(), attr.raw.to_string()));
+            continue;
+        }
+        if name.starts_with("w-") {
+            return Err(fragment_call_error(
+                caller_tag,
+                callee_tag,
+                format!("directive `{name}` is not supported on `<template w-inline>` fragment <{callee_tag}>"),
+            ));
+        }
+
+        if (lower == "class" || lower == "style") && !callee_props.contains(&lower) {
+            let val = attr.value.unwrap_or_default().to_string();
+            let quote = attr_quote(attr.raw);
+            if lower == "class" {
+                out.caller_class = Some((val, quote));
+            } else {
+                out.caller_style = Some((val, quote));
+            }
+            continue;
+        }
+
+        let base = name.trim_prefix([':', '?']);
+        let camel = webui_protocol::attrs::attribute_to_camel(base);
+        if callee_props.contains(&camel) {
+            let binding = parse_fragment_prop_binding(
+                caller_tag,
+                callee_tag,
+                name,
+                attr.value,
+                condition_parser,
+            )?;
+            out.prop_bindings.insert(camel, binding);
+        } else {
+            out.passthrough_raw
+                .push((base.to_ascii_lowercase(), attr.raw.to_string()));
+        }
+    }
+
+    Ok(out)
+}
+
+fn parse_fragment_prop_binding(
+    caller_tag: &str,
+    callee_tag: &str,
+    attr_name: &str,
+    attr_val: Option<&str>,
+    condition_parser: &ConditionParser,
+) -> Result<PropBinding> {
+    if attr_name.starts_with(':') {
+        let expr = attr_val
+            .and_then(HtmlParser::extract_single_handlebars)
+            .filter(|e| is_valid_state_path(e))
+            .ok_or_else(|| {
+                fragment_call_error(
+                    caller_tag,
+                    callee_tag,
+                    format!(
+                        "`{attr_name}` on <{callee_tag}> requires a single `{{{{path}}}}` binding"
+                    ),
+                )
+            })?;
+        return Ok(PropBinding::Path(expr.to_string()));
+    }
+    if attr_name.starts_with('?') {
+        let expr = attr_val
+            .and_then(HtmlParser::extract_single_handlebars)
+            .ok_or_else(|| {
+                fragment_call_error(
+                    caller_tag,
+                    callee_tag,
+                    format!("`{attr_name}` on <{callee_tag}> requires `{{{{condition}}}}`"),
+                )
+            })?;
+        let cond = condition_parser.parse(expr)?;
+        return Ok(PropBinding::BooleanCond(cond));
+    }
+    match attr_val {
+        None => Ok(PropBinding::BareBoolean),
+        Some(val) if HtmlParser::contains_handlebars(val) => {
+            if let Some(expr) = HtmlParser::extract_single_handlebars(val) {
+                if !is_valid_state_path(expr) {
+                    return Err(fragment_call_error(
+                        caller_tag,
+                        callee_tag,
+                        format!("invalid state path `{expr}` in `{attr_name}` on <{callee_tag}>"),
+                    ));
+                }
+                Ok(PropBinding::Path(expr.to_string()))
+            } else {
+                Ok(PropBinding::MixedTemplate(val.to_string()))
+            }
+        }
+        Some(val) => Ok(PropBinding::StaticString(
+            html_escape::decode_html_entities(val).into_owned(),
+        )),
+    }
+}
+
+/// Inputs for rewriting one `<template w-inline>` body at a call site.
+pub(crate) struct FragmentRewriteInput<'a> {
+    pub(crate) caller_tag: &'a str,
+    pub(crate) callee_tag: &'a str,
+    pub(crate) body_html: &'a str,
+    pub(crate) body_style_sites: &'a [(usize, String)],
+    pub(crate) attr_target: FragmentAttrTarget,
+    pub(crate) single_outer_offset: Option<usize>,
+    pub(crate) attrs: &'a PartitionedCallerAttrs,
+    pub(crate) slots: &'a CallSiteSlots,
+    pub(crate) condition_parser: &'a ConditionParser,
+}
+
+/// Expanded `<template w-inline>` output at one call site.
+pub(crate) struct FragmentRewriteOutput {
+    pub(crate) html: String,
+    pub(crate) style_sites: Vec<(usize, String)>,
+}
+
+pub(crate) fn rewrite_fragment_body(
+    input: &FragmentRewriteInput<'_>,
+) -> Result<FragmentRewriteOutput> {
+    if input.attrs.root_key_raw.is_some() && input.single_outer_offset.is_none() {
+        return Err(Diagnostic::error(format!(
+            "`key` on multi-root `<template w-inline>` fragment <{}> is ambiguous",
+            input.callee_tag
+        ))
+        .code(codes::INVALID_FOR_KEY)
+        .component(input.caller_tag)
+        .element(input.callee_tag)
+        .help("wrap the `<template w-inline>` body in a single root element to use repeat `key`")
+        .into());
+    }
+    let target_offset = match input.attr_target {
+        FragmentAttrTarget::ExplicitOffset(off) | FragmentAttrTarget::SingleRoot(off) => Some(off),
+        FragmentAttrTarget::None => {
+            if input.attrs.has_passthrough() {
+                return Err(ambiguous_target_error(input.caller_tag, input.callee_tag));
+            }
+            None
+        }
+    };
+
+    let mut ctx = FragCtx {
+        input,
+        target_offset,
+        local_loop_vars: Vec::new(),
+        output: String::with_capacity(input.body_html.len() + 64),
+        style_sites: Vec::new(),
+    };
+    ctx.rewrite_range(0..input.body_html.len())?;
+    Ok(FragmentRewriteOutput {
+        html: ctx.output,
+        style_sites: ctx.style_sites,
+    })
+}
+
+enum Op<'a> {
+    Range(Range<usize>),
+    EmitClose(&'a str),
+    PopLoop,
+}
+
+struct FragCtx<'a> {
+    input: &'a FragmentRewriteInput<'a>,
+    target_offset: Option<usize>,
+    local_loop_vars: Vec<String>,
+    output: String,
+    style_sites: Vec<(usize, String)>,
+}
+
+impl<'a> FragCtx<'a> {
+    fn rewrite_range(&mut self, initial: Range<usize>) -> Result<()> {
+        let mut ops = vec![Op::Range(initial)];
+        while let Some(op) = ops.pop() {
+            match op {
+                Op::EmitClose(name) => {
+                    self.output.push_str("</");
+                    self.output.push_str(name);
+                    self.output.push('>');
+                }
+                Op::PopLoop => {
+                    self.local_loop_vars.pop();
+                }
+                Op::Range(range) => {
+                    self.step_range(range, &mut ops)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn step_range(&mut self, range: Range<usize>, ops: &mut Vec<Op<'a>>) -> Result<()> {
+        let source = self.input.body_html;
+        for event in Walker::new_range(source, range.start, range.end) {
+            match event {
+                Event::Text(text) => self.rewrite_text(text)?,
+                Event::Comment(_) => {}
+                Event::Declaration(r) => self.output.push_str(&source[r]),
+                Event::ClosingTag(_) => {
+                    return Err(fragment_call_error(
+                        self.input.caller_tag,
+                        self.input.callee_tag,
+                        "unexpected closing tag in `<template w-inline>` body".into(),
+                    ));
+                }
+                Event::Element(el) => {
+                    let tail = el.close_end()..range.end;
+                    if !tail.is_empty() {
+                        ops.push(Op::Range(tail));
+                    }
+                    self.rewrite_element(&el, ops)?;
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn rewrite_element(&mut self, el: &Element<'a>, ops: &mut Vec<Op<'a>>) -> Result<()> {
+        self.record_nested_styles(el.start);
+        if el.name().eq_ignore_ascii_case("slot") {
+            return self.project_slot(el, ops);
+        }
+        match el.name() {
+            "for" => return self.rewrite_for(el, ops),
+            "if" => return self.rewrite_if(el, ops),
+            _ => {}
+        }
+
+        let is_target = self.target_offset == Some(el.start);
+        let is_outer = self.input.single_outer_offset == Some(el.start);
+        self.output.push('<');
+        self.output.push_str(el.name());
+        if is_outer {
+            if let Some(key_raw) = &self.input.attrs.root_key_raw {
+                self.output.push(' ');
+                self.output.push_str(key_raw);
+            }
+        }
+        self.emit_element_attrs(el, is_target)?;
+        if el.self_closing() {
+            self.output.push_str("/>");
+            return Ok(());
+        }
+        self.output.push('>');
+        if !el.is_void() {
+            if el.close_end() > el.content_end() {
+                ops.push(Op::EmitClose(el.name()));
+            }
+            let inner = el.inner();
+            if !inner.is_empty() {
+                if el.name().eq_ignore_ascii_case("textarea") {
+                    self.rewrite_text(&self.input.body_html[inner])?;
+                } else {
+                    ops.push(Op::Range(inner));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn record_nested_styles(&mut self, start: usize) {
+        let out_pos = self.output.len();
+        let idx = self
+            .input
+            .body_style_sites
+            .partition_point(|(off, _)| *off < start);
+        for (off, tag) in &self.input.body_style_sites[idx..] {
+            if *off != start {
+                break;
+            }
+            self.style_sites.push((out_pos, tag.clone()));
+        }
+    }
+
+    fn project_slot(&mut self, el: &Element<'a>, ops: &mut Vec<Op<'a>>) -> Result<()> {
+        let name = el
+            .attr("name")
+            .map(|v| html_escape::decode_html_entities(v).into_owned());
+        let supplied = match name.as_deref() {
+            None | Some("") => self.input.slots.default_html.as_deref(),
+            Some(slot_name) => self
+                .input
+                .slots
+                .named_html
+                .get(slot_name)
+                .map(String::as_str),
+        };
+        if let Some(caller_html) = supplied {
+            if !check_slotted_no_loop_capture(
+                caller_html,
+                &self.local_loop_vars,
+                self.input.condition_parser,
+            ) {
+                return Err(fragment_call_error(
+                    self.input.caller_tag,
+                    self.input.callee_tag,
+                    "slotted caller expression collides with an inner `<for>` loop variable".into(),
+                ));
+            }
+            self.output.push_str(caller_html);
+        } else if !el.self_closing() {
+            let inner = el.inner();
+            if !inner.is_empty() {
+                ops.push(Op::Range(inner));
+            }
+        }
+        Ok(())
+    }
+
+    fn rewrite_for(&mut self, el: &Element<'a>, ops: &mut Vec<Op<'a>>) -> Result<()> {
+        let each = el.attr("each").ok_or_else(|| {
+            fragment_call_error(
+                self.input.caller_tag,
+                self.input.callee_tag,
+                "missing `each` on `<for>`".into(),
+            )
+        })?;
+        let (item, coll) = split_for_each(each).ok_or_else(|| {
+            fragment_call_error(
+                self.input.caller_tag,
+                self.input.callee_tag,
+                format!("invalid `<for each=\"{each}\">`"),
+            )
+        })?;
+        let Some(rewritten_coll) = self.rewrite_path_opt(coll)? else {
+            return Ok(());
+        };
+        if !is_valid_for_collection(&rewritten_coll) {
+            return Err(fragment_call_error(
+                self.input.caller_tag,
+                self.input.callee_tag,
+                format!("invalid rewritten collection `{rewritten_coll}`"),
+            ));
+        }
+        self.output.push_str("<for each=\"");
+        self.output.push_str(item);
+        self.output.push_str(" in ");
+        self.output.push_str(&rewritten_coll);
+        self.output.push('"');
+        for attr in el.attrs() {
+            if attr.name != "each" {
+                self.output.push(' ');
+                self.output.push_str(attr.raw);
+            }
+        }
+        if el.self_closing() {
+            self.output.push_str("/>");
+            return Ok(());
+        }
+        self.output.push('>');
+        ops.push(Op::EmitClose("for"));
+        ops.push(Op::PopLoop);
+        self.local_loop_vars.push(item.to_string());
+        ops.push(Op::Range(el.inner()));
+        Ok(())
+    }
+
+    fn rewrite_if(&mut self, el: &Element<'a>, ops: &mut Vec<Op<'a>>) -> Result<()> {
+        let cond_str = el.attr("condition").ok_or_else(|| {
+            fragment_call_error(
+                self.input.caller_tag,
+                self.input.callee_tag,
+                "missing `condition` on `<if>`".into(),
+            )
+        })?;
+        let cond = self
+            .input
+            .condition_parser
+            .parse(strip_condition_braces(cond_str))?;
+        match self.rewrite_condition(&cond)? {
+            RewrittenCond::Const(false) => {
+                self.output.push_str("<if condition=\"false\"");
+                if el.self_closing() {
+                    self.output.push_str("/>");
+                } else {
+                    self.output.push('>');
+                    ops.push(Op::EmitClose("if"));
+                    ops.push(Op::Range(el.inner()));
+                }
+            }
+            RewrittenCond::Const(true) => {
+                if !el.self_closing() {
+                    ops.push(Op::Range(el.inner()));
+                }
+            }
+            RewrittenCond::Expr(expr) => {
+                let serialized = serialize_and_verify_condition(&expr, self.input.condition_parser)
+                    .ok_or_else(|| {
+                        fragment_call_error(
+                            self.input.caller_tag,
+                            self.input.callee_tag,
+                            "rewritten `<if>` condition exceeded expression limits".into(),
+                        )
+                    })?;
+                self.output.push_str("<if condition=\"");
+                self.output.push_str(&serialized);
+                self.output.push('"');
+                if el.self_closing() {
+                    self.output.push_str("/>");
+                } else {
+                    self.output.push('>');
+                    ops.push(Op::EmitClose("if"));
+                    ops.push(Op::Range(el.inner()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_element_attrs(&mut self, el: &Element<'a>, is_target: bool) -> Result<()> {
+        let overridden: HashSet<&str> = if is_target {
+            self.input
+                .attrs
+                .passthrough_raw
+                .iter()
+                .filter(|(k, _)| !k.is_empty())
+                .map(|(k, _)| k.as_str())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        let mut merged_class = false;
+        let mut merged_style = false;
+
+        for attr in el.attrs() {
+            let name = attr.name;
+            if name.eq_ignore_ascii_case("w-attrs") {
+                continue;
+            }
+            let base_lower = name.trim_prefix([':', '?']).to_ascii_lowercase();
+            if is_target && overridden.contains(base_lower.as_str()) {
+                continue;
+            }
+            if is_target && base_lower == "class" {
+                if let Some((caller_cls, caller_q)) = &self.input.attrs.caller_class {
+                    merged_class = true;
+                    self.emit_merged_attr(
+                        "class",
+                        (attr.value, attr_quote(attr.raw)),
+                        (caller_cls, *caller_q),
+                        " ",
+                    )?;
+                    continue;
+                }
+            }
+            if is_target && base_lower == "style" {
+                if let Some((caller_st, caller_q)) = &self.input.attrs.caller_style {
+                    merged_style = true;
+                    self.emit_merged_attr(
+                        "style",
+                        (attr.value, attr_quote(attr.raw)),
+                        (caller_st, *caller_q),
+                        "; ",
+                    )?;
+                    continue;
+                }
+            }
+            self.rewrite_single_attr(el.name(), &attr)?;
+        }
+
+        if is_target {
+            if !merged_class {
+                if let Some((caller_cls, q)) = &self.input.attrs.caller_class {
+                    self.output.push_str(" class=");
+                    self.output.push(*q);
+                    self.output.push_str(caller_cls);
+                    self.output.push(*q);
+                }
+            }
+            if !merged_style {
+                if let Some((caller_st, q)) = &self.input.attrs.caller_style {
+                    self.output.push_str(" style=");
+                    self.output.push(*q);
+                    self.output.push_str(caller_st);
+                    self.output.push(*q);
+                }
+            }
+            for (_, raw) in &self.input.attrs.passthrough_raw {
+                self.output.push(' ');
+                self.output.push_str(raw);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_merged_attr(
+        &mut self,
+        attr_name: &str,
+        (callee_val, callee_q): (Option<&str>, char),
+        (caller_val, caller_q): (&str, char),
+        sep: &str,
+    ) -> Result<()> {
+        let quote = if callee_q == '"' || caller_q == '"' {
+            '"'
+        } else {
+            '\''
+        };
+        let mut buf = String::new();
+        if let Some(cv) = callee_val {
+            self.rewrite_attr_into(cv, quote, &mut buf)?;
+        }
+        let trimmed_callee = if attr_name == "style" {
+            buf.trim_end().trim_end_matches(';').trim_end()
+        } else {
+            buf.trim_end()
+        };
+        let mut combined =
+            String::with_capacity(trimmed_callee.len() + sep.len() + caller_val.len());
+        combined.push_str(trimmed_callee);
+        let caller_trimmed = caller_val.trim();
+        if !caller_trimmed.is_empty() {
+            if !combined.is_empty() {
+                combined.push_str(sep);
+            }
+            combined.push_str(caller_trimmed);
+        }
+        self.output.push(' ');
+        self.output.push_str(attr_name);
+        self.output.push('=');
+        self.output.push(quote);
+        self.output.push_str(&combined);
+        self.output.push(quote);
+        Ok(())
+    }
+
+    fn rewrite_single_attr(
+        &mut self,
+        el_name: &str,
+        attr: &crate::html_parser::Attr<'a>,
+    ) -> Result<()> {
+        let is_custom = el_name.contains('-');
+        let name = attr.name;
+
+        if let Some(bool_name) = name.strip_prefix('?') {
+            let Some(expr) = attr.value.and_then(HtmlParser::extract_single_handlebars) else {
+                self.output.push(' ');
+                self.output.push_str(attr.raw);
+                return Ok(());
+            };
+            let cond = self.input.condition_parser.parse(expr)?;
+            match self.rewrite_condition(&cond)? {
+                RewrittenCond::Const(true) => {
+                    self.output.push(' ');
+                    if is_custom {
+                        self.output.push_str(name);
+                        self.output.push_str("=\"{{true}}\"");
+                    } else {
+                        self.output.push_str(bool_name);
+                    }
+                }
+                RewrittenCond::Const(false) => {
+                    if is_custom {
+                        self.output.push(' ');
+                        self.output.push_str(name);
+                        self.output.push_str("=\"{{false}}\"");
+                    }
+                }
+                RewrittenCond::Expr(rewritten) => {
+                    let s = serialize_and_verify_condition(&rewritten, self.input.condition_parser)
+                        .ok_or_else(|| {
+                            fragment_call_error(
+                                self.input.caller_tag,
+                                self.input.callee_tag,
+                                format!("invalid rewritten boolean condition on `{name}`"),
+                            )
+                        })?;
+                    self.output.push(' ');
+                    self.output.push_str(name);
+                    self.output.push_str("=\"{{");
+                    self.output.push_str(&s);
+                    self.output.push_str("}}\"");
+                }
+            }
+            return Ok(());
+        }
+
+        if let Some(prop_name) = name.strip_prefix(':') {
+            let expr = attr
+                .value
+                .and_then(HtmlParser::extract_single_handlebars)
+                .ok_or_else(|| {
+                    fragment_call_error(
+                        self.input.caller_tag,
+                        self.input.callee_tag,
+                        format!("invalid property binding `{name}`"),
+                    )
+                })?;
+            if !is_custom {
+                if let Some(spec) = native_property::resolve_native_property(el_name, prop_name) {
+                    if spec.kind == NativePropertyKind::Boolean {
+                        let cond = self.input.condition_parser.parse(expr)?;
+                        match self.rewrite_condition(&cond)? {
+                            RewrittenCond::Const(b) => {
+                                self.output.push(' ');
+                                self.output.push_str(name);
+                                self.output.push_str(if b {
+                                    "=\"{{true}}\""
+                                } else {
+                                    "=\"{{false}}\""
+                                });
+                            }
+                            RewrittenCond::Expr(rewritten) => {
+                                let s = serialize_and_verify_condition(
+                                    &rewritten,
+                                    self.input.condition_parser,
+                                )
+                                .ok_or_else(|| {
+                                    fragment_call_error(
+                                        self.input.caller_tag,
+                                        self.input.callee_tag,
+                                        format!("invalid rewritten property condition `{name}`"),
+                                    )
+                                })?;
+                                self.output.push(' ');
+                                self.output.push_str(name);
+                                self.output.push_str("=\"{{");
+                                self.output.push_str(&s);
+                                self.output.push_str("}}\"");
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            if let Some(rewritten) = self.rewrite_path_opt(expr)? {
+                self.output.push(' ');
+                self.output.push_str(name);
+                self.output.push_str("=\"{{");
+                self.output.push_str(&rewritten);
+                self.output.push_str("}}\"");
+            }
+            return Ok(());
+        }
+
+        let Some(val) = attr.value else {
+            self.output.push(' ');
+            self.output.push_str(attr.raw);
+            return Ok(());
+        };
+        if !HtmlParser::contains_handlebars(val) {
+            self.output.push(' ');
+            self.output.push_str(attr.raw);
+            return Ok(());
+        }
+
+        // Whole-value attribute `attr="{{prop}}"`: omit attribute completely if prop is omitted!
+        if let Some(single) = HtmlParser::extract_single_handlebars(val) {
+            let (root, rest) = split_root(single);
+            if !self.is_local_loop_var(root) && !self.input.attrs.prop_bindings.contains_key(root) {
+                let _ = rest;
+                return Ok(());
+            }
+        }
+
+        let quote = attr_quote(attr.raw);
+        let mut buf = String::new();
+        self.rewrite_attr_into(val, quote, &mut buf)?;
+        self.output.push(' ');
+        self.output.push_str(name);
+        self.output.push('=');
+        self.output.push(quote);
+        self.output.push_str(&buf);
+        self.output.push(quote);
+        Ok(())
+    }
+
+    fn rewrite_text(&mut self, text: &str) -> Result<()> {
+        if !HtmlParser::contains_handlebars(text) {
+            self.output.push_str(text);
+            return Ok(());
+        }
+        let bytes = text.as_bytes();
+        let mut cursor = 0usize;
+        while cursor < bytes.len() {
+            let Some(rel) = text[cursor..].find("{{") else {
+                self.output.push_str(&text[cursor..]);
+                break;
+            };
+            let start = cursor + rel;
+            self.output.push_str(&text[cursor..start]);
+            let raw = bytes.get(start + 2) == Some(&b'{');
+            let open_len = if raw { 3 } else { 2 };
+            let close_pat = if raw { "}}}" } else { "}}" };
+            let close_rel = text[start + open_len..].find(close_pat).ok_or_else(|| {
+                fragment_call_error(
+                    self.input.caller_tag,
+                    self.input.callee_tag,
+                    "unclosed `{{` in `<template w-inline>`".into(),
+                )
+            })?;
+            let expr = text[start + open_len..start + open_len + close_rel].trim();
+            let buf = std::mem::take(&mut self.output);
+            let mut next = buf;
+            self.emit_handlebars_into(expr, raw, None, &mut next)?;
+            self.output = next;
+            cursor = start + open_len + close_rel + close_pat.len();
+        }
+        Ok(())
+    }
+
+    fn rewrite_attr_into(&self, val: &str, quote: char, out: &mut String) -> Result<()> {
+        let bytes = val.as_bytes();
+        let mut cursor = 0usize;
+        while cursor < bytes.len() {
+            let Some(rel) = val[cursor..].find("{{") else {
+                out.push_str(&val[cursor..]);
+                break;
+            };
+            let start = cursor + rel;
+            out.push_str(&val[cursor..start]);
+            let close_rel = val[start + 2..].find("}}").ok_or_else(|| {
+                fragment_call_error(
+                    self.input.caller_tag,
+                    self.input.callee_tag,
+                    "unclosed `{{` in attribute".into(),
+                )
+            })?;
+            let expr = val[start + 2..start + 2 + close_rel].trim();
+            self.emit_handlebars_into(expr, false, Some(quote), out)?;
+            cursor = start + 2 + close_rel + 2;
+        }
+        Ok(())
+    }
+
+    fn emit_handlebars_into(
+        &self,
+        expr: &str,
+        raw: bool,
+        attr_quote: Option<char>,
+        out: &mut String,
+    ) -> Result<()> {
+        let (root, rest) = split_root(expr);
+        if self.is_local_loop_var(root) {
+            push_handlebars(out, expr, raw);
+            return Ok(());
+        }
+        let Some(binding) = self.input.attrs.prop_bindings.get(root) else {
+            // Strict lexical isolation: unpassed fragment prop evaluates to empty.
+            return Ok(());
+        };
+        match binding {
+            PropBinding::Path(target) => {
+                self.check_no_capture(target)?;
+                let rewritten = substitute_prop_path(root, target, rest).ok_or_else(|| {
+                    fragment_call_error(
+                        self.input.caller_tag,
+                        self.input.callee_tag,
+                        format!("cannot traverse `{expr}` through bound path `{target}`"),
+                    )
+                })?;
+                push_handlebars(out, &rewritten, raw);
+                Ok(())
+            }
+            PropBinding::StaticString(lit) => {
+                if rest.is_some() {
+                    return Ok(());
+                }
+                match attr_quote {
+                    Some(q) => push_attr_escaped(out, lit, q),
+                    None if raw => out.push_str(lit),
+                    None => push_text_escaped(out, lit),
+                }
+                Ok(())
+            }
+            PropBinding::MixedTemplate(tmpl) => {
+                if raw || rest.is_some() {
+                    return Err(fragment_call_error(
+                        self.input.caller_tag,
+                        self.input.callee_tag,
+                        format!("mixed template prop `{root}` cannot be used as raw HTML or object path"),
+                    ));
+                }
+                out.push_str(tmpl);
+                Ok(())
+            }
+            PropBinding::BareBoolean => {
+                if rest.is_none() {
+                    out.push_str("true");
+                }
+                Ok(())
+            }
+            PropBinding::BooleanCond(_) | PropBinding::AmbiguousHostAttr => Err(fragment_call_error(
+                self.input.caller_tag,
+                self.input.callee_tag,
+                format!("boolean prop `{root}` cannot be interpolated as text; use `<if>` or `?attr`"),
+            )),
+        }
+    }
+
+    fn rewrite_path_opt(&self, path: &str) -> Result<Option<String>> {
+        let (root, rest) = split_root(path);
+        if self.is_local_loop_var(root) {
+            return Ok(Some(path.to_string()));
+        }
+        let Some(binding) = self.input.attrs.prop_bindings.get(root) else {
+            return Ok(None);
+        };
+        match binding {
+            PropBinding::Path(target) => {
+                self.check_no_capture(target)?;
+                substitute_prop_path(root, target, rest)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        fragment_call_error(
+                            self.input.caller_tag,
+                            self.input.callee_tag,
+                            format!("cannot rewrite `{path}` with `{target}`"),
+                        )
+                    })
+            }
+            _ => Err(fragment_call_error(
+                self.input.caller_tag,
+                self.input.callee_tag,
+                format!("prop `{root}` must be bound as `{{{{path}}}}`"),
+            )),
+        }
+    }
+
+    fn rewrite_condition(&self, root_expr: &ConditionExpr) -> Result<RewrittenCond> {
+        enum CondOp<'b> {
+            Visit(&'b ConditionExpr),
+            Not,
+            Compound(LogicalOperator),
+        }
+        let mut stack = vec![CondOp::Visit(root_expr)];
+        let mut values: Vec<RewrittenCond> = Vec::new();
+
+        while let Some(op) = stack.pop() {
+            match op {
+                CondOp::Visit(node) => match node.expr.as_ref() {
+                    Some(Expr::Identifier(id)) => {
+                        values.push(self.rewrite_cond_id(&id.value)?);
+                    }
+                    Some(Expr::Predicate(pred)) => {
+                        let cmp = ComparisonOperator::try_from(pred.operator).map_err(|_| {
+                            fragment_call_error(
+                                self.input.caller_tag,
+                                self.input.callee_tag,
+                                "invalid comparison operator".into(),
+                            )
+                        })?;
+                        values.push(self.rewrite_predicate(&pred.left, cmp, &pred.right)?);
+                    }
+                    Some(Expr::Not(not)) => {
+                        if let Some(inner) = not.condition.as_deref() {
+                            stack.push(CondOp::Not);
+                            stack.push(CondOp::Visit(inner));
+                        }
+                    }
+                    Some(Expr::Compound(comp)) => {
+                        let log = LogicalOperator::try_from(comp.op).map_err(|_| {
+                            fragment_call_error(
+                                self.input.caller_tag,
+                                self.input.callee_tag,
+                                "invalid logical operator".into(),
+                            )
+                        })?;
+                        if let (Some(l), Some(r)) = (comp.left.as_deref(), comp.right.as_deref()) {
+                            stack.push(CondOp::Compound(log));
+                            stack.push(CondOp::Visit(r));
+                            stack.push(CondOp::Visit(l));
+                        }
+                    }
+                    None => values.push(RewrittenCond::Const(false)),
+                },
+                CondOp::Not => {
+                    if let Some(v) = values.pop() {
+                        values.push(match v {
+                            RewrittenCond::Const(b) => RewrittenCond::Const(!b),
+                            RewrittenCond::Expr(e) => {
+                                RewrittenCond::Expr(ConditionExpr::negated(e))
+                            }
+                        });
+                    }
+                }
+                CondOp::Compound(op) => {
+                    if let (Some(r), Some(l)) = (values.pop(), values.pop()) {
+                        values.push(fold_fragment_compound(l, op, r));
+                    }
+                }
+            }
+        }
+        Ok(values.pop().unwrap_or(RewrittenCond::Const(false)))
+    }
+
+    fn rewrite_cond_id(&self, path: &str) -> Result<RewrittenCond> {
+        if path == "true" {
+            return Ok(RewrittenCond::Const(true));
+        }
+        if path == "false" {
+            return Ok(RewrittenCond::Const(false));
+        }
+        let (root, rest) = split_root(path);
+        if self.is_local_loop_var(root) {
+            return Ok(RewrittenCond::Expr(ConditionExpr::identifier(path)));
+        }
+        let Some(binding) = self.input.attrs.prop_bindings.get(root) else {
+            return Ok(RewrittenCond::Const(false));
+        };
+        match binding {
+            PropBinding::Path(target) => {
+                self.check_no_capture(target)?;
+                let rewritten = substitute_prop_path(root, target, rest).ok_or_else(|| {
+                    fragment_call_error(
+                        self.input.caller_tag,
+                        self.input.callee_tag,
+                        format!("cannot rewrite condition `{path}`"),
+                    )
+                })?;
+                if !is_valid_condition_path(&rewritten) {
+                    return Err(fragment_call_error(
+                        self.input.caller_tag,
+                        self.input.callee_tag,
+                        format!("invalid condition path `{rewritten}`"),
+                    ));
+                }
+                Ok(RewrittenCond::Expr(ConditionExpr::identifier(rewritten)))
+            }
+            PropBinding::StaticString(lit) => {
+                Ok(RewrittenCond::Const(rest.is_none() && !lit.is_empty()))
+            }
+            PropBinding::MixedTemplate(tmpl) => {
+                Ok(RewrittenCond::Const(rest.is_none() && !tmpl.is_empty()))
+            }
+            PropBinding::BareBoolean => Ok(RewrittenCond::Const(rest.is_none())),
+            PropBinding::BooleanCond(cond) => {
+                if rest.is_some() {
+                    return Ok(RewrittenCond::Const(false));
+                }
+                Ok(RewrittenCond::Expr(cond.clone()))
+            }
+            PropBinding::AmbiguousHostAttr => Ok(RewrittenCond::Const(false)),
+        }
+    }
+
+    fn rewrite_predicate(
+        &self,
+        left: &str,
+        op: ComparisonOperator,
+        right: &str,
+    ) -> Result<RewrittenCond> {
+        let (l_root, l_rest) = split_root(left);
+        if !self.is_local_loop_var(l_root) {
+            match self.input.attrs.prop_bindings.get(l_root) {
+                None => return Ok(RewrittenCond::Const(false)),
+                Some(PropBinding::StaticString(lit)) if l_rest.is_none() => {
+                    return match PredicateOperand::classify(right) {
+                        PredicateOperand::String(r_str) => Ok(RewrittenCond::Const(match op {
+                            ComparisonOperator::Equal => lit == r_str,
+                            ComparisonOperator::NotEqual => lit != r_str,
+                            _ => false,
+                        })),
+                        PredicateOperand::Path(rpath)
+                            if matches!(
+                                op,
+                                ComparisonOperator::Equal | ComparisonOperator::NotEqual
+                            ) =>
+                        {
+                            let Some(new_r) = self.rewrite_path_opt(rpath)? else {
+                                return Ok(RewrittenCond::Const(matches!(
+                                    op,
+                                    ComparisonOperator::NotEqual
+                                )));
+                            };
+                            let quoted = format_condition_string_literal(lit).ok_or_else(|| {
+                                fragment_call_error(
+                                    self.input.caller_tag,
+                                    self.input.callee_tag,
+                                    "cannot quote static literal in condition".into(),
+                                )
+                            })?;
+                            Ok(RewrittenCond::Expr(ConditionExpr::predicate(
+                                new_r, op, quoted,
+                            )))
+                        }
+                        _ => Ok(RewrittenCond::Const(false)),
+                    };
+                }
+                _ => {}
+            }
+        }
+        let Some(new_left) = self.rewrite_path_opt(left)? else {
+            return Ok(RewrittenCond::Const(false));
+        };
+        let new_right = match PredicateOperand::classify(right) {
+            PredicateOperand::Path(rpath) => {
+                let (r_root, r_rest) = split_root(rpath);
+                if !self.is_local_loop_var(r_root) {
+                    if let Some(PropBinding::StaticString(lit)) =
+                        self.input.attrs.prop_bindings.get(r_root)
+                    {
+                        if r_rest.is_some() {
+                            return Ok(RewrittenCond::Const(false));
+                        }
+                        format_condition_string_literal(lit).ok_or_else(|| {
+                            fragment_call_error(
+                                self.input.caller_tag,
+                                self.input.callee_tag,
+                                "cannot quote static literal".into(),
+                            )
+                        })?
+                    } else {
+                        let Some(rewritten) = self.rewrite_path_opt(rpath)? else {
+                            return Ok(RewrittenCond::Const(false));
+                        };
+                        rewritten
+                    }
+                } else {
+                    rpath.to_string()
+                }
+            }
+            PredicateOperand::Invalid => return Ok(RewrittenCond::Const(false)),
+            _ => right.to_string(),
+        };
+        Ok(RewrittenCond::Expr(ConditionExpr::predicate(
+            new_left, op, new_right,
+        )))
+    }
+
+    fn is_local_loop_var(&self, name: &str) -> bool {
+        self.local_loop_vars.iter().any(|v| v == name)
+    }
+
+    fn check_no_capture(&self, target_path: &str) -> Result<()> {
+        let (root, _) = split_root(target_path);
+        if self.is_local_loop_var(root) {
+            return Err(fragment_call_error(
+                self.input.caller_tag,
+                self.input.callee_tag,
+                format!("bound path `{target_path}` collides with inner `<for>` variable `{root}`"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn fold_fragment_compound(
+    left: RewrittenCond,
+    op: LogicalOperator,
+    right: RewrittenCond,
+) -> RewrittenCond {
+    match (op, left, right) {
+        (LogicalOperator::Unspecified, _, _) => RewrittenCond::Const(false),
+        (LogicalOperator::And, RewrittenCond::Const(false), _)
+        | (LogicalOperator::And, _, RewrittenCond::Const(false)) => RewrittenCond::Const(false),
+        (LogicalOperator::And, RewrittenCond::Const(true), other)
+        | (LogicalOperator::And, other, RewrittenCond::Const(true)) => other,
+        (LogicalOperator::Or, RewrittenCond::Const(true), _)
+        | (LogicalOperator::Or, _, RewrittenCond::Const(true)) => RewrittenCond::Const(true),
+        (LogicalOperator::Or, RewrittenCond::Const(false), other)
+        | (LogicalOperator::Or, other, RewrittenCond::Const(false)) => other,
+        (_, RewrittenCond::Expr(l), RewrittenCond::Expr(r)) => {
+            RewrittenCond::Expr(ConditionExpr::compound(l, op, r))
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn fragment_call_error(caller_tag: &str, callee_tag: &str, title: String) -> ParserError {
+    Diagnostic::error(title)
+        .code(codes::INVALID_INLINE_FRAGMENT)
+        .component(caller_tag)
+        .element(callee_tag)
+        .help(format!(
+            "check the attributes passed to `<{callee_tag}>` or its `<template w-inline>` body"
+        ))
+        .into()
+}
+
+#[cold]
+#[inline(never)]
+fn ambiguous_target_error(caller_tag: &str, callee_tag: &str) -> ParserError {
+    Diagnostic::error(format!(
+        "<{callee_tag}> has multiple root elements and no `w-attrs` target for passthrough attributes"
+    ))
+    .code(codes::AMBIGUOUS_FRAGMENT_ATTR_TARGET)
+    .component(caller_tag)
+    .element(callee_tag)
+    .help(format!(
+        "add `w-attrs` to the inner element inside `{callee_tag}.html` that should receive HTML attributes, `@event`s, and `w-ref`, or wrap `{callee_tag}.html` in a single root element"
+    ))
+    .into()
+}

@@ -214,5 +214,194 @@ fn bench_nested_lightdom_ssr(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_nested_lightdom_ssr);
+fn create_baseline_200_row_list_app() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let files = [
+        (
+            "index.html",
+            "<!doctype html><html><head><meta charset=\"utf-8\"></head><body><item-board></item-board></body></html>",
+        ),
+        (
+            "item-board/item-board.html",
+            concat!(
+                r#"<section class="board"><board-header title="{{boardTitle}}"></board-header><ul class="rows">"#,
+                r#"<for each="row in rows"><li class="row" data-id="{{row.id}}">"#,
+                r#"<ui-pill tone="{{row.tone}}" label="{{row.badge}}"></ui-pill>"#,
+                r#"<span class="row-title">{{row.title}}</span>"#,
+                r#"<button type="button" class="act" @click="{selectRow(row.id, e)}" @focus="{focusRow(row.id, e)}">Open {{row.shortLabel}}</button>"#,
+                r#"</li></for></ul></section>"#,
+            ),
+        ),
+        (
+            "item-board/item-board.ts",
+            "import { WebUIElement, observable } from '@microsoft/webui-framework';\nexport class ItemBoard extends WebUIElement { @observable boardTitle = ''; @observable rows = []; selectRow(_id: string, _e: Event) {} focusRow(_id: string, _e: Event) {} }\nItemBoard.define('item-board');\n",
+        ),
+        ("board-header/board-header.html", "<header class=\"hd\"><h1>{{title}}</h1></header>"),
+        ("ui-pill/ui-pill.html", "<span class=\"pill pill--{{tone}}\">{{label}}</span>"),
+        ("ui-pill/ui-pill.css", ".pill { display: inline-block; }"),
+    ];
+    for (rel, content) in files {
+        let path = dir.path().join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+    dir
+}
+
+fn create_track5_200_row_list_app() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let files = [
+        (
+            "index.html",
+            "<!doctype html><html><head><meta charset=\"utf-8\"></head><body><item-board></item-board></body></html>",
+        ),
+        (
+            "item-board/item-board.html",
+            concat!(
+                r#"<template @click="{handleRowClick($event)}" @focus.capture="{handleRowFocus($event)}">"#,
+                r#"<section class="board"><board-header title="{{boardTitle}}"></board-header><ul class="rows">"#,
+                r#"<for each="row in rows"><li class="row" data-id="{{row.id}}">"#,
+                r#"<ui-pill tone="{{row.tone}}">{{row.badge}}</ui-pill>"#,
+                r#"<span class="row-title">{{row.title}}</span>"#,
+                r#"<ui-action variant="ghost" class="act" data-id="{{row.id}}">Open {{row.shortLabel}}</ui-action>"#,
+                r#"</li></for></ul></section></template>"#,
+            ),
+        ),
+        (
+            "item-board/item-board.ts",
+            "import { WebUIElement, observable } from '@microsoft/webui-framework';\nexport class ItemBoard extends WebUIElement { @observable boardTitle = ''; @observable rows = []; handleRowClick(_e: Event) {} handleRowFocus(_e: Event) {} }\nItemBoard.define('item-board');\n",
+        ),
+        ("board-header/board-header.html", "<header class=\"hd\"><h1>{{title}}</h1></header>"),
+        (
+            "ui-pill/ui-pill.html",
+            "<template w-inline><span class=\"pill pill--{{tone}}\"><slot>Badge</slot></span></template>",
+        ),
+        ("ui-pill/ui-pill.css", ".pill { display: inline-block; }"),
+        (
+            "ui-action/ui-action.html",
+            "<template w-inline><button type=\"button\" class=\"btn btn--{{variant}}\"><slot>Action</slot></button></template>",
+        ),
+    ];
+    for (rel, content) in files {
+        let path = dir.path().join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+    dir
+}
+
+fn build_board_state(rows: usize) -> Value {
+    let items: Vec<Value> = (0..rows)
+        .map(|i| {
+            json!({
+                "id": format!("r-{i}"),
+                "tone": if i % 2 == 0 { "info" } else { "ok" },
+                "badge": if i % 2 == 0 { "Active" } else { "Done" },
+                "title": format!("Item {i}: Compile-time slot & root delegation"),
+                "shortLabel": format!("#{i}")
+            })
+        })
+        .collect();
+    json!({
+        "boardTitle": "Operations Queue",
+        "rows": items
+    })
+}
+
+fn bench_prepare_build_fragments_and_root_events(c: &mut Criterion) {
+    let baseline_app = create_baseline_200_row_list_app();
+    let track5_app = create_track5_200_row_list_app();
+
+    // Baseline before Track 5: `prepare_build` skipped `#762` leaf inlining (`keep_client_templates: true` models non-inlined split build) + per-row `@click`/`@focus`.
+    let baseline_built = webui::prepare_build(BuildOptions {
+        app_dir: baseline_app.path().to_path_buf(),
+        entry: "index.html".into(),
+        plugin: Some(Plugin::WebUI),
+        dom: DomStrategy::Light,
+        css: CssStrategy::Link,
+        keep_client_templates: true,
+        ..BuildOptions::default()
+    })
+    .unwrap()
+    .finish(Vec::new())
+    .unwrap();
+
+    let track5_built = webui::prepare_build(BuildOptions {
+        app_dir: track5_app.path().to_path_buf(),
+        entry: "index.html".into(),
+        plugin: Some(Plugin::WebUI),
+        dom: DomStrategy::Light,
+        css: CssStrategy::Link,
+        ..BuildOptions::default()
+    })
+    .unwrap()
+    .finish(Vec::new())
+    .unwrap();
+
+    let baseline_proto = Protocol::from_protobuf(&baseline_built.protocol_bytes).unwrap();
+    let track5_proto = Protocol::from_protobuf(&track5_built.protocol_bytes).unwrap();
+    let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+    let options = RenderOptions::new("index.html", "/");
+
+    let state = build_board_state(200);
+    let mut base_probe = BenchWriter::new(128 * 1024);
+    let mut t5_probe = BenchWriter::new(128 * 1024);
+    handler
+        .render(&baseline_proto, &state, &options, &mut base_probe)
+        .unwrap();
+    handler
+        .render(&track5_proto, &state, &options, &mut t5_probe)
+        .unwrap();
+    eprintln!(
+        "[bench-sizes 200-rows] protocol.bin: {} B -> {} B | SSR HTML: {} B -> {} B",
+        baseline_built.protocol_bytes.len(),
+        track5_built.protocol_bytes.len(),
+        base_probe.len(),
+        t5_probe.len()
+    );
+
+    let mut group = c.benchmark_group("lightdom_200_row_board_ssr");
+    group.throughput(Throughput::Bytes(t5_probe.len() as u64));
+    group.bench_function("before_split_per_row_listeners", |b| {
+        let mut writer = BenchWriter::new(base_probe.len() + 4096);
+        b.iter(|| {
+            writer.clear();
+            handler
+                .render(
+                    black_box(&baseline_proto),
+                    black_box(&state),
+                    black_box(&options),
+                    &mut writer,
+                )
+                .unwrap();
+            black_box(writer.len())
+        });
+    });
+    group.bench_function("after_w_inline_and_root_re", |b| {
+        let mut writer = BenchWriter::new(t5_probe.len() + 4096);
+        b.iter(|| {
+            writer.clear();
+            handler
+                .render(
+                    black_box(&track5_proto),
+                    black_box(&state),
+                    black_box(&options),
+                    &mut writer,
+                )
+                .unwrap();
+            black_box(writer.len())
+        });
+    });
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_nested_lightdom_ssr,
+    bench_prepare_build_fragments_and_root_events
+);
 criterion_main!(benches);
