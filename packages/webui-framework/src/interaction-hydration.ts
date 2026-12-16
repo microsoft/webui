@@ -1,6 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+import type { HydrationBridge, HydrationEvent } from './hydration-completion-contract.js';
+
+const HYDRATION_INTERACTION_FAILED: HydrationEvent = 2;
+const HYDRATION_INTERACTION_INSTALLED: HydrationEvent = 3;
+
 export {
   installIslandDelegation,
   isIslandReplay,
@@ -107,14 +112,11 @@ export function isInteractionReplay(event: Event): boolean {
   return interactionReplays.has(event);
 }
 
-function notifyHydration(el: Element, ok: number, err?: unknown): void {
+function notifyHydration(el: Element, event: HydrationEvent, err?: unknown): void {
   if (typeof window < 'u') {
-    const w = (window.__webui ??= {}) as {
-      _hc?: (el: Element, ok: number, err?: unknown) => void;
-      _ib?: WeakMap<Element, InstalledBoundary>;
-    };
+    const w = (window.__webui ??= {}) as HydrationBridge;
     w._ib = installedBoundaries;
-    w._hc?.(el, ok, err);
+    w._hc?.(el, event, err);
   }
 }
 
@@ -130,7 +132,7 @@ export function installInteractionHydration(
   const root = options.root ?? compilerMarkedRoot();
   const existing = installedBoundaries.get(root);
   if (existing) return existing.dispose;
-  notifyHydration(root, 3);
+  notifyHydration(root, HYDRATION_INTERACTION_INSTALLED);
 
   let loading: Promise<void> | undefined;
   let listening = true;
@@ -213,7 +215,7 @@ export function installInteractionHydration(
       },
       (error) => {
         remove();
-        if (!disposed) notifyHydration(root, 2, error);
+        if (!disposed) notifyHydration(root, HYDRATION_INTERACTION_FAILED, error);
         reportFailure(error, options.onError);
         throw error;
       },

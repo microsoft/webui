@@ -710,8 +710,15 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   assert.equal(await reinstalledWait, 'reinstalled-ok');
   disposeNew();
 
-  // Outer interaction failure rejects direct undefined descendants (including late waits),
+  // Outer interaction failure rejects direct undefined descendants (including late waits
+  // and tags listed in lazy-scripts loaders whose lazy load has never started),
   // ignores nested active boundary descendants, and clears on reinstall.
+  addScripts({ 'owner::lazy:@unused': ['hyd-registered-unused'] }, {
+    'hyd-registered-unused': () => Promise.resolve(),
+  });
+  const registeredUnusedChild = new MockElement() as unknown as Element;
+  (registeredUnusedChild as unknown as MockElement).localName = 'hyd-registered-unused';
+  (registeredUnusedChild as unknown as MockElement).parentNode = interactionHost;
   const outerChild = new MockElement() as unknown as Element;
   (outerChild as unknown as MockElement).localName = 'hyd-outer-child';
   (outerChild as unknown as MockElement).parentNode = interactionHost;
@@ -727,11 +734,14 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
     onError: () => {},
   });
   const outerWait = whenHydrated(outerChild);
+  const unusedLazyWait = whenHydrated(registeredUnusedChild);
   const nestedWait = whenHydrated(nestedChild, () => 'nested-ok');
   await wakeInteractionHydration(interactionHost).catch(() => {});
   await assert.rejects(outerWait, err => err === interactionErr);
-  // Late wait after terminal interaction failure also rejects immediately instead of hanging.
+  await assert.rejects(unusedLazyWait, err => err === interactionErr);
+  // Late waits after terminal interaction failure also reject immediately instead of hanging.
   await assert.rejects(whenHydrated(outerChild), err => err === interactionErr);
+  await assert.rejects(whenHydrated(registeredUnusedChild), err => err === interactionErr);
   // Nested active boundary child is unaffected by outer failure.
   class HydNestedChild extends HTMLElement {}
   customElements.define('hyd-nested-child', HydNestedChild);

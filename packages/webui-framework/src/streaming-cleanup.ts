@@ -16,6 +16,7 @@ import {
   streamingErrorMessage,
 } from './streaming-dom.js';
 import { STREAMED_HOST_ATTR } from './streaming-mode.js';
+import { HYDRATION_ABANDONED, notifyHydrationEvent } from './hydration-completion-contract.js';
 
 const STREAMING_BOUNDARY_ABANDON = Symbol.for(
   'microsoft.webui.boundaryAbandon',
@@ -50,9 +51,7 @@ export function abandonDeferredElement(el: Element): void {
     );
   } finally {
     removeStreamingAttributes(el);
-    if (typeof window < 'u') {
-      (window.__webui as { _hc?: (target: Element, ok: number) => void } | undefined)?._hc?.(el, 0);
-    }
+    notifyHydrationEvent(el, HYDRATION_ABANDONED);
   }
 }
 

@@ -35,6 +35,7 @@ import { onTemplatesRegistered } from './template-events.js';
 import type { TemplateMeta } from './template.js';
 import { templateCacheHooks } from './template-cache-contract.js';
 import { runHydrationBatch } from './hydration-batch.js';
+import type { HydrationBridge } from './hydration-completion-contract.js';
 
 let runtimeInstalled = false;
 
@@ -55,11 +56,6 @@ class NoopTemplateHost extends HTMLElement {
     // hasAttribute(). Ordinary data-ws attributes remain author-owned.
     if (isStreamingHydrationMode() && this.hasAttribute(STREAMED_HOST_ATTR)) return;
     applyPendingNoopHostState(this);
-    (window.__webui as { _hc?: (el: Element, ok: number) => void } | undefined)?._hc?.(this, 1);
-  }
-
-  disconnectedCallback(): void {
-    (window.__webui as { _hc?: (el: Element, ok: number) => void } | undefined)?._hc?.(this, 4);
   }
 
   [STREAMING_BOUNDARY_ACTIVATE](): typeof ACTIVATION_STATIC_HOST_OPT_OUT {
@@ -117,7 +113,9 @@ function defineTemplateHost(tag: string, meta: TemplateMeta): void {
 
   if (templateIsNoopHost(meta) && !hasCatalogStyleWork(tag)) {
     // Prototype-only behavior avoids TemplateElement's per-instance state.
-    customElements.define(tag, class extends NoopTemplateHost {});
+    // Only wrap with disconnect/hydration hooks when `hydration.js` is active.
+    const wrap = (window.__webui as HydrationBridge | undefined)?._hn;
+    customElements.define(tag, wrap ? wrap(NoopTemplateHost) : class extends NoopTemplateHost {});
     return;
   }
 

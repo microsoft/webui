@@ -24,6 +24,14 @@ import {
   type RenderCompletionOps,
   type RenderObserverLike,
 } from './render-completion-contract.js';
+import {
+  HYDRATION_DISCONNECTED,
+  HYDRATION_INTERACTION_FAILED,
+  HYDRATION_INTERACTION_INSTALLED,
+  HYDRATION_READY,
+  type HydrationBridge,
+  type HydrationEvent,
+} from './hydration-completion-contract.js';
 
 declare const __WEBUI_DEV__: boolean;
 
@@ -88,17 +96,19 @@ let lazyListenerInstalled = false;
 let hooksInstalled = false;
 let methodInstalled = false;
 
+/**
+ * Inspect `lazy-scripts` state for `tag`:
+ * - `LazyScriptFailure` (`[error, terminal]`): script load rejected.
+ * - `0`: script load is actively in flight or already settled successfully (`loads.has(tag)`).
+ * - `undefined`: no active load for `tag` (even if registered in `loaders` for future regions).
+ */
 function queryLazyScript(tag: string): LazyScriptFailure | 0 | undefined {
   const state = typeof window < 'u'
     ? (window.__webuiPrefetchLazy as { _ls?: LazyScriptState } | undefined)?._ls
     : undefined;
-  if (!state) return undefined;
-  const cur = state[0].get(tag);
-  if (Array.isArray(cur)) return cur as LazyScriptFailure;
-  for (const entry of state[1].values()) {
-    if (entry[0].includes(tag)) return 0;
-  }
-  return undefined;
+  const cur = state?.[0].get(tag);
+  if (cur === undefined) return undefined;
+  return Array.isArray(cur) ? (cur as LazyScriptFailure) : 0;
 }
 
 function hydrationInvalidState(element: Element, reason: string): DOMException {
@@ -447,22 +457,40 @@ function wrapOps(base: RenderCompletionOps): RenderCompletionOps {
   ];
 }
 
-function onStreamingHook(el: Element, ok: number, error?: unknown): void {
-  if (ok === 3) interactionFailures.delete(el);
-  else if (ok === 4) { if (!el.isConnected) resetElement(el); }
-  else if (ok === 2) {
+function onHydrationEvent(el: Element, event: HydrationEvent, error?: unknown): void {
+  if (event === HYDRATION_INTERACTION_INSTALLED) interactionFailures.delete(el);
+  else if (event === HYDRATION_DISCONNECTED) { if (!el.isConnected) resetElement(el); }
+  else if (event === HYDRATION_INTERACTION_FAILED) {
     const fail = { e: error };
     interactionFailures.set(el, fail);
     rejectWaitersInScope(el, fail);
-  } else if (!ok) recordFailure(el, hydrationInvalidState(el, 'streaming boundary was abandoned'));
+  } else if (!event) recordFailure(el, hydrationInvalidState(el, 'streaming boundary was abandoned'));
   else if (waitersByElement.has(el) && isAlreadyHydrated(el as HydratableElement)) settlePending(el, 1);
+}
+
+function wrapNoopHost(Base: CustomElementConstructor): CustomElementConstructor {
+  const baseConnect = (Base.prototype as { connectedCallback?: () => void }).connectedCallback;
+  return class extends Base {
+    connectedCallback(): void {
+      baseConnect?.call(this);
+      if (!isStreamingHydrationMode() || !this.hasAttribute(STREAMED_HOST_ATTR)) {
+        onHydrationEvent(this, HYDRATION_READY);
+      }
+    }
+
+    disconnectedCallback(): void {
+      onHydrationEvent(this, HYDRATION_DISCONNECTED);
+    }
+  };
 }
 
 function ensureHooks(): void {
   if (hooksInstalled) return;
   hooksInstalled = true;
   if (typeof window < 'u') {
-    ((window.__webui ??= {}) as { _hc?: typeof onStreamingHook })._hc = onStreamingHook;
+    const bridge = (window.__webui ??= {}) as HydrationBridge;
+    bridge._hc = onHydrationEvent;
+    bridge._hn = wrapNoopHost;
   }
   installRenderCompletionRuntime();
   wrapRenderCompletionOps(wrapOps);
