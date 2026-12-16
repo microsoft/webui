@@ -1592,7 +1592,7 @@ struct EventGroup<'a> {
 }
 
 fn emit_js_event_groups(events: &[EventBinding], targets: &[usize], out: &mut String) {
-    let groups = collect_event_groups(events);
+    let groups = collect_event_groups(events, targets);
     out.push_str(",\"eg\":[");
     for (group_index, group) in groups.iter().enumerate() {
         if group_index > 0 {
@@ -1627,17 +1627,27 @@ fn emit_js_event_groups(events: &[EventBinding], targets: &[usize], out: &mut St
     out.push(']');
 }
 
-fn collect_event_groups(events: &[EventBinding]) -> Vec<EventGroup<'_>> {
-    let mut groups: Vec<EventGroup<'_>> = Vec::with_capacity(events.len());
+fn collect_event_groups<'a>(events: &'a [EventBinding], targets: &[usize]) -> Vec<EventGroup<'a>> {
+    let mut groups: Vec<EventGroup<'a>> = Vec::with_capacity(events.len());
     let mut group_indices =
-        std::collections::HashMap::<(&str, u8), usize>::with_capacity(events.len());
+        std::collections::HashMap::<(&'a str, u8), usize>::with_capacity(events.len());
+    let mut last_group_for_target =
+        std::collections::HashMap::<usize, usize>::with_capacity(events.len());
+
     for (index, (event, _, _, flags)) in events.iter().enumerate() {
         let key = (event.as_str(), *flags);
+        let target = targets[index];
+        let min_group = last_group_for_target.get(&target).copied().unwrap_or(0);
         if let Some(group_index) = group_indices.get(&key).copied() {
-            groups[group_index].bindings.push(index);
-            continue;
+            if group_index >= min_group {
+                groups[group_index].bindings.push(index);
+                last_group_for_target.insert(target, group_index);
+                continue;
+            }
         }
-        group_indices.insert(key, groups.len());
+        let new_index = groups.len();
+        group_indices.insert(key, new_index);
+        last_group_for_target.insert(target, new_index);
         groups.push(EventGroup {
             event: event.as_str(),
             flags: *flags,

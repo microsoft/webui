@@ -19,10 +19,6 @@ use crate::html_parser::{Element, Event, Walker};
 use crate::native_property::{self, NativePropertyKind};
 use crate::{ConditionParser, HtmlParser};
 
-use super::slots::{
-    check_slotted_no_loop_capture, distribute_call_site_children, CallSiteSlots, SlotCatalog,
-};
-
 /// One call-site attribute mapped onto a component's camelCase prop name.
 #[derive(Debug, Clone)]
 pub(crate) enum PropBinding {
@@ -69,7 +65,6 @@ pub(crate) struct InlineBody<'a> {
     pub(crate) tag_name: &'a str,
     pub(crate) html: &'a str,
     pub(crate) has_css: bool,
-    pub(crate) slots: &'a SlotCatalog,
     pub(crate) inlined_host_offsets: &'a [usize],
     pub(crate) inlined_style_sites: &'a [(usize, String)],
     pub(crate) inlined_tags: &'a [String],
@@ -242,27 +237,16 @@ pub(crate) fn expand_call_site(
         });
     }
 
-    // Non-empty leaf body without `<slot>` requires an explicit closing tag and no non-whitespace call-site children.
-    let distributed_slots = if body.slots.has_any {
-        let inner = if element.self_closing() {
-            ""
-        } else {
-            call_children
-        };
-        distribute_call_site_children("caller", body.tag_name, inner, body.slots, true).ok()?
-    } else {
-        if element.self_closing() || !call_children_empty {
-            return None;
-        }
-        CallSiteSlots::default()
-    };
+    // Non-empty leaf body requires an explicit closing tag and no non-whitespace call-site children.
+    if element.self_closing() || !call_children_empty {
+        return None;
+    }
 
     let mut ctx = RewriteCtx {
         bindings: &call_site.bindings,
         scope,
         condition_parser,
         body,
-        slots: &distributed_slots,
         local_loop_vars: Vec::new(),
         output: String::with_capacity(
             body.html.len() + call_site.host_attrs_html.len() + call_children.len() + 32,
@@ -281,10 +265,8 @@ pub(crate) fn expand_call_site(
     ctx.output.push('>');
 
     ctx.rewrite_range(0..body.html.len())?;
-    if !body.slots.has_any {
-        // Match `enter_component_directive`: call-site children follow the leaf body.
-        ctx.output.push_str(call_children);
-    }
+    // Match `enter_component_directive`: call-site children follow the leaf body.
+    ctx.output.push_str(call_children);
 
     ctx.output.push_str("</");
     ctx.output.push_str(element.name());
@@ -441,7 +423,6 @@ struct RewriteCtx<'a> {
     scope: &'a CallSiteScope<'a>,
     condition_parser: &'a ConditionParser,
     body: &'a InlineBody<'a>,
-    slots: &'a CallSiteSlots,
     local_loop_vars: Vec<String>,
     output: String,
     host_offsets: Vec<usize>,
@@ -497,31 +478,6 @@ impl<'a> RewriteCtx<'a> {
     }
 
     fn rewrite_element(&mut self, el: &Element<'a>, ops: &mut Vec<RewriteOp<'a>>) -> Option<()> {
-        if el.name().eq_ignore_ascii_case("slot") {
-            let name = el
-                .attr("name")
-                .map(|v| html_escape::decode_html_entities(v).into_owned());
-            let supplied = match name.as_deref() {
-                None | Some("") => self.slots.default_html.as_deref(),
-                Some(slot_name) => self.slots.named_html.get(slot_name).map(String::as_str),
-            };
-            if let Some(caller_html) = supplied {
-                if !check_slotted_no_loop_capture(
-                    caller_html,
-                    &self.local_loop_vars,
-                    self.condition_parser,
-                ) {
-                    return None;
-                }
-                self.output.push_str(caller_html);
-            } else if !el.self_closing() {
-                let inner = el.inner();
-                if !inner.is_empty() {
-                    ops.push(RewriteOp::Range(inner));
-                }
-            }
-            return Some(());
-        }
         match el.name() {
             "for" => return self.rewrite_for(el, ops),
             "if" => return self.rewrite_if(el, ops),
@@ -1404,7 +1360,7 @@ pub(crate) fn is_whitespace_or_comments_only(source: &str) -> bool {
     true
 }
 
-fn record_path_root(path: &str, loop_vars: &[String], roots: &mut BTreeSet<String>) {
+pub(super) fn record_path_root(path: &str, loop_vars: &[String], roots: &mut BTreeSet<String>) {
     if matches!(path, "true" | "false" | "null") {
         return;
     }
@@ -1414,7 +1370,7 @@ fn record_path_root(path: &str, loop_vars: &[String], roots: &mut BTreeSet<Strin
     }
 }
 
-fn collect_handlebars_roots(
+pub(super) fn collect_handlebars_roots(
     text: &str,
     loop_vars: &[String],
     roots: &mut BTreeSet<String>,
@@ -1443,7 +1399,7 @@ fn collect_handlebars_roots(
     Some(())
 }
 
-fn collect_condition_roots(
+pub(super) fn collect_condition_roots(
     cond: &ConditionExpr,
     loop_vars: &[String],
     roots: &mut BTreeSet<String>,

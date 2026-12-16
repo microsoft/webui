@@ -52,17 +52,16 @@ pub(crate) fn prepare_build_for_build(options: BuildOptions) -> Result<PreparedB
     prepare_build_inner(options, has_pending)
 }
 
-fn prepare_build_inner(
-    options: BuildOptions,
-    allow_late_manifests: bool,
-) -> Result<PreparedBuild, WebUIError> {
-    let started = Instant::now();
-    if let Some(base) = options.asset_base.as_deref() {
-        validate_asset_base(base).map_err(invalid_asset_base_option)?;
-    }
-    lazy_scripts::validate_mappings(&options.component_modules)?;
-    let mut raw = build_protocol_inner(&options, allow_late_manifests)?;
-    // Pack payloads and generated imports do not depend on state projection.
+struct PreparedArtifacts {
+    lazy_pack_files: Vec<LazyPackFile>,
+    lazy_scripts_module: Option<GeneratedModule>,
+    chunk_groups: Vec<ChunkGroup>,
+}
+
+fn derive_prepared_artifacts(
+    options: &BuildOptions,
+    raw: &mut RawBuildOutput,
+) -> Result<PreparedArtifacts, WebUIError> {
     let mut lazy_pack_files = webui_handler::lazy_packs::emit(&mut raw.protocol)?;
     let startup = if lazy_pack_files.is_empty() {
         HashSet::new()
@@ -101,6 +100,29 @@ fn prepare_build_inner(
         component_scripts: &raw.component_scripts,
         component_modules: &options.component_modules,
     });
+    Ok(PreparedArtifacts {
+        lazy_pack_files,
+        lazy_scripts_module,
+        chunk_groups,
+    })
+}
+
+fn prepare_build_inner(
+    options: BuildOptions,
+    allow_late_manifests: bool,
+) -> Result<PreparedBuild, WebUIError> {
+    let started = Instant::now();
+    if let Some(base) = options.asset_base.as_deref() {
+        validate_asset_base(base).map_err(invalid_asset_base_option)?;
+    }
+    lazy_scripts::validate_mappings(&options.component_modules)?;
+    let mut raw = build_protocol_inner(&options, allow_late_manifests)?;
+    // Pack payloads and generated imports do not depend on state projection.
+    let PreparedArtifacts {
+        lazy_pack_files,
+        lazy_scripts_module,
+        chunk_groups,
+    } = derive_prepared_artifacts(&options, &mut raw)?;
     let runtime_features = raw.runtime_features;
     Ok(PreparedBuild {
         options,
@@ -280,32 +302,65 @@ impl PreparedBuild {
         {
             return Ok(());
         }
-        let has_pending = self
-            .options
-            .projection_manifests
-            .iter()
-            .any(|s| matches!(s, ProjectionManifestSource::Pending(_)));
-        if has_pending {
-            return Ok(());
-        }
+        // Resolve all manifest sources (including `Pending` barriers) so both
+        // explicit `<template w-inline>` fragments and auto-inlined leaves are
+        // checked against final bundle class ownership.
         let preloaded = projection::load_and_merge_preloaded(&self.options.projection_manifests)?;
-        let collides = preloaded.as_ref().is_some_and(|loaded| {
-            loaded.snapshot.components.keys().any(|tag| {
-                self.raw.inlined_leaf_tags.contains(tag)
-                    || self.raw.inlined_fragment_tags.contains(tag)
-            })
-        });
-        if collides {
-            let late_owned: Vec<String> = preloaded
-                .as_ref()
-                .map(|loaded| loaded.snapshot.components.keys().cloned().collect())
-                .unwrap_or_default();
-            self.raw =
-                crate::build_protocol_inner_with_extra_owned(&self.options, false, &late_owned)?;
-            self.lazy_pack_files = webui_handler::lazy_packs::emit(&mut self.raw.protocol)?;
+        let Some(loaded) = preloaded else {
+            return Ok(());
+        };
+        if let Some(frag_tag) = loaded
+            .snapshot
+            .components
+            .keys()
+            .find(|tag| self.raw.inlined_fragment_tags.contains(*tag))
+        {
+            return Err(WebUIError::Parse {
+                context: format!("Failed to finalize {}", self.options.entry),
+                source: webui_parser::Diagnostic::error(format!(
+                    "`<template w-inline>` fragment <{frag_tag}> cannot have a client script"
+                ))
+                .code(webui_parser::codes::INLINE_FRAGMENT_WITH_SCRIPT)
+                .component(frag_tag)
+                .help(format!(
+                    "remove the client class registration for <{frag_tag}> to keep it a zero-runtime hostless fragment, or drop `w-inline` to use a custom element host"
+                ))
+                .into(),
+            });
+        }
+        let leaf_collides = loaded
+            .snapshot
+            .components
+            .keys()
+            .any(|tag| self.raw.inlined_leaf_tags.contains(tag));
+        if leaf_collides {
+            let late_owned: Vec<String> = loaded.snapshot.components.keys().cloned().collect();
+            let retained = self.raw.retained_sources.take().ok_or_else(|| {
+                WebUIError::InvalidBuildOptions(
+                    "missing retained preparation sources for late-manifest leaf dematerialization"
+                        .to_string(),
+                )
+            })?;
+            // Keep `allow_late_manifests = true` so component-asset descendants
+            // stay materialized and generated `.webui.js` inputs remain stable.
+            self.raw = crate::build_protocol_from_retained_sources(
+                &self.options,
+                true,
+                &late_owned,
+                retained,
+            )?;
+            self.raw.preloaded_projection = Some(loaded);
+            let PreparedArtifacts {
+                lazy_pack_files,
+                lazy_scripts_module,
+                chunk_groups,
+            } = derive_prepared_artifacts(&self.options, &mut self.raw)?;
+            self.lazy_pack_files = lazy_pack_files;
+            self.lazy_scripts_module = lazy_scripts_module;
+            self.chunk_groups = chunk_groups;
             self.runtime_features = self.raw.runtime_features;
         } else {
-            self.raw.preloaded_projection = preloaded;
+            self.raw.preloaded_projection = Some(loaded);
         }
         Ok(())
     }

@@ -16,12 +16,74 @@ use crate::native_property::{self, NativePropertyKind};
 use crate::{ConditionParser, HtmlParser, ParserError, Result};
 
 use super::rewrite::{
-    attr_quote, format_condition_string_literal, is_valid_condition_path, is_valid_for_collection,
-    is_valid_state_path, push_attr_escaped, push_handlebars, push_text_escaped,
+    attr_quote, collect_condition_roots, collect_free_roots, collect_handlebars_roots,
+    format_condition_string_literal, is_valid_condition_path, is_valid_for_collection,
+    is_valid_state_path, push_attr_escaped, push_handlebars, push_text_escaped, record_path_root,
     serialize_and_verify_condition, split_for_each, split_root, strip_condition_braces,
     substitute_prop_path, PropBinding, RewrittenCond,
 };
 use super::slots::{check_slotted_no_loop_capture, CallSiteSlots};
+
+/// Collect all free prop roots referenced inside a `<template w-inline>` body,
+/// including path arguments inside inner `@event="{handler(arg1, ...)}"` attributes.
+pub(crate) fn collect_fragment_free_roots(
+    html: &str,
+    condition_parser: &ConditionParser,
+) -> Option<BTreeSet<String>> {
+    let mut roots = collect_free_roots(html, condition_parser)?;
+    if !html.contains('@') {
+        return Some(roots);
+    }
+    enum ScanOp {
+        Range(Range<usize>),
+        PopLoop,
+    }
+    let mut loop_vars: Vec<String> = Vec::new();
+    let mut ops = vec![ScanOp::Range(0..html.len())];
+    while let Some(op) = ops.pop() {
+        match op {
+            ScanOp::PopLoop => {
+                loop_vars.pop();
+            }
+            ScanOp::Range(range) => {
+                for event in Walker::new_range(html, range.start, range.end) {
+                    let Event::Element(el) = event else {
+                        continue;
+                    };
+                    let tail = el.close_end()..range.end;
+                    if !tail.is_empty() {
+                        ops.push(ScanOp::Range(tail));
+                    }
+                    if el.name() == "for" {
+                        if let Some((item, _)) = el.attr("each").and_then(split_for_each) {
+                            if !el.self_closing() {
+                                ops.push(ScanOp::PopLoop);
+                                ops.push(ScanOp::Range(el.inner()));
+                                loop_vars.push(item.to_string());
+                            }
+                        }
+                        break;
+                    }
+                    for attr in el.attrs() {
+                        if attr.name.starts_with('@') {
+                            if let Some(val) = attr.value {
+                                collect_event_handler_roots(val, &loop_vars, &mut roots);
+                            }
+                        }
+                    }
+                    if !el.self_closing() && !el.is_void() {
+                        let inner = el.inner();
+                        if !inner.is_empty() {
+                            ops.push(ScanOp::Range(inner));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Some(roots)
+}
 
 /// Identified target element inside a `<template w-inline>` body for passthrough attrs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,8 +286,10 @@ pub(crate) fn rewrite_fragment_body(
         local_loop_vars: Vec::new(),
         output: String::with_capacity(input.body_html.len() + 64),
         style_sites: Vec::new(),
+        next_style_idx: 0,
     };
     ctx.rewrite_range(0..input.body_html.len())?;
+    ctx.flush_styles_up_to(usize::MAX);
     Ok(FragmentRewriteOutput {
         html: ctx.output,
         style_sites: ctx.style_sites,
@@ -244,6 +308,7 @@ struct FragCtx<'a> {
     local_loop_vars: Vec<String>,
     output: String,
     style_sites: Vec<(usize, String)>,
+    next_style_idx: usize,
 }
 
 impl<'a> FragCtx<'a> {
@@ -267,13 +332,39 @@ impl<'a> FragCtx<'a> {
         Ok(())
     }
 
+    fn flush_styles_up_to(&mut self, source_offset: usize) {
+        let out_pos = self.output.len();
+        while self.next_style_idx < self.input.body_style_sites.len()
+            && self.input.body_style_sites[self.next_style_idx].0 <= source_offset
+        {
+            self.style_sites.push((
+                out_pos,
+                self.input.body_style_sites[self.next_style_idx].1.clone(),
+            ));
+            self.next_style_idx += 1;
+        }
+    }
+
     fn step_range(&mut self, range: Range<usize>, ops: &mut Vec<Op<'a>>) -> Result<()> {
         let source = self.input.body_html;
+        let mut pos = range.start;
         for event in Walker::new_range(source, range.start, range.end) {
             match event {
-                Event::Text(text) => self.rewrite_text(text)?,
-                Event::Comment(_) => {}
-                Event::Declaration(r) => self.output.push_str(&source[r]),
+                Event::Text(text) => {
+                    let t_end = pos + text.len();
+                    self.flush_styles_up_to(t_end.saturating_sub(1));
+                    self.rewrite_text(text)?;
+                    pos = t_end;
+                }
+                Event::Comment(r) => {
+                    self.flush_styles_up_to(r.end.saturating_sub(1));
+                    pos = r.end;
+                }
+                Event::Declaration(r) => {
+                    self.flush_styles_up_to(r.end.saturating_sub(1));
+                    self.output.push_str(&source[r.clone()]);
+                    pos = r.end;
+                }
                 Event::ClosingTag(_) => {
                     return Err(fragment_call_error(
                         self.input.caller_tag,
@@ -295,7 +386,7 @@ impl<'a> FragCtx<'a> {
     }
 
     fn rewrite_element(&mut self, el: &Element<'a>, ops: &mut Vec<Op<'a>>) -> Result<()> {
-        self.record_nested_styles(el.start);
+        self.flush_styles_up_to(el.start);
         if el.name().eq_ignore_ascii_case("slot") {
             return self.project_slot(el, ops);
         }
@@ -328,6 +419,7 @@ impl<'a> FragCtx<'a> {
             let inner = el.inner();
             if !inner.is_empty() {
                 if el.name().eq_ignore_ascii_case("textarea") {
+                    self.flush_styles_up_to(inner.end.saturating_sub(1));
                     self.rewrite_text(&self.input.body_html[inner])?;
                 } else {
                     ops.push(Op::Range(inner));
@@ -337,32 +429,27 @@ impl<'a> FragCtx<'a> {
         Ok(())
     }
 
-    fn record_nested_styles(&mut self, start: usize) {
-        let out_pos = self.output.len();
-        let idx = self
-            .input
-            .body_style_sites
-            .partition_point(|(off, _)| *off < start);
-        for (off, tag) in &self.input.body_style_sites[idx..] {
-            if *off != start {
-                break;
-            }
-            self.style_sites.push((out_pos, tag.clone()));
-        }
-    }
-
     fn project_slot(&mut self, el: &Element<'a>, ops: &mut Vec<Op<'a>>) -> Result<()> {
         let name = el
             .attr("name")
             .map(|v| html_escape::decode_html_entities(v).into_owned());
-        let supplied = match name.as_deref() {
-            None | Some("") => self.input.slots.default_html.as_deref(),
-            Some(slot_name) => self
-                .input
-                .slots
-                .named_html
-                .get(slot_name)
-                .map(String::as_str),
+        let (supplied, slot_styles) = match name.as_deref() {
+            None | Some("") => (
+                self.input.slots.default_html.as_deref(),
+                self.input.slots.default_styles.as_slice(),
+            ),
+            Some(slot_name) => (
+                self.input
+                    .slots
+                    .named_html
+                    .get(slot_name)
+                    .map(String::as_str),
+                self.input
+                    .slots
+                    .named_styles
+                    .get(slot_name)
+                    .map_or(&[][..], Vec::as_slice),
+            ),
         };
         if let Some(caller_html) = supplied {
             if !check_slotted_no_loop_capture(
@@ -376,7 +463,17 @@ impl<'a> FragCtx<'a> {
                     "slotted caller expression collides with an inner `<for>` loop variable".into(),
                 ));
             }
+            let slot_base = self.output.len();
+            for (rel, tag) in slot_styles {
+                self.style_sites.push((slot_base + *rel, tag.clone()));
+            }
             self.output.push_str(caller_html);
+            // Skip any fallback-only nested styles inside `<slot>...</slot>`.
+            while self.next_style_idx < self.input.body_style_sites.len()
+                && self.input.body_style_sites[self.next_style_idx].0 < el.close_end()
+            {
+                self.next_style_idx += 1;
+            }
         } else if !el.self_closing() {
             let inner = el.inner();
             if !inner.is_empty() {
@@ -387,6 +484,18 @@ impl<'a> FragCtx<'a> {
     }
 
     fn rewrite_for(&mut self, el: &Element<'a>, ops: &mut Vec<Op<'a>>) -> Result<()> {
+        for attr in el.attrs() {
+            if attr.name != "each" {
+                return Err(fragment_call_error(
+                    self.input.caller_tag,
+                    self.input.callee_tag,
+                    format!(
+                        "`<for>` attribute `{}` is not supported inside `<template w-inline>` (only `each` is allowed)",
+                        attr.name
+                    ),
+                ));
+            }
+        }
         let each = el.attr("each").ok_or_else(|| {
             fragment_call_error(
                 self.input.caller_tag,
@@ -416,12 +525,6 @@ impl<'a> FragCtx<'a> {
         self.output.push_str(" in ");
         self.output.push_str(&rewritten_coll);
         self.output.push('"');
-        for attr in el.attrs() {
-            if attr.name != "each" {
-                self.output.push(' ');
-                self.output.push_str(attr.raw);
-            }
-        }
         if el.self_closing() {
             self.output.push_str("/>");
             return Ok(());
@@ -435,6 +538,16 @@ impl<'a> FragCtx<'a> {
     }
 
     fn rewrite_if(&mut self, el: &Element<'a>, ops: &mut Vec<Op<'a>>) -> Result<()> {
+        if let Some(diag) = crate::lazy::if_attribute_error(&el.tag) {
+            return Err(diag.component(self.input.callee_tag).into());
+        }
+        if el.has_attr("lazy") {
+            return Err(fragment_call_error(
+                self.input.caller_tag,
+                self.input.callee_tag,
+                "`<if lazy>` is not supported inside `<template w-inline>` (place `<if lazy>` around the fragment call site instead)".into(),
+            ));
+        }
         let cond_str = el.attr("condition").ok_or_else(|| {
             fragment_call_error(
                 self.input.caller_tag,
@@ -539,6 +652,9 @@ impl<'a> FragCtx<'a> {
         }
 
         if is_target {
+            if !self.local_loop_vars.is_empty() {
+                self.check_passthrough_no_capture()?;
+            }
             if !merged_class {
                 if let Some((caller_cls, q)) = &self.input.attrs.caller_class {
                     self.output.push_str(" class=");
@@ -563,6 +679,40 @@ impl<'a> FragCtx<'a> {
         Ok(())
     }
 
+    fn check_passthrough_no_capture(&self) -> Result<()> {
+        if let Some((cls, _)) = &self.input.attrs.caller_class {
+            self.check_template_str_no_capture(cls)?;
+        }
+        if let Some((st, _)) = &self.input.attrs.caller_style {
+            self.check_template_str_no_capture(st)?;
+        }
+        for (_, raw) in &self.input.attrs.passthrough_raw {
+            let synthetic = format!("<x {raw}>");
+            if let Some(tag) = crate::html_parser::parse_tag(&synthetic) {
+                for attr in tag.attrs() {
+                    if attr.name.starts_with('@') {
+                        if let Some(val) = attr.value {
+                            let mut roots = BTreeSet::new();
+                            collect_event_handler_roots(val, &[], &mut roots);
+                            self.check_root_set_no_capture(&roots)?;
+                        }
+                    } else if attr.name.starts_with('?') {
+                        if let Some(expr) =
+                            attr.value.and_then(HtmlParser::extract_single_handlebars)
+                        {
+                            if let Ok(cond) = self.input.condition_parser.parse(expr) {
+                                self.check_cond_no_capture(&cond)?;
+                            }
+                        }
+                    } else if let Some(val) = attr.value {
+                        self.check_template_str_no_capture(val)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn emit_merged_attr(
         &mut self,
         attr_name: &str,
@@ -579,15 +729,27 @@ impl<'a> FragCtx<'a> {
         if let Some(cv) = callee_val {
             self.rewrite_attr_into(cv, quote, &mut buf)?;
         }
-        let trimmed_callee = if attr_name == "style" {
-            buf.trim_end().trim_end_matches(';').trim_end()
+        let mut escaped_callee = String::with_capacity(buf.len());
+        if callee_q != quote {
+            escape_attr_quote_preserving_handlebars(&buf, quote, &mut escaped_callee);
         } else {
-            buf.trim_end()
+            escaped_callee = buf;
+        }
+        let trimmed_callee = if attr_name == "style" {
+            escaped_callee.trim_end().trim_end_matches(';').trim_end()
+        } else {
+            escaped_callee.trim_end()
         };
+        let mut escaped_caller = String::with_capacity(caller_val.len());
+        if caller_q != quote {
+            escape_attr_quote_preserving_handlebars(caller_val, quote, &mut escaped_caller);
+        } else {
+            escaped_caller.push_str(caller_val);
+        }
+        let caller_trimmed = escaped_caller.trim();
         let mut combined =
-            String::with_capacity(trimmed_callee.len() + sep.len() + caller_val.len());
+            String::with_capacity(trimmed_callee.len() + sep.len() + caller_trimmed.len());
         combined.push_str(trimmed_callee);
-        let caller_trimmed = caller_val.trim();
         if !caller_trimmed.is_empty() {
             if !combined.is_empty() {
                 combined.push_str(sep);
@@ -710,6 +872,20 @@ impl<'a> FragCtx<'a> {
                 self.output.push_str("}}\"");
             }
             return Ok(());
+        }
+
+        if name.starts_with('@') {
+            if let Some(raw_val) = attr.value {
+                let quote = attr_quote(attr.raw);
+                let rewritten = self.rewrite_event_handler_attr(raw_val, quote)?;
+                self.output.push(' ');
+                self.output.push_str(name);
+                self.output.push('=');
+                self.output.push(quote);
+                self.output.push_str(&rewritten);
+                self.output.push(quote);
+                return Ok(());
+            }
         }
 
         let Some(val) = attr.value else {
@@ -850,8 +1026,7 @@ impl<'a> FragCtx<'a> {
                         format!("mixed template prop `{root}` cannot be used as raw HTML or object path"),
                     ));
                 }
-                out.push_str(tmpl);
-                Ok(())
+                self.emit_mixed_template_into(tmpl, attr_quote, out)
             }
             PropBinding::BareBoolean => {
                 if rest.is_none() {
@@ -1000,13 +1175,28 @@ impl<'a> FragCtx<'a> {
                 Ok(RewrittenCond::Const(rest.is_none() && !lit.is_empty()))
             }
             PropBinding::MixedTemplate(tmpl) => {
-                Ok(RewrittenCond::Const(rest.is_none() && !tmpl.is_empty()))
+                if rest.is_some() {
+                    return Ok(RewrittenCond::Const(false));
+                }
+                self.check_template_str_no_capture(tmpl)?;
+                if mixed_template_has_static_content(tmpl) {
+                    Ok(RewrittenCond::Const(true))
+                } else {
+                    Err(fragment_call_error(
+                        self.input.caller_tag,
+                        self.input.callee_tag,
+                        format!(
+                            "mixed template prop `{root}` without static text cannot be folded into a boolean condition; bind a single path or boolean `?prop`"
+                        ),
+                    ))
+                }
             }
             PropBinding::BareBoolean => Ok(RewrittenCond::Const(rest.is_none())),
             PropBinding::BooleanCond(cond) => {
                 if rest.is_some() {
                     return Ok(RewrittenCond::Const(false));
                 }
+                self.check_cond_no_capture(cond)?;
                 Ok(RewrittenCond::Expr(cond.clone()))
             }
             PropBinding::AmbiguousHostAttr => Ok(RewrittenCond::Const(false)),
@@ -1024,37 +1214,7 @@ impl<'a> FragCtx<'a> {
             match self.input.attrs.prop_bindings.get(l_root) {
                 None => return Ok(RewrittenCond::Const(false)),
                 Some(PropBinding::StaticString(lit)) if l_rest.is_none() => {
-                    return match PredicateOperand::classify(right) {
-                        PredicateOperand::String(r_str) => Ok(RewrittenCond::Const(match op {
-                            ComparisonOperator::Equal => lit == r_str,
-                            ComparisonOperator::NotEqual => lit != r_str,
-                            _ => false,
-                        })),
-                        PredicateOperand::Path(rpath)
-                            if matches!(
-                                op,
-                                ComparisonOperator::Equal | ComparisonOperator::NotEqual
-                            ) =>
-                        {
-                            let Some(new_r) = self.rewrite_path_opt(rpath)? else {
-                                return Ok(RewrittenCond::Const(matches!(
-                                    op,
-                                    ComparisonOperator::NotEqual
-                                )));
-                            };
-                            let quoted = format_condition_string_literal(lit).ok_or_else(|| {
-                                fragment_call_error(
-                                    self.input.caller_tag,
-                                    self.input.callee_tag,
-                                    "cannot quote static literal in condition".into(),
-                                )
-                            })?;
-                            Ok(RewrittenCond::Expr(ConditionExpr::predicate(
-                                new_r, op, quoted,
-                            )))
-                        }
-                        _ => Ok(RewrittenCond::Const(false)),
-                    };
+                    return self.fold_static_left_predicate(lit, op, right);
                 }
                 _ => {}
             }
@@ -1097,6 +1257,197 @@ impl<'a> FragCtx<'a> {
         )))
     }
 
+    fn fold_static_left_predicate(
+        &self,
+        lit: &str,
+        op: ComparisonOperator,
+        right: &str,
+    ) -> Result<RewrittenCond> {
+        match PredicateOperand::classify(right) {
+            PredicateOperand::String(r_str) => Ok(RewrittenCond::Const(match op {
+                ComparisonOperator::Equal => lit == r_str,
+                ComparisonOperator::NotEqual => lit != r_str,
+                _ => match (lit.parse::<f64>(), r_str.parse::<f64>()) {
+                    (Ok(a), Ok(b)) => eval_ordered_f64(a, op, b),
+                    _ => false,
+                },
+            })),
+            PredicateOperand::Integer(n) => Ok(RewrittenCond::Const(match op {
+                ComparisonOperator::Equal => false,
+                ComparisonOperator::NotEqual => true,
+                _ => lit
+                    .parse::<f64>()
+                    .is_ok_and(|a| eval_ordered_f64(a, op, n as f64)),
+            })),
+            PredicateOperand::Float(n) => Ok(RewrittenCond::Const(match op {
+                ComparisonOperator::Equal => false,
+                ComparisonOperator::NotEqual => true,
+                _ => n.is_finite() && lit.parse::<f64>().is_ok_and(|a| eval_ordered_f64(a, op, n)),
+            })),
+            PredicateOperand::Bool(b) => Ok(RewrittenCond::Const(match op {
+                ComparisonOperator::Equal => false,
+                ComparisonOperator::NotEqual => true,
+                _ => lit
+                    .parse::<f64>()
+                    .is_ok_and(|a| eval_ordered_f64(a, op, if b { 1.0 } else { 0.0 })),
+            })),
+            PredicateOperand::Path(rpath) => {
+                let Some(new_r) = self.rewrite_path_opt(rpath)? else {
+                    return Ok(RewrittenCond::Const(false));
+                };
+                match op {
+                    ComparisonOperator::Equal | ComparisonOperator::NotEqual => {
+                        let quoted = format_condition_string_literal(lit).ok_or_else(|| {
+                            fragment_call_error(
+                                self.input.caller_tag,
+                                self.input.callee_tag,
+                                "cannot quote static literal in condition".into(),
+                            )
+                        })?;
+                        Ok(RewrittenCond::Expr(ConditionExpr::predicate(
+                            new_r, op, quoted,
+                        )))
+                    }
+                    _ => match lit.parse::<f64>() {
+                        Ok(a) if a.is_finite() => {
+                            let flipped = flip_ordered_op(op);
+                            Ok(RewrittenCond::Expr(ConditionExpr::predicate(
+                                new_r,
+                                flipped,
+                                lit.trim().to_string(),
+                            )))
+                        }
+                        _ => Ok(RewrittenCond::Const(false)),
+                    },
+                }
+            }
+            PredicateOperand::Invalid => Ok(RewrittenCond::Const(false)),
+        }
+    }
+
+    fn emit_mixed_template_into(
+        &self,
+        tmpl: &str,
+        attr_quote: Option<char>,
+        out: &mut String,
+    ) -> Result<()> {
+        let bytes = tmpl.as_bytes();
+        let mut cursor = 0usize;
+        while cursor < bytes.len() {
+            let Some(rel) = tmpl[cursor..].find("{{") else {
+                emit_decoded_literal(&tmpl[cursor..], attr_quote, out);
+                break;
+            };
+            let start = cursor + rel;
+            if start > cursor {
+                emit_decoded_literal(&tmpl[cursor..start], attr_quote, out);
+            }
+            if bytes.get(start + 2) == Some(&b'{') {
+                return Err(fragment_call_error(
+                    self.input.caller_tag,
+                    self.input.callee_tag,
+                    "raw `{{{...}}}` is not allowed inside a mixed template prop".into(),
+                ));
+            }
+            let close_rel = tmpl[start + 2..].find("}}").ok_or_else(|| {
+                fragment_call_error(
+                    self.input.caller_tag,
+                    self.input.callee_tag,
+                    "unclosed `{{` in mixed template prop".into(),
+                )
+            })?;
+            let expr = tmpl[start + 2..start + 2 + close_rel].trim();
+            self.check_no_capture(expr)?;
+            push_handlebars(out, expr, false);
+            cursor = start + 2 + close_rel + 2;
+        }
+        Ok(())
+    }
+
+    fn rewrite_event_handler_attr(&self, raw_val: &str, attr_q: char) -> Result<String> {
+        let trimmed = raw_val.trim();
+        let (has_braces, inner) = match trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+        {
+            Some(s) => (true, s.trim()),
+            None => (false, trimmed),
+        };
+        let Some(open) = inner.find('(') else {
+            return Ok(raw_val.to_string());
+        };
+        if !inner.ends_with(')') {
+            return Ok(raw_val.to_string());
+        }
+        let handler_name = inner[..open].trim();
+        let raw_args = inner[open + 1..inner.len() - 1].trim();
+        if raw_args.is_empty() {
+            return Ok(raw_val.to_string());
+        }
+        let Some(parts) = split_event_args_slice(raw_args) else {
+            return Ok(raw_val.to_string());
+        };
+        let mut out = String::with_capacity(raw_val.len() + 16);
+        if has_braces {
+            out.push('{');
+        }
+        out.push_str(handler_name);
+        out.push('(');
+        for (i, raw_arg) in parts.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let arg = raw_arg.trim();
+            if arg == "e"
+                || arg == "$event"
+                || matches!(arg, "true" | "false" | "null")
+                || is_quoted_or_numeric_event_arg(arg)
+            {
+                out.push_str(arg);
+                continue;
+            }
+            let (root, rest) = split_root(arg);
+            if self.is_local_loop_var(root) {
+                out.push_str(arg);
+                continue;
+            }
+            let Some(binding) = self.input.attrs.prop_bindings.get(root) else {
+                // Omitted prop in fragment event arg -> `null` (never leak caller scope).
+                out.push_str("null");
+                continue;
+            };
+            match binding {
+                PropBinding::Path(target) => {
+                    self.check_no_capture(target)?;
+                    let rewritten = substitute_prop_path(root, target, rest).ok_or_else(|| {
+                        fragment_call_error(
+                            self.input.caller_tag,
+                            self.input.callee_tag,
+                            format!("cannot rewrite event argument `{arg}` through `{target}`"),
+                        )
+                    })?;
+                    out.push_str(&rewritten);
+                }
+                PropBinding::StaticString(lit) if rest.is_none() => {
+                    push_js_event_string_literal(lit, attr_q, &mut out)?;
+                }
+                PropBinding::BareBoolean if rest.is_none() => out.push_str("true"),
+                _ => {
+                    return Err(fragment_call_error(
+                        self.input.caller_tag,
+                        self.input.callee_tag,
+                        format!(
+                            "prop `{root}` cannot be forwarded as an `@event` argument inside `<template w-inline>`"
+                        ),
+                    ));
+                }
+            }
+        }
+        out.push(')');
+        if has_braces {
+            out.push('}');
+        }
+        Ok(out)
+    }
+
     fn is_local_loop_var(&self, name: &str) -> bool {
         self.local_loop_vars.iter().any(|v| v == name)
     }
@@ -1112,6 +1463,216 @@ impl<'a> FragCtx<'a> {
         }
         Ok(())
     }
+
+    fn check_cond_no_capture(&self, cond: &ConditionExpr) -> Result<()> {
+        let mut roots = BTreeSet::new();
+        collect_condition_roots(cond, &[], &mut roots);
+        self.check_root_set_no_capture(&roots)
+    }
+
+    fn check_template_str_no_capture(&self, tmpl: &str) -> Result<()> {
+        let mut roots = BTreeSet::new();
+        if collect_handlebars_roots(tmpl, &[], &mut roots).is_some() {
+            self.check_root_set_no_capture(&roots)?;
+        }
+        Ok(())
+    }
+
+    fn check_root_set_no_capture(&self, roots: &BTreeSet<String>) -> Result<()> {
+        for root in roots {
+            if self.is_local_loop_var(root) {
+                return Err(fragment_call_error(
+                    self.input.caller_tag,
+                    self.input.callee_tag,
+                    format!("caller expression root `{root}` collides with inner `<for>` variable"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn eval_ordered_f64(a: f64, op: ComparisonOperator, b: f64) -> bool {
+    match op {
+        ComparisonOperator::GreaterThan => a > b,
+        ComparisonOperator::LessThan => a < b,
+        ComparisonOperator::GreaterThanOrEqual => a >= b,
+        ComparisonOperator::LessThanOrEqual => a <= b,
+        _ => false,
+    }
+}
+
+fn flip_ordered_op(op: ComparisonOperator) -> ComparisonOperator {
+    match op {
+        ComparisonOperator::GreaterThan => ComparisonOperator::LessThan,
+        ComparisonOperator::LessThan => ComparisonOperator::GreaterThan,
+        ComparisonOperator::GreaterThanOrEqual => ComparisonOperator::LessThanOrEqual,
+        ComparisonOperator::LessThanOrEqual => ComparisonOperator::GreaterThanOrEqual,
+        other => other,
+    }
+}
+
+fn emit_decoded_literal(raw_segment: &str, attr_quote: Option<char>, out: &mut String) {
+    let decoded = html_escape::decode_html_entities(raw_segment);
+    match attr_quote {
+        Some(q) => push_attr_escaped(out, &decoded, q),
+        None => push_text_escaped(out, &decoded),
+    }
+}
+
+fn escape_attr_quote_preserving_handlebars(input: &str, quote: char, out: &mut String) {
+    let mut cursor = 0usize;
+    while cursor < input.len() {
+        let Some(rel) = input[cursor..].find("{{") else {
+            push_quote_escaped(&input[cursor..], quote, out);
+            break;
+        };
+        let start = cursor + rel;
+        push_quote_escaped(&input[cursor..start], quote, out);
+        if let Some(close_rel) = input[start + 2..].find("}}") {
+            let end = start + 2 + close_rel + 2;
+            out.push_str(&input[start..end]);
+            cursor = end;
+        } else {
+            push_quote_escaped(&input[start..], quote, out);
+            break;
+        }
+    }
+}
+
+fn push_quote_escaped(s: &str, quote: char, out: &mut String) {
+    for ch in s.chars() {
+        if ch == '"' && quote == '"' {
+            out.push_str("&quot;");
+        } else if ch == '\'' && quote == '\'' {
+            out.push_str("&#39;");
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
+fn mixed_template_has_static_content(tmpl: &str) -> bool {
+    let mut cursor = 0usize;
+    while cursor < tmpl.len() {
+        let Some(rel) = tmpl[cursor..].find("{{") else {
+            return !html_escape::decode_html_entities(&tmpl[cursor..]).is_empty();
+        };
+        if rel > 0 && !html_escape::decode_html_entities(&tmpl[cursor..cursor + rel]).is_empty() {
+            return true;
+        }
+        let Some(close_rel) = tmpl[cursor + rel + 2..].find("}}") else {
+            return true;
+        };
+        cursor += rel + 2 + close_rel + 2;
+    }
+    false
+}
+
+fn collect_event_handler_roots(raw_val: &str, loop_vars: &[String], roots: &mut BTreeSet<String>) {
+    let trimmed = raw_val.trim();
+    let inner = trimmed
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or(trimmed)
+        .trim();
+    let Some(open) = inner.find('(') else {
+        return;
+    };
+    if !inner.ends_with(')') {
+        return;
+    }
+    let raw_args = inner[open + 1..inner.len() - 1].trim();
+    if raw_args.is_empty() {
+        return;
+    }
+    let Some(parts) = split_event_args_slice(raw_args) else {
+        return;
+    };
+    for part in parts {
+        let arg = part.trim();
+        if arg.is_empty()
+            || arg == "e"
+            || arg == "$event"
+            || matches!(arg, "true" | "false" | "null")
+            || is_quoted_or_numeric_event_arg(arg)
+        {
+            continue;
+        }
+        record_path_root(arg, loop_vars, roots);
+    }
+}
+
+fn split_event_args_slice(raw_args: &str) -> Option<Vec<&str>> {
+    let mut args = Vec::new();
+    let mut start = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for (idx, byte) in raw_args.bytes().enumerate() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if byte == b'\\' {
+                escaped = true;
+                continue;
+            }
+            if byte == q {
+                quote = None;
+            }
+            continue;
+        }
+        if byte == b'"' || byte == b'\'' {
+            quote = Some(byte);
+            continue;
+        }
+        if byte == b',' {
+            args.push(&raw_args[start..idx]);
+            start = idx + 1;
+        }
+    }
+    if quote.is_some() || escaped {
+        return None;
+    }
+    args.push(&raw_args[start..]);
+    Some(args)
+}
+
+fn is_quoted_or_numeric_event_arg(arg: &str) -> bool {
+    let bytes = arg.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
+            || (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"'))
+    {
+        return true;
+    }
+    !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E'))
+        && arg.parse::<f64>().is_ok()
+}
+
+fn push_js_event_string_literal(lit: &str, attr_q: char, out: &mut String) -> Result<()> {
+    let q = if attr_q == '"' { '\'' } else { '"' };
+    out.push(q);
+    for ch in lit.chars() {
+        if ch == q || ch == '\\' {
+            out.push('\\');
+            out.push(ch);
+        } else if ch == attr_q {
+            if attr_q == '"' {
+                out.push_str("&quot;");
+            } else {
+                out.push_str("&#39;");
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push(q);
+    Ok(())
 }
 
 fn fold_fragment_compound(

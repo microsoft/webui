@@ -7532,46 +7532,34 @@ impl HtmlParser {
             .get(tag_name)
             .is_some_and(|c| c.is_client_owned)
             || self.external_client_owned_tags.contains(tag_name);
-        let (mut inlined_host_offsets, mut inlined_style_sites, mut inlined_tags) =
-            if let Some(plan) = self.inline_plan.as_ref() {
-                if let Some(expanded) =
-                    plan.expand_parent_template(tag_name, &ssr, parent_is_scripted)
-                {
-                    ssr = expanded.html;
-                    if let Some(ref mut art) = artifact {
-                        if let Some(art_expanded) =
-                            plan.expand_parent_template(tag_name, art, parent_is_scripted)
-                        {
-                            *art = art_expanded.html;
-                        }
+        let (inlined_host_offsets, inlined_style_sites, mut inlined_tags) = if let Some(plan) =
+            self.inline_plan.as_ref()
+        {
+            if let Some(expanded) = plan.expand_parent_template(
+                tag_name,
+                &ssr,
+                parent_is_scripted,
+                (&frag_host_offsets, &frag_style_sites),
+            ) {
+                ssr = expanded.html;
+                if let Some(ref mut art) = artifact {
+                    if let Some(art_expanded) =
+                        plan.expand_parent_template(tag_name, art, parent_is_scripted, (&[], &[]))
+                    {
+                        *art = art_expanded.html;
                     }
-                    (
-                        expanded.inlined_host_offsets,
-                        expanded.inlined_style_sites,
-                        expanded.inlined_tags,
-                    )
-                } else {
-                    (Vec::new(), Vec::new(), Vec::new())
                 }
+                (
+                    expanded.inlined_host_offsets,
+                    expanded.inlined_style_sites,
+                    expanded.inlined_tags,
+                )
             } else {
-                (Vec::new(), Vec::new(), Vec::new())
-            };
-        if !frag_host_offsets.is_empty() {
-            if inlined_host_offsets.is_empty() {
-                inlined_host_offsets = frag_host_offsets;
-            } else if let Some(fp) = self.fragment_plan.as_ref() {
-                for off in fp.collect_host_offsets_in(&ssr) {
-                    if !inlined_host_offsets.contains(&off) {
-                        inlined_host_offsets.push(off);
-                    }
-                }
-                inlined_host_offsets.sort_unstable();
+                (frag_host_offsets, frag_style_sites, Vec::new())
             }
-        }
-        if !frag_style_sites.is_empty() {
-            inlined_style_sites.extend(frag_style_sites);
-            inlined_style_sites.sort_by_key(|(off, _)| *off);
-        }
+        } else {
+            (frag_host_offsets, frag_style_sites, Vec::new())
+        };
         for ft in frag_tags {
             if !inlined_tags.contains(&ft) {
                 inlined_tags.push(ft);

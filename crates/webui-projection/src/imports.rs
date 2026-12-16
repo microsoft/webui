@@ -12,8 +12,10 @@
 use std::path::Path;
 
 use oxc::allocator::Allocator;
-use oxc::ast::ast::{Argument, Expression, ImportDeclarationSpecifier, Statement};
+use oxc::ast::ast::{Argument, CallExpression, Expression, ImportDeclarationSpecifier, Statement};
+use oxc::ast::AstKind;
 use oxc::parser::Parser;
+use oxc::semantic::SemanticBuilder;
 use oxc::span::SourceType;
 
 const MAX_SNIPPET_CHARS: usize = 200;
@@ -142,10 +144,12 @@ impl StaticImportScanner {
     }
 
     /// Extract literal custom-element tag names registered via `Class.define('tag')`
-    /// or `customElements.define('tag', Class)` in `source`.
+    /// or `customElements.define('tag', Class)` anywhere in `source`.
     ///
-    /// Uses an O(N) substring pre-filter (`"define"`) before invoking the Oxc
-    /// parser on the reused arena allocator. Iterative traversal (no recursion).
+    /// Uses an O(N) substring pre-filter (`"define"`) before parsing on the
+    /// reused arena allocator and scanning the flat Oxc node table iteratively
+    /// so registrations inside functions, IIFEs, `try`/`catch`, loops, or
+    /// conditionals are all observed.
     pub fn scan_defined_tags(&mut self, path: &Path, source: &str, out: &mut Vec<String>) {
         if !source.contains("define") {
             return;
@@ -153,38 +157,19 @@ impl StaticImportScanner {
         self.allocator.reset();
         let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
         let parsed = Parser::new(&self.allocator, source, source_type).parse();
+        let built = SemanticBuilder::new()
+            .with_build_nodes(true)
+            .build(&parsed.program);
 
-        let mut stack: Vec<&[Statement<'_>]> = vec![parsed.program.body.as_slice()];
-        while let Some(stmts) = stack.pop() {
-            for stmt in stmts {
-                match stmt {
-                    Statement::ExpressionStatement(expr_stmt) => {
-                        extract_define_call_tag(&expr_stmt.expression, out);
-                    }
-                    Statement::BlockStatement(block) => {
-                        stack.push(block.body.as_slice());
-                    }
-                    Statement::IfStatement(if_stmt) => {
-                        if let Statement::BlockStatement(b) = &if_stmt.consequent {
-                            stack.push(b.body.as_slice());
-                        } else if let Statement::ExpressionStatement(e) = &if_stmt.consequent {
-                            extract_define_call_tag(&e.expression, out);
-                        }
-                        if let Some(Statement::BlockStatement(b)) = &if_stmt.alternate {
-                            stack.push(b.body.as_slice());
-                        }
-                    }
-                    _ => {}
-                }
+        for node in built.semantic.nodes().iter() {
+            if let AstKind::CallExpression(call) = node.kind() {
+                extract_define_call_tag(call, out);
             }
         }
     }
 }
 
-fn extract_define_call_tag(expr: &Expression<'_>, out: &mut Vec<String>) {
-    let Expression::CallExpression(call) = expr else {
-        return;
-    };
+fn extract_define_call_tag(call: &CallExpression<'_>, out: &mut Vec<String>) {
     let Expression::StaticMemberExpression(member) = &call.callee else {
         return;
     };
@@ -376,5 +361,31 @@ async function loadLater() {
             assert!(imp.snippet.ends_with("..."));
             assert_eq!(imp.snippet, imports[0].snippet);
         }
+    }
+
+    #[test]
+    fn scans_defined_tags_inside_functions_iifes_try_catch_and_loops() {
+        let source = r#"
+function registerAll() {
+  SharedLeaf.define('fn-leaf');
+}
+(() => {
+  try {
+    if (true) {
+      customElements.define('iife-leaf', IifeLeaf);
+    }
+  } catch {
+    for (let i = 0; i < 1; i++) {
+      FallbackLeaf.define('loop-leaf');
+    }
+  }
+})();
+const arrow = () => ArrowLeaf.define('arrow-leaf');
+"#;
+        let mut scanner = StaticImportScanner::new();
+        let mut tags = Vec::new();
+        scanner.scan_defined_tags(Path::new("shared.cjs"), source, &mut tags);
+        tags.sort();
+        assert_eq!(tags, ["arrow-leaf", "fn-leaf", "iife-leaf", "loop-leaf"]);
     }
 }

@@ -22,14 +22,17 @@ use crate::{
 };
 
 use super::fragment_rewrite::{
-    partition_caller_attrs, rewrite_fragment_body, FragmentAttrTarget, FragmentRewriteInput,
+    collect_fragment_free_roots, partition_caller_attrs, rewrite_fragment_body, FragmentAttrTarget,
+    FragmentRewriteInput, PartitionedCallerAttrs,
 };
-use super::rewrite::collect_free_roots;
-use super::slots::{distribute_call_site_children, scan_slots, SlotCatalog};
+use super::slots::{distribute_call_site_children, scan_slots, SlotCatalog, SlotDiagContext};
 use super::strip_html_comments;
 
 /// Maximum expanded HTML size (bytes) permitted for one caller after `<template w-inline>` expansion.
 const MAX_CALLER_FRAGMENT_EXPANSION_BYTES: usize = 256 * 1024;
+
+/// Maximum nested `<template w-inline>` call-site depth inside slotted children.
+const MAX_FRAGMENT_NESTING_DEPTH: usize = 32;
 
 /// Compiled definition of one `<template w-inline>` fragment component.
 struct CompiledInlineFragment {
@@ -71,10 +74,6 @@ impl FragmentPlan {
         let mut tags: Vec<String> = self.fragments.keys().cloned().collect();
         tags.sort_unstable();
         tags
-    }
-
-    pub(crate) fn collect_host_offsets_in(&self, html: &str) -> Vec<usize> {
-        collect_host_mode_offsets(html, &self.fragments)
     }
 
     /// Discover, validate, and bottom-up expand all `<template w-inline>`
@@ -145,7 +144,11 @@ impl FragmentPlan {
             let Some((raw_body, has_css, mode)) = raw_bodies.remove(&tag) else {
                 continue;
             };
-            let (body_html, nested_hosts, style_sites, mut style_tags) =
+            let authored = registry.component_authored_source(&tag);
+            let authored_ref = authored
+                .as_deref()
+                .or_else(|| registry.get(&tag).map(|c| c.html_content.as_str()));
+            let (body_html, _nested_hosts, style_sites, mut style_tags) =
                 match plan.expand_caller(&tag, &raw_body, &condition_parser)? {
                     Some(exp) => (
                         exp.html,
@@ -155,13 +158,12 @@ impl FragmentPlan {
                     ),
                     None => (raw_body, Vec::new(), Vec::new(), Vec::new()),
                 };
-            let _ = nested_hosts;
             if has_css && !style_tags.contains(&tag) {
                 style_tags.insert(0, tag.clone());
             }
-            let slots = scan_slots(&tag, &body_html)?;
-            let free_roots =
-                collect_free_roots(&body_html, &condition_parser).ok_or_else(|| {
+            let slots = scan_slots(&tag, &body_html, authored_ref)?;
+            let free_roots = collect_fragment_free_roots(&body_html, &condition_parser)
+                .ok_or_else(|| {
                     invalid_fragment_usage_error(
                         &tag,
                         "invalid binding or directive inside `<template w-inline>` body",
@@ -187,8 +189,10 @@ impl FragmentPlan {
         Ok(plan)
     }
 
-    /// Expand all `<template w-inline>` call sites inside `source` iteratively.
-    /// Returns `Ok(None)` without allocating when `source` contains no `<template w-inline>` tags.
+    /// Expand all `<template w-inline>` call sites inside `source` iteratively
+    /// (zero recursion, bounded nesting depth and incremental byte budget).
+    /// Returns `Ok(None)` when `source` contains no actual `<template w-inline>`
+    /// call sites.
     pub(crate) fn expand_caller(
         &self,
         caller_tag: &str,
@@ -201,118 +205,220 @@ impl FragmentPlan {
         let mut ctx = ExpandCallerCtx {
             plan: self,
             caller_tag,
+            caller_source: source,
             condition_parser,
-            style_sites: Vec::new(),
             inlined_tags: Vec::new(),
             seen_tags: HashSet::new(),
+            did_expand: false,
+            total_emitted_bytes: 0,
         };
-        let html = ctx.expand_range_str(source, 0..source.len(), 0)?;
+        let Some(ExpandedBody { html, style_sites }) = ctx.expand_iterative(source)? else {
+            return Ok(None);
+        };
         let host_offsets = collect_host_mode_offsets(&html, &self.fragments);
         Ok(Some(ExpandedFragments {
             html,
             host_offsets,
-            style_sites: ctx.style_sites,
+            style_sites,
             inlined_tags: ctx.inlined_tags,
         }))
     }
 }
 
+enum FrameOp<'a> {
+    Range(Range<usize>),
+    Close(&'a str),
+}
+
+struct PendingCallSite<'a> {
+    callee_tag: &'a str,
+    frag: &'a CompiledInlineFragment,
+    attrs: PartitionedCallerAttrs,
+    call_site_offset: usize,
+}
+
+struct ExpandFrame<'a> {
+    ops: Vec<FrameOp<'a>>,
+    out: String,
+    style_sites: Vec<(usize, String)>,
+    pending_call: Option<PendingCallSite<'a>>,
+}
+
 struct ExpandCallerCtx<'a> {
     plan: &'a FragmentPlan,
     caller_tag: &'a str,
+    caller_source: &'a str,
     condition_parser: &'a ConditionParser,
-    style_sites: Vec<(usize, String)>,
     inlined_tags: Vec<String>,
     seen_tags: HashSet<String>,
+    did_expand: bool,
+    total_emitted_bytes: usize,
+}
+
+struct ExpandedBody {
+    html: String,
+    style_sites: Vec<(usize, String)>,
 }
 
 impl<'a> ExpandCallerCtx<'a> {
-    fn expand_range_str(
-        &mut self,
-        source: &str,
-        initial: Range<usize>,
-        base_out_offset: usize,
-    ) -> Result<String> {
-        enum Op<'b> {
-            Range(Range<usize>),
-            Close(&'b str),
-        }
-        let mut out = String::with_capacity(initial.len());
-        let mut ops = vec![Op::Range(initial)];
+    fn expand_iterative(&mut self, source: &'a str) -> Result<Option<ExpandedBody>> {
+        let mut frames = Vec::with_capacity(4);
+        frames.push(ExpandFrame {
+            ops: vec![FrameOp::Range(0..source.len())],
+            out: String::with_capacity(source.len()),
+            style_sites: Vec::new(),
+            pending_call: None,
+        });
 
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Close(name) => {
-                    out.push_str("</");
-                    out.push_str(name);
-                    out.push('>');
+        while let Some(frame) = frames.last_mut() {
+            let Some(op) = frame.ops.pop() else {
+                let finished = frames.pop().unwrap_or_else(|| unreachable!());
+                if let Some(parent) = frames.last_mut() {
+                    if let Some(pending) = parent.pending_call.take() {
+                        self.finish_call_site(
+                            pending,
+                            &finished.out,
+                            &finished.style_sites,
+                            parent,
+                        )?;
+                    }
+                    continue;
                 }
-                Op::Range(range) => {
-                    for event in Walker::new_range(source, range.start, range.end) {
-                        match event {
-                            Event::Text(t) => out.push_str(t),
-                            Event::Comment(r) | Event::Declaration(r) | Event::ClosingTag(r) => {
-                                out.push_str(&source[r]);
-                            }
-                            Event::Element(el) => {
-                                let tail = el.close_end()..range.end;
-                                if !tail.is_empty() {
-                                    ops.push(Op::Range(tail));
-                                }
-                                if el.name() == "route" {
-                                    self.check_route_not_fragment(&el)?;
-                                }
-                                if !(el.name() == self.caller_tag && el.start == 0) {
-                                    if let Some(frag) = self.plan.fragments.get(el.name()) {
-                                        self.expand_one_call_site(
-                                            &el,
-                                            frag,
-                                            base_out_offset,
-                                            &mut out,
-                                        )?;
-                                        break;
-                                    }
-                                }
-                                out.push_str(el.opening());
-                                if !el.self_closing() && !el.is_void() {
-                                    if el.close_end() > el.content_end() {
-                                        ops.push(Op::Close(el.name()));
-                                    }
-                                    let inner = el.inner();
-                                    if !inner.is_empty() && !is_raw_skip(el.name()) {
-                                        ops.push(Op::Range(inner));
-                                    } else if !inner.is_empty() {
-                                        out.push_str(&source[inner]);
-                                    }
-                                }
-                                break;
-                            }
+                if !self.did_expand {
+                    return Ok(None);
+                }
+                if finished.out.len() > MAX_CALLER_FRAGMENT_EXPANSION_BYTES {
+                    return Err(invalid_fragment_usage_error(
+                        self.caller_tag,
+                        "`<template w-inline>` expansion exceeded the 256 KiB per-template safety budget",
+                    ));
+                }
+                return Ok(Some(ExpandedBody {
+                    html: finished.out,
+                    style_sites: finished.style_sites,
+                }));
+            };
+
+            match op {
+                FrameOp::Close(name) => {
+                    frame.out.push_str("</");
+                    frame.out.push_str(name);
+                    frame.out.push('>');
+                }
+                FrameOp::Range(range) => {
+                    if let Some(child_range) = self.step_frame_range(source, range, frame)? {
+                        if frames.len() >= MAX_FRAGMENT_NESTING_DEPTH {
+                            return Err(invalid_fragment_usage_error(
+                                self.caller_tag,
+                                "`<template w-inline>` call-site nesting exceeded the 32-level safety limit",
+                            ));
                         }
+                        frames.push(ExpandFrame {
+                            ops: vec![FrameOp::Range(child_range.clone())],
+                            out: String::with_capacity(child_range.len()),
+                            style_sites: Vec::new(),
+                            pending_call: None,
+                        });
                     }
                 }
             }
         }
-        if out.len() > MAX_CALLER_FRAGMENT_EXPANSION_BYTES {
-            return Err(invalid_fragment_usage_error(
-                self.caller_tag,
-                "`<template w-inline>` expansion exceeded the 256 KiB per-template safety budget",
-            ));
-        }
-        Ok(out)
+        Ok(None)
     }
 
-    fn expand_one_call_site(
+    fn step_frame_range(
         &mut self,
-        el: &Element<'_>,
-        frag: &CompiledInlineFragment,
-        base_out_offset: usize,
-        out: &mut String,
-    ) -> Result<()> {
-        let source = el.source();
+        source: &'a str,
+        range: Range<usize>,
+        frame: &mut ExpandFrame<'a>,
+    ) -> Result<Option<Range<usize>>> {
+        for event in Walker::new_range(source, range.start, range.end) {
+            match event {
+                Event::Text(t) => frame.out.push_str(t),
+                Event::Comment(r) | Event::Declaration(r) | Event::ClosingTag(r) => {
+                    frame.out.push_str(&source[r]);
+                }
+                Event::Element(el) => {
+                    let tail = el.close_end()..range.end;
+                    if !tail.is_empty() {
+                        frame.ops.push(FrameOp::Range(tail));
+                    }
+                    if el.name() == "route" {
+                        self.check_route_not_fragment(&el)?;
+                    }
+                    if !(el.name() == self.caller_tag && el.start == 0) {
+                        if let Some(frag) = self.plan.fragments.get(el.name()) {
+                            return self.begin_call_site(&el, frag, frame);
+                        }
+                    }
+                    frame.out.push_str(el.opening());
+                    if !el.self_closing() && !el.is_void() {
+                        if el.close_end() > el.content_end() {
+                            frame.ops.push(FrameOp::Close(el.name()));
+                        }
+                        let inner = el.inner();
+                        if !inner.is_empty() && !is_raw_skip(el.name()) {
+                            frame.ops.push(FrameOp::Range(inner));
+                        } else if !inner.is_empty() {
+                            frame.out.push_str(&source[inner]);
+                        }
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn begin_call_site(
+        &mut self,
+        el: &Element<'a>,
+        frag: &'a CompiledInlineFragment,
+        frame: &mut ExpandFrame<'a>,
+    ) -> Result<Option<Range<usize>>> {
+        self.did_expand = true;
         let callee_tag = el.name();
-        let site_offset = base_out_offset + out.len();
+        let attrs = partition_caller_attrs(
+            self.caller_tag,
+            callee_tag,
+            el,
+            &frag.free_roots,
+            self.condition_parser,
+        )?;
+        let pending = PendingCallSite {
+            callee_tag,
+            frag,
+            attrs,
+            call_site_offset: el.start,
+        };
+        if el.self_closing() || el.inner().is_empty() {
+            self.finish_call_site(pending, "", &[], frame)?;
+            Ok(None)
+        } else {
+            let inner = el.inner();
+            frame.pending_call = Some(pending);
+            Ok(Some(inner))
+        }
+    }
+
+    fn finish_call_site(
+        &mut self,
+        pending: PendingCallSite<'a>,
+        expanded_inner: &str,
+        inner_styles: &[(usize, String)],
+        frame: &mut ExpandFrame<'a>,
+    ) -> Result<()> {
+        let PendingCallSite {
+            callee_tag,
+            frag,
+            attrs,
+            call_site_offset,
+        } = pending;
+        let site_offset = frame.out.len();
         if frag.has_css {
-            self.style_sites.push((site_offset, callee_tag.to_string()));
+            frame
+                .style_sites
+                .push((site_offset, callee_tag.to_string()));
         }
         for t in &frag.style_tags {
             if self.seen_tags.insert(t.clone()) {
@@ -323,32 +429,15 @@ impl<'a> ExpandCallerCtx<'a> {
             self.inlined_tags.push(callee_tag.to_string());
         }
 
-        let attrs = partition_caller_attrs(
-            self.caller_tag,
-            callee_tag,
-            el,
-            &frag.free_roots,
-            self.condition_parser,
-        )?;
-
-        // Expand any nested `<template w-inline>` usages inside caller children first!
-        let mut inner_styles = Vec::new();
-        let expanded_inner = if el.self_closing() || el.inner().is_empty() {
-            String::new()
-        } else {
-            let prev_styles = std::mem::take(&mut self.style_sites);
-            let res = self.expand_range_str(source, el.inner(), 0);
-            inner_styles = std::mem::replace(&mut self.style_sites, prev_styles);
-            res?
-        };
-        for (_, st_tag) in inner_styles {
-            self.style_sites.push((site_offset, st_tag));
-        }
-
         let slots = distribute_call_site_children(
-            self.caller_tag,
-            callee_tag,
-            &expanded_inner,
+            SlotDiagContext {
+                caller_tag: self.caller_tag,
+                callee_tag,
+                caller_source: self.caller_source,
+                call_site_offset,
+            },
+            expanded_inner,
+            inner_styles,
             &frag.slots,
             true,
         )?;
@@ -365,10 +454,23 @@ impl<'a> ExpandCallerCtx<'a> {
             condition_parser: self.condition_parser,
         })?;
 
-        for (rel, st_tag) in rewritten.style_sites {
-            self.style_sites.push((site_offset + rel, st_tag));
+        self.total_emitted_bytes = self
+            .total_emitted_bytes
+            .saturating_add(rewritten.html.len());
+        if frame.out.len().saturating_add(rewritten.html.len())
+            > MAX_CALLER_FRAGMENT_EXPANSION_BYTES
+            || self.total_emitted_bytes > MAX_CALLER_FRAGMENT_EXPANSION_BYTES * 2
+        {
+            return Err(invalid_fragment_usage_error(
+                self.caller_tag,
+                "`<template w-inline>` expansion exceeded the 256 KiB per-template safety budget",
+            ));
         }
-        out.push_str(&rewritten.html);
+
+        for (rel, st_tag) in rewritten.style_sites {
+            frame.style_sites.push((site_offset + rel, st_tag));
+        }
+        frame.out.push_str(&rewritten.html);
         Ok(())
     }
 

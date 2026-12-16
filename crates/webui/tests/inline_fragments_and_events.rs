@@ -570,3 +570,325 @@ fn structured_diagnostics_reject_invalid_modifiers_slots_and_fragments() {
         Some(webui_parser::codes::AMBIGUOUS_FRAGMENT_ATTR_TARGET)
     );
 }
+
+#[test]
+fn review_regressions_escaping_conditions_events_capture_and_budgets() {
+    // 1. Mixed-quote style merging escapes quotes without truncating attribute
+    // 2. Mixed prop escapes quotes in attrs & HTML tags in text
+    // 3. Static numeric/boolean predicate folding matches webui-expressions
+    // 4. Inner fragment @event args rewrite callee props & isolate omitted props to null
+    let app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><test-host></test-host></body></html>",
+        ),
+        (
+            "test-host/test-host.html",
+            concat!(
+                r#"<ui-box style='background-image: url("hero.png")' label='Say "<b>{{who}}</b>"' count="20" itemid="{{row.id}}"></ui-box>"#,
+            ),
+        ),
+        (
+            "test-host/test-host.ts",
+            concat!(
+                "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                "export class TestHost extends WebUIElement {\n",
+                "  @observable who = 'Ada';\n",
+                "  @observable row = { id: 'r-9' };\n",
+                "  @observable secret = 'NO_LEAK';\n",
+                "  select(_a: unknown, _b: unknown): void {}\n",
+                "}\n",
+                "TestHost.define('test-host');\n",
+            ),
+        ),
+        (
+            "ui-box/ui-box.html",
+            concat!(
+                "<template w-inline>",
+                r#"<div style="display: block" title="{{label}}" @click="{select(itemid, secret)}">"#,
+                r#"<span class="txt">{{label}}</span>"#,
+                r#"<if condition="count > 10"><em class="gt">big</em></if>"#,
+                r#"<if condition="count != 20"><em class="ne">str-ne-int</em></if>"#,
+                "</div>",
+                "</template>",
+            ),
+        ),
+    ]);
+
+    let built = build(light_options(app.path())).unwrap();
+    let html = render_rust_ssr(
+        &built.protocol_bytes,
+        &json!({ "who": "Ada", "row": { "id": "r-9" }, "secret": "NO_LEAK" }),
+    );
+    let body = strip_webui_data(&html);
+    assert!(
+        body.contains(r#"style="display: block; background-image: url(&quot;hero.png&quot;)""#),
+        "merged style must escape quotes: {body}"
+    );
+    assert!(
+        body.contains(r#"title="Say &quot;&lt;b&gt;Ada&lt;&#x2F;b&gt;&quot;""#),
+        "mixed prop in attr must escape quotes/tags: {body}"
+    );
+    assert!(
+        body.contains(r#"<span class="txt">Say "&lt;b&gt;Ada&lt;/b&gt;"</span>"#),
+        "mixed prop in text must escape HTML tags: {body}"
+    );
+    assert!(
+        body.contains(r#"<em class="gt">big</em>"#),
+        "20 > 10 must be true: {body}"
+    );
+    assert!(
+        body.contains(r#"<em class="ne">str-ne-int</em>"#),
+        "\"20\" != 20 must be true per json_equals: {body}"
+    );
+    let data = extract_webui_data_json(&html);
+    let eg = serde_json::to_string(&data["templates"]["test-host"]["eg"]).unwrap();
+    assert!(
+        eg.contains(r#"["select",[["p","row.id"],["z"]],"#),
+        "inner @event args must rewrite itemid->row.id and isolate omitted secret->null: {eg}"
+    );
+
+    // 5. Pure-dynamic mixed template in `<if condition="label">` is rejected
+    let bad_mixed_cond = create_app(&[
+        ("index.html", "<x-host></x-host>"),
+        ("x-host.html", r#"<ui-cond label="{{a}}{{b}}"></ui-cond>"#),
+        (
+            "ui-cond.html",
+            r#"<template w-inline><if condition="label"><span>ok</span></if></template>"#,
+        ),
+    ]);
+    assert!(build(light_options(bad_mixed_cond.path())).is_err());
+
+    // 6. `<for virtual-count>` and `<if lazy>` inside `<template w-inline>` are rejected
+    let bad_for = create_app(&[
+        ("index.html", "<x-host></x-host>"),
+        ("x-host.html", r#"<ui-list :items="{{items}}"></ui-list>"#),
+        (
+            "ui-list.html",
+            r#"<template w-inline><for each="x in items" virtual-row-size="40"><li>{{x}}</li></for></template>"#,
+        ),
+    ]);
+    assert!(build(light_options(bad_for.path())).is_err());
+
+    let bad_lazy_if = create_app(&[
+        ("index.html", "<x-host></x-host>"),
+        ("x-host.html", r#"<ui-gate :open="{{open}}"></ui-gate>"#),
+        (
+            "ui-gate.html",
+            r#"<template w-inline><if condition="open" lazy="intent"><span>hi</span></if></template>"#,
+        ),
+    ]);
+    assert!(build(light_options(bad_lazy_if.path())).is_err());
+
+    // 7. Alpha-capture check catches mixed prop & passthrough attrs colliding with fragment `<for>` var
+    let bad_capture = create_app(&[
+        ("index.html", "<x-host></x-host>"),
+        (
+            "x-host.html",
+            r#"<ui-loop :xs="{{rows}}" label="Hi {{item.name}}"></ui-loop>"#,
+        ),
+        (
+            "ui-loop.html",
+            r#"<template w-inline><for each="item in xs"><span>{{label}}</span></for></template>"#,
+        ),
+    ]);
+    assert!(build(light_options(bad_capture.path())).is_err());
+
+    // 8. Deeply nested fragment calls (>32) fail cleanly without stack overflow
+    let mut nested = String::from("leaf");
+    for _ in 0..40 {
+        nested = format!("<ui-wrap>{nested}</ui-wrap>");
+    }
+    let deep_app = create_app(&[
+        ("index.html", &nested),
+        (
+            "ui-wrap.html",
+            "<template w-inline><div><slot></slot></div></template>",
+        ),
+    ]);
+    assert!(build(light_options(deep_app.path())).is_err());
+
+    // 9. Untouched >256 KiB template mentioning fragment name in plain text builds cleanly
+    let mut big_page = String::with_capacity(270 * 1024);
+    big_page.push_str("<!doctype html><html><body><p>Mentions ui-wrap in prose: ");
+    for _ in 0..270_000 {
+        big_page.push('a');
+    }
+    big_page.push_str("</p></body></html>");
+    let big_app = create_app(&[
+        ("index.html", &big_page),
+        (
+            "ui-wrap.html",
+            "<template w-inline><div><slot></slot></div></template>",
+        ),
+    ]);
+    assert!(build(light_options(big_app.path())).is_ok());
+}
+
+#[test]
+fn review_regressions_css_cascade_event_order_and_ownership() {
+    // 1. CSS cascade order: outer fragment CSS -> inner fragment before slot CSS -> slotted child fragment CSS,
+    //    plus text-leading nested fragment CSS, plus `#762` leaf preceding a CSS-bearing `w-inline` fragment!
+    let app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><cascade-host></cascade-host></body></html>",
+        ),
+        (
+            "cascade-host/cascade-host.html",
+            "<plain-leaf></plain-leaf><outer-shell><slot-child></slot-child></outer-shell>",
+        ),
+        ("plain-leaf/plain-leaf.html", "<span>Leaf content that shifts offsets significantly</span>"),
+        ("plain-leaf/plain-leaf.css", "plain-leaf { color: red; }"),
+        (
+            "outer-shell/outer-shell.html",
+            "<template w-inline><section><before-slot></before-slot><div class=\"body\"><slot></slot></div></section></template>",
+        ),
+        ("outer-shell/outer-shell.css", "section { display: block; }"),
+        (
+            "before-slot/before-slot.html",
+            "<template w-inline>Leading text <b>before</b></template>",
+        ),
+        ("before-slot/before-slot.css", "b { font-weight: 700; }"),
+        (
+            "slot-child/slot-child.html",
+            "<template w-inline><i>slotted</i></template>",
+        ),
+        ("slot-child/slot-child.css", "i { font-style: italic; }"),
+    ]);
+
+    let built = build(light_options(app.path())).unwrap();
+    assert_eq!(
+        built.protocol.style_closure("index.html").unwrap(),
+        ["plain-leaf", "outer-shell", "before-slot", "slot-child"],
+        "CSS cascade order must preserve leaf -> outer -> text-leading inner -> slotted child"
+    );
+
+    // 2. Event listener registration order preserved on same element across different flags!
+    let ev_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><ev-order></ev-order></body></html>",
+        ),
+        (
+            "ev-order/ev-order.html",
+            r#"<div><a @click.passive="{early()}">A</a><button @click="{first()}" @click.passive="{second()}">B</button></div>"#,
+        ),
+        (
+            "ev-order/ev-order.ts",
+            "import { WebUIElement } from '@microsoft/webui-framework';\nexport class EvOrder extends WebUIElement { early(){} first(){} second(){} }\nEvOrder.define('ev-order');\n",
+        ),
+    ]);
+    let ev_built = build(light_options(ev_app.path())).unwrap();
+    let ev_html = render_rust_ssr(&ev_built.protocol_bytes, &json!({}));
+    let ev_data = extract_webui_data_json(&ev_html);
+    let groups = ev_data["templates"]["ev-order"]["eg"].as_array().unwrap();
+    let first_pos = groups
+        .iter()
+        .position(|g| serde_json::to_string(g).unwrap().contains("first"))
+        .unwrap();
+    let second_pos = groups
+        .iter()
+        .position(|g| serde_json::to_string(g).unwrap().contains("second"))
+        .unwrap();
+    assert!(
+        first_pos < second_pos,
+        "source event registration order on same element must be preserved: {groups:?}"
+    );
+
+    // 3. One-shot `build()` rejects `<template w-inline>` when a non-sibling `.cjs` function registers it
+    let cjs_app = create_app(&[
+        ("index.html", "<ui-chip></ui-chip>"),
+        (
+            "ui-chip/ui-chip.html",
+            "<template w-inline><span>Chip</span></template>",
+        ),
+        (
+            "register.cjs",
+            "function init() { Chip.define('ui-chip'); }\ninit();\n",
+        ),
+    ]);
+    let err = build(light_options(cjs_app.path())).unwrap_err();
+    let webui::WebUIError::Parse {
+        source: webui_parser::ParserError::Template(diag),
+        ..
+    } = err
+    else {
+        panic!("expected template diagnostic: {err}");
+    };
+    assert_eq!(
+        diag.error_code(),
+        Some(webui_parser::codes::INLINE_FRAGMENT_WITH_SCRIPT)
+    );
+
+    // 4. `prepare_build()` late-manifest collision replans from retained snapshot even if HTML changes on disk!
+    use webui_protocol::projection_manifest::{
+        sha256_bytes as sha, ProjectionAdapter, ProjectionComponent, ProjectionManifest,
+        ProjectionProducer, PRODUCER_NAME, SCHEMA_ID,
+    };
+    let late_root = TempDir::new().unwrap();
+    let app_dir = late_root.path().join("web");
+    fs::create_dir_all(app_dir.join("page-host")).unwrap();
+    fs::create_dir_all(app_dir.join("shared-leaf")).unwrap();
+    fs::write(
+        app_dir.join("index.html"),
+        "<!doctype html><html><head></head><body><page-host></page-host></body></html>",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("page-host/page-host.html"),
+        r#"<main><shared-leaf label="{{title}}"></shared-leaf></main>"#,
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("shared-leaf/shared-leaf.html"),
+        r#"<span class="orig">{{label}}</span>"#,
+    )
+    .unwrap();
+    let ext_ts = b"export {};";
+    let out_js = b"bundle-bytes";
+    fs::write(late_root.path().join("ext.ts"), ext_ts).unwrap();
+    fs::write(late_root.path().join("out.js"), out_js).unwrap();
+
+    let prepared = prepare_build(light_options(&app_dir)).unwrap();
+    // Mutate HTML on disk AFTER prepare_build() — finish() must use the retained snapshot!
+    fs::remove_file(app_dir.join("shared-leaf/shared-leaf.html")).unwrap();
+
+    let mut manifest = ProjectionManifest {
+        schema: SCHEMA_ID.to_string(),
+        producer: ProjectionProducer {
+            name: PRODUCER_NAME.to_string(),
+            version: "3.5.1".to_string(),
+        },
+        adapter: ProjectionAdapter {
+            name: "test".to_string(),
+            bundler: "test@1".to_string(),
+        },
+        root: ".".to_string(),
+        analysis_hash: sha(b"analysis"),
+        build_id: String::new(),
+        inputs: std::collections::BTreeMap::from([("ext.ts".to_string(), sha(ext_ts))]),
+        outputs: std::collections::BTreeMap::from([("out.js".to_string(), sha(out_js))]),
+        components: std::collections::BTreeMap::from([(
+            "shared-leaf".to_string(),
+            ProjectionComponent {
+                module: "ext.ts".to_string(),
+                outputs: vec!["out.js".to_string()],
+                hydration_keys: Vec::new(),
+                navigation_keys: Vec::new(),
+                attr_properties: std::collections::BTreeMap::new(),
+            },
+        )]),
+        entry_closures: std::collections::BTreeMap::new(),
+    };
+    manifest.build_id = manifest.compute_build_id();
+    let finished = prepared
+        .finish(vec![webui::ProjectionManifestSource::Inline {
+            manifest_path: late_root.path().join("projection.json"),
+            json: serde_json::to_string(&manifest).unwrap(),
+        }])
+        .unwrap();
+    assert!(finished.protocol.fragments.contains_key("shared-leaf"));
+    let rendered = render_rust_ssr(&finished.protocol_bytes, &json!({ "title": "Kept" }));
+    assert!(rendered.contains(r#"<span class="orig">Kept</span>"#));
+}
