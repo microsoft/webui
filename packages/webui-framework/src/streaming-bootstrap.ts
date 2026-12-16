@@ -3,7 +3,7 @@
 
 import { registerTemplateData } from './template-registry.js';
 import { fail } from './fail.js';
-import { styleCatalogBridge } from './element/style-catalog-contract.js';
+import { isPendingInline, styleCatalogBridge } from './element/style-catalog-contract.js';
 import { streamingHooks } from './streaming-hooks.js';
 import { mergeInventoryBits } from './inventory-bits.js';
 import type { HydrationRange } from './streaming-dom.js';
@@ -42,9 +42,9 @@ export function applyBoundaryBootstrap(
   if (styles === undefined) fail('componentStyles is required.');
   if (streamingHooks.y) {
     streamingHooks.y(styles, range);
-  } else if (isPlainObject(styles) && styles.strategy === 'style' && isPlainObject(styles.resources)) {
+  } else if (styles?.strategy === 'style' && styles.resources) {
     for (const id in styles.resources) {
-      if ((styles.resources as Record<string, { css?: unknown }>)[id]?.css === null) {
+      if (isPendingInline(styles.resources[id])) {
         fail(
           typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
             ? "Pass { styles: streamingStyles } from '@microsoft/webui-framework/streaming/styles.js' to startStreaming()."

@@ -4,9 +4,10 @@
 import { fail } from '../fail.js';
 import {
   installStyleCatalogBridge,
+  isPendingInline,
   type StyleCatalogBridge,
 } from './style-catalog-contract.js';
-export { fail };
+export { fail, isPendingInline };
 
 /** One addressable component stylesheet definition. */
 
@@ -70,12 +71,6 @@ export function setInlineStyleHarvester(harvester?: InlineStyleHarvester): void 
     deferred = undefined;
     harvester(doc, existingCatalogFor(doc)!);
   }
-}
-
-export function isPendingInline(
-  r: { kind: string; css?: string | null } | undefined,
-): r is { kind: 'style'; css: null; p?: string } {
-  return r?.kind === 'style' && r.css === null;
 }
 
 /** Populate a deferred inline style resource once harvested from an SSR `<style>` element. */
