@@ -4683,4 +4683,28 @@ test('captured undecorated meta.tr own property preserves own-property identity 
   assert.equal(Object.hasOwn(hostG, 'label'), true, 'captured undecorated meta.tr property must remain an own property after live :prop override');
   assert.equal(rawG.label, 'Detached Live Override');
   assert.equal(textG.data, 'Detached Live Override');
+
+  // 7. Destroying a deferred never-mounted host with a captured @observable restores the value
+  //    BEFORE destroyRenderWork() so the observable setter does not re-register blocked render work.
+  class DeferredObsEl extends TemplateElement {
+    private _label = 'init';
+    get label(): string { return this._label; }
+    set label(v: string) { this._label = v; this[REQUEST_UPDATE]('label'); }
+    protected override $observableNames(): Set<string> { return new Set(['label']); }
+    protected override $shouldDeferSSRHydration(): boolean { return true; }
+  }
+  const hostH = new DeferredObsEl();
+  const rawH = hostH as unknown as Record<string, unknown> & {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+  };
+  rawH.localName = tag;
+  rawH.tagName = tag.toUpperCase();
+  rawH.isConnected = true;
+  rawH.childNodes.push({ nodeType: 1, localName: 'span', firstChild: null, lastChild: null, childNodes: [], nextSibling: null });
+  Object.defineProperty(hostH, 'label', { value: 'Pre-Upgrade Obs', configurable: true, writable: true, enumerable: true });
+  capturePreUpgrade(hostH, new Set(['label']));
+  hostH.connectedCallback();
+  hostH.$destroy();
+  assert.equal(hostH.label, 'Pre-Upgrade Obs');
+  await assert.doesNotReject(() => whenRendered(hostH), '$destroy must not leave deferred host tracked as blocked');
 });

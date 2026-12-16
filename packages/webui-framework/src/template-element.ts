@@ -828,10 +828,10 @@ export class TemplateElement extends HTMLElement {
   $destroy(): void {
     this.$dq = 0;
     const hasStyleGuard = styleGuarded.delete(this);
-    destroyRenderWork(this);
-    pendingParentStateByElement.delete(this);
     const pu = takePreUpgrade(this);
     if (pu) Object.assign(this, pu);
+    destroyRenderWork(this);
+    pendingParentStateByElement.delete(this);
     const shadowRoot = this.shadowRoot;
     if (
       (shadowRoot || hasStyleGuard) &&

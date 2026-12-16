@@ -143,15 +143,11 @@ function acceptTemplateData(
     else queueCatalogStyles(componentStyles);
   }
   const registry = (window.__webui ??= {}).templates ??= {};
-  for (let i = 0; i < names.length; i++) {
-    const tag = names[i];
-    registry[tag] = templates[tag];
+  for (const tag of names) {
+    const next = templates[tag];
+    if (!next.se || !registry[tag] || registry[tag].se) registry[tag] = next;
   }
-  if (templateRuntimeReady) {
-    for (let i = 0; i < names.length; i++) {
-      completeTemplateDefinition(names[i]);
-    }
-  }
+  if (templateRuntimeReady) for (const tag of names) completeTemplateDefinition(tag);
   return names;
 }
 

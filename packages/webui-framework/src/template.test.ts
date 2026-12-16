@@ -571,4 +571,26 @@ describe('template registry helpers', () => {
       else Reflect.deleteProperty(globalThis, 'window');
     }
   });
+
+  test('registerTemplateData without template-cache preserves pre-registered full HTML over later se: 1 entries', () => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    try {
+      Object.defineProperty(globalThis, 'window', {
+        value: { __webui: {} },
+        configurable: true,
+        writable: true,
+      });
+      registerTemplateData({ 'full-first-el': { v: TEMPLATE_META_VERSION, h: '<p>Full</p>' } });
+      registerTemplateData({ 'full-first-el': { v: TEMPLATE_META_VERSION, h: '', se: 1 } });
+      assert.equal(window.__webui!.templates!['full-first-el'].h, '<p>Full</p>');
+      assert.equal(window.__webui!.templates!['full-first-el'].se, undefined);
+      // Conversely, a full template upgrades a prior se: 1 entry.
+      registerTemplateData({ 'elided-first-el': { v: TEMPLATE_META_VERSION, h: '', se: 1 } });
+      registerTemplateData({ 'elided-first-el': { v: TEMPLATE_META_VERSION, h: '<p>Upgraded</p>' } });
+      assert.equal(window.__webui!.templates!['elided-first-el'].h, '<p>Upgraded</p>');
+    } finally {
+      if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+      else Reflect.deleteProperty(globalThis, 'window');
+    }
+  });
 });
