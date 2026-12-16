@@ -121,6 +121,8 @@ pub struct ComponentRegistry {
     components: HashMap<String, Component>,
     /// Compiler-owned rendering policies kept outside the public component API.
     render_policies: HashMap<String, ComponentRenderPolicy>,
+    /// Per-component CSS delivery strategy overrides authored via HTML placeholders.
+    css_strategy_overrides: HashMap<String, crate::CssStrategy>,
     /// Components whose render policy CSS has been appended.
     policy_css: HashSet<String>,
     // Plugin-retained client sources keyed by resolved tag name.
@@ -160,6 +162,13 @@ fn component_script(html_path: &Path) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+struct StrippedComponentCss {
+    parser_content: String,
+    artifact_content: Option<String>,
+    authored_source: Option<Arc<str>>,
+    css_override: Option<crate::CssStrategy>,
+}
+
 impl Default for ComponentRegistry {
     fn default() -> Self {
         Self::new()
@@ -181,6 +190,7 @@ impl ComponentRegistry {
         Self {
             components: HashMap::new(),
             render_policies: HashMap::new(),
+            css_strategy_overrides: HashMap::new(),
             policy_css: HashSet::new(),
             component_artifact_sources: HashMap::new(),
             component_authored_sources: HashMap::new(),
@@ -336,11 +346,22 @@ impl ComponentRegistry {
         let script_path = component_script(html_path)?;
         let is_client_owned = script_path.is_some();
 
-        let render_policy =
-            parse_component_render_policy(&resolved.tag_name, &resolved.parser_content)?;
+        let stripped = Self::extract_and_strip_css_override(
+            &resolved.tag_name,
+            resolved.parser_content,
+            resolved.artifact_content,
+            authored_source,
+            css_content.is_some(),
+        )?;
+        let parser_content = stripped.parser_content;
+        let artifact_content = stripped.artifact_content;
+        let authored_source = stripped.authored_source;
+        let css_override = stripped.css_override;
+
+        let render_policy = parse_component_render_policy(&resolved.tag_name, &parser_content)?;
         validate_policy_client_ownership(
             &resolved.tag_name,
-            &resolved.parser_content,
+            &parser_content,
             &render_policy,
             is_client_owned,
         )?;
@@ -348,7 +369,7 @@ impl ComponentRegistry {
         // Create and register the component
         let component = Component {
             tag_name: resolved.tag_name,
-            html_content: resolved.parser_content,
+            html_content: parser_content,
             css_content,
             css_definitions,
             css_fallback_chains,
@@ -364,9 +385,13 @@ impl ComponentRegistry {
             self.css_diagnostic_sources
                 .insert(component.tag_name.clone(), diagnostic_source);
         }
+        if let Some(strategy) = css_override {
+            self.css_strategy_overrides
+                .insert(component.tag_name.clone(), strategy);
+        }
         self.render_policies
             .insert(component.tag_name.clone(), render_policy);
-        if let Some(artifact) = resolved.artifact_content {
+        if let Some(artifact) = artifact_content {
             self.component_artifact_sources
                 .insert(component.tag_name.clone(), artifact);
         }
@@ -431,17 +456,27 @@ impl ComponentRegistry {
                 }
                 None => (None, None, Vec::new(), Vec::new(), Vec::new()),
             };
-        let render_policy =
-            parse_component_render_policy(&resolved.tag_name, &resolved.parser_content)?;
+        let stripped = Self::extract_and_strip_css_override(
+            &resolved.tag_name,
+            resolved.parser_content,
+            resolved.artifact_content,
+            authored_source,
+            css_content.is_some(),
+        )?;
+        let parser_content = stripped.parser_content;
+        let artifact_content = stripped.artifact_content;
+        let authored_source = stripped.authored_source;
+        let css_override = stripped.css_override;
+        let render_policy = parse_component_render_policy(&resolved.tag_name, &parser_content)?;
         validate_policy_client_ownership(
             &resolved.tag_name,
-            &resolved.parser_content,
+            &parser_content,
             &render_policy,
             is_client_owned,
         )?;
         let component: Component = Component {
             tag_name: resolved.tag_name,
-            html_content: resolved.parser_content,
+            html_content: parser_content,
             css_content,
             css_definitions,
             css_fallback_chains,
@@ -457,10 +492,14 @@ impl ComponentRegistry {
             self.css_diagnostic_sources
                 .insert(component.tag_name.clone(), diagnostic_source);
         }
+        if let Some(strategy) = css_override {
+            self.css_strategy_overrides
+                .insert(component.tag_name.clone(), strategy);
+        }
         // Register the component
         self.render_policies
             .insert(component.tag_name.clone(), render_policy);
-        if let Some(artifact) = resolved.artifact_content {
+        if let Some(artifact) = artifact_content {
             self.component_artifact_sources
                 .insert(component.tag_name.clone(), artifact);
         }
@@ -471,6 +510,66 @@ impl ComponentRegistry {
         self.components
             .insert(component.tag_name.clone(), component);
         Ok(())
+    }
+
+    fn extract_and_strip_css_override(
+        tag_name: &str,
+        parser_content: String,
+        artifact_content: Option<String>,
+        authored_source: Option<Arc<str>>,
+        has_paired_css: bool,
+    ) -> Result<StrippedComponentCss> {
+        let Some(matched) = crate::css_override::find_component_css_override(
+            tag_name,
+            &parser_content,
+            has_paired_css,
+        )?
+        else {
+            return Ok(StrippedComponentCss {
+                parser_content,
+                artifact_content,
+                authored_source,
+                css_override: None,
+            });
+        };
+        let stripped_parser = crate::css_override::strip_css_override(&parser_content, matched);
+        let authored = authored_source.or_else(|| Some(Arc::<str>::from(parser_content)));
+        let stripped_artifact = match artifact_content {
+            Some(artifact) => {
+                if let Some(art_match) = crate::css_override::find_component_css_override(
+                    tag_name,
+                    &artifact,
+                    has_paired_css,
+                )? {
+                    Some(crate::css_override::strip_css_override(
+                        &artifact, art_match,
+                    ))
+                } else {
+                    Some(artifact)
+                }
+            }
+            None => None,
+        };
+        Ok(StrippedComponentCss {
+            parser_content: stripped_parser,
+            artifact_content: stripped_artifact,
+            authored_source: authored,
+            css_override: Some(matched.strategy),
+        })
+    }
+
+    /// Return a component's explicit CSS strategy override, if authored in its HTML.
+    #[must_use]
+    pub fn css_strategy_override(&self, tag_name: &str) -> Option<crate::CssStrategy> {
+        self.css_strategy_overrides.get(tag_name).copied()
+    }
+
+    /// Return whether any registered component overrides its CSS strategy to `strategy`.
+    #[must_use]
+    pub(crate) fn has_css_strategy_override(&self, strategy: crate::CssStrategy) -> bool {
+        self.css_strategy_overrides
+            .values()
+            .any(|&value| value == strategy)
     }
 
     fn validate_component_name(tag_name: &str) -> Result<()> {

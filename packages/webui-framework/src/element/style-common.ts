@@ -147,7 +147,6 @@ export function collectStyleLinkHrefs(
   styles: ComponentStyles,
   resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined,
 ): string[] | undefined {
-  if (styles.strategy !== 'link') return undefined;
   const installed = resident?.();
   let hrefs: Set<string> | undefined;
   for (const id of Object.keys(styles.resources)) {

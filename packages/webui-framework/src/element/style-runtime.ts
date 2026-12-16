@@ -63,8 +63,11 @@ function rawHasStyleWork(
   rootId: string,
   onlyModule: boolean,
 ): boolean {
-  return (!onlyModule || styles?.strategy === 'module')
-    && (styles?.closures?.[rootId]?.length ?? 0) > 0;
+  const closure = styles?.closures?.[rootId];
+  return !!closure?.length && (
+    !onlyModule ||
+    closure.some(id => styles!.resources?.[id]?.kind === 'module')
+  );
 }
 
 /** Whether one component has registered or pre-startup queued style work. */

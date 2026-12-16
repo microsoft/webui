@@ -70,6 +70,11 @@ pub struct ComponentData {
     /// omit its template entry and skip dormant host registration entirely.
     #[prost(bool, tag = "13")]
     pub inert_ssr_only: bool,
+    /// Optional per-component CSS delivery strategy override.
+    /// Absent when the component inherits WebUIProtocol.css_strategy.
+    #[prost(enumeration = "CssStrategy", optional, tag = "14")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub css_strategy: ::core::option::Option<i32>,
 }
 /// A graph over one lexical value at a time. Scope edges keep that value;
 /// repeat edges descend to collection items. Only scope edges can be gated.
@@ -289,6 +294,11 @@ pub struct StyleChunk {
     /// Component tags whose CSS this chunk concatenates, in cascade order.
     #[prost(string, repeated, tag = "4")]
     pub component_tags: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Optional CSS delivery strategy for this chunk when it differs from
+    /// WebUIProtocol.css_strategy. Absent inherits WebUIProtocol.css_strategy.
+    #[prost(enumeration = "CssStrategy", optional, tag = "5")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub css_strategy: ::core::option::Option<i32>,
 }
 /// A list of fragments (needed because protobuf maps cannot have repeated values directly).
 #[derive(serde::Serialize, serde::Deserialize)]

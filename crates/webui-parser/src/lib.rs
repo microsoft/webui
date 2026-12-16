@@ -13,6 +13,7 @@ mod component_registry;
 mod condition_parser;
 mod css_light;
 mod css_link;
+mod css_override;
 mod css_parser;
 pub(crate) use webui_css::scan as css_scan;
 mod diagnostic;
@@ -363,11 +364,7 @@ impl ParserOptions {
         css_file_name_template: &str,
         legal_comments: LegalComments,
     ) -> Result<Self> {
-        let css_link_options = if css_strategy == CssStrategy::Link {
-            CssLinkOptions::try_new(css_file_name_template.to_string())?
-        } else {
-            CssLinkOptions::default()
-        };
+        let css_link_options = CssLinkOptions::try_new(css_file_name_template.to_string())?;
 
         Ok(Self {
             css_strategy,
@@ -4212,7 +4209,7 @@ impl HtmlParser {
                 ops.push(ParseOp::RestoreInteractiveSelect(true));
                 self.in_interactive_select = false;
             }
-            if self.options.css_strategy == CssStrategy::Style
+            if self.has_any_style_strategy()
                 && ((is_template && !(shadow_style_hook && depth == 0))
                     || element.name().eq_ignore_ascii_case("svg")
                     || element.name().eq_ignore_ascii_case("math")
@@ -4860,15 +4857,30 @@ impl HtmlParser {
     }
 
     #[inline]
-    fn current_style_source_eligible(&self) -> bool {
+    fn has_any_style_strategy(&self) -> bool {
         self.options.css_strategy == CssStrategy::Style
+            || self
+                .component_registry
+                .has_css_strategy_override(CssStrategy::Style)
+    }
+
+    #[inline]
+    fn effective_css_strategy(&self, tag_name: &str) -> CssStrategy {
+        self.component_registry
+            .css_strategy_override(tag_name)
+            .unwrap_or(self.options.css_strategy)
+    }
+
+    #[inline]
+    fn current_style_source_eligible(&self) -> bool {
+        self.has_any_style_strategy()
             && !self.opaque_style_source_scope
             && self.foster_context_depth == 0
             && !is_html_text_only_scope(self.boundary_parent_scope)
     }
 
     fn enter_opaque_style_source_scope(&mut self, ops: &mut Vec<ParseOp<'_>>) {
-        if self.options.css_strategy == CssStrategy::Style && !self.opaque_style_source_scope {
+        if self.has_any_style_strategy() && !self.opaque_style_source_scope {
             ops.push(ParseOp::RestoreStyleSourceScope);
             self.opaque_style_source_scope = true;
         }
@@ -6951,7 +6963,8 @@ impl HtmlParser {
             .get(tag_name)
             .and_then(|component| component.css_content.as_deref())
             .or(css_content);
-        let adopted_specifier = match self.options.css_strategy {
+        let effective_css = self.effective_css_strategy(tag_name);
+        let adopted_specifier = match effective_css {
             CssStrategy::Module if css_content.is_some() => Some(tag_name),
             _ => None,
         };
@@ -6989,7 +7002,7 @@ impl HtmlParser {
         // Keep root runtime attributes only when the plugin processes them.
         let preserve_root_bindings = self.component_processing.process_root_template_attributes;
         // Keep CSS braces after client bindings when requested by the plugin.
-        let styles_at_end = matches!(self.options.css_strategy, CssStrategy::Style)
+        let styles_at_end = matches!(effective_css, CssStrategy::Style)
             && self.component_processing.inline_styles_after_content;
         let mut ssr = self.process_component_template_with_mode(
             html,
@@ -7083,7 +7096,7 @@ impl HtmlParser {
         css_content: Option<&str>,
     ) -> Option<OwnedComponentStyle> {
         let css = css_content?;
-        Some(match self.options.css_strategy {
+        Some(match self.effective_css_strategy(tag_name) {
             CssStrategy::Link => OwnedComponentStyle::Link(
                 self.options
                     .css_link_options

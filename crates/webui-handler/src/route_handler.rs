@@ -64,7 +64,7 @@ use crate::streaming::PreparedContinuationStatePlan;
 pub struct Protocol {
     protocol: WebUIProtocol,
     style_metadata_error: Option<String>,
-    css_strategy: webui_protocol::CssStrategy,
+    css_strategy_mask: u8,
     /// Render plan prepared once at load: numeric fragment slots, per-fragment
     /// render targets, canonical component prop names, and route presence bits.
     render_fragments: crate::RenderFragmentIndex,
@@ -143,19 +143,21 @@ impl Protocol {
         mut protocol: WebUIProtocol,
         style_metadata_error: Option<String>,
     ) -> Self {
-        let css_strategy = protocol.css_strategy();
+        let css_strategy_mask = css_strategy_mask(&protocol);
+        let has_link_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Link);
+        let has_style_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Style);
         let component_asset_style_preloads =
             std::mem::take(&mut protocol.component_asset_style_preloads);
         let (shadow_preloads, light_preloads) =
             partition_component_asset_style_preloads(&protocol, &component_asset_style_preloads);
-        let component_asset_style_hrefs = if css_strategy == CssStrategy::Link {
+        let component_asset_style_hrefs = if has_link_strategy {
             crate::collect_component_asset_style_hrefs(&light_preloads)
         } else {
             Vec::new()
         };
         let component_asset_style_links =
             crate::serialize_component_asset_style_links(&component_asset_style_hrefs);
-        let component_asset_style_manifest = if css_strategy == CssStrategy::Link {
+        let component_asset_style_manifest = if has_link_strategy {
             crate::serialize_component_asset_style_manifest(&shadow_preloads).map_err(|error| {
                 format!("failed to serialize component asset style metadata: {error}")
             })
@@ -174,7 +176,7 @@ impl Protocol {
         let (style_resources_requiring_escape, inline_style_source_ineligible) =
             build_style_escape_and_ineligible_resources(&protocol, effective_style_index);
         let prepared_shadow_styles = if style_metadata_error.is_none()
-            && matches!(css_strategy, CssStrategy::Link | CssStrategy::Style)
+            && (has_link_strategy || has_style_strategy)
             && protocol.style_chunks.is_empty()
         {
             prepare_shadow_styles(
@@ -214,7 +216,7 @@ impl Protocol {
         Self {
             protocol,
             style_metadata_error,
-            css_strategy,
+            css_strategy_mask,
             render_fragments,
             lazy_index,
             component_asset_style_manifest,
@@ -248,8 +250,8 @@ impl Protocol {
             .map_or(Ok(()), |error| Err(HandlerError::Invariant(error.clone())))
     }
 
-    pub(crate) fn css_strategy(&self) -> webui_protocol::CssStrategy {
-        self.css_strategy
+    pub(crate) fn css_strategy_mask(&self) -> u8 {
+        self.css_strategy_mask
     }
 
     pub(crate) fn check_streaming_root_openings(&self) -> bool {
@@ -345,9 +347,12 @@ impl Protocol {
     /// owner or name.
     #[inline]
     pub(crate) fn boundary_declaration(&self, declaration_id: u32) -> Option<&BoundaryDeclaration> {
-        let index = self
-            .boundary_declarations
-            .get_or_init(|| build_boundary_declarations(&self.protocol, self.css_strategy));
+        let index = self.boundary_declarations.get_or_init(|| {
+            build_boundary_declarations(
+                &self.protocol,
+                css_strategy_mask_has(self.css_strategy_mask, CssStrategy::Link),
+            )
+        });
         index.get(declaration_id)
     }
 
@@ -755,6 +760,7 @@ pub(crate) struct BorrowedComponentStyleDelta<'a> {
 
 struct BorrowedStyleResource<'a> {
     name: &'a str,
+    strategy: webui_protocol::CssStrategy,
     resource: Option<&'a str>,
     members: Option<&'a [String]>,
 }
@@ -789,11 +795,12 @@ impl<'a> BorrowedComponentStyleDelta<'a> {
         sources: &[u8],
         style_resource_index: &HashMap<String, u32>,
     ) {
-        if self.strategy != CssStrategy::Style || sources.is_empty() {
+        if sources.is_empty() {
             return;
         }
         for resource in &mut self.resources {
-            if resource.resource.is_some()
+            if resource.strategy == CssStrategy::Style
+                && resource.resource.is_some()
                 && style_resource_index
                     .get(resource.name)
                     .is_some_and(|&index| has_component(sources, index))
@@ -804,11 +811,10 @@ impl<'a> BorrowedComponentStyleDelta<'a> {
     }
 
     /// The `href` of every link resource the delta registers, in the order
-    /// its serialized closures first name them. Empty unless the protocol
-    /// uses the Link strategy.
+    /// its serialized closures first name them.
     #[cfg(feature = "packs")]
     pub(crate) fn link_hrefs(&self) -> Vec<&'a str> {
-        if self.strategy != webui_protocol::CssStrategy::Link || self.resources.is_empty() {
+        if self.resources.is_empty() {
             return Vec::new();
         }
         let mut listed = vec![false; self.resources.len()];
@@ -822,7 +828,9 @@ impl<'a> BorrowedComponentStyleDelta<'a> {
                 else {
                     continue;
                 };
-                if !std::mem::replace(&mut listed[index], true) {
+                if !std::mem::replace(&mut listed[index], true)
+                    && self.resources[index].strategy == webui_protocol::CssStrategy::Link
+                {
                     if let Some(href) = self.resources[index].resource {
                         hrefs.push(href);
                     }
@@ -849,7 +857,6 @@ impl Serialize for BorrowedComponentStyleDelta<'_> {
         payload.serialize_entry(
             "resources",
             &BorrowedStyleResources {
-                strategy: self.strategy,
                 resources: &self.resources,
             },
         )?;
@@ -860,7 +867,6 @@ impl Serialize for BorrowedComponentStyleDelta<'_> {
 }
 
 struct BorrowedStyleResources<'a> {
-    strategy: webui_protocol::CssStrategy,
     resources: &'a [BorrowedStyleResource<'a>],
 }
 
@@ -871,20 +877,13 @@ impl Serialize for BorrowedStyleResources<'_> {
     {
         let mut resources = serializer.serialize_map(Some(self.resources.len()))?;
         for resource in self.resources {
-            resources.serialize_entry(
-                resource.name,
-                &BorrowedStyleResourceValue {
-                    strategy: self.strategy,
-                    resource,
-                },
-            )?;
+            resources.serialize_entry(resource.name, &BorrowedStyleResourceValue { resource })?;
         }
         resources.end()
     }
 }
 
 struct BorrowedStyleResourceValue<'a> {
-    strategy: webui_protocol::CssStrategy,
     resource: &'a BorrowedStyleResource<'a>,
 }
 
@@ -893,13 +892,14 @@ impl Serialize for BorrowedStyleResourceValue<'_> {
     where
         S: serde::Serializer,
     {
-        let field_count = match (self.strategy, self.resource.members.is_some()) {
+        let strategy = self.resource.strategy;
+        let field_count = match (strategy, self.resource.members.is_some()) {
             (webui_protocol::CssStrategy::Module, true) => 4,
             (webui_protocol::CssStrategy::Module, false) | (_, true) => 3,
             (_, false) => 2,
         };
         let mut resource = serializer.serialize_map(Some(field_count))?;
-        match self.strategy {
+        match strategy {
             webui_protocol::CssStrategy::Link => {
                 resource.serialize_entry("href", &self.resource.resource)?;
                 resource.serialize_entry("kind", "link")?;
@@ -1040,6 +1040,7 @@ pub(crate) fn collect_borrowed_component_style_delta<'a>(
             if !client_has_it && serialized_resources.insert(name) {
                 resources.push(BorrowedStyleResource {
                     name,
+                    strategy: unit.strategy,
                     resource: Some(resource),
                     members: members.filter(|members| members.len() > 1),
                 });
@@ -1179,7 +1180,7 @@ fn collect_component_styles_inner<'a>(
             }
             if !client_has_it && !resources.contains_key(name) {
                 let mut entry = serde_json::Map::new();
-                match protocol.css_strategy() {
+                match unit.strategy {
                     webui_protocol::CssStrategy::Link => {
                         entry.insert("kind".into(), Value::String("link".into()));
                         entry.insert("href".into(), Value::String(resource.to_owned()));
@@ -1334,7 +1335,7 @@ impl BoundaryDeclarationIndex {
 /// a sparse declaration never reserves space proportional to the largest ID.
 fn build_boundary_declarations(
     protocol: &WebUIProtocol,
-    css_strategy: webui_protocol::CssStrategy,
+    uses_link_strategy: bool,
 ) -> BoundaryDeclarationIndex {
     let mut entry_count = 0usize;
     let mut max_id = 0usize;
@@ -1376,7 +1377,7 @@ fn build_boundary_declarations(
                 })
                 .map_or(frags.len(), |off| start_idx + 1 + off);
             let (may_emit_link, hydration_class) =
-                analyze_boundary_body(protocol, css_strategy, &frags[start_idx + 1..end_idx]);
+                analyze_boundary_body(protocol, uses_link_strategy, &frags[start_idx + 1..end_idx]);
             let entry = BoundaryDeclaration {
                 owner: Arc::from(boundary.owner_fragment_id.as_str()),
                 name: Arc::from(boundary.name.as_str()),
@@ -1399,7 +1400,7 @@ fn build_boundary_declarations(
 
 fn analyze_boundary_body(
     protocol: &WebUIProtocol,
-    css_strategy: webui_protocol::CssStrategy,
+    uses_link_strategy: bool,
     direct_body: &[webui_protocol::WebUIFragment],
 ) -> (bool, BoundaryHydrationClass) {
     let mut may_emit_link = false;
@@ -1429,17 +1430,26 @@ fn analyze_boundary_body(
                     if is_direct {
                         direct_component = true;
                     }
-                    if css_strategy == webui_protocol::CssStrategy::Link
-                        && (protocol
-                            .components
+                    if uses_link_strategy
+                        && (protocol.components.get(&comp.fragment_id).is_some_and(|c| {
+                            protocol.component_data_css_strategy(c) == CssStrategy::Link
+                                && !c.css_href.is_empty()
+                        }) || protocol
+                            .style_closures
                             .get(&comp.fragment_id)
-                            .is_some_and(|c| !c.css_href.is_empty())
-                            || protocol
-                                .style_closures
-                                .get(&comp.fragment_id)
-                                .is_some_and(|c| {
-                                    !c.component_tags.is_empty() || !c.style_chunks.is_empty()
-                                }))
+                            .is_some_and(|c| {
+                                c.component_tags.iter().any(|tag| {
+                                    protocol.component_css_strategy(tag) == CssStrategy::Link
+                                }) || c.style_chunks.iter().any(|idx| {
+                                    usize::try_from(*idx)
+                                        .ok()
+                                        .and_then(|i| protocol.style_chunks.get(i))
+                                        .is_some_and(|chunk| {
+                                            protocol.style_chunk_css_strategy(chunk)
+                                                == CssStrategy::Link
+                                        })
+                                })
+                            }))
                     {
                         may_emit_link = true;
                     }
@@ -1468,7 +1478,7 @@ fn analyze_boundary_body(
                 }
                 Some(Fragment::Route(route)) => {
                     any_interactive = true;
-                    if css_strategy == webui_protocol::CssStrategy::Link {
+                    if uses_link_strategy {
                         may_emit_link = true;
                     }
                     let mut route_stack: Vec<&webui_protocol::WebUiFragmentRoute> = vec![route];
@@ -1490,7 +1500,7 @@ fn analyze_boundary_body(
                 }
                 Some(Fragment::Outlet(_)) => {
                     any_interactive = true;
-                    if css_strategy == webui_protocol::CssStrategy::Link {
+                    if uses_link_strategy {
                         may_emit_link = true;
                     }
                 }
@@ -1577,17 +1587,50 @@ fn build_style_resource_index_with_inlined(
     index
 }
 
+const CSS_STRATEGY_BIT_LINK: u8 = 1 << 0;
+const CSS_STRATEGY_BIT_STYLE: u8 = 1 << 1;
+const CSS_STRATEGY_BIT_MODULE: u8 = 1 << 2;
+
+pub(crate) fn css_strategy_bit(strategy: CssStrategy) -> u8 {
+    match strategy {
+        CssStrategy::Link => CSS_STRATEGY_BIT_LINK,
+        CssStrategy::Style => CSS_STRATEGY_BIT_STYLE,
+        CssStrategy::Module => CSS_STRATEGY_BIT_MODULE,
+    }
+}
+
+#[inline]
+pub(crate) fn css_strategy_mask_has(mask: u8, strategy: CssStrategy) -> bool {
+    mask & css_strategy_bit(strategy) != 0
+}
+
+fn css_strategy_mask(protocol: &WebUIProtocol) -> u8 {
+    let mut mask = css_strategy_bit(protocol.css_strategy());
+    for component in protocol.components.values() {
+        mask |= css_strategy_bit(protocol.component_data_css_strategy(component));
+    }
+    for chunk in &protocol.style_chunks {
+        mask |= css_strategy_bit(protocol.style_chunk_css_strategy(chunk));
+    }
+    mask
+}
+
 pub(crate) fn build_style_escape_and_ineligible_resources(
     protocol: &WebUIProtocol,
     style_resource_index: &HashMap<String, u32>,
 ) -> (HashSet<String>, Box<[u8]>) {
-    if protocol.css_strategy() == CssStrategy::Link {
+    if !protocol.uses_css_strategy(CssStrategy::Style)
+        && !protocol.uses_css_strategy(CssStrategy::Module)
+    {
         return (HashSet::new(), Box::default());
     }
 
     let mut escape = HashSet::new();
     let mut ineligible = Vec::new();
     let mut check = |name: &str, css: &str| {
+        if css.is_empty() {
+            return;
+        }
         let needs_escape = crate::html_encode::style_text_needs_escape(css);
         if needs_escape {
             escape.insert(name.to_string());
@@ -1616,6 +1659,7 @@ const PREPARED_SHADOW_STYLE_LIMIT: usize = 64 * 1024;
 pub(crate) struct PreparedShadowStyle {
     pub(crate) component_index: u32,
     pub(crate) style_resource_index: u32,
+    pub(crate) strategy: CssStrategy,
     pub(crate) inline_source_eligible: bool,
     pub(crate) tag: Box<str>,
     markup: Box<str>,
@@ -1657,7 +1701,6 @@ fn prepare_shadow_styles(
     style_resources_requiring_escape: &HashSet<String>,
     inline_style_source_ineligible: &[u8],
 ) -> Box<[PreparedShadowStyle]> {
-    let strategy = protocol.css_strategy();
     let mut budget = PREPARED_SHADOW_STYLE_LIMIT;
     let mut prepared = Vec::new();
     for (tag, component) in &protocol.components {
@@ -1667,6 +1710,7 @@ fn prepare_shadow_styles(
         if !component.uses_shadow_dom {
             continue;
         }
+        let strategy = protocol.component_data_css_strategy(component);
         let Some(closure) = protocol.style_closures.get(tag) else {
             continue;
         };
@@ -1730,6 +1774,7 @@ fn prepare_shadow_styles(
         prepared.push(PreparedShadowStyle {
             component_index: index,
             style_resource_index: resource_index,
+            strategy,
             inline_source_eligible,
             tag: Box::from(tag.as_str()),
             markup: html.into_boxed_str(),
@@ -6142,6 +6187,7 @@ mod tests {
             css: ".a-card{display:block}\n.b-card{display:block}".to_string(),
             css_href: String::new(),
             component_tags: vec!["a-card".to_string(), "b-card".to_string()],
+            css_strategy: None,
         });
 
         let initial =
@@ -6244,6 +6290,7 @@ mod tests {
                 strategy: CssStrategy::Style,
                 resources: vec![BorrowedStyleResource {
                     name: "test-card",
+                    strategy: CssStrategy::Style,
                     resource: Some(css),
                     members: None,
                 }],
@@ -6352,6 +6399,7 @@ mod tests {
             css: ".a-card{display:block}\n.b-card{display:block}".to_string(),
             css_href: String::new(),
             component_tags: vec!["a-card".to_string(), "b-card".to_string()],
+            css_strategy: None,
         });
 
         let styles = collect_component_styles(&protocol, ["lazy-panel"]).unwrap();
@@ -6403,6 +6451,7 @@ mod tests {
             css: ".a-card{display:block}".to_string(),
             css_href: String::new(),
             component_tags: vec!["a-card".to_string()],
+            css_strategy: None,
         });
 
         let styles = collect_component_styles(&protocol, ["lazy-panel"]).unwrap();

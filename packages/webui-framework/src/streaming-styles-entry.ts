@@ -69,7 +69,7 @@ export function streamingStyles(): void {
     styles: StreamedComponentStyles | ComponentStyles,
     range?: HydrationRange,
   ): void => {
-    if (styles?.strategy === 'style' && styles.resources) {
+    if (styles?.resources) {
       resolveInlineStyles(
         styles.resources as Record<string, { kind: string; css?: string | null }>,
         range,

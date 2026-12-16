@@ -255,6 +255,9 @@ pub mod codes {
     pub const UNREACHABLE_COMPONENT_MODULE: &str = "unreachable-component-module";
     /// A component's root rendering or hydration policy is malformed.
     pub const INVALID_COMPONENT_RENDER_POLICY: &str = "invalid-component-render-policy";
+    /// A component's HTML CSS delivery strategy placeholder is duplicated,
+    /// conflicting, or missing its paired `.css` file.
+    pub const INVALID_COMPONENT_CSS_OVERRIDE: &str = "invalid-component-css-override";
     /// Lazy rendering omitted the intrinsic block-size estimate needed to
     /// reserve scroll geometry while the browser skips layout.
     pub const MISSING_RENDER_RESERVATION: &str = "missing-render-reservation";
