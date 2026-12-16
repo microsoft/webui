@@ -1767,6 +1767,45 @@ test('queuing new work inside a late ShadowRoot invalidates the snapshot so olde
   finish(outerLight);
   assert.equal(await outerSectionWait, 'captured-after-nested-shadow-queue');
   assert.equal(observingRender, false);
+
+  // Closed-shadow variant: pending light child + pending closed-shadow child (host.shadowRoot === null)
+  // invalidates snapshot during construction and falls back cleanly without throwing TypeError.
+  const closedHost = new Host();
+  const closedLight = new SlotHost();
+  closedLight.parent = closedHost;
+  const closedShadow = new Host();
+  Object.defineProperty(closedShadow, 'nodeType', { value: 11, configurable: true });
+  Object.defineProperty(closedShadow, 'host', { value: closedHost, configurable: true });
+  const closedSection = new Host();
+  closedSection.parent = closedShadow;
+  closedSection.getRootNode = () => closedShadow;
+  const closedSlot = new Host();
+  closedSlot.parent = closedSection;
+  closedSlot.getRootNode = () => closedShadow;
+  const closedInner = new Host();
+  closedInner.parent = closedShadow;
+  closedInner.getRootNode = () => closedShadow;
+  queueRenderWork(closedLight, UPDATE_WORK);
+  queueRenderWork(closedInner, UPDATE_WORK);
+
+  const unrelatedA = new Host();
+  const unrelatedB = new Host();
+  const uWaitA = whenRendered(unrelatedA, undefined, () => 'ua');
+  const uWaitB = whenRendered(unrelatedB, undefined, () => 'ub');
+  closedLight.slotTarget = closedSlot as unknown as HTMLSlotElement;
+  let closedSectionSettled = false;
+  const closedWait = whenRendered(closedSection, undefined, () => {
+    closedSectionSettled = true;
+    return 'closed-ok';
+  });
+
+  assert.deepEqual(await Promise.all([uWaitA, uWaitB]), ['ua', 'ub']);
+  assert.equal(closedSectionSettled, false, 'section inside closed shadow root must wait for slotted light work');
+  finish(closedInner);
+  assert.equal(closedSectionSettled, false);
+  finish(closedLight);
+  assert.equal(await closedWait, 'closed-ok');
+  assert.equal(observingRender, false);
 });
 
 test('no-op callback exits do not invalidate the shared turn snapshot across sibling waits', async () => {

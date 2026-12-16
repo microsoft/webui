@@ -668,11 +668,11 @@ function createRenderObserver() {
     try {
       // Only a positive containment shortcut; live ancestry remains authoritative.
       completion.q = element.shadowRoot ?? element;
-      if (openingCount > 1) {
-        if (!snapshot) {
-          snapshot = new Map();
-          forEachPending((el, work) => { forOpeningAt(el, undefined, work ?? el); });
-        }
+      if (openingCount > 1 && !snapshot) {
+        snapshot = new Map();
+        forEachPending((el, work) => { forOpeningAt(el, undefined, work ?? el); });
+      }
+      if (openingCount > 1 && snapshot) {
         scanSnapshot(completion, element, true);
         // Catch light children newly slotted by a late attachShadow() after snapshot build.
         for (let node: Node | null = element, host: Element | null; (host = shadowHost(node)); node = host) {
