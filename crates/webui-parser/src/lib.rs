@@ -10804,6 +10804,35 @@ mod tests {
                 r#"<for each="item in items" key="{{item.id}}"><if condition="item.children"><for each="child in item.children" key="{{child.id}}"><span>{{child.name}}</span></for></if></for>"#,
             )
             .expect("distinct direct keys on nested <for> elements should parse cleanly");
+
+        // Raw-text `<style>` containing a literal `key="..."` string must not falsely trigger `invalid-for-key`.
+        let raw_style = r#"<for each="item in items" key="{{item.id}}"><span>{{item.name}}</span><style>.x::before { content: '<i key="literal">'; }</style></for>"#;
+        let mut raw_parser = HtmlParser::new();
+        raw_parser
+            .parse("index.html", raw_style)
+            .expect("raw-text <style> inside <for key> must parse cleanly in plain SSR");
+        plugin::webui::generate_compiled_template("test-raw-key", raw_style)
+            .expect("raw-text <style> inside <for key> must compile cleanly");
+
+        // Literal `<>` text inside `<for key>` must terminate cleanly (no infinite loop in duplicate-key scan).
+        let literal_lt =
+            r#"<for each="item in items" key="{{item.id}}"><span>Use <> brackets</span></for>"#;
+        plugin::webui::reject_duplicate_for_and_child_key(
+            "index.html",
+            "<span>Use <> brackets</span>",
+        )
+        .expect("literal <> must not hang or report duplicate key");
+        let mut lt_parser = HtmlParser::new();
+        let lt_err = lt_parser
+            .parse("index.html", literal_lt)
+            .expect_err("malformed <> should fail with malformed-html-tag instead of hanging");
+        let ParserError::Template(lt_diag) = lt_err else {
+            panic!("expected template diagnostic, got {lt_err:?}");
+        };
+        assert_eq!(
+            lt_diag.error_code(),
+            Some(diagnostic::codes::MALFORMED_HTML_TAG)
+        );
     }
 
     // ── Feature 3: Handlebars at beginning/end of text ──────────────────

@@ -203,7 +203,7 @@ class StreamTextImpl implements StreamText {
       this.flush();
     }
     const node = this.n ?? last;
-    return node ? node.data : this.p;
+    return node ? (this.p ? node.data + this.p : node.data) : this.p;
   }
 
   dispose(): void {

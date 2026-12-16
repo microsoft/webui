@@ -329,17 +329,31 @@ describe('createStreamText', () => {
     assert.equal(result, 'body [done]');
     assert.equal(text.data, 'body [done]');
 
-    // If onFlush calls dispose() or attach(null), finalize() still returns the committed text.
+    // If onFlush calls dispose() or attach(null), finalize() still returns the committed text
+    // plus any detached pending tail appended in either order.
     const selfDisposing = createStreamText({
       onFlush: () => {
         selfDisposing.dispose();
+        selfDisposing.append(' [after-dispose]');
       },
     });
     const text2 = new MockText('prefix:');
     selfDisposing.attach(text2 as unknown as Text);
     selfDisposing.append(' tail');
-    assert.equal(selfDisposing.finalize(), 'prefix: tail');
+    assert.equal(selfDisposing.finalize(), 'prefix: tail [after-dispose]');
     assert.equal(selfDisposing.node, null);
+
+    const appendThenDetach = createStreamText({
+      onFlush: () => {
+        appendThenDetach.append(' [before-detach]');
+        appendThenDetach.attach(null);
+      },
+    });
+    const text3 = new MockText('head:');
+    appendThenDetach.attach(text3 as unknown as Text);
+    appendThenDetach.append(' body');
+    assert.equal(appendThenDetach.finalize(), 'head: body [before-detach]');
+    assert.equal(appendThenDetach.node, null);
   });
 
   test('non-cancellable rAF and microtask fallback keep scheduled flag instead of queueing duplicate drains', async () => {

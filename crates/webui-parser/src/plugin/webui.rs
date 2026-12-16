@@ -4075,10 +4075,11 @@ pub(crate) fn reject_duplicate_for_and_child_key(component: &str, body: &str) ->
         let mut offset = 0usize;
         while let Some(trimmed) = skip_repeat_key_trivia(remaining, &mut offset) {
             let Some(tag) = parse_tag(trimmed) else {
-                let Some(lt) = trimmed.find('<') else {
+                let search_from = usize::from(trimmed.starts_with('<'));
+                let Some(rel) = trimmed[search_from..].find('<') else {
                     break;
                 };
-                remaining = &trimmed[lt..];
+                remaining = &trimmed[search_from + rel..];
                 continue;
             };
             let after_tag = tag.close + 1;
@@ -4098,6 +4099,15 @@ pub(crate) fn reject_duplicate_for_and_child_key(component: &str, body: &str) ->
             }
             if tag.attrs().any(|attr| attr.name == "key") {
                 return Err(duplicate_repeat_key(component).into());
+            }
+            if !tag.self_closing && webui_protocol::html_scan::is_raw_text_element(tag.name) {
+                let end = webui_protocol::html_scan::find_raw_text_close(
+                    trimmed.as_bytes(),
+                    after_tag,
+                    tag.name,
+                );
+                remaining = &trimmed[end..];
+                continue;
             }
             if tag.name == "if" && !tag.self_closing {
                 if let Some((body_end, close_end)) = find_matching_end(trimmed, "if", after_tag) {
