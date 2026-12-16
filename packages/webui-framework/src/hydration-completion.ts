@@ -30,6 +30,7 @@ import {
   HYDRATION_READY,
   type HydrationBridge,
   type HydrationEvent,
+  type LazyScriptFailureEntry,
 } from './hydration-completion-contract.js';
 
 declare const __WEBUI_DEV__: boolean;
@@ -49,12 +50,6 @@ declare module './template-element.js' {
     $whenHydrated<T>(callback: () => T): Promise<Awaited<T> | undefined>;
   }
 }
-
-type LazyScriptFailure = readonly [error: unknown, rejected?: Promise<void>];
-type LazyScriptState = readonly [
-  loads: ReadonlyMap<string, Promise<void> | LazyScriptFailure>,
-  loaders: ReadonlyMap<string, readonly [readonly string[], unknown]>,
-];
 
 interface HydratableElement extends Element {
   readonly $hydrated?: boolean;
@@ -95,6 +90,7 @@ interface RecordedFailure {
 
 const elementFailures = new WeakMap<Element, RecordedFailure>();
 const waitersByElement = new WeakMap<Element, WaiterEntry>();
+const seenConnected = new WeakSet<Element>();
 const activeWaiterRefs = new Set<WeakRef<Element>>();
 const pendingDefinedTags = new WeakMap<CustomElementRegistry, Map<string, Set<WeakRef<Element>>>>();
 const wrappedWorkMap = new WeakMap<RenderObserverLike, RenderObserverLike>();
@@ -107,60 +103,41 @@ let lazyListenerInstalled = false;
 let hooksInstalled = false;
 let methodInstalled = false;
 
-function getBridge(): HydrationBridge | undefined {
-  return typeof window < 'u' ? (window.__webui as HydrationBridge | undefined) : undefined;
-}
+const getBridge = (): HydrationBridge | undefined =>
+  typeof window < 'u' ? (window.__webui as HydrationBridge | undefined) : undefined;
 
-function lazyState(): LazyScriptState | undefined {
-  return typeof window < 'u'
-    ? (window.__webuiPrefetchLazy as { _ls?: LazyScriptState } | undefined)?._ls
-    : undefined;
-}
+const queryLazyScript = (tag: string): LazyScriptFailureEntry | 0 | undefined => {
+  const cur = getBridge()?._ls?.[0].get(tag);
+  return cur === undefined ? undefined : Array.isArray(cur) ? (cur as LazyScriptFailureEntry) : 0;
+};
 
-/**
- * Inspect `lazy-scripts` state for `tag`:
- * - `LazyScriptFailure` (`[error, terminal]`): script load rejected.
- * - `0`: script load is currently in flight (`loads.get(tag)` holds a pending Promise;
- *   completed loads are removed from `loads` in `lazy-scripts.ts`).
- * - `undefined`: no active or failed load for `tag` (even if registered in `loaders`).
- */
-function queryLazyScript(tag: string): LazyScriptFailure | 0 | undefined {
-  const cur = lazyState()?.[0].get(tag);
-  return cur === undefined ? undefined : Array.isArray(cur) ? (cur as LazyScriptFailure) : 0;
-}
+const registryFor = (el: Element): CustomElementRegistry =>
+  el.ownerDocument?.defaultView?.customElements ?? customElements;
 
-function registryFor(el: Element): CustomElementRegistry {
-  return el.ownerDocument?.defaultView?.customElements ?? customElements;
-}
-
-function isNativeDefined(el: Element, ctor: CustomElementConstructor): boolean {
+const isNativeDefined = (el: Element, ctor: CustomElementConstructor): boolean => {
   const matches = typeof Element < 'u' && Element.prototype.matches;
   return el instanceof ctor && (!matches || matches.call(el, ':defined'));
-}
+};
 
-function isStreamedHost(el: Element): boolean {
-  return isStreamingHydrationMode() &&
-    Element.prototype.hasAttribute.call(el, STREAMED_HOST_ATTR);
-}
+const isStreamedHost = (el: Element): boolean =>
+  isStreamingHydrationMode() &&
+  Element.prototype.hasAttribute.call(el, STREAMED_HOST_ATTR);
 
-function hydrationInvalidState(element: Element, reason: string): DOMException {
-  return new DOMException(
+const hydrationInvalidState = (element: Element, reason: string): DOMException =>
+  new DOMException(
     typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
       ? `[WebUI] Cannot complete hydration for <${element.localName}>: ${reason}. Ensure the component template and script are registered and its streaming boundary completes.`
       : `[WebUI] Cannot complete hydration for <${element.localName}>: ${reason}.`,
     'InvalidStateError',
   );
-}
 
-function failUpgrade(el: Element): void {
+const failUpgrade = (el: Element): void =>
   settlePending(el, 2, hydrationInvalidState(el, 'element upgrade did not complete'));
-}
 
-function isTerminalBlockReason(reason: string): boolean {
-  return reason !== 'hydration is deferred' &&
-    reason !== 'the component definition has not loaded' &&
-    reason !== 'the component has not upgraded';
-}
+const isTerminalBlockReason = (reason: string): boolean =>
+  reason !== 'hydration is deferred' &&
+  reason !== 'the component definition has not loaded' &&
+  reason !== 'the component has not upgraded';
 
 function cleanupToken(token: WaiterToken): void {
   activeWaiterRefs.delete(token.ref);
@@ -191,9 +168,8 @@ function syncLazyListener(): void {
 }
 
 /** Find a retained lazy-script failure affecting `el` or any undefined hyphenated ancestor up to `stop`. */
-function isCustomCandidate(el: Element): boolean {
-  return el.localName.includes('-') && (!el.namespaceURI || el.namespaceURI === 'http://www.w3.org/1999/xhtml');
-}
+const isCustomCandidate = (el: Element): boolean =>
+  el.localName.includes('-') && (!el.namespaceURI || el.namespaceURI === 'http://www.w3.org/1999/xhtml');
 
 function findPendingLoadFailure(
   el: Element,
@@ -204,7 +180,7 @@ function findPendingLoadFailure(
   const bridge = getBridge();
   const activeBounds = respectNestedBoundary ? bridge?._ib : undefined;
   const failedBounds = !stop ? bridge?._if : undefined;
-  const loaders = respectNestedBoundary ? lazyState()?.[1] : undefined;
+  const loaders = respectNestedBoundary ? bridge?._ls?.[1] : undefined;
   let sawManaged = false;
   let pendingTags: string[] | undefined;
   for (let cur: Node | null = el; cur; cur = nextScopeNode(cur)) {
@@ -212,14 +188,27 @@ function findPendingLoadFailure(
       const target = cur as Element;
       if (activeBounds && target !== stop && activeBounds.has(target)) return 0;
       const tag = target.localName;
+      if (target !== el && pendingTags?.length) {
+        const sidecar = queryLazyScript('lazy:' + tag);
+        if (sidecar !== undefined) {
+          if (sidecar && (!terminalOnly || sidecar[1])) return { e: sidecar[0] };
+          sawManaged = true;
+          if (respectNestedBoundary) pendingTags = undefined;
+        }
+      }
       if (loaders && pendingTags?.length && (target as HydratableElement).$deferredSSR) {
         const packs = getTemplate(tag)?.lp;
         if (packs) {
-          for (const region in packs) {
-            const body = getTemplate(region);
-            const entry = body?.f === region && body.o === tag ? loaders.get(region) : undefined;
-            if (entry) pendingTags = pendingTags.filter(t => !entry[0].includes(t));
-            if (!pendingTags.length) { sawManaged = true; break; }
+          if (loaders.has('lazy:' + tag)) {
+            pendingTags = undefined;
+            sawManaged = true;
+          } else {
+            for (const region in packs) {
+              const body = getTemplate(region);
+              const entry = body?.f === region && body.o === tag ? loaders.get(region) : undefined;
+              if (entry) pendingTags = pendingTags.filter(t => !entry[0].includes(t));
+              if (!pendingTags.length) { sawManaged = true; break; }
+            }
           }
         }
       }
@@ -323,13 +312,36 @@ function watchTagDefinition(reg: CustomElementRegistry, tag: string, token: Wait
   refs.add(token.ref);
 }
 
+function isLazyDescendantOf(el: HydratableElement, anc: Element): boolean {
+  const tag = el.localName;
+  if (!isCustomCandidate(el) || registryFor(el).get(tag) || queryLazyScript(tag) !== undefined) {
+    return false;
+  }
+  const bridge = getBridge();
+  const activeBounds = bridge?._ib;
+  if (activeBounds) {
+    for (let cur = nextScopeNode(el); cur && cur !== anc; cur = nextScopeNode(cur)) {
+      if (activeBounds.has(cur as Element)) return false;
+    }
+  }
+  const loaders = bridge?._ls?.[1];
+  if (!loaders) return false;
+  const ancTag = anc.localName;
+  if (loaders.has('lazy:' + ancTag)) return true;
+  const prefix = ancTag + ':';
+  for (const [region, entry] of loaders) {
+    if (region.startsWith(prefix) && entry[0].includes(tag)) return true;
+  }
+  return false;
+}
+
 function storedOrMissingFailure(el: HydratableElement): { readonly e: unknown } | undefined {
   const recorded = elementFailures.get(el);
   if (recorded) return recorded;
-  if (el.$deferredSSR && hasFailures) {
+  if (hasFailures && (el.$deferredSSR || (isCustomCandidate(el) && !registryFor(el).get(el.localName)))) {
     for (let cur = nextScopeNode(el); cur; cur = nextScopeNode(cur)) {
       const anc = elementFailures.get(cur as Element);
-      if (anc?.p) return anc;
+      if (anc?.p && (el.$deferredSSR || isLazyDescendantOf(el, cur as Element))) return anc;
     }
   }
   if (
@@ -444,10 +456,10 @@ function settlePending(el: Element, mode: 0 | 1 | 2, error?: unknown): void {
   }
 }
 
-function isPostHydration(el: Element): boolean {
+const isPostHydration = (el: Element): boolean => {
   const h = el as HydratableElement;
   return h.$mountPhase === 2 && isAlreadyHydrated(h);
-}
+};
 
 function recordFailure(el: Element, error: unknown, propagate?: boolean): void {
   hasFailures = true;
@@ -457,23 +469,27 @@ function recordFailure(el: Element, error: unknown, propagate?: boolean): void {
     for (const ref of activeWaiterRefs) {
       const target = ref.deref() as HydratableElement | undefined;
       if (!target) activeWaiterRefs.delete(ref);
-      else if (target !== el && target.$deferredSSR && inScope(target, el)) {
+      else if (
+        target !== el &&
+        inScope(target, el) &&
+        (target.$deferredSSR || isLazyDescendantOf(target, el))
+      ) {
         settlePending(target, 2, error);
       }
     }
   }
 }
 
-function resetElement(el: Element): void {
+const resetElement = (el: Element): void => {
   if (hasFailures) elementFailures.delete(el);
   if (activeWaiterCount || deliveryCount) settlePending(el, 0);
-}
+};
 
-function settleIfReady(el: Element): void {
+const settleIfReady = (el: Element): void => {
   if (activeWaiterCount && waitersByElement.has(el) && isAlreadyHydrated(el as HydratableElement)) {
     settlePending(el, 1);
   }
-}
+};
 
 function wrapRenderObserver(base?: RenderObserverLike): RenderObserverLike {
   if (base) {
@@ -536,10 +552,17 @@ function wrapOps(base: RenderCompletionOps): RenderCompletionOps {
 }
 
 function onHydrationEvent(el: Element, event: HydrationEvent, error?: unknown): void {
-  if (event === HYDRATION_DISCONNECTED) { if (!el.isConnected) resetElement(el); }
-  else if (event === HYDRATION_INTERACTION_FAILED) rejectWaitersInScope(el, { e: error });
-  else if (!event) recordFailure(el, hydrationInvalidState(el, 'streaming boundary was abandoned'), true);
-  else if (event === HYDRATION_READY) settleIfReady(el);
+  if (event === HYDRATION_DISCONNECTED) {
+    seenConnected.add(el);
+    if (!el.isConnected) resetElement(el);
+  } else if (event === HYDRATION_INTERACTION_FAILED) {
+    rejectWaitersInScope(el, { e: error });
+  } else if (!event) {
+    recordFailure(el, hydrationInvalidState(el, 'streaming boundary was abandoned'), true);
+  } else if (event === HYDRATION_READY) {
+    if (!isStreamedHost(el)) seenConnected.add(el);
+    settleIfReady(el);
+  }
 }
 
 function wrapNoopHost(Base: CustomElementConstructor): CustomElementConstructor {
@@ -610,12 +633,14 @@ export function whenHydrated<T>(
 
   const tag = el.localName;
   const custom = isCustomCandidate(el);
-  if (!el.isConnected && (el.$mountPhase || !custom)) {
+  if (!el.isConnected && (el.$mountPhase || !custom || seenConnected.has(el))) {
     return callback ? Promise.resolve(undefined) : new Promise<void>(() => {});
   }
 
   const ready = isAlreadyHydrated(el);
-  if (!ready) {
+  if (ready) {
+    seenConnected.add(el);
+  } else {
     // Query retained terminal lazy-script or interaction-boundary failures on `el` or ancestors.
     const retained = findPendingLoadFailure(el, true, undefined, true);
     if (retained && typeof retained === 'object') {

@@ -7,6 +7,7 @@ import '../../../src/template-cache-entry.js';
 import { registerGeneratedLazyScripts } from '../../../src/lazy-entry.js';
 import { attr, getTemplate, observable, WebUIElement } from '../../../src/index.js';
 import { whenRendered } from '../../../src/render-completion.js';
+import { whenHydrated } from '../../../src/hydration-completion.js';
 import { collectTemplates } from '../../../src/template-cache.js';
 
 /** The document readiness each time the search region's script loader ran. */
@@ -135,6 +136,8 @@ declare global {
       retained(): boolean;
       imports(): DocumentReadyState[];
       whenRendered(element: Element): Promise<void>;
+      whenHydrated<T = void>(element: Element, cb?: () => T): Promise<Awaited<T> | undefined | void>;
+      registerLazyScripts: typeof registerGeneratedLazyScripts;
     };
   }
 }
@@ -160,4 +163,6 @@ window.__lazyFixture = {
   retained: () => observed?.deref() !== undefined,
   imports: () => [...imports],
   whenRendered: element => whenRendered(element),
+  whenHydrated: (element, cb) => whenHydrated(element, cb),
+  registerLazyScripts: registerGeneratedLazyScripts,
 };

@@ -469,11 +469,13 @@ function createRenderObserver() {
 
   function enroll(element: WorkElement, work?: Work, queued = false): void {
     if (active) for (const completion of active) include(element, completion, work);
-    forOpeningAt(
-      element,
-      completion => { include(element, completion, work, true); },
-      queued && snapshot ? (work ?? element) : undefined,
-    );
+    if (openingCount) {
+      forOpeningAt(
+        element,
+        completion => { include(element, completion, work, true); },
+        queued && snapshot ? (work ?? element) : undefined,
+      );
+    }
   }
 
   function lostScope(

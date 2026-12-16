@@ -1221,3 +1221,139 @@ test('400 concurrent sibling $whenRendered waits scale in O(depth) without quadr
   expect(result.containsCalls).toBeLessThan(10_000);
   expect(errors).toEqual([]);
 });
+
+test('whenHydrated resolves across real browser late upgrades, lazy/interaction deferral, and streaming commits', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await page.addInitScript(() => {
+    const callbacks: Array<() => void> = [];
+    (window as unknown as { __triggerLazyIntersect?: () => void }).__triggerLazyIntersect = () => {
+      for (const fn of callbacks.splice(0)) fn();
+    };
+    Object.defineProperty(window, 'IntersectionObserver', {
+      value: class {
+        private cb: IntersectionObserverCallback;
+        constructor(cb: IntersectionObserverCallback) { this.cb = cb; }
+        observe(target: Element): void {
+          callbacks.push(() => {
+            this.cb([{ isIntersecting: true, target } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+          });
+        }
+        unobserve(): void {}
+        disconnect(): void {}
+      },
+    });
+  });
+  await page.goto('/render-completion/fixture.html');
+
+  const result = await page.evaluate(async () => {
+    const h = window.__hydrationFixture!;
+
+    // 1. Late customElements.define() upgrade.
+    const lateEl = document.createElement('test-completion-unloaded');
+    document.body.appendChild(lateEl);
+    let lateSettled = false;
+    const lateWait = h.whenHydrated(lateEl, () => {
+      lateSettled = true;
+      return lateEl.matches(':defined');
+    });
+    await Promise.resolve();
+    const settledBeforeDefine = lateSettled;
+    window.__defineCompletionUnloaded!();
+    const lateDefined = await lateWait;
+    lateEl.remove();
+
+    // 2. Lazy-hydration deferral waits passively until IntersectionObserver activates it.
+    const root = document.querySelector<RenderHost>('test-completion-root')!;
+    const lazyEl = root.shadowRoot!.querySelector<RenderHost>('test-completion-lazy')!;
+    let lazySettled = false;
+    const lazyWait = h.whenHydrated(lazyEl, () => {
+      lazySettled = true;
+      return (lazyEl as unknown as { $hydrated: boolean }).$hydrated;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    const lazySettledEarly = lazySettled;
+    (window as unknown as { __triggerLazyIntersect: () => void }).__triggerLazyIntersect();
+    const lazyHydrated = await lazyWait;
+
+    // 3. Interaction boundary deferral, failure rejection, and reinstall recovery.
+    const boundaryRoot = document.createElement('div');
+    const interChild = document.createElement('test-inter-child');
+    boundaryRoot.appendChild(interChild);
+    document.body.appendChild(boundaryRoot);
+    const interErr = new Error('interaction bundle failed');
+    h.installInteractionHydration({
+      root: boundaryRoot,
+      load: () => Promise.reject(interErr),
+      onError: () => {},
+    });
+    const interWait = h.whenHydrated(interChild);
+    await h.wakeInteractionHydration(boundaryRoot).catch(() => {});
+    let interExistingErr = '';
+    try { await interWait; } catch (e) { interExistingErr = String(e); }
+    let interLateErr = '';
+    try { await h.whenHydrated(interChild); } catch (e) { interLateErr = String(e); }
+    const disposeRetry = h.installInteractionHydration({
+      root: boundaryRoot,
+      load: () => {
+        customElements.define('test-inter-child', class extends HTMLElement {});
+        return Promise.resolve();
+      },
+    });
+    const interRecoveredWait = h.whenHydrated(interChild, () => interChild.matches(':defined'));
+    await h.wakeInteractionHydration(boundaryRoot);
+    const interRecovered = await interRecoveredWait;
+    disposeRetry();
+    boundaryRoot.remove();
+
+    // 4. Streaming host waits while data-ws is active and settles on boundary commit.
+    const marker = document.createElement('meta');
+    marker.name = 'webui-streaming';
+    marker.content = '1';
+    document.head.appendChild(marker);
+    h.resetStreamingModeForTests();
+    const streamed = document.createElement('test-completion-notice') as HTMLElement & {
+      [k: symbol]: () => unknown;
+    };
+    streamed.setAttribute('data-ws', '');
+    streamed.innerHTML = '<span>streamed</span>';
+    document.body.appendChild(streamed);
+    let streamedSettled = false;
+    const streamedWait = h.whenHydrated(streamed, () => {
+      streamedSettled = true;
+      return 'stream-committed';
+    });
+    await Promise.resolve();
+    const streamedEarly = streamedSettled;
+    streamed.removeAttribute('data-ws');
+    streamed[h.activateBoundary]();
+    const streamedResult = await streamedWait;
+    streamed.remove();
+    marker.remove();
+    h.resetStreamingModeForTests();
+
+    return {
+      settledBeforeDefine,
+      lateDefined,
+      lazySettledEarly,
+      lazyHydrated,
+      interExistingErr,
+      interLateErr,
+      interRecovered,
+      streamedEarly,
+      streamedResult,
+    };
+  });
+
+  expect(result.settledBeforeDefine).toBe(false);
+  expect(result.lateDefined).toBe(true);
+  expect(result.lazySettledEarly).toBe(false);
+  expect(result.lazyHydrated).toBe(true);
+  expect(result.interExistingErr).toContain('interaction bundle failed');
+  expect(result.interLateErr).toContain('interaction bundle failed');
+  expect(result.interRecovered).toBe(true);
+  expect(result.streamedEarly).toBe(false);
+  expect(result.streamedResult).toBe('stream-committed');
+  expect(errors).toEqual([]);
+});

@@ -46,6 +46,7 @@ import {
 } from './element/style-runtime.js';
 import type { TemplateInstance } from './element/types.js';
 import type { TemplateMeta } from './template-types.js';
+import type { HydrationBridge } from './hydration-completion-contract.js';
 
 export type { LazyErrorDetail, LazyLoadDetail };
 
@@ -166,13 +167,15 @@ function waitLazyLinks(
     const settled: EventListener = event => {
       const ok = event.type === 'load';
       link.removeEventListener(ok ? 'error' : 'load', settled);
-      if (ok) return resolve();
-      onError(link);
-      reject(new Error(
-        typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-          ? `[WebUI] Stylesheet failed to load: ${link.href}`
-          : link.href,
-      ));
+      if (ok) resolve();
+      else {
+        onError(link);
+        reject(new Error(
+          typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+            ? `[WebUI] Stylesheet failed to load: ${link.href}`
+            : link.href,
+        ));
+      }
     };
     link.addEventListener('load', settled, { once: true });
     link.addEventListener('error', settled, { once: true });
@@ -180,7 +183,7 @@ function waitLazyLinks(
 }
 
 installRenderCompletionRuntime();
-(warmTemplatePack as { _ls?: typeof lazyScriptState })._ls = lazyScriptState;
+((window.__webui ??= {}) as HydrationBridge)._ls = lazyScriptState;
 window.__webuiPrefetchLazy = warmTemplatePack;
 installLazyResolver(resolve, (meta, instance) => {
   // A region body rendered by the server hydrates with its templates but not

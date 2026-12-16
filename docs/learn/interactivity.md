@@ -455,8 +455,11 @@ startRuntime({ renderCompletion: hydrationCompletion });
 const panel = document.querySelector('my-lazy-panel')!;
 await whenHydrated(panel);
 
-// Or on an upgraded instance (supports the same guarded callback as $whenRendered):
-const ready = await this.$whenHydrated(() => this.panelEl.offsetHeight);
+// Guarded callback form (skips and resolves undefined if disconnected before delivery):
+const height = await whenHydrated(panel, () => panel.offsetHeight);
+
+// Inside a TemplateElement subclass method, you can also call this.$whenHydrated():
+// const height = await this.$whenHydrated(() => this.panelEl.offsetHeight);
 ```
 
 `$whenHydrated()` / `whenHydrated()` never forces deferred hydration to run

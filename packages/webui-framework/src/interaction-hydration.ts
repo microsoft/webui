@@ -4,7 +4,6 @@
 import type { HydrationBridge, HydrationEvent } from './hydration-completion-contract.js';
 
 const HYDRATION_INTERACTION_FAILED: HydrationEvent = 2;
-const HYDRATION_INTERACTION_INSTALLED: HydrationEvent = 3;
 
 export {
   installIslandDelegation,
@@ -113,13 +112,12 @@ export function isInteractionReplay(event: Event): boolean {
   return interactionReplays.has(event);
 }
 
-function notifyHydration(el: Element, event: HydrationEvent, err?: unknown): void {
-  if (typeof window < 'u') {
-    const w = (window.__webui ??= {}) as HydrationBridge;
-    w._ib = installedBoundaries;
-    w._if = failedBoundaries;
-    w._hc?.(el, event, err);
-  }
+function publishBridge(): HydrationBridge | undefined {
+  if (typeof window > 'u') return;
+  const w = (window.__webui ??= {}) as HydrationBridge;
+  w._ib = installedBoundaries;
+  w._if = failedBoundaries;
+  return w;
 }
 
 /**
@@ -135,7 +133,7 @@ export function installInteractionHydration(
   const existing = installedBoundaries.get(root);
   if (existing) return existing.dispose;
   failedBoundaries.delete(root);
-  notifyHydration(root, HYDRATION_INTERACTION_INSTALLED);
+  publishBridge();
 
   let loading: Promise<void> | undefined;
   let listening = true;
@@ -220,7 +218,7 @@ export function installInteractionHydration(
         remove();
         if (!disposed) {
           failedBoundaries.set(root, { e: error });
-          notifyHydration(root, HYDRATION_INTERACTION_FAILED, error);
+          publishBridge()?._hc?.(root, HYDRATION_INTERACTION_FAILED, error);
         }
         reportFailure(error, options.onError);
         throw error;
