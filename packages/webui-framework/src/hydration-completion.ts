@@ -99,8 +99,9 @@ let methodInstalled = false;
 /**
  * Inspect `lazy-scripts` state for `tag`:
  * - `LazyScriptFailure` (`[error, terminal]`): script load rejected.
- * - `0`: script load is actively in flight or already settled successfully (`loads.has(tag)`).
- * - `undefined`: no active load for `tag` (even if registered in `loaders` for future regions).
+ * - `0`: script load is currently in flight (`loads.get(tag)` holds a pending Promise;
+ *   completed loads are removed from `loads` in `lazy-scripts.ts`).
+ * - `undefined`: no active or failed load for `tag` (even if registered in `loaders`).
  */
 function queryLazyScript(tag: string): LazyScriptFailure | 0 | undefined {
   const state = typeof window < 'u'

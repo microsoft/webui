@@ -31,8 +31,11 @@ export type HydrationEvent =
 export type HydrationHook = (element: Element, event: HydrationEvent, error?: unknown) => void;
 
 export interface HydrationBridge {
+  /** Event handler registered by `hydration.js` to receive `HydrationEvent` notifications from lifecycle producers. */
   _hc?: HydrationHook;
+  /** Active interaction-boundary registry published by `interaction-hydration.ts` for nested-boundary isolation. */
   _ib?: WeakMap<Element, unknown>;
+  /** Opt-in `NoopTemplateHost` subclass wrapper registered by `hydration.js` so `static-host.ts` stays zero-cost when unused. */
   _hn?: (base: CustomElementConstructor) => CustomElementConstructor;
 }
 
