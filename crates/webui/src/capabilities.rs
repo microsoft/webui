@@ -579,6 +579,9 @@ where
 }
 
 fn record_runtime_module_flags(path: &str, flags: &mut RetainedCapabilityFlags) {
+    if !is_framework_module_path(path) {
+        return;
+    }
     if matches_runtime_module(path) {
         flags.has_runtime = true;
     }
@@ -611,6 +614,9 @@ fn record_runtime_module_flags(path: &str, flags: &mut RetainedCapabilityFlags) 
 }
 
 fn record_streaming_module_flags(path: &str, flags: &mut RetainedCapabilityFlags) {
+    if !is_framework_module_path(path) {
+        return;
+    }
     if matches_any_marker(path, &["streaming-runtime.", "streaming-install."]) {
         flags.has_streaming_runtime = true;
     }
@@ -626,6 +632,31 @@ fn record_streaming_module_flags(path: &str, flags: &mut RetainedCapabilityFlags
     ) {
         flags.has_streaming_static_hosts_module = true;
     }
+}
+
+/// Returns `true` only when a normalized module path resolves inside the
+/// `@microsoft/webui-framework` package (npm, workspace, or materialized
+/// `.webui/toolchain/<version>/framework/`). App-owned files like
+/// `src/lib/runtime.ts` or `src/styles/link.ts` are never matched.
+fn is_framework_module_path(path: &str) -> bool {
+    if matches_module_marker(path, "@microsoft/webui-framework/")
+        || matches_module_marker(path, "webui-framework/")
+        || matches_module_marker(path, ".webui/framework/")
+    {
+        return true;
+    }
+    if let Some(tc_pos) = find_subslice(path.as_bytes(), b".webui/toolchain/") {
+        if (tc_pos == 0 || path.as_bytes()[tc_pos - 1] == b'/')
+            && find_subslice(
+                &path.as_bytes()[tc_pos + b".webui/toolchain/".len()..],
+                b"/framework/",
+            )
+            .is_some()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn matches_any_marker(path: &str, markers: &[&str]) -> bool {
@@ -1176,16 +1207,24 @@ mod tests {
             streaming_static_hosts: true,
         };
 
-        // Bundle without WebUI runtime or streaming runtime produces no errors.
-        assert!(verify_retained_client_modules(&shadow_link_req, ["app/main.ts"]).is_empty());
+        // Bundle without WebUI runtime or streaming runtime produces no errors,
+        // even when app-owned files share basenames/suffixes like runtime.ts or styles/link.ts.
+        assert!(verify_retained_client_modules(
+            &shadow_link_req,
+            ["app/main.ts", "src/lib/runtime.ts", "src/styles/link.ts"]
+        )
+        .is_empty());
 
-        // lightLinkStyles must FAIL when full Shadow DOM Link capability is required.
+        // lightLinkStyles must FAIL when full Shadow DOM Link capability is required,
+        // and an app-owned src/styles/link.ts must NOT satisfy the framework linkStyles requirement.
         let underpowered = verify_retained_client_modules(
             &shadow_link_req,
             [
-                "framework/dist/runtime.js",
-                "framework/dist/styles/light-link.js",
-                "framework/dist/element/light-link-styles.js",
+                "node_modules/@microsoft/webui-framework/dist/runtime.js",
+                "node_modules/@microsoft/webui-framework/dist/styles/light-link.js",
+                "node_modules/@microsoft/webui-framework/dist/element/light-link-styles.js",
+                "src/styles/link.ts",
+                "src/static-hosts.ts",
             ],
         );
         assert_eq!(underpowered.len(), 2);
@@ -1195,7 +1234,7 @@ mod tests {
         // Bare startStreaming() misses spans, styles, and staticHosts.
         let bare_streaming = verify_retained_client_modules(
             &shadow_link_req,
-            ["framework\\dist\\streaming-runtime.js"],
+            [".webui\\toolchain\\0.14.0\\framework\\dist\\streaming-runtime.js"],
         );
         assert_eq!(bare_streaming.len(), 3);
         assert!(bare_streaming.iter().any(|m| m.contains("streamingSpans")));
@@ -1208,13 +1247,13 @@ mod tests {
         let complete = verify_retained_client_modules(
             &shadow_link_req,
             [
-                "framework/dist/runtime.js",
-                "framework/dist/styles/link.js",
-                "framework/dist/static-hosts.js",
-                "framework/dist/streaming-runtime.js",
-                "framework/dist/streaming-spans.js",
-                "framework/dist/streaming-styles-entry.js",
-                "framework/dist/streaming-template-hosts.js",
+                ".webui/toolchain/0.14.0/framework/dist/runtime.js",
+                ".webui/toolchain/0.14.0/framework/dist/styles/link.js",
+                ".webui/toolchain/0.14.0/framework/dist/static-hosts.js",
+                ".webui/toolchain/0.14.0/framework/dist/streaming-runtime.js",
+                ".webui/toolchain/0.14.0/framework/dist/streaming-spans.js",
+                ".webui/toolchain/0.14.0/framework/dist/streaming-styles-entry.js",
+                ".webui/toolchain/0.14.0/framework/dist/streaming-template-hosts.js",
             ],
         );
         assert!(complete.is_empty(), "unexpected errors: {complete:?}");

@@ -300,7 +300,7 @@ Custom Node build pipelines can generate the zero-addon ESM SSR module
 import { build, emitJsSsr, assertClientCapabilities } from '@microsoft/webui/build.js';
 
 // Option A: emit directly during build() without re-decoding protocol.bin
-const built = build({ appDir: './src', emitJsSsr: true });
+const built = build({ appDir: './src', plugin: 'webui', emitJsSsr: true });
 // built.jsSsr, built.jsSsrDeclaration, built.requiredCapabilities
 
 // Option B: emit from existing protocol.bin bytes

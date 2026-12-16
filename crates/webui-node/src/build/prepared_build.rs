@@ -133,6 +133,9 @@ impl JsPreparedBuild {
     #[napi]
     pub fn finish(&mut self, options: JsFinishBuildOptions) -> napi::Result<JsBuildResult> {
         let emit_ssr = options.emit_js_ssr.unwrap_or(self.emit_js_ssr);
+        if emit_ssr {
+            super::resolve_build_js_ssr_plugin(self.plugin)?;
+        }
         let sources = projection_sources(
             options.projection_manifests,
             options.projection_manifest_objects,

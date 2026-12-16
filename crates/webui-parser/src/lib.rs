@@ -1013,6 +1013,9 @@ pub struct HtmlParser {
     /// Set when a transformed component template triggers at least one
     /// `native-control-attribute` warning during `parse_range`.
     component_native_control_warning: bool,
+    /// Byte cursor into the authored HTML of a transformed component so
+    /// repeated condition warnings resolve to their respective source offsets.
+    authored_condition_warning_offset: usize,
 
     /// `src` of every authored `<script type="module">` outside any
     /// `<boundary>`, in document order, from the current top-level parse.
@@ -2093,6 +2096,7 @@ impl HtmlParser {
             warning_line_cursor: diagnostic::LineCursor::new(),
             parsing_transformed_component: false,
             component_native_control_warning: false,
+            authored_condition_warning_offset: 0,
             module_entry_srcs: Vec::new(),
             all_module_entry_srcs: Vec::new(),
             component_asset_roots: HashSet::new(),
@@ -3570,6 +3574,8 @@ impl HtmlParser {
         );
         let previous_component_warning =
             std::mem::replace(&mut self.component_native_control_warning, false);
+        let previous_authored_condition_offset =
+            std::mem::replace(&mut self.authored_condition_warning_offset, 0);
         let previous_named_for_loops = std::mem::take(&mut self.named_for_loops);
         let owner_index = self.loop_owner_indices.len() + 1;
         self.loop_owner_indices
@@ -3607,6 +3613,7 @@ impl HtmlParser {
         self.warning_line_cursor = previous_warning_cursor;
         self.parsing_transformed_component = previous_parsing_transformed;
         self.component_native_control_warning = previous_component_warning;
+        self.authored_condition_warning_offset = previous_authored_condition_offset;
         self.named_for_loops = previous_named_for_loops;
         self.in_progress_fragments.remove(&fragment_key);
         self.current_fragment_id = previous_fragment_id;
@@ -6464,7 +6471,13 @@ impl HtmlParser {
         }
         if self.parsing_transformed_component {
             if let Some(comp) = self.component_registry.get(&self.current_fragment_id) {
-                if let Some(authored_off) = comp.html_content.find(snippet) {
+                if let Some((authored_off, next_cursor)) = find_authored_condition_offset(
+                    &comp.html_content,
+                    element.name(),
+                    snippet,
+                    self.authored_condition_warning_offset,
+                ) {
+                    self.authored_condition_warning_offset = next_cursor;
                     diag = diag.at_offset(&comp.html_content, authored_off);
                 }
             }
@@ -7670,6 +7683,66 @@ impl HtmlParser {
         result.push_str(&html[pos..]);
         result
     }
+}
+
+#[cold]
+#[inline(never)]
+fn find_authored_condition_offset(
+    html: &str,
+    elem_name: &str,
+    snippet: &str,
+    from_offset: usize,
+) -> Option<(usize, usize)> {
+    let mut stack = Vec::with_capacity(4);
+    stack.push(0..html.len());
+    while let Some(range) = stack.pop() {
+        let mut children = Vec::new();
+        for event in html::Walker::new_range(html, range.start, range.end) {
+            let html::Event::Element(el) = event else {
+                continue;
+            };
+            if el.close_end <= from_offset {
+                continue;
+            }
+            if el.name().eq_ignore_ascii_case(elem_name) {
+                if let Some(found) = match_element_condition_attr(&el, snippet, from_offset) {
+                    return Some(found);
+                }
+            }
+            if el.content_start < el.content_end {
+                children.push(el.content_start..el.content_end);
+            }
+        }
+        // Push children in reverse so document order is preserved on LIFO stack.
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    None
+}
+
+fn match_element_condition_attr(
+    el: &Element<'_>,
+    snippet: &str,
+    from_offset: usize,
+) -> Option<(usize, usize)> {
+    let cond_val = snippet
+        .strip_prefix("condition=\"")
+        .and_then(|s| s.strip_suffix('"'));
+    for attr in el.attrs() {
+        let attr_start = el.start + attr.raw_range.start;
+        if attr_start < from_offset {
+            continue;
+        }
+        let is_if_cond = cond_val.is_some()
+            && attr.name.eq_ignore_ascii_case("condition")
+            && attr.value == cond_val;
+        if attr.raw == snippet || is_if_cond {
+            let diag_off = if is_if_cond { el.start } else { attr_start };
+            return Some((diag_off, el.start + attr.raw_range.end));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -14263,6 +14336,33 @@ mod tests {
         );
         assert_eq!(warnings[1].component_name(), Some("site-header"));
         assert!(warnings[1].position_line_column().is_some());
+
+        // Duplicate conditions and earlier text containing the same snippet must
+        // each resolve to their respective authored element line numbers.
+        let mut dup_parser =
+            HtmlParser::with_plugin(Box::new(plugin::webui::WebUIParserPlugin::new()));
+        dup_parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                "dup-cond",
+                "<section>\n  <p>condition=\"a && b || c\"</p>\n  <if condition=\"a && b || c\"><span>first</span></if>\n  <if condition=\"a && b || c\"><span>second</span></if>\n</section>",
+                None,
+                false,
+            ))
+            .expect("register dup component");
+        dup_parser
+            .parse("index.html", "<body><dup-cond></dup-cond></body>")
+            .expect("parse dup component");
+        let dup_warnings = dup_parser.take_warnings();
+        assert_eq!(dup_warnings.len(), 2, "warnings: {dup_warnings:?}");
+        assert_eq!(
+            dup_warnings[0].position_line_column().map(|(l, _)| l),
+            Some(3)
+        );
+        assert_eq!(
+            dup_warnings[1].position_line_column().map(|(l, _)| l),
+            Some(4)
+        );
     }
 
     #[test]

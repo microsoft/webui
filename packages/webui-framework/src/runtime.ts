@@ -4,7 +4,6 @@
 import {
   activateTemplateDefinitions,
   getTemplateRegistry,
-  hasPendingTemplateDefinition,
   installTemplateRegistry,
   setStaticBootstrapHold,
   templateRuntimeReady,
@@ -13,8 +12,8 @@ import {
 import { fail } from './fail.js';
 import {
   installedStyleCaps,
+  noteStaticHosts,
   pendingCatalogStyles,
-  staticHostsInstalled,
 } from './element/style-catalog-contract.js';
 import type { ComponentStyles } from './element/style-catalog.js';
 import { installHydrationLifecycle } from './lifecycle.js';
@@ -48,14 +47,7 @@ function checkStartupCapabilities(): void {
   const bag = window.__webui;
   checkStyleBag(bag?.componentStyles, t);
   if (pendingCatalogStyles) for (const e of pendingCatalogStyles) checkStyleBag(e[0], t);
-  if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && !staticHostsInstalled && Array.isArray(bag?.chain) && t) {
-    for (const s of bag.chain as Array<{ component?: string }>) {
-      const tag = s?.component;
-      if (tag && t[tag]?.th && !bag.templateHostExclusions?.has(tag) && !hasPendingTemplateDefinition(tag) && (typeof customElements > 'u' || !customElements.get(tag))) {
-        fail(`Pass { staticHosts } from '@microsoft/webui-framework/static-hosts.js' to startRuntime() before mounting scriptless <${tag}>.`);
-      }
-    }
-  }
+  (bag as { __sh?: () => void } | undefined)?.__sh?.();
 }
 
 /** A single CSS strategy installer (e.g. `linkStyles`, `lightLinkStyles`, `inlineStyles`, `moduleStyles`). */
@@ -101,7 +93,11 @@ export function startRuntime(options?: RuntimeOptions): void {
   installHydrationLifecycle();
   if (templateRuntimeReady) return;
   const staticHosts = options?.staticHosts;
-  if (staticHosts) setStaticBootstrapHold(true);
+  if (staticHosts) {
+    noteStaticHosts();
+    if (typeof window < 'u') ((window.__webui ??= {}) as { __th?: number }).__th = 1;
+    setStaticBootstrapHold(true);
+  }
   let ready = false;
   try {
     checkStartupCapabilities();

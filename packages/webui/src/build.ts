@@ -267,7 +267,10 @@ export interface RequiredCapabilities {
 /** Client bundle inspection input for {@link verifyRuntimeCapabilities} and {@link assertClientCapabilities}. */
 export interface ClientCapabilityInput {
   modules?: Iterable<string>;
-  metafile?: { inputs?: Record<string, unknown> };
+  metafile?: {
+    inputs?: Record<string, unknown>;
+    outputs?: Record<string, { inputs?: Record<string, unknown> }>;
+  };
   sources?: string | Iterable<string>;
   checkRuntime?: boolean;
   checkStreaming?: boolean;
@@ -407,10 +410,24 @@ function normalizeBuildResult(raw: NativeBuildResult): BuildResult {
   };
 }
 
-function unwrapRequiredCapabilities(
-  target: RequiredCapabilities | { requiredCapabilities: RequiredCapabilities },
-): RequiredCapabilities {
-  return "requiredCapabilities" in target ? target.requiredCapabilities : target;
+export type CapabilityTarget =
+  | RequiredCapabilities
+  | { requiredCapabilities: RequiredCapabilities | (() => RequiredCapabilities) };
+
+function unwrapRequiredCapabilities(target: CapabilityTarget): RequiredCapabilities {
+  if (!target || typeof target !== "object") {
+    throw new TypeError("Expected RequiredCapabilities, BuildResult, or PreparedBuild.");
+  }
+  const resolved =
+    "requiredCapabilities" in target
+      ? typeof target.requiredCapabilities === "function"
+        ? target.requiredCapabilities()
+        : target.requiredCapabilities
+      : target;
+  if (!resolved || typeof resolved !== "object" || Array.isArray(resolved)) {
+    throw new TypeError("Expected RequiredCapabilities object.");
+  }
+  return resolved;
 }
 
 function isMarkerBoundary(ch: string | undefined): boolean {
@@ -437,6 +454,21 @@ function hasMarker(text: string, marker: string, excludedPrefix?: string): boole
   return false;
 }
 
+function isFrameworkModulePath(path: string): boolean {
+  if (
+    hasMarker(path, "@microsoft/webui-framework/") ||
+    hasMarker(path, "webui-framework/") ||
+    hasMarker(path, ".webui/framework/")
+  ) {
+    return true;
+  }
+  const tc = path.indexOf(".webui/toolchain/");
+  if (tc !== -1 && (tc === 0 || path[tc - 1] === "/")) {
+    return path.indexOf("/framework/", tc + ".webui/toolchain/".length) !== -1;
+  }
+  return false;
+}
+
 interface ScannedCapabilities {
   hasLinkStyles: boolean;
   hasLightLinkStyles: boolean;
@@ -449,8 +481,9 @@ interface ScannedCapabilities {
   hasStreamingStaticHosts: boolean;
 }
 
-function scanCapabilityEntry(raw: string, flags: ScannedCapabilities): void {
+function scanCapabilityModulePath(raw: string, flags: ScannedCapabilities): void {
   const text = raw.includes("\\") ? raw.replaceAll("\\", "/") : raw;
+  if (!isFrameworkModulePath(text)) return;
   if (
     hasMarker(text, "styles/link.") ||
     hasMarker(text, "element/link-only-styles.") ||
@@ -508,6 +541,38 @@ function scanCapabilityEntry(raw: string, flags: ScannedCapabilities): void {
   }
 }
 
+const FRAMEWORK_SPECIFIER_PREFIX = "@microsoft/webui-framework/";
+
+function scanCapabilitySource(raw: string, flags: ScannedCapabilities): void {
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}styles/link.`)) {
+    flags.hasLinkStyles = true;
+  }
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}styles/light-link.`)) {
+    flags.hasLightLinkStyles = true;
+  }
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}styles/style.`)) {
+    flags.hasInlineStyles = true;
+  }
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}styles/module.`)) {
+    flags.hasModuleStyles = true;
+  }
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}static-hosts.`)) {
+    flags.hasStaticHosts = true;
+  }
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}streaming-runtime.`)) {
+    flags.hasStreamingRuntime = true;
+  }
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}streaming/spans.`)) {
+    flags.hasStreamingSpans = true;
+  }
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}streaming/styles.`)) {
+    flags.hasStreamingStyles = true;
+  }
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}streaming/static-hosts.`)) {
+    flags.hasStreamingStaticHosts = true;
+  }
+}
+
 function scanClientCapabilities(input: ClientCapabilityInput): ScannedCapabilities {
   const flags: ScannedCapabilities = {
     hasLinkStyles: false,
@@ -522,19 +587,29 @@ function scanClientCapabilities(input: ClientCapabilityInput): ScannedCapabiliti
   };
   if (input.modules) {
     for (const mod of input.modules) {
-      scanCapabilityEntry(mod, flags);
+      scanCapabilityModulePath(mod, flags);
     }
   }
-  if (input.metafile?.inputs) {
-    for (const key of Object.keys(input.metafile.inputs)) {
-      scanCapabilityEntry(key, flags);
+  if (input.metafile) {
+    const outputs = input.metafile.outputs ? Object.values(input.metafile.outputs) : [];
+    const outputInputs = outputs.filter((output) => output?.inputs);
+    if (outputInputs.length > 0) {
+      for (const output of outputInputs) {
+        for (const key of Object.keys(output.inputs!)) {
+          scanCapabilityModulePath(key, flags);
+        }
+      }
+    } else if (input.metafile.inputs) {
+      for (const key of Object.keys(input.metafile.inputs)) {
+        scanCapabilityModulePath(key, flags);
+      }
     }
   }
   if (typeof input.sources === "string") {
-    scanCapabilityEntry(input.sources, flags);
+    scanCapabilitySource(input.sources, flags);
   } else if (input.sources) {
     for (const source of input.sources) {
-      scanCapabilityEntry(source, flags);
+      scanCapabilitySource(source, flags);
     }
   }
   return flags;
@@ -545,7 +620,7 @@ function scanClientCapabilities(input: ClientCapabilityInput): ScannedCapabiliti
  * opt-in runtime capability required by a compiled WebUI protocol.
  */
 export function verifyRuntimeCapabilities(
-  target: RequiredCapabilities | { requiredCapabilities: RequiredCapabilities },
+  target: CapabilityTarget,
   input: ClientCapabilityInput,
 ): CapabilityCheckResult {
   const required = unwrapRequiredCapabilities(target);
@@ -653,7 +728,7 @@ export function verifyRuntimeCapabilities(
  * by a compiled WebUI protocol, throwing an actionable error otherwise.
  */
 export function assertClientCapabilities(
-  target: RequiredCapabilities | { requiredCapabilities: RequiredCapabilities },
+  target: CapabilityTarget,
   input: ClientCapabilityInput,
 ): void {
   const result = verifyRuntimeCapabilities(target, input);

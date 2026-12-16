@@ -110,7 +110,7 @@ export function requireComponentStyleRuntime(
       const s = links ? 'link' : (ownerDocument?.defaultView ?? globalThis.window)?.__webui?.componentStyles?.strategy;
       h = s === 'module' ? " (import { moduleStyles } from '@microsoft/webui-framework/styles/module.js')"
         : s === 'style' ? " (import { inlineStyles } from '@microsoft/webui-framework/styles/style.js')"
-        : s === 'link' ? (meta.sd ? " (import { linkStyles } from '@microsoft/webui-framework/styles/link.js')" : " (import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js')")
+        : s === 'link' ? (meta.sd || links ? " (import { linkStyles } from '@microsoft/webui-framework/styles/link.js')" : " (import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js')")
         : '';
     }
     fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>${h}.`);

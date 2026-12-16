@@ -1964,9 +1964,6 @@ function* _strRenderOutlet(ctx) {
   for (let i = 0; i < ks.length; i++) _setOwn(out, ks[i], obj[ks[i]]);
   return out;
 }}
-function _parseClonedJson(j) {{
-  return _jsonHadBigInt ? _parseJsonStr(j) : JSON.parse(j);
-}}
 function _cloneJsonSlow(root) {{
   if (root === null || typeof root !== "object") return root;
   const out = Array.isArray(root) ? new Array(root.length) : {{}};
@@ -2016,12 +2013,13 @@ function _cloneJson(root) {{
 }}
 function _initStreamState(rawState) {{
   if (typeof rawState === "string" || rawState instanceof Uint8Array) {{
-    return {{ state: _parseState(rawState), keyJson: Object.create(null) }};
+    return {{ state: _parseState(rawState), keyJson: Object.create(null), keyBig: null }};
   }}
   if (!_isObj(rawState)) {{
-    return {{ state: _cloneJson(rawState), keyJson: Object.create(null) }};
+    return {{ state: _cloneJson(rawState), keyJson: Object.create(null), keyBig: null }};
   }}
   const owned = {{}}, keyJson = Object.create(null), ks = Object.keys(rawState);
+  let keyBig = null;
   for (let i = 0; i < ks.length; i++) {{
     const k = ks[i], v = rawState[k];
     if (v === undefined) continue;
@@ -2029,12 +2027,17 @@ function _initStreamState(rawState) {{
       _setOwn(owned, k, v);
     }} else {{
       const j = _json(v);
+      const jBig = _jsonHadBigInt;
       if (j === undefined) continue;
       keyJson[k] = j;
-      _setOwn(owned, k, _SROOTS.has(k) ? _parseClonedJson(j) : _SNAP);
+      if (jBig) {{
+        if (keyBig === null) keyBig = Object.create(null);
+        keyBig[k] = true;
+      }}
+      _setOwn(owned, k, _SROOTS.has(k) ? (jBig ? _parseJsonStr(j) : JSON.parse(j)) : _SNAP);
     }}
   }}
-  return {{ state: owned, keyJson }};
+  return {{ state: owned, keyJson, keyBig }};
 }}
 function _jeq(a, b) {{
   if (a === b) return true;
@@ -2069,16 +2072,17 @@ function _jeq(a, b) {{
   }}
   return true;
 }}
-function _overlayState(cur, next, clone, curKeyJson) {{
-  if (!_isObj(next)) return {{ state: clone ? _cloneJson(next) : next, keyJson: Object.create(null), changed: true, chgAll: true, chgKeys: [] }};
+function _overlayState(cur, next, clone, curKeyJson, curKeyBig) {{
+  if (!_isObj(next)) return {{ state: clone ? _cloneJson(next) : next, keyJson: Object.create(null), keyBig: null, changed: true, chgAll: true, chgKeys: [] }};
   if (!_isObj(cur)) {{
-    const init = clone ? _initStreamState(next) : {{ state: _copyOwnObj(next), keyJson: Object.create(null) }};
-    return {{ state: init.state, keyJson: init.keyJson, changed: true, chgAll: true, chgKeys: [] }};
+    const init = clone ? _initStreamState(next) : {{ state: _copyOwnObj(next), keyJson: Object.create(null), keyBig: null }};
+    return {{ state: init.state, keyJson: init.keyJson, keyBig: init.keyBig, changed: true, chgAll: true, chgKeys: [] }};
   }}
   const keys = Object.keys(next);
   let changed = false;
   const merged = _copyOwnObj(cur);
   const nextKeyJson = Object.assign(Object.create(null), curKeyJson);
+  let nextKeyBig = curKeyBig === null ? null : Object.assign(Object.create(null), curKeyBig);
   const chgKeys = [];
   let chgAll = false;
   for (let i = 0; i < keys.length; i++) {{
@@ -2091,6 +2095,7 @@ function _overlayState(cur, next, clone, curKeyJson) {{
         changed = true;
         _setOwn(merged, k, nv);
         delete nextKeyJson[k];
+        if (nextKeyBig !== null) delete nextKeyBig[k];
         if (!chgAll) {{
           if (chgKeys.length >= 32) {{ chgAll = true; chgKeys.length = 0; }}
           else chgKeys.push(k);
@@ -2103,23 +2108,29 @@ function _overlayState(cur, next, clone, curKeyJson) {{
     const njBig = _jsonHadBigInt;
     if (nj === undefined) continue;
     const cj = nextKeyJson[k];
+    const cjBig = nextKeyBig !== null && nextKeyBig[k] === true;
     if (had && (
-      (cj !== undefined && cj === nj) ||
+      (cj !== undefined && !njBig && !cjBig && cj === nj) ||
       (cj === undefined && cv !== _SNAP && _jeq(cv, nv)) ||
       (cj !== undefined && cj.length === nj.length && _jeq(cv === _SNAP ? _parseJsonStr(cj) : cv, nv))
     )) {{
-      if (cj === undefined) nextKeyJson[k] = nj;
+      if (cj === undefined) {{
+        nextKeyJson[k] = nj;
+        if (njBig) {{ if (nextKeyBig === null) nextKeyBig = Object.create(null); nextKeyBig[k] = true; }}
+      }}
       continue;
     }}
     changed = true;
     nextKeyJson[k] = nj;
+    if (njBig) {{ if (nextKeyBig === null) nextKeyBig = Object.create(null); nextKeyBig[k] = true; }}
+    else if (nextKeyBig !== null) delete nextKeyBig[k];
     _setOwn(merged, k, clone ? (_SROOTS.has(k) ? (njBig ? _parseJsonStr(nj) : JSON.parse(nj)) : _SNAP) : nv);
     if (!chgAll) {{
       if (chgKeys.length >= 32) {{ chgAll = true; chgKeys.length = 0; }}
       else chgKeys.push(k);
     }}
   }}
-  return {{ state: merged, keyJson: nextKeyJson, changed, chgAll, chgKeys }};
+  return {{ state: merged, keyJson: nextKeyJson, keyBig: nextKeyBig, changed, chgAll, chgKeys }};
 }}
 export function streamResponse(options) {{
   const entryId = (options && options.entry) || _DEF_ENTRY;
@@ -2150,6 +2161,7 @@ export function streamResponse(options) {{
     nextSeq: 0,
     stateRev: 0,
     keyJson: Object.create(null),
+    keyBig: null,
     rs: {{ seq: null, full: false, whole: [], narrow: [], narrowTags: [], chgAll: false, chgKeys: [] }},
     bootstrapSent: false,
     bodyInjectEmitted: false,
@@ -2195,6 +2207,7 @@ export function streamResponse(options) {{
         ctx.s = null;
         ctx._so = false;
         st.keyJson = Object.create(null);
+        st.keyBig = null;
         return {{ bytes, done: true }};
       }}
       if (res.value.type === "boundary") {{
@@ -2212,6 +2225,7 @@ export function streamResponse(options) {{
       ctx._so = false;
       ctx.out = "";
       st.keyJson = Object.create(null);
+      st.keyBig = null;
       throw err;
     }}
   }}
@@ -2239,6 +2253,7 @@ export function streamResponse(options) {{
       ctx.s = init.state;
       ctx._so = _isObj(ctx.s);
       st.keyJson = init.keyJson;
+      st.keyBig = init.keyBig;
       ctx.inj = inj;
       ctx.ab = ab;
       started = true;
@@ -2253,12 +2268,13 @@ export function streamResponse(options) {{
       const m = parseMode(mode);
       if (m === "updatable" && st.updatableCount >= _MAX_UPDATABLE) throw new Error("updatable boundary limit exceeded (" + _MAX_UPDATABLE + ")");
       const parsed = _parseState(state);
-      const ov = _overlayState(ctx.s, parsed, typeof state !== "string" && !(state instanceof Uint8Array), st.keyJson);
+      const ov = _overlayState(ctx.s, parsed, typeof state !== "string" && !(state instanceof Uint8Array), st.keyJson, st.keyBig);
       const inj = _resolveInject(ov.state);
       const ab = _effBase(inj);
       ctx.s = ov.state;
       ctx._so = _isObj(ctx.s);
       st.keyJson = ov.keyJson;
+      st.keyBig = ov.keyBig;
       ctx.inj = inj;
       ctx.ab = ab;
       if (ov.changed) {{

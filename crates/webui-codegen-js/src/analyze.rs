@@ -1128,8 +1128,12 @@ fn collect_plain_ssr_fragments(protocol: &WebUIProtocol) -> HashSet<&str> {
 /// narrow `hydration_reads` shaping can inspect during a streaming session.
 fn collect_server_read_roots<'a>(protocol: &'a WebUIProtocol) -> BTreeMap<&'a str, ()> {
     fn add_path<'a>(roots: &mut BTreeMap<&'a str, ()>, path: &'a str) {
-        if let Some(first) = path.trim().split('.').next() {
-            if !first.is_empty() && first != "true" && first != "false" {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed == "true" || trimmed == "false" {
+            return;
+        }
+        if let Some(first) = trimmed.split('.').next() {
+            if !first.is_empty() {
                 roots.insert(first, ());
             }
         }
@@ -1236,4 +1240,40 @@ pub(crate) fn fragment_list_has_routes(fragments: &[WebUIFragment]) -> bool {
     fragments
         .iter()
         .any(|f| matches!(f.fragment.as_ref(), Some(Fragment::Route(_))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use webui_protocol::{FragmentList, WebUIFragment, WebUIFragmentSignal};
+
+    #[test]
+    fn collect_server_read_roots_keeps_dotted_boolean_named_keys_and_skips_bare_literals() {
+        let mut protocol = WebUIProtocol::default();
+        protocol.fragments = HashMap::from([(
+            "index.html".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![
+                    WebUIFragment {
+                        fragment: Some(Fragment::Signal(WebUIFragmentSignal {
+                            value: "true.label".to_string(),
+                            ..Default::default()
+                        })),
+                    },
+                    WebUIFragment {
+                        fragment: Some(Fragment::Signal(WebUIFragmentSignal {
+                            value: "false".to_string(),
+                            ..Default::default()
+                        })),
+                    },
+                ],
+            },
+        )]);
+
+        let roots = collect_server_read_roots(&protocol);
+        assert!(roots.contains_key("true"));
+        assert!(!roots.contains_key("false"));
+    }
 }

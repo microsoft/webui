@@ -22,6 +22,7 @@ import {
 import {
   activateRootsBetween,
   abandonPendingWaiters,
+  checkPendingStaticHosts,
   configureStreamingFailureHandler,
   elementHasPendingStateForTests,
   pendingBarrierRootCountForTests,
@@ -522,6 +523,7 @@ function checkParserCompletion(): void {
   if (!parserCompleted || dpuPaused || slicedDrainActive || pumpScheduled || queueHead < queue.length || replay.length) return;
   if (halted) abandonDeferredDocumentRoots();
   else if (!terminalCommitted) fail('truncated stream before terminal');
+  else checkPendingStaticHosts();
 }
 
 /** Reset coordinator singletons and invalidate queued promise reactions. */

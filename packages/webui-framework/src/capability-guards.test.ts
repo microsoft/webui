@@ -164,7 +164,7 @@ test('bare startRuntime() succeeds on Light DOM SSR-only Link/Style pages (0 B C
   }
 });
 
-test('bare startRuntime() fails at startup when routed chain references a scriptless th:1 component without staticHosts', async () => {
+test('bare startRuntime() succeeds on server-routed MPA pages with scriptless route chain and no client router', async () => {
   const env = installBrowserMocks({
     state: {},
     chain: [{ component: 'route-shell' }],
@@ -172,9 +172,25 @@ test('bare startRuntime() fails at startup when routed chain references a script
   });
   try {
     const mod = await loadIsolated(`export { startRuntime } from './runtime.js';`);
+    assert.doesNotThrow(() => (mod.startRuntime as () => void)());
+  } finally {
+    env.restore();
+  }
+});
+
+test('requireComponentStyleRuntime suggests linkStyles (not lightLinkStyles) for authored template <link> in Light components', async () => {
+  const env = installBrowserMocks();
+  try {
+    const mod = await loadIsolated(
+      `export { requireComponentStyleRuntime } from './element/style-runtime.js';`,
+    );
     assert.throws(
-      () => (mod.startRuntime as () => void)(),
-      /Pass \{ staticHosts \} from '@microsoft\/webui-framework\/static-hosts\.js' to startRuntime\(\) before mounting scriptless <route-shell>/,
+      () =>
+        (mod.requireComponentStyleRuntime as (tag: string, meta: unknown) => void)(
+          'light-link-host',
+          { v: 8, h: '<link rel="stylesheet" href="/theme.css"><p>Hi</p>' },
+        ),
+      /linkStyles.*@microsoft\/webui-framework\/styles\/link\.js/,
     );
   } finally {
     env.restore();
@@ -207,34 +223,92 @@ test('bare startStreaming() fails immediately at startup on pre-existing [data-w
   }
 });
 
-test('activateRootsBetween fails immediately on scriptless th:1 [data-ws] host without streamingStaticHosts', async () => {
-  const env = installBrowserMocks();
+function makeStreamedHostRange(tag: string) {
+  const parent: Record<string, unknown> = { nodeType: 1 };
+  const end: Record<string, unknown> = { nodeType: 8, data: '/wb:0', parentNode: parent, nextSibling: null };
+  const host: Record<string, unknown> = {
+    nodeType: 1,
+    localName: tag,
+    tagName: tag.toUpperCase(),
+    parentNode: parent,
+    firstChild: null,
+    nextSibling: end,
+    hasAttribute: (n: string) => n === 'data-ws',
+    removeAttribute() {},
+  };
+  const start: Record<string, unknown> = { nodeType: 8, data: 'wb:0', parentNode: parent, nextSibling: host };
+  parent.firstChild = start;
+  return { start, end };
+}
+
+test('scriptless th:1 streamed checkpoint defers before startRuntime() and succeeds when startRuntime({ staticHosts }) runs', async () => {
+  const env = installBrowserMocks({
+    state: {},
+    templates: { 'static-shell': { v: 8, h: '<div></div>', th: 1 } },
+  });
   try {
     (globalThis.window as unknown as { __webui: unknown }).__webui = {
       templates: { 'static-shell': { v: 8, h: '<div></div>', th: 1 } },
     };
-    const parent: Record<string, unknown> = { nodeType: 1 };
-    const end: Record<string, unknown> = { nodeType: 8, data: '/wb:0', parentNode: parent, nextSibling: null };
-    const host: Record<string, unknown> = {
-      nodeType: 1,
-      localName: 'static-shell',
-      tagName: 'STATIC-SHELL',
-      parentNode: parent,
-      firstChild: null,
-      nextSibling: end,
-      hasAttribute: (n: string) => n === 'data-ws',
-      removeAttribute() {},
-    };
-    const start: Record<string, unknown> = { nodeType: 8, data: 'wb:0', parentNode: parent, nextSibling: host };
-    parent.firstChild = start;
+    const { start, end } = makeStreamedHostRange('static-shell');
+    const mod = await loadIsolated(`
+      export { activateRootsBetween } from './streaming-deferred.js';
+      export { startRuntime } from './runtime.js';
+    `);
+    assert.doesNotThrow(() =>
+      (mod.activateRootsBetween as (s: unknown, e: unknown, st: unknown) => void)(start, end, {}),
+    );
+    assert.doesNotThrow(() =>
+      (mod.startRuntime as (o: unknown) => void)({ staticHosts: () => {} }),
+    );
+  } finally {
+    env.restore();
+  }
+});
 
-    const mod = await loadIsolated(`export { activateRootsBetween } from './streaming-deferred.js';`);
+test('scriptless th:1 streamed checkpoint fails once startRuntime() runs without staticHosts (before or after checkpoint)', async () => {
+  const envBefore = installBrowserMocks({
+    state: {},
+    templates: { 'static-shell': { v: 8, h: '<div></div>', th: 1 } },
+  });
+  try {
+    (globalThis.window as unknown as { __webui: unknown }).__webui = {
+      templates: { 'static-shell': { v: 8, h: '<div></div>', th: 1 } },
+    };
+    const { start, end } = makeStreamedHostRange('static-shell');
+    const mod = await loadIsolated(`
+      export { activateRootsBetween } from './streaming-deferred.js';
+      export { startRuntime } from './runtime.js';
+    `);
+    // Checkpoint arrives before startRuntime() -> defers, then fails when bare startRuntime() runs.
+    assert.doesNotThrow(() =>
+      (mod.activateRootsBetween as (s: unknown, e: unknown, st: unknown) => void)(start, end, {}),
+    );
+    assert.throws(
+      () => (mod.startRuntime as () => void)(),
+      /scriptless <static-shell> requires \{ staticHosts: streamingStaticHosts\(\.\.\.\) \} from '@microsoft\/webui-framework\/streaming\/static-hosts\.js'/,
+    );
+  } finally {
+    envBefore.restore();
+  }
+
+  const envAfter = installBrowserMocks({
+    state: {},
+    templates: { 'static-shell': { v: 8, h: '<div></div>', th: 1 } },
+  });
+  try {
+    const mod = await loadIsolated(`
+      export { activateRootsBetween } from './streaming-deferred.js';
+      export { startRuntime } from './runtime.js';
+    `);
+    (mod.startRuntime as () => void)();
+    const { start, end } = makeStreamedHostRange('static-shell');
     assert.throws(
       () => (mod.activateRootsBetween as (s: unknown, e: unknown, st: unknown) => void)(start, end, {}),
       /scriptless <static-shell> requires \{ staticHosts: streamingStaticHosts\(\.\.\.\) \} from '@microsoft\/webui-framework\/streaming\/static-hosts\.js'/,
     );
   } finally {
-    env.restore();
+    envAfter.restore();
   }
 });
 

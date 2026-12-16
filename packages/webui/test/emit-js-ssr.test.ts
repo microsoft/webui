@@ -342,6 +342,51 @@ test('requiredCapabilities, verifyRuntimeCapabilities, and assertClientCapabilit
     } finally {
       rmSync(streamDir, { recursive: true, force: true });
     }
+
+    // 4. PreparedBuild can be passed directly to verifyRuntimeCapabilities / assertClientCapabilities.
+    const preparedCheck = prepareBuild({ appDir: dir, plugin: 'webui', css: 'link' });
+    const preparedBare = verifyRuntimeCapabilities(preparedCheck, { metafile: bareMeta });
+    assert.equal(preparedBare.ok, false);
+    assert.deepEqual(
+      preparedBare.missing.map((m) => m.capability),
+      ['styles', 'staticHosts'],
+    );
+    assert.doesNotThrow(() =>
+      assertClientCapabilities(preparedCheck, { metafile: fullRuntimeMeta }),
+    );
+    preparedCheck.finish();
+
+    // 5. App-owned files sharing path suffixes (src/styles/link.ts, src/static-hosts.ts)
+    // and unbundled metafile.inputs must NOT satisfy framework capability checks.
+    const appCollisionCheck = verifyRuntimeCapabilities(shadowBuilt, {
+      modules: ['src/styles/link.ts', 'src/static-hosts.ts'],
+      sources: "import './styles/link.js'; import './static-hosts.js';",
+      metafile: {
+        inputs: {
+          'node_modules/@microsoft/webui-framework/dist/styles/link.js': {},
+          'node_modules/@microsoft/webui-framework/dist/static-hosts.js': {},
+        },
+        outputs: {
+          'dist/app.js': {
+            inputs: {
+              'src/styles/link.ts': {},
+              'src/static-hosts.ts': {},
+            },
+          },
+        },
+      },
+    });
+    assert.equal(appCollisionCheck.ok, false);
+    assert.deepEqual(
+      appCollisionCheck.missing.map((m) => m.capability),
+      ['styles', 'staticHosts'],
+    );
+
+    // 6. PreparedBuild.finish({ emitJsSsr: true }) rejects unsupported plugins BEFORE consuming the handle.
+    const fastPrepared = prepareBuild({ appDir: dir, plugin: 'fast', css: 'link' });
+    assert.throws(() => fastPrepared.finish({ emitJsSsr: true }), /plugin/i);
+    const fastFinished = fastPrepared.finish();
+    assert.ok(fastFinished.protocol.length > 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
