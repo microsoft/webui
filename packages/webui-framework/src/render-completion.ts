@@ -76,15 +76,15 @@ function addByKey<K extends object, V>(
 }
 
 function deleteByKey<K extends object, V>(
-  map: Map<K, Set<V>> | WeakMap<K, Set<V>>,
+  map: Map<K, Set<V>> | WeakMap<K, Set<V>> | undefined,
   key: K,
   value: V,
 ): void {
-  const set = map.get(key);
-  if (set?.delete(value) && !set.size) map.delete(key);
+  const set = map?.get(key);
+  if (set?.delete(value) && !set.size) map!.delete(key);
 }
 
-function nextScopeNode(node: Node): Node | null {
+export function nextScopeNode(node: Node): Node | null {
   return (node as Element).assignedSlot ?? node.parentNode ??
     (node.nodeType === 11 ? (node as ShadowRoot).host ?? null : null);
 }
@@ -185,7 +185,7 @@ function endRenderTask(
   cancel: boolean,
   error?: { readonly value: unknown },
 ): void {
-  if (pendingTasks) deleteByKey(pendingTasks, task.element, task);
+  deleteByKey(pendingTasks, task.element, task);
   if (snapshot) snapshot = undefined;
   const state = renderState;
   const observers = state?.o.get(task);
@@ -405,7 +405,7 @@ function createRenderObserver() {
     }
     for (const work of completion.j) {
       dropWorkObserver(work, completion);
-      if (expectedRemovals) deleteByKey(expectedRemovals, work, completion);
+      deleteByKey(expectedRemovals, work, completion);
     }
     completion.j.clear();
     completion.b?.clear();

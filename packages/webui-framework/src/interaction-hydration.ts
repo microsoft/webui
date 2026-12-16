@@ -107,6 +107,17 @@ export function isInteractionReplay(event: Event): boolean {
   return interactionReplays.has(event);
 }
 
+function notifyHydration(el: Element, ok: number, err?: unknown): void {
+  if (typeof window < 'u') {
+    const w = (window.__webui ??= {}) as {
+      _hc?: (el: Element, ok: number, err?: unknown) => void;
+      _ib?: WeakMap<Element, InstalledBoundary>;
+    };
+    w._ib = installedBoundaries;
+    w._hc?.(el, ok, err);
+  }
+}
+
 /**
  * Install a small interaction boundary that loads the full component graph on
  * demand. An unmodified primary click is replayed after `load()` resolves.
@@ -119,6 +130,7 @@ export function installInteractionHydration(
   const root = options.root ?? compilerMarkedRoot();
   const existing = installedBoundaries.get(root);
   if (existing) return existing.dispose;
+  notifyHydration(root, 3);
 
   let loading: Promise<void> | undefined;
   let listening = true;
@@ -201,10 +213,7 @@ export function installInteractionHydration(
       },
       (error) => {
         remove();
-        if (typeof window < 'u') {
-          (window.__webui as { _hc?: (el: Element, ok: number, err?: unknown) => void } | undefined)
-            ?._hc?.(root, 2, error);
-        }
+        if (!disposed) notifyHydration(root, 2, error);
         reportFailure(error, options.onError);
         throw error;
       },

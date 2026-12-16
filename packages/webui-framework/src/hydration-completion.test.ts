@@ -26,6 +26,8 @@ class MockElement {
   private attrs = new Map<string, string>();
   ownerDocument = mockDocument;
   appendChild(node: unknown): unknown { return node; }
+  addEventListener(): void {}
+  removeEventListener(): void {}
 
   hasAttribute(name: string): boolean { return this.attrs.has(name); }
   getAttribute(name: string): string | null { return this.attrs.get(name) ?? null; }
@@ -622,7 +624,8 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   barrierChild.activate();
   assert.equal(await barrierWait, 'barrier-survived');
 
-  // 15. Registered constructor does not mark an unupgraded sibling as already hydrated
+  // 15. Registered constructor does not mark an unupgraded sibling as already hydrated,
+  // and a failed/inert upgrade rejects with InvalidStateError instead of hanging forever.
   registerTemplateData({ 'hyd-mid-define': { v: 8, h: '', l: [0] } });
   class HydMidDefine extends TemplateElement {
     protected override $shouldDeferSSRHydration(): boolean { return true; }
@@ -637,8 +640,7 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
     midDefineRan = true;
     return 'after-defer';
   });
-  await Promise.resolve();
-  assert.equal(midDefineRan, false, 'unupgraded sibling must wait for real upgrade + hydration');
+  // Synchronous upgrade in the same turn (simulating customElements.define() sibling loop).
   Object.setPrototypeOf(notYetUpgraded, HydMidDefine.prototype);
   (notYetUpgraded as unknown as HydMidDefine).connectedCallback();
   await Promise.resolve();
@@ -646,17 +648,126 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   (notYetUpgraded as unknown as HydMidDefine).activate();
   assert.equal(await midDefineWait, 'after-defer');
 
-  // 16. Interaction boundary load failure rejects pending undefined waiters in scope
+  // If upgrade fails (e.g. throwing constructor before super() or inert document), reject cleanly.
+  const stuckUnupgraded = new MockElement() as unknown as Element;
+  (stuckUnupgraded as unknown as MockElement).localName = 'hyd-mid-define';
+  await assert.rejects(whenHydrated(stuckUnupgraded), { name: 'InvalidStateError' });
+
+  // 16. Third-party undefined element on the same owner is not rejected by an unrelated lazyerror
+  const thirdParty = new MockElement() as unknown as Element;
+  (thirdParty as unknown as MockElement).localName = 'third-party-widget';
+  (thirdParty as unknown as MockElement).parentNode = lazyOwner;
+  const thirdPartyWait = whenHydrated(thirdParty, () => 'third-party-ok');
+  const unrelatedLazyEv = new CustomEvent('lazyerror', { detail: { error: new Error('unrelated region') } });
+  Object.defineProperty(unrelatedLazyEv, 'target', { value: lazyOwner });
+  mockWindow.dispatchEvent(unrelatedLazyEv);
+  class ThirdPartyWidget extends HTMLElement {}
+  customElements.define('third-party-widget', ThirdPartyWidget);
+  Object.setPrototypeOf(thirdParty, ThirdPartyWidget.prototype);
+  assert.equal(await thirdPartyWait, 'third-party-ok');
+
+  // 17. Interaction boundary failures: retained for late waits, cleared on reinstall,
+  // disposed old loaders do not reject reinstalled boundaries, and nested active boundaries are isolated.
+  const { installInteractionHydration, wakeInteractionHydration } = await import('./interaction-hydration.js');
   const interactionHost = new MockElement() as unknown as Element;
   (interactionHost as unknown as MockElement).localName = 'hyd-interaction-root';
+  const nestedHost = new MockElement() as unknown as Element;
+  (nestedHost as unknown as MockElement).localName = 'hyd-nested-root';
+  (nestedHost as unknown as MockElement).parentNode = interactionHost;
   const interactionChild = new MockElement() as unknown as Element;
   (interactionChild as unknown as MockElement).localName = 'hyd-interaction-child';
   (interactionChild as unknown as MockElement).parentNode = interactionHost;
-  const interactionWait = whenHydrated(interactionChild);
+  const nestedChild = new MockElement() as unknown as Element;
+  (nestedChild as unknown as MockElement).localName = 'hyd-nested-child';
+  (nestedChild as unknown as MockElement).parentNode = nestedHost;
+
+  // Dispose an in-flight loader and reinstall: old loader rejection must be a no-op.
+  let rejectOldLoader!: (err: unknown) => void;
+  let resolveNewLoader!: () => void;
+  const disposeOld = installInteractionHydration({
+    root: interactionHost,
+    load: () => new Promise<void>((_, no) => { rejectOldLoader = no; }),
+    onError: () => {},
+  });
+  const oldWake = wakeInteractionHydration(interactionHost).catch(() => {});
+  await Promise.resolve();
+  disposeOld();
+  const disposeNew = installInteractionHydration({
+    root: interactionHost,
+    load: () => new Promise<void>(ok => { resolveNewLoader = ok; }),
+    onError: () => {},
+  });
+  const reinstalledWait = whenHydrated(interactionChild, () => 'reinstalled-ok');
+  rejectOldLoader(new Error('stale disposed loader'));
+  await oldWake;
+  const newWake = wakeInteractionHydration(interactionHost);
+  await Promise.resolve();
+  resolveNewLoader();
+  await newWake;
+  class HydInteractionChild extends HTMLElement {}
+  customElements.define('hyd-interaction-child', HydInteractionChild);
+  Object.setPrototypeOf(interactionChild, HydInteractionChild.prototype);
+  assert.equal(await reinstalledWait, 'reinstalled-ok');
+  disposeNew();
+
+  // Outer interaction failure rejects direct undefined descendants (including late waits),
+  // ignores nested active boundary descendants, and clears on reinstall.
+  const outerChild = new MockElement() as unknown as Element;
+  (outerChild as unknown as MockElement).localName = 'hyd-outer-child';
+  (outerChild as unknown as MockElement).parentNode = interactionHost;
   const interactionErr = new Error('interaction chunk failed');
-  (mockWindow.__webui as { _hc?: (el: Element, ok: number, err?: unknown) => void })
-    ._hc?.(interactionHost, 2, interactionErr);
-  await assert.rejects(interactionWait, err => err === interactionErr);
+  const disposeNested = installInteractionHydration({
+    root: nestedHost,
+    load: () => new Promise<void>(() => {}),
+    onError: () => {},
+  });
+  installInteractionHydration({
+    root: interactionHost,
+    load: () => Promise.reject(interactionErr),
+    onError: () => {},
+  });
+  const outerWait = whenHydrated(outerChild);
+  const nestedWait = whenHydrated(nestedChild, () => 'nested-ok');
+  await wakeInteractionHydration(interactionHost).catch(() => {});
+  await assert.rejects(outerWait, err => err === interactionErr);
+  // Late wait after terminal interaction failure also rejects immediately instead of hanging.
+  await assert.rejects(whenHydrated(outerChild), err => err === interactionErr);
+  // Nested active boundary child is unaffected by outer failure.
+  class HydNestedChild extends HTMLElement {}
+  customElements.define('hyd-nested-child', HydNestedChild);
+  Object.setPrototypeOf(nestedChild, HydNestedChild.prototype);
+  assert.equal(await nestedWait, 'nested-ok');
+  disposeNested();
+
+  // Reinstalling clears the retained interaction failure.
+  const disposeReinstalled = installInteractionHydration({
+    root: interactionHost,
+    load: () => Promise.resolve(),
+  });
+  const afterReinstallWait = whenHydrated(outerChild, () => 'cleared-on-reinstall');
+  class HydOuterChild extends HTMLElement {}
+  customElements.define('hyd-outer-child', HydOuterChild);
+  Object.setPrototypeOf(outerChild, HydOuterChild.prototype);
+  assert.equal(await afterReinstallWait, 'cleared-on-reinstall');
+  disposeReinstalled();
+
+  // 18. NoopTemplateHost disconnect cancels queued delivery before microtask runs
+  const noopEl = new MockElement() as unknown as Element;
+  (noopEl as unknown as MockElement).localName = 'hyd-noop-host';
+  class HydNoopHost extends HTMLElement {}
+  customElements.define('hyd-noop-host', HydNoopHost);
+  Object.setPrototypeOf(noopEl, HydNoopHost.prototype);
+  (noopEl as unknown as MockElement).isConnected = false;
+  let noopRan = 0;
+  const noopWait = whenHydrated(noopEl, () => { noopRan++; return 'bad'; });
+  (noopEl as unknown as MockElement).isConnected = true;
+  (mockWindow.__webui as { _hc?: (el: Element, ok: number) => void })._hc?.(noopEl, 1);
+  // Remove and reinsert before delivery microtask: _hc(el, 4) cancels queued delivery.
+  (noopEl as unknown as MockElement).isConnected = false;
+  (mockWindow.__webui as { _hc?: (el: Element, ok: number) => void })._hc?.(noopEl, 4);
+  (noopEl as unknown as MockElement).isConnected = true;
+  assert.equal(await noopWait, undefined);
+  assert.equal(noopRan, 0);
 
   // Ensure live contract.renderWork binding stays active
   assert.ok(contract.renderWork !== undefined);

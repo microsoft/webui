@@ -1530,6 +1530,9 @@ test('destroyRenderWork retires root waits before cancelling active tasks', asyn
   const plainWait = assertAbandoned(whenRendered(host));
   const cbWait = whenRendered(host, undefined, () => 'must-not-run');
 
+  // Close initial enrollment first so the test fails if cancelRenderTask runs before cancelRoot.
+  await Promise.resolve();
+
   // Simulate a lazyerror listener calling $destroy() while `host`'s task is active.
   const prev = enterRenderTask(task);
   try {

@@ -17,6 +17,7 @@ import { TemplateElement } from './template-element.js';
 import {
   inScope,
   installRenderCompletionRuntime,
+  nextScopeNode,
 } from './render-completion.js';
 import {
   wrapRenderCompletionOps,
@@ -75,7 +76,7 @@ interface WaiterToken {
 }
 
 const elementFailures = new WeakMap<Element, { readonly e: unknown }>();
-const hydratedOnce = new WeakSet<Element>();
+const interactionFailures = new WeakMap<Element, { readonly e: unknown }>();
 const waitersByElement = new WeakMap<Element, readonly [Set<HydrationWaiter>, WaiterToken]>();
 const activeWaiterRefs = new Set<WeakRef<Element>>();
 const pendingDefinedTags = new Map<string, Set<WeakRef<Element>>>();
@@ -86,11 +87,6 @@ let activeWaiterCount = 0;
 let lazyListenerInstalled = false;
 let hooksInstalled = false;
 let methodInstalled = false;
-
-function nextScope(node: Node): Node | null {
-  return (node as Element).assignedSlot ?? node.parentNode ??
-    (node.nodeType === 11 ? (node as ShadowRoot).host ?? null : null);
-}
 
 function queryLazyScript(tag: string): LazyScriptFailure | 0 | undefined {
   const state = typeof window < 'u'
@@ -112,6 +108,10 @@ function hydrationInvalidState(element: Element, reason: string): DOMException {
       : `[WebUI] Cannot complete hydration for <${element.localName}>: ${reason}.`,
     'InvalidStateError',
   );
+}
+
+function failUpgrade(el: Element): void {
+  settlePending(el, 2, hydrationInvalidState(el, 'element upgrade did not complete'));
 }
 
 function isTerminalBlockReason(reason: string): boolean {
@@ -153,26 +153,33 @@ function isCustomCandidate(el: Element): boolean {
   return el.localName.includes('-') && (!el.namespaceURI || el.namespaceURI === 'http://www.w3.org/1999/xhtml');
 }
 
-function findLazyScriptFailure(
+function findPendingLoadFailure(
   el: Element,
   terminalOnly: boolean,
   stop?: Element,
+  respectNestedBoundary = false,
 ): { readonly e: unknown } | 0 | -1 | undefined {
+  const activeBounds = respectNestedBoundary && typeof window < 'u'
+    ? (window.__webui as { _ib?: WeakMap<Element, unknown> } | undefined)?._ib
+    : undefined;
   let sawManaged = false;
   let sawUndefined = false;
-  for (let cur: Node | null = el; cur; cur = nextScope(cur)) {
+  for (let cur: Node | null = el; cur; cur = nextScopeNode(cur)) {
     if (cur.nodeType === 1) {
       const target = cur as Element;
+      if (activeBounds && target !== stop && activeBounds.has(target)) return 0;
       const tag = target.localName;
       if (isCustomCandidate(target) && !customElements.get(tag)) {
         sawUndefined = true;
         const status = queryLazyScript(tag);
-        if (Array.isArray(status)) {
-          if (!terminalOnly || status[1]) return { e: status[0] };
-          sawManaged = true;
-        } else if (status === 0) {
+        if (status !== undefined) {
+          if (status && (!terminalOnly || status[1])) return { e: status[0] };
           sawManaged = true;
         }
+      }
+      if (!stop && sawUndefined && !sawManaged) {
+        const iFail = interactionFailures.get(target);
+        if (iFail) return iFail;
       }
     }
     if (cur === stop) break;
@@ -181,11 +188,8 @@ function findLazyScriptFailure(
   return sawUndefined ? -1 : undefined;
 }
 
-function rejectWaitersInScope(
-  emitter: Element,
-  detailError: unknown,
-  skipHealthyManaged: boolean,
-): void {
+function rejectWaitersInScope(emitter: Element, interactionError?: { readonly e: unknown }): void {
+  const isInteraction = !!interactionError;
   for (const ref of activeWaiterRefs) {
     const el = ref.deref();
     if (!el) {
@@ -193,19 +197,15 @@ function rejectWaitersInScope(
       continue;
     }
     if (!inScope(el, emitter) || !waitersByElement.has(el)) continue;
-    const check = findLazyScriptFailure(el, false, emitter);
-    // Reject only when `el` or an ancestor up to `emitter` is an undefined custom element
-    // whose load failed. Already-defined elements and healthy sibling regions are unaffected.
-    if (check === undefined || (skipHealthyManaged && check === 0)) continue;
-    settlePending(el, 2, typeof check === 'object' ? check.e : detailError);
+    const check = findPendingLoadFailure(el, false, emitter, isInteraction);
+    if (typeof check === 'object') settlePending(el, 2, check.e);
+    else if (isInteraction && check === -1) settlePending(el, 2, interactionError.e);
   }
 }
 
 function handleLazyError(event: Event): void {
   const emitter = (event.composedPath?.()[0] ?? event.target) as EventTarget | null;
-  if (emitter instanceof Element) {
-    rejectWaitersInScope(emitter, (event as CustomEvent<{ error: unknown }>).detail?.error, true);
-  }
+  if (emitter instanceof Element) rejectWaitersInScope(emitter);
 }
 
 function onTagDefined(tag: string, defined: boolean): void {
@@ -229,7 +229,18 @@ function onTagDefined(tag: string, defined: boolean): void {
       settlePending(el, 1);
       continue;
     }
-    if (ctor && !(el instanceof ctor)) customElements.upgrade(el);
+    if (ctor && !(el instanceof ctor)) {
+      try {
+        customElements.upgrade(el);
+      } catch (error) {
+        settlePending(el, 2, error);
+        continue;
+      }
+      if (!(el instanceof ctor)) {
+        failUpgrade(el);
+        continue;
+      }
+    }
     const failed = storedOrMissingFailure(el);
     if (failed) settlePending(el, 2, failed.e);
     else if (isAlreadyHydrated(el)) settlePending(el, 1);
@@ -267,35 +278,19 @@ function storedOrMissingFailure(el: HydratableElement): { readonly e: unknown } 
 }
 
 function isAlreadyHydrated(element: HydratableElement): boolean {
-  if (elementFailures.has(element)) return false;
-  if ('$hydrated' in element) {
-    if (
-      element.$hydrated &&
-      element.$ready &&
-      !element.$deferredSSR &&
-      !element.$dm &&
-      element.isConnected
-    ) {
-      return true;
-    }
-    if (
-      element.isConnected &&
-      element.$deferredSSR &&
-      getTemplate(element.localName)?.th === 1 &&
-      !(isStreamingHydrationMode() && element.hasAttribute(STREAMED_HOST_ATTR)) &&
-      !element.$hasDeferredWrites?.()
-    ) {
-      return true;
-    }
-    return false;
-  }
-  if (!isCustomCandidate(element)) return element.isConnected;
-  if (!element.isConnected) return false;
+  if (!element.isConnected || elementFailures.has(element)) return false;
+  const streamed = isStreamingHydrationMode() && element.hasAttribute(STREAMED_HOST_ATTR);
   const tag = element.localName;
-  if (isStreamingHydrationMode() && element.hasAttribute(STREAMED_HOST_ATTR)) return false;
+  if ('$hydrated' in element) {
+    return Boolean(
+      (element.$hydrated && element.$ready && !element.$deferredSSR && !element.$dm) ||
+      (element.$deferredSSR && !streamed && getTemplate(tag)?.th === 1 && !element.$hasDeferredWrites?.()),
+    );
+  }
+  if (!isCustomCandidate(element)) return true;
+  if (streamed) return false;
   const ctor = customElements.get(tag);
-  if (ctor) return element instanceof ctor;
-  return getTemplate(tag)?.th === 1 && !hasPendingTemplateDefinition(tag);
+  return ctor ? element instanceof ctor : getTemplate(tag)?.th === 1 && !hasPendingTemplateDefinition(tag);
 }
 
 function detachWaiter(
@@ -381,7 +376,7 @@ function settlePending(el: Element, mode: 0 | 1 | 2, error?: unknown): void {
 
 function isPostHydration(el: Element): boolean {
   const h = el as HydratableElement;
-  return hydratedOnce.has(el) || (h.$mountPhase === 2 && isAlreadyHydrated(h));
+  return h.$mountPhase === 2 && isAlreadyHydrated(h);
 }
 
 function recordFailure(el: Element, error: unknown): void {
@@ -391,7 +386,6 @@ function recordFailure(el: Element, error: unknown): void {
 
 function resetElement(el: Element): void {
   elementFailures.delete(el);
-  hydratedOnce.delete(el);
   settlePending(el, 0);
 }
 
@@ -433,8 +427,7 @@ function wrapOps(base: RenderCompletionOps): RenderCompletionOps {
         if (!post) recordFailure(el, error);
         throw error;
       }
-      if (!elementFailures.has(el) && isAlreadyHydrated(el as HydratableElement)) {
-        hydratedOnce.add(el);
+      if (waitersByElement.has(el) && isAlreadyHydrated(el as HydratableElement)) {
         settlePending(el, 1);
       }
     },
@@ -455,16 +448,14 @@ function wrapOps(base: RenderCompletionOps): RenderCompletionOps {
 }
 
 function onStreamingHook(el: Element, ok: number, error?: unknown): void {
-  if (ok === 2) {
-    rejectWaitersInScope(el, error, false);
-    return;
-  }
-  if (!ok) {
-    recordFailure(el, hydrationInvalidState(el, 'streaming boundary was abandoned'));
-  } else if (!elementFailures.has(el) && isAlreadyHydrated(el as HydratableElement)) {
-    hydratedOnce.add(el);
-    settlePending(el, 1);
-  }
+  if (ok === 3) interactionFailures.delete(el);
+  else if (ok === 4) { if (!el.isConnected) resetElement(el); }
+  else if (ok === 2) {
+    const fail = { e: error };
+    interactionFailures.set(el, fail);
+    rejectWaitersInScope(el, fail);
+  } else if (!ok) recordFailure(el, hydrationInvalidState(el, 'streaming boundary was abandoned'));
+  else if (waitersByElement.has(el) && isAlreadyHydrated(el as HydratableElement)) settlePending(el, 1);
 }
 
 function ensureHooks(): void {
@@ -527,10 +518,10 @@ export function whenHydrated<T>(
 
   const ready = isAlreadyHydrated(el);
   if (!ready) {
-    // Query retained terminal lazy-script failures on `el` or any undefined ancestor.
-    const retainedLazy = findLazyScriptFailure(el, true);
-    if (retainedLazy && typeof retainedLazy === 'object') {
-      return Promise.reject(retainedLazy.e);
+    // Query retained terminal lazy-script or interaction-boundary failures on `el` or ancestors.
+    const retained = findPendingLoadFailure(el, true, undefined, true);
+    if (retained && typeof retained === 'object') {
+      return Promise.reject(retained.e);
     }
   }
 
@@ -554,10 +545,14 @@ export function whenHydrated<T>(
     watchTagDefinition(tag, token);
   } else if (definedCtor && !(el instanceof definedCtor) && el.isConnected) {
     // Registered constructor whose upgrade for this sibling is still in flight
-    // during customElements.define(): check once the define() turn finishes.
+    // during customElements.define(): after upgrade reactions drain, settle native
+    // elements or reject if upgrade failed (e.g. throwing ctor or inert document).
     queueMicrotask(() => {
       const target = elRef.deref() as HydratableElement | undefined;
-      if (target && target instanceof definedCtor && isAlreadyHydrated(target)) {
+      if (!target) return;
+      if (!(target instanceof definedCtor)) {
+        failUpgrade(target);
+      } else if (isAlreadyHydrated(target)) {
         settlePending(target, 1);
       }
     });
