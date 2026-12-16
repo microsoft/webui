@@ -858,17 +858,13 @@ fn build_protocol_inner_with_sources(
 
     let (html_content, retained_sources) = if let Some(snapshot) = retained_input {
         for component in &snapshot.components {
-            let is_client_owned = component.is_client_owned
-                || extra_client_owned
-                    .iter()
-                    .any(|tag| tag == &component.tag_name);
             parser
                 .component_registry_mut()
                 .register_component(webui_parser::ComponentRegistration {
                     tag_name: &component.tag_name,
                     html_content: &component.html_content,
                     css_content: component.css_content.as_deref(),
-                    is_client_owned,
+                    is_client_owned: component.is_client_owned,
                     script_path: component.script_path.as_deref(),
                 })
                 .map_err(|source| WebUIError::ComponentRegistration {

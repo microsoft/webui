@@ -361,7 +361,7 @@ describe('WebUIElement — event listener modifiers and Light DOM root events', 
     assert.equal(added[1].type, 'focus');
     assert.equal(added[1].options, true);
     assert.equal(added[2].type, 'wheel');
-    assert.deepEqual(added[2].options, { passive: true });
+    assert.deepEqual(added[2].options, { capture: false, passive: true });
     assert.equal(added[3].type, 'scroll');
     assert.deepEqual(added[3].options, { capture: true, passive: true });
     assert.equal(added[4].type, 'click');

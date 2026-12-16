@@ -32,16 +32,17 @@ pub(crate) fn scan_local_defined_tags(
     let anchored_app = anchor_and_normalize(app_dir);
     let mut roots = vec![anchored_app.clone()];
     for source in component_sources {
+        if !webui_discovery::is_local_source(source) {
+            // Non-path component sources (e.g. npm/scoped packages such as
+            // `@scope/ui-kit`) cannot be scanned locally; fail closed unless a
+            // projection manifest pins class ownership.
+            return None;
+        }
         let candidate = Path::new(source);
         let resolved = if candidate.is_absolute() {
             normalize_lexical(candidate)
-        } else if source.starts_with('.') || source.contains('/') || source.contains('\\') {
-            normalize_lexical(&anchored_app.join(candidate))
         } else {
-            // Non-path component sources (e.g. npm/scoped packages) cannot be
-            // scanned locally; fail closed unless a projection manifest pins
-            // class ownership.
-            return None;
+            normalize_lexical(&anchored_app.join(candidate))
         };
         if !resolved.is_dir() {
             return None;
@@ -194,11 +195,11 @@ impl LocalTagScan {
                 cursor = after_name;
                 continue;
             }
-            let Some(tag_end_rel) = text[after_name..].find('>') else {
+            let Some(tag_end) = webui_protocol::html_scan::find_tag_close(bytes, after_name) else {
                 break;
             };
-            let open_attrs = &text[after_name..after_name + tag_end_rel];
-            let body_start = after_name + tag_end_rel + 1;
+            let open_attrs = &text[after_name..tag_end];
+            let body_start = tag_end + 1;
             let Some(close_rel) = find_ascii_icase(&text[body_start..], b"</script") else {
                 break;
             };
@@ -434,6 +435,9 @@ mod tests {
     #[test]
     fn non_path_component_source_fails_closed() {
         let dir = TempDir::new().unwrap();
+        // Even if a matching directory `@scope/ui-kit` exists under `app_dir`,
+        // `is_local_source` classifies it as an npm package and fails closed.
+        fs::create_dir_all(dir.path().join("@scope/ui-kit")).unwrap();
         assert!(scan_local_defined_tags(dir.path(), &[]).is_some());
         assert!(scan_local_defined_tags(dir.path(), &["@scope/ui-kit".to_string()]).is_none());
     }
@@ -484,7 +488,7 @@ mod tests {
             concat!(
                 "<script type=\"application/json\">{\"define\":\"not-js\"}</script>",
                 "<script data-type=\"application/json\">customElements.define('inline-chip', Chip);</script>",
-                "<script src=\"../html-src.js\"></script>",
+                "<script data-note=\">\" src=\"../html-src.js\"></script>",
                 "<script type=\"module\">import '../inline-dep.js';</script>",
             ),
         )

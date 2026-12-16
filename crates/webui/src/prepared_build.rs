@@ -472,9 +472,6 @@ fn apply_projection(
     projection::validate_coverage(&merged.components, &scripted_tags)?;
     let mut attr_properties = BTreeMap::new();
     for artifact in &raw.component_templates {
-        if !artifact.is_scripted {
-            continue;
-        }
         let Some(entry) = merged.components.get(&artifact.tag_name) else {
             continue;
         };

@@ -61,8 +61,6 @@ interface BoundTemplateEvent extends TemplateEventListener {
   readonly s: ScopeFrame | undefined;
 }
 
-const EVENT_OPTS = [, true, { passive: true }, { capture: true, passive: true }] as const;
-
 function resolveEventArg(owner: TemplateElement, arg: CompiledEventArg, event: Event, scope?: ScopeFrame): unknown {
   const k = arg[0];
   return k === 'e' ? event : k === 'p' ? owner.$resolveValue(arg[1], scope) : k === 'b' ? !!arg[1] : k === 'z' ? null : arg[1];
@@ -122,7 +120,7 @@ export class WebUIElement extends TemplateElement {
 
   constructor() {
     super();
-    for (const name of this.$observableNames()) {
+    for (const name of getObservableNames(this.constructor as Function)) {
       if (!Object.hasOwn(this, name)) continue;
       (this.$pu ??= new Map()).set(
         name, (this as Record<string, unknown>)[name],
@@ -415,11 +413,12 @@ function addEvent(
 ): BoundTemplateEvent | undefined {
   const m = (host as unknown as Record<string, unknown>)[handlerName];
   if (typeof m !== 'function') return;
+  const c = !!(flags! & 1);
   const listener: BoundTemplateEvent = {
-    o: host, t, e, c: !!(flags! & 1), m: m as EventHandler, a, s,
+    o: host, t, e, c, m: m as EventHandler, a, s,
     handleEvent: handleTemplateEvent,
   };
-  t.addEventListener(e, listener, EVENT_OPTS[flags!]);
+  t.addEventListener(e, listener, flags! & 2 ? { capture: c, passive: true } : c || undefined);
   return listener;
 }
 

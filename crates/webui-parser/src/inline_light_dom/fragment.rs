@@ -257,6 +257,7 @@ struct ExpandFrame<'a> {
     style_sites: Vec<(usize, String)>,
     pending_call: Option<PendingCallSite<'a>>,
     is_root: bool,
+    last_was_fragment: bool,
 }
 
 struct ExpandCallerCtx<'a> {
@@ -300,6 +301,7 @@ impl<'a> ExpandCallerCtx<'a> {
             style_sites: Vec::new(),
             pending_call: None,
             is_root: true,
+            last_was_fragment: false,
         });
 
         while let Some(frame) = frames.last_mut() {
@@ -341,6 +343,7 @@ impl<'a> ExpandCallerCtx<'a> {
                     frame.out.push_str("</");
                     frame.out.push_str(&frame.source[name_range]);
                     frame.out.push('>');
+                    frame.last_was_fragment = false;
                 }
                 FrameOp::Range(range) => {
                     if let Some(bucket_html) = self.step_frame_range(range, frame)? {
@@ -371,6 +374,7 @@ impl<'a> ExpandCallerCtx<'a> {
             style_sites: Vec::new(),
             pending_call: None,
             is_root: false,
+            last_was_fragment: false,
         });
         Ok(())
     }
@@ -517,9 +521,30 @@ impl<'a> ExpandCallerCtx<'a> {
             };
 
             match action {
-                StepAction::Text(r) | StepAction::Verbatim(r) => {
+                StepAction::Text(r) => {
+                    let end = r.end;
+                    if frame.last_was_fragment
+                        && frame.out.ends_with('{')
+                        && frame.source[r.clone()].starts_with('{')
+                    {
+                        let old_len = frame.out.len();
+                        self.push_frame_bytes(&mut frame.out, "&#123;")?;
+                        // Replace the single trailing `{` with `&#123;` (+5 bytes net).
+                        frame.out.drain(old_len - 1..old_len);
+                        for (pos, _) in &mut frame.style_sites {
+                            if *pos == old_len {
+                                *pos += 5;
+                            }
+                        }
+                    }
+                    self.push_frame_bytes(&mut frame.out, &frame.source[r])?;
+                    frame.last_was_fragment = false;
+                    cursor = end;
+                }
+                StepAction::Verbatim(r) => {
                     let end = r.end;
                     self.push_frame_bytes(&mut frame.out, &frame.source[r])?;
+                    frame.last_was_fragment = false;
                     cursor = end;
                 }
                 StepAction::CallSite {
@@ -558,6 +583,7 @@ impl<'a> ExpandCallerCtx<'a> {
                         frame.ops.push(FrameOp::Range(tail));
                     }
                     self.push_frame_bytes(&mut frame.out, &frame.source[opening])?;
+                    frame.last_was_fragment = false;
                     if !self_closing && !is_void {
                         if close_end > content_end {
                             frame.ops.push(FrameOp::Close(name_range));
@@ -674,10 +700,6 @@ impl<'a> ExpandCallerCtx<'a> {
             expanded_slots,
             ..
         } = pending;
-        let site_offset = frame.out.len();
-        if frag.has_css {
-            frame.style_sites.push((site_offset, callee_tag.clone()));
-        }
         for t in &frag.style_tags {
             if self.seen_tags.insert(t.clone()) {
                 self.inlined_tags.push(t.clone());
@@ -718,11 +740,23 @@ impl<'a> ExpandCallerCtx<'a> {
             max_output_bytes,
         })?;
 
+        // Prevent a literal `{` before this call site from merging with a
+        // leading `{` or `{{...}}` emitted by the fragment into `{{` / `{{{`.
+        let brace_escape_extra = if frame.out.ends_with('{') && rewritten.html.starts_with('{') {
+            5
+        } else {
+            0
+        };
+
         // Charge only the bytes added by this call site so nested slotted
         // content is not charged once per nesting level.
         let added_bytes = rewritten.html.len().saturating_sub(slotted_bytes);
         self.total_emitted_bytes = self.total_emitted_bytes.saturating_add(added_bytes);
-        if frame.out.len().saturating_add(rewritten.html.len())
+        if frame
+            .out
+            .len()
+            .saturating_add(brace_escape_extra)
+            .saturating_add(rewritten.html.len())
             > MAX_CALLER_FRAGMENT_EXPANSION_BYTES
         {
             return Err(invalid_fragment_usage_error(
@@ -737,10 +771,25 @@ impl<'a> ExpandCallerCtx<'a> {
             ));
         }
 
+        if brace_escape_extra > 0 {
+            let old_len = frame.out.len();
+            frame.out.pop();
+            frame.out.push_str("&#123;");
+            for (pos, _) in &mut frame.style_sites {
+                if *pos == old_len {
+                    *pos += 5;
+                }
+            }
+        }
+        let site_offset = frame.out.len();
+        if frag.has_css {
+            frame.style_sites.push((site_offset, callee_tag));
+        }
         for (rel, st_tag) in rewritten.style_sites {
             frame.style_sites.push((site_offset + rel, st_tag));
         }
         frame.out.push_str(&rewritten.html);
+        frame.last_was_fragment = true;
         Ok(())
     }
 

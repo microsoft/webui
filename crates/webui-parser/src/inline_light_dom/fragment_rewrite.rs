@@ -997,6 +997,19 @@ impl<'a> FragCtx<'a> {
     }
 
     fn rewrite_text(&mut self, text: &str) -> Result<()> {
+        // Prevent a literal `{` from a preceding slot or expansion from merging
+        // with a leading `{` or `{{...}}` in the following fragment text.
+        if self.output.ends_with('{') && text.starts_with('{') {
+            self.check_budget(0, 5)?;
+            let old_len = self.output.len();
+            self.output.pop();
+            self.output.push_str("&#123;");
+            for (pos, _) in &mut self.style_sites {
+                if *pos == old_len {
+                    *pos += 5;
+                }
+            }
+        }
         if !HtmlParser::contains_handlebars(text) {
             self.check_budget(0, text.len())?;
             self.output.push_str(text);

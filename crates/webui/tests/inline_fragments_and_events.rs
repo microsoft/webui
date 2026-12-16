@@ -1973,4 +1973,107 @@ fn round4_regressions_mixed_braces_inline_style_missing_preds_events_and_split_d
         build(light_options(opaque_binding_app.path())),
         webui_parser::codes::INVALID_INLINE_FRAGMENT,
     );
+
+    // 17. `{<text-frag value="{{content}}"></text-frag>}` must NOT merge into raw HTML `{{{content}}}`!
+    let splice_brace_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><body><spb-host></spb-host></body></html>",
+        ),
+        (
+            "spb-host.html",
+            r#"<p>{<txt-frag value="{{content}}"></txt-frag>}</p>"#,
+        ),
+        ("txt-frag.html", "<template w-inline>{{value}}</template>"),
+    ]);
+    let spb_built = build(light_options(splice_brace_app.path())).unwrap();
+    let spb_html = render_rust_ssr(&spb_built.protocol_bytes, &json!({ "content": "<b>x</b>" }));
+    let spb_body = strip_webui_data(&spb_html);
+    assert!(
+        !spb_body.contains("<b>x</b>") && spb_body.contains("&#123;&lt;b&gt;x&lt;&#x2F;b&gt;}"),
+        "caller brace + fragment binding must not merge into raw HTML: {spb_body}"
+    );
+
+    // 18. Non-colliding manifest-owned component emits identical metadata with and without an unrelated leaf collision!
+    let par_root = TempDir::new().unwrap();
+    let par_dir = par_root.path().join("web");
+    fs::create_dir_all(par_dir.join("par-host")).unwrap();
+    fs::create_dir_all(par_dir.join("known-comp")).unwrap();
+    fs::create_dir_all(par_dir.join("other-leaf")).unwrap();
+    fs::write(
+        par_dir.join("index.html"),
+        "<!doctype html><html><body><par-host></par-host></body></html>",
+    )
+    .unwrap();
+    fs::write(
+        par_dir.join("par-host/par-host.html"),
+        r#"<known-comp label="{{a}}"></known-comp><other-leaf label="{{b}}"></other-leaf>"#,
+    )
+    .unwrap();
+    fs::write(
+        par_dir.join("known-comp/known-comp.html"),
+        "<em>{{label}}</em>",
+    )
+    .unwrap();
+    fs::write(
+        par_dir.join("other-leaf/other-leaf.html"),
+        "<b>{{label}}</b>",
+    )
+    .unwrap();
+    fs::write(par_dir.join("reg.ts"), "KnownComp.define('known-comp');\n").unwrap();
+    fs::write(par_root.path().join("ext.ts"), lc_ext_ts).unwrap();
+    fs::write(par_root.path().join("out.js"), lc_out_js).unwrap();
+    let mut no_col_manifest = empty_manifest.clone();
+    no_col_manifest
+        .inputs
+        .insert("ext.ts".to_string(), sha(lc_ext_ts));
+    no_col_manifest
+        .outputs
+        .insert("out.js".to_string(), sha(lc_out_js));
+    no_col_manifest.components.insert(
+        "known-comp".to_string(),
+        webui_protocol::projection_manifest::ProjectionComponent {
+            module: "ext.ts".to_string(),
+            outputs: vec!["out.js".to_string()],
+            hydration_keys: vec!["label".to_string()],
+            navigation_keys: vec!["label".to_string()],
+            attr_properties: std::collections::BTreeMap::new(),
+        },
+    );
+    no_col_manifest.build_id = no_col_manifest.compute_build_id();
+    let no_col_built = prepare_build(light_options(&par_dir))
+        .unwrap()
+        .finish(vec![webui::ProjectionManifestSource::Inline {
+            manifest_path: par_root.path().join("p1.json"),
+            json: serde_json::to_string(&no_col_manifest).unwrap(),
+        }])
+        .unwrap();
+
+    let mut with_col_manifest = no_col_manifest;
+    with_col_manifest.components.insert(
+        "other-leaf".to_string(),
+        webui_protocol::projection_manifest::ProjectionComponent {
+            module: "ext.ts".to_string(),
+            outputs: vec!["out.js".to_string()],
+            hydration_keys: vec!["label".to_string()],
+            navigation_keys: vec!["label".to_string()],
+            attr_properties: std::collections::BTreeMap::new(),
+        },
+    );
+    with_col_manifest.build_id = with_col_manifest.compute_build_id();
+    let with_col_built = prepare_build(light_options(&par_dir))
+        .unwrap()
+        .finish(vec![webui::ProjectionManifestSource::Inline {
+            manifest_path: par_root.path().join("p2.json"),
+            json: serde_json::to_string(&with_col_manifest).unwrap(),
+        }])
+        .unwrap();
+    assert_eq!(
+        no_col_built.protocol.components["known-comp"].template_json,
+        with_col_built.protocol.components["known-comp"].template_json
+    );
+    assert_eq!(
+        no_col_built.protocol.components["known-comp"].hydration_keys,
+        with_col_built.protocol.components["known-comp"].hydration_keys
+    );
 }
