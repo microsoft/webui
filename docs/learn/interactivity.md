@@ -39,7 +39,9 @@ startRuntime({ styles: linkStyles });
 `$whenRendered()` runtime) so every bundler tree-shakes unused subsystems with
 zero defines. Styleless apps and Light DOM SSR-only Link/Style pages can call
 bare `startRuntime()` directly. Pass `{ styles }` (`lightLinkStyles`,
-`linkStyles`, `inlineStyles`, or `moduleStyles`) for Shadow DOM or
+`linkStyles`, `inlineStyles`, or `moduleStyles`, or an array such as
+`[linkStyles, inlineStyles]` when per-component `.link.css` / `.style.css` /
+`.module.css` overrides mix strategies in one build) for Shadow DOM or
 client-created styled components; pass `{ staticHosts }` for scriptless dormant
 custom elements; pass `{ renderCompletion }` if your components call
 `$whenRendered()` directly. Initial hydration, route partials, lazy packs, and

@@ -1156,6 +1156,119 @@ describe('component style resources', () => {
       'completed closures must not reinstall a resource removed afterward',
     );
   });
+
+  test('keeps a Module resource in DOM order when a Link/Style resource follows it in the closure', async () => {
+    const document = fakeDocument('nonce-1');
+    const root = fakeShadow(document);
+    const parent = root as unknown as FakeParent;
+    let moduleLoads = 0;
+    setCssModuleLoaderForTests(() => {
+      moduleLoads++;
+      return Promise.resolve({ default: {} as CSSStyleSheet });
+    });
+    registerComponentStyles({
+      version: 1,
+      strategy: 'link',
+      resources: {
+        'mod-base': { kind: 'module', specifier: 'mod-base', css: '.base { color: red; }' },
+        'link-over': { kind: 'link', href: '/over.css' },
+      },
+      closures: { mixed: ['mod-base', 'link-over'] },
+    }, document);
+
+    try {
+      await installComponentStyles('mixed', root);
+      assert.equal(moduleLoads, 0, 'module before link must stay in DOM order instead of adopting after link');
+      assert.deepEqual(root.adoptedStyleSheets, []);
+      assert.deepEqual(
+        parent.children.map(child => [
+          child.localName,
+          child.getAttribute('data-webui-resource'),
+          child.getAttribute('data-webui-strategy'),
+        ]),
+        [
+          ['style', 'mod-base', 'module'],
+          ['link', 'link-over', 'link'],
+        ],
+      );
+      assert.equal(parent.children[0].nonce, 'nonce-1');
+      assert.equal(parent.children[0].textContent, '.base { color: red; }');
+    } finally {
+      setCssModuleLoaderForTests();
+    }
+  });
+
+  test('preserves SSR Module fallback marker in DOM order when followed by Link/Style', async () => {
+    const document = fakeDocument();
+    const root = fakeShadow(document);
+    const parent = root as unknown as FakeParent;
+    const modMarker = new FakeElement('style');
+    modMarker.setAttribute('data-webui-resource', 'mod-base');
+    modMarker.setAttribute('data-webui-strategy', 'module');
+    const linkMarker = new FakeElement('link');
+    linkMarker.setAttribute('data-webui-resource', 'link-over');
+    linkMarker.setAttribute('data-webui-strategy', 'link');
+    parent.appendChild(modMarker);
+    parent.appendChild(linkMarker);
+    registerComponentStyles({
+      version: 1,
+      strategy: 'link',
+      resources: {
+        'mod-base': { kind: 'module', specifier: 'mod-base', css: '.base{}' },
+        'link-over': { kind: 'link', href: '/over.css' },
+      },
+      closures: { mixed: ['mod-base', 'link-over'] },
+    }, document);
+
+    await installComponentStyles('mixed', root);
+
+    assert.equal(modMarker.removed, false, 'ordered SSR module marker must stay in DOM before link');
+    assert.deepEqual(root.adoptedStyleSheets, []);
+    assert.deepEqual(parent.children, [modMarker, linkMarker]);
+  });
+
+  test('demotes a previously adopted Module sheet to DOM order when a later closure places it before Link', async () => {
+    const document = fakeDocument();
+    const root = fakeShadow(document);
+    const parent = root as unknown as FakeParent;
+    const baseSheet = {} as CSSStyleSheet;
+    const trailingSheet = {} as CSSStyleSheet;
+    setCssModuleLoaderForTests((specifier) => Promise.resolve({
+      default: specifier === 'mod-base' ? baseSheet : trailingSheet,
+    }));
+    registerComponentStyles({
+      version: 1,
+      strategy: 'link',
+      resources: {
+        'mod-base': { kind: 'module', specifier: 'mod-base', css: '.base{}' },
+        'link-mid': { kind: 'link', href: '/mid.css' },
+        'mod-tail': { kind: 'module', specifier: 'mod-tail', css: '.tail{}' },
+      },
+      closures: {
+        first: ['mod-base'],
+        second: ['mod-base', 'link-mid', 'mod-tail'],
+      },
+    }, document);
+
+    try {
+      await installComponentStyles('first', root);
+      assert.deepEqual(root.adoptedStyleSheets, [baseSheet]);
+
+      await installComponentStyles('second', root);
+      assert.deepEqual(
+        parent.children.map(child => child.getAttribute('data-webui-resource')),
+        ['mod-base', 'link-mid'],
+        'mod-base must be demoted into DOM ahead of link-mid',
+      );
+      assert.deepEqual(
+        root.adoptedStyleSheets,
+        [trailingSheet],
+        'only modules after the last non-module resource remain adopted',
+      );
+    } finally {
+      setCssModuleLoaderForTests();
+    }
+  });
 });
 
 describe('shared component link sheets', () => {

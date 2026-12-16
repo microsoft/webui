@@ -12,8 +12,8 @@ use crate::npm::{
     validate_package_asset_path, ComponentDeclaration, PackageContext,
 };
 use crate::{
-    css_strategy_from_path, sibling_script, sibling_styles, ComponentFile, ComponentFileSource,
-    CssStrategy, DiscoveredComponent, PreparedPackage,
+    conflicting_stylesheets, css_strategy_from_path, sibling_script, sibling_styles, ComponentFile,
+    ComponentFileSource, CssStrategy, DiscoveredComponent, PreparedPackage,
 };
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
@@ -104,16 +104,26 @@ impl DiscoveryPlugin for FastDiscoveryPlugin {
             } else {
                 module.exported_styles.as_ref()
             };
-            let css = match (&assets.styles, module_styles) {
-                (Some(path), _) => Some(ComponentFile::new(Arc::clone(&package_root), path)?),
-                (None, Some(path)) => Some(ComponentFile::new(Arc::clone(&module_root), path)?),
-                (None, None) => resolve_package_styles(template_root, &template_path)?
-                    .map(|path| ComponentFile::new(Arc::clone(template_root), &path))
-                    .transpose()?,
+            let (css, css_strategy) = match (&assets.styles, module_styles) {
+                (Some(path), _) => (
+                    Some(ComponentFile::new(Arc::clone(&package_root), path)?),
+                    css_strategy_from_path(path),
+                ),
+                (None, Some(path)) => (
+                    Some(ComponentFile::new(Arc::clone(&module_root), path)?),
+                    css_strategy_from_path(path),
+                ),
+                (None, None) => match resolve_package_styles(template_root, &template_path)? {
+                    Some(path) => {
+                        let strategy = css_strategy_from_path(&path);
+                        (
+                            Some(ComponentFile::new(Arc::clone(template_root), &path)?),
+                            strategy,
+                        )
+                    }
+                    None => (None, None),
+                },
             };
-            let css_strategy = css
-                .as_ref()
-                .and_then(|file| css_strategy_from_path(&file.path));
             components.push(ComponentFileSource {
                 tag_name: declaration.tag_name,
                 html: ComponentFile::new(Arc::clone(template_root), &template_path)?,
@@ -413,46 +423,65 @@ fn resolve_local_styles(template_path: &Path) -> Result<Option<(PathBuf, Option<
     if let Some(resolved) = sibling_styles(template_path, None)? {
         return Ok(Some(resolved));
     }
-    Ok(resolve_fast_styles(template_path).map(|path| {
+    Ok(resolve_fast_styles(template_path)?.map(|path| {
         let strategy = css_strategy_from_path(&path);
         (path, strategy)
     }))
 }
 
-fn resolve_fast_styles(template_path: &Path) -> Option<PathBuf> {
-    fast_style_candidates(template_path)
-        .into_iter()
-        .find(|candidate| candidate.is_file())
+fn resolve_fast_styles(template_path: &Path) -> Result<Option<PathBuf>> {
+    let prefix = fast_style_prefix(template_path).unwrap_or_default();
+    select_fast_style(prefix, fast_style_candidates(template_path), None)
 }
 
 fn resolve_package_styles(root: &Path, template: &Path) -> Result<Option<PathBuf>> {
-    for path in fast_style_candidates(template) {
-        validate_package_asset_path(root, &path, "FAST component styles")?;
-        if path.is_file() {
-            return Ok(Some(path));
+    let prefix = fast_style_prefix(template).unwrap_or_default();
+    select_fast_style(prefix, fast_style_candidates(template), Some(root))
+}
+
+fn select_fast_style(
+    prefix: &str,
+    candidates: Vec<PathBuf>,
+    package_root: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    let mut selected: Option<PathBuf> = None;
+    for path in candidates {
+        if let Some(root) = package_root {
+            validate_package_asset_path(root, &path, "FAST component styles")?;
         }
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(first) = &selected {
+            // Preserve legacy FAST `.styles.css` precedence over `.css`, but fail
+            // whenever an explicit strategy override collides with another stylesheet.
+            if css_strategy_from_path(first).is_some() || css_strategy_from_path(&path).is_some() {
+                return Err(conflicting_stylesheets(prefix, first, &path));
+            }
+            continue;
+        }
+        selected = Some(path);
     }
-    Ok(None)
+    Ok(selected)
+}
+
+fn fast_style_prefix(template_path: &Path) -> Option<&str> {
+    template_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".template-webui.html"))
 }
 
 fn fast_style_candidates(template_path: &Path) -> Vec<PathBuf> {
-    let Some(file_name) = template_path.file_name().and_then(|name| name.to_str()) else {
-        return Vec::new();
-    };
-    let Some(prefix) = file_name.strip_suffix(".template-webui.html") else {
+    let Some(prefix) = fast_style_prefix(template_path) else {
         return Vec::new();
     };
     let Some(parent) = template_path.parent() else {
         return Vec::new();
     };
-    let mut candidates = Vec::with_capacity(5);
-    for suffix in [
-        ".styles.css",
-        ".css",
-        ".link.css",
-        ".style.css",
-        ".module.css",
-    ] {
+    let mut candidates = Vec::with_capacity(1 + webui_protocol::COMPONENT_STYLE_SUFFIXES.len());
+    candidates.push(parent.join(format!("{prefix}.styles.css")));
+    for (suffix, _) in webui_protocol::COMPONENT_STYLE_SUFFIXES {
         candidates.push(parent.join(format!("{prefix}{suffix}")));
     }
     candidates

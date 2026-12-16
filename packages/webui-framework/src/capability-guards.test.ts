@@ -332,3 +332,71 @@ test('applyBoundaryBootstrap fails immediately on pending inline style without s
     env.restore();
   }
 });
+
+test('applyBoundaryBootstrap fails on pending .style.css override under strategy: link without streamingStyles', async () => {
+  const env = installBrowserMocks();
+  try {
+    const mod = await loadIsolated(`export { applyBoundaryBootstrap } from './streaming-bootstrap.js';`);
+    assert.throws(
+      () => (mod.applyBoundaryBootstrap as (b: unknown) => void)({
+        declarationId: 0,
+        componentStyles: {
+          version: 1,
+          strategy: 'link',
+          resources: {
+            'link-card': { kind: 'link', href: '/link-card.css' },
+            'inline-override': { kind: 'style', css: null },
+          },
+          closures: { 'link-card': ['link-card', 'inline-override'] },
+        },
+      }),
+      /streamingStyles.*@microsoft\/webui-framework\/streaming\/styles\.js/,
+    );
+  } finally {
+    env.restore();
+  }
+});
+
+test('startRuntime validates every resource kind in a mixed-strategy closure and accepts an array of installers', async () => {
+  const mixedBootstrap = {
+    state: {},
+    templates: { 'mixed-shell': { v: 8, h: '<p></p>', sd: 1 } },
+    componentStyles: {
+      version: 1,
+      strategy: 'link',
+      resources: {
+        'mixed-shell': { kind: 'link', href: '/mixed-shell.css' },
+        'inline-leaf': { kind: 'style', css: 'inline-leaf { color: teal; }' },
+      },
+      closures: { 'mixed-shell': ['mixed-shell', 'inline-leaf'] },
+    },
+  };
+
+  const missingEnv = installBrowserMocks(mixedBootstrap);
+  try {
+    const mod = await loadIsolated(`
+      export { startRuntime } from './runtime.js';
+      export { linkStyles } from './styles/link.js';
+    `);
+    assert.throws(
+      () => (mod.startRuntime as (o: unknown) => void)({ styles: mod.linkStyles }),
+      /inlineStyles.*@microsoft\/webui-framework\/styles\/style\.js/,
+    );
+  } finally {
+    missingEnv.restore();
+  }
+
+  const composedEnv = installBrowserMocks(mixedBootstrap);
+  try {
+    const mod = await loadIsolated(`
+      export { startRuntime } from './runtime.js';
+      export { linkStyles } from './styles/link.js';
+      export { inlineStyles } from './styles/style.js';
+    `);
+    assert.doesNotThrow(() =>
+      (mod.startRuntime as (o: unknown) => void)({ styles: [mod.linkStyles, mod.inlineStyles] }),
+    );
+  } finally {
+    composedEnv.restore();
+  }
+});

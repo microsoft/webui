@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,8 +10,8 @@ use walkdir::{DirEntry, WalkDir};
 
 use crate::npm::{read_required_file, validate_package_asset_path};
 use crate::{
-    conflicting_stylesheets, parse_style_filename, sibling_script, ComponentFile,
-    ComponentFileSource, CssStrategy, DiscoveredComponent,
+    ambiguous_stylesheet, conflicting_stylesheets, parse_style_filename, sibling_script,
+    ComponentFile, ComponentFileSource, CssStrategy, DiscoveredComponent,
 };
 
 mod package;
@@ -81,19 +81,24 @@ fn validate_catalog_link(path: &Path, root: &Path, include: &impl Fn(&Path) -> b
     Ok(())
 }
 
-/// Map a component asset path (including `<tag>.<strategy>.css`) to its sibling `<tag>.html`.
+/// Map a component asset path (including `<tag>.<strategy>.css`) to its sibling `<tag>.html`,
+/// preferring an exact `<raw-stem>.html` match over stripping a delivery suffix.
 fn catalog_template_for_asset(path: &Path) -> PathBuf {
-    if let Some(name) = path.file_name().and_then(|value| value.to_str()) {
-        for suffix in [".link.css", ".style.css", ".module.css"] {
-            if let Some(stem) = name.strip_suffix(suffix) {
-                let mut html_name = String::with_capacity(stem.len() + ".html".len());
-                html_name.push_str(stem);
-                html_name.push_str(".html");
-                return path.with_file_name(html_name);
-            }
-        }
+    let exact = path.with_extension("html");
+    if exact.is_file() {
+        return exact;
     }
-    path.with_extension("html")
+    if let Some((stem, Some(_))) = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .and_then(parse_style_filename)
+    {
+        let mut html_name = String::with_capacity(stem.len() + ".html".len());
+        html_name.push_str(stem);
+        html_name.push_str(".html");
+        return path.with_file_name(html_name);
+    }
+    exact
 }
 
 type CatalogStyleEntry = std::result::Result<(PathBuf, Option<CssStrategy>), (PathBuf, PathBuf)>;
@@ -109,7 +114,8 @@ fn scan_catalog(
     package_root: Option<&Path>,
 ) -> Result<ScannedCatalog> {
     let mut templates = Vec::new();
-    let mut styles: HashMap<(PathBuf, String), CatalogStyleEntry> = HashMap::new();
+    let mut template_stems: HashSet<(PathBuf, String)> = HashSet::new();
+    let mut css_files = Vec::new();
     for entry in WalkDir::new(root)
         .sort_by_file_name()
         .into_iter()
@@ -136,32 +142,66 @@ fn scan_catalog(
             continue;
         };
         if ext == "html" {
-            if template_tag(path).is_some() && include(path) {
+            if let Some(tag) = template_tag(path).filter(|_| include(path)) {
+                let parent = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+                template_stems.insert((parent, tag.to_string()));
                 templates.push(entry.into_path());
             }
         } else if ext == "css" {
-            if let Some((stem, strategy)) = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(parse_style_filename)
-            {
-                let parent = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-                let key = (parent, stem.to_string());
-                match styles.entry(key) {
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert(Ok((entry.into_path(), strategy)));
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut slot) => {
-                        if let Ok((first, _)) = slot.get() {
-                            let first = first.clone();
-                            let _ = slot.insert(Err((first, entry.into_path())));
-                        }
-                    }
+            css_files.push(entry.into_path());
+        }
+    }
+    let styles = resolve_catalog_styles(&template_stems, css_files)?;
+    Ok(ScannedCatalog { templates, styles })
+}
+
+fn resolve_catalog_styles(
+    template_stems: &HashSet<(PathBuf, String)>,
+    css_files: Vec<PathBuf>,
+) -> Result<HashMap<(PathBuf, String), CatalogStyleEntry>> {
+    let mut styles: HashMap<(PathBuf, String), CatalogStyleEntry> = HashMap::new();
+    for css_path in css_files {
+        let Some(name) = css_path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let Some(raw_stem) = name.strip_suffix(".css").filter(|stem| !stem.is_empty()) else {
+            continue;
+        };
+        let parent = css_path
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .to_path_buf();
+        let exact_key = (parent.clone(), raw_stem.to_string());
+        let exact_matches = template_stems.contains(&exact_key);
+        let override_match = parse_style_filename(name)
+            .and_then(|(stem, strategy)| strategy.map(|s| (stem, s)))
+            .and_then(|(stem, strategy)| {
+                let key = (parent.clone(), stem.to_string());
+                template_stems
+                    .contains(&key)
+                    .then_some((key, stem, strategy))
+            });
+        let (owner_key, strategy) = match (exact_matches, override_match) {
+            (true, Some((_, override_stem, _))) => {
+                return Err(ambiguous_stylesheet(&css_path, raw_stem, override_stem));
+            }
+            (true, None) => (exact_key, None),
+            (false, Some((key, _, strategy))) => (key, Some(strategy)),
+            (false, None) => continue,
+        };
+        match styles.entry(owner_key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Ok((css_path, strategy)));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if let Ok((first, _)) = slot.get() {
+                    let first = first.clone();
+                    let _ = slot.insert(Err((first, css_path)));
                 }
             }
         }
     }
-    Ok(ScannedCatalog { templates, styles })
+    Ok(styles)
 }
 
 fn lookup_scanned_style<'a>(
@@ -360,5 +400,220 @@ mod tests {
         let preferred = crate::discover_source("fixture-scripted", root.path())?;
         assert_eq!(preferred.components[0].script_path, expected("ts")?);
         Ok(())
+    }
+
+    #[test]
+    fn local_catalog_handles_strategy_filenames_prefix_siblings_and_auxiliary_css() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+
+        // Component names ending in -link / -style / -module and prefix-similar siblings
+        fs::write(dir.join("nav-link.html"), "<a>Link</a>")?;
+        fs::write(dir.join("nav-link.css"), "a { color: blue; }")?;
+        fs::write(dir.join("nav-link-icon.html"), "<span>Icon</span>")?;
+        fs::write(dir.join("nav-link-icon.link.css"), "span { color: teal; }")?;
+
+        fs::write(dir.join("my-style.html"), "<p>Style</p>")?;
+        fs::write(dir.join("my-style.css"), "p { color: green; }")?;
+        fs::write(dir.join("app-module.html"), "<p>Mod</p>")?;
+        fs::write(dir.join("app-module.module.css"), "p { color: purple; }")?;
+
+        // Prefix-similar siblings in the same directory
+        fs::write(dir.join("my-card.html"), "<div>Card</div>")?;
+        fs::write(dir.join("my-card.css"), ".card { color: red; }")?;
+        fs::write(dir.join("my-card-header.html"), "<header>H</header>")?;
+        fs::write(
+            dir.join("my-card-header.style.css"),
+            "header { margin: 0; }",
+        )?;
+
+        // Auxiliary, chained-suffix, dotfile, directory-named, and orphan conflicting CSS
+        fs::write(dir.join("my-card.tokens.css"), ":root { --a: 1; }")?;
+        fs::write(dir.join("my-card.inline.css"), ".nope {}")?;
+        fs::write(dir.join("my-card.link.style.css"), ".nope {}")?;
+        fs::write(dir.join(".style.css"), ".dot {}")?;
+        fs::create_dir(dir.join("my-card.style.css"))?;
+        fs::write(dir.join("orphan-card.link.css"), ".a {}")?;
+        fs::write(dir.join("orphan-card.style.css"), ".b {}")?;
+
+        // Component with only auxiliary / invalid-suffix / uppercase-suffix / dir-named CSS gets no stylesheet
+        fs::write(dir.join("bare-card.html"), "<div>Bare</div>")?;
+        fs::write(dir.join("bare-card.inline.css"), ".ignored {}")?;
+        fs::write(dir.join("bare-card.link.style.css"), ".ignored {}")?;
+        fs::write(dir.join("bare-card.Style.css"), ".ignored {}")?;
+        fs::create_dir(dir.join("bare-card.link.css"))?;
+
+        // Same stem in a different subdirectory does not conflict with root my-card.css
+        let nested = dir.join("nested");
+        fs::create_dir(&nested)?;
+        fs::write(nested.join("my-card.style.css"), ".nested {}")?;
+
+        let discovered = discover("local", dir)?;
+        let by_tag: HashMap<&str, &DiscoveredComponent> = discovered
+            .iter()
+            .map(|c| (c.tag_name.as_str(), c))
+            .collect();
+
+        assert_eq!(by_tag["nav-link"].css_strategy, None);
+        assert_eq!(
+            by_tag["nav-link"].css_content.as_deref(),
+            Some("a { color: blue; }")
+        );
+        assert_eq!(
+            by_tag["nav-link-icon"].css_strategy,
+            Some(CssStrategy::Link)
+        );
+        assert_eq!(by_tag["my-style"].css_strategy, None);
+        assert_eq!(by_tag["app-module"].css_strategy, Some(CssStrategy::Module));
+        assert_eq!(by_tag["my-card"].css_strategy, None);
+        assert_eq!(
+            by_tag["my-card"].css_content.as_deref(),
+            Some(".card { color: red; }")
+        );
+        assert_eq!(
+            by_tag["my-card-header"].css_strategy,
+            Some(CssStrategy::Style)
+        );
+        assert_eq!(by_tag["bare-card"].css_content, None);
+        assert_eq!(by_tag["bare-card"].css_strategy, None);
+        Ok(())
+    }
+
+    #[test]
+    fn local_catalog_rejects_every_conflicting_stylesheet_combination() -> Result<()> {
+        let combinations: &[&[&str]] = &[
+            &["my-card.css", "my-card.link.css"],
+            &["my-card.css", "my-card.style.css"],
+            &["my-card.css", "my-card.module.css"],
+            &["my-card.link.css", "my-card.style.css"],
+            &["my-card.link.css", "my-card.module.css"],
+            &["my-card.style.css", "my-card.module.css"],
+            &["my-card.css", "my-card.link.css", "my-card.style.css"],
+        ];
+
+        for files in combinations {
+            let root = tempfile::tempdir()?;
+            fs::write(root.path().join("my-card.html"), "<p>Card</p>")?;
+            for name in *files {
+                fs::write(root.path().join(name), ".card { color: red; }")?;
+            }
+            let err = discover("local", root.path())
+                .expect_err(&format!("expected conflict for {files:?}"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("my-card")
+                    && msg.contains("multiple stylesheet files")
+                    && msg.contains("help:"),
+                "unexpected error for {files:?}: {msg}"
+            );
+            assert!(
+                msg.contains(files[0]) && msg.contains(files[1]),
+                "error should name the deterministic first two files for {files:?}: {msg}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_template_stem_takes_precedence_and_dual_owner_ambiguity_fails() -> Result<()> {
+        let exact_only = tempfile::tempdir()?;
+        fs::write(exact_only.path().join("my-card.style.html"), "<p>Card</p>")?;
+        fs::write(
+            exact_only.path().join("my-card.style.css"),
+            ".card { color: red; }",
+        )?;
+        let discovered = discover("local", exact_only.path())?;
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].tag_name, "my-card.style");
+        assert_eq!(discovered[0].css_strategy, None);
+        assert_eq!(
+            discovered[0].css_content.as_deref(),
+            Some(".card { color: red; }")
+        );
+
+        let ambiguous = tempfile::tempdir()?;
+        fs::write(ambiguous.path().join("my-card.html"), "<p>Base</p>")?;
+        fs::write(ambiguous.path().join("my-card.style.html"), "<p>Styled</p>")?;
+        fs::write(
+            ambiguous.path().join("my-card.style.css"),
+            ".card { color: red; }",
+        )?;
+        let err = discover("local", ambiguous.path())
+            .expect_err("expected dual-owner stylesheet to fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("my-card.style.css") && msg.contains("ambiguous"),
+            "unexpected error: {msg}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn package_catalog_cache_invalidates_when_stylesheet_strategy_suffix_changes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let package = root.path().join("node_modules/fixture-css-rename");
+        let component = package.join("components/test-card");
+        fs::create_dir_all(&component)?;
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"fixture-css-rename"}"#,
+        )?;
+        fs::write(component.join("test-card.html"), "<p>Card</p>")?;
+        fs::write(component.join("test-card.css"), "p { color: red; }")?;
+
+        let first = crate::discover_source("fixture-css-rename", root.path())?;
+        assert_eq!(first.components[0].css_strategy, None);
+
+        fs::rename(
+            component.join("test-card.css"),
+            component.join("test-card.style.css"),
+        )?;
+        let renamed = crate::discover_source("fixture-css-rename", root.path())?;
+        assert_eq!(renamed.components[0].css_strategy, Some(CssStrategy::Style));
+
+        fs::rename(
+            component.join("test-card.style.css"),
+            component.join("test-card.link.css"),
+        )?;
+        let relinked = crate::discover_source("fixture-css-rename", root.path())?;
+        assert_eq!(relinked.components[0].css_strategy, Some(CssStrategy::Link));
+
+        fs::write(component.join("test-card.module.css"), "p { color: blue; }")?;
+        let conflict = crate::discover_source("fixture-css-rename", root.path())
+            .expect_err("conflicting package stylesheets must fail");
+        let message = format!("{conflict:#}");
+        assert!(
+            message.contains("multiple stylesheet files"),
+            "unexpected error: {message}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_template_for_asset_maps_strategy_stylesheets_to_html_sibling() {
+        assert_eq!(
+            catalog_template_for_asset(Path::new("cat/my-card.link.css")),
+            PathBuf::from("cat/my-card.html")
+        );
+        assert_eq!(
+            catalog_template_for_asset(Path::new("cat/my-card.style.css")),
+            PathBuf::from("cat/my-card.html")
+        );
+        assert_eq!(
+            catalog_template_for_asset(Path::new("cat/my-card.module.css")),
+            PathBuf::from("cat/my-card.html")
+        );
+        assert_eq!(
+            catalog_template_for_asset(Path::new("cat/nav-link.css")),
+            PathBuf::from("cat/nav-link.html")
+        );
+        assert_eq!(
+            catalog_template_for_asset(Path::new("cat/my-card.tokens.css")),
+            PathBuf::from("cat/my-card.tokens.html")
+        );
+        assert_eq!(
+            catalog_template_for_asset(Path::new("cat/.link.css")),
+            PathBuf::from("cat/.link.html")
+        );
     }
 }

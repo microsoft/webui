@@ -32,6 +32,7 @@ import {
 import type { TemplateBlockMeta, TemplateMeta } from '../template-types.js';
 import type { ComponentStyles } from './styles.js';
 import {
+  appendLinkResource,
   awaitPreloadLink,
   collectRootLinkHrefs,
   collectStyleLinkHrefs,
@@ -291,15 +292,18 @@ export function adoptPromotedComponentLinks(
   return adoptPreparedSheets(root, sheets, flags);
 }
 
-/** Whether this document previously ruled out promotion for this URL. */
-export function isNativeOnlyComponentLink(owner: Document, href: string): boolean {
+/** Append a native-only component link when promotion was already ruled out. */
+export function tryAppendNativeComponentLink(
+  target: ShadowRoot,
+  id: string,
+  resource: { href: string; base?: string },
+): HTMLLinkElement | null | false {
+  const owner = target.ownerDocument;
+  const href = resolveAsset(resource.href, owner, resource);
   const record = componentLinkRecords.get(owner)?.get(href);
-  return record?.m === true && record.u;
-}
-
-/** Skip settling a ready native-only link if no speculative load needs release. */
-export function isSettledNativeComponentLink(link: HTMLLinkElement, href: string): boolean {
-  return link.href === href && link.sheet !== null && !speculativeStylesheetPreloads?.has(href);
+  if (!record?.m || !record.u) return false;
+  const link = appendLinkResource(owner, target, id, href, null);
+  return link.href === href && link.sheet !== null && !speculativeStylesheetPreloads?.has(href) ? null : link;
 }
 
 /**

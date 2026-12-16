@@ -22,10 +22,13 @@ import {
 } from './style-catalog.js';
 import {
   createNonced,
+  insertMarker,
   markClosureComplete,
   markResourceInstalled,
+  markerScope,
   owningDocument,
   styleGlobal,
+  type ResourceAppender,
   type StyleTarget,
   type TargetStyleState,
 } from './style-common.js';
@@ -111,6 +114,7 @@ function commitModules(
   const markers = styleState.me;
   for (let i = 0; i < sheets.length; i++) {
     const id = ids[i];
+    if (!state.has(id)) continue;
     state.set(id, sheets[i]);
     markResourceInstalled(styleState, id, catalog.resources.get(id));
     // Drop the element reference with the node so an adopted fallback does not
@@ -167,7 +171,52 @@ export function installModuleClosure(
   return finishModuleLoads(target, rootId, ids, loads, state);
 }
 
+/**
+ * Keep SSR module markers in DOM order and demote previously adopted sheets
+ * when a module resource precedes a `<link>` or `<style>` resource in `closure`.
+ */
+function prepareOrderedModules(
+  target: StyleTarget,
+  catalog: DocumentCatalog,
+  closure: readonly string[],
+  state: TargetStyleState,
+  fallback: ResourceAppender,
+): readonly [readonly string[], ResourceAppender] | undefined {
+  const res = catalog.resources;
+  let end = 0;
+  for (let i = closure.length; i--; ) {
+    const r = res.get(closure[i]);
+    if (r && r.kind !== 'module') { end = i; break; }
+  }
+  let mixed = false;
+  for (let i = 0; i < end; i++) {
+    const id = closure[i];
+    const r = res.get(id);
+    if (r?.kind !== 'module') continue;
+    mixed = true;
+    const m = state.me?.get(id);
+    if (m) {
+      state.me!.delete(id);
+      markResourceInstalled(state, id, r, m);
+    } else if (state.mo?.has(id)) {
+      const s = state.mo.get(id);
+      state.mo.delete(id);
+      const t = target as ShadowRoot;
+      if (s && t.adoptedStyleSheets?.includes(s)) t.adoptedStyleSheets = t.adoptedStyleSheets.filter(x => x !== s);
+      if (state.i === id) state.i = undefined;
+      else if (typeof state.i !== 'string') state.i?.delete(id);
+    }
+  }
+  return mixed ? [closure.slice(0, end + 1), (t, c, id, r, b, s) => {
+    if (r.kind !== 'module') return fallback(t, c, id, r, b, s);
+    if (s) return undefined;
+    const el = createNonced(owningDocument(t), 'style');
+    el.textContent = r.css;
+    return insertMarker(markerScope(t), el, id, 'module', b);
+  }] : undefined;
+}
+
 /** Install only the CSS Modules (`--css module`) component stylesheet engine. */
 export function installModuleStylesRuntime(): void {
-  enableModuleStyleEngine(installModuleClosure);
+  enableModuleStyleEngine([installModuleClosure, prepareOrderedModules]);
 }

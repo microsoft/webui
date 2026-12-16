@@ -335,6 +335,7 @@ subpaths the compiled templates require:
 // built.requiredCapabilities
 {
   styles: 'link' | 'light-link' | 'style' | 'module' | null,
+  styleStrategies: ('link' | 'light-link' | 'style' | 'module')[],
   staticHosts: boolean,
   streaming: boolean,
   streamingSpans: boolean,

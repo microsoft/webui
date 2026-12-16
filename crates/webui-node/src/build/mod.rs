@@ -251,6 +251,11 @@ pub(super) fn js_required_capabilities(
 ) -> JsRequiredCapabilities {
     JsRequiredCapabilities {
         styles: caps.styles.map(|style| style.as_str().to_string()),
+        style_strategies: caps
+            .style_strategies
+            .iter()
+            .map(|style| style.as_str().to_string())
+            .collect(),
         static_hosts: caps.static_hosts,
         streaming: caps.streaming,
         streaming_spans: caps.streaming_spans,

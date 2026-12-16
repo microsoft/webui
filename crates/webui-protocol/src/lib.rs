@@ -30,6 +30,12 @@ pub mod attrs;
 pub use asset_base::{validate_asset_base, AssetBaseError, AssetBaseProblem};
 mod lazy;
 pub use lazy::{lazy_block_id, lazy_fragment_id};
+pub mod style_filename;
+pub use style_filename::{
+    ambiguous_component_stylesheet_message, conflicting_component_stylesheets_message,
+    css_strategy_for_template_paths, css_strategy_from_style_path, parse_component_style_filename,
+    COMPONENT_STYLE_SUFFIXES,
+};
 
 #[cfg(any(feature = "content-identity", feature = "projection-manifest"))]
 mod build_hash;
@@ -678,19 +684,6 @@ impl WebUiProtocol {
                 .style_chunks
                 .iter()
                 .any(|c| self.style_chunk_css_strategy(c) == strategy)
-    }
-
-    /// Return whether any component or style chunk overrides the protocol CSS strategy.
-    #[must_use]
-    pub fn has_css_strategy_overrides(&self) -> bool {
-        let default = self.css_strategy();
-        self.components
-            .values()
-            .any(|c| self.component_data_css_strategy(c) != default)
-            || self
-                .style_chunks
-                .iter()
-                .any(|c| self.style_chunk_css_strategy(c) != default)
     }
 
     #[inline]
@@ -2322,6 +2315,55 @@ mod tests {
         let json = sample_protocol().to_json_pretty().expect("serialize JSON");
         assert!(!json.contains("streaming_boundaries"));
         assert!(!json.contains("StreamingBoundaryList"));
+    }
+
+    #[test]
+    fn test_per_component_and_chunk_css_strategy_roundtrip_and_validation() {
+        let mut protocol = sample_protocol();
+        protocol.css_strategy = CssStrategy::Link as i32;
+        protocol.components.insert(
+            "inline-badge".to_string(),
+            ComponentData {
+                css: ".badge { color: red; }".to_string(),
+                css_strategy: Some(CssStrategy::Style as i32),
+                ..Default::default()
+            },
+        );
+        protocol.style_chunks.push(StyleChunk {
+            name: "chunk_style_0".to_string(),
+            css: ".badge { color: red; }".to_string(),
+            css_strategy: Some(CssStrategy::Style as i32),
+            ..Default::default()
+        });
+
+        let bytes = protocol.to_protobuf().expect("encode valid overrides");
+        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode valid overrides");
+        assert_eq!(
+            decoded.component_css_strategy("inline-badge"),
+            CssStrategy::Style
+        );
+        assert_eq!(
+            decoded.style_chunk_css_strategy(&decoded.style_chunks[0]),
+            CssStrategy::Style
+        );
+
+        let mut bad_comp = protocol.clone();
+        bad_comp
+            .components
+            .get_mut("inline-badge")
+            .expect("component exists")
+            .css_strategy = Some(99);
+        let bad_comp_bytes = bad_comp.to_protobuf().expect("encode bad component");
+        let comp_err = WebUIProtocol::from_protobuf(&bad_comp_bytes)
+            .expect_err("unknown component css_strategy must fail validation");
+        assert!(comp_err.to_string().contains("inline-badge"));
+
+        let mut bad_chunk = protocol;
+        bad_chunk.style_chunks[0].css_strategy = Some(77);
+        let bad_chunk_bytes = bad_chunk.to_protobuf().expect("encode bad chunk");
+        let chunk_err = WebUIProtocol::from_protobuf(&bad_chunk_bytes)
+            .expect_err("unknown style chunk css_strategy must fail validation");
+        assert!(chunk_err.to_string().contains("chunk_style_0"));
     }
 
     #[test]

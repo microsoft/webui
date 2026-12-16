@@ -790,6 +790,16 @@ fn build_protocol_inner(
 
     let component_count = parser.component_registry().len();
 
+    if options.css == CssStrategy::Link
+        || parser
+            .component_registry()
+            .has_css_strategy_override(CssStrategy::Link)
+    {
+        css_link_options
+            .validate()
+            .map_err(|e| WebUIError::InvalidBuildOptions(e.to_string()))?;
+    }
+
     // Parse entry HTML
     let entry_path = options.app_dir.join(&options.entry);
     let html_content = fs::read_to_string(&entry_path).map_err(|source| WebUIError::Io {
@@ -6641,5 +6651,260 @@ mod tests {
         assert!(stats.component_count > 0);
         assert!(stats.protocol_size_bytes > 0);
         assert!(!stats.duration.is_zero());
+    }
+
+    #[test]
+    fn test_build_css_strategy_override_filenames_and_emitted_names() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<nav-link></nav-link><nav-link-badge></nav-link-badge><my-card></my-card><app-module></app-module>",
+            ),
+            ("nav-link.html", "<a>Link</a>"),
+            ("nav-link.css", "a { color: blue; }"),
+            ("nav-link-badge.html", "<span>B</span>"),
+            ("nav-link-badge.link.css", "span { color: teal; }"),
+            ("my-card.html", "<div>Card</div>"),
+            ("my-card.style.css", ".card { color: red; }"),
+            ("my-card.tokens.css", ":root { --token: 1; }"),
+            ("app-module.html", "<p>M</p>"),
+            ("app-module.module.css", "p { color: purple; }"),
+        ]);
+
+        // Default Style: nav-link inherits Style, nav-link-badge overrides to Link (emits
+        // nav-link-badge.css, NOT nav-link-badge.link.css), my-card matches default Style
+        // (no per-component override stored), app-module overrides to Module.
+        let mut options = default_options(app.path());
+        options.css = CssStrategy::Style;
+        options.css_file_name_template = "[name]-[hash].[ext]".to_string();
+        let result = build(options).unwrap();
+
+        assert_eq!(
+            result.protocol.component_css_strategy("nav-link"),
+            webui_protocol::CssStrategy::Style
+        );
+        assert_eq!(result.protocol.components["nav-link"].css_strategy, None);
+        assert_eq!(
+            result.protocol.component_css_strategy("nav-link-badge"),
+            webui_protocol::CssStrategy::Link
+        );
+        assert_eq!(result.css_files.len(), 1);
+        let emitted_name = &result.css_files[0].0;
+        assert!(
+            emitted_name.starts_with("nav-link-badge-")
+                && !emitted_name.contains(".link")
+                && emitted_name.ends_with(".css"),
+            "emitted stylesheet should use component tag name, not `.link`: {emitted_name}"
+        );
+        assert_eq!(
+            result.protocol.components["nav-link-badge"].css_href,
+            *emitted_name
+        );
+        assert_eq!(
+            result.protocol.component_css_strategy("my-card"),
+            webui_protocol::CssStrategy::Style
+        );
+        assert_eq!(result.protocol.components["my-card"].css_strategy, None);
+        assert_eq!(
+            result.protocol.component_css_strategy("app-module"),
+            webui_protocol::CssStrategy::Module
+        );
+    }
+
+    #[test]
+    fn test_build_rejects_conflicting_component_stylesheet_filenames() {
+        let app = create_app_dir(&[
+            ("index.html", "<my-card></my-card>"),
+            ("my-card.html", "<div>Card</div>"),
+            ("my-card.css", ".a { color: red; }"),
+            ("my-card.link.css", ".b { color: blue; }"),
+        ]);
+
+        let err = build(default_options(app.path()))
+            .expect_err("conflicting component stylesheets must fail build");
+        let message = err.chain_message();
+        assert!(
+            message.contains("my-card")
+                && message.contains("my-card.css")
+                && message.contains("my-card.link.css"),
+            "unexpected error: {message}"
+        );
+    }
+
+    #[test]
+    fn test_build_defers_css_filename_template_validation_until_link_is_used() {
+        // Non-Link default without any `.link.css` override does not fail on unused filename template.
+        let style_only = create_app_dir(&[
+            ("index.html", "<my-card></my-card>"),
+            ("my-card.html", "<div>Card</div>"),
+            ("my-card.css", ".card { color: red; }"),
+        ]);
+        let mut opts = default_options(style_only.path());
+        opts.css = CssStrategy::Style;
+        opts.css_file_name_template = "[name]-[bogus].[ext]".to_string();
+        build(opts).expect("unused Link filename template should be ignored under --css style");
+
+        // Adding a `.link.css` override activates Link filename template validation as InvalidBuildOptions.
+        let with_link_override = create_app_dir(&[
+            ("index.html", "<my-card></my-card>"),
+            ("my-card.html", "<div>Card</div>"),
+            ("my-card.link.css", ".card { color: blue; }"),
+        ]);
+        let mut override_opts = default_options(with_link_override.path());
+        override_opts.css = CssStrategy::Style;
+        override_opts.css_file_name_template = "[name]-[bogus].[ext]".to_string();
+        let err = build(override_opts).expect_err(
+            "invalid Link filename template must fail when a .link.css override exists",
+        );
+        assert!(
+            matches!(err, WebUIError::InvalidBuildOptions(_)),
+            "expected InvalidBuildOptions, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_build_css_bundle_separates_mixed_per_component_strategies() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<link-a></link-a><link-b></link-b><style-a></style-a><style-b></style-b><mod-a></mod-a>",
+            ),
+            ("link-a.html", "<template><p>A</p></template>"),
+            ("link-a.css", ".la { color: red; }"),
+            ("link-b.html", "<template><p>B</p></template>"),
+            ("link-b.css", ".lb { color: orange; }"),
+            ("style-a.html", "<template><p>C</p></template>"),
+            ("style-a.style.css", ".sa { color: green; }"),
+            ("style-b.html", "<template><p>D</p></template>"),
+            ("style-b.style.css", ".sb { color: blue; }"),
+            ("mod-a.html", "<template><p>E</p></template>"),
+            ("mod-a.module.css", ".ma { color: purple; }"),
+        ]);
+        let mut opts = default_options(app.path());
+        opts.css = CssStrategy::Link;
+        opts.css_bundle = true;
+        opts.plugin = Some(Plugin::WebUI);
+
+        let result = build(opts).expect("mixed css_bundle build should succeed");
+        let protocol = &result.protocol;
+
+        let mut link_chunks = 0_usize;
+        let mut style_chunks = 0_usize;
+        let mut module_chunks = 0_usize;
+        for chunk in &protocol.style_chunks {
+            match protocol.style_chunk_css_strategy(chunk) {
+                webui_protocol::CssStrategy::Link => {
+                    link_chunks += 1;
+                    assert!(!chunk.css_href.is_empty());
+                    assert!(chunk.css.is_empty());
+                    assert_eq!(chunk.component_tags, vec!["link-a", "link-b"]);
+                }
+                webui_protocol::CssStrategy::Style => {
+                    style_chunks += 1;
+                    assert!(!chunk.css.is_empty());
+                    assert!(chunk.css_href.is_empty());
+                    assert_eq!(chunk.component_tags, vec!["style-a", "style-b"]);
+                }
+                webui_protocol::CssStrategy::Module => {
+                    module_chunks += 1;
+                    assert!(!chunk.css.is_empty());
+                    assert!(chunk.css_href.is_empty());
+                    assert_eq!(
+                        chunk.component_tags,
+                        vec!["mod-a"],
+                        "module-strategy overrides must remain isolated in single-component chunks"
+                    );
+                }
+            }
+        }
+        assert_eq!(link_chunks, 1, "expected one merged Link chunk");
+        assert_eq!(style_chunks, 1, "expected one merged Style chunk");
+        assert_eq!(module_chunks, 1, "expected one isolated Module chunk");
+        assert_eq!(
+            protocol.component_css_strategy("mod-a"),
+            webui_protocol::CssStrategy::Module
+        );
+        assert!(
+            !protocol.components["mod-a"].css.is_empty(),
+            "module override should stay as an unbundled component stylesheet"
+        );
+    }
+
+    #[test]
+    fn test_mixed_css_strategies_ssr_streaming_and_js_ssr_parity() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<!doctype html><html><head></head><body>\
+                 <nav-link></nav-link>\
+                 <boundary name=\"details\"><detail-card></detail-card></boundary>\
+                 <mod-chip></mod-chip>\
+                 </body></html>",
+            ),
+            ("nav-link.html", "<nav>Nav</nav>"),
+            ("nav-link.css", "nav { color: navy; }"),
+            ("detail-card.html", "<section>Detail</section>"),
+            ("detail-card.style.css", "section { color: crimson; }"),
+            ("mod-chip.html", "<span>Chip</span>"),
+            ("mod-chip.module.css", "span { color: purple; }"),
+        ]);
+        let mut opts = default_options(app.path());
+        opts.css = CssStrategy::Link;
+        opts.plugin = Some(Plugin::WebUI);
+
+        let result = build(opts).expect("mixed strategy build should succeed");
+        assert_eq!(
+            result.required_capabilities.style_strategies,
+            vec![
+                RequiredStyleCapability::Link,
+                RequiredStyleCapability::Style,
+                RequiredStyleCapability::Module,
+            ]
+        );
+        assert!(result.required_capabilities.streaming);
+        assert!(result.required_capabilities.streaming_styles);
+
+        // Buffered SSR emits <link> for nav-link and inline <style> for detail-card & mod-chip.
+        let protocol = Protocol::new(result.protocol.clone());
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let mut writer = StringWriter { buf: String::new() };
+        handler
+            .render(
+                &protocol,
+                &serde_json::json!({}),
+                &RenderOptions::new("index.html", "/"),
+                &mut writer,
+            )
+            .expect("buffered render");
+        let html = writer.buf;
+        assert!(
+            html.contains(&result.protocol.components["nav-link"].css_href),
+            "buffered SSR should emit <link> href for nav-link: {html}"
+        );
+        assert!(
+            html.contains("section { color: crimson; }"),
+            "buffered SSR should emit inline <style> for detail-card.style.css: {html}"
+        );
+        assert!(
+            html.contains("span { color: purple; }"),
+            "buffered SSR should emit inline <style> for mod-chip.module.css: {html}"
+        );
+        assert!(
+            html.contains(r#""kind":"style""#) && html.contains(r#""kind":"module""#),
+            "style catalog should record per-resource kind for overrides: {html}"
+        );
+
+        // AOT JS SSR codegen also embeds mixed per-component CSS delivery without failing.
+        let js_ssr = emit_js_ssr(
+            &result.protocol,
+            &JsSsrOptions {
+                default_entry: "index.html".to_string(),
+                plugin: JsSsrPlugin::WebUI,
+            },
+        )
+        .expect("AOT JS SSR emission should succeed for mixed strategies");
+        assert!(js_ssr.contains(&result.protocol.components["nav-link"].css_href));
+        assert!(js_ssr.contains("section { color: crimson; }"));
+        assert!(js_ssr.contains("span { color: purple; }"));
     }
 }

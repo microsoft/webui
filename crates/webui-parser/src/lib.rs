@@ -363,7 +363,11 @@ impl ParserOptions {
         css_file_name_template: &str,
         legal_comments: LegalComments,
     ) -> Result<Self> {
-        let css_link_options = CssLinkOptions::try_new(css_file_name_template.to_string())?;
+        let css_link_options = if css_strategy == CssStrategy::Link {
+            CssLinkOptions::try_new(css_file_name_template.to_string())?
+        } else {
+            CssLinkOptions::deferred(css_file_name_template.to_string())
+        };
 
         Ok(Self {
             css_strategy,
@@ -3455,6 +3459,13 @@ impl HtmlParser {
 
     /// Parse HTML content to generate WebUI fragments.
     pub fn parse(&mut self, fragment_id: &str, html_content: &str) -> Result<()> {
+        if self.options.css_strategy == CssStrategy::Link
+            || self
+                .component_registry
+                .has_css_strategy_override(CssStrategy::Link)
+        {
+            self.options.css_link_options.validate()?;
+        }
         self.parse_source(fragment_id, html_content, false)
     }
 

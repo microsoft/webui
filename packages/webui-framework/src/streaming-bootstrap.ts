@@ -42,9 +42,12 @@ export function applyBoundaryBootstrap(
   if (styles === undefined) fail('componentStyles is required.');
   if (streamingHooks.y) {
     streamingHooks.y(styles, range);
-  } else if (isPlainObject(styles) && styles.strategy === 'style' && isPlainObject(styles.resources)) {
-    for (const id in styles.resources) {
-      if ((styles.resources as Record<string, { css?: unknown }>)[id]?.css === null) {
+  } else if (isPlainObject(styles) && isPlainObject(styles.resources)) {
+    const res = styles.resources as Record<string, { kind?: unknown; css?: unknown }>;
+    const keys = Object.keys(res);
+    for (let i = 0; i < keys.length; i++) {
+      const r = res[keys[i]];
+      if (r?.css === null && (r.kind ?? styles.strategy) === 'style') {
         fail(
           typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
             ? "Pass { styles: streamingStyles } from '@microsoft/webui-framework/streaming/styles.js' to startStreaming()."

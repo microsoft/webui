@@ -134,6 +134,8 @@ pub struct ComponentRegistry {
     render_policies: HashMap<String, ComponentRenderPolicy>,
     /// Per-component CSS delivery strategy overrides inferred from stylesheet filenames.
     css_strategy_overrides: HashMap<String, CssStrategy>,
+    /// Bitmask of strategies present in `css_strategy_overrides` for O(1) hot-path checks.
+    css_strategy_override_mask: u8,
     /// Components whose render policy CSS has been appended.
     policy_css: HashSet<String>,
     // Plugin-retained client sources keyed by resolved tag name.
@@ -155,64 +157,109 @@ pub struct ComponentRegistry {
     minify: bool,
 }
 
-#[cfg(feature = "fs")]
-fn parse_style_filename(name: &str) -> Option<(&str, Option<CssStrategy>)> {
-    let base = name.strip_suffix(".css")?;
-    let (stem, strategy) = if let Some(stem) = base.strip_suffix(".link") {
-        (stem, Some(CssStrategy::Link))
-    } else if let Some(stem) = base.strip_suffix(".style") {
-        (stem, Some(CssStrategy::Style))
-    } else if let Some(stem) = base.strip_suffix(".module") {
-        (stem, Some(CssStrategy::Module))
-    } else {
-        (base, None)
-    };
-    (!stem.is_empty()).then_some((stem, strategy))
+#[inline]
+const fn css_strategy_bit(strategy: CssStrategy) -> u8 {
+    match strategy {
+        CssStrategy::Link => 1 << 0,
+        CssStrategy::Style => 1 << 1,
+        CssStrategy::Module => 1 << 2,
+    }
 }
 
 #[cfg(feature = "fs")]
-fn css_strategy_from_path(path: &Path) -> Option<CssStrategy> {
-    let name = path.file_name()?.to_str()?;
-    parse_style_filename(name).and_then(|(_, strategy)| strategy)
+#[inline]
+const fn from_protocol_css_strategy(strategy: webui_protocol::CssStrategy) -> CssStrategy {
+    match strategy {
+        webui_protocol::CssStrategy::Link => CssStrategy::Link,
+        webui_protocol::CssStrategy::Style => CssStrategy::Style,
+        webui_protocol::CssStrategy::Module => CssStrategy::Module,
+    }
 }
 
 #[cfg(feature = "fs")]
 type DiscoveredStyleEntry = std::result::Result<(PathBuf, Option<CssStrategy>), (PathBuf, PathBuf)>;
 
 #[cfg(feature = "fs")]
-fn record_discovered_style(
-    styles: &mut HashMap<(PathBuf, String), DiscoveredStyleEntry>,
-    path: &Path,
-) {
-    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-        return;
-    };
-    let Some((stem, strategy)) = parse_style_filename(name) else {
-        return;
-    };
-    let parent = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-    let key = (parent, stem.to_string());
-    match styles.entry(key) {
-        std::collections::hash_map::Entry::Vacant(slot) => {
-            slot.insert(Ok((path.to_path_buf(), strategy)));
-        }
-        std::collections::hash_map::Entry::Occupied(mut slot) => {
-            if let Ok((first, _)) = slot.get() {
-                let first = first.clone();
-                let _ = slot.insert(Err((first, path.to_path_buf())));
+fn resolve_discovered_styles(
+    template_stems: &HashSet<(PathBuf, String)>,
+    css_files: &[PathBuf],
+) -> Result<HashMap<(PathBuf, String), DiscoveredStyleEntry>> {
+    let mut styles: HashMap<(PathBuf, String), DiscoveredStyleEntry> = HashMap::new();
+    for css_path in css_files {
+        let Some(name) = css_path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(raw_stem) = name.strip_suffix(".css").filter(|stem| !stem.is_empty()) else {
+            continue;
+        };
+        let parent = css_path
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .to_path_buf();
+        let exact_key = (parent.clone(), raw_stem.to_string());
+        let exact_matches = template_stems.contains(&exact_key);
+        let override_match = webui_protocol::parse_component_style_filename(name)
+            .and_then(|(stem, strategy)| strategy.map(|s| (stem, from_protocol_css_strategy(s))))
+            .and_then(|(stem, strategy)| {
+                let key = (parent.clone(), stem.to_string());
+                template_stems
+                    .contains(&key)
+                    .then_some((key, stem, strategy))
+            });
+        let (owner_key, strategy) = match (exact_matches, override_match) {
+            (true, Some((_, override_stem, _))) => {
+                return Err(ambiguous_stylesheet(css_path, raw_stem, override_stem));
+            }
+            (true, None) => (exact_key, None),
+            (false, Some((key, _, strategy))) => (key, Some(strategy)),
+            (false, None) => continue,
+        };
+        match styles.entry(owner_key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Ok((css_path.clone(), strategy)));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if let Ok((first, _)) = slot.get() {
+                    let first = first.clone();
+                    let _ = slot.insert(Err((first, css_path.clone())));
+                }
             }
         }
     }
+    Ok(styles)
 }
 
 #[cfg(feature = "fs")]
 #[cold]
 #[inline(never)]
 fn conflicting_stylesheets(stem: &str, first: &Path, second: &Path) -> ParserError {
-    ParserError::Component(format!(
-        "Component '{stem}' has multiple stylesheet files: '{}' and '{}'. Keep only one of '{stem}.css', '{stem}.link.css', '{stem}.style.css', or '{stem}.module.css'.",
-        first.display(),
-        second.display()
+    let first_name = first
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    let second_name = second
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    ParserError::Component(webui_protocol::conflicting_component_stylesheets_message(
+        stem,
+        first_name,
+        second_name,
+    ))
+}
+
+#[cfg(feature = "fs")]
+#[cold]
+#[inline(never)]
+fn ambiguous_stylesheet(css: &Path, exact_stem: &str, override_stem: &str) -> ParserError {
+    let css_name = css
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    ParserError::Component(webui_protocol::ambiguous_component_stylesheet_message(
+        css_name,
+        exact_stem,
+        override_stem,
     ))
 }
 
@@ -256,6 +303,7 @@ impl ComponentRegistry {
             components: HashMap::new(),
             render_policies: HashMap::new(),
             css_strategy_overrides: HashMap::new(),
+            css_strategy_override_mask: 0,
             policy_css: HashSet::new(),
             component_artifact_sources: HashMap::new(),
             component_authored_sources: HashMap::new(),
@@ -295,11 +343,14 @@ impl ComponentRegistry {
     #[cfg(feature = "fs")]
     pub fn register_from_paths<P: AsRef<Path>>(&mut self, directories: &[P]) -> Result<&mut Self> {
         let mut html_files: Vec<PathBuf> = Vec::new();
-        let mut styles: HashMap<(PathBuf, String), DiscoveredStyleEntry> = HashMap::new();
+        let mut template_stems: HashSet<(PathBuf, String)> = HashSet::new();
+        let mut css_files: Vec<PathBuf> = Vec::new();
         for dir in directories {
             html_files.clear();
-            styles.clear();
+            template_stems.clear();
+            css_files.clear();
             for entry in WalkDir::new(dir.as_ref())
+                .sort_by_file_name()
                 .into_iter()
                 .filter_map(|e| e.ok())
             {
@@ -312,7 +363,7 @@ impl ComponentRegistry {
                     continue;
                 };
                 if ext == "css" {
-                    record_discovered_style(&mut styles, path);
+                    css_files.push(entry.into_path());
                     continue;
                 }
                 if ext != "html" {
@@ -325,8 +376,11 @@ impl ComponentRegistry {
                 if !filename.contains('-') && self.source_transform.is_none() {
                     continue;
                 }
+                let parent = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+                template_stems.insert((parent, filename.to_string()));
                 html_files.push(entry.into_path());
             }
+            let styles = resolve_discovered_styles(&template_stems, &css_files)?;
             for path in &html_files {
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
@@ -353,9 +407,13 @@ impl ComponentRegistry {
         html_path: P,
         css_path: Option<Q>,
     ) -> Result<()> {
+        let html_path = html_path.as_ref();
         let css_path = css_path.as_ref().map(AsRef::as_ref);
-        let css_strategy = css_path.and_then(css_strategy_from_path);
-        self.register_component_from_paths_inner(html_path.as_ref(), css_path, css_strategy, false)
+        let css_strategy = css_path.and_then(|css| {
+            webui_protocol::css_strategy_for_template_paths(html_path, css)
+                .map(from_protocol_css_strategy)
+        });
+        self.register_component_from_paths_inner(html_path, css_path, css_strategy, false)
     }
 
     // Register component paths, optionally skipping unclaimed discovery files.
@@ -467,6 +525,7 @@ impl ComponentRegistry {
         if let Some(strategy) = css_strategy.filter(|_| component.css_content.is_some()) {
             self.css_strategy_overrides
                 .insert(component.tag_name.clone(), strategy);
+            self.css_strategy_override_mask |= css_strategy_bit(strategy);
         }
         self.render_policies
             .insert(component.tag_name.clone(), render_policy);
@@ -566,6 +625,7 @@ impl ComponentRegistry {
         if let Some(strategy) = css_strategy.filter(|_| component.css_content.is_some()) {
             self.css_strategy_overrides
                 .insert(component.tag_name.clone(), strategy);
+            self.css_strategy_override_mask |= css_strategy_bit(strategy);
         }
         self.render_policies
             .insert(component.tag_name.clone(), render_policy);
@@ -675,10 +735,11 @@ impl ComponentRegistry {
         self.css_strategy_overrides.get(tag_name).copied()
     }
 
-    pub(crate) fn has_css_strategy_override(&self, strategy: CssStrategy) -> bool {
-        self.css_strategy_overrides
-            .values()
-            .any(|override_strategy| *override_strategy == strategy)
+    /// Return whether any registered component overrides its CSS delivery strategy to `strategy`.
+    #[inline]
+    #[must_use]
+    pub fn has_css_strategy_override(&self, strategy: CssStrategy) -> bool {
+        self.css_strategy_override_mask & css_strategy_bit(strategy) != 0
     }
 
     pub(crate) fn render_policy(&self, tag_name: &str) -> Option<&ComponentRenderPolicy> {
@@ -1500,5 +1561,221 @@ mod tests {
 
         let component = registry.get("my-widget").expect("component not found");
         assert_eq!(component.css_fallback_chains.len(), 2);
+    }
+
+    #[cfg(feature = "fs")]
+    struct TempTestDir(PathBuf);
+
+    #[cfg(feature = "fs")]
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "webui_component_registry_{label}_{}_{unique}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn write(&self, rel: &str, content: &str) -> PathBuf {
+            let path = self.0.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create parent dir");
+            }
+            std::fs::write(&path, content).expect("write test file");
+            path
+        }
+    }
+
+    #[cfg(feature = "fs")]
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "fs")]
+    fn test_register_from_paths_css_strategy_filename_matching_edge_cases() {
+        let temp = TempTestDir::new("css_edge_cases");
+        // Plain + all 3 strategy overrides + tags ending in -link/-style/-module
+        temp.write("components/nav-link.html", "<a>Link</a>");
+        temp.write("components/nav-link.css", "a { color: blue; }");
+        temp.write("components/nav-link-badge.html", "<span>B</span>");
+        temp.write(
+            "components/nav-link-badge.link.css",
+            "span { color: teal; }",
+        );
+        temp.write("components/my-style.html", "<p>S</p>");
+        temp.write("components/my-style.css", "p { color: green; }");
+        temp.write("components/app-module.html", "<p>M</p>");
+        temp.write("components/app-module.module.css", "p { color: purple; }");
+
+        // Prefix-similar siblings in the same directory
+        temp.write("components/my-card.html", "<div>Card</div>");
+        temp.write("components/my-card.css", ".card { color: red; }");
+        temp.write("components/my-card-header.html", "<header>H</header>");
+        temp.write(
+            "components/my-card-header.style.css",
+            "header { margin: 0; }",
+        );
+
+        // Auxiliary, chained-suffix, dotfile, and directory-named CSS
+        temp.write("components/my-card.tokens.css", ":root { --t: 1; }");
+        temp.write("components/my-card.inline.css", ".ignored {}");
+        temp.write("components/my-card.link.style.css", ".ignored {}");
+        temp.write("components/.style.css", ".dot {}");
+        std::fs::create_dir_all(temp.path().join("components/my-card.style.css"))
+            .expect("create dir");
+
+        // Component with only non-matching dotted / uppercase-strategy CSS gets no CSS and no override
+        temp.write("components/bare-card.html", "<div>Bare</div>");
+        temp.write("components/bare-card.inline.css", ".ignored {}");
+        temp.write("components/bare-card.link.style.css", ".ignored {}");
+        temp.write("components/bare-card.Style.css", ".ignored {}");
+
+        // Orphan conflicting CSS without a matching .html does not fail discovery
+        temp.write("components/orphan-card.link.css", ".a {}");
+        temp.write("components/orphan-card.style.css", ".b {}");
+
+        // Same stem in a nested directory does not conflict with parent directory
+        temp.write("components/nested/my-card.style.css", ".nested {}");
+
+        let mut registry = ComponentRegistry::new();
+        registry
+            .register_from_paths(&[temp.path().join("components")])
+            .expect("register_from_paths should succeed");
+
+        assert_eq!(registry.css_strategy_override("nav-link"), None);
+        assert_eq!(
+            registry
+                .get("nav-link")
+                .and_then(|c| c.css_content.as_deref()),
+            Some("a { color: blue; }")
+        );
+        assert_eq!(
+            registry.css_strategy_override("nav-link-badge"),
+            Some(CssStrategy::Link)
+        );
+        assert_eq!(registry.css_strategy_override("my-style"), None);
+        assert_eq!(
+            registry.css_strategy_override("app-module"),
+            Some(CssStrategy::Module)
+        );
+        assert_eq!(registry.css_strategy_override("my-card"), None);
+        assert_eq!(
+            registry
+                .get("my-card")
+                .and_then(|c| c.css_content.as_deref()),
+            Some(".card { color: red; }")
+        );
+        assert_eq!(
+            registry.css_strategy_override("my-card-header"),
+            Some(CssStrategy::Style)
+        );
+        assert_eq!(registry.css_strategy_override("bare-card"), None);
+        assert_eq!(
+            registry
+                .get("bare-card")
+                .and_then(|c| c.css_content.as_deref()),
+            None
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fs")]
+    fn test_register_from_paths_rejects_every_conflicting_stylesheet_pair() {
+        let combinations: &[&[&str]] = &[
+            &["my-card.css", "my-card.link.css"],
+            &["my-card.css", "my-card.style.css"],
+            &["my-card.css", "my-card.module.css"],
+            &["my-card.link.css", "my-card.style.css"],
+            &["my-card.link.css", "my-card.module.css"],
+            &["my-card.style.css", "my-card.module.css"],
+            &["my-card.css", "my-card.link.css", "my-card.style.css"],
+        ];
+
+        for (idx, files) in combinations.iter().enumerate() {
+            let temp = TempTestDir::new(&format!("conflict_{idx}"));
+            temp.write("components/my-card.html", "<p>Card</p>");
+            for name in *files {
+                temp.write(&format!("components/{name}"), ".card { color: red; }");
+            }
+            let mut registry = ComponentRegistry::new();
+            let err = registry
+                .register_from_paths(&[temp.path().join("components")])
+                .expect_err(&format!("expected conflict for {files:?}"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("my-card")
+                    && msg.contains("multiple stylesheet files")
+                    && msg.contains(files[0])
+                    && msg.contains(files[1]),
+                "unexpected error for {files:?}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "fs")]
+    fn test_register_from_paths_preserves_css_override_across_source_transform() {
+        let temp = TempTestDir::new("source_transform");
+        temp.write(
+            "components/file-card.html",
+            r#"<mock-template name="renamed-card"><template>x</template></mock-template>"#,
+        );
+        temp.write("components/file-card.style.css", ".x { color: red; }");
+
+        let mut registry = ComponentRegistry::new();
+        registry.set_component_source_transform(Some(mock_rename_transform));
+        registry
+            .register_from_paths(&[temp.path().join("components")])
+            .expect("register_from_paths");
+
+        assert_eq!(
+            registry.css_strategy_override("renamed-card"),
+            Some(CssStrategy::Style)
+        );
+        assert_eq!(
+            registry
+                .get("renamed-card")
+                .and_then(|c| c.css_content.as_deref()),
+            Some(".x { color: red; }")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fs")]
+    fn test_register_component_from_paths_infers_css_strategy_from_filename() {
+        for (css_name, expected) in [
+            ("nav-link.css", None),
+            ("nav-link.link.css", Some(CssStrategy::Link)),
+            ("nav-link.style.css", Some(CssStrategy::Style)),
+            ("nav-link.module.css", Some(CssStrategy::Module)),
+            ("nav-link.tokens.css", None),
+            ("nav-link.Style.css", None),
+        ] {
+            let mut fs = TestFileSystem::new();
+            let html = fs.add_file("components/nav-link.html", "<a>Link</a>");
+            let css = fs.add_file(&format!("components/{css_name}"), "a { color: blue; }");
+
+            let mut registry = ComponentRegistry::new();
+            registry
+                .register_component_from_paths(&html, Some(&css))
+                .expect("register");
+            assert_eq!(
+                registry.css_strategy_override("nav-link"),
+                expected,
+                "css file {css_name}"
+            );
+        }
     }
 }

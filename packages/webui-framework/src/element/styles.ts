@@ -20,12 +20,8 @@ import {
 } from './sheet-adopt.js';
 import type {
   installComponentLinkStyles,
-  isNativeOnlyComponentLink,
-  isSettledNativeComponentLink,
-  promotedComponentLinkSheet,
   templateMayContainAuthorStyles,
 } from './link-styles.js';
-import { resolveAsset } from '../asset-base.js';
 import {
   catalogFor,
   ensureStyleCatalogBridge,
@@ -37,18 +33,18 @@ import {
 } from './style-catalog.js';
 import { noteStyleCap } from './style-catalog-contract.js';
 import {
-  appendLinkResource,
   claimSsrComponentStyles,
   directResourceMarkers,
   hasCompactId,
   installOrderedElements,
   isDocument,
   markClosureComplete,
-  markerScope,
   markResourceInstalled,
   owningDocument,
   targetStates,
   targetStyleState,
+  type enableLinkCommon,
+  type ResourceAppender,
   type StyleTarget,
   type TargetStyleState,
 } from './style-common.js';
@@ -85,21 +81,33 @@ export { documentLinks, enableLazyComponentStyles } from './style-common.js';
 
 /** Internal compact tuple handlers so bundlers mangle all references without string keys. */
 export type ShadowLinkOps = readonly [
-  isNativeOnly: typeof isNativeOnlyComponentLink,
-  isSettled: typeof isSettledNativeComponentLink,
-  promotedSheet: typeof promotedComponentLinkSheet,
+  tryAppendNative: (
+    target: ShadowRoot,
+    id: string,
+    resource: { href: string; base?: string },
+  ) => HTMLLinkElement | null | false,
+  promotedSheet: (owner: Document, resource: { href: string; base?: string }) => CSSStyleSheet | undefined,
   install: typeof installComponentLinkStyles,
 ];
 export type InlineStyleOps = readonly [
   append: typeof appendStyleResource,
   promote: typeof promoteInlineStyle,
 ];
-export type ModuleStyleOp = typeof installModuleClosure;
+export type ModuleStyleOps = readonly [
+  install: typeof installModuleClosure,
+  prepareOrdered: (
+    target: StyleTarget,
+    catalog: DocumentCatalog,
+    closure: readonly string[],
+    state: TargetStyleState,
+    fallback: ResourceAppender,
+  ) => readonly [readonly string[], ResourceAppender] | undefined,
+];
 
-let opLink = false;
+let opLink: ReturnType<typeof enableLinkCommon> | undefined;
 let opShadow: ShadowLinkOps | undefined;
 let opStyle: InlineStyleOps | undefined;
-let opMod: ModuleStyleOp | undefined;
+let opMod: ModuleStyleOps | undefined;
 let checkAuthorStyles: typeof templateMayContainAuthorStyles | undefined;
 let prepareLinkStyles: ((
   styles: ComponentStyles,
@@ -147,11 +155,12 @@ export function activateSharedStyleRuntime(): ComponentStyleRuntime {
 
 /** Additively enable Light or Shadow+Light Link stylesheet handling. */
 export function enableLinkStyleEngine(
+  appendLink: ReturnType<typeof enableLinkCommon>,
   prepareLinks: NonNullable<typeof prepareLinkStyles>,
   shadowOps?: ShadowLinkOps,
   checkAuthor?: typeof templateMayContainAuthorStyles,
 ): ComponentStyleRuntime {
-  opLink = true;
+  opLink = appendLink;
   noteStyleCap(shadowOps ? 3 : 1);
   if (shadowOps) opShadow = shadowOps;
   if (checkAuthor) checkAuthorStyles = checkAuthor;
@@ -168,8 +177,8 @@ export function enableInlineStyleEngine(ops: InlineStyleOps): ComponentStyleRunt
 }
 
 /** Additively enable CSS Modules (`--css module`) import-map loading and adoption. */
-export function enableModuleStyleEngine(op: ModuleStyleOp): ComponentStyleRuntime {
-  opMod = op;
+export function enableModuleStyleEngine(ops: ModuleStyleOps): ComponentStyleRuntime {
+  opMod = ops;
   noteStyleCap(8);
   return activateSharedStyleRuntime();
 }
@@ -188,8 +197,7 @@ function appendResource(
   staged = false,
 ): Element | undefined {
   if (opLink && resource.kind === 'link') {
-    const document = owningDocument(target);
-    return appendLinkResource(document, markerScope(target), id, resolveAsset(resource.href, document, resource), before, staged);
+    return opLink(target, id, resource, before, staged);
   }
   return opStyle && resource.kind === 'style' && !staged
     ? opStyle[0](target, catalog, id, resource, before)
@@ -217,7 +225,7 @@ function adoptPromotedClosure(
     const resource = catalog.resources.get(id);
     if (!resource || resource.kind === 'module') continue;
     const sheet = resource.kind === 'link'
-      ? opShadow?.[2](owner, resolveAsset(resource.href, owner, resource))
+      ? opShadow?.[1](owner, resource)
       : opStyle?.[1](catalog, id, resource, owner, flags);
     if (!sheet) return false;
     (sheets ??= []).push(sheet);
@@ -268,7 +276,7 @@ function finalizeLazyStyles(
   }
   const done = (): void => {
     if (!isDocument(target) && linkElements?.length) {
-      opShadow?.[3](host, target, linkElements, COMPONENT_LINKS_EAGER | COMPONENT_LINKS_APPEND);
+      opShadow?.[2](host, target, linkElements, COMPONENT_LINKS_EAGER | COMPONENT_LINKS_APPEND);
     }
     markClosureComplete(state, rootId);
   };
@@ -356,11 +364,9 @@ function tryInstallFreshStyle(
       appendResource(target, catalog, id, resource);
     }
   } else if (opShadow && resource.kind === 'link' && !resource.members) {
-    const owner = target.ownerDocument;
-    const href = resolveAsset(resource.href, owner, resource);
-    if (!opShadow[0](owner, href)) return false;
-    const link = appendLinkResource(owner, target, id, href, null);
-    if (!opShadow[1](link, href)) unsettledLink = link;
+    const link = opShadow[0](target, id, resource);
+    if (link === false) return false;
+    if (link) unsettledLink = link;
   } else {
     return false;
   }
@@ -370,7 +376,7 @@ function tryInstallFreshStyle(
     const state: TargetStyleState = {};
     markResourceInstalled(state, id, resource);
     targetStates.set(target, state);
-    if (unsettledLink) opShadow?.[3](host, target, [unsettledLink], flags);
+    if (unsettledLink) opShadow?.[2](host, target, [unsettledLink], flags);
     markClosureComplete(state, rootId);
   }
   return true;
@@ -415,6 +421,7 @@ function installStyles(
     return undefined;
   }
 
+  const ord = opMod?.[1](target, catalog, closure, state, appendResource);
   let hasElementWork = false;
   let modules: Set<string> | undefined;
   if (state.me) {
@@ -427,7 +434,7 @@ function installStyles(
     if (hasCompactId(state.i, id)) continue;
     const resource = catalog.resources.get(id);
     if (!resource) fail(`Missing component style resource "${id}" for closure "${rootId}".`);
-    if (resource.kind === 'module') (modules ??= new Set()).add(id);
+    if (resource.kind === 'module' && (!ord || i >= ord[0].length)) (modules ??= new Set()).add(id);
     else hasElementWork = true;
   }
 
@@ -436,32 +443,32 @@ function installStyles(
     const markers = onLazy
       ? undefined
       : directResourceMarkers(target, state, catalog);
-    const isShadowMount = !onLazy && host !== undefined && !isDocument(target);
+    const isShadowMount = !onLazy && !ord && host !== undefined && !isDocument(target);
     const adopted =
       isShadowMount &&
       markers === undefined &&
       adoptPromotedClosure(target, catalog, closure, state, flags);
     if (!adopted) {
       linkElements = [];
-      const linkStartedAt = opShadow ? performanceNow() : 0;
+      const linkStartedAt = isShadowMount && opShadow ? performanceNow() : 0;
       installOrderedElements(
         target,
         catalog,
-        closure,
+        ord ? ord[0] : closure,
         state,
         markers,
-        appendResource,
+        ord ? ord[1] : appendResource,
         rootId,
         linkElements,
       );
-      if (isShadowMount) opShadow?.[3](host, target, linkElements, flags, linkStartedAt);
+      if (isShadowMount) opShadow?.[2](host, target, linkElements, flags, linkStartedAt);
     }
   }
 
   state.dl?.record(host, closure);
 
   const ready = modules && opMod
-    ? opMod(target, catalog, modules, onLazy ? undefined : rootId, state)
+    ? opMod[0](target, catalog, modules, onLazy ? undefined : rootId, state)
     : undefined;
   if (onLazy) {
     const finish = (): Promise<void> | undefined => onLazy(rootId, target, catalog, closure, state, host!, linkElements);

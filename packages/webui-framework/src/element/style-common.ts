@@ -79,6 +79,22 @@ export interface WebUIStyleGlobal {
 // A string represents one resource installed by a closure with the same ID.
 export const targetStates = new WeakMap<StyleTarget, TargetStyleState | string>();
 
+let createLinkSource: typeof linkSource | undefined;
+
+export function enableLinkCommon(): (
+  target: StyleTarget,
+  id: string,
+  resource: { href: string; base?: string },
+  before: Element | null,
+  staged: boolean,
+) => HTMLLinkElement {
+  createLinkSource = linkSource;
+  return (target, id, resource, before, staged) => {
+    const doc = owningDocument(target);
+    return appendLinkResource(doc, markerScope(target), id, resolveAsset(resource.href, doc, resource), before, staged);
+  };
+}
+
 function linkSource(doc: Document, state: TargetStyleState, catalog: DocumentCatalog): DocumentLinks {
   const uses = new WeakMap<Node, Set<string>>();
   return {
@@ -313,8 +329,8 @@ export function targetStyleState(
     i: existing,
   };
   targetStates.set(target, state);
-  if (isDocument(target) && styleGlobal(target)?.documentLinkRoot) {
-    state.dl = linkSource(target, state, catalog);
+  if (isDocument(target) && styleGlobal(target)?.documentLinkRoot && createLinkSource) {
+    state.dl = createLinkSource(target, state, catalog);
   }
   if (existing !== undefined) return state;
   if (freshShadow && !isDocument(target) && target.firstChild === null) return state;

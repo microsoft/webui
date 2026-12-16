@@ -2156,6 +2156,7 @@ version = "3.5.1"
 dependencies = [
  "anyhow",
  "expand-tilde",
+ "microsoft-webui-protocol",
  "serde",
  "serde_json",
  "tempfile",
