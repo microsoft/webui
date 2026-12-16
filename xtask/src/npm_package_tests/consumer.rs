@@ -6,7 +6,9 @@ use crate::publish::{press_cli_binary, PlatformEntry};
 use crate::util::{build_command, run_command_quiet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::process::Command;
 
 pub(super) struct PackedTarballs {
@@ -229,13 +231,40 @@ pub(super) fn assert_node_absent_from_path(
     cwd: &Path,
     isolated_path: &OsStr,
 ) -> Result<(), String> {
-    // Use `which_in` rather than `Command::new("node")` because Win32 `CreateProcessW`
-    // resolves bare executable names against the *parent* process's PATH, not the child's.
-    if let Ok(found) = which::which_in("node", Some(isolated_path), cwd) {
-        return Err(format!(
-            "node is still reachable on isolated PATH at {}",
-            found.display()
-        ));
+    #[cfg(windows)]
+    {
+        // Use `which_in` rather than `Command::new("node")` because Win32 `CreateProcessW`
+        // resolves bare executable names against the *parent* process's PATH, not the child's.
+        if let Ok(found) = which::which_in("node", Some(isolated_path), cwd) {
+            return Err(format!(
+                "node is still reachable on isolated PATH at {}",
+                found.display()
+            ));
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        for dir in std::env::split_paths(isolated_path) {
+            let search_dir = if dir.as_os_str().is_empty() {
+                cwd.to_path_buf()
+            } else if dir.is_relative() {
+                cwd.join(dir)
+            } else {
+                dir
+            };
+            let candidate = search_dir.join("node");
+            if candidate.is_file()
+                && fs::metadata(&candidate).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+            {
+                return Err(format!(
+                    "node is still reachable on isolated PATH at {}",
+                    candidate.display()
+                ));
+            }
+        }
+        Ok(())
+    }
 }

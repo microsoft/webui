@@ -54,18 +54,23 @@ impl StagedPackageGuard {
             None
         };
 
-        fs::copy(source, &destination).map_err(|error| {
-            format!(
-                "failed to stage {} -> {}: {error}",
-                source.display(),
-                destination.display()
-            )
-        })?;
-        set_executable(&destination, executable)?;
+        // Register rollback before copying or changing permissions so a partial
+        // write or chmod failure still restores the backup or removes the file.
         self.entries.push(StagedEntry {
             destination,
             backup,
         });
+        let Some(staged) = self.entries.last() else {
+            return Err("staged entry missing after registration".to_string());
+        };
+        fs::copy(source, &staged.destination).map_err(|error| {
+            format!(
+                "failed to stage {} -> {}: {error}",
+                source.display(),
+                staged.destination.display()
+            )
+        })?;
+        set_executable(&staged.destination, executable)?;
         Ok(())
     }
 
