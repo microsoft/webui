@@ -16,7 +16,7 @@ import type {
   ScopeFrame,
   TemplateInstance,
 } from '../element/types.js';
-import { evalCondition, TemplateElement } from '../template-element.js';
+import { evalCondition, isPartialScope, TemplateElement } from '../template-element.js';
 import type {
   PathSpec,
   TemplateBlockMeta,
@@ -700,13 +700,6 @@ function scheduleScroll(s: VState): void {
   });
 }
 
-function isBindingPartial(s: VState): boolean {
-  const p = s.b.collection;
-  const root = typeof p !== 'string' ? p[0] : (p.includes('.') ? p.slice(0, p.indexOf('.')) : p);
-  for (let f = s.b.scope; f; f = f.parent) if (f.name === root) return !!f.partial;
-  return !!(s.h as unknown as { $pr?: Set<string> }).$pr?.has(root);
-}
-
 function loadData(s: VState, seed?: VirtualSeedV1): void {
   const v = resolveVal(s, s.b.collection);
   const items = Array.isArray(v) ? v : EMPTY;
@@ -714,7 +707,7 @@ function loadData(s: VState, seed?: VirtualSeedV1): void {
   s.it = items;
   s.tt = tot;
   s.ds = s.p.st ? min(resolveNonNegativeInt(resolveVal(s, s.p.st), seed?.start ?? 0), tot) : 0;
-  s.b.partial = isBindingPartial(s) || undefined;
+  s.b.partial = isPartialScope(s.h as unknown as TemplateElement, s.b.collection, s.b.scope) || undefined;
 }
 
 function hasItem(s: VState, g: number): boolean {

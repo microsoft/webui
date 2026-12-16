@@ -1806,7 +1806,7 @@ function captureDescendantState(
   }
 }
 
-function isPartialScope(host: TemplateElement, path: PathSpec, scope?: ScopeFrame): boolean {
+export function isPartialScope(host: TemplateElement, path: PathSpec, scope?: ScopeFrame): boolean {
   const root = pathRoot(path);
   const frame = findScope(root, scope);
   return !!(frame ? frame.partial : host['$pr']?.has(root));
