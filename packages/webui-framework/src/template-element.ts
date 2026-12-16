@@ -1870,7 +1870,7 @@ export function writeComplexProperty(
       return;
     }
     if ((setStateKey as (key: string, value: unknown) => boolean).call(element, name, value)) {
-      const flush = !batchingRender && (element as TemplateElement)[RENDER_PENDING] && (element as TemplateElement)[FLUSH_UPDATES];
+      const flush = !batchingRender && (element as TemplateElement)[FLUSH_UPDATES];
       if (typeof flush === 'function') flush.call(element);
       return;
     }
