@@ -249,7 +249,7 @@ async function install(region: string, url: string, priority: Priority): Promise
     fail(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? `Lazy region pack ${url} failed with HTTP ${response.status}.`
-        : 'Invalid.',
+        : `${response.status} ${url}`,
     );
   }
   const pack = await response.json() as TemplatePack;
@@ -340,9 +340,7 @@ export function hydrated(host: LazyHost, region: string, instance?: TemplateInst
   const bag = window.__webui as ({ state?: unknown; _sl?: number } | undefined);
   if (!active.l && bag?.state !== undefined) {
     bag._sl = (bag._sl ?? 0) + 1;
-    const t = setTimeout(releaseLease, 15_000, active);
-    (t as { unref?: () => void }).unref?.();
-    active.l = t;
+    (active.l = setTimeout(releaseLease, 15_000, active) as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
   }
   hydrating.add(active);
 }
