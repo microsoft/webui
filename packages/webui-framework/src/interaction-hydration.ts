@@ -50,6 +50,7 @@ interface DisposalSlot {
 }
 
 const installedBoundaries = new WeakMap<Element, InstalledBoundary>();
+const failedBoundaries = new WeakMap<Element, { readonly e: unknown }>();
 let compilerRoot: WeakRef<Element> | undefined;
 
 interface ReplayTrail {
@@ -116,6 +117,7 @@ function notifyHydration(el: Element, event: HydrationEvent, err?: unknown): voi
   if (typeof window < 'u') {
     const w = (window.__webui ??= {}) as HydrationBridge;
     w._ib = installedBoundaries;
+    w._if = failedBoundaries;
     w._hc?.(el, event, err);
   }
 }
@@ -132,6 +134,7 @@ export function installInteractionHydration(
   const root = options.root ?? compilerMarkedRoot();
   const existing = installedBoundaries.get(root);
   if (existing) return existing.dispose;
+  failedBoundaries.delete(root);
   notifyHydration(root, HYDRATION_INTERACTION_INSTALLED);
 
   let loading: Promise<void> | undefined;
@@ -215,7 +218,10 @@ export function installInteractionHydration(
       },
       (error) => {
         remove();
-        if (!disposed) notifyHydration(root, HYDRATION_INTERACTION_FAILED, error);
+        if (!disposed) {
+          failedBoundaries.set(root, { e: error });
+          notifyHydration(root, HYDRATION_INTERACTION_FAILED, error);
+        }
         reportFailure(error, options.onError);
         throw error;
       },

@@ -532,12 +532,16 @@ function createRenderObserver() {
     }
   }
 
+  function finishIfIdle(target: WorkElement): void {
+    if (!executing.includes(target) && !gated?.has(target)) detach(target);
+  }
+
   function leaveRenderWork(
     element: WorkElement,
     previous: Set<Completion> | undefined,
   ): void {
     active = previous;
-    if (executing.pop() === element && !element[RENDER_PENDING]) schedulerHooks[2](element, true);
+    if (executing.pop() === element && !element[RENDER_PENDING]) finishIfIdle(element);
   }
 
   function failRenderWork(element: Element, error: unknown, observedOnly?: boolean): void {
@@ -718,9 +722,9 @@ function createRenderObserver() {
         leaveRenderWork(target, previous);
       }
     },
-    (target: WorkElement, keepSnapshot?: boolean): void => {
-      if (!keepSnapshot) snapshot = undefined;
-      if (!executing.includes(target) && !gated?.has(target)) detach(target);
+    (target: WorkElement): void => {
+      snapshot = undefined;
+      finishIfIdle(target);
     },
   ] as const;
 

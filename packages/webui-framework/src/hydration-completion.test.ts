@@ -119,6 +119,8 @@ const { resetStreamingModeForTests } = await import('./streaming-mode.js');
 const { abandonDeferredElement } = await import('./streaming-cleanup.js');
 const { addScripts, lazyScriptState, loadScripts } = await import('./lazy-scripts.js');
 const contract = await import('./render-completion-contract.js');
+const { installTemplateElementRuntime } = await import('./static-host.js');
+const { installInteractionHydration, wakeInteractionHydration } = await import('./interaction-hydration.js');
 const {
   hydrationCompletion,
   installHydrationCompletionRuntime,
@@ -126,7 +128,6 @@ const {
 } = await import('./hydration-completion.js');
 
 activateTemplateDefinitions();
-hydrationCompletion();
 (mockWindow as unknown as { __webuiPrefetchLazy?: unknown }).__webuiPrefetchLazy = { _ls: lazyScriptState };
 
 test.after(() => {
@@ -151,7 +152,85 @@ async function collectGarbage(): Promise<void> {
   gc();
 }
 
+test('standalone whenHydrated handles staticHosts defined and interaction loaders failed before lazy hook install', async () => {
+  assert.equal((mockWindow.__webui as { _hc?: unknown })._hc, undefined);
+  assert.equal((mockWindow.__webui as { _hn?: unknown })._hn, undefined);
+
+  registerTemplateData({
+    'hyd-preexisting-static': { v: 8, h: '<span></span>', l: [0], th: 1 },
+    'hyd-preexisting-noop': { v: 8, h: '', th: 1 },
+  });
+  installTemplateElementRuntime();
+
+  const PreStaticCtor = customElements.get('hyd-preexisting-static')!;
+  const PreNoopCtor = customElements.get('hyd-preexisting-noop')!;
+  assert.ok(PreStaticCtor);
+  assert.ok(PreNoopCtor);
+
+  const preFailRoot = new MockElement() as unknown as Element;
+  (preFailRoot as unknown as MockElement).localName = 'div';
+  const preFailChild = new MockElement() as unknown as Element;
+  (preFailChild as unknown as MockElement).localName = 'hyd-preinstall-failed-child';
+  (preFailChild as unknown as MockElement).parentNode = preFailRoot;
+  const preInstallErr = new Error('interaction loader failed before whenHydrated');
+  installInteractionHydration({
+    root: preFailRoot,
+    load: () => Promise.reject(preInstallErr),
+    onError: () => {},
+  });
+  await assert.rejects(wakeInteractionHydration(preFailRoot), err => err === preInstallErr);
+  assert.equal((mockWindow.__webui as { _hc?: unknown })._hc, undefined);
+
+  // First standalone whenHydrated() call installs hooks lazily after staticHosts & interaction failure.
+  const preStatic = new PreStaticCtor() as unknown as InstanceType<typeof TemplateElement>;
+  (preStatic as unknown as MockElement).localName = 'hyd-preexisting-static';
+  (preStatic as unknown as MockElement).isConnected = false;
+  (preStatic as unknown as MockElement).firstChild = { nodeType: 1 } as ChildNode;
+  const preStaticWait = whenHydrated(preStatic, () => 'pre-static-ready');
+  (preStatic as unknown as MockElement).isConnected = true;
+  preStatic.connectedCallback();
+  assert.equal(await preStaticWait, 'pre-static-ready');
+  assert.equal((preStatic as unknown as { $deferredSSR?: boolean }).$deferredSSR, true);
+
+  // Detaching and reconnecting the already-defined dormant static host also settles.
+  (preStatic as unknown as MockElement).isConnected = false;
+  preStatic.disconnectedCallback();
+  const reconnectWait = whenHydrated(preStatic, () => 'pre-static-reconnected');
+  (preStatic as unknown as MockElement).isConnected = true;
+  preStatic.connectedCallback();
+  assert.equal(await reconnectWait, 'pre-static-reconnected');
+
+  const preNoop = new PreNoopCtor() as unknown as HTMLElement & { connectedCallback(): void };
+  (preNoop as unknown as MockElement).localName = 'hyd-preexisting-noop';
+  (preNoop as unknown as MockElement).isConnected = false;
+  const preNoopWait = whenHydrated(preNoop, () => 'pre-noop-ready');
+  (preNoop as unknown as MockElement).isConnected = true;
+  preNoop.connectedCallback();
+  assert.equal(await preNoopWait, 'pre-noop-ready');
+
+  // Late waiter under the pre-install failed interaction boundary rejects instead of hanging.
+  await assert.rejects(whenHydrated(preFailChild), err => err === preInstallErr);
+
+  // Reinstalling the boundary clears the retained failure.
+  const disposeRetry = installInteractionHydration({
+    root: preFailRoot,
+    load: () => new Promise(() => {}),
+  });
+  let retrySettled = false;
+  const retryWait = whenHydrated(preFailChild).then(
+    () => { retrySettled = true; },
+    () => { retrySettled = true; },
+  );
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(retrySettled, false);
+  disposeRetry();
+  (preFailChild as unknown as MockElement).isConnected = false;
+  await Promise.race([retryWait, Promise.resolve()]);
+});
+
 test('whenHydrated validates callback, resolves already-hydrated elements asynchronously, and installs $whenHydrated', async () => {
+  hydrationCompletion();
   assert.equal(installHydrationCompletionRuntime, hydrationCompletion);
   registerTemplateData({ 'hyd-ready': { v: 8, h: '' } });
   class HydReady extends TemplateElement {}
@@ -738,7 +817,9 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
   }
 
   // Pending scheduled staticHosts (__th === 1) prevents metadata-only readiness before upgrade.
+  (mockWindow.__webui as { templateHostExclusions?: Set<string> }).templateHostExclusions = new Set(['hyd-scheduled-static']);
   registerTemplateData({ 'hyd-scheduled-static': { v: 8, h: '', th: 1 } });
+  delete (mockWindow.__webui as { templateHostExclusions?: Set<string> }).templateHostExclusions;
   const scheduledStatic = new MockElement() as unknown as Element;
   (scheduledStatic as unknown as MockElement).localName = 'hyd-scheduled-static';
   (mockWindow.__webui as { __th?: number }).__th = 1;
@@ -863,27 +944,33 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
   assert.equal(await noopWait, undefined);
   assert.equal(noopRan, 0);
 
-  const wrapNoop = (mockWindow.__webui as { _hn?: (b: CustomElementConstructor) => CustomElementConstructor })._hn;
-  assert.ok(wrapNoop, 'hydration.js installs _hn wrapper');
-  class FakeBaseNoop extends HTMLElement {
-    connectedCallback(): void {
-      (this as unknown as Record<string, unknown>).hasAttribute = 'shadowed';
-    }
-  }
-  const WrappedNoop = wrapNoop!(FakeBaseNoop as unknown as CustomElementConstructor);
-  customElements.define('hyd-shadowed-noop', WrappedNoop);
+  registerTemplateData({ 'hyd-shadowed-noop': { v: 8, h: '', th: 1 } });
+  const ShadowedNoopCtor = customElements.get('hyd-shadowed-noop')!;
+  assert.ok(ShadowedNoopCtor, 'staticHosts defines NoopTemplateHost');
   const origQuery2 = mockDocument.querySelector;
   mockDocument.querySelector = () => ({}) as never;
   resetStreamingModeForTests();
   try {
-    const shadowedHost = new WrappedNoop() as unknown as HTMLElement & { connectedCallback(): void };
+    const shadowedHost = new ShadowedNoopCtor() as unknown as HTMLElement & {
+      connectedCallback(): void;
+      disconnectedCallback(): void;
+    };
     (shadowedHost as unknown as MockElement).localName = 'hyd-shadowed-noop';
     (shadowedHost as unknown as MockElement).isConnected = false;
     const shadowedWait = whenHydrated(shadowedHost, () => 'shadowed-ok');
     (shadowedHost as unknown as MockElement).isConnected = true;
-    shadowedHost.connectedCallback();
+    const origApply = shadowedHost.connectedCallback.bind(shadowedHost);
+    // Simulate a parent `:has-attribute` binding shadowing `hasAttribute` during connection.
+    shadowedHost.connectedCallback = function () {
+      (this as unknown as Record<string, unknown>).hasAttribute = 'shadowed';
+      origApply();
+    };
+    (shadowedHost as unknown as MockElement).hasAttribute = MockElement.prototype.hasAttribute;
+    origApply();
+    (shadowedHost as unknown as Record<string, unknown>).hasAttribute = 'shadowed';
     assert.equal(await shadowedWait, 'shadowed-ok');
     assert.equal(await whenHydrated(shadowedHost, () => 'shadowed-again'), 'shadowed-again');
+    assert.equal(typeof shadowedHost.disconnectedCallback, 'function', 'wrapped NoopTemplateHost installs disconnectedCallback');
   } finally {
     mockDocument.querySelector = origQuery2;
     resetStreamingModeForTests();

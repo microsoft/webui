@@ -27,7 +27,7 @@ import {
 import {
   HYDRATION_DISCONNECTED,
   HYDRATION_INTERACTION_FAILED,
-  HYDRATION_INTERACTION_INSTALLED,
+  HYDRATION_READY,
   type HydrationBridge,
   type HydrationEvent,
 } from './hydration-completion-contract.js';
@@ -88,7 +88,6 @@ interface WaiterToken {
 type WaiterEntry = [Set<HydrationWaiter>, WaiterToken?];
 
 const elementFailures = new WeakMap<Element, { readonly e: unknown }>();
-const interactionFailures = new WeakMap<Element, { readonly e: unknown }>();
 const waitersByElement = new WeakMap<Element, WaiterEntry>();
 const activeWaiterRefs = new Set<WeakRef<Element>>();
 const pendingDefinedTags = new WeakMap<CustomElementRegistry, Map<string, Set<WeakRef<Element>>>>();
@@ -196,7 +195,9 @@ function findPendingLoadFailure(
   stop?: Element,
   respectNestedBoundary = false,
 ): { readonly e: unknown } | 0 | -1 | undefined {
-  const activeBounds = respectNestedBoundary ? getBridge()?._ib : undefined;
+  const bridge = getBridge();
+  const activeBounds = respectNestedBoundary ? bridge?._ib : undefined;
+  const failedBounds = !stop ? bridge?._if : undefined;
   const loaders = respectNestedBoundary ? lazyState()?.[1] : undefined;
   let sawManaged = false;
   let pendingTags: string[] | undefined;
@@ -228,8 +229,8 @@ function findPendingLoadFailure(
           if (meta && meta.th !== 1) (pendingTags ??= []).push(tag);
         }
       }
-      if (!stop && pendingTags?.length) {
-        const iFail = interactionFailures.get(target);
+      if (failedBounds && pendingTags?.length) {
+        const iFail = failedBounds.get(target);
         if (iFail) return iFail;
       }
     }
@@ -525,33 +526,14 @@ function wrapOps(base: RenderCompletionOps): RenderCompletionOps {
 }
 
 function onHydrationEvent(el: Element, event: HydrationEvent, error?: unknown): void {
-  if (event === HYDRATION_INTERACTION_INSTALLED) interactionFailures.delete(el);
-  else if (event === HYDRATION_DISCONNECTED) { if (!el.isConnected) resetElement(el); }
-  else if (event === HYDRATION_INTERACTION_FAILED) {
-    const fail = { e: error };
-    interactionFailures.set(el, fail);
-    rejectWaitersInScope(el, fail);
-  } else if (!event) recordFailure(el, hydrationInvalidState(el, 'streaming boundary was abandoned'));
-  else settleIfReady(el);
+  if (event === HYDRATION_DISCONNECTED) { if (!el.isConnected) resetElement(el); }
+  else if (event === HYDRATION_INTERACTION_FAILED) rejectWaitersInScope(el, { e: error });
+  else if (!event) recordFailure(el, hydrationInvalidState(el, 'streaming boundary was abandoned'));
+  else if (event === HYDRATION_READY) settleIfReady(el);
 }
 
-function wrapStaticHost(Base: CustomElementConstructor, kind?: 0 | 1): CustomElementConstructor {
-  if (kind) {
-    const baseDefer = (Base.prototype as { $didDeferSSRHydration?: () => void }).$didDeferSSRHydration;
-    return class extends Base {
-      $didDeferSSRHydration(): void {
-        baseDefer?.call(this);
-        settleIfReady(this);
-      }
-    };
-  }
-  const baseConnect = (Base.prototype as { connectedCallback?: () => void }).connectedCallback;
+function wrapNoopHost(Base: CustomElementConstructor): CustomElementConstructor {
   return class extends Base {
-    connectedCallback(): void {
-      baseConnect?.call(this);
-      if (!isStreamedHost(this)) settleIfReady(this);
-    }
-
     disconnectedCallback(): void {
       onHydrationEvent(this, HYDRATION_DISCONNECTED);
     }
@@ -564,7 +546,7 @@ function ensureHooks(): void {
   if (typeof window < 'u') {
     const bridge = (window.__webui ??= {}) as HydrationBridge;
     bridge._hc = onHydrationEvent;
-    bridge._hn = wrapStaticHost;
+    bridge._hn = wrapNoopHost;
   }
   installRenderCompletionRuntime();
   wrapRenderCompletionOps(wrapOps);

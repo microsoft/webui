@@ -39,6 +39,10 @@ import type { HydrationBridge } from './hydration-completion-contract.js';
 
 let runtimeInstalled = false;
 
+function notifyStaticHost(host: Element): void {
+  (window.__webui as HydrationBridge | undefined)?._hc?.(host, 1);
+}
+
 // Static hosts are defined in a later task, so parent `:` writes can arrive
 // first. The WeakMap keeps hosts with no queued writes field-free.
 function applyPendingNoopHostState(host: HTMLElement): void {
@@ -48,6 +52,7 @@ function applyPendingNoopHostState(host: HTMLElement): void {
       if (!Object.hasOwn(host, key)) (host as unknown as Record<string, unknown>)[key] = values[key];
     }
   }
+  notifyStaticHost(host);
 }
 
 class NoopTemplateHost extends HTMLElement {
@@ -78,6 +83,7 @@ class StaticTemplateHost extends TemplateElement {
       this.$pb(staticBootstrapState());
     }
     if (this.$hasDeferredWrites()) this.$activateDeferredSSR();
+    notifyStaticHost(this);
   }
 
   protected override $primeSSRStateForDeferral(): void {
@@ -90,6 +96,7 @@ class StaticTemplateHost extends TemplateElement {
   ): void {
     this.$pb(state, true);
     if (this.$hasDeferredWrites()) this.$adb(state);
+    notifyStaticHost(this);
   }
 
   protected $shouldApplySSRBootstrapState(): boolean {
@@ -118,17 +125,19 @@ function defineMissingTemplateHost(tag: string, meta: TemplateMeta): void {
   if (!templates[tag] && templateCacheHooks?.lookup(tag) !== meta) {
     templates[tag] = meta;
   }
-  const wrap = (bag as HydrationBridge)._hn;
   if (
     meta.h || meta.tx || meta.a || meta.c || meta.r ||
     meta.eg || meta.b || meta.re || meta.tr || meta.sd ||
     hasCatalogStyleWork(tag)
   ) {
-    ((wrap ? wrap(StaticTemplateHost, 1) : class extends StaticTemplateHost {}) as typeof TemplateElement).define(tag);
+    (class extends StaticTemplateHost {}).define(tag);
   } else {
     // Prototype-only behavior avoids TemplateElement's per-instance state.
-    // Only wrap with disconnect/hydration hooks when `hydration.js` is active.
-    customElements.define(tag, wrap ? wrap(NoopTemplateHost) : class extends NoopTemplateHost {});
+    // Only wrap with disconnect hooks when `hydration.js` is active.
+    customElements.define(
+      tag,
+      (bag as HydrationBridge)._hn?.(NoopTemplateHost) ?? class extends NoopTemplateHost {},
+    );
   }
 }
 
