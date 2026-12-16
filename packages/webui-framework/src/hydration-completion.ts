@@ -129,8 +129,8 @@ function registryFor(el: Element): CustomElementRegistry {
 }
 
 function isNativeDefined(el: Element, ctor: CustomElementConstructor): boolean {
-  const nativeMatches = typeof Element < 'u' ? Element.prototype.matches : undefined;
-  return el instanceof ctor && (typeof nativeMatches !== 'function' || nativeMatches.call(el, ':defined'));
+  const matches = typeof Element < 'u' && Element.prototype.matches;
+  return el instanceof ctor && (!matches || matches.call(el, ':defined'));
 }
 
 function isStreamedHost(el: Element): boolean {
@@ -221,11 +221,11 @@ function findPendingLoadFailure(
         if (status !== undefined) {
           if (status && (!terminalOnly || status[1])) return { e: status[0] };
           sawManaged = true;
+        } else if (target === el) {
+          (pendingTags ??= []).push(tag);
         } else {
-          const meta = target === el ? undefined : getTemplate(tag);
-          if (target === el || (meta && meta.th !== 1)) {
-            (pendingTags ??= []).push(tag);
-          }
+          const meta = getTemplate(tag);
+          if (meta && meta.th !== 1) (pendingTags ??= []).push(tag);
         }
       }
       if (!stop && pendingTags?.length) {
@@ -535,7 +535,7 @@ function onHydrationEvent(el: Element, event: HydrationEvent, error?: unknown): 
   else settleIfReady(el);
 }
 
-function wrapStaticHost(Base: CustomElementConstructor, kind?: 1): CustomElementConstructor {
+function wrapStaticHost(Base: CustomElementConstructor, kind?: 0 | 1): CustomElementConstructor {
   if (kind) {
     const baseDefer = (Base.prototype as { $didDeferSSRHydration?: () => void }).$didDeferSSRHydration;
     return class extends Base {

@@ -58,7 +58,7 @@ export let observingRender = false;
 let gated: Map<WorkElement, number> | undefined;
 let blocked: BlockedRefs | undefined;
 let pendingTasks: Map<Element, Set<RenderTask>> | undefined;
-let snapshot: Map<object, Set<Work>> | undefined;
+let snapshot: Map<object, Set<Work> | undefined> | undefined;
 let active: Set<Completion> | undefined;
 type RenderObserverState = ReturnType<typeof createRenderObserver>;
 let renderState: RenderObserverState | undefined;
@@ -67,7 +67,7 @@ let cachedState: WeakRef<RenderObserverState> | undefined;
 let retiring = false;
 
 function addByKey<K extends object, V>(
-  map: Map<K, Set<V>> | WeakMap<K, Set<V>>,
+  map: Map<K, Set<V> | undefined> | WeakMap<K, Set<V>>,
   key: K,
   value: V,
 ): void {
@@ -213,13 +213,9 @@ export function cancelRenderTask(task: RenderTask): void {
 
 export function queueRenderWork(element: WorkElement, kind: number, immediate = false): boolean {
   if (immediate && !observingRender) return false;
-  if (renderState) renderState.q(element, kind);
-  else queueUnobservedWork(element, kind);
+  (gated ??= new Map()).set(element, (gated.get(element) ?? 0) | kind);
+  if (observingRender) renderState?.q(element);
   return true;
-}
-
-function queueUnobservedWork(element: WorkElement, kind?: number): void {
-  if (kind !== undefined) (gated ??= new Map()).set(element, (gated.get(element) ?? 0) | kind);
 }
 
 export function hasRenderWork(element: WorkElement, kind: number): boolean {
@@ -227,14 +223,10 @@ export function hasRenderWork(element: WorkElement, kind: number): boolean {
 }
 
 export function finishRenderWork(element: WorkElement, kind: number): void {
-  if (!gated && !renderState) return;
   if (gated) {
     const remaining = (gated.get(element) ?? 0) & ~kind;
     if (remaining) gated.set(element, remaining);
-    else {
-      gated.delete(element);
-      snapshot = undefined;
-    }
+    else gated.delete(element);
   }
   renderState?.f(element);
 }
@@ -351,7 +343,11 @@ function createRenderObserver() {
           addByKey(snap, snap, snapWork!);
           snap = undefined;
           if (!open) break;
-        } else addByKey(snap, cur, snapWork!);
+        } else {
+          const sr = (cur as Element).shadowRoot;
+          if (sr) snap.set(sr, snap.get(sr));
+          addByKey(snap, cur, snapWork!);
+        }
       }
       if (open) {
         const matches = completionsByRoot.get(cur as Element);
@@ -455,14 +451,10 @@ function createRenderObserver() {
     if (completion.j.has(work) || !completion.s) return;
     let observers = observersByWork.get(work);
     if (!observers) {
-      observers = completion.g ??= new Set<Completion>().add(completion);
-      observersByWork.set(work, observers);
+      observersByWork.set(work, completion.g ??= new Set<Completion>().add(completion));
     } else if (!observers.has(completion)) {
       // A single observer is shared across its jobs; only overlaps need a copy.
-      if (observers.size === 1) {
-        observers = new Set(observers);
-        observersByWork.set(work, observers);
-      }
+      if (observers.size === 1) observersByWork.set(work, observers = new Set(observers));
       observers.add(completion);
     }
     completion.j.add(work);
@@ -545,7 +537,7 @@ function createRenderObserver() {
     previous: Set<Completion> | undefined,
   ): void {
     active = previous;
-    if (executing.pop() === element && !element[RENDER_PENDING]) schedulerHooks[2](element);
+    if (executing.pop() === element && !element[RENDER_PENDING]) schedulerHooks[2](element, true);
   }
 
   function failRenderWork(element: Element, error: unknown, observedOnly?: boolean): void {
@@ -705,8 +697,7 @@ function createRenderObserver() {
   }
 
   const schedulerHooks = [
-    (target: Element, kind?: number): void => {
-      queueUnobservedWork(target, kind);
+    (target: Element): void => {
       if (observingRender) {
         if (target.isConnected) expectedRemovals?.delete(target);
         enroll(target, undefined, true);
@@ -727,7 +718,8 @@ function createRenderObserver() {
         leaveRenderWork(target, previous);
       }
     },
-    (target: WorkElement): void => {
+    (target: WorkElement, keepSnapshot?: boolean): void => {
+      if (!keepSnapshot) snapshot = undefined;
       if (!executing.includes(target) && !gated?.has(target)) detach(target);
     },
   ] as const;

@@ -35,8 +35,8 @@ export interface HydrationBridge {
   _hc?: HydrationHook;
   /** Active interaction-boundary registry published by `interaction-hydration.ts` for nested-boundary isolation. */
   _ib?: WeakMap<Element, unknown>;
-  /** Opt-in static-host subclass wrapper registered by `hydration.js` (`kind=1` for `StaticTemplateHost`, omitted for `NoopTemplateHost`). */
-  _hn?: (base: CustomElementConstructor, kind?: 1) => CustomElementConstructor;
+  /** Opt-in static-host subclass wrapper registered by `hydration.js` (`kind=1` for `StaticTemplateHost`, `0`/omitted for `NoopTemplateHost`). */
+  _hn?: (base: CustomElementConstructor, kind?: 0 | 1) => CustomElementConstructor;
   /** Flag set by `startRuntime({ staticHosts })` when compiler-owned static host definitions are scheduled. */
   __th?: number;
   /** Tags excluded from compiler-owned static host definition. */

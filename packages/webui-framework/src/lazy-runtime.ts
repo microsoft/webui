@@ -141,8 +141,7 @@ export function disconnectPending(host: LazyHost): void {
 
 function forEachBlock(template: TemplateMeta, visit: (block: TemplateBlockMeta) => void): void {
   visit(template);
-  const blocks = template.b;
-  if (blocks) for (let i = 0; i < blocks.length; i++) visit(blocks[i]);
+  if (template.b) for (const block of template.b) visit(block);
 }
 
 /** A loaded region or shared block, validated against its owner when given. */
@@ -170,9 +169,9 @@ function revive(id: string): TemplateMeta | undefined {
   const entry = released.get(id);
   if (!entry) return;
   released.delete(id);
-  const template = entry[1].deref();
+  const [bit, ref] = entry;
+  const template = ref.deref();
   if (!template) return;
-  const bit = entry[0];
   const runtime = window.__webui ??= {};
   (runtime.templates ??= {})[id] = template;
   registered.set(id, [bit, runtime.inventoryEpoch]);
@@ -244,7 +243,7 @@ async function install(region: string, url: string, priority: Priority): Promise
   let fresh: Record<string, TemplateMeta> | undefined;
   const freshIds = new Set<string>();
   if (templates) {
-    for (const id in templates) {
+    for (const id of Object.keys(templates)) {
       if (
         !stale?.has(id)
         && (registry?.[id] || revive(id) || window.__webuiRetainTemplate?.(id))
@@ -327,9 +326,17 @@ export function hydrated(host: LazyHost, region: string, instance?: TemplateInst
  * failures are reported at most once per owner (and globally for uncanceled
  * fallback reporting) and never left in a retryable state.
  */
-function dropPending(host: LazyHost, entries: Map<ActivationKey, Activation>, key: ActivationKey): void {
+function dropPending(
+  host: LazyHost,
+  entries: Map<ActivationKey, Activation>,
+  key: ActivationKey,
+  entry: Activation,
+  cancel?: boolean,
+): void {
   entries.delete(key);
   if (!entries.size) pending.delete(host);
+  hydrating.delete(entry);
+  if (cancel) cancelRenderTask(entry);
 }
 
 function track(
@@ -350,8 +357,7 @@ function track(
   queueRenderTask(entry);
   const done = (error?: { readonly value: unknown }): void => {
     if (entries.get(key) !== entry) return;
-    dropPending(host, entries, key);
-    hydrating.delete(entry);
+    dropPending(host, entries, key, entry);
     const before = enterRenderTask(entry);
     try {
       const handle = typeof key === 'string' ? undefined : key;
@@ -395,9 +401,7 @@ export function cancelActivation(host: LazyHost, handle: LazyCondHandle | undefi
   terminal.delete(handle);
   const entries = pending.get(host);
   const entry = entries?.get(handle);
-  if (!entry) return;
-  dropPending(host, entries!, handle);
-  cancelRenderTask(entry);
+  if (entry) dropPending(host, entries!, handle, entry, true);
 }
 
 function within(instance: TemplateInstance | undefined, root: TemplateInstance): boolean {
@@ -417,12 +421,10 @@ export function disposeActivations(host: LazyHost, root: TemplateInstance): void
         if (within(instance, root)) instances.delete(instance);
       }
       if (instances.size) continue;
-      hydrating.delete(entry);
     } else if (!within(key.owner, root)) {
       continue;
     }
-    dropPending(host, entries, key);
-    cancelRenderTask(entry);
+    dropPending(host, entries, key, entry, true);
   }
 }
 
@@ -431,17 +433,18 @@ export function joinHydratedMount(
   host: LazyHost,
   lastNode: (instance: TemplateInstance) => Node | null,
 ): boolean {
-  if (!observingRender || !hydrating.size) return false;
   let associated = false;
-  for (const entry of hydrating) {
-    if (entry.element === host || !entry.i) continue;
-    for (const instance of entry.i) {
-      let node: Node | null = instance.nodes[0] ?? null;
-      const end = lastNode(instance);
-      while (node && !inScope(host, node)) node = node === end ? null : node.nextSibling;
-      if (node) {
-        associated = associateRenderTask(entry, host) || associated;
-        break;
+  if (observingRender) {
+    for (const entry of hydrating) {
+      if (entry.element === host || !entry.i) continue;
+      for (const instance of entry.i) {
+        let node: Node | null = instance.nodes[0] ?? null;
+        const end = lastNode(instance);
+        while (node && !inScope(host, node)) node = node === end ? null : node.nextSibling;
+        if (node) {
+          associated = associateRenderTask(entry, host) || associated;
+          break;
+        }
       }
     }
   }
@@ -571,9 +574,10 @@ function onIntent(event: Event): void {
 
 function flushQueue(key: string | number, background?: boolean): void {
   const waiting = queues.get(key);
-  if (!waiting) return;
-  queues.delete(key);
-  for (const [region, url, , styles] of waiting.values()) prefetch(region, url, styles, background);
+  if (waiting) {
+    queues.delete(key);
+    for (const [region, url, , styles] of waiting.values()) prefetch(region, url, styles, background);
+  }
 }
 
 /**
@@ -622,10 +626,11 @@ function releaseInactive(): void {
     if (!record) continue;
     registered.delete(region);
     const [bit, epoch] = record;
-    const template = runtime?.templates?.[region];
+    const templates = runtime?.templates;
+    const template = templates?.[region];
     // Template collection already reset this epoch's registry and inventory.
     if (!template || epoch !== runtime!.inventoryEpoch) continue;
-    delete runtime!.templates![region];
+    delete templates![region];
     released.set(region, [bit, new WeakRef(template)]);
     writeBit(runtime!, bit, false);
   }
@@ -637,6 +642,6 @@ function writeBit(runtime: WebUIRuntimeGlobal, bit: number | undefined, set: boo
   const index = (bit >> 2) ^ 1;
   const text = (runtime.inventory ?? '').padEnd((index | 1) + 1, '0');
   const digit = parseInt(text[index], 16);
-  const mask = 1 << (bit & 3);
-  runtime.inventory = text.slice(0, index) + (set ? digit | mask : digit & ~mask).toString(16) + text.slice(index + 1);
+  const next = set ? digit | (1 << (bit & 3)) : digit & ~(1 << (bit & 3));
+  runtime.inventory = text.slice(0, index) + next.toString(16) + text.slice(index + 1);
 }

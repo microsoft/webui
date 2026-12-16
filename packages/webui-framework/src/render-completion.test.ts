@@ -4,6 +4,12 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import {
+  enqueueRender,
+  finishRender,
+  flushRender,
+  RENDER,
+} from './render-scheduler.js';
+import {
   associateRenderTask,
   blockRenderWork,
   cancelRenderTask,
@@ -1711,6 +1717,79 @@ test('no-op callback exits do not invalidate the shared turn snapshot across sib
   const res = await Promise.all(waits);
   assert.equal(res[0], 0);
   assert.equal(res[199], 199);
+  assert.equal(observingRender, false);
+});
+
+test('pre-existing shadow roots receiving their first pending job do not rebuild the turn snapshot', async () => {
+  let parentReads = 0;
+  class ShadowTurn extends Host {
+    override get parentNode(): ParentNode | null {
+      parentReads++;
+      return this.parent;
+    }
+  }
+  const list = new Host();
+  const turns: ShadowTurn[] = [];
+  const shadowChildren: ShadowTurn[] = [];
+  const waits: Array<Promise<number | undefined>> = [];
+
+  for (let i = 0; i < 400; i++) {
+    const turn = new ShadowTurn();
+    turn.parent = list;
+    const sr = new Host();
+    Object.defineProperty(sr, 'nodeType', { value: 11, configurable: true });
+    Object.defineProperty(sr, 'host', { value: turn, configurable: true });
+    Object.defineProperty(turn, 'shadowRoot', { value: sr, configurable: true });
+    const inner = new ShadowTurn();
+    inner.parent = sr;
+    inner.getRootNode = () => sr;
+    turns.push(turn);
+    shadowChildren.push(inner);
+
+    // Queue host first, then shadow descendant, then open wait (common shadow-turn pattern).
+    queueRenderWork(turn, UPDATE_WORK);
+    queueRenderWork(inner, UPDATE_WORK);
+    waits.push(whenRendered(turn, undefined, () => i));
+  }
+
+  // If queuing `inner` rebuilt the snapshot 399 times, parentReads would be > 150,000.
+  assert.ok(parentReads < 20_000, `expected O(depth) parent reads without rebuilds, got ${parentReads}`);
+
+  for (let i = 0; i < turns.length; i++) {
+    finish(turns[i]);
+    finish(shadowChildren[i]);
+  }
+  const res = await Promise.all(waits);
+  assert.equal(res[0], 0);
+  assert.equal(res[399], 399);
+  assert.equal(observingRender, false);
+});
+
+test('synchronously flushed unobserved enqueueRender work is skipped in turn snapshot lookup', async () => {
+  class RenderHost extends Host {
+    rendered = 0;
+    [RENDER](): void {
+      this.rendered++;
+      finishRender(this);
+    }
+  }
+  const parent = new Host();
+  const child = new RenderHost();
+  child.parent = parent;
+  const siblingA = new Host();
+  const siblingB = new Host();
+
+  enqueueRender(child);
+  // Two unrelated waits build the snapshot while `child` has no observers.
+  const waitA = whenRendered(siblingA, undefined, () => 'a');
+  const waitB = whenRendered(siblingB, undefined, () => 'b');
+
+  // Synchronously flush `child` before waiting on `parent` in the same turn.
+  flushRender(child);
+  assert.equal(child.rendered, 1);
+
+  const parentWait = whenRendered(parent, undefined, () => 'parent-settled');
+  assert.deepEqual(await Promise.all([waitA, waitB, parentWait]), ['a', 'b', 'parent-settled']);
   assert.equal(observingRender, false);
 });
 

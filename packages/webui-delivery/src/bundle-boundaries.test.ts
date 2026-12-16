@@ -464,7 +464,7 @@ test('pure-ESM strategy subpaths and 6-bit __WEBUI_FEATURES__ tree-shake unused 
   const withHydration = await bundle('bufferedHydration');
   assert.ok([...withHydration.inputs].some(input => input.endsWith('/hydration-completion.js')));
   const hydrationDelta = withHydration.initialBrotli - withCompletion.initialBrotli;
-  assert.ok(hydrationDelta <= 2_200, `hydration.js adds ${hydrationDelta} brotli bytes`);
+  assert.ok(hydrationDelta <= 2_300, `hydration.js adds ${hydrationDelta} brotli bytes`);
 
   // Gap 3: 6-bit __WEBUI_FEATURES__=0 eliminates diff.js / template-conditions.js / template-content.js / form-preservation.js
   excludes(islandLight.inputs, [

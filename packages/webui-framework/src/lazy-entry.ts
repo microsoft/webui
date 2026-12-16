@@ -101,7 +101,7 @@ Object.assign(element, {
     if (!entry) return;
     const region = entry[1];
     const slot = owner.conds[index];
-    if (typeof region !== 'string' || (slot && (slot as TemplateInstance).meta)) return toggle.call(this, owner, index, rk, cs);
+    if (typeof region !== 'string' || (slot as TemplateInstance | undefined)?.meta) return toggle.call(this, owner, index, rk, cs);
     const m = owner.fragment ?? this.$meta;
     if (!evalCondition(this as unknown as TemplateElement, entry[0], owner.scope, m?.p)) {
       return cancelActivation(this, findLazyHandle(owner, index));
