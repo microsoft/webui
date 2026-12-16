@@ -802,6 +802,10 @@ enum ParseOp<'a> {
         range: Range<usize>,
         depth: usize,
     },
+    /// Flush zero-width inlined fragment stylesheet sites anchored at the exact
+    /// closing boundary of a parsed range (e.g. `<div><empty-css-frag></empty-css-frag></div>`
+    /// or EOF) while still inside the owning `<if>`/`<for>` scope.
+    FlushStyleSites(usize),
     EmitClose(&'a str),
     EndComponent(&'a str),
     EndHead(&'a str),
@@ -1684,7 +1688,7 @@ fn validate_inline_and_root_template(
     sole_top_level_element: bool,
     has_shadow_root: bool,
 ) -> Result<Option<((usize, usize), InlineFragmentMode)>> {
-    if source.contains("w-inline") {
+    if inline_light_dom::slots::contains_ascii_case_insensitive(source, b"w-inline") {
         if let Some(res) =
             check_inline_fragment_root(tag_name, source, diagnostic_source, sole_top_level_element)
         {
@@ -3776,9 +3780,12 @@ impl HtmlParser {
             }
             if let Some(fp) = self.fragment_plan.as_ref().filter(|fp| !fp.is_empty()) {
                 if !self.component_registry.contains(fragment_id) {
-                    if let Some(exp) =
-                        fp.expand_caller(fragment_id, html_content, &self.condition_parser)?
-                    {
+                    if let Some(exp) = fp.expand_caller(
+                        fragment_id,
+                        html_content,
+                        Some(html_content),
+                        &self.condition_parser,
+                    )? {
                         self.emit_inlined_native_control_warnings(&exp.inlined_tags);
                         let hosts = std::mem::replace(
                             &mut self.current_inlined_host_offsets,
@@ -4041,6 +4048,13 @@ impl HtmlParser {
         !content.is_empty() && !is_formatting_whitespace(content)
     }
 
+    fn push_scoped_parse(&self, ops: &mut Vec<ParseOp<'_>>, range: Range<usize>, depth: usize) {
+        if !self.current_inlined_style_sites.is_empty() {
+            ops.push(ParseOp::FlushStyleSites(range.end));
+        }
+        ops.push(ParseOp::Parse { range, depth });
+    }
+
     fn parse_range(
         &mut self,
         source: &str,
@@ -4048,11 +4062,15 @@ impl HtmlParser {
         fragments: &mut Vec<WebUIFragment>,
         depth: usize,
     ) -> Result<()> {
-        let mut ops = vec![ParseOp::Parse { range, depth }];
+        let mut ops = Vec::with_capacity(2);
+        self.push_scoped_parse(&mut ops, range, depth);
         let mut outlet_seen = false;
 
         while let Some(op) = ops.pop() {
             match op {
+                ParseOp::FlushStyleSites(offset) => {
+                    self.record_inlined_style_sites_in_span(offset, offset, fragments.len());
+                }
                 ParseOp::Parse { range, depth } => {
                     if depth > MAX_TEMPLATE_DEPTH {
                         return Err(self
@@ -4075,6 +4093,13 @@ impl HtmlParser {
                     while index < end {
                         let remaining = &source[index..end];
                         if remaining.starts_with("<!--") {
+                            if !self.current_inlined_style_sites.is_empty() {
+                                self.record_inlined_style_sites_in_span(
+                                    index,
+                                    index,
+                                    fragments.len(),
+                                );
+                            }
                             let Some(close) = html::find_comment_close(remaining) else {
                                 return Err(self
                                     .html_error(
@@ -4091,6 +4116,13 @@ impl HtmlParser {
                         }
 
                         if remaining.starts_with("<!") {
+                            if !self.current_inlined_style_sites.is_empty() {
+                                self.record_inlined_style_sites_in_span(
+                                    index,
+                                    index,
+                                    fragments.len(),
+                                );
+                            }
                             let Some(close) = html::find_declaration_close(remaining) else {
                                 return Err(self
                                     .html_error(
@@ -4386,7 +4418,7 @@ impl HtmlParser {
                         Vec::new()
                     };
 
-                    if !for_fragment.is_empty() || named_definition {
+                    if !for_fragment.is_empty() || !for_styles.is_empty() || named_definition {
                         if !for_styles.is_empty() {
                             self.inlined_style_deps
                                 .insert(fragment_id.clone(), for_styles);
@@ -4558,10 +4590,7 @@ impl HtmlParser {
                 self.add_raw_fragment("\n");
                 self.add_fragment(WebUIFragment::signal(&textarea_signal, false), fragments);
             } else {
-                ops.push(ParseOp::Parse {
-                    range: element.inner(),
-                    depth: depth + 1,
-                });
+                self.push_scoped_parse(ops, element.inner(), depth + 1);
             }
         }
         Ok(())
@@ -4650,10 +4679,7 @@ impl HtmlParser {
         // ignored there, so this is a no-op for existing output.
         fragments.push(structural_signal("head_start"));
         ops.push(ParseOp::EndHead(element.name()));
-        ops.push(ParseOp::Parse {
-            range: element.inner(),
-            depth: depth + 1,
-        });
+        self.push_scoped_parse(ops, element.inner(), depth + 1);
         Ok(())
     }
 
@@ -4682,10 +4708,7 @@ impl HtmlParser {
         fragments.push(structural_signal("body_start"));
         self.body_depth += 1;
         ops.push(ParseOp::EndBody(element.name()));
-        ops.push(ParseOp::Parse {
-            range: element.inner(),
-            depth: depth + 1,
-        });
+        self.push_scoped_parse(ops, element.inner(), depth + 1);
         Ok(())
     }
 
@@ -4975,10 +4998,7 @@ impl HtmlParser {
             // A reference can render this body in a different HTML placement.
             self.enter_opaque_style_source_scope(ops);
         }
-        ops.push(ParseOp::Parse {
-            range: element.inner(),
-            depth: depth + 1,
-        });
+        self.push_scoped_parse(ops, element.inner(), depth + 1);
         Ok(())
     }
 
@@ -5104,10 +5124,7 @@ impl HtmlParser {
             fragment_id,
             lazy,
         });
-        ops.push(ParseOp::Parse {
-            range: element.inner(),
-            depth: depth + 1,
-        });
+        self.push_scoped_parse(ops, element.inner(), depth + 1);
         Ok(())
     }
 
@@ -5322,10 +5339,7 @@ impl HtmlParser {
         ops.push(ParseOp::CompleteBoundary {
             boundary: PendingBoundary { declaration_id },
         });
-        ops.push(ParseOp::Parse {
-            range: element.inner(),
-            depth: depth + 1,
-        });
+        self.push_scoped_parse(ops, element.inner(), depth + 1);
         Ok(())
     }
 
@@ -5433,10 +5447,7 @@ impl HtmlParser {
             parent,
             fragment_id,
         });
-        ops.push(ParseOp::Parse {
-            range: element.inner(),
-            depth: depth + 1,
-        });
+        self.push_scoped_parse(ops, element.inner(), depth + 1);
         Ok(())
     }
 
@@ -5978,10 +5989,7 @@ impl HtmlParser {
         } else {
             ops.push(ParseOp::EndComponent(element.name()));
             self.enter_component_content_scope(ops);
-            ops.push(ParseOp::Parse {
-                range: element.inner(),
-                depth: depth + 1,
-            });
+            self.push_scoped_parse(ops, element.inner(), depth + 1);
         }
 
         Ok(())
@@ -7514,15 +7522,20 @@ impl HtmlParser {
         let mut frag_host_offsets: Vec<usize> = Vec::new();
         let mut frag_style_sites: Vec<(usize, String)> = Vec::new();
         let mut frag_tags: Vec<String> = Vec::new();
+        let caller_authored = input.authored_html.or(Some(html));
         if let Some(fp) = self.fragment_plan.as_ref().filter(|fp| !fp.is_empty()) {
-            if let Some(exp) = fp.expand_caller(tag_name, &ssr, &self.condition_parser)? {
+            if let Some(exp) =
+                fp.expand_caller(tag_name, &ssr, caller_authored, &self.condition_parser)?
+            {
                 ssr = exp.html;
                 frag_host_offsets = exp.host_offsets;
                 frag_style_sites = exp.style_sites;
                 frag_tags = exp.inlined_tags;
             }
             if let Some(ref mut art) = artifact {
-                if let Some(art_exp) = fp.expand_caller(tag_name, art, &self.condition_parser)? {
+                if let Some(art_exp) =
+                    fp.expand_caller(tag_name, art, caller_authored, &self.condition_parser)?
+                {
                     *art = art_exp.html;
                 }
             }

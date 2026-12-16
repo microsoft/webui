@@ -543,6 +543,50 @@ fn resolve_slot_diagnostic_site<'a>(
     (body_html, body_offset)
 }
 
+/// Map the `call_ordinal`-th `<callee_tag>` call site back to the caller's
+/// authored source so `unknown-slot-name` and `unslotted-light-content` report
+/// authored line/column/snippet offsets even after comment stripping or root
+/// `<template>` unwrapping.
+pub(crate) fn resolve_call_site_diagnostic_site<'a>(
+    caller_source: &'a str,
+    authored_source: Option<&'a str>,
+    callee_tag: &str,
+    fallback_offset: usize,
+    call_ordinal: usize,
+) -> (&'a str, usize) {
+    let Some(authored) = authored_source else {
+        return (caller_source, fallback_offset);
+    };
+    let mut stack = Vec::with_capacity(8);
+    stack.push(0..authored.len());
+    let mut seen = 0usize;
+    while let Some(range) = stack.pop() {
+        for event in Walker::new_range(authored, range.start, range.end) {
+            let Event::Element(el) = event else {
+                continue;
+            };
+            let tail = el.close_end()..range.end;
+            if !tail.is_empty() {
+                stack.push(tail);
+            }
+            if el.name().eq_ignore_ascii_case(callee_tag) {
+                if seen == call_ordinal {
+                    return (authored, el.start);
+                }
+                seen += 1;
+            }
+            if !el.self_closing() && !el.is_void() && !is_raw_text_tag(el.name()) {
+                let inner = el.inner();
+                if !inner.is_empty() {
+                    stack.push(inner);
+                }
+            }
+            break;
+        }
+    }
+    (caller_source, fallback_offset)
+}
+
 fn line_snippet_at(source: &str, offset: usize) -> String {
     let clamped = offset.min(source.len());
     let start = source[..clamped].rfind('\n').map_or(0, |n| n + 1);
@@ -558,7 +602,7 @@ fn line_snippet_at(source: &str, offset: usize) -> String {
     }
 }
 
-fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> bool {
+pub(crate) fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> bool {
     let bytes = haystack.as_bytes();
     if bytes.len() < needle_lower.len() {
         return false;

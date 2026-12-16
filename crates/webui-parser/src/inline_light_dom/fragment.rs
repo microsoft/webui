@@ -10,6 +10,7 @@
 //! while preserving ordered paired `.css` closures, static `<slot>` projection,
 //! strict lexical prop isolation, and caller attribute/event/`w-ref` passthrough.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
@@ -25,7 +26,10 @@ use super::fragment_rewrite::{
     collect_fragment_free_roots, partition_caller_attrs, rewrite_fragment_body, FragmentAttrTarget,
     FragmentRewriteInput, PartitionedCallerAttrs,
 };
-use super::slots::{distribute_call_site_children, scan_slots, SlotCatalog, SlotDiagContext};
+use super::slots::{
+    distribute_call_site_children, resolve_call_site_diagnostic_site, scan_slots, CallSiteSlots,
+    SlotCatalog, SlotDiagContext,
+};
 use super::strip_html_comments;
 
 /// Maximum expanded HTML size (bytes) permitted for one caller after `<template w-inline>` expansion.
@@ -87,7 +91,8 @@ impl FragmentPlan {
         let mut raw_bodies: BTreeMap<String, (String, bool, InlineFragmentMode)> = BTreeMap::new();
         for component in registry.get_all() {
             let tag = &component.tag_name;
-            if !component.html_content.contains("w-inline") {
+            if !super::slots::contains_ascii_case_insensitive(&component.html_content, b"w-inline")
+            {
                 continue;
             }
             let authored = registry.component_authored_source(tag);
@@ -149,7 +154,7 @@ impl FragmentPlan {
                 .as_deref()
                 .or_else(|| registry.get(&tag).map(|c| c.html_content.as_str()));
             let (body_html, _nested_hosts, style_sites, mut style_tags) =
-                match plan.expand_caller(&tag, &raw_body, &condition_parser)? {
+                match plan.expand_caller(&tag, &raw_body, authored_ref, &condition_parser)? {
                     Some(exp) => (
                         exp.html,
                         exp.host_offsets,
@@ -197,6 +202,7 @@ impl FragmentPlan {
         &self,
         caller_tag: &str,
         source: &str,
+        authored_source: Option<&str>,
         condition_parser: &ConditionParser,
     ) -> Result<Option<ExpandedFragments>> {
         if self.fragments.is_empty() || !contains_any_fragment_tag(source, &self.fragments) {
@@ -206,9 +212,11 @@ impl FragmentPlan {
             plan: self,
             caller_tag,
             caller_source: source,
+            caller_authored_source: authored_source,
             condition_parser,
             inlined_tags: Vec::new(),
             seen_tags: HashSet::new(),
+            call_site_ordinals: HashMap::new(),
             did_expand: false,
             total_emitted_bytes: 0,
         };
@@ -225,32 +233,38 @@ impl FragmentPlan {
     }
 }
 
-enum FrameOp<'a> {
+enum FrameOp {
     Range(Range<usize>),
-    Close(&'a str),
+    Close(Range<usize>),
 }
 
 struct PendingCallSite<'a> {
-    callee_tag: &'a str,
+    callee_tag: String,
     frag: &'a CompiledInlineFragment,
     attrs: PartitionedCallerAttrs,
-    call_site_offset: usize,
+    expanded_slots: CallSiteSlots,
+    pending_buckets: Vec<(Option<String>, String)>,
+    active_bucket: Option<Option<String>>,
 }
 
 struct ExpandFrame<'a> {
-    ops: Vec<FrameOp<'a>>,
+    source: Cow<'a, str>,
+    ops: Vec<FrameOp>,
     out: String,
     style_sites: Vec<(usize, String)>,
     pending_call: Option<PendingCallSite<'a>>,
+    is_root: bool,
 }
 
 struct ExpandCallerCtx<'a> {
     plan: &'a FragmentPlan,
     caller_tag: &'a str,
     caller_source: &'a str,
+    caller_authored_source: Option<&'a str>,
     condition_parser: &'a ConditionParser,
     inlined_tags: Vec<String>,
     seen_tags: HashSet<String>,
+    call_site_ordinals: HashMap<String, usize>,
     did_expand: bool,
     total_emitted_bytes: usize,
 }
@@ -261,26 +275,36 @@ struct ExpandedBody {
 }
 
 impl<'a> ExpandCallerCtx<'a> {
+    fn push_frame_bytes(&self, out: &mut String, text: &str) -> Result<()> {
+        if self.did_expand
+            && out.len().saturating_add(text.len()) > MAX_CALLER_FRAGMENT_EXPANSION_BYTES
+        {
+            return Err(invalid_fragment_usage_error(
+                self.caller_tag,
+                "`<template w-inline>` expansion exceeded the 256 KiB per-template safety budget",
+            ));
+        }
+        out.push_str(text);
+        Ok(())
+    }
+
     fn expand_iterative(&mut self, source: &'a str) -> Result<Option<ExpandedBody>> {
         let mut frames = Vec::with_capacity(4);
         frames.push(ExpandFrame {
+            source: Cow::Borrowed(source),
             ops: vec![FrameOp::Range(0..source.len())],
-            out: String::with_capacity(source.len()),
+            out: String::with_capacity(source.len().min(MAX_CALLER_FRAGMENT_EXPANSION_BYTES)),
             style_sites: Vec::new(),
             pending_call: None,
+            is_root: true,
         });
 
         while let Some(frame) = frames.last_mut() {
             let Some(op) = frame.ops.pop() else {
                 let finished = frames.pop().unwrap_or_else(|| unreachable!());
                 if let Some(parent) = frames.last_mut() {
-                    if let Some(pending) = parent.pending_call.take() {
-                        self.finish_call_site(
-                            pending,
-                            &finished.out,
-                            &finished.style_sites,
-                            parent,
-                        )?;
+                    if let Some(next_bucket) = self.complete_bucket_frame(finished, parent)? {
+                        self.push_bucket_frame(&mut frames, next_bucket)?;
                     }
                     continue;
                 }
@@ -300,25 +324,24 @@ impl<'a> ExpandCallerCtx<'a> {
             };
 
             match op {
-                FrameOp::Close(name) => {
+                FrameOp::Close(name_range) => {
+                    let close_len = name_range.len() + 3;
+                    if self.did_expand
+                        && frame.out.len().saturating_add(close_len)
+                            > MAX_CALLER_FRAGMENT_EXPANSION_BYTES
+                    {
+                        return Err(invalid_fragment_usage_error(
+                            self.caller_tag,
+                            "`<template w-inline>` expansion exceeded the 256 KiB per-template safety budget",
+                        ));
+                    }
                     frame.out.push_str("</");
-                    frame.out.push_str(name);
+                    frame.out.push_str(&frame.source[name_range]);
                     frame.out.push('>');
                 }
                 FrameOp::Range(range) => {
-                    if let Some(child_range) = self.step_frame_range(source, range, frame)? {
-                        if frames.len() >= MAX_FRAGMENT_NESTING_DEPTH {
-                            return Err(invalid_fragment_usage_error(
-                                self.caller_tag,
-                                "`<template w-inline>` call-site nesting exceeded the 32-level safety limit",
-                            ));
-                        }
-                        frames.push(ExpandFrame {
-                            ops: vec![FrameOp::Range(child_range.clone())],
-                            out: String::with_capacity(child_range.len()),
-                            style_sites: Vec::new(),
-                            pending_call: None,
-                        });
+                    if let Some(bucket_html) = self.step_frame_range(range, frame)? {
+                        self.push_bucket_frame(&mut frames, bucket_html)?;
                     }
                 }
             }
@@ -326,41 +349,214 @@ impl<'a> ExpandCallerCtx<'a> {
         Ok(None)
     }
 
+    fn push_bucket_frame(
+        &self,
+        frames: &mut Vec<ExpandFrame<'a>>,
+        bucket_html: String,
+    ) -> Result<()> {
+        if frames.len() >= MAX_FRAGMENT_NESTING_DEPTH {
+            return Err(invalid_fragment_usage_error(
+                self.caller_tag,
+                "`<template w-inline>` call-site nesting exceeded the 32-level safety limit",
+            ));
+        }
+        let len = bucket_html.len();
+        frames.push(ExpandFrame {
+            source: Cow::Owned(bucket_html),
+            ops: vec![FrameOp::Range(0..len)],
+            out: String::with_capacity(len.min(MAX_CALLER_FRAGMENT_EXPANSION_BYTES)),
+            style_sites: Vec::new(),
+            pending_call: None,
+            is_root: false,
+        });
+        Ok(())
+    }
+
+    fn complete_bucket_frame(
+        &mut self,
+        finished: ExpandFrame<'a>,
+        parent: &mut ExpandFrame<'a>,
+    ) -> Result<Option<String>> {
+        let Some(pending) = parent.pending_call.as_mut() else {
+            return Ok(None);
+        };
+        if let Some(bucket_key) = pending.active_bucket.take() {
+            match bucket_key {
+                None => {
+                    pending.expanded_slots.default_html = Some(finished.out);
+                    pending.expanded_slots.default_styles = finished.style_sites;
+                }
+                Some(name) => {
+                    pending
+                        .expanded_slots
+                        .named_html
+                        .insert(name.clone(), finished.out);
+                    if !finished.style_sites.is_empty() {
+                        pending
+                            .expanded_slots
+                            .named_styles
+                            .insert(name, finished.style_sites);
+                    }
+                }
+            }
+        }
+        if let Some((next_key, next_html)) = pending.pending_buckets.pop() {
+            pending.active_bucket = Some(next_key);
+            return Ok(Some(next_html));
+        }
+        if let Some(completed) = parent.pending_call.take() {
+            self.finish_call_site(completed, parent)?;
+        }
+        Ok(None)
+    }
+
     fn step_frame_range(
         &mut self,
-        source: &'a str,
         range: Range<usize>,
         frame: &mut ExpandFrame<'a>,
-    ) -> Result<Option<Range<usize>>> {
-        for event in Walker::new_range(source, range.start, range.end) {
-            match event {
-                Event::Text(t) => frame.out.push_str(t),
-                Event::Comment(r) | Event::Declaration(r) | Event::ClosingTag(r) => {
-                    frame.out.push_str(&source[r]);
+    ) -> Result<Option<String>> {
+        let mut cursor = range.start;
+        while cursor < range.end {
+            enum StepAction {
+                Text(Range<usize>),
+                Verbatim(Range<usize>),
+                CallSite {
+                    el_start: usize,
+                    el_close_end: usize,
+                    el_inner: Range<usize>,
+                    el_self_closing: bool,
+                    callee_tag: String,
+                    attrs: PartitionedCallerAttrs,
+                },
+                RegularEl {
+                    opening: Range<usize>,
+                    name_range: Range<usize>,
+                    close_end: usize,
+                    content_end: usize,
+                    inner: Range<usize>,
+                    self_closing: bool,
+                    is_void: bool,
+                    raw_skip: bool,
+                },
+            }
+
+            let action = {
+                let source = frame.source.as_ref();
+                let Some(event) = Walker::new_range(source, cursor, range.end).next() else {
+                    break;
+                };
+                match event {
+                    Event::Text(t) => StepAction::Text(cursor..cursor + t.len()),
+                    Event::Comment(r) | Event::Declaration(r) | Event::ClosingTag(r) => {
+                        StepAction::Verbatim(r)
+                    }
+                    Event::Element(el) => {
+                        if el.name() == "route" {
+                            self.check_route_not_fragment(&el)?;
+                        }
+                        let is_self_root =
+                            frame.is_root && el.name() == self.caller_tag && el.start == 0;
+                        if !is_self_root {
+                            if let Some(frag) = self.plan.fragments.get(el.name()) {
+                                let attrs = partition_caller_attrs(
+                                    self.caller_tag,
+                                    el.name(),
+                                    &el,
+                                    &frag.free_roots,
+                                    self.condition_parser,
+                                )?;
+                                StepAction::CallSite {
+                                    el_start: el.start,
+                                    el_close_end: el.close_end(),
+                                    el_inner: el.inner(),
+                                    el_self_closing: el.self_closing(),
+                                    callee_tag: el.name().to_string(),
+                                    attrs,
+                                }
+                            } else {
+                                let opening_end = el.start + el.opening().len();
+                                let name_start = el.start + 1;
+                                let name_end = name_start + el.name().len();
+                                StepAction::RegularEl {
+                                    opening: el.start..opening_end,
+                                    name_range: name_start..name_end,
+                                    close_end: el.close_end(),
+                                    content_end: el.content_end(),
+                                    inner: el.inner(),
+                                    self_closing: el.self_closing(),
+                                    is_void: el.is_void(),
+                                    raw_skip: is_raw_skip(el.name()),
+                                }
+                            }
+                        } else {
+                            let opening_end = el.start + el.opening().len();
+                            let name_start = el.start + 1;
+                            let name_end = name_start + el.name().len();
+                            StepAction::RegularEl {
+                                opening: el.start..opening_end,
+                                name_range: name_start..name_end,
+                                close_end: el.close_end(),
+                                content_end: el.content_end(),
+                                inner: el.inner(),
+                                self_closing: el.self_closing(),
+                                is_void: el.is_void(),
+                                raw_skip: is_raw_skip(el.name()),
+                            }
+                        }
+                    }
                 }
-                Event::Element(el) => {
-                    let tail = el.close_end()..range.end;
+            };
+
+            match action {
+                StepAction::Text(r) | StepAction::Verbatim(r) => {
+                    let end = r.end;
+                    self.push_frame_bytes(&mut frame.out, &frame.source[r])?;
+                    cursor = end;
+                }
+                StepAction::CallSite {
+                    el_start,
+                    el_close_end,
+                    el_inner,
+                    el_self_closing,
+                    callee_tag,
+                    attrs,
+                } => {
+                    let tail = el_close_end..range.end;
                     if !tail.is_empty() {
                         frame.ops.push(FrameOp::Range(tail));
                     }
-                    if el.name() == "route" {
-                        self.check_route_not_fragment(&el)?;
+                    let Some(frag) = self.plan.fragments.get(callee_tag.as_str()) else {
+                        return Ok(None);
+                    };
+                    return self.begin_call_site(
+                        (callee_tag, frag, attrs),
+                        (el_start, el_inner, el_self_closing),
+                        frame,
+                    );
+                }
+                StepAction::RegularEl {
+                    opening,
+                    name_range,
+                    close_end,
+                    content_end,
+                    inner,
+                    self_closing,
+                    is_void,
+                    raw_skip,
+                } => {
+                    let tail = close_end..range.end;
+                    if !tail.is_empty() {
+                        frame.ops.push(FrameOp::Range(tail));
                     }
-                    if !(el.name() == self.caller_tag && el.start == 0) {
-                        if let Some(frag) = self.plan.fragments.get(el.name()) {
-                            return self.begin_call_site(&el, frag, frame);
+                    self.push_frame_bytes(&mut frame.out, &frame.source[opening])?;
+                    if !self_closing && !is_void {
+                        if close_end > content_end {
+                            frame.ops.push(FrameOp::Close(name_range));
                         }
-                    }
-                    frame.out.push_str(el.opening());
-                    if !el.self_closing() && !el.is_void() {
-                        if el.close_end() > el.content_end() {
-                            frame.ops.push(FrameOp::Close(el.name()));
-                        }
-                        let inner = el.inner();
-                        if !inner.is_empty() && !is_raw_skip(el.name()) {
+                        if !inner.is_empty() && !raw_skip {
                             frame.ops.push(FrameOp::Range(inner));
                         } else if !inner.is_empty() {
-                            frame.out.push_str(&source[inner]);
+                            self.push_frame_bytes(&mut frame.out, &frame.source[inner])?;
                         }
                     }
                     return Ok(None);
@@ -372,86 +568,132 @@ impl<'a> ExpandCallerCtx<'a> {
 
     fn begin_call_site(
         &mut self,
-        el: &Element<'a>,
-        frag: &'a CompiledInlineFragment,
+        (callee_tag, frag, attrs): (String, &'a CompiledInlineFragment, PartitionedCallerAttrs),
+        (call_site_offset, inner_range, self_closing): (usize, Range<usize>, bool),
         frame: &mut ExpandFrame<'a>,
-    ) -> Result<Option<Range<usize>>> {
+    ) -> Result<Option<String>> {
         self.did_expand = true;
-        let callee_tag = el.name();
-        let attrs = partition_caller_attrs(
-            self.caller_tag,
-            callee_tag,
-            el,
-            &frag.free_roots,
-            self.condition_parser,
-        )?;
-        let pending = PendingCallSite {
+        let ordinal = {
+            let entry = self
+                .call_site_ordinals
+                .entry(callee_tag.clone())
+                .or_insert(0);
+            let current = *entry;
+            *entry += 1;
+            current
+        };
+        let (diag_source, diag_offset) = resolve_call_site_diagnostic_site(
+            if frame.is_root {
+                self.caller_source
+            } else {
+                frame.source.as_ref()
+            },
+            self.caller_authored_source,
+            &callee_tag,
+            call_site_offset,
+            ordinal,
+        );
+
+        // Distribute authored children into slot buckets BEFORE expanding nested
+        // child fragments so `slot="name"` on a multi-root child fragment (e.g.
+        // `<outer-card><inner-badge slot="header"></inner-badge></outer-card>`)
+        // routes the entire child fragment into the named slot rather than
+        // leaking `slot="header"` as an ambiguous passthrough attribute.
+        let authored_slots = if self_closing || inner_range.is_empty() {
+            CallSiteSlots::default()
+        } else {
+            distribute_call_site_children(
+                SlotDiagContext {
+                    caller_tag: self.caller_tag,
+                    callee_tag: &callee_tag,
+                    caller_source: diag_source,
+                    call_site_offset: diag_offset,
+                },
+                &frame.source[inner_range],
+                &[],
+                &frag.slots,
+                true,
+            )?
+        };
+
+        let mut expanded_slots = CallSiteSlots::default();
+        let mut pending_buckets: Vec<(Option<String>, String)> = Vec::new();
+        if let Some(default_html) = authored_slots.default_html {
+            if contains_any_fragment_tag(&default_html, &self.plan.fragments) {
+                pending_buckets.push((None, default_html));
+            } else {
+                expanded_slots.default_html = Some(default_html);
+            }
+        }
+        let mut named_entries: Vec<(String, String)> =
+            authored_slots.named_html.into_iter().collect();
+        named_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, html) in named_entries {
+            if contains_any_fragment_tag(&html, &self.plan.fragments) {
+                pending_buckets.push((Some(name), html));
+            } else {
+                expanded_slots.named_html.insert(name, html);
+            }
+        }
+
+        let mut pending = PendingCallSite {
             callee_tag,
             frag,
             attrs,
-            call_site_offset: el.start,
+            expanded_slots,
+            pending_buckets,
+            active_bucket: None,
         };
-        if el.self_closing() || el.inner().is_empty() {
-            self.finish_call_site(pending, "", &[], frame)?;
-            Ok(None)
-        } else {
-            let inner = el.inner();
+        if let Some((next_key, next_html)) = pending.pending_buckets.pop() {
+            pending.active_bucket = Some(next_key);
             frame.pending_call = Some(pending);
-            Ok(Some(inner))
+            return Ok(Some(next_html));
         }
+        self.finish_call_site(pending, frame)?;
+        Ok(None)
     }
 
     fn finish_call_site(
         &mut self,
         pending: PendingCallSite<'a>,
-        expanded_inner: &str,
-        inner_styles: &[(usize, String)],
         frame: &mut ExpandFrame<'a>,
     ) -> Result<()> {
         let PendingCallSite {
             callee_tag,
             frag,
             attrs,
-            call_site_offset,
+            expanded_slots,
+            ..
         } = pending;
         let site_offset = frame.out.len();
         if frag.has_css {
-            frame
-                .style_sites
-                .push((site_offset, callee_tag.to_string()));
+            frame.style_sites.push((site_offset, callee_tag.clone()));
         }
         for t in &frag.style_tags {
             if self.seen_tags.insert(t.clone()) {
                 self.inlined_tags.push(t.clone());
             }
         }
-        if self.seen_tags.insert(callee_tag.to_string()) {
-            self.inlined_tags.push(callee_tag.to_string());
+        if self.seen_tags.insert(callee_tag.clone()) {
+            self.inlined_tags.push(callee_tag.clone());
         }
 
-        let slots = distribute_call_site_children(
-            SlotDiagContext {
-                caller_tag: self.caller_tag,
-                callee_tag,
-                caller_source: self.caller_source,
-                call_site_offset,
-            },
-            expanded_inner,
-            inner_styles,
-            &frag.slots,
-            true,
-        )?;
+        let frame_remaining = MAX_CALLER_FRAGMENT_EXPANSION_BYTES.saturating_sub(frame.out.len());
+        let total_remaining =
+            (MAX_CALLER_FRAGMENT_EXPANSION_BYTES * 2).saturating_sub(self.total_emitted_bytes);
+        let max_output_bytes = frame_remaining.min(total_remaining);
 
         let rewritten = rewrite_fragment_body(&FragmentRewriteInput {
             caller_tag: self.caller_tag,
-            callee_tag,
+            callee_tag: &callee_tag,
             body_html: &frag.body_html,
             body_style_sites: &frag.style_sites,
             attr_target: frag.attr_target,
             single_outer_offset: frag.single_outer_offset,
             attrs: &attrs,
-            slots: &slots,
+            slots: &expanded_slots,
             condition_parser: self.condition_parser,
+            max_output_bytes,
         })?;
 
         self.total_emitted_bytes = self

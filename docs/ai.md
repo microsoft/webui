@@ -1769,10 +1769,12 @@ Before emitting WebUI code, confirm:
 - [ ] `::view-transition-*` rules are in the entry template, not component CSS.
 - [ ] `prefers-reduced-motion` is honored wherever motion is used.
 - [ ] No conditions mix `&&` with `||`, use parentheses, or use a ternary.
-- [ ] Every native `<slot>` resolves to Shadow DOM; in a `--dom light` build its
-      component authors a sole top-level `<template shadowrootmode="open">`.
-- [ ] A sole bare top-level `<template>` is an explicit Light wrapper and is
-      unwrapped even when the build fallback is Shadow.
+- [ ] Every runtime native `<slot>` resolves to Shadow DOM (`<template shadowrootmode="open">`
+      in a `--dom light` build); Light DOM static `<slot>` projection uses
+      `<template w-inline>` or `<template w-inline="host">`.
+- [ ] A sole top-level `<template>` (bare or carrying only `@event` / `w-render` /
+      `w-hydrate` root directives) is an explicit Light wrapper and is unwrapped
+      even when the build fallback is Shadow.
 
 ## Build and run
 

@@ -17,10 +17,10 @@ use crate::{ConditionParser, HtmlParser, ParserError, Result};
 
 use super::rewrite::{
     attr_quote, collect_condition_roots, collect_free_roots, collect_handlebars_roots,
-    format_condition_string_literal, is_valid_condition_path, is_valid_for_collection,
-    is_valid_state_path, push_attr_escaped, push_handlebars, push_text_escaped, record_path_root,
-    serialize_and_verify_condition, split_for_each, split_root, strip_condition_braces,
-    substitute_prop_path, PropBinding, RewrittenCond,
+    fold_compound, format_condition_string_literal, is_valid_condition_path,
+    is_valid_for_collection, is_valid_state_path, push_attr_escaped, push_handlebars,
+    push_text_escaped, record_path_root, serialize_and_verify_condition, split_for_each,
+    split_root, strip_condition_braces, substitute_prop_path, PropBinding, RewrittenCond,
 };
 use super::slots::{check_slotted_no_loop_capture, CallSiteSlots};
 
@@ -248,6 +248,7 @@ pub(crate) struct FragmentRewriteInput<'a> {
     pub(crate) attrs: &'a PartitionedCallerAttrs,
     pub(crate) slots: &'a CallSiteSlots,
     pub(crate) condition_parser: &'a ConditionParser,
+    pub(crate) max_output_bytes: usize,
 }
 
 /// Expanded `<template w-inline>` output at one call site.
@@ -284,7 +285,13 @@ pub(crate) fn rewrite_fragment_body(
         input,
         target_offset,
         local_loop_vars: Vec::new(),
-        output: String::with_capacity(input.body_html.len() + 64),
+        output: String::with_capacity(
+            input
+                .body_html
+                .len()
+                .min(input.max_output_bytes)
+                .saturating_add(64),
+        ),
         style_sites: Vec::new(),
         next_style_idx: 0,
     };
@@ -312,6 +319,24 @@ struct FragCtx<'a> {
 }
 
 impl<'a> FragCtx<'a> {
+    fn check_budget(&self, pending_buf_len: usize, extra: usize) -> Result<()> {
+        if self
+            .output
+            .len()
+            .saturating_add(pending_buf_len)
+            .saturating_add(extra)
+            > self.input.max_output_bytes
+        {
+            return Err(fragment_call_error(
+                self.input.caller_tag,
+                self.input.callee_tag,
+                "`<template w-inline>` expansion exceeded the 256 KiB per-template safety budget"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn rewrite_range(&mut self, initial: Range<usize>) -> Result<()> {
         let mut ops = vec![Op::Range(initial)];
         while let Some(op) = ops.pop() {
@@ -463,6 +488,7 @@ impl<'a> FragCtx<'a> {
                     "slotted caller expression collides with an inner `<for>` loop variable".into(),
                 ));
             }
+            self.check_budget(0, caller_html.len())?;
             let slot_base = self.output.len();
             for (rel, tag) in slot_styles {
                 self.style_sites.push((slot_base + *rel, tag.clone()));
@@ -756,6 +782,7 @@ impl<'a> FragCtx<'a> {
             }
             combined.push_str(caller_trimmed);
         }
+        self.check_budget(0, combined.len() + attr_name.len() + 4)?;
         self.output.push(' ');
         self.output.push_str(attr_name);
         self.output.push('=');
@@ -922,6 +949,7 @@ impl<'a> FragCtx<'a> {
 
     fn rewrite_text(&mut self, text: &str) -> Result<()> {
         if !HtmlParser::contains_handlebars(text) {
+            self.check_budget(0, text.len())?;
             self.output.push_str(text);
             return Ok(());
         }
@@ -929,10 +957,12 @@ impl<'a> FragCtx<'a> {
         let mut cursor = 0usize;
         while cursor < bytes.len() {
             let Some(rel) = text[cursor..].find("{{") else {
+                self.check_budget(0, text.len() - cursor)?;
                 self.output.push_str(&text[cursor..]);
                 break;
             };
             let start = cursor + rel;
+            self.check_budget(0, start - cursor)?;
             self.output.push_str(&text[cursor..start]);
             let raw = bytes.get(start + 2) == Some(&b'{');
             let open_len = if raw { 3 } else { 2 };
@@ -945,11 +975,16 @@ impl<'a> FragCtx<'a> {
                 )
             })?;
             let expr = text[start + open_len..start + open_len + close_rel].trim();
+            let after = start + open_len + close_rel + close_pat.len();
             let buf = std::mem::take(&mut self.output);
             let mut next = buf;
             self.emit_handlebars_into(expr, raw, None, &mut next)?;
+            if next.ends_with('{') && bytes.get(after) == Some(&b'{') {
+                next.pop();
+                next.push_str("&#123;");
+            }
             self.output = next;
-            cursor = start + open_len + close_rel + close_pat.len();
+            cursor = after;
         }
         Ok(())
     }
@@ -959,10 +994,12 @@ impl<'a> FragCtx<'a> {
         let mut cursor = 0usize;
         while cursor < bytes.len() {
             let Some(rel) = val[cursor..].find("{{") else {
+                self.check_budget(out.len(), val.len() - cursor)?;
                 out.push_str(&val[cursor..]);
                 break;
             };
             let start = cursor + rel;
+            self.check_budget(out.len(), start - cursor)?;
             out.push_str(&val[cursor..start]);
             let close_rel = val[start + 2..].find("}}").ok_or_else(|| {
                 fragment_call_error(
@@ -972,8 +1009,13 @@ impl<'a> FragCtx<'a> {
                 )
             })?;
             let expr = val[start + 2..start + 2 + close_rel].trim();
+            let after = start + 2 + close_rel + 2;
             self.emit_handlebars_into(expr, false, Some(quote), out)?;
-            cursor = start + 2 + close_rel + 2;
+            if out.ends_with('{') && bytes.get(after) == Some(&b'{') {
+                out.pop();
+                out.push_str("&#123;");
+            }
+            cursor = after;
         }
         Ok(())
     }
@@ -987,6 +1029,7 @@ impl<'a> FragCtx<'a> {
     ) -> Result<()> {
         let (root, rest) = split_root(expr);
         if self.is_local_loop_var(root) {
+            self.check_budget(out.len(), expr.len() + 6)?;
             push_handlebars(out, expr, raw);
             return Ok(());
         }
@@ -1004,6 +1047,7 @@ impl<'a> FragCtx<'a> {
                         format!("cannot traverse `{expr}` through bound path `{target}`"),
                     )
                 })?;
+                self.check_budget(out.len(), rewritten.len() + 6)?;
                 push_handlebars(out, &rewritten, raw);
                 Ok(())
             }
@@ -1011,11 +1055,13 @@ impl<'a> FragCtx<'a> {
                 if rest.is_some() {
                     return Ok(());
                 }
+                self.check_budget(out.len(), lit.len())?;
                 match attr_quote {
                     Some(q) => push_attr_escaped(out, lit, q),
                     None if raw => out.push_str(lit),
                     None => push_text_escaped(out, lit),
                 }
+                self.check_budget(out.len(), 0)?;
                 Ok(())
             }
             PropBinding::MixedTemplate(tmpl) => {
@@ -1026,10 +1072,14 @@ impl<'a> FragCtx<'a> {
                         format!("mixed template prop `{root}` cannot be used as raw HTML or object path"),
                     ));
                 }
-                self.emit_mixed_template_into(tmpl, attr_quote, out)
+                self.check_budget(out.len(), tmpl.len())?;
+                self.emit_mixed_template_into(tmpl, attr_quote, out)?;
+                self.check_budget(out.len(), 0)?;
+                Ok(())
             }
             PropBinding::BareBoolean => {
                 if rest.is_none() {
+                    self.check_budget(out.len(), 4)?;
                     out.push_str("true");
                 }
                 Ok(())
@@ -1130,7 +1180,14 @@ impl<'a> FragCtx<'a> {
                 }
                 CondOp::Compound(op) => {
                     if let (Some(r), Some(l)) = (values.pop(), values.pop()) {
-                        values.push(fold_fragment_compound(l, op, r));
+                        let folded = fold_compound(l, op, r).ok_or_else(|| {
+                            fragment_call_error(
+                                self.input.caller_tag,
+                                self.input.callee_tag,
+                                "cannot statically fold compound `<if>` condition combining a fallible comparison with a static prop".into(),
+                            )
+                        })?;
+                        values.push(folded);
                     }
                 }
             }
@@ -1264,14 +1321,9 @@ impl<'a> FragCtx<'a> {
         right: &str,
     ) -> Result<RewrittenCond> {
         match PredicateOperand::classify(right) {
-            PredicateOperand::String(r_str) => Ok(RewrittenCond::Const(match op {
-                ComparisonOperator::Equal => lit == r_str,
-                ComparisonOperator::NotEqual => lit != r_str,
-                _ => match (lit.parse::<f64>(), r_str.parse::<f64>()) {
-                    (Ok(a), Ok(b)) => eval_ordered_f64(a, op, b),
-                    _ => false,
-                },
-            })),
+            PredicateOperand::String(r_str) => {
+                Ok(RewrittenCond::Const(compare_static_strings(lit, op, r_str)))
+            }
             PredicateOperand::Integer(n) => Ok(RewrittenCond::Const(match op {
                 ComparisonOperator::Equal => false,
                 ComparisonOperator::NotEqual => true,
@@ -1292,6 +1344,21 @@ impl<'a> FragCtx<'a> {
                     .is_ok_and(|a| eval_ordered_f64(a, op, if b { 1.0 } else { 0.0 })),
             })),
             PredicateOperand::Path(rpath) => {
+                let (r_root, r_rest) = split_root(rpath);
+                if !self.is_local_loop_var(r_root) {
+                    match self.input.attrs.prop_bindings.get(r_root) {
+                        None => return Ok(RewrittenCond::Const(false)),
+                        Some(PropBinding::StaticString(r_lit)) => {
+                            if r_rest.is_some() {
+                                return Ok(RewrittenCond::Const(false));
+                            }
+                            return Ok(RewrittenCond::Const(compare_static_strings(
+                                lit, op, r_lit,
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
                 let Some(new_r) = self.rewrite_path_opt(rpath)? else {
                     return Ok(RewrittenCond::Const(false));
                 };
@@ -1427,7 +1494,9 @@ impl<'a> FragCtx<'a> {
                     out.push_str(&rewritten);
                 }
                 PropBinding::StaticString(lit) if rest.is_none() => {
+                    self.check_budget(out.len(), lit.len() + 2)?;
                     push_js_event_string_literal(lit, attr_q, &mut out)?;
+                    self.check_budget(out.len(), 0)?;
                 }
                 PropBinding::BareBoolean if rest.is_none() => out.push_str("true"),
                 _ => {
@@ -1654,6 +1723,17 @@ fn is_quoted_or_numeric_event_arg(arg: &str) -> bool {
         && arg.parse::<f64>().is_ok()
 }
 
+fn compare_static_strings(left: &str, op: ComparisonOperator, right: &str) -> bool {
+    match op {
+        ComparisonOperator::Equal => left == right,
+        ComparisonOperator::NotEqual => left != right,
+        _ => match (left.parse::<f64>(), right.parse::<f64>()) {
+            (Ok(a), Ok(b)) => eval_ordered_f64(a, op, b),
+            _ => false,
+        },
+    }
+}
+
 fn push_js_event_string_literal(lit: &str, attr_q: char, out: &mut String) -> Result<()> {
     let q = if attr_q == '"' { '\'' } else { '"' };
     out.push(q);
@@ -1661,6 +1741,12 @@ fn push_js_event_string_literal(lit: &str, attr_q: char, out: &mut String) -> Re
         if ch == q || ch == '\\' {
             out.push('\\');
             out.push(ch);
+        } else if ch == '&' {
+            out.push_str("&amp;");
+        } else if ch == '<' {
+            out.push_str("&lt;");
+        } else if ch == '>' {
+            out.push_str("&gt;");
         } else if ch == attr_q {
             if attr_q == '"' {
                 out.push_str("&quot;");
@@ -1673,27 +1759,6 @@ fn push_js_event_string_literal(lit: &str, attr_q: char, out: &mut String) -> Re
     }
     out.push(q);
     Ok(())
-}
-
-fn fold_fragment_compound(
-    left: RewrittenCond,
-    op: LogicalOperator,
-    right: RewrittenCond,
-) -> RewrittenCond {
-    match (op, left, right) {
-        (LogicalOperator::Unspecified, _, _) => RewrittenCond::Const(false),
-        (LogicalOperator::And, RewrittenCond::Const(false), _)
-        | (LogicalOperator::And, _, RewrittenCond::Const(false)) => RewrittenCond::Const(false),
-        (LogicalOperator::And, RewrittenCond::Const(true), other)
-        | (LogicalOperator::And, other, RewrittenCond::Const(true)) => other,
-        (LogicalOperator::Or, RewrittenCond::Const(true), _)
-        | (LogicalOperator::Or, _, RewrittenCond::Const(true)) => RewrittenCond::Const(true),
-        (LogicalOperator::Or, RewrittenCond::Const(false), other)
-        | (LogicalOperator::Or, other, RewrittenCond::Const(false)) => other,
-        (_, RewrittenCond::Expr(l), RewrittenCond::Expr(r)) => {
-            RewrittenCond::Expr(ConditionExpr::compound(l, op, r))
-        }
-    }
 }
 
 #[cold]

@@ -250,7 +250,7 @@ fn create_baseline_200_row_list_app() -> TempDir {
     dir
 }
 
-fn create_track5_200_row_list_app() -> TempDir {
+fn create_inline_fragments_root_events_200_row_list_app() -> TempDir {
     let dir = TempDir::new().unwrap();
     let files = [
         (
@@ -314,9 +314,10 @@ fn build_board_state(rows: usize) -> Value {
 
 fn bench_prepare_build_fragments_and_root_events(c: &mut Criterion) {
     let baseline_app = create_baseline_200_row_list_app();
-    let track5_app = create_track5_200_row_list_app();
+    let inlined_app = create_inline_fragments_root_events_200_row_list_app();
 
-    // Baseline before Track 5: `prepare_build` skipped `#762` leaf inlining (`keep_client_templates: true` models non-inlined split build) + per-row `@click`/`@focus`.
+    // Non-inlined split-build baseline (`keep_client_templates: true` disables
+    // leaf inlining) paired with per-row `@click`/`@focus` listeners.
     let baseline_built = webui::prepare_build(BuildOptions {
         app_dir: baseline_app.path().to_path_buf(),
         entry: "index.html".into(),
@@ -330,8 +331,8 @@ fn bench_prepare_build_fragments_and_root_events(c: &mut Criterion) {
     .finish(Vec::new())
     .unwrap();
 
-    let track5_built = webui::prepare_build(BuildOptions {
-        app_dir: track5_app.path().to_path_buf(),
+    let inlined_built = webui::prepare_build(BuildOptions {
+        app_dir: inlined_app.path().to_path_buf(),
         entry: "index.html".into(),
         plugin: Some(Plugin::WebUI),
         dom: DomStrategy::Light,
@@ -343,29 +344,29 @@ fn bench_prepare_build_fragments_and_root_events(c: &mut Criterion) {
     .unwrap();
 
     let baseline_proto = Protocol::from_protobuf(&baseline_built.protocol_bytes).unwrap();
-    let track5_proto = Protocol::from_protobuf(&track5_built.protocol_bytes).unwrap();
+    let inlined_proto = Protocol::from_protobuf(&inlined_built.protocol_bytes).unwrap();
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
     let options = RenderOptions::new("index.html", "/");
 
     let state = build_board_state(200);
     let mut base_probe = BenchWriter::new(128 * 1024);
-    let mut t5_probe = BenchWriter::new(128 * 1024);
+    let mut inlined_probe = BenchWriter::new(128 * 1024);
     handler
         .render(&baseline_proto, &state, &options, &mut base_probe)
         .unwrap();
     handler
-        .render(&track5_proto, &state, &options, &mut t5_probe)
+        .render(&inlined_proto, &state, &options, &mut inlined_probe)
         .unwrap();
     eprintln!(
         "[bench-sizes 200-rows] protocol.bin: {} B -> {} B | SSR HTML: {} B -> {} B",
         baseline_built.protocol_bytes.len(),
-        track5_built.protocol_bytes.len(),
+        inlined_built.protocol_bytes.len(),
         base_probe.len(),
-        t5_probe.len()
+        inlined_probe.len()
     );
 
     let mut group = c.benchmark_group("lightdom_200_row_board_ssr");
-    group.throughput(Throughput::Bytes(t5_probe.len() as u64));
+    group.throughput(Throughput::Bytes(base_probe.len() as u64));
     group.bench_function("before_split_per_row_listeners", |b| {
         let mut writer = BenchWriter::new(base_probe.len() + 4096);
         b.iter(|| {
@@ -381,13 +382,14 @@ fn bench_prepare_build_fragments_and_root_events(c: &mut Criterion) {
             black_box(writer.len())
         });
     });
+    group.throughput(Throughput::Bytes(inlined_probe.len() as u64));
     group.bench_function("after_w_inline_and_root_re", |b| {
-        let mut writer = BenchWriter::new(t5_probe.len() + 4096);
+        let mut writer = BenchWriter::new(inlined_probe.len() + 4096);
         b.iter(|| {
             writer.clear();
             handler
                 .render(
-                    black_box(&track5_proto),
+                    black_box(&inlined_proto),
                     black_box(&state),
                     black_box(&options),
                     &mut writer,

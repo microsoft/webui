@@ -150,39 +150,86 @@ impl StaticImportScanner {
     /// reused arena allocator and scanning the flat Oxc node table iteratively
     /// so registrations inside functions, IIFEs, `try`/`catch`, loops, or
     /// conditionals are all observed.
-    pub fn scan_defined_tags(&mut self, path: &Path, source: &str, out: &mut Vec<String>) {
+    ///
+    /// Returns `true` when every `define` call in `source` had a statically
+    /// resolvable literal tag name, or `false` when parsing panicked or any
+    /// dynamic/computed `.define(...)` registration was encountered so callers
+    /// can fail closed.
+    #[must_use]
+    pub fn scan_defined_tags(&mut self, path: &Path, source: &str, out: &mut Vec<String>) -> bool {
         if !source.contains("define") {
-            return;
+            return true;
         }
         self.allocator.reset();
         let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
         let parsed = Parser::new(&self.allocator, source, source_type).parse();
+        if !parsed.diagnostics.is_empty() {
+            return false;
+        }
         let built = SemanticBuilder::new()
             .with_build_nodes(true)
             .build(&parsed.program);
 
+        let mut complete = true;
         for node in built.semantic.nodes().iter() {
             if let AstKind::CallExpression(call) = node.kind() {
-                extract_define_call_tag(call, out);
+                if !extract_define_call_tag(call, out) {
+                    complete = false;
+                }
             }
         }
+        complete
     }
 }
 
-fn extract_define_call_tag(call: &CallExpression<'_>, out: &mut Vec<String>) {
-    let Expression::StaticMemberExpression(member) = &call.callee else {
-        return;
-    };
-    if member.property.name != "define" {
-        return;
+fn static_string_arg<'a>(arg: &'a Argument<'a>) -> Option<&'a str> {
+    match arg {
+        Argument::StringLiteral(lit) => lit.value.as_str(),
+        Argument::TemplateLiteral(tpl) => tpl.single_quasi().and_then(|q| q.as_str()),
+        _ => None,
     }
-    if let Some(Argument::StringLiteral(tag_lit)) = call.arguments.first() {
-        if let Some(tag) = tag_lit.value.as_str() {
-            if tag.contains('-') {
-                out.push(tag.to_owned());
+}
+
+fn static_string_expr<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
+    match expr {
+        Expression::StringLiteral(lit) => lit.value.as_str(),
+        Expression::TemplateLiteral(tpl) => tpl.single_quasi().and_then(|q| q.as_str()),
+        _ => None,
+    }
+}
+
+fn is_custom_elements_receiver(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::Identifier(id) => id.name == "customElements",
+        Expression::StaticMemberExpression(member) => member.property.name == "customElements",
+        _ => false,
+    }
+}
+
+fn extract_define_call_tag(call: &CallExpression<'_>, out: &mut Vec<String>) -> bool {
+    let is_define = match &call.callee {
+        Expression::StaticMemberExpression(member) => member.property.name == "define",
+        Expression::ComputedMemberExpression(member) => {
+            match static_string_expr(&member.expression) {
+                Some(prop) => prop == "define",
+                None => return !is_custom_elements_receiver(&member.object),
             }
         }
+        _ => false,
+    };
+    if !is_define {
+        return true;
     }
+    let Some(first) = call.arguments.first() else {
+        return false;
+    };
+    let Some(tag) = static_string_arg(first) else {
+        return false;
+    };
+    if tag.contains('-') {
+        out.push(tag.to_owned());
+    }
+    true
 }
 
 struct LineCursor<'a> {
@@ -384,8 +431,30 @@ const arrow = () => ArrowLeaf.define('arrow-leaf');
 "#;
         let mut scanner = StaticImportScanner::new();
         let mut tags = Vec::new();
-        scanner.scan_defined_tags(Path::new("shared.cjs"), source, &mut tags);
+        assert!(scanner.scan_defined_tags(Path::new("shared.cjs"), source, &mut tags));
         tags.sort();
         assert_eq!(tags, ["arrow-leaf", "fn-leaf", "iife-leaf", "loop-leaf"]);
+
+        // Computed literal `['define']` is resolved statically.
+        let mut computed_tags = Vec::new();
+        assert!(scanner.scan_defined_tags(
+            Path::new("computed.ts"),
+            "customElements['define']('computed-leaf', ComputedLeaf);",
+            &mut computed_tags,
+        ));
+        assert_eq!(computed_tags, ["computed-leaf"]);
+
+        // Dynamic tag argument or dynamic `customElements[method]` fails closed.
+        let mut dynamic_tags = Vec::new();
+        assert!(!scanner.scan_defined_tags(
+            Path::new("dynamic.ts"),
+            "const TAG = 'dyn-leaf'; SharedLeaf.define(TAG);",
+            &mut dynamic_tags,
+        ));
+        assert!(!scanner.scan_defined_tags(
+            Path::new("dynamic-prop.ts"),
+            "const m = 'define'; customElements[m]('dyn-prop', DynLeaf);",
+            &mut dynamic_tags,
+        ));
     }
 }

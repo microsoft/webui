@@ -1260,8 +1260,13 @@ fn generate_compiled_template_with_root_source(
     let tag_name = options.owner;
     let source = TemplateSource::from(html_content);
     let trimmed = html_content.trim();
+    let raw_root = root_event_source.trim();
     let shadow_wrapper = parse_shadow_template_wrapper(trimmed);
-    let light_wrapper = if shadow_wrapper.is_none() {
+    // Only unwrap a Light DOM root `<template>` wrapper when `html_content` is
+    // still the unprocessed authored source (`trimmed == raw_root`). Once
+    // `HtmlParser` has unwrapped the outer Light DOM root wrapper, any nested
+    // `<template>` inside `html_content` is a literal inert `<template>`.
+    let light_wrapper = if shadow_wrapper.is_none() && trimmed == raw_root {
         parse_light_root_template_wrapper(trimmed)
     } else {
         None
@@ -1271,7 +1276,6 @@ fn generate_compiled_template_with_root_source(
     } else {
         Vec::new()
     };
-    let raw_root = root_event_source.trim();
     if root_events.is_empty()
         && raw_root != trimmed
         && (parse_shadow_template_wrapper(raw_root).is_some()
@@ -4622,11 +4626,12 @@ enum EventHandler {
 }
 
 fn parse_event_handler(raw_value: &str) -> EventHandler {
-    let inner = raw_value
+    let decoded = html_escape::decode_html_entities(raw_value);
+    let inner = decoded
         .trim()
         .strip_prefix('{')
         .and_then(|s| s.strip_suffix('}'))
-        .unwrap_or(raw_value)
+        .unwrap_or(decoded.as_ref())
         .trim();
     if inner.is_empty() {
         return EventHandler::Empty;
@@ -4743,11 +4748,27 @@ fn parse_quoted_event_string(arg: &str) -> Option<String> {
     if (quote != b'"' && quote != b'\'') || bytes[bytes.len() - 1] != quote {
         return None;
     }
-    Some(
-        arg[1..arg.len() - 1]
-            .replace("\\\"", "\"")
-            .replace("\\'", "'"),
-    )
+    let inner = &arg[1..arg.len() - 1];
+    if !inner.contains('\\') {
+        return Some(inner.to_string());
+    }
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some(esc @ ('"' | '\'' | '\\')) => out.push(esc),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
 }
 
 fn is_number_literal(arg: &str) -> bool {

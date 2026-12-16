@@ -648,6 +648,21 @@ fn review_regressions_escaping_conditions_events_capture_and_budgets() {
         "inner @event args must rewrite itemid->row.id and isolate omitted secret->null: {eg}"
     );
 
+    let assert_template_code = |res: Result<webui::BuildResult, webui::WebUIError>, code: &str| {
+        let err = res.expect_err("expected template error");
+        match err {
+            webui::WebUIError::Parse {
+                source: webui_parser::ParserError::Template(diag),
+                ..
+            } => assert_eq!(
+                diag.error_code(),
+                Some(code),
+                "unexpected diagnostic: {diag}"
+            ),
+            other => panic!("expected ParserError::Template({code}), got: {other}"),
+        }
+    };
+
     // 5. Pure-dynamic mixed template in `<if condition="label">` is rejected
     let bad_mixed_cond = create_app(&[
         ("index.html", "<x-host></x-host>"),
@@ -657,7 +672,10 @@ fn review_regressions_escaping_conditions_events_capture_and_budgets() {
             r#"<template w-inline><if condition="label"><span>ok</span></if></template>"#,
         ),
     ]);
-    assert!(build(light_options(bad_mixed_cond.path())).is_err());
+    assert_template_code(
+        build(light_options(bad_mixed_cond.path())),
+        webui_parser::codes::INVALID_INLINE_FRAGMENT,
+    );
 
     // 6. `<for virtual-count>` and `<if lazy>` inside `<template w-inline>` are rejected
     let bad_for = create_app(&[
@@ -668,7 +686,10 @@ fn review_regressions_escaping_conditions_events_capture_and_budgets() {
             r#"<template w-inline><for each="x in items" virtual-row-size="40"><li>{{x}}</li></for></template>"#,
         ),
     ]);
-    assert!(build(light_options(bad_for.path())).is_err());
+    assert_template_code(
+        build(light_options(bad_for.path())),
+        webui_parser::codes::INVALID_INLINE_FRAGMENT,
+    );
 
     let bad_lazy_if = create_app(&[
         ("index.html", "<x-host></x-host>"),
@@ -678,7 +699,10 @@ fn review_regressions_escaping_conditions_events_capture_and_budgets() {
             r#"<template w-inline><if condition="open" lazy="intent"><span>hi</span></if></template>"#,
         ),
     ]);
-    assert!(build(light_options(bad_lazy_if.path())).is_err());
+    assert_template_code(
+        build(light_options(bad_lazy_if.path())),
+        webui_parser::codes::INVALID_INLINE_FRAGMENT,
+    );
 
     // 7. Alpha-capture check catches mixed prop & passthrough attrs colliding with fragment `<for>` var
     let bad_capture = create_app(&[
@@ -692,7 +716,10 @@ fn review_regressions_escaping_conditions_events_capture_and_budgets() {
             r#"<template w-inline><for each="item in xs"><span>{{label}}</span></for></template>"#,
         ),
     ]);
-    assert!(build(light_options(bad_capture.path())).is_err());
+    assert_template_code(
+        build(light_options(bad_capture.path())),
+        webui_parser::codes::INVALID_INLINE_FRAGMENT,
+    );
 
     // 8. Deeply nested fragment calls (>32) fail cleanly without stack overflow
     let mut nested = String::from("leaf");
@@ -706,7 +733,10 @@ fn review_regressions_escaping_conditions_events_capture_and_budgets() {
             "<template w-inline><div><slot></slot></div></template>",
         ),
     ]);
-    assert!(build(light_options(deep_app.path())).is_err());
+    assert_template_code(
+        build(light_options(deep_app.path())),
+        webui_parser::codes::INVALID_INLINE_FRAGMENT,
+    );
 
     // 9. Untouched >256 KiB template mentioning fragment name in plain text builds cleanly
     let mut big_page = String::with_capacity(270 * 1024);
@@ -891,4 +921,374 @@ fn review_regressions_css_cascade_event_order_and_ownership() {
     assert!(finished.protocol.fragments.contains_key("shared-leaf"));
     let rendered = render_rust_ssr(&finished.protocol_bytes, &json!({ "title": "Kept" }));
     assert!(rendered.contains(r#"<span class="orig">Kept</span>"#));
+}
+
+#[test]
+fn round2_regressions_fragments_slots_events_styles_and_ownership() {
+    let assert_template_code = |res: Result<webui::BuildResult, webui::WebUIError>, code: &str| {
+        let err = res.expect_err("expected template error");
+        match err {
+            webui::WebUIError::Parse {
+                source: webui_parser::ParserError::Template(diag),
+                ..
+            } => {
+                assert_eq!(
+                    diag.error_code(),
+                    Some(code),
+                    "unexpected diagnostic: {diag}"
+                );
+                diag
+            }
+            other => panic!("expected ParserError::Template({code}), got: {other}"),
+        }
+    };
+
+    // 1. Incremental size budget rejects huge repeated static prop before OOM allocation
+    let big_prop = "x".repeat(64 * 1024);
+    let repeated_refs = "{{p}}".repeat(20);
+    let budget_app = create_app(&[
+        ("index.html", "<b-host></b-host>"),
+        (
+            "b-host.html",
+            &format!(r#"<big-frag p="{big_prop}"></big-frag>"#),
+        ),
+        (
+            "big-frag.html",
+            &format!("<template w-inline><div>{repeated_refs}</div></template>"),
+        ),
+    ]);
+    assert_template_code(
+        build(light_options(budget_app.path())),
+        webui_parser::codes::INVALID_INLINE_FRAGMENT,
+    );
+
+    // 2. Compound condition `fallible_pred || static_true` fails closed instead of changing missing-value semantics
+    let compound_app = create_app(&[
+        ("index.html", "<c-host></c-host>"),
+        (
+            "c-host.html",
+            r#"<cmp-frag :n="{{n}}" always="true"></cmp-frag>"#,
+        ),
+        (
+            "cmp-frag.html",
+            r#"<template w-inline><if condition="n > 5 || always"><span>yes</span></if></template>"#,
+        ),
+    ]);
+    assert_template_code(
+        build(light_options(compound_app.path())),
+        webui_parser::codes::INVALID_INLINE_FRAGMENT,
+    );
+
+    // 3. Nested `<template @click><template><span>inert</span></template></template>` preserves inner `<template>` in SSR and client `h`
+    let nested_tpl_app = create_app(&[
+        ("index.html", "<!doctype html><html><body><nest-host></nest-host></body></html>"),
+        (
+            "nest-host/nest-host.html",
+            r#"<template @click="{go($event)}"><template><span>inert</span></template></template>"#,
+        ),
+        (
+            "nest-host/nest-host.ts",
+            "export class NestHost extends WebUIElement { go() {} }\nNestHost.define('nest-host');\n",
+        ),
+    ]);
+    let mut nested_opts = light_options(nested_tpl_app.path());
+    nested_opts.keep_client_templates = true;
+    let nested_built = build(nested_opts).unwrap();
+    let nested_html = render_rust_ssr(&nested_built.protocol_bytes, &json!({}));
+    let nested_body = strip_webui_data(&nested_html);
+    assert!(
+        nested_body.contains("<template><span>inert</span></template>"),
+        "{nested_body}"
+    );
+    let nested_data = extract_webui_data_json(&nested_html);
+    let nest_meta = &nested_data["templates"]["nest-host"];
+    assert_eq!(
+        nest_meta["h"].as_str(),
+        Some("<template><span>inert</span></template>")
+    );
+    assert!(nest_meta["re"].as_array().is_some_and(|a| !a.is_empty()));
+
+    // 4. Case-insensitive `<template W-INLINE>`, multi-root slotted child fragment, static-vs-static predicate,
+    //    escaped literal braces (`&#123;&#123;secret&#125;&#125;`), event-arg quote/amp/backslash round-trip,
+    //    and empty-body CSS-bearing `w-inline` fragment inside `<div>` and `<if>`!
+    let combo_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><combo-host></combo-host></body></html>",
+        ),
+        (
+            "combo-host/combo-host.html",
+            concat!(
+                r#"<outer-card><multi-badge slot="header"></multi-badge>"#,
+                r#"<eq-frag left="same" right="same"></eq-frag>"#,
+                r#"<eq-frag left="a" right="b"></eq-frag>"#,
+                r#"<brace-frag label="&#123;&#123;secret&#125;&#125;"></brace-frag>"#,
+                r#"<ev-frag label='Say "Hi" &amp; \bye'></ev-frag>"#,
+                r#"<div><empty-css></empty-css></div>"#,
+                r#"<if condition="showExtra"><if-css></if-css></if>"#,
+                r#"</outer-card>"#,
+            ),
+        ),
+        (
+            "combo-host/combo-host.ts",
+            "export class ComboHost extends WebUIElement { choose(_v: string) {} }\nComboHost.define('combo-host');\n",
+        ),
+        (
+            "outer-card/outer-card.html",
+            r#"<template W-INLINE><section><header><slot name="header"></slot></header><div><slot></slot></div></section></template>"#,
+        ),
+        (
+            "multi-badge/multi-badge.html",
+            "<template w-inline><b>One</b><i>Two</i></template>",
+        ),
+        (
+            "eq-frag/eq-frag.html",
+            r#"<template w-inline><if condition="left == right"><em class="eq">matched</em></if></template>"#,
+        ),
+        (
+            "brace-frag/brace-frag.html",
+            r#"<template w-inline><code class="lit">{{label}}</code></template>"#,
+        ),
+        (
+            "ev-frag/ev-frag.html",
+            r#"<template w-inline><button @click="{choose(label)}">Run</button></template>"#,
+        ),
+        ("empty-css/empty-css.html", "<template w-inline></template>"),
+        ("empty-css/empty-css.css", ".empty-hit { color: red; }"),
+        ("if-css/if-css.html", "<template w-inline></template>"),
+        ("if-css/if-css.css", ".if-hit { color: blue; }"),
+    ]);
+    let combo_built = build(light_options(combo_app.path())).unwrap();
+    let combo_html = render_rust_ssr(
+        &combo_built.protocol_bytes,
+        &json!({ "secret": "LEAKED", "showExtra": true }),
+    );
+    let combo_body = strip_webui_data(&combo_html);
+    assert!(
+        combo_body.contains("<header><b>One</b><i>Two</i></header>"),
+        "{combo_body}"
+    );
+    assert_eq!(
+        combo_body.matches(r#"<em class="eq">matched</em>"#).count(),
+        1,
+        "{combo_body}"
+    );
+    assert!(
+        !combo_body.contains("LEAKED"),
+        "decoded literal braces must never become a binding: {combo_body}"
+    );
+    assert!(
+        combo_body.contains(r#"<code class="lit">&#123;{secret}}</code>"#),
+        "{combo_body}"
+    );
+    assert!(
+        combo_html.contains("empty-css"),
+        "empty-body CSS fragment must keep its stylesheet: {combo_html}"
+    );
+    assert!(
+        combo_html.contains("if-css"),
+        "empty-body CSS fragment inside <if> must keep its stylesheet: {combo_html}"
+    );
+    let combo_data = extract_webui_data_json(&combo_html);
+    let combo_eg = &combo_data["templates"]["combo-host"]["eg"];
+    assert_eq!(
+        combo_eg[0][1][0][1][0],
+        json!(["s", r#"Say "Hi" & \bye"#]),
+        "static prop string in @event arg must round-trip quotes, &, and backslash: {combo_eg}"
+    );
+
+    // 5. Slot call-site diagnostic maps back to authored line number past leading comments and `<template @click>`
+    let diag_app = create_app(&[
+        ("index.html", "<d-host></d-host>"),
+        (
+            "d-host/d-host.html",
+            "<!-- line 1 comment -->\n<!-- line 2 comment -->\n<template @click=\"{go()}\">\n  <slot-card><span slot=\"hdr\">Bad</span></slot-card>\n</template>\n",
+        ),
+        (
+            "slot-card/slot-card.html",
+            r#"<template w-inline><div><slot name="header"></slot><slot></slot></div></template>"#,
+        ),
+    ]);
+    let diag = assert_template_code(
+        build(light_options(diag_app.path())),
+        webui_parser::codes::UNKNOWN_SLOT_NAME,
+    );
+    let diag_text = diag.to_string();
+    assert!(
+        diag_text.contains(":4:"),
+        "unknown-slot-name diagnostic should point at authored line 4: {diag_text}"
+    );
+
+    // 6. Dynamic `.define(TAG)` fails closed for BOTH one-shot leaf inlining and `<template w-inline>` (no manifest)
+    let dyn_leaf_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><body><p-host></p-host></body></html>",
+        ),
+        (
+            "p-host/p-host.html",
+            r#"<dyn-leaf label="{{v}}"></dyn-leaf>"#,
+        ),
+        ("dyn-leaf/dyn-leaf.html", "<span>{{label}}</span>"),
+        (
+            "register.ts",
+            "const TAG = 'dyn-leaf'; DynLeaf.define(TAG);\n",
+        ),
+    ]);
+    let dyn_leaf_built = build(light_options(dyn_leaf_app.path())).unwrap();
+    assert!(
+        dyn_leaf_built.protocol.fragments.contains_key("dyn-leaf"),
+        "dynamic `.define(TAG)` must disable leaf inlining fail-closed even in one-shot build()"
+    );
+
+    let dyn_frag_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><body><p-host></p-host></body></html>",
+        ),
+        ("p-host/p-host.html", "<dyn-frag></dyn-frag>"),
+        (
+            "dyn-frag/dyn-frag.html",
+            "<template w-inline><span>x</span></template>",
+        ),
+        (
+            "register.ts",
+            "const TAG = 'dyn-frag'; DynFrag.define(TAG);\n",
+        ),
+    ]);
+    assert!(
+        matches!(
+            build(light_options(dyn_frag_app.path())),
+            Err(webui::WebUIError::InvalidBuildOptions(_))
+        ),
+        "dynamic `.define(TAG)` without projection manifest must reject unverified `<template w-inline>`"
+    );
+
+    // 7. Late-manifest collision replanning preserves originally scanned local `.define('local-leaf')`
+    //    AND fails closed when dematerialization widens `__WEBUI_FEATURES__`!
+    use webui_protocol::projection_manifest::{
+        sha256_bytes as sha, ProjectionAdapter, ProjectionComponent, ProjectionManifest,
+        ProjectionProducer, PRODUCER_NAME, SCHEMA_ID,
+    };
+    let retain_root = TempDir::new().unwrap();
+    let app_dir = retain_root.path().join("web");
+    fs::create_dir_all(app_dir.join("p-host")).unwrap();
+    fs::create_dir_all(app_dir.join("local-leaf")).unwrap();
+    fs::create_dir_all(app_dir.join("ext-leaf")).unwrap();
+    fs::write(
+        app_dir.join("index.html"),
+        "<!doctype html><html><body><p-host></p-host></body></html>",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("p-host/p-host.html"),
+        r#"<main><local-leaf label="{{a}}"></local-leaf><ext-leaf label="{{b}}"></ext-leaf></main>"#,
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("local-leaf/local-leaf.html"),
+        "<em>{{label}}</em>",
+    )
+    .unwrap();
+    fs::write(app_dir.join("ext-leaf/ext-leaf.html"), "<b>{{label}}</b>").unwrap();
+    fs::write(
+        app_dir.join("shared.ts"),
+        "LocalLeaf.define('local-leaf');\n",
+    )
+    .unwrap();
+    let ext_ts = b"export {};";
+    let out_js = b"bundle";
+    fs::write(retain_root.path().join("ext.ts"), ext_ts).unwrap();
+    fs::write(retain_root.path().join("out.js"), out_js).unwrap();
+
+    let prepared = prepare_build(light_options(&app_dir)).unwrap();
+    // Delete shared.ts on disk before finish() to prove retained scanned tags are preserved!
+    fs::remove_file(app_dir.join("shared.ts")).unwrap();
+    let mut manifest = ProjectionManifest {
+        schema: SCHEMA_ID.to_string(),
+        producer: ProjectionProducer {
+            name: PRODUCER_NAME.to_string(),
+            version: "3.5.1".to_string(),
+        },
+        adapter: ProjectionAdapter {
+            name: "test".to_string(),
+            bundler: "test@1".to_string(),
+        },
+        root: ".".to_string(),
+        analysis_hash: sha(b"analysis"),
+        build_id: String::new(),
+        inputs: std::collections::BTreeMap::from([("ext.ts".to_string(), sha(ext_ts))]),
+        outputs: std::collections::BTreeMap::from([("out.js".to_string(), sha(out_js))]),
+        components: std::collections::BTreeMap::from([(
+            "ext-leaf".to_string(),
+            ProjectionComponent {
+                module: "ext.ts".to_string(),
+                outputs: vec!["out.js".to_string()],
+                hydration_keys: Vec::new(),
+                navigation_keys: Vec::new(),
+                attr_properties: std::collections::BTreeMap::new(),
+            },
+        )]),
+        entry_closures: std::collections::BTreeMap::new(),
+    };
+    manifest.build_id = manifest.compute_build_id();
+    let finished = prepared
+        .finish(vec![webui::ProjectionManifestSource::Inline {
+            manifest_path: retain_root.path().join("projection.json"),
+            json: serde_json::to_string(&manifest).unwrap(),
+        }])
+        .unwrap();
+    assert!(finished.protocol.fragments.contains_key("ext-leaf"));
+    assert!(
+        finished.protocol.fragments.contains_key("local-leaf"),
+        "replanning on late collision must preserve originally scanned local `.define('local-leaf')`"
+    );
+
+    // 8. Late-manifest collision that widens `__WEBUI_FEATURES__` (adds `FEATURE_CONDITIONS`) fails closed!
+    let widen_root = TempDir::new().unwrap();
+    let w_dir = widen_root.path().join("web");
+    fs::create_dir_all(w_dir.join("p-host")).unwrap();
+    fs::create_dir_all(w_dir.join("cond-leaf")).unwrap();
+    fs::write(
+        w_dir.join("index.html"),
+        "<!doctype html><html><body><p-host></p-host></body></html>",
+    )
+    .unwrap();
+    fs::write(
+        w_dir.join("p-host/p-host.html"),
+        r#"<cond-leaf show="true" label="{{a}}"></cond-leaf>"#,
+    )
+    .unwrap();
+    fs::write(
+        w_dir.join("cond-leaf/cond-leaf.html"),
+        r#"<if condition="show"><span>{{label}}</span></if>"#,
+    )
+    .unwrap();
+    fs::write(widen_root.path().join("ext.ts"), ext_ts).unwrap();
+    fs::write(widen_root.path().join("out.js"), out_js).unwrap();
+    let w_prepared = prepare_build(light_options(&w_dir)).unwrap();
+    assert_eq!(w_prepared.runtime_features() & webui::FEATURE_CONDITIONS, 0);
+    let mut w_manifest = manifest.clone();
+    w_manifest.components.clear();
+    w_manifest.components.insert(
+        "cond-leaf".to_string(),
+        ProjectionComponent {
+            module: "ext.ts".to_string(),
+            outputs: vec!["out.js".to_string()],
+            hydration_keys: Vec::new(),
+            navigation_keys: Vec::new(),
+            attr_properties: std::collections::BTreeMap::new(),
+        },
+    );
+    w_manifest.build_id = w_manifest.compute_build_id();
+    let widen_err = w_prepared
+        .finish(vec![webui::ProjectionManifestSource::Inline {
+            manifest_path: widen_root.path().join("projection.json"),
+            json: serde_json::to_string(&w_manifest).unwrap(),
+        }])
+        .expect_err("widening __WEBUI_FEATURES__ on late collision must fail closed");
+    assert!(
+        matches!(widen_err, webui::WebUIError::InvalidBuildOptions(_)),
+        "expected InvalidBuildOptions, got: {widen_err}"
+    );
 }

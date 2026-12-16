@@ -1097,7 +1097,7 @@ fn expr_cannot_fail(root: &ConditionExpr) -> bool {
     true
 }
 
-fn fold_compound(
+pub(super) fn fold_compound(
     left: RewrittenCond,
     op: LogicalOperator,
     right: RewrittenCond,
@@ -1236,24 +1236,34 @@ pub(super) fn push_handlebars(out: &mut String, expr: &str, raw: bool) {
 }
 
 pub(super) fn push_text_escaped(out: &mut String, value: &str) {
-    for ch in value.chars() {
+    let mut chars = value.chars().peekable();
+    let mut first = true;
+    while let Some(ch) = chars.next() {
+        let prev_open_brace = first && out.ends_with('{');
+        first = false;
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
+            '{' if prev_open_brace || chars.peek() == Some(&'{') => out.push_str("&#123;"),
             _ => out.push(ch),
         }
     }
 }
 
 pub(super) fn push_attr_escaped(out: &mut String, value: &str, quote: char) {
-    for ch in value.chars() {
+    let mut chars = value.chars().peekable();
+    let mut first = true;
+    while let Some(ch) = chars.next() {
+        let prev_open_brace = first && out.ends_with('{');
+        first = false;
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' if quote == '"' => out.push_str("&quot;"),
             '\'' if quote == '\'' => out.push_str("&#39;"),
+            '{' if prev_open_brace || chars.peek() == Some(&'{') => out.push_str("&#123;"),
             _ => out.push(ch),
         }
     }

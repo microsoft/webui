@@ -627,6 +627,8 @@ pub fn inspect_bytes(protocol_bytes: &[u8]) -> Result<String, WebUIError> {
 pub(crate) struct PreparedSources {
     pub(crate) entry_html: String,
     pub(crate) components: Vec<PreparedComponentSource>,
+    pub(crate) scanned_local_owned: Vec<String>,
+    pub(crate) local_scan_ok: bool,
 }
 
 #[derive(Clone)]
@@ -659,6 +661,7 @@ struct RawBuildOutput {
     all_module_entry_srcs: Vec<String>,
     inlined_leaf_tags: HashSet<String>,
     inlined_fragment_tags: HashSet<String>,
+    ownership_scan_complete: bool,
     retained_sources: Option<PreparedSources>,
     /// Validated projection snapshot and physical artifact inventory loaded
     /// before template parsing so compile-time inlining and finalization
@@ -667,18 +670,34 @@ struct RawBuildOutput {
     preloaded_projection: Option<projection::PreloadedProjection>,
 }
 
+struct InliningSetup {
+    preloaded: Option<projection::PreloadedProjection>,
+    scanned_local_owned: Vec<String>,
+    local_scan_ok: bool,
+    ownership_scan_complete: bool,
+}
+
+pub(crate) fn unverified_inline_fragment_ownership_error(tags: &HashSet<String>) -> WebUIError {
+    let mut sorted: Vec<&str> = tags.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    WebUIError::InvalidBuildOptions(format!(
+        "cannot verify scriptless ownership for `<template w-inline>` fragment(s) ({}) because local `.define(...)` scanning was incomplete (dynamic/computed `.define(...)`, symlink, or file limit); supply a projection manifest from your bundler or replace dynamic `.define(...)` registrations with static string literals",
+        sorted.join(", ")
+    ))
+}
+
 fn configure_inlining_and_preload_projection(
     parser: &mut HtmlParser,
     options: &BuildOptions,
     allow_late_manifests: bool,
     extra_client_owned: &[String],
-    skip_disk_scans: bool,
-) -> Result<Option<projection::PreloadedProjection>, WebUIError> {
+    retained_scan: Option<(&[String], bool)>,
+) -> Result<InliningSetup, WebUIError> {
     let has_pending_barrier = options
         .projection_manifests
         .iter()
         .any(|source| matches!(source, ProjectionManifestSource::Pending(_)));
-    let preloaded = if !skip_disk_scans
+    let preloaded = if retained_scan.is_none()
         && options.plugin == Some(Plugin::WebUI)
         && !has_pending_barrier
         && !options.projection_manifests.is_empty()
@@ -698,30 +717,29 @@ fn configure_inlining_and_preload_projection(
     // Scan local JS/TS modules for non-sibling `.define('tag')` registrations
     // whenever no complete up-front projection manifest is pinned, so both
     // split `prepare_build()` leaf inlining and one-shot `<template w-inline>`
-    // script-ownership checks see shared-module classes.
-    let local_scan =
-        if !skip_disk_scans && options.plugin == Some(Plugin::WebUI) && preloaded.is_none() {
-            defined_tags::scan_local_defined_tags(&options.app_dir, &options.components)
-        } else {
-            Some(Vec::new())
-        };
-    let local_scan_ok = if let Some(local_defined) = local_scan {
-        external_client_owned.extend(local_defined);
-        true
+    // script-ownership checks see shared-module classes. When replanning from
+    // retained sources after a late-manifest collision, union the originally
+    // scanned local tags with `extra_client_owned` rather than dropping them.
+    let (scanned_local_owned, local_scan_ok) = if let Some((saved_tags, saved_ok)) = retained_scan {
+        external_client_owned.extend(saved_tags.iter().cloned());
+        (saved_tags.to_vec(), saved_ok)
+    } else if options.plugin == Some(Plugin::WebUI) && preloaded.is_none() {
+        match defined_tags::scan_local_defined_tags(&options.app_dir, &options.components) {
+            Some(local_defined) => {
+                external_client_owned.extend(local_defined.iter().cloned());
+                (local_defined, true)
+            }
+            None => (Vec::new(), false),
+        }
     } else {
-        false
+        (Vec::new(), true)
     };
 
-    let can_inline_leaves = if options.plugin != Some(Plugin::WebUI)
-        || options.keep_client_templates
-        || has_pending_barrier
-    {
-        false
-    } else if allow_late_manifests {
-        local_scan_ok
-    } else {
-        true
-    };
+    let ownership_scan_complete = preloaded.is_some() || local_scan_ok;
+    let can_inline_leaves = options.plugin == Some(Plugin::WebUI)
+        && !options.keep_client_templates
+        && !has_pending_barrier
+        && ownership_scan_complete;
 
     if !external_client_owned.is_empty() {
         external_client_owned.sort_unstable();
@@ -730,7 +748,12 @@ fn configure_inlining_and_preload_projection(
     }
     parser.set_allow_late_manifests(allow_late_manifests);
     parser.set_inline_scriptless_light_dom(can_inline_leaves);
-    Ok(preloaded)
+    Ok(InliningSetup {
+        preloaded,
+        scanned_local_owned,
+        local_scan_ok,
+        ownership_scan_complete,
+    })
 }
 
 /// Internal build logic shared by `build()` and `prepare_build()`.
@@ -799,12 +822,23 @@ fn build_protocol_inner_with_sources(
     if !options.component_asset_roots.is_empty() {
         parser.set_component_asset_roots(&options.component_asset_roots);
     }
-    let preloaded_projection = configure_inlining_and_preload_projection(
+    let retained_scan = retained_input.as_ref().map(|snapshot| {
+        (
+            snapshot.scanned_local_owned.as_slice(),
+            snapshot.local_scan_ok,
+        )
+    });
+    let InliningSetup {
+        preloaded: preloaded_projection,
+        scanned_local_owned,
+        local_scan_ok,
+        ownership_scan_complete,
+    } = configure_inlining_and_preload_projection(
         &mut parser,
         options,
         allow_late_manifests,
         extra_client_owned,
-        retained_input.is_some(),
+        retained_scan,
     )?;
     let discovery_plugin: Box<dyn DiscoveryPlugin> = match options.plugin {
         Some(Plugin::Fast | Plugin::FastV2 | Plugin::FastV3) => {
@@ -923,6 +957,8 @@ fn build_protocol_inner_with_sources(
         let retained = allow_late_manifests.then(|| PreparedSources {
             entry_html: entry_html.clone(),
             components: captured_components,
+            scanned_local_owned,
+            local_scan_ok,
         });
         (entry_html, retained)
     };
@@ -1028,6 +1064,11 @@ fn build_protocol_inner_with_sources(
         parser.committed_inlined_leaves().into_iter().collect();
     let inlined_fragment_tags: HashSet<String> =
         parser.inline_fragment_tags().into_iter().collect();
+    if !allow_late_manifests && !ownership_scan_complete && !inlined_fragment_tags.is_empty() {
+        return Err(unverified_inline_fragment_ownership_error(
+            &inlined_fragment_tags,
+        ));
+    }
     // Build protocol (consumes parser)
     let mut fragment_records = parser.into_fragment_records();
     for fragment_id in synthetic_asset_fragments {
@@ -1231,6 +1272,7 @@ fn build_protocol_inner_with_sources(
         all_module_entry_srcs,
         inlined_leaf_tags,
         inlined_fragment_tags,
+        ownership_scan_complete,
         retained_sources,
         preloaded_projection,
     })

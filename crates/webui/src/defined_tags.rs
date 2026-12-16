@@ -88,7 +88,9 @@ fn scan_dir(
                 return None;
             }
             let text = fs::read_to_string(&path).ok()?;
-            scanner.scan_defined_tags(&path, &text, tags);
+            if !scanner.scan_defined_tags(&path, &text, tags) {
+                return None;
+            }
         }
     }
     Some(())

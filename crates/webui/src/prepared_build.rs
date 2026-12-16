@@ -296,10 +296,15 @@ impl PreparedBuild {
     }
 
     fn dematerialize_late_manifest_leaves_if_needed(&mut self) -> Result<(), WebUIError> {
-        if self.options.plugin != Some(Plugin::WebUI)
-            || self.options.projection_manifests.is_empty()
-            || self.raw.preloaded_projection.is_some()
-        {
+        if self.options.plugin != Some(Plugin::WebUI) || self.raw.preloaded_projection.is_some() {
+            return Ok(());
+        }
+        if self.options.projection_manifests.is_empty() {
+            if !self.raw.ownership_scan_complete && !self.raw.inlined_fragment_tags.is_empty() {
+                return Err(crate::unverified_inline_fragment_ownership_error(
+                    &self.raw.inlined_fragment_tags,
+                ));
+            }
             return Ok(());
         }
         // Resolve all manifest sources (including `Pending` barriers) so both
@@ -307,6 +312,11 @@ impl PreparedBuild {
         // checked against final bundle class ownership.
         let preloaded = projection::load_and_merge_preloaded(&self.options.projection_manifests)?;
         let Some(loaded) = preloaded else {
+            if !self.raw.ownership_scan_complete && !self.raw.inlined_fragment_tags.is_empty() {
+                return Err(crate::unverified_inline_fragment_ownership_error(
+                    &self.raw.inlined_fragment_tags,
+                ));
+            }
             return Ok(());
         };
         if let Some(frag_tag) = loaded
@@ -328,12 +338,16 @@ impl PreparedBuild {
                 .into(),
             });
         }
-        let leaf_collides = loaded
+        let mut colliding_leaves: Vec<String> = loaded
             .snapshot
             .components
             .keys()
-            .any(|tag| self.raw.inlined_leaf_tags.contains(tag));
-        if leaf_collides {
+            .filter(|tag| self.raw.inlined_leaf_tags.contains(*tag))
+            .cloned()
+            .collect();
+        if !colliding_leaves.is_empty() {
+            colliding_leaves.sort_unstable();
+            let prev_runtime_features = self.runtime_features;
             let late_owned: Vec<String> = loaded.snapshot.components.keys().cloned().collect();
             let retained = self.raw.retained_sources.take().ok_or_else(|| {
                 WebUIError::InvalidBuildOptions(
@@ -349,6 +363,13 @@ impl PreparedBuild {
                 &late_owned,
                 retained,
             )?;
+            let widened = self.raw.runtime_features & !prev_runtime_features;
+            if widened != 0 {
+                return Err(WebUIError::InvalidBuildOptions(format!(
+                    "late projection manifest dematerialized inlined Light DOM component(s) ({}) that require additional runtime feature bits (0x{widened:x}) absent from `prepared.runtime_defines()` (0x{prev_runtime_features:x}); declare those components in `component_modules`, pass the projection manifest before bundling, or set `keep_client_templates: true`",
+                    colliding_leaves.join(", ")
+                )));
+            }
             self.raw.preloaded_projection = Some(loaded);
             let PreparedArtifacts {
                 lazy_pack_files,

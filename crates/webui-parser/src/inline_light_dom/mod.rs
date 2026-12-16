@@ -198,9 +198,14 @@ impl InlinePlan {
             };
             let expanded_comp_html = fragment_plan
                 .and_then(|fp| {
-                    fp.expand_caller(&tag, &component.html_content, &condition_parser)
-                        .ok()
-                        .flatten()
+                    fp.expand_caller(
+                        &tag,
+                        &component.html_content,
+                        Some(&component.html_content),
+                        &condition_parser,
+                    )
+                    .ok()
+                    .flatten()
                 })
                 .map(|exp| exp.html);
             let has_expanded_fragment = expanded_comp_html.is_some();

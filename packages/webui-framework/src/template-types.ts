@@ -121,8 +121,6 @@ export type CompiledEventArg =
 export type CompiledEventArgs = CompiledEventArg[];
 /** Bitmask for compiled `@event` listener modifiers (`1` = capture, `2` = passive). */
 export type EventListenerFlags = 1 | 2 | 3;
-export const EVENT_FLAG_CAPTURE = 1;
-export const EVENT_FLAG_PASSIVE = 2;
 
 export type CompiledEventBindingMeta = [
   handler: string,
