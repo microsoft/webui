@@ -528,38 +528,41 @@ export class WebUIRouter {
       // Chain was one-shot SSR data — free it now that we've hydrated
       delete window.__webui!.chain;
 
-      await Promise.all(
-        this.activeChain
-          .filter(entry => entry.component)
-          .map(entry => ensureComponentLoaded(entry.component, this.loaders, this.loaderPromises)),
-      );
-      if (thisGen !== this.navGeneration) return;
+      try {
+        await Promise.all(
+          this.activeChain
+            .filter(entry => entry.component)
+            .map(entry => ensureComponentLoaded(entry.component, this.loaders, this.loaderPromises)),
+        );
+        if (thisGen !== this.navGeneration) return;
 
-      const ssrFresh = this.config.ssrFresh !== false;
-      const loaderStates = await resolveLoaders(this.activeChain, query, undefined, ssrFresh);
-      if (thisGen !== this.navGeneration) return;
+        const ssrFresh = this.config.ssrFresh !== false;
+        const loaderStates = await resolveLoaders(this.activeChain, query, undefined, ssrFresh);
+        if (thisGen !== this.navGeneration) return;
 
-      for (const entry of this.activeChain) {
-        const state = loaderStates.get(entry);
-        if (state && state !== LOADER_FAILED && entry.el) {
-          const compEl = entry.compEl ?? mountedRouteComponent(entry.el, entry.component);
-          if (compEl) entry.compEl = compEl;
-          if (compEl && isStateful(compEl)) {
-            compEl.setState(state);
+        for (const entry of this.activeChain) {
+          const state = loaderStates.get(entry);
+          if (state && state !== LOADER_FAILED && entry.el) {
+            const compEl = entry.compEl ?? mountedRouteComponent(entry.el, entry.component);
+            if (compEl) entry.compEl = compEl;
+            if (compEl && isStateful(compEl)) {
+              compEl.setState(state);
+            }
           }
         }
-      }
 
-      // SSR state was consumed by framework $applySSRState() during
-      // DOMContentLoaded — free it once any in-flight SSR-open lazy leases settle.
-      const rt = window.__webui as (RouterRuntimeGlobal & { _sl?: number; _rb?: () => void }) | undefined;
-      if (rt) {
-        if (rt._sl) rt._rb = () => { if (!rt._sl) delete rt.state; };
-        else delete rt.state;
-        delete (rt as Record<string, unknown>).virtualSeeds;
+        this.config.diagnostics?.(this.activeChain);
+      } finally {
+        // SSR state was consumed by framework $applySSRState() during
+        // DOMContentLoaded — free it (or arm _rb) even if a soft navigation
+        // superseded startup before loaders settled.
+        const rt = window.__webui as (RouterRuntimeGlobal & { _sl?: number; _rb?: () => void }) | undefined;
+        if (rt) {
+          if (rt._sl) rt._rb = () => { if (!rt._sl) delete rt.state; };
+          else delete rt.state;
+          delete (rt as Record<string, unknown>).virtualSeeds;
+        }
       }
-
-      this.config.diagnostics?.(this.activeChain);
     } else {
       this.clearSsrPreloads();
       this.actionController?.abort();

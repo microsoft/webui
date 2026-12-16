@@ -415,7 +415,7 @@ function queuePendingParentState(
   let pending = pendingParentStateByElement.get(element);
   if (!pending) pendingParentStateByElement.set(element, pending = {});
   if (replayAfterHydration) {
-    if (Object.hasOwn(element, name)) delete (element as unknown as Record<string, unknown>)[name];
+    delete (element as unknown as Record<string, unknown>)[name];
     // SSR seeding supplies values for DOM that has already rendered.
     blockRenderWork(
       element,
@@ -886,9 +886,10 @@ export class TemplateElement extends HTMLElement {
     let owned = false;
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i];
-      const keyOwned = setStateKey(this, key, state[key]);
-      if (keyOwned && wasDeferred) recordDeferredWrite(this, key);
-      owned = keyOwned || owned;
+      if (setStateKey(this, key, state[key])) {
+        if (wasDeferred) recordDeferredWrite(this, key);
+        owned = true;
+      }
     }
     this.$ew(owned);
     this[FLUSH_UPDATES]();
@@ -1888,22 +1889,21 @@ export function writeComplexProperty(
   const target = element as unknown as Record<string | symbol, unknown>;
   const setStateKey = target[WEBUI_SET_STATE_KEY];
   if (typeof setStateKey === 'function') {
-    if (
-      !(element as TemplateElement)['$hydrated'] &&
-      !(element as TemplateElement)['$mp'] &&
-      (!replayAfterHydration || !element.isConnected)
-    ) {
-      queuePendingParentState(element, name, value, false);
-      return;
+    const host = element as TemplateElement;
+    if (!host['$hydrated'] && !host['$mp'] && (!replayAfterHydration || !element.isConnected)) {
+      const pu = host.$pu;
+      if (replayAfterHydration && pu && name in pu) {
+        delete pu[name];
+        delete target[name];
+      }
+      return queuePendingParentState(element, name, value, false);
     }
     if ((setStateKey as (key: string, value: unknown) => boolean).call(element, name, value)) {
-      const flush = !batchingRender && (element as TemplateElement)[FLUSH_UPDATES];
-      if (typeof flush === 'function') flush.call(element);
+      if (!batchingRender) host[FLUSH_UPDATES]?.();
       return;
     }
   } else if (isUnupgradedWebUITarget(element)) {
-    queuePendingParentState(element, name, value, replayAfterHydration);
-    return;
+    return queuePendingParentState(element, name, value, replayAfterHydration);
   }
   target[name] = value;
 }
@@ -2407,8 +2407,8 @@ function mountTemplate(
     ? host.attachShadow(shadowInit === 1 ? OPEN_SHADOW : shadowInit)
     : null);
   const resetClientShadow = host['$rs'];
-  host['$rs'] &&= false;
-  const remountStructuralTemplate = reconnecting && !!(meta.c?.length || meta.r?.length);
+  host['$rs'] = false;
+  const remountStructuralTemplate = reconnecting && (meta.c?.length || meta.r?.length);
 
   let root: ShadowRoot | HTMLElement = host;
   let isSSR = false;

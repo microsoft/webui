@@ -3016,4 +3016,57 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
       router.destroy();
     }
   });
+
+  test('installs _rb cleanup even when a soft navigation supersedes initial startup before loaders settle', async (t) => {
+    const tag = `superseded-startup-${Date.now()}`;
+    const loaderGate = Promise.withResolvers<void>();
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      isInitialNavigation: boolean;
+      loaders: Record<string, () => Promise<unknown>>;
+      handleNavigation(target: { path: string; requestPath: string; query: Record<string, string> }): Promise<void>;
+    };
+    priv.loaders = { [tag]: () => loaderGate.promise };
+    priv.isInitialNavigation = true;
+
+    const prevWebui = window.__webui;
+    const prevWarn = console.warn;
+    const prevHead = (globalThis as unknown as { document: { head?: unknown } }).document.head;
+    const prevQS = (globalThis as unknown as { document: { querySelector?: unknown } }).document.querySelector;
+    console.warn = () => {};
+    (globalThis as unknown as { document: { head: unknown; querySelector: unknown } }).document.head = {
+      querySelectorAll: () => [],
+    };
+    (globalThis as unknown as { document: { querySelector: unknown } }).document.querySelector = () => null;
+    t.mock.method(globalThis, 'fetch', async () => new Response('fail', { status: 500 }));
+    const rt: Record<string, unknown> = {
+      chain: [{ component: tag, path: '/', params: {} }],
+      state: { hero: 'Initial SSR' },
+      virtualSeeds: { s: 1 },
+      _sl: 1,
+      templates: {},
+    };
+    window.__webui = rt as typeof window.__webui;
+
+    try {
+      const initial = priv.handleNavigation({ path: '/', requestPath: '/', query: {} });
+      // Soft navigation starts while initial startup is still awaiting the component loader, then fails.
+      await priv.handleNavigation({ path: '/broken', requestPath: '/broken', query: {} });
+      loaderGate.resolve();
+      await initial;
+
+      assert.equal(rt.virtualSeeds, undefined, 'initial finally must clear virtualSeeds even when superseded');
+      assert.equal(typeof rt._rb, 'function', 'initial finally must arm _rb so lease expiry frees SSR state');
+      assert.deepEqual(rt.state, { hero: 'Initial SSR' }, 'state stays live while _sl > 0');
+      delete rt._sl;
+      (rt._rb as () => void)();
+      assert.equal(rt.state, undefined, 'arming _rb in finally frees SSR state once leases settle');
+    } finally {
+      console.warn = prevWarn;
+      (globalThis as unknown as { document: { head: unknown; querySelector: unknown } }).document.head = prevHead;
+      (globalThis as unknown as { document: { querySelector: unknown } }).document.querySelector = prevQS;
+      window.__webui = prevWebui;
+      router.destroy();
+    }
+  });
 });

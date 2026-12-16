@@ -4567,6 +4567,25 @@ test('captured undecorated meta.tr own property preserves own-property identity 
     capturePreUpgrade(hostC, new Set());
     hostC.connectedCallback();
     assert.equal(rawC.label, 'newer-expando', 'client mount must apply pre-upgrade expando after older queued :prop');
+
+    // Reverse order: pre-upgrade expando -> detached upgrade -> newer live :prop BEFORE first connect!
+    const hostC2 = new OwnRootEl();
+    const rawC2 = hostC2 as unknown as Record<string, unknown> & {
+      localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+      matches(sel: string): boolean; appendChild(n: unknown): unknown;
+    };
+    rawC2.localName = clientTag;
+    rawC2.tagName = clientTag.toUpperCase();
+    rawC2.isConnected = false; // Detached upgrade
+    rawC2.matches = () => true;
+    rawC2.appendChild = (n: unknown) => (rawC2.childNodes.push(n), n);
+    rawC2.label = 'older-expando';
+    capturePreUpgrade(hostC2, new Set());
+    // Parent writes newer live :prop while child is upgraded but still detached!
+    writeComplexProperty(hostC2, 'label', 'newer-live-prop', true);
+    rawC2.isConnected = true;
+    hostC2.connectedCallback();
+    assert.equal(hostC2.$resolveValue('label'), 'newer-live-prop', 'newer detached live :prop must supersede older pre-upgrade expando');
   } finally {
     fakeDoc.createElement = origCE;
     fakeDoc.createDocumentFragment = origDF;

@@ -36,7 +36,7 @@ function authorize(input: string, token: object): string {
     throw new TypeError(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? '[WebUI] Only the compiled-template runtime may use this policy.'
-        : '[WebUI] Trusted Types.',
+        : '[WebUI] Invalid.',
     );
   }
   return input;

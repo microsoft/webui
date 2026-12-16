@@ -537,8 +537,9 @@ describe('template registry helpers', () => {
         });
         retainSSRState(undefined, badTimeout);
         releaseNonRoutedSSRBootstrapState();
-        assert.notEqual(getSSRState(), undefined, `lease should stay open before timeout (${String(badTimeout)})`);
-        t.mock.timers.tick(15_000);
+        t.mock.timers.tick(14_999);
+        assert.notEqual(getSSRState(), undefined, `lease must stay open until 15s cap (${String(badTimeout)})`);
+        t.mock.timers.tick(1);
         assert.equal(getSSRState(), undefined, `invalid timeout ${String(badTimeout)} must fall back to 15s cap`);
       }
 
