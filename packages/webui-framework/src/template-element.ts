@@ -1075,29 +1075,28 @@ export class TemplateElement extends HTMLElement {
           }
           if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && !this.$ad) this.$pw?.delete(key);
         }
-      } else if (fromParent && !(this.$pu && key in this.$pu)) {
+      } else if (fromParent) {
         (this as Record<string, unknown>)[key] = value;
       }
     }
     if (!fromParent) captureDescendantState(this, state);
   }
 
-  private $pp(replayAfterHydration: boolean): Record<string, unknown> | undefined {
+  private $pp(replay: boolean): Record<string, unknown> | undefined {
     const p = pendingParentStateByElement.get(this);
     if (!p) return undefined;
-    const { s, d } = p;
-    if (s) {
+    const defer = replay && this.$deferredSSR;
+    if (p.s && !(defer && this.$pu)) {
+      this.$ai(p.s, true);
       delete p.s;
-      this.$ai(s, true);
     }
-    if (!d) pendingParentStateByElement.delete(this);
-    else if (replayAfterHydration && this.$deferredSSR) blockRenderWork(this, DEFERRED_REASON);
-    else {
-      pendingParentStateByElement.delete(this);
-      if (replayAfterHydration) return d;
-      this.$ai(d, true);
+    if (defer) {
+      if (p.d) blockRenderWork(this, DEFERRED_REASON);
+      else if (!p.s) pendingParentStateByElement.delete(this);
+      return undefined;
     }
-    return undefined;
+    pendingParentStateByElement.delete(this);
+    return p.d ? (replay ? p.d : (this.$ai(p.d, true), undefined)) : undefined;
   }
 
   [REQUEST_UPDATE](path?: string): void {
@@ -1915,13 +1914,10 @@ function hydrateAnchor(
 ): Comment {
   const parent = context.index.elements[slot[0]] ?? context.root;
   const start = parent === context.root ? context.start : undefined;
-  const anchor = ownerDocument.createComment('');
-  parent.insertBefore(anchor, rangeChildAt(
-    start ? start.nextSibling : parent.firstChild,
-    start ? context.end : null,
-    slot[1],
-  ));
-  return anchor;
+  return parent.insertBefore(
+    ownerDocument.createComment(''),
+    rangeChildAt(start ? start.nextSibling : parent.firstChild, start ? context.end : null, slot[1]),
+  );
 }
 
 function removeListener(listener: TemplateEventListener): void {
@@ -2511,7 +2507,8 @@ function mountTemplate(
 
       host['$hydrated'] = host['$ready'] = true;
       unblockRenderWork(host);
-      if (isSSR) {
+      if (isSSR && (liveParentDelta || preUpgrade || reconnecting)) {
+        invalidateRawValues(host['$root']);
         const deferred = host['$dr'];
         if (liveParentDelta) applyLiveMap(host, liveParentDelta, deferred);
         if (preUpgrade) applyLiveMap(host, preUpgrade, deferred, true);
@@ -2520,10 +2517,7 @@ function mountTemplate(
       if (isSSR) {
         if (host['$dr']) replayDeferredWrites(host);
         else if (host[RENDER_PENDING]) host[RENDER](true);
-        if (reconnecting) {
-          invalidateRawValues(host['$root']);
-          host.$updateInstance(host['$root'], true);
-        }
+        if (reconnecting) host.$updateInstance(host['$root'], true);
       }
       formOk = true;
     } finally {

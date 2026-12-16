@@ -564,4 +564,63 @@ mod tests {
             .chain_message();
         assert!(err.contains(projection::codes::STALE_INPUT), "{err}");
     }
+
+    #[test]
+    fn runtime_defines_methods_emit_expected_dev_flag_and_feature_mask() {
+        let app = create_shared_leaf_app();
+        let options = BuildOptions {
+            app_dir: app.path().to_path_buf(),
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            plugin: Some(Plugin::WebUI),
+            ..BuildOptions::default()
+        };
+        let prepared = prepare_build_for_build(options).unwrap();
+
+        let prod_default = prepared.runtime_defines();
+        assert_eq!(
+            prod_default.get("__WEBUI_DEV__").map(String::as_str),
+            Some("false")
+        );
+        assert!(prod_default.contains_key("__WEBUI_FEATURES__"));
+
+        let dev_explicit = prepared.runtime_defines_with_mode(true);
+        assert_eq!(
+            dev_explicit.get("__WEBUI_DEV__").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            dev_explicit.get("__WEBUI_FEATURES__"),
+            prod_default.get("__WEBUI_FEATURES__")
+        );
+
+        let prod_explicit = prepared.runtime_defines_with_mode(false);
+        assert_eq!(
+            prod_explicit.get("__WEBUI_DEV__").map(String::as_str),
+            Some("false")
+        );
+
+        let source_prod_default = prepared.runtime_defines_for_source(app.path());
+        assert_eq!(
+            source_prod_default.get("__WEBUI_DEV__").map(String::as_str),
+            Some("false")
+        );
+        assert!(source_prod_default.contains_key("__WEBUI_FEATURES__"));
+
+        let source_dev = prepared.runtime_defines_for_source_with_mode(app.path(), true);
+        assert_eq!(
+            source_dev.get("__WEBUI_DEV__").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            source_dev.get("__WEBUI_FEATURES__"),
+            source_prod_default.get("__WEBUI_FEATURES__")
+        );
+
+        let source_prod = prepared.runtime_defines_for_source_with_mode(app.path(), false);
+        assert_eq!(
+            source_prod.get("__WEBUI_DEV__").map(String::as_str),
+            Some("false")
+        );
+    }
 }

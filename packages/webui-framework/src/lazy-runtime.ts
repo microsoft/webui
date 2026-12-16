@@ -125,10 +125,9 @@ const pending = new WeakMap<Element, Map<ActivationKey, Activation>>();
 const hydrating = new Set<Activation>();
 
 function releaseLease(entry: Activation): void {
-  const t = entry.l;
-  if (!t) return;
+  if (!entry.l) return;
+  clearTimeout(entry.l);
   entry.l = undefined;
-  clearTimeout(t);
   const bag = window.__webui as ({ _sl?: number; _rb?: () => void } | undefined);
   if (bag?._sl && !--bag._sl) {
     delete bag._sl;
@@ -250,7 +249,7 @@ async function install(region: string, url: string, priority: Priority): Promise
     fail(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? `Lazy region pack ${url} failed with HTTP ${response.status}.`
-        : `HTTP ${response.status}`,
+        : 'Invalid.',
     );
   }
   const pack = await response.json() as TemplatePack;

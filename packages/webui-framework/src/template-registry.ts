@@ -461,6 +461,7 @@ export function retainSSRState(
   const bag = (loading ? (window.__webui ??= {}) : window.__webui) as ({
     state?: Record<string, unknown>;
     chain?: unknown;
+    templateHostExclusions?: Set<string>;
     _sl?: number;
     _rb?: () => void;
     _sc?: () => void;
@@ -477,7 +478,9 @@ export function retainSSRState(
       delete bag._sl;
       delete bag._sc;
       if (bag._rb) bag._rb();
-      else if (timedOut && bag.chain === undefined) delete bag.state;
+      else if (timedOut && !templateRuntimeReady && bag.chain === undefined && !bag.templateHostExclusions) {
+        delete bag.state;
+      }
     }
   };
   const release = (): void => finish();

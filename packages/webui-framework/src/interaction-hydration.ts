@@ -153,7 +153,7 @@ export function installInteractionHydration(
   };
 
   const bag = typeof window < 'u'
-    ? (window.__webui ??= {}) as { state?: unknown; chain?: unknown; _sl?: number; _rb?: () => void }
+    ? (window.__webui ??= {}) as { state?: unknown; chain?: unknown; templateHostExclusions?: Set<string>; _sl?: number; _rb?: () => void }
     : undefined;
   let leaseHeld = false;
   let leaseTimer: ReturnType<typeof setTimeout> | undefined;
@@ -167,7 +167,7 @@ export function installInteractionHydration(
     if (bag && bag._sl && !--bag._sl) {
       delete bag._sl;
       if (bag._rb) bag._rb();
-      else if (timedOut && bag.chain === undefined) delete bag.state;
+      else if (timedOut && bag.chain === undefined && !bag.templateHostExclusions) delete bag.state;
     }
   };
   if (bag) {

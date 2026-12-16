@@ -1042,15 +1042,17 @@ export class WebUIRouter {
         return;
       }
 
-      // Release any initial SSR bootstrap state and active leases once the
-      // replacement navigation actually commits and swaps the page.
-      const rt = window.__webui as (RouterRuntimeGlobal & { _sc?: () => void; _sl?: number; _rb?: () => void }) | undefined;
-      if (rt) {
-        rt._sc?.();
-        delete rt._sc;
-        delete rt._sl;
-        delete rt._rb;
-        delete rt.state;
+      // Release initial SSR bootstrap state and active leases once a route
+      // swap actually commits (query-only updates keep the mounted page intact).
+      if (!isQueryOnlyChange) {
+        const rt = window.__webui as (RouterRuntimeGlobal & { _sc?: () => void; _sl?: number; _rb?: () => void }) | undefined;
+        if (rt) {
+          rt._sc?.();
+          delete rt._sc;
+          delete rt._sl;
+          delete rt._rb;
+          delete rt.state;
+        }
       }
 
       // Deactivate old chain from leaf up. Preserve route-owned style markers,
