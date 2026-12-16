@@ -49,7 +49,7 @@ pub use chunk_groups::{ChunkGroup, ChunkGroupComponent, ChunkGroupKind};
 pub use component_assets::{render_component_assets, ComponentAssetFile, ComponentAssetGraph};
 pub use error::WebUIError;
 pub use external_projection::{compile_projection, ExternalProjection, ExternalProjectionError};
-pub use lazy_scripts::{GeneratedDeclaration, GeneratedModule};
+pub use lazy_scripts::{GeneratedDeclaration, GeneratedModule, GeneratedSidecar};
 pub use prepared_build::{prepare_build, PreparedBuild};
 pub use runtime_features::{
     derive_runtime_features, refine_runtime_features_for_source, runtime_defines,
@@ -77,7 +77,9 @@ pub use webui_codegen_js::{
 };
 #[doc(hidden)]
 pub use webui_handler::aot_runtime;
-pub use webui_handler::route_handler::{encode_inventory, get_needed_components, parse_inventory};
+pub use webui_handler::route_handler::{
+    encode_inventory, get_needed_components, parse_inventory, resolve_client_inventory,
+};
 #[doc(hidden)]
 pub use webui_handler::serde_json_preserves_order;
 pub use webui_handler::Result as HandlerResult;
@@ -87,9 +89,9 @@ pub use webui_handler::{
     with_thread_local_tape, write_mpa_head_tags, BoundaryDescriptor, BoundaryInstanceId,
     BoundaryKey, BoundaryMode, FlushWriter, HandlerError, JsonTape, JsonTapeBuf,
     MpaNavigationConfig, OwnedJsonTape, Protocol, RenderOptions, ResponseWriter, SessionOptions,
-    SpanInstanceId, SpeculationAction, SpeculationEagerness, StateArrayRef, StateKind, StateObject,
-    StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus, StreamStep, StreamingResponse,
-    StreamingSession, StreamingState, TapeError, WebUIHandler,
+    SharedTemplatesModule, SpanInstanceId, SpeculationAction, SpeculationEagerness, StateArrayRef,
+    StateKind, StateObject, StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus,
+    StreamStep, StreamingResponse, StreamingSession, StreamingState, TapeError, WebUIHandler,
 };
 pub use webui_parser::plugin::{ComponentTemplateArtifact, StateSurface};
 pub use webui_parser::CssStrategy;

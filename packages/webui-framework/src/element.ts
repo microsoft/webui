@@ -183,7 +183,7 @@ export class WebUIElement extends TemplateElement {
 
   override [FLUSH_UPDATES](): void {
     if (this.$pc) {
-      this.$notifyHydrated();
+      this.$nh();
       // Keep bindings queued until reconnect can deliver the deferred callbacks.
       if (!this.isConnected) return;
     }
@@ -423,8 +423,7 @@ function wireRefs(
   // Component roots retain their DOM; only removable views release refs.
   const removable = !(meta as TemplateMeta).v || !!meta.f;
   let tracked: (string | Node)[] | undefined;
-  for (let i = 0; i < refs.length; i++) {
-    const [name, target] = refs[i];
+  for (const [name, target] of refs) {
     const node = elements[target];
     if (node?.nodeType === 1) {
       owner[name] = node;

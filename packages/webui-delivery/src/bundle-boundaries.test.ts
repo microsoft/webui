@@ -209,7 +209,7 @@ test('default startRuntime excludes CSS engines, static hosts, render completion
     'element/inline-styles.js', 'element/module-styles.js', 'element/sheet-adopt.js',
     'static-host.js', 'render-completion.js',
     'template-cache.js', 'streaming-coordinator.js', 'lazy-hydration-coordinator.js',
-    'form.js', 'route-links.js', 'router-core.js',
+    'form.js', 'stream-text.js', 'route-links.js', 'router-core.js',
   ]);
   for (const [encoding, bytes, limit] of [
     // Lean pure-ESM default (all 6 built-in template features including form
@@ -668,11 +668,13 @@ const esmImportDepthCeilings: Readonly<Record<string, EsmDepthCeiling>> = {
   '@microsoft/webui-framework': { maxWaterfallDepth: 4, maxChainDepth: 6 },
   '@microsoft/webui-framework/static-hosts.js': { maxWaterfallDepth: 4, maxChainDepth: 6 },
   '@microsoft/webui-framework/lazy.js': { maxWaterfallDepth: 4, maxChainDepth: 5 },
+  '@microsoft/webui-framework/lazy-prefetch.js': { maxWaterfallDepth: 4, maxChainDepth: 5 },
   '@microsoft/webui-framework/virtual/fixed.js': { maxWaterfallDepth: 4, maxChainDepth: 5 },
   '@microsoft/webui-framework/virtual/measured.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
   '@microsoft/webui-framework/virtual/grid.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
   '@microsoft/webui-framework/virtual/rail.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
   '@microsoft/webui-framework/form.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
+  '@microsoft/webui-framework/stream-text.js': { maxWaterfallDepth: 1, maxChainDepth: 1, maxModules: 1 },
   '@microsoft/webui-framework/streaming-runtime.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
   '@microsoft/webui-framework/component-asset-runtime.js': { maxWaterfallDepth: 5, maxChainDepth: 5 },
   '@microsoft/webui-framework/component-asset.js': { maxWaterfallDepth: 6, maxChainDepth: 6 },

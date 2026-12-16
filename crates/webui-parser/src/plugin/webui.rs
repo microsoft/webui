@@ -3882,7 +3882,6 @@ fn parse_for_block<'a>(
             "each" if each.is_none() => each = Some(attr.value),
             "id" => has_id = true,
             "template" => return Err(crate::unsupported_for_template(component)),
-            "key" => return Err(invalid_repeat_key_placement(component, tag.name).into()),
             _ => {}
         }
     }
@@ -3891,7 +3890,8 @@ fn parse_for_block<'a>(
     } else {
         None
     };
-    let (body_end, close_end) = if tag.self_closing && id.is_some() {
+    let is_reference = tag.self_closing && id.is_some();
+    let (body_end, close_end) = if is_reference {
         (tag.close + 1, tag.close + 1)
     } else {
         let Some(bounds) = find_matching_end(input, tag.name, tag.close + 1) else {
@@ -3904,6 +3904,7 @@ fn parse_for_block<'a>(
     };
 
     let (item_var, collection) = crate::parse_for_each(component, each_val)?;
+    let for_key = crate::parse_for_tag_key(component, item_var, &tag, is_reference)?;
     let mut body = source
         .slice(tag.close + 1..body_end)
         .trim_boundary_formatting();
@@ -3946,8 +3947,11 @@ fn parse_for_block<'a>(
             component,
             item_var,
             body.html(),
-            initial_container,
-            &attrs,
+            &crate::virtual_repeat::VirtualBodyContext {
+                container_kind: initial_container,
+                attrs: &attrs,
+                for_key_path: for_key.as_deref(),
+            },
         )?;
         body.repeat_keys = analysis
             .key_attr_ranges
@@ -3961,6 +3965,11 @@ fn parse_for_block<'a>(
             .collect();
         let plan = CompiledVirtualPlan::from_parsed(0, &attrs, &analysis, range_handler);
         (Some(analysis.key_path), Some(plan))
+    } else if let Some(fk) = for_key {
+        reject_duplicate_for_and_child_key(component, body.html())?;
+        body.repeat_keys.clear();
+        body.sticky_offsets.clear();
+        (Some(fk), None)
     } else {
         let repeat_key = first_child_repeat_key(component, item_var, body.html())?;
         body.repeat_keys = repeat_key
@@ -3983,14 +3992,6 @@ fn parse_for_block<'a>(
         offset: source.range.start,
         consumed: close_end,
     }))
-}
-
-fn relative_repeat_key<'a>(item_var: &str, key: &'a str) -> Option<&'a str> {
-    if key == item_var {
-        return Some("");
-    }
-    let relative = key.strip_prefix(item_var)?.strip_prefix('.')?;
-    (!relative.is_empty() && is_valid_event_path(relative)).then_some(relative)
 }
 
 fn skip_repeat_key_trivia<'a>(mut input: &'a str, offset: &mut usize) -> Option<&'a str> {
@@ -4038,7 +4039,7 @@ fn first_child_repeat_key(
             }
             key_attr = Some(attr);
         }
-        if matches!(tag.name, "if" | "for" | "outlet") && key_attr.is_some() {
+        if matches!(tag.name, "if" | "outlet") && key_attr.is_some() {
             return Err(invalid_repeat_key_placement(component, tag.name).into());
         }
         if tag.name == "if" {
@@ -4056,7 +4057,11 @@ fn first_child_repeat_key(
         let Some(attr) = key_attr else {
             return Ok(None);
         };
-        let path = parse_repeat_key(component, item_var, attr.value.unwrap_or_default())?;
+        let path = crate::parse_relative_repeat_key_expr(
+            component,
+            item_var,
+            attr.value.unwrap_or_default(),
+        )?;
         return Ok(Some(ParsedRepeatKey {
             path,
             attr_range: (offset + attr.raw_range.start)..(offset + attr.raw_range.end),
@@ -4064,32 +4069,69 @@ fn first_child_repeat_key(
     }
 }
 
-fn parse_repeat_key(component: &str, item_var: &str, raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    let key = trimmed
-        .strip_prefix("{{")
-        .and_then(|value| value.strip_suffix("}}"))
-        .filter(|value| !value.starts_with('{') && !value.ends_with('}'))
-        .map(str::trim);
-    let Some(key) = key else {
-        return Err(invalid_repeat_key(component, item_var, raw).into());
-    };
-    let Some(relative) = relative_repeat_key(item_var, key) else {
-        return Err(invalid_repeat_key(component, item_var, raw).into());
-    };
-    Ok(relative.to_string())
+pub(crate) fn reject_duplicate_for_and_child_key(component: &str, body: &str) -> Result<()> {
+    let mut stack = vec![body];
+    while let Some(mut remaining) = stack.pop() {
+        let mut offset = 0usize;
+        while let Some(trimmed) = skip_repeat_key_trivia(remaining, &mut offset) {
+            let Some(tag) = parse_tag(trimmed) else {
+                let search_from = usize::from(trimmed.starts_with('<'));
+                let Some(rel) = trimmed[search_from..].find('<') else {
+                    break;
+                };
+                remaining = &trimmed[search_from + rel..];
+                continue;
+            };
+            let after_tag = tag.close + 1;
+            if tag.closing {
+                remaining = &trimmed[after_tag..];
+                continue;
+            }
+            if tag.name == "for" {
+                if tag.self_closing {
+                    remaining = &trimmed[after_tag..];
+                } else if let Some((_, close_end)) = find_matching_end(trimmed, "for", after_tag) {
+                    remaining = &trimmed[close_end..];
+                } else {
+                    break;
+                }
+                continue;
+            }
+            if tag.attrs().any(|attr| attr.name == "key") {
+                return Err(duplicate_repeat_key(component).into());
+            }
+            if !tag.self_closing && webui_protocol::html_scan::is_raw_text_element(tag.name) {
+                let end = webui_protocol::html_scan::find_raw_text_close(
+                    trimmed.as_bytes(),
+                    after_tag,
+                    tag.name,
+                );
+                remaining = &trimmed[end..];
+                continue;
+            }
+            if tag.name == "if" && !tag.self_closing {
+                if let Some((body_end, close_end)) = find_matching_end(trimmed, "if", after_tag) {
+                    stack.push(&trimmed[after_tag..body_end]);
+                    remaining = &trimmed[close_end..];
+                    continue;
+                }
+                break;
+            }
+            remaining = &trimmed[after_tag..];
+        }
+    }
+    Ok(())
 }
 
 #[cold]
 #[inline(never)]
-fn invalid_repeat_key(component: &str, item_var: &str, key: &str) -> Diagnostic {
-    Diagnostic::error("invalid repeat key expression")
+fn duplicate_repeat_key(component: &str) -> Diagnostic {
+    Diagnostic::error("duplicate repeat key on <for> and child element")
         .code(codes::INVALID_FOR_KEY)
         .component(component)
-        .snippet(key)
-        .help(format!(
-            "use key=\"{{{{{item_var}}}}}\" or key=\"{{{{{item_var}.id}}}}\" on the first concrete element inside <for>"
-        ))
+        .element("for")
+        .snippet("key")
+        .help("specify key on <for> or on its first concrete child element, not both")
 }
 
 #[cold]
@@ -4101,7 +4143,7 @@ fn invalid_repeat_key_placement(component: &str, element: &str) -> Diagnostic {
         .element(element)
         .snippet("key")
         .help(
-            "place the key attribute on the first concrete element rendered by <for>, not on <if>, <for>, or <outlet>",
+            "place the key attribute on <for> or on the first concrete element rendered by <for>, not on <if> or <outlet>",
         )
 }
 
@@ -4785,42 +4827,11 @@ fn is_quoted_event_arg_start(arg: &str) -> bool {
 }
 
 fn is_valid_event_path(path: &str) -> bool {
-    let mut parts = path.split('.');
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    if !is_valid_identifier(first) {
-        return false;
-    }
-    for part in parts {
-        if part.is_empty() || (!is_valid_identifier(part) && !is_ascii_digits(part)) {
-            return false;
-        }
-    }
-    true
+    crate::is_valid_dotted_member_path(path)
 }
 
 fn is_valid_identifier(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    if !is_identifier_start(first) {
-        return false;
-    }
-    bytes.all(is_identifier_continue)
-}
-
-fn is_identifier_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$'
-}
-
-fn is_identifier_continue(byte: u8) -> bool {
-    is_identifier_start(byte) || byte.is_ascii_digit()
-}
-
-fn is_ascii_digits(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+    crate::is_valid_js_identifier(value)
 }
 
 fn extract_single_handlebars(value: &str) -> Option<String> {
@@ -6061,24 +6072,97 @@ mod tests {
     }
 
     #[test]
-    fn test_metadata_rejects_key_on_for_directive() {
-        let err = super::generate_compiled_template(
+    fn test_metadata_emits_key_on_for_directive_and_multi_node_bodies() {
+        let single = generate_compiled_template(
             "my-comp",
             r#"<for each="item in items" key="{{item.id}}"><span>{{item.name}}</span></for>"#,
-        )
-        .expect_err("key on <for> must fail compilation");
+        );
+        assert!(single.contains(r#""r":[[0,"item",0,[0,0],1]]"#), "{single}");
+        assert!(
+            single.contains(r#""p":["items","id",["item","name"]]"#),
+            "{single}"
+        );
+        assert!(!single.contains("key="));
 
-        let crate::ParserError::Template(diag) = err else {
+        // Multi-element body (<dt> + <dd>) and <if>-branched body both work cleanly with <for key="...">
+        let pairs = generate_compiled_template(
+            "my-comp",
+            r#"<dl><for each="entry in entries" key="{{entry.slug}}"><dt>{{entry.term}}</dt><dd>{{entry.def}}</dd></for></dl>"#,
+        );
+        assert!(pairs.contains(r#""r":[[0,"entry",0,[1,0],1]]"#), "{pairs}");
+        assert!(pairs.contains(r#""p":["entries","slug","#), "{pairs}");
+
+        // Duplicate key on both <for> and child fails with INVALID_FOR_KEY
+        let dup_err = super::generate_compiled_template(
+            "my-comp",
+            r#"<for each="item in items" key="{{item.id}}"><span key="{{item.id}}">{{item.name}}</span></for>"#,
+        )
+        .expect_err("duplicate key on <for> and child must fail");
+        let crate::ParserError::Template(diag) = dup_err else {
             panic!("expected template diagnostic");
         };
         assert_eq!(diag.error_code(), Some(codes::INVALID_FOR_KEY));
+
+        // Key on self-closing <for id="..." /> reference fails with INVALID_FOR_KEY
+        let ref_err = super::generate_compiled_template(
+            "my-comp",
+            r#"<for id="node" each="n in tree"><div>{{n.name}}</div><for id="node" each="n in n.children" key="{{n.id}}" /></for>"#,
+        )
+        .expect_err("key on self-closing <for> reference must fail");
+        let crate::ParserError::Template(ref_diag) = ref_err else {
+            panic!("expected template diagnostic");
+        };
+        assert_eq!(ref_diag.error_code(), Some(codes::INVALID_FOR_KEY));
+
+        // Placement parity: `item.$id` and tuple-row `item.0` succeed, while `item.foo-bar` and `item.1abc` fail in both placements.
+        for valid in ["{{item.$id}}", "{{item.0}}"] {
+            let direct = generate_compiled_template(
+                "my-comp",
+                &format!(
+                    r#"<for each="item in items" key="{valid}"><span>{{{{item.name}}}}</span></for>"#
+                ),
+            );
+            let child = generate_compiled_template(
+                "my-comp",
+                &format!(
+                    r#"<for each="item in items"><span key="{valid}">{{{{item.name}}}}</span></for>"#
+                ),
+            );
+            assert_eq!(direct, child);
+        }
+        for bad in ["{{item.foo-bar}}", "{{item.1abc}}"] {
+            for tpl in [
+                format!(
+                    r#"<for each="item in items" key="{bad}"><span>{{{{item.name}}}}</span></for>"#
+                ),
+                format!(
+                    r#"<for each="item in items"><span key="{bad}">{{{{item.name}}}}</span></for>"#
+                ),
+            ] {
+                let err = super::generate_compiled_template("my-comp", &tpl)
+                    .expect_err("invalid key path must fail identically on <for> and child");
+                let crate::ParserError::Template(d) = err else {
+                    panic!("expected template diagnostic");
+                };
+                assert_eq!(d.error_code(), Some(codes::INVALID_FOR_KEY));
+            }
+        }
+
+        // Leading nested `<for key="...">` belongs to the inner loop across unkeyed/keyed outer loops and `<if>` wrappers.
+        for nested in [
+            r#"<for each="group in groups"><for each="item in group.items" key="{{item.id}}"><span>{{item.name}}</span></for></for>"#,
+            r#"<for each="group in groups" key="{{group.id}}"><for each="item in group.items" key="{{item.id}}"><span>{{item.name}}</span></for></for>"#,
+            r#"<for each="group in groups"><if condition="group.open"><for each="item in group.items" key="{{item.id}}"><span>{{item.name}}</span></for></if></for>"#,
+        ] {
+            let compiled = generate_compiled_template("my-comp", nested);
+            assert!(compiled.contains(r#""id""#), "{compiled}");
+        }
     }
 
     #[test]
     fn test_metadata_rejects_key_on_repeat_child_directive() {
         let templates = [
             r#"<for each="item in items"><if key="{{item.id}}" condition="item.visible"><span>{{item.name}}</span></if></for>"#,
-            r#"<for each="item in items"><for key="{{item.id}}" each="child in item.children"><span>{{child}}</span></for></for>"#,
             r#"<for each="item in items"><outlet key="{{item.id}}" /></for>"#,
         ];
 
@@ -6089,7 +6173,27 @@ mod tests {
                 panic!("expected template diagnostic");
             };
             assert_eq!(diag.error_code(), Some(codes::INVALID_FOR_KEY));
+            assert!(
+                diag.to_string().contains("invalid repeat key placement"),
+                "expected placement error, got: {diag}"
+            );
         }
+    }
+
+    #[test]
+    fn test_metadata_rejects_nested_for_key_rooted_at_outer_item() {
+        let template = r#"<for each="item in items"><for key="{{item.id}}" each="child in item.children"><span>{{child}}</span></for></for>"#;
+        let err = super::generate_compiled_template("my-comp", template)
+            .expect_err("nested <for key> rooted at outer item must fail compilation");
+        let crate::ParserError::Template(diag) = err else {
+            panic!("expected template diagnostic");
+        };
+        assert_eq!(diag.error_code(), Some(codes::INVALID_FOR_KEY));
+        let rendered = diag.to_string();
+        assert!(
+            rendered.contains("child"),
+            "expected key-root diagnostic naming inner loop variable `child`, got: {rendered}"
+        );
     }
 
     #[test]
@@ -6203,7 +6307,7 @@ mod tests {
         assert_eq!(
             diag.help_text(),
             Some(
-                "place the key attribute on the first concrete element rendered by <for>, not on <if>, <for>, or <outlet>"
+                "place the key attribute on <for> or on the first concrete element rendered by <for>, not on <if> or <outlet>"
             )
         );
     }

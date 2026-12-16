@@ -83,14 +83,8 @@ export function hasCatalogStyleWork(
   const bag = (document?.defaultView ?? globalThis.window)?.__webui;
   if (rawHasStyleWork(bag?.componentStyles, rootId, onlyModule)) return true;
   if (pendingCatalogStyles) {
-    for (let i = 0; i < pendingCatalogStyles.length; i++) {
-      const entry = pendingCatalogStyles[i];
-      if (
-        (entry[1] ?? globalThis.document) === document &&
-        rawHasStyleWork(entry[0] as ComponentStyles | undefined, rootId, onlyModule)
-      ) {
-        return true;
-      }
+    for (const [s, d = globalThis.document] of pendingCatalogStyles) {
+      if (d === document && rawHasStyleWork(s as ComponentStyles | undefined, rootId, onlyModule)) return true;
     }
   }
   return false;

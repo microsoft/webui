@@ -43,21 +43,75 @@ impl Protocol {
         serialization::write(&Pack::select(self, region)?)
     }
 
-    /// Render a region's pack along with the stylesheet paths its
-    /// `componentStyles` registers in a Link build, in closure order.
+    /// Render a region's pack omitting components and styles already carried by
+    /// `shared` pack chunks, while still returning the region's full Link
+    /// stylesheet closure for parallel `<link>` preloading.
     #[cfg(feature = "packs")]
-    pub(crate) fn render_lazy_pack_with_stylesheets(
+    pub(crate) fn render_lazy_pack_deduped(
         &self,
         region: &str,
+        excluded: &HashSet<&str>,
+        shared: &[String],
     ) -> Result<(String, Vec<&str>)> {
-        let pack = Pack::select(self, region)?;
-        Ok((serialization::write(&pack)?, pack.styles.link_hrefs()))
+        let full = Pack::select(self, region)?;
+        let stylesheets = full.styles.link_hrefs();
+        if excluded.is_empty() {
+            return Ok((serialization::write(&full)?, stylesheets));
+        }
+        let deduped = Pack::select_deduped(self, region, excluded, shared)?;
+        Ok((serialization::write(&deduped)?, stylesheets))
+    }
+
+    /// Render a content-addressed shared component pack chunk under `dir_prefix`.
+    #[cfg(feature = "packs")]
+    pub(crate) fn render_shared_lazy_pack(
+        &self,
+        component_ids: &[&str],
+        dir_prefix: &str,
+    ) -> Result<(String, String, Vec<String>)> {
+        self.ensure_style_metadata()?;
+        let document = self.protocol();
+        let components = self.component_index();
+        let style_index = self.style_resource_index();
+        let chunk_index = document.style_chunk_index();
+        let styles = route_handler::collect_borrowed_component_style_delta(
+            document,
+            component_ids.iter().copied(),
+            &[],
+            style_index,
+            &chunk_index,
+        )?;
+        let link_hrefs: Vec<String> = styles.link_hrefs().into_iter().map(str::to_owned).collect();
+        let mut style_bits = Vec::new();
+        for name in styles.resource_names() {
+            if let Some(&index) = style_index.get(name) {
+                route_handler::set_component(&mut style_bits, index);
+            }
+        }
+        let mut bits = Vec::new();
+        for &id in component_ids {
+            if let Some(&index) = components.get(id) {
+                route_handler::set_component(&mut bits, index);
+            }
+        }
+        let inventory = route_handler::encode_inventory(&bits);
+        let style_inventory = route_handler::encode_inventory(&style_bits);
+        let (file_name, content) = serialization::write_shared(
+            self,
+            component_ids,
+            &styles,
+            &inventory,
+            &style_inventory,
+            dir_prefix,
+        )?;
+        Ok((file_name, content, link_hrefs))
     }
 }
 
 struct Pack<'a> {
     protocol: &'a Protocol,
     root: &'a str,
+    shared: &'a [String],
     /// Every template the region needs, including owner-provided ones.
     required: Vec<&'a str>,
     /// Templates serialized into the pack.
@@ -69,6 +123,15 @@ struct Pack<'a> {
 
 impl<'a> Pack<'a> {
     fn select(protocol: &'a Protocol, region: &str) -> Result<Self> {
+        Self::select_deduped(protocol, region, &HashSet::new(), &[])
+    }
+
+    fn select_deduped(
+        protocol: &'a Protocol,
+        region: &str,
+        excluded: &HashSet<&str>,
+        shared: &'a [String],
+    ) -> Result<Self> {
         protocol.ensure_style_metadata()?;
         let document = protocol.protocol();
         let (root, data) = document
@@ -82,16 +145,16 @@ impl<'a> Pack<'a> {
         let style_index = protocol.style_resource_index();
         let chunk_index = document.style_chunk_index();
 
-        // The owner and its eager closure are mounted whenever the region can activate.
+        // The owner and its eager closure (plus any shared pack chunks) provide these resources.
         let mut owned = Vec::new();
-        for id in &owner {
-            if let Some(&index) = components.get(*id) {
+        for id in owner.iter().copied().chain(excluded.iter().copied()) {
+            if let Some(&index) = components.get(id) {
                 route_handler::set_component(&mut owned, index);
             }
         }
         let owner_styles = route_handler::collect_borrowed_component_style_delta(
             document,
-            owner.iter().copied(),
+            owner.iter().copied().chain(excluded.iter().copied()),
             &[],
             style_index,
             &chunk_index,
@@ -118,6 +181,9 @@ impl<'a> Pack<'a> {
         let mut bits = Vec::new();
         let mut needed = Vec::with_capacity(selected.len());
         for &id in &selected {
+            if excluded.contains(id) {
+                continue;
+            }
             match components.get(id) {
                 Some(&index) if route_handler::has_component(&owned, index) => {}
                 Some(&index) => {
@@ -133,6 +199,7 @@ impl<'a> Pack<'a> {
         Ok(Self {
             protocol,
             root: root.as_str(),
+            shared,
             required,
             needed,
             styles,

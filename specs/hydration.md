@@ -474,7 +474,7 @@ resources deliver the same metadata as JSON.
 | `c` | Conditional blocks with `[condition, blockRef, slot, trigger?]`; a lazy region's trigger is `1` intent, `2` idle, `3` eager, or `4` demand. |
 | `r` | Repeat blocks with `[collectionRef, itemVar, blockRef, slot, keyPathRef?]`. |
 | `dp` | Per-section compiled multi-root dependency map (`Record<string, number[]>`). Maps each reactive root key to packed signed slot integers targeting this section's `tx`, `a`, `c`, `r` bindings and negative child-block descent indices (`-1 - k` in reverse document order for LIFO stack push) for nested `<if>`/`<for>` blocks whose descendants read that root. On `<for>` blocks that also read outer roots (or contain nested `<for>` blocks), `dp` includes the block's own `itemVar` (empty `[]` when the body reads only outer roots) so collection updates reconcile only item-dependent bindings while legacy v8 blocks omitting `dp[itemVar]` fall back to full row updates; component root `dp` never leaks shadowed `itemVar` keys. |
-| `fs` | Optional build-time `<for>` row skip capability: `1` when the repeat subtree reads only shallow `itemVar` paths (depth ≤ 1, no complex `:prop` item bindings, no nested `<for>` over item collections) and has no native live-property (`:value`, `:checked`, …) bindings reading `itemVar` (safe to skip unchanged primitives and immutable `Object.isFrozen(item)` snapshots whose bound properties hold immutable primitives or frozen objects/arrays); `2` when no native live-property binding reads `itemVar` but item paths traverse nested sub-objects/collections (safe to skip unchanged primitives only); absent on uncompiled/legacy metadata or when any native live property reads `itemVar` (never skip). |
+| `fs` | Optional build-time `<for>` row skip capability: `3` when compiler-verified that no native live-property (`:value`, `:checked`, …) binding reads `itemVar` or any nested loop alias derived from it (safe to skip any reused row satisfying `Object.is(prevItem, nextItem)` under WebUI's immutable-item contract, including unfrozen objects, deep paths, `:prop` child bindings, and nested `<for>` loops); legacy v8 `1` / `2` hints (emitted prior to nested derived-alias live-input verification) and absent `fs` (uncompiled metadata or native live-property item bindings) reconcile conservatively without skipping. |
 | `eg` | Event bindings grouped into `[name, bindings, flags?]` tuples, where `flags` is an optional bitmask (`1` = capture, `2` = passive, `3` = both; omitted when `0`). Grouping preserves per-element listener registration order across groups so same-element listeners with different modifier flags attach in authored order. |
 | `b` | Nested block table (sub-templates for conditional/repeat bodies). |
 | `sd` | Shadow DOM configuration when client-created instances attach a shadow root: `1` for a plain open shadow root (using a shared `{ mode: 'open' }` constant), or a pre-compiled `ShadowRootInit` object (`{ mode: 'open', delegatesFocus?, clonable?, serializable?, referenceTarget? }`) passed directly to `attachShadow`. Omitted for Light DOM. |
@@ -486,6 +486,7 @@ resources deliver the same metadata as JSON.
 | `e` | `1` for a lazy region's root section; absent on internal shared sections. |
 | `lp` | Pack paths, relative to the asset base, for the lazy regions whose conditions this template contains, keyed by region identity. |
 | `lc` | Link builds only: for the same regions, the stylesheet paths, relative to the asset base, that each region's pack registers, in closure order without duplicates. Regions without any are left out, and the field is absent when none remain. The lazy runtime preloads them in parallel with the pack. |
+| `lm` | When `prefetchLazy` is retained in projection manifests: servable non-startup JS module chunk hrefs for each lazy region in this template, resolved against `document.baseURI`. Omitted when empty or when `prefetchLazy` is unused. |
 | `rf` | Compiler-owned refs `[name, elementIndex]`. Absence is proven empty; the renderer never scans attributes to reconstruct refs. |
 | `fc` | Present (`1`) when this section or a nested conditional/repeat block contains live form controls (`<input>`, `<textarea>`, `<select>`, `<option>`) or bindings on form-control properties (`value`, `checked`, `selected`, `indeterminate`). Absent on non-form templates so SSR hydration skips focus/selection snapshotting and pre-hydration edit checks with zero DOM reads. |
 
@@ -751,7 +752,8 @@ new writes, not an automatic retry of the failing path.
 - Structural changes (`<if>` toggle, `<for>` insert/remove) never invalidate or rebuild any per-instance dependency index (`$changeStructure()` is O(1)).
 - Flat `instance.targets[slot]` eliminates per-binding JS wrapper objects, cutting JS heap and GC work on large lists and wide component trees.
 - Pre-split `meta.p` path arrays and a dotless compiled-string fast path let hot bindings resolve single-segment roots without `indexOf('.')` scanning and traverse multi-segment paths without string slicing.
-- Collection-only `<for>` updates rebind reused row scopes before DOM placement, dispatch through `row.meta.dp[itemVar]` when present (skipping outer-scope bindings while falling back to full updates on legacy v8 blocks omitting `dp[itemVar]`), and skip unchanged primitive (`fs: 1 | 2`) and shallow-frozen (`fs: 1`) rows in O(1). Frozen rows must hold immutable bound property values (primitives or frozen nested objects/arrays; replace the frozen row snapshot if a value changes). Non-frozen mutable objects, rows with native live-property item bindings (absent `fs`), unknown-to-known SSR transitions, retries after a failed update, deferred-write SSR replays, full refreshes, and shared collection-root descents always reconcile.
+- Collection-only `<for>` updates rebind reused row scopes before DOM placement, dispatch through `row.meta.dp[itemVar]` when present (skipping outer-scope bindings while falling back to full updates on legacy v8 blocks omitting `dp[itemVar]`), and skip any reused row satisfying `Object.is(prevItem, nextItem)` (`fs: 3`, for primitives and objects alike, including deep paths, `:prop`, and nested `<for>`) in O(1). Replace the changed item object when a row's bound values change. Legacy v8 blocks carrying `fs: 1 | 2` or omitting `fs` (e.g., rows whose subtree binds a native live form-control property to `itemVar` or a derived nested loop alias), unknown-to-known SSR transitions, partial-scope transitions, retries after a failed update, deferred-write SSR replays, full refreshes, shared collection-root descents, and virtualized `<for>` visible windows always reconcile.
+- Contiguous newly created `<for>` rows (`>= 2` rows in positional mount/append or keyed middle/prepend runs) are coalesced into a single `DocumentFragment` insertion in forward document order, issuing one live `insertBefore` and preserving forward `connectedCallback()` ordering.
 - Single-path dirty tracking needs no collection allocation.
 
 ---
@@ -775,22 +777,29 @@ positions while bindings update to the new positional items.
 
 ### Explicit-key mode
 
+`<for each="item in items" key="{{item.id}}"><x></x></for>` or
 `<for each="item in items"><x key="{{item.id}}"></x></for>` compiles the
-relative path `id` from the first child as an optional fifth repeat metadata
-field. `key="{{item}}"` compiles an empty path and keys primitive items
-directly. `key` is compiler-only: it is omitted from SSR HTML, client `h`, and
-attribute metadata. `data-key` is an ordinary application attribute and has no
-identity semantics. Unkeyed repeat bindings do not allocate key state.
+relative path `id` as an optional fifth repeat metadata field (specifying `key`
+on both `<for>` and a child element fails with `invalid-for-key`). Direct
+`<for key="...">` placement also supports multi-element bodies and `<if>`
+branches without repeating `key` on each branch. `key="{{item}}"` compiles an
+empty path and keys primitive items directly. `key` is compiler-only: it is
+omitted from SSR HTML, client `h`, and attribute metadata. `data-key` is an
+ordinary application attribute and has no identity semantics. Unkeyed repeat
+bindings do not allocate key state.
 
 Explicit keys must resolve to unique strings or finite numbers. The runtime
 validates the complete next key set before changing DOM, scopes, or instances.
 Stable order, append, and truncate use the positional fast path, which skips
-re-placing reused rows and appends only newly created tail rows after the
-repeat's live end boundary. A real order change skips unchanged leading and
-trailing keys, maps only the changed middle keys to old indices in one reusable
-map, computes a longest increasing subsequence when surviving keys actually
-reordered so only the minimum out-of-order subset moves, and clears the map and
-scratch arrays afterward.
+re-placing reused rows and coalesces contiguous newly created tail rows into a
+single forward `DocumentFragment` insertion after the repeat's live end
+boundary. A real order change skips unchanged leading and trailing keys, maps
+only the changed middle keys to old indices in one reusable map, computes a
+longest increasing subsequence when surviving keys actually reordered so only
+the minimum out-of-order subset moves, coalesces each contiguous run of newly
+created middle/prepended rows into a single forward `DocumentFragment`
+insertion (preserving forward `connectedCallback()` order), and clears the map
+and scratch arrays afterward.
 Every key is read on every reconciliation, including in-place mutations.
 An unchanged prefix inherits its prior uniqueness proof without populating the
 scratch map.

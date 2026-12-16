@@ -131,6 +131,43 @@ transient failures, while terminal failures such as HTTP `404`/`410`, pack
 mismatches, or rejected native `import()` calls are reported without
 refetching).
 
+### Steerable low-memory prefetch (`prefetchLazy`)
+
+Warming many large lazy views ahead of time with `$prefetch()` or `lazy="idle"`
+evaluates their JavaScript modules and registers `TemplateMeta` objects on the
+V8 heap immediately. To warm network and disk caches without growing idle V8
+heap, import `prefetchLazy` from `@microsoft/webui-framework/lazy-prefetch.js`:
+
+```typescript
+import { prefetchLazy } from '@microsoft/webui-framework/lazy-prefetch.js';
+
+const abort = new AbortController();
+await prefetchLazy(this, {
+  path: 'activeTab',
+  mode: 'assets-only',
+  concurrency: 2,
+  signal: abort.signal,
+});
+```
+
+- `target`: a host `Element`, an owner tag name (`'app-shell'`), a region ID
+  (`'app-shell::lazy:@0'`), or an array of targets.
+- `mode`:
+  - `'assets-only'` (default): low-priority `fetch()` warms HTTP/disk cache for
+    the `.json` pack (and any shared pack chunks), Link CSS stylesheets, and
+    manifest-resolved JS module chunks without parsing `TemplateMeta` or
+    executing custom-element modules.
+  - `'compile'`: `'assets-only'` plus `<link rel="modulepreload">` for JS chunks.
+  - `'ready'`: full template registration and dynamic `import()` evaluation.
+- `concurrency`: positive integer limit on concurrent region prefetch tasks
+  (default `2`); each started task warms that region's pack, stylesheets, and
+  module chunks, and new task starts yield while an in-flight lazy activation
+  render task is pending.
+- `signal` / `ignoreSaveData`: cancel queued or in-flight work via `AbortSignal`
+  (in `'ready'` mode, aborting rejects the returned promise while shared runtime
+  installs finish cleanly) and optionally bypass `navigator.connection.saveData`
+  on explicit user intent.
+
 ## Set up the runtime
 
 `webui build` writes `lazy.webui.js` next to its other generated modules (the
@@ -298,19 +335,25 @@ alive. Deferring an inline body does not split its owner's JavaScript.
 ## Handle failures
 
 When a region cannot open because its pack or a component script failed to
-load, the owning component dispatches a `lazyerror` event. It bubbles, crosses
-shadow roots, and carries the error in `detail.error`. Cancel it to handle the
-failure yourself, for example to log it and reset the state that opened the
-region; otherwise the error is passed to `reportError()`, so it reaches the
-page's error reporting without an unhandled promise rejection.
+load, the owning component dispatches a cancelable `lazyerror` event, and when
+a closed region mounts (including when already prefetched) it dispatches
+`lazyload`. Both bubble and cross
+shadow roots with typed `CustomEvent` details:
+
+- `lazyerror`: `{ region, url, error, transient }` (`transient` is `true` for
+  retryable HTTP `5xx` / timeout / network errors and `false` for terminal
+  failures). Cancel it (`event.preventDefault()`) to handle the failure yourself
+  and show retry UI; otherwise `detail.error` is passed to `reportError()`.
+- `lazyload`: `{ region, url, recovered }` (`recovered` is `true` when the
+  region succeeded after a prior transient `lazyerror` on the same slot).
 
 ```typescript
 constructor() {
   super();
   this.addEventListener('lazyerror', event => {
     event.preventDefault();
-    telemetry.log('settings-unavailable', event.detail.error);
-    this.settingsOpen = false;
+    telemetry.log('settings-unavailable', event.detail.region, event.detail.transient);
+    if (!event.detail.transient) this.settingsOpen = false;
   });
 }
 ```
@@ -389,7 +432,10 @@ lifetime.
 
 ## Build and host packs
 
-`webui build` writes packs to `<out>/_webui/packs/<owner>.<hash>.json`, and
+`webui build` writes packs to `<out>/_webui/packs/<owner>.<hash>.json` (plus
+content-addressed `<out>/_webui/packs/shared.<hash>.json` chunks when sibling
+lazy regions share component payloads, and co-imported `lazy.<owner>.webui.js`
+sidecars when a lazy-only component owns nested lazy regions), and
 `webui serve` serves them during development. Serve them as static files
 beside the page:
 

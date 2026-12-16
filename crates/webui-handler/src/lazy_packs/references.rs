@@ -209,6 +209,82 @@ fn append_references(json: &mut String, packs: &[&LazyPackFile]) {
     if wrote {
         json.push('}');
     }
+    append_module_chunks(json, packs);
+}
+
+fn append_module_chunks(json: &mut String, packs: &[&LazyPackFile]) {
+    let mut wrote = false;
+    for pack in packs {
+        if pack.module_chunks.is_empty() {
+            continue;
+        }
+        json.push_str(if wrote { "," } else { ",\"lm\":{" });
+        wrote = true;
+        push_json_string(json, &pack.region);
+        json.push_str(":[");
+        for (position, href) in pack.module_chunks.iter().enumerate() {
+            if position != 0 {
+                json.push(',');
+            }
+            push_json_string(json, href);
+        }
+        json.push(']');
+    }
+    if wrote {
+        json.push('}');
+    }
+}
+
+/// Remove a previously finalized `,"lp":{...}` suffix from every template so
+/// packs can be re-emitted cleanly after projection populates `module_chunks`.
+pub(super) fn strip_appended_references(protocol: &mut WebUIProtocol) {
+    let templates = protocol
+        .components
+        .values_mut()
+        .map(|c| &mut c.template_json)
+        .chain(
+            protocol
+                .client_fragments
+                .values_mut()
+                .map(|f| &mut f.template_json),
+        );
+    for json in templates {
+        if let Some(pos) = find_top_level_lp_key(json) {
+            json.truncate(pos);
+            json.push('}');
+        }
+    }
+}
+
+fn find_top_level_lp_key(json: &str) -> Option<usize> {
+    let bytes = json.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escape = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            b',' if depth == 1 && bytes[i..].starts_with(b",\"lp\":{") => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -240,6 +316,8 @@ mod tests {
             components: Vec::new(),
             stylesheets: stylesheets.iter().map(|path| (*path).to_owned()).collect(),
             scripts: Vec::new(),
+            shared_packs: Vec::new(),
+            module_chunks: Vec::new(),
             brotli_bytes: None,
         };
         let unstyled = pack("o::lazy:@0", "o.0000000000000000.json", &[]);

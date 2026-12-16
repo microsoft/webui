@@ -82,7 +82,7 @@ class StaticTemplateHost extends TemplateElement {
     if (!isStreamingHydrationMode() || !this.hasAttribute(STREAMED_HOST_ATTR)) {
       this.$pb(staticBootstrapState());
     }
-    if (this.$hasDeferredWrites()) this.$activateDeferredSSR();
+    if (this.$hdw()) this.$activateDeferredSSR();
     notifyStaticHost(this);
   }
 
@@ -95,7 +95,7 @@ class StaticTemplateHost extends TemplateElement {
     state: Record<string, unknown> | undefined,
   ): void {
     this.$pb(state, true);
-    if (this.$hasDeferredWrites()) this.$adb(state);
+    if (this.$hdw()) this.$adb(state);
     notifyStaticHost(this);
   }
 
@@ -107,7 +107,7 @@ class StaticTemplateHost extends TemplateElement {
   // a committed boundary alone must not wake a compiler-owned host — it
   // stays dormant until an explicit client state write, same as today.
   protected $shouldActivateOnBoundaryCommit(): boolean {
-    return this.$hasDeferredWrites();
+    return this.$hdw();
   }
 }
 

@@ -344,7 +344,8 @@ The host receives a descriptor when rendering reaches `search-ready`.
 allowing `<search-box>` to hydrate once its code and metadata are ready.
 `advance` continues through the parent section and the next boundary or
 response end - or, when called on a pending `deferrable` Document-HTML
-boundary, emits its placeholder (`<fallback>` if authored) and parks it so the
+boundary, emits its placeholder ([`<fallback>`](/learn/directives/boundary#fallback-markup)
+if authored, or an empty marker placeholder by default) and parks it so the
 rest of the shell flushes immediately and deferred boundaries resolve out of
 order at the tail of `<body>`.
 

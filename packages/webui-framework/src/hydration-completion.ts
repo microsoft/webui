@@ -63,7 +63,7 @@ interface HydratableElement extends Element {
   readonly $dm?: boolean;
   readonly $meta?: unknown;
   readonly $mountPhase?: number;
-  $hasDeferredWrites?(): boolean;
+  $hdw?(): boolean;
 }
 
 interface HydrationWaiter {
@@ -353,7 +353,7 @@ function isAlreadyHydrated(element: HydratableElement): boolean {
   if ('$hydrated' in element) {
     return Boolean(
       (element.$hydrated && element.$ready && element.$mountPhase === 2 && !element.$deferredSSR && !element.$dm) ||
-      (element.$deferredSSR && !streamed && getTemplate(tag)?.th === 1 && !element.$hasDeferredWrites?.()),
+      (element.$deferredSSR && !streamed && getTemplate(tag)?.th === 1 && !element.$hdw?.()),
     );
   }
   if (!isCustomCandidate(element)) return true;

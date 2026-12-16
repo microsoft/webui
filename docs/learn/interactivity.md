@@ -67,6 +67,7 @@ wait for it to arrive. Repeated startup calls do not repeat installation.
 | `interaction-hydration.js` | Interaction-based activation |
 | `island-delegation.js` | ~1.7 KB gzip per-island event-delegated resumable loader |
 | `form.js` | Opt-in `WebUIFormElement` base class for Form-Associated Custom Elements |
+| `stream-text.js` | Opt-in `createStreamText()` rAF-coalesced `Text.appendData()` primitive for high-frequency token streaming (0 B when unused) |
 
 ### Releasing unused templates
 
@@ -975,6 +976,105 @@ Follow these rules whether extending `WebUIFormElement` or calling
   render styled on the server's first paint. Use `internals.states`
   (`:state(dirty)`, `:state(dragging)`) via `$setState()` for internal
   runtime-only states so you avoid mutating host DOM attributes.
+
+## Streaming Text (`stream-text.js`)
+
+For high-frequency text streaming (such as live token or log streams arriving at
+50-200+ chunks/sec), replacing an `@observable` string on every chunk copies the
+full accumulated prefix on each update and resets active user text selection.
+
+Use the opt-in pure-ESM `@microsoft/webui-framework/stream-text.js` subpath
+(**0 B** in `startRuntime()` when unused) to coalesce incoming deltas into a
+single `CharacterData.prototype.appendData(delta)` write per animation frame:
+
+```typescript
+import { WebUIElement } from '@microsoft/webui-framework';
+import { createStreamText, type StreamText } from '@microsoft/webui-framework/stream-text.js';
+
+export class LiveTranscript extends WebUIElement {
+  outputEl!: HTMLParagraphElement;
+  private stream?: StreamText;
+  private transcript = '';
+
+  private ensureStream(): StreamText {
+    const stream = (this.stream ??= createStreamText({
+      onFlush: (_delta, _totalLength) => {
+        // Optional post-commit hook (for example auto-scroll when pinned).
+      },
+    }));
+    // Keep detached while disconnected so offline chunks stay buffered in `pending`;
+    // on connect/remount, restore saved text without discarding buffered chunks.
+    if (this.isConnected && this.outputEl && stream.node?.parentNode !== this.outputEl) {
+      const pending = stream.pending;
+      stream.attach(this.outputEl);
+      if (this.transcript && stream.node) {
+        stream.reset(this.transcript);
+        if (pending) stream.append(pending);
+      }
+    }
+    return stream;
+  }
+
+  protected override hydratedCallback(): void {
+    this.ensureStream();
+  }
+
+  override connectedCallback(): void {
+    super.connectedCallback();
+    if (this.outputEl) this.ensureStream();
+  }
+
+  pushChunk(delta: string): void {
+    this.ensureStream().append(delta);
+  }
+
+  finishStream(): string {
+    const stream = this.ensureStream();
+    if (stream.node) {
+      this.transcript = stream.finalize();
+    } else {
+      // Disconnected: merge buffered offline deltas into the saved prefix once and clear pending.
+      this.transcript += stream.finalize();
+      stream.dispose();
+    }
+    return this.transcript;
+  }
+
+  override disconnectedCallback(): void {
+    // Flush pending deltas before disposing so temporary disconnects never drop text;
+    // save the accumulated text if the host can structurally remount on reconnect.
+    if (this.stream) {
+      this.transcript = this.stream.finalize();
+      this.stream.dispose();
+    }
+    super.disconnectedCallback();
+  }
+}
+
+LiveTranscript.define('live-transcript');
+```
+
+```html
+<!-- live-transcript.html -->
+<!-- Keep the streaming target free of reactive text bindings so updates never overwrite streamed text. -->
+<p class="output" w-ref="{outputEl}"></p>
+```
+
+- **`attach(target)`** binds a `Text` node or container `Element`. When given an
+  element whose `lastChild` is already a `Text` node (such as static SSR text),
+  it adopts that node in place without creating extra DOM nodes. Avoid sharing
+  the same target with a reactive `{{...}}` binding whose updates or remounts
+  would overwrite committed streamed text.
+- **`append(chunk)`** buffers deltas (even before `attach()`) and commits at
+  most one `appendData()` per `requestAnimationFrame` (falling back to
+  `queueMicrotask` when `requestAnimationFrame` is unavailable), preserving
+  active `Selection` ranges inside already-streamed prefix text.
+- **`flush()`**, **`reset(initialText?)`**, **`finalize()`**, and
+  **`dispose()`** provide synchronous commit, tail-block handoff (for promoting
+  completed blocks into `<for>`), final text retrieval, and cleanup.
+  `dispose()` discards any buffered unflushed delta and removes the controller
+  from the shared frame queue - call `flush()` or `finalize()` first when you
+  want pending text committed before detaching.
 
 ## Loading Static Component Assets
 

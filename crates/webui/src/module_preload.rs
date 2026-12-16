@@ -118,6 +118,88 @@ pub(crate) fn resolve(
     result
 }
 
+/// Resolve servable JS module chunk URLs for each lazy region pack from a
+/// validated projection snapshot and the page's module entry URLs.
+pub(crate) fn resolve_lazy_pack_chunks(
+    snapshot: &crate::projection::ProjectionSnapshot,
+    entry_srcs: &[String],
+    packs: &mut [webui_handler::lazy_packs::LazyPackFile],
+    warnings: &mut Vec<Diagnostic>,
+) {
+    if snapshot.entry_closures.is_empty() || entry_srcs.is_empty() || packs.is_empty() {
+        return;
+    }
+    let mut manifest_bases: BTreeMap<&std::path::Path, (&str, &EntryClosure)> = BTreeMap::new();
+    let mut startup_outputs: HashSet<&std::path::Path> = HashSet::new();
+    for src in entry_srcs {
+        let Some((src_dir, src_file)) = split_href(src) else {
+            continue;
+        };
+        let mut matched: Option<(&std::path::Path, &EntryClosure)> = None;
+        for (identity, closure) in &snapshot.entry_closures {
+            if file_name(&closure.entry_key) != src_file {
+                continue;
+            }
+            if matched.is_some() {
+                matched = None;
+                break;
+            }
+            matched = Some((identity.as_path(), closure));
+        }
+        if let Some((identity, closure)) = matched {
+            startup_outputs.insert(identity);
+            for member in &closure.members {
+                startup_outputs.insert(member.identity.as_path());
+            }
+            manifest_bases
+                .entry(closure.manifest_id.as_ref())
+                .or_insert((src_dir, closure));
+        }
+    }
+    if manifest_bases.is_empty() {
+        return;
+    }
+
+    for pack in packs.iter_mut().filter(|pack| !pack.is_shared_chunk()) {
+        let mut chunks = Vec::new();
+        let mut seen = HashSet::new();
+        let mut capped = false;
+        'scripts: for script in &pack.scripts {
+            let Some(component) = snapshot.components.get(&script.tag) else {
+                continue;
+            };
+            let Some(&(src_dir, closure)) = manifest_bases.get(component.manifest_id.as_ref())
+            else {
+                continue;
+            };
+            for member in &component.outputs {
+                if startup_outputs.contains(member.identity.as_path()) {
+                    continue;
+                }
+                let relative = relative_member_path(&closure.entry_key, &member.key);
+                let href = concat_href(src_dir, &relative);
+                if !is_attribute_safe(&href) {
+                    warnings.push(unsafe_href_warning(&href));
+                    continue;
+                }
+                if seen.contains(&href) {
+                    continue;
+                }
+                if chunks.len() == MAX_HINTS {
+                    capped = true;
+                    break 'scripts;
+                }
+                seen.insert(href.clone());
+                chunks.push(href);
+            }
+        }
+        if capped {
+            warnings.push(too_many_hints_warning(&pack.region));
+        }
+        pack.module_chunks = chunks;
+    }
+}
+
 /// Resolve compiler-generated entries through exact output identities.
 ///
 /// Unlike authored script URLs, generated URLs may carry cache-busting query
@@ -322,6 +404,7 @@ mod tests {
                 (
                     PathBuf::from(entry),
                     EntryClosure {
+                        manifest_id: std::sync::Arc::from(Path::new("manifest.json")),
                         entry_key: (*entry).to_string(),
                         members: members
                             .iter()
@@ -437,6 +520,7 @@ mod tests {
         map.insert(
             PathBuf::from("d/a.js"),
             EntryClosure {
+                manifest_id: std::sync::Arc::from(Path::new("manifest.json")),
                 entry_key: "d/a.js".to_string(),
                 members: members
                     .into_iter()
@@ -451,6 +535,73 @@ mod tests {
 
         assert_eq!(result.hrefs.len(), MAX_HINTS);
         assert_eq!(result.warnings.len(), 1);
+    }
+
+    #[test]
+    fn lazy_pack_chunks_resolve_against_each_components_own_manifest_prefix() {
+        let vendor_manifest: std::sync::Arc<Path> = std::sync::Arc::from(Path::new("vendor.json"));
+        let app_manifest: std::sync::Arc<Path> = std::sync::Arc::from(Path::new("app.json"));
+        let mut entry_closures = BTreeMap::new();
+        entry_closures.insert(
+            PathBuf::from("/abs/vendor/vendor-entry.js"),
+            EntryClosure {
+                manifest_id: std::sync::Arc::clone(&vendor_manifest),
+                entry_key: "dist/vendor-entry.js".to_string(),
+                members: Vec::new(),
+            },
+        );
+        entry_closures.insert(
+            PathBuf::from("/abs/app/app-entry.js"),
+            EntryClosure {
+                manifest_id: std::sync::Arc::clone(&app_manifest),
+                entry_key: "dist/app-entry.js".to_string(),
+                members: Vec::new(),
+            },
+        );
+        let mut components = BTreeMap::new();
+        components.insert(
+            "app-dialog".to_string(),
+            crate::projection::ComponentEntry {
+                manifest_id: std::sync::Arc::clone(&app_manifest),
+                module: "src/app-dialog.ts".to_string(),
+                outputs: vec![EntryClosureMember {
+                    key: "dist/chunks/dialog-123.js".to_string(),
+                    identity: PathBuf::from("/abs/app/chunks/dialog-123.js"),
+                }],
+                hydration_keys: Vec::new(),
+                navigation_keys: Vec::new(),
+                attr_properties: BTreeMap::new(),
+            },
+        );
+        let mut snapshot = crate::projection::ProjectionSnapshot::default();
+        snapshot.components = components;
+        snapshot.entry_closures = entry_closures;
+        snapshot.uses_lazy_prefetch = true;
+        let mut packs = vec![webui_handler::lazy_packs::LazyPackFile {
+            file_name: "shell.1111.json".to_string(),
+            content: "{}".to_string(),
+            region: "shell::lazy:@0".to_string(),
+            owner: "shell".to_string(),
+            trigger: webui_handler::lazy_packs::LazyTrigger::Demand,
+            components: vec!["app-dialog".to_string()],
+            stylesheets: Vec::new(),
+            scripts: vec![webui_handler::lazy_packs::LazyScript {
+                tag: "app-dialog".to_string(),
+                specifier: "./app-dialog.ts".to_string(),
+            }],
+            shared_packs: Vec::new(),
+            module_chunks: Vec::new(),
+            brotli_bytes: None,
+        }];
+        let mut warnings = Vec::new();
+        resolve_lazy_pack_chunks(
+            &snapshot,
+            &srcs(&["/vendor/vendor-entry.js", "/app/app-entry.js"]),
+            &mut packs,
+            &mut warnings,
+        );
+        assert!(warnings.is_empty());
+        assert_eq!(packs[0].module_chunks, ["/app/chunks/dialog-123.js"]);
     }
 
     #[test]

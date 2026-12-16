@@ -1,0 +1,26 @@
+<section class="turns">
+  <for each="turn in turns" key="{{turn.id}}">
+    <article class="turn" data-id="{{turn.id}}" ?data-active="{{turn.id == activeId}}">
+      <strong class="author">{{turn.author.name}}</strong>
+      <test-turn-card :turn="{{turn}}"></test-turn-card>
+    </article>
+  </for>
+</section>
+
+<dl class="pairs">
+  <for each="pair in pairs" key="{{pair.id}}">
+    <dt class="term" data-id="{{pair.id}}">
+      <test-connect-probe data-id="{{pair.id}}"></test-connect-probe>
+      <span class="term-label">{{pair.term}}</span>
+    </dt>
+    <dd class="def">{{pair.def}}</dd>
+  </for>
+</dl>
+
+<ul class="live-inputs">
+  <for each="row in liveRows">
+    <li class="live-item"><input class="live-input" :value="{{row.text}}"></li>
+  </for>
+</ul>
+
+<p class="stream-out" w-ref="{streamTarget}">{{initialStreamText}}</p>

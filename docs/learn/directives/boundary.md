@@ -106,10 +106,13 @@ The host receives the next occurrence as:
   deferred out of order via `advance()` and later resolved via
   `resume()` / `resume_current()` (`resumeCurrent()`).
 
-### Optional fallback markup for out-of-order boundaries
+## Fallback markup
 
-Place an optional direct `<fallback>` child inside `<boundary>` to render
-placeholder HTML when the host defers the boundary with `advance()`:
+By default, deferring a boundary without `<fallback>` via `advance()` emits an
+empty Declarative Partial Updates marker placeholder (`<?marker>`) with no
+visible markup until `resume()` / `resume_current()` (`resumeCurrent()`)
+arrives. Place an optional direct `<fallback>` child inside `<boundary>` to
+render placeholder HTML when the host defers the boundary with `advance()`:
 
 ```html
 <boundary name="hero">
