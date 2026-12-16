@@ -3,7 +3,7 @@
 
 import { expect, test } from '@playwright/test';
 
-test.describe('for immutable, direct key, DocumentFragment batching, and stream-text', () => {
+test.describe('for Object.is row skipping, direct key, DocumentFragment batching, and stream-text', () => {
   test.beforeEach(async ({ page }) => {
     await page.goto('/for-immutable-stream/fixture.html');
     await page.waitForFunction(() => {
@@ -12,7 +12,7 @@ test.describe('for immutable, direct key, DocumentFragment batching, and stream-
     });
   });
 
-  test('hydrates <for key immutable> and skips unchanged plain non-frozen rows while propagating outer state and preserving mutable default', async ({ page }) => {
+  test('hydrates <for key> and skips unchanged plain non-frozen rows by default while propagating outer state and reconciling native live controls', async ({ page }) => {
     await expect(page.locator('test-for-immutable-stream .turn')).toHaveCount(2);
     await expect(page.locator('test-for-immutable-stream .turn[data-active]')).toHaveAttribute('data-id', 't1');
 
@@ -20,7 +20,7 @@ test.describe('for immutable, direct key, DocumentFragment batching, and stream-
       const host = document.querySelector('test-for-immutable-stream') as HTMLElement & {
         turns: Array<{ id: string; author: { name: string }; content: string }>;
         activeId: string;
-        mutableRows: Array<{ meta: { label: string } }>;
+        liveRows: Array<{ text: string }>;
       };
       const existingFirst = host.shadowRoot!.querySelector('.turn[data-id="t1"]');
       const win = window as unknown as { __cardSetCounts: Record<string, number> };
@@ -58,16 +58,17 @@ test.describe('for immutable, direct key, DocumentFragment batching, and stream-
       const afterReplaceFlushed = [...flushedIds];
       const afterReplaceCounts = { ...win.__cardSetCounts };
 
-      // Outer reactive root still propagates into <for immutable> rows.
+      // Outer reactive root still propagates into <for> rows.
       host.activeId = 't3';
       await Promise.resolve();
       const activeId = host.shadowRoot!.querySelector('.turn[data-active]')?.getAttribute('data-id');
 
-      // Default mutable <for> (no immutable attribute) still picks up in-place nested mutation.
-      host.mutableRows[0].meta.label = 'MutatedInPlace';
-      host.mutableRows = [...host.mutableRows];
+      // Rows binding a native live form-control property (`:value`) always reconcile against user edits even when the row reference is unchanged.
+      const input = host.shadowRoot!.querySelector('.live-input') as HTMLInputElement;
+      input.value = 'UserDraft';
+      host.liveRows = [...host.liveRows];
       await Promise.resolve();
-      const mutableText = host.shadowRoot!.querySelector('.mut-item')?.textContent;
+      const reconciledInputValue = input.value;
 
       return {
         afterAppendFlushed,
@@ -76,7 +77,7 @@ test.describe('for immutable, direct key, DocumentFragment batching, and stream-
         afterReplaceFlushed,
         afterReplaceCounts,
         activeId,
-        mutableText,
+        reconciledInputValue,
       };
     });
 
@@ -90,7 +91,7 @@ test.describe('for immutable, direct key, DocumentFragment batching, and stream-
     expect(result.afterReplaceCounts.t2).toBe(1);
     expect(result.afterReplaceCounts.t3 ?? 0).toBe(0);
     expect(result.activeId).toBe('t3');
-    expect(result.mutableText).toBe('MutatedInPlace');
+    expect(result.reconciledInputValue).toBe('Initial');
     await expect(page.locator('test-for-immutable-stream .turn[data-id="t2"] .author')).toHaveText('Robert');
   });
 
@@ -239,256 +240,5 @@ test.describe('for immutable, direct key, DocumentFragment batching, and stream-
     expect(result.detachedWhileOffline).toBe(true);
     expect(result.reattachedToLiveRef).toBe(true);
     expect(result.afterReconnect).toBe('Next block [pending] [offline] + reconnected');
-  });
-
-  test('applies <for immutable> skipping across virtual fixed lists and 2D grids including leased cells, outer state, full refresh, and error retry', async ({ page }) => {
-    const result = await page.evaluate(async () => {
-      const host = document.querySelector('test-for-immutable-stream') as HTMLElement & {
-        vTheme: string;
-        vrows: Array<{ id: string; meta: { label: string } }>;
-        vcells: Array<{ id: string; meta: { label: string } }>;
-        flushNow(): void;
-        forceFullRefresh(): void;
-      };
-      const root = host.shadowRoot!;
-      const hostAny = host as unknown as {
-        $updateInstance(inst: { scope?: { value?: { id?: string } } }, rk?: boolean, rootKey?: string): void;
-      };
-      const origUpdate = hostAny.$updateInstance.bind(host);
-      const updatedIds: string[] = [];
-      let failId: string | null = null;
-      hostAny.$updateInstance = (inst, rk, rootKey) => {
-        const id = inst.scope?.value?.id;
-        if (id) updatedIds.push(id);
-        if (id && id === failId) {
-          failId = null;
-          throw new Error('injected-virtual-failure');
-        }
-        origUpdate(inst, rk, rootKey);
-      };
-
-      const waitFrame = () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
-      await waitFrame();
-
-      // 1. Virtual fixed list: unchanged snapshots skip, replaced snapshot updates.
-      updatedIds.length = 0;
-      host.vrows = [...host.vrows];
-      await Promise.resolve();
-      const fixedUnchanged = [...updatedIds];
-
-      updatedIds.length = 0;
-      host.vrows = [
-        host.vrows[0],
-        { id: 'vr1', meta: { label: 'VRow 1 Updated' } },
-        ...host.vrows.slice(2),
-      ];
-      await Promise.resolve();
-      const fixedReplaced = [...updatedIds];
-      const vr1Text = root.querySelector('.vrow[data-id="vr1"]')?.textContent;
-
-      // 2. Virtual fixed list error retry: failed update must NOT skip when retrying the same snapshot.
-      const failingSnap = { id: 'vr0', meta: { label: 'VRow 0 Retried' } };
-      failId = 'vr0';
-      updatedIds.length = 0;
-      let caught = false;
-      try {
-        host.vrows = [failingSnap, ...host.vrows.slice(1)];
-        host.flushNow();
-      } catch {
-        caught = true;
-      }
-      // Retry with the exact same `failingSnap` object reference: must still run `$updateInstance`!
-      updatedIds.length = 0;
-      host.vrows = [failingSnap, ...host.vrows.slice(1)];
-      host.flushNow();
-      const fixedRetryIds = [...updatedIds];
-      const vr0AfterRetry = root.querySelector('.vrow[data-id="vr0"]')?.textContent;
-
-      // 3. Virtual 2D grid: focus vc0 (creates interaction lease), scroll down so vc0 is off-viewport leased.
-      const gridVp = root.querySelector('.imm-grid-vp') as HTMLElement;
-      (root.querySelector('.vcell[data-id="vc0"]') as HTMLElement).focus({ preventScroll: true });
-      await waitFrame();
-      gridVp.scrollTop = 280;
-      await waitFrame();
-      const gridScrollTop = gridVp.scrollTop;
-      const vc1Unmounted = root.querySelector('.vcell[data-id="vc1"]') === null;
-
-      // Unchanged grid snapshots skip both visible cells and leased vc0.
-      updatedIds.length = 0;
-      host.vcells = [...host.vcells];
-      await Promise.resolve();
-      const gridUnchanged = [...updatedIds];
-
-      // Replace leased vc0 + one visible cell: only those two flush.
-      const visibleCellId = root.querySelector('.vcell:not([data-id="vc0"])')!.getAttribute('data-id')!;
-      const visIdx = Number(visibleCellId.slice(2));
-      updatedIds.length = 0;
-      const nextCells = [...host.vcells];
-      nextCells[0] = { id: 'vc0', meta: { label: 'Leased Updated' } };
-      nextCells[visIdx] = { id: visibleCellId, meta: { label: 'Visible Updated' } };
-      host.vcells = nextCells;
-      await Promise.resolve();
-      const gridReplaced = [...updatedIds];
-      const leasedText = root.querySelector('.vcell[data-id="vc0"]')?.textContent;
-      const visibleText = root.querySelector(`.vcell[data-id="${visibleCellId}"]`)?.textContent;
-
-      // Grid error retry on leased vc0: thrown update must NOT skip on retry with the same snapshot.
-      const failingCellSnap = { id: 'vc0', meta: { label: 'Leased Retried' } };
-      failId = 'vc0';
-      let gridCaught = false;
-      try {
-        host.vcells = [failingCellSnap, ...host.vcells.slice(1)];
-        host.flushNow();
-      } catch {
-        gridCaught = true;
-      }
-      updatedIds.length = 0;
-      host.vcells = [failingCellSnap, ...host.vcells.slice(1)];
-      host.flushNow();
-      const gridRetryIds = [...updatedIds];
-      const leasedAfterRetry = root.querySelector('.vcell[data-id="vc0"]')?.textContent;
-
-      // Grid insertion-before-failure: creating a new cell before a later reused cell throws
-      // must clean up the newly inserted instance so retrying creates zero duplicate cells.
-      const nextCellId = `vc${visIdx + 1}`;
-      const insCells = [...host.vcells];
-      insCells[visIdx] = { id: 'vc-new', meta: { label: 'New Cell' } };
-      insCells[visIdx + 1] = { id: nextCellId, meta: { label: 'After New Retried' } };
-      failId = nextCellId;
-      let insertFailCaught = false;
-      try {
-        host.vcells = insCells;
-        host.flushNow();
-      } catch {
-        insertFailCaught = true;
-      }
-      const newCountAfterFail = root.querySelectorAll('.vcell[data-id="vc-new"]').length;
-      updatedIds.length = 0;
-      host.vcells = [...insCells];
-      host.flushNow();
-      const newCountAfterRetry = root.querySelectorAll('.vcell[data-id="vc-new"]').length;
-      const nextCellAfterRetry = root.querySelector(`.vcell[data-id="${nextCellId}"]`)?.textContent;
-
-      // 4. Scheduled render replay while projected state is partial must preserve SSR text for
-      // omitted fields in both virtual fixed rows and 2D grid cells (including leased vc0), and
-      // promoting to authoritative state while reusing identical objects must reconcile them.
-      const hostInternal = host as unknown as {
-        $pr?: Set<string>;
-        setState(s: Record<string, unknown>): void;
-      };
-      const partialRow = { id: 'vr0' } as unknown as { id: string; meta: { label: string } };
-      const partialLeased = { id: 'vc0' } as unknown as { id: string; meta: { label: string } };
-      const partialVis = { id: nextCellId } as unknown as { id: string; meta: { label: string } };
-      const pRows = [partialRow, ...host.vrows.slice(1)];
-      const pCells = [...host.vcells];
-      pCells[0] = partialLeased;
-      pCells[visIdx + 1] = partialVis;
-      host.vrows = pRows;
-      host.vcells = pCells;
-      hostInternal.$pr = new Set(['vrows', 'vcells']);
-      // Trigger a scheduled render flush + outer-state full replay while `$pr` is active.
-      host.vTheme = 'dim';
-      await Promise.resolve();
-      // While partial, omitted `meta.label` preserved existing DOM text across scheduled replay.
-      const partialRowTextBefore = root.querySelector('.vrow[data-id="vr0"]')?.textContent;
-      const partialLeasedTextBefore = root.querySelector('.vcell[data-id="vc0"]')?.textContent;
-      const partialVisTextBefore = root.querySelector(`.vcell[data-id="${nextCellId}"]`)?.textContent;
-      // Promote to authoritative state (clearing projected partiality) while reusing the exact same row/cell objects.
-      updatedIds.length = 0;
-      hostInternal.$pr.clear();
-      hostInternal.setState({ vrows: [...pRows], vcells: [...pCells] });
-      host.flushNow();
-      const partialPromoteIds = [...updatedIds];
-      const partialRowTextAfter = root.querySelector('.vrow[data-id="vr0"]')?.textContent;
-      const partialLeasedTextAfter = root.querySelector('.vcell[data-id="vc0"]')?.textContent;
-      const partialVisTextAfter = root.querySelector(`.vcell[data-id="${nextCellId}"]`)?.textContent;
-      // Subsequent unchanged sync after promotion skips again.
-      updatedIds.length = 0;
-      host.vrows = [...pRows];
-      host.vcells = [...pCells];
-      host.flushNow();
-      const afterPromoteSkipIds = [...updatedIds];
-
-      // 5. Outer-state update propagates into both immutable virtual fixed rows and grid cells.
-      host.vTheme = 'dark';
-      await Promise.resolve();
-      const fixedTheme = root.querySelector('.vrow[data-id="vr0"]')?.getAttribute('data-theme');
-      const gridTheme = root.querySelector(`.vcell[data-id="${nextCellId}"]`)?.getAttribute('data-theme');
-
-      // 6. Explicit full refresh reconciles unchanged immutable virtual rows & cells.
-      updatedIds.length = 0;
-      host.forceFullRefresh();
-      const fullRefreshIds = [...updatedIds];
-
-      return {
-        fixedUnchanged,
-        fixedReplaced,
-        vr1Text,
-        caught,
-        fixedRetryIds,
-        vr0AfterRetry,
-        gridScrollTop,
-        vc1Unmounted,
-        gridUnchanged,
-        gridReplaced,
-        visibleCellId,
-        nextCellId,
-        leasedText,
-        visibleText,
-        gridCaught,
-        gridRetryIds,
-        leasedAfterRetry,
-        insertFailCaught,
-        newCountAfterFail,
-        newCountAfterRetry,
-        nextCellAfterRetry,
-        partialRowTextBefore,
-        partialLeasedTextBefore,
-        partialVisTextBefore,
-        partialPromoteIds,
-        partialRowTextAfter,
-        partialLeasedTextAfter,
-        partialVisTextAfter,
-        afterPromoteSkipIds,
-        fixedTheme,
-        gridTheme,
-        fullRefreshCount: fullRefreshIds.length,
-        fullRefreshHasVr0: fullRefreshIds.includes('vr0'),
-        fullRefreshHasVc0: fullRefreshIds.includes('vc0'),
-      };
-    });
-
-    expect(result.fixedUnchanged).toEqual([]);
-    expect(result.fixedReplaced).toEqual(['vr1']);
-    expect(result.vr1Text).toBe('VRow 1 Updated');
-    expect(result.fixedRetryIds).toEqual(['vr0']);
-    expect(result.vr0AfterRetry).toBe('VRow 0 Retried');
-    expect(result.gridScrollTop).toBeGreaterThanOrEqual(200);
-    expect(result.vc1Unmounted).toBe(true);
-    expect(result.gridUnchanged).toEqual([]);
-    expect(result.gridReplaced.sort()).toEqual(['vc0', result.visibleCellId].sort());
-    expect(result.leasedText).toBe('Leased Updated');
-    expect(result.visibleText).toBe('Visible Updated');
-    expect(result.gridCaught).toBe(true);
-    expect(result.gridRetryIds).toEqual(['vc0']);
-    expect(result.leasedAfterRetry).toBe('Leased Retried');
-    expect(result.insertFailCaught).toBe(true);
-    expect(result.newCountAfterFail).toBe(0);
-    expect(result.newCountAfterRetry).toBe(1);
-    expect(result.nextCellAfterRetry).toBe('After New Retried');
-    expect(result.partialRowTextBefore).toBe('VRow 0 Retried');
-    expect(result.partialLeasedTextBefore).toBe('Leased Retried');
-    expect(result.partialVisTextBefore).toBe('After New Retried');
-    expect(result.partialPromoteIds).toContain('vr0');
-    expect(result.partialPromoteIds).toContain('vc0');
-    expect(result.partialPromoteIds).toContain(result.nextCellId);
-    expect(result.partialRowTextAfter).toBe('');
-    expect(result.partialLeasedTextAfter).toBe('');
-    expect(result.partialVisTextAfter).toBe('');
-    expect(result.afterPromoteSkipIds).toEqual([]);
-    expect(result.fixedTheme).toBe('dark');
-    expect(result.gridTheme).toBe('dark');
-    expect(result.fullRefreshHasVr0).toBe(true);
-    expect(result.fullRefreshHasVc0).toBe(true);
   });
 });

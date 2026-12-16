@@ -930,7 +930,6 @@ struct CompiledRepeat {
     item_var: String,
     block_index: usize,
     key_path: Option<String>,
-    immutable: bool,
     named_id: Option<usize>,
     callsite_namespace: MarkupNamespace,
     inert: bool,
@@ -1008,7 +1007,6 @@ struct ParsedForBlock<'a> {
     collection: String,
     item_var: String,
     key_path: Option<String>,
-    immutable: bool,
     id: Option<String>,
     definition: bool,
     body: TemplateSource<'a>,
@@ -2334,7 +2332,6 @@ fn compile_section<'a>(
                         item_var: repeat.item_var,
                         block_index: site.block_index,
                         key_path: repeat.key_path,
-                        immutable: repeat.immutable,
                         named_id: site.named_id,
                         callsite_namespace,
                         inert: is_inert,
@@ -3834,7 +3831,6 @@ fn parse_for_block<'a>(
     };
 
     let (item_var, collection) = crate::parse_for_each(component, each_val)?;
-    let immutable = crate::parse_for_immutable(component, &tag, is_reference)?;
     let for_key = crate::parse_for_tag_key(component, item_var, &tag, is_reference)?;
     let mut body = source
         .slice(tag.close + 1..body_end)
@@ -3913,7 +3909,6 @@ fn parse_for_block<'a>(
         collection: collection.to_string(),
         item_var: item_var.to_string(),
         key_path,
-        immutable,
         id,
         definition: !tag.self_closing,
         body,

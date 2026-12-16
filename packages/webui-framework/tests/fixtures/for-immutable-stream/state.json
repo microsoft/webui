@@ -8,58 +8,8 @@
     { "id": "5", "term": "Term 5", "def": "Def 5" },
     { "id": "6", "term": "Term 6", "def": "Def 6" }
   ],
-  "mutableRows": [
-    { "meta": { "label": "Initial" } }
+  "liveRows": [
+    { "text": "Initial" }
   ],
-  "initialStreamText": "SSR Prefix: ",
-  "vTheme": "light",
-  "vrows": [
-    { "id": "vr0", "meta": { "label": "VRow 0" } },
-    { "id": "vr1", "meta": { "label": "VRow 1" } },
-    { "id": "vr2", "meta": { "label": "VRow 2" } },
-    { "id": "vr3", "meta": { "label": "VRow 3" } },
-    { "id": "vr4", "meta": { "label": "VRow 4" } }
-  ],
-  "vcells": [
-    { "id": "vc0", "meta": { "label": "Cell 0" } },
-    { "id": "vc1", "meta": { "label": "Cell 1" } },
-    { "id": "vc2", "meta": { "label": "Cell 2" } },
-    { "id": "vc3", "meta": { "label": "Cell 3" } },
-    { "id": "vc4", "meta": { "label": "Cell 4" } },
-    { "id": "vc5", "meta": { "label": "Cell 5" } },
-    { "id": "vc6", "meta": { "label": "Cell 6" } },
-    { "id": "vc7", "meta": { "label": "Cell 7" } },
-    { "id": "vc8", "meta": { "label": "Cell 8" } },
-    { "id": "vc9", "meta": { "label": "Cell 9" } },
-    { "id": "vc10", "meta": { "label": "Cell 10" } },
-    { "id": "vc11", "meta": { "label": "Cell 11" } },
-    { "id": "vc12", "meta": { "label": "Cell 12" } },
-    { "id": "vc13", "meta": { "label": "Cell 13" } },
-    { "id": "vc14", "meta": { "label": "Cell 14" } },
-    { "id": "vc15", "meta": { "label": "Cell 15" } },
-    { "id": "vc16", "meta": { "label": "Cell 16" } },
-    { "id": "vc17", "meta": { "label": "Cell 17" } },
-    { "id": "vc18", "meta": { "label": "Cell 18" } },
-    { "id": "vc19", "meta": { "label": "Cell 19" } },
-    { "id": "vc20", "meta": { "label": "Cell 20" } },
-    { "id": "vc21", "meta": { "label": "Cell 21" } },
-    { "id": "vc22", "meta": { "label": "Cell 22" } },
-    { "id": "vc23", "meta": { "label": "Cell 23" } },
-    { "id": "vc24", "meta": { "label": "Cell 24" } },
-    { "id": "vc25", "meta": { "label": "Cell 25" } },
-    { "id": "vc26", "meta": { "label": "Cell 26" } },
-    { "id": "vc27", "meta": { "label": "Cell 27" } },
-    { "id": "vc28", "meta": { "label": "Cell 28" } },
-    { "id": "vc29", "meta": { "label": "Cell 29" } },
-    { "id": "vc30", "meta": { "label": "Cell 30" } },
-    { "id": "vc31", "meta": { "label": "Cell 31" } },
-    { "id": "vc32", "meta": { "label": "Cell 32" } },
-    { "id": "vc33", "meta": { "label": "Cell 33" } },
-    { "id": "vc34", "meta": { "label": "Cell 34" } },
-    { "id": "vc35", "meta": { "label": "Cell 35" } },
-    { "id": "vc36", "meta": { "label": "Cell 36" } },
-    { "id": "vc37", "meta": { "label": "Cell 37" } },
-    { "id": "vc38", "meta": { "label": "Cell 38" } },
-    { "id": "vc39", "meta": { "label": "Cell 39" } }
-  ]
+  "initialStreamText": "SSR Prefix: "
 }

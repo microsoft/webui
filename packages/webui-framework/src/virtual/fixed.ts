@@ -16,7 +16,7 @@ import type {
   ScopeFrame,
   TemplateInstance,
 } from '../element/types.js';
-import { evalCondition, isPartialScope, runStrictPartial, TemplateElement } from '../template-element.js';
+import { evalCondition, TemplateElement } from '../template-element.js';
 import type {
   PathSpec,
   TemplateBlockMeta,
@@ -294,26 +294,11 @@ function makeRow(s: VState, g: number, val: unknown, inst: TemplateInstance): Re
   return r;
 }
 
-export function updateVirtualInstance(
-  host: VirtualHostElement,
-  inst: TemplateInstance,
-  val: unknown,
-  partial: boolean | undefined,
-  full?: boolean,
-): void {
-  const scope = inst.scope;
-  const skip = !full && inst.meta.fs === 3 && scope?.known && !scope.u && !scope.partial === !partial && Object.is(scope.value, val);
-  if (scope) { scope.value = val; scope.known = true; scope.partial = partial; if (!skip) scope.u = 2; }
-  if (!skip) {
-    host.$updateInstance(inst, partial);
-    if (scope) scope.u = 0;
-  }
-}
-
-function updateRow(s: VState, r: RenderedRow, g: number, val: unknown, key: RepeatKey, full?: boolean): void {
+function updateRow(s: VState, r: RenderedRow, g: number, val: unknown, key: RepeatKey): void {
   r.index = g;
   r.key = key;
-  updateVirtualInstance(s.h, r.instance, val, s.b.partial || undefined, full);
+  if (r.instance.scope) { r.instance.scope.value = val; r.instance.scope.known = true; }
+  s.h.$updateInstance(r.instance);
   if (s.am < 0) r.element = firstRowElement(r.instance);
   rowAria(s, r, g);
 }
@@ -707,7 +692,6 @@ function loadData(s: VState, seed?: VirtualSeedV1): void {
   s.it = items;
   s.tt = tot;
   s.ds = s.p.st ? min(resolveNonNegativeInt(resolveVal(s, s.p.st), seed?.start ?? 0), tot) : 0;
-  s.b.partial = isPartialScope(s.h as unknown as TemplateElement, s.b.collection, s.b.scope) || undefined;
 }
 
 function hasItem(s: VState, g: number): boolean {
@@ -780,7 +764,7 @@ function recoverFocus(s: VState, deletedKey: RepeatKey, deletedIdx: number): voi
 }
 
 function mkScope(s: VState, value: unknown, known = true): ScopeFrame {
-  return { name: s.b.itemVar, value, parent: s.b.scope, known, partial: s.b.partial };
+  return { name: s.b.itemVar, value, parent: s.b.scope, known };
 }
 
 function findSticky(s: VState, before: number): number {
@@ -829,7 +813,7 @@ function applySpacers(s: VState, startPx: number, endPx: number, totPx: number, 
   if (rl && rf?.rebased) writeTop(s, rf.physicalScrollTop);
 }
 
-function reconcileViewport(s: VState, force: boolean, dataChanged: boolean | number = false): void {
+function reconcileViewport(s: VState, force: boolean, dataChanged = false): void {
   if (s.di || s.su) return;
   if (s.le.size) refreshLeases(s);
   const tot = s.tt;
@@ -1078,7 +1062,7 @@ function adoptSSR(
   if (s.pi) scrollToBottom(s);
 }
 
-function syncData(s: VState, full?: boolean): void {
+function syncData(s: VState): void {
   if (s.di) return;
   if (!s.sr && s.h.isConnected) attach(s);
 
@@ -1130,7 +1114,7 @@ function syncData(s: VState, full?: boolean): void {
       const ex = byKey.get(key);
       if (ex) {
         byKey.delete(key);
-        updateRow(s, ex, g, items[i], key, full);
+        updateRow(s, ex, g, items[i], key);
         remapped.set(g, ex);
       }
     }
@@ -1142,7 +1126,7 @@ function syncData(s: VState, full?: boolean): void {
   }
 
   if (!s.pi) shiftScroll(s, shiftPx);
-  reconcileViewport(s, true, full ? 2 : 1);
+  reconcileViewport(s, true, true);
   if (s.pi) scrollToBottom(s);
 
   if (del) recoverFocus(s, del.key, del.idx);
@@ -1359,7 +1343,7 @@ function installVirtualRuntime(): void {
   proto.$ur = function (this: VirtualHostElement, binding, full) {
     const st = bindingStates.get(binding);
     if (st !== undefined) {
-      if (st) runStrictPartial(() => syncData(st, full));
+      if (st) syncData(st);
       return;
     }
     origUpdateRepeat.call(this, binding, full);

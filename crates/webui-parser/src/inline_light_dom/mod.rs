@@ -686,16 +686,8 @@ fn is_forbidden_leaf_element(el: &Element<'_>) -> bool {
         if el.has_attr("id") || el.has_attr("template") {
             return true;
         }
-        if el
-            .attrs()
-            .any(|a| !matches!(a.name, "each" | "key" | "immutable"))
-        {
+        if el.attrs().any(|a| !matches!(a.name, "each" | "key")) {
             return true;
-        }
-        if let Some(imm) = el.attr("immutable") {
-            if !imm.is_empty() && !imm.eq_ignore_ascii_case("immutable") {
-                return true;
-            }
         }
         let Some((item_var, _)) = el.attr("each").and_then(split_for_each) else {
             return true;

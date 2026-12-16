@@ -245,21 +245,14 @@ export interface TemplateBlockMeta {
   fc?: 1;
   /**
    * Build-time `<for>` row identity-skip capability:
-   * - `1`: shallow item paths only (depth <= 1, no complex `:prop` item
-   *   bindings, no nested `<for>` over item collections) and no native live
-   *   properties reading `itemVar` — collection-only updates may skip unchanged
-   *   primitives and `Object.freeze()` rows (whose bound property values are
-   *   immutable primitives or frozen objects/arrays).
-   * - `2`: no native live properties reading `itemVar`, but item paths traverse
-   *   nested sub-objects/collections — collection-only updates may skip
-   *   unchanged primitive rows only.
-   * - `3`: explicit `<for ... immutable>` snapshot contract (no native live
-   *   properties reading `itemVar`) — collection-only updates skip any row
-   *   whose item satisfies `Object.is(prevItem, nextItem)`.
+   * - `1`: no native live properties (`:value`, `:checked`, ...) read `itemVar`
+   *   or a derived nested loop alias — collection-only updates skip any reused
+   *   row whose item satisfies `Object.is(prevItem, nextItem)` (WebUI's
+   *   immutable-item contract; replace the item object when its fields change).
    * - absent: uncompiled/legacy metadata or contains native live-property item
-   *   bindings (`:value`, `:checked`, ...) — never skip reused rows.
+   *   bindings — never skip reused rows.
    */
-  fs?: 1 | 2 | 3;
+  fs?: 1;
 }
 
 export const TEMPLATE_META_VERSION = 8;

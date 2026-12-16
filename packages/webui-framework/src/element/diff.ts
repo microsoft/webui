@@ -53,16 +53,12 @@ export function seedHydratedRepeatKeys(
  * recording whether its bindings must flush (`u = 1` scoped, `u = 2` full) or
  * can skip (`u = 0`).
  *
- * On collection-only updates (`!full`), rows with `meta.fs` skip when identity
- * and scope state are unchanged and the item is a primitive (`fs === 1 | 2`) or
- * an `Object.freeze()` object on a compiler-proven shallow body (`fs === 1`).
- * Frozen rows are treated as immutable value snapshots whose bound properties
- * hold stable immutable values (primitives or frozen objects/arrays — not
- * stateful getters or mutable nested objects/arrays mutated in place); replace
- * the frozen row object or trigger an explicit full refresh when values change.
- * Non-frozen objects, legacy v8 blocks lacking `dp[itemVar]`, unknown-to-known
- * transitions, rows with native live-property item bindings (absent `fs`), and
- * retries after a failed update always reconcile.
+ * On collection-only updates (`!full`), rows with `meta.fs` skip when
+ * `Object.is(scope.value, item)` holds and scope state is unchanged (replace
+ * the item object to update a row, matching `@observable`). Legacy v8 blocks
+ * lacking `dp[itemVar]`, unknown-to-known transitions, partial-scope
+ * transitions, rows with native live-property item bindings (absent `fs`),
+ * explicit full refreshes, and retries after a failed update always reconcile.
  */
 // Classify `meta.dp[itemVar]` once per repeat sync:
 // `0` = `dp` missing `itemVar` (force full), `1` = non-empty `dp[itemVar]`,
@@ -84,17 +80,15 @@ function rebindRow(
   if (!scope) return;
   const partial = rep.partial || undefined;
   const meta = instance.meta;
-  const fs = meta.fs;
   const kind = meta === m0 ? k0 : dpKind(meta, rep.itemVar);
   const mode: 1 | 2 = full || !scope.known || !kind ? 2 : 1;
   if (
     mode > 1
     || (kind !== 2 && (
       scope.u
-      || !fs
+      || !meta.fs
       || !scope.partial !== !partial
       || !Object.is(scope.value, item)
-      || (fs < 3 && item && (typeof item === 'object' || typeof item === 'function') && (fs !== 1 || !Object.isFrozen(item)))
     ))
   ) {
     if (mode > (scope.u ?? 0)) scope.u = mode;

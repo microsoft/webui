@@ -1002,71 +1002,12 @@ describe('syncRepeat nested root <for> reconciliation', () => {
   });
 });
 
-describe('syncRepeat scoped dp updates and sound immutable/primitive row skips', () => {
-  test('mutable objects always re-update even when meta.fs === 1 and reference is unchanged', () => {
-    const a = { id: 'a', value: 1 };
-    const b = { id: 'b', value: 2 };
-    const items = [a, b];
-    const instances = items.map((v) => {
-      const inst = itemInstance(v);
-      inst.meta = { h: '', fs: 1, dp: { item: [0], theme: [1] } };
-      return inst;
-    });
-    const calls: Array<{ inst: TemplateInstance; root: string | undefined }> = [];
-    const host = repeatHost(items, [], [], [], []);
-    host.$updateInstance = (inst, _partial, root) => { calls.push({ inst, root }); };
-
-    // Positional path: mutate in place without replacing object references.
-    const posRep = repeatBinding(items, instances.slice());
-    a.value = 3;
-    syncRepeat(host, posRep);
-    assert.equal(calls.length, 2, 'mutable objects must never be skipped');
-    assert.deepEqual(calls.map((c) => c.root), ['item', 'item'], 'scoped update dispatches dp[itemVar]');
-
-    // Keyed reorder path: mutable objects still update via scoped dp[itemVar].
-    calls.length = 0;
-    const keyedInstances = items.map((v) => {
-      const inst = itemInstance(v);
-      inst.meta = { h: '', fs: 1, dp: { item: [0], theme: [1] } };
-      return inst;
-    });
-    const keyedRep = keyedRepeatBinding(items, keyedInstances, 'id', ['a', 'b']);
-    const reordered = [b, a];
-    host.$resolveValue = () => reordered;
-    b.value = 99;
-    syncRepeat(host, keyedRep);
-    assert.equal(calls.length, 2);
-    assert.deepEqual(calls.map((c) => c.inst), [keyedInstances[1], keyedInstances[0]]);
-    assert.deepEqual(calls.map((c) => c.root), ['item', 'item']);
-  });
-
-  test('shallowly frozen objects with nested paths (fs: 2) still update when nested child mutates', () => {
-    const row0 = Object.freeze({ id: 'a', meta: { count: 0 } });
-    const row1 = Object.freeze({ id: 'b', meta: { count: 10 } });
-    const items = [row0, row1];
-    // `fs: 2` models a compiled row that reads multi-segment `item.meta.count` (primitive-only skip).
-    const instances = items.map((v) => {
-      const inst = itemInstance(v);
-      inst.meta = { h: '', fs: 2, dp: { item: [0], theme: [1] } };
-      return inst;
-    });
-    const calls: Array<{ inst: TemplateInstance; root: string | undefined }> = [];
-    const host = repeatHost(items, [], [], [], []);
-    host.$updateInstance = (inst, _partial, root) => { calls.push({ inst, root }); };
-
-    const rep = keyedRepeatBinding(items, instances, 'id', ['a', 'b']);
-    row0.meta.count = 1;
-    syncRepeat(host, rep);
-    assert.equal(calls.length, 2, 'shallowly frozen objects without fs:1 must still update');
-    assert.deepEqual(calls.map((c) => c.root), ['item', 'item']);
-  });
-
-  test('shallowly frozen objects with fs === 1 skip unchanged rows in positional and keyed paths', () => {
-    type FrozenItem = Readonly<{ id: string; label: string }>;
-    const r0: FrozenItem = Object.freeze({ id: 'a', label: 'A' });
-    const r1: FrozenItem = Object.freeze({ id: 'b', label: 'B' });
-    const r2: FrozenItem = Object.freeze({ id: 'c', label: 'C' });
-    let items: FrozenItem[] = [r0, r1, r2];
+describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
+  test('plain non-frozen objects with fs === 1 skip unchanged rows in positional and keyed paths and update on replacement', () => {
+    const r0 = { id: 'a', meta: { label: 'A' } };
+    const r1 = { id: 'b', meta: { label: 'B' } };
+    const r2 = { id: 'c', meta: { label: 'C' } };
+    let items = [r0, r1, r2];
     const instances = items.map((v) => {
       const inst = itemInstance(v);
       inst.meta = { h: '', fs: 1, dp: { item: [0], theme: [1] } };
@@ -1079,32 +1020,65 @@ describe('syncRepeat scoped dp updates and sound immutable/primitive row skips',
 
     const rep = keyedRepeatBinding(items, instances, 'id', ['a', 'b', 'c']);
 
-    // 1. Single-row edit (positional fast path): only edited r1 updates, scoped to `item`.
-    const r1Next = Object.freeze({ id: 'b', label: 'B!' });
+    // 1. Single-row replacement (positional fast path): only edited r1 updates, scoped to `item`.
+    const r1Next = { id: 'b', meta: { label: 'B!' } };
     items = [r0, r1Next, r2];
     syncRepeat(host, rep);
-    assert.equal(calls.length, 1, 'unchanged frozen rows r0 and r2 must skip');
+    assert.equal(calls.length, 1, 'unchanged rows r0 and r2 must skip by Object.is');
     assert.equal(calls[0].inst, instances[1]);
     assert.equal(calls[0].root, 'item');
 
-    // 2. Keyed reorder/reverse with zero changed frozen items: 0 binding updates!
+    // 2. Keyed reorder/reverse with zero replaced items: 0 binding updates!
     calls.length = 0;
     items = [r2, r1Next, r0];
     syncRepeat(host, rep);
-    assert.equal(calls.length, 0, 'pure reorder of frozen fs:1 rows must perform 0 row updates');
+    assert.equal(calls.length, 0, 'pure reorder of unchanged fs:1 rows must perform 0 row updates');
 
-    // 3. Full refresh (full = true): NEVER skips frozen rows and dispatches full update (root = undefined).
+    // 3. Full refresh (full = true): NEVER skips rows and dispatches full update (root = undefined).
     calls.length = 0;
     syncRepeat(host, rep, true);
-    assert.equal(calls.length, 3, 'full refresh must update every row even when frozen');
+    assert.equal(calls.length, 3, 'full refresh must update every row even when references are unchanged');
     assert.deepEqual(calls.map((c) => c.root), [undefined, undefined, undefined]);
   });
 
-  test('primitive items skip when fs is 1 or 2, respect Object.is/known/partial, and never skip when fs is absent', () => {
-    let items: unknown[] = ['alpha', 42, NaN, null, +0, undefined];
-    const instances = items.map((v, idx) => {
+  test('rows without fs (native live form-control bindings or uncompiled blocks) always reconcile even when reference is unchanged', () => {
+    const a = { id: 'a', value: '1' };
+    const b = { id: 'b', value: '2' };
+    const items = [a, b];
+    const instances = items.map((v) => {
       const inst = itemInstance(v);
-      inst.meta = { h: '', fs: idx % 2 === 0 ? 1 : 2 };
+      inst.meta = { h: '', dp: { item: [0], theme: [1] } };
+      return inst;
+    });
+    const calls: Array<{ inst: TemplateInstance; root: string | undefined }> = [];
+    const host = repeatHost(items, [], [], [], []);
+    host.$updateInstance = (inst, _partial, root) => { calls.push({ inst, root }); };
+
+    const posRep = repeatBinding(items, instances.slice());
+    syncRepeat(host, posRep);
+    assert.equal(calls.length, 2, 'rows without fs must never be skipped');
+    assert.deepEqual(calls.map((c) => c.root), ['item', 'item'], 'scoped update dispatches dp[itemVar]');
+
+    calls.length = 0;
+    const keyedInstances = items.map((v) => {
+      const inst = itemInstance(v);
+      inst.meta = { h: '', dp: { item: [0], theme: [1] } };
+      return inst;
+    });
+    const keyedRep = keyedRepeatBinding(items, keyedInstances, 'id', ['a', 'b']);
+    const reordered = [b, a];
+    host.$resolveValue = () => reordered;
+    syncRepeat(host, keyedRep);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls.map((c) => c.inst), [keyedInstances[1], keyedInstances[0]]);
+    assert.deepEqual(calls.map((c) => c.root), ['item', 'item']);
+  });
+
+  test('primitive and function items skip when fs is 1, respect Object.is/known/partial, and never skip when fs is absent', () => {
+    let items: unknown[] = ['alpha', 42, NaN, null, +0, undefined];
+    const instances = items.map((v) => {
+      const inst = itemInstance(v);
+      inst.meta = { h: '', fs: 1 };
       return inst;
     });
     // Mark index 5 (`undefined`) as previously unknown SSR scope (known: false).
@@ -1136,14 +1110,14 @@ describe('syncRepeat scoped dp updates and sound immutable/primitive row skips',
     syncRepeat(liveHost, repeatBinding(['123'], [liveInst]));
     assert.deepEqual(liveUpdated, [liveInst], 'rows without fs must always reconcile live properties');
 
-    // Function items are mutable objects in JS and must NOT be treated as primitives.
+    // Function items with unchanged reference also skip by Object.is under fs: 1.
     const fn = () => {};
     const fnInst = itemInstance(fn);
     fnInst.meta = { h: '', fs: 1 };
     const fnUpdated: TemplateInstance[] = [];
     const fnHost = repeatHost([fn], [], fnUpdated, [], []);
     syncRepeat(fnHost, repeatBinding([fn], [fnInst]));
-    assert.deepEqual(fnUpdated, [fnInst], 'non-frozen function items must not skip');
+    assert.deepEqual(fnUpdated, [], 'unchanged function reference skips by Object.is');
   });
 
   test('outer-only dp with empty itemVar slot skips updates, while legacy v8 dp without itemVar and missing dp fall back to full update', () => {
@@ -1304,51 +1278,6 @@ describe('syncRepeat scoped dp updates and sound immutable/primitive row skips',
     assert.deepEqual(rep.keyState?.keys, ['p0', 'b', 'a', 's0']);
   });
 
-  test('fs=3 (<for immutable>) skips unchanged non-frozen objects while preserving mutable default and full refresh', () => {
-    const a = { id: 'a', nested: { name: 'Alice' } };
-    const b = { id: 'b', nested: { name: 'Bob' } };
-    const bReplaced = { id: 'b', nested: { name: 'Bobby' } };
-
-    const immA = itemInstance(a);
-    const immB = itemInstance(b);
-    immA.meta = immB.meta = { h: '', fs: 3, dp: { item: [0], outer: [1] } };
-
-    let current: unknown[] = [a, b];
-    const updates: Array<{ item: unknown; root: string | undefined }> = [];
-    const host = repeatHost(current, [], [], [], []);
-    host.$resolveValue = () => current;
-    host.$updateInstance = (inst, _partial, root) => {
-      updates.push({ item: inst.scope?.value, root });
-    };
-
-    const rep = repeatBinding(current, [immA, immB]);
-    // Same non-frozen object references in a new outer array: zero row flushes.
-    current = [a, b];
-    syncRepeat(host, rep);
-    assert.equal(updates.length, 0, 'fs=3 must skip unchanged non-frozen objects via Object.is');
-
-    // Replace only `b`: only `bReplaced` flushes with scoped `item` root.
-    current = [a, bReplaced];
-    syncRepeat(host, rep);
-    assert.deepEqual(updates, [{ item: bReplaced, root: 'item' }]);
-
-    // Explicit full refresh (`full = true`) still reconciles all rows.
-    updates.length = 0;
-    syncRepeat(host, rep, true);
-    assert.deepEqual(updates, [
-      { item: a, root: undefined },
-      { item: bReplaced, root: undefined },
-    ]);
-
-    // Default `fs=2` (mutable contract) still reconciles non-frozen objects.
-    const mutA = itemInstance(a);
-    mutA.meta = { h: '', fs: 2, dp: { item: [0] } };
-    updates.length = 0;
-    current = [a];
-    syncRepeat(host, repeatBinding([a], [mutA]));
-    assert.deepEqual(updates, [{ item: a, root: 'item' }]);
-  });
-
   test('batches contiguous newly created rows into a single DocumentFragment live insertion in positional and keyed sync', () => {
     class MockNode {
       nodeType: number;
@@ -1419,7 +1348,7 @@ describe('syncRepeat scoped dp updates and sound immutable/primitive row skips',
         staging.insertBefore(n1, null);
         staging.insertBefore(n2, null);
         return {
-          meta: { h: '', fs: 3 },
+          meta: { h: '', fs: 1 },
           scope,
           parent,
           container: cont,

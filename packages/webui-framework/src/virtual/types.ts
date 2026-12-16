@@ -257,7 +257,7 @@ export interface GridStrategy {
     s: GridHostState,
     totalCols: number,
     window: GridViewportResult,
-    dataChanged: boolean | number,
+    dataChanged: boolean,
   ): [number, number];
   dispose(container: HTMLElement, rowWrappers: Map<number, HTMLElement>): void;
 }

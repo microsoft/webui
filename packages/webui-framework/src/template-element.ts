@@ -1806,20 +1806,10 @@ function captureDescendantState(
   }
 }
 
-export function isPartialScope(host: TemplateElement, path: PathSpec, scope?: ScopeFrame): boolean {
+function isPartialScope(host: TemplateElement, path: PathSpec, scope?: ScopeFrame): boolean {
   const root = pathRoot(path);
   const frame = findScope(root, scope);
   return !!(frame ? frame.partial : host['$pr']?.has(root));
-}
-
-export function runStrictPartial(fn: () => void): void {
-  const prev = relaxedPartialHost;
-  relaxedPartialHost = null;
-  try {
-    fn();
-  } finally {
-    relaxedPartialHost = prev;
-  }
 }
 
 function createStagingRoot(

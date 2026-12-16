@@ -69,8 +69,6 @@ pub mod codes {
     pub const INVALID_FOR_IDENTIFIER: &str = "invalid-for-identifier";
     /// An explicit repeat key is malformed or used on an invalid element.
     pub const INVALID_FOR_KEY: &str = "invalid-for-key";
-    /// `<for immutable>` has a non-boolean value, duplicate attribute, or invalid placement.
-    pub const INVALID_FOR_IMMUTABLE: &str = "invalid-for-immutable";
     /// `<for>` has an invalid, conflicting, or unsupported identifier attribute.
     pub const INVALID_FOR_ID: &str = "invalid-for-id";
     /// More than one `<for>` body defines the same identifier in one file.

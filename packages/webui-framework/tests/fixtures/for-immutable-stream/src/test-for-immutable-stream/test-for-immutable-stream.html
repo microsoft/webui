@@ -1,5 +1,5 @@
 <section class="turns">
-  <for each="turn in turns" key="{{turn.id}}" immutable>
+  <for each="turn in turns" key="{{turn.id}}">
     <article class="turn" data-id="{{turn.id}}" ?data-active="{{turn.id == activeId}}">
       <strong class="author">{{turn.author.name}}</strong>
       <test-turn-card :turn="{{turn}}"></test-turn-card>
@@ -17,22 +17,10 @@
   </for>
 </dl>
 
-<ul class="mutable">
-  <for each="row in mutableRows">
-    <li class="mut-item">{{row.meta.label}}</li>
+<ul class="live-inputs">
+  <for each="row in liveRows">
+    <li class="live-item"><input class="live-input" :value="{{row.text}}"></li>
   </for>
 </ul>
 
 <p class="stream-out" w-ref="{streamTarget}">{{initialStreamText}}</p>
-
-<div class="imm-fixed-vp" style="height: 120px; overflow: auto;">
-  <for each="vrow in vrows" key="{{vrow.id}}" virtual-row-size="40" immutable>
-    <div class="vrow" style="height: 40px; box-sizing: border-box;" data-id="{{vrow.id}}" data-theme="{{vTheme}}" tabindex="0">{{vrow.meta.label}}</div>
-  </for>
-</div>
-
-<div class="imm-grid-vp" role="grid" aria-label="Immutable Grid" style="height: 120px; width: 320px; overflow: auto;">
-  <for each="vcell in vcells" key="{{vcell.id}}" virtual-row-size="40" virtual-column-size="100" virtual-columns="4" immutable>
-    <div class="vcell" style="height: 40px; width: 100px; box-sizing: border-box;" role="gridcell" data-id="{{vcell.id}}" data-theme="{{vTheme}}" tabindex="0">{{vcell.meta.label}}</div>
-  </for>
-</div>

@@ -154,46 +154,42 @@ Because identity is positional, reordering items does not move their existing
 subtrees by logical item. Browser-owned state such as focus or an uncontrolled
 input value remains associated with its position.
 
-### Mutable vs. immutable row items
+### Immutable row updates (`Object.is` skipping)
 
 When a collection updates, WebUI scopes reused row updates to item-dependent
-bindings (skipping unchanged outer-scope bindings inside each row):
+bindings (skipping unchanged outer-scope bindings inside each row) and compares
+each reused item against its previous value with `Object.is(prevItem, nextItem)`:
 
-- **Mutable (non-frozen) objects** always re-evaluate their item bindings by
-  default, so in-place mutations followed by reassigning the collection continue
-  to update.
-- **Primitive items** (`string`, `number`, `boolean`, `null`, `undefined`) and
-  **`Object.freeze()` row objects** whose template reads only direct item
-  properties (and has no native live-property bindings such as `:value` or
-  `:checked` referencing the item) are skipped in O(1) when the same value or
-  reference remains at that row.
-- **Opt-in `<for ... immutable>` snapshot rows:** Add the boolean `immutable`
-  attribute to `<for>` when your application replaces row objects on change
-  instead of mutating them in place:
+- **Unchanged rows skip in O(1) by default:** When the same primitive value or
+  object reference remains at a row, WebUI skips reconciling that row's item
+  bindings — including multi-segment paths (`entry.author.name`), forwarded
+  `:prop` bindings to child components, and nested `<for>` loops. Appending to a
+  list with `this.entries = [...this.entries, next]` only renders the newly
+  appended row.
+- **Replace the changed item object when updating a row:** Matching `@observable`,
+  treat `<for>` row items as immutable snapshots. Replace the edited item (and
+  any mutated nested object along its path) rather than mutating it in place:
 
-  ```html
-  <for each="entry in entries" key="{{entry.id}}" immutable>
-    <article>
-      <strong>{{entry.author.name}}</strong>
-      <entry-card :entry="{{entry}}"></entry-card>
-    </article>
-  </for>
+  ```typescript
+  // ✅ Replaces only the toggled item; all other rows keep their reference and skip in O(1)
+  this.items = this.items.map(item =>
+    item.id === id ? { ...item, done: !item.done } : item,
+  );
+
+  // ❌ Mutating in place keeps the same object reference — the row will be skipped
+  const item = this.items.find(i => i.id === id);
+  if (item) {
+    item.done = !item.done;
+    this.items = [...this.items];
+  }
   ```
 
-  With `immutable`, unchanged rows skip in O(1) by `Object.is` identity even
-  without `Object.freeze()`, and even when the row body reads nested paths
-  (`entry.author.name`), forwards `:prop` bindings to child components, or
-  contains nested `<for>` loops. Outer-scope bindings inside each row still
-  update normally whenever their outer root changes, and rows binding native
-  live form-control properties (`:value`, `:checked`, `:selected`) to the loop
-  item continue to reconcile. On recursive named loops, place `immutable` on
-  the defining `<for id="...">` - self-closing references inherit it and fail
-  with `invalid-for-immutable` if they redeclare it.
-- **Frozen / immutable stability contract:** Frozen and `<for immutable>` rows
-  are treated as immutable value snapshots whose bound properties hold stable
-  values (not getters reading external mutable state and not nested objects or
-  arrays mutated in place). Replace the row object with a new snapshot whenever
-  its bound values change.
+- **Outer state and live form controls always reconcile:** Updating an outer
+  `@observable` referenced inside a `<for>` body (such as `activeId` or `theme`)
+  still updates every row automatically without cloning items. Rows whose
+  subtree binds a native live form-control property (`:value`, `:checked`,
+  `:selected`, `:indeterminate`) to the loop item (or a derived nested loop
+  alias) always reconcile against live browser state.
 
 ### Explicit keys
 

@@ -46,7 +46,6 @@ struct NamedBlock<'a> {
     id: String,
     primary_block_index: usize,
     key_path: Option<String>,
-    immutable: bool,
     body: Option<TemplateSource<'a>>,
     def_namespace: MarkupNamespace,
     variants: [Option<usize>; MARKUP_NAMESPACE_COUNT],
@@ -147,7 +146,6 @@ impl<'a> CompileBlocks<'a> {
             named.used_namespaces |= ns_bit;
             if repeat.definition {
                 named.key_path.clone_from(&repeat.key_path);
-                named.immutable = repeat.immutable;
                 named.body = Some(repeat.body.clone());
                 named.def_namespace = namespace;
                 named.variants[namespace.index()] = Some(named.primary_block_index);
@@ -171,7 +169,6 @@ impl<'a> CompileBlocks<'a> {
             id: id.to_owned(),
             primary_block_index: block_index,
             key_path: repeat.key_path.clone(),
-            immutable: repeat.immutable,
             body,
             def_namespace: namespace,
             variants,
@@ -340,7 +337,6 @@ fn inherit_keys(repeats: &mut [CompiledRepeat], named: &[NamedBlock<'_>]) {
     for repeat in repeats {
         if let Some(named_id) = repeat.named_id {
             repeat.key_path.clone_from(&named[named_id].key_path);
-            repeat.immutable = named[named_id].immutable;
         }
     }
 }
@@ -529,11 +525,11 @@ mod tests {
             ["first", "second"]
         );
 
-        // Forward references also inherit `key` and `immutable` authored directly on `<for id="...">`.
-        let direct = r#"<for id="node" each="item in first"/><for id="node" each="item in second" key="{{item.id}}" immutable><span>{{item.meta.name}}</span><for id="node" each="item in item.children"/></for>"#;
-        let direct_json = generate_compiled_template("test-tree-imm", direct).unwrap();
-        assert!(direct_json.contains(r#""fs":3"#), "{direct_json}");
-        let direct_meta = compile_to_metadata("test-tree-imm", direct.into(), Vec::new()).unwrap();
+        // Forward references also inherit `key` authored directly on `<for id="...">`.
+        let direct = r#"<for id="node" each="item in first"/><for id="node" each="item in second" key="{{item.id}}"><span>{{item.meta.name}}</span><for id="node" each="item in item.children"/></for>"#;
+        let direct_json = generate_compiled_template("test-tree-key", direct).unwrap();
+        assert!(direct_json.contains(r#""fs":1"#), "{direct_json}");
+        let direct_meta = compile_to_metadata("test-tree-key", direct.into(), Vec::new()).unwrap();
         for repeat in direct_meta
             .root
             .repeats
@@ -541,21 +537,7 @@ mod tests {
             .chain(&direct_meta.blocks[0].repeats)
         {
             assert_eq!(repeat.key_path.as_deref(), Some("id"));
-            assert!(repeat.immutable);
         }
-
-        // `immutable` on a self-closing reference fails with `invalid-for-immutable`.
-        let ref_imm = r#"<for id="node" each="item in items"><span>{{item.name}}</span><for id="node" each="item in item.children" immutable/></for>"#;
-        let err = compile_to_metadata("test-tree-imm", ref_imm.into(), Vec::new())
-            .err()
-            .expect("immutable on self-closing reference must fail");
-        let crate::ParserError::Template(diag) = err else {
-            panic!("expected template diagnostic");
-        };
-        assert_eq!(
-            diag.error_code(),
-            Some(crate::diagnostic::codes::INVALID_FOR_IMMUTABLE)
-        );
     }
 
     #[test]

@@ -1,11 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import '../../../src/virtual/fixed.js';
-import '../../../src/virtual/grid.js';
 import { startRuntime } from '../../../src/runtime.js';
 import { WebUIElement, observable } from '../../../src/index.js';
-import { FLUSH_UPDATES, REQUEST_UPDATE } from '../../../src/render-scheduler.js';
 import { createStreamText, type StreamText } from '../../../src/stream-text.js';
 
 interface Turn {
@@ -20,8 +17,8 @@ interface Pair {
   def: string;
 }
 
-interface MutableRow {
-  meta: { label: string };
+interface LiveRow {
+  text: string;
 }
 
 declare global {
@@ -58,10 +55,7 @@ export class TestForImmutableStream extends WebUIElement {
   @observable turns: Turn[] = [];
   @observable activeId = '';
   @observable pairs: Pair[] = [];
-  @observable mutableRows: MutableRow[] = [];
-  @observable vTheme = 'light';
-  @observable vrows: Array<{ id: string; meta: { label: string } }> = [];
-  @observable vcells: Array<{ id: string; meta: { label: string } }> = [];
+  @observable liveRows: LiveRow[] = [];
   streamTarget!: HTMLParagraphElement;
   private stream?: StreamText;
   private savedTranscript = '';
@@ -78,14 +72,6 @@ export class TestForImmutableStream extends WebUIElement {
 
   pushStreamChunk(delta: string): void {
     this.ensureStream().append(delta);
-  }
-
-  flushNow(): void {
-    this[FLUSH_UPDATES]();
-  }
-
-  forceFullRefresh(): void {
-    this[REQUEST_UPDATE]();
   }
 
   private ensureStream(): StreamText {

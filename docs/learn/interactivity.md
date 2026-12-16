@@ -1017,7 +1017,7 @@ LiveTranscript.define('live-transcript');
   active `Selection` ranges inside already-streamed prefix text.
 - **`flush()`**, **`reset(initialText?)`**, **`finalize()`**, and
   **`dispose()`** provide synchronous commit, tail-block handoff (for promoting
-  completed blocks into `<for immutable>`), final text retrieval, and cleanup.
+  completed blocks into `<for>`), final text retrieval, and cleanup.
   `dispose()` discards any buffered unflushed delta and removes the controller
   from the shared frame queue - call `flush()` or `finalize()` first when you
   want pending text committed before detaching.

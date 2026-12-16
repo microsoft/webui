@@ -38,7 +38,7 @@ export interface StreamText {
   flush(): void;
   /**
    * Discard any buffered delta and synchronously replace the bound `Text` node's
-   * content (for example when promoting a completed block into `<for immutable>`
+   * content (for example when promoting a completed block into `<for>`
    * and seeding the active tail with `remainder` in the same microtask).
    */
   reset(initialText?: string): void;

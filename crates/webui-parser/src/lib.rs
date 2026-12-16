@@ -706,50 +706,6 @@ pub(crate) fn parse_for_tag_key(
     Ok(found)
 }
 
-pub(crate) fn parse_for_immutable(
-    owner: &str,
-    tag: &html::Tag<'_>,
-    is_reference: bool,
-) -> Result<bool> {
-    let mut seen = false;
-    for attr in tag.attrs() {
-        if attr.name != "immutable" {
-            continue;
-        }
-        if seen {
-            return Err(invalid_for_immutable_error(
-                owner,
-                None,
-                "duplicate immutable attribute on <for>",
-                "keep at most one boolean immutable attribute on <for>",
-            )
-            .into());
-        }
-        if is_reference {
-            return Err(invalid_for_immutable_error(
-                owner,
-                None,
-                "immutable is not allowed on a self-closing <for> reference",
-                "place immutable on the <for id=\"...\"> definition; references inherit it automatically",
-            )
-            .into());
-        }
-        if let Some(val) = attr.value {
-            if !val.is_empty() && !val.eq_ignore_ascii_case("immutable") {
-                return Err(invalid_for_immutable_error(
-                    owner,
-                    Some(val),
-                    "invalid value for boolean immutable attribute on <for>",
-                    "write boolean immutable without a value, e.g. <for each=\"item in items\" immutable>",
-                )
-                .into());
-            }
-        }
-        seen = true;
-    }
-    Ok(seen)
-}
-
 #[cold]
 #[inline(never)]
 fn for_key_expr_error(owner: &str, item_var: &str, key: &str) -> Diagnostic {
@@ -782,23 +738,6 @@ fn reference_for_key_error(owner: &str) -> Diagnostic {
         .element("for")
         .snippet("key")
         .help("place key on the <for id=\"...\"> definition; references inherit it automatically")
-}
-
-#[cold]
-#[inline(never)]
-fn invalid_for_immutable_error(
-    owner: &str,
-    value: Option<&str>,
-    message: &str,
-    help: &str,
-) -> Diagnostic {
-    let snippet = value.map_or_else(|| "immutable".to_string(), |v| format!("immutable=\"{v}\""));
-    Diagnostic::error(message)
-        .code(codes::INVALID_FOR_IMMUTABLE)
-        .component(owner)
-        .element("for")
-        .snippet(snippet)
-        .help(help)
 }
 
 /// Returns true for whitespace-only text that contains a line break.
@@ -4714,8 +4653,6 @@ impl HtmlParser {
         let named_id = validate_for_id(&self.current_fragment_id, &element.tag)
             .map_err(|error| locate_for_error(error, element))?;
         let is_reference = named_id.is_some() && element.self_closing();
-        let _immutable = parse_for_immutable(&self.current_fragment_id, &element.tag, is_reference)
-            .map_err(|error| locate_for_error(error, element))?;
         let for_key =
             parse_for_tag_key(&self.current_fragment_id, item, &element.tag, is_reference)
                 .map_err(|error| locate_for_error(error, element))?;
