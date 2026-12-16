@@ -4684,27 +4684,36 @@ test('captured undecorated meta.tr own property preserves own-property identity 
   assert.equal(rawG.label, 'Detached Live Override');
   assert.equal(textG.data, 'Detached Live Override');
 
-  // 7. Destroying a deferred never-mounted host with a captured @observable restores the value
-  //    BEFORE destroyRenderWork() so the observable setter does not re-register blocked render work.
-  class DeferredObsEl extends TemplateElement {
+  // 7. Destroying a deferred never-mounted host with captured accessors (setter or getter-only)
+  //    restores plain own data properties without invoking setters or throwing, and clears render work.
+  let teardownSetterCalls = 0;
+  class DeferredAccessorEl extends TemplateElement {
     private _label = 'init';
     get label(): string { return this._label; }
-    set label(v: string) { this._label = v; this[REQUEST_UPDATE]('label'); }
+    set label(v: string) { teardownSetterCalls++; this._label = v; this[REQUEST_UPDATE]('label'); }
+    get title(): string { return 'readonly-proto'; }
     protected override $observableNames(): Set<string> { return new Set(['label']); }
     protected override $shouldDeferSSRHydration(): boolean { return true; }
   }
-  const hostH = new DeferredObsEl();
+  const hostH = new DeferredAccessorEl();
   const rawH = hostH as unknown as Record<string, unknown> & {
     localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    matches(sel: string): boolean;
   };
   rawH.localName = tag;
   rawH.tagName = tag.toUpperCase();
   rawH.isConnected = true;
+  rawH.matches = () => true;
   rawH.childNodes.push({ nodeType: 1, localName: 'span', firstChild: null, lastChild: null, childNodes: [], nextSibling: null });
   Object.defineProperty(hostH, 'label', { value: 'Pre-Upgrade Obs', configurable: true, writable: true, enumerable: true });
+  Object.defineProperty(hostH, 'title', { value: 'Pre-Upgrade Readonly', configurable: true, writable: true, enumerable: true });
+  // Ensure `title` is in `meta.tr` for capture.
+  window.__webui!.templates![tag].tr = ['label', 'title'];
   capturePreUpgrade(hostH, new Set(['label']));
   hostH.connectedCallback();
-  hostH.$destroy();
+  assert.doesNotThrow(() => hostH.$destroy(), '$destroy must not throw on getter-only prototype accessor');
+  assert.equal(teardownSetterCalls, 0, '$destroy must restore own data property without invoking prototype setter');
   assert.equal(hostH.label, 'Pre-Upgrade Obs');
+  assert.equal(hostH.title, 'Pre-Upgrade Readonly');
   await assert.doesNotReject(() => whenRendered(hostH), '$destroy must not leave deferred host tracked as blocked');
 });

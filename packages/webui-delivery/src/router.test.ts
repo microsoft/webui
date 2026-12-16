@@ -3069,4 +3069,76 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
       router.destroy();
     }
   });
+
+  test('releases SSR state and active leases on shrinking nested-route navigation (/settings/profile -> /settings)', async () => {
+    const parentTag = `shrink-parent-${Date.now()}`;
+    const leafTag = `shrink-leaf-${Date.now()}`;
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      isInitialNavigation: boolean;
+      navGeneration: number;
+      boundaryGeneration: number;
+      activeChain: Array<{ component: string; path: string; params: Record<string, string>; el?: unknown; compEl?: unknown }>;
+      commitWithData(
+        data: { path: string; chain: Array<{ component: string; path: string; params: Record<string, string> }>; state: Record<string, unknown> },
+        requestPath: string,
+        query: Record<string, string>,
+        navGen: number,
+        boundaryGen: number,
+      ): Promise<boolean>;
+    };
+    priv.isInitialNavigation = false;
+    const makeOutlet = () => ({
+      tagName: 'WEBUI-ROUTE',
+      style: {},
+      firstChild: null,
+      firstElementChild: null,
+      children: [] as unknown[],
+      getAttribute: () => null,
+      setAttribute() {},
+      removeAttribute() {},
+      appendChild(n: unknown) { return n; },
+      removeChild() {},
+      querySelector: () => null,
+    });
+    priv.activeChain = [
+      { component: parentTag, path: '/settings', params: {}, el: makeOutlet() },
+      { component: leafTag, path: '/settings/profile', params: {}, el: makeOutlet() },
+    ];
+
+    const prevWebui = window.__webui;
+    const prevWarn = console.warn;
+    console.warn = () => {};
+    if (!customElements.get(parentTag)) {
+      customElements.define(parentTag, class extends HTMLElement {} as CustomElementConstructor);
+    }
+    let cancelled = 0;
+    const rt: Record<string, unknown> = {
+      state: { section: 'profile' },
+      _sl: 1,
+      _sc() { cancelled++; delete rt._sl; },
+      _rb() {},
+    };
+    window.__webui = rt as typeof window.__webui;
+
+    try {
+      const committed = await priv.commitWithData(
+        { path: '/settings', chain: [{ component: parentTag, path: '/settings', params: {} }], state: {} },
+        '/settings',
+        {},
+        priv.navGeneration,
+        priv.boundaryGeneration,
+      );
+      assert.equal(committed, true);
+      assert.equal(cancelled, 1, 'shrinking navigation must cancel active SSR state leases');
+      assert.equal(rt._sl, undefined);
+      assert.equal(rt._sc, undefined);
+      assert.equal(rt._rb, undefined);
+      assert.equal(rt.state, undefined, 'shrinking navigation must clear initial SSR state');
+    } finally {
+      console.warn = prevWarn;
+      window.__webui = prevWebui;
+      router.destroy();
+    }
+  });
 });

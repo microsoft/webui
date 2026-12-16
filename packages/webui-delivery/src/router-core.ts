@@ -1045,8 +1045,8 @@ export class WebUIRouter {
       }
 
       // Release initial SSR bootstrap state and active leases once a route
-      // swap actually commits (query-only updates keep the mounted page intact).
-      if (!isQueryOnlyChange) {
+      // swap actually commits (true query-only updates keep the active chain intact).
+      if (!isQueryOnlyChange || this.activeChain.length !== newChain.length) {
         const rt = window.__webui as (RouterRuntimeGlobal & { _sc?: () => void; _sl?: number; _rb?: () => void }) | undefined;
         if (rt) {
           rt._sc?.();

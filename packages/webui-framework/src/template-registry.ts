@@ -362,7 +362,7 @@ function buildMismatch(): never {
   fail(
     typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
       ? 'Resources use different builds. Reload the document.'
-      : 'Build mismatch.',
+      : 'Mismatch.',
   );
 }
 

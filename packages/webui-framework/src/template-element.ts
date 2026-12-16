@@ -748,7 +748,7 @@ export class TemplateElement extends HTMLElement {
       isStreamingHydrationMode() &&
       this.hasAttribute(STREAMED_HOST_ATTR)
     ) {
-      takePreUpgrade(this, true);
+      takePreUpgrade(this, 1);
       this.$deferredSSR = this.$ready = true;
       if (resumeStreamingRoot?.(this)) return;
       this.$dd();
@@ -828,8 +828,7 @@ export class TemplateElement extends HTMLElement {
   $destroy(): void {
     this.$dq = 0;
     const hasStyleGuard = styleGuarded.delete(this);
-    const pu = takePreUpgrade(this);
-    if (pu) Object.assign(this, pu);
+    takePreUpgrade(this, 2);
     destroyRenderWork(this);
     pendingParentStateByElement.delete(this);
     const shadowRoot = this.shadowRoot;
@@ -2375,17 +2374,19 @@ function activateDeferredSSRWithState(
   }
 }
 
-function installPreUpgradeAccessor(
+function definePreUpgrade(
   host: Element,
   pu: Record<string, unknown>,
   k: string,
-  guard?: boolean,
+  mode?: 1 | 2,
 ): void {
-  Object.defineProperty(host, k, {
-    configurable: true,
-    get: () => pu[k],
-    set: (v: unknown) => { if (!guard || host.matches(':defined')) pu[k] = v; },
-  });
+  Object.defineProperty(host, k, mode === 2
+    ? { configurable: true, enumerable: true, writable: true, value: pu[k] }
+    : {
+      configurable: true,
+      get: () => pu[k],
+      set: (v: unknown) => { if (!mode || host.matches(':defined')) pu[k] = v; },
+    });
 }
 
 /** Capture pre-upgrade own properties matching `@observable` or template roots. */
@@ -2401,24 +2402,25 @@ export function capturePreUpgrade(
     const pu = (host.$pu ??= (host.$pk = host.isConnected, Object.create(null) as Record<string, unknown>));
     pu[name] = rec[name];
     if (isObs) delete rec[name];
-    else installPreUpgradeAccessor(host, pu, name, true);
+    else definePreUpgrade(host, pu, name, 1);
   }
 }
 
-function takePreUpgrade(host: TemplateElement, defer?: boolean): Record<string, unknown> | undefined {
+function takePreUpgrade(host: TemplateElement, mode?: 1 | 2): Record<string, unknown> | undefined {
   const pu = host.$pu;
-  if (!pu) return undefined;
+  if (!pu) return;
   const connected = host.$pk;
   host.$pk = undefined;
-  if (defer) blockRenderWork(host, DEFERRED_REASON);
+  if (mode === 1) blockRenderWork(host, DEFERRED_REASON);
   else host.$pu = undefined;
   const rec = host as unknown as Record<string, unknown>;
   for (const k in pu) {
     const d = Object.getOwnPropertyDescriptor(rec, k);
     const data = d && 'value' in d;
     if (data && !connected) pu[k] = d.value;
-    if (!defer) delete rec[k];
-    else if (data) installPreUpgradeAccessor(host, pu, k);
+    if (mode === 2) definePreUpgrade(host, pu, k, 2);
+    else if (!mode) delete rec[k];
+    else if (data) definePreUpgrade(host, pu, k);
   }
   return pu;
 }
@@ -2488,7 +2490,7 @@ function mountTemplate(
   if (isSSR && !forceSSR && !reconnecting) {
     const ancestor = nearestHydrationBarrier(host);
     if (ancestor || host['$shouldDeferSSRHydration'](meta)) {
-      takePreUpgrade(host, true);
+      takePreUpgrade(host, 1);
       host['$meta'] = meta;
       host['$deferredSSR'] = host['$ready'] = true;
       if (ancestor) {

@@ -216,7 +216,7 @@ function createReactiveProperty(
     set(this: ReactiveInstance, newValue: unknown) {
       const captured = this['$pu'] as Record<string, unknown> | undefined;
       // :defined stays false during an upgrade's constructor and field initializers.
-      if (captured && Object.hasOwn(captured, name) && (this as unknown as HTMLElement).matches(':defined')) {
+      if (captured && name in captured && (this as unknown as HTMLElement).matches(':defined')) {
         delete captured[name];
         if (!Object.keys(captured).length) this['$pu'] = undefined;
       }

@@ -418,6 +418,61 @@ test('captures and replays non-composed change from open shadowRoot and cleans u
   assert.equal(shadowListeners, 0, 'shadowRoot change listener removed after load completes');
 });
 
+test('late first interaction after early getSSRState() and 15s lease timeout retains SSR state until hydration completes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  try {
+    let dataElRemoved = false;
+    const dataEl = {
+      textContent: JSON.stringify({ state: { greeting: 'from-ssr' } }),
+      remove() { dataElRemoved = true; },
+    };
+    const bag: Record<string, unknown> = {};
+    Object.defineProperty(globalThis, 'window', {
+      value: { __webui: bag },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, 'document', {
+      value: {
+        readyState: 'complete',
+        getElementById: (id: string) => (id === 'webui-data' && !dataElRemoved ? dataEl : null),
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    const { getSSRState, releaseNonRoutedSSRBootstrapState } = await import('./template-registry.js');
+    const root = new FakeElement();
+    let hydratedValue: unknown;
+    install(root, async () => {
+      hydratedValue = (window.__webui?.state as { greeting?: string } | undefined)?.greeting;
+      releaseNonRoutedSSRBootstrapState();
+    });
+
+    // Early read parses and removes #webui-data before any interaction.
+    assert.equal(getSSRState('greeting'), 'from-ssr');
+    assert.equal(dataElRemoved, true);
+
+    // First interaction occurs more than 15s later: timeout releases the lease without wiping unconsumed SSR state.
+    t.mock.timers.tick(15_000);
+    assert.equal(bag._sl, undefined, 'lease count cleared on timeout');
+    assert.deepEqual(bag.state, { greeting: 'from-ssr' }, 'unconsumed SSR state must survive until boundary hydrates');
+
+    root.click();
+    await settle();
+    assert.equal(hydratedValue, 'from-ssr', 'late interaction mount must still see SSR state');
+    assert.equal(bag.state, undefined, 'SSR state is released once hydration completes');
+  } finally {
+    t.mock.timers.reset();
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (prevDocument) Object.defineProperty(globalThis, 'document', prevDocument);
+    else Reflect.deleteProperty(globalThis, 'document');
+  }
+});
+
 test('replays edits in last-edit order, preserves InputEvent payload, and deduplicates nested boundaries', async () => {
   class FakeInputEvent extends Event {
     readonly data: string | null;
