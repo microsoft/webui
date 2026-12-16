@@ -28,8 +28,7 @@ function checkStyleBag(styles: unknown, t?: Record<string, TemplateMeta>): void 
   for (const tag of Object.keys(closures)) {
     const m = t?.[tag];
     for (const id of closures[tag]) {
-      let i = 'l_sm'.indexOf((cat.resources?.[id]?.kind || cat.strategy)[0]);
-      if (!i && m?.sd) i = 1;
+      const i = 'l_sm'.indexOf((cat.resources?.[id]?.kind || cat.strategy)[0]) || (m?.sd ? 1 : 0);
       if (i >= 0 && (i > 2 || m?.sd || m?.h || installedStyleCaps) && !(installedStyleCaps & (1 << i))) {
         let h = '';
         if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
@@ -90,8 +89,7 @@ export interface RuntimeOptions {
  */
 export function startRuntime(options?: RuntimeOptions): void {
   const s = options?.styles;
-  if (typeof s === 'function') s();
-  else if (s) for (const f of s) f();
+  if (s) for (const f of Array.isArray(s) ? s : [s]) f();
   options?.renderCompletion?.();
   installTemplateRegistry();
   installHydrationLifecycle();

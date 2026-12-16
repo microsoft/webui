@@ -33,6 +33,13 @@ export function noteStaticHosts(): void {
   staticHostsInstalled = true;
 }
 
+/** Whether a catalog resource is inline CSS still waiting for its streamed `<style>`. */
+export function isPendingInline(
+  r: { kind: string; css?: string | null } | undefined,
+): r is { kind: 'style'; css: null; p?: string } {
+  return r?.kind === 'style' && r.css === null;
+}
+
 export function installStyleCatalogBridge(next: StyleCatalogBridge): void {
   if (styleCatalogBridge === next) return;
   styleCatalogBridge = next;

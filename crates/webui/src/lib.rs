@@ -26,6 +26,7 @@ mod chunk_groups;
 mod chunking;
 pub mod component_asset_output;
 mod component_assets;
+mod defined_tags;
 mod error;
 mod external_projection;
 mod lazy_defeats;
@@ -619,6 +620,28 @@ pub fn inspect_bytes(protocol_bytes: &[u8]) -> Result<String, WebUIError> {
         .map_err(|e| WebUIError::Serialization(e.to_string()))
 }
 
+/// Retained in-memory template/component snapshot from initial discovery so
+/// late projection-manifest collision replanning in `PreparedBuild::finish`
+/// never re-reads mutated or removed files from disk.
+#[derive(Clone)]
+pub(crate) struct PreparedSources {
+    pub(crate) entry_html: String,
+    pub(crate) components: Vec<PreparedComponentSource>,
+    pub(crate) scanned_local_owned: Vec<String>,
+    pub(crate) local_scan_ok: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct PreparedComponentSource {
+    pub(crate) tag_name: String,
+    pub(crate) source: String,
+    pub(crate) html_content: String,
+    pub(crate) css_content: Option<String>,
+    pub(crate) css_strategy: Option<webui_parser::CssStrategy>,
+    pub(crate) is_client_owned: bool,
+    pub(crate) script_path: Option<PathBuf>,
+}
+
 /// Internal intermediate build output before stats are computed.
 struct RawBuildOutput {
     protocol: WebUIProtocol,
@@ -637,6 +660,10 @@ struct RawBuildOutput {
     token_count: usize,
     module_entry_srcs: Vec<String>,
     all_module_entry_srcs: Vec<String>,
+    inlined_leaf_tags: HashSet<String>,
+    inlined_fragment_tags: HashSet<String>,
+    ownership_scan_complete: bool,
+    retained_sources: Option<PreparedSources>,
     /// Validated projection snapshot and physical artifact inventory loaded
     /// before template parsing so compile-time inlining and finalization
     /// always share one ownership snapshot while still re-checking artifact
@@ -644,41 +671,128 @@ struct RawBuildOutput {
     preloaded_projection: Option<projection::PreloadedProjection>,
 }
 
+struct InliningSetup {
+    preloaded: Option<projection::PreloadedProjection>,
+    scanned_local_owned: Vec<String>,
+    local_scan_ok: bool,
+    ownership_scan_complete: bool,
+}
+
+pub(crate) fn unverified_inline_fragment_ownership_error(tags: &HashSet<String>) -> WebUIError {
+    let mut sorted: Vec<&str> = tags.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    WebUIError::InvalidBuildOptions(format!(
+        "cannot verify scriptless ownership for `<template w-inline>` fragment(s) ({}) because local `.define(...)` scanning was incomplete (non-path package `--components` source, dynamic/computed `.define(...)`, symlink, or file limit); supply a projection manifest from your bundler or replace dynamic `.define(...)` registrations with static string literals",
+        sorted.join(", ")
+    ))
+}
+
 fn configure_inlining_and_preload_projection(
     parser: &mut HtmlParser,
     options: &BuildOptions,
     allow_late_manifests: bool,
-) -> Result<Option<projection::PreloadedProjection>, WebUIError> {
-    if options.plugin != Some(Plugin::WebUI)
-        || options.keep_client_templates
-        || allow_late_manifests
+    extra_client_owned: &[String],
+    retained_scan: Option<(&[String], bool)>,
+) -> Result<InliningSetup, WebUIError> {
+    // Pending barriers only block preparation-time inlining; during `finish()`
+    // replanning (`retained_scan.is_some()`), all manifests have already been
+    // resolved into `extra_client_owned`.
+    let has_pending_barrier = retained_scan.is_none()
+        && options
+            .projection_manifests
+            .iter()
+            .any(|source| matches!(source, ProjectionManifestSource::Pending(_)));
+    // Split `prepare_build()` defers loading `projection_manifests` until
+    // `finish()` because the bundler may not have written or updated those
+    // manifest paths yet. One-shot `build()` (`!allow_late_manifests`) still
+    // preloads them up front to share one validated snapshot.
+    let preloaded = if retained_scan.is_none()
+        && !allow_late_manifests
+        && options.plugin == Some(Plugin::WebUI)
+        && !has_pending_barrier
+        && !options.projection_manifests.is_empty()
     {
-        parser.set_inline_scriptless_light_dom(false);
-        return Ok(None);
-    }
-    parser.set_inline_scriptless_light_dom(true);
-    let preloaded = if !options.projection_manifests.is_empty() {
         projection::load_and_merge_preloaded(&options.projection_manifests)?
     } else {
         None
     };
+
     let mut external_client_owned: Vec<String> = preloaded
         .as_ref()
         .map(|loaded| loaded.snapshot.components.keys().cloned().collect())
         .unwrap_or_default();
     external_client_owned.extend(options.component_modules.keys().cloned());
+    external_client_owned.extend(extra_client_owned.iter().cloned());
+
+    // Scan local JS/TS modules for non-sibling `.define('tag')` registrations
+    // whenever no complete up-front projection manifest is pinned, so both
+    // split `prepare_build()` leaf inlining and one-shot `<template w-inline>`
+    // script-ownership checks see shared-module classes. When replanning from
+    // retained sources after a late-manifest collision, union the originally
+    // scanned local tags with `extra_client_owned` rather than dropping them.
+    let (scanned_local_owned, local_scan_ok) = if let Some((saved_tags, saved_ok)) = retained_scan {
+        external_client_owned.extend(saved_tags.iter().cloned());
+        (saved_tags.to_vec(), saved_ok)
+    } else if options.plugin == Some(Plugin::WebUI) && preloaded.is_none() {
+        match defined_tags::scan_local_defined_tags(&options.app_dir, &options.components) {
+            Some(local_defined) => {
+                external_client_owned.extend(local_defined.iter().cloned());
+                (local_defined, true)
+            }
+            None => (Vec::new(), false),
+        }
+    } else {
+        (Vec::new(), true)
+    };
+
+    let ownership_scan_complete = preloaded.is_some() || local_scan_ok;
+    let can_inline_leaves = options.plugin == Some(Plugin::WebUI)
+        && !options.keep_client_templates
+        && !has_pending_barrier
+        && ownership_scan_complete;
+
     if !external_client_owned.is_empty() {
         external_client_owned.sort_unstable();
         external_client_owned.dedup();
         parser.set_external_client_owned_tags(external_client_owned);
     }
-    Ok(preloaded)
+    parser.set_allow_late_manifests(allow_late_manifests);
+    parser.set_inline_scriptless_light_dom(can_inline_leaves);
+    Ok(InliningSetup {
+        preloaded,
+        scanned_local_owned,
+        local_scan_ok,
+        ownership_scan_complete,
+    })
 }
 
 /// Internal build logic shared by `build()` and `prepare_build()`.
 fn build_protocol_inner(
     options: &BuildOptions,
     allow_late_manifests: bool,
+) -> Result<RawBuildOutput, WebUIError> {
+    build_protocol_inner_with_sources(options, allow_late_manifests, &[], None)
+}
+
+pub(crate) fn build_protocol_from_retained_sources(
+    options: &BuildOptions,
+    allow_late_manifests: bool,
+    extra_client_owned: &[String],
+    retained: PreparedSources,
+) -> Result<RawBuildOutput, WebUIError> {
+    build_protocol_inner_with_sources(
+        options,
+        allow_late_manifests,
+        extra_client_owned,
+        Some(retained),
+    )
+}
+
+fn build_protocol_inner_with_sources(
+    options: &BuildOptions,
+    allow_late_manifests: bool,
+    extra_client_owned: &[String],
+    retained_input: Option<PreparedSources>,
 ) -> Result<RawBuildOutput, WebUIError> {
     let projection_enabled = !options.projection_manifests.is_empty();
     if projection_enabled && options.plugin != Some(Plugin::WebUI) {
@@ -718,8 +832,24 @@ fn build_protocol_inner(
     if !options.component_asset_roots.is_empty() {
         parser.set_component_asset_roots(&options.component_asset_roots);
     }
-    let preloaded_projection =
-        configure_inlining_and_preload_projection(&mut parser, options, allow_late_manifests)?;
+    let retained_scan = retained_input.as_ref().map(|snapshot| {
+        (
+            snapshot.scanned_local_owned.as_slice(),
+            snapshot.local_scan_ok,
+        )
+    });
+    let InliningSetup {
+        preloaded: preloaded_projection,
+        scanned_local_owned,
+        local_scan_ok,
+        ownership_scan_complete,
+    } = configure_inlining_and_preload_projection(
+        &mut parser,
+        options,
+        allow_late_manifests,
+        extra_client_owned,
+        retained_scan,
+    )?;
     let discovery_plugin: Box<dyn DiscoveryPlugin> = match options.plugin {
         Some(Plugin::Fast | Plugin::FastV2 | Plugin::FastV3) => {
             Box::new(FastDiscoveryPlugin::new())
@@ -727,66 +857,128 @@ fn build_protocol_inner(
         Some(Plugin::WebUI) | None => Box::new(WebUIDiscoveryPlugin::new()),
     };
 
-    let app_components = discovery_plugin
-        .discover_local(&options.app_dir)
-        .map_err(|error| {
-            WebUIError::ComponentDiscovery(format!(
-                "Failed to discover components from {}: {error}",
-                options.app_dir.display()
-            ))
-        })?;
-    for component in &app_components {
-        parser
-            .component_registry_mut()
-            .register_component(webui_parser::ComponentRegistration {
-                tag_name: &component.tag_name,
-                html_content: &component.html_content,
-                css_content: component.css_content.as_deref(),
-                css_strategy: component.css_strategy.map(from_discovery_css_strategy),
-                is_client_owned: component.is_client_owned,
-                script_path: component.script_path.as_deref(),
-            })
-            .map_err(|source| WebUIError::ComponentRegistration {
-                context: format!(
-                    "Failed to register component '{}' from {}",
-                    component.tag_name, component.source
-                ),
-                source,
-            })?;
-    }
-
-    // Discover and register external component sources
-    for source in &options.components {
-        let result = webui_discovery::discover_source_with_plugin(
-            source,
-            &options.app_dir,
-            discovery_plugin.as_ref(),
-        )
-        .map_err(|e| {
-            WebUIError::ComponentDiscovery(format!(
-                "Failed to discover components from {source}: {e}"
-            ))
-        })?;
-        for comp in &result.components {
+    let (html_content, retained_sources) = if let Some(snapshot) = retained_input {
+        for component in &snapshot.components {
             parser
                 .component_registry_mut()
                 .register_component(webui_parser::ComponentRegistration {
-                    tag_name: &comp.tag_name,
-                    html_content: &comp.html_content,
-                    css_content: comp.css_content.as_deref(),
-                    css_strategy: comp.css_strategy.map(from_discovery_css_strategy),
-                    is_client_owned: comp.is_client_owned,
-                    script_path: comp.script_path.as_deref(),
+                    tag_name: &component.tag_name,
+                    html_content: &component.html_content,
+                    css_content: component.css_content.as_deref(),
+                    css_strategy: component.css_strategy,
+                    is_client_owned: component.is_client_owned,
+                    script_path: component.script_path.as_deref(),
                 })
                 .map_err(|source| WebUIError::ComponentRegistration {
                     context: format!(
                         "Failed to register component '{}' from {}",
-                        comp.tag_name, comp.source
+                        component.tag_name, component.source
                     ),
                     source,
                 })?;
         }
-    }
+        (snapshot.entry_html.clone(), Some(snapshot))
+    } else {
+        let mut captured_components: Vec<PreparedComponentSource> = Vec::new();
+        let app_components =
+            discovery_plugin
+                .discover_local(&options.app_dir)
+                .map_err(|error| {
+                    WebUIError::ComponentDiscovery(format!(
+                        "Failed to discover components from {}: {error}",
+                        options.app_dir.display()
+                    ))
+                })?;
+        for component in &app_components {
+            let css_strategy = component.css_strategy.map(from_discovery_css_strategy);
+            parser
+                .component_registry_mut()
+                .register_component(webui_parser::ComponentRegistration {
+                    tag_name: &component.tag_name,
+                    html_content: &component.html_content,
+                    css_content: component.css_content.as_deref(),
+                    css_strategy,
+                    is_client_owned: component.is_client_owned,
+                    script_path: component.script_path.as_deref(),
+                })
+                .map_err(|source| WebUIError::ComponentRegistration {
+                    context: format!(
+                        "Failed to register component '{}' from {}",
+                        component.tag_name, component.source
+                    ),
+                    source,
+                })?;
+            if allow_late_manifests {
+                captured_components.push(PreparedComponentSource {
+                    tag_name: component.tag_name.clone(),
+                    source: component.source.clone(),
+                    html_content: component.html_content.clone(),
+                    css_content: component.css_content.clone(),
+                    css_strategy,
+                    is_client_owned: component.is_client_owned,
+                    script_path: component.script_path.clone(),
+                });
+            }
+        }
+
+        // Discover and register external component sources
+        for source in &options.components {
+            let result = webui_discovery::discover_source_with_plugin(
+                source,
+                &options.app_dir,
+                discovery_plugin.as_ref(),
+            )
+            .map_err(|e| {
+                WebUIError::ComponentDiscovery(format!(
+                    "Failed to discover components from {source}: {e}"
+                ))
+            })?;
+            for comp in &result.components {
+                let css_strategy = comp.css_strategy.map(from_discovery_css_strategy);
+                parser
+                    .component_registry_mut()
+                    .register_component(webui_parser::ComponentRegistration {
+                        tag_name: &comp.tag_name,
+                        html_content: &comp.html_content,
+                        css_content: comp.css_content.as_deref(),
+                        css_strategy,
+                        is_client_owned: comp.is_client_owned,
+                        script_path: comp.script_path.as_deref(),
+                    })
+                    .map_err(|source| WebUIError::ComponentRegistration {
+                        context: format!(
+                            "Failed to register component '{}' from {}",
+                            comp.tag_name, comp.source
+                        ),
+                        source,
+                    })?;
+                if allow_late_manifests {
+                    captured_components.push(PreparedComponentSource {
+                        tag_name: comp.tag_name.clone(),
+                        source: comp.source.clone(),
+                        html_content: comp.html_content.clone(),
+                        css_content: comp.css_content.clone(),
+                        css_strategy,
+                        is_client_owned: comp.is_client_owned,
+                        script_path: comp.script_path.clone(),
+                    });
+                }
+            }
+        }
+
+        let entry_path = options.app_dir.join(&options.entry);
+        let entry_html = fs::read_to_string(&entry_path).map_err(|source| WebUIError::Io {
+            context: format!("Failed to read {}", entry_path.display()),
+            source,
+        })?;
+        let retained = allow_late_manifests.then(|| PreparedSources {
+            entry_html: entry_html.clone(),
+            components: captured_components,
+            scanned_local_owned,
+            local_scan_ok,
+        });
+        (entry_html, retained)
+    };
 
     let component_count = parser.component_registry().len();
 
@@ -800,12 +992,6 @@ fn build_protocol_inner(
             .map_err(|e| WebUIError::InvalidBuildOptions(e.to_string()))?;
     }
 
-    // Parse entry HTML
-    let entry_path = options.app_dir.join(&options.entry);
-    let html_content = fs::read_to_string(&entry_path).map_err(|source| WebUIError::Io {
-        context: format!("Failed to read {}", entry_path.display()),
-        source,
-    })?;
     parser
         .parse(&options.entry, &html_content)
         .map_err(|source| WebUIError::Parse {
@@ -904,6 +1090,15 @@ fn build_protocol_inner(
     } else {
         lazy_scripts::ComponentScripts::new()
     };
+    let inlined_leaf_tags: HashSet<String> =
+        parser.committed_inlined_leaves().into_iter().collect();
+    let inlined_fragment_tags: HashSet<String> =
+        parser.inline_fragment_tags().into_iter().collect();
+    if !allow_late_manifests && !ownership_scan_complete && !inlined_fragment_tags.is_empty() {
+        return Err(unverified_inline_fragment_ownership_error(
+            &inlined_fragment_tags,
+        ));
+    }
     // Build protocol (consumes parser)
     let mut fragment_records = parser.into_fragment_records();
     for fragment_id in synthetic_asset_fragments {
@@ -1114,6 +1309,10 @@ fn build_protocol_inner(
         token_count,
         module_entry_srcs,
         all_module_entry_srcs,
+        inlined_leaf_tags,
+        inlined_fragment_tags,
+        ownership_scan_complete,
+        retained_sources,
         preloaded_projection,
     })
 }

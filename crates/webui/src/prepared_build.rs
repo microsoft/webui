@@ -33,9 +33,10 @@ pub struct PreparedBuild {
 /// Write the generated module and component assets, bundle the client, then
 /// call [`PreparedBuild::finish`], optionally with managed-bundle proof.
 ///
-/// Because managed-bundle class ownership can arrive later in `finish()`,
-/// compile-time Light-DOM leaf inlining is deferred on split builds so a leaf
-/// class declared in a shared module never loses its standalone template.
+/// Local `.define('tag')` registrations are pre-scanned before template
+/// compilation so pure Light-DOM scriptless leaves inline in a single pass,
+/// while late projection manifests claiming an inlined tag deterministically
+/// dematerialize that tag during `finish()`.
 pub fn prepare_build(options: BuildOptions) -> Result<PreparedBuild, WebUIError> {
     prepare_build_inner(options, true)
 }
@@ -51,17 +52,16 @@ pub(crate) fn prepare_build_for_build(options: BuildOptions) -> Result<PreparedB
     prepare_build_inner(options, has_pending)
 }
 
-fn prepare_build_inner(
-    options: BuildOptions,
-    allow_late_manifests: bool,
-) -> Result<PreparedBuild, WebUIError> {
-    let started = Instant::now();
-    if let Some(base) = options.asset_base.as_deref() {
-        validate_asset_base(base).map_err(invalid_asset_base_option)?;
-    }
-    lazy_scripts::validate_mappings(&options.component_modules)?;
-    let mut raw = build_protocol_inner(&options, allow_late_manifests)?;
-    // Pack payloads and generated imports do not depend on state projection.
+struct PreparedArtifacts {
+    lazy_pack_files: Vec<LazyPackFile>,
+    lazy_scripts_module: Option<GeneratedModule>,
+    chunk_groups: Vec<ChunkGroup>,
+}
+
+fn derive_prepared_artifacts(
+    options: &BuildOptions,
+    raw: &mut RawBuildOutput,
+) -> Result<PreparedArtifacts, WebUIError> {
     let mut lazy_pack_files = webui_handler::lazy_packs::emit(&mut raw.protocol)?;
     let startup = if lazy_pack_files.is_empty() {
         HashSet::new()
@@ -100,6 +100,29 @@ fn prepare_build_inner(
         component_scripts: &raw.component_scripts,
         component_modules: &options.component_modules,
     });
+    Ok(PreparedArtifacts {
+        lazy_pack_files,
+        lazy_scripts_module,
+        chunk_groups,
+    })
+}
+
+fn prepare_build_inner(
+    options: BuildOptions,
+    allow_late_manifests: bool,
+) -> Result<PreparedBuild, WebUIError> {
+    let started = Instant::now();
+    if let Some(base) = options.asset_base.as_deref() {
+        validate_asset_base(base).map_err(invalid_asset_base_option)?;
+    }
+    lazy_scripts::validate_mappings(&options.component_modules)?;
+    let mut raw = build_protocol_inner(&options, allow_late_manifests)?;
+    // Pack payloads and generated imports do not depend on state projection.
+    let PreparedArtifacts {
+        lazy_pack_files,
+        lazy_scripts_module,
+        chunk_groups,
+    } = derive_prepared_artifacts(&options, &mut raw)?;
     let runtime_features = raw.runtime_features;
     Ok(PreparedBuild {
         options,
@@ -215,6 +238,7 @@ impl PreparedBuild {
         self.options
             .projection_manifests
             .extend(projection_manifests);
+        self.dematerialize_late_manifest_leaves_if_needed()?;
         let attr_properties =
             apply_projection(&mut self.raw, &self.options, &self.lazy_pack_files)?;
         finalize_hydration_reads(&mut self.raw);
@@ -270,6 +294,155 @@ impl PreparedBuild {
             stats,
         })
     }
+
+    fn dematerialize_late_manifest_leaves_if_needed(&mut self) -> Result<(), WebUIError> {
+        if self.options.plugin != Some(Plugin::WebUI) || self.raw.preloaded_projection.is_some() {
+            return Ok(());
+        }
+        if self.options.projection_manifests.is_empty() {
+            if !self.raw.ownership_scan_complete && !self.raw.inlined_fragment_tags.is_empty() {
+                return Err(crate::unverified_inline_fragment_ownership_error(
+                    &self.raw.inlined_fragment_tags,
+                ));
+            }
+            return Ok(());
+        }
+        // Resolve all manifest sources (including `Pending` barriers) so both
+        // explicit `<template w-inline>` fragments and auto-inlined leaves are
+        // checked against final bundle class ownership.
+        let preloaded = projection::load_and_merge_preloaded(&self.options.projection_manifests)?;
+        let Some(loaded) = preloaded else {
+            if !self.raw.ownership_scan_complete && !self.raw.inlined_fragment_tags.is_empty() {
+                return Err(crate::unverified_inline_fragment_ownership_error(
+                    &self.raw.inlined_fragment_tags,
+                ));
+            }
+            return Ok(());
+        };
+        if let Some(frag_tag) = loaded
+            .snapshot
+            .components
+            .keys()
+            .find(|tag| self.raw.inlined_fragment_tags.contains(*tag))
+        {
+            return Err(WebUIError::Parse {
+                context: format!("Failed to finalize {}", self.options.entry),
+                source: webui_parser::Diagnostic::error(format!(
+                    "`<template w-inline>` fragment <{frag_tag}> cannot have a client script"
+                ))
+                .code(webui_parser::codes::INLINE_FRAGMENT_WITH_SCRIPT)
+                .component(frag_tag)
+                .help(format!(
+                    "remove the client class registration for <{frag_tag}> to keep it a zero-runtime hostless fragment, or drop `w-inline` to use a custom element host"
+                ))
+                .into(),
+            });
+        }
+        let mut colliding_leaves: Vec<String> = loaded
+            .snapshot
+            .components
+            .keys()
+            .filter(|tag| self.raw.inlined_leaf_tags.contains(*tag))
+            .cloned()
+            .collect();
+        if !colliding_leaves.is_empty() {
+            colliding_leaves.sort_unstable();
+            let prev_runtime_features = self.runtime_features;
+            let prev_capabilities = self.raw.required_capabilities.clone();
+            let late_owned: Vec<String> = loaded.snapshot.components.keys().cloned().collect();
+            let retained = self.raw.retained_sources.take().ok_or_else(|| {
+                WebUIError::InvalidBuildOptions(
+                    "missing retained preparation sources for late-manifest leaf dematerialization"
+                        .to_string(),
+                )
+            })?;
+            // Keep `allow_late_manifests = true` so component-asset descendants
+            // stay materialized and generated `.webui.js` inputs remain stable.
+            self.raw = crate::build_protocol_from_retained_sources(
+                &self.options,
+                true,
+                &late_owned,
+                retained,
+            )?;
+            let widened = self.raw.runtime_features & !prev_runtime_features;
+            if widened != 0 {
+                return Err(WebUIError::InvalidBuildOptions(format!(
+                    "late projection manifest dematerialized inlined Light DOM component(s) ({}) that require additional runtime feature bits (0x{widened:x}) absent from `prepared.runtime_defines()` (0x{prev_runtime_features:x}); declare those components in `component_modules`, pass the projection manifest before bundling, or set `keep_client_templates: true`",
+                    colliding_leaves.join(", ")
+                )));
+            }
+            if capabilities_widened(&prev_capabilities, &self.raw.required_capabilities) {
+                return Err(WebUIError::InvalidBuildOptions(format!(
+                    "late projection manifest dematerialized inlined Light DOM component(s) ({}) that require additional runtime capabilities ({:?}) absent from `prepared.required_capabilities()` ({prev_capabilities:?}); declare those components in `component_modules`, pass the projection manifest before bundling, or set `keep_client_templates: true`",
+                    colliding_leaves.join(", "),
+                    self.raw.required_capabilities,
+                )));
+            }
+            self.raw.preloaded_projection = Some(loaded);
+            let PreparedArtifacts {
+                lazy_pack_files,
+                lazy_scripts_module,
+                chunk_groups,
+            } = derive_prepared_artifacts(&self.options, &mut self.raw)?;
+            let packs_changed = !self.lazy_pack_files.is_empty()
+                && lazy_pack_files
+                    .iter()
+                    .map(|p| (&p.file_name, &p.content))
+                    .ne(self
+                        .lazy_pack_files
+                        .iter()
+                        .map(|p| (&p.file_name, &p.content)));
+            if packs_changed {
+                return Err(WebUIError::InvalidBuildOptions(format!(
+                    "late projection manifest dematerialized inlined Light DOM component(s) ({}) inside a lazy region, changing already-prepared lazy pack files; declare those components in `component_modules`, pass the projection manifest before bundling, or set `keep_client_templates: true`",
+                    colliding_leaves.join(", ")
+                )));
+            }
+            self.lazy_pack_files = lazy_pack_files;
+            self.lazy_scripts_module = lazy_scripts_module;
+            self.chunk_groups = chunk_groups;
+            self.runtime_features = self.raw.runtime_features;
+        } else {
+            let mut fresh = loaded;
+            fresh.mark_freshly_validated();
+            self.raw.preloaded_projection = Some(fresh);
+        }
+        Ok(())
+    }
+}
+
+fn capabilities_widened(prev: &RequiredCapabilities, next: &RequiredCapabilities) -> bool {
+    let RequiredCapabilities {
+        styles: next_styles,
+        style_strategies: next_style_strategies,
+        static_hosts: next_static_hosts,
+        streaming: next_streaming,
+        streaming_spans: next_streaming_spans,
+        streaming_styles: next_streaming_styles,
+        streaming_static_hosts: next_streaming_static_hosts,
+    } = next;
+    let prev_styles: &[crate::RequiredStyleCapability] = if !prev.style_strategies.is_empty() {
+        &prev.style_strategies
+    } else {
+        prev.styles.as_slice()
+    };
+    let next_required_styles: &[crate::RequiredStyleCapability] =
+        if !next_style_strategies.is_empty() {
+            next_style_strategies
+        } else {
+            next_styles.as_slice()
+        };
+    let styles_widened = next_required_styles.iter().any(|needed| {
+        !prev_styles.contains(needed)
+            && !(*needed == crate::RequiredStyleCapability::LightLink
+                && prev_styles.contains(&crate::RequiredStyleCapability::Link))
+    });
+    styles_widened
+        || (*next_static_hosts && !prev.static_hosts)
+        || (*next_streaming && !prev.streaming)
+        || (*next_streaming_spans && !prev.streaming_spans)
+        || (*next_streaming_styles && !prev.streaming_styles)
+        || (*next_streaming_static_hosts && !prev.streaming_static_hosts)
 }
 
 fn apply_projection(
@@ -307,9 +480,6 @@ fn apply_projection(
     projection::validate_coverage(&merged.components, &scripted_tags)?;
     let mut attr_properties = BTreeMap::new();
     for artifact in &raw.component_templates {
-        if !artifact.is_scripted {
-            continue;
-        }
         let Some(entry) = merged.components.get(&artifact.tag_name) else {
             continue;
         };
@@ -536,5 +706,29 @@ mod tests {
             .unwrap_err()
             .chain_message();
         assert!(err.contains(projection::codes::STALE_INPUT), "{err}");
+    }
+
+    #[test]
+    fn capabilities_widened_detects_new_static_hosts_and_style_upgrades() {
+        let base = RequiredCapabilities::default();
+        assert!(!capabilities_widened(&base, &base));
+
+        let with_static = RequiredCapabilities {
+            static_hosts: true,
+            ..base.clone()
+        };
+        assert!(capabilities_widened(&base, &with_static));
+        assert!(!capabilities_widened(&with_static, &base));
+
+        let link = RequiredCapabilities {
+            styles: Some(crate::RequiredStyleCapability::Link),
+            ..base.clone()
+        };
+        let light_link = RequiredCapabilities {
+            styles: Some(crate::RequiredStyleCapability::LightLink),
+            ..base
+        };
+        assert!(!capabilities_widened(&link, &light_link));
+        assert!(capabilities_widened(&light_link, &link));
     }
 }

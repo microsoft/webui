@@ -4,9 +4,10 @@
 import { fail } from '../fail.js';
 import {
   installStyleCatalogBridge,
+  isPendingInline,
   type StyleCatalogBridge,
 } from './style-catalog-contract.js';
-export { fail };
+export { fail, isPendingInline };
 
 /** One addressable component stylesheet definition. */
 
@@ -70,12 +71,6 @@ export function setInlineStyleHarvester(harvester?: InlineStyleHarvester): void 
     deferred = undefined;
     harvester(doc, existingCatalogFor(doc)!);
   }
-}
-
-export function isPendingInline(
-  r: { kind: string; css?: string | null } | undefined,
-): r is { kind: 'style'; css: null; p?: string } {
-  return r?.kind === 'style' && r.css === null;
 }
 
 /** Populate a deferred inline style resource once harvested from an SSR `<style>` element. */
@@ -173,8 +168,7 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
   }
 
   const resources: Record<string, ComponentStyleResource> = Object.create(null);
-  for (const id in rawResources) {
-    if (!Object.hasOwn(rawResources, id)) continue;
+  for (const id of Object.keys(rawResources)) {
     const resource = rawResources[id];
     let prepared: ComponentStyleResource | undefined;
     if (id && isObject(resource)) {
@@ -206,8 +200,7 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
   }
 
   const closures: Record<string, string[]> = Object.create(null);
-  for (const root in rawClosures) {
-    if (!Object.hasOwn(rawClosures, root)) continue;
+  for (const root of Object.keys(rawClosures)) {
     const closure = rawClosures[root];
     if (!root || !Array.isArray(closure) || !closure.every(isNonEmptyString)) {
       failStyle('Invalid', 'closure', root);

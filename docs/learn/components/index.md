@@ -68,13 +68,20 @@ host:
 ```
 
 A sole bare top-level `<template>` is an explicit Light-mode wrapper and is
-unwrapped even when the build fallback is Shadow. Templates with attributes or
-policy directives do not select a mode; use the `shadowrootmode` attribute for
-an explicit Shadow root.
+unwrapped even when the build fallback is Shadow. A sole top-level `<template>`
+carrying only root directives such as `@event="{handler($event)}"` (with
+optional `.capture` / `.passive` modifiers) or `w-render` / `w-hydrate` follows
+the build's DOM fallback: in an effective Light DOM component, the wrapper is
+unwrapped and its root `@event` listeners attach once to the custom-element host
+instead of emitting an inert `<template>` element; in a Shadow build, add
+`shadowrootmode="open"` to declare an explicit Shadow root with host events.
+For zero-wrapper compile-time Light DOM fragments with static `<slot>`
+projection, use `<template w-inline>` (or `<template w-inline="host">` to keep
+the host tag).
 
 In a Light build, use a sole top-level
-`<template shadowrootmode="open">` when a component must remain Shadow for a
-native `<slot>`, native encapsulation, or root events on the host element:
+`<template shadowrootmode="open">` when a component must remain Shadow for
+runtime/dynamic native `<slot>` projection or native Shadow encapsulation:
 
 ```html
 <!-- task-list.html -->
@@ -89,8 +96,10 @@ native `<slot>`, native encapsulation, or root events on the host element:
 ```
 
 The wrapper must contain the complete component. Closed roots, invalid values
-or placement, and additional top-level content fail the build. Native `<slot>`
-is supported in effective Shadow components and rejected in Light components.
+or placement, and additional top-level content fail the build. Native runtime
+`<slot>` requires Shadow DOM; in Light DOM, static `<slot>` and
+`<slot name="...">` are supported inside `<template w-inline>` and
+`<template w-inline="host">` fragments and expanded at build time.
 
 You can also declare standard static Shadow DOM options on the same top-level
 `<template shadowrootmode="open">` tag — `shadowrootdelegatesfocus`,

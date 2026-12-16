@@ -630,7 +630,7 @@ fn strip_condition_braces(value: &str) -> &str {
 /// SSR drops these formatting runs, while inline spaces and tabs remain
 /// content. Compiled block and component edges use the same rule, so
 /// client-created blocks keep exactly the edge text that SSR renders.
-fn is_formatting_whitespace(content: &str) -> bool {
+pub(crate) fn is_formatting_whitespace(content: &str) -> bool {
     let mut line_break = false;
     for ch in content.chars() {
         if !ch.is_whitespace() {
@@ -802,6 +802,10 @@ enum ParseOp<'a> {
         range: Range<usize>,
         depth: usize,
     },
+    /// Flush zero-width inlined fragment stylesheet sites anchored at the exact
+    /// closing boundary of a parsed range (e.g. `<div><empty-css-frag></empty-css-frag></div>`
+    /// or EOF) while still inside the owning `<if>`/`<for>` scope.
+    FlushStyleSites(usize),
     EmitClose(&'a str),
     EndComponent(&'a str),
     EndHead(&'a str),
@@ -1045,6 +1049,10 @@ pub struct HtmlParser {
     /// Whether compile-time inlining of eligible pure Light-DOM scriptless leaf
     /// components is enabled for this parser instance.
     inline_scriptless_light_dom: bool,
+    /// Whether client projection manifests may arrive after `prepare_build()`.
+    allow_late_manifests: bool,
+    /// Active build-time plan for `<template w-inline>` hostless fragments.
+    fragment_plan: Option<inline_light_dom::fragment::FragmentPlan>,
     /// Active build-time plan for inlining eligible pure Light-DOM scriptless
     /// leaf components.
     inline_plan: Option<inline_light_dom::InlinePlan>,
@@ -1128,14 +1136,24 @@ impl BuiltComponentTemplate {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InlineFragmentMode {
+    /// `<template w-inline>`: hostless fragment (0 wrapper elements).
+    Hostless,
+    /// `<template w-inline="host">`: wrapper-preserving compile-time Light DOM component.
+    Host,
+}
+
 #[derive(Debug, Clone, Copy)]
-struct ComponentDomAnalysis {
-    uses_shadow_dom: bool,
+pub(crate) struct ComponentDomAnalysis {
+    pub(crate) uses_shadow_dom: bool,
     /// Byte range of the authored declarative Shadow DOM root, when present.
-    authored_shadow_root: Option<(usize, usize)>,
+    pub(crate) authored_shadow_root: Option<(usize, usize)>,
     /// Content range of a sole bare `<template>` that explicitly selects Light
     /// DOM.
-    authored_light_root: Option<(usize, usize)>,
+    pub(crate) authored_light_root: Option<(usize, usize)>,
+    /// Content range and mode of a sole `<template w-inline>` compile-time component.
+    pub(crate) inline_fragment_root: Option<((usize, usize), InlineFragmentMode)>,
 }
 
 struct ShadowRootModeOccurrence<'a> {
@@ -1357,16 +1375,28 @@ fn analyze_component_dom_with_diagnostic_source(
         authored_shadow_root,
     )?;
 
-    let authored_light_root =
-        if authored_shadow_root.is_none() && top_level_element_count == 1 && !has_top_level_content
-        {
-            bare_template_root
-        } else {
-            None
-        };
+    let inline_fragment_root = validate_inline_and_root_template(
+        tag_name,
+        source,
+        diagnostic_source,
+        top_level_element_count == 1 && !has_top_level_content,
+        authored_shadow_root.is_some(),
+    )?;
+
+    let authored_light_root = if authored_shadow_root.is_none()
+        && inline_fragment_root.is_none()
+        && top_level_element_count == 1
+        && !has_top_level_content
+    {
+        bare_template_root
+    } else {
+        None
+    };
     let uses_shadow_dom = authored_shadow_root.is_some()
-        || (authored_light_root.is_none() && fallback == DomStrategy::Shadow);
-    if !uses_shadow_dom {
+        || (inline_fragment_root.is_none()
+            && authored_light_root.is_none()
+            && fallback == DomStrategy::Shadow);
+    if !uses_shadow_dom && inline_fragment_root.is_none() {
         if let Some(offset) = slot_offset {
             return Err(light_dom_slot_error(
                 tag_name,
@@ -1379,6 +1409,7 @@ fn analyze_component_dom_with_diagnostic_source(
         uses_shadow_dom,
         authored_shadow_root,
         authored_light_root,
+        inline_fragment_root,
     })
 }
 
@@ -1638,16 +1669,221 @@ fn invalid_shadow_root_option_error(
 #[inline(never)]
 fn light_dom_slot_error(tag_name: &str, site: DiagnosticSite<'_>) -> ParserError {
     let (source, offset) = site.resolve(DiagnosticTarget::Element("slot"));
-    Diagnostic::error("native `<slot>` projection requires Shadow DOM")
+    Diagnostic::error("native `<slot>` projection requires Shadow DOM or compile-time Light DOM expansion")
         .code(codes::LIGHT_DOM_SLOT)
         .component(tag_name)
         .element("slot")
         .at_offset(source, offset)
         .snippet(source_line_snippet(source, offset))
         .help(
-            "wrap the complete component template in `<template shadowrootmode=\"open\">` to use `<slot>`",
+            "wrap the complete component template in `<template shadowrootmode=\"open\">` for Shadow DOM `<slot>`, or `<template w-inline>` for a compile-time hostless Light DOM fragment",
         )
         .into()
+}
+
+fn validate_inline_and_root_template(
+    tag_name: &str,
+    source: &str,
+    diagnostic_source: Option<&str>,
+    sole_top_level_element: bool,
+    has_shadow_root: bool,
+) -> Result<Option<((usize, usize), InlineFragmentMode)>> {
+    if inline_light_dom::slots::contains_ascii_case_insensitive(source, b"w-inline") {
+        if let Some(res) =
+            check_inline_fragment_root(tag_name, source, diagnostic_source, sole_top_level_element)
+        {
+            return res.map(Some);
+        }
+    }
+    if sole_top_level_element && !has_shadow_root {
+        validate_light_root_template_attrs(tag_name, source, diagnostic_source)?;
+    }
+    Ok(None)
+}
+
+fn check_inline_fragment_root(
+    tag_name: &str,
+    source: &str,
+    diagnostic_source: Option<&str>,
+    sole_top_level_element: bool,
+) -> Option<Result<((usize, usize), InlineFragmentMode)>> {
+    let mut ranges = vec![(0..source.len(), true)];
+    let mut root_span: Option<((usize, usize), InlineFragmentMode)> = None;
+    while let Some((range, top_level)) = ranges.pop() {
+        for event in Walker::new_range(source, range.start, range.end) {
+            let Event::Element(el) = event else {
+                continue;
+            };
+            for attr in el.attrs() {
+                let base = attr.name.trim_prefix([':', '?']);
+                if base.eq_ignore_ascii_case("w-inline") {
+                    let offset = el.start + attr.raw_range.start;
+                    let site = DiagnosticSite::new(source, diagnostic_source, offset);
+                    if !top_level
+                        || !sole_top_level_element
+                        || !el.name().eq_ignore_ascii_case("template")
+                        || el.self_closing()
+                        || el.close_end() <= el.content_end()
+                    {
+                        return Some(Err(invalid_inline_fragment_error(
+                            tag_name,
+                            site,
+                            "`w-inline` must sit on the sole top-level `<template w-inline>` wrapper",
+                            "wrap the entire fragment component in `<template w-inline>...</template>`",
+                        )));
+                    }
+                    let mode = if attr.name != base {
+                        return Some(Err(invalid_inline_fragment_error(
+                            tag_name,
+                            site,
+                            "`w-inline` must be a static compile-time attribute",
+                            "use `<template w-inline>` (hostless) or `<template w-inline=\"host\">` (wrapper-preserving)",
+                        )));
+                    } else {
+                        match attr.value {
+                            None | Some("" | "fragment") => InlineFragmentMode::Hostless,
+                            Some("host") => InlineFragmentMode::Host,
+                            Some(_) => {
+                                return Some(Err(invalid_inline_fragment_error(
+                                    tag_name,
+                                    site,
+                                    "invalid `w-inline` mode; expected empty, `\"fragment\"`, or `\"host\"`",
+                                    "use `<template w-inline>` for a hostless fragment or `<template w-inline=\"host\">` to preserve the outer host element",
+                                )));
+                            }
+                        }
+                    };
+                    if el.attrs().count() > 1 {
+                        return Some(Err(invalid_inline_fragment_error(
+                            tag_name,
+                            site,
+                            "`<template w-inline>` cannot combine with `shadowrootmode`, `w-render`, `w-hydrate`, or root `@event` attributes",
+                            "keep `<template w-inline>` free of other attributes; bind `@event` on an inner element or at the call site",
+                        )));
+                    }
+                    root_span = Some(((el.content_start, el.content_end), mode));
+                }
+            }
+            let name = el.name();
+            let raw_text = name.eq_ignore_ascii_case("script")
+                || name.eq_ignore_ascii_case("style")
+                || name.eq_ignore_ascii_case("textarea")
+                || name.eq_ignore_ascii_case("title");
+            if el.content_end() > el.inner().start && !raw_text {
+                ranges.push((el.inner(), false));
+            }
+        }
+    }
+    root_span.map(Ok)
+}
+
+fn validate_light_root_template_attrs(
+    tag_name: &str,
+    source: &str,
+    diagnostic_source: Option<&str>,
+) -> Result<()> {
+    let (trimmed, base_offset) = html::leading_content(source.trim_end());
+    let Some(tag) = html::parse_tag(trimmed) else {
+        return Ok(());
+    };
+    if tag.closing || !tag.name.eq_ignore_ascii_case("template") {
+        return Ok(());
+    }
+    let has_root_directive = tag
+        .attrs()
+        .any(|a| is_component_root_directive_attr(a.name));
+    if !has_root_directive {
+        return Ok(());
+    }
+    for attr in tag.attrs() {
+        if !is_component_root_directive_attr(attr.name) {
+            return Err(invalid_root_template_attribute_error(
+                tag_name,
+                DiagnosticSite::new(
+                    source,
+                    diagnostic_source,
+                    base_offset + attr.raw_range.start,
+                ),
+                attr.name,
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn is_component_root_directive_attr(name: &str) -> bool {
+    name.starts_with('@') || matches!(name, "w-render" | "w-hydrate" | "w-reserve-block-size")
+}
+
+pub(crate) fn is_root_directive_template_wrapper(html: &str) -> bool {
+    let (trimmed, _) = html::leading_content(html.trim_end());
+    let Some(tag) = html::parse_tag(trimmed) else {
+        return false;
+    };
+    if tag.closing || tag.self_closing || !tag.name.eq_ignore_ascii_case("template") {
+        return false;
+    }
+    let mut has_directive = false;
+    for attr in tag.attrs() {
+        if attr.name.eq_ignore_ascii_case("shadowrootmode")
+            || attr.name.eq_ignore_ascii_case("w-inline")
+        {
+            return false;
+        }
+        if !is_component_root_directive_attr(attr.name) {
+            return false;
+        }
+        has_directive = true;
+    }
+    if !has_directive {
+        return false;
+    }
+    let Some((_, close_end)) = html::find_matching_end(trimmed, tag.name, tag.close + 1) else {
+        return false;
+    };
+    html::leading_content(&trimmed[close_end..]).0.is_empty()
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_inline_fragment_error(
+    tag_name: &str,
+    site: DiagnosticSite<'_>,
+    title: &str,
+    help: &str,
+) -> ParserError {
+    let (source, offset) = site.resolve(DiagnosticTarget::Attribute("w-inline"));
+    Diagnostic::error(title)
+        .code(codes::INVALID_INLINE_FRAGMENT)
+        .component(tag_name)
+        .element("template")
+        .at_offset(source, offset)
+        .snippet(source_line_snippet(source, offset))
+        .help(help)
+        .into()
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_root_template_attribute_error(
+    tag_name: &str,
+    site: DiagnosticSite<'_>,
+    attr_name: &str,
+) -> ParserError {
+    let (source, offset) = site.resolve(DiagnosticTarget::Element("template"));
+    Diagnostic::error(format!(
+        "unsupported attribute `{attr_name}` on component root `<template>` wrapper"
+    ))
+    .code(codes::INVALID_ROOT_TEMPLATE_ATTRIBUTE)
+    .component(tag_name)
+    .element("template")
+    .at_offset(source, offset)
+    .snippet(source_line_snippet(source, offset))
+    .help(
+        "remove HTML attributes from the root `<template>` wrapper (only `shadowrootmode`, `w-render`, `w-hydrate`, `w-reserve-block-size`, `w-inline`, and `@event` are valid on a component root `<template>`)",
+    )
+    .into()
 }
 
 #[derive(Clone, Copy)]
@@ -2102,6 +2338,8 @@ impl HtmlParser {
             component_asset_roots: HashSet::new(),
             external_client_owned_tags: HashSet::new(),
             inline_scriptless_light_dom: false,
+            allow_late_manifests: false,
+            fragment_plan: None,
             inline_plan: None,
             current_inlined_host_offsets: Vec::new(),
             current_inlined_style_sites: Vec::new(),
@@ -2194,6 +2432,32 @@ impl HtmlParser {
         self.inline_scriptless_light_dom = enabled;
     }
 
+    /// Configure whether client projection manifests may arrive after initial
+    /// preparation (disabling asset-root descendant leaf inlining).
+    #[doc(hidden)]
+    pub fn set_allow_late_manifests(&mut self, allow: bool) {
+        self.allow_late_manifests = allow;
+    }
+
+    /// Return the sorted set of leaf component tags committed to the active
+    /// compile-time Light-DOM inlining plan.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn committed_inlined_leaves(&self) -> Vec<String> {
+        self.inline_plan
+            .as_ref()
+            .map_or_else(Vec::new, inline_light_dom::InlinePlan::committed_leaf_tags)
+    }
+
+    /// Return the tag names of all `<template w-inline>` fragment components.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn inline_fragment_tags(&self) -> Vec<String> {
+        self.fragment_plan
+            .as_ref()
+            .map_or_else(Vec::new, inline_light_dom::fragment::FragmentPlan::all_tags)
+    }
+
     /// Return interleaved `(fragment_index, css_tag)` style dependencies
     /// contributed by compile-time inlined Light-DOM leaf components.
     #[doc(hidden)]
@@ -2211,15 +2475,20 @@ impl HtmlParser {
     }
 
     #[inline(never)]
-    fn record_inlined_style_sites_at(&mut self, element_start: usize, fragment_index: usize) {
+    fn record_inlined_style_sites_in_span(
+        &mut self,
+        span_start: usize,
+        span_end: usize,
+        fragment_index: usize,
+    ) {
         if self.current_inlined_style_sites.is_empty() {
             return;
         }
         let pos = self
             .current_inlined_style_sites
-            .partition_point(|(offset, _)| *offset < element_start);
+            .partition_point(|(offset, _)| *offset < span_start);
         for (offset, tag) in &self.current_inlined_style_sites[pos..] {
-            if *offset != element_start {
+            if *offset > span_end {
                 break;
             }
             self.current_fragment_inlined_styles
@@ -3498,9 +3767,52 @@ impl HtmlParser {
     ) -> Result<()> {
         let fragment_key = fragment_id.to_string();
         let is_token_root = self.in_progress_fragments.is_empty();
+        struct SavedRootInlineState {
+            hosts: Vec<usize>,
+            sites: Vec<(usize, String)>,
+            frag_styles: Vec<(usize, String)>,
+        }
+        let mut expanded_root_html: Option<String> = None;
+        let mut root_style_prev: Option<SavedRootInlineState> = None;
         if is_token_root {
             self.module_entry_srcs.clear();
             self.all_module_entry_srcs.clear();
+            if !self.component_registry.is_empty() && self.fragment_plan.is_none() {
+                self.fragment_plan = Some(inline_light_dom::fragment::FragmentPlan::build(
+                    &self.component_registry,
+                    self.options.dom_strategy,
+                    &self.component_asset_roots,
+                    &self.external_client_owned_tags,
+                )?);
+            }
+            if let Some(fp) = self.fragment_plan.as_ref().filter(|fp| !fp.is_empty()) {
+                if !self.component_registry.contains(fragment_id) {
+                    if let Some(exp) = fp.expand_caller(
+                        fragment_id,
+                        html_content,
+                        Some(html_content),
+                        &self.condition_parser,
+                    )? {
+                        self.emit_inlined_native_control_warnings(&exp.inlined_tags);
+                        let hosts = std::mem::replace(
+                            &mut self.current_inlined_host_offsets,
+                            exp.host_offsets,
+                        );
+                        let sites = std::mem::replace(
+                            &mut self.current_inlined_style_sites,
+                            exp.style_sites,
+                        );
+                        let frag_styles = std::mem::take(&mut self.current_fragment_inlined_styles);
+                        root_style_prev = Some(SavedRootInlineState {
+                            hosts,
+                            sites,
+                            frag_styles,
+                        });
+                        expanded_root_html = Some(exp.html);
+                    }
+                }
+            }
+            let effective_entry_html = expanded_root_html.as_deref().unwrap_or(html_content);
             if self.inline_scriptless_light_dom
                 && !self.component_registry.is_empty()
                 && self.inline_plan.is_none()
@@ -3511,16 +3823,19 @@ impl HtmlParser {
                         registry: &self.component_registry,
                         dom_strategy: self.options.dom_strategy,
                         entry_id: fragment_id,
-                        entry_html: html_content,
+                        entry_html: effective_entry_html,
                         component_asset_roots: &self.component_asset_roots,
                         external_client_owned: &self.external_client_owned_tags,
                         already_materialized: &self.fragment_records,
+                        allow_late_manifests: self.allow_late_manifests,
+                        fragment_plan: self.fragment_plan.as_ref(),
                     },
                 ));
             } else if !self.inline_scriptless_light_dom {
                 self.inline_plan = None;
             }
         }
+        let html_content = expanded_root_html.as_deref().unwrap_or(html_content);
         self.boundary_names_by_owner.remove(&fragment_key);
         // Save the caller's fragment id and restore it before returning. A
         // component parse recurses through `enter_component_directive`
@@ -3622,6 +3937,11 @@ impl HtmlParser {
         self.component_native_control_warning = previous_component_warning;
         self.authored_condition_warning_offset = previous_authored_condition_offset;
         self.named_for_loops = previous_named_for_loops;
+        if let Some(saved) = root_style_prev {
+            self.current_inlined_host_offsets = saved.hosts;
+            self.current_inlined_style_sites = saved.sites;
+            self.current_fragment_inlined_styles = saved.frag_styles;
+        }
         self.in_progress_fragments.remove(&fragment_key);
         self.current_fragment_id = previous_fragment_id;
         result
@@ -3735,6 +4055,13 @@ impl HtmlParser {
         !content.is_empty() && !is_formatting_whitespace(content)
     }
 
+    fn push_scoped_parse(&self, ops: &mut Vec<ParseOp<'_>>, range: Range<usize>, depth: usize) {
+        if !self.current_inlined_style_sites.is_empty() {
+            ops.push(ParseOp::FlushStyleSites(range.end));
+        }
+        ops.push(ParseOp::Parse { range, depth });
+    }
+
     fn parse_range(
         &mut self,
         source: &str,
@@ -3742,11 +4069,15 @@ impl HtmlParser {
         fragments: &mut Vec<WebUIFragment>,
         depth: usize,
     ) -> Result<()> {
-        let mut ops = vec![ParseOp::Parse { range, depth }];
+        let mut ops = Vec::with_capacity(2);
+        self.push_scoped_parse(&mut ops, range, depth);
         let mut outlet_seen = false;
 
         while let Some(op) = ops.pop() {
             match op {
+                ParseOp::FlushStyleSites(offset) => {
+                    self.record_inlined_style_sites_in_span(offset, offset, fragments.len());
+                }
                 ParseOp::Parse { range, depth } => {
                     if depth > MAX_TEMPLATE_DEPTH {
                         return Err(self
@@ -3769,6 +4100,13 @@ impl HtmlParser {
                     while index < end {
                         let remaining = &source[index..end];
                         if remaining.starts_with("<!--") {
+                            if !self.current_inlined_style_sites.is_empty() {
+                                self.record_inlined_style_sites_in_span(
+                                    index,
+                                    index,
+                                    fragments.len(),
+                                );
+                            }
                             let Some(close) = html::find_comment_close(remaining) else {
                                 return Err(self
                                     .html_error(
@@ -3785,6 +4123,13 @@ impl HtmlParser {
                         }
 
                         if remaining.starts_with("<!") {
+                            if !self.current_inlined_style_sites.is_empty() {
+                                self.record_inlined_style_sites_in_span(
+                                    index,
+                                    index,
+                                    fragments.len(),
+                                );
+                            }
                             let Some(close) = html::find_declaration_close(remaining) else {
                                 return Err(self
                                     .html_error(
@@ -3866,6 +4211,14 @@ impl HtmlParser {
                                 });
                             }
 
+                            if !self.current_inlined_style_sites.is_empty() {
+                                self.record_inlined_style_sites_in_span(
+                                    element.start,
+                                    element.start,
+                                    fragments.len(),
+                                );
+                            }
+
                             match element.name() {
                                 "for" => {
                                     self.enter_for_directive(&element, fragments, depth, &mut ops)?;
@@ -3933,10 +4286,6 @@ impl HtmlParser {
                                         .binary_search(&element.start)
                                         .is_ok() =>
                                 {
-                                    self.record_inlined_style_sites_at(
-                                        element.start,
-                                        fragments.len(),
-                                    );
                                     self.enter_regular_element(
                                         &element, fragments, depth, &mut ops,
                                     )?;
@@ -3966,6 +4315,13 @@ impl HtmlParser {
                         } else {
                             next
                         };
+                        if !self.current_inlined_style_sites.is_empty() && text_end > 0 {
+                            self.record_inlined_style_sites_in_span(
+                                index,
+                                index + text_end - 1,
+                                fragments.len(),
+                            );
+                        }
                         self.process_text(&remaining[..text_end], fragments)?;
                         index += text_end;
                     }
@@ -4069,7 +4425,7 @@ impl HtmlParser {
                         Vec::new()
                     };
 
-                    if !for_fragment.is_empty() || named_definition {
+                    if !for_fragment.is_empty() || !for_styles.is_empty() || named_definition {
                         if !for_styles.is_empty() {
                             self.inlined_style_deps
                                 .insert(fragment_id.clone(), for_styles);
@@ -4241,10 +4597,7 @@ impl HtmlParser {
                 self.add_raw_fragment("\n");
                 self.add_fragment(WebUIFragment::signal(&textarea_signal, false), fragments);
             } else {
-                ops.push(ParseOp::Parse {
-                    range: element.inner(),
-                    depth: depth + 1,
-                });
+                self.push_scoped_parse(ops, element.inner(), depth + 1);
             }
         }
         Ok(())
@@ -4333,10 +4686,7 @@ impl HtmlParser {
         // ignored there, so this is a no-op for existing output.
         fragments.push(structural_signal("head_start"));
         ops.push(ParseOp::EndHead(element.name()));
-        ops.push(ParseOp::Parse {
-            range: element.inner(),
-            depth: depth + 1,
-        });
+        self.push_scoped_parse(ops, element.inner(), depth + 1);
         Ok(())
     }
 
@@ -4365,10 +4715,7 @@ impl HtmlParser {
         fragments.push(structural_signal("body_start"));
         self.body_depth += 1;
         ops.push(ParseOp::EndBody(element.name()));
-        ops.push(ParseOp::Parse {
-            range: element.inner(),
-            depth: depth + 1,
-        });
+        self.push_scoped_parse(ops, element.inner(), depth + 1);
         Ok(())
     }
 
@@ -4658,10 +5005,7 @@ impl HtmlParser {
             // A reference can render this body in a different HTML placement.
             self.enter_opaque_style_source_scope(ops);
         }
-        ops.push(ParseOp::Parse {
-            range: element.inner(),
-            depth: depth + 1,
-        });
+        self.push_scoped_parse(ops, element.inner(), depth + 1);
         Ok(())
     }
 
@@ -4787,10 +5131,7 @@ impl HtmlParser {
             fragment_id,
             lazy,
         });
-        ops.push(ParseOp::Parse {
-            range: element.inner(),
-            depth: depth + 1,
-        });
+        self.push_scoped_parse(ops, element.inner(), depth + 1);
         Ok(())
     }
 
@@ -5020,10 +5361,7 @@ impl HtmlParser {
         ops.push(ParseOp::CompleteBoundary {
             boundary: PendingBoundary { declaration_id },
         });
-        ops.push(ParseOp::Parse {
-            range: element.inner(),
-            depth: depth + 1,
-        });
+        self.push_scoped_parse(ops, element.inner(), depth + 1);
         Ok(())
     }
 
@@ -5131,10 +5469,7 @@ impl HtmlParser {
             parent,
             fragment_id,
         });
-        ops.push(ParseOp::Parse {
-            range: element.inner(),
-            depth: depth + 1,
-        });
+        self.push_scoped_parse(ops, element.inner(), depth + 1);
         Ok(())
     }
 
@@ -5676,10 +6011,7 @@ impl HtmlParser {
         } else {
             ops.push(ParseOp::EndComponent(element.name()));
             self.enter_component_content_scope(ops);
-            ops.push(ParseOp::Parse {
-                range: element.inner(),
-                depth: depth + 1,
-            });
+            self.push_scoped_parse(ops, element.inner(), depth + 1);
         }
 
         Ok(())
@@ -7158,11 +7490,11 @@ impl HtmlParser {
         } else {
             None
         };
-        // A `w-render`/`w-hydrate` component authors its policy on a plain
-        // `<template>` wrapper. The policy lands on the host element as
-        // generated CSS, so the wrapper itself must not survive into a Light
-        // template, where its contents would never render.
-        let policy_wrapper = parse_component_render_policy(tag_name, html)?.is_authored();
+        // A `w-render`/`w-hydrate` or root `@event` component authors its
+        // root directives on a plain `<template>` wrapper. In Light DOM the
+        // wrapper itself must be unwrapped so its contents render on the host.
+        let policy_wrapper = parse_component_render_policy(tag_name, html)?.is_authored()
+            || is_root_directive_template_wrapper(html);
         // Keep root runtime attributes only when the plugin processes them.
         let preserve_root_bindings = self.component_processing.process_root_template_attributes;
         // Keep CSS braces after client bindings when requested by the plugin.
@@ -7210,20 +7542,45 @@ impl HtmlParser {
             }
             None => None,
         };
+        let mut frag_host_offsets: Vec<usize> = Vec::new();
+        let mut frag_style_sites: Vec<(usize, String)> = Vec::new();
+        let mut frag_tags: Vec<String> = Vec::new();
+        let caller_authored = input.authored_html.or(Some(html));
+        if let Some(fp) = self.fragment_plan.as_ref().filter(|fp| !fp.is_empty()) {
+            if let Some(exp) =
+                fp.expand_caller(tag_name, &ssr, caller_authored, &self.condition_parser)?
+            {
+                ssr = exp.html;
+                frag_host_offsets = exp.host_offsets;
+                frag_style_sites = exp.style_sites;
+                frag_tags = exp.inlined_tags;
+            }
+            if let Some(ref mut art) = artifact {
+                if let Some(art_exp) =
+                    fp.expand_caller(tag_name, art, caller_authored, &self.condition_parser)?
+                {
+                    *art = art_exp.html;
+                }
+            }
+        }
         let parent_is_scripted = self
             .component_registry
             .get(tag_name)
             .is_some_and(|c| c.is_client_owned)
             || self.external_client_owned_tags.contains(tag_name);
-        let (inlined_host_offsets, inlined_style_sites, inlined_tags) = if let Some(plan) =
+        let (inlined_host_offsets, inlined_style_sites, mut inlined_tags) = if let Some(plan) =
             self.inline_plan.as_ref()
         {
-            if let Some(expanded) = plan.expand_parent_template(tag_name, &ssr, parent_is_scripted)
-            {
+            if let Some(expanded) = plan.expand_parent_template(
+                tag_name,
+                &ssr,
+                parent_is_scripted,
+                (&frag_host_offsets, &frag_style_sites),
+            ) {
                 ssr = expanded.html;
                 if let Some(ref mut art) = artifact {
                     if let Some(art_expanded) =
-                        plan.expand_parent_template(tag_name, art, parent_is_scripted)
+                        plan.expand_parent_template(tag_name, art, parent_is_scripted, (&[], &[]))
                     {
                         *art = art_expanded.html;
                     }
@@ -7234,11 +7591,16 @@ impl HtmlParser {
                     expanded.inlined_tags,
                 )
             } else {
-                (Vec::new(), Vec::new(), Vec::new())
+                (frag_host_offsets, frag_style_sites, Vec::new())
             }
         } else {
-            (Vec::new(), Vec::new(), Vec::new())
+            (frag_host_offsets, frag_style_sites, Vec::new())
         };
+        for ft in frag_tags {
+            if !inlined_tags.contains(&ft) {
+                inlined_tags.push(ft);
+            }
+        }
         Ok(BuiltComponentTemplate {
             ssr,
             artifact,
@@ -7495,15 +7857,20 @@ impl HtmlParser {
     }
 
     fn unwrap_component_template(html: &str) -> String {
-        let Some(tag) = html::parse_tag(html) else {
+        let (trimmed, offset) = html::leading_content(html);
+        let Some(tag) = html::parse_tag(trimmed) else {
             return html.to_string();
         };
         let inner_start = tag.close + 1;
+        if let Some((inner_end, _)) = html::find_matching_end(trimmed, tag.name, inner_start) {
+            return html[offset + inner_start..offset + inner_end].to_string();
+        }
         let inner_end = html.rfind("</template>").unwrap_or(html.len());
-        if inner_start >= inner_end {
+        let abs_start = offset + inner_start;
+        if abs_start >= inner_end {
             return String::new();
         }
-        html[inner_start..inner_end].to_string()
+        html[abs_start..inner_end].to_string()
     }
 
     fn push_adopted_attr(out: &mut String, adopted: &str) {
