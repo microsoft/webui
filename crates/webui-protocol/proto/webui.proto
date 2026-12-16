@@ -58,6 +58,9 @@ message ComponentData {
   // belongs to a non-streaming protocol — allowing initial `#webui-data` to
   // omit its template entry and skip dormant host registration entirely.
   bool inert_ssr_only = 13;
+  // Optional per-component CSS delivery strategy override.
+  // Absent when the component inherits WebUIProtocol.css_strategy.
+  optional CssStrategy css_strategy = 14;
 }
 
 // A graph over one lexical value at a time. Scope edges keep that value;
@@ -239,6 +242,9 @@ message StyleChunk {
   string css_href = 3;
   // Component tags whose CSS this chunk concatenates, in cascade order.
   repeated string component_tags = 4;
+  // Optional CSS delivery strategy for this chunk when it differs from
+  // WebUIProtocol.css_strategy. Absent inherits WebUIProtocol.css_strategy.
+  optional CssStrategy css_strategy = 5;
 }
 
 // A list of fragments (needed because protobuf maps cannot have repeated values directly).

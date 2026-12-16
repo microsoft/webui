@@ -201,7 +201,7 @@ function _emitActiveRouteStyles(ctx, preloaded) {
   for (let i = 0; i < plan.entries.length; i++) {
     if (plan.docTargets[i]) {
       res += _emitStyleClosure(ctx, plan.entries[i].comp, 0);
-    } else if (_CSS_STRAT === 0) {
+    } else if (_CSS_MASK & 1) {
       res += _emitStylePreloads(ctx, plan.entries[i].comp, preloaded);
     }
   }
@@ -222,7 +222,7 @@ function _emitHeadEnd(ctx, s) {
     res += _emitStyleClosure(ctx, ctx.entryId, 0);
     const preloaded = new Set();
     res += _emitActiveRouteStyles(ctx, preloaded);
-    if (_CSS_STRAT === 0) {
+    if (_CSS_MASK & 1) {
       if (ctx.reach === null) {
         ctx.reach = (!_HAS_ROUTES && !ctx.hasLazy && _HYDRATION)
           ? _getStaticPlan(ctx.entryId).reach
@@ -254,15 +254,18 @@ function _emitBodyStart(ctx) {
 "#,
     );
 
-    if analyzed.flags.has_style_only_inlined && analyzed.css_strategy != CssStrategy::Style {
+    let has_non_style_inlined =
+        analyzed.flags.has_style_only_inlined && (analyzed.uses_link || analyzed.uses_module);
+    if has_non_style_inlined {
         out.push_str(
             r#"function _addStyleOnlyInlined(ctx, resNames, cssHrefs, styleSpecs, deferredMods) {
   for (let i = 0; i < resNames.length; i++) {
     const tag = resNames[i], c = _COMP[tag];
     if (!c || !c.soi) continue;
-    if (_CSS_STRAT === 0 && c.href) {
+    const st = c.cs !== undefined ? c.cs : _CSS_STRAT;
+    if (st === 0 && c.href) {
       if (cssHrefs.indexOf(c.href) === -1) cssHrefs.push(c.href);
-    } else if (_CSS_STRAT === 2 && c.muri) {
+    } else if (st === 2 && c.muri) {
       if (styleSpecs.indexOf(tag) === -1) styleSpecs.push(tag);
       const idx = _CIDX[tag];
       if ((idx === undefined || !_hasBit(ctx.rc, idx)) && !deferredMods.some((m) => m[0] === tag)) {
@@ -310,22 +313,24 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
         );
     }
 
+    let has_non_style_inlined =
+        analyzed.flags.has_style_only_inlined && (analyzed.uses_link || analyzed.uses_module);
     if !analyzed.flags.has_routes
         && !analyzed.flags.has_lazy_if
         && !analyzed.flags.has_virtual
-        && !(analyzed.flags.has_style_only_inlined && analyzed.css_strategy != CssStrategy::Style)
+        && !has_non_style_inlined
     {
         out.push_str(
             r#"  const plan = _getStaticPlan(ctx.entryId);
   const reach = plan.reach;
-  if (_CSS_STRAT === 2) {
+  if (_CSS_MASK & 4) {
     for (let i = 0; i < reach.length; i++) res += _emitCssModule(ctx, reach[i]);
   }
   const inv = _encTrimInv(ctx.rc);
-  const bisKey = _CSS_STRAT === 1 ? _encTrimInv(ctx.bis) : "";
+  const bisKey = (_CSS_MASK & 2) ? _encTrimInv(ctx.bis) : "";
   let cachedStyles = plan.stylesByBis[bisKey];
   if (cachedStyles === undefined) {
-    const delta = _collectStyleDelta(plan.styleRoots, null, _CSS_STRAT === 1 ? ctx.bis : null, true);
+    const delta = _collectStyleDelta(plan.styleRoots, null, (_CSS_MASK & 2) ? ctx.bis : null, true);
     cachedStyles = { json: delta.json, styleInv: _styleInvHex(delta.resNames) };
     if (plan.stylesByBisCount < 64) {
       plan.stylesByBis[bisKey] = cachedStyles;
@@ -375,7 +380,7 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
             out.push_str("  const reads = null;\n");
         }
         out.push_str(
-            r#"  if (_CSS_STRAT === 2) {
+            r#"  if (_CSS_MASK & 4) {
     for (let i = 0; i < reach.length; i++) res += _emitCssModule(ctx, reach[i]);
   }
   let invArr = Array.from(ctx.rc);
@@ -393,15 +398,13 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
   for (let i = 0; i < chainEntries.length; i++) chainJson[i] = _chainEntryJson(chainEntries[i]);
   const cssHrefs = [];
   const styleSpecs = [];
-  if (_CSS_STRAT === 0) {
+  if (_CSS_MASK & 5) {
     for (let i = 0; i < reach.length; i++) {
       const c = _COMP[reach[i]];
-      if (c && c.href) cssHrefs.push(c.href);
-    }
-  } else if (_CSS_STRAT === 2) {
-    for (let i = 0; i < reach.length; i++) {
-      const c = _COMP[reach[i]];
-      if (c && c.rcss) styleSpecs.push(reach[i]);
+      if (!c) continue;
+      const st = c.cs !== undefined ? c.cs : _CSS_STRAT;
+      if (st === 0 && c.href) cssHrefs.push(c.href);
+      else if (st === 2 && c.rcss) styleSpecs.push(reach[i]);
     }
   }
   const styleRoots = [ctx.entryId];
@@ -414,10 +417,10 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
   for (let i = 0; i < reach.length; i++) {
     if (_isStyleRoot(reach[i])) styleRoots.push(reach[i]);
   }
-  const styles = _collectStyleDelta(styleRoots, null, _CSS_STRAT === 1 ? ctx.bis : null, true);
+  const styles = _collectStyleDelta(styleRoots, null, (_CSS_MASK & 2) ? ctx.bis : null, true);
 "#,
         );
-        if analyzed.flags.has_style_only_inlined && analyzed.css_strategy != CssStrategy::Style {
+        if has_non_style_inlined {
             out.push_str(
                 r#"  const defMods = [];
   _addStyleOnlyInlined(ctx, styles.resNames, cssHrefs, styleSpecs, defMods);
@@ -434,7 +437,7 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
   res += ">" + _writeBootstrapJson({
     styleInv,
     ab: ctx.ab,
-    docLinkRoot: (_CSS_STRAT === 0 && _HAS_ROUTES) ? ctx.entryId : null,
+    docLinkRoot: ((_CSS_MASK & 1) && _HAS_ROUTES) ? ctx.entryId : null,
     declId: null,
     enclosingSpan: null,
     chain: chainJson,
@@ -470,15 +473,15 @@ fn emit_route_render_helpers(out: &mut String, _analyzed: &AnalyzedProtocol<'_>)
     _strRecordTag(ctx.str, tag);
   }
   let savedBss = ctx.bss;
-  if (ctx.str === null && !allowBufferedStyleSource && _CSS_STRAT === 1 && ctx.bss) ctx.bss = false;
+  if (ctx.str === null && !allowBufferedStyleSource && (_CSS_MASK & 2) && ctx.bss) ctx.bss = false;
   let savedStrBss = false;
-  if (ctx.str !== null && _CSS_STRAT === 1 && ctx.str.styleSrcScope) {
+  if (ctx.str !== null && (_CSS_MASK & 2) && ctx.str.styleSrcScope) {
     ctx.str.styleSrcScope = false;
     savedStrBss = true;
   }
   let res = "";
   const idx = _CIDX[tag];
-  if (_CSS_STRAT === 2) res += _emitCssModule(ctx, tag);
+  if (_CSS_MASK & 4) res += _emitCssModule(ctx, tag);
   if (idx !== undefined) ctx.rc[idx >> 3] |= (1 << (idx & 7));
   const owns = _HAS_CLOSURES && !!(c && c.sh);
   if (owns) ctx.ssr.push({ tag, routed: [] });
@@ -1305,7 +1308,7 @@ impl RenderEmitter<'_> {
                 self.chunks.flush(self.out);
                 push_indent(self.out, self.chunks.indent);
                 self.out.push_str("if (ctx.fastShadow) {\n");
-                if self.analyzed.css_strategy == CssStrategy::Style && *eligible {
+                if *eligible {
                     let byte_idx = res_idx >> 3;
                     let mask = 1u32 << (res_idx & 7);
                     push_indent(self.out, self.chunks.indent + 1);
@@ -1389,10 +1392,14 @@ impl RenderEmitter<'_> {
 
         let owns_css_tree = self.analyzed.component_owns_css_tree(tag);
         let bit_index = self.analyzed.component_index.get(tag).copied();
-        let suppress_bss =
-            !comp.streaming_style_source && self.analyzed.css_strategy == CssStrategy::Style;
+        let suppress_bss = !comp.streaming_style_source && self.analyzed.uses_style;
+        let emits_module = self
+            .analyzed
+            .components
+            .get(tag)
+            .is_some_and(|c| c.css_strategy == CssStrategy::Module);
 
-        if self.analyzed.css_strategy == CssStrategy::Module {
+        if emits_module {
             self.chunks.flush(self.out);
             push_indent(self.out, self.chunks.indent);
             self.out.push_str("out += _emitCssModule(ctx, ");
@@ -1641,10 +1648,11 @@ fn emit_public_render(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     } else {
         "false"
     };
-    let fast_shadow_cond = match analyzed.css_strategy {
-        CssStrategy::Link => "inj.ab === null",
-        CssStrategy::Style => "nonce === null",
-        CssStrategy::Module => "false",
+    let fast_shadow_cond = match (analyzed.uses_link, analyzed.uses_style) {
+        (true, true) => "inj.ab === null && nonce === null",
+        (true, false) => "inj.ab === null",
+        (false, true) => "nonce === null",
+        (false, false) => "false",
     };
 
     out.push_str("function _renderInternal(state, options, zstr) {\n");

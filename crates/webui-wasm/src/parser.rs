@@ -151,8 +151,7 @@ fn register_components(
         if filename != entry && filename.ends_with(".html") {
             let tag_name = filename.trim_end_matches(".html");
             if tag_name.contains('-') {
-                let css_key = format!("{tag_name}.css");
-                let css = files.get(&css_key).map(String::as_str);
+                let (css, css_strategy) = component_styles(files, tag_name)?;
                 // A sibling module marks an authored client component. Rust
                 // never analyzes its source; optional projection manifests
                 // provide exact client state surfaces.
@@ -162,6 +161,7 @@ fn register_components(
                         tag_name,
                         html_content: content,
                         css_content: css,
+                        css_strategy,
                         is_client_owned: script.is_some(),
                         script_path: script.map(std::path::Path::new),
                     },
@@ -170,6 +170,45 @@ fn register_components(
         }
     }
     Ok(())
+}
+
+/// Resolve a component's companion stylesheet and optional per-component CSS
+/// strategy override (`<tag>.css`, `<tag>.link.css`, `<tag>.style.css`, or
+/// `<tag>.module.css`) from the virtual file map.
+fn component_styles<'a>(
+    files: &'a HashMap<String, String>,
+    tag_name: &str,
+) -> Result<(Option<&'a str>, Option<webui_parser::CssStrategy>), WasmError> {
+    const SUFFIXES: [(&str, Option<webui_parser::CssStrategy>); 4] = [
+        (".css", None),
+        (".link.css", Some(webui_parser::CssStrategy::Link)),
+        (".style.css", Some(webui_parser::CssStrategy::Style)),
+        (".module.css", Some(webui_parser::CssStrategy::Module)),
+    ];
+    let mut found: Option<(&str, &'a str, Option<webui_parser::CssStrategy>)> = None;
+    for (suffix, strategy) in SUFFIXES {
+        let mut key = String::with_capacity(tag_name.len() + suffix.len());
+        key.push_str(tag_name);
+        key.push_str(suffix);
+        if let Some((name, css)) = files.get_key_value(&key) {
+            if let Some((first_name, _, _)) = found {
+                return Err(conflicting_stylesheets(tag_name, first_name, name));
+            }
+            found = Some((name.as_str(), css.as_str(), strategy));
+        }
+    }
+    Ok(match found {
+        Some((_, css, strategy)) => (Some(css), strategy),
+        None => (None, None),
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn conflicting_stylesheets(tag_name: &str, first: &str, second: &str) -> WasmError {
+    WasmError::Parse(webui_parser::ParserError::Component(format!(
+        "Component '{tag_name}' has multiple stylesheet files: '{first}' and '{second}'. Keep only one of '{tag_name}.css', '{tag_name}.link.css', '{tag_name}.style.css', or '{tag_name}.module.css'."
+    )))
 }
 
 /// Return the virtual file name of a component's authored module, preferring

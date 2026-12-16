@@ -15,14 +15,14 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::DiscoveredComponent;
+use super::{CssStrategy, DiscoveredComponent};
 use crate::prepared::LoadedPackage;
 
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Version of the serialized entry layout. Entries written with another
 /// version are cache misses, so a new field never reads as a stale default.
-const CACHE_FORMAT: u32 = 2;
+const CACHE_FORMAT: u32 = 3;
 
 pub(crate) struct CacheKey<'a> {
     pub(crate) namespace: &'a str,
@@ -50,6 +50,8 @@ struct CachedComponent {
     tag_name: String,
     html_content: String,
     css_content: Option<String>,
+    #[serde(default)]
+    css_strategy: Option<CssStrategy>,
     is_client_owned: bool,
     script_path: Option<PathBuf>,
 }
@@ -121,6 +123,7 @@ impl DiscoveryCache {
                 tag_name: c.tag_name,
                 html_content: c.html_content,
                 css_content: c.css_content,
+                css_strategy: c.css_strategy,
                 is_client_owned: c.is_client_owned,
                 script_path: c.script_path,
                 source: entry.source.clone(),
@@ -157,6 +160,7 @@ impl DiscoveryCache {
                     tag_name: c.tag_name.clone(),
                     html_content: c.html_content.clone(),
                     css_content: c.css_content.clone(),
+                    css_strategy: c.css_strategy,
                     is_client_owned: c.is_client_owned,
                     script_path: c.script_path.clone(),
                 })
@@ -215,6 +219,7 @@ mod tests {
             tag_name: "test-comp".to_string(),
             html: input(&root, "test-comp.html"),
             css: None,
+            css_strategy: None,
             is_client_owned: false,
             script_path: None,
         }];

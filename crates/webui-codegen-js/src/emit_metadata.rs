@@ -36,13 +36,20 @@ pub(crate) fn emit_metadata(
     Ok(())
 }
 
-fn emit_scalar_constants(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
-    let p = analyzed.protocol;
-    let css_strat: u8 = match analyzed.css_strategy {
+fn css_strategy_code(strategy: CssStrategy) -> u8 {
+    match strategy {
         CssStrategy::Link => 0,
         CssStrategy::Style => 1,
         CssStrategy::Module => 2,
-    };
+    }
+}
+
+fn emit_scalar_constants(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
+    let p = analyzed.protocol;
+    let css_strat = css_strategy_code(analyzed.css_strategy);
+    let css_mask: u8 = u8::from(analyzed.uses_link)
+        | (u8::from(analyzed.uses_style) << 1)
+        | (u8::from(analyzed.uses_module) << 2);
 
     out.push_str("const _DEF_ENTRY = ");
     push_js_string(out, &analyzed.default_entry);
@@ -50,6 +57,7 @@ fn emit_scalar_constants(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
 
     let _ = writeln!(out, "const _HYDRATION = {};", analyzed.hydration);
     let _ = writeln!(out, "const _CSS_STRAT = {css_strat};");
+    let _ = writeln!(out, "const _CSS_MASK = {css_mask};");
     let _ = writeln!(
         out,
         "const _USE_COMP_PROJ = {};",
@@ -174,6 +182,9 @@ fn emit_component_table(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
                 "false"
             });
         }
+        if comp.css_strategy != analyzed.css_strategy {
+            let _ = write!(out, ",cs:{}", css_strategy_code(comp.css_strategy));
+        }
         out.push_str(",href:");
         push_js_string(out, comp.css_href);
         out.push_str(",css:");
@@ -294,6 +305,9 @@ fn emit_style_tables(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
             .map_or("", |c| c.css.as_str());
         out.push_str("{n:");
         push_js_string(out, ch.name);
+        if ch.css_strategy != analyzed.css_strategy {
+            let _ = write!(out, ",cs:{}", css_strategy_code(ch.css_strategy));
+        }
         out.push_str(",href:");
         push_js_string(out, ch.css_href);
         out.push_str(",css:");
@@ -652,15 +666,13 @@ fn emit_static_bootstrap_cache(out: &mut String, analyzed: &AnalyzedProtocol<'_>
     out.push_str(
         r#"  const cssHrefs = [];
   const styleSpecs = [];
-  if (_CSS_STRAT === 0) {
+  if (_CSS_MASK & 5) {
     for (let i = 0; i < reach.length; i++) {
       const c = _COMP[reach[i]];
-      if (c && c.href) cssHrefs.push(c.href);
-    }
-  } else if (_CSS_STRAT === 2) {
-    for (let i = 0; i < reach.length; i++) {
-      const c = _COMP[reach[i]];
-      if (c && c.rcss) styleSpecs.push(reach[i]);
+      if (!c) continue;
+      const st = c.cs !== undefined ? c.cs : _CSS_STRAT;
+      if (st === 0 && c.href) cssHrefs.push(c.href);
+      else if (st === 2 && c.rcss) styleSpecs.push(reach[i]);
     }
   }
   const styleRoots = [entryId];

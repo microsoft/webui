@@ -12,7 +12,8 @@ use crate::npm::{
     validate_package_asset_path, ComponentDeclaration, PackageContext,
 };
 use crate::{
-    sibling_script, ComponentFile, ComponentFileSource, DiscoveredComponent, PreparedPackage,
+    css_strategy_from_path, sibling_script, sibling_styles, ComponentFile, ComponentFileSource,
+    CssStrategy, DiscoveredComponent, PreparedPackage,
 };
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
@@ -110,10 +111,14 @@ impl DiscoveryPlugin for FastDiscoveryPlugin {
                     .map(|path| ComponentFile::new(Arc::clone(template_root), &path))
                     .transpose()?,
             };
+            let css_strategy = css
+                .as_ref()
+                .and_then(|file| css_strategy_from_path(&file.path));
             components.push(ComponentFileSource {
                 tag_name: declaration.tag_name,
                 html: ComponentFile::new(Arc::clone(template_root), &template_path)?,
                 css,
+                css_strategy,
                 is_client_owned: source_is_client_owned || module.is_client_owned,
                 // A manifest module is not a template sibling; packages map
                 // these tags to modules explicitly when they need one.
@@ -375,13 +380,17 @@ fn discover_local_templates(
         let html_content = read_required_file(path, "component template")?;
         sibling.clear();
         sibling.push(path);
-        let css_content =
-            read_optional_file(resolve_local_styles(path).as_deref(), "component styles")?;
+        let (css_path, css_strategy) = match resolve_local_styles(path)? {
+            Some((css_path, strategy)) => (Some(css_path), strategy),
+            None => (None, None),
+        };
+        let css_content = read_optional_file(css_path.as_deref(), "component styles")?;
         let script_path = sibling_script(&mut sibling, None)?;
         components.push(DiscoveredComponent {
             tag_name: tag_name.to_string(),
             html_content,
             css_content,
+            css_strategy,
             is_client_owned: script_path.is_some(),
             script_path,
             source: source.clone(),
@@ -400,12 +409,14 @@ fn fast_local_tag(path: &Path) -> Option<&str> {
         .or_else(|| crate::catalog::template_tag(path))
 }
 
-fn resolve_local_styles(template_path: &Path) -> Option<PathBuf> {
-    let standard = template_path.with_extension("css");
-    if standard.is_file() {
-        return Some(standard);
+fn resolve_local_styles(template_path: &Path) -> Result<Option<(PathBuf, Option<CssStrategy>)>> {
+    if let Some(resolved) = sibling_styles(template_path, None)? {
+        return Ok(Some(resolved));
     }
-    resolve_fast_styles(template_path)
+    Ok(resolve_fast_styles(template_path).map(|path| {
+        let strategy = css_strategy_from_path(&path);
+        (path, strategy)
+    }))
 }
 
 fn resolve_fast_styles(template_path: &Path) -> Option<PathBuf> {
@@ -434,8 +445,14 @@ fn fast_style_candidates(template_path: &Path) -> Vec<PathBuf> {
     let Some(parent) = template_path.parent() else {
         return Vec::new();
     };
-    let mut candidates = Vec::with_capacity(2);
-    for suffix in [".styles.css", ".css"] {
+    let mut candidates = Vec::with_capacity(5);
+    for suffix in [
+        ".styles.css",
+        ".css",
+        ".link.css",
+        ".style.css",
+        ".module.css",
+    ] {
         candidates.push(parent.join(format!("{prefix}{suffix}")));
     }
     candidates

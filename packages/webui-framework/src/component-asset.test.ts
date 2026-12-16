@@ -349,7 +349,7 @@ describe('component asset helpers', () => {
         version: 1,
         strategy: 'style',
         resources: {
-          'version-card': { kind: 'link', href: '/wrong.css' },
+          'version-card': { kind: 'link', css: '.wrong{}' } as never,
         },
         closures: {
           'version-card': ['version-card'],
@@ -380,7 +380,7 @@ describe('component asset helpers', () => {
               version: 1,
               strategy: 'style',
               resources: {
-                'invalid-v3-card': { kind: 'link', href: '/wrong.css' },
+                'invalid-v3-card': { kind: 'link', css: '.wrong{}' } as never,
               },
               closures: {
                 'invalid-v3-card': ['invalid-v3-card'],

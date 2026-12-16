@@ -94,7 +94,7 @@ pub(super) fn render_style_resource<'a>(
     let Some(resource) = protocol.component_style_resource(tag) else {
         return Ok(None);
     };
-    Ok(Some(match protocol.css_strategy() {
+    Ok(Some(match protocol.component_css_strategy(tag) {
         CssStrategy::Link => RenderedStyleResource::Link(resource),
         CssStrategy::Style => RenderedStyleResource::Style(resource),
         CssStrategy::Module => RenderedStyleResource::Module(resource),

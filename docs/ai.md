@@ -724,6 +724,12 @@ my-component[variant="primary"] {
   with CSS bundling. Active SSR bodies are styled without JavaScript; browser
   activation installs styles before showing the body. Shared eager styles stay
   eager. Light CSS remains global after the body closes. See [Lazy UI](/learn/lazy).
+- **Per-component CSS delivery override:** `<component-name>.css` inherits the
+  build-wide `--css` strategy. To override delivery for one component (local or
+  packaged), name its stylesheet `<component-name>.link.css`,
+  `<component-name>.style.css`, or `<component-name>.module.css` (at most one
+  stylesheet per component). With `--css-bundle`, chunks only merge components
+  that share the same effective strategy.
 - `:host`, `:host-context`, and `::slotted` fail with
   `unsupported-light-css` in effective Light components; use ordinary
   selectors or author an open Shadow root.

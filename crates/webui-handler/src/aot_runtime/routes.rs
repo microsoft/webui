@@ -304,6 +304,7 @@ pub enum StaticNavigationMode {
 #[derive(Clone, Copy)]
 pub struct StaticStyleResourceMeta {
     pub name: &'static str,
+    pub css_strategy: StaticCssStrategy,
     pub style_bit: u32,
     /// Owning component's inventory bit when this resource is a non-chunk component stylesheet.
     pub component_bit: Option<u32>,
@@ -336,6 +337,7 @@ pub struct StaticStyleRoot {
 #[derive(Clone, Copy)]
 pub struct StaticComponentMeta {
     pub name: &'static str,
+    pub css_strategy: StaticCssStrategy,
     pub component_bit: u32,
     pub is_client_fragment: bool,
     pub client_fragment_entry: bool,
@@ -505,15 +507,16 @@ pub fn write_dynamic_component_styles<W: ResponseWriter + ?Sized>(
     // Build styleInventory bits matching `borrowed_style_inventory`, plus
     // style-only compile-time inlined resources when present.
     let mut style_inv_bytes: Vec<u8> = Vec::new();
-    let collect_inlined =
-        meta.has_style_only_inlined && meta.css_strategy != StaticCssStrategy::Style;
     let mut inlined_style_resources: Vec<u32> = Vec::new();
     for &res_idx in &resource_indices {
         if let Some(res) = meta.style_resources.get(res_idx as usize) {
             if !meta.build_id.is_empty() {
                 set_component(&mut style_inv_bytes, res.style_bit);
             }
-            if collect_inlined && res.style_only_inlined {
+            if meta.has_style_only_inlined
+                && res.style_only_inlined
+                && res.css_strategy != StaticCssStrategy::Style
+            {
                 inlined_style_resources.push(res_idx);
             }
         }
@@ -546,9 +549,9 @@ pub fn write_dynamic_component_styles<W: ResponseWriter + ?Sized>(
         }
         write_json_string_literal(writer, res.name)?;
         writer.write(":{")?;
-        let use_null_css = meta.css_strategy == StaticCssStrategy::Style
+        let use_null_css = res.css_strategy == StaticCssStrategy::Style
             && bit_is_set(inline_source_bits, res.style_bit);
-        write_style_resource_entry(writer, meta.css_strategy, res, use_null_css)?;
+        write_style_resource_entry(writer, res.css_strategy, res, use_null_css)?;
         writer.write("}")?;
     }
     writer.write("},\"strategy\":\"")?;
@@ -1129,7 +1132,7 @@ fn build_partial_component_styles(
                     .is_some_and(|bit| has_component(client_inventory, bit));
             if !client_has_it && !resources.contains_key(res.name) {
                 let mut entry = Map::new();
-                match meta.css_strategy {
+                match res.css_strategy {
                     StaticCssStrategy::Link => {
                         entry.insert("href".into(), Value::String(res.resource.to_owned()));
                         entry.insert("kind".into(), Value::String("link".into()));

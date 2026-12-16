@@ -7,10 +7,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use walkdir::{DirEntry, WalkDir};
 
-use crate::npm::{
-    package_asset_metadata, read_optional_file, read_required_file, validate_package_asset_path,
+use crate::npm::{read_required_file, validate_package_asset_path};
+use crate::{
+    sibling_script, sibling_styles, ComponentFile, ComponentFileSource, DiscoveredComponent,
 };
-use crate::{sibling_script, ComponentFile, ComponentFileSource, DiscoveredComponent};
 
 mod package;
 pub(crate) use package::PackageCatalog;
@@ -69,7 +69,7 @@ fn validate_catalog_link(path: &Path, root: &Path, include: &impl Fn(&Path) -> b
     if !matches!(extension, "html" | "css" | "ts" | "js") {
         return Ok(());
     }
-    let template = path.with_extension("html");
+    let template = catalog_template_for_asset(path);
     if template_tag(&template).is_some()
         && include(&template)
         && (extension == "html" || template.is_file())
@@ -77,6 +77,21 @@ fn validate_catalog_link(path: &Path, root: &Path, include: &impl Fn(&Path) -> b
         validate_package_asset_path(root, path, "component catalog asset")?;
     }
     Ok(())
+}
+
+/// Map a component asset path (including `<tag>.<strategy>.css`) to its sibling `<tag>.html`.
+fn catalog_template_for_asset(path: &Path) -> PathBuf {
+    if let Some(name) = path.file_name().and_then(|value| value.to_str()) {
+        for suffix in [".link.css", ".style.css", ".module.css"] {
+            if let Some(stem) = name.strip_suffix(suffix) {
+                let mut html_name = String::with_capacity(stem.len() + ".html".len());
+                html_name.push_str(stem);
+                html_name.push_str(".html");
+                return path.with_file_name(html_name);
+            }
+        }
+    }
+    path.with_extension("html")
 }
 
 fn prepare_components(
@@ -88,23 +103,23 @@ fn prepare_components(
     let mut sibling = PathBuf::new();
     for template in templates(root, include, Some(package_root)) {
         let template = template?;
-        sibling.clear();
-        sibling.push(&template);
-        sibling.set_extension("css");
-        let css = if package_asset_metadata(package_root, &sibling)?
-            .is_some_and(|metadata| metadata.is_file())
-        {
-            Some(ComponentFile::new(Arc::clone(package_root), &sibling)?)
-        } else {
-            None
+        let (css, css_strategy) = match sibling_styles(&template, Some(package_root))? {
+            Some((css_path, strategy)) => (
+                Some(ComponentFile::new(Arc::clone(package_root), &css_path)?),
+                strategy,
+            ),
+            None => (None, None),
         };
         let tag_name = template_tag(&template)
             .context("Component template has no valid tag name")?
             .to_string();
+        sibling.clear();
+        sibling.push(&template);
         let script_path = sibling_script(&mut sibling, Some(package_root))?;
         components.push(ComponentFileSource {
             tag_name,
             css,
+            css_strategy,
             is_client_owned: script_path.is_some(),
             script_path,
             html: ComponentFile::new(Arc::clone(package_root), &template)?,
@@ -140,37 +155,32 @@ fn append_components(
     let mut sibling = PathBuf::new();
     for template in templates(root, include, package_root) {
         let template = template?;
-        sibling.clear();
-        sibling.push(&template);
-        sibling.set_extension("css");
         let tag_name = template
             .file_stem()
             .and_then(|stem| stem.to_str())
             .context("Component template has no valid tag name")?;
         let html_content = read_required_file(&template, "component template")?;
-        let css_content = read_styles(&sibling, package_root)?;
+        let (css_content, css_strategy) = match sibling_styles(&template, package_root)? {
+            Some((css_path, strategy)) => (
+                Some(read_required_file(&css_path, "component styles")?),
+                strategy,
+            ),
+            None => (None, None),
+        };
+        sibling.clear();
+        sibling.push(&template);
         let script_path = sibling_script(&mut sibling, package_root)?;
         components.push(DiscoveredComponent {
             tag_name: tag_name.to_string(),
             html_content,
             css_content,
+            css_strategy,
             is_client_owned: script_path.is_some(),
             script_path,
             source: source.to_string(),
         });
     }
     Ok(())
-}
-
-fn read_styles(path: &Path, package_root: Option<&Path>) -> Result<Option<String>> {
-    let Some(root) = package_root else {
-        return read_optional_file(Some(path), "component styles");
-    };
-    if package_asset_metadata(root, path)?.is_some_and(|metadata| metadata.is_file()) {
-        read_required_file(path, "component styles").map(Some)
-    } else {
-        Ok(None)
-    }
 }
 
 #[cfg(test)]
@@ -200,6 +210,7 @@ mod tests {
                 path: package.join("components/test-text/test-text.html"),
             },
             css: None,
+            css_strategy: None,
             is_client_owned: true,
             script_path: Some(component.join("test-text.ts")),
         }];

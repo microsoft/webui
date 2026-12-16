@@ -570,6 +570,8 @@ pub struct StyleClosureUnit<'a> {
     pub resource: Option<&'a str>,
     /// Covering chunk index, or `None` for a standalone component stylesheet.
     pub chunk: Option<u32>,
+    /// Effective CSS delivery strategy for this unit.
+    pub strategy: CssStrategy,
 }
 
 impl CssStrategy {
@@ -631,15 +633,72 @@ impl WebUiProtocol {
             .is_some_and(|component| component.uses_shadow_dom)
     }
 
+    /// Return the effective CSS delivery strategy for `component`, falling
+    /// back to the protocol default when no per-component override is set.
+    #[must_use]
+    pub fn component_data_css_strategy(&self, component: &ComponentData) -> CssStrategy {
+        component
+            .css_strategy
+            .and_then(|value| CssStrategy::try_from(value).ok())
+            .unwrap_or_else(|| self.css_strategy())
+    }
+
+    /// Return the effective CSS delivery strategy for `tag_name`, falling back
+    /// to the protocol default when no per-component override is set.
+    #[must_use]
+    pub fn component_css_strategy(&self, tag_name: &str) -> CssStrategy {
+        self.components.get(tag_name).map_or_else(
+            || self.css_strategy(),
+            |c| self.component_data_css_strategy(c),
+        )
+    }
+
+    /// Return the effective CSS delivery strategy for a bundled `chunk`,
+    /// falling back to the protocol default when no override is set.
+    #[must_use]
+    pub fn style_chunk_css_strategy(&self, chunk: &StyleChunk) -> CssStrategy {
+        chunk
+            .css_strategy
+            .and_then(|value| CssStrategy::try_from(value).ok())
+            .unwrap_or_else(|| self.css_strategy())
+    }
+
+    /// Return whether the protocol default or any component/chunk uses `strategy`.
+    #[must_use]
+    pub fn uses_css_strategy(&self, strategy: CssStrategy) -> bool {
+        self.css_strategy() == strategy
+            || self
+                .components
+                .values()
+                .any(|c| self.component_data_css_strategy(c) == strategy)
+            || self
+                .style_chunks
+                .iter()
+                .any(|c| self.style_chunk_css_strategy(c) == strategy)
+    }
+
+    /// Return whether any component or style chunk overrides the protocol CSS strategy.
+    #[must_use]
+    pub fn has_css_strategy_overrides(&self) -> bool {
+        let default = self.css_strategy();
+        self.components
+            .values()
+            .any(|c| self.component_data_css_strategy(c) != default)
+            || self
+                .style_chunks
+                .iter()
+                .any(|c| self.style_chunk_css_strategy(c) != default)
+    }
+
     /// Return the stored style resource for a component.
     ///
-    /// Link protocols identify a resource by `css_href`; Style and Module
-    /// protocols retain the compiled CSS bytes. An empty field means that the
+    /// Link components identify a resource by `css_href`; Style and Module
+    /// components retain the compiled CSS bytes. An empty field means that the
     /// component has no paired style resource.
     #[must_use]
     pub fn component_style_resource(&self, tag_name: &str) -> Option<&str> {
         let component = self.components.get(tag_name)?;
-        let resource = match self.css_strategy() {
+        let resource = match self.component_data_css_strategy(component) {
             CssStrategy::Link => component.css_href.as_str(),
             CssStrategy::Style | CssStrategy::Module => component.css.as_str(),
         };
@@ -699,16 +758,10 @@ impl WebUiProtocol {
         roots.sort_unstable();
         roots.dedup();
 
-        let has_style_resources = match self.css_strategy() {
-            CssStrategy::Link => self
-                .components
-                .values()
-                .any(|component| !component.css_href.is_empty()),
-            CssStrategy::Style | CssStrategy::Module => self
-                .components
-                .values()
-                .any(|component| !component.css.is_empty()),
-        };
+        let has_style_resources = self
+            .components
+            .keys()
+            .any(|tag| self.component_style_resource(tag).is_some());
         if !has_style_resources {
             self.style_closures = roots
                 .into_iter()
@@ -817,7 +870,7 @@ impl WebUiProtocol {
     #[must_use]
     pub fn style_chunk_resource(&self, chunk: u32) -> Option<(&str, &str)> {
         let chunk = self.style_chunks.get(chunk as usize)?;
-        let resource = match self.css_strategy() {
+        let resource = match self.style_chunk_css_strategy(chunk) {
             CssStrategy::Link => chunk.css_href.as_str(),
             CssStrategy::Style | CssStrategy::Module => chunk.css.as_str(),
         };
@@ -909,6 +962,7 @@ impl WebUiProtocol {
                     name: tag,
                     resource: self.component_style_resource(tag),
                     chunk: None,
+                    strategy: self.component_css_strategy(tag),
                 })
             };
             let Some(index) = chunk_index.get(tag).copied() else {
@@ -940,6 +994,7 @@ impl WebUiProtocol {
                 .style_chunk_resource(chunk)
                 .map(|(_, resource)| resource),
             chunk: Some(chunk),
+            strategy: self.style_chunk_css_strategy(record),
         })
     }
 
@@ -993,6 +1048,25 @@ impl WebUiProtocol {
         CssStrategy::try_from(self.css_strategy).map_err(|_| {
             ProtocolError::Validation(format!("unknown CSS strategy value: {}", self.css_strategy))
         })?;
+        for (tag, component) in &self.components {
+            if let Some(value) = component.css_strategy {
+                CssStrategy::try_from(value).map_err(|_| {
+                    ProtocolError::Validation(format!(
+                        "unknown CSS strategy value for component `{tag}`: {value}"
+                    ))
+                })?;
+            }
+        }
+        for chunk in &self.style_chunks {
+            if let Some(value) = chunk.css_strategy {
+                CssStrategy::try_from(value).map_err(|_| {
+                    ProtocolError::Validation(format!(
+                        "unknown CSS strategy value for style chunk `{}`: {value}",
+                        chunk.name
+                    ))
+                })?;
+            }
+        }
         if !self.asset_base.is_empty() {
             validate_asset_base(&self.asset_base)
                 .map_err(|error| ProtocolError::Validation(error.to_string()))?;

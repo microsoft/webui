@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 
 use crate::npm::{package_asset_metadata, MAX_MANIFEST_SIZE};
-use crate::DiscoveredComponent;
+use crate::{CssStrategy, DiscoveredComponent};
 
 const HASH_BUFFER_SIZE: usize = 8 * 1024;
 
@@ -27,6 +27,9 @@ pub struct ComponentFileSource {
     pub html: ComponentFile,
     /// Selected stylesheet, or `None` when no stylesheet was found.
     pub css: Option<ComponentFile>,
+    /// Per-component CSS delivery strategy override inferred from
+    /// `<component-name>.<strategy>.css`, or `None` to inherit the build default.
+    pub css_strategy: Option<CssStrategy>,
     /// Whether authored browser code owns the custom element.
     pub is_client_owned: bool,
     /// The authored module that defines the custom element, when known.
@@ -110,6 +113,7 @@ fn hash_source(input: &ComponentFileSource, hasher: &mut DefaultHasher) {
     input.tag_name.hash(hasher);
     input.html.hash(hasher);
     input.css.hash(hasher);
+    input.css_strategy.hash(hasher);
     input.is_client_owned.hash(hasher);
     input.script_path.hash(hasher);
 }
@@ -149,6 +153,7 @@ pub(crate) fn load(
             tag_name: input.tag_name,
             html_content,
             css_content,
+            css_strategy: input.css_strategy,
             is_client_owned: input.is_client_owned,
             script_path: input.script_path,
             source: source.to_string(),
@@ -319,6 +324,7 @@ mod tests {
                     path: path.clone(),
                 },
                 css: None,
+                css_strategy: None,
                 is_client_owned: false,
                 script_path: None,
             }];

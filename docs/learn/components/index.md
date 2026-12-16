@@ -34,15 +34,19 @@ FAST component discovery.
 ### Component File Structure
 
 ```
-my-component.html  # Required - component template
-my-component.css   # Optional - component styles
-my-component.js    # Optional - authored client behavior
+my-component.html        # Required - component template
+my-component.css         # Optional - component styles (inherits build --css)
+my-component.link.css    # Optional - override CSS delivery to Link
+my-component.style.css   # Optional - override CSS delivery to Style
+my-component.module.css  # Optional - override CSS delivery to Module
+my-component.js          # Optional - authored client behavior
 ```
 
 Components must follow these naming conventions:
 
 - **Hyphen required**: All component names must contain at least one hyphen (e.g., `user-card`, `nav-menu`, `data-table`)
 - **File name = component name**: The HTML file name determines the component's tag name
+- **Per-component CSS delivery**: Use `my-component.css` to inherit the build-wide `--css` strategy, or name the stylesheet `my-component.link.css`, `my-component.style.css`, or `my-component.module.css` to override delivery for that component (works for local and packaged components). Keep at most one stylesheet file per component; having more than one fails discovery. With `--css-bundle`, components only merge into chunks with matching effective strategies, and `module` overrides remain single-component chunks.
 
 An HTML-only component still receives compiled browser template metadata, but
 it contributes no initial browser state. When the framework runtime is loaded,

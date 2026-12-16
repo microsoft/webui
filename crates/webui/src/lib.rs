@@ -742,6 +742,7 @@ fn build_protocol_inner(
                 tag_name: &component.tag_name,
                 html_content: &component.html_content,
                 css_content: component.css_content.as_deref(),
+                css_strategy: component.css_strategy.map(from_discovery_css_strategy),
                 is_client_owned: component.is_client_owned,
                 script_path: component.script_path.as_deref(),
             })
@@ -773,6 +774,7 @@ fn build_protocol_inner(
                     tag_name: &comp.tag_name,
                     html_content: &comp.html_content,
                     css_content: comp.css_content.as_deref(),
+                    css_strategy: comp.css_strategy.map(from_discovery_css_strategy),
                     is_client_owned: comp.is_client_owned,
                     script_path: comp.script_path.as_deref(),
                 })
@@ -819,7 +821,7 @@ fn build_protocol_inner(
     if parser.has_virtual_repeat() {
         component_render_css.push_str(webui_parser::VIRTUAL_BASE_CSS);
     }
-    let css_snapshot: Vec<(String, String)> = parser
+    let css_snapshot: Vec<(String, String, Option<CssStrategy>)> = parser
         .component_registry()
         .get_all()
         .filter(|component| {
@@ -827,17 +829,20 @@ fn build_protocol_inner(
                 || parser.is_inlined_style_component(&component.tag_name)
         })
         .filter_map(|component| {
+            let override_strategy = parser
+                .component_registry()
+                .css_strategy_override(&component.tag_name);
             component
                 .css_content
                 .as_ref()
-                .map(|css| (component.tag_name.clone(), css.clone()))
+                .map(|css| (component.tag_name.clone(), css.clone(), override_strategy))
         })
         .collect();
     let inlined_style_deps = parser.inlined_style_deps().clone();
     let inlined_style_tags: HashSet<String> = css_snapshot
         .iter()
-        .filter(|(tag, _)| parser.is_inlined_style_component(tag))
-        .map(|(tag, _)| tag.clone())
+        .filter(|(tag, _, _)| parser.is_inlined_style_component(tag))
+        .map(|(tag, _, _)| tag.clone())
         .collect();
     let component_shadow_dom_usage: Vec<(String, bool)> = parser
         .component_shadow_dom_usage()
@@ -898,11 +903,12 @@ fn build_protocol_inner(
     protocol.initial_state_strategy = webui_protocol::InitialStateStrategy::Full as i32;
 
     // Record CSS delivery and per-component Shadow DOM ownership.
-    protocol.set_css_strategy(match options.css {
+    let to_proto_css_strategy = |strategy: CssStrategy| match strategy {
         CssStrategy::Link => webui_protocol::CssStrategy::Link,
         CssStrategy::Style => webui_protocol::CssStrategy::Style,
         CssStrategy::Module => webui_protocol::CssStrategy::Module,
-    });
+    };
+    protocol.set_css_strategy(to_proto_css_strategy(options.css));
     for (tag_name, uses_shadow_dom) in component_shadow_dom_usage {
         if !protocol.fragments.contains_key(&tag_name) {
             continue;
@@ -922,19 +928,23 @@ fn build_protocol_inner(
 
     // Process component CSS in a single pass: retain compiled Style/Module CSS,
     // set Link-strategy css_href, and collect external CSS files.
-    let stores_css = options.css != CssStrategy::Link;
     let mut css_files: Vec<(String, String)> = Vec::new();
     let mut emitted_names: HashSet<String> = HashSet::new();
     let mut bundle_inputs: Vec<(String, String)> = Vec::new();
-    for (tag, css) in css_snapshot {
+    for (tag, css, override_strategy) in css_snapshot {
         if !protocol.fragments.contains_key(&tag) && !inlined_style_tags.contains(&tag) {
             continue;
         }
         if options.css_bundle {
             bundle_inputs.push((tag.clone(), css.clone()));
         }
-        if stores_css {
-            protocol.components.entry(tag).or_default().css = css;
+        let effective = override_strategy.unwrap_or(options.css);
+        let entry = protocol.components.entry(tag.clone()).or_default();
+        if effective != options.css {
+            entry.css_strategy = Some(to_proto_css_strategy(effective) as i32);
+        }
+        if effective != CssStrategy::Link {
+            entry.css = css;
         } else {
             let resolved = css_link_options.resolve(&tag, &css);
             if !emitted_names.insert(resolved.filename.clone()) {
@@ -944,7 +954,7 @@ fn build_protocol_inner(
                 )));
             }
             // The file name is also the href: a path relative to the asset base.
-            protocol.components.entry(tag).or_default().css_href = resolved.filename.clone();
+            entry.css_href = resolved.filename.clone();
             css_files.push((resolved.filename, css));
         }
     }
@@ -966,25 +976,23 @@ fn build_protocol_inner(
             &by_tag,
             &css_link_options,
         )?;
-        if !stores_css {
-            // Keep component files as compatibility and independently-loaded
-            // component fallbacks. Current handlers render chunk links, so these
-            // files add no requests to the normal bundled path.
-            for (filename, css) in chunk_files {
-                if emitted_names.insert(filename.clone()) {
-                    css_files.push((filename, css));
-                    continue;
-                }
-                // A single-component chunk resolves to that component's own
-                // filename and bytes, so the file is already written.
-                let identical = css_files
-                    .iter()
-                    .any(|(name, existing)| *name == filename && *existing == css);
-                if !identical {
-                    return Err(WebUIError::InvalidBuildOptions(format!(
-                        "CSS filename collision between bundled chunk '{filename}' and a component stylesheet of the same name. Adjust the asset filename template to include [hash] or another unique segment."
-                    )));
-                }
+        // Keep component files as compatibility and independently-loaded
+        // component fallbacks. Current handlers render chunk links, so these
+        // files add no requests to the normal bundled path.
+        for (filename, css) in chunk_files {
+            if emitted_names.insert(filename.clone()) {
+                css_files.push((filename, css));
+                continue;
+            }
+            // A single-component chunk resolves to that component's own
+            // filename and bytes, so the file is already written.
+            let identical = css_files
+                .iter()
+                .any(|(name, existing)| *name == filename && *existing == css);
+            if !identical {
+                return Err(WebUIError::InvalidBuildOptions(format!(
+                    "CSS filename collision between bundled chunk '{filename}' and a component stylesheet of the same name. Adjust the asset filename template to include [hash] or another unique segment."
+                )));
             }
         }
     }
@@ -1192,6 +1200,14 @@ fn output_file_collision_error(name: &OsStr) -> WebUIError {
         "output filename collision for '{}'. Adjust the asset filename template to include [ext] or another unique asset-type segment.",
         name.to_string_lossy()
     ))
+}
+
+fn from_discovery_css_strategy(strategy: webui_discovery::CssStrategy) -> CssStrategy {
+    match strategy {
+        webui_discovery::CssStrategy::Link => CssStrategy::Link,
+        webui_discovery::CssStrategy::Style => CssStrategy::Style,
+        webui_discovery::CssStrategy::Module => CssStrategy::Module,
+    }
 }
 
 #[cold]

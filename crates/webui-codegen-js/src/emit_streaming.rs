@@ -579,18 +579,18 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
     for (let i = 0; i < entries.length; i++) chainJson[i] = _chainEntryJson(entries[i]);
   }
   const cssHrefs = [], styleSpecs = [], deferredMods = [];
-  if (_CSS_STRAT === 0) {
-    for (let i = 0; i < newTmplTags.length; i++) {
-      const c = _COMP[newTmplTags[i]];
-      if (c && c.href) cssHrefs.push(c.href);
-    }
-  } else if (_CSS_STRAT === 2) {
+  if (_CSS_MASK & 5) {
     for (let i = 0; i < newTmplTags.length; i++) {
       const name = newTmplTags[i], c = _COMP[name];
-      if (!c || !c.muri) continue;
-      styleSpecs.push(name);
-      const idx = _CIDX[name];
-      if (idx === undefined || !_hasBit(ctx.rc, idx)) deferredMods.push([name, c.muri]);
+      if (!c) continue;
+      const st = c.cs !== undefined ? c.cs : _CSS_STRAT;
+      if (st === 0 && c.href) {
+        cssHrefs.push(c.href);
+      } else if (st === 2 && c.muri) {
+        styleSpecs.push(name);
+        const idx = _CIDX[name];
+        if (idx === undefined || !_hasBit(ctx.rc, idx)) deferredMods.push([name, c.muri]);
+      }
     }
   }
   const styleRoots = firstCheckpoint ? [ctx.entryId].concat(newTmplTags) : newTmplTags;
@@ -599,7 +599,7 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
 "#,
     );
 
-    if analyzed.flags.has_style_only_inlined && analyzed.css_strategy != CssStrategy::Style {
+    if analyzed.flags.has_style_only_inlined && (analyzed.uses_link || analyzed.uses_module) {
         out.push_str(
             "  _addStyleOnlyInlined(ctx, styles.resNames, cssHrefs, styleSpecs, deferredMods);\n",
         );
@@ -616,7 +616,7 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
   ctx.out += _strScriptOpen(ctx) + ">[" + seq + "," + kind + "," + target + "," + _writeBootstrapJson({
     styleInv,
     ab: firstCheckpoint ? ctx.ab : null,
-    docLinkRoot: (firstCheckpoint && _HAS_ROUTES && _CSS_STRAT === 0) ? ctx.entryId : null,
+    docLinkRoot: (firstCheckpoint && _HAS_ROUTES && (_CSS_MASK & 1)) ? ctx.entryId : null,
     declId,
     enclosingSpan,
     chain: chainJson,
@@ -1204,14 +1204,18 @@ fn emit_streaming_component(
         out.push_str("); _strRecordTag(ctx.str, ");
         push_js_string(out, tag);
         out.push_str(");\n");
-        let suppress = !comp.streaming_style_source && analyzed.css_strategy == CssStrategy::Style;
+        let suppress = !comp.streaming_style_source && analyzed.uses_style;
         if suppress {
             let _ = writeln!(
                 out,
                 "    const {ssvar} = ctx.str.styleSrcScope; ctx.str.styleSrcScope = false;"
             );
         }
-        if analyzed.css_strategy == CssStrategy::Module {
+        if analyzed
+            .components
+            .get(tag)
+            .is_some_and(|c| c.css_strategy == CssStrategy::Module)
+        {
             out.push_str("    _strWrite(ctx, _emitCssModule(ctx, ");
             push_js_string(out, tag);
             out.push_str("));\n");
@@ -1251,7 +1255,11 @@ fn emit_streaming_component(
     out.push_str("  _strBeginComponent(ctx, ");
     push_js_string(out, tag);
     out.push_str(");\n");
-    if analyzed.css_strategy == CssStrategy::Module {
+    if analyzed
+        .components
+        .get(tag)
+        .is_some_and(|c| c.css_strategy == CssStrategy::Module)
+    {
         out.push_str("  _strWrite(ctx, _emitCssModule(ctx, ");
         push_js_string(out, tag);
         out.push_str("));\n");
@@ -1859,7 +1867,7 @@ function _strFinishSpan(ctx, tag) {
   _strConsumeGenRoot(st, tag);
   if (st.pendingSpanHost !== null) { st.currentSpan = st.pendingSpanHost; st.pendingSpanHost = null; }
   _strRecordTag(st, tag);
-  if (_CSS_STRAT === 2) ctx.out += _emitCssModule(ctx, tag);
+  if (_CSS_MASK & 4) ctx.out += _emitCssModule(ctx, tag);
   const idx = _CIDX[tag];
   if (idx !== undefined) ctx.rc[idx >> 3] |= (1 << (idx & 7));
   const owns = _HAS_CLOSURES && !!(comp && comp.sh);

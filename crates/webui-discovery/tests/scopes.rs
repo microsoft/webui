@@ -206,6 +206,7 @@ impl DiscoveryPlugin for InlinePlugin {
             tag_name: "inline-component".to_string(),
             html_content: "<span>Inline</span>".to_string(),
             css_content: None,
+            css_strategy: None,
             is_client_owned: false,
             script_path: None,
             source: package.name.to_string(),

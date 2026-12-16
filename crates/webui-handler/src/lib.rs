@@ -1387,8 +1387,8 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// path resolves closure members through this so they all agree on what a
     /// chunk already ships.
     pub(crate) style_chunk_index: HashMap<&'protocol str, u32>,
-    /// CSS strategy declared by the compiled protocol.
-    pub(crate) css_strategy: webui_protocol::CssStrategy,
+    /// Bitmask of effective CSS strategies present in the protocol.
+    pub(crate) css_strategy_mask: u8,
     /// HTML emitted at the structural `head_end` boundary (before
     /// `</head>`), after the built-in nonce/CSS emissions.
     /// Zero-copy borrow of the caller's `RenderOptions<'a>::head_inject`
@@ -1826,7 +1826,6 @@ pub(crate) fn push_component_attr_name(buffer: &mut String, name: &str) {
 #[inline(never)]
 pub(crate) fn collect_style_only_inlined_assets<'protocol>(
     protocol: &'protocol WebUIProtocol,
-    css_strategy: webui_protocol::CssStrategy,
     rendered_components: &HashSet<String>,
     component_styles: &crate::route_handler::BorrowedComponentStyleDelta<'_>,
     outputs: (
@@ -1844,7 +1843,7 @@ pub(crate) fn collect_style_only_inlined_assets<'protocol>(
         if protocol.fragments.contains_key(tag) {
             continue;
         }
-        match css_strategy {
+        match protocol.component_data_css_strategy(component) {
             webui_protocol::CssStrategy::Link if !component.css_href.is_empty() => {
                 let href = component.css_href.as_str();
                 if !css_hrefs.contains(&href) {
@@ -3614,7 +3613,6 @@ impl WebUIHandler {
             ))
         })?;
         let is_document_tree = context.shadow_style_roots.is_empty();
-        let strategy = context.css_strategy;
         let asset_base = context.state_inject.effective_asset_base(context.protocol);
 
         // A bundled build delivers merged chunks; otherwise every component
@@ -3683,7 +3681,7 @@ impl WebUIHandler {
                 shadow_root.routed_resources.push(resource_index);
             }
 
-            match strategy {
+            match unit.strategy {
                 webui_protocol::CssStrategy::Link => {
                     let base = asset_base.filter(|_| is_base_relative(resource));
                     if install == StyleClosureInstall::Lazy {
@@ -3809,7 +3807,10 @@ impl WebUIHandler {
                     continue;
                 }
 
-                if context.css_strategy != webui_protocol::CssStrategy::Link {
+                if !route_handler::css_strategy_mask_has(
+                    context.css_strategy_mask,
+                    webui_protocol::CssStrategy::Link,
+                ) {
                     continue;
                 }
                 self.emit_component_style_preloads(&entry.component, preloaded, context)?;
@@ -3842,6 +3843,9 @@ impl WebUIHandler {
             else {
                 continue;
             };
+            if unit.strategy != webui_protocol::CssStrategy::Link {
+                continue;
+            }
             let Some(href) = unit.resource else {
                 continue;
             };
@@ -3870,7 +3874,10 @@ impl WebUIHandler {
         preloaded: &mut Vec<u32>,
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
-        if context.css_strategy != webui_protocol::CssStrategy::Link {
+        if !route_handler::css_strategy_mask_has(
+            context.css_strategy_mask,
+            webui_protocol::CssStrategy::Link,
+        ) {
             return Ok(());
         }
         let reachable = match context.reachable_components.take() {
@@ -3923,24 +3930,25 @@ impl WebUIHandler {
         root: &str,
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
-        if !context.prepared_shadow_styles.is_empty()
-            && match context.css_strategy {
-                webui_protocol::CssStrategy::Link => context.state_inject.asset_base.is_none(),
-                webui_protocol::CssStrategy::Style => {
-                    context.nonce.is_none() && context.streaming.is_none()
-                }
-                webui_protocol::CssStrategy::Module => false,
-            }
-        {
+        if !context.prepared_shadow_styles.is_empty() {
             if let Some(active) = context.shadow_style_roots.last_mut() {
                 if let Some(style) = context
                     .prepared_shadow_styles
                     .get(usize::from(active.prepared_style_slot))
                 {
+                    let can_use_prepared = match style.strategy {
+                        webui_protocol::CssStrategy::Link => {
+                            context.state_inject.asset_base.is_none()
+                        }
+                        webui_protocol::CssStrategy::Style => {
+                            context.streaming.is_none() && context.nonce.is_none()
+                        }
+                        webui_protocol::CssStrategy::Module => false,
+                    };
                     // This is the prepared style for the active CSS tree, not
                     // necessarily for the fragment containing this signal.
-                    if root == style.tag.as_ref() {
-                        if context.css_strategy == webui_protocol::CssStrategy::Style
+                    if can_use_prepared && root == style.tag.as_ref() {
+                        if style.strategy == webui_protocol::CssStrategy::Style
                             && context.buffered_style_source_scope
                             && style.inline_source_eligible
                             && !route_handler::has_component(
@@ -3995,7 +4003,10 @@ impl WebUIHandler {
     /// Only components rendered on the current route get inline definitions;
     /// navigation responses carry later definitions in `componentStyles`.
     fn emit_css_module(&self, fragment_id: &str, context: &mut WebUIProcessContext) -> Result<()> {
-        if context.css_strategy != webui_protocol::CssStrategy::Module {
+        if !route_handler::css_strategy_mask_has(
+            context.css_strategy_mask,
+            webui_protocol::CssStrategy::Module,
+        ) {
             return Ok(());
         }
         let metadata_already_streamed = context.streaming.as_ref().is_some_and(|streaming| {
@@ -4006,6 +4017,10 @@ impl WebUIHandler {
                 .protocol
                 .components
                 .get(fragment_id)
+                .filter(|c| {
+                    context.protocol.component_data_css_strategy(c)
+                        == webui_protocol::CssStrategy::Module
+                })
                 .map(|c| c.css.as_str())
                 .filter(|s| !s.is_empty())
             {
@@ -4130,7 +4145,10 @@ impl WebUIHandler {
             // This renderer never starts a boundary. Only an opaque host
             // inside an active Style boundary can change source eligibility.
             if !origin.allows_inline_style_sources()
-                && context.css_strategy == webui_protocol::CssStrategy::Style
+                && route_handler::css_strategy_mask_has(
+                    context.css_strategy_mask,
+                    webui_protocol::CssStrategy::Style,
+                )
                 && context
                     .streaming
                     .as_deref_mut()
@@ -4143,7 +4161,10 @@ impl WebUIHandler {
                 return result;
             }
         } else if !origin.allows_buffered_inline_style_sources()
-            && context.css_strategy == webui_protocol::CssStrategy::Style
+            && route_handler::css_strategy_mask_has(
+                context.css_strategy_mask,
+                webui_protocol::CssStrategy::Style,
+            )
             && context.buffered_style_source_scope
         {
             context.buffered_style_source_scope = false;
@@ -4799,13 +4820,25 @@ impl WebUIHandler {
                 // Emit CSS module importmaps for reachable-but-unrendered
                 // components so the framework can adopt them when an `<if>`
                 // condition flips true client-side.
-                if context.css_strategy == webui_protocol::CssStrategy::Module {
+                let has_link_strategy = route_handler::css_strategy_mask_has(
+                    context.css_strategy_mask,
+                    webui_protocol::CssStrategy::Link,
+                );
+                let has_module_strategy = route_handler::css_strategy_mask_has(
+                    context.css_strategy_mask,
+                    webui_protocol::CssStrategy::Module,
+                );
+                if has_module_strategy {
                     for name in &reachable {
                         if !context.rendered_components.contains(name) {
                             if let Some(css) = context
                                 .protocol
                                 .components
                                 .get(name)
+                                .filter(|c| {
+                                    context.protocol.component_data_css_strategy(c)
+                                        == webui_protocol::CssStrategy::Module
+                                })
                                 .map(|c| c.css.as_str())
                                 .filter(|s| !s.is_empty())
                             {
@@ -4864,14 +4897,17 @@ impl WebUIHandler {
                     .collect();
 
                 // CSS hrefs emitted during SSR (Link-strategy components)
-                let is_link = context.css_strategy == webui_protocol::CssStrategy::Link;
                 let mut css_hrefs: Vec<&str> = Vec::new();
-                if is_link {
+                if has_link_strategy {
                     for name in &reachable {
                         if let Some(href) = context
                             .protocol
                             .components
                             .get(name)
+                            .filter(|c| {
+                                context.protocol.component_data_css_strategy(c)
+                                    == webui_protocol::CssStrategy::Link
+                            })
                             .map(|c| c.css_href.as_str())
                             .filter(|h| !h.is_empty())
                         {
@@ -4882,15 +4918,13 @@ impl WebUIHandler {
 
                 // Module style specifiers emitted during SSR
                 let mut style_specs: Vec<&str> = Vec::new();
-                if context.css_strategy == webui_protocol::CssStrategy::Module {
+                if has_module_strategy {
                     for name in &reachable {
-                        if context
-                            .protocol
-                            .components
-                            .get(name)
-                            .map(|c| !c.css.is_empty())
-                            .unwrap_or(false)
-                        {
+                        if context.protocol.components.get(name).is_some_and(|c| {
+                            context.protocol.component_data_css_strategy(c)
+                                == webui_protocol::CssStrategy::Module
+                                && !c.css.is_empty()
+                        }) {
                             style_specs.push(name);
                         }
                     }
@@ -4926,12 +4960,9 @@ impl WebUIHandler {
                 // Include CSS resources belonging to style-only compile-time
                 // inlined Light-DOM leaf components that are not in `reachable`.
                 let mut deferred_inlined_modules: Vec<(&str, &str)> = Vec::new();
-                if context.has_style_only_inlined
-                    && context.css_strategy != webui_protocol::CssStrategy::Style
-                {
+                if context.has_style_only_inlined && (has_link_strategy || has_module_strategy) {
                     collect_style_only_inlined_assets(
                         context.protocol,
-                        context.css_strategy,
                         &context.rendered_components,
                         &component_styles,
                         (
@@ -4967,7 +4998,7 @@ impl WebUIHandler {
                     &mut context.json_scratch,
                     WebUiBootstrap {
                         build_id: &context.protocol.build_id,
-                        document_link_root: (is_link && context.route_index.has_routes())
+                        document_link_root: (has_link_strategy && context.route_index.has_routes())
                             .then_some(context.entry_id),
                         style_inventory: &style_inventory,
                         asset_base: context.state_inject.effective_asset_base(context.protocol),
@@ -5507,7 +5538,7 @@ impl WebUIHandler {
             inline_style_source_ineligible: protocol.inline_style_source_ineligible(),
             prepared_shadow_styles: protocol.prepared_shadow_styles(),
             style_chunk_index: protocol.protocol().style_chunk_index(),
-            css_strategy: protocol.css_strategy(),
+            css_strategy_mask: protocol.css_strategy_mask(),
             body_end_emitted: false,
             route_index: protocol.route_index(),
             route_chain_index: 0,
@@ -12775,6 +12806,7 @@ mod tests {
                 "summary-card".to_string(),
                 "activity-list".to_string(),
             ],
+            css_strategy: None,
         });
 
         let mut writer = TestWriter::new();

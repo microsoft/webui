@@ -124,6 +124,14 @@ fn emit_header(
     );
 }
 
+fn static_css_strategy_lit(strategy: CssStrategy) -> &'static str {
+    match strategy {
+        CssStrategy::Link => "aot::routes::StaticCssStrategy::Link",
+        CssStrategy::Style => "aot::routes::StaticCssStrategy::Style",
+        CssStrategy::Module => "aot::routes::StaticCssStrategy::Module",
+    }
+}
+
 fn emit_static_tables(out: &mut String, protocol: &WebUIProtocol, analyzed: &AnalyzedProtocol) {
     // Style resources table.
     let _ = writeln!(
@@ -136,9 +144,10 @@ fn emit_static_tables(out: &mut String, protocol: &WebUIProtocol, analyzed: &Ana
             Some(b) => format!("Some({b}u32)"),
             None => "None".to_owned(),
         };
+        let res_strategy_lit = static_css_strategy_lit(res.css_strategy);
         let _ = writeln!(
             out,
-            "    aot::routes::StaticStyleResourceMeta {{ name: {}, style_bit: {}u32, component_bit: {comp_bit_expr}, resource: {}, resource_json: {}, members_json: {}, members: &[{}], needs_style_escape: {}, inline_source_eligible: {}, is_chunk: {}, style_only_inlined: {} }},",
+            "    aot::routes::StaticStyleResourceMeta {{ name: {}, style_bit: {}u32, component_bit: {comp_bit_expr}, css_strategy: {res_strategy_lit}, resource: {}, resource_json: {}, members_json: {}, members: &[{}], needs_style_escape: {}, inline_source_eligible: {}, is_chunk: {}, style_only_inlined: {} }},",
             rust_str_lit(&res.name),
             res.style_bit,
             rust_str_lit(&res.resource),
@@ -190,9 +199,10 @@ fn emit_static_tables(out: &mut String, protocol: &WebUIProtocol, analyzed: &Ana
             StaticNavigationMode::All => "aot::routes::StaticNavigationMode::All",
             StaticNavigationMode::Absent => "aot::routes::StaticNavigationMode::Absent",
         };
+        let comp_strategy_lit = static_css_strategy_lit(comp.css_strategy);
         let _ = writeln!(
             out,
-            "    aot::routes::StaticComponentMeta {{ name: {}, component_bit: {}u32, is_client_fragment: {}, client_fragment_entry: {}, uses_shadow_dom: {}, inert_ssr_only: {}, has_template_payload: {}, ssr_template_json: {}, full_template_json: {}, legacy_template: {}, css_href: {}, css: {}, hydration_mode: {hyd_mode_lit}, hydration_keys: &[{}], navigation_mode: {nav_mode_lit}, navigation_keys: &[{}], style_closure_units: &[{}], style_closure_component_tags: &[{}], has_style_closure: {}, style_closure_uses_chunks: {} }},",
+            "    aot::routes::StaticComponentMeta {{ name: {}, component_bit: {}u32, is_client_fragment: {}, client_fragment_entry: {}, uses_shadow_dom: {}, inert_ssr_only: {}, has_template_payload: {}, ssr_template_json: {}, full_template_json: {}, legacy_template: {}, css_href: {}, css: {}, css_strategy: {comp_strategy_lit}, hydration_mode: {hyd_mode_lit}, hydration_keys: &[{}], navigation_mode: {nav_mode_lit}, navigation_keys: &[{}], style_closure_units: &[{}], style_closure_component_tags: &[{}], has_style_closure: {}, style_closure_uses_chunks: {} }},",
             rust_str_lit(&comp.name),
             comp.component_bit,
             comp.is_client_fragment,
@@ -215,11 +225,7 @@ fn emit_static_tables(out: &mut String, protocol: &WebUIProtocol, analyzed: &Ana
     }
     let _ = writeln!(out, "];\n");
 
-    let css_strategy_lit = match analyzed.css_strategy {
-        CssStrategy::Link => "aot::routes::StaticCssStrategy::Link",
-        CssStrategy::Style => "aot::routes::StaticCssStrategy::Style",
-        CssStrategy::Module => "aot::routes::StaticCssStrategy::Module",
-    };
+    let css_strategy_lit = static_css_strategy_lit(analyzed.css_strategy);
     let init_strategy_lit = match analyzed.initial_state_strategy {
         InitialStateStrategy::Full => "aot::routes::StaticInitialStateStrategy::Full",
         InitialStateStrategy::Components => "aot::routes::StaticInitialStateStrategy::Components",
@@ -826,7 +832,7 @@ fn emit_outlet_helper(
     let _ = writeln!(out, "            out.write(\" data-ri=\\\"\")?;");
     let _ = writeln!(out, "            aot::write_usize(out, __ri)?;");
     let _ = writeln!(out, "            out.write(\"\\\" active>\")?;");
-    if analyzed.css_strategy == CssStrategy::Style && plugin == CodegenPlugin::WebUI {
+    if analyzed.uses_style && plugin == CodegenPlugin::WebUI {
         let _ = writeln!(
             out,
             "            let __saved_bss = ctx.buffered_style_source_scope;"
@@ -860,7 +866,7 @@ fn emit_outlet_helper(
         out,
         "            dispatch_comp_by_name(out, ctx, __child.component)?;"
     );
-    if analyzed.css_strategy == CssStrategy::Style && plugin == CodegenPlugin::WebUI {
+    if analyzed.uses_style && plugin == CodegenPlugin::WebUI {
         let _ = writeln!(
             out,
             "            ctx.buffered_style_source_scope = __saved_bss;"
@@ -1084,7 +1090,7 @@ fn emit_components(
         // Track rendered component bit & emit CSS module importmap on first render.
         if let Some(&cidx) = analyzed.component_by_name.get(comp_id) {
             let comp = &analyzed.components[cidx];
-            if analyzed.css_strategy == CssStrategy::Module && !comp.css.is_empty() {
+            if comp.css_strategy == CssStrategy::Module && !comp.css.is_empty() {
                 let _ = writeln!(out, "    if !ctx.is_rendered({}u32) {{", comp.component_bit);
                 let _ = writeln!(
                     out,

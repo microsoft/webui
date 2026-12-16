@@ -177,16 +177,16 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
     if (!Object.hasOwn(rawResources, id)) continue;
     const resource = rawResources[id];
     let prepared: ComponentStyleResource | undefined;
-    if (id && isObject(resource) && resource.kind === strategy) {
-      const { href, css, specifier } = resource;
+    if (id && isObject(resource)) {
+      const { kind, href, css, specifier } = resource;
       const hasCss = typeof css === 'string';
       prepared =
-        strategy === 'link'
-          ? isNonEmptyString(href) ? { kind: strategy, href } : undefined
-          : strategy === 'style'
-            ? hasCss || css === null ? { kind: strategy, css } : undefined
-            : hasCss && isNonEmptyString(specifier)
-              ? { kind: strategy, specifier, css }
+        kind === 'link'
+          ? isNonEmptyString(href) ? { kind, href } : undefined
+          : kind === 'style'
+            ? hasCss || css === null ? { kind, css } : undefined
+            : kind === 'module' && hasCss && isNonEmptyString(specifier)
+              ? { kind, specifier, css }
               : undefined;
     }
     if (!prepared) failStyle('Invalid', 'resource', id);

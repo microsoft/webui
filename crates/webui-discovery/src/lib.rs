@@ -23,6 +23,61 @@ pub use npm::PackageContext;
 pub use plugin::{DiscoveryPlugin, FastDiscoveryPlugin, WebUIDiscoveryPlugin};
 pub use prepared::{ComponentFile, ComponentFileSource, PreparedPackage};
 
+/// Per-component CSS delivery strategy override encoded in a stylesheet
+/// filename (`<component-name>.link.css`, `<component-name>.style.css`, or
+/// `<component-name>.module.css`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CssStrategy {
+    /// Deliver component CSS as an external `<link rel="stylesheet">`.
+    Link,
+    /// Deliver component CSS as an inline `<style>` block.
+    Style,
+    /// Deliver component CSS as a constructable CSS module (`importmap`).
+    Module,
+}
+
+impl CssStrategy {
+    /// Filename suffix paired with this strategy override.
+    #[must_use]
+    pub const fn file_suffix(self) -> &'static str {
+        match self {
+            Self::Link => ".link.css",
+            Self::Style => ".style.css",
+            Self::Module => ".module.css",
+        }
+    }
+}
+
+/// Ordered candidate stylesheet suffixes for a component stem.
+///
+/// Checking all four candidates guarantees conflicting stylesheet variants
+/// (for example `my-card.css` alongside `my-card.link.css`) fail deterministically.
+pub(crate) const STYLE_SUFFIXES: [(&str, Option<CssStrategy>); 4] = [
+    (".css", None),
+    (".link.css", Some(CssStrategy::Link)),
+    (".style.css", Some(CssStrategy::Style)),
+    (".module.css", Some(CssStrategy::Module)),
+];
+
+/// Infer a per-component CSS strategy override from a stylesheet filename.
+///
+/// Returns `Some(strategy)` for `*.link.css`, `*.style.css`, and `*.module.css`,
+/// and `None` for plain `*.css` or any other filename.
+#[must_use]
+pub fn css_strategy_from_path(path: &Path) -> Option<CssStrategy> {
+    let name = path.file_name()?.to_str()?;
+    if name.ends_with(".link.css") {
+        Some(CssStrategy::Link)
+    } else if name.ends_with(".style.css") {
+        Some(CssStrategy::Style)
+    } else if name.ends_with(".module.css") {
+        Some(CssStrategy::Module)
+    } else {
+        None
+    }
+}
+
 /// A component discovered from an external source, ready for registration.
 #[derive(Debug, Clone)]
 pub struct DiscoveredComponent {
@@ -32,6 +87,9 @@ pub struct DiscoveredComponent {
     pub html_content: String,
     /// The CSS content, if any
     pub css_content: Option<String>,
+    /// Per-component CSS delivery strategy override inferred from
+    /// `<component-name>.<strategy>.css`, or `None` to inherit the build default.
+    pub css_strategy: Option<CssStrategy>,
     /// Whether authored browser code owns this custom element tag.
     pub is_client_owned: bool,
     /// The authored module that defines the custom element, when discovery
@@ -134,6 +192,80 @@ pub fn discover_source_with_plugin(
         source: source.to_string(),
         components,
     })
+}
+
+/// Resolve a component's single sibling stylesheet (`<stem>.css`,
+/// `<stem>.link.css`, `<stem>.style.css`, or `<stem>.module.css`).
+///
+/// Returns an error if more than one stylesheet variant exists for the same
+/// component stem so ambiguous overrides fail fast during discovery.
+pub(crate) fn sibling_styles(
+    template: &Path,
+    package_root: Option<&Path>,
+) -> Result<Option<(PathBuf, Option<CssStrategy>)>> {
+    let Some(stem) = template.file_stem().and_then(|value| value.to_str()) else {
+        return Ok(None);
+    };
+    let parent = template.parent().unwrap_or_else(|| Path::new(""));
+    sibling_styles_for_stem(parent, stem, package_root)
+}
+
+/// Resolve a component's single sibling stylesheet for an explicit directory and stem.
+pub(crate) fn sibling_styles_for_stem(
+    parent: &Path,
+    stem: &str,
+    package_root: Option<&Path>,
+) -> Result<Option<(PathBuf, Option<CssStrategy>)>> {
+    let mut name = String::with_capacity(stem.len() + ".module.css".len());
+    let mut selected: Option<(PathBuf, Option<CssStrategy>)> = None;
+    for (suffix, strategy) in STYLE_SUFFIXES {
+        name.clear();
+        name.push_str(stem);
+        name.push_str(suffix);
+        let candidate = parent.join(&name);
+        let exists = if let Some(root) = package_root {
+            npm::package_asset_metadata(root, &candidate)?
+                .is_some_and(|metadata| metadata.is_file())
+        } else {
+            match std::fs::metadata(&candidate) {
+                Ok(metadata) => metadata.is_file(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "Failed to inspect component stylesheet: {}",
+                            candidate.display()
+                        )
+                    });
+                }
+            }
+        };
+        if exists {
+            if let Some((first_path, _)) = &selected {
+                return Err(conflicting_stylesheets(stem, first_path, &candidate));
+            }
+            selected = Some((candidate, strategy));
+        }
+    }
+    Ok(selected)
+}
+
+#[cold]
+#[inline(never)]
+fn conflicting_stylesheets(stem: &str, first: &Path, second: &Path) -> anyhow::Error {
+    let first_name = first
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    let second_name = second
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    anyhow::anyhow!(
+        "Multiple stylesheet files found for component '{stem}': '{first_name}' and '{second_name}'. \
+         help: Keep only one stylesheet per component: '{stem}.css' (inherit build default), \
+         '{stem}.link.css', '{stem}.style.css', or '{stem}.module.css'."
+    )
 }
 
 /// Return a component's authored sibling module, preferring `.ts` over `.js`.

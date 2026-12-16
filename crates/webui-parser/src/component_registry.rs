@@ -9,7 +9,7 @@ use crate::component_policy::{
     parse_component_render_policy, validate_policy_client_ownership, ComponentRenderPolicy,
 };
 use crate::plugin::{ComponentSource, ComponentSourceTransform, TransformedComponentSource};
-use crate::{CssFallbackChain, CssParser, LegalComments, ParserError, Result};
+use crate::{CssFallbackChain, CssParser, CssStrategy, LegalComments, ParserError, Result};
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "fs")]
 use std::fs;
@@ -82,6 +82,9 @@ pub struct ComponentRegistration<'a> {
     pub html_content: &'a str,
     /// The component's CSS content, if any.
     pub css_content: Option<&'a str>,
+    /// Optional per-component CSS delivery strategy override inferred from the
+    /// stylesheet filename (`<tag>.link.css`, `<tag>.style.css`, `<tag>.module.css`).
+    pub css_strategy: Option<CssStrategy>,
     /// Whether authored browser code owns this custom element tag.
     pub is_client_owned: bool,
     /// The authored module that defines the custom element, when known.
@@ -101,9 +104,17 @@ impl<'a> ComponentRegistration<'a> {
             tag_name,
             html_content,
             css_content,
+            css_strategy: None,
             is_client_owned,
             script_path: None,
         }
+    }
+
+    /// Record a per-component CSS delivery strategy override.
+    #[must_use]
+    pub fn with_css_strategy(mut self, css_strategy: CssStrategy) -> Self {
+        self.css_strategy = Some(css_strategy);
+        self
     }
 
     /// Record the authored module that defines the custom element.
@@ -121,6 +132,8 @@ pub struct ComponentRegistry {
     components: HashMap<String, Component>,
     /// Compiler-owned rendering policies kept outside the public component API.
     render_policies: HashMap<String, ComponentRenderPolicy>,
+    /// Per-component CSS delivery strategy overrides inferred from stylesheet filenames.
+    css_strategy_overrides: HashMap<String, CssStrategy>,
     /// Components whose render policy CSS has been appended.
     policy_css: HashSet<String>,
     // Plugin-retained client sources keyed by resolved tag name.
@@ -140,6 +153,69 @@ pub struct ComponentRegistry {
     legal_comments: LegalComments,
     /// Whether to minify component CSS after token extraction and validation.
     minify: bool,
+}
+
+#[cfg(feature = "fs")]
+const STYLE_SUFFIXES: [(&str, Option<CssStrategy>); 4] = [
+    (".css", None),
+    (".link.css", Some(CssStrategy::Link)),
+    (".style.css", Some(CssStrategy::Style)),
+    (".module.css", Some(CssStrategy::Module)),
+];
+
+#[cfg(feature = "fs")]
+fn css_strategy_from_path(path: &Path) -> Option<CssStrategy> {
+    let name = path.file_name()?.to_str()?;
+    if name.ends_with(".link.css") {
+        Some(CssStrategy::Link)
+    } else if name.ends_with(".style.css") {
+        Some(CssStrategy::Style)
+    } else if name.ends_with(".module.css") {
+        Some(CssStrategy::Module)
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "fs")]
+fn component_styles(html_path: &Path) -> Result<Option<(PathBuf, Option<CssStrategy>)>> {
+    let Some(stem) = html_path.file_stem().and_then(|s| s.to_str()) else {
+        return Ok(None);
+    };
+    let Some(parent) = html_path.parent() else {
+        return Ok(None);
+    };
+    let mut found: Option<(PathBuf, Option<CssStrategy>)> = None;
+    for (suffix, strategy) in STYLE_SUFFIXES {
+        let mut name = String::with_capacity(stem.len() + suffix.len());
+        name.push_str(stem);
+        name.push_str(suffix);
+        let candidate = parent.join(name);
+        if candidate.try_exists().map_err(|source| ParserError::IO {
+            context: format!(
+                "Failed to inspect component styles: {}",
+                candidate.display()
+            ),
+            source,
+        })? {
+            if let Some((first, _)) = found {
+                return Err(conflicting_stylesheets(stem, &first, &candidate));
+            }
+            found = Some((candidate, strategy));
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(feature = "fs")]
+#[cold]
+#[inline(never)]
+fn conflicting_stylesheets(stem: &str, first: &Path, second: &Path) -> ParserError {
+    ParserError::Component(format!(
+        "Component '{stem}' has multiple stylesheet files: '{}' and '{}'. Keep only one of '{stem}.css', '{stem}.link.css', '{stem}.style.css', or '{stem}.module.css'.",
+        first.display(),
+        second.display()
+    ))
 }
 
 #[cfg(feature = "fs")]
@@ -181,6 +257,7 @@ impl ComponentRegistry {
         Self {
             components: HashMap::new(),
             render_policies: HashMap::new(),
+            css_strategy_overrides: HashMap::new(),
             policy_css: HashSet::new(),
             component_artifact_sources: HashMap::new(),
             component_authored_sources: HashMap::new(),
@@ -239,10 +316,18 @@ impl ComponentRegistry {
                 if !filename.contains('-') && self.source_transform.is_none() {
                     continue;
                 }
-                let css_path = path.with_extension("css");
-                let css_path = css_path.exists().then_some(css_path);
+                let styles = component_styles(path)?;
+                let (css_path, css_strategy) = match styles {
+                    Some((css_path, strategy)) => (Some(css_path), strategy),
+                    None => (None, None),
+                };
                 // Ignore non-component files the transform does not claim.
-                self.register_component_from_paths_inner(path, css_path.as_deref(), true)?;
+                self.register_component_from_paths_inner(
+                    path,
+                    css_path.as_deref(),
+                    css_strategy,
+                    true,
+                )?;
             }
         }
         Ok(self)
@@ -256,7 +341,8 @@ impl ComponentRegistry {
         css_path: Option<Q>,
     ) -> Result<()> {
         let css_path = css_path.as_ref().map(AsRef::as_ref);
-        self.register_component_from_paths_inner(html_path.as_ref(), css_path, false)
+        let css_strategy = css_path.and_then(css_strategy_from_path);
+        self.register_component_from_paths_inner(html_path.as_ref(), css_path, css_strategy, false)
     }
 
     // Register component paths, optionally skipping unclaimed discovery files.
@@ -265,6 +351,7 @@ impl ComponentRegistry {
         &mut self,
         html_path: &Path,
         css_path: Option<&Path>,
+        css_strategy: Option<CssStrategy>,
         allow_skip_unresolved: bool,
     ) -> Result<()> {
         // Extract component name from file name (without extension)
@@ -364,6 +451,10 @@ impl ComponentRegistry {
             self.css_diagnostic_sources
                 .insert(component.tag_name.clone(), diagnostic_source);
         }
+        if let Some(strategy) = css_strategy.filter(|_| component.css_content.is_some()) {
+            self.css_strategy_overrides
+                .insert(component.tag_name.clone(), strategy);
+        }
         self.render_policies
             .insert(component.tag_name.clone(), render_policy);
         if let Some(artifact) = resolved.artifact_content {
@@ -388,6 +479,7 @@ impl ComponentRegistry {
             tag_name,
             html_content,
             css_content,
+            css_strategy,
             is_client_owned,
             script_path,
         } = registration;
@@ -458,6 +550,10 @@ impl ComponentRegistry {
                 .insert(component.tag_name.clone(), diagnostic_source);
         }
         // Register the component
+        if let Some(strategy) = css_strategy.filter(|_| component.css_content.is_some()) {
+            self.css_strategy_overrides
+                .insert(component.tag_name.clone(), strategy);
+        }
         self.render_policies
             .insert(component.tag_name.clone(), render_policy);
         if let Some(artifact) = resolved.artifact_content {
@@ -558,6 +654,18 @@ impl ComponentRegistry {
     /// Get a component by its tag name.
     pub fn get(&self, tag_name: &str) -> Option<&Component> {
         self.components.get(tag_name)
+    }
+
+    /// Return the per-component CSS delivery strategy override, if any.
+    #[must_use]
+    pub fn css_strategy_override(&self, tag_name: &str) -> Option<CssStrategy> {
+        self.css_strategy_overrides.get(tag_name).copied()
+    }
+
+    pub(crate) fn has_css_strategy_override(&self, strategy: CssStrategy) -> bool {
+        self.css_strategy_overrides
+            .values()
+            .any(|override_strategy| *override_strategy == strategy)
     }
 
     pub(crate) fn render_policy(&self, tag_name: &str) -> Option<&ComponentRenderPolicy> {
