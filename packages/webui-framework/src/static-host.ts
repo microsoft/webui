@@ -55,6 +55,9 @@ class NoopTemplateHost extends HTMLElement {
     // hasAttribute(). Ordinary data-ws attributes remain author-owned.
     if (isStreamingHydrationMode() && this.hasAttribute(STREAMED_HOST_ATTR)) return;
     applyPendingNoopHostState(this);
+    if (typeof window < 'u') {
+      (window.__webui as { _hc?: (el: Element, ok: number) => void } | undefined)?._hc?.(this, 1);
+    }
   }
 
   [STREAMING_BOUNDARY_ACTIVATE](): typeof ACTIVATION_STATIC_HOST_OPT_OUT {

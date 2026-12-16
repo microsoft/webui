@@ -75,11 +75,10 @@ interface WaiterToken {
 }
 
 const elementFailures = new WeakMap<Element, { readonly e: unknown }>();
-const waitersByElement = new WeakMap<Element, Set<HydrationWaiter>>();
-const tokensBySet = new WeakMap<Set<HydrationWaiter>, WaiterToken>();
+const hydratedOnce = new WeakSet<Element>();
+const waitersByElement = new WeakMap<Element, readonly [Set<HydrationWaiter>, WaiterToken]>();
 const activeWaiterRefs = new Set<WeakRef<Element>>();
 const pendingDefinedTags = new Map<string, Set<WeakRef<Element>>>();
-const wrappedOpsSet = new WeakSet<RenderCompletionOps>();
 const wrappedWorkMap = new WeakMap<RenderObserverLike, RenderObserverLike>();
 const gcRegistry = new FinalizationRegistry<WaiterToken>(finalizeHydrationToken);
 
@@ -117,14 +116,16 @@ function hydrationInvalidState(element: Element, reason: string): DOMException {
 
 function isTerminalBlockReason(reason: string): boolean {
   return reason !== 'hydration is deferred' &&
-    reason !== 'the component definition has not loaded';
+    reason !== 'the component definition has not loaded' &&
+    reason !== 'the component has not upgraded';
 }
 
 function cleanupToken(token: WaiterToken): void {
   activeWaiterRefs.delete(token.ref);
   if (token.tag) {
-    const tagRefs = pendingDefinedTags.get(token.tag);
-    if (tagRefs?.delete(token.ref) && !tagRefs.size) pendingDefinedTags.delete(token.tag);
+    // Keep the Set entry until onTagDefined() runs so each unresolved tag only
+    // attaches a single .then() reaction to customElements.whenDefined(tag).
+    pendingDefinedTags.get(token.tag)?.delete(token.ref);
     token.tag = undefined;
   }
   syncLazyListener();
@@ -156,13 +157,15 @@ function findLazyScriptFailure(
   el: Element,
   terminalOnly: boolean,
   stop?: Element,
-): { readonly e: unknown } | 0 | undefined {
+): { readonly e: unknown } | 0 | -1 | undefined {
   let sawManaged = false;
+  let sawUndefined = false;
   for (let cur: Node | null = el; cur; cur = nextScope(cur)) {
     if (cur.nodeType === 1) {
       const target = cur as Element;
       const tag = target.localName;
       if (isCustomCandidate(target) && !customElements.get(tag)) {
+        sawUndefined = true;
         const status = queryLazyScript(tag);
         if (Array.isArray(status)) {
           if (!terminalOnly || status[1]) return { e: status[0] };
@@ -174,28 +177,34 @@ function findLazyScriptFailure(
     }
     if (cur === stop) break;
   }
-  return sawManaged ? 0 : undefined;
+  if (sawManaged) return 0;
+  return sawUndefined ? -1 : undefined;
 }
 
-function handleLazyError(event: Event): void {
-  const emitter = (event.composedPath?.()[0] ?? event.target) as EventTarget | null;
-  if (!(emitter instanceof Element)) return;
-  const detailError = (event as CustomEvent<{ error: unknown }>).detail?.error;
+function rejectWaitersInScope(
+  emitter: Element,
+  detailError: unknown,
+  skipHealthyManaged: boolean,
+): void {
   for (const ref of activeWaiterRefs) {
     const el = ref.deref();
     if (!el) {
       activeWaiterRefs.delete(ref);
       continue;
     }
-    if (!inScope(el, emitter)) continue;
-    const set = waitersByElement.get(el);
-    if (!set) continue;
-    const scriptCheck = findLazyScriptFailure(el, false, emitter);
-    // If lazy-scripts manages the element/ancestor tags and none of them failed,
-    // this error belongs to a sibling region on the same owner — do not reject `el`.
-    if (scriptCheck === 0) continue;
-    const err = scriptCheck ? scriptCheck.e : detailError;
-    settlePending(el, 2, err);
+    if (!inScope(el, emitter) || !waitersByElement.has(el)) continue;
+    const check = findLazyScriptFailure(el, false, emitter);
+    // Reject only when `el` or an ancestor up to `emitter` is an undefined custom element
+    // whose load failed. Already-defined elements and healthy sibling regions are unaffected.
+    if (check === undefined || (skipHealthyManaged && check === 0)) continue;
+    settlePending(el, 2, typeof check === 'object' ? check.e : detailError);
+  }
+}
+
+function handleLazyError(event: Event): void {
+  const emitter = (event.composedPath?.()[0] ?? event.target) as EventTarget | null;
+  if (emitter instanceof Element) {
+    rejectWaitersInScope(emitter, (event as CustomEvent<{ error: unknown }>).detail?.error, true);
   }
 }
 
@@ -207,13 +216,12 @@ function onTagDefined(tag: string, defined: boolean): void {
   for (const ref of refs) {
     const el = ref.deref() as HydratableElement | undefined;
     if (!el) continue;
-    const set = waitersByElement.get(el);
-    if (!set) continue;
-    const token = tokensBySet.get(set)!;
-    token.tag = undefined;
+    const entry = waitersByElement.get(el);
+    if (!entry) continue;
+    entry[1].tag = undefined;
     if (!el.isConnected) {
-      for (const waiter of set) {
-        if (waiter.st === 0 && (waiter.wc || !defined)) releaseWaiter(el, set, token, waiter, 0);
+      for (const waiter of entry[0]) {
+        if (waiter.st === 0 && (waiter.wc || !defined)) releaseWaiter(el, entry, waiter, 0);
       }
       continue;
     }
@@ -285,17 +293,18 @@ function isAlreadyHydrated(element: HydratableElement): boolean {
   if (!element.isConnected) return false;
   const tag = element.localName;
   if (isStreamingHydrationMode() && element.hasAttribute(STREAMED_HOST_ATTR)) return false;
-  if (customElements.get(tag)) return true;
+  const ctor = customElements.get(tag);
+  if (ctor) return element instanceof ctor;
   return getTemplate(tag)?.th === 1 && !hasPendingTemplateDefinition(tag);
 }
 
 function detachWaiter(
   el: Element,
-  set: Set<HydrationWaiter>,
-  token: WaiterToken,
+  entry: readonly [Set<HydrationWaiter>, WaiterToken],
   waiter: HydrationWaiter,
 ): void {
-  if (!set.delete(waiter)) return;
+  if (!entry[0].delete(waiter)) return;
+  const token = entry[1];
   if (token.count > 0) {
     token.count--;
     activeWaiterCount--;
@@ -316,10 +325,8 @@ function deliverWaiter(
   if (waiter.st !== 1) return;
   waiter.st = 2;
   const el = elRef.deref();
-  if (el) {
-    const set = waitersByElement.get(el);
-    if (set) detachWaiter(el, set, tokensBySet.get(set)!, waiter);
-  }
+  const entry = el && waitersByElement.get(el);
+  if (el && entry) detachWaiter(el, entry, waiter);
   const cb = waiter.cb;
   waiter.cb = undefined;
   if (!el?.isConnected) {
@@ -339,8 +346,7 @@ function deliverWaiter(
 
 function releaseWaiter(
   el: Element,
-  set: Set<HydrationWaiter>,
-  token: WaiterToken,
+  entry: readonly [Set<HydrationWaiter>, WaiterToken],
   waiter: HydrationWaiter,
   mode: 0 | 1 | 2, // 0 = cancel, 1 = queue delivery, 2 = reject
   error?: unknown,
@@ -349,12 +355,12 @@ function releaseWaiter(
   if (mode === 1) {
     if (waiter.st === 1) return;
     waiter.st = 1;
-    const elRef = token.ref;
+    const elRef = entry[1].ref;
     queueMicrotask(() => { deliverWaiter(elRef, waiter); });
     return;
   }
   waiter.st = 2;
-  detachWaiter(el, set, token, waiter);
+  detachWaiter(el, entry, waiter);
   const cb = waiter.cb;
   waiter.cb = undefined;
   if (mode === 2) waiter.no(error);
@@ -362,21 +368,31 @@ function releaseWaiter(
 }
 
 function settlePending(el: Element, mode: 0 | 1 | 2, error?: unknown): void {
-  const set = waitersByElement.get(el);
-  if (!set) return;
-  const token = tokensBySet.get(set)!;
-  for (const waiter of set) {
+  const entry = waitersByElement.get(el);
+  if (!entry) return;
+  for (const waiter of entry[0]) {
     // Rejections and cancellations apply to both pending (st=0) and queued deliveries (st=1);
     // success only transitions pending (st=0) waiters into delivery (st=1).
     if (mode !== 1 || waiter.st === 0) {
-      releaseWaiter(el, set, token, waiter, mode, error);
+      releaseWaiter(el, entry, waiter, mode, error);
     }
   }
+}
+
+function isPostHydration(el: Element): boolean {
+  const h = el as HydratableElement;
+  return hydratedOnce.has(el) || (h.$mountPhase === 2 && isAlreadyHydrated(h));
 }
 
 function recordFailure(el: Element, error: unknown): void {
   elementFailures.set(el, { e: error });
   settlePending(el, 2, error);
+}
+
+function resetElement(el: Element): void {
+  elementFailures.delete(el);
+  hydratedOnce.delete(el);
+  settlePending(el, 0);
 }
 
 function wrapRenderObserver(base?: RenderObserverLike): RenderObserverLike {
@@ -389,15 +405,12 @@ function wrapRenderObserver(base?: RenderObserverLike): RenderObserverLike {
     n(el, queued) { return base?.n(el, queued); },
     l(el, prev) { base?.l(el, prev); },
     x(el, error) {
-      recordFailure(el, error);
+      if (!isPostHydration(el)) recordFailure(el, error);
       base?.x(el, error);
     },
     c(el) {
       base?.c(el);
-      if (!el.isConnected) {
-        elementFailures.delete(el);
-        settlePending(el, 0);
-      }
+      if (!el.isConnected) resetElement(el);
     },
     m(start, end) { return base?.m(start, end); },
     u(prev) { base?.u(prev); },
@@ -409,18 +422,19 @@ function wrapRenderObserver(base?: RenderObserverLike): RenderObserverLike {
 const idleWork = wrapRenderObserver(undefined);
 
 function wrapOps(base: RenderCompletionOps): RenderCompletionOps {
-  if (wrappedOpsSet.has(base)) return base;
-  const wrapped: RenderCompletionOps = [
+  return [
     base[0],
     base[1],
     (el, cb, oldValue, newValue) => {
+      const post = isPostHydration(el);
       try {
         base[2](el, cb, oldValue, newValue);
       } catch (error) {
-        recordFailure(el, error);
+        if (!post) recordFailure(el, error);
         throw error;
       }
       if (!elementFailures.has(el) && isAlreadyHydrated(el as HydratableElement)) {
+        hydratedOnce.add(el);
         settlePending(el, 1);
       }
     },
@@ -432,21 +446,23 @@ function wrapOps(base: RenderCompletionOps): RenderCompletionOps {
     },
     base[4],
     (el) => {
-      elementFailures.delete(el);
-      settlePending(el, 0);
+      resetElement(el);
       base[5](el);
     },
     base[6],
     work => (work ? wrapRenderObserver(work) : idleWork),
   ];
-  wrappedOpsSet.add(wrapped);
-  return wrapped;
 }
 
-function onStreamingHook(el: Element, ok: number): void {
+function onStreamingHook(el: Element, ok: number, error?: unknown): void {
+  if (ok === 2) {
+    rejectWaitersInScope(el, error, false);
+    return;
+  }
   if (!ok) {
     recordFailure(el, hydrationInvalidState(el, 'streaming boundary was abandoned'));
   } else if (!elementFailures.has(el) && isAlreadyHydrated(el as HydratableElement)) {
+    hydratedOnce.add(el);
     settlePending(el, 1);
   }
 }
@@ -465,24 +481,20 @@ function registerWaiter(
   el: Element,
   waiter: HydrationWaiter,
 ): WaiterToken {
-  let set = waitersByElement.get(el);
-  let token: WaiterToken;
-  if (!set) {
-    set = new Set();
+  let entry = waitersByElement.get(el);
+  if (!entry) {
     const ref = new WeakRef(el);
-    token = { count: 0, ref };
-    waitersByElement.set(el, set);
-    tokensBySet.set(set, token);
+    const token: WaiterToken = { count: 0, ref };
+    entry = [new Set(), token];
+    waitersByElement.set(el, entry);
     activeWaiterRefs.add(ref);
     gcRegistry.register(el, token, token);
-  } else {
-    token = tokensBySet.get(set)!;
   }
-  set.add(waiter);
-  token.count++;
+  entry[0].add(waiter);
+  entry[1].count++;
   activeWaiterCount++;
   syncLazyListener();
-  return token;
+  return entry[1];
 }
 
 export function whenHydrated(element: Element): Promise<void>;
@@ -513,40 +525,43 @@ export function whenHydrated<T>(
     return callback ? Promise.resolve(undefined) : new Promise<void>(() => {});
   }
 
-  // Already-hydrated elements still register a cancellable delivery microtask so
-  // `$destroy()` while connected or remove+reinsert before delivery cancels cleanly.
-  if (isAlreadyHydrated(el)) {
-    let waiter!: HydrationWaiter;
-    const promise = new Promise<Awaited<T> | undefined | void>((ok, no) => {
-      waiter = { ok: ok as (value?: unknown) => void, no, cb: callback, st: 1 };
-    });
-    const token = registerWaiter(el, waiter);
-    const elRef = token.ref;
-    queueMicrotask(() => { deliverWaiter(elRef, waiter); });
-    return promise;
+  const ready = isAlreadyHydrated(el);
+  if (!ready) {
+    // Query retained terminal lazy-script failures on `el` or any undefined ancestor.
+    const retainedLazy = findLazyScriptFailure(el, true);
+    if (retainedLazy && typeof retainedLazy === 'object') {
+      return Promise.reject(retainedLazy.e);
+    }
   }
 
-  // Query retained terminal lazy-script failures on `el` or any undefined ancestor
-  // (covers late standalone `whenHydrated()` calls after a terminal failure and
-  // upgraded children blocked behind a failed lazy ancestor).
-  const retainedLazy = findLazyScriptFailure(el, true);
-  if (retainedLazy) {
-    return Promise.reject(retainedLazy.e);
-  }
-
-  const unupgraded = custom && !customElements.get(tag);
+  const definedCtor = !ready && custom ? customElements.get(tag) : undefined;
+  const unupgraded = !ready && custom && !definedCtor;
   let waiter!: HydrationWaiter;
   const promise = new Promise<Awaited<T> | undefined | void>((ok, no) => {
     waiter = {
       ok: ok as (value?: unknown) => void,
       no,
       cb: callback,
-      st: 0,
+      st: ready ? 1 : 0,
       wc: unupgraded && el.isConnected,
     };
   });
   const token = registerWaiter(el, waiter);
-  if (unupgraded) watchTagDefinition(tag, token);
+  const elRef = token.ref;
+  if (ready) {
+    queueMicrotask(() => { deliverWaiter(elRef, waiter); });
+  } else if (unupgraded) {
+    watchTagDefinition(tag, token);
+  } else if (definedCtor && !(el instanceof definedCtor) && el.isConnected) {
+    // Registered constructor whose upgrade for this sibling is still in flight
+    // during customElements.define(): check once the define() turn finishes.
+    queueMicrotask(() => {
+      const target = elRef.deref() as HydratableElement | undefined;
+      if (target && target instanceof definedCtor && isAlreadyHydrated(target)) {
+        settlePending(target, 1);
+      }
+    });
+  }
   return promise;
 }
 

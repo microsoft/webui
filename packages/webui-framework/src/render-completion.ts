@@ -271,13 +271,13 @@ export function blockRenderWork(element: Element, reason: string): void {
 
 export function destroyRenderWork(element: WorkElement): void {
   unblockRenderWork(element);
-  const tasks = pendingTasks?.get(element);
-  if (tasks) for (const task of tasks) cancelRenderTask(task);
   if (renderState) renderState.d(element);
   else {
     gated?.delete(element);
     finishRender(element);
   }
+  const tasks = pendingTasks?.get(element);
+  if (tasks) for (const task of tasks) cancelRenderTask(task);
 }
 
 export function whenRendered(element: Element, unavailable?: string): Promise<void>;

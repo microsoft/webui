@@ -1524,3 +1524,22 @@ test('same-turn reattachment of a detached gated child invalidates the opening s
   assert.equal(observingRender, false);
 });
 
+test('destroyRenderWork retires root waits before cancelling active tasks', async () => {
+  const host = new Host();
+  const task = startRenderTask(host);
+  const plainWait = assertAbandoned(whenRendered(host));
+  const cbWait = whenRendered(host, undefined, () => 'must-not-run');
+
+  // Simulate a lazyerror listener calling $destroy() while `host`'s task is active.
+  const prev = enterRenderTask(task);
+  try {
+    destroyRenderWork(host);
+  } finally {
+    leaveRenderTask(prev);
+  }
+
+  assert.equal(await cbWait, undefined);
+  await plainWait;
+  assert.equal(observingRender, false);
+});
+

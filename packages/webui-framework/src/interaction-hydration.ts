@@ -201,6 +201,10 @@ export function installInteractionHydration(
       },
       (error) => {
         remove();
+        if (typeof window < 'u') {
+          (window.__webui as { _hc?: (el: Element, ok: number, err?: unknown) => void } | undefined)
+            ?._hc?.(root, 2, error);
+        }
         reportFailure(error, options.onError);
         throw error;
       },

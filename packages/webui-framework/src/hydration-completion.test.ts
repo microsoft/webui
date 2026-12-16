@@ -549,6 +549,115 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
     mockWindow.removeEventListener = origRemove;
   }
 
+  // 11. Non-terminal "the component has not upgraded" block must not reject hydration waits
+  const unupgradedAttrEl = new MockElement() as unknown as Element;
+  (unupgradedAttrEl as unknown as MockElement).localName = 'hyd-attr-before-upgrade';
+  const unupgradedAttrWait = whenHydrated(unupgradedAttrEl, () => 'upgraded-ok');
+  contract.blockRenderWork(unupgradedAttrEl, 'the component has not upgraded');
+  registerTemplateData({ 'hyd-attr-before-upgrade': { v: 8, h: '' } });
+  class HydAttrBeforeUpgrade extends TemplateElement {}
+  HydAttrBeforeUpgrade.define('hyd-attr-before-upgrade');
+  Object.setPrototypeOf(unupgradedAttrEl, HydAttrBeforeUpgrade.prototype);
+  (unupgradedAttrEl as unknown as HydAttrBeforeUpgrade).connectedCallback();
+  assert.equal(await unupgradedAttrWait, 'upgraded-ok');
+
+  // 12. Duplicate whenDefined() reactions are not attached when earlier waiters cancel/GC
+  let whenDefinedCalls = 0;
+  const origWD2 = customElements.whenDefined;
+  customElements.whenDefined = (tag: string) => {
+    if (tag === 'hyd-once-defined') whenDefinedCalls++;
+    return origWD2.call(customElements, tag);
+  };
+  try {
+    const onceA = new MockElement() as unknown as Element;
+    (onceA as unknown as MockElement).localName = 'hyd-once-defined';
+    const wA = whenHydrated(onceA, () => 'a');
+    (onceA as unknown as MockElement).isConnected = false;
+    contract.renderWork?.c(onceA);
+    assert.equal(await wA, undefined);
+
+    const onceB = new MockElement() as unknown as Element;
+    (onceB as unknown as MockElement).localName = 'hyd-once-defined';
+    const wB = whenHydrated(onceB, () => 'b');
+    assert.equal(whenDefinedCalls, 1);
+    registerTemplateData({ 'hyd-once-defined': { v: 8, h: '' } });
+    class HydOnceDefined extends TemplateElement {}
+    HydOnceDefined.define('hyd-once-defined');
+    Object.setPrototypeOf(onceB, HydOnceDefined.prototype);
+    (onceB as unknown as HydOnceDefined).connectedCallback();
+    assert.equal(await wB, 'b');
+  } finally {
+    customElements.whenDefined = origWD2;
+  }
+
+  // 13. Post-hydration reactive update errors must not poison subsequent whenHydrated() calls
+  registerTemplateData({ 'hyd-post-error': { v: 8, h: '' } });
+  class HydPostError extends TemplateElement {}
+  HydPostError.define('hyd-post-error');
+  const postErrEl = new HydPostError();
+  (postErrEl as unknown as MockElement).localName = 'hyd-post-error';
+  postErrEl.connectedCallback();
+  assert.equal(await postErrEl.$whenHydrated(() => 'first-ok'), 'first-ok');
+  const updateErr = new Error('reactive setter boom');
+  contract.renderWork?.x(postErrEl, updateErr);
+  assert.throws(() => contract.invokeRenderCallback(postErrEl, () => { throw updateErr; }), err => err === updateErr);
+  assert.equal(await postErrEl.$whenHydrated(() => 'still-hydrated'), 'still-hydrated');
+
+  // 14. Sibling lazyerror on owner must not reject an already-defined child waiting behind a barrier
+  registerTemplateData({ 'hyd-barrier-child': { v: 8, h: '', l: [0] } });
+  class HydBarrierChild extends TemplateElement {
+    protected override $shouldDeferSSRHydration(): boolean { return true; }
+    activate(): void { this.$activateDeferredSSR(); }
+  }
+  HydBarrierChild.define('hyd-barrier-child');
+  const barrierChild = new HydBarrierChild();
+  (barrierChild as unknown as MockElement).localName = 'hyd-barrier-child';
+  (barrierChild as unknown as MockElement).parentNode = lazyOwner;
+  (barrierChild as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
+  barrierChild.connectedCallback();
+  const barrierWait = barrierChild.$whenHydrated(() => 'barrier-survived');
+  const siblingErrEv = new CustomEvent('lazyerror', { detail: { error: new Error('sibling pack 404') } });
+  Object.defineProperty(siblingErrEv, 'target', { value: lazyOwner });
+  mockWindow.dispatchEvent(siblingErrEv);
+  barrierChild.activate();
+  assert.equal(await barrierWait, 'barrier-survived');
+
+  // 15. Registered constructor does not mark an unupgraded sibling as already hydrated
+  registerTemplateData({ 'hyd-mid-define': { v: 8, h: '', l: [0] } });
+  class HydMidDefine extends TemplateElement {
+    protected override $shouldDeferSSRHydration(): boolean { return true; }
+    activate(): void { this.$activateDeferredSSR(); }
+  }
+  HydMidDefine.define('hyd-mid-define');
+  const notYetUpgraded = new MockElement() as unknown as Element;
+  (notYetUpgraded as unknown as MockElement).localName = 'hyd-mid-define';
+  (notYetUpgraded as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
+  let midDefineRan = false;
+  const midDefineWait = whenHydrated(notYetUpgraded, () => {
+    midDefineRan = true;
+    return 'after-defer';
+  });
+  await Promise.resolve();
+  assert.equal(midDefineRan, false, 'unupgraded sibling must wait for real upgrade + hydration');
+  Object.setPrototypeOf(notYetUpgraded, HydMidDefine.prototype);
+  (notYetUpgraded as unknown as HydMidDefine).connectedCallback();
+  await Promise.resolve();
+  assert.equal(midDefineRan, false, 'deferred sibling must still wait after upgrade');
+  (notYetUpgraded as unknown as HydMidDefine).activate();
+  assert.equal(await midDefineWait, 'after-defer');
+
+  // 16. Interaction boundary load failure rejects pending undefined waiters in scope
+  const interactionHost = new MockElement() as unknown as Element;
+  (interactionHost as unknown as MockElement).localName = 'hyd-interaction-root';
+  const interactionChild = new MockElement() as unknown as Element;
+  (interactionChild as unknown as MockElement).localName = 'hyd-interaction-child';
+  (interactionChild as unknown as MockElement).parentNode = interactionHost;
+  const interactionWait = whenHydrated(interactionChild);
+  const interactionErr = new Error('interaction chunk failed');
+  (mockWindow.__webui as { _hc?: (el: Element, ok: number, err?: unknown) => void })
+    ._hc?.(interactionHost, 2, interactionErr);
+  await assert.rejects(interactionWait, err => err === interactionErr);
+
   // Ensure live contract.renderWork binding stays active
   assert.ok(contract.renderWork !== undefined);
 });
