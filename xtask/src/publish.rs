@@ -32,19 +32,19 @@ mod sdk;
 // ── Platform mapping ────────────────────────────────────────────────────
 
 /// Mapping from Rust target triple to platform identifiers and binary filenames.
-pub(crate) struct PlatformEntry {
-    pub(crate) triple: &'static str,
-    pub(crate) npm_package: &'static str,
-    pub(crate) press_npm_package: &'static str,
+struct PlatformEntry {
+    triple: &'static str,
+    npm_package: &'static str,
+    press_npm_package: &'static str,
     nuget_rid: &'static str,
     ffi_lib: &'static str,
-    pub(crate) node_addon: &'static str,
-    pub(crate) cli_binary: &'static str,
+    node_addon: &'static str,
+    cli_binary: &'static str,
     /// Suffix appended to CLI binary in `publish/native/` (e.g. `"darwin-arm64"`).
-    pub(crate) platform_suffix: &'static str,
+    platform_suffix: &'static str,
 }
 
-pub(crate) const PLATFORMS: &[PlatformEntry] = &[
+const PLATFORMS: &[PlatformEntry] = &[
     PlatformEntry {
         triple: "x86_64-unknown-linux-gnu",
         npm_package: "webui-linux-x64",
@@ -1021,7 +1021,7 @@ fn native_binary_name(platform: &PlatformEntry) -> String {
     }
 }
 
-pub(crate) fn press_cli_binary(platform: &PlatformEntry) -> &'static str {
+fn press_cli_binary(platform: &PlatformEntry) -> &'static str {
     if platform.cli_binary.ends_with(".exe") {
         "webui-press.exe"
     } else {

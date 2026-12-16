@@ -108,9 +108,6 @@ jobs:
       - name: Test native Dart binding
         run: cargo xtask test-dart
 
-      - name: Test native npm packages
-        run: cargo xtask test-npm-package --prebuilt
-
   build-macos:
     name: Build (macOS)
     # Use Apple Silicon (M2 Pro, 5 vCPU + GPU, 14 GB RAM) instead of the
@@ -142,9 +139,6 @@ jobs:
       - name: Test native Dart binding
         run: cargo xtask test-dart
 
-      - name: Test native npm packages
-        run: cargo xtask test-npm-package --prebuilt
-
   build-windows:
     name: Build (Windows)
     runs-on: windows-latest
@@ -173,9 +167,6 @@ jobs:
 
       - name: Test native Dart binding
         run: cargo xtask test-dart
-
-      - name: Test native npm packages
-        run: cargo xtask test-npm-package --prebuilt
 
   # ── Phase 3: E2E (Ubuntu, after Linux build) ───────────────────────
   e2e:

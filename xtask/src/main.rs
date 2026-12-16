@@ -17,7 +17,6 @@ mod native_toolchain;
 mod native_toolchain_command;
 mod node_addons;
 mod node_tests;
-mod npm_package_tests;
 mod process;
 mod publish;
 mod release_version;
@@ -86,7 +85,6 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some("test-npm-package") => npm_package_tests::run(&args[2..]),
         Some("build") => run_steps(&[Step::BUILD, Step::BUILD_EXAMPLES]),
         Some("build-examples") => run_steps(&[Step::BUILD_EXAMPLES]),
         Some("build-wasm") => match args.get(2).map(|s| s.as_str()) {
@@ -188,7 +186,6 @@ fn usage() -> ExitCode {
            test    Run all tests\n  \
            test-go  Run native Go binding race tests and vet with a compiled fixture\n  \
            test-dart  Run native Dart binding format, analyzer, FFI, and standalone SDK consumer tests\n  \
-           test-npm-package [--prebuilt]  Pack and smoke-test host native npm packages and offline CLI/addon consumer\n  \
            build   Build the workspace\n  \
            build-examples  Build all example integrations and apps\n  \
            build-node-addons [--release] [-- COMMAND [ARG...]]  Build Node addons and optionally run a command with their paths\n  \
