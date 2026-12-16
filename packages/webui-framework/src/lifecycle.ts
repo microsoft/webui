@@ -57,8 +57,7 @@ export function installHydrationLifecycle(): void {
   if (phase & HydrationPhase.Installed) return;
   phase |= HydrationPhase.Installed;
   const hasBrowserDocument =
-    typeof document !== 'undefined' &&
-    typeof document.addEventListener === 'function';
+    typeof document < 'u' && !!document.addEventListener;
   // The head marker precedes runtime startup, even when the independent
   // streaming coordinator arrives later. Reserve its completion gate once.
   if (hasBrowserDocument && isStreamingHydrationMode()) beginStreamingGate();
@@ -108,9 +107,11 @@ let streamingGate: StreamingGate | undefined;
  * Call before a component begins hydration.
  * Increments the pending counter and (once) places the global start mark.
  */
+const TOTAL_MARK = 'webui:hydrate:total';
+
 export function hydrationStart(): void {
   if (!(phase & HydrationPhase.Started)) {
-    performance.mark('webui:hydrate:total:start');
+    performance.mark(`${TOTAL_MARK}:start`);
     phase |= HydrationPhase.Started;
   }
   pendingCount++;
@@ -205,12 +206,8 @@ function tryComplete(): void {
   // A streaming page with no components at all reaches terminal without ever
   // calling hydrationStart(), so there is no start mark to measure against.
   if (phase & HydrationPhase.Started) {
-    performance.mark('webui:hydrate:total:end');
-    performance.measure(
-      'webui:hydrate:total',
-      'webui:hydrate:total:start',
-      'webui:hydrate:total:end',
-    );
+    performance.mark(`${TOTAL_MARK}:end`);
+    performance.measure(TOTAL_MARK, `${TOTAL_MARK}:start`, `${TOTAL_MARK}:end`);
   }
   window.dispatchEvent(new Event('webui:hydration-complete'));
 }

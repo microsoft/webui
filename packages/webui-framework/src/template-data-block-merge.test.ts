@@ -25,9 +25,13 @@ describe('SSR data block lossless merge', () => {
               strategy: 'style',
               resources: {
                 'preloaded-card': { kind: 'style', css: '.preloaded{}' },
+                'preloaded-null': { kind: 'style', css: null },
+                'ssr-null': { kind: 'style', css: '.keep-preloaded{}' },
               },
               closures: {
                 'preloaded-card': ['preloaded-card'],
+                'preloaded-null': ['preloaded-null'],
+                'ssr-null': ['ssr-null'],
               },
             },
           },
@@ -51,9 +55,13 @@ describe('SSR data block lossless merge', () => {
                   strategy: 'style',
                   resources: {
                     'ssr-card': { kind: 'style', css: '.ssr{}' },
+                    'preloaded-null': { kind: 'style', css: '.from-ssr{}' },
+                    'ssr-null': { kind: 'style', css: null },
                   },
                   closures: {
                     'ssr-card': ['ssr-card'],
+                    'preloaded-null': ['preloaded-null'],
+                    'ssr-null': ['ssr-null'],
                   },
                 },
                 templates: {
@@ -89,6 +97,16 @@ describe('SSR data block lossless merge', () => {
       assert.equal(window.__webui!.styleInventory, '0c');
       assert.ok(window.__webui!.componentStyles?.resources['preloaded-card']);
       assert.ok(window.__webui!.componentStyles?.resources['ssr-card']);
+      assert.equal(
+        (window.__webui!.componentStyles?.resources['preloaded-null'] as { css?: string | null })?.css,
+        '.from-ssr{}',
+        'concrete SSR CSS must win over pre-registered null CSS',
+      );
+      assert.equal(
+        (window.__webui!.componentStyles?.resources['ssr-null'] as { css?: string | null })?.css,
+        '.keep-preloaded{}',
+        'concrete pre-registered CSS must not be clobbered by SSR null CSS',
+      );
     } finally {
       if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
       else Reflect.deleteProperty(globalThis, 'window');

@@ -134,7 +134,11 @@ export function sameComponentStyleClosure(
 }
 
 function failStyle(prefix: string, kind: string, id: string): never {
-  fail(`${prefix} component style ${kind} "${id}".`);
+  fail(
+    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? `${prefix} component style ${kind} "${id}".`
+      : 'Invalid styles.',
+  );
 }
 
 const styleCatalogBridge: StyleCatalogBridge = [
@@ -155,20 +159,26 @@ declare const __WEBUI_DEV__: boolean;
 /** Validate and detach a componentStyles payload before any registry mutation. */
 export function prepareComponentStyles(value: unknown): ComponentStyles | undefined {
   if (value === undefined) return undefined;
-  if (!isObject(value) || value.version !== 1) fail('componentStyles must use version 1.');
+  if (!isObject(value) || value.version !== 1) {
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? 'componentStyles must use version 1.'
+        : 'Invalid styles.',
+    );
+  }
   const { strategy, resources: rawResources, closures: rawClosures } = value;
   if (strategy !== 'link' && strategy !== 'style' && strategy !== 'module') {
     fail(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? 'componentStyles strategy must be "link", "style", or "module".'
-        : 'Invalid componentStyles strategy.',
+        : 'Invalid styles.',
     );
   }
   if (!isObject(rawResources) || !isObject(rawClosures)) {
     fail(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? 'componentStyles resources and closures must be objects.'
-        : 'Invalid componentStyles.',
+        : 'Invalid styles.',
     );
   }
 

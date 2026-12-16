@@ -125,12 +125,19 @@ export class WebUIElement extends TemplateElement {
   constructor() {
     super();
     const names = getObservableNames(this.constructor as Function);
+    const rec = this as Record<string, unknown>;
     let tr: readonly string[] | undefined;
-    for (const name of Object.keys(this)) {
-      if (!names.has(name) && !(tr ??= this.$cm()?.tr)?.includes(name)) continue;
-      (this.$pu ??= Object.create(null) as Record<string, unknown>)[name] =
-        (this as Record<string, unknown>)[name];
-      delete (this as Record<string, unknown>)[name];
+    for (const name of Object.getOwnPropertyNames(this)) {
+      const isObs = names.has(name);
+      if (!isObs && !(tr ??= this.$cm()?.tr)?.includes(name)) continue;
+      const pu = (this.$pu ??= Object.create(null) as Record<string, unknown>);
+      pu[name] = rec[name];
+      if (isObs) delete rec[name];
+      else Object.defineProperty(this, name, {
+        configurable: true,
+        get: () => pu[name],
+        set: (v: unknown) => { if (this.matches(':defined')) pu[name] = v; },
+      });
     }
   }
 

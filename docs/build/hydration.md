@@ -171,9 +171,10 @@ discovery.
   `static loader()` + `ssrFresh` for route-level data, and check
   `this.$hydratedFromSSR` in component-level islands that fetch data on mount.
 - Missing optional coordinator/browser support falls back to eager hydration.
-- SSR bootstrap state (`#webui-data.state`) remains available until active
-  SSR-open `<if lazy>` scripts and interaction boundaries settle, and is
-  released automatically afterwards so startup payloads are never retained.
+- SSR bootstrap state (`#webui-data.state`) remains available while active
+  SSR-open `<if lazy>` scripts and interaction boundaries settle (up to a
+  15-second safety timeout), and is released automatically afterwards or on
+  soft navigation so startup payloads are never retained indefinitely.
   Applications can read initial server-projected state before release via
   `getSSRState(key?)` (from `@microsoft/webui-framework`, `runtime.js`, or
   `templates.js`) and hold the bootstrap window across custom asynchronous

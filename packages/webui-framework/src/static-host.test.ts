@@ -417,4 +417,36 @@ describe('dormant template host runtime', () => {
     liveHost.$dd();
     assert.equal(liveActivations, 1, 'a pre-upgrade live write must wake the static host on upgrade');
   });
+
+  test('noop host preserves live delta over older SSR seed on inherited setters like title', () => {
+    const tag = `noop-inherited-setter-${Date.now()}`;
+    registerTemplate(tag, { v: 8, h: '', se: 1, th: 1 });
+
+    // Pre-upgrade parent writes arrive BEFORE the static host is defined.
+    const host = Object.assign(new HTMLElement(), {
+      localName: tag,
+      tagName: tag.toUpperCase(),
+      isConnected: true,
+      firstChild: {},
+    }) as HTMLElement & { title?: string };
+    writeComplexProperty(host, 'title', 'SSR Seed Title', false);
+    writeComplexProperty(host, 'title', 'Live Delta Title', true);
+
+    // Now the static-host runtime defines the NoopTemplateHost subclass.
+    window.dispatchEvent(new CustomEvent('webui:templates-registered', {
+      detail: { templates: { [tag]: window.__webui!.templates![tag] } },
+    }));
+    const NoopCtor = registry.get(tag)!;
+    let titleValue = '';
+    Object.defineProperty(NoopCtor.prototype, 'title', {
+      get() { return titleValue; },
+      set(v: string) { titleValue = v; },
+      configurable: true,
+    });
+
+    Object.setPrototypeOf(host, NoopCtor.prototype);
+    (host as unknown as { connectedCallback(): void }).connectedCallback();
+
+    assert.equal(titleValue, 'Live Delta Title', 'older SSR seed must not overwrite newer live delta on inherited setter');
+  });
 });

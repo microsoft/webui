@@ -50,7 +50,7 @@
 import {
   deferTemplateDefinition,
   getTemplate,
-  isKnownWebUITag,
+  hasPendingTemplateDefinition,
   templateRuntimeReady,
 } from './template-registry.js';
 import { lazyBlockOwner, findLazyFragment, requireLazyFragment } from './lazy-contract.js';
@@ -277,10 +277,10 @@ const EMPTY_ARR: never[] = [];
 const EMPTY_SET: ReadonlySet<string> = new Set<string>();
 const MISSING_TEMPLATE = typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
   ? 'template metadata is unavailable'
-  : 'missing template';
+  : 'blocked';
 const DEFERRED_REASON = typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
   ? 'hydration is deferred'
-  : 'deferred';
+  : 'blocked';
 const ancestorReleaseQueue: TemplateElement[] = [];
 let ancestorReleaseIndex = 0;
 let ancestorReleaseActive = false;
@@ -417,13 +417,14 @@ function queuePendingParentState(
   let pending = pendingParentStateByElement.get(element);
   if (!pending) pendingParentStateByElement.set(element, pending = {});
   if (replayAfterHydration) {
+    if (Object.hasOwn(element, name)) delete (element as unknown as Record<string, unknown>)[name];
     (pending.d ??= Object.create(null) as Record<string, unknown>)[name] = value;
     // SSR seeding supplies values for DOM that has already rendered.
     blockRenderWork(
       element,
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? 'the component definition has not loaded'
-        : 'unloaded',
+        : 'blocked',
     );
   } else {
     (pending.s ??= Object.create(null) as Record<string, unknown>)[name] = value;
@@ -447,7 +448,9 @@ function isUnupgradedWebUITarget(element: Element): boolean {
   const tag = element.localName;
   if (!tag.includes('-')) return false;
   const ctor = customElements.get(tag);
-  return ctor ? ctor.prototype instanceof TemplateElement : isKnownWebUITag(tag);
+  return ctor
+    ? ctor.prototype instanceof TemplateElement
+    : !!(getTemplate(tag) || hasPendingTemplateDefinition(tag) || window.__webui?.templateHostExclusions?.has(tag));
 }
 
 type TemplateObservedConstructor = CustomElementConstructor & {
@@ -573,7 +576,7 @@ export class TemplateElement extends HTMLElement {
    *  absent on the client. Only these instances need the per-binding
    *  scope-known walk; authored components never set this. */
   declare private $us: boolean | undefined;
-  declare private $templateState: Record<string, unknown> | undefined;
+  declare private $ts: Record<string, unknown> | undefined;
   declare private $pr: Set<string> | undefined;
   declare private $ds: Record<string, unknown> | undefined;
   declare private $dw: Set<string> | undefined;
@@ -955,7 +958,7 @@ export class TemplateElement extends HTMLElement {
     if (fromBoundary) {
       const ds = this.$ds;
       if (ds) for (const k of Object.keys(ds)) if (!this.$dw?.has(k)) delete ds[k];
-      const ts = this.$templateState;
+      const ts = this.$ts;
       if (ts) {
         for (const k in ts) {
           if (!this.$dr?.has(k) && shouldApplyTemplateSSR(this, k)) {
@@ -1079,24 +1082,21 @@ export class TemplateElement extends HTMLElement {
   }
 
   private $pp(replayAfterHydration: boolean): Record<string, unknown> | undefined {
-    const pending = consumePendingParentState(this, false);
-    if (!pending) return undefined;
-
-    if (pending.s) this.$ai(pending.s, true);
-    const delta = pending.d;
-    if (!delta) return undefined;
-    if (!replayAfterHydration) {
-      this.$ai(delta, true);
-      return undefined;
+    const p = pendingParentStateByElement.get(this);
+    if (!p) return undefined;
+    const { s, d } = p;
+    if (s) {
+      delete p.s;
+      this.$ai(s, true);
     }
-    if (this.$deferredSSR) {
-      blockRenderWork(this, DEFERRED_REASON);
-      this.$ai(delta, true, true);
-      const dw = this.$dr ??= new Set();
-      for (const k of Object.keys(delta)) dw.add(k);
-      return undefined;
+    if (!d) pendingParentStateByElement.delete(this);
+    else if (replayAfterHydration && this.$deferredSSR) blockRenderWork(this, DEFERRED_REASON);
+    else {
+      pendingParentStateByElement.delete(this);
+      if (replayAfterHydration) return d;
+      this.$ai(d, true);
     }
-    return delta;
+    return undefined;
   }
 
   [REQUEST_UPDATE](path?: string): void {
@@ -1165,7 +1165,7 @@ export class TemplateElement extends HTMLElement {
     const unavailable = this.$deferredSSR
       ? DEFERRED_REASON
       : !this.$hydrated || !this.$root
-        ? (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'the component has not mounted' : 'unmounted')
+        ? (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'the component has not mounted' : 'blocked')
         : undefined;
     return requestWhenRendered(this, unavailable, callback);
   }
@@ -1680,7 +1680,7 @@ export class TemplateElement extends HTMLElement {
   $resolveValue(path: PathSpec, scope?: unknown, dotless?: 1): unknown {
     const root = dotless && typeof path === 'string' ? path : pathRoot(path);
     const frame = findScope(root, scope as ScopeFrame | undefined);
-    const state = this.$templateState;
+    const state = this.$ts;
     const value = frame
       ? frame.value
       : state && Object.hasOwn(state, root) && !hasAuthoredMember(this, root)
@@ -1698,13 +1698,13 @@ export class TemplateElement extends HTMLElement {
     if (frame
       ? frame.known === false
       : !hasAuthoredMember(this, root)
-        && !(this.$templateState && Object.hasOwn(this.$templateState, root))) {
+        && !(this.$ts && Object.hasOwn(this.$ts, root))) {
       return false;
     }
     return relaxedPartialHost === this
       || !(frame ? frame.partial : this.$pr?.has(root))
       || !!dotWalk(
-        frame ? frame.value : this.$templateState![root],
+        frame ? frame.value : this.$ts![root],
         path,
         typeof path === 'string' ? root.length + 1 : 1,
         true,
@@ -2015,6 +2015,13 @@ function wireAttrs(
 
 let mismatchModule: typeof import('./hydration-mismatch.js') | undefined;
 
+function freezeMismatchLeaf(v: unknown): unknown {
+  if (v == null || typeof v !== 'object') return v;
+  if (Array.isArray(v)) return new Array(v.length);
+  for (const k in v) if (Object.hasOwn(v, k)) return { _: 1 };
+  return {};
+}
+
 function snapshotHydrationMismatch(
   host: TemplateElement,
   writes: ReadonlySet<string>,
@@ -2025,40 +2032,54 @@ function snapshotHydrationMismatch(
   readonly ctx: MismatchContext;
 } {
   const ownerMeta = host['$meta'];
-  const values = new Map<string, unknown>();
-  const recordKey = (k: string): void => {
-    if (values.has(k)) return;
-    const v = host.$resolveValue(k);
-    values.set(k, Array.isArray(v) ? v.slice() : v);
-  };
-  for (const k of writes) recordKey(k);
-  if (ownerMeta?.tr) for (const k of ownerMeta.tr) recordKey(k);
-  for (const k of host['$observableNames']()) recordKey(k);
+  const partsByScope = new Map<ScopeFrame | undefined, Map<readonly CompiledAttrPart[], string>>();
+  const valsByScope = new Map<ScopeFrame | undefined, Map<PathSpec, unknown>>();
 
-  const resolveSnapValue = (path: PathSpec, scope?: ScopeFrame): unknown => {
-    const r = pathRoot(path);
-    const frame = findScope(r, scope);
-    const base = frame ? frame.value : values.has(r) ? values.get(r) : host.$resolveValue(r);
-    return typeof path === 'string'
-      ? (path.length === r.length ? base : dotWalk(base, path, r.length + 1))
-      : dotWalk(base, path, 1);
-  };
-  const resolveSnapParts = (
+  const saveParts = (
+    snapScope: ScopeFrame | undefined,
     parts: readonly CompiledAttrPart[],
     paths: readonly PathSpec[] | undefined,
-    scope?: ScopeFrame,
-  ): string => {
-    let out = '';
-    for (let i = 0; i < parts.length; i++) {
-      const p = parts[i];
-      const piece = typeof p === 'string' ? p : String(resolveSnapValue(paths![p], scope) ?? '');
-      if (parts.length === 1) return piece;
-      out += piece;
+    srcScope: ScopeFrame | undefined,
+  ): void => {
+    let m = partsByScope.get(snapScope);
+    if (!m) partsByScope.set(snapScope, m = new Map());
+    if (!m.has(parts)) m.set(parts, resolveParts(host, parts, paths, srcScope));
+  };
+  const saveVal = (
+    snapScope: ScopeFrame | undefined,
+    path: PathSpec,
+    value: unknown,
+  ): void => {
+    let m = valsByScope.get(snapScope);
+    if (!m) valsByScope.set(snapScope, m = new Map());
+    if (!m.has(path)) m.set(path, value);
+  };
+  const saveCond = (
+    snapScope: ScopeFrame | undefined,
+    cond: CompiledCondition,
+    paths: readonly PathSpec[] | undefined,
+    srcScope: ScopeFrame | undefined,
+  ): void => {
+    const refs = cond[1];
+    if (!paths) return;
+    for (let i = 0; i < refs.length; i++) {
+      const p = paths[refs[i]];
+      saveVal(snapScope, p, freezeMismatchLeaf(host.$resolveValue(p, srcScope)));
+    }
+  };
+
+  const clonedMap = new Map<TemplateInstance, TemplateInstance>();
+  const scopeMap = new Map<ScopeFrame, ScopeFrame>();
+  const cloneScope = (s: ScopeFrame | undefined): ScopeFrame | undefined => {
+    if (!s) return undefined;
+    let out = scopeMap.get(s);
+    if (!out) {
+      out = { name: s.name, value: undefined, parent: cloneScope(s.parent) };
+      scopeMap.set(s, out);
     }
     return out;
   };
 
-  const clonedMap = new Map<TemplateInstance, TemplateInstance>();
   const stack: TemplateInstance[] = [root];
   const postOrder: TemplateInstance[] = [];
   while (stack.length > 0) {
@@ -2074,37 +2095,69 @@ function snapshotHydrationMismatch(
   for (let i = postOrder.length - 1; i >= 0; i--) {
     const src = postOrder[i];
     const m = src.meta;
+    const paths = (src.fragment ?? ownerMeta)?.p;
+    const snapScope = cloneScope(src.scope);
     const txLen = m.tx?.length ?? 0;
     const targets = new Array<Node | undefined>(src.targets.length);
-    for (let t = 0; t < src.targets.length; t++) {
-      const node = src.targets[t];
-      if (!node) continue;
-      if (t < txLen) {
+    if (m.tx) {
+      for (let t = 0; t < txLen; t++) {
+        const entry = m.tx[t];
+        const node = src.targets[t];
+        if (!node) continue;
         targets[t] = { data: (node as CharacterData).data } as unknown as Node;
-      } else {
+        if (entry[2] !== 1) saveParts(snapScope, entry[1], paths, src.scope);
+      }
+    }
+    if (m.a) {
+      for (let ai = 0; ai < m.a.length; ai++) {
+        const attr = m.a[ai];
+        const node = src.targets[txLen + ai];
+        if (!node) continue;
         const el = node as Element & Record<string, unknown>;
-        const attrName = m.a?.[t - txLen]?.[0];
-        const has = attrName ? el.hasAttribute(attrName) : false;
-        const val = has && attrName ? el.getAttribute(attrName) : null;
+        const [attrName, kind, operand] = attr;
+        const has = el.hasAttribute(attrName);
+        const val = has ? el.getAttribute(attrName) : null;
         const snapEl: Record<string, unknown> = {
           localName: el.localName,
           hasAttribute: (n: string) => n === attrName && has,
           getAttribute: (n: string) => (n === attrName ? val : null),
         };
-        if (attrName && attrName in el) snapEl[attrName] = el[attrName];
-        targets[t] = snapEl as unknown as Node;
+        if (attrName in el) snapEl[attrName] = typeof el[attrName] === 'object' ? undefined : el[attrName];
+        targets[txLen + ai] = snapEl as unknown as Node;
+        if (kind === ATTR_KIND_BOOLEAN) {
+          saveCond(snapScope, operand as CompiledCondition, paths, src.scope);
+        } else if (kind === ATTR_KIND_TEMPLATE) {
+          saveParts(snapScope, operand as CompiledAttrPart[], paths, src.scope);
+        } else if (kind === 0 && paths) {
+          const p = paths[operand as PathRef];
+          const v = host.$resolveValue(p, src.scope);
+          saveVal(snapScope, p, v == null ? null : String(v));
+        }
+      }
+    }
+    if (m.c) {
+      for (let ci = 0; ci < m.c.length; ci++) {
+        saveCond(snapScope, m.c[ci][0], paths, src.scope);
       }
     }
     const conds = src.conds.map(s => (s && (s as TemplateInstance).meta
       ? clonedMap.get(s as TemplateInstance)
       : undefined)) as TemplateInstance['conds'];
-    const repeats = src.repeats.map(rep => ({
-      ...rep,
-      instances: rep.instances.map(c => clonedMap.get(c)!),
-    }));
+    const repeats = src.repeats.map(rep => {
+      const repScope = cloneScope(rep.scope);
+      const col = host.$resolveValue(rep.collection, rep.scope);
+      saveVal(repScope, rep.collection, Array.isArray(col) ? new Array(col.length) : undefined);
+      return {
+        ...rep,
+        scope: repScope,
+        container: null,
+        start: null,
+        instances: rep.instances.map(c => clonedMap.get(c)!),
+      };
+    });
     clonedMap.set(src, {
       meta: m,
-      scope: src.scope ? { ...src.scope } : undefined,
+      scope: snapScope,
       fragment: src.fragment,
       container: null,
       nodes: EMPTY_ARR,
@@ -2117,7 +2170,11 @@ function snapshotHydrationMismatch(
   return {
     writes: new Set(writes),
     root: clonedMap.get(root)!,
-    ctx: { resolveParts: resolveSnapParts, resolveValue: resolveSnapValue, ownerMeta },
+    ctx: {
+      resolveParts: (parts, _paths, scope) => partsByScope.get(scope)?.get(parts) ?? '',
+      resolveValue: (path, scope) => valsByScope.get(scope)?.get(path),
+      ownerMeta,
+    },
   };
 }
 
@@ -2229,16 +2286,29 @@ function activateDeferredSSRWithState(
   }
 }
 
-function stashPreUpgrade(host: TemplateElement): void {
+function takePreUpgrade(host: TemplateElement): Record<string, unknown> | undefined {
   const pu = host.$pu;
-  if (!pu) return;
+  if (!pu) return undefined;
   host.$pu = undefined;
-  for (const k of Object.keys(pu)) queuePendingParentState(host, k, pu[k], true);
+  const rec = host as unknown as Record<string, unknown>;
+  for (const k in pu) delete rec[k];
+  return pu;
 }
 
-function applyLiveMap(host: TemplateElement, src: Record<string, unknown>): void {
-  for (const k of Object.keys(src)) {
-    if (!setStateKey(host, k, src[k])) (host as unknown as Record<string, unknown>)[k] = src[k];
+function stashPreUpgrade(host: TemplateElement): void {
+  const pu = takePreUpgrade(host);
+  if (pu) for (const k in pu) queuePendingParentState(host, k, pu[k], true);
+}
+
+function applyLiveMap(
+  host: TemplateElement,
+  src: Record<string, unknown>,
+  skip?: ReadonlySet<string>,
+): void {
+  for (const k in src) {
+    if (!skip?.has(k) && !setStateKey(host, k, src[k])) {
+      (host as unknown as Record<string, unknown>)[k] = src[k];
+    }
   }
 }
 
@@ -2275,10 +2345,7 @@ function mountTemplate(
   } else if (shadow && !resetClientShadow) {
     root = shadow;
     isSSR = true;
-  } else if (
-    !shadowInit &&
-    (host.firstChild || (!reconnecting && pendingParentStateByElement.get(host)?.s))
-  ) {
+  } else if (!shadowInit && host.firstChild) {
     isSSR = true;
   } else if (renderShadow) {
     freshShadow = shadow === null;
@@ -2320,9 +2387,8 @@ function mountTemplate(
   }
   hydrationStart();
   try {
-    const preUpgrade = host.$pu;
-    host.$pu = undefined;
-    if (!isSSR && preUpgrade) Object.assign(host, preUpgrade);
+    const preUpgrade = takePreUpgrade(host);
+    if (!isSSR && preUpgrade) applyLiveMap(host, preUpgrade);
     let liveParentDelta: Record<string, unknown> | undefined;
     try {
       if (!reconnecting) {
@@ -2365,15 +2431,18 @@ function mountTemplate(
       host['$hydrated'] = host['$ready'] = true;
       unblockRenderWork(host);
       if (isSSR) {
-        if (liveParentDelta) applyLiveMap(host, liveParentDelta);
-        if (preUpgrade) applyLiveMap(host, preUpgrade);
+        const deferred = host['$dr'];
+        if (liveParentDelta) applyLiveMap(host, liveParentDelta, deferred);
+        if (preUpgrade) applyLiveMap(host, preUpgrade, deferred);
       }
       host['$sa']();
-      if (isSSR && host['$dr']) replayDeferredWrites(host);
-      else if (isSSR && host[RENDER_PENDING]) host[RENDER](true);
-      if (isSSR && reconnecting) {
-        invalidateRawValues(host['$root']);
-        host.$updateInstance(host['$root'], true);
+      if (isSSR) {
+        if (host['$dr']) replayDeferredWrites(host);
+        else if (host[RENDER_PENDING]) host[RENDER](true);
+        if (reconnecting) {
+          invalidateRawValues(host['$root']);
+          host.$updateInstance(host['$root'], true);
+        }
       }
       formOk = true;
     } finally {
@@ -2489,8 +2558,8 @@ function deferClientTemplate(
 }
 
 function writeTemplateState(host: TemplateElement, key: string, value: unknown): boolean {
-  let state = host['$templateState'];
-  if (!state) state = host['$templateState'] = Object.create(null) as Record<string, unknown>;
+  let state = host['$ts'];
+  if (!state) state = host['$ts'] = Object.create(null) as Record<string, unknown>;
   if (Object.hasOwn(state, key) && Object.is(state[key], value)) return false;
   state[key] = value;
   return true;
@@ -2711,7 +2780,7 @@ function patchAttrAt(
       el,
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? 'the component has not upgraded'
-        : 'unloaded',
+        : 'blocked',
     );
   }
   if (text === null) el.removeAttribute(name);

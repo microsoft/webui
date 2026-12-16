@@ -108,6 +108,6 @@ export function requestWhenRendered<T>(
   return Promise.reject(new Error(
     typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
       ? '[WebUI] $whenRendered() requires renderCompletion — pass { renderCompletion } to startRuntime({ renderCompletion }) from "@microsoft/webui-framework/render-completion.js".'
-      : '[WebUI] renderCompletion is not installed.',
+      : '[WebUI] Missing renderCompletion.',
   ));
 }

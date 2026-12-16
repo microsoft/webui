@@ -1279,7 +1279,7 @@ describe('TemplateElement.connectedCallback — streamed-host (data-ws) deferral
       assert.equal((el as unknown as { $ready: boolean }).$ready, true);
       assert.equal(el.$hydratedFromSSR, true);
       assert.equal(el['$hydrated'], false);
-      for (const key of ['$root', '$templateState', '$dp', '$mp', RENDER_PENDING]) {
+      for (const key of ['$root', '$ts', '$dp', '$mp', RENDER_PENDING]) {
         assert.equal(Object.hasOwn(el, key), false, `dormant host allocated ${String(key)}`);
       }
       // The marker stays until the boundary activates the instance.
@@ -1767,7 +1767,7 @@ describe('TemplateElement.define — ordinary (non-streaming) authored definitio
 
       const el = new (ctor as CustomElementConstructor)() as unknown as {
         attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null): void;
-        $templateState: Record<string, unknown> | null;
+        $ts: Record<string, unknown> | null;
       };
       Object.defineProperty(el, 'localName', { value: tag });
 
@@ -1776,7 +1776,7 @@ describe('TemplateElement.define — ordinary (non-streaming) authored definitio
       el.attributeChangedCallback('title', null, 'Hello from router nav');
 
       assert.equal(
-        el.$templateState?.title,
+        el.$ts?.title,
         'Hello from router nav',
         'the template-only binding must receive and update from the client-created host attribute',
       );
@@ -2039,12 +2039,17 @@ describe('TemplateElement — deferred SSR seeding and hydration unblock orderin
       } as unknown as Element;
       writeComplexProperty(unupgraded, 'label', 'live-pre-upgrade', true);
       Object.setPrototypeOf(unupgraded, DeferredChild.prototype);
-      const upgraded = unupgraded as unknown as DeferredChildHost;
+      const upgraded = unupgraded as unknown as DeferredChildHost & { $hw(): boolean };
       upgraded.$deferredSSR = true;
 
+      // SSR seed stays untouched while deferred; live delta remains queued until activation.
       upgraded.$pp(true);
-      assert.equal(upgraded._label, 'live-pre-upgrade');
+      assert.equal(upgraded._label, undefined);
+      assert.equal(upgraded.$hw(), true);
       await assert.rejects(whenRendered(parent), { name: 'InvalidStateError' });
+      upgraded.$deferredSSR = false;
+      const delta = (upgraded.$pp(true) as unknown as Record<string, unknown> | undefined);
+      assert.equal(delta?.label, 'live-pre-upgrade');
       unblockRenderWork(unupgraded);
     } finally {
       unblockRenderWork(child);
@@ -3395,7 +3400,7 @@ describe('TemplateElement — nested root structural block placement and movemen
       Object.defineProperty(host, '$meta', { value: meta, writable: true });
       Object.defineProperty(host, '$deferredSSR', { value: true, writable: true });
       Object.defineProperty(host, '$ready', { value: true, writable: true });
-      Object.defineProperty(host, '$templateState', {
+      Object.defineProperty(host, '$ts', {
         value: Object.assign(Object.create(null) as Record<string, unknown>, { items: nextItems }),
         writable: true,
       });
@@ -4236,4 +4241,229 @@ test('hydration mismatch snapshots synchronously so async post-hydration mutatio
 
   assert.deepEqual(warnings, [], 'seeded SSR state + valid async post-hydration update must not warn');
   assert.equal(attrs.get('data-title'), 'Valid Async Update');
+});
+
+test('empty client-created Light DOM child with queued SSR seed still clones template as client mount', () => {
+  const tag = 'test-empty-client-pending-seed';
+  registerTemplateData({ [tag]: { v: TEMPLATE_META_VERSION, h: '<p>Client</p>', l: [2, 0], tr: ['label'] } });
+  let cloned = 0;
+  const fakeDoc = globalThis.document as unknown as {
+    createElement?: () => unknown;
+    createDocumentFragment?: () => unknown;
+    importNode?: () => unknown;
+  };
+  const origCreateElement = fakeDoc.createElement;
+  const origCreateFragment = fakeDoc.createDocumentFragment;
+  const origImportNode = fakeDoc.importNode;
+  const fakeCE = globalThis.customElements as unknown as { upgrade?: () => void };
+  const origUpgrade = fakeCE.upgrade;
+
+  fakeDoc.createElement = () => ({
+    innerHTML: '',
+    content: {
+      childNodes: [],
+      firstChild: null,
+      cloneNode: () => {
+        cloned++;
+        return { childNodes: [], firstChild: null };
+      },
+    },
+  });
+  fakeDoc.createDocumentFragment = () => ({ childNodes: [], firstChild: null, appendChild() {} });
+  fakeDoc.importNode = () => {
+    cloned++;
+    return { childNodes: [], firstChild: null };
+  };
+  fakeCE.upgrade = () => {};
+
+  try {
+    class EmptyClientChild extends TemplateElement {}
+    const el = new EmptyClientChild();
+    const raw = el as unknown as {
+      localName: string;
+      tagName: string;
+      isConnected: boolean;
+      childNodes: unknown[];
+      appendChild(node: unknown): unknown;
+    };
+    raw.localName = tag;
+    raw.tagName = tag.toUpperCase();
+    raw.isConnected = true;
+    raw.appendChild = (node: unknown) => {
+      raw.childNodes.push(node);
+      return node;
+    };
+
+    // Queue an SSR seed on an empty Light DOM host — must NOT trick mountTemplate into SSR mode.
+    writeComplexProperty(el, 'label', 'Seeded', false);
+    el.connectedCallback();
+    assert.equal(el.$hydratedFromSSR, false, 'empty client-created host must not be classified as SSR');
+    assert.equal(cloned, 1, 'empty client-created host must clone its client template');
+  } finally {
+    fakeDoc.createElement = origCreateElement;
+    fakeDoc.createDocumentFragment = origCreateFragment;
+    fakeDoc.importNode = origImportNode;
+    fakeCE.upgrade = origUpgrade;
+  }
+});
+
+test('pre-upgrade expando and queued live :prop preserve chronological write order in both directions', () => {
+  const tag = 'test-expando-prop-ordering';
+  registerTemplateData({ [tag]: { v: TEMPLATE_META_VERSION, h: '', l: [0], tr: ['label'] } });
+
+  // Case 1: expando written first, then newer live :prop -> live :prop deletes stale expando and wins.
+  const first = Object.assign(new HTMLElement(), {
+    localName: tag,
+    tagName: tag.toUpperCase(),
+  }) as unknown as Element & Record<string, unknown>;
+  first.label = 'older-expando';
+  writeComplexProperty(first, 'label', 'newer-prop', true);
+  assert.equal(Object.hasOwn(first, 'label'), false, 'newer live :prop must clear superseded own expando');
+  const p1 = consumePendingParentState(first);
+  assert.equal(p1?.d?.label, 'newer-prop');
+
+  // Case 2: live :prop written first, then newer expando -> expando stays on element and wins on replay.
+  const second = Object.assign(new HTMLElement(), {
+    localName: tag,
+    tagName: tag.toUpperCase(),
+  }) as unknown as Element & Record<string, unknown>;
+  writeComplexProperty(second, 'label', 'older-prop', true);
+  second.label = 'newer-expando';
+  assert.equal(Object.hasOwn(second, 'label'), true);
+  assert.equal(second.label, 'newer-expando');
+});
+
+test('deferred SSR activation keeps newer $dr writes over older queued live delta and stashed pre-upgrade values', () => {
+  const tag = 'test-deferred-dr-precedence';
+  registerTemplateData({
+    [tag]: {
+      v: TEMPLATE_META_VERSION,
+      h: '<span></span>',
+      l: [2, 1],
+      tx: [[[1, 0], [0]]],
+      dp: { label: [0] },
+      p: ['label'],
+      tr: ['label'],
+    },
+  });
+
+  const textNode = { nodeType: 3, data: 'SSR', nextSibling: null };
+  const span = {
+    nodeType: 1,
+    localName: 'span',
+    firstChild: textNode,
+    lastChild: textNode,
+    childNodes: [textNode],
+    nextSibling: null,
+  };
+
+  class DeferredPrecedence extends TemplateElement {
+    _label = 'SSR';
+    protected override $observableNames(): Set<string> {
+      return new Set(['label']);
+    }
+    protected override $shouldDeferSSRHydration(): boolean {
+      return true;
+    }
+    get label(): string { return this._label; }
+    set label(v: string) {
+      this._label = v;
+      this[REQUEST_UPDATE]('label');
+    }
+  }
+
+  const host = new DeferredPrecedence();
+  const raw = host as unknown as {
+    localName: string;
+    tagName: string;
+    isConnected: boolean;
+    childNodes: unknown[];
+    $deferredSSR: boolean;
+    $activateDeferredSSR(): void;
+  };
+  raw.localName = tag;
+  raw.tagName = tag.toUpperCase();
+  raw.isConnected = true;
+  raw.childNodes.push(span);
+
+  // Queue an older live delta before deferred mount.
+  writeComplexProperty(host, 'label', 'older-queued-delta', true);
+  host.connectedCallback();
+  assert.equal(raw.$deferredSSR, true);
+
+  // Newer write while deferred lands in `$dr` and must supersede older queued delta on activation.
+  host.label = 'newest-deferred-write';
+  raw.$activateDeferredSSR();
+  assert.equal(host.label, 'newest-deferred-write');
+  assert.equal(textNode.data, 'newest-deferred-write');
+});
+
+test('hydration mismatch snapshot captures nested object leaf values synchronously before post-mount mutation', async () => {
+  const tag = 'test-sync-nested-mismatch-snapshot';
+  registerTemplateData({
+    [tag]: {
+      v: TEMPLATE_META_VERSION,
+      h: '<div><span></span></div>',
+      l: [2, 2, 1],
+      tx: [[[2, 0], [0]]],
+      dp: { profile: [0] },
+      p: [['profile', 'name']],
+      tr: ['profile'],
+    },
+  });
+
+  const textNode = { nodeType: 3, data: 'Server Name', nextSibling: null };
+  const span = {
+    nodeType: 1,
+    localName: 'span',
+    firstChild: textNode,
+    lastChild: textNode,
+    childNodes: [textNode],
+    nextSibling: null,
+  };
+  const div = {
+    nodeType: 1,
+    localName: 'div',
+    firstChild: span,
+    lastChild: span,
+    childNodes: [span],
+    nextSibling: null,
+  };
+
+  class NestedMutator extends TemplateElement {
+    profile = { name: 'Server Name' };
+    protected override $observableNames(): Set<string> {
+      return new Set(['profile']);
+    }
+    protected override hydratedCallback(): void {
+      // Mutate nested object synchronously after hydration completes: snapshot already
+      // captured 'Server Name' (matching SSR DOM), so no false-positive warning may fire.
+      this.profile.name = 'Mutated After Hydration';
+    }
+  }
+
+  const host = new NestedMutator();
+  const raw = host as unknown as {
+    localName: string;
+    tagName: string;
+    isConnected: boolean;
+    childNodes: unknown[];
+  };
+  raw.localName = tag;
+  raw.tagName = tag.toUpperCase();
+  raw.isConnected = true;
+  raw.childNodes.push(div);
+  host[REQUEST_UPDATE]('profile');
+
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (msg?: unknown) => { warnings.push(String(msg)); };
+  try {
+    host.connectedCallback();
+    await new Promise((r) => setTimeout(r, 25));
+  } finally {
+    console.warn = origWarn;
+  }
+
+  assert.deepEqual(warnings, [], 'mutating nested object properties after hydration must not trigger a false mismatch');
 });

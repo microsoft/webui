@@ -498,6 +498,45 @@ test('replays edits in last-edit order, preserves InputEvent payload, and dedupl
   ]);
 });
 
+test('interaction hydration releases its SSR state lease on safety timeout without disabling later clicks', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  let released = 0;
+  const bag: { state?: Record<string, unknown>; _sl?: number; _rb?: () => void } = {
+    state: { k: 'v' },
+    _rb() {
+      released++;
+      delete bag.state;
+    },
+  };
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    writable: true,
+    value: { __webui: bag },
+  });
+  try {
+    const root = new FakeElement();
+    let loads = 0;
+    install(root, async () => { loads++; });
+    assert.equal(bag._sl, 1, 'boundary acquires an SSR state lease while state is live');
+
+    t.mock.timers.tick(15_000);
+    assert.equal(bag._sl, undefined, 'safety timeout releases _sl without waiting for interaction');
+    assert.equal(bag.state, undefined, 'bootstrap state releases when the last lease times out');
+    assert.equal(released, 1);
+
+    // Boundary listeners must remain active after the state lease expires.
+    root.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(loads, 1, 'interaction boundary still hydrates when clicked after lease timeout');
+  } finally {
+    t.mock.timers.reset();
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
 test('disposing a loading boundary releases its pending edit ownership immediately and ignores late settlement', async () => {
   // 1. Nested boundaries: surviving inner settles first, then outer is disposed while its loader stays pending.
   const outer = new FakeElement();

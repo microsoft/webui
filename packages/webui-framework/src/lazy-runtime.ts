@@ -13,11 +13,11 @@ import {
   getTemplateRegistry,
   hasPendingTemplateDefinition,
   installTemplateRegistry,
+  mergeInventoryBits,
 } from './template-registry.js';
 import { TEMPLATES_REGISTERED_EVENT } from './template-events.js';
 import { fail } from './fail.js';
 import { resolveAsset } from './asset-base.js';
-import { mergeInventoryBits } from './inventory-bits.js';
 import {
   loadScripts,
   warnUnscriptedComponents,
@@ -122,20 +122,21 @@ interface Activation extends RenderTask {
 const pending = new WeakMap<Element, Map<ActivationKey, Activation>>();
 /** SSR-open fragments whose scripts can upgrade existing descendants. */
 const hydrating = new Set<Activation>();
+let hydratingLease: ReturnType<typeof setTimeout> | undefined;
 
-function bumpHydratingLease(delta: number): void {
+function dropHydratingLease(): void {
+  if (!hydratingLease) return;
+  clearTimeout(hydratingLease);
+  hydratingLease = undefined;
   const bag = window.__webui as ({ _sl?: number; _rb?: () => void } | undefined);
-  if (!bag) return;
-  const next = (bag._sl ?? 0) + delta;
-  if (next > 0) bag._sl = next;
-  else {
+  if (bag?._sl && !--bag._sl) {
     delete bag._sl;
     bag._rb?.();
   }
 }
 
 function dropHydrating(entry: Activation): void {
-  if (hydrating.delete(entry) && !hydrating.size) bumpHydratingLease(-1);
+  if (hydrating.delete(entry) && !hydrating.size) dropHydratingLease();
 }
 /** Terminal pack promises, pack errors, and failed activation handles. */
 const terminal = new WeakSet<object>();
@@ -167,10 +168,9 @@ export function resolve(id: string, owner?: string, mount?: boolean): TemplateMe
   if (!template) return;
   if (owner !== undefined && (template.f !== id || template.o !== owner)) {
     fail(
-      `"${id}" does not belong to <${owner}>.` +
-        (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-          ? ' Reload matching resources.'
-          : ''),
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? `"${id}" does not belong to <${owner}>. Reload matching resources.`
+        : `"${id}" != <${owner}>`,
     );
   }
   if (!owners.has(template)) {
@@ -246,7 +246,11 @@ async function install(region: string, url: string, priority: Priority): Promise
   } as RequestInit);
   if (!response.ok) {
     if (response.status === 404 || response.status === 410) terminal.add(loads.get(url)!);
-    fail(`Lazy region pack ${url} failed with HTTP ${response.status}.`);
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? `Lazy region pack ${url} failed with HTTP ${response.status}.`
+        : `HTTP ${response.status}: ${url}`,
+    );
   }
   const pack = await response.json() as TemplatePack;
   if (pack?.type !== 'webui-pack' || pack.version !== 1 || pack.fragment !== region) mismatch(url, region);
@@ -258,7 +262,7 @@ async function install(region: string, url: string, priority: Priority): Promise
   let fresh: Record<string, TemplateMeta> | undefined;
   const freshIds = new Set<string>();
   if (templates) {
-    for (const id of Object.keys(templates)) {
+    for (const id in templates) {
       if (
         !stale?.has(id)
         && (registry?.[id] || revive(id) || window.__webuiRetainTemplate?.(id))
@@ -331,7 +335,14 @@ export function hydrated(host: LazyHost, region: string, instance?: TemplateInst
   const active = track(host, region, () => loadScripts(region));
   if (!active) return;
   if (instance) (active.i ??= new Set()).add(instance);
-  if (!hydrating.size) bumpHydratingLease(1);
+  if (!hydrating.size && !hydratingLease) {
+    const bag = window.__webui as ({ state?: unknown; _sl?: number } | undefined);
+    if (bag?.state !== undefined) {
+      bag._sl = (bag._sl ?? 0) + 1;
+      hydratingLease = setTimeout(dropHydratingLease, 15_000);
+      (hydratingLease as { unref?: () => void }).unref?.();
+    }
+  }
   hydrating.add(active);
 }
 

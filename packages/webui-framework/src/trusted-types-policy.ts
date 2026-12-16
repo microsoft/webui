@@ -36,7 +36,7 @@ function authorize(input: string, token: object): string {
     throw new TypeError(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? '[WebUI] Only the compiled-template runtime may use this policy.'
-        : '[WebUI] Invalid policy caller.',
+        : '[WebUI] Trusted Types.',
     );
   }
   return input;
@@ -57,7 +57,7 @@ function getDocumentPolicy(view: BrowserWindow | null): BrowserPolicy | undefine
     throw new Error(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? '[WebUI] Could not create Trusted Types policy. Allow "webui" in CSP and share one framework module.'
-        : '[WebUI] Trusted Types policy error.',
+        : '[WebUI] Trusted Types.',
       { cause },
     );
   }
@@ -92,7 +92,7 @@ function getTemplatePolicy(meta: TemplateBlockMeta): BrowserPolicy | undefined {
     throw new Error(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? '[WebUI] Unregistered or modified template. Register immutable compiler output.'
-        : '[WebUI] Unregistered template.',
+        : '[WebUI] Trusted Types.',
     );
   }
   return policy;

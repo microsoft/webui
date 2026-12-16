@@ -1,11 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { registerTemplateData } from './template-registry.js';
+import { mergeInventoryBits, registerTemplateData } from './template-registry.js';
 import { fail } from './fail.js';
 import { styleCatalogBridge } from './element/style-catalog-contract.js';
 import { streamingHooks } from './streaming-hooks.js';
-import { mergeInventoryBits } from './inventory-bits.js';
 import type { HydrationRange } from './streaming-dom.js';
 import {
   isPlainObject,
@@ -36,10 +35,21 @@ export function applyBoundaryBootstrap(
     typeof buildId !== 'string' || !buildId ||
     (expected !== undefined && expected !== buildId)
   )) {
-    fail('Resources use a different document build. Reload the document.');
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? 'Resources use a different document build. Reload the document.'
+        : 'Build mismatch.',
+    );
   }
+
   const styles = bootstrap.componentStyles;
-  if (styles === undefined) fail('componentStyles is required.');
+  if (styles === undefined) {
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? 'componentStyles is required.'
+        : 'Missing styles.',
+    );
+  }
   if (streamingHooks.y) {
     streamingHooks.y(styles, range);
   } else if (isPlainObject(styles) && styles.strategy === 'style' && isPlainObject(styles.resources)) {

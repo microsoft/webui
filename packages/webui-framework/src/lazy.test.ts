@@ -1095,3 +1095,57 @@ test('two owners sharing a terminal pack failure each receive lazyerror once whi
   assert.deepEqual(seen, { a: 1, b: 1 }, 'each uncanceled owner receives lazyerror once');
   assert.equal(reported.length, 1, 'global reportError fires at most once across owners');
 });
+
+test('SSR-open lazy region lease times out independently of a stalled script loader', async (t) => {
+  const { addScripts } = await import('./lazy-scripts.js');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const prevCE = Object.getOwnPropertyDescriptor(globalThis, 'customElements');
+  Object.defineProperty(globalThis, 'customElements', {
+    configurable: true,
+    writable: true,
+    value: { get: () => undefined },
+  });
+  const id = region('stalled-lazy-lease');
+  const tag = `stalled-lease-el-${Date.now()}`;
+  const deferred = Promise.withResolvers<void>();
+  addScripts({ [id]: [tag] }, { [tag]: () => deferred.promise });
+
+  let released = 0;
+  const webui = browser.__webui as Record<string, unknown>;
+  const prevState = webui.state;
+  const prevRb = webui._rb;
+  webui.state = { big: 'payload' };
+  webui._rb = () => {
+    released++;
+    delete webui.state;
+  };
+  const host = Object.assign(new EventTarget(), {
+    isConnected: true,
+    localName: 'stalled-lazy-lease',
+    $toggleCond(): void {},
+  }) as unknown as import('./lazy-runtime.js').LazyHost;
+
+  try {
+    runtime.hydrated(host, id);
+    assert.equal(webui._sl, 1, 'SSR-open lazy region acquires SSR state lease');
+
+    t.mock.timers.tick(15_000);
+    assert.equal(webui._sl, undefined, 'safety timeout releases _sl even if script promise never settles');
+    assert.equal(webui.state, undefined);
+    assert.equal(released, 1);
+
+    // Later script settlement must be a safe no-op for the already-released lease.
+    deferred.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(webui._sl, undefined);
+    assert.equal(released, 1);
+  } finally {
+    t.mock.timers.reset();
+    webui.state = prevState;
+    webui._rb = prevRb;
+    delete webui._sl;
+    if (prevCE) Object.defineProperty(globalThis, 'customElements', prevCE);
+    else Reflect.deleteProperty(globalThis, 'customElements');
+  }
+});

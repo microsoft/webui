@@ -162,8 +162,7 @@ let registryInstalled = false;
 
 /** Install this realm's renderer resource bridge once. Pure API imports do not install it. */
 export function installTemplateRegistry(): void {
-  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function' ||
-      registryInstalled) return;
+  if (typeof window > 'u' || !window.addEventListener || registryInstalled) return;
   registryInstalled = true;
   if (window.__webui?.componentStyles) registerStyles(window.__webui.componentStyles);
   onTemplatesRegistered((detail) => {
@@ -288,7 +287,13 @@ export function registerTemplateData(
   componentStylesValue?: ComponentStyles | unknown,
   removed?: never,
 ): void {
-  if (removed !== undefined) fail('Pass component styles as the second argument.');
+  if (removed !== undefined) {
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? 'Pass component styles as the second argument.'
+        : 'Invalid arguments.',
+    );
+  }
   const componentStyles = prepareStyles(componentStylesValue);
   if (acceptTemplateData(templates, componentStyles).length > 0) {
     // Styles were already accepted above; listeners only need the templates.
@@ -346,20 +351,14 @@ export function hasPendingTemplateDefinition(tagName: string): boolean {
   return pendingTemplateDefinitions.has(tagName);
 }
 
-/** @internal Whether an un-upgraded custom element tag belongs to WebUI. */
-export function isKnownWebUITag(tag: string): boolean {
-  return getTemplate(tag) !== undefined
-    || pendingTemplateDefinitions.has(tag)
-    || window.__webui?.templateHostExclusions?.has(tag) === true;
-}
-
-function orHex(a: string | undefined, b: string | undefined): string | undefined {
-  if (!a || !b) return a ?? b;
-  let out = '';
-  for (let i = 0; i < a.length || i < b.length; i++) {
-    out += (parseInt(a[i] || '0', 16) | parseInt(b[i] || '0', 16)).toString(16);
+/** Merge a compiler-emitted hexadecimal inventory delta without clearing existing bits. */
+export function mergeInventoryBits(current = '', delta = ''): string {
+  if (!delta) return current;
+  let merged = '';
+  for (let i = 0; i < current.length || i < delta.length; i++) {
+    merged += (parseInt(current[i] || '0', 16) | parseInt(delta[i] || '0', 16)).toString(16);
   }
-  return out;
+  return merged;
 }
 
 function loadWebUIDataBlock(): void {
@@ -372,30 +371,38 @@ function loadWebUIDataBlock(): void {
     const prev = window.__webui;
     const parsed = JSON.parse(text) as NonNullable<Window['__webui']>;
     if (prev?.buildId && parsed.buildId && prev.buildId !== parsed.buildId) {
-      fail('Resources use different builds.');
+      fail(
+        typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+          ? 'Resources use different builds. Reload the document.'
+          : 'Build mismatch.',
+      );
     }
-  if (prev) {
-    const { templates: pt, inventory: pi, styleInventory: psi, componentStyles: ps } = prev;
-    const incoming = parsed.templates;
-    Object.assign(prev, parsed);
-    if (pt) {
-      if (incoming) {
-        for (const t of Object.keys(incoming)) {
-          if (!pt[t] || (pt[t].se && !incoming[t].se)) pt[t] = incoming[t];
+    if (prev) {
+      const { templates: pt, inventory: pi, styleInventory: psi, componentStyles: ps } = prev;
+      const incoming = parsed.templates;
+      Object.assign(prev, parsed);
+      if (pt) {
+        if (incoming) {
+          for (const t in incoming) if (!pt[t] || (pt[t].se && !incoming[t].se)) pt[t] = incoming[t];
         }
+        prev.templates = pt;
       }
-      prev.templates = pt;
+      if (pi) prev.inventory = mergeInventoryBits(pi, parsed.inventory);
+      if (psi) prev.styleInventory = mergeInventoryBits(psi, parsed.styleInventory);
+      if (ps && !styleCatalogBridge && !window.__webuiRegisterComponentStyles) {
+        const ns = parsed.componentStyles;
+        if (ns) {
+          const nr = ns.resources;
+          for (const id in ps.resources) {
+            const p = ps.resources[id];
+            if (!nr[id] || ((nr[id] as { css?: unknown }).css === null && (p as { css?: unknown }).css != null)) nr[id] = p;
+          }
+          Object.assign(ns.closures, ps.closures);
+        } else prev.componentStyles = ps;
+      }
+    } else {
+      window.__webui = parsed;
     }
-    if (pi) prev.inventory = orHex(pi, parsed.inventory);
-    if (psi) prev.styleInventory = orHex(psi, parsed.styleInventory);
-    if (ps && !styleCatalogBridge && !window.__webuiRegisterComponentStyles) {
-      const ns = parsed.componentStyles;
-      if (ns) Object.assign(ns.resources, ps.resources), Object.assign(ns.closures, ps.closures);
-      else prev.componentStyles = ps;
-    }
-  } else {
-    window.__webui = parsed;
-  }
     componentStyles = parsed.componentStyles;
   }
   el?.remove();
