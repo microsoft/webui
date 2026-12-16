@@ -1898,7 +1898,7 @@ function hydrateAnchor(
 }
 
 function removeListener(listener: TemplateEventListener): void {
-  listener.t.removeEventListener(listener.e, listener);
+  listener.t.removeEventListener(listener.e, listener, listener.c);
 }
 
 function disposeInstanceEffects(

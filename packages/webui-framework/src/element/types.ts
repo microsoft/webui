@@ -99,6 +99,7 @@ export interface TemplateInstance {
 export interface TemplateEventListener extends EventListenerObject {
   readonly t: EventTarget;
   readonly e: string;
+  readonly c?: boolean;
 }
 
 /**

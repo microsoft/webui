@@ -42,6 +42,7 @@ import {
 import type {
   CompiledEventArg,
   CompiledEventArgs,
+  EventListenerFlags,
   TemplateBlockMeta,
   TemplateMeta,
 } from './template.js';
@@ -119,8 +120,7 @@ export class WebUIElement extends TemplateElement {
 
   constructor() {
     super();
-    const names = getObservableNames(this.constructor as Function);
-    for (const name of names) {
+    for (const name of getObservableNames(this.constructor as Function)) {
       if (!Object.hasOwn(this, name)) continue;
       (this.$pu ??= new Map()).set(
         name, (this as Record<string, unknown>)[name],
@@ -141,7 +141,7 @@ export class WebUIElement extends TemplateElement {
   }
 
   override $destroy(): void {
-    if (this.$ap !== undefined) this.$ap &= ~AUTHORED_LIVE;
+    if (this.$ap) this.$ap &= ~AUTHORED_LIVE;
     super.$destroy();
   }
 
@@ -158,17 +158,15 @@ export class WebUIElement extends TemplateElement {
       } finally {
         releasePropertyChanges(this);
       }
-    } else {
-      const queued = changes ?? (this.$pc = new Map());
-      if (!queued.has(name)) queued.set(name, oldValue);
+    } else if (!(this.$pc ??= new Map()).has(name)) {
+      this.$pc.set(name, oldValue);
     }
   }
 
   protected override $reconcileAuthoredState(): boolean {
     if (!this.$canRunAuthoredEffects()) return !this.$pc;
     if (this.$ap === undefined) {
-      const names = getObservableNames(this.constructor as Function);
-      for (const name of names) {
+      for (const name of this.$observableNames()) {
         if (typeof (this as Record<string, unknown>)[`${name}Changed`] !== 'function') continue;
         this.$ap = AUTHORED_LIVE;
         if (Object.hasOwn(this, `_${name}`)) {
@@ -254,7 +252,7 @@ export class WebUIElement extends TemplateElement {
   }
 
   override disconnectedCallback(): void {
-    if (this.$ap !== undefined) this.$ap &= ~AUTHORED_LIVE;
+    if (this.$ap) this.$ap &= ~AUTHORED_LIVE;
     if (this.$lm !== undefined) {
       disconnectLazyHydration(this);
     }
@@ -338,8 +336,7 @@ function invokePropertyChange(host: WebUIElement, name: string, oldValue: unknow
 }
 
 function releasePropertyChanges(host: WebUIElement): void {
-  const phase = host['$ap'];
-  if (phase !== undefined && host['$pc']?.size === 0 && !(phase & AUTHORED_FLUSHING)) {
+  if (host['$pc']?.size === 0 && !(host['$ap']! & AUTHORED_FLUSHING)) {
     host['$pc'] = undefined;
   }
 }
@@ -350,14 +347,10 @@ function resolveLazyHydrationMode(
 ): LazyHydrationMode | undefined {
   const policy = meta?.wp;
   if (
-    policy !== LAZY_HYDRATION_VIEWPORT
-    && policy !== LAZY_HYDRATION_CONTENT_VISIBILITY
+    (policy !== LAZY_HYDRATION_VIEWPORT && policy !== LAZY_HYDRATION_CONTENT_VISIBILITY)
+    || (policy === LAZY_HYDRATION_CONTENT_VISIBILITY && host.getAttribute(RENDER_ATTR) === HYDRATE_EAGER)
+    || host.getAttribute(HYDRATE_ATTR) === HYDRATE_EAGER
   ) return undefined;
-  if (
-    policy === LAZY_HYDRATION_CONTENT_VISIBILITY &&
-    host.getAttribute(RENDER_ATTR) === HYDRATE_EAGER
-  ) return undefined;
-  if (host.getAttribute(HYDRATE_ATTR) === HYDRATE_EAGER) return undefined;
   if (!isLazyHydrationCoordinatorInstalled()) {
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
       warnMissingLazyHydrationEntry(host.tagName, policy);
@@ -384,28 +377,23 @@ function wireEvents(
   let count = 0;
   if (groups) {
     for (let i = 0; i < groups.length; i++) {
-      const [eventName, bindings] = groups[i];
+      const [eventName, bindings, flags] = groups[i];
       for (let j = 0; j < bindings.length; j++) {
         const [handlerName, args, target] = bindings[j];
         const el = elements[target];
         if (el?.nodeType === 1) {
-          const listener = addEvent(host, el, eventName, handlerName, args, instance.scope);
-          if (listener) {
-            if (listeners) listeners[count++] = listener;
-            else instance.listeners = listener;
-          }
+          const l = addEvent(host, el, eventName, handlerName, args, flags, instance.scope);
+          if (l) listeners ? (listeners[count++] = l) : (instance.listeners = l);
         }
       }
     }
   }
-  // Only composed inner events reach these host listeners.
+  // Root listeners attach directly to the host element (Shadow composed events or Light DOM bubbling/capture events).
   if (rootEvents) {
     for (let i = 0; i < rootEvents.length; i++) {
-      const listener = addEvent(host, host, rootEvents[i][0], rootEvents[i][1], rootEvents[i][2]);
-      if (listener) {
-        if (listeners) listeners[count++] = listener;
-        else instance.listeners = listener;
-      }
+      const r = rootEvents[i];
+      const l = addEvent(host, host, r[0], r[1], r[2], r[3]);
+      if (l) listeners ? (listeners[count++] = l) : (instance.listeners = l);
     }
   }
   if (listeners && count) {
@@ -416,19 +404,21 @@ function wireEvents(
 
 function addEvent(
   host: WebUIElement,
-  target: EventTarget,
-  eventName: string,
+  t: EventTarget,
+  e: string,
   handlerName: string,
-  args: CompiledEventArgs,
-  scope?: ScopeFrame,
+  a: CompiledEventArgs,
+  flags?: EventListenerFlags,
+  s?: ScopeFrame,
 ): BoundTemplateEvent | undefined {
-  const method = (host as unknown as Record<string, unknown>)[handlerName];
-  if (typeof method !== 'function') return;
+  const m = (host as unknown as Record<string, unknown>)[handlerName];
+  if (typeof m !== 'function') return;
+  const c = !!(flags! & 1);
   const listener: BoundTemplateEvent = {
-    o: host, t: target, e: eventName, m: method as EventHandler, a: args, s: scope,
+    o: host, t, e, c, m: m as EventHandler, a, s,
     handleEvent: handleTemplateEvent,
   };
-  target.addEventListener(eventName, listener);
+  t.addEventListener(e, listener, flags! & 2 ? { capture: c, passive: true } : c || undefined);
   return listener;
 }
 
@@ -438,8 +428,7 @@ function wireRefs(
   meta: TemplateBlockMeta,
   elements: readonly (Node | undefined)[],
 ): void {
-  const refs = meta.rf;
-  if (!refs) return;
+  const refs = meta.rf!;
   // Component roots retain their DOM; only removable views release refs.
   const removable = !(meta as TemplateMeta).v || !!meta.f;
   let tracked: (string | Node)[] | undefined;
@@ -460,8 +449,8 @@ function handleTemplateEvent(this: BoundTemplateEvent, event: Event): void {
   else if (n === 1) m.call(o, resolveEventArg(o, a[0], event, s));
   else if (n === 2) m.call(o, resolveEventArg(o, a[0], event, s), resolveEventArg(o, a[1], event, s));
   else {
-    const values = new Array<unknown>(n);
-    for (let i = 0; i < n; i++) values[i] = resolveEventArg(o, a[i], event, s);
-    m.apply(o, values);
+    const v = new Array<unknown>(n);
+    for (let i = 0; i < n; i++) v[i] = resolveEventArg(o, a[i], event, s);
+    m.apply(o, v);
   }
 }
