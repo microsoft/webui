@@ -3925,14 +3925,6 @@ fn parse_for_block<'a>(
     }))
 }
 
-fn relative_repeat_key<'a>(item_var: &str, key: &'a str) -> Option<&'a str> {
-    if key == item_var {
-        return Some("");
-    }
-    let relative = key.strip_prefix(item_var)?.strip_prefix('.')?;
-    (!relative.is_empty() && is_valid_event_path(relative)).then_some(relative)
-}
-
 fn skip_repeat_key_trivia<'a>(mut input: &'a str, offset: &mut usize) -> Option<&'a str> {
     loop {
         let trimmed = input.trim_start();
@@ -3978,7 +3970,7 @@ fn first_child_repeat_key(
             }
             key_attr = Some(attr);
         }
-        if matches!(tag.name, "if" | "for" | "outlet") && key_attr.is_some() {
+        if matches!(tag.name, "if" | "outlet") && key_attr.is_some() {
             return Err(invalid_repeat_key_placement(component, tag.name).into());
         }
         if tag.name == "if" {
@@ -3996,40 +3988,16 @@ fn first_child_repeat_key(
         let Some(attr) = key_attr else {
             return Ok(None);
         };
-        let path = parse_repeat_key(component, item_var, attr.value.unwrap_or_default())?;
+        let path = crate::parse_relative_repeat_key_expr(
+            component,
+            item_var,
+            attr.value.unwrap_or_default(),
+        )?;
         return Ok(Some(ParsedRepeatKey {
             path,
             attr_range: (offset + attr.raw_range.start)..(offset + attr.raw_range.end),
         }));
     }
-}
-
-fn parse_repeat_key(component: &str, item_var: &str, raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    let key = trimmed
-        .strip_prefix("{{")
-        .and_then(|value| value.strip_suffix("}}"))
-        .filter(|value| !value.starts_with('{') && !value.ends_with('}'))
-        .map(str::trim);
-    let Some(key) = key else {
-        return Err(invalid_repeat_key(component, item_var, raw).into());
-    };
-    let Some(relative) = relative_repeat_key(item_var, key) else {
-        return Err(invalid_repeat_key(component, item_var, raw).into());
-    };
-    Ok(relative.to_string())
-}
-
-#[cold]
-#[inline(never)]
-fn invalid_repeat_key(component: &str, item_var: &str, key: &str) -> Diagnostic {
-    Diagnostic::error("invalid repeat key expression")
-        .code(codes::INVALID_FOR_KEY)
-        .component(component)
-        .snippet(key)
-        .help(format!(
-            "use key=\"{{{{{item_var}}}}}\" or key=\"{{{{{item_var}.id}}}}\" on the first concrete element inside <for>"
-        ))
 }
 
 #[cold]
@@ -5949,6 +5917,44 @@ mod tests {
             panic!("expected template diagnostic");
         };
         assert_eq!(ref_diag.error_code(), Some(codes::INVALID_FOR_KEY));
+
+        // Placement parity: `item.$id` succeeds and `item.foo-bar` / `item.1abc` fail in both placements.
+        let dollar_direct = generate_compiled_template(
+            "my-comp",
+            r#"<for each="item in items" key="{{item.$id}}"><span>{{item.name}}</span></for>"#,
+        );
+        let dollar_child = generate_compiled_template(
+            "my-comp",
+            r#"<for each="item in items"><span key="{{item.$id}}">{{item.name}}</span></for>"#,
+        );
+        assert_eq!(dollar_direct, dollar_child);
+        for bad in ["{{item.foo-bar}}", "{{item.1abc}}"] {
+            for tpl in [
+                format!(
+                    r#"<for each="item in items" key="{bad}"><span>{{{{item.name}}}}</span></for>"#
+                ),
+                format!(
+                    r#"<for each="item in items"><span key="{bad}">{{{{item.name}}}}</span></for>"#
+                ),
+            ] {
+                let err = super::generate_compiled_template("my-comp", &tpl)
+                    .expect_err("invalid key path must fail identically on <for> and child");
+                let crate::ParserError::Template(d) = err else {
+                    panic!("expected template diagnostic");
+                };
+                assert_eq!(d.error_code(), Some(codes::INVALID_FOR_KEY));
+            }
+        }
+
+        // Leading nested `<for key="...">` belongs to the inner loop across unkeyed/keyed outer loops and `<if>` wrappers.
+        for nested in [
+            r#"<for each="group in groups"><for each="item in group.items" key="{{item.id}}"><span>{{item.name}}</span></for></for>"#,
+            r#"<for each="group in groups" key="{{group.id}}"><for each="item in group.items" key="{{item.id}}"><span>{{item.name}}</span></for></for>"#,
+            r#"<for each="group in groups"><if condition="group.open"><for each="item in group.items" key="{{item.id}}"><span>{{item.name}}</span></for></if></for>"#,
+        ] {
+            let compiled = generate_compiled_template("my-comp", nested);
+            assert!(compiled.contains(r#""id""#), "{compiled}");
+        }
     }
 
     #[test]

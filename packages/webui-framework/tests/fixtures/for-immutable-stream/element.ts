@@ -61,9 +61,21 @@ export class TestForImmutableStream extends WebUIElement {
 
   protected override hydratedCallback(): void {
     window.__ssrTextNode = this.streamTarget.firstChild;
-    this.stream = createStreamText();
-    this.stream.attach(this.streamTarget);
-    window.__streamCtrl = this.stream;
+    this.ensureStream();
+  }
+
+  override connectedCallback(): void {
+    super.connectedCallback();
+    if (this.streamTarget) this.ensureStream();
+  }
+
+  private ensureStream(): StreamText {
+    const stream = (this.stream ??= createStreamText());
+    if (this.streamTarget && stream.node?.parentNode !== this.streamTarget) {
+      stream.attach(this.streamTarget);
+    }
+    window.__streamCtrl = stream;
+    return stream;
   }
 
   override disconnectedCallback(): void {

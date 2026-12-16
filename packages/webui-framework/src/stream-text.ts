@@ -83,6 +83,8 @@ function drainQueue(): void {
   const batch = queue;
   queue = spare;
   spare = batch;
+  let firstErr: unknown;
+  let hasErr = false;
   for (let i = 0; i < batch.length; i++) {
     const item = batch[i];
     item.q = false;
@@ -90,10 +92,18 @@ function drainQueue(): void {
     const node = item.n;
     if (!delta || !node) continue;
     item.p = '';
-    node.appendData(delta);
-    item.f?.(delta, node.length);
+    try {
+      node.appendData(delta);
+      item.f?.(delta, node.length);
+    } catch (err) {
+      if (!hasErr) {
+        firstErr = err;
+        hasErr = true;
+      }
+    }
   }
   batch.length = 0;
+  if (hasErr) throw firstErr;
 }
 
 class StreamTextImpl implements StreamText {

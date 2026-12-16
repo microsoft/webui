@@ -196,6 +196,18 @@ test.describe('for immutable, direct key, DocumentFragment batching, and stream-
       ctrl.reset('Next block');
       const afterReset = textNode.data;
 
+      // Disconnect across a microtask ($destroy) and reconnect host (triggers structural remount):
+      // stream reattaches cleanly to the newly mounted ref instead of stalling detached.
+      const parent = host.parentElement!;
+      host.remove();
+      await Promise.resolve();
+      parent.appendChild(host);
+      const liveP = host.shadowRoot!.querySelector('.stream-out')!;
+      const reattachedCtrl = win.__streamCtrl;
+      reattachedCtrl.append('reconnected');
+      const afterReconnect = reattachedCtrl.finalize();
+      const reattachedToLiveRef = reattachedCtrl.node?.parentNode === liveP && liveP.textContent === afterReconnect;
+
       return {
         adoptedSameNode,
         selectedBefore,
@@ -205,6 +217,8 @@ test.describe('for immutable, direct key, DocumentFragment batching, and stream-
         offsetsPreserved,
         finalized,
         afterReset,
+        afterReconnect,
+        reattachedToLiveRef,
       };
     });
 
@@ -216,5 +230,7 @@ test.describe('for immutable, direct key, DocumentFragment batching, and stream-
     expect(result.offsetsPreserved).toBe(true);
     expect(result.finalized).toBe('SSR Prefix: alpha beta gamma!');
     expect(result.afterReset).toBe('Next block');
+    expect(result.reattachedToLiveRef).toBe(true);
+    expect(result.afterReconnect).toContain('reconnected');
   });
 });

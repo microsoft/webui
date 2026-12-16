@@ -382,26 +382,30 @@ function wireEvents(
   if (!capacity) return;
   const listeners = capacity > 1 ? new Array<TemplateEventListener>(capacity) : undefined;
   let count = 0;
-  const push = (l?: BoundTemplateEvent): void => {
-    if (l) {
-      if (listeners) listeners[count++] = l;
-      else instance.listeners = l;
-    }
-  };
   if (groups) {
     for (let i = 0; i < groups.length; i++) {
       const [eventName, bindings] = groups[i];
       for (let j = 0; j < bindings.length; j++) {
         const [handlerName, args, target] = bindings[j];
         const el = elements[target];
-        if (el?.nodeType === 1) push(addEvent(host, el, eventName, handlerName, args, instance.scope));
+        if (el?.nodeType === 1) {
+          const listener = addEvent(host, el, eventName, handlerName, args, instance.scope);
+          if (listener) {
+            if (listeners) listeners[count++] = listener;
+            else instance.listeners = listener;
+          }
+        }
       }
     }
   }
   // Only composed inner events reach these host listeners.
   if (rootEvents) {
     for (let i = 0; i < rootEvents.length; i++) {
-      push(addEvent(host, host, rootEvents[i][0], rootEvents[i][1], rootEvents[i][2]));
+      const listener = addEvent(host, host, rootEvents[i][0], rootEvents[i][1], rootEvents[i][2]);
+      if (listener) {
+        if (listeners) listeners[count++] = listener;
+        else instance.listeners = listener;
+      }
     }
   }
   if (listeners && count) {
@@ -439,12 +443,12 @@ function wireRefs(
   // Component roots retain their DOM; only removable views release refs.
   const removable = !(meta as TemplateMeta).v || !!meta.f;
   let tracked: (string | Node)[] | undefined;
-  for (let i = 0; i < refs.length; i++) {
-    const [name, target] = refs[i];
+  for (const [name, target] of refs) {
     const node = elements[target];
-    if (!node || node.nodeType !== 1) continue;
-    owner[name] = node;
-    if (removable) (tracked ??= []).push(name, node);
+    if (node?.nodeType === 1) {
+      owner[name] = node;
+      if (removable) (tracked ??= []).push(name, node);
+    }
   }
   if (tracked) instance.refs = tracked;
 }

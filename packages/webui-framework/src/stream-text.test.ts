@@ -161,4 +161,43 @@ describe('createStreamText', () => {
       globalThis.requestAnimationFrame = prevRaf;
     }
   });
+
+  test('a throwing onFlush hook drains remaining controllers and never stalls subsequent frames', () => {
+    const callbacks: FrameRequestCallback[] = [];
+    const prevRaf = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      callbacks.push(cb);
+      return callbacks.length;
+    }) as typeof requestAnimationFrame;
+
+    try {
+      const boom = new Error('hook failed');
+      const a = createStreamText({
+        onFlush: () => {
+          throw boom;
+        },
+      });
+      const b = createStreamText();
+      const textA = new MockText();
+      const textB = new MockText();
+      a.attach(textA as unknown as Text);
+      b.attach(textB as unknown as Text);
+
+      a.append('alpha');
+      b.append('beta');
+      assert.equal(callbacks.length, 1);
+
+      assert.throws(() => callbacks.shift()!(16), (err: unknown) => err === boom);
+      assert.equal(textA.data, 'alpha');
+      assert.equal(textB.data, 'beta', 'second controller must still flush in the same frame');
+
+      // Subsequent appends on controller B must still schedule a new rAF cleanly.
+      b.append(' gamma');
+      assert.equal(callbacks.length, 1, 'second controller must not be stuck with q === true');
+      callbacks.shift()!(32);
+      assert.equal(textB.data, 'beta gamma');
+    } finally {
+      globalThis.requestAnimationFrame = prevRaf;
+    }
+  });
 });

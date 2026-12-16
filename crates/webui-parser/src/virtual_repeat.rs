@@ -789,22 +789,7 @@ fn inspect_root_element_tag(
 }
 
 fn parse_relative_item_key(owner: &str, item_var: &str, raw: &str) -> Result<String> {
-    let Some(inner) = parse_braced_path(raw) else {
-        return Err(invalid_virtual_key_error(owner, item_var, raw).into());
-    };
-    if inner == item_var {
-        return Ok(String::new());
-    }
-    let Some(rest) = inner
-        .strip_prefix(item_var)
-        .and_then(|s| s.strip_prefix('.'))
-    else {
-        return Err(invalid_virtual_key_error(owner, item_var, raw).into());
-    };
-    if rest.is_empty() || !is_valid_dotted_path(rest) {
-        return Err(invalid_virtual_key_error(owner, item_var, raw).into());
-    }
-    Ok(rest.to_string())
+    crate::parse_relative_repeat_key_expr(owner, item_var, raw)
 }
 
 fn has_nested_virtual_sticky(body: &str, allowed_ranges: &[Range<usize>]) -> bool {
@@ -1128,7 +1113,7 @@ pub(crate) fn missing_virtual_key_error(owner: &str, item_var: &str) -> Diagnost
         .component(owner)
         .element("for")
         .help(format!(
-            "add key=\"{{{{{item_var}.id}}}}\" to the first concrete element rendered inside <for>"
+            "add key=\"{{{{{item_var}.id}}}}\" to <for> or to its row root element (not both)"
         ))
 }
 
@@ -1139,7 +1124,7 @@ fn mismatched_virtual_branch_key_error(owner: &str, item_var: &str) -> Diagnosti
         .code(codes::MISSING_VIRTUAL_KEY)
         .component(owner)
         .element("for")
-        .help(format!("use the same key=\"{{{{{item_var}.id}}}}\" expression on every top-level branch inside <for>"))
+        .help(format!("move key=\"{{{{{item_var}.id}}}}\" onto <for>, or use the same key expression on every top-level branch inside <for>"))
 }
 
 #[cold]
@@ -1151,16 +1136,6 @@ fn duplicate_virtual_key_error(owner: &str) -> Diagnostic {
         .element("for")
         .snippet("key")
         .help("specify key on <for> or on its row element, not both")
-}
-
-#[cold]
-#[inline(never)]
-fn invalid_virtual_key_error(owner: &str, item_var: &str, raw: &str) -> Diagnostic {
-    Diagnostic::error("invalid repeat key expression on virtualized <for>")
-        .code(codes::INVALID_FOR_KEY)
-        .component(owner)
-        .snippet(raw)
-        .help(format!("use key=\"{{{{{item_var}}}}}\" or key=\"{{{{{item_var}.id}}}}\" rooted at '{item_var}'"))
 }
 
 #[cold]
@@ -1497,6 +1472,27 @@ mod tests {
             r#"<div><for each="x in xs" key="{{x.id}}" virtual-row-size="40"><div key="{{x.id}}">{{x.v}}</div></for></div>"#,
             codes::INVALID_FOR_KEY,
         );
+        // Virtualized key path parity: `$id` accepted, `foo-bar` and `1abc` rejected on `<for>` and child.
+        let dollar_virt = generate_compiled_template(
+            "virt-dollar",
+            r#"<div><for each="x in xs" key="{{x.$id}}" virtual-row-size="40"><div>{{x.v}}</div></for></div>"#,
+        )
+        .expect("virtual direct $id key ok");
+        assert!(dollar_virt.contains(r#""$id""#), "{dollar_virt}");
+        for bad in ["{{x.foo-bar}}", "{{x.1abc}}"] {
+            expect_diag_code(
+                &format!(
+                    r#"<div><for each="x in xs" key="{bad}" virtual-row-size="40"><div>{{{{x.v}}}}</div></for></div>"#
+                ),
+                codes::INVALID_FOR_KEY,
+            );
+            expect_diag_code(
+                &format!(
+                    r#"<div><for each="x in xs" virtual-row-size="40"><div key="{bad}">{{{{x.v}}}}</div></for></div>"#
+                ),
+                codes::INVALID_FOR_KEY,
+            );
+        }
     }
 
     #[test]

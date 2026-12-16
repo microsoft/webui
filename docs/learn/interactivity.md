@@ -948,22 +948,36 @@ export class LiveTranscript extends WebUIElement {
   outputEl!: HTMLParagraphElement;
   private stream?: StreamText;
 
-  protected override hydratedCallback(): void {
-    this.stream = createStreamText({
+  private ensureStream(): StreamText | undefined {
+    if (!this.outputEl) return undefined;
+    const stream = (this.stream ??= createStreamText({
       onFlush: (_delta, _totalLength) => {
         // Optional post-commit hook (for example auto-scroll when pinned).
       },
-    });
-    // Adopts an existing trailing SSR Text node in place, or appends one.
-    this.stream.attach(this.outputEl);
+    }));
+    // Adopts an existing trailing SSR Text node in place, or appends one,
+    // and reattaches cleanly after disconnect/reconnect or structural remounts.
+    if (stream.node?.parentNode !== this.outputEl) {
+      stream.attach(this.outputEl);
+    }
+    return stream;
+  }
+
+  protected override hydratedCallback(): void {
+    this.ensureStream();
+  }
+
+  override connectedCallback(): void {
+    super.connectedCallback();
+    this.ensureStream();
   }
 
   pushChunk(delta: string): void {
-    this.stream?.append(delta);
+    this.ensureStream()?.append(delta);
   }
 
   finishStream(): string {
-    return this.stream?.finalize() ?? '';
+    return this.ensureStream()?.finalize() ?? '';
   }
 
   override disconnectedCallback(): void {

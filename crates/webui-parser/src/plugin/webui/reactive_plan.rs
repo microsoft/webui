@@ -689,6 +689,53 @@ fn is_shallow_item_path(path: &str, item_var: &str) -> bool {
     }
 }
 
+fn add_derived_var<'a>(dst: &mut Vec<&'a str>, var: &'a str) -> bool {
+    if dst.contains(&var) {
+        return false;
+    }
+    dst.push(var);
+    true
+}
+
+fn propagate_derived_vars<'a>(
+    section_vars: &mut [Vec<&'a str>],
+    parent_idx: usize,
+    child_idx: usize,
+    shadow_and_alias: Option<(&'a str, &'a str)>,
+) -> bool {
+    if child_idx >= section_vars.len() {
+        return false;
+    }
+    if child_idx == parent_idx {
+        if let Some((coll_root, alias)) = shadow_and_alias {
+            if section_vars[parent_idx].contains(&coll_root) {
+                return add_derived_var(&mut section_vars[parent_idx], alias);
+            }
+        }
+        return false;
+    }
+    let (src, dst) = if parent_idx < child_idx {
+        let (left, right) = section_vars.split_at_mut(child_idx);
+        (&left[parent_idx], &mut right[0])
+    } else {
+        let (left, right) = section_vars.split_at_mut(parent_idx);
+        (&right[0], &mut left[child_idx])
+    };
+    let mut changed = false;
+    let shadowed = shadow_and_alias.map(|(_, alias)| alias);
+    for &var in src {
+        if Some(var) != shadowed {
+            changed |= add_derived_var(dst, var);
+        }
+    }
+    if let Some((coll_root, alias)) = shadow_and_alias {
+        if src.contains(&coll_root) {
+            changed |= add_derived_var(dst, alias);
+        }
+    }
+    changed
+}
+
 fn classify_skip_safety(
     meta: &TemplateMeta,
     repeat_section_idx: usize,
@@ -696,31 +743,44 @@ fn classify_skip_safety(
     immutable: bool,
 ) -> u8 {
     let section_count = 1 + meta.blocks.len();
-    let mut visited = vec![false; section_count];
+    if repeat_section_idx >= section_count {
+        return SKIP_NONE;
+    }
+    let mut section_vars: Vec<Vec<&str>> = vec![Vec::new(); section_count];
+    let mut shallow_checked = vec![false; section_count];
     let mut stack = Vec::with_capacity(4);
     let mut frozen_safe = !immutable;
+    section_vars[repeat_section_idx].push(item_var);
     stack.push(repeat_section_idx);
     while let Some(s_idx) = stack.pop() {
-        if s_idx >= section_count || visited[s_idx] {
-            continue;
-        }
-        visited[s_idx] = true;
         let section = section_at(meta, s_idx);
-        if section_has_item_live_prop(section, item_var) {
+        if section_has_any_live_prop(section, &section_vars[s_idx]) {
             return SKIP_NONE;
         }
-        if frozen_safe && !section_is_frozen_safe(section, item_var) {
-            frozen_safe = false;
-        }
-        for &(_, block_idx) in &section.conditionals {
-            stack.push(block_idx + 1);
-        }
-        for repeat in &section.repeats {
-            if frozen_safe && path_root(&repeat.collection) == item_var {
+        if frozen_safe && !shallow_checked[s_idx] {
+            shallow_checked[s_idx] = true;
+            if !section_is_frozen_safe(section, item_var) {
                 frozen_safe = false;
             }
-            if repeat.item_var != item_var {
-                stack.push(repeat.block_index + 1);
+        }
+        for &(_, block_idx) in &section.conditionals {
+            if propagate_derived_vars(&mut section_vars, s_idx, block_idx + 1, None) {
+                stack.push(block_idx + 1);
+            }
+        }
+        for repeat in &section.repeats {
+            let coll_root = path_root(&repeat.collection);
+            if frozen_safe && coll_root == item_var {
+                frozen_safe = false;
+            }
+            let child_idx = repeat.block_index + 1;
+            if propagate_derived_vars(
+                &mut section_vars,
+                s_idx,
+                child_idx,
+                Some((coll_root, repeat.item_var.as_str())),
+            ) {
+                stack.push(child_idx);
             }
         }
     }
@@ -733,11 +793,11 @@ fn classify_skip_safety(
     }
 }
 
-fn section_has_item_live_prop(section: &TemplateSectionMeta, item_var: &str) -> bool {
+fn section_has_any_live_prop(section: &TemplateSectionMeta, vars: &[&str]) -> bool {
     section.attr_bindings.iter().any(|binding| match binding {
-        CompiledAttrBinding::NativeStringProp { value, .. } => path_root(value) == item_var,
+        CompiledAttrBinding::NativeStringProp { value, .. } => vars.contains(&path_root(value)),
         CompiledAttrBinding::NativeBoolProp { condition, .. } => {
-            condition_reads_root(condition, item_var)
+            vars.iter().any(|&var| condition_reads_root(condition, var))
         }
         _ => false,
     })
@@ -1091,6 +1151,24 @@ mod tests {
         let imm_live = r#"<ul><for each="row in rows" immutable><li><input :value="{{row.text}}"></li></for></ul>"#;
         let imm_live_json = generate_compiled_template("test-fs-imm-live", imm_live).unwrap();
         assert!(!imm_live_json.contains(r#""fs":"#), "{imm_live_json}");
+
+        // Nested item-derived loop variable binding a native live property also disables `fs:3` on the outer loop.
+        let nested_imm_live = r#"<ul><for each="row in rows" immutable><li><for each="field in row.fields"><input :value="{{field.text}}"></for></li></for></ul>"#;
+        let nested_imm_live_json =
+            generate_compiled_template("test-fs-imm-nested-live", nested_imm_live).unwrap();
+        assert!(
+            !nested_imm_live_json.contains(r#""fs":3"#),
+            "{nested_imm_live_json}"
+        );
+
+        // An unrelated nested `<for>` that shadows `row` does NOT disable `fs:3` on the outer loop.
+        let shadowed_imm = r#"<ul><for each="row in rows" immutable><li>{{row.name}}<for each="row in other"><input :value="{{row.text}}"></for></li></for></ul>"#;
+        let shadowed_imm_json =
+            generate_compiled_template("test-fs-imm-shadowed", shadowed_imm).unwrap();
+        assert!(
+            shadowed_imm_json.contains(r#""fs":3"#),
+            "{shadowed_imm_json}"
+        );
 
         let bad_imm = crate::plugin::webui::compile_to_metadata(
             "test-bad-imm",

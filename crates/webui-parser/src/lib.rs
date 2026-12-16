@@ -626,13 +626,32 @@ fn strip_condition_braces(value: &str) -> &str {
 }
 
 pub(crate) fn is_valid_repeat_key_subpath(path: &str) -> bool {
-    !path.is_empty()
-        && path.split('.').all(|seg| {
-            !seg.is_empty()
-                && seg
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        })
+    let mut parts = path.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !is_valid_js_identifier(first) {
+        return false;
+    }
+    for part in parts {
+        if part.is_empty()
+            || (!is_valid_js_identifier(part) && !part.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_js_identifier(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
 }
 
 pub(crate) fn parse_relative_repeat_key_expr(
