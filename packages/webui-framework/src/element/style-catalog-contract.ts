@@ -17,6 +17,7 @@ export type StyleCatalogBridge = readonly [
   registerPrepared: (styles: ComponentStyles, document?: Document) => void,
   registerCatalog: (value: ComponentStyles | unknown, document?: Document) => ComponentStyles,
   hasWork: (rootId: string, document?: Document, onlyModule?: boolean) => boolean,
+  resourceKind: (id: string, document: Document) => string | undefined,
 ];
 
 export let styleCatalogBridge: StyleCatalogBridge | undefined;
@@ -46,12 +47,22 @@ export function installStyleCatalogBridge(next: StyleCatalogBridge): void {
   const queued = pendingCatalogStyles;
   if (!queued) return;
   pendingCatalogStyles = undefined;
-  for (let i = 0; i < queued.length; i++) next[3](queued[i][0], queued[i][1]);
+  for (const e of queued) next[3](e[0], e[1]);
 }
 
 export function queueCatalogStyles(
   value: unknown,
   document: Document | undefined = globalThis.document,
 ): void {
-  (pendingCatalogStyles ??= []).push([value, document]);
+  if (value) (pendingCatalogStyles ??= []).push([value, document]);
+}
+
+export function styleBagsFor(
+  doc: Document,
+  q: typeof pendingCatalogStyles = pendingCatalogStyles,
+): ComponentStyles[] {
+  const b = (doc.defaultView || globalThis.window)?.__webui?.componentStyles as ComponentStyles | undefined;
+  const o: ComponentStyles[] = b ? [b] : [];
+  if (q) for (const e of q) if (!e[1] || e[1] === doc) o.push(e[0] as ComponentStyles);
+  return o;
 }

@@ -2408,4 +2408,105 @@ describe('inline style CSSStyleSheet promotion', () => {
       else Reflect.deleteProperty(globalThis, 'document');
     }
   });
+
+  test('demotes previously adopted inline style sheet when a later non-promotable style mounts in the same shadow root', () => {
+    withInlineConstructableSheets(() => {
+      const doc = fakeDocument();
+      const root = fakeShadow(doc);
+      Object.defineProperty(root, 'firstChild', { get: () => null });
+      const host = {} as HTMLElement;
+      registerComponentStyles({
+        version: 1,
+        strategy: 'style',
+        resources: {
+          'first-inline': { kind: 'style', css: '.a{color:red}' },
+          'later-import': { kind: 'style', css: '@import url("/later.css"); .b{color:blue}' },
+        },
+        closures: {
+          'first-comp': ['first-inline'],
+          'later-comp': ['later-import'],
+        },
+      }, doc);
+
+      installMountedComponentStyles('first-comp', root, host, COMPONENT_ROOT_FRESH);
+      assert.equal(root.adoptedStyleSheets.length, 1, 'initial inline sheet promotes to adoptedStyleSheets');
+
+      installComponentStyles('later-comp', root, host);
+      assert.equal(root.adoptedStyleSheets.length, 0, 'earlier inline sheet must demote before later DOM style');
+      const ids = (root as unknown as FakeParent).children.map((c) => c.getAttribute('data-webui-resource'));
+      assert.deepEqual(ids, ['first-inline', 'later-import']);
+    });
+  });
+
+  test('demotes previously adopted module sheet before a later non-module mount in the same target', async () => {
+    const doc = fakeDocument();
+    const root = fakeShadow(doc);
+    const host = {} as HTMLElement;
+    const modSheet = { cssRules: [] } as unknown as CSSStyleSheet;
+    setCssModuleLoaderForTests(() => Promise.resolve({ default: modSheet }));
+    try {
+      registerComponentStyles({
+        version: 1,
+        strategy: 'module',
+        resources: {
+          'mod-first': { kind: 'module', specifier: '#webui-style/mod-first', css: '.m{color:red}' },
+          'style-second': { kind: 'style', css: '.s{color:blue}' },
+        },
+        closures: {
+          'comp-a': ['mod-first'],
+          'comp-b': ['style-second'],
+        },
+      }, doc);
+
+      await installComponentStyles('comp-a', root, host);
+      assert.deepEqual(root.adoptedStyleSheets, [modSheet]);
+
+      await installComponentStyles('comp-b', root, host);
+      assert.deepEqual(root.adoptedStyleSheets, [], 'previously adopted module sheet must demote before later DOM style');
+      const ids = (root as unknown as FakeParent).children.map((c) => c.getAttribute('data-webui-resource'));
+      assert.deepEqual(ids, ['mod-first', 'style-second']);
+    } finally {
+      setCssModuleLoaderForTests(undefined);
+    }
+  });
+
+  test('lazy mixed link and trailing module closure waits for both before settling', async () => {
+    const doc = fakeDocument();
+    const root = fakeShadow(doc);
+    const host = {} as HTMLElement;
+    let resolveMod!: (value: { default: CSSStyleSheet }) => void;
+    const modSheet = { cssRules: [] } as unknown as CSSStyleSheet;
+    setCssModuleLoaderForTests(() => new Promise((r) => { resolveMod = r; }));
+    try {
+      registerComponentStyles({
+        version: 1,
+        strategy: 'link',
+        resources: {
+          'lazy-link': { kind: 'link', href: '/lazy-link.css' },
+          'lazy-mod': { kind: 'module', specifier: '#webui-style/lazy-mod', css: '.lm{color:green}' },
+        },
+        closures: {
+          'lazy-mix': ['lazy-link', 'lazy-mod'],
+        },
+      }, doc);
+
+      let settled = false;
+      const pending = installLazyComponentStyles('lazy-mix', root, host)?.then(() => { settled = true; });
+      assert.ok(pending, 'lazy mixed closure must return a pending promise');
+      const link = (root as unknown as FakeParent).children.find((c) => c.localName === 'link');
+      assert.ok(link, 'lazy link must be mounted in shadow root');
+
+      link.dispatchEvent(new Event('load'));
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(settled, false, 'must not settle before trailing module finishes loading');
+
+      resolveMod({ default: modSheet });
+      await pending;
+      assert.equal(settled, true);
+      assert.deepEqual(root.adoptedStyleSheets, [modSheet]);
+    } finally {
+      setCssModuleLoaderForTests(undefined);
+    }
+  });
 });

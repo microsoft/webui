@@ -47,9 +47,10 @@ Unknown options throw. `buildApp` returns
 `region`, `owner`, `trigger`, `hash`, `bytes`, `scripts`, `stylesheets`,
 `sharedPacks`, and `moduleChunks`, as
 in the [Node API](/build/integrations/node#lazy-template-packs); publish
-`content` at `path` in the output. WASM builds inline component CSS, so
-`stylesheets` is always empty, and they do not measure brotli sizes, so items
-have no `brotliBytes`. `lazyScriptsModule` is
+`content` at `path` in the output. WASM builds do not emit external Link CSS
+files (they default to `CssStrategy::Style` and support `.style.css` and
+`.module.css` overrides while rejecting `.link.css`), so `stylesheets` is always
+empty, and they do not measure brotli sizes, so items have no `brotliBytes`. `lazyScriptsModule` is
 `{ fileName, content, declaration, sidecars }` for the generated `lazy.webui.js`
 when the build has lazy regions. Write `fileName`, `declaration` (`{ fileName, content }`
 for `lazy.webui.d.ts`), and each `{ fileName, content }` entry in `sidecars`
@@ -200,7 +201,7 @@ manifests, WASM applies the shared schema/build-ID validation, fragment merge,
 and strict coverage rules. Because virtual WASM builds have no filesystem, they
 cannot repeat disk stale-file checks and never analyze JavaScript.
 
-Component discovery follows the virtual file map convention: HTML files with a hyphen in the name are registered as components, such as `my-card.html` for `<my-card>`. Matching `.css` files are paired and inlined with `CssStrategy::Style`.
+Component discovery follows the virtual file map convention: HTML files with a hyphen in the name are registered as components, such as `my-card.html` for `<my-card>`. Matching `.css` files default to `CssStrategy::Style`; per-component `.style.css` and `.module.css` overrides are supported, while `.link.css` is rejected because WASM builds do not emit external CSS files.
 
 ## Combined API
 
@@ -228,7 +229,7 @@ render time separately.
 | Aspect | Server (CLI / Rust / Node) | WASM (Browser) |
 |--------|---------------------------|----------------|
 | Protocol format | Protobuf binary | Protobuf bytes |
-| CSS strategy | Link by default, Style or Module when configured | Style for virtual file builds |
+| CSS strategy | Link by default, Style or Module when configured, plus per-component overrides | Style by default for virtual file builds; supports `.style.css` and `.module.css` overrides and rejects `.link.css` |
 | File I/O | Filesystem and component discovery sources | Virtual file map |
 | Streaming | Supported by native handlers | `Protocol.renderStream()` calls a batched JavaScript callback, and `Protocol.streamResponse()` returns progressive chunks |
 | Bundle choice | Native crates/addons | Handler-only, parser-only, or combined WASM |

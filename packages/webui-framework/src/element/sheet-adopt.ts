@@ -40,6 +40,13 @@ export const COMPONENT_LINKS_APPEND = 8;
  */
 export const COMPONENT_LINKS_STRICT = 16;
 
+/**
+ * `installComponentLinkStyles` flag: guard, preload-release, and authorize
+ * native links without promoting them into `adoptedStyleSheets` ahead of
+ * trailing DOM styles or modules.
+ */
+export const COMPONENT_LINKS_NO_SHARE = 32;
+
 export function supportsConstructableStylesheets(): boolean {
   return (
     typeof CSSStyleSheet === 'function' &&

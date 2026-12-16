@@ -13253,7 +13253,6 @@ mod tests {
                 tag_name: "shadow-shell",
                 html_content: r#"<boundary name="slow"><fallback>loading</fallback><p>done</p></boundary>"#,
                 css_content: None,
-                css_strategy: None,
                 is_client_owned: false,
                 script_path: None,
             })
@@ -13277,7 +13276,6 @@ mod tests {
                 tag_name: "light-inner",
                 html_content: r#"<boundary name="slow" defer><p>done</p></boundary>"#,
                 css_content: None,
-                css_strategy: None,
                 is_client_owned: false,
                 script_path: None,
             })
@@ -13288,7 +13286,6 @@ mod tests {
                 tag_name: "shadow-outer",
                 html_content: r#"<template shadowrootmode="open"><light-inner></light-inner></template>"#,
                 css_content: None,
-                css_strategy: None,
                 is_client_owned: false,
                 script_path: None,
             })
@@ -13313,7 +13310,6 @@ mod tests {
                 tag_name: "light-shell",
                 html_content: r#"<boundary name="slow"><fallback>loading</fallback><p>done</p></boundary>"#,
                 css_content: None,
-                css_strategy: None,
                 is_client_owned: true,
                 script_path: None,
             })
@@ -13339,7 +13335,6 @@ mod tests {
                 tag_name: "light-shell",
                 html_content: r#"<boundary name="inline-slot"><p>{{greeting}}</p></boundary>"#,
                 css_content: None,
-                css_strategy: None,
                 is_client_owned: true,
                 script_path: None,
             })
@@ -13350,7 +13345,6 @@ mod tests {
                 tag_name: "light-card",
                 html_content: r#"<p>{{title}}</p>"#,
                 css_content: None,
-                css_strategy: None,
                 is_client_owned: true,
                 script_path: None,
             })
@@ -13434,7 +13428,6 @@ mod tests {
                     tag_name: "test-card",
                     html_content: "<p>Card</p>",
                     css_content: None,
-                    css_strategy: None,
                     is_client_owned: false,
                     script_path: None,
                 })
@@ -13461,7 +13454,6 @@ mod tests {
                 tag_name: "test-card",
                 html_content: "<p>Card</p>",
                 css_content: None,
-                css_strategy: None,
                 is_client_owned: false,
                 script_path: None,
             })

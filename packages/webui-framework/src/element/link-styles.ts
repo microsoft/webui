@@ -4,6 +4,7 @@
 import {
   adoptPreparedSheets,
   COMPONENT_LINKS_EAGER,
+  COMPONENT_LINKS_NO_SHARE,
   COMPONENT_ROOT_FRESH,
   listenLink,
   performanceNow,
@@ -344,7 +345,8 @@ export function installComponentLinkStyles(
     records[i].t = timingStartedAt;
     share = false;
   }
-  if ((flags & COMPONENT_LINKS_EAGER) !== 0) share = true;
+  if ((flags & COMPONENT_LINKS_NO_SHARE) !== 0) share = false;
+  else if ((flags & COMPONENT_LINKS_EAGER) !== 0) share = true;
 
   const releasePreloads = (): void => {
     for (const preload of preloads) releaseStylesheetPreload(preload.l);

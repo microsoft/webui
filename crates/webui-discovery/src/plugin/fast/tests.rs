@@ -264,3 +264,120 @@ fn fast_package_styles_reject_override_conflicts() {
         "unexpected error: {msg}"
     );
 }
+
+#[test]
+fn fast_local_styles_reject_sibling_vs_fast_override_and_preserve_strategy_suffix_stems() {
+    // Sibling `.template-webui.css` + FAST override `.link.css` must conflict, not silently drop override.
+    let conflict = tempfile::TempDir::new().unwrap();
+    fs::write(
+        conflict.path().join("todo-item.template-webui.html"),
+        "<template>item</template>",
+    )
+    .unwrap();
+    fs::write(
+        conflict.path().join("todo-item.template-webui.css"),
+        ":host { color: red; }",
+    )
+    .unwrap();
+    fs::write(
+        conflict.path().join("todo-item.link.css"),
+        ":host { color: blue; }",
+    )
+    .unwrap();
+    let err = FastDiscoveryPlugin::new()
+        .discover_local(conflict.path())
+        .expect_err("expected sibling vs FAST override conflict");
+    assert!(err.to_string().contains("multiple stylesheet files"));
+
+    // FAST component prefix ending in `.style` keeps plain `.css` as default (not Style override)
+    // and preserves legacy `.styles.css` precedence without false conflict.
+    let dotted = tempfile::TempDir::new().unwrap();
+    fs::write(
+        dotted.path().join("my-card.style.template-webui.html"),
+        "<template>card</template>",
+    )
+    .unwrap();
+    fs::write(
+        dotted.path().join("my-card.style.styles.css"),
+        ":host { color: green; }",
+    )
+    .unwrap();
+    fs::write(
+        dotted.path().join("my-card.style.css"),
+        ":host { color: red; }",
+    )
+    .unwrap();
+    let comps = FastDiscoveryPlugin::new()
+        .discover_local(dotted.path())
+        .unwrap();
+    assert_eq!(comps.len(), 1);
+    assert_eq!(comps[0].css_strategy, None);
+    assert_eq!(
+        comps[0].css_content.as_deref(),
+        Some(":host { color: green; }")
+    );
+
+    // Ambiguous dual-owner stylesheet across plain + `.style.html` templates must fail.
+    let ambiguous = tempfile::TempDir::new().unwrap();
+    fs::write(ambiguous.path().join("my-card.html"), "<p>plain</p>").unwrap();
+    fs::write(ambiguous.path().join("my-card.style.html"), "<p>styled</p>").unwrap();
+    fs::write(
+        ambiguous.path().join("my-card.style.css"),
+        "p { color: red; }",
+    )
+    .unwrap();
+    let err = FastDiscoveryPlugin::new()
+        .discover_local(ambiguous.path())
+        .expect_err("expected ambiguous dual-owner stylesheet error");
+    assert!(err.to_string().contains("is ambiguous"));
+}
+
+#[test]
+fn fast_exported_styles_require_matching_stem_and_reject_sibling_override_conflicts() {
+    let root = tempfile::TempDir::new().unwrap();
+    let pkg = root.path().join("pkg");
+    let dist = pkg.join("dist");
+    fs::create_dir_all(&dist).unwrap();
+    let template = dist.join("button.template-webui.html");
+    let unrelated = dist.join("index.module.css");
+    let exported = dist.join("button.styles.css");
+    fs::write(&template, "<template>btn</template>").unwrap();
+    fs::write(&unrelated, ":host { color: purple; }").unwrap();
+    fs::write(&exported, ":host { color: green; }").unwrap();
+
+    let canonical_pkg: Arc<Path> = pkg.canonicalize().unwrap().into();
+    let canonical_template = template.canonicalize().unwrap();
+    let canonical_unrelated = unrelated.canonicalize().unwrap();
+    let canonical_exported = exported.canonicalize().unwrap();
+
+    // Unrelated filename `dist/index.module.css` must not trigger a Module override.
+    let (_, strategy) = resolve_exported_style(
+        "fast-button",
+        &canonical_unrelated,
+        &canonical_pkg,
+        (canonical_pkg.as_ref(), &canonical_template),
+    )
+    .unwrap();
+    assert_eq!(strategy, None);
+
+    // Exported `button.styles.css` alone succeeds (does not conflict with itself).
+    let (_, strategy) = resolve_exported_style(
+        "fast-button",
+        &canonical_exported,
+        &canonical_pkg,
+        (canonical_pkg.as_ref(), &canonical_template),
+    )
+    .unwrap();
+    assert_eq!(strategy, None);
+
+    // Adding sibling `button.link.css` next to exported `button.styles.css` must conflict.
+    fs::write(dist.join("button.link.css"), ":host { color: blue; }").unwrap();
+    let err = resolve_exported_style(
+        "fast-button",
+        &canonical_exported,
+        &canonical_pkg,
+        (canonical_pkg.as_ref(), &canonical_template),
+    )
+    .expect_err("expected conflict between exported button.styles.css and sibling button.link.css");
+    assert!(err.to_string().contains("multiple stylesheet files"));
+}

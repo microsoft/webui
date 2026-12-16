@@ -136,7 +136,6 @@ fn parser_protocol(boundaries: usize) -> Protocol {
             tag_name: ISLAND_TAG,
             html_content: "<button>{{title}}</button>",
             css_content: None,
-            css_strategy: None,
             is_client_owned: false,
             script_path: None,
         })
@@ -900,7 +899,6 @@ fn full_state_protocol(boundaries: usize) -> Protocol {
             tag_name: ISLAND_TAG,
             html_content: "<button>{{title}}</button>",
             css_content: None,
-            css_strategy: None,
             is_client_owned: false,
             script_path: None,
         })

@@ -178,63 +178,6 @@ pub fn discover_source_with_plugin(
     })
 }
 
-/// Resolve a component's single sibling stylesheet (`<stem>.css`,
-/// `<stem>.link.css`, `<stem>.style.css`, or `<stem>.module.css`).
-///
-/// Returns an error if more than one stylesheet variant exists for the same
-/// component stem so ambiguous overrides fail fast during discovery.
-pub(crate) fn sibling_styles(
-    template: &Path,
-    package_root: Option<&Path>,
-) -> Result<Option<(PathBuf, Option<CssStrategy>)>> {
-    let Some(stem) = template.file_stem().and_then(|value| value.to_str()) else {
-        return Ok(None);
-    };
-    let parent = template.parent().unwrap_or_else(|| Path::new(""));
-    sibling_styles_for_stem(parent, stem, package_root)
-}
-
-/// Resolve a component's single sibling stylesheet for an explicit directory and stem.
-pub(crate) fn sibling_styles_for_stem(
-    parent: &Path,
-    stem: &str,
-    package_root: Option<&Path>,
-) -> Result<Option<(PathBuf, Option<CssStrategy>)>> {
-    let mut name = String::with_capacity(stem.len() + ".module.css".len());
-    let mut selected: Option<(PathBuf, Option<CssStrategy>)> = None;
-    for (suffix, strategy) in webui_protocol::COMPONENT_STYLE_SUFFIXES {
-        let strategy = strategy.map(CssStrategy::from);
-        name.clear();
-        name.push_str(stem);
-        name.push_str(suffix);
-        let candidate = parent.join(&name);
-        let exists = if let Some(root) = package_root {
-            npm::package_asset_metadata(root, &candidate)?
-                .is_some_and(|metadata| metadata.is_file())
-        } else {
-            match std::fs::metadata(&candidate) {
-                Ok(metadata) => metadata.is_file(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!(
-                            "Failed to inspect component stylesheet: {}",
-                            candidate.display()
-                        )
-                    });
-                }
-            }
-        };
-        if exists {
-            if let Some((first_path, _)) = &selected {
-                return Err(conflicting_stylesheets(stem, first_path, &candidate));
-            }
-            selected = Some((candidate, strategy));
-        }
-    }
-    Ok(selected)
-}
-
 #[cold]
 #[inline(never)]
 pub(crate) fn conflicting_stylesheets(stem: &str, first: &Path, second: &Path) -> anyhow::Error {

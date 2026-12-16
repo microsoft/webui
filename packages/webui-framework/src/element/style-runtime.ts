@@ -6,8 +6,7 @@ import type { TemplateMeta } from '../template-types.js';
 import { fail } from '../fail.js';
 import type { ComponentStyles } from './style-catalog.js';
 import {
-  installedStyleCaps,
-  pendingCatalogStyles,
+  styleBagsFor,
   styleCatalogBridge,
 } from './style-catalog-contract.js';
 
@@ -75,16 +74,10 @@ export function hasCatalogStyleWork(
   onlyModule?: boolean,
 ): boolean {
   if (styleCatalogBridge) return styleCatalogBridge[4](rootId, doc, onlyModule);
-  const has = (s: ComponentStyles | undefined): boolean => {
-    const c = s?.closures?.[rootId];
-    if (c) for (const id of c) if (!onlyModule || s.resources?.[id]?.kind === 'module') return true;
-    return false;
-  };
-  if (has((doc?.defaultView ?? globalThis.window)?.__webui?.componentStyles)) return true;
-  if (pendingCatalogStyles) {
-    for (const e of pendingCatalogStyles) {
-      if ((e[1] ?? globalThis.document) === doc && has(e[0] as ComponentStyles | undefined)) return true;
-    }
+  const bags = styleBagsFor(doc);
+  for (const s of bags) {
+    const c = s.closures?.[rootId];
+    if (c) for (const id of c) if (!onlyModule || bags.some(b => b.resources?.[id]?.kind === 'module')) return true;
   }
   return false;
 }
@@ -95,13 +88,13 @@ export function requireComponentStyleRuntime(
   ownerDocument: Document = globalThis.document,
   ssrLight?: boolean,
 ): ComponentStyleRuntime | undefined {
-  if (componentStyleRuntime && (installedStyleCaps & 2)) return componentStyleRuntime;
+  if (componentStyleRuntime) return componentStyleRuntime;
   if (
     containsTemplateLinks(meta) ||
-    (!componentStyleRuntime && hasCatalogStyleWork(tag, ownerDocument, ssrLight))
+    hasCatalogStyleWork(tag, ownerDocument, ssrLight)
   ) {
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-      const links = !!componentStyleRuntime || containsTemplateLinks(meta);
+      const links = containsTemplateLinks(meta);
       const s = (ownerDocument?.defaultView ?? globalThis.window)?.__webui?.componentStyles;
       const k = links
         ? 'l'
@@ -118,7 +111,7 @@ export function requireComponentStyleRuntime(
     }
     fail('Missing.');
   }
-  return componentStyleRuntime;
+  return;
 }
 
 /** Resolve the Document or ShadowRoot that owns a host's styles. */

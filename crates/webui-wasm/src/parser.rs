@@ -174,16 +174,18 @@ fn register_components(
         // never analyzes its source; optional projection manifests
         // provide exact client state surfaces.
         let script = component_script(files, tag_name);
-        parser.component_registry_mut().register_component(
-            webui_parser::ComponentRegistration {
-                tag_name,
-                html_content: content,
-                css_content: css,
+        parser
+            .component_registry_mut()
+            .register_component_with_css_strategy(
+                webui_parser::ComponentRegistration {
+                    tag_name,
+                    html_content: content,
+                    css_content: css,
+                    is_client_owned: script.is_some(),
+                    script_path: script.map(std::path::Path::new),
+                },
                 css_strategy,
-                is_client_owned: script.is_some(),
-                script_path: script.map(std::path::Path::new),
-            },
-        )?;
+            )?;
     }
     Ok(())
 }
@@ -340,21 +342,11 @@ fn apply_component_delivery(
         if protocol.fragments.contains_key(&tag_name)
             || snapshot.inlined_style_tags.contains(&tag_name)
         {
-            let effective = match override_strategy {
-                Some(CssStrategy::Link) => webui_protocol::CssStrategy::Link,
-                Some(CssStrategy::Style) | None => webui_protocol::CssStrategy::Style,
-                Some(CssStrategy::Module) => webui_protocol::CssStrategy::Module,
-            };
-            let override_i32 = (effective != default_strategy).then_some(effective as i32);
-            let entry = protocol.components.entry(tag_name.clone()).or_default();
-            if override_i32.is_some() {
-                entry.css_strategy = override_i32;
+            let entry = protocol.components.entry(tag_name).or_default();
+            if override_strategy == Some(CssStrategy::Module) {
+                entry.css_strategy = Some(webui_protocol::CssStrategy::Module as i32);
             }
-            if effective == webui_protocol::CssStrategy::Link {
-                entry.css_href = format!("{tag_name}.css");
-            } else {
-                entry.css = css;
-            }
+            entry.css = css;
         }
     }
     for (tag_name, work_policy) in snapshot.work_policies {

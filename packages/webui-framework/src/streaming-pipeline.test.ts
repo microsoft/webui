@@ -2049,6 +2049,7 @@ describe('streaming coordinator pipeline', () => {
           return v as never;
         },
         () => false,
+        () => undefined,
       ]);
       assert.equal(styleCatalogContract.pendingCatalogStyles, undefined);
       assert.deepEqual(registered, [nonEmptyCatalog]);

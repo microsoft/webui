@@ -1247,7 +1247,6 @@ fn low_level_parser_is_opt_in_multi_entry_dematerializes_and_diagnostics_keep_ex
             tag_name: "p-host",
             html_content: r#"<p-leaf label="{{x}}"></p-leaf>"#,
             css_content: None,
-            css_strategy: None,
             is_client_owned: false,
             script_path: None,
         })
@@ -1258,7 +1257,6 @@ fn low_level_parser_is_opt_in_multi_entry_dematerializes_and_diagnostics_keep_ex
             tag_name: "p-leaf",
             html_content: "<span>{{label}}</span>",
             css_content: Some("p-leaf { color: green; }"),
-            css_strategy: None,
             is_client_owned: false,
             script_path: None,
         })
@@ -1287,7 +1285,6 @@ fn low_level_parser_is_opt_in_multi_entry_dematerializes_and_diagnostics_keep_ex
             tag_name: "parent-card",
             html_content: r#"<div><tiny-leaf label="{{x}}"></tiny-leaf></div>"#,
             css_content: None,
-            css_strategy: None,
             is_client_owned: false,
             script_path: None,
         })
@@ -1298,7 +1295,6 @@ fn low_level_parser_is_opt_in_multi_entry_dematerializes_and_diagnostics_keep_ex
             tag_name: "tiny-leaf",
             html_content: "<span>{{label}}</span>",
             css_content: Some("tiny-leaf { color: purple; }"),
-            css_strategy: None,
             is_client_owned: false,
             script_path: None,
         })

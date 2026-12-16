@@ -248,9 +248,10 @@ fn derive_style_capabilities(
     keep_client_templates: bool,
 ) -> Vec<RequiredStyleCapability> {
     let mut needs = StyleStrategyNeeds::default();
+    let uses_link = protocol.uses_css_strategy(CssStrategy::Link);
 
     for (tag, comp) in &protocol.components {
-        if contains_link_start_tag(&comp.template_json) {
+        if uses_link && contains_link_start_tag(&comp.template_json) {
             needs.shadow_link = true;
         }
         let has_own_styles = !comp.css.is_empty() || !comp.css_href.is_empty();
@@ -274,12 +275,12 @@ fn derive_style_capabilities(
         }
     }
 
-    for (id, fragment) in &protocol.client_fragments {
-        let is_shadow = protocol
-            .components
-            .get(&fragment.owner)
-            .is_some_and(|c| c.uses_shadow_dom);
-        record_closure_strategies(protocol, id, is_shadow, false, &mut needs);
+    if !protocol.client_fragments.is_empty() {
+        let shadow_owners = shadow_tree_components(protocol);
+        for (id, fragment) in &protocol.client_fragments {
+            let is_shadow = shadow_owners.contains(fragment.owner.as_str());
+            record_closure_strategies(protocol, id, is_shadow, false, &mut needs);
+        }
     }
     for preload in &protocol.component_asset_style_preloads {
         let is_shadow = !protocol
@@ -593,6 +594,50 @@ fn collect_list_boundary_seeds<'a>(
             _ => {}
         }
     }
+}
+
+fn shadow_tree_components(protocol: &WebUIProtocol) -> HashSet<&str> {
+    let mut reachable: HashSet<&str> = HashSet::new();
+    let mut record_stack: Vec<&str> = Vec::new();
+    for (tag, comp) in &protocol.components {
+        if comp.uses_shadow_dom {
+            reachable.insert(tag.as_str());
+            record_stack.push(tag.as_str());
+        }
+    }
+    if reachable.is_empty() {
+        return reachable;
+    }
+
+    let mut visited_records: HashSet<&str> = HashSet::new();
+    let mut visited_lazy: HashSet<&str> = HashSet::new();
+    loop {
+        while let Some(record_id) = record_stack.pop() {
+            if !visited_records.insert(record_id) {
+                continue;
+            }
+            if let Some(list) = protocol.fragments.get(record_id) {
+                visit_boundary_fragment_list(list, &mut reachable, &mut record_stack);
+            }
+        }
+        let mut added = false;
+        for (cf_id, cf) in &protocol.client_fragments {
+            if !reachable.contains(cf.owner.as_str()) || !visited_lazy.insert(cf_id.as_str()) {
+                continue;
+            }
+            record_stack.push(cf_id.as_str());
+            for dep in &cf.dependencies {
+                if reachable.insert(dep.as_str()) {
+                    record_stack.push(dep.as_str());
+                }
+            }
+            added = true;
+        }
+        if !added {
+            break;
+        }
+    }
+    reachable
 }
 
 fn expand_boundary_records<'a>(
@@ -1554,6 +1599,97 @@ mod tests {
             caps.style_strategies,
             vec![RequiredStyleCapability::Link],
             "pruned component asset preload must conservatively default to Shadow Link"
+        );
+    }
+
+    #[test]
+    fn authored_link_in_style_build_without_link_overrides_does_not_require_link_styles() {
+        let mut protocol = WebUIProtocol {
+            css_strategy: CssStrategy::Style as i32,
+            ..Default::default()
+        };
+        protocol.components.insert(
+            "styled-card".to_string(),
+            ComponentData {
+                css: ".card { color: navy; }".to_string(),
+                template_json:
+                    r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/ext.css\"><div class=\"card\"></div>"}"#
+                        .to_string(),
+                uses_shadow_dom: false,
+                ssr_only_html: false,
+                ..Default::default()
+            },
+        );
+
+        let caps = derive_required_capabilities(&protocol, false);
+        assert_eq!(
+            caps.style_strategies,
+            vec![RequiredStyleCapability::Style],
+            "authored <link> must not require linkStyles when no component uses Link delivery"
+        );
+    }
+
+    #[test]
+    fn light_lazy_owner_nested_in_shadow_shell_requires_shadow_link_styles() {
+        let mut protocol = WebUIProtocol {
+            css_strategy: CssStrategy::Style as i32,
+            ..Default::default()
+        };
+        protocol.fragments.insert(
+            "shadow-shell".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![comp_frag("light-owner")],
+            },
+        );
+        protocol.components.insert(
+            "shadow-shell".to_string(),
+            ComponentData {
+                css: ":host { display: block; }".to_string(),
+                uses_shadow_dom: true,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        protocol.components.insert(
+            "light-owner".to_string(),
+            ComponentData {
+                uses_shadow_dom: false,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        protocol.components.insert(
+            "lazy-link-leaf".to_string(),
+            ComponentData {
+                css_href: "/lazy-link-leaf.css".to_string(),
+                css_strategy: Some(CssStrategy::Link as i32),
+                uses_shadow_dom: false,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        protocol.client_fragments.insert(
+            "lazy-frag-nested".to_string(),
+            webui_protocol::ClientFragmentData {
+                owner: "light-owner".to_string(),
+                entry: true,
+                ..Default::default()
+            },
+        );
+        protocol.style_closures.insert(
+            "lazy-frag-nested".to_string(),
+            ComponentStyleClosure {
+                component_tags: vec!["lazy-link-leaf".to_string()],
+                ..Default::default()
+            },
+        );
+
+        let caps = derive_required_capabilities(&protocol, false);
+        assert_eq!(
+            caps.style_strategies,
+            vec![RequiredStyleCapability::Style, RequiredStyleCapability::Link],
+            "Light lazy owner nested inside a Shadow shell must require Shadow Link (linkStyles), not LightLink"
         );
     }
 }

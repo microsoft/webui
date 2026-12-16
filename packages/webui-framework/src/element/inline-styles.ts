@@ -25,6 +25,7 @@ import {
 } from './style-catalog.js';
 import {
   createNonced,
+  demoteAdoptedSheets,
   insertMarker,
   isDocument,
   markerScope,
@@ -135,7 +136,7 @@ export function appendStyleResource(
 
 /** Install only the inline `<style>` component stylesheet engine. */
 export function installInlineStylesRuntime(): void {
-  const runtime = enableInlineStyleEngine([appendStyleResource, promoteInlineStyle]);
+  const runtime = enableInlineStyleEngine([appendStyleResource, promoteInlineStyle, demoteAdoptedSheets]);
   runtime.cb = captureInlineStylesBeforeRemove;
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.__webuiCaptureStyles = captureInlineStylesBeforeRemove;

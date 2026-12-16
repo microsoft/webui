@@ -14,6 +14,7 @@ import {
   COMPONENT_LAZY_OWNER,
   COMPONENT_LINKS_APPEND,
   COMPONENT_LINKS_EAGER,
+  COMPONENT_LINKS_NO_SHARE,
   COMPONENT_ROOT_FRESH,
   listenLink,
   performanceNow,
@@ -35,6 +36,7 @@ import { installedStyleCaps, noteStyleCap } from './style-catalog-contract.js';
 import {
   claimSsrComponentStyles,
   directResourceMarkers,
+  dropCompactId,
   hasCompactId,
   installOrderedElements,
   isDocument,
@@ -43,6 +45,7 @@ import {
   owningDocument,
   targetStates,
   targetStyleState,
+  type demoteAdoptedSheets,
   type enableLinkCommon,
   type ResourceAppender,
   type StyleTarget,
@@ -95,6 +98,7 @@ export type ShadowLinkOps = readonly [
 export type InlineStyleOps = readonly [
   append: typeof appendStyleResource,
   promote: typeof promoteInlineStyle,
+  demote: typeof demoteAdoptedSheets,
 ];
 export type ModuleStyleOps = readonly [
   install: typeof installModuleClosure,
@@ -104,7 +108,9 @@ export type ModuleStyleOps = readonly [
     closure: readonly string[],
     state: TargetStyleState,
     fallback: ResourceAppender,
+    end: number,
   ) => readonly [readonly string[], ResourceAppender] | undefined,
+  demote: typeof demoteAdoptedSheets,
 ];
 
 let opLink: ReturnType<typeof enableLinkCommon> | undefined;
@@ -244,14 +250,15 @@ function finalizeLazyStyles(
   state: TargetStyleState,
   host: HTMLElement,
   waitLinks: LazyLinkWaiter,
-  linkElements?: HTMLLinkElement[],
+  linkElements: HTMLLinkElement[] | undefined,
+  lazyFlags: number,
+  ready?: Promise<void>,
 ): Promise<void> | undefined {
   let markers: Map<string, Element> | undefined;
   let links: HTMLLinkElement[] | undefined;
   let idByLink: Map<HTMLLinkElement, string> | undefined;
   for (const id of closure) {
-    const resource = catalog.resources.get(id);
-    if (resource?.kind !== 'link') continue;
+    if (catalog.resources.get(id)?.kind !== 'link') continue;
     const link = (markers ??= directResourceMarkers(target, state, catalog))
       ?.get(id) as HTMLLinkElement | undefined;
     if (!link || link.disabled || link.sheet) continue;
@@ -260,27 +267,23 @@ function finalizeLazyStyles(
   }
   const done = (): void => {
     if (!isDocument(target) && linkElements?.length) {
-      opShadow?.[2](host, target, linkElements, COMPONENT_LINKS_EAGER | COMPONENT_LINKS_APPEND);
+      opShadow?.[2](host, target, linkElements, COMPONENT_LINKS_EAGER | COMPONENT_LINKS_APPEND | lazyFlags);
     }
-    markClosureComplete(state, rootId);
+    if (!ready) markClosureComplete(state, rootId);
   };
-  if (!links) {
-    done();
-    return undefined;
-  }
-  return waitLinks(links, (link) => {
-    link.remove();
-    const index = state.dl?.byId;
-    if (index) for (const [key, element] of index) if (element === link) index.delete(key);
-    state.m = state.c = undefined;
-    const id = idByLink!.get(link)!;
-    const installed = state.i;
-    if (typeof installed === 'string') state.i = undefined;
-    else if (installed) {
-      installed.delete(id);
-      catalog.resources.get(id)?.members?.forEach(m => installed.delete(m));
-    }
-  }, done);
+  const p = links
+    ? waitLinks(links, (link) => {
+      link.remove();
+      const index = state.dl?.byId;
+      if (index) for (const [key, element] of index) if (element === link) index.delete(key);
+      state.m = state.c = undefined;
+      const id = idByLink!.get(link)!;
+      const drop = (x: string): void => { state.i = dropCompactId(state.i, x); };
+      drop(id);
+      catalog.resources.get(id)?.members?.forEach(drop);
+    }, done)
+    : (done(), undefined);
+  return ready ? Promise.all([ready, p]).then(() => { markClosureComplete(state, rootId); }) : p;
 }
 
 function defaultWaitLazyLinks(
@@ -405,37 +408,45 @@ function installStyles(
     return undefined;
   }
 
-  const ord = opMod?.[1](target, catalog, closure, state, appendResource);
+  let lastNonMod = -1;
+  let noShare = 0;
+  let nonLink = 0;
   let hasElementWork = false;
-  let modules: Set<string> | undefined;
-  if (state.me) {
-    for (const id of state.me.keys()) {
-      if (!hasCompactId(state.i, id)) (modules ??= new Set()).add(id);
-    }
-  }
-  let miss = modules && !opMod ? 3 : -1;
-  for (let i = 0; i < closure.length; i++) {
+  let miss = state.me?.size && !opMod ? 3 : -1;
+  for (let i = closure.length; i--; ) {
     const id = closure[i];
-    if (hasCompactId(state.i, id)) continue;
-    const resource = catalog.resources.get(id);
-    if (!resource) fail(`Missing component style resource "${id}" for closure "${rootId}".`);
-    const k = resource.kind;
-    if (k === 'module' && (!ord || i >= ord[0].length)) (modules ??= new Set()).add(id);
-    else hasElementWork = true;
-    const c = 'l_sm'.indexOf(k[0]) || (isShadow ? 1 : 0);
-    if (miss < 0 && !(installedStyleCaps & (1 << c))) miss = c;
+    const installed = hasCompactId(state.i, id);
+    const r = catalog.resources.get(id);
+    if (!r) {
+      if (installed) continue;
+      fail(
+        typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+          ? `Missing component style resource "${id}" for closure "${rootId}".`
+          : 'Missing.',
+      );
+    }
+    const k = r.kind;
+    if (k !== 'module' && lastNonMod < 0) lastNonMod = i;
+    if (k === 'link') { if (nonLink) noShare = COMPONENT_LINKS_NO_SHARE; }
+    else nonLink = 1;
+    if (!installed) {
+      const c = 'l_sm'.indexOf(k[0]) || (isShadow ? 1 : 0);
+      if (miss < 0 && !(installedStyleCaps & (1 << c))) miss = c;
+      if (lastNonMod >= 0) hasElementWork = true;
+    }
   }
   if (miss >= 0) {
-    let h = '';
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
       const [fn, sub] = [['lightLinkStyles', 'light-link'], ['linkStyles', 'link'], ['inlineStyles', 'style'], ['moduleStyles', 'module']][miss];
-      h = ` (import { ${fn} } from '@microsoft/webui-framework/styles/${sub}.js')`;
+      fail(`Pass { styles } to startRuntime() before mounting styled <${rootId}> (import { ${fn} } from '@microsoft/webui-framework/styles/${sub}.js').`);
     }
-    fail(`Pass { styles } to startRuntime() before mounting styled <${rootId}>${h}.`);
+    fail('Missing.');
   }
 
+  const ord = opMod?.[1](target, catalog, closure, state, appendResource, lastNonMod);
+
   let linkElements: HTMLLinkElement[] | undefined;
-  if (hasElementWork) {
+  if (hasElementWork || ord) {
     const markers = waitLinks
       ? undefined
       : directResourceMarkers(target, state, catalog);
@@ -446,6 +457,8 @@ function installStyles(
       markers === undefined &&
       adoptPromotedClosure(target, catalog, closure, state, flags);
     if (!adopted) {
+      const fn = ord ? ord[1] : appendResource;
+      (opStyle ?? opMod)?.[2](target, catalog, closure, state, lastNonMod, fn, markers, opShadow?.[1]);
       linkElements = [];
       const linkStartedAt = isShadowMount && opShadow ? performanceNow() : 0;
       installOrderedElements(
@@ -454,23 +467,22 @@ function installStyles(
         ord ? ord[0] : closure,
         state,
         markers,
-        ord ? ord[1] : appendResource,
+        fn,
         rootId,
         linkElements,
       );
-      if (isShadowMount) opShadow?.[2](host, target, linkElements, flags, linkStartedAt);
+      if (isShadowMount) opShadow?.[2](host, target, linkElements, flags | noShare, linkStartedAt);
     }
   }
 
   state.dl?.record(host, closure);
 
-  const ready = modules && opMod
-    ? opMod[0](target, catalog, modules, waitLinks ? undefined : rootId, state)
-    : undefined;
+  const ready = opMod?.[0](target, catalog, closure, lastNonMod, waitLinks ? undefined : rootId, state);
   if (waitLinks) {
-    const finish = (): Promise<void> | undefined =>
-      finalizeLazyStyles(rootId, target, catalog, closure, state, host!, waitLinks, linkElements);
-    return ready ? ready.then(finish) : finish();
+    return finalizeLazyStyles(
+      rootId, target, catalog, closure, state, host!, waitLinks, linkElements,
+      noShare, ready,
+    );
   }
   if (!ready) markClosureComplete(state, rootId);
   return ready;

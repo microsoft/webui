@@ -392,9 +392,11 @@ when migrating from legacy side-effect imports:
 
 **Full-featured replacement for legacy side-effect `import '@microsoft/webui-framework'`:**
 
-Each WebUI build compiles with one `--css` strategy (`link`, `style`, or
-`module`), so pass only the single matching style installer rather than bundling
-multiple CSS engines together:
+Pass the style installer matching your build's `--css` flag (`link`, `style`, or
+`module`), or an array of installers when per-component `.link.css`,
+`.style.css`, or `.module.css` overrides mix strategies in one build (include
+only the installers listed in `requiredCapabilities.styleStrategies` so unused
+CSS engines tree-shake):
 
 ```ts
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
@@ -752,7 +754,7 @@ Each `lazyPackFiles` item reports its pack:
 | `bytes` | `number` | Size of `content` in bytes |
 | `brotliBytes` | `number` | Brotli size at quality 11; present only when `metafile: true` |
 | `scripts` | `string[]` | Module specifiers `lazy.webui.js` loads with the region |
-| `stylesheets` | `string[]` | Stylesheet paths, relative to the asset base, that the region loads with its pack in a `css: "link"` build: entries of `cssFiles`, including bundled chunks. Always present; empty for `"style"` and `"module"` builds, whose packs carry the CSS |
+| `stylesheets` | `string[]` | Effective Link stylesheet paths, relative to the asset base, that the region loads with its pack: entries of `cssFiles`, including bundled chunks and per-component `.link.css` overrides even under `"style"` or `"module"` build defaults. Always present; empty only when the region has no Link stylesheet resources |
 | `sharedPacks` | `string[]` | Content-addressed shared component pack paths (`_webui/packs/shared.<hash>.json`), relative to the asset base, loaded alongside this pack |
 | `moduleChunks` | `string[]` | Browser-servable JS module chunk URLs recorded when `prefetchLazy()` is bundled with projection manifests |
 

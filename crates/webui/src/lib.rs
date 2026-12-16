@@ -863,14 +863,16 @@ fn build_protocol_inner_with_sources(
         for component in &snapshot.components {
             parser
                 .component_registry_mut()
-                .register_component(webui_parser::ComponentRegistration {
-                    tag_name: &component.tag_name,
-                    html_content: &component.html_content,
-                    css_content: component.css_content.as_deref(),
-                    css_strategy: component.css_strategy,
-                    is_client_owned: component.is_client_owned,
-                    script_path: component.script_path.as_deref(),
-                })
+                .register_component_with_css_strategy(
+                    webui_parser::ComponentRegistration {
+                        tag_name: &component.tag_name,
+                        html_content: &component.html_content,
+                        css_content: component.css_content.as_deref(),
+                        is_client_owned: component.is_client_owned,
+                        script_path: component.script_path.as_deref(),
+                    },
+                    component.css_strategy,
+                )
                 .map_err(|source| WebUIError::ComponentRegistration {
                     context: format!(
                         "Failed to register component '{}' from {}",
@@ -895,14 +897,16 @@ fn build_protocol_inner_with_sources(
             let css_strategy = component.css_strategy.map(from_discovery_css_strategy);
             parser
                 .component_registry_mut()
-                .register_component(webui_parser::ComponentRegistration {
-                    tag_name: &component.tag_name,
-                    html_content: &component.html_content,
-                    css_content: component.css_content.as_deref(),
+                .register_component_with_css_strategy(
+                    webui_parser::ComponentRegistration {
+                        tag_name: &component.tag_name,
+                        html_content: &component.html_content,
+                        css_content: component.css_content.as_deref(),
+                        is_client_owned: component.is_client_owned,
+                        script_path: component.script_path.as_deref(),
+                    },
                     css_strategy,
-                    is_client_owned: component.is_client_owned,
-                    script_path: component.script_path.as_deref(),
-                })
+                )
                 .map_err(|source| WebUIError::ComponentRegistration {
                     context: format!(
                         "Failed to register component '{}' from {}",
@@ -939,14 +943,16 @@ fn build_protocol_inner_with_sources(
                 let css_strategy = comp.css_strategy.map(from_discovery_css_strategy);
                 parser
                     .component_registry_mut()
-                    .register_component(webui_parser::ComponentRegistration {
-                        tag_name: &comp.tag_name,
-                        html_content: &comp.html_content,
-                        css_content: comp.css_content.as_deref(),
+                    .register_component_with_css_strategy(
+                        webui_parser::ComponentRegistration {
+                            tag_name: &comp.tag_name,
+                            html_content: &comp.html_content,
+                            css_content: comp.css_content.as_deref(),
+                            is_client_owned: comp.is_client_owned,
+                            script_path: comp.script_path.as_deref(),
+                        },
                         css_strategy,
-                        is_client_owned: comp.is_client_owned,
-                        script_path: comp.script_path.as_deref(),
-                    })
+                    )
                     .map_err(|source| WebUIError::ComponentRegistration {
                         context: format!(
                             "Failed to register component '{}' from {}",

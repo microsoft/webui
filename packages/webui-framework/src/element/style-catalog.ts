@@ -33,6 +33,8 @@ export interface DocumentCatalog {
   readonly resources: Map<string, ComponentStyleResource>;
   readonly closures: Map<string, readonly string[]>;
   p: number;
+  /** Set once any Link or Style resource is registered in this document. */
+  n?: 1;
 }
 
 const catalogs = new WeakMap<Document, DocumentCatalog>();
@@ -138,6 +140,7 @@ const styleCatalogBridge: StyleCatalogBridge = [
   registerPreparedComponentStyles,
   registerComponentStyleCatalog,
   hasComponentStyleWork,
+  (id, doc) => catalogs.get(doc)?.resources.get(id)?.kind,
 ];
 
 /** Connect the full catalog implementation into the dependency-free contract. */
@@ -252,6 +255,7 @@ export function registerPreparedComponentStyles(
     const current = catalog.resources.get(id);
     if (!current) {
       catalog.resources.set(id, incoming);
+      if (incoming.kind !== 'module') catalog.n = 1;
       if (isPendingInline(incoming)) catalog.p++;
     } else if (incoming.kind === 'style' && incoming.css !== null) {
       if (inlineStyleHarvester) resolveInlineStyle(catalog, id, incoming.css);

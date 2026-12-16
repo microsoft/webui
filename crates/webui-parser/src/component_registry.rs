@@ -82,9 +82,6 @@ pub struct ComponentRegistration<'a> {
     pub html_content: &'a str,
     /// The component's CSS content, if any.
     pub css_content: Option<&'a str>,
-    /// Optional per-component CSS delivery strategy override inferred from the
-    /// stylesheet filename (`<tag>.link.css`, `<tag>.style.css`, `<tag>.module.css`).
-    pub css_strategy: Option<CssStrategy>,
     /// Whether authored browser code owns this custom element tag.
     pub is_client_owned: bool,
     /// The authored module that defines the custom element, when known.
@@ -104,17 +101,9 @@ impl<'a> ComponentRegistration<'a> {
             tag_name,
             html_content,
             css_content,
-            css_strategy: None,
             is_client_owned,
             script_path: None,
         }
-    }
-
-    /// Record a per-component CSS delivery strategy override.
-    #[must_use]
-    pub fn with_css_strategy(mut self, css_strategy: CssStrategy) -> Self {
-        self.css_strategy = Some(css_strategy);
-        self
     }
 
     /// Record the authored module that defines the custom element.
@@ -547,11 +536,20 @@ impl ComponentRegistry {
     /// Exact JavaScript state ownership is supplied later by a bundler projection
     /// manifest; the parser stores only whether this tag is client-owned.
     pub fn register_component(&mut self, registration: ComponentRegistration<'_>) -> Result<()> {
+        self.register_component_with_css_strategy(registration, None)
+    }
+
+    /// Register a component directly from provided content strings with an
+    /// optional per-component CSS delivery strategy override.
+    pub fn register_component_with_css_strategy(
+        &mut self,
+        registration: ComponentRegistration<'_>,
+        css_strategy: Option<CssStrategy>,
+    ) -> Result<()> {
         let ComponentRegistration {
             tag_name,
             html_content,
             css_content,
-            css_strategy,
             is_client_owned,
             script_path,
         } = registration;

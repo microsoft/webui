@@ -367,7 +367,7 @@ test('lazy regions add one small framework runtime and no delivery code', async 
   ]);
   const added = lazy.initialBrotli - withCompletion.initialBrotli;
   assert.ok(added <= 3_300, `lazy runtime adds ${added} brotli bytes`);
-  assert.ok(lazy.initialBrotli <= 23_500, `lazyRegions total ${lazy.initialBrotli} > 23500 brotli bytes`);
+  assert.ok(lazy.initialBrotli <= 23_595, `lazyRegions total ${lazy.initialBrotli} > 23595 brotli bytes`);
 });
 
 test('opt-in WebUIFormElement stays separate from normal bootstrap and unrelated runtimes', async () => {

@@ -250,6 +250,12 @@ export function addCompactId(ids: CompactIds, id: string): string | Set<string> 
   return ids;
 }
 
+export function dropCompactId(ids: CompactIds, id: string): CompactIds {
+  if (ids === id) return undefined;
+  if (typeof ids === 'object') ids.delete(id);
+  return ids;
+}
+
 export function markClosureComplete(state: TargetStyleState, rootId: string): void {
   state.c = addCompactId(state.c, rootId);
 }
@@ -441,6 +447,51 @@ export type ResourceAppender = (
   before: Element | null,
   staged: boolean,
 ) => Element | undefined;
+
+export function demoteAdoptedSheets(
+  target: StyleTarget,
+  catalog: DocumentCatalog,
+  closure: readonly string[],
+  state: TargetStyleState,
+  end: number,
+  append: ResourceAppender,
+  markers: Map<string, Element> | undefined,
+  linkSheet?: (owner: Document, r: { href: string; base?: string }) => CSSStyleSheet | undefined,
+): void {
+  const cur = (target as ShadowRoot).adoptedStyleSheets;
+  const mo = state.mo;
+  if (end < 0 || (!cur?.length && !mo?.size)) return;
+  let next = cur;
+  const anc = markerScope(target).firstElementChild;
+  const ids = new Set<string>(typeof state.i === 'string' ? [state.i] : state.i);
+  mo?.forEach((_, id) => ids.add(id));
+  const me = state.me;
+  for (const id of ids) {
+    const r = catalog.resources.get(id);
+    const inMo = mo?.has(id);
+    const s = inMo ? mo!.get(id)
+      : r?.kind === 'link' ? linkSheet?.(owningDocument(target), r)
+      : (r as { sheet?: CSSStyleSheet } | undefined)?.sheet;
+    const has = s && next?.includes(s);
+    const idx = closure.indexOf(id);
+    if (inMo ? idx > end : !has) continue;
+    if (has) next = next!.filter(x => x !== s);
+    mo?.delete(id);
+    let el = me?.get(id);
+    if (el) {
+      me!.delete(id);
+      markResourceInstalled(state, id, r, el);
+    } else {
+      (markers ??= directResourceMarkers(target, state, catalog))?.get(id)?.remove();
+      markers?.delete(id);
+      state.m = undefined;
+      if (idx >= 0 && idx <= end) state.i = dropCompactId(state.i, id);
+      else if (r) el = append(target, catalog, id, r, anc, false);
+    }
+    if (el) markers?.set(id, el);
+  }
+  if (next !== cur) (target as ShadowRoot).adoptedStyleSheets = next!;
+}
 
 export function installOrderedElements(
   target: StyleTarget,

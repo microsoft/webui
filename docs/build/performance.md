@@ -81,11 +81,13 @@ bundler defines:
 - **Styleless or Light DOM SSR-only Link/Style apps:** call `startRuntime()`
   with no `styles` option — SSR already emits every stylesheet into `<head>`, so
   client CSS runtime is **0 B**.
-- **Styled Shadow DOM or client-mounted components:** pass the single strategy
-  matching your build's `--css` flag — `lightLinkStyles` (`styles/light-link.js`),
+- **Styled Shadow DOM or client-mounted components:** pass the installer
+  matching your build's `--css` flag - `lightLinkStyles` (`styles/light-link.js`),
   `linkStyles` (`styles/link.js`), `inlineStyles` (`styles/style.js`), or
-  `moduleStyles` (`styles/module.js`). Do not bundle multiple CSS strategies
-  together.
+  `moduleStyles` (`styles/module.js`). When per-component `.link.css`,
+  `.style.css`, or `.module.css` overrides mix strategies in one build, pass an
+  array containing only the installers listed in
+  `requiredCapabilities.styleStrategies` so unused CSS engines still tree-shake.
 - **Scriptless dormant hosts / `$whenRendered()`:** opt in via `staticHosts`
   (`@microsoft/webui-framework/static-hosts.js`) and `renderCompletion`
   (`@microsoft/webui-framework/render-completion.js`). Importing `lazy.js` or

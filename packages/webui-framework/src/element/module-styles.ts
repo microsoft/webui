@@ -22,6 +22,8 @@ import {
 } from './style-catalog.js';
 import {
   createNonced,
+  demoteAdoptedSheets,
+  hasCompactId,
   insertMarker,
   markClosureComplete,
   markResourceInstalled,
@@ -153,27 +155,30 @@ export async function finishModuleLoads(
 export function installModuleClosure(
   target: StyleTarget,
   catalog: DocumentCatalog,
-  modules: ReadonlySet<string>,
+  closure: readonly string[],
+  end: number,
   rootId: string | undefined,
   state: TargetStyleState,
-): Promise<void> {
-  const order = state.mo ??= new Map();
+): Promise<void> | undefined {
   const ids: string[] = [];
   const loads: Promise<CSSStyleSheet>[] = [];
-  for (const id of modules) {
-    const resource = catalog.resources.get(id);
-    if (resource?.kind === 'module') {
-      if (!order.has(id)) order.set(id, undefined);
+  const add = (id: string): void => {
+    if (hasCompactId(state.i, id) || ids.includes(id)) return;
+    const r = catalog.resources.get(id);
+    if (r?.kind === 'module') {
+      (state.mo ??= new Map()).has(id) || state.mo.set(id, undefined);
       ids.push(id);
-      loads.push(loadModule(target, resource));
+      loads.push(loadModule(target, r));
     }
-  }
-  return finishModuleLoads(target, rootId, ids, loads, state);
+  };
+  state.me?.forEach((_, id) => add(id));
+  for (let i = end + 1; i < closure.length; i++) add(closure[i]);
+  return ids.length ? finishModuleLoads(target, rootId, ids, loads, state) : undefined;
 }
 
 /**
- * Keep SSR module markers in DOM order and demote previously adopted sheets
- * when a module resource precedes a `<link>` or `<style>` resource in `closure`.
+ * Keep SSR module markers in DOM order when a module resource precedes a
+ * `<link>` or `<style>` resource in `closure` or in `target`.
  */
 function prepareOrderedModules(
   target: StyleTarget,
@@ -181,47 +186,34 @@ function prepareOrderedModules(
   closure: readonly string[],
   state: TargetStyleState,
   fallback: ResourceAppender,
+  end: number,
 ): readonly [readonly string[], ResourceAppender] | undefined {
+  if (!catalog.n) return undefined;
   const res = catalog.resources;
-  if (state.me?.size) {
+  const me = state.me;
+  const keep = (id: string, el: Element): void => {
+    const r = res.get(id);
+    if (r) { me!.delete(id); state.mo?.delete(id); markResourceInstalled(state, id, r, el); }
+  };
+  if (me?.size) {
     let nonMod = false;
     for (let k = markerScope(target).children, i = k.length; i--; ) {
       const el = k[i];
       const id = el.getAttribute('data-webui-resource');
-      if (!id) continue;
-      if (state.me.get(id) !== el) nonMod = true;
-      else if (nonMod) {
-        const r = res.get(id);
-        if (r) {
-          state.me.delete(id);
-          markResourceInstalled(state, id, r, el);
-        }
+      if (id) {
+        if (me.get(id) !== el) nonMod = true;
+        else if (nonMod) keep(id, el);
       }
     }
   }
-  let end = 0;
-  for (let i = closure.length; i--; ) {
-    const r = res.get(closure[i]);
-    if (r && r.kind !== 'module') { end = i; break; }
-  }
-  let mixed = false;
+  if (end < 0) return undefined;
+  let mixed = !!state.mo?.size;
   for (let i = 0; i < end; i++) {
     const id = closure[i];
-    const r = res.get(id);
-    if (r?.kind !== 'module') continue;
+    if (res.get(id)?.kind !== 'module') continue;
     mixed = true;
-    const m = state.me?.get(id);
-    if (m) {
-      state.me!.delete(id);
-      markResourceInstalled(state, id, r, m);
-    } else if (state.mo?.has(id)) {
-      const s = state.mo.get(id);
-      state.mo.delete(id);
-      const t = target as ShadowRoot;
-      if (s && t.adoptedStyleSheets?.includes(s)) t.adoptedStyleSheets = t.adoptedStyleSheets.filter(x => x !== s);
-      if (state.i === id) state.i = undefined;
-      else if (typeof state.i !== 'string') state.i?.delete(id);
-    }
+    const m = me?.get(id);
+    if (m) keep(id, m);
   }
   return mixed ? [closure.slice(0, end + 1), (t, c, id, r, b, s) => {
     if (r.kind !== 'module') return fallback(t, c, id, r, b, s);
@@ -234,5 +226,5 @@ function prepareOrderedModules(
 
 /** Install only the CSS Modules (`--css module`) component stylesheet engine. */
 export function installModuleStylesRuntime(): void {
-  enableModuleStyleEngine([installModuleClosure, prepareOrderedModules]);
+  enableModuleStyleEngine([installModuleClosure, prepareOrderedModules, demoteAdoptedSheets]);
 }

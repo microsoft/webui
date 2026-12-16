@@ -59,19 +59,19 @@ pub fn css_strategy_from_style_path(path: &Path) -> Option<CssStrategy> {
 /// When `css_path`'s raw `.css`-stripped stem exactly matches `html_path`'s
 /// stem (for example `my-card.style.html` paired with `my-card.style.css`),
 /// returns `None` so exact template stems take precedence over delivery
-/// suffixes. Otherwise falls back to [`css_strategy_from_style_path`].
+/// suffixes. Otherwise returns `Some(strategy)` only when `css_path`'s parsed
+/// component stem matches `html_path`'s stem; unrelated stylesheet filenames
+/// (such as `shared.style.css` paired with `my-card.html`) return `None`.
 #[must_use]
 pub fn css_strategy_for_template_paths(html_path: &Path, css_path: &Path) -> Option<CssStrategy> {
+    let html_stem = html_path.file_stem()?.to_str()?;
     let css_name = css_path.file_name()?.to_str()?;
     let raw_css_stem = css_name.strip_suffix(".css")?;
-    if html_path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .is_some_and(|html_stem| html_stem == raw_css_stem)
-    {
+    if html_stem == raw_css_stem {
         return None;
     }
-    parse_component_style_filename(css_name).and_then(|(_, strategy)| strategy)
+    let (stem, strategy) = parse_component_style_filename(css_name)?;
+    (stem == html_stem).then_some(strategy).flatten()
 }
 
 /// Format the canonical error message when a component has multiple stylesheet files.
@@ -156,6 +156,13 @@ mod tests {
                 Path::new("components/my-card.style.css"),
             ),
             Some(CssStrategy::Style)
+        );
+        assert_eq!(
+            css_strategy_for_template_paths(
+                Path::new("components/my-card.html"),
+                Path::new("components/shared.style.css"),
+            ),
+            None
         );
     }
 }
