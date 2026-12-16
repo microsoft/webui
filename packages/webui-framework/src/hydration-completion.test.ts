@@ -336,7 +336,6 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
   (styleHost as unknown as MockElement).isConnected = true;
   // Simulate link-styles.ts: deferredCallbacks[3](failure) then synchronous fallback commit -> $notifyHydrated,
   // with no active $whenRendered() wait (observingRender stays false — Thread 1 + Thread 8).
-  const contract = await import('./render-completion-contract.js');
   assert.equal(contract.observingRender, false);
   contract.renderWork?.x(styleHost, cssErr);
   styleHost.connectedCallback();
