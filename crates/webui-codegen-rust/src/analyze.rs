@@ -19,6 +19,8 @@ use crate::{CodegenPlugin, Result};
 pub(crate) const LAZY_FLAG_HAS_LAZY: u8 = 1;
 /// Fragment (or a transitive descendant) contains an `<outlet>`.
 pub(crate) const LAZY_FLAG_HAS_OUTLET: u8 = 2;
+/// Entry-scope fragment (or a transitive entry-scope descendant) contains an entry `<if>`.
+pub(crate) const LAZY_FLAG_HAS_ENTRY_IF: u8 = 4;
 
 /// Complete analyzed build-time plan for emitting an AOT Rust module.
 pub(crate) struct AnalyzedProtocol {
@@ -45,6 +47,7 @@ pub(crate) struct AnalyzedProtocol {
     pub(crate) entry_capacity_hints: HashMap<String, usize>,
     pub(crate) has_routes: bool,
     pub(crate) has_lazy: bool,
+    pub(crate) has_entry_if: bool,
     pub(crate) has_boundaries: bool,
     pub(crate) has_hydration_reads: bool,
     pub(crate) hydration_reads_bytes: Option<Vec<u8>>,
@@ -55,9 +58,19 @@ pub(crate) struct AnalyzedProtocol {
     pub(crate) component_bit_words: usize,
     pub(crate) style_bit_words: usize,
     pub(crate) lazy_fragment_bits: HashMap<String, u32>,
+    pub(crate) entry_if_fragments: Vec<(String, u32)>,
+    pub(crate) entry_if_set: HashSet<String>,
+    pub(crate) entries_with_entry_if: HashSet<String>,
     pub(crate) lazy_bit_words: usize,
     pub(crate) route_groups: Vec<AnalyzedRouteGroup>,
     pub(crate) fragment_route_group: HashMap<String, usize>,
+}
+
+impl AnalyzedProtocol {
+    #[inline]
+    pub(crate) fn has_dynamic_ifs_or_routes(&self) -> bool {
+        self.has_routes || self.has_lazy || self.has_entry_if
+    }
 }
 
 /// One typed field on a generated `Props_<Component><'state>` struct.
@@ -208,7 +221,19 @@ pub(crate) fn analyze_protocol(
     let (component_asset_manifest, component_asset_links, component_asset_hrefs) =
         codegen::collect_component_asset_styles(protocol)?;
 
-    let graph = analyze_fragment_graph(protocol, &fragment_ids)?;
+    let mut graph = analyze_fragment_graph(protocol, &fragment_ids)?;
+    let (entry_if_ordered, entry_if_set, entries_with_entry_if, in_entry_scope_slots) =
+        collect_entry_if_info(protocol, &fragment_ids, &fragment_slots);
+    let mut entry_if_fragments = Vec::with_capacity(entry_if_ordered.len());
+    for id in entry_if_ordered {
+        let next_bit = u32::try_from(graph.lazy_fragment_bits.len()).unwrap_or(u32::MAX);
+        let bit = *graph
+            .lazy_fragment_bits
+            .entry(id.clone())
+            .or_insert(next_bit);
+        entry_if_fragments.push((id, bit));
+    }
+    let has_entry_if = !entry_if_fragments.is_empty();
     let component_props = analyze_component_props(protocol, &fragment_ids, &graph);
 
     let (route_groups, fragment_route_group) =
@@ -257,6 +282,9 @@ pub(crate) fn analyze_protocol(
     };
     if !graph.has_routes && !graph.has_lazy && plugin == CodegenPlugin::WebUI {
         for entry_id in &graph.entry_targets {
+            if entries_with_entry_if.contains(entry_id) {
+                continue;
+            }
             let bootstrap = build_static_entry_bootstrap(
                 protocol,
                 entry_id,
@@ -279,8 +307,13 @@ pub(crate) fn analyze_protocol(
         .max()
         .map_or(0, |b| (b as usize) + 1);
     let lazy_bit_words = graph.lazy_fragment_bits.len().div_ceil(64).max(1);
-    let lazy_flags = if graph.has_lazy {
-        compute_lazy_flags(protocol, &fragment_ids, &fragment_slots)
+    let lazy_flags = if graph.has_lazy || has_entry_if {
+        compute_lazy_flags(
+            protocol,
+            &fragment_ids,
+            &fragment_slots,
+            &in_entry_scope_slots,
+        )
     } else {
         Vec::new()
     };
@@ -312,6 +345,7 @@ pub(crate) fn analyze_protocol(
         entry_capacity_hints,
         has_routes: graph.has_routes,
         has_lazy: graph.has_lazy,
+        has_entry_if,
         has_boundaries: graph.has_boundaries,
         has_hydration_reads,
         hydration_reads_bytes,
@@ -322,6 +356,9 @@ pub(crate) fn analyze_protocol(
         component_bit_words: max_comp_bit.div_ceil(64).max(1),
         style_bit_words: max_style_bit.div_ceil(64).max(1),
         lazy_fragment_bits: graph.lazy_fragment_bits,
+        entry_if_fragments,
+        entry_if_set,
+        entries_with_entry_if,
         lazy_bit_words,
         route_groups,
         fragment_route_group,
@@ -1492,7 +1529,7 @@ impl AnalyzedProtocol {
         if self.has_routes {
             raw
         } else {
-            raw & LAZY_FLAG_HAS_LAZY
+            raw & (LAZY_FLAG_HAS_LAZY | LAZY_FLAG_HAS_ENTRY_IF)
         }
     }
 
@@ -1504,15 +1541,120 @@ impl AnalyzedProtocol {
     }
 }
 
-/// Iteratively compute `HAS_LAZY` and `HAS_OUTLET` propagation flags per fragment
-/// slot, matching `webui_handler::lazy::LazyIndex::new`.
+fn collect_entry_if_info(
+    protocol: &WebUIProtocol,
+    fragment_ids: &[String],
+    fragment_slots: &HashMap<String, usize>,
+) -> (Vec<String>, HashSet<String>, HashSet<String>, Vec<bool>) {
+    let mut child_subfragments = vec![false; fragment_ids.len()];
+    for list in protocol.fragments.values() {
+        for frag in &list.fragments {
+            match frag.fragment.as_ref() {
+                Some(Fragment::IfCond(c)) => {
+                    if let Some(&s) = fragment_slots.get(&c.fragment_id) {
+                        child_subfragments[s] = true;
+                    }
+                }
+                Some(Fragment::ForLoop(f)) => {
+                    if let Some(&s) = fragment_slots.get(&f.fragment_id) {
+                        child_subfragments[s] = true;
+                    }
+                }
+                Some(Fragment::Attribute(a)) if !a.template.is_empty() => {
+                    if let Some(&s) = fragment_slots.get(&a.template) {
+                        child_subfragments[s] = true;
+                    }
+                }
+                Some(Fragment::Boundary(b)) if !b.fallback_fragment_id.is_empty() => {
+                    if let Some(&s) = fragment_slots.get(&b.fallback_fragment_id) {
+                        child_subfragments[s] = true;
+                    }
+                }
+                Some(Fragment::Route(r)) => {
+                    let mut stack = vec![r];
+                    while let Some(rt) = stack.pop() {
+                        if !rt.content_fragment_id.is_empty() {
+                            if let Some(&s) = fragment_slots.get(&rt.content_fragment_id) {
+                                child_subfragments[s] = true;
+                            }
+                        }
+                        stack.extend(rt.children.iter());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let entry_roots: Vec<&str> = fragment_ids
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, id)| {
+            (!child_subfragments[slot] && protocol.is_entry_document_fragment(id))
+                .then_some(id.as_str())
+        })
+        .collect();
+
+    let mut in_entry_scope = vec![false; fragment_ids.len()];
+    let mut entry_if_ordered = Vec::new();
+    let mut entry_if_set = HashSet::new();
+    let mut entries_with_entry_if = HashSet::new();
+
+    for &entry in &entry_roots {
+        let ifs = protocol.entry_if_fragments(&[entry]);
+        if !ifs.is_empty() {
+            entries_with_entry_if.insert(entry.to_owned());
+            for id in ifs {
+                if entry_if_set.insert(id.clone()) {
+                    entry_if_ordered.push(id);
+                }
+            }
+        }
+        let mut work = vec![entry];
+        while let Some(id) = work.pop() {
+            let Some(&slot) = fragment_slots.get(id) else {
+                continue;
+            };
+            if in_entry_scope[slot] {
+                continue;
+            }
+            in_entry_scope[slot] = true;
+            let Some(list) = protocol.fragments.get(id) else {
+                continue;
+            };
+            for frag in &list.fragments {
+                match frag.fragment.as_ref() {
+                    Some(Fragment::IfCond(c)) => work.push(c.fragment_id.as_str()),
+                    Some(Fragment::ForLoop(f)) => work.push(f.fragment_id.as_str()),
+                    Some(Fragment::Attribute(a)) if !a.template.is_empty() => {
+                        work.push(a.template.as_str());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    (
+        entry_if_ordered,
+        entry_if_set,
+        entries_with_entry_if,
+        in_entry_scope,
+    )
+}
+
+/// Iteratively compute `HAS_LAZY`, `HAS_OUTLET`, and entry-scoped `HAS_ENTRY_IF`
+/// propagation flags per fragment slot, matching `webui_handler::lazy::LazyIndex::new`.
 fn compute_lazy_flags(
     protocol: &WebUIProtocol,
     fragment_ids: &[String],
     fragment_slots: &HashMap<String, usize>,
+    in_entry_scope: &[bool],
 ) -> Vec<u8> {
     let mut flags = vec![0u8; fragment_ids.len()];
+    let mut entry_flags = vec![0u8; fragment_ids.len()];
     let mut reverse = vec![Vec::new(); fragment_ids.len()];
+    let mut entry_reverse = vec![Vec::new(); fragment_ids.len()];
     let mut targets = Vec::new();
     let mut route_stack = Vec::new();
 
@@ -1521,15 +1663,38 @@ fn compute_lazy_flags(
             continue;
         };
         targets.clear();
+        let slot_in_entry = in_entry_scope.get(slot).copied().unwrap_or(false);
         for frag in &list.fragments {
             match frag.fragment.as_ref() {
                 Some(Fragment::IfCond(cond)) => {
                     if cond.lazy {
                         flags[slot] |= LAZY_FLAG_HAS_LAZY;
+                    } else if slot_in_entry {
+                        entry_flags[slot] |= LAZY_FLAG_HAS_ENTRY_IF;
+                    }
+                    if slot_in_entry {
+                        if let Some(&child) = fragment_slots.get(&cond.fragment_id) {
+                            entry_reverse[child].push(slot);
+                        }
                     }
                     targets.push(cond.fragment_id.as_str());
                 }
-                Some(Fragment::ForLoop(fl)) => targets.push(fl.fragment_id.as_str()),
+                Some(Fragment::ForLoop(fl)) => {
+                    if slot_in_entry {
+                        if let Some(&child) = fragment_slots.get(&fl.fragment_id) {
+                            entry_reverse[child].push(slot);
+                        }
+                    }
+                    targets.push(fl.fragment_id.as_str());
+                }
+                Some(Fragment::Attribute(attr)) if !attr.template.is_empty() => {
+                    if slot_in_entry {
+                        if let Some(&child) = fragment_slots.get(&attr.template) {
+                            entry_reverse[child].push(slot);
+                        }
+                    }
+                    targets.push(attr.template.as_str());
+                }
                 Some(Fragment::Component(comp)) => targets.push(comp.fragment_id.as_str()),
                 Some(Fragment::Route(route)) => {
                     route_stack.push(route);
@@ -1567,6 +1732,25 @@ fn compute_lazy_flags(
                 pending.push(parent);
             }
         }
+    }
+
+    let mut entry_pending: Vec<usize> = entry_flags
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, &f)| (f != 0).then_some(slot))
+        .collect();
+    while let Some(child) = entry_pending.pop() {
+        for &parent in &entry_reverse[child] {
+            let next = entry_flags[parent] | entry_flags[child];
+            if next != entry_flags[parent] {
+                entry_flags[parent] = next;
+                entry_pending.push(parent);
+            }
+        }
+    }
+
+    for (combined, entry_only) in flags.iter_mut().zip(entry_flags) {
+        *combined |= entry_only;
     }
 
     flags

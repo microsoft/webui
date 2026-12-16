@@ -597,8 +597,33 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
   }
   const ksi = firstCheckpoint ? st.knownStyle : null;
   if (ksi && ksi.length > 0) _mergeInvBytes(st.sentStyles, ksi);
-  const styleRoots = firstCheckpoint ? [ctx.entryId].concat(newTmplTags) : newTmplTags;
-  const styles = _collectStyleDelta(styleRoots, st.sentStyles, st.inlineStyleSrcs, true);
+  const mergedEifs = [];
+  if (firstCheckpoint) {
+    for (let i = 0; i < st.shellEntryIfs.length; i++) {
+      if (mergedEifs.indexOf(st.shellEntryIfs[i]) === -1) mergedEifs.push(st.shellEntryIfs[i]);
+    }
+    st.shellEntryIfs = [];
+  }
+  for (let i = 0; i < st.capEntryIfs.length; i++) {
+    if (mergedEifs.indexOf(st.capEntryIfs[i]) === -1) mergedEifs.push(st.capEntryIfs[i]);
+  }
+  st.capEntryIfs = [];
+  const extraLater = (!firstCheckpoint && (_CHUNKS.length > 0 || "#,
+    );
+    out.push_str(if analyzed.flags.has_style_only_inlined {
+        "true"
+    } else {
+        "false"
+    });
+    out.push_str(
+        r#")) ? mergedEifs : [];
+  const styleRoots = firstCheckpoint
+    ? [ctx.entryId].concat(newTmplTags)
+    : (extraLater.length > 0 ? extraLater.concat(newTmplTags) : newTmplTags);
+  const entryMerge = (firstCheckpoint && mergedEifs.length > 0)
+    ? { entry: ctx.entryId, ifs: mergedEifs }
+    : null;
+  const styles = _collectStyleDelta(styleRoots, st.sentStyles, st.inlineStyleSrcs, true, entryMerge);
   st.inlineStyleSrcs = [];
 "#,
     );
@@ -1331,6 +1356,22 @@ fn emit_streaming_if<'a>(
             .push_str(");\n    _strWrite(ctx, _emitStyleClosure(ctx, ");
         push_js_string(g.out, &if_cond.fragment_id);
         g.out.push_str(", 2));\n");
+    } else if analyzed
+        .entry_if_fragments
+        .contains(if_cond.fragment_id.as_str())
+        && analyzed
+            .protocol
+            .style_closures
+            .contains_key(&if_cond.fragment_id)
+    {
+        g.out.push_str("    _strWrite(ctx, _emitStyleClosure(ctx, ");
+        push_js_string(g.out, &if_cond.fragment_id);
+        g.out.push_str(", 0));\n");
+        g.out.push_str("    if (ctx.str.capEntryIfs.indexOf(");
+        push_js_string(g.out, &if_cond.fragment_id);
+        g.out.push_str(") === -1) ctx.str.capEntryIfs.push(");
+        push_js_string(g.out, &if_cond.fragment_id);
+        g.out.push_str(");\n");
     }
     if target_list.contains_boundary {
         let slot = analyzed
@@ -1956,6 +1997,11 @@ function* _strRenderOutlet(ctx) {
     } else {
         "false"
     };
+    let has_entry_if = if analyzed.flags.has_entry_if {
+        "true"
+    } else {
+        "false"
+    };
     if analyzed.flags.has_deferrable_boundaries {
         emit_deferred_patch_helpers(out);
     }
@@ -2192,6 +2238,8 @@ export function streamResponse(options) {{
     inlineStyleSrcs: [],
     capTags: [],
     capSeen: new Set(),
+    shellEntryIfs: [],
+    capEntryIfs: [],
     keyed: Object.create(null),
     keyedCount: 0,
     committedModes: [],
@@ -2205,7 +2253,7 @@ export function streamResponse(options) {{
     bis: new Uint8Array(_BIS_BYTES), bss: false, ssr: [], dsr: new Set(),
     ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false,
     bodyEndEmitted: false, casEmitted: false, chainPlan: null, reach: null,
-    hasLazy: {has_lazy}, activeLazy: null, str: st,
+    hasLazy: {has_lazy}, activeLazy: null, hasEntryIf: {has_entry_if}, entryIfResolved: false, activeEntryIfs: null, str: st,
   }};
   function stepGen(arg) {{
     try {{

@@ -1480,6 +1480,9 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// `body_end` for hydration metadata so the fragment graph is not walked
     /// twice per request.
     pub(crate) reachable_components: Option<Vec<String>>,
+    /// Active `<if lazy>` and entry-document `<if>` fragment IDs resolved once
+    /// per render when `lazy_index` is present.
+    pub(crate) active_ifs: Option<crate::lazy::LazySelection<'protocol>>,
     /// Present only for the opt-in progressive streaming render path.
     pub(crate) streaming: Option<&'output mut StreamingRenderState<'protocol, 'output>>,
     /// Reusable serialization scratch buffer, owned by the render context.
@@ -3807,13 +3810,67 @@ impl WebUIHandler {
         Ok(())
     }
 
+    pub(crate) fn ensure_active_ifs(context: &mut WebUIProcessContext<'_, '_, '_>) -> Result<()> {
+        if context.active_ifs.is_some() {
+            return Ok(());
+        }
+        let Some(index) = context.lazy_index else {
+            return Ok(());
+        };
+        let active = lazy::select(lazy::SelectionInput {
+            protocol: context.protocol,
+            render: &context.render_fragments,
+            index,
+            state: context.state,
+            entry: context.entry_id,
+            request_path: context.request_path,
+            routes: context.route_index,
+            skip_boundaries: context.streaming.is_some(),
+        })?;
+        context.active_ifs = Some(active);
+        Ok(())
+    }
+
+    pub(crate) fn emit_active_entry_if_styles(
+        &self,
+        context: &mut WebUIProcessContext<'_, '_, '_>,
+    ) -> Result<()> {
+        if context.lazy_index.is_none() {
+            return Ok(());
+        }
+        Self::ensure_active_ifs(context)?;
+        let Some(active) = context.active_ifs.take() else {
+            return Ok(());
+        };
+        let result = (|| {
+            for &if_id in &active.entry_ifs {
+                if context.protocol.style_closures.contains_key(if_id) {
+                    self.emit_component_style_closure(if_id, StyleClosureInstall::Static, context)?;
+                    if let Some(streaming) = context.streaming.as_deref_mut() {
+                        if !streaming
+                            .shell_entry_if_styles
+                            .iter()
+                            .any(|existing| existing == if_id)
+                        {
+                            streaming.shell_entry_if_styles.push(if_id.to_owned());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        context.active_ifs = Some(active);
+        result
+    }
+
     pub(crate) fn ensure_request_route_chain(context: &mut WebUIProcessContext) {
         if context.route_chain.is_none() {
-            let plan = crate::route_handler::collect_route_chain_plan(
+            let plan = crate::route_handler::collect_route_chain_plan_with_selection(
                 context.protocol,
                 context.entry_id,
                 context.request_path,
                 context.route_index,
+                context.active_ifs.as_ref(),
             );
             context.route_document_style_targets = plan.document_style_targets;
             context.route_chain = Some(plan.entries);
@@ -3928,8 +3985,10 @@ impl WebUIHandler {
         result
     }
 
-    fn request_reachable_components(context: &WebUIProcessContext) -> Result<Vec<String>> {
-        let Some(index) = context.lazy_index else {
+    fn request_reachable_components(
+        context: &mut WebUIProcessContext<'_, '_, '_>,
+    ) -> Result<Vec<String>> {
+        if context.lazy_index.is_none() {
             return Ok(
                 route_handler::collect_reachable_component_order_for_request(
                     context.protocol,
@@ -3938,22 +3997,14 @@ impl WebUIHandler {
                     context.route_index,
                 ),
             );
-        };
-        let active = lazy::select(lazy::SelectionInput {
-            protocol: context.protocol,
-            render: &context.render_fragments,
-            index,
-            state: context.state,
-            entry: context.entry_id,
-            request_path: context.request_path,
-            routes: context.route_index,
-        })?;
+        }
+        Self::ensure_active_ifs(context)?;
         Ok(route_handler::collect_reachable_with_lazy(
             context.protocol,
             context.entry_id,
             context.request_path,
             context.route_index,
-            Some(&active),
+            context.active_ifs.as_ref(),
         ))
     }
 
@@ -4720,6 +4771,7 @@ impl WebUIHandler {
             if !context.protocol.style_closures.is_empty() {
                 let entry_id = context.entry_id;
                 self.emit_component_style_closure(entry_id, StyleClosureInstall::Static, context)?;
+                self.emit_active_entry_if_styles(context)?;
                 let mut preloaded = Vec::new();
                 self.emit_active_route_styles(&mut preloaded, context)?;
                 self.emit_reachable_shadow_preloads(&mut preloaded, context)?;
@@ -4976,13 +5028,18 @@ impl WebUIHandler {
                         .map(String::as_str)
                         .filter(|id| route_handler::is_style_root(context.protocol, id)),
                 );
+                let entry_if_merge = context
+                    .active_ifs
+                    .as_ref()
+                    .filter(|active| !active.entry_ifs.is_empty())
+                    .map(|active| (context.entry_id, active.entry_ifs.as_slice()));
                 let mut component_styles =
-                    crate::route_handler::collect_borrowed_component_style_delta(
+                    crate::route_handler::collect_borrowed_component_style_delta_merged(
                         context.protocol,
                         style_roots,
+                        entry_if_merge,
                         &known_style_inventory,
-                        context.style_resource_index,
-                        &context.style_chunk_index,
+                        (context.style_resource_index, &context.style_chunk_index),
                     )?;
                 // Include CSS resources belonging to style-only compile-time
                 // inlined Light-DOM leaf components that are not in `reachable`.
@@ -5201,6 +5258,34 @@ impl WebUIHandler {
                     StyleClosureInstall::Lazy,
                     context,
                 )?;
+            } else if context.streaming.is_some() {
+                if let Some(lazy_index) = context.lazy_index {
+                    let slot =
+                        target.or_else(|| context.render_fragments.index(&if_cond.fragment_id));
+                    if slot.is_some_and(|s| lazy_index.is_entry_if(s))
+                        && context
+                            .protocol
+                            .style_closures
+                            .contains_key(&if_cond.fragment_id)
+                    {
+                        self.emit_component_style_closure(
+                            &if_cond.fragment_id,
+                            StyleClosureInstall::Static,
+                            context,
+                        )?;
+                        if let Some(streaming) = context.streaming.as_deref_mut() {
+                            if !streaming
+                                .checkpoint_entry_if_styles
+                                .iter()
+                                .any(|existing| existing == &if_cond.fragment_id)
+                            {
+                                streaming
+                                    .checkpoint_entry_if_styles
+                                    .push(if_cond.fragment_id.clone());
+                            }
+                        }
+                    }
+                }
             }
             if if_cond.lazy && context.streaming.is_some() {
                 record_checkpoint_tag(context, &if_cond.fragment_id);
@@ -5591,6 +5676,7 @@ impl WebUIHandler {
             route_chain: None,
             route_document_style_targets: Vec::new(),
             reachable_components: None,
+            active_ifs: None,
             streaming: None,
             json_scratch: Vec::new(),
             scope_pool: Vec::new(),
@@ -5613,6 +5699,7 @@ impl WebUIHandler {
                 StyleClosureInstall::Static,
                 &mut context,
             )?;
+            self.emit_active_entry_if_styles(&mut context)?;
             self.emit_active_route_styles(&mut Vec::new(), &mut context)?;
             context.writer.write(&first_raw[split..])?;
             self.process_fragment_from(entry, 1, &mut context)
@@ -5626,6 +5713,7 @@ impl WebUIHandler {
                     StyleClosureInstall::Static,
                     &mut context,
                 )?;
+                self.emit_active_entry_if_styles(&mut context)?;
                 self.emit_active_route_styles(&mut Vec::new(), &mut context)?;
             }
             self.process_fragment(entry, &mut context)
@@ -7828,6 +7916,7 @@ mod tests {
             entry: "index.html",
             request_path: "/",
             routes: protocol.route_index(),
+            skip_boundaries: false,
         })?;
         assert!(active.contains("lazy-falsy"));
         assert!(!active.contains("lazy-truthy"));
@@ -7843,6 +7932,7 @@ mod tests {
             entry: "index.html",
             request_path: "/",
             routes: protocol.route_index(),
+            skip_boundaries: false,
         })?;
         assert!(active_empty.contains("lazy-falsy"));
         assert!(active_empty.contains("lazy-eq-empty"));

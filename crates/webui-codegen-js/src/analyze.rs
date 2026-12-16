@@ -108,6 +108,7 @@ pub(crate) struct FeatureFlags {
     pub(crate) has_deferrable_boundaries: bool,
     pub(crate) has_virtual: bool,
     pub(crate) has_lazy_if: bool,
+    pub(crate) has_entry_if: bool,
     pub(crate) has_hydration_reads: bool,
     pub(crate) has_style_closures: bool,
     pub(crate) has_component_assets: bool,
@@ -187,6 +188,12 @@ pub(crate) struct AnalyzedProtocol<'a> {
     pub(crate) prepared_shadow_styles: HashMap<&'a str, (String, u32, bool)>,
     /// Boundary declarations keyed by `declaration_id` -> `(owner, name)`.
     pub(crate) boundary_declarations: BTreeMap<u32, (&'a str, &'a str)>,
+    /// Non-lazy `<if>` fragment IDs reachable directly from an SSR-only entry document.
+    pub(crate) entry_if_fragments: HashSet<&'a str>,
+    /// Entry-scope fragment IDs that contain (directly or via `<for>`/`<if>`) an entry `<if>`.
+    pub(crate) entry_if_containers: HashSet<&'a str>,
+    /// Top-level entry document IDs that contain at least one entry `<if>`.
+    pub(crate) entries_with_entry_if: HashSet<&'a str>,
 }
 
 impl<'a> AnalyzedProtocol<'a> {
@@ -233,6 +240,9 @@ impl<'a> AnalyzedProtocol<'a> {
             collect_template_attr_only_fragments(protocol, &options.default_entry);
         let plain_ssr_fragments = collect_plain_ssr_fragments(protocol);
         let server_read_roots = collect_server_read_roots(protocol);
+        let (entry_if_fragments, entry_if_containers, entries_with_entry_if) =
+            collect_entry_if_info(protocol, &fragment_ids);
+        flags.has_entry_if = !entry_if_fragments.is_empty();
 
         Ok(Self {
             protocol,
@@ -256,6 +266,9 @@ impl<'a> AnalyzedProtocol<'a> {
             light_asset_links_html,
             prepared_shadow_styles,
             boundary_declarations,
+            entry_if_fragments,
+            entry_if_containers,
+            entries_with_entry_if,
         })
     }
 
@@ -297,6 +310,105 @@ impl<'a> AnalyzedProtocol<'a> {
     pub(crate) fn uses_component_projection(&self) -> bool {
         self.protocol.initial_state_strategy == InitialStateStrategy::Components as i32
     }
+}
+
+fn collect_entry_if_info<'a>(
+    protocol: &'a WebUIProtocol,
+    fragment_ids: &[&'a str],
+) -> (HashSet<&'a str>, HashSet<&'a str>, HashSet<&'a str>) {
+    let mut child_subfragments: HashSet<&'a str> = HashSet::new();
+    for list in protocol.fragments.values() {
+        for frag in &list.fragments {
+            match frag.fragment.as_ref() {
+                Some(Fragment::IfCond(c)) => {
+                    child_subfragments.insert(c.fragment_id.as_str());
+                }
+                Some(Fragment::ForLoop(f)) => {
+                    child_subfragments.insert(f.fragment_id.as_str());
+                }
+                Some(Fragment::Attribute(a)) if !a.template.is_empty() => {
+                    child_subfragments.insert(a.template.as_str());
+                }
+                Some(Fragment::Boundary(b)) if !b.fallback_fragment_id.is_empty() => {
+                    child_subfragments.insert(b.fallback_fragment_id.as_str());
+                }
+                Some(Fragment::Route(r)) => {
+                    let mut stack = vec![r];
+                    while let Some(rt) = stack.pop() {
+                        if !rt.content_fragment_id.is_empty() {
+                            child_subfragments.insert(rt.content_fragment_id.as_str());
+                        }
+                        stack.extend(rt.children.iter());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut entry_roots: Vec<&'a str> = Vec::new();
+    for &id in fragment_ids {
+        if !child_subfragments.contains(id) && protocol.is_entry_document_fragment(id) {
+            entry_roots.push(id);
+        }
+    }
+
+    let mut entry_ifs: HashSet<&'a str> = HashSet::new();
+    let mut in_entry_scope: HashSet<&'a str> = HashSet::new();
+    let mut reverse: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+    let mut direct_containers: Vec<&'a str> = Vec::new();
+    let mut work = entry_roots.clone();
+
+    while let Some(id) = work.pop() {
+        if !in_entry_scope.insert(id) {
+            continue;
+        }
+        let Some(list) = protocol.fragments.get(id) else {
+            continue;
+        };
+        for frag in &list.fragments {
+            match frag.fragment.as_ref() {
+                Some(Fragment::IfCond(c)) => {
+                    let child = c.fragment_id.as_str();
+                    if !c.lazy {
+                        entry_ifs.insert(child);
+                        direct_containers.push(id);
+                    }
+                    reverse.entry(child).or_default().push(id);
+                    work.push(child);
+                }
+                Some(Fragment::ForLoop(f)) => {
+                    let child = f.fragment_id.as_str();
+                    reverse.entry(child).or_default().push(id);
+                    work.push(child);
+                }
+                Some(Fragment::Attribute(a)) if !a.template.is_empty() => {
+                    let child = a.template.as_str();
+                    reverse.entry(child).or_default().push(id);
+                    work.push(child);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut containers: HashSet<&'a str> = HashSet::new();
+    let mut prop = direct_containers;
+    while let Some(id) = prop.pop() {
+        if !containers.insert(id) {
+            continue;
+        }
+        if let Some(parents) = reverse.get(id) {
+            prop.extend(parents.iter().copied());
+        }
+    }
+
+    let entries_with_entry_if: HashSet<&'a str> = entry_roots
+        .into_iter()
+        .filter(|id| containers.contains(id))
+        .collect();
+
+    (entry_ifs, containers, entries_with_entry_if)
 }
 
 fn validate_protocol(protocol: &WebUIProtocol) -> Result<(), CodegenError> {

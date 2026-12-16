@@ -436,8 +436,13 @@ impl Protocol {
     ) -> Result<String, HandlerError> {
         self.ensure_style_metadata()?;
         if self.lazy_index.as_ref().is_some_and(|index| {
-            self.fragment_slot(entry_id)
-                .is_some_and(|slot| index.relevant(slot as usize, false))
+            self.fragment_slot(entry_id).is_some_and(|slot| {
+                index.relevant_in_scope(
+                    slot as usize,
+                    false,
+                    self.protocol.is_entry_document_fragment(entry_id),
+                )
+            })
         }) {
             let state = serde_json::from_str(state_json)
                 .map_err(|error| invalid_state_json(&error.to_string()))?;
@@ -504,6 +509,7 @@ impl Protocol {
                     entry: entry_id,
                     request_path,
                     routes: self.route_index(),
+                    skip_boundaries: false,
                 })
             })
             .transpose()?;
@@ -952,6 +958,23 @@ pub(crate) fn collect_borrowed_component_style_delta<'a>(
     style_resource_index: &HashMap<String, u32>,
     chunk_index: &HashMap<&str, u32>,
 ) -> Result<BorrowedComponentStyleDelta<'a>, HandlerError> {
+    collect_borrowed_component_style_delta_merged(
+        protocol,
+        roots,
+        None,
+        style_inventory,
+        (style_resource_index, chunk_index),
+    )
+}
+
+pub(crate) fn collect_borrowed_component_style_delta_merged<'a>(
+    protocol: &'a WebUIProtocol,
+    roots: impl IntoIterator<Item = &'a str>,
+    entry_if_merge: Option<(&'a str, &'a [&'a str])>,
+    style_inventory: &[u8],
+    indexes: (&HashMap<String, u32>, &HashMap<&str, u32>),
+) -> Result<BorrowedComponentStyleDelta<'a>, HandlerError> {
+    let (style_resource_index, chunk_index) = indexes;
     if protocol.style_closures.is_empty() {
         if protocol
             .components
@@ -979,12 +1002,22 @@ pub(crate) fn collect_borrowed_component_style_delta<'a>(
         index: style_resource_index,
         chunks_are_indexed: true,
     };
-    let covered_components = covered_components(protocol, &roots, Some(client_inventory));
-    let unit_capacity = roots
+    let merged_entry_ifs: &[&str] = entry_if_merge.map_or(&[], |(_, ifs)| ifs);
+    let mut covered_components = covered_components(protocol, &roots, Some(client_inventory));
+    if !merged_entry_ifs.is_empty() && !protocol.style_chunks.is_empty() {
+        covered_components.extend(covered_components_from_roots(protocol, merged_entry_ifs));
+    }
+    let extra_capacity: usize = merged_entry_ifs
         .iter()
         .filter_map(|root| protocol.style_closures.get(*root))
         .map(WebUIProtocol::style_closure_unit_count)
         .sum();
+    let unit_capacity = roots
+        .iter()
+        .filter_map(|root| protocol.style_closures.get(*root))
+        .map(WebUIProtocol::style_closure_unit_count)
+        .sum::<usize>()
+        + extra_capacity;
     let mut resources = Vec::with_capacity(unit_capacity);
     let mut closures = Vec::with_capacity(roots.len());
     let mut ordered = Vec::with_capacity(unit_capacity);
@@ -1000,7 +1033,9 @@ pub(crate) fn collect_borrowed_component_style_delta<'a>(
                 "component style closure metadata is missing root `{root}`"
             )));
         };
-        if closure.style_chunks.is_empty()
+        let is_merged_entry = entry_if_merge.is_some_and(|(entry, _)| entry == root);
+        if !is_merged_entry
+            && closure.style_chunks.is_empty()
             && !closure.component_tags.is_empty()
             && closure
                 .component_tags
@@ -1012,39 +1047,31 @@ pub(crate) fn collect_borrowed_component_style_delta<'a>(
 
         let start = ordered.len();
         emitted.clear();
-        let unit_count = WebUIProtocol::style_closure_unit_count(closure);
-        for position in 0..unit_count {
-            let Some(unit) = protocol.style_closure_unit(closure, chunk_index, position) else {
-                continue;
-            };
-            let name = unit.name;
-            let resource = unit.resource.ok_or_else(|| match unit.chunk {
-                Some(index) => HandlerError::Invariant(format!(
-                    "component style closure `{root}` references missing style chunk {index}"
-                )),
-                None => HandlerError::Invariant(format!(
-                    "component style closure `{root}` references missing resource `{name}`"
-                )),
-            })?;
-            if !emitted.insert(name) {
-                continue;
+        let mut sink = BorrowedClosureSink {
+            resources: &mut resources,
+            ordered: &mut ordered,
+            emitted: &mut emitted,
+            serialized_resources: &mut serialized_resources,
+        };
+        append_borrowed_closure_units(
+            protocol,
+            root,
+            closure,
+            (chunk_index, client_inventory),
+            &mut sink,
+        )?;
+        if is_merged_entry {
+            for &if_root in merged_entry_ifs {
+                if let Some(if_closure) = protocol.style_closures.get(if_root) {
+                    append_borrowed_closure_units(
+                        protocol,
+                        if_root,
+                        if_closure,
+                        (chunk_index, client_inventory),
+                        &mut sink,
+                    )?;
+                }
             }
-
-            let (client_has_it, members) = match unit.chunk {
-                Some(index) => (
-                    client_inventory.contains_chunk(name),
-                    protocol.style_chunk_members(index),
-                ),
-                None => (client_inventory.contains_component(name), None),
-            };
-            if !client_has_it && serialized_resources.insert(name) {
-                resources.push(BorrowedStyleResource {
-                    name,
-                    resource: Some(resource),
-                    members: members.filter(|members| members.len() > 1),
-                });
-            }
-            ordered.push(name);
         }
         closures.push(BorrowedStyleClosure {
             root,
@@ -1061,6 +1088,79 @@ pub(crate) fn collect_borrowed_component_style_delta<'a>(
         closures,
         ordered,
     })
+}
+
+struct BorrowedClosureSink<'a, 'b> {
+    resources: &'b mut Vec<BorrowedStyleResource<'a>>,
+    ordered: &'b mut Vec<&'a str>,
+    emitted: &'b mut HashSet<&'a str>,
+    serialized_resources: &'b mut HashSet<&'a str>,
+}
+
+fn append_borrowed_closure_units<'a>(
+    protocol: &'a WebUIProtocol,
+    root: &'a str,
+    closure: &'a webui_protocol::ComponentStyleClosure,
+    ctx: (&HashMap<&str, u32>, StyleInventoryView<'_>),
+    sink: &mut BorrowedClosureSink<'a, '_>,
+) -> Result<(), HandlerError> {
+    let (chunk_index, client_inventory) = ctx;
+    let unit_count = WebUIProtocol::style_closure_unit_count(closure);
+    for position in 0..unit_count {
+        let Some(unit) = protocol.style_closure_unit(closure, chunk_index, position) else {
+            continue;
+        };
+        let name = unit.name;
+        let resource = unit.resource.ok_or_else(|| match unit.chunk {
+            Some(index) => HandlerError::Invariant(format!(
+                "component style closure `{root}` references missing style chunk {index}"
+            )),
+            None => HandlerError::Invariant(format!(
+                "component style closure `{root}` references missing resource `{name}`"
+            )),
+        })?;
+        if !sink.emitted.insert(name) {
+            continue;
+        }
+
+        let (client_has_it, members) = match unit.chunk {
+            Some(index) => (
+                client_inventory.contains_chunk(name),
+                protocol.style_chunk_members(index),
+            ),
+            None => (client_inventory.contains_component(name), None),
+        };
+        if !client_has_it && sink.serialized_resources.insert(name) {
+            sink.resources.push(BorrowedStyleResource {
+                name,
+                resource: Some(resource),
+                members: members.filter(|members| members.len() > 1),
+            });
+        }
+        sink.ordered.push(name);
+    }
+    Ok(())
+}
+
+fn covered_components_from_roots<'a>(
+    protocol: &'a WebUIProtocol,
+    roots: &[&str],
+) -> HashSet<&'a str> {
+    let mut covered = HashSet::new();
+    for root in roots {
+        let Some(closure) = protocol.style_closures.get(*root) else {
+            continue;
+        };
+        for index in &closure.style_chunks {
+            if let Some(chunk) = usize::try_from(*index)
+                .ok()
+                .and_then(|index| protocol.style_chunks.get(index))
+            {
+                covered.extend(chunk.component_tags.iter().map(String::as_str));
+            }
+        }
+    }
+    covered
 }
 
 pub(crate) fn is_style_root(protocol: &WebUIProtocol, root: &str) -> bool {
@@ -2558,6 +2658,7 @@ pub(crate) fn collect_reachable_with_lazy<'protocol>(
             id: entry_id,
             inventoryable: false,
             route_base: RouteBaseArena::ROOT,
+            in_entry_scope: protocol.is_entry_document_fragment(entry_id),
         }],
         &mut arena,
     )
@@ -2703,6 +2804,24 @@ struct QueuedFragment<'protocol> {
     inventoryable: bool,
     /// Base path for resolving relative route paths at this level.
     route_base: u32,
+    /// Whether traversal has remained in an SSR-only entry document without
+    /// crossing into a component or route body.
+    in_entry_scope: bool,
+}
+
+#[inline]
+fn should_follow_if(
+    if_cond: &webui_protocol::WebUIFragmentIf,
+    in_entry_scope: bool,
+    active: Option<&crate::lazy::LazySelection<'_>>,
+) -> bool {
+    if if_cond.lazy {
+        active.is_some_and(|selection| selection.contains_lazy(&if_cond.fragment_id))
+    } else if in_entry_scope && active.is_some_and(|selection| selection.has_entry_ifs) {
+        active.is_some_and(|selection| selection.contains_entry_if(&if_cond.fragment_id))
+    } else {
+        true
+    }
 }
 
 /// Key identifying an already-walked fragment.
@@ -2750,6 +2869,7 @@ pub(crate) fn collect_inventoryable_components<'protocol>(
         id: entry_id,
         inventoryable: root_inventoryable,
         route_base: RouteBaseArena::ROOT,
+        in_entry_scope: protocol.is_entry_document_fragment(entry_id),
     }];
     collect_inventoryable_components_from_stack(
         protocol,
@@ -2791,6 +2911,7 @@ pub(crate) fn collect_reachable_components_from_roots<'protocol>(
             id: name,
             inventoryable: true,
             route_base,
+            in_entry_scope: false,
         });
     }
     collect_inventoryable_components_from_stack(
@@ -2848,6 +2969,7 @@ fn collect_inventoryable_components_from_stack<'protocol>(
                     id: dependency,
                     inventoryable: true,
                     route_base: queued.route_base,
+                    in_entry_scope: false,
                 });
             }
         }
@@ -2874,6 +2996,7 @@ fn collect_inventoryable_components_from_stack<'protocol>(
                         id: &component.fragment_id,
                         inventoryable: true,
                         route_base: queued.route_base,
+                        in_entry_scope: false,
                     });
                 }
                 Some(Fragment::ForLoop(for_loop)) => {
@@ -2881,18 +3004,17 @@ fn collect_inventoryable_components_from_stack<'protocol>(
                         id: &for_loop.fragment_id,
                         inventoryable: false,
                         route_base: queued.route_base,
+                        in_entry_scope: queued.in_entry_scope,
                     });
                 }
                 Some(Fragment::IfCond(if_cond))
-                    if !if_cond.lazy
-                        || walk.active_lazy.is_some_and(|active| {
-                            active.contains(if_cond.fragment_id.as_str())
-                        }) =>
+                    if should_follow_if(if_cond, queued.in_entry_scope, walk.active_lazy) =>
                 {
                     stack.push(QueuedFragment {
                         id: &if_cond.fragment_id,
                         inventoryable: false,
                         route_base: queued.route_base,
+                        in_entry_scope: queued.in_entry_scope,
                     });
                 }
 
@@ -2901,6 +3023,7 @@ fn collect_inventoryable_components_from_stack<'protocol>(
                         id: &attr.template,
                         inventoryable: false,
                         route_base: queued.route_base,
+                        in_entry_scope: queued.in_entry_scope,
                     });
                 }
                 Some(Fragment::Route(route_frag)) => {
@@ -2912,6 +3035,7 @@ fn collect_inventoryable_components_from_stack<'protocol>(
                             id: &route_frag.content_fragment_id,
                             inventoryable: false,
                             route_base: queued.route_base,
+                            in_entry_scope: false,
                         });
                     }
                     if is_selected && !route_frag.fragment_id.is_empty() {
@@ -2930,6 +3054,7 @@ fn collect_inventoryable_components_from_stack<'protocol>(
                                 .get(&route_frag.fragment_id)
                                 .is_some_and(has_template_payload),
                             route_base: child_route_base,
+                            in_entry_scope: false,
                         });
 
                         // Inventory pending/error components for the entire
@@ -3045,6 +3170,7 @@ fn walk_route_children<'protocol>(
                 .get(&matched.fragment_id)
                 .is_some_and(has_template_payload),
             route_base: child_base,
+            in_entry_scope: false,
         });
 
         if !matched.pending_component.is_empty() {
@@ -3056,6 +3182,7 @@ fn walk_route_children<'protocol>(
                     .get(&matched.pending_component)
                     .is_some_and(has_template_payload),
                 route_base: child_base,
+                in_entry_scope: false,
             });
         }
         if !matched.error_component.is_empty() {
@@ -3067,6 +3194,7 @@ fn walk_route_children<'protocol>(
                     .get(&matched.error_component)
                     .is_some_and(has_template_payload),
                 route_base: child_base,
+                in_entry_scope: false,
             });
         }
 
@@ -3105,6 +3233,7 @@ fn collect_route_boundary_components<'protocol>(
                     .get(component)
                     .is_some_and(has_template_payload),
                 route_base,
+                in_entry_scope: false,
             });
         }
         remaining.extend(route.children.iter());
@@ -3129,6 +3258,7 @@ pub fn collect_nested_route_params(
         id: entry_id,
         inventoryable: false,
         route_base: RouteBaseArena::ROOT,
+        in_entry_scope: false,
     }];
 
     while let Some(queued) = stack.pop() {
@@ -3154,6 +3284,7 @@ pub fn collect_nested_route_params(
                         id: &component.fragment_id,
                         inventoryable: false,
                         route_base: queued.route_base,
+                        in_entry_scope: false,
                     });
                 }
                 Some(Fragment::ForLoop(for_loop)) => {
@@ -3161,6 +3292,7 @@ pub fn collect_nested_route_params(
                         id: &for_loop.fragment_id,
                         inventoryable: false,
                         route_base: queued.route_base,
+                        in_entry_scope: false,
                     });
                 }
                 Some(Fragment::IfCond(if_cond)) => {
@@ -3168,6 +3300,7 @@ pub fn collect_nested_route_params(
                         id: &if_cond.fragment_id,
                         inventoryable: false,
                         route_base: queued.route_base,
+                        in_entry_scope: false,
                     });
                 }
 
@@ -3194,6 +3327,7 @@ pub fn collect_nested_route_params(
                                 id: &route_frag.fragment_id,
                                 inventoryable: false,
                                 route_base: child_route_base,
+                                in_entry_scope: false,
                             });
 
                             // Walk nested children to collect params from deeper levels
@@ -3303,6 +3437,7 @@ fn collect_inventory_and_chain<'protocol>(
         id: entry_id,
         inventoryable: false,
         route_base: RouteBaseArena::ROOT,
+        in_entry_scope: protocol.is_entry_document_fragment(entry_id),
     }];
 
     while let Some(queued) = stack.pop() {
@@ -3326,6 +3461,7 @@ fn collect_inventory_and_chain<'protocol>(
                     id: dependency,
                     inventoryable: true,
                     route_base: queued.route_base,
+                    in_entry_scope: false,
                 });
             }
         }
@@ -3349,6 +3485,7 @@ fn collect_inventory_and_chain<'protocol>(
                         id: &component.fragment_id,
                         inventoryable: true,
                         route_base: queued.route_base,
+                        in_entry_scope: false,
                     });
                 }
                 Some(Fragment::ForLoop(for_loop)) => {
@@ -3357,18 +3494,17 @@ fn collect_inventory_and_chain<'protocol>(
                         id: &for_loop.fragment_id,
                         inventoryable: false,
                         route_base: queued.route_base,
+                        in_entry_scope: queued.in_entry_scope,
                     });
                 }
                 Some(Fragment::IfCond(if_cond))
-                    if !if_cond.lazy
-                        || index.active_lazy.is_some_and(|active| {
-                            active.contains(if_cond.fragment_id.as_str())
-                        }) =>
+                    if should_follow_if(if_cond, queued.in_entry_scope, index.active_lazy) =>
                 {
                     stack.push(QueuedFragment {
                         id: &if_cond.fragment_id,
                         inventoryable: false,
                         route_base: queued.route_base,
+                        in_entry_scope: queued.in_entry_scope,
                     });
                 }
 
@@ -3377,6 +3513,7 @@ fn collect_inventory_and_chain<'protocol>(
                         id: &attr.template,
                         inventoryable: false,
                         route_base: queued.route_base,
+                        in_entry_scope: queued.in_entry_scope,
                     });
                 }
                 Some(Fragment::Route(route_frag)) => {
@@ -3388,6 +3525,7 @@ fn collect_inventory_and_chain<'protocol>(
                             id: &route_frag.content_fragment_id,
                             inventoryable: false,
                             route_base: queued.route_base,
+                            in_entry_scope: false,
                         });
                     }
                     if is_selected && !route_frag.fragment_id.is_empty() {
@@ -3421,6 +3559,7 @@ fn collect_inventory_and_chain<'protocol>(
                                 id: &route_frag.fragment_id,
                                 inventoryable: is_inventoryable,
                                 route_base: child_route_base,
+                                in_entry_scope: false,
                             });
 
                             collect_route_boundary_components(
@@ -3523,6 +3662,7 @@ fn walk_children_for_inventory_and_chain<'protocol>(
                 .get(&matched.fragment_id)
                 .is_some_and(has_template_payload),
             route_base: child_base,
+            in_entry_scope: false,
         });
 
         if matched.children.is_empty() {
@@ -4202,6 +4342,7 @@ struct RouteChainWork {
     id: String,
     route_base: String,
     targets_document: bool,
+    in_entry_scope: bool,
 }
 
 pub(crate) fn collect_route_chain_plan(
@@ -4209,6 +4350,16 @@ pub(crate) fn collect_route_chain_plan(
     entry_id: &str,
     request_path: &str,
     route_index: &CompiledRouteIndex,
+) -> RouteChainPlan {
+    collect_route_chain_plan_with_selection(protocol, entry_id, request_path, route_index, None)
+}
+
+pub(crate) fn collect_route_chain_plan_with_selection(
+    protocol: &WebUIProtocol,
+    entry_id: &str,
+    request_path: &str,
+    route_index: &CompiledRouteIndex,
+    active: Option<&crate::lazy::LazySelection<'_>>,
 ) -> RouteChainPlan {
     let mut chain = Vec::new();
     let mut document_style_targets = Vec::new();
@@ -4218,6 +4369,7 @@ pub(crate) fn collect_route_chain_plan(
         id: entry_id.to_string(),
         route_base: "/".to_string(),
         targets_document: !protocol.component_uses_shadow_dom(entry_id),
+        in_entry_scope: protocol.is_entry_document_fragment(entry_id),
     }];
 
     while let Some(queued) = stack.pop() {
@@ -4246,6 +4398,7 @@ pub(crate) fn collect_route_chain_plan(
                         route_base: queued.route_base.clone(),
                         targets_document: queued.targets_document
                             && !protocol.component_uses_shadow_dom(&component.fragment_id),
+                        in_entry_scope: false,
                     });
                 }
                 Some(Fragment::ForLoop(for_loop)) => {
@@ -4253,13 +4406,17 @@ pub(crate) fn collect_route_chain_plan(
                         id: for_loop.fragment_id.clone(),
                         route_base: queued.route_base.clone(),
                         targets_document: queued.targets_document,
+                        in_entry_scope: queued.in_entry_scope,
                     });
                 }
-                Some(Fragment::IfCond(if_cond)) => {
+                Some(Fragment::IfCond(if_cond))
+                    if should_follow_if(if_cond, queued.in_entry_scope, active) =>
+                {
                     stack.push(RouteChainWork {
                         id: if_cond.fragment_id.clone(),
                         route_base: queued.route_base.clone(),
                         targets_document: queued.targets_document,
+                        in_entry_scope: queued.in_entry_scope,
                     });
                 }
 
@@ -4294,6 +4451,7 @@ pub(crate) fn collect_route_chain_plan(
                                 id: route_frag.fragment_id.clone(),
                                 route_base: child_route_base.clone(),
                                 targets_document,
+                                in_entry_scope: false,
                             });
 
                             // Walk nested children iteratively

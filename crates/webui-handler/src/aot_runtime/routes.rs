@@ -495,6 +495,26 @@ pub fn write_dynamic_component_styles_filtered<W: ResponseWriter + ?Sized>(
     inline_source_bits: &[u64],
     known_style_inventory: &[u8],
 ) -> Result<DynamicStylesOutput> {
+    write_dynamic_component_styles_filtered_merged(
+        writer,
+        meta,
+        style_roots,
+        None,
+        (inline_source_bits, known_style_inventory),
+    )
+}
+
+/// Variant of [`write_dynamic_component_styles_filtered`] that optionally
+/// merges active entry-document `<if>` style closures into `entry_id`'s
+/// serialized closure entry.
+pub fn write_dynamic_component_styles_filtered_merged<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    meta: &StaticProtocolMeta,
+    style_roots: &[StaticStyleRoot],
+    entry_if_merge: Option<(&str, &[StaticStyleRoot])>,
+    filters: (&[u64], &[u8]),
+) -> Result<DynamicStylesOutput> {
+    let (inline_source_bits, known_style_inventory) = filters;
     let strategy_wire = meta.css_strategy.wire_name();
 
     if !meta.has_style_closures || style_roots.is_empty() {
@@ -532,6 +552,20 @@ pub fn write_dynamic_component_styles_filtered<W: ResponseWriter + ?Sized>(
         unique_roots.push(entry);
     }
 
+    if let Some((_, merged_ifs)) = entry_if_merge {
+        if meta.has_style_chunks {
+            for &entry in merged_ifs {
+                if entry.uses_chunks {
+                    for &res_idx in entry.units {
+                        if let Some(res) = meta.style_resources.get(res_idx as usize) {
+                            covered.extend(res.members.iter().copied());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if meta.has_style_chunks && !known_style_inventory.is_empty() {
         for res in meta.style_resources {
             if !res.members.is_empty()
@@ -542,25 +576,40 @@ pub fn write_dynamic_component_styles_filtered<W: ResponseWriter + ?Sized>(
         }
     }
 
-    let mut closures: Vec<(&str, &[u32])> = Vec::with_capacity(unique_roots.len());
+    let mut closures: Vec<(&str, Vec<u32>)> = Vec::with_capacity(unique_roots.len());
     let mut resource_indices: Vec<u32> = Vec::new();
     let mut seen_resources: HashSet<u32> = HashSet::new();
 
     for entry in unique_roots {
-        if is_closure_covered(entry.uses_chunks, entry.component_tags, &covered) {
+        let is_merged_entry = entry_if_merge.is_some_and(|(eid, _)| eid == entry.root);
+        if !is_merged_entry && is_closure_covered(entry.uses_chunks, entry.component_tags, &covered)
+        {
             continue;
         }
-        closures.push((entry.root, entry.units));
-        for &res_idx in entry.units {
-            if let Some(res) = meta.style_resources.get(res_idx as usize) {
-                if crate::route_handler::has_component(known_style_inventory, res.style_bit) {
+        let mut units_out: Vec<u32> = Vec::with_capacity(entry.units.len());
+        let mut emitted_names: HashSet<&str> = HashSet::new();
+        let extra_slices: &[StaticStyleRoot] = if is_merged_entry {
+            entry_if_merge.map_or(&[], |(_, ifs)| ifs)
+        } else {
+            &[]
+        };
+        for slice in std::iter::once(entry.units).chain(extra_slices.iter().map(|e| e.units)) {
+            for &res_idx in slice {
+                let Some(res) = meta.style_resources.get(res_idx as usize) else {
+                    continue;
+                };
+                if !emitted_names.insert(res.name) {
                     continue;
                 }
-            }
-            if seen_resources.insert(res_idx) {
-                resource_indices.push(res_idx);
+                units_out.push(res_idx);
+                if !crate::route_handler::has_component(known_style_inventory, res.style_bit)
+                    && seen_resources.insert(res_idx)
+                {
+                    resource_indices.push(res_idx);
+                }
             }
         }
+        closures.push((entry.root, units_out));
     }
 
     closures.sort_unstable_by_key(|(root, _)| *root);

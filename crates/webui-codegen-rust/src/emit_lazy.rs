@@ -18,7 +18,8 @@ use webui_protocol::{
 };
 
 use crate::analyze::{
-    rust_str_lit, AnalyzedProtocol, AnalyzedRouteNode, LAZY_FLAG_HAS_LAZY, LAZY_FLAG_HAS_OUTLET,
+    rust_str_lit, AnalyzedProtocol, AnalyzedRouteNode, LAZY_FLAG_HAS_ENTRY_IF, LAZY_FLAG_HAS_LAZY,
+    LAZY_FLAG_HAS_OUTLET,
 };
 use crate::emit_body::{
     dyn_props_arg_expr, emit_template_attr_fill, estimate_template_attr_cap, spaces,
@@ -142,7 +143,8 @@ fn emit_select_lazy_for_entry(out: &mut String, analyzed: &AnalyzedProtocol) {
     let _ = writeln!(out, "    match entry_id {{");
     for entry_id in &analyzed.entry_targets {
         if let Some(&slot) = analyzed.fragment_slots.get(entry_id) {
-            if analyzed.effective_lazy_flag(slot) & LAZY_FLAG_HAS_LAZY != 0 {
+            let flags = analyzed.effective_lazy_flag(slot);
+            if flags & (LAZY_FLAG_HAS_LAZY | LAZY_FLAG_HAS_ENTRY_IF) != 0 {
                 let _ = writeln!(
                     out,
                     "        {} => select_lazy_entry_{slot}(&mut ctx)?,",
@@ -318,7 +320,7 @@ fn emit_lazy_subfragments(out: &mut String, protocol: &WebUIProtocol, analyzed: 
             dyn_loops_param: Some("dyn_loops"),
             dyn_props_param: Some("dyn_props"),
         };
-        let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed);
+        let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed, false);
         emitter.emit_fragment_list(sub_id, 4, scope);
         let _ = writeln!(out, "    Ok(())");
         let _ = writeln!(out, "}}\n");
@@ -330,7 +332,7 @@ fn emit_lazy_components(out: &mut String, protocol: &WebUIProtocol, analyzed: &A
         let Some(&slot) = analyzed.fragment_slots.get(comp_id) else {
             continue;
         };
-        if analyzed.effective_lazy_flag(slot) == 0 {
+        if analyzed.effective_lazy_flag(slot) & (LAZY_FLAG_HAS_LAZY | LAZY_FLAG_HAS_OUTLET) == 0 {
             continue;
         }
         let props = analyzed
@@ -360,7 +362,7 @@ fn emit_lazy_components(out: &mut String, protocol: &WebUIProtocol, analyzed: &A
             dyn_loops_param: None,
             dyn_props_param: None,
         };
-        let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed);
+        let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed, false);
         emitter.emit_fragment_list(comp_id, 4, scope);
         let _ = writeln!(out, "    Ok(())");
         let _ = writeln!(out, "}}\n");
@@ -372,7 +374,8 @@ fn emit_lazy_entries(out: &mut String, protocol: &WebUIProtocol, analyzed: &Anal
         let Some(&slot) = analyzed.fragment_slots.get(entry_id) else {
             continue;
         };
-        if analyzed.effective_lazy_flag(slot) & LAZY_FLAG_HAS_LAZY == 0 {
+        let flags = analyzed.effective_lazy_flag(slot);
+        if flags & (LAZY_FLAG_HAS_LAZY | LAZY_FLAG_HAS_ENTRY_IF) == 0 {
             continue;
         }
         let _ = writeln!(
@@ -383,7 +386,9 @@ fn emit_lazy_entries(out: &mut String, protocol: &WebUIProtocol, analyzed: &Anal
             out,
             "fn select_lazy_entry_{slot}<'state>(ctx: &mut LazySelectCtx<'_, 'state>) -> aot::Result<()> {{"
         );
-        if analyzed.shared_or_recursive_fragments.contains(entry_id) {
+        if analyzed.shared_or_recursive_fragments.contains(entry_id)
+            && !analyzed.entries_with_entry_if.contains(entry_id)
+        {
             let _ = writeln!(out, "    select_lazy_sub_{slot}(ctx, &[], &mut Vec::new())");
             let _ = writeln!(out, "}}\n");
             continue;
@@ -392,7 +397,8 @@ fn emit_lazy_entries(out: &mut String, protocol: &WebUIProtocol, analyzed: &Anal
             owner_id: entry_id,
             ..LexicalScope::default()
         };
-        let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed);
+        let in_entry_scope = protocol.is_entry_document_fragment(entry_id);
+        let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed, in_entry_scope);
         emitter.emit_fragment_list(entry_id, 4, scope);
         let _ = writeln!(out, "    Ok(())");
         let _ = writeln!(out, "}}\n");
@@ -439,6 +445,7 @@ struct LazyBodyEmitter<'a, 'out> {
     out: &'out mut String,
     protocol: &'a WebUIProtocol,
     analyzed: &'a AnalyzedProtocol,
+    in_entry_scope: bool,
     next_id: usize,
 }
 
@@ -447,11 +454,13 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
         out: &'out mut String,
         protocol: &'a WebUIProtocol,
         analyzed: &'a AnalyzedProtocol,
+        in_entry_scope: bool,
     ) -> Self {
         Self {
             out,
             protocol,
             analyzed,
+            in_entry_scope,
             next_id: 0,
         }
     }
@@ -649,23 +658,36 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
         self.analyzed
             .fragment_slots
             .get(comp_id)
-            .is_none_or(|&slot| self.analyzed.effective_lazy_flag(slot) != 0)
+            .is_none_or(|&slot| {
+                self.analyzed.effective_lazy_flag(slot)
+                    & (LAZY_FLAG_HAS_LAZY | LAZY_FLAG_HAS_OUTLET)
+                    != 0
+            })
     }
 
     fn if_is_active(&self, if_cond: &WebUIFragmentIf) -> bool {
         if_cond.lazy
+            || (self.in_entry_scope && self.analyzed.entry_if_set.contains(&if_cond.fragment_id))
             || self
                 .analyzed
                 .fragment_slots
                 .get(&if_cond.fragment_id)
-                .is_none_or(|&slot| self.analyzed.effective_lazy_flag(slot) != 0)
+                .is_none_or(|&slot| {
+                    let flags = self.analyzed.effective_lazy_flag(slot);
+                    flags & (LAZY_FLAG_HAS_LAZY | LAZY_FLAG_HAS_OUTLET) != 0
+                        || (self.in_entry_scope && flags & LAZY_FLAG_HAS_ENTRY_IF != 0)
+                })
     }
 
     fn for_is_active(&self, for_loop: &WebUIFragmentFor) -> bool {
         self.analyzed
             .fragment_slots
             .get(&for_loop.fragment_id)
-            .is_none_or(|&slot| self.analyzed.effective_lazy_flag(slot) != 0)
+            .is_none_or(|&slot| {
+                let flags = self.analyzed.effective_lazy_flag(slot);
+                flags & (LAZY_FLAG_HAS_LAZY | LAZY_FLAG_HAS_OUTLET) != 0
+                    || (self.in_entry_scope && flags & LAZY_FLAG_HAS_ENTRY_IF != 0)
+            })
     }
 
     fn prepare_route_var(&mut self, frag_id: &str, indent: usize) -> Option<String> {
@@ -827,11 +849,17 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             return None;
         };
         let target_flags = self.analyzed.effective_lazy_flag(target_slot);
-        if !if_cond.lazy && target_flags == 0 {
+        let is_entry_if = !if_cond.lazy
+            && self.in_entry_scope
+            && self.analyzed.entry_if_set.contains(&if_cond.fragment_id);
+        let relevant_target = target_flags & (LAZY_FLAG_HAS_LAZY | LAZY_FLAG_HAS_OUTLET) != 0
+            || (self.in_entry_scope && target_flags & LAZY_FLAG_HAS_ENTRY_IF != 0);
+        if !if_cond.lazy && !is_entry_if && !relevant_target {
             return None;
         }
 
-        let guard_outer_outlet = !if_cond.lazy && target_flags == LAZY_FLAG_HAS_OUTLET;
+        let guard_outer_outlet =
+            !if_cond.lazy && !is_entry_if && target_flags == LAZY_FLAG_HAS_OUTLET;
         let cond_indent_n = if guard_outer_outlet {
             let _ = writeln!(self.out, "{ind}if !ctx.route_children.is_empty() {{");
             indent_n + 4
@@ -857,7 +885,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
 
         let body_indent_n = cond_indent_n + 4;
         let body_ind = spaces(body_indent_n);
-        if if_cond.lazy {
+        if if_cond.lazy || is_entry_if {
             if let Some(&bit) = self.analyzed.lazy_fragment_bits.get(&if_cond.fragment_id) {
                 let word = (bit / 64) as usize;
                 let mask = 1u64 << (bit % 64);
@@ -868,7 +896,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             }
         }
 
-        if target_flags == 0 {
+        if !relevant_target {
             let _ = writeln!(self.out, "{cond_ind}}}");
             return None;
         }
@@ -879,7 +907,8 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
         }
         close_blocks.push((cond_indent_n, CloseTrailer::None));
 
-        let guard_inner_outlet = if_cond.lazy && target_flags == LAZY_FLAG_HAS_OUTLET;
+        let guard_inner_outlet =
+            (if_cond.lazy || is_entry_if) && target_flags == LAZY_FLAG_HAS_OUTLET;
         let child_indent_n = if guard_inner_outlet {
             let _ = writeln!(self.out, "{body_ind}if !ctx.route_children.is_empty() {{");
             close_blocks.push((body_indent_n, CloseTrailer::None));

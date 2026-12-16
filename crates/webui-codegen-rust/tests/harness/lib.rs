@@ -194,6 +194,12 @@ pub const ROUTE_CONTENT_IN_LOOP_PROTO: &[u8] = include_bytes!(concat!(
     "/route_content_in_loop.protocol.bin"
 ));
 
+pub mod entry_if_cohort {
+    include!(concat!(env!("OUT_DIR"), "/entry_if_cohort_aot.rs"));
+}
+pub const ENTRY_IF_COHORT_PROTO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/entry_if_cohort.protocol.bin"));
+
 // ── Shared 100-item x 25-field native WebUIState domain model ───────────
 
 #[derive(Clone, Debug, Serialize, WebUIState)]

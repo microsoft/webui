@@ -42,7 +42,7 @@ pub(crate) fn emit_module(
     emit_shared_subfragments(&mut out, protocol, analyzed, config.plugin);
     emit_components(&mut out, protocol, analyzed, config.plugin);
     emit_entries(&mut out, protocol, analyzed, config.plugin);
-    if analyzed.has_lazy {
+    if analyzed.has_lazy || analyzed.has_entry_if {
         emit_lazy_selection_helpers(&mut out, protocol, analyzed);
     }
     if let Some(bytes) = config.streaming_protocol_bytes {
@@ -238,8 +238,8 @@ fn emit_static_tables(out: &mut String, protocol: &WebUIProtocol, analyzed: &Ana
         "#[allow(dead_code)]\nstatic PARTIAL_TEMPLATE_CACHE: aot::routes::StaticTemplateCache = aot::routes::StaticTemplateCache::new();\n"
     );
 
-    // Style closure lookup helpers when dynamic routes or lazy regions exist.
-    if analyzed.has_routes || analyzed.has_lazy {
+    // Style closure lookup helpers when dynamic routes, lazy regions, or entry <if>s exist.
+    if analyzed.has_dynamic_ifs_or_routes() {
         let _ = writeln!(out, "#[allow(dead_code)]\nfn style_closure_units_for(root: &str) -> Option<&'static [u32]> {{");
         let _ = writeln!(out, "    match root {{");
         for (root, closure) in &analyzed.style_closures {
@@ -422,7 +422,7 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     let style_words = analyzed.style_bit_words;
     let lazy_words = analyzed.lazy_bit_words;
 
-    if analyzed.has_routes || analyzed.has_lazy {
+    if analyzed.has_dynamic_ifs_or_routes() {
         let _ = writeln!(out, "#[allow(dead_code)]\nstruct ShadowRootFrame {{");
         let _ = writeln!(out, "    root: &'static str,");
         let _ = writeln!(out, "    static_emitted: bool,");
@@ -450,7 +450,7 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     let _ = writeln!(out, "    rendered_bits: [u64; {comp_words}],");
     let _ = writeln!(out, "    doc_style_bits: [u64; {style_words}],");
     let _ = writeln!(out, "    inline_style_bits: [u64; {style_words}],");
-    if analyzed.has_routes || analyzed.has_lazy {
+    if analyzed.has_dynamic_ifs_or_routes() {
         let _ = writeln!(out, "    active_lazy_bits: [u64; {lazy_words}],");
     }
     let _ = writeln!(out, "    buffered_style_source_scope: bool,");
@@ -469,7 +469,7 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
         );
         let _ = writeln!(out, "    route_chain_index: usize,");
     }
-    if analyzed.has_routes || analyzed.has_lazy {
+    if analyzed.has_dynamic_ifs_or_routes() {
         let _ = writeln!(out, "    shadow_roots: Vec<ShadowRootFrame>,");
     }
     let _ = writeln!(out, "    attr_scratch: String,");
@@ -523,7 +523,7 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     let _ = writeln!(out, "            rendered_bits: [0u64; {comp_words}],");
     let _ = writeln!(out, "            doc_style_bits: [0u64; {style_words}],");
     let _ = writeln!(out, "            inline_style_bits: [0u64; {style_words}],");
-    if analyzed.has_routes || analyzed.has_lazy {
+    if analyzed.has_dynamic_ifs_or_routes() {
         let _ = writeln!(out, "            active_lazy_bits: [0u64; {lazy_words}],");
     }
     let _ = writeln!(out, "            buffered_style_source_scope,");
@@ -542,7 +542,7 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
         let _ = writeln!(out, "            route_children: &[],");
         let _ = writeln!(out, "            route_chain_index: 0,");
     }
-    if analyzed.has_routes || analyzed.has_lazy {
+    if analyzed.has_dynamic_ifs_or_routes() {
         let _ = writeln!(out, "            shadow_roots: Vec::new(),");
     }
     let _ = writeln!(out, "            attr_scratch: String::new(),");
@@ -731,7 +731,7 @@ fn emit_public_api(
     );
     let _ = writeln!(
         out,
-        "    let (__chain, _) = collect_route_chain_for(entry_id, request_path, false);"
+        "    let (__chain, _) = collect_route_chain_for(entry_id, request_path, false, None);"
     );
     let _ = writeln!(
         out,
@@ -750,20 +750,24 @@ fn emit_public_api(
     let _ = writeln!(out, "    request_path: &str,");
     let _ = writeln!(out, "    inventory_hex: &str,");
     let _ = writeln!(out, ") -> aot::Result<String> {{");
-    let _ = writeln!(
-        out,
-        "    let (__chain, _) = collect_route_chain_for(entry_id, request_path, true);"
-    );
-    if analyzed.has_lazy {
+    if analyzed.has_lazy || analyzed.has_entry_if {
         let _ = writeln!(
             out,
             "    let __active_lazy = select_lazy_for_entry(entry_id, state.as_state_ref(), request_path)?;"
         );
         let _ = writeln!(
             out,
+            "    let (__chain, _) = collect_route_chain_for(entry_id, request_path, true, Some(&__active_lazy));"
+        );
+        let _ = writeln!(
+            out,
             "    let __reachable = collect_reachable_for(entry_id, request_path, &__active_lazy);"
         );
     } else {
+        let _ = writeln!(
+            out,
+            "    let (__chain, _) = collect_route_chain_for(entry_id, request_path, true, None);"
+        );
         let _ = writeln!(
             out,
             "    let __lazy_empty = [0u64; {}];",
@@ -1118,7 +1122,7 @@ fn emit_components(
         }
 
         let owns_css = codegen::component_owns_css_tree(comp_id, protocol);
-        let track_shadow = owns_css && (analyzed.has_routes || analyzed.has_lazy);
+        let track_shadow = owns_css && analyzed.has_dynamic_ifs_or_routes();
         if track_shadow {
             let _ = writeln!(
                 out,
@@ -1171,7 +1175,7 @@ fn emit_entries(
             .get(entry_id)
             .copied()
             .flatten();
-        let track_shadow = owns_css && (analyzed.has_routes || analyzed.has_lazy);
+        let track_shadow = owns_css && analyzed.has_dynamic_ifs_or_routes();
 
         if track_shadow {
             let _ = writeln!(
@@ -1194,7 +1198,7 @@ fn emit_entries(
                     rust_str_lit(&raw.value[..split])
                 );
                 emit_document_static_closure(out, "    ", entry_id, analyzed, plugin);
-                if analyzed.has_routes {
+                if analyzed.has_routes || analyzed.has_entry_if {
                     let _ = writeln!(
                         out,
                         "    emit_active_route_and_shadow_styles(out, ctx, {}, false)?;",
@@ -1220,7 +1224,7 @@ fn emit_entries(
                     continue;
                 }
                 emit_document_static_closure(out, "    ", entry_id, analyzed, plugin);
-                if analyzed.has_routes {
+                if analyzed.has_routes || analyzed.has_entry_if {
                     let _ = writeln!(
                         out,
                         "    emit_active_route_and_shadow_styles(out, ctx, {}, false)?;",

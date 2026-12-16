@@ -691,8 +691,18 @@ fn emit_render_partial(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
   const clientInv = _parseInv(inventoryHex);
   const updatedInv = clientInv.slice();
   const activeLazy = null;
-  const ic = _collectInvAndChain(entryId, requestPath, activeLazy);
-  const comps = ic.comps, chain = ic.chain;
+"#,
+    );
+    if analyzed.flags.has_entry_if {
+        out.push_str("  const activeEntryIfs = _selectEntryIfs(entryId, s, false);\n");
+        out.push_str(
+            "  const ic = _collectInvAndChain(entryId, requestPath, activeLazy, activeEntryIfs);\n",
+        );
+    } else {
+        out.push_str("  const ic = _collectInvAndChain(entryId, requestPath, activeLazy);\n");
+    }
+    out.push_str(
+        r#"  const comps = ic.comps, chain = ic.chain;
   const surf = _collectStateSurface(comps, false);
 "#,
     );

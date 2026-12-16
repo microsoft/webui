@@ -8,9 +8,11 @@ use webui_protocol::{web_ui_fragment::Fragment, FragmentList, WebUIProtocol, Web
 
 pub(super) const HAS_LAZY: u8 = 1;
 pub(super) const HAS_OUTLET: u8 = 2;
+pub(super) const HAS_ENTRY_IF: u8 = 4;
 
 pub(crate) struct LazyIndex {
     pub(super) records: Box<[RecordPlan]>,
+    entry_if_targets: Box<[bool]>,
 }
 
 pub(super) struct RecordPlan {
@@ -28,6 +30,8 @@ pub(super) enum Step {
     Repeat(usize),
     Route(usize),
     Outlet,
+    BoundaryStart,
+    BoundaryEnd,
 }
 
 impl LazyIndex {
@@ -36,29 +40,136 @@ impl LazyIndex {
         ids: &[Arc<str>],
         slots: &HashMap<Arc<str>, u32>,
     ) -> Option<Self> {
-        if !protocol.fragments.values().any(|list| list.fragments.iter().any(|fragment| {
-            matches!(fragment.fragment.as_ref(), Some(Fragment::IfCond(condition)) if condition.lazy)
-        })) {
+        let mut child_subfragments = vec![false; ids.len()];
+        for list in protocol.fragments.values() {
+            for fragment in &list.fragments {
+                match fragment.fragment.as_ref() {
+                    Some(Fragment::IfCond(condition)) => {
+                        if let Some(&slot) = slots.get(condition.fragment_id.as_str()) {
+                            child_subfragments[slot as usize] = true;
+                        }
+                    }
+                    Some(Fragment::ForLoop(repeat)) => {
+                        if let Some(&slot) = slots.get(repeat.fragment_id.as_str()) {
+                            child_subfragments[slot as usize] = true;
+                        }
+                    }
+                    Some(Fragment::Attribute(attr)) if !attr.template.is_empty() => {
+                        if let Some(&slot) = slots.get(attr.template.as_str()) {
+                            child_subfragments[slot as usize] = true;
+                        }
+                    }
+                    Some(Fragment::Route(route)) => {
+                        mark_route_content_subfragments(route, slots, &mut child_subfragments);
+                    }
+                    Some(Fragment::Boundary(boundary))
+                        if !boundary.fallback_fragment_id.is_empty() =>
+                    {
+                        if let Some(&slot) = slots.get(boundary.fallback_fragment_id.as_str()) {
+                            child_subfragments[slot as usize] = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut in_entry_scope = vec![false; ids.len()];
+        let mut entry_if_targets = vec![false; ids.len()];
+        let mut entry_work: Vec<usize> = ids
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, id)| {
+                (!child_subfragments[slot] && protocol.is_entry_document_fragment(id.as_ref()))
+                    .then_some(slot)
+            })
+            .collect();
+        let mut has_any_entry_if = false;
+        while let Some(slot) = entry_work.pop() {
+            if in_entry_scope[slot] {
+                continue;
+            }
+            in_entry_scope[slot] = true;
+            let Some(list) = protocol.fragments.get(ids[slot].as_ref()) else {
+                continue;
+            };
+            for fragment in &list.fragments {
+                match fragment.fragment.as_ref() {
+                    Some(Fragment::IfCond(condition)) => {
+                        if let Some(&child) = slots.get(condition.fragment_id.as_str()) {
+                            if !condition.lazy {
+                                entry_if_targets[child as usize] = true;
+                                has_any_entry_if = true;
+                            }
+                            entry_work.push(child as usize);
+                        }
+                    }
+                    Some(Fragment::ForLoop(repeat)) => {
+                        if let Some(&child) = slots.get(repeat.fragment_id.as_str()) {
+                            entry_work.push(child as usize);
+                        }
+                    }
+                    Some(Fragment::Attribute(attr)) if !attr.template.is_empty() => {
+                        if let Some(&child) = slots.get(attr.template.as_str()) {
+                            entry_work.push(child as usize);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let has_any_lazy = protocol.fragments.values().any(|list| {
+            list.fragments.iter().any(|fragment| {
+                matches!(fragment.fragment.as_ref(), Some(Fragment::IfCond(condition)) if condition.lazy)
+            })
+        });
+        if !has_any_lazy && !has_any_entry_if {
             return None;
         }
 
         let mut flags = vec![0u8; ids.len()];
+        let mut entry_flags = vec![0u8; ids.len()];
         let mut reverse = vec![Vec::new(); ids.len()];
+        let mut entry_reverse = vec![Vec::new(); ids.len()];
         let mut targets = Vec::new();
         for (slot, id) in ids.iter().enumerate() {
             let Some(list) = protocol.fragments.get(id.as_ref()) else {
                 continue;
             };
             targets.clear();
+            let slot_in_entry = in_entry_scope[slot];
             for fragment in &list.fragments {
                 match fragment.fragment.as_ref() {
                     Some(Fragment::IfCond(condition)) => {
                         if condition.lazy {
                             flags[slot] |= HAS_LAZY;
+                        } else if slot_in_entry {
+                            entry_flags[slot] |= HAS_ENTRY_IF;
+                        }
+                        if slot_in_entry {
+                            if let Some(&child) = slots.get(condition.fragment_id.as_str()) {
+                                entry_reverse[child as usize].push(slot);
+                            }
                         }
                         targets.push(condition.fragment_id.as_str());
                     }
-                    Some(Fragment::ForLoop(repeat)) => targets.push(repeat.fragment_id.as_str()),
+                    Some(Fragment::ForLoop(repeat)) => {
+                        if slot_in_entry {
+                            if let Some(&child) = slots.get(repeat.fragment_id.as_str()) {
+                                entry_reverse[child as usize].push(slot);
+                            }
+                        }
+                        targets.push(repeat.fragment_id.as_str());
+                    }
+                    Some(Fragment::Attribute(attr)) if !attr.template.is_empty() => {
+                        if slot_in_entry {
+                            if let Some(&child) = slots.get(attr.template.as_str()) {
+                                entry_reverse[child as usize].push(slot);
+                            }
+                        }
+                        targets.push(attr.template.as_str());
+                    }
                     Some(Fragment::Component(component)) => {
                         targets.push(component.fragment_id.as_str())
                     }
@@ -74,6 +185,11 @@ impl LazyIndex {
             }
         }
         propagate(&mut flags, &reverse);
+        propagate(&mut entry_flags, &entry_reverse);
+        for (combined, entry_only) in flags.iter_mut().zip(entry_flags) {
+            *combined |= entry_only;
+        }
+
         let records = ids
             .iter()
             .zip(flags)
@@ -89,13 +205,44 @@ impl LazyIndex {
                 }
             })
             .collect();
-        Some(Self { records })
+        Some(Self {
+            records,
+            entry_if_targets: entry_if_targets.into_boxed_slice(),
+        })
     }
 
-    pub(crate) fn relevant(&self, slot: usize, has_route_children: bool) -> bool {
+    pub(crate) fn relevant_in_scope(
+        &self,
+        slot: usize,
+        has_route_children: bool,
+        in_entry_scope: bool,
+    ) -> bool {
         self.records.get(slot).is_some_and(|record| {
-            record.flags & HAS_LAZY != 0 || (has_route_children && record.flags & HAS_OUTLET != 0)
+            record.flags & HAS_LAZY != 0
+                || (in_entry_scope && record.flags & HAS_ENTRY_IF != 0)
+                || (has_route_children && record.flags & HAS_OUTLET != 0)
         })
+    }
+
+    #[inline]
+    pub(crate) fn is_entry_if(&self, slot: usize) -> bool {
+        self.entry_if_targets.get(slot).copied().unwrap_or(false)
+    }
+}
+
+fn mark_route_content_subfragments(
+    route: &WebUiFragmentRoute,
+    slots: &HashMap<Arc<str>, u32>,
+    child_subfragments: &mut [bool],
+) {
+    let mut pending = vec![route];
+    while let Some(route) = pending.pop() {
+        if !route.content_fragment_id.is_empty() {
+            if let Some(&slot) = slots.get(route.content_fragment_id.as_str()) {
+                child_subfragments[slot as usize] = true;
+            }
+        }
+        pending.extend(&route.children);
     }
 }
 
@@ -145,6 +292,8 @@ fn compile_steps(list: &FragmentList) -> Vec<Step> {
             Some(Fragment::ForLoop(_)) => steps.push(Step::Repeat(position)),
             Some(Fragment::Route(_)) => steps.push(Step::Route(position)),
             Some(Fragment::Outlet(_)) => steps.push(Step::Outlet),
+            Some(Fragment::Boundary(_)) => steps.push(Step::BoundaryStart),
+            Some(Fragment::BoundaryEnd(_)) => steps.push(Step::BoundaryEnd),
             _ => {}
         }
     }

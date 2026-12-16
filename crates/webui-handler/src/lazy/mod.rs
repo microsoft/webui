@@ -8,7 +8,7 @@ use crate::{
     route_matcher, route_renderer, BorrowedScopeValue, HandlerError, LoopBinding,
     RenderFragmentList, ResolvedRenderFragmentIndex, Result, ScopeEntry, VisibleLoopScope,
 };
-use index::{Step, HAS_LAZY};
+use index::{Step, HAS_ENTRY_IF, HAS_LAZY};
 use scope::{Scope, Values};
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -18,7 +18,37 @@ use webui_protocol::{
 use webui_state::{StateArrayRef, StateRef};
 
 pub(crate) use index::LazyIndex;
-pub(crate) type LazySelection<'a> = HashSet<&'a str>;
+
+#[derive(Default)]
+pub(crate) struct LazySelection<'a> {
+    pub(crate) lazy: HashSet<&'a str>,
+    pub(crate) entry_ifs: Vec<&'a str>,
+    pub(crate) has_entry_ifs: bool,
+}
+
+impl<'a> LazySelection<'a> {
+    #[inline]
+    pub(crate) fn contains_lazy(&self, id: &str) -> bool {
+        self.lazy.contains(id)
+    }
+
+    #[inline]
+    pub(crate) fn contains_entry_if(&self, id: &str) -> bool {
+        self.entry_ifs.contains(&id)
+    }
+
+    #[inline]
+    pub(crate) fn record_entry_if(&mut self, id: &'a str) {
+        if !self.entry_ifs.contains(&id) {
+            self.entry_ifs.push(id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.lazy.contains(id) || self.entry_ifs.contains(&id)
+    }
+}
 
 pub(crate) const MAX_PLAN_STEPS: usize = 1_000_000;
 pub(crate) const MAX_PLAN_DEPTH: usize = 1024;
@@ -31,6 +61,7 @@ pub(crate) struct SelectionInput<'protocol, 'state, 'index> {
     pub(crate) entry: &'protocol str,
     pub(crate) request_path: &'protocol str,
     pub(crate) routes: &'protocol route_matcher::CompiledRouteIndex,
+    pub(crate) skip_boundaries: bool,
 }
 
 enum Frame<'protocol, 'state> {
@@ -38,6 +69,8 @@ enum Frame<'protocol, 'state> {
         slot: usize,
         next: usize,
         matched: Option<(String, usize)>,
+        in_entry_scope: bool,
+        boundary_depth: usize,
     },
     ComponentEnd,
     Component(&'protocol str),
@@ -45,6 +78,7 @@ enum Frame<'protocol, 'state> {
         repeat: &'protocol WebUIFragmentFor,
         items: StateArrayRef<'state>,
         next: usize,
+        in_entry_scope: bool,
     },
     IterationEnd(VisibleLoopScope),
     RepeatEnd {
@@ -75,19 +109,29 @@ pub(crate) fn select<'protocol>(
         .render
         .index(input.entry)
         .ok_or_else(|| HandlerError::MissingFragment(input.entry.to_owned()))?;
-    if input.index.records[slot].flags & HAS_LAZY == 0 {
-        return Ok(HashSet::new());
+    let entry_is_doc = input.protocol.is_entry_document_fragment(input.entry);
+    let record_flags = input.index.records[slot].flags;
+    let has_entry_ifs = entry_is_doc && (record_flags & HAS_ENTRY_IF != 0);
+    if (record_flags & HAS_LAZY == 0) && !has_entry_ifs {
+        return Ok(LazySelection::default());
+    }
+    if record_flags & HAS_LAZY == 0 {
+        return select_entry_ifs_only(&input, slot);
     }
     let mut selection = Selection {
         input,
         frames: Vec::with_capacity(16),
         scopes: vec![Scope::new(0)],
         loops: Vec::new(),
-        active: HashSet::new(),
+        active: LazySelection {
+            lazy: HashSet::new(),
+            entry_ifs: Vec::new(),
+            has_entry_ifs,
+        },
         base: Cow::Borrowed("/"),
         children: &[],
     };
-    selection.enter_record(slot)?;
+    selection.enter_record(slot, entry_is_doc)?;
     let mut steps = 0;
     while let Some(frame) = selection.frames.pop() {
         steps += 1;
@@ -97,6 +141,203 @@ pub(crate) fn select<'protocol>(
         selection.advance(frame)?;
     }
     Ok(selection.active)
+}
+
+enum EntryFrame<'protocol, 'state> {
+    Record {
+        slot: usize,
+        next: usize,
+        boundary_depth: usize,
+    },
+    Repeat {
+        target_slot: usize,
+        item_name: &'protocol str,
+        items: StateArrayRef<'state>,
+        next: usize,
+    },
+    PopLoop,
+}
+
+struct EntrySelectState<'protocol, 'state> {
+    frames: Vec<EntryFrame<'protocol, 'state>>,
+    loops: Vec<LoopBinding<'protocol, 'state>>,
+    scope: Scope<'protocol, 'state>,
+    active: LazySelection<'protocol>,
+}
+
+/// Fast path when an entry document contains entry-only `<if>` directives and
+/// zero `<if lazy>` regions: never allocates `Scope` maps or `HashSet`s and
+/// never touches component or route records.
+fn select_entry_ifs_only<'protocol, 'state>(
+    input: &SelectionInput<'protocol, 'state, '_>,
+    root_slot: usize,
+) -> Result<LazySelection<'protocol>> {
+    let mut state = EntrySelectState {
+        frames: Vec::with_capacity(4),
+        loops: Vec::new(),
+        scope: Scope::new(0),
+        active: LazySelection {
+            lazy: HashSet::new(),
+            entry_ifs: Vec::new(),
+            has_entry_ifs: true,
+        },
+    };
+    state.frames.push(EntryFrame::Record {
+        slot: root_slot,
+        next: 0,
+        boundary_depth: 0,
+    });
+    let mut steps = 0usize;
+    while let Some(frame) = state.frames.pop() {
+        steps += 1;
+        if steps > MAX_PLAN_STEPS || state.frames.len() > MAX_PLAN_DEPTH {
+            return Err(selection_limit());
+        }
+        step_entry_frame(input, frame, &mut state)?;
+    }
+    Ok(state.active)
+}
+
+fn step_entry_frame<'protocol, 'state>(
+    input: &SelectionInput<'protocol, 'state, '_>,
+    frame: EntryFrame<'protocol, 'state>,
+    state: &mut EntrySelectState<'protocol, 'state>,
+) -> Result<()> {
+    match frame {
+        EntryFrame::PopLoop => {
+            state.loops.pop();
+            state.scope.visible.end = state.loops.len();
+            Ok(())
+        }
+        EntryFrame::Repeat {
+            target_slot,
+            item_name,
+            items,
+            next,
+        } => {
+            let Some(item) = items.get(next) else {
+                return Ok(());
+            };
+            state.frames.push(EntryFrame::Repeat {
+                target_slot,
+                item_name,
+                items,
+                next: next + 1,
+            });
+            state.frames.push(EntryFrame::PopLoop);
+            state.loops.push(LoopBinding {
+                name: item_name,
+                value: item,
+            });
+            state.scope.visible.end = state.loops.len();
+            state.frames.push(EntryFrame::Record {
+                slot: target_slot,
+                next: 0,
+                boundary_depth: 0,
+            });
+            Ok(())
+        }
+        EntryFrame::Record {
+            slot,
+            next,
+            boundary_depth,
+        } => step_entry_record(input, (slot, next, boundary_depth), state),
+    }
+}
+
+fn step_entry_record<'protocol, 'state>(
+    input: &SelectionInput<'protocol, 'state, '_>,
+    cursor: (usize, usize, usize),
+    state: &mut EntrySelectState<'protocol, 'state>,
+) -> Result<()> {
+    let (slot, mut next, mut boundary_depth) = cursor;
+    let step_slice = &input.index.records[slot].steps;
+    let record = input.render.list(slot).ok_or_else(invalid_plan)?;
+    while let Some(step) = step_slice.get(next) {
+        next += 1;
+        if input.skip_boundaries {
+            match step {
+                Step::BoundaryStart => {
+                    boundary_depth += 1;
+                    continue;
+                }
+                Step::BoundaryEnd => {
+                    boundary_depth = boundary_depth.saturating_sub(1);
+                    continue;
+                }
+                _ if boundary_depth > 0 => continue,
+                _ => {}
+            }
+        }
+        match step {
+            Step::Condition(position) => {
+                let Some(Fragment::IfCond(cond)) = record.fragments[*position].fragment.as_ref()
+                else {
+                    return Err(invalid_plan());
+                };
+                let expr = cond.condition.as_ref().ok_or_else(invalid_plan)?;
+                let values = Values {
+                    scope: &state.scope,
+                    loops: &state.loops,
+                    state: input.state,
+                };
+                if !values.condition(expr)? {
+                    continue;
+                }
+                state.active.record_entry_if(cond.fragment_id.as_str());
+                let target = input
+                    .render
+                    .index(&cond.fragment_id)
+                    .ok_or_else(|| HandlerError::MissingFragment(cond.fragment_id.clone()))?;
+                if input.index.records[target].flags & HAS_ENTRY_IF != 0 {
+                    state.frames.push(EntryFrame::Record {
+                        slot,
+                        next,
+                        boundary_depth,
+                    });
+                    state.frames.push(EntryFrame::Record {
+                        slot: target,
+                        next: 0,
+                        boundary_depth: 0,
+                    });
+                    return Ok(());
+                }
+            }
+            Step::Repeat(position) => {
+                let Some(Fragment::ForLoop(repeat)) = record.fragments[*position].fragment.as_ref()
+                else {
+                    return Err(invalid_plan());
+                };
+                let target = input
+                    .render
+                    .index(&repeat.fragment_id)
+                    .ok_or_else(|| HandlerError::MissingFragment(repeat.fragment_id.clone()))?;
+                if input.index.records[target].flags & HAS_ENTRY_IF == 0 {
+                    continue;
+                }
+                let values = Values {
+                    scope: &state.scope,
+                    loops: &state.loops,
+                    state: input.state,
+                };
+                let items = values.collection(&repeat.collection)?;
+                state.frames.push(EntryFrame::Record {
+                    slot,
+                    next,
+                    boundary_depth,
+                });
+                state.frames.push(EntryFrame::Repeat {
+                    target_slot: target,
+                    item_name: repeat.item.as_str(),
+                    items,
+                    next: 0,
+                });
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
@@ -122,12 +363,14 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
             .ok_or_else(|| HandlerError::MissingFragment(id.to_owned()))
     }
 
-    fn relevant(&self, slot: usize) -> bool {
-        self.input.index.relevant(slot, !self.children.is_empty())
+    fn relevant(&self, slot: usize, in_entry_scope: bool) -> bool {
+        self.input
+            .index
+            .relevant_in_scope(slot, !self.children.is_empty(), in_entry_scope)
     }
 
-    fn enter_record(&mut self, slot: usize) -> Result<()> {
-        if !self.relevant(slot) {
+    fn enter_record(&mut self, slot: usize, in_entry_scope: bool) -> Result<()> {
+        if !self.relevant(slot, in_entry_scope) {
             return Ok(());
         }
         let record = self.record(slot)?;
@@ -146,6 +389,8 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
             slot,
             next: 0,
             matched,
+            in_entry_scope,
+            boundary_depth: 0,
         });
         Ok(())
     }
@@ -156,10 +401,56 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                 slot,
                 next,
                 matched,
+                in_entry_scope,
+                boundary_depth,
             } => {
                 let Some(step) = self.input.index.records[slot].steps.get(next).cloned() else {
                     return Ok(());
                 };
+                if self.input.skip_boundaries {
+                    match step {
+                        Step::BoundaryStart => {
+                            self.frames.push(Frame::Record {
+                                slot,
+                                next: next + 1,
+                                matched,
+                                in_entry_scope,
+                                boundary_depth: boundary_depth + 1,
+                            });
+                            return Ok(());
+                        }
+                        Step::BoundaryEnd => {
+                            self.frames.push(Frame::Record {
+                                slot,
+                                next: next + 1,
+                                matched,
+                                in_entry_scope,
+                                boundary_depth: boundary_depth.saturating_sub(1),
+                            });
+                            return Ok(());
+                        }
+                        _ if boundary_depth > 0 => {
+                            self.frames.push(Frame::Record {
+                                slot,
+                                next: next + 1,
+                                matched,
+                                in_entry_scope,
+                                boundary_depth,
+                            });
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                } else if matches!(step, Step::BoundaryStart | Step::BoundaryEnd) {
+                    self.frames.push(Frame::Record {
+                        slot,
+                        next: next + 1,
+                        matched,
+                        in_entry_scope,
+                        boundary_depth,
+                    });
+                    return Ok(());
+                }
                 let consumed = match (&step, &matched) {
                     (Step::Route(position), Some((name, consumed))) => {
                         match self.record(slot)?.fragments[*position].fragment.as_ref() {
@@ -175,8 +466,10 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                     slot,
                     next: next + 1,
                     matched,
+                    in_entry_scope,
+                    boundary_depth,
                 });
-                self.step(slot, step, consumed)
+                self.step(slot, step, consumed, in_entry_scope)
             }
             Frame::ComponentEnd => {
                 self.scopes.pop();
@@ -187,7 +480,8 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                 repeat,
                 items,
                 next,
-            } => self.repeat(repeat, items, next),
+                in_entry_scope,
+            } => self.repeat(repeat, items, next, in_entry_scope),
             Frame::IterationEnd(visible) => {
                 self.loops.pop();
                 let last = self.scopes.len() - 1;
@@ -216,7 +510,13 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
         }
     }
 
-    fn step(&mut self, slot: usize, step: Step, consumed: Option<usize>) -> Result<()> {
+    fn step(
+        &mut self,
+        slot: usize,
+        step: Step,
+        consumed: Option<usize>,
+        in_entry_scope: bool,
+    ) -> Result<()> {
         let record = self.record(slot)?;
         match step {
             Step::Component {
@@ -229,7 +529,7 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                     return Err(invalid_plan());
                 };
                 let target = self.target(&component.fragment_id)?;
-                if !self.relevant(target) {
+                if !self.relevant(target, false) {
                     return Ok(());
                 }
                 let mut scope = Scope::new(self.loops.len());
@@ -256,15 +556,18 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                     _ => return Err(invalid_plan()),
                 };
                 let target = self.target(&condition.fragment_id)?;
-                if !lazy && !self.relevant(target) {
+                let is_entry_if = in_entry_scope && !lazy;
+                if !lazy && !is_entry_if && !self.relevant(target, in_entry_scope) {
                     return Ok(());
                 }
                 let expression = condition.condition.as_ref().ok_or_else(invalid_plan)?;
                 if self.values().condition(expression)? {
                     if lazy {
-                        self.active.insert(condition.fragment_id.as_str());
+                        self.active.lazy.insert(condition.fragment_id.as_str());
+                    } else if is_entry_if {
+                        self.active.record_entry_if(condition.fragment_id.as_str());
                     }
-                    self.enter_record(target)?;
+                    self.enter_record(target, in_entry_scope)?;
                 }
                 Ok(())
             }
@@ -273,7 +576,7 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                 else {
                     return Err(invalid_plan());
                 };
-                if !self.relevant(self.target(&repeat.fragment_id)?) {
+                if !self.relevant(self.target(&repeat.fragment_id)?, in_entry_scope) {
                     return Ok(());
                 }
                 let items = self.values().collection(&repeat.collection)?;
@@ -289,6 +592,7 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                     repeat,
                     items,
                     next: 0,
+                    in_entry_scope,
                 });
                 Ok(())
             }
@@ -303,16 +607,17 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                 Ok(())
             }
             Step::Outlet => self.outlet(),
+            Step::BoundaryStart | Step::BoundaryEnd => Ok(()),
         }
     }
 
     fn component(&mut self, slot: usize, scope: Scope<'protocol, 'state>) -> Result<()> {
-        if !self.relevant(slot) {
+        if !self.relevant(slot, false) {
             return Ok(());
         }
         self.scopes.push(scope);
         self.frames.push(Frame::ComponentEnd);
-        self.enter_record(slot)
+        self.enter_record(slot, false)
     }
 
     fn repeat(
@@ -320,6 +625,7 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
         repeat: &'protocol WebUIFragmentFor,
         items: StateArrayRef<'state>,
         next: usize,
+        in_entry_scope: bool,
     ) -> Result<()> {
         let Some(item) = items.get(next) else {
             return Ok(());
@@ -328,6 +634,7 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
             repeat,
             items,
             next: next + 1,
+            in_entry_scope,
         });
         let last = self.scopes.len() - 1;
         self.frames
@@ -337,7 +644,7 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
             value: item,
         });
         self.scopes[last].visible.end = self.loops.len();
-        self.enter_record(self.target(&repeat.fragment_id)?)
+        self.enter_record(self.target(&repeat.fragment_id)?, in_entry_scope)
     }
 
     fn route(&mut self, route: &'protocol WebUiFragmentRoute, consumed: usize) -> Result<()> {
@@ -354,7 +661,7 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
             self.frames.push(Frame::Component(&route.fragment_id));
         }
         if !route.content_fragment_id.is_empty() {
-            self.enter_record(self.target(&route.content_fragment_id)?)?;
+            self.enter_record(self.target(&route.content_fragment_id)?, false)?;
         }
         Ok(())
     }

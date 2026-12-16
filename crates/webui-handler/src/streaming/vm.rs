@@ -1205,6 +1205,30 @@ impl ContinuationVm {
                     crate::StyleClosureInstall::Lazy,
                     context,
                 )?;
+            } else if let Some(lazy_index) = context.lazy_index {
+                let slot = fragment_slot(protocol, &if_cond.fragment_id)?;
+                if lazy_index.is_entry_if(slot as usize)
+                    && context
+                        .protocol
+                        .style_closures
+                        .contains_key(&if_cond.fragment_id)
+                {
+                    handler.emit_component_style_closure(
+                        &if_cond.fragment_id,
+                        crate::StyleClosureInstall::Static,
+                        context,
+                    )?;
+                    let streaming = streaming_state(context)?;
+                    if !streaming
+                        .checkpoint_entry_if_styles
+                        .iter()
+                        .any(|existing| existing == &if_cond.fragment_id)
+                    {
+                        streaming
+                            .checkpoint_entry_if_styles
+                            .push(if_cond.fragment_id.clone());
+                    }
+                }
             }
             if let Some(plugin) = context.plugin.as_mut() {
                 plugin.push_scope();

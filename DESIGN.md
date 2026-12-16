@@ -245,10 +245,15 @@ ShadowRoot is a CSS ownership boundary.
 For each Document or ShadowRoot entry, compilation records a style closure in
 cascade order. Light descendants contribute to their parent's CSS tree;
 Shadow descendants start a new tree. Route-specific closures follow the
-selected route. Lazy bodies have separate closures; their exclusive Light CSS
-does not enter the enclosing eager closure, including when bundling. Active
-server bodies emit their styles before their content, and browser activation
-installs their ordered closure in the containing CSS tree before mounting.
+selected route. Entry-document `<if>` bodies (outside any component template)
+and lazy bodies have separate closures; their exclusive Light CSS does not
+enter the enclosing eager closure, including when bundling. Active entry-document
+`<if>` bodies are emitted into the Document tree and merged into the entry
+closure; inactive entry-document `<if>` branches contribute no templates, CSS,
+or projected state because entry documents are SSR-only and never re-evaluate
+conditions in the browser. Active lazy bodies emit their styles before their
+content, and browser activation installs their ordered closure in the
+containing CSS tree before mounting.
 Styles shared with eager consumers remain eager and are reused. The handler
 and browser install each resource once per CSS tree
 from this build-time plan, not from request-time graph traversal. The CSS
@@ -307,10 +312,11 @@ handlers as whole objects remain whole. Partial navigation keeps its own
 whole-key surface for authored state and client rendering. An event that
 needs an additional root uses the same lexical read plan rather than adding
 that entire value to the navigation response.
-Reachability follows the active route but conservatively includes conditional
-and loop branches it might render. Explicitly deferred edges are separate
-delivery roots: initial delivery follows the ones active in the request's actual
-scope. They do not create independent component state. Projection is a payload/performance
+Reachability follows the active route and active SSR-only entry-document `<if>`
+branches, while conservatively including reactive conditional and loop branches
+inside component templates that the browser might render. Explicitly deferred
+edges are separate delivery roots: initial delivery follows the ones active in
+the request's actual scope. They do not create independent component state. Projection is a payload/performance
 optimization, **not a secrecy boundary**: any browser render state may be
 sent to the client. Never put secrets in it.
 

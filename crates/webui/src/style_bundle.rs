@@ -157,12 +157,11 @@ fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePla
     let mut owner = vec![usize::MAX; components.len()];
     let mut chunks: Vec<Vec<usize>> = Vec::new();
     for root in &roots {
-        let unassigned: Vec<usize> = closure_tags(protocol, root)
+        let members: Vec<usize> = closure_tags(protocol, root)
             .iter()
             .filter_map(|tag| index.get(tag.as_str()).copied())
-            .filter(|component| owner[*component] == usize::MAX)
             .collect();
-        assign_chunks(&unassigned, &isolated, &consumers, &mut owner, &mut chunks);
+        assign_chunks(&members, &isolated, &consumers, &mut owner, &mut chunks);
     }
 
     split_incompatible_chunks(protocol, &roots, &index, &mut owner, &mut chunks);
@@ -194,20 +193,25 @@ fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePla
 
 /// Assign every still-unowned component of one closure to a chunk.
 ///
-/// Components marked `isolated` each get a chunk of their own; the stretches
-/// between them are grouped by identical consumer sets. Splitting on isolated
-/// members rather than filtering them out keeps the surviving members in closure
-/// order, so chunks stay contiguous and the cascade is preserved.
+/// Already-owned components and `isolated` components act as boundaries; the
+/// contiguous unowned stretches between them are grouped by identical consumer
+/// sets. Splitting at already-owned members rather than filtering them out
+/// keeps every chunk contiguous in closure order so later compatibility checks
+/// do not shatter unrelated neighbors.
 fn assign_chunks(
-    unassigned: &[usize],
+    members: &[usize],
     isolated: &[bool],
     consumers: &ConsumerMatrix,
     owner: &mut [usize],
     chunks: &mut Vec<Vec<usize>>,
 ) {
     let mut start = 0;
-    while start < unassigned.len() {
-        let component = unassigned[start];
+    while start < members.len() {
+        let component = members[start];
+        if owner[component] != usize::MAX {
+            start += 1;
+            continue;
+        }
         if isolated[component] {
             owner[component] = chunks.len();
             chunks.push(vec![component]);
@@ -215,16 +219,16 @@ fn assign_chunks(
             continue;
         }
         let mut end = start;
-        while end < unassigned.len() && !isolated[unassigned[end]] {
+        while end < members.len() && owner[members[end]] == usize::MAX && !isolated[members[end]] {
             end += 1;
         }
-        let segment = &unassigned[start..end];
+        let segment = &members[start..end];
         for run in group_runs(segment, consumers) {
-            let members = segment[run].to_vec();
-            for member in &members {
+            let group = segment[run].to_vec();
+            for member in &group {
                 owner[*member] = chunks.len();
             }
-            chunks.push(members);
+            chunks.push(group);
         }
         start = end;
     }
@@ -371,6 +375,12 @@ fn collect_roots<'a>(protocol: &'a WebUIProtocol, entry: &'a str) -> Vec<&'a str
                 continue;
             };
             collect_route_roots(protocol, route, entry, &mut roots);
+        }
+    }
+    let entry_ifs = protocol.entry_if_fragments(&[entry]);
+    for id in &entry_ifs {
+        if let Some((key, _)) = protocol.style_closures.get_key_value(id.as_str()) {
+            roots.push(key.as_str());
         }
     }
     roots.sort_unstable();

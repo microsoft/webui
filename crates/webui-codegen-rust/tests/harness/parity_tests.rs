@@ -1469,3 +1469,39 @@ fn parity_warm_inventory_and_style_inventory_static_and_routed() {
         assert_bytes_eq(&format!("routing_warm/{path}"), &aot, &rt);
     }
 }
+
+#[test]
+fn parity_entry_if_cohort_pruning_and_partial() {
+    let rt_proto = Protocol::from_protobuf(fx::ENTRY_IF_COHORT_PROTO).unwrap();
+    let opts = RenderOptions::new("index.html", "/");
+
+    for show_feed in [false, true] {
+        let state = json!({
+            "headerTitle": "Portal",
+            "showNotice": false,
+            "showFeed": show_feed,
+            "feedHeading": "Updates"
+        });
+        let rt = render_runtime(fx::ENTRY_IF_COHORT_PROTO, true, &state, &opts).unwrap();
+        let aot = fx::entry_if_cohort::render_to_bytes(&state, &opts).unwrap();
+        assert_bytes_eq(&format!("entry_if_cohort/html/show={show_feed}"), &aot, &rt);
+
+        let html = std::str::from_utf8(&aot).unwrap();
+        assert!(html.contains("cohort-header"));
+        assert!(html.contains("cohort-notice"));
+        assert_eq!(html.contains("cohort-feed"), show_feed);
+        assert_eq!(html.contains("cohort-card"), show_feed);
+
+        let rt_partial = rt_proto
+            .render_partial(state.clone(), "index.html", "/", "")
+            .unwrap();
+        let aot_partial =
+            fx::entry_if_cohort::render_partial(&state, "index.html", "/", "").unwrap();
+        assert_bytes_eq(
+            &format!("entry_if_cohort/partial/show={show_feed}"),
+            aot_partial.as_bytes(),
+            rt_partial.as_bytes(),
+        );
+        assert_eq!(aot_partial.contains("cohort-feed"), show_feed);
+    }
+}

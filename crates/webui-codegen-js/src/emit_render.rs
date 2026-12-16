@@ -105,6 +105,9 @@ pub(crate) fn emit_renderers<'a>(
     out: &mut String,
     analyzed: &AnalyzedProtocol<'a>,
 ) -> Result<HashSet<&'a str>, CodegenError> {
+    if analyzed.flags.has_entry_if {
+        emit_entry_if_selector(out, analyzed)?;
+    }
     emit_shared_render_helpers(out, analyzed);
 
     let mut emitted: HashSet<&'a str> = HashSet::with_capacity(analyzed.fragment_ids.len());
@@ -192,7 +195,7 @@ fn emit_shared_render_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>)
   return s;
 }
 function _ensureChain(ctx) {
-  if (ctx.chainPlan === null) ctx.chainPlan = _collectChainPlan(ctx.entryId, ctx.reqPath);
+  if (ctx.chainPlan === null) ctx.chainPlan = _collectChainPlan(ctx.entryId, ctx.reqPath, ctx.activeEntryIfs);
   return ctx.chainPlan;
 }
 function _emitActiveRouteStyles(ctx, preloaded) {
@@ -203,6 +206,27 @@ function _emitActiveRouteStyles(ctx, preloaded) {
       res += _emitStyleClosure(ctx, plan.entries[i].comp, 0);
     } else if (_CSS_STRAT === 0) {
       res += _emitStylePreloads(ctx, plan.entries[i].comp, preloaded);
+    }
+  }
+  return res;
+}
+function _ensureEntryIfs(ctx, s) {
+  if (!ctx.hasEntryIf || ctx.entryIfResolved) return ctx.activeEntryIfs;
+  ctx.entryIfResolved = true;
+  ctx.activeEntryIfs = _selectEntryIfs(ctx.entryId, s, ctx.str !== null);
+  return ctx.activeEntryIfs;
+}
+function _emitActiveEntryIfStyles(ctx, s) {
+  const eif = _ensureEntryIfs(ctx, s);
+  if (eif === null) return "";
+  let res = "";
+  for (let i = 0; i < eif.list.length; i++) {
+    const id = eif.list[i];
+    if (_CLOSURES[id]) {
+      res += _emitStyleClosure(ctx, id, 0);
+      if (ctx.str !== null && ctx.str.shellEntryIfs.indexOf(id) === -1) {
+        ctx.str.shellEntryIfs.push(id);
+      }
     }
   }
   return res;
@@ -220,13 +244,15 @@ function _emitHeadEnd(ctx, s) {
   }
   if (_HAS_CLOSURES) {
     res += _emitStyleClosure(ctx, ctx.entryId, 0);
+    if (ctx.hasEntryIf) res += _emitActiveEntryIfStyles(ctx, s);
     const preloaded = new Set();
     res += _emitActiveRouteStyles(ctx, preloaded);
     if (_CSS_STRAT === 0) {
       if (ctx.reach === null) {
-        ctx.reach = (!_HAS_ROUTES && !ctx.hasLazy && _HYDRATION)
+        if (ctx.hasEntryIf) _ensureEntryIfs(ctx, s);
+        ctx.reach = (!_HAS_ROUTES && !ctx.hasLazy && !ctx.hasEntryIf && _HYDRATION)
           ? _getStaticPlan(ctx.entryId).reach
-          : _collectReachable(ctx.entryId, _HAS_ROUTES ? ctx.reqPath : null, ctx.activeLazy, false);
+          : _collectReachable(ctx.entryId, _HAS_ROUTES ? ctx.reqPath : null, ctx.activeLazy, false, ctx.activeEntryIfs);
       }
       for (let i = 0; i < ctx.reach.length; i++) {
         const c = _COMP[ctx.reach[i]];
@@ -312,6 +338,7 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
 
     if !analyzed.flags.has_routes
         && !analyzed.flags.has_lazy_if
+        && !analyzed.flags.has_entry_if
         && !analyzed.flags.has_virtual
         && !(analyzed.flags.has_style_only_inlined && analyzed.css_strategy != CssStrategy::Style)
     {
@@ -383,9 +410,10 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
         );
     } else {
         out.push_str(
-            r#"  const reach = ctx.reach !== null
+            r#"  if (ctx.hasEntryIf) _ensureEntryIfs(ctx, s);
+  const reach = ctx.reach !== null
     ? ctx.reach
-    : _collectReachable(ctx.entryId, _HAS_ROUTES ? ctx.reqPath : null, ctx.activeLazy, false);
+    : _collectReachable(ctx.entryId, _HAS_ROUTES ? ctx.reqPath : null, ctx.activeLazy, false, ctx.activeEntryIfs);
   const surf = _collectStateSurface(reach, true);
 "#,
         );
@@ -439,7 +467,10 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
   for (let i = 0; i < reach.length; i++) {
     if (_isStyleRoot(reach[i])) styleRoots.push(reach[i]);
   }
-  const styles = _collectStyleDelta(styleRoots, knownStyleInv.length > 0 ? knownStyleInv : null, _CSS_STRAT === 1 ? ctx.bis : null, true);
+  const entryMerge = (ctx.activeEntryIfs !== null && ctx.activeEntryIfs.list.length > 0)
+    ? { entry: ctx.entryId, ifs: ctx.activeEntryIfs.list }
+    : null;
+  const styles = _collectStyleDelta(styleRoots, knownStyleInv.length > 0 ? knownStyleInv : null, _CSS_STRAT === 1 ? ctx.bis : null, true, entryMerge);
 "#,
         );
         if analyzed.flags.has_style_only_inlined && analyzed.css_strategy != CssStrategy::Style {
@@ -785,6 +816,26 @@ fn emit_fragment_function<'a>(
                                     .push_str("if (ctx.str !== null) _strRecordTag(ctx.str, ");
                                 push_js_string(em.out, &if_cond.fragment_id);
                                 em.out.push_str(");\n");
+                            } else if analyzed.flags.has_boundaries
+                                && analyzed
+                                    .entry_if_fragments
+                                    .contains(if_cond.fragment_id.as_str())
+                                && analyzed
+                                    .protocol
+                                    .style_closures
+                                    .contains_key(&if_cond.fragment_id)
+                            {
+                                em.chunks.flush(em.out);
+                                push_indent(em.out, em.chunks.indent);
+                                em.out.push_str(
+                                    "if (ctx.str !== null) { out += _emitStyleClosure(ctx, ",
+                                );
+                                push_js_string(em.out, &if_cond.fragment_id);
+                                em.out.push_str(", 0); if (ctx.str.capEntryIfs.indexOf(");
+                                push_js_string(em.out, &if_cond.fragment_id);
+                                em.out.push_str(") === -1) ctx.str.capEntryIfs.push(");
+                                push_js_string(em.out, &if_cond.fragment_id);
+                                em.out.push_str("); }\n");
                             }
                             if let Some(body) = inline_body {
                                 stack.push(EmitFrame::Slice {
@@ -1671,6 +1722,11 @@ fn emit_public_render(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     } else {
         "false"
     };
+    let has_entry_if = if analyzed.flags.has_entry_if {
+        "true"
+    } else {
+        "false"
+    };
     let fast_shadow_cond = match analyzed.css_strategy {
         CssStrategy::Link => "inj.ab === null",
         CssStrategy::Style => "nonce === null",
@@ -1699,7 +1755,7 @@ fn emit_public_render(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     out.push_str("  const _so = _isObj(s);\n");
     let _ = writeln!(
         out,
-        "  const ctx = {{ out: \"\", entryId, reqPath, routeBase: \"/\", routeChildren: [], routeChainIdx: 0, nonce, headInject, bodyInject, invOpt, sInvOpt, inj, ab, fastShadow: {fast_shadow_cond}, rc: new Uint8Array(_RC_BYTES), bis: new Uint8Array(_BIS_BYTES), bss: _HYDRATION && !zstr, ssr: [], dsr: new Set(), ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false, bodyEndEmitted: false, casEmitted: false, chainPlan: null, reach: null, hasLazy: {has_lazy}, activeLazy: null, str: null, zstr, zhead: false, zbody: false }};"
+        "  const ctx = {{ out: \"\", entryId, reqPath, routeBase: \"/\", routeChildren: [], routeChainIdx: 0, nonce, headInject, bodyInject, invOpt, sInvOpt, inj, ab, fastShadow: {fast_shadow_cond}, rc: new Uint8Array(_RC_BYTES), bis: new Uint8Array(_BIS_BYTES), bss: _HYDRATION && !zstr, ssr: [], dsr: new Set(), ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false, bodyEndEmitted: false, casEmitted: false, chainPlan: null, reach: null, hasLazy: {has_lazy}, activeLazy: null, hasEntryIf: {has_entry_if}, entryIfResolved: false, activeEntryIfs: null, str: null, zstr, zhead: false, zbody: false }};"
     );
     out.push_str(
         r#"  const meta = _ENTRY_META[entryId];
@@ -1710,10 +1766,10 @@ fn emit_public_render(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     ctx.ssr.pop();
   } else if (meta && !meta.head && _HAS_CLOSURES) {
     if (meta.dp !== undefined) {
-      let head = meta.dp + _emitStyleClosure(ctx, entryId, 0) + _emitActiveRouteStyles(ctx, new Set());
+      let head = meta.dp + _emitStyleClosure(ctx, entryId, 0) + (ctx.hasEntryIf ? _emitActiveEntryIfStyles(ctx, s) : "") + _emitActiveRouteStyles(ctx, new Set());
       html = head + fn(ctx, s, _so, null, null).slice(meta.dl);
     } else {
-      let head = _emitStyleClosure(ctx, entryId, 0) + _emitActiveRouteStyles(ctx, new Set());
+      let head = _emitStyleClosure(ctx, entryId, 0) + (ctx.hasEntryIf ? _emitActiveEntryIfStyles(ctx, s) : "") + _emitActiveRouteStyles(ctx, new Set());
       html = head + fn(ctx, s, _so, null, null);
     }
   } else {
@@ -1738,4 +1794,133 @@ export function renderToBytes(state, options) {
 }
 "#,
     );
+}
+
+/// Emit compiled entry-scope `<if>` selectors (`_selectEntryIfs`) only when the
+/// protocol has entry-document `<if>` directives.
+fn emit_entry_if_selector(
+    out: &mut String,
+    analyzed: &AnalyzedProtocol<'_>,
+) -> Result<(), CodegenError> {
+    let mut tid = 0usize;
+    for (slot, &frag_id) in analyzed.fragment_ids.iter().enumerate() {
+        if !analyzed.entry_if_containers.contains(frag_id) {
+            continue;
+        }
+        let Some(list) = analyzed.protocol.fragments.get(frag_id) else {
+            continue;
+        };
+        let scope = LexicalScope {
+            has_locals: false,
+            dynamic_loop_var: Some("lp"),
+            inline_loops: Vec::new(),
+        };
+        let _ = writeln!(
+            out,
+            "function _selIf{slot}(s, _so, lp, skipB, outL, outS) {{"
+        );
+        let mut bdepth = 0usize;
+        for frag in &list.fragments {
+            match frag.fragment.as_ref() {
+                Some(Fragment::Boundary(_)) => {
+                    bdepth += 1;
+                }
+                Some(Fragment::BoundaryEnd(_)) => {
+                    bdepth = bdepth.saturating_sub(1);
+                }
+                Some(Fragment::IfCond(if_cond)) => {
+                    let cond_expr = emit_if_condition(analyzed.protocol, frag_id, if_cond, &scope)?;
+                    let indent = if bdepth > 0 { "    " } else { "  " };
+                    if bdepth > 0 {
+                        out.push_str("  if (!skipB) {\n");
+                    }
+                    let _ = writeln!(out, "{indent}if ({cond_expr}) {{");
+                    if !if_cond.lazy {
+                        out.push_str(indent);
+                        out.push_str("  if (!outS.has(");
+                        push_js_string(out, &if_cond.fragment_id);
+                        out.push_str(")) { outS.add(");
+                        push_js_string(out, &if_cond.fragment_id);
+                        out.push_str("); outL.push(");
+                        push_js_string(out, &if_cond.fragment_id);
+                        out.push_str("); }\n");
+                    }
+                    if analyzed
+                        .entry_if_containers
+                        .contains(if_cond.fragment_id.as_str())
+                    {
+                        if let Some(&child_slot) =
+                            analyzed.fragment_slots.get(if_cond.fragment_id.as_str())
+                        {
+                            let _ = writeln!(
+                                out,
+                                "{indent}  _selIf{child_slot}(s, _so, lp, skipB, outL, outS);"
+                            );
+                        }
+                    }
+                    let _ = writeln!(out, "{indent}}}");
+                    if bdepth > 0 {
+                        out.push_str("  }\n");
+                    }
+                }
+                Some(Fragment::ForLoop(for_loop))
+                    if analyzed
+                        .entry_if_containers
+                        .contains(for_loop.fragment_id.as_str()) =>
+                {
+                    if let Some(&child_slot) =
+                        analyzed.fragment_slots.get(for_loop.fragment_id.as_str())
+                    {
+                        let col_expr = emit_resolve_expr(&for_loop.collection, &scope);
+                        let id = tid;
+                        tid += 1;
+                        let indent = if bdepth > 0 { "    " } else { "  " };
+                        if bdepth > 0 {
+                            out.push_str("  if (!skipB) {\n");
+                        }
+                        out.push_str(indent);
+                        let _ = write!(out, "const _ea{id} = _arr({col_expr}, ");
+                        push_js_string(out, &for_loop.collection);
+                        out.push_str(");\n");
+                        let _ = writeln!(
+                            out,
+                            "{indent}if (_ea{id} !== null) for (let _ei{id} = 0; _ei{id} < _ea{id}.length; _ei{id}++) {{"
+                        );
+                        out.push_str(indent);
+                        let _ = write!(out, "  _selIf{child_slot}(s, _so, {{n:");
+                        push_js_string(out, &for_loop.item);
+                        let _ = writeln!(out, ",v:_ea{id}[_ei{id}],p:lp}}, skipB, outL, outS);");
+                        let _ = writeln!(out, "{indent}}}");
+                        if bdepth > 0 {
+                            out.push_str("  }\n");
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push_str("}\n");
+    }
+
+    out.push_str("function _selectEntryIfs(entryId, s, skipB) {\n");
+    out.push_str("  const _so = _isObj(s);\n");
+    out.push_str("  const list = [], set = new Set();\n");
+    out.push_str("  switch (entryId) {\n");
+    for &entry_id in &analyzed.fragment_ids {
+        if !analyzed.entries_with_entry_if.contains(entry_id) {
+            continue;
+        }
+        if let Some(&slot) = analyzed.fragment_slots.get(entry_id) {
+            out.push_str("    case ");
+            push_js_string(out, entry_id);
+            let _ = writeln!(
+                out,
+                ": _selIf{slot}(s, _so, null, skipB, list, set); return {{ list, set }};"
+            );
+        }
+    }
+    out.push_str("    default: return null;\n");
+    out.push_str("  }\n");
+    out.push_str("}\n");
+    Ok(())
 }

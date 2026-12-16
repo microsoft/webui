@@ -1593,17 +1593,23 @@ fn buffered_style_strategy_references_inline_style_sources() {
             HIDDEN_CSS,
         ),
         ("escaped-card", "<span class=\"x\">esc</span>", ESCAPED_CSS),
+        (
+            "toggle-host",
+            "<if condition=\"showHidden\"><hidden-card></hidden-card></if>",
+            "",
+        ),
     ];
     for (tag, template, css) in components {
+        let css_opt = (!css.is_empty()).then_some(css);
         parser
             .component_registry_mut()
-            .register_component(ComponentRegistration::new(tag, template, Some(css), true))
+            .register_component(ComponentRegistration::new(tag, template, css_opt, true))
             .unwrap();
     }
     let entry = document(concat!(
         "<live-card></live-card><live-card></live-card>",
         "<escaped-card></escaped-card>",
-        "<if condition=\"showHidden\"><hidden-card></hidden-card></if>",
+        "<toggle-host></toggle-host>",
     ));
     parser.parse("index.html", &entry).unwrap();
     let mut protocol = WebUIProtocol::new(parser.into_fragment_records());
@@ -1682,16 +1688,22 @@ fn buffered_light_dom_style_strategy_references_inline_style_sources() {
             "<span class=\"hidden-probe\">hidden</span>",
             HIDDEN_CSS,
         ),
+        (
+            "toggle-light-host",
+            "<if condition=\"showHidden\"><hidden-light></hidden-light></if>",
+            "",
+        ),
     ];
     for (tag, template, css) in components {
+        let css_opt = (!css.is_empty()).then_some(css);
         parser
             .component_registry_mut()
-            .register_component(ComponentRegistration::new(tag, template, Some(css), true))
+            .register_component(ComponentRegistration::new(tag, template, css_opt, true))
             .unwrap();
     }
     let entry = document(concat!(
         "<light-card></light-card><light-card></light-card>",
-        "<if condition=\"showHidden\"><hidden-light></hidden-light></if>",
+        "<toggle-light-host></toggle-light-host>",
     ));
     parser.parse("index.html", &entry).unwrap();
     let mut protocol = WebUIProtocol::new(parser.into_fragment_records());

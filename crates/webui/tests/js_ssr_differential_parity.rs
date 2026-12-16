@@ -1691,10 +1691,10 @@ fn parity_streaming_boundary_with_conditional_recursive_repeat() {
 #[test]
 fn parity_style_variant_cache_bounded_across_many_shadow_combinations() {
     let mut owned_files: Vec<(String, String)> = Vec::new();
-    let mut body = String::from("<!DOCTYPE html><html><head><title>Styles</title></head><body>");
+    let mut host_body = String::from("<template><div>");
     for i in 0..7 {
         let tag = format!("s-box-{i}");
-        body.push_str(&format!("<if condition=\"f{i}\"><{tag}></{tag}></if>"));
+        host_body.push_str(&format!("<if condition=\"f{i}\"><{tag}></{tag}></if>"));
         owned_files.push((
             format!("{tag}.html"),
             format!("<template shadowrootmode=\"open\"><div class=\"c{i}\">{i}</div></template>"),
@@ -1704,8 +1704,16 @@ fn parity_style_variant_cache_bounded_across_many_shadow_combinations() {
             format!(".c{i} {{ z-index: {}; }}", i + 1),
         ));
     }
-    body.push_str("</body></html>");
-    owned_files.insert(0, ("index.html".to_owned(), body));
+    host_body.push_str("</div></template>");
+    owned_files.push(("box-host.html".to_owned(), host_body));
+    owned_files.insert(
+        0,
+        (
+            "index.html".to_owned(),
+            "<!DOCTYPE html><html><head><title>Styles</title></head><body><box-host></box-host></body></html>"
+                .to_owned(),
+        ),
+    );
     let refs: Vec<(&str, &str)> = owned_files
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))

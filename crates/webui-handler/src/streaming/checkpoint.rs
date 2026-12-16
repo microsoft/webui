@@ -261,19 +261,49 @@ impl WebUIHandler {
         let empty_payloads: [WebUiTemplatePayload<'_>; 0] = [];
         let payloads = template_payloads.as_deref().unwrap_or(&empty_payloads);
         let entry_style_root = first_checkpoint.then_some(context.entry_id);
+        let (shell_if_owned, checkpoint_if_owned) = {
+            let streaming = streaming_state(context)?;
+            (
+                if first_checkpoint {
+                    std::mem::take(&mut streaming.shell_entry_if_styles)
+                } else {
+                    Vec::new()
+                },
+                std::mem::take(&mut streaming.checkpoint_entry_if_styles),
+            )
+        };
+        let mut merged_entry_ifs: Vec<&str> = Vec::new();
+        for name in shell_if_owned.iter().chain(checkpoint_if_owned.iter()) {
+            if let Some((key, _)) = context.protocol.fragments.get_key_value(name.as_str()) {
+                let key_str = key.as_str();
+                if !merged_entry_ifs.contains(&key_str) {
+                    merged_entry_ifs.push(key_str);
+                }
+            }
+        }
+        let extra_roots_for_later: &[&str] = if !first_checkpoint
+            && (!context.protocol.style_chunks.is_empty() || context.has_style_only_inlined)
+        {
+            &merged_entry_ifs
+        } else {
+            &[]
+        };
         let style_roots = entry_style_root
             .into_iter()
+            .chain(extra_roots_for_later.iter().copied())
             .chain(new_template_tags.iter().copied());
+        let entry_if_merge = (first_checkpoint && !merged_entry_ifs.is_empty())
+            .then_some((context.entry_id, merged_entry_ifs.as_slice()));
         let mut component_styles = {
             let style_inventory = context.streaming.as_ref().map_or(&[][..], |streaming| {
                 streaming.style_resource_inventory.as_slice()
             });
-            crate::route_handler::collect_borrowed_component_style_delta(
+            crate::route_handler::collect_borrowed_component_style_delta_merged(
                 context.protocol,
                 style_roots,
+                entry_if_merge,
                 style_inventory,
-                context.style_resource_index,
-                &context.style_chunk_index,
+                (context.style_resource_index, &context.style_chunk_index),
             )?
         };
         {

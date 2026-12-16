@@ -39,7 +39,7 @@ pub(crate) fn emit_shadow_styles_hook(
         return;
     };
     if closure.unit_indices.is_empty() {
-        if analyzed.has_routes || analyzed.has_lazy {
+        if analyzed.has_dynamic_ifs_or_routes() {
             let _ = writeln!(out, "{indent}if let Some(__sr) = ctx.shadow_roots.last_mut() {{ __sr.static_emitted = true; }}");
         }
         return;
@@ -107,7 +107,7 @@ pub(crate) fn emit_shadow_styles_hook(
         }
     }
 
-    if analyzed.has_routes || analyzed.has_lazy {
+    if analyzed.has_dynamic_ifs_or_routes() {
         let _ = writeln!(
             out,
             "{indent}if let Some(__sr) = ctx.shadow_roots.last_mut() {{ let _ = {root_lit}; __sr.static_emitted = true; }}"
@@ -242,7 +242,7 @@ pub(crate) fn emit_head_end_hook(
     // 4. Document static style closure + active route styles + Shadow Link preloads.
     if analyzed.has_style_closures {
         emit_document_static_closure(out, &inner, entry_id, analyzed, plugin);
-        if analyzed.has_routes || analyzed.has_lazy {
+        if analyzed.has_dynamic_ifs_or_routes() {
             let entry_lit = rust_str_lit(entry_id);
             let _ = writeln!(
                 out,
@@ -366,7 +366,7 @@ pub(crate) fn emit_document_static_closure(
     }
 
     let need_doc_bits =
-        analyzed.has_routes || analyzed.has_lazy || analyzed.css_strategy == CssStrategy::Link;
+        analyzed.has_dynamic_ifs_or_routes() || analyzed.css_strategy == CssStrategy::Link;
     if need_doc_bits {
         for &u in &closure.unit_indices {
             if let Some(res) = analyzed.style_resources.get(u) {
@@ -990,8 +990,8 @@ pub(crate) fn emit_dynamic_protocol_helpers(
         let _ = writeln!(out, "}}\n");
     }
 
-    // Dynamic style closure emitter by root name (used by routes, lazy <if>, and dynamic head_end).
-    if analyzed.has_routes || analyzed.has_lazy {
+    // Dynamic style closure emitter by root name (used by routes, lazy <if>, entry <if>, and dynamic head_end).
+    if analyzed.has_dynamic_ifs_or_routes() {
         emit_dynamic_style_helpers(out, analyzed, plugin);
         emit_dynamic_route_and_reachability_helpers(out, protocol, analyzed);
         if plugin == CodegenPlugin::WebUI {
@@ -1088,10 +1088,34 @@ fn emit_dynamic_style_helpers(
         out,
         "fn emit_active_route_and_shadow_styles<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, entry_id: &str, include_reachable_shadow: bool) -> aot::Result<()> {{"
     );
-    let _ = writeln!(
-        out,
-        "    let (__chain, __doc_targets) = collect_route_chain_for(entry_id, ctx.request_path, false);"
-    );
+    if analyzed.has_lazy || analyzed.has_entry_if {
+        let _ = writeln!(
+            out,
+            "    let __head_bits = select_lazy_for_entry(entry_id, ctx.root, ctx.request_path)?;"
+        );
+        if analyzed.has_entry_if {
+            for (if_id, bit) in &analyzed.entry_if_fragments {
+                if analyzed.style_closures.contains_key(if_id) {
+                    let word = (bit / 64) as usize;
+                    let mask = 1u64 << (bit % 64);
+                    let _ = writeln!(
+                        out,
+                        "    if (__head_bits[{word}] & {mask:#x}u64) != 0 {{ emit_style_closure_by_name(out, ctx, {}, true, false)?; }}",
+                        rust_str_lit(if_id)
+                    );
+                }
+            }
+        }
+        let _ = writeln!(
+            out,
+            "    let (__chain, __doc_targets) = collect_route_chain_for(entry_id, ctx.request_path, false, Some(&__head_bits));"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    let (__chain, __doc_targets) = collect_route_chain_for(entry_id, ctx.request_path, false, None);"
+        );
+    }
     if is_link {
         let _ = writeln!(out, "    let mut __preloaded: Vec<u32> = Vec::new();");
     }
@@ -1112,14 +1136,10 @@ fn emit_dynamic_style_helpers(
     let _ = writeln!(out, "    }}");
     if is_link {
         let _ = writeln!(out, "    if include_reachable_shadow {{");
-        if analyzed.has_lazy {
+        if analyzed.has_lazy || analyzed.has_entry_if {
             let _ = writeln!(
                 out,
-                "        let __head_lazy = select_lazy_for_entry(entry_id, ctx.root, ctx.request_path)?;"
-            );
-            let _ = writeln!(
-                out,
-                "        let __reachable = collect_reachable_for(entry_id, ctx.request_path, &__head_lazy);"
+                "        let __reachable = collect_reachable_for(entry_id, ctx.request_path, &__head_bits);"
             );
         } else {
             let _ = writeln!(
@@ -1188,11 +1208,13 @@ fn emit_dynamic_route_and_reachability_helpers(
     let _ = writeln!(out, "    Comp(&'static str, u32),");
     let _ = writeln!(out, "    Sub(&'static str),");
     let _ = writeln!(out, "    Lazy(&'static str, u32),");
+    let _ = writeln!(out, "    EntryIf(&'static str, u32),");
     let _ = writeln!(out, "    Route(usize),");
     let _ = writeln!(out, "}}\n");
 
     let _ = writeln!(out, "struct FragWalkInfo {{");
     let _ = writeln!(out, "    uses_shadow_dom: bool,");
+    let _ = writeln!(out, "    is_entry_doc: bool,");
     let _ = writeln!(
         out,
         "    route_group: Option<&'static [aot::routes::StaticRouteNode]>,"
@@ -1256,6 +1278,7 @@ fn emit_dynamic_route_and_reachability_helpers(
             continue;
         };
         let uses_shadow = protocol.component_uses_shadow_dom(frag_id);
+        let is_entry_doc = protocol.is_entry_document_fragment(frag_id);
         let route_group_expr = match analyzed.fragment_route_group.get(frag_id) {
             Some(&g) => format!("Some(ROUTE_GROUP_{g})"),
             None => "None".to_owned(),
@@ -1287,6 +1310,16 @@ fn emit_dynamic_route_and_reachability_helpers(
                             "FragEdge::Lazy({}, {lbit}u32)",
                             rust_str_lit(&ic.fragment_id)
                         ));
+                    } else if analyzed.entry_if_set.contains(&ic.fragment_id) {
+                        let ebit = analyzed
+                            .lazy_fragment_bits
+                            .get(&ic.fragment_id)
+                            .copied()
+                            .unwrap_or(0);
+                        edges.push(format!(
+                            "FragEdge::EntryIf({}, {ebit}u32)",
+                            rust_str_lit(&ic.fragment_id)
+                        ));
                     } else {
                         edges.push(format!("FragEdge::Sub({})", rust_str_lit(&ic.fragment_id)));
                     }
@@ -1305,7 +1338,7 @@ fn emit_dynamic_route_and_reachability_helpers(
         }
         let _ = writeln!(
             out,
-            "        {} => Some(FragWalkInfo {{ uses_shadow_dom: {uses_shadow}, route_group: {route_group_expr}, edges: &[{}] }}),",
+            "        {} => Some(FragWalkInfo {{ uses_shadow_dom: {uses_shadow}, is_entry_doc: {is_entry_doc}, route_group: {route_group_expr}, edges: &[{}] }}),",
             rust_str_lit(frag_id),
             edges.join(", "),
         );
@@ -1317,7 +1350,7 @@ fn emit_dynamic_route_and_reachability_helpers(
     // Iterative `collect_route_chain_for` matching `collect_route_chain_plan`
     // (`traverse_child_components = false`) and `collect_inventory_and_chain`
     // (`traverse_child_components = true`).
-    let _ = writeln!(out, "fn collect_route_chain_for(entry_id: &str, request_path: &str, traverse_child_components: bool) -> (Vec<aot::routes::RouteChainEntry>, Vec<bool>) {{");
+    let _ = writeln!(out, "fn collect_route_chain_for(entry_id: &str, request_path: &str, traverse_child_components: bool, active_bits: Option<&[u64]>) -> (Vec<aot::routes::RouteChainEntry>, Vec<bool>) {{");
     let _ = writeln!(
         out,
         "    let __segments = aot::routes::split_path(request_path);"
@@ -1328,14 +1361,19 @@ fn emit_dynamic_route_and_reachability_helpers(
     );
     let _ = writeln!(out, "    let mut __doc_targets: Vec<bool> = Vec::new();");
     let _ = writeln!(out, "    let mut __visited: std::collections::HashSet<(&str, String)> = std::collections::HashSet::new();");
+    let _ = writeln!(out, "    let __root_info = frag_walk_info(entry_id);");
     let _ = writeln!(
         out,
-        "    let __root_shadow = frag_walk_info(entry_id).is_some_and(|i| i.uses_shadow_dom);"
+        "    let __root_shadow = __root_info.as_ref().is_some_and(|i| i.uses_shadow_dom);"
     );
-    let _ = writeln!(out, "    let mut __stack: Vec<(&str, String, bool)> = vec![(entry_id, \"/\".to_owned(), !__root_shadow)];");
     let _ = writeln!(
         out,
-        "    while let Some((__id, __base, __targets_doc)) = __stack.pop() {{"
+        "    let __root_entry = __root_info.as_ref().is_some_and(|i| i.is_entry_doc);"
+    );
+    let _ = writeln!(out, "    let mut __stack: Vec<(&str, String, bool, bool)> = vec![(entry_id, \"/\".to_owned(), !__root_shadow, __root_entry)];");
+    let _ = writeln!(
+        out,
+        "    while let Some((__id, __base, __targets_doc, __in_entry)) = __stack.pop() {{"
     );
     let _ = writeln!(
         out,
@@ -1358,10 +1396,21 @@ fn emit_dynamic_route_and_reachability_helpers(
     );
     let _ = writeln!(
         out,
-        "                    __stack.push((__cid, __base.clone(), __targets_doc && !__cs));"
+        "                    __stack.push((__cid, __base.clone(), __targets_doc && !__cs, false));"
     );
     let _ = writeln!(out, "                }}");
-    let _ = writeln!(out, "                FragEdge::Sub(__sid) | FragEdge::Lazy(__sid, _) => {{ __stack.push((__sid, __base.clone(), __targets_doc)); }}");
+    let _ = writeln!(out, "                FragEdge::Sub(__sid) | FragEdge::Lazy(__sid, _) => {{ __stack.push((__sid, __base.clone(), __targets_doc, __in_entry)); }}");
+    let _ = writeln!(
+        out,
+        "                FragEdge::EntryIf(__eid, __ebit) => {{"
+    );
+    let _ = writeln!(out, "                    if !__in_entry || active_bits.is_none_or(|__b| (__b[(__ebit / 64) as usize] & (1u64 << (__ebit % 64))) != 0) {{");
+    let _ = writeln!(
+        out,
+        "                        __stack.push((__eid, __base.clone(), __targets_doc, __in_entry));"
+    );
+    let _ = writeln!(out, "                    }}");
+    let _ = writeln!(out, "                }}");
     let _ = writeln!(out, "                FragEdge::Route(__ridx) => {{");
     let _ = writeln!(out, "                    if let (Some(__routes), Some((__midx, __m))) = (__info.route_group, &__best_route) {{");
     let _ = writeln!(out, "                        if *__midx == __ridx {{");
@@ -1369,7 +1418,7 @@ fn emit_dynamic_route_and_reachability_helpers(
         out,
         "                            let __r = &__routes[*__midx];"
     );
-    let _ = writeln!(out, "                            if traverse_child_components && !__r.content_fragment_id.is_empty() {{ __stack.push((__r.content_fragment_id, __base.clone(), __targets_doc)); }}");
+    let _ = writeln!(out, "                            if traverse_child_components && !__r.content_fragment_id.is_empty() {{ __stack.push((__r.content_fragment_id, __base.clone(), __targets_doc, false)); }}");
     let _ = writeln!(
         out,
         "                            if !__r.component.is_empty() {{"
@@ -1387,7 +1436,7 @@ fn emit_dynamic_route_and_reachability_helpers(
     let _ = writeln!(out, "                                let mut __cbase = aot::routes::next_route_base(request_path, __m.consumed_segments);");
     let _ = writeln!(
         out,
-        "                                __stack.push((__r.component, __cbase.clone(), __td));"
+        "                                __stack.push((__r.component, __cbase.clone(), __td, false));"
     );
     let _ = writeln!(
         out,
@@ -1417,7 +1466,7 @@ fn emit_dynamic_route_and_reachability_helpers(
         "                                    __doc_targets.push(__cur_td);"
     );
     let _ = writeln!(out, "                                    __cbase = aot::routes::next_route_base(request_path, __cm.consumed_segments);");
-    let _ = writeln!(out, "                                    if traverse_child_components {{ __stack.push((__cr.component, __cbase.clone(), __cur_td)); }}");
+    let _ = writeln!(out, "                                    if traverse_child_components {{ __stack.push((__cr.component, __cbase.clone(), __cur_td, false)); }}");
     let _ = writeln!(
         out,
         "                                    __cur_children = __cr.children;"
@@ -1447,10 +1496,14 @@ fn emit_dynamic_route_and_reachability_helpers(
         "    let mut __seen_comp: Vec<bool> = vec![false; COMPONENTS.len()];"
     );
     let _ = writeln!(out, "    let mut __out: Vec<u32> = Vec::new();");
-    let _ = writeln!(out, "    let mut __stack: Vec<(&str, Option<u32>, String)> = vec![(entry_id, None, \"/\".to_owned())];");
     let _ = writeln!(
         out,
-        "    while let Some((__id, __comp_idx, __base)) = __stack.pop() {{"
+        "    let __root_entry = frag_walk_info(entry_id).is_some_and(|i| i.is_entry_doc);"
+    );
+    let _ = writeln!(out, "    let mut __stack: Vec<(&str, Option<u32>, String, bool)> = vec![(entry_id, None, \"/\".to_owned(), __root_entry)];");
+    let _ = writeln!(
+        out,
+        "    while let Some((__id, __comp_idx, __base, __in_entry)) = __stack.pop() {{"
     );
     let _ = writeln!(out, "        if __id.is_empty() {{ continue; }}");
     let _ = writeln!(out, "        let __cf = client_frag_info(__id);");
@@ -1480,7 +1533,7 @@ fn emit_dynamic_route_and_reachability_helpers(
     );
     let _ = writeln!(
         out,
-        "                __stack.push((__dep_id, __dep_idx, __base.clone()));"
+        "                __stack.push((__dep_id, __dep_idx, __base.clone(), false));"
     );
     let _ = writeln!(out, "            }}");
     let _ = writeln!(out, "        }}");
@@ -1494,13 +1547,24 @@ fn emit_dynamic_route_and_reachability_helpers(
     );
     let _ = writeln!(out, "        for &__edge in __info.edges.iter().rev() {{");
     let _ = writeln!(out, "            match __edge {{");
-    let _ = writeln!(out, "                FragEdge::Comp(__cid, __ci) => {{ __stack.push((__cid, Some(__ci), __base.clone())); }}");
-    let _ = writeln!(out, "                FragEdge::Sub(__sid) => {{ __stack.push((__sid, None, __base.clone())); }}");
+    let _ = writeln!(out, "                FragEdge::Comp(__cid, __ci) => {{ __stack.push((__cid, Some(__ci), __base.clone(), false)); }}");
+    let _ = writeln!(out, "                FragEdge::Sub(__sid) => {{ __stack.push((__sid, None, __base.clone(), __in_entry)); }}");
     let _ = writeln!(out, "                FragEdge::Lazy(__lid, __lbit) => {{");
     let _ = writeln!(out, "                    if (active_lazy_bits[(__lbit / 64) as usize] & (1u64 << (__lbit % 64))) != 0 {{");
     let _ = writeln!(
         out,
-        "                        __stack.push((__lid, None, __base.clone()));"
+        "                        __stack.push((__lid, None, __base.clone(), __in_entry));"
+    );
+    let _ = writeln!(out, "                    }}");
+    let _ = writeln!(out, "                }}");
+    let _ = writeln!(
+        out,
+        "                FragEdge::EntryIf(__eid, __ebit) => {{"
+    );
+    let _ = writeln!(out, "                    if !__in_entry || (active_lazy_bits[(__ebit / 64) as usize] & (1u64 << (__ebit % 64))) != 0 {{");
+    let _ = writeln!(
+        out,
+        "                        __stack.push((__eid, None, __base.clone(), __in_entry));"
     );
     let _ = writeln!(out, "                    }}");
     let _ = writeln!(out, "                }}");
@@ -1511,7 +1575,7 @@ fn emit_dynamic_route_and_reachability_helpers(
         out,
         "                            let __r = &__routes[*__midx];"
     );
-    let _ = writeln!(out, "                            if !__r.content_fragment_id.is_empty() {{ __stack.push((__r.content_fragment_id, None, __base.clone())); }}");
+    let _ = writeln!(out, "                            if !__r.content_fragment_id.is_empty() {{ __stack.push((__r.content_fragment_id, None, __base.clone(), false)); }}");
     let _ = writeln!(out, "                            let __rbase = aot::routes::next_route_base(request_path, __m.consumed_segments);");
     let _ = writeln!(
         out,
@@ -1520,7 +1584,7 @@ fn emit_dynamic_route_and_reachability_helpers(
     let _ = writeln!(out, "                                let __inv = __r.component_idx.filter(|&i| COMPONENTS.get(i as usize).is_some_and(|c| c.has_template_payload));");
     let _ = writeln!(
         out,
-        "                                __stack.push((__r.component, __inv, __rbase.clone()));"
+        "                                __stack.push((__r.component, __inv, __rbase.clone(), false));"
     );
     let _ = writeln!(out, "                                let mut __brem: Vec<&aot::routes::StaticRouteNode> = vec![__r];");
     let _ = writeln!(
@@ -1532,14 +1596,14 @@ fn emit_dynamic_route_and_reachability_helpers(
         "                                    if let Some(__pidx) = __br.pending_component_idx {{"
     );
     let _ = writeln!(out, "                                        let __inv = COMPONENTS.get(__pidx as usize).is_some_and(|c| c.has_template_payload).then_some(__pidx);");
-    let _ = writeln!(out, "                                        __stack.push((__br.pending_component, __inv, __rbase.clone()));");
+    let _ = writeln!(out, "                                        __stack.push((__br.pending_component, __inv, __rbase.clone(), false));");
     let _ = writeln!(out, "                                    }}");
     let _ = writeln!(
         out,
         "                                    if let Some(__eidx) = __br.error_component_idx {{"
     );
     let _ = writeln!(out, "                                        let __inv = COMPONENTS.get(__eidx as usize).is_some_and(|c| c.has_template_payload).then_some(__eidx);");
-    let _ = writeln!(out, "                                        __stack.push((__br.error_component, __inv, __rbase.clone()));");
+    let _ = writeln!(out, "                                        __stack.push((__br.error_component, __inv, __rbase.clone(), false));");
     let _ = writeln!(out, "                                    }}");
     let _ = writeln!(
         out,
@@ -1565,20 +1629,20 @@ fn emit_dynamic_route_and_reachability_helpers(
     );
     let _ = writeln!(out, "                                    __cbase = aot::routes::next_route_base(request_path, __cm.consumed_segments);");
     let _ = writeln!(out, "                                    let __inv = __cr.component_idx.filter(|&i| COMPONENTS.get(i as usize).is_some_and(|c| c.has_template_payload));");
-    let _ = writeln!(out, "                                    __stack.push((__cr.component, __inv, __cbase.clone()));");
+    let _ = writeln!(out, "                                    __stack.push((__cr.component, __inv, __cbase.clone(), false));");
     let _ = writeln!(
         out,
         "                                    if let Some(__pidx) = __cr.pending_component_idx {{"
     );
     let _ = writeln!(out, "                                        let __pinv = COMPONENTS.get(__pidx as usize).is_some_and(|c| c.has_template_payload).then_some(__pidx);");
-    let _ = writeln!(out, "                                        __stack.push((__cr.pending_component, __pinv, __cbase.clone()));");
+    let _ = writeln!(out, "                                        __stack.push((__cr.pending_component, __pinv, __cbase.clone(), false));");
     let _ = writeln!(out, "                                    }}");
     let _ = writeln!(
         out,
         "                                    if let Some(__eidx) = __cr.error_component_idx {{"
     );
     let _ = writeln!(out, "                                        let __einv = COMPONENTS.get(__eidx as usize).is_some_and(|c| c.has_template_payload).then_some(__eidx);");
-    let _ = writeln!(out, "                                        __stack.push((__cr.error_component, __einv, __cbase.clone()));");
+    let _ = writeln!(out, "                                        __stack.push((__cr.error_component, __einv, __cbase.clone(), false));");
     let _ = writeln!(out, "                                    }}");
     let _ = writeln!(
         out,
@@ -1614,7 +1678,7 @@ fn emit_dynamic_body_end_fn(
     let _ = writeln!(out, "    let __reachable = collect_reachable_for(entry_id, ctx.request_path, &ctx.active_lazy_bits);");
     let _ = writeln!(
         out,
-        "    let (__chain, _) = collect_route_chain_for(entry_id, ctx.request_path, false);"
+        "    let (__chain, _) = collect_route_chain_for(entry_id, ctx.request_path, false, Some(&ctx.active_lazy_bits));"
     );
 
     if is_module {
@@ -1674,13 +1738,47 @@ fn emit_dynamic_body_end_fn(
         out,
         "    let __known_style_inv = aot::routes::resolve_client_inventory(BUILD_ID, ctx.client_style_inventory)?;"
     );
-    let _ = writeln!(out, "    let __styles_out = {{");
-    let _ = writeln!(
-        out,
-        "        let mut __cs_sink = aot::StringSink(&mut __comp_styles_buf);"
-    );
-    let _ = writeln!(out, "        aot::routes::write_dynamic_component_styles_filtered(&mut __cs_sink, &PROTOCOL_META, &__style_roots, &ctx.inline_style_bits, &__known_style_inv)?");
-    let _ = writeln!(out, "    }};");
+    if analyzed.has_entry_if {
+        let _ = writeln!(
+            out,
+            "    let mut __entry_if_roots: Vec<aot::routes::StaticStyleRoot> = Vec::new();"
+        );
+        let _ = writeln!(
+            out,
+            "    if PROTOCOL_META.has_style_closures && frag_walk_info(entry_id).is_some_and(|i| i.is_entry_doc) {{"
+        );
+        for (if_id, bit) in &analyzed.entry_if_fragments {
+            if analyzed.style_closures.contains_key(if_id) {
+                let word = (bit / 64) as usize;
+                let mask = 1u64 << (bit % 64);
+                let _ = writeln!(
+                    out,
+                    "        if (ctx.active_lazy_bits[{word}] & {mask:#x}u64) != 0 {{ if let Some(__r) = named_style_closure({}) {{ __entry_if_roots.push(__r); }} }}",
+                    rust_str_lit(if_id)
+                );
+            }
+        }
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(
+            out,
+            "    let __entry_if_merge = (!__entry_if_roots.is_empty()).then_some((entry_id, __entry_if_roots.as_slice()));"
+        );
+        let _ = writeln!(out, "    let __styles_out = {{");
+        let _ = writeln!(
+            out,
+            "        let mut __cs_sink = aot::StringSink(&mut __comp_styles_buf);"
+        );
+        let _ = writeln!(out, "        aot::routes::write_dynamic_component_styles_filtered_merged(&mut __cs_sink, &PROTOCOL_META, &__style_roots, __entry_if_merge, (&ctx.inline_style_bits, &__known_style_inv))?");
+        let _ = writeln!(out, "    }};");
+    } else {
+        let _ = writeln!(out, "    let __styles_out = {{");
+        let _ = writeln!(
+            out,
+            "        let mut __cs_sink = aot::StringSink(&mut __comp_styles_buf);"
+        );
+        let _ = writeln!(out, "        aot::routes::write_dynamic_component_styles_filtered(&mut __cs_sink, &PROTOCOL_META, &__style_roots, &ctx.inline_style_bits, &__known_style_inv)?");
+        let _ = writeln!(out, "    }};");
+    }
     let _ = writeln!(out, "    let __style_inv = __styles_out.style_inventory;");
     if is_module && analyzed.has_style_only_inlined {
         let _ = writeln!(
@@ -1926,7 +2024,7 @@ fn emit_routeless_partial_helpers(
     protocol: &WebUIProtocol,
     analyzed: &AnalyzedProtocol,
 ) {
-    let _ = writeln!(out, "#[allow(dead_code)]\nfn collect_route_chain_for(_entry_id: &str, _request_path: &str, _traverse_child_components: bool) -> (Vec<aot::routes::RouteChainEntry>, Vec<bool>) {{");
+    let _ = writeln!(out, "#[allow(dead_code)]\nfn collect_route_chain_for(_entry_id: &str, _request_path: &str, _traverse_child_components: bool, _active_bits: Option<&[u64]>) -> (Vec<aot::routes::RouteChainEntry>, Vec<bool>) {{");
     let _ = writeln!(out, "    (Vec::new(), Vec::new())");
     let _ = writeln!(out, "}}\n");
 

@@ -21,6 +21,20 @@ prefetch trigger. Unsupported attributes, including `id`, are build errors.
 
 The welcome message renders when `isLoggedIn` is truthy in the current state.
 
+## Entry-document pruning
+
+Entry documents such as `index.html` render only on the server and are never
+compiled into reactive client templates. When an `<if>` directly in an entry
+document evaluates to `false` for a request (including nested `<if>` blocks and
+`<if>` inside an entry `<for>` where no iteration matches), WebUI automatically
+omits that branch's exclusive component templates, stylesheets, and projected
+hydration state from the response without requiring `lazy` or extra syntax.
+When the condition is `true`, the branch renders and hydrates eagerly with zero
+extra network requests.
+
+`<if>` directives inside component templates remain reactive in the browser and
+still deliver their client templates and styles unless marked `lazy`.
+
 ## Lazy bodies
 
 Add `lazy` to retain an ordinary template body in the protocol without

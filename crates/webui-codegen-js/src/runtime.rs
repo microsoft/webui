@@ -1327,7 +1327,7 @@ function _writeSelectedState(s, mode, keys, reads, keyJson = null, keyPrefixes =
   const cl = _CLOSURES[id];
   return !cl || cl.t.length > 0;
 }
-function _collectStyleDelta(roots, styleInvBits, inlineSourceBits, chunksIndexed) {
+function _collectStyleDelta(roots, styleInvBits, inlineSourceBits, chunksIndexed, entryMerge = null) {
   const strat = _CSS_STRAT === 0 ? "link" : (_CSS_STRAT === 1 ? "style" : "module");
   if (!_HAS_CLOSURES) {
     return { json: '{"closures":{},"resources":{},"strategy":"' + strat + '","version":1}', resNames: [] };
@@ -1351,6 +1351,16 @@ function _collectStyleDelta(roots, styleInvBits, inlineSourceBits, chunksIndexed
         for (let k = 0; k < ch.m.length; k++) covered.add(ch.m[k]);
       }
     }
+    if (entryMerge !== null) {
+      for (let i = 0; i < entryMerge.ifs.length; i++) {
+        const cl = _CLOSURES[entryMerge.ifs[i]];
+        if (!cl) continue;
+        for (let j = 0; j < cl.c.length; j++) {
+          const ch = _CHUNKS[cl.c[j]];
+          for (let k = 0; k < ch.m.length; k++) covered.add(ch.m[k]);
+        }
+      }
+    }
     if (styleInvBits && chunksIndexed) {
       for (let i = 0; i < _CHUNKS.length; i++) {
         const ch = _CHUNKS[i];
@@ -1363,13 +1373,8 @@ function _collectStyleDelta(roots, styleInvBits, inlineSourceBits, chunksIndexed
   }
   const resMap = Object.create(null);
   const clMap = Object.create(null);
-  for (let i = 0; i < list.length; i++) {
-    const root = list[i], cl = _CLOSURES[root];
-    if (!cl) continue;
-    if (cl.c.length === 0 && cl.t.length > 0 && cl.t.every((t) => covered.has(t))) continue;
+  const appendClosure = (cl, emitted, ord) => {
     const units = _closureUnits(cl);
-    const emitted = new Set();
-    const ord = [];
     for (let j = 0; j < units.length; j++) {
       const u = units[j];
       if (emitted.has(u.name)) continue;
@@ -1396,6 +1401,21 @@ function _collectStyleDelta(roots, styleInvBits, inlineSourceBits, chunksIndexed
         resMap[u.name] = { val, members };
       }
       ord.push(u.name);
+    }
+  };
+  for (let i = 0; i < list.length; i++) {
+    const root = list[i], cl = _CLOSURES[root];
+    if (!cl) continue;
+    const isMergedEntry = entryMerge !== null && entryMerge.entry === root;
+    if (!isMergedEntry && cl.c.length === 0 && cl.t.length > 0 && cl.t.every((t) => covered.has(t))) continue;
+    const emitted = new Set();
+    const ord = [];
+    appendClosure(cl, emitted, ord);
+    if (isMergedEntry) {
+      for (let k = 0; k < entryMerge.ifs.length; k++) {
+        const icl = _CLOSURES[entryMerge.ifs[k]];
+        if (icl) appendClosure(icl, emitted, ord);
+      }
     }
     clMap[root] = ord;
   }
@@ -1537,8 +1557,8 @@ function _buildBootstrapTemplatesJson(tags, knownInv) {
 fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     let has_routes = analyzed.flags.has_routes;
     out.push_str(
-        r#"function _collectReachable(entryId, reqPath, activeLazy, rootInv) {
-  const stack = [{ id: entryId, inv: rootInv, base: "/" }];
+        r#"function _collectReachable(entryId, reqPath, activeLazy, rootInv, activeEntryIfs = null) {
+  const stack = [{ id: entryId, inv: rootInv, base: "/", inE: !rootInv && activeEntryIfs !== null }];
   const visited = new Set();
   const seen = new Set();
   const out = [];
@@ -1555,7 +1575,7 @@ fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     visited.add(vk);
     const cf = _CFRAG[q.id];
     if (cf) {
-      for (let i = cf.d.length - 1; i >= 0; i--) stack.push({ id: cf.d[i], inv: true, base: q.base });
+      for (let i = cf.d.length - 1; i >= 0; i--) stack.push({ id: cf.d[i], inv: true, base: q.base, inE: false });
     }
     const g = _FGRAPH[q.id];
     if (!g) continue;
@@ -1573,14 +1593,14 @@ fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
         r#"    const edges = g.e;
     for (let i = edges.length - 1; i >= 0; i--) {
       const e = edges[i];
-      if (e.k === 0) stack.push({ id: e.id, inv: true, base: q.base });
-      else if (e.k === 1) stack.push({ id: e.id, inv: false, base: q.base });
+      if (e.k === 0) stack.push({ id: e.id, inv: true, base: q.base, inE: false });
+      else if (e.k === 1) stack.push({ id: e.id, inv: false, base: q.base, inE: q.inE });
       else if (e.k === 2) {
-        if (!e.lz || (activeLazy !== null && activeLazy.has(e.id))) {
-          stack.push({ id: e.id, inv: false, base: q.base });
+        if (e.lz ? (activeLazy !== null && activeLazy.has(e.id)) : (!q.inE || activeEntryIfs.set.has(e.id))) {
+          stack.push({ id: e.id, inv: false, base: q.base, inE: q.inE });
         }
       } else if (e.k === 3) {
-        stack.push({ id: e.id, inv: false, base: q.base });
+        stack.push({ id: e.id, inv: false, base: q.base, inE: q.inE });
       }
 "#,
     );
@@ -1590,17 +1610,17 @@ fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
             r#"      else if (e.k === 4) {
         const r = g.r[e.ri];
         const sel = best !== null && best.r.f === r.f;
-        if (sel && r.cf) stack.push({ id: r.cf, inv: false, base: q.base });
+        if (sel && r.cf) stack.push({ id: r.cf, inv: false, base: q.base, inE: false });
         if (sel && r.f) {
           const cb = reqPath !== null ? _computeBase(reqPath, best.m.consumed) : q.base;
           const comp = _COMP[r.f];
-          stack.push({ id: r.f, inv: !!(comp && (comp.tj || comp.lt)), base: cb });
+          stack.push({ id: r.f, inv: !!(comp && (comp.tj || comp.lt)), base: cb, inE: false });
           // Collect pending/error boundary components for the route subtree
           const rs = [r];
           while (rs.length > 0) {
             const nr = rs.pop();
-            if (nr.pe) { const c = _COMP[nr.pe]; stack.push({ id: nr.pe, inv: !!(c && (c.tj || c.lt)), base: cb }); }
-            if (nr.er) { const c = _COMP[nr.er]; stack.push({ id: nr.er, inv: !!(c && (c.tj || c.lt)), base: cb }); }
+            if (nr.pe) { const c = _COMP[nr.pe]; stack.push({ id: nr.pe, inv: !!(c && (c.tj || c.lt)), base: cb, inE: false }); }
+            if (nr.er) { const c = _COMP[nr.er]; stack.push({ id: nr.er, inv: !!(c && (c.tj || c.lt)), base: cb, inE: false }); }
             for (let j = 0; j < nr.ch.length; j++) rs.push(nr.ch[j]);
           }
           if (r.ch.length > 0 && reqPath !== null) {
@@ -1610,9 +1630,9 @@ fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
               if (cm === null || !cm.r.f) break;
               const nb = _computeBase(reqPath, cm.m.consumed);
               const c = _COMP[cm.r.f];
-              stack.push({ id: cm.r.f, inv: !!(c && (c.tj || c.lt)), base: nb });
-              if (cm.r.pe) { const pc = _COMP[cm.r.pe]; stack.push({ id: cm.r.pe, inv: !!(pc && (pc.tj || pc.lt)), base: nb }); }
-              if (cm.r.er) { const ec = _COMP[cm.r.er]; stack.push({ id: cm.r.er, inv: !!(ec && (ec.tj || ec.lt)), base: nb }); }
+              stack.push({ id: cm.r.f, inv: !!(c && (c.tj || c.lt)), base: nb, inE: false });
+              if (cm.r.pe) { const pc = _COMP[cm.r.pe]; stack.push({ id: cm.r.pe, inv: !!(pc && (pc.tj || pc.lt)), base: nb, inE: false }); }
+              if (cm.r.er) { const ec = _COMP[cm.r.er]; stack.push({ id: cm.r.er, inv: !!(ec && (ec.tj || ec.lt)), base: nb, inE: false }); }
               cur = cm.r.ch; cbase = nb;
             }
           }
@@ -1632,10 +1652,10 @@ fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
 
     if has_routes {
         out.push_str(
-            r#"function _collectChainPlan(entryId, reqPath) {
+            r#"function _collectChainPlan(entryId, reqPath, activeEntryIfs = null) {
   const entries = [], docTargets = [];
   const visited = new Set();
-  const stack = [{ id: entryId, base: "/", doc: !(_COMP[entryId] && _COMP[entryId].sh) }];
+  const stack = [{ id: entryId, base: "/", doc: !(_COMP[entryId] && _COMP[entryId].sh), inE: activeEntryIfs !== null }];
   while (stack.length > 0) {
     const q = stack.pop();
     if (!q.id) continue;
@@ -1647,16 +1667,18 @@ fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     const best = g.r.length > 0 ? _bestRoute(g.r, reqPath, q.base) : null;
     for (let i = 0; i < g.e.length; i++) {
       const e = g.e[i];
-      if (e.k === 0) stack.push({ id: e.id, base: q.base, doc: q.doc && !(_COMP[e.id] && _COMP[e.id].sh) });
-      else if (e.k === 1 || e.k === 2) stack.push({ id: e.id, base: q.base, doc: q.doc });
-      else if (e.k === 4) {
+      if (e.k === 0) stack.push({ id: e.id, base: q.base, doc: q.doc && !(_COMP[e.id] && _COMP[e.id].sh), inE: false });
+      else if (e.k === 1) stack.push({ id: e.id, base: q.base, doc: q.doc, inE: q.inE });
+      else if (e.k === 2) {
+        if (!q.inE || activeEntryIfs.set.has(e.id)) stack.push({ id: e.id, base: q.base, doc: q.doc, inE: q.inE });
+      } else if (e.k === 4) {
         const r = g.r[e.ri];
         if (best !== null && best.r.f === r.f && r.f) {
           const td = q.doc && !(_COMP[r.f] && _COMP[r.f].sh);
           entries.push({ comp: r.f, p: r.p, params: best.m.params, ex: r.ex, aq: r.aq, ka: r.ka, ct: r.ct, inv: r.inv, pe: r.pe, er: r.er });
           docTargets.push(td);
           const cb = _computeBase(reqPath, best.m.consumed);
-          stack.push({ id: r.f, base: cb, doc: td });
+          stack.push({ id: r.f, base: cb, doc: td, inE: false });
           let cur = r.ch, cbase = cb, cdoc = td;
           while (cur.length > 0) {
             const cm = _bestRoute(cur, reqPath, cbase);
@@ -1673,9 +1695,9 @@ fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
   }
   return { entries, docTargets };
 }
-function _collectInvAndChain(entryId, reqPath, activeLazy) {
+function _collectInvAndChain(entryId, reqPath, activeLazy, activeEntryIfs = null) {
   const visited = new Set(), seen = new Set(), comps = [], chain = [];
-  const stack = [{ id: entryId, inv: false, base: "/" }];
+  const stack = [{ id: entryId, inv: false, base: "/", inE: activeEntryIfs !== null }];
   while (stack.length > 0) {
     const q = stack.pop();
     if (!q.id) continue;
@@ -1684,30 +1706,32 @@ function _collectInvAndChain(entryId, reqPath, activeLazy) {
     if (visited.has(vk)) continue;
     visited.add(vk);
     const cf = _CFRAG[q.id];
-    if (cf) for (let i = 0; i < cf.d.length; i++) stack.push({ id: cf.d[i], inv: true, base: q.base });
+    if (cf) for (let i = 0; i < cf.d.length; i++) stack.push({ id: cf.d[i], inv: true, base: q.base, inE: false });
     const g = _FGRAPH[q.id];
     if (!g) continue;
     const best = g.r.length > 0 ? _bestRoute(g.r, reqPath, q.base) : null;
     for (let i = 0; i < g.e.length; i++) {
       const e = g.e[i];
-      if (e.k === 0) stack.push({ id: e.id, inv: true, base: q.base });
-      else if (e.k === 1 || e.k === 3) stack.push({ id: e.id, inv: false, base: q.base });
+      if (e.k === 0) stack.push({ id: e.id, inv: true, base: q.base, inE: false });
+      else if (e.k === 1 || e.k === 3) stack.push({ id: e.id, inv: false, base: q.base, inE: q.inE });
       else if (e.k === 2) {
-        if (!e.lz || (activeLazy !== null && activeLazy.has(e.id))) stack.push({ id: e.id, inv: false, base: q.base });
+        if (e.lz ? (activeLazy !== null && activeLazy.has(e.id)) : (!q.inE || activeEntryIfs.set.has(e.id))) {
+          stack.push({ id: e.id, inv: false, base: q.base, inE: q.inE });
+        }
       } else if (e.k === 4) {
         const r = g.r[e.ri];
         const sel = best !== null && best.r.f === r.f;
-        if (sel && r.cf) stack.push({ id: r.cf, inv: false, base: q.base });
+        if (sel && r.cf) stack.push({ id: r.cf, inv: false, base: q.base, inE: false });
         if (sel && r.f) {
           chain.push({ comp: r.f, p: r.p, params: best.m.params, ex: r.ex, aq: r.aq, ka: r.ka, ct: r.ct, inv: r.inv, pe: r.pe, er: r.er });
           const cb = _computeBase(reqPath, best.m.consumed);
           const comp = _COMP[r.f];
-          stack.push({ id: r.f, inv: !!(comp && (comp.tj || comp.lt)), base: cb });
+          stack.push({ id: r.f, inv: !!(comp && (comp.tj || comp.lt)), base: cb, inE: false });
           const rs = [r];
           while (rs.length > 0) {
             const nr = rs.pop();
-            if (nr.pe) { const c = _COMP[nr.pe]; stack.push({ id: nr.pe, inv: !!(c && (c.tj || c.lt)), base: cb }); }
-            if (nr.er) { const c = _COMP[nr.er]; stack.push({ id: nr.er, inv: !!(c && (c.tj || c.lt)), base: cb }); }
+            if (nr.pe) { const c = _COMP[nr.pe]; stack.push({ id: nr.pe, inv: !!(c && (c.tj || c.lt)), base: cb, inE: false }); }
+            if (nr.er) { const c = _COMP[nr.er]; stack.push({ id: nr.er, inv: !!(c && (c.tj || c.lt)), base: cb, inE: false }); }
             for (let j = 0; j < nr.ch.length; j++) rs.push(nr.ch[j]);
           }
           let cur = r.ch, cbase = cb;
@@ -1717,7 +1741,7 @@ function _collectInvAndChain(entryId, reqPath, activeLazy) {
             const nb = _computeBase(reqPath, cm.m.consumed);
             chain.push({ comp: cm.r.f, p: cm.r.p, params: cm.m.params, ex: cm.r.ex, aq: cm.r.aq, ka: cm.r.ka, ct: cm.r.ct, inv: cm.r.inv, pe: cm.r.pe, er: cm.r.er });
             const c = _COMP[cm.r.f];
-            stack.push({ id: cm.r.f, inv: !!(c && (c.tj || c.lt)), base: nb });
+            stack.push({ id: cm.r.f, inv: !!(c && (c.tj || c.lt)), base: nb, inE: false });
             cur = cm.r.ch; cbase = nb;
           }
         }
@@ -1731,8 +1755,8 @@ function _collectInvAndChain(entryId, reqPath, activeLazy) {
     } else {
         out.push_str(
             r#"function _collectChainPlan() { return { entries: [], docTargets: [] }; }
-function _collectInvAndChain(entryId, _reqPath, activeLazy) {
-  return { comps: _collectReachable(entryId, null, activeLazy, false), chain: [] };
+function _collectInvAndChain(entryId, _reqPath, activeLazy, activeEntryIfs = null) {
+  return { comps: _collectReachable(entryId, null, activeLazy, false, activeEntryIfs), chain: [] };
 }
 "#,
         );

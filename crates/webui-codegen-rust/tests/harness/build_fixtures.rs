@@ -1322,5 +1322,55 @@ DepsHost.define('deps-host');"#,
                 ),
             ],
         },
+        // 28. Entry-document <if> pruning cohort with bundled Light CSS + reactive component <if>
+        FixtureSpec {
+            name: "entry_if_cohort",
+            css: CssStrategy::Link,
+            dom: DomStrategy::Light,
+            css_bundle: true,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>Entry If Cohort</title></head>
+<body>
+  <cohort-header title="{{headerTitle}}"></cohort-header>
+  <if condition="showFeed">
+    <cohort-feed heading="{{feedHeading}}"></cohort-feed>
+  </if>
+</body>
+</html>"#,
+                ),
+                (
+                    "cohort-header/cohort-header.html",
+                    r#"<template><header class="ch"><h1>{{title}}</h1><cohort-chip label="Nav"></cohort-chip><if condition="showNotice"><cohort-notice></cohort-notice></if></header></template>"#,
+                ),
+                ("cohort-header/cohort-header.css", r#".ch { padding: 12px; }"#),
+                (
+                    "cohort-notice/cohort-notice.html",
+                    r#"<template><div class="cn">Notice</div></template>"#,
+                ),
+                ("cohort-notice/cohort-notice.css", r#".cn { color: #b45309; }"#),
+                (
+                    "cohort-chip/cohort-chip.html",
+                    r#"<template><span class="cc">{{label}}</span></template>"#,
+                ),
+                ("cohort-chip/cohort-chip.css", r#".cc { font-size: 12px; }"#),
+                (
+                    "cohort-feed/cohort-feed.html",
+                    r#"<template><section class="cf"><h2>{{heading}}</h2><cohort-chip label="Feed"></cohort-chip><cohort-card></cohort-card></section></template>"#,
+                ),
+                ("cohort-feed/cohort-feed.css", r#".cf { display: grid; gap: 16px; }"#),
+                (
+                    "cohort-card/cohort-card.html",
+                    r#"<template><article class="cd">Card</article></template>"#,
+                ),
+                ("cohort-card/cohort-card.css", r#".cd { border: 1px solid #ddd; }"#),
+            ],
+        },
     ]
 }

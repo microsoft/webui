@@ -1062,6 +1062,7 @@ impl SessionCore {
             route_chain: std::mem::take(&mut render.route_chain),
             route_document_style_targets: std::mem::take(&mut render.route_document_style_targets),
             reachable_components: std::mem::take(&mut render.reachable_components),
+            active_ifs: None,
             streaming: Some(&mut streaming),
             json_scratch: std::mem::take(&mut render.json_scratch),
             scope_pool: std::mem::take(&mut render.scope_pool),

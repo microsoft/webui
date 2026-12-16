@@ -734,6 +734,15 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                     "{inner}emit_style_closure_by_name(out, ctx, {frag_lit}, false, true)?;"
                 );
             }
+        } else if self.analyzed.entry_if_set.contains(&if_cond.fragment_id) {
+            if let Some(&bit) = self.analyzed.lazy_fragment_bits.get(&if_cond.fragment_id) {
+                let word = (bit / 64) as usize;
+                let mask = 1u64 << (bit % 64);
+                let _ = writeln!(
+                    self.out,
+                    "{inner}ctx.active_lazy_bits[{word}] |= {mask:#x}u64;"
+                );
+            }
         }
 
         let trailing = (self.plugin == CodegenPlugin::WebUI).then_some("<!--/wc-->");

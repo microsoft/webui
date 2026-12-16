@@ -553,7 +553,7 @@ impl<'a> PredicateOperand<'a> {
 // ── Constructors ────────────────────────────────────────────────────────
 
 enum StyleClosureOp<'a> {
-    Fragment(&'a str),
+    Fragment { id: &'a str, in_entry_scope: bool },
     Component(&'a str),
 }
 
@@ -654,12 +654,74 @@ impl WebUiProtocol {
             .map(|closure| closure.component_tags.as_slice())
     }
 
+    /// Return whether `fragment_id` names an SSR-only entry document rather
+    /// than a compiled component or client-owned lazy fragment.
+    ///
+    /// Entry documents are never compiled into client `TemplateElement`s, so
+    /// their `<if>` directives cannot re-evaluate in the browser.
+    #[must_use]
+    pub fn is_entry_document_fragment(&self, fragment_id: &str) -> bool {
+        !self.components.contains_key(fragment_id)
+            && !self.client_fragments.contains_key(fragment_id)
+            && (!fragment_id.contains('-')
+                || fragment_id.contains('.')
+                || fragment_id.contains('/'))
+    }
+
+    /// Collect all non-lazy `<if>` fragment IDs reachable directly from
+    /// `entry_fragments` without crossing into any component or route body.
+    ///
+    /// Traversal is iterative and deterministic (document order, deduplicated).
+    #[must_use]
+    pub fn entry_if_fragments(&self, entry_fragments: &[&str]) -> Vec<String> {
+        let mut entry_ifs = Vec::new();
+        let mut seen_ifs = HashSet::new();
+        let mut visited = HashSet::new();
+        let mut ordered_work: Vec<(&str, bool)> = entry_fragments
+            .iter()
+            .rev()
+            .filter(|entry| self.is_entry_document_fragment(entry))
+            .map(|entry| (*entry, false))
+            .collect();
+
+        while let Some((fragment_id, is_if_target)) = ordered_work.pop() {
+            if is_if_target && seen_ifs.insert(fragment_id) {
+                entry_ifs.push(fragment_id.to_string());
+            }
+            if !visited.insert(fragment_id) {
+                continue;
+            }
+            let Some(fragment_list) = self.fragments.get(fragment_id) else {
+                continue;
+            };
+            for fragment in fragment_list.fragments.iter().rev() {
+                match fragment.fragment.as_ref() {
+                    Some(web_ui_fragment::Fragment::ForLoop(for_loop)) => {
+                        ordered_work.push((for_loop.fragment_id.as_str(), false));
+                    }
+                    Some(web_ui_fragment::Fragment::IfCond(if_cond)) => {
+                        ordered_work.push((if_cond.fragment_id.as_str(), !if_cond.lazy));
+                    }
+                    Some(web_ui_fragment::Fragment::Attribute(attribute))
+                        if !attribute.template.is_empty() =>
+                    {
+                        ordered_work.push((attribute.template.as_str(), false));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        entry_ifs
+    }
+
     /// Precompute ordered style-resource closures for entry fragments and every
-    /// compiled component and lazy-region root.
+    /// compiled component, lazy-region, and entry-conditional root.
     ///
     /// Traversal is iterative, follows source order, stops at Shadow
-    /// children, lazy bodies, and route activation edges, and deduplicates
-    /// resources at first discovery. Activated roots install their own closures.
+    /// children, lazy bodies, entry-document `<if>` bodies, and route
+    /// activation edges, and deduplicates resources at first discovery.
+    /// Activated roots install their own closures.
     pub fn populate_style_closures(&mut self, entry_fragments: &[&str]) {
         let empty = HashMap::new();
         self.populate_style_closures_with_inlined(entry_fragments, &empty);
@@ -676,10 +738,19 @@ impl WebUiProtocol {
         // Chunks are planned from the closures this call rebuilds, so any
         // previously planned bundle is stale the moment closures change.
         self.style_chunks.clear();
+        let entry_ifs = self.entry_if_fragments(entry_fragments);
+        let entry_if_set: HashSet<&str> = entry_ifs.iter().map(String::as_str).collect();
+        let entry_doc_set: HashSet<&str> = entry_fragments
+            .iter()
+            .copied()
+            .filter(|entry| self.is_entry_document_fragment(entry))
+            .collect();
+
         let mut roots: Vec<String> = entry_fragments
             .iter()
             .map(|root| (*root).to_string())
             .collect();
+        roots.extend(entry_ifs.iter().cloned());
         roots.extend(
             self.components
                 .keys()
@@ -720,7 +791,9 @@ impl WebUiProtocol {
         self.style_closures = roots
             .into_iter()
             .map(|root| {
-                let closure = self.build_style_closure(&root, inlined_style_deps);
+                let stop_at_entry_if =
+                    entry_doc_set.contains(root.as_str()) || entry_if_set.contains(root.as_str());
+                let closure = self.build_style_closure(&root, inlined_style_deps, stop_at_entry_if);
                 (root, closure)
             })
             .collect();
@@ -730,6 +803,7 @@ impl WebUiProtocol {
         &'a self,
         root: &'a str,
         inlined_style_deps: &'a HashMap<String, Vec<(usize, String)>>,
+        stop_at_entry_if: bool,
     ) -> ComponentStyleClosure {
         let mut component_tags = Vec::new();
         let mut seen_styles = HashSet::new();
@@ -742,12 +816,18 @@ impl WebUiProtocol {
             seen_styles.insert(root);
             component_tags.push(root.to_string());
         }
-        work.push(StyleClosureOp::Fragment(root));
+        work.push(StyleClosureOp::Fragment {
+            id: root,
+            in_entry_scope: stop_at_entry_if,
+        });
 
         while let Some(op) = work.pop() {
             match op {
-                StyleClosureOp::Fragment(fragment_id) => {
-                    if !visited_fragments.insert(fragment_id) {
+                StyleClosureOp::Fragment {
+                    id: fragment_id,
+                    in_entry_scope,
+                } => {
+                    if !visited_fragments.insert((fragment_id, in_entry_scope)) {
                         continue;
                     }
                     let Some(fragment_list) = self.fragments.get(fragment_id) else {
@@ -767,15 +847,26 @@ impl WebUiProtocol {
                                 work.push(StyleClosureOp::Component(&component.fragment_id));
                             }
                             Some(web_ui_fragment::Fragment::ForLoop(for_loop)) => {
-                                work.push(StyleClosureOp::Fragment(&for_loop.fragment_id));
+                                work.push(StyleClosureOp::Fragment {
+                                    id: &for_loop.fragment_id,
+                                    in_entry_scope,
+                                });
                             }
-                            Some(web_ui_fragment::Fragment::IfCond(if_cond)) if !if_cond.lazy => {
-                                work.push(StyleClosureOp::Fragment(&if_cond.fragment_id));
+                            Some(web_ui_fragment::Fragment::IfCond(if_cond))
+                                if !if_cond.lazy && !in_entry_scope =>
+                            {
+                                work.push(StyleClosureOp::Fragment {
+                                    id: &if_cond.fragment_id,
+                                    in_entry_scope: false,
+                                });
                             }
                             Some(web_ui_fragment::Fragment::Attribute(attribute))
                                 if !attribute.template.is_empty() =>
                             {
-                                work.push(StyleClosureOp::Fragment(&attribute.template));
+                                work.push(StyleClosureOp::Fragment {
+                                    id: &attribute.template,
+                                    in_entry_scope,
+                                });
                             }
                             _ => {}
                         }
@@ -798,7 +889,10 @@ impl WebUiProtocol {
                     {
                         component_tags.push(tag_name.to_string());
                     }
-                    work.push(StyleClosureOp::Fragment(tag_name));
+                    work.push(StyleClosureOp::Fragment {
+                        id: tag_name,
+                        in_entry_scope: false,
+                    });
                 }
             }
         }
@@ -1614,9 +1708,15 @@ mod tests {
 
         protocol.populate_style_closures(&["index.html"]);
 
+        // Entry-level `<if>` bodies get their own closure so false branches do
+        // not leak exclusive Light CSS into the entry document's static closure.
         assert_eq!(
             protocol.style_closure("index.html").expect("entry closure"),
-            ["for-card", "if-card", "attribute-card"]
+            ["for-card", "attribute-card"]
+        );
+        assert_eq!(
+            protocol.style_closure("if-body").expect("entry if closure"),
+            ["if-card"]
         );
         assert_eq!(
             protocol
@@ -1874,6 +1974,10 @@ mod tests {
         let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode failed");
         assert_eq!(
             decoded.style_closure("index.html").expect("entry closure"),
+            &[] as &[String]
+        );
+        assert_eq!(
+            decoded.style_closure("if-1").expect("entry if closure"),
             ["contact-card"]
         );
     }
