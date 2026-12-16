@@ -315,8 +315,10 @@ const gridStrategyImpl: GridStrategy = {
         if (byKey) {
           byKey.delete(key);
           row.index = g;
-          if (row.instance.scope) { row.instance.scope.value = val; row.instance.scope.known = true; }
-          host.$updateInstance(row.instance);
+          const scope = row.instance.scope;
+          const skip = dataChanged !== 2 && row.instance.meta.fs === 3 && scope?.known && Object.is(scope.value, val);
+          if (scope) { scope.value = val; scope.known = true; }
+          if (!skip) host.$updateInstance(row.instance);
           if (amMask < 0) row.element = firstRowElement(row.instance);
           cells.set(g, row);
         }
@@ -346,8 +348,10 @@ const gridStrategyImpl: GridStrategy = {
           if (g >= totalItems) break;
           if (extractItemKey(items[i], keyPath, g) === k) {
             ng = g;
-            if (row.instance.scope) { row.instance.scope.value = items[i]; row.instance.scope.known = true; }
-            host.$updateInstance(row.instance);
+            const scope = row.instance.scope;
+            const skip = dataChanged !== 2 && row.instance.meta.fs === 3 && scope?.known && Object.is(scope.value, items[i]);
+            if (scope) { scope.value = items[i]; scope.known = true; }
+            if (!skip) host.$updateInstance(row.instance);
             break;
           }
         }

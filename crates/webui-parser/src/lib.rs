@@ -625,25 +625,7 @@ fn strip_condition_braces(value: &str) -> &str {
         .map_or(value, str::trim)
 }
 
-pub(crate) fn is_valid_repeat_key_subpath(path: &str) -> bool {
-    let mut parts = path.split('.');
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    if !is_valid_js_identifier(first) {
-        return false;
-    }
-    for part in parts {
-        if part.is_empty()
-            || (!is_valid_js_identifier(part) && !part.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return false;
-        }
-    }
-    true
-}
-
-fn is_valid_js_identifier(value: &str) -> bool {
+pub(crate) fn is_valid_js_identifier(value: &str) -> bool {
     let mut bytes = value.bytes();
     let Some(first) = bytes.next() else {
         return false;
@@ -652,6 +634,28 @@ fn is_valid_js_identifier(value: &str) -> bool {
         return false;
     }
     bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
+pub(crate) fn is_ascii_digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn is_valid_dotted_member_path(path: &str) -> bool {
+    let mut parts = path.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !is_valid_js_identifier(first) {
+        return false;
+    }
+    parts.all(|part| is_valid_js_identifier(part) || is_ascii_digits(part))
+}
+
+pub(crate) fn is_valid_repeat_key_subpath(path: &str) -> bool {
+    !path.is_empty()
+        && path
+            .split('.')
+            .all(|part| is_valid_js_identifier(part) || is_ascii_digits(part))
 }
 
 pub(crate) fn parse_relative_repeat_key_expr(

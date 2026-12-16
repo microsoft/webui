@@ -4610,42 +4610,11 @@ fn is_quoted_event_arg_start(arg: &str) -> bool {
 }
 
 fn is_valid_event_path(path: &str) -> bool {
-    let mut parts = path.split('.');
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    if !is_valid_identifier(first) {
-        return false;
-    }
-    for part in parts {
-        if part.is_empty() || (!is_valid_identifier(part) && !is_ascii_digits(part)) {
-            return false;
-        }
-    }
-    true
+    crate::is_valid_dotted_member_path(path)
 }
 
 fn is_valid_identifier(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    if !is_identifier_start(first) {
-        return false;
-    }
-    bytes.all(is_identifier_continue)
-}
-
-fn is_identifier_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$'
-}
-
-fn is_identifier_continue(byte: u8) -> bool {
-    is_identifier_start(byte) || byte.is_ascii_digit()
-}
-
-fn is_ascii_digits(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+    crate::is_valid_js_identifier(value)
 }
 
 fn extract_single_handlebars(value: &str) -> Option<String> {
@@ -5918,16 +5887,22 @@ mod tests {
         };
         assert_eq!(ref_diag.error_code(), Some(codes::INVALID_FOR_KEY));
 
-        // Placement parity: `item.$id` succeeds and `item.foo-bar` / `item.1abc` fail in both placements.
-        let dollar_direct = generate_compiled_template(
-            "my-comp",
-            r#"<for each="item in items" key="{{item.$id}}"><span>{{item.name}}</span></for>"#,
-        );
-        let dollar_child = generate_compiled_template(
-            "my-comp",
-            r#"<for each="item in items"><span key="{{item.$id}}">{{item.name}}</span></for>"#,
-        );
-        assert_eq!(dollar_direct, dollar_child);
+        // Placement parity: `item.$id` and tuple-row `item.0` succeed, while `item.foo-bar` and `item.1abc` fail in both placements.
+        for valid in ["{{item.$id}}", "{{item.0}}"] {
+            let direct = generate_compiled_template(
+                "my-comp",
+                &format!(
+                    r#"<for each="item in items" key="{valid}"><span>{{{{item.name}}}}</span></for>"#
+                ),
+            );
+            let child = generate_compiled_template(
+                "my-comp",
+                &format!(
+                    r#"<for each="item in items"><span key="{valid}">{{{{item.name}}}}</span></for>"#
+                ),
+            );
+            assert_eq!(direct, child);
+        }
         for bad in ["{{item.foo-bar}}", "{{item.1abc}}"] {
             for tpl in [
                 format!(

@@ -65,16 +65,19 @@ function scheduleQueue(): void {
   }
 }
 
-function cancelQueueIfSole(target: StreamTextImpl): void {
-  if (queue.length === 1 && queue[0] === target) {
-    queue.length = 0;
-    target.q = false;
-    if (scheduled) {
-      if (usingRaf && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(scheduled);
-      }
-      scheduled = 0;
+function dequeue(target: StreamTextImpl): void {
+  if (!target.q) return;
+  target.q = false;
+  const idx = queue.indexOf(target);
+  if (idx >= 0) {
+    const last = queue.pop()!;
+    if (idx < queue.length) queue[idx] = last;
+  }
+  if (!queue.length && scheduled) {
+    if (usingRaf && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(scheduled);
     }
+    scheduled = 0;
   }
 }
 
@@ -134,7 +137,7 @@ class StreamTextImpl implements StreamText {
 
   attach(target: Text | Element | null): Text | null {
     if (!target) {
-      cancelQueueIfSole(this);
+      dequeue(this);
       this.n = null;
       return null;
     }
@@ -174,14 +177,14 @@ class StreamTextImpl implements StreamText {
     const node = this.n;
     if (!delta || !node) return;
     this.p = '';
-    cancelQueueIfSole(this);
+    dequeue(this);
     node.appendData(delta);
     this.f?.(delta, node.length);
   }
 
   reset(initialText = ''): void {
     this.p = '';
-    cancelQueueIfSole(this);
+    dequeue(this);
     if (this.n) {
       if (this.n.data !== initialText) this.n.data = initialText;
     } else if (initialText) {
@@ -196,7 +199,7 @@ class StreamTextImpl implements StreamText {
 
   dispose(): void {
     this.p = '';
-    cancelQueueIfSole(this);
+    dequeue(this);
     this.n = null;
   }
 }

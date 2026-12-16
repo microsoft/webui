@@ -294,11 +294,13 @@ function makeRow(s: VState, g: number, val: unknown, inst: TemplateInstance): Re
   return r;
 }
 
-function updateRow(s: VState, r: RenderedRow, g: number, val: unknown, key: RepeatKey): void {
+function updateRow(s: VState, r: RenderedRow, g: number, val: unknown, key: RepeatKey, full?: boolean): void {
   r.index = g;
   r.key = key;
-  if (r.instance.scope) { r.instance.scope.value = val; r.instance.scope.known = true; }
-  s.h.$updateInstance(r.instance);
+  const scope = r.instance.scope;
+  const skip = !full && r.instance.meta.fs === 3 && scope?.known && Object.is(scope.value, val);
+  if (scope) { scope.value = val; scope.known = true; }
+  if (!skip) s.h.$updateInstance(r.instance);
   if (s.am < 0) r.element = firstRowElement(r.instance);
   rowAria(s, r, g);
 }
@@ -813,7 +815,7 @@ function applySpacers(s: VState, startPx: number, endPx: number, totPx: number, 
   if (rl && rf?.rebased) writeTop(s, rf.physicalScrollTop);
 }
 
-function reconcileViewport(s: VState, force: boolean, dataChanged = false): void {
+function reconcileViewport(s: VState, force: boolean, dataChanged: boolean | number = false): void {
   if (s.di || s.su) return;
   if (s.le.size) refreshLeases(s);
   const tot = s.tt;
@@ -1062,7 +1064,7 @@ function adoptSSR(
   if (s.pi) scrollToBottom(s);
 }
 
-function syncData(s: VState): void {
+function syncData(s: VState, full?: boolean): void {
   if (s.di) return;
   if (!s.sr && s.h.isConnected) attach(s);
 
@@ -1114,7 +1116,7 @@ function syncData(s: VState): void {
       const ex = byKey.get(key);
       if (ex) {
         byKey.delete(key);
-        updateRow(s, ex, g, items[i], key);
+        updateRow(s, ex, g, items[i], key, full);
         remapped.set(g, ex);
       }
     }
@@ -1126,7 +1128,7 @@ function syncData(s: VState): void {
   }
 
   if (!s.pi) shiftScroll(s, shiftPx);
-  reconcileViewport(s, true, true);
+  reconcileViewport(s, true, full ? 2 : 1);
   if (s.pi) scrollToBottom(s);
 
   if (del) recoverFocus(s, del.key, del.idx);
@@ -1343,7 +1345,7 @@ function installVirtualRuntime(): void {
   proto.$ur = function (this: VirtualHostElement, binding, full) {
     const st = bindingStates.get(binding);
     if (st !== undefined) {
-      if (st) syncData(st);
+      if (st) syncData(st, full);
       return;
     }
     origUpdateRepeat.call(this, binding, full);

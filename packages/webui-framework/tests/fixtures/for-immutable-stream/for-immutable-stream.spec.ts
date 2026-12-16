@@ -196,15 +196,17 @@ test.describe('for immutable, direct key, DocumentFragment batching, and stream-
       ctrl.reset('Next block');
       const afterReset = textNode.data;
 
-      // Disconnect across a microtask ($destroy) and reconnect host (triggers structural remount):
-      // stream reattaches cleanly to the newly mounted ref instead of stalling detached.
+      // Queue an unflushed chunk right before disconnecting across a microtask ($destroy)
+      // and reconnecting (structural remount): flush-before-dispose preserves both committed
+      // and pending text, and reconnect reattaches cleanly to the newly mounted ref.
       const parent = host.parentElement!;
+      ctrl.append(' [pending]');
       host.remove();
       await Promise.resolve();
       parent.appendChild(host);
       const liveP = host.shadowRoot!.querySelector('.stream-out')!;
       const reattachedCtrl = win.__streamCtrl;
-      reattachedCtrl.append('reconnected');
+      reattachedCtrl.append(' + reconnected');
       const afterReconnect = reattachedCtrl.finalize();
       const reattachedToLiveRef = reattachedCtrl.node?.parentNode === liveP && liveP.textContent === afterReconnect;
 
@@ -231,6 +233,6 @@ test.describe('for immutable, direct key, DocumentFragment batching, and stream-
     expect(result.finalized).toBe('SSR Prefix: alpha beta gamma!');
     expect(result.afterReset).toBe('Next block');
     expect(result.reattachedToLiveRef).toBe(true);
-    expect(result.afterReconnect).toContain('reconnected');
+    expect(result.afterReconnect).toBe('Next block [pending] + reconnected');
   });
 });

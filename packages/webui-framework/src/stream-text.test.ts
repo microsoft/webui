@@ -200,4 +200,59 @@ describe('createStreamText', () => {
       globalThis.requestAnimationFrame = prevRaf;
     }
   });
+
+  test('disposing all queued controllers removes them from the queue and cancels the pending frame', () => {
+    const callbacks = new Map<number, FrameRequestCallback>();
+    const cancelled: number[] = [];
+    let nextId = 1;
+    const prevRaf = globalThis.requestAnimationFrame;
+    const prevCancel = globalThis.cancelAnimationFrame;
+
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      const id = nextId++;
+      callbacks.set(id, cb);
+      return id;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = ((id: number) => {
+      cancelled.push(id);
+      callbacks.delete(id);
+    }) as typeof cancelAnimationFrame;
+
+    try {
+      const a = createStreamText();
+      const b = createStreamText();
+      const textA = new MockText();
+      const textB = new MockText();
+      a.attach(textA as unknown as Text);
+      b.attach(textB as unknown as Text);
+
+      a.append('one');
+      b.append('two');
+      assert.equal(callbacks.size, 1);
+
+      // Disposing only `a` keeps the frame alive for `b`.
+      a.dispose();
+      assert.equal(cancelled.length, 0);
+      assert.equal(callbacks.size, 1);
+
+      // Disposing `b` empties the queue and cancels the scheduled rAF.
+      b.dispose();
+      assert.equal(cancelled.length, 1);
+      assert.equal(callbacks.size, 0);
+      assert.equal(textA.data, '');
+      assert.equal(textB.data, '');
+
+      // Reattaching and appending after empty-queue cancel schedules a fresh frame.
+      b.attach(textB as unknown as Text);
+      b.append('fresh');
+      assert.equal(callbacks.size, 1);
+      const [[id, cb]] = [...callbacks.entries()];
+      callbacks.delete(id);
+      cb(16);
+      assert.equal(textB.data, 'fresh');
+    } finally {
+      globalThis.requestAnimationFrame = prevRaf;
+      globalThis.cancelAnimationFrame = prevCancel;
+    }
+  });
 });

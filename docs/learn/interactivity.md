@@ -947,18 +947,21 @@ import { createStreamText, type StreamText } from '@microsoft/webui-framework/st
 export class LiveTranscript extends WebUIElement {
   outputEl!: HTMLParagraphElement;
   private stream?: StreamText;
+  private transcript = '';
 
-  private ensureStream(): StreamText | undefined {
-    if (!this.outputEl) return undefined;
+  private ensureStream(): StreamText {
     const stream = (this.stream ??= createStreamText({
       onFlush: (_delta, _totalLength) => {
         // Optional post-commit hook (for example auto-scroll when pinned).
       },
     }));
-    // Adopts an existing trailing SSR Text node in place, or appends one,
-    // and reattaches cleanly after disconnect/reconnect or structural remounts.
-    if (stream.node?.parentNode !== this.outputEl) {
+    // Adopts an existing trailing SSR Text node in place, or appends one.
+    // Pre-attach chunks buffered before hydration flush automatically here.
+    if (this.outputEl && stream.node?.parentNode !== this.outputEl) {
       stream.attach(this.outputEl);
+      if (this.transcript && stream.node && !stream.node.data) {
+        stream.reset(this.transcript);
+      }
     }
     return stream;
   }
@@ -969,19 +972,25 @@ export class LiveTranscript extends WebUIElement {
 
   override connectedCallback(): void {
     super.connectedCallback();
-    this.ensureStream();
+    if (this.outputEl) this.ensureStream();
   }
 
   pushChunk(delta: string): void {
-    this.ensureStream()?.append(delta);
+    this.ensureStream().append(delta);
   }
 
   finishStream(): string {
-    return this.ensureStream()?.finalize() ?? '';
+    this.transcript = this.ensureStream().finalize();
+    return this.transcript;
   }
 
   override disconnectedCallback(): void {
-    this.stream?.dispose();
+    // Flush pending deltas before disposing so temporary disconnects never drop text;
+    // save the accumulated text if the host can structurally remount on reconnect.
+    if (this.stream) {
+      this.transcript = this.stream.finalize();
+      this.stream.dispose();
+    }
     super.disconnectedCallback();
   }
 }
@@ -991,19 +1000,25 @@ LiveTranscript.define('live-transcript');
 
 ```html
 <!-- live-transcript.html -->
-<p class="output" w-ref="{outputEl}">{{initialText}}</p>
+<!-- Keep the streaming target free of reactive text bindings so updates never overwrite streamed text. -->
+<p class="output" w-ref="{outputEl}"></p>
 ```
 
 - **`attach(target)`** binds a `Text` node or container `Element`. When given an
-  element whose `lastChild` is already a `Text` node (such as an SSR-rendered
-  prefix), it adopts that node in place without creating extra DOM nodes.
-- **`append(chunk)`** buffers deltas and commits at most one `appendData()` per
-  `requestAnimationFrame` (falling back to `queueMicrotask` when
-  `requestAnimationFrame` is unavailable), preserving active `Selection` ranges
-  inside already-streamed prefix text.
+  element whose `lastChild` is already a `Text` node (such as static SSR text),
+  it adopts that node in place without creating extra DOM nodes. Avoid sharing
+  the same target with a reactive `{{...}}` binding whose updates or remounts
+  would overwrite committed streamed text.
+- **`append(chunk)`** buffers deltas (even before `attach()`) and commits at
+  most one `appendData()` per `requestAnimationFrame` (falling back to
+  `queueMicrotask` when `requestAnimationFrame` is unavailable), preserving
+  active `Selection` ranges inside already-streamed prefix text.
 - **`flush()`**, **`reset(initialText?)`**, **`finalize()`**, and
   **`dispose()`** provide synchronous commit, tail-block handoff (for promoting
   completed blocks into `<for immutable>`), final text retrieval, and cleanup.
+  `dispose()` discards any buffered unflushed delta and removes the controller
+  from the shared frame queue - call `flush()` or `finalize()` first when you
+  want pending text committed before detaching.
 
 ## Loading Static Component Assets
 

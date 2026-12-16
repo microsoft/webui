@@ -58,6 +58,7 @@ export class TestForImmutableStream extends WebUIElement {
   @observable mutableRows: MutableRow[] = [];
   streamTarget!: HTMLParagraphElement;
   private stream?: StreamText;
+  private savedTranscript = '';
 
   protected override hydratedCallback(): void {
     window.__ssrTextNode = this.streamTarget.firstChild;
@@ -73,13 +74,19 @@ export class TestForImmutableStream extends WebUIElement {
     const stream = (this.stream ??= createStreamText());
     if (this.streamTarget && stream.node?.parentNode !== this.streamTarget) {
       stream.attach(this.streamTarget);
+      if (this.savedTranscript && stream.node && !stream.node.data) {
+        stream.reset(this.savedTranscript);
+      }
     }
     window.__streamCtrl = stream;
     return stream;
   }
 
   override disconnectedCallback(): void {
-    this.stream?.dispose();
+    if (this.stream) {
+      this.savedTranscript = this.stream.finalize();
+      this.stream.dispose();
+    }
     super.disconnectedCallback();
   }
 }
