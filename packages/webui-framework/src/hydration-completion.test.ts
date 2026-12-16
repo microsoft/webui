@@ -504,6 +504,52 @@ test('whenHydrated awaits un-upgraded custom elements and never hangs on lazyerr
     mockDocument.querySelector = origQuery;
     resetStreamingModeForTests();
   }
+  // 10. Non-HTML-namespace hyphenated tags (e.g. SVG <font-face>) and invalid hyphenated names
+  // where customElements.whenDefined() rejects with SyntaxError must settle cleanly without hanging/leaking.
+  const svgFontFace = new MockElement() as unknown as Element;
+  (svgFontFace as unknown as MockElement).localName = 'font-face';
+  Object.defineProperty(svgFontFace, 'namespaceURI', { value: 'http://www.w3.org/2000/svg' });
+  assert.equal(await whenHydrated(svgFontFace, () => 'svg-ok'), 'svg-ok');
+
+  const detachedSvg = new MockElement() as unknown as Element;
+  (detachedSvg as unknown as MockElement).localName = 'color-profile';
+  (detachedSvg as unknown as MockElement).isConnected = false;
+  Object.defineProperty(detachedSvg, 'namespaceURI', { value: 'http://www.w3.org/2000/svg' });
+  assert.equal(await whenHydrated(detachedSvg, () => 'must-skip'), undefined);
+
+  const origWhenDefined = customElements.whenDefined;
+  let activeLazyListeners = 0;
+  const origAdd = mockWindow.addEventListener.bind(mockWindow);
+  const origRemove = mockWindow.removeEventListener.bind(mockWindow);
+  mockWindow.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject | null, opts?: boolean | AddEventListenerOptions) => {
+    if (type === 'lazyerror') activeLazyListeners++;
+    return origAdd(type, listener, opts);
+  }) as typeof mockWindow.addEventListener;
+  mockWindow.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject | null, opts?: boolean | EventListenerOptions) => {
+    if (type === 'lazyerror') activeLazyListeners--;
+    return origRemove(type, listener, opts);
+  }) as typeof mockWindow.removeEventListener;
+  customElements.whenDefined = (tag: string) =>
+    tag === 'annotation-xml'
+      ? Promise.reject(new DOMException('Invalid custom element name', 'SyntaxError'))
+      : origWhenDefined.call(customElements, tag);
+  try {
+    const invalidHyphen = new MockElement() as unknown as Element;
+    (invalidHyphen as unknown as MockElement).localName = 'annotation-xml';
+    assert.equal(await whenHydrated(invalidHyphen, () => 'invalid-settled'), 'invalid-settled');
+    assert.equal(activeLazyListeners, 0);
+
+    const detachedInvalid = new MockElement() as unknown as Element;
+    (detachedInvalid as unknown as MockElement).localName = 'annotation-xml';
+    (detachedInvalid as unknown as MockElement).isConnected = false;
+    assert.equal(await whenHydrated(detachedInvalid, () => 'must-skip'), undefined);
+    assert.equal(activeLazyListeners, 0);
+  } finally {
+    customElements.whenDefined = origWhenDefined;
+    mockWindow.addEventListener = origAdd;
+    mockWindow.removeEventListener = origRemove;
+  }
+
   // Ensure live contract.renderWork binding stays active
   assert.ok(contract.renderWork !== undefined);
 });

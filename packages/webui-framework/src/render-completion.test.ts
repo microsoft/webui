@@ -1466,3 +1466,61 @@ test('same-turn slot reassignment updates rendered scope across concurrent snaps
   assert.equal(observingRender, false);
 });
 
+test('snapshot lookup never invokes user-defined element getters on pending components', async () => {
+  let getterCalls = 0;
+  class HostWithElementGetter extends Host {
+    get element(): never {
+      getterCalls++;
+      throw new Error('app element getter must not run');
+    }
+  }
+  const container = new Host();
+  const sibling = new Host();
+  const child = new HostWithElementGetter();
+  child.parent = container;
+
+  queueRenderWork(child, UPDATE_WORK);
+  // Open two waits so the second wait materializes and reads from the per-turn snapshot.
+  const firstWait = whenRendered(sibling, undefined, () => 'sibling');
+  const containerWait = whenRendered(container, undefined, () => 'container');
+
+  finish(child);
+  assert.deepEqual(await Promise.all([firstWait, containerWait]), ['sibling', 'container']);
+  assert.equal(getterCalls, 0);
+  assert.equal(observingRender, false);
+});
+
+test('same-turn reattachment of a detached gated child invalidates the opening snapshot', async () => {
+  const parent = new Host();
+  const otherA = new Host();
+  const otherB = new Host();
+  const gatedChild = new Host();
+
+  // Child is stylesheet-gated, then temporarily detached.
+  queueRenderWork(gatedChild, STYLE_WORK);
+  gatedChild.connected = false;
+  disconnectRenderWork(gatedChild);
+
+  // Two concurrent waits build the shared per-turn snapshot while gatedChild is detached.
+  const waitA = whenRendered(otherA, undefined, () => 'a');
+  const waitB = whenRendered(otherB, undefined, () => 'b');
+
+  // Re-append gatedChild under parent in the same turn (connectedCallback invokes renderWork.c).
+  gatedChild.parent = parent;
+  gatedChild.connected = true;
+  disconnectRenderWork(gatedChild);
+
+  let parentSettled = false;
+  const parentWait = whenRendered(parent, undefined, () => {
+    parentSettled = true;
+    return 'parent-waited';
+  });
+
+  assert.deepEqual(await Promise.all([waitA, waitB]), ['a', 'b']);
+  assert.equal(parentSettled, false, 'parent wait must capture reattached gated child');
+
+  finish(gatedChild, STYLE_WORK);
+  assert.equal(await parentWait, 'parent-waited');
+  assert.equal(observingRender, false);
+});
+

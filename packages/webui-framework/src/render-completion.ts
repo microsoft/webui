@@ -675,7 +675,13 @@ function createRenderObserver() {
         const items = snapshot.get(element);
         if (items) {
           for (const work of items) {
-            includeInScope((work as RenderTask).element ?? work as WorkElement, completion, work);
+            includeInScope(
+              (work as WorkElement)[RENDER_PENDING] || gated?.has(work as WorkElement)
+                ? work as WorkElement
+                : (work as RenderTask).element,
+              completion,
+              work,
+            );
           }
         }
       }

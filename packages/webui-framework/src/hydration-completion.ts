@@ -148,6 +148,10 @@ function syncLazyListener(): void {
 }
 
 /** Find a retained lazy-script failure affecting `el` or any undefined hyphenated ancestor up to `stop`. */
+function isCustomCandidate(el: Element): boolean {
+  return el.localName.includes('-') && (!el.namespaceURI || el.namespaceURI === 'http://www.w3.org/1999/xhtml');
+}
+
 function findLazyScriptFailure(
   el: Element,
   terminalOnly: boolean,
@@ -156,8 +160,9 @@ function findLazyScriptFailure(
   let sawManaged = false;
   for (let cur: Node | null = el; cur; cur = nextScope(cur)) {
     if (cur.nodeType === 1) {
-      const tag = (cur as Element).localName;
-      if (tag.includes('-') && !customElements.get(tag)) {
+      const target = cur as Element;
+      const tag = target.localName;
+      if (isCustomCandidate(target) && !customElements.get(tag)) {
         const status = queryLazyScript(tag);
         if (Array.isArray(status)) {
           if (!terminalOnly || status[1]) return { e: status[0] };
@@ -194,11 +199,11 @@ function handleLazyError(event: Event): void {
   }
 }
 
-function onTagDefined(tag: string): void {
+function onTagDefined(tag: string, defined: boolean): void {
   const refs = pendingDefinedTags.get(tag);
   if (!refs) return;
   pendingDefinedTags.delete(tag);
-  const ctor = customElements.get(tag);
+  const ctor = defined ? customElements.get(tag) : undefined;
   for (const ref of refs) {
     const el = ref.deref() as HydratableElement | undefined;
     if (!el) continue;
@@ -208,8 +213,12 @@ function onTagDefined(tag: string): void {
     token.tag = undefined;
     if (!el.isConnected) {
       for (const waiter of set) {
-        if (waiter.st === 0 && waiter.wc) releaseWaiter(el, set, token, waiter, 0);
+        if (waiter.st === 0 && (waiter.wc || !defined)) releaseWaiter(el, set, token, waiter, 0);
       }
+      continue;
+    }
+    if (!defined) {
+      settlePending(el, 1);
       continue;
     }
     if (ctor && !(el instanceof ctor)) customElements.upgrade(el);
@@ -224,7 +233,10 @@ function watchTagDefinition(tag: string, token: WaiterToken): void {
   let refs = pendingDefinedTags.get(tag);
   if (!refs) {
     pendingDefinedTags.set(tag, refs = new Set());
-    void customElements.whenDefined(tag).then(() => { onTagDefined(tag); });
+    void customElements.whenDefined(tag).then(
+      () => { onTagDefined(tag, true); },
+      () => { onTagDefined(tag, false); },
+    );
   }
   refs.add(token.ref);
 }
@@ -269,9 +281,9 @@ function isAlreadyHydrated(element: HydratableElement): boolean {
     }
     return false;
   }
-  const tag = element.localName;
-  if (!tag.includes('-')) return element.isConnected;
+  if (!isCustomCandidate(element)) return element.isConnected;
   if (!element.isConnected) return false;
+  const tag = element.localName;
   if (isStreamingHydrationMode() && element.hasAttribute(STREAMED_HOST_ATTR)) return false;
   if (customElements.get(tag)) return true;
   return getTemplate(tag)?.th === 1 && !hasPendingTemplateDefinition(tag);
@@ -496,7 +508,8 @@ export function whenHydrated<T>(
   if (failed) return Promise.reject(failed.e);
 
   const tag = el.localName;
-  if (!el.isConnected && (el.$mountPhase || !tag.includes('-'))) {
+  const custom = isCustomCandidate(el);
+  if (!el.isConnected && (el.$mountPhase || !custom)) {
     return callback ? Promise.resolve(undefined) : new Promise<void>(() => {});
   }
 
@@ -521,7 +534,7 @@ export function whenHydrated<T>(
     return Promise.reject(retainedLazy.e);
   }
 
-  const unupgraded = tag.includes('-') && !customElements.get(tag);
+  const unupgraded = custom && !customElements.get(tag);
   let waiter!: HydrationWaiter;
   const promise = new Promise<Awaited<T> | undefined | void>((ok, no) => {
     waiter = {

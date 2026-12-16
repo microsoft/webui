@@ -711,6 +711,7 @@ export class TemplateElement extends HTMLElement {
     if (this.$dq === 2) return void (this.$dq = 0);
     this.$dq &&= 0;
     if (this.$deferredSSR || (this.$hydrated && this.$root)) {
+      if (observingRender) renderWork?.c(this);
       restoreConnection(this);
       return;
     }
