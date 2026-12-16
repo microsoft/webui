@@ -717,10 +717,10 @@ fn update_dart_changelog(
     let content = raw_content.strip_prefix('\u{feff}').unwrap_or(&raw_content);
     let first_non_empty = content.lines().map(str::trim).find(|line| !line.is_empty());
     if first_non_empty != Some("# Changelog") {
-        return Ok(TargetOutcome {
-            matched: false,
-            drifted: false,
-        });
+        return Err(format!(
+            "{} must have `# Changelog` as its first non-empty line",
+            path.display()
+        ));
     }
 
     let expected_heading = format!("## {dart_version}");
@@ -1617,8 +1617,64 @@ microsoft-webui-test-utils = { path = "../webui-test-utils", version = "0.0.1" }
             "expected stale-heading error from check_workspace: {half_revert_err}"
         );
 
-        // Corrupted CHANGELOG.md without leading `# Changelog` fails closed.
+        // Corrupted CHANGELOG.md without leading `# Changelog` fails closed with a specific message.
         fs::write(root.join("dart/CHANGELOG.md"), "## 3.6.0\n\n# Changelog\n").unwrap();
-        assert!(check_workspace(root).is_err());
+        let bad_title_err = check_workspace(root).unwrap_err();
+        assert!(
+            bad_title_err.contains("must have `# Changelog` as its first non-empty line"),
+            "expected specific missing-title error, got: {bad_title_err}"
+        );
+    }
+
+    #[test]
+    fn update_dart_changelog_handles_header_only_bom_and_newline_variants() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let changelog = dir.path().join("CHANGELOG.md");
+
+        let lf_entry = "## 3.6.0\n\n- Synchronized with Microsoft WebUI release [v3.6.0](https://github.com/microsoft/webui/releases/tag/v3.6.0).\n";
+        let crlf_entry = "## 3.6.0\r\n\r\n- Synchronized with Microsoft WebUI release [v3.6.0](https://github.com/microsoft/webui/releases/tag/v3.6.0).\r\n";
+
+        for (initial, expected) in [
+            ("# Changelog\n", format!("# Changelog\n\n{lf_entry}")),
+            ("# Changelog", format!("# Changelog\n\n{lf_entry}")),
+            (
+                "# Changelog\r\n",
+                format!("# Changelog\r\n\r\n{crlf_entry}"),
+            ),
+            (
+                "# Changelog\r\n\r\n",
+                format!("# Changelog\r\n\r\n{crlf_entry}"),
+            ),
+            (
+                "\u{feff}# Changelog\r\n",
+                format!("\u{feff}# Changelog\r\n\r\n{crlf_entry}"),
+            ),
+            (
+                "\u{feff}# Changelog\n\n## 3.5.1\n\n- Notes without trailing newline.",
+                format!(
+                    "\u{feff}# Changelog\n\n{lf_entry}\n## 3.5.1\n\n- Notes without trailing newline.\n"
+                ),
+            ),
+        ] {
+            fs::write(&changelog, initial).unwrap();
+
+            let check_before =
+                update_dart_changelog(&changelog, "3.6.0", "3.6.0", RunMode::Check).unwrap();
+            assert!(check_before.matched && check_before.drifted);
+
+            let write_first =
+                update_dart_changelog(&changelog, "3.6.0", "3.6.0", RunMode::Write).unwrap();
+            assert!(write_first.matched && write_first.drifted);
+            assert_eq!(fs::read_to_string(&changelog).unwrap(), expected);
+
+            let check_after =
+                update_dart_changelog(&changelog, "3.6.0", "3.6.0", RunMode::Check).unwrap();
+            assert!(check_after.matched && !check_after.drifted);
+
+            let write_again =
+                update_dart_changelog(&changelog, "3.6.0", "3.6.0", RunMode::Write).unwrap();
+            assert!(write_again.matched && !write_again.drifted);
+            assert_eq!(fs::read_to_string(&changelog).unwrap(), expected);
+        }
     }
 }

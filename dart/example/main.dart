@@ -24,11 +24,14 @@ int _resolvePort(String? rawPort) {
 /// (`dist/protocol.bin`) with both buffered (`renderBytes`) and progressive
 /// `<boundary>` streaming (`streamBytes`).
 ///
-/// Prerequisites before running:
+/// Prerequisites before running from the package root:
 /// 1. Extract the matching standalone `webui-sdk-<version>-<os>-<arch>.tar.gz`
-///    into `.webui/sdk` at your application root (`tar -xzmf ... -C .webui/sdk`).
-/// 2. Compile your WebUI templates:
-///    `webui build ./src --out ./dist --plugin webui`
+///    into `.webui/sdk` (`mkdir -p .webui/sdk && tar -xzmf ... -C .webui/sdk`).
+/// 2. With the matching `webui` CLI installed, compile the included example
+///    WebUI templates:
+///    `webui build ./example/src --out ./dist --plugin webui`
+/// 3. Start the server:
+///    `dart run example/main.dart`
 Future<void> main() async {
   final protocolPath =
       Platform.environment['WEBUI_PROTOCOL'] ?? 'dist/protocol.bin';

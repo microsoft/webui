@@ -83,7 +83,7 @@ pub(crate) fn run_suite() -> Result<(), String> {
     )?;
 
     let workspace = std::env::current_dir().map_err(|error| error.to_string())?;
-    check_package_tests(&workspace, &root, &library, &protocol)?;
+    check_package_tests(&workspace, &root, &cli, &library, &protocol)?;
     check_external_consumer(&workspace, &root, &cli, &library, &protocol)
 }
 
@@ -106,6 +106,7 @@ fn check_formatting() -> Result<(), String> {
 fn check_package_tests(
     workspace: &Path,
     root: &Path,
+    cli: &Path,
     library: &Path,
     protocol: &Path,
 ) -> Result<(), String> {
@@ -178,7 +179,7 @@ fn check_package_tests(
             .env("WEBUI_DART_TEST_PROTOCOL", protocol),
         "run dart test suite",
     )?;
-    check_example_execution(&dart_pkg, protocol)
+    check_example_execution(&dart_pkg, cli)
 }
 
 struct ManagedServerGuard(ManagedChild);
@@ -190,20 +191,25 @@ impl Drop for ManagedServerGuard {
     }
 }
 
-fn check_example_execution(dart_pkg: &Path, protocol: &Path) -> Result<(), String> {
-    let (mut guard, port, stderr_handle) = spawn_example_server(dart_pkg, protocol)?;
+fn check_example_execution(dart_pkg: &Path, cli: &Path) -> Result<(), String> {
+    checked(
+        Command::new(cli)
+            .args(["build", "example/src", "--plugin", "webui", "--out", "dist"])
+            .current_dir(dart_pkg),
+        "compile Dart example/src templates",
+    )?;
+    let (mut guard, port, stderr_handle) = spawn_example_server(dart_pkg)?;
     verify_example_routes(port)?;
     shutdown_example_server(&mut guard, stderr_handle)
 }
 
 fn spawn_example_server(
     dart_pkg: &Path,
-    protocol: &Path,
 ) -> Result<(ManagedServerGuard, u16, JoinHandle<String>), String> {
     let mut command = build_command("dart", &["run", "example/main.dart"]);
     command
         .current_dir(dart_pkg)
-        .env("WEBUI_PROTOCOL", protocol)
+        .env_remove("WEBUI_PROTOCOL")
         .env("PORT", "0");
     let (managed, stdout, stderr) = spawn_managed_piped(&mut command)
         .map_err(|error| format!("cannot spawn dart example/main.dart: {error}"))?;
@@ -559,11 +565,18 @@ fn check_publish_dry_run(dart_clean: &Path) -> Result<(), String> {
         ));
     }
 
+    // Note: `dart pub publish --dry-run` elides directory listings in stdout
+    // once a single directory exceeds 10 entries (`ascii_tree` default limit).
     for required_entry in [
         "CHANGELOG.md",
         "LICENSE",
         "README.md",
         "main.dart",
+        "index.html",
+        "home-page.html",
+        "about-page.html",
+        "stream-page.html",
+        "greeting-card.html",
         "build.dart",
         "webui_ffi.g.dart",
         "pubspec.yaml",
