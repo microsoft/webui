@@ -142,19 +142,24 @@ automatically when source scripts reference `createElement`.
 
 ### Automatic inlining of pure Light-DOM scriptless leaves
 
-With zero configuration, one-shot `--plugin webui` builds (`webui build` and
-`webui serve`) automatically inline small, pure Light-DOM scriptless leaf
-components (no `.ts`/`.js` file, no Shadow root, and no `w-render`/`w-hydrate`
-policy) into their enclosing templates at build time:
+With zero configuration, `--plugin webui` builds (`webui build`, `webui serve`,
+and split `prepareBuild()` / `webui app build` / `webui app dev` workflows)
+automatically inline small, pure Light-DOM scriptless leaf components (no
+`.ts`/`.js` file, no shared `.define('tag')` registration, no Shadow root, and
+no `w-render`/`w-hydrate` policy) into their enclosing templates at build time:
 
 - Your outer `<my-leaf ...>` tag, attributes, reactive `:prop` updates from the
   parent, and paired `.css` cascade stay identical.
 - Inlined leaves skip `customElements.define()`, eliminating per-instance
   browser upgrades and SSR scope switches.
-- Split builds (`webui app build` / `webui app dev`) and
-  `--keep-client-templates` keep standalone templates intact (useful if you
-  imperatively call `document.createElement('my-leaf')` or register the tag
-  from a shared script).
+- In split `prepareBuild()` workflows, a bounded local `.define('tag')` scan
+  preserves non-sibling registered classes up front, and `finish()` dematerializes
+  any leaf claimed by a late projection manifest. Pass `--keep-client-templates`
+  when you imperatively call `document.createElement('my-leaf')`.
+- For zero-wrapper hostless composition with static Light DOM `<slot>` projection
+  and caller attribute merging, wrap a scriptless Light DOM template in
+  `<template w-inline>` (or `<template w-inline="host">` to keep the outer tag
+  while projecting static slots at compile time).
 
 ## Project only the state hydration needs
 

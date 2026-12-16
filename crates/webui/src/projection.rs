@@ -117,6 +117,13 @@ pub(crate) struct PreloadedProjection {
 }
 
 impl PreloadedProjection {
+    /// Mark a snapshot loaded immediately before `apply_projection()` so
+    /// zero-collision finalization avoids hashing the same physical artifacts
+    /// twice back-to-back.
+    pub(crate) fn mark_freshly_validated(&mut self) {
+        self.physical_checks.clear();
+    }
+
     pub(crate) fn revalidate_artifacts(&self) -> Result<(), WebUIError> {
         for check in &self.physical_checks {
             let canonical = check.verify()?;

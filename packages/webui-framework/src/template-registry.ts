@@ -36,6 +36,7 @@ export type {
   CompiledEventArgs,
   CompiledEventBindingMeta,
   CompiledEventGroupMeta,
+  EventListenerFlags,
   PathRef,
   PathSpec,
   CompiledTextRunMeta,

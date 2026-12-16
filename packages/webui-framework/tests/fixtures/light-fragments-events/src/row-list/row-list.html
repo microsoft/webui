@@ -1,0 +1,23 @@
+<template
+  @click="{handleRowClick($event)}"
+  @focus.capture="{handleFocusCapture($event)}"
+>
+  <ui-card class="elevated">
+    <template slot="header"><h2>Items</h2><span class="selected">Selected: {{selectedId}}</span></template>
+    <form class="toolbar" @submit="{handleSubmit($event)}">
+      <ui-button variant="primary" type="submit" class="primary-cta" w-ref="{submitBtn}">
+        <span slot="icon">+</span>
+        {{actionLabel}}
+      </ui-button>
+      <ui-button variant="secondary" class="fallback-cta"></ui-button>
+    </form>
+    <p class="status-line">Focused: <span class="focused">{{focusedId}}</span> | Submitted: <span class="submitted">{{submittedCount}}</span></p>
+    <ul class="rows">
+      <for each="item in items">
+        <li class="row-item" data-row-id="{{item.id}}">
+          <button type="button" class="row-trigger" data-row-id="{{item.id}}">{{item.label}}</button>
+        </li>
+      </for>
+    </ul>
+  </ui-card>
+</template>

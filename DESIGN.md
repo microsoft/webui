@@ -170,15 +170,20 @@ Component templates may share named loop bodies without expanding them at each
 callsite. Structural recursion through component templates is invalid; finite
 data-driven loop reuse is supported. Lexical scopes are compiled so the
 handler can evaluate a loop item's fields alongside global state without
-copying the state tree. When compiling a one-shot build for the WebUI plugin
-with complete up-front client class ownership, pure Light-DOM scriptless leaf
-components (no authored client module, Shadow root, or work policy) may be
-inlined into enclosing component templates all-or-nothing at build time within
-explicit depth and growth budgets, preserving their outer host tag, non-complex
-attributes, and ordered CSS style closures without shipping a standalone
-custom-element host or per-instance upgrade. Split builds that defer class
-ownership until after template compilation skip this inlining pass so
-standalone metadata remains intact.
+copying the state tree. Pure Light-DOM scriptless leaf components (no authored
+client module, Shadow root, or work policy) may be inlined into enclosing
+component templates all-or-nothing at build time within explicit depth and
+growth budgets, preserving their outer host tag, non-complex attributes, and
+ordered CSS style closures without shipping a standalone custom-element host or
+per-instance upgrade. Split builds (`prepare_build`) participate by pre-scanning
+local client registrations before compilation and dematerializing any tag that
+a late bundle proof claims at finalization. Separately, stateless Light-DOM
+components wrapped in `<template w-inline>` (hostless) or
+`<template w-inline="host">` (wrapper-preserving) opt into compile-time
+expansion with static `<slot>` / `<slot name>` projection, strict lexical prop
+isolation, and caller attribute, event, and `w-ref` passthrough while keeping
+their paired CSS in exact cascade order and emitting zero standalone client
+template metadata.
 
 Framework-specific source conversion and hydration metadata belong to paired
 **discovery, parser, and handler plugins**. The protocol carries opaque plugin
@@ -488,12 +493,14 @@ state needed to reconcile on reconnect.
 
 Event bindings attach directly to their bound elements rather than delegating
 through a global or per-block root listener, preserving native `currentTarget`,
-`stopPropagation()`, and non-bubbling events. Each binding uses a shared
-`EventListenerObject` dispatch function without per-binding closures, tracks
-listeners in an exact-capacity array per template block, and removes every
-owned listener deterministically on block teardown or component disconnect.
-Root host listeners on an open Shadow root provide an opt-in single-listener
-path for bubbling, composed events across large repeated lists.
+`stopPropagation()`, and non-bubbling events, with optional `.capture` and
+`.passive` listener option modifiers carried as compact bitflags. Each binding
+uses a shared `EventListenerObject` dispatch function without per-binding
+closures, tracks listeners in an exact-capacity array per template block, and
+removes every owned listener deterministically (including matching capture
+phase) on block teardown or component disconnect. Root host listeners on either
+an open Shadow root or a top-level Light DOM `<template>` wrapper provide an
+opt-in single-listener path across large repeated lists.
 
 One browser render scheduler owns the queue of ready component updates and
 drains their synchronous consequences in the same microtask. Resource-gated
