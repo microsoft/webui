@@ -336,9 +336,6 @@ function track(
         }
       } else if (handle && handle[0].conds[handle[1]] !== undefined) {
         host.$toggleCond(handle[0], handle[1]);
-        if (!pending.get(host)?.has(handle) && (handle[0].conds[handle[1]] as TemplateInstance | undefined)?.meta) {
-          host.dispatchEvent?.(lazyEvent<LazyLoadDetail>('lazyload', { region, url, recovered: failed.delete(handle) }));
-        }
       }
     } catch (thrown) {
       error ??= { value: thrown };
@@ -517,10 +514,11 @@ function prefetch(
   }
 }
 
-export function opened(region: string, handle: LazyCondHandle): void {
+export function opened(region: string, handle: LazyCondHandle, host?: LazyHost, url?: string): void {
   if (registered.has(region)) {
     mapEntry(views, region, () => new Set<WeakRef<LazyCondHandle>>()).add(new WeakRef(handle));
   }
+  host?.dispatchEvent?.(lazyEvent<LazyLoadDetail>('lazyload', { region, url, recovered: failed.delete(handle) }));
 }
 
 export function disposed(): void {

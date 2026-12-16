@@ -336,7 +336,8 @@ alive. Deferring an inline body does not split its owner's JavaScript.
 
 When a region cannot open because its pack or a component script failed to
 load, the owning component dispatches a cancelable `lazyerror` event, and when
-an activation finishes loading it dispatches `lazyload`. Both bubble and cross
+a closed region mounts (including when already prefetched) it dispatches
+`lazyload`. Both bubble and cross
 shadow roots with typed `CustomEvent` details:
 
 - `lazyerror`: `{ region, url, error, transient }` (`transient` is `true` for

@@ -376,10 +376,13 @@ only the published template identities, so template collection can still free
 them; the next load registers those templates again so their readiness and
 resource preparation rerun.
 Installation validates
-the type, version, and region; registers only templates the document does not
+the type, version, and region (including `fragment: "_shared"` for shared pack
+chunks); loads and installs any `_webui/packs/shared.<hash>.json` chunks listed
+in `shared` in parallel; registers only templates the document does not
 already hold (registered, still held by the template cache, which registers
 them again, or still alive after release); publishes their compiled data
-through the registration event; joins its definition and style readiness; and
+through the registration event; joins its definition, shared-chunk, and style
+readiness; and
 then merges the pack's inventory bits only if the publication's epoch is still
 current. Collection during either awaited step invalidates that acknowledgement
 for the entire pack, including ordinary dependencies, even if a weak cache lookup
@@ -431,7 +434,14 @@ optional method to elements and to their types through module augmentation.
 `$prefetch(path?)` loads, without rendering, the regions whose conditions are in
 the element's own template, all of them (including demand regions) or only
 those whose compiled condition paths equal `path` or lie below it; it returns
-nothing and its failures are silent. The core's `$whenRendered()` is a pure
+nothing and its failures are silent. An optional
+`@microsoft/webui-framework/lazy-prefetch.js` subpath provides a
+Promise-returning `prefetchLazy(target, options?)` (`'assets-only'` HTTP/preload
+warming using `lp`, `lc`, and projected `lm` hints without evaluating JS or
+retaining `TemplateMeta`, `'compile'` pack installation without JS `import()`,
+and `'ready'` full pack + script readiness) with bounded concurrency,
+`AbortSignal` cancellation, and automatic yield while render/activation tasks
+are pending. The core's `$whenRendered()` is a pure
 render-completion observer: it waits for in-flight lazy activations in the
 component and affected descendants, including nested regions and the scripts of
 open bodies, and rejects if a captured load fails. It never retries failed
@@ -448,10 +458,17 @@ identical (`Object.is`) cached error promotes the failure to terminal without
 re-notifying so further re-activations do not invoke the loader.
 
 While a region remains active, an activation failure dispatches `lazyerror` on
-the owner: bubbling, composed, cancelable, with `detail.error` (at most once
-per owner for terminal failures). If no listener cancels it, the error goes to
-`reportError` (or `console.error`), at most once globally for terminal failures.
-Internal promises never become unhandled rejections.
+the owner: bubbling, composed, cancelable, with `{ region, url, error, transient }`
+(`transient` is `false` for terminal failures and `true` for retryable failures,
+dispatched at most once per owner for terminal failures). If no listener cancels
+it, `detail.error` goes to `reportError` (or `console.error`), at most once
+globally for terminal failures. Whenever a closed lazy conditional slot mounts
+(whether after asynchronous pack/script/stylesheet readiness completes or
+synchronously from already-warmed resources), the owner dispatches `lazyload`
+(bubbling, composed, non-cancelable) with `{ region, url, recovered }`, where
+`recovered` is `true` when that slot previously suffered a transient `lazyerror`
+(preserving recovery state even if an intermediate retry completed while the
+condition was closed). Internal promises never become unhandled rejections.
 Failed activations, including SSR-open `hydrated()` script loads, are removed
 from active tracking on settlement so they never remain wedged in a retryable
 failure state. Closing or disposing a region retires its activation; a late

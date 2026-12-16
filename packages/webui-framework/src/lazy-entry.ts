@@ -111,12 +111,13 @@ Object.assign(element, {
     }
     const handle = getLazyHandle(owner, index, region);
     const c = (slot as Comment | undefined)?.parentNode ? m : undefined;
-    if (activate(this, handle, c?.lp?.[region], c?.lc?.[region], pm => (
+    const url = c?.lp?.[region];
+    if (activate(this, handle, url, c?.lc?.[region], pm => (
       requireComponentStyleRuntime(region, pm, this.ownerDocument)
         ?.lz?.(region, styleTargetFor(this), this, waitLazyLinks)
     ))) return;
     toggle.call(this, owner, index, rk, cs);
-    if ((owner.conds[index] as TemplateInstance | undefined)?.meta) opened(region, handle);
+    if ((owner.conds[index] as TemplateInstance | undefined)?.meta) opened(region, handle, this, url);
   },
   $mount(this: Host, ...args: unknown[]): void {
     const prev = mounting;

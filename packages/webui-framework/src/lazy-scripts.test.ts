@@ -1311,3 +1311,80 @@ test('a failed application resource preparation retries even after declaring its
   assert.equal(calls, 2);
   assert.equal(scripts.loadScripts(id), undefined);
 });
+
+test('synchronous mount of already-warmed and background-recovered regions dispatches lazyload once', async () => {
+  // Case 1: Already-warmed region via $prefetch() mounts synchronously and dispatches lazyload once.
+  const warmedId = region(120);
+  const warmedUrl = '_webui/packs/test-shell.0120.json';
+  const warmedHost = shell({ [warmedId]: warmedUrl });
+  warmedHost.$meta!.c = [[[[0], [0]], warmedId, [0, 0], 4]];
+  warmedHost.$meta!.p = ['open'];
+  const warmedLoads: { region: string; url: string | undefined; recovered: boolean }[] = [];
+  warmedHost.addEventListener('lazyload', event => {
+    warmedLoads.push((event as CustomEvent<{ region: string; url: string | undefined; recovered: boolean }>).detail);
+  });
+  warmedHost.$prefetch('open');
+  serve(warmedId, warmedUrl);
+  await tick();
+  assert.ok(browser.__webui.templates?.[warmedId], 'pack warmed before activation');
+  assert.equal(warmedLoads.length, 0, 'prefetch alone never dispatches lazyload');
+
+  const warmedSlot = binding(warmedId);
+  warmedHost.$toggleCond(warmedSlot, 0);
+  assert.deepEqual<unknown>(warmedLoads, [{ region: warmedId, url: warmedUrl, recovered: false }]);
+  // Subsequent $toggleCond while already mounted must not re-dispatch lazyload.
+  warmedHost.$toggleCond(warmedSlot, 0);
+  assert.equal(warmedLoads.length, 1);
+
+  // Case 2: Transient failure -> close -> retry starts -> close while retry in-flight ->
+  // retry finishes in background -> synchronous reopen dispatches lazyload with recovered: true.
+  const retryId = region(121);
+  const retryUrl = '_webui/packs/test-shell.0121.json';
+  const retryHost = shell({ [retryId]: retryUrl });
+  const retryLoads: { region: string; url: string | undefined; recovered: boolean }[] = [];
+  const retryErrors: { transient: boolean }[] = [];
+  retryHost.addEventListener('lazyerror', event => {
+    event.preventDefault();
+    retryErrors.push((event as CustomEvent<{ transient: boolean }>).detail);
+  });
+  retryHost.addEventListener('lazyload', event => {
+    retryLoads.push((event as CustomEvent<{ region: string; url: string | undefined; recovered: boolean }>).detail);
+  });
+
+  const retrySlot = binding(retryId);
+  retryHost.$toggleCond(retrySlot, 0);
+  response(retryUrl).resolve(new Response('unavailable', { status: 503 }));
+  await assert.rejects(retryHost.$whenRendered(), /failed with HTTP 503/);
+  assert.deepEqual<unknown>(retryErrors, [{ region: retryId, url: retryUrl, error: retryErrors[0] && (retryErrors[0] as { error?: unknown }).error, transient: true }]);
+  assert.equal(retryLoads.length, 0);
+
+  // Close, prepare a fresh pending fetch, reopen to start retry, then close BEFORE retry resolves!
+  responses.delete(retryUrl);
+  retrySlot.meta = binding(retryId, false).meta;
+  retryHost.$toggleCond(retrySlot, 0);
+  retrySlot.meta = binding(retryId, true).meta;
+  retryHost.$toggleCond(retrySlot, 0);
+  retrySlot.meta = binding(retryId, false).meta;
+  retryHost.$toggleCond(retrySlot, 0);
+
+  // Retry fetch finishes in the background while closed, warming the pack into the registry.
+  serve(retryId, retryUrl);
+  await tick();
+  await tick();
+  assert.ok(browser.__webui.templates?.[retryId], 'background retry installed the pack while closed');
+  assert.equal(retryLoads.length, 0, 'closed slot must not dispatch lazyload in background');
+
+  // Reopen synchronously from the warmed registry -> must dispatch lazyload with recovered: true!
+  retrySlot.meta = binding(retryId, true).meta;
+  retryHost.$toggleCond(retrySlot, 0);
+  assert.deepEqual<unknown>(retryLoads, [{ region: retryId, url: retryUrl, recovered: true }]);
+
+  // Closing and reopening again after clean recovery reports recovered: false.
+  retrySlot.conds[0] = { parentNode: {}, getRootNode: () => undefined } as unknown as Comment;
+  retryHost.$toggleCond(retrySlot, 0);
+  assert.deepEqual<unknown>(retryLoads, [
+    { region: retryId, url: retryUrl, recovered: true },
+    { region: retryId, url: retryUrl, recovered: false },
+  ]);
+});
+

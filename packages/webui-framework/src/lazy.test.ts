@@ -1108,7 +1108,10 @@ test('structured lazyerror and lazyload events report transient failure, recover
     $toggleCond(owner: TemplateInstance, index: number): void {
       const h = runtime.getLazyHandle(owner, index, id);
       if (!runtime.resolve(id, 'events-owner', true)) runtime.activate(host, h, url);
-      else owner.conds[index] = { meta: { h: '' } } as TemplateInstance;
+      else {
+        owner.conds[index] = { meta: { h: '' } } as TemplateInstance;
+        runtime.opened(id, h, host, url);
+      }
     },
   }) as unknown as import('./lazy-runtime.js').LazyHost;
   host.addEventListener('lazyerror', ev => {
@@ -1163,6 +1166,7 @@ test('structured lazyerror and lazyload events report transient failure, recover
           );
         } else {
           owner.conds[index] = { meta: { h: '' } } as TemplateInstance;
+          runtime.opened(twoPhaseId, runtime.getLazyHandle(owner, index, twoPhaseId), twoPhaseHost, twoPhaseUrl);
         }
       },
     }) as unknown as import('./lazy-runtime.js').LazyHost;
@@ -1192,6 +1196,7 @@ test('structured lazyerror and lazyload events report transient failure, recover
       localName: 'events-clean',
       $toggleCond(owner: TemplateInstance, index: number): void {
         owner.conds[index] = { meta: { h: '' } } as TemplateInstance;
+        runtime.opened(cleanId, cleanHandle, cleanHost, cleanUrl);
       },
     }) as unknown as import('./lazy-runtime.js').LazyHost;
     cleanHost.addEventListener('lazyload', ev => {
@@ -1211,7 +1216,10 @@ test('structured lazyerror and lazyload events report transient failure, recover
       isConnected: true,
       localName: 'events-unmounted',
       $toggleCond(owner: TemplateInstance, index: number): void {
-        if (allowMount) owner.conds[index] = { meta: { h: '' } } as TemplateInstance;
+        if (allowMount) {
+          owner.conds[index] = { meta: { h: '' } } as TemplateInstance;
+          runtime.opened(unmountedId, unmountedHandle, unmountedHost, unmountedUrl);
+        }
       },
     }) as unknown as import('./lazy-runtime.js').LazyHost;
     unmountedHost.addEventListener('lazyerror', ev => { ev.preventDefault(); });
