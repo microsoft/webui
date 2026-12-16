@@ -18,13 +18,31 @@ export interface WorkElement extends Element {
   [RENDER_PENDING]?: number;
 }
 
+/**
+ * Internal render-completion observer surface read dynamically by `TemplateElement`.
+ * Single-letter member names keep the opt-in boundary compact in minified bundles:
+ * - `g`: `delivering` — whether guarded post-render callbacks are queued for microtask delivery.
+ * - `n`: `enter` — enter an executing render/mount/callback frame (`previousActive = n(el, queued)`).
+ * - `l`: `leave` — leave an executing frame and restore previous active observers (`l(el, previous)`).
+ * - `x`: `fail` — report a render, mount, callback, or stylesheet failure for `el`.
+ * - `c`: `disconnect` — handle disconnection or connected DOM move (`disconnectedCallback` / `connectedMoveCallback`).
+ * - `m`: `remove` — begin expected structural DOM removal over `[start, end)` (`previous = m(start, end)`).
+ * - `u`: `restoreRemoval` — end expected structural DOM removal (`u(previous)`).
+ */
 export interface RenderObserverLike {
+  /** Whether guarded callbacks are pending microtask delivery (`delivering`). */
   readonly g: boolean;
+  /** Enter executing render/mount work (`enter`). */
   n(element: WorkElement, queued?: boolean): unknown;
+  /** Leave executing render/mount work (`leave`). */
   l(element: WorkElement, previous: unknown): void;
+  /** Report a render, mount, callback, or stylesheet failure (`fail`). */
   x(element: Element, error: unknown): void;
+  /** Handle disconnect or connected DOM move (`disconnect`). */
   c(element: Element): void;
+  /** Mark expected structural removal range (`remove`). */
   m(start: Node, end?: Node | null): readonly Node[] | undefined;
+  /** Restore prior structural removal range (`restoreRemoval`). */
   u(previous: readonly Node[] | undefined): void;
 }
 
@@ -45,6 +63,7 @@ export type RenderCompletionOps = readonly [
     unavailable?: string,
     callback?: () => T,
   ) => Promise<Awaited<T> | undefined | void>,
+  wrapObserver?: (work: RenderObserverLike | undefined) => RenderObserverLike | undefined,
 ];
 
 export const UPDATE_WORK = 1;
@@ -53,11 +72,17 @@ export const STYLE_WORK = 4;
 
 export let observingRender = false;
 export let renderWork: RenderObserverLike | undefined;
-
 let ops: RenderCompletionOps | undefined;
 
 export function installRenderCompletionOps(next: RenderCompletionOps): void {
-  ops = next;
+  ops ??= next;
+}
+
+export function wrapRenderCompletionOps(
+  wrap: (base: RenderCompletionOps) => RenderCompletionOps,
+): void {
+  if (ops) ops = wrap(ops);
+  renderWork = ops?.[7]?.(renderWork) ?? renderWork;
 }
 
 export function setRenderCompletionState(
@@ -65,7 +90,7 @@ export function setRenderCompletionState(
   work: RenderObserverLike | undefined,
 ): void {
   observingRender = observing;
-  renderWork = work;
+  renderWork = ops?.[7]?.(work) ?? work;
 }
 
 export function queueRenderWork(element: WorkElement, kind: number, immediate = false): boolean {

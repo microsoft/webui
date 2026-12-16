@@ -1005,7 +1005,8 @@ Deferred hydration does not defer image fetching; use native `loading="lazy"`.
 | Method / property | Description |
 |---|---|
 | `this.$emit(name, detail?)` | Dispatch a bubbling CustomEvent |
-| `await this.$whenRendered(callback?)` | Wait for pending rendering, activated lazy regions, and affected WebUI descendants before using the updated DOM; pass a callback to run DOM work only while the same connection stays active and settle `undefined` on teardown |
+| `await this.$whenRendered(callback?)` | Wait for pending rendering, activated lazy regions, and affected WebUI descendants before using the updated DOM (survives synchronous connected DOM moves); pass a callback to run DOM work only while the same connection stays active and settle `undefined` on teardown |
+| `await this.$whenHydrated(callback?)` | Opt-in (`@microsoft/webui-framework/hydration.js`): passively await custom-element upgrade and initial hydration or mount without forcing deferred hydration (also exported as standalone `whenHydrated(element, callback?)`) |
 | `<property>Changed(oldValue, newValue)` | For `@attr` and `@observable`, run once after the component mounts with `oldValue` undefined, then synchronously on each live assignment |
 | `protected hydratedCallback()` | Run synchronously once after the first successful hydration or client mount |
 | `this.$hydratedFromSSR` | Read-only boolean: `true` if the instance's initial mount hydrated existing SSR DOM (eager, deferred, or streamed), `false` for client-created mounts; sticky across reconnect |
@@ -1022,11 +1023,15 @@ this.actionButton.focus(); // w-ref="{actionButton}" on the conditional button
 ```
 
 Call it after mounting. It includes affected WebUI descendants, not unrelated
-future work or paint. By default, routine disconnect or destruction abandons
-pending waits without rejection or post-await effects; reconnect does not
-revive them, and calls while disconnected are also abandoned. No caller-side
-teardown checks, revision counters, or scheduling workarounds are needed.
-Cancelled or moved captured descendant work also abandons the affected wait.
+future work or paint. By default, genuine disconnect or destruction abandons
+pending waits without rejection or post-await effects; reconnect after removal
+does not revive them, and calls while disconnected are also abandoned.
+Synchronous connected DOM moves (such as `<for>` reorders via `moveBefore()` or
+fallback `insertBefore()`, or reparenting a connected element) keep the moved
+element's own waits alive and prune only ancestor waits whose scope it left. No
+caller-side teardown checks, revision counters, or scheduling workarounds are
+needed. Cancelled captured descendant work or descendant moves outside the
+waited ancestor's scope still abandon that ancestor wait.
 When an async method must run cleanup or return a result to its caller on
 teardown (for example `await dialog.openFor(anchor)`), pass a callback to
 `this.$whenRendered(() => { ... })`: WebUI invokes it only while the same

@@ -364,7 +364,7 @@ function handleStyleGuard(host: HTMLElement, state: number, error?: Error): void
   const w = observingRender ? renderWork : undefined;
   const prev = w?.n(host);
   try {
-    if (error) w?.x(host, error);
+    if (error) renderWork?.x(host, error);
   } finally {
     if (state > 1) finishRenderWork(host, STYLE_WORK);
     w?.l(host, prev);

@@ -1114,13 +1114,21 @@ test('synchronous insertBefore moves preserve $whenRendered waits including <for
     await plainWait;
     const directMoveText = await cbWait;
 
-    // 2. <for> keyed reorder with moveBefore disabled falls back to insertBefore while preserving child waits.
-    const proto = Element.prototype as unknown as { moveBefore?: unknown };
-    const savedMoveBefore = Object.getOwnPropertyDescriptor(Element.prototype, 'moveBefore');
+    // 2. <for> keyed reorder with moveBefore disabled on both Element and DocumentFragment
+    // (ShadowRoot inherits moveBefore from DocumentFragment.prototype) falls back to insertBefore
+    // while preserving child waits.
+    const elProto = Element.prototype as unknown as { moveBefore?: unknown };
+    const fragProto = DocumentFragment.prototype as unknown as { moveBefore?: unknown };
+    const savedElMoveBefore = Object.getOwnPropertyDescriptor(Element.prototype, 'moveBefore');
+    const savedFragMoveBefore = Object.getOwnPropertyDescriptor(DocumentFragment.prototype, 'moveBefore');
     Object.defineProperty(Element.prototype, 'moveBefore', { value: undefined, configurable: true });
+    Object.defineProperty(DocumentFragment.prototype, 'moveBefore', { value: undefined, configurable: true });
     let fallbackText: string | null | undefined;
     let fallbackIds: (string | null)[] = [];
     try {
+      if (typeof (root.shadowRoot as unknown as { moveBefore?: unknown }).moveBefore === 'function') {
+        throw new Error('Expected ShadowRoot.moveBefore to be disabled for fallback test');
+      }
       const rowB = root.shadowRoot!.querySelector<RenderHost>('[data-row="b"]')!;
       rowB.value = '20';
       const childWait = rowB.$whenRendered(() => rowB.shadowRoot!.querySelector('.action')!.textContent);
@@ -1133,8 +1141,10 @@ test('synchronous insertBefore moves preserve $whenRendered waits including <for
       fallbackText = await childWait;
       fallbackIds = Array.from(root.shadowRoot!.querySelectorAll('[data-row]'), el => el.getAttribute('data-row'));
     } finally {
-      if (savedMoveBefore) Object.defineProperty(Element.prototype, 'moveBefore', savedMoveBefore);
-      else delete proto.moveBefore;
+      if (savedElMoveBefore) Object.defineProperty(Element.prototype, 'moveBefore', savedElMoveBefore);
+      else delete elProto.moveBefore;
+      if (savedFragMoveBefore) Object.defineProperty(DocumentFragment.prototype, 'moveBefore', savedFragMoveBefore);
+      else delete fragProto.moveBefore;
     }
 
     // 3. Synchronous reparent out of root abandons root's wait while child's own wait still completes.

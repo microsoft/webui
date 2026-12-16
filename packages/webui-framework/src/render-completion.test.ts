@@ -1416,3 +1416,53 @@ test('synchronous connected DOM moves preserve own waits and prune out-of-scope 
   assert.equal(observingRender, false);
 });
 
+test('same-turn slot reassignment updates rendered scope across concurrent snapshot waits', async () => {
+  class SlotHost extends Host {
+    slotTarget: HTMLSlotElement | null = null;
+    override get assignedSlot(): HTMLSlotElement | null { return this.slotTarget; }
+  }
+  const outer = new Host();
+  const shadowHost = new Host();
+  shadowHost.parent = outer;
+  const fakeShadow = new Host();
+  Object.defineProperty(shadowHost, 'shadowRoot', { value: fakeShadow, configurable: true });
+  const slotA = new Host();
+  const slotB = new Host();
+  const panelA = new Host();
+  const panelB = new Host();
+  panelA.parent = fakeShadow;
+  panelB.parent = fakeShadow;
+  slotA.parent = panelA;
+  slotB.parent = panelB;
+
+  const child = new SlotHost();
+  child.parent = shadowHost;
+  child.slotTarget = slotA as unknown as HTMLSlotElement;
+
+  queueRenderWork(child, UPDATE_WORK);
+  // Open two waits so the turn-scoped pending snapshot is materialized while child is in slotA.
+  const unrelatedWait = whenRendered(outer, undefined, () => 'outer');
+  const firstPanelWait = whenRendered(panelA, undefined, () => 'panelA-initial');
+
+  // Reassign child from slotA -> slotB synchronously in the same turn without disconnecting.
+  child.slotTarget = slotB as unknown as HTMLSlotElement;
+
+  let panelBSettled = false;
+  const panelBWait = whenRendered(panelB, undefined, () => {
+    panelBSettled = true;
+    return 'panelB-reassigned';
+  });
+
+  // panelA opened AFTER reassignment must NOT capture child; panelB MUST capture child.
+  const panelAAfter = whenRendered(panelA, undefined, () => 'panelA-empty');
+  assert.equal(await panelAAfter, 'panelA-empty');
+  assert.equal(panelBSettled, false, 'new slot ancestor must capture pending reassigned child');
+
+  finish(child);
+  assert.equal(await panelBWait, 'panelB-reassigned');
+  assert.equal(await unrelatedWait, 'outer');
+  // Original panelA wait loses scope when child finishes under panelB.
+  assert.equal(await firstPanelWait, undefined);
+  assert.equal(observingRender, false);
+});
+

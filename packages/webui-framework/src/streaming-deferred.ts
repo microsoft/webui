@@ -506,6 +506,9 @@ function invokeActivationHook(
   }
   if (outcome === ACTIVATION_ACTIVATED || outcome === ACTIVATION_STATIC_HOST_OPT_OUT) {
     removeStreamingAttributes(el);
+    if (typeof window < 'u') {
+      (window.__webui as { _hc?: (target: Element, ok: number) => void } | undefined)?._hc?.(el, 1);
+    }
     return outcome;
   }
   return outcome === ACTIVATION_ANCESTOR_BARRIER || outcome === ACTIVATION_MISSING_TEMPLATE

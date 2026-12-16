@@ -50,6 +50,9 @@ export function abandonDeferredElement(el: Element): void {
     );
   } finally {
     removeStreamingAttributes(el);
+    if (typeof window < 'u') {
+      (window.__webui as { _hc?: (target: Element, ok: number) => void } | undefined)?._hc?.(el, 0);
+    }
   }
 }
 

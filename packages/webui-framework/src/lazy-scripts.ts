@@ -37,6 +37,9 @@ let requested: Set<string> | undefined;
 let warned: Set<string> | undefined;
 let warnedUnscripted = false;
 
+/** Shared read-only view of lazy script loads/loaders for optional hydration waiters. */
+export const lazyScriptState = [loads, loaders] as const;
+
 /** Register generated dependencies and their dynamic imports. */
 export function addScripts(regions: LazyRegions, scripts: LazyScriptLoaders): void {
   for (const region in regions) {

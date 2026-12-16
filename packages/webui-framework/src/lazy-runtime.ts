@@ -19,6 +19,7 @@ import { fail } from './fail.js';
 import { resolveAsset } from './asset-base.js';
 import { mergeInventoryBits } from './inventory-bits.js';
 import {
+  lazyScriptState,
   loadScripts,
   warnUnscriptedComponents,
   type ScriptFailure,
@@ -515,6 +516,7 @@ export function warmTemplatePack(
 ): void {
   if (!backgroundBlocked(region)) prefetch(region, url, styles, true);
 }
+(warmTemplatePack as { _ls?: typeof lazyScriptState })._ls = lazyScriptState;
 
 function arm(list: readonly Armed[]): void {
   for (const armed of list) {
