@@ -1891,8 +1891,8 @@ export function writeComplexProperty(
     if (!host['$hydrated'] && !host['$mp'] && (!replayAfterHydration || !element.isConnected)) {
       const pu = replayAfterHydration && host.$pu;
       if (pu && name in pu) {
-        delete pu[name];
-        delete target[name];
+        pu[name] = value;
+        return;
       }
       return queuePendingParentState(element, name, value, replayAfterHydration);
     }
@@ -2217,8 +2217,9 @@ function snapshotHydrationMismatch(
         snapC[ci] = [snapCond(cond, paths, src.scope), blockIdx, slot];
       }
     }
+    const inert = { meta: {}, targets: EMPTY_ARR, conds: EMPTY_ARR, repeats: EMPTY_ARR } as unknown as TemplateInstance;
     const conds = src.conds.map(s => (s && (s as TemplateInstance).meta
-      ? clonedMap.get(s as TemplateInstance)
+      ? clonedMap.get(s as TemplateInstance) ?? inert
       : undefined)) as TemplateInstance['conds'];
     const repeats = src.repeats.map((rep, ri) => {
       const repScope = cloneScope(rep.scope);
@@ -2231,7 +2232,7 @@ function snapshotHydrationMismatch(
         scope: repScope,
         container: null,
         start: null,
-        instances: rep.instances.map(c => clonedMap.get(c)).filter(Boolean) as TemplateInstance[],
+        instances: rep.instances.map(c => clonedMap.get(c) ?? inert),
       };
     });
     clonedMap.set(src, {
@@ -2450,7 +2451,7 @@ function mountTemplate(
     ? host.attachShadow(shadowInit === 1 ? OPEN_SHADOW : shadowInit)
     : null);
   const resetClientShadow = host['$rs'];
-  host['$rs'] = false;
+  if (resetClientShadow) host['$rs'] = false;
   const remountStructuralTemplate = reconnecting && (meta.c?.length || meta.r?.length);
 
   let root: ShadowRoot | HTMLElement = host;

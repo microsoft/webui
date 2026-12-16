@@ -4660,4 +4660,27 @@ test('captured undecorated meta.tr own property preserves own-property identity 
   hostF.connectedCallback();
   assert.equal(hostF.label, 'Live Authored Value', 'authored own field must receive live :prop value');
   assert.equal(textF.data, 'Live Authored Value', 'non-observable authored field replay must request targeted DOM update');
+
+  // 6. Upgraded detached host with captured undecorated `$pu` property overwritten by a live :prop write
+  //    preserves `this.label` as an own property on mount instead of demoting it into `$ts`.
+  const textG = { nodeType: 3, data: 'SSR', nextSibling: null };
+  const spanG = { nodeType: 1, localName: 'span', firstChild: textG, lastChild: textG, childNodes: [textG], nextSibling: null };
+  const hostG = new TemplateElement();
+  const rawG = hostG as unknown as Record<string, unknown> & {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    matches(sel: string): boolean;
+  };
+  rawG.localName = tag;
+  rawG.tagName = tag.toUpperCase();
+  rawG.isConnected = false;
+  rawG.matches = () => true;
+  rawG.childNodes.push(spanG);
+  rawG.label = 'Pre-Upgrade Label';
+  capturePreUpgrade(hostG, new Set());
+  writeComplexProperty(hostG, 'label', 'Detached Live Override', true);
+  rawG.isConnected = true;
+  hostG.connectedCallback();
+  assert.equal(Object.hasOwn(hostG, 'label'), true, 'captured undecorated meta.tr property must remain an own property after live :prop override');
+  assert.equal(rawG.label, 'Detached Live Override');
+  assert.equal(textG.data, 'Detached Live Override');
 });

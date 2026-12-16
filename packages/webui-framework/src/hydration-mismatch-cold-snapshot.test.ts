@@ -367,8 +367,17 @@ test('condition snapshot short-circuits unreachable operands and contains throwi
   cRaw.isConnected = true;
   cRaw.childNodes.push(cDiv);
   (cHost as unknown as Record<symbol, (p: string) => void>)[REQUEST_UPDATE]('count');
-  cHost.connectedCallback();
-  await new Promise((r) => setTimeout(r, 20));
+  (cHost as unknown as Record<symbol, (p: string) => void>)[REQUEST_UPDATE]('show');
+  const openCondWarnings: string[] = [];
+  const origWarn2 = console.warn;
+  console.warn = (msg?: unknown) => { openCondWarnings.push(String(msg)); };
+  try {
+    cHost.connectedCallback();
+    await new Promise((r) => setTimeout(r, 20));
+  } finally {
+    console.warn = origWarn2;
+  }
   assert.equal(cRaw.$hydrated, true);
   assert.equal(childGetterReads, 0, 'unreachable dp-less child subtree must not be evaluated during mismatch snapshot');
+  assert.deepEqual(openCondWarnings, [], 'matching open <if> with direct dp slot must not emit a false mismatch');
 });
