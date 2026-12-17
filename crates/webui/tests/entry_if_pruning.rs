@@ -2249,4 +2249,70 @@ console.log(JSON.stringify({{ done: r2.done }}));"#,
         "{}",
         String::from_utf8_lossy(&js_null_out.stderr)
     );
+
+    // 11. Conditional-owned boundary (with no nested entry <if>) before a post-boundary <for>
+    //     with `items: null` at start() must also stop head-time speculation (Rust + AOT JS).
+    let cond_b_files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Cond Boundary Before For</title></head>
+<body>
+  <if condition="showWrap">
+    <boundary name="wb"><div class="wb">WB</div></boundary>
+  </if>
+  <for each="row in items">
+    <if condition="row.show"><a-card></a-card></if>
+  </for>
+</body>
+</html>"#,
+        ),
+        ("a-card/a-card.html", "<div class=\"ac\">A</div>"),
+        ("a-card/a-card.css", ".ac { color: #111; }\n"),
+    ];
+    let (_d12, _r12, proto12, js12) =
+        build_fixture(&cond_b_files, CssStrategy::Link, DomStrategy::Light, false);
+    let proto12 = Arc::new(proto12);
+    let mut sess12 = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&proto12),
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("session12");
+    let st12_0 = sess12
+        .start(&json!({ "showWrap": true, "items": null }))
+        .expect("start12 with cond boundary and null items");
+    let b12 = st12_0.boundary.expect("wb").instance_id;
+    let _ = sess12
+        .resume(
+            b12,
+            &json!({ "showWrap": true, "items": [] }),
+            BoundaryMode::Final,
+        )
+        .expect("resume12");
+    assert!(sess12.advance().expect("finish12").done);
+
+    let js12_runner = format!(
+        r#"import * as m from {};
+const s = m.streamResponse({{ entry: 'index.html', requestPath: '/' }});
+const r0 = s.start({{ showWrap: true, items: null }});
+s.resume(r0.boundary.instanceId, {{ showWrap: true, items: [] }}, 'final');
+const r2 = s.advance();
+console.log(JSON.stringify({{ done: r2.done }}));"#,
+        serde_json::to_string(&format!(
+            "file:///{}",
+            js12.to_string_lossy().replace('\\', "/")
+        ))
+        .unwrap()
+    );
+    let js12_out = Command::new("node")
+        .args(["--input-type=module", "-e", &js12_runner])
+        .output()
+        .expect("node cond boundary");
+    assert!(
+        js12_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&js12_out.stderr)
+    );
 }

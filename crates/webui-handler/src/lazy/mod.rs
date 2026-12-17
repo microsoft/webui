@@ -326,6 +326,23 @@ fn step_entry_record<'protocol, 'state>(
             }
         }
         match step {
+            Step::Component { position, .. } => {
+                if input.skip_boundaries {
+                    if let Some(Fragment::Component(comp)) =
+                        record.fragments[*position].fragment.as_ref()
+                    {
+                        if input
+                            .protocol
+                            .fragments
+                            .get(&comp.fragment_id)
+                            .is_some_and(|l| l.contains_boundary)
+                        {
+                            state.frames.clear();
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             Step::Condition(position) => {
                 let Some(Fragment::IfCond(cond)) = record.fragments[*position].fragment.as_ref()
                 else {
@@ -360,6 +377,16 @@ fn step_entry_record<'protocol, 'state>(
                     });
                     return Ok(());
                 }
+                if input.skip_boundaries
+                    && input
+                        .protocol
+                        .fragments
+                        .get(&cond.fragment_id)
+                        .is_some_and(|l| l.contains_boundary)
+                {
+                    state.frames.clear();
+                    return Ok(());
+                }
             }
             Step::Repeat(position) => {
                 let Some(Fragment::ForLoop(repeat)) = record.fragments[*position].fragment.as_ref()
@@ -370,7 +397,14 @@ fn step_entry_record<'protocol, 'state>(
                     .render
                     .index(&repeat.fragment_id)
                     .ok_or_else(|| HandlerError::MissingFragment(repeat.fragment_id.clone()))?;
-                if input.index.records[target].flags & HAS_ENTRY_IF == 0 {
+                let target_has_entry_if = input.index.records[target].flags & HAS_ENTRY_IF != 0;
+                let target_has_boundary = input.skip_boundaries
+                    && input
+                        .protocol
+                        .fragments
+                        .get(&repeat.fragment_id)
+                        .is_some_and(|l| l.contains_boundary);
+                if !target_has_entry_if && !target_has_boundary {
                     continue;
                 }
                 let values = Values {
@@ -379,6 +413,13 @@ fn step_entry_record<'protocol, 'state>(
                     state: input.state,
                 };
                 let items = values.collection(&repeat.collection)?;
+                if !target_has_entry_if {
+                    if !items.is_empty() {
+                        state.frames.clear();
+                        return Ok(());
+                    }
+                    continue;
+                }
                 state.frames.push(EntryFrame::Record {
                     slot,
                     next,
@@ -591,6 +632,18 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                     return Err(invalid_plan());
                 };
                 let target = self.target(&component.fragment_id)?;
+                if in_entry_scope
+                    && self.input.skip_boundaries
+                    && self
+                        .input
+                        .protocol
+                        .fragments
+                        .get(&component.fragment_id)
+                        .is_some_and(|l| l.contains_boundary)
+                {
+                    self.frames.clear();
+                    return Ok(());
+                }
                 if !self.relevant(target, false) {
                     return Ok(());
                 }
@@ -619,7 +672,17 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                 };
                 let target = self.target(&condition.fragment_id)?;
                 let is_entry_if = in_entry_scope && !lazy && self.input.index.is_entry_if(target);
-                if !lazy && !is_entry_if && !self.relevant(target, in_entry_scope) {
+                let target_has_boundary = in_entry_scope
+                    && !lazy
+                    && self.input.skip_boundaries
+                    && self
+                        .input
+                        .protocol
+                        .fragments
+                        .get(&condition.fragment_id)
+                        .is_some_and(|l| l.contains_boundary);
+                let relevant = self.relevant(target, in_entry_scope);
+                if !lazy && !is_entry_if && !relevant && !target_has_boundary {
                     return Ok(());
                 }
                 let expression = condition.condition.as_ref().ok_or_else(invalid_plan)?;
@@ -629,7 +692,11 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                     } else if is_entry_if {
                         self.active.record_entry_if(condition.fragment_id.as_str());
                     }
-                    self.enter_record(target, in_entry_scope)?;
+                    if relevant {
+                        self.enter_record(target, in_entry_scope)?;
+                    } else if target_has_boundary {
+                        self.frames.clear();
+                    }
                 }
                 Ok(())
             }

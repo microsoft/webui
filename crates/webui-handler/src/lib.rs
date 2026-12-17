@@ -3891,6 +3891,10 @@ impl WebUIHandler {
         let Some(index) = context.lazy_index else {
             return Ok(());
         };
+        let entry_has_entry_if = context
+            .render_fragments
+            .index(context.entry_id)
+            .is_some_and(|slot| index.entry_has_entry_ifs(slot));
         let active = lazy::select(lazy::SelectionInput {
             protocol: context.protocol,
             render: &context.render_fragments,
@@ -3899,7 +3903,7 @@ impl WebUIHandler {
             entry: context.entry_id,
             request_path: context.request_path,
             routes: context.route_index,
-            skip_boundaries: context.streaming.is_some(),
+            skip_boundaries: context.streaming.is_some() && entry_has_entry_if,
         })?;
         if active.has_entry_ifs {
             context.route_chain = None;

@@ -1904,6 +1904,16 @@ fn emit_entry_if_selector(
                 Some(Fragment::BoundaryEnd(_)) => {
                     bdepth = bdepth.saturating_sub(1);
                 }
+                Some(Fragment::Component(comp))
+                    if bdepth == 0
+                        && analyzed
+                            .protocol
+                            .fragments
+                            .get(&comp.fragment_id)
+                            .is_some_and(|l| l.contains_boundary) =>
+                {
+                    out.push_str("  if (skipB) { lim.stop = true; lim.d--; return; }\n");
+                }
                 Some(Fragment::IfCond(if_cond)) => {
                     let cond_expr = emit_if_condition(analyzed.protocol, frag_id, if_cond, &scope)?;
                     let indent = if bdepth > 0 { "    " } else { "  " };
@@ -1940,11 +1950,45 @@ fn emit_entry_if_selector(
                                 "{indent}  _selIf{child_slot}(s, _so, lp, skipB, outL, outS, lim);"
                             );
                         }
+                    } else if analyzed
+                        .protocol
+                        .fragments
+                        .get(&if_cond.fragment_id)
+                        .is_some_and(|l| l.contains_boundary)
+                    {
+                        let _ = writeln!(
+                            out,
+                            "{indent}  if (skipB) {{ lim.stop = true; lim.d--; return; }}"
+                        );
                     }
                     let _ = writeln!(out, "{indent}}}");
                     if bdepth > 0 {
                         out.push_str("  }\n");
                     }
+                }
+                Some(Fragment::ForLoop(for_loop))
+                    if !analyzed
+                        .entry_if_containers
+                        .contains(for_loop.fragment_id.as_str())
+                        && bdepth == 0
+                        && analyzed
+                            .protocol
+                            .fragments
+                            .get(&for_loop.fragment_id)
+                            .is_some_and(|l| l.contains_boundary) =>
+                {
+                    let col_expr = emit_resolve_expr(&for_loop.collection, &scope);
+                    let id = tid;
+                    tid += 1;
+                    out.push_str("  if (skipB && !lim.hit && !lim.stop) {\n");
+                    let _ = write!(out, "    const _ea{id} = _arr({col_expr}, ");
+                    push_js_string(out, &for_loop.collection);
+                    out.push_str(");\n");
+                    let _ = writeln!(
+                        out,
+                        "    if (_ea{id} !== null && _ea{id}.length > 0) {{ lim.stop = true; lim.d--; return; }}"
+                    );
+                    out.push_str("  }\n");
                 }
                 Some(Fragment::ForLoop(for_loop))
                     if analyzed
