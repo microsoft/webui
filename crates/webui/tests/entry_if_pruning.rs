@@ -2866,4 +2866,91 @@ console.log(JSON.stringify({{ html, done: r.done }}));"#,
             .is_empty(),
         "ordinary lazy-body CSS (without a route) must NOT force post-boundary entry <if> eager"
     );
+
+    // 17. Active entry `<if lazy>` wrapping only a `<boundary>` before a post-boundary `<for>`
+    //     whose collection is `null` at `start()` must stop head-time speculation cleanly.
+    let lazy_b_dir = TempDir::new().expect("lazy boundary tempdir");
+    let lazy_b_app = lazy_b_dir.path().join("app");
+    for (name, content) in [
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Lazy Boundary Before For</title></head>
+<body>
+  <if condition="showLazy" lazy>
+    <boundary name="lb"><div class="lb">LB</div></boundary>
+  </if>
+  <for each="row in items">
+    <if condition="row.show"><a-card></a-card></if>
+  </for>
+</body>
+</html>"#,
+        ),
+        ("a-card/a-card.html", "<div class=\"ac\">A</div>"),
+        ("a-card/a-card.css", ".ac { color: #111; }\n"),
+    ] {
+        let p = lazy_b_app.join(name);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, content).unwrap();
+    }
+    let lazy_b_res = build(BuildOptions {
+        app_dir: lazy_b_app,
+        entry: "index.html".to_owned(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("lazy boundary build");
+    let lazy_b_proto =
+        Arc::new(Protocol::from_protobuf(&lazy_b_res.protocol_bytes).expect("lazy b proto"));
+    let mut sess19 = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&lazy_b_proto),
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("session19");
+    let st19_0 = sess19
+        .start(&json!({ "showLazy": true, "items": null }))
+        .expect("start19 with lazy boundary and null items");
+    let b19 = st19_0.boundary.expect("lb").instance_id;
+    let _ = sess19
+        .resume(
+            b19,
+            &json!({ "showLazy": true, "items": [] }),
+            BoundaryMode::Final,
+        )
+        .expect("resume19");
+    assert!(sess19.advance().expect("finish19").done);
+
+    // 18. A protocol with unpopulated `style_closures` (e.g. low-level HtmlParser/FAST callers
+    //     without CSS) must NOT enable entry `<if>` pruning.
+    let mut unpop = lazy_ctrl_res.protocol.clone();
+    unpop.style_closures.clear();
+    for comp in unpop.components.values_mut() {
+        comp.css.clear();
+        comp.css_href.clear();
+    }
+    let entry_ifs = unpop.entry_if_fragments(&["index.html"]);
+    assert!(!entry_ifs.is_empty(), "fixture must contain an entry <if>");
+    assert!(
+        unpop
+            .prunable_entry_if_fragments(&["index.html"])
+            .is_empty(),
+        "empty style_closures must not mark entry <if>s as prunable"
+    );
+    let unpop_proto = Protocol::new(unpop);
+    let partial_json = unpop_proto
+        .render_partial(json!({ "show": false }), "index.html", "/", "")
+        .expect("render_partial with empty style_closures");
+    let partial_val: Value = serde_json::from_str(&partial_json).expect("partial json");
+    assert!(
+        partial_val["templates"]
+            .as_object()
+            .is_some_and(|t| t.contains_key("footer-card")),
+        "unpopulated style_closures must retain false-branch templates in render_partial: {partial_json}"
+    );
 }

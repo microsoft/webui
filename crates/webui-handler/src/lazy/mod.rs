@@ -682,7 +682,6 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                 let target = self.target(&condition.fragment_id)?;
                 let is_entry_if = in_entry_scope && !lazy && self.input.index.is_entry_if(target);
                 let target_has_boundary = in_entry_scope
-                    && !lazy
                     && self.input.skip_boundaries
                     && self
                         .input

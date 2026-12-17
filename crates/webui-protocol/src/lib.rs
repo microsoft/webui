@@ -848,12 +848,14 @@ impl WebUiProtocol {
     /// Return whether an entry-scoped `<if>` fragment ID is actively pruned
     /// under this protocol's compiled style-closure metadata.
     ///
-    /// Builds compiled with `--keep-client-templates` omit entry `<if>` roots
-    /// from `style_closures` (leaving their styles in the entry closure),
-    /// disabling pruning without requiring a `.proto` schema change.
+    /// Builds compiled with `--keep-client-templates` or FAST plugins omit
+    /// entry `<if>` roots from `style_closures` (leaving their styles in the
+    /// entry closure), and low-level `WebUIProtocol` callers that have not
+    /// populated `style_closures` also retain false-branch templates without
+    /// requiring a `.proto` schema change.
     #[must_use]
     pub fn is_prunable_entry_if(&self, if_id: &str) -> bool {
-        self.style_closures.is_empty() || self.style_closures.contains_key(if_id)
+        self.style_closures.contains_key(if_id)
     }
 
     /// Return the subset of [`Self::entry_if_fragments`] eligible for pruning
