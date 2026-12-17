@@ -58,11 +58,16 @@ class FakeElement extends EventTarget {
   rel = '';
   href = '';
   nonce = '';
+  disabled = false;
   textContent = '';
   removed = false;
   parent?: FakeParent;
   sheet: CSSStyleSheet | null = null;
   private readonly attributes = new Map<string, string>();
+
+  get relList(): { contains(token: string): boolean } {
+    return { contains: (token: string) => this.rel.split(/\s+/).includes(token) };
+  }
 
   constructor(localName = '') {
     super();
@@ -75,6 +80,10 @@ class FakeElement extends EventTarget {
 
   getAttribute(name: string): string | null {
     return this.attributes.get(name) ?? null;
+  }
+
+  hasAttribute(name: string): boolean {
+    return this.attributes.has(name) || (name === 'href' && this.href !== '');
   }
 
   get parentNode(): FakeParent | undefined {
@@ -130,6 +139,10 @@ class FakeParent {
     this.childElements.push(child);
     child.parent = this;
     return child;
+  }
+
+  prepend(child: FakeElement): void {
+    this.insertBefore(child, this.childElements[0] ?? null);
   }
 
   insertBefore(child: FakeElement, before: FakeElement | null): FakeElement {
@@ -2508,5 +2521,289 @@ describe('inline style CSSStyleSheet promotion', () => {
     } finally {
       setCssModuleLoaderForTests(undefined);
     }
+  });
+
+  test('demoting adopted module after existing DOM style preserves [A, B, C] cascade order', async () => {
+    const doc = fakeDocument();
+    const root = fakeShadow(doc);
+    const host = {} as HTMLElement;
+    const modSheet = { cssRules: [] } as unknown as CSSStyleSheet;
+    setCssModuleLoaderForTests(() => Promise.resolve({ default: modSheet }));
+    try {
+      registerComponentStyles({
+        version: 1,
+        strategy: 'style',
+        resources: {
+          'style-a': { kind: 'style', css: '.a{color:red}' },
+          'mod-b': { kind: 'module', specifier: '#webui-style/mod-b', css: '.b{color:green}' },
+          'style-c': { kind: 'style', css: '.c{color:blue}' },
+        },
+        closures: {
+          'comp-ab': ['style-a', 'mod-b'],
+          'comp-c': ['style-c'],
+        },
+      }, doc);
+
+      await installComponentStyles('comp-ab', root, host);
+      assert.deepEqual(root.adoptedStyleSheets, [modSheet]);
+      assert.deepEqual(
+        (root as unknown as FakeParent).children.map((c) => c.getAttribute('data-webui-resource')),
+        ['style-a'],
+      );
+
+      await installComponentStyles('comp-c', root, host);
+      assert.deepEqual(root.adoptedStyleSheets, []);
+      assert.deepEqual(
+        (root as unknown as FakeParent).children.map((c) => c.getAttribute('data-webui-resource')),
+        ['style-a', 'mod-b', 'style-c'],
+        'demoted mod-b must sit after style-a and before style-c',
+      );
+    } finally {
+      setCssModuleLoaderForTests(undefined);
+    }
+  });
+
+  function withAuthorizedLinkTiming(doc: Document, run: () => void): void {
+    const prevDoc = globalThis.document;
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: Object.assign(doc, { adoptedStyleSheets: [] }),
+      writable: true,
+    });
+    Object.defineProperty(performance, 'getEntriesByName', {
+      configurable: true,
+      value: () => [{
+        initiatorType: 'link',
+        redirectEnd: 0,
+        redirectStart: 0,
+        responseStatus: 200,
+        startTime: Number.MAX_SAFE_INTEGER,
+        workerStart: 0,
+      }],
+    });
+    try {
+      run();
+    } finally {
+      Reflect.deleteProperty(performance, 'getEntriesByName');
+      Object.defineProperty(globalThis, 'document', {
+        configurable: true,
+        value: prevDoc,
+        writable: true,
+      });
+    }
+  }
+
+  function fakeHost(doc: Document): HTMLElement {
+    const props = new Map<string, { value: string; priority: string }>();
+    return Object.assign(new FakeElement('x-host'), {
+      ownerDocument: doc,
+      style: {
+        getPropertyValue: (name: string) => props.get(name)?.value ?? '',
+        getPropertyPriority: (name: string) => props.get(name)?.priority ?? '',
+        setProperty: (name: string, value: string, priority = '') => {
+          props.set(name, { value, priority });
+        },
+        removeProperty: (name: string) => {
+          const prev = props.get(name)?.value ?? '';
+          props.delete(name);
+          return prev;
+        },
+      },
+    }) as unknown as HTMLElement;
+  }
+
+  test('demoting a promoted link re-enables disabled marker without detaching insertBefore anchor and keeps sheet until settled', () => {
+    withInlineConstructableSheets(() => {
+      const doc = fakeDocument();
+      withAuthorizedLinkTiming(doc, () => {
+      const host = fakeHost(doc);
+      registerComponentStyles({
+        version: 1,
+        strategy: 'link',
+        resources: {
+          'link-a': { kind: 'link', href: '/a.css' },
+          'style-b': { kind: 'style', css: '@import url("/b.css"); .b{color:blue}' },
+        },
+        closures: {
+          'comp-a': ['link-a'],
+          'comp-b': ['style-b'],
+        },
+      }, doc);
+
+      // First root mounts link-a, loads it, and promotes its sheet.
+      const sourceRoot = fakeShadow(doc);
+      Object.defineProperty(sourceRoot, 'firstChild', { get: () => null });
+      // Enforce real DOM insertBefore NotFoundError when anchor is detached.
+      const origInsert = (sourceRoot as unknown as FakeParent).insertBefore.bind(sourceRoot);
+      (sourceRoot as unknown as FakeParent).insertBefore = (child, before) => {
+        if (before && before.parentNode !== (sourceRoot as unknown as FakeParent)) {
+          throw new Error('NotFoundError: reference node is not a child of this node');
+        }
+        return origInsert(child, before);
+      };
+
+      installMountedComponentStyles('comp-a', sourceRoot, host, COMPONENT_ROOT_FRESH | COMPONENT_LINKS_EAGER);
+      const sourceLink = (sourceRoot as unknown as FakeParent).children.find((c) => c.localName === 'link')!;
+      assert.ok(sourceLink);
+      sourceLink.sheet = {
+        cssRules: [{ cssText: '.a{color:red}' }],
+        href: sourceLink.href,
+      } as unknown as CSSStyleSheet;
+      sourceLink.dispatchEvent(new Event('load'));
+      assert.equal(sourceRoot.adoptedStyleSheets.length, 1, 'link-a promoted to adoptedStyleSheets');
+      assert.equal((sourceLink as unknown as { disabled: boolean }).disabled, true);
+
+      // Simulate an unloaded state when re-enabling to verify sheet retention until load.
+      sourceLink.sheet = null;
+      const promotedSheet = sourceRoot.adoptedStyleSheets[0];
+
+      // Mounting comp-b demotes link-a on sourceRoot where disabled link-a is firstElementChild.
+      const guardEvents: number[] = [];
+      setLinkGuardHook((_h, state) => { guardEvents.push(state); });
+      try {
+        assert.doesNotThrow(() => {
+          installComponentStyles('comp-b', sourceRoot, host);
+        });
+        assert.equal(sourceLink.removed, false, 'existing disabled <link> marker should be reused in place');
+        assert.equal((sourceLink as unknown as { disabled: boolean }).disabled, false);
+        assert.deepEqual(
+          (sourceRoot as unknown as FakeParent).children
+            .map((c) => c.getAttribute('data-webui-resource'))
+            .filter(Boolean),
+          ['link-a', 'style-b'],
+        );
+        assert.deepEqual(
+          sourceRoot.adoptedStyleSheets,
+          [promotedSheet],
+          'adopted sheet stays active until the demoted link settles',
+        );
+        assert.equal(guardEvents[0], 0, 'eager demoted link installs Link load guard');
+
+        sourceLink.sheet = { cssRules: [] } as unknown as CSSStyleSheet;
+        sourceLink.dispatchEvent(new Event('load'));
+        assert.deepEqual(
+          sourceRoot.adoptedStyleSheets,
+          [],
+          'adopted sheet is removed once the demoted link settles without re-promoting',
+        );
+        assert.ok(guardEvents.includes(2), 'Link load guard settles when demoted link loads');
+      } finally {
+        setLinkGuardHook(undefined);
+      }
+      });
+    });
+  });
+
+  test('demoted async link outside incoming closure keeps sheet until load, stays guarded, and blocks lazy readiness', async () => {
+    let pending: Promise<void> | undefined;
+    let lazySettled = false;
+    withInlineConstructableSheets(() => {
+      const doc = fakeDocument();
+      withAuthorizedLinkTiming(doc, () => {
+      const host = fakeHost(doc);
+      registerComponentStyles({
+        version: 1,
+        strategy: 'link',
+        resources: {
+          'shared-link': { kind: 'link', href: '/shared.css' },
+          'later-style': { kind: 'style', css: '@import url("/later.css"); .l{color:blue}' },
+        },
+        closures: {
+          'comp-shared': ['shared-link'],
+          'comp-later': ['later-style'],
+        },
+      }, doc);
+
+      // Prime shared-link promotion via first root.
+      const r1 = fakeShadow(doc);
+      Object.defineProperty(r1, 'firstChild', { get: () => null });
+      installMountedComponentStyles('comp-shared', r1, host, COMPONENT_ROOT_FRESH | COMPONENT_LINKS_EAGER);
+      const l1 = (r1 as unknown as FakeParent).children.find((c) => c.localName === 'link')!;
+      assert.ok(l1);
+      l1.sheet = {
+        cssRules: [{ cssText: '.shared{color:teal}' }],
+        href: l1.href,
+      } as unknown as CSSStyleSheet;
+      l1.dispatchEvent(new Event('load'));
+      const sharedSheet = r1.adoptedStyleSheets[0];
+      assert.ok(sharedSheet, 'first root promotes shared-link');
+
+      // Second fresh root adopts shared-link with zero DOM markers.
+      const r2 = fakeShadow(doc);
+      Object.defineProperty(r2, 'firstChild', { get: () => null });
+      installMountedComponentStyles('comp-shared', r2, host, COMPONENT_ROOT_FRESH);
+      assert.equal((r2 as unknown as FakeParent).children.length, 0);
+      assert.deepEqual(r2.adoptedStyleSheets, [sharedSheet]);
+
+      // Track lazy readiness during demotion on r2.
+      pending = installLazyComponentStyles('comp-later', r2, host)?.then(() => {
+        lazySettled = true;
+      });
+      assert.ok(pending, 'lazy install must wait for demoted async link outside incoming closure');
+      const demotedLink = (r2 as unknown as FakeParent).children.find((c) => c.localName === 'link');
+      assert.ok(demotedLink, 'demoted link must be recreated in shadow root');
+      assert.equal(demotedLink.getAttribute('data-webui-resource'), 'shared-link');
+      assert.deepEqual(
+        (r2 as unknown as FakeParent).children
+          .map((c) => c.getAttribute('data-webui-resource'))
+          .filter(Boolean),
+        ['shared-link', 'later-style'],
+      );
+      assert.deepEqual(
+        r2.adoptedStyleSheets,
+        [sharedSheet],
+        'adopted sheet must remain active while replacement link is still loading',
+      );
+      assert.equal(lazySettled, false);
+
+      demotedLink.sheet = { cssRules: [] } as unknown as CSSStyleSheet;
+      demotedLink.dispatchEvent(new Event('load'));
+      assert.deepEqual(
+        r2.adoptedStyleSheets,
+        [],
+        'adopted sheet is dropped on load without being re-promoted over later-style',
+      );
+      });
+    });
+    await pending;
+    assert.equal(lazySettled, true);
+  });
+
+  test('demoteAdoptedSheets lookup does not promote an unpromoted link record when sharing is disabled', () => {
+    withInlineConstructableSheets((counts) => {
+      const doc = fakeDocument();
+      withAuthorizedLinkTiming(doc, () => {
+      const host = fakeHost(doc);
+      registerComponentStyles({
+        version: 1,
+        strategy: 'link',
+        resources: {
+          'no-share-link': { kind: 'link', href: '/noshare.css' },
+          'extra-style': { kind: 'style', css: '.e{color:purple}' },
+        },
+        closures: {
+          'comp-ns': ['no-share-link'],
+          'comp-e': ['extra-style'],
+        },
+      }, doc);
+
+      // Mount link on an eager/lazy-owner root so it loads & authorizes its record without promoting a CSSStyleSheet.
+      const root = fakeShadow(doc);
+      Object.defineProperty(root, 'firstChild', { get: () => null });
+      installMountedComponentStyles('comp-ns', root, host, COMPONENT_ROOT_FRESH | COMPONENT_LAZY_OWNER);
+      const link = (root as unknown as FakeParent).children[0];
+      link.sheet = {
+        cssRules: [{ cssText: '.ns{color:orange}' }],
+        href: link.href,
+      } as unknown as CSSStyleSheet;
+      link.dispatchEvent(new Event('load'));
+      assert.equal(counts.replaceSync, 0, 'lazy-owner root must not promote link sheet');
+
+      // Mounting an unrelated style when root has an adopted sheet must not trigger promoteSource on no-share-link.
+      root.adoptedStyleSheets = [{ cssRules: [] } as unknown as CSSStyleSheet];
+      installComponentStyles('comp-e', root, host);
+      assert.equal(counts.replaceSync, 0, 'demoteAdoptedSheets must inspect existing promoted sheets only');
+      });
+    });
   });
 });

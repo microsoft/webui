@@ -44,16 +44,6 @@ pub fn parse_component_style_filename(name: &str) -> Option<(&str, Option<CssStr
     (!stem.is_empty()).then_some((stem, strategy))
 }
 
-/// Infer a per-component CSS strategy override from a stylesheet path.
-///
-/// Returns `Some(strategy)` for `*.link.css`, `*.style.css`, and `*.module.css`,
-/// and `None` for plain `*.css` or any other filename.
-#[must_use]
-pub fn css_strategy_from_style_path(path: &Path) -> Option<CssStrategy> {
-    let name = path.file_name()?.to_str()?;
-    parse_component_style_filename(name).and_then(|(_, strategy)| strategy)
-}
-
 /// Infer a per-component CSS strategy override for an explicit `(html_path, css_path)` pair.
 ///
 /// When `css_path`'s raw `.css`-stripped stem exactly matches `html_path`'s

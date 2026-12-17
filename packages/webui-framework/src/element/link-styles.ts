@@ -268,10 +268,11 @@ export function preloadComponentAssetStyles(
 export function promotedComponentLinkSheet(
   owner: Document,
   resource: string | { href: string; base?: string },
+  existingOnly?: boolean,
 ): CSSStyleSheet | undefined {
   const href = typeof resource === 'string' ? resource : resolveAsset(resource.href, owner, resource);
   const record = componentLinkRecords.get(owner)?.get(href);
-  return record && (record.sh ?? promoteSource(record));
+  return record && (record.sh ?? (existingOnly ? undefined : promoteSource(record)));
 }
 
 /**
@@ -721,12 +722,7 @@ function getTemplateLinkStyleState(
   const cached = templateLinkStyles.get(meta);
   if (cached) return cached;
 
-  if (!templateHtmlMayContainLink(meta.h)) {
-    templateLinkStyles.set(meta, NO_LINK_STYLE_STATE);
-    return NO_LINK_STYLE_STATE;
-  }
-
-  const descriptors = getTemplateStylesheets(meta);
+  const descriptors = templateHtmlMayContainLink(meta.h) ? getTemplateStylesheets(meta) : undefined;
   if (!descriptors) {
     templateLinkStyles.set(meta, NO_LINK_STYLE_STATE);
     return NO_LINK_STYLE_STATE;
@@ -739,7 +735,10 @@ function getTemplateLinkStyleState(
   if (descriptors.length === 0) return state;
 
   if (!supportsConstructableStylesheets()) {
-    state.res = fallbackResults(descriptors, 'constructable stylesheets unavailable');
+    const r = typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? 'constructable stylesheets unavailable'
+      : 'native';
+    state.res = descriptors.map(d => ({ href: resolveHref(d.href), r }));
     return state;
   }
 
@@ -801,13 +800,9 @@ function createStylesheetPreload(
   preload.href = href;
   // Speculative preloads must not compete with the page's own requests.
   if (priority === 'low') preload.fetchPriority = priority;
-  if (descriptor?.co !== null && descriptor?.co !== undefined) {
-    preload.crossOrigin = descriptor.co;
-  }
+  if (descriptor?.co != null) preload.crossOrigin = descriptor.co;
   if (descriptor?.int) preload.integrity = descriptor.int;
-  if (descriptor?.rp) {
-    preload.referrerPolicy = descriptor.rp;
-  }
+  if (descriptor?.rp) preload.referrerPolicy = descriptor.rp;
   return preload;
 }
 
@@ -847,13 +842,6 @@ function hasDefaultPreloadAttributes(
   descriptor: TemplateStylesheetDescriptor,
 ): boolean {
   return descriptor.co === null && !descriptor.int && !descriptor.rp;
-}
-
-function fallbackResults(
-  descriptors: readonly TemplateStylesheetDescriptor[],
-  reason: string,
-): readonly LinkStyleFailure[] {
-  return descriptors.map(d => ({ href: resolveHref(d.href), r: reason }));
 }
 
 function unsupportedLinkReason(
@@ -944,23 +932,12 @@ function componentLinkRecordsFor(
   links: readonly HTMLLinkElement[],
 ): ComponentLinkRecord[] {
   let records = componentLinkRecords.get(owner);
-  if (!records) {
-    records = new Map();
-    componentLinkRecords.set(owner, records);
-  }
+  if (!records) componentLinkRecords.set(owner, records = new Map());
   const result = new Array<ComponentLinkRecord>(links.length);
   for (let i = 0; i < links.length; i++) {
     const href = links[i].href;
     let record = records.get(href);
-    if (!record) {
-      record = {
-        a: false,
-        t: Infinity,
-        u: false,
-        m: false,
-      };
-      records.set(href, record);
-    }
+    if (!record) records.set(href, record = { a: false, t: Infinity, u: false, m: false });
     result[i] = record;
   }
   return result;

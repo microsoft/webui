@@ -33,8 +33,7 @@ pub use lazy::{lazy_block_id, lazy_fragment_id};
 pub mod style_filename;
 pub use style_filename::{
     ambiguous_component_stylesheet_message, conflicting_component_stylesheets_message,
-    css_strategy_for_template_paths, css_strategy_from_style_path, parse_component_style_filename,
-    COMPONENT_STYLE_SUFFIXES,
+    css_strategy_for_template_paths, parse_component_style_filename, COMPONENT_STYLE_SUFFIXES,
 };
 
 #[cfg(any(feature = "content-identity", feature = "projection-manifest"))]

@@ -1708,28 +1708,28 @@ pub(crate) fn build_style_escape_and_ineligible_resources(
     style_resource_index: &HashMap<String, u32>,
 ) -> (HashSet<String>, Box<[u8]>) {
     let mut escape = HashSet::new();
-    let mut ineligible = Vec::new();
-    let mut check = |name: &str, css: &str| {
-        if css.is_empty() {
-            return;
-        }
-        let needs_escape = crate::html_encode::style_text_needs_escape(css);
-        if needs_escape {
-            escape.insert(name.to_string());
-        }
-        // HTML raw-text parsing normalizes CR to LF and replaces NUL with U+FFFD,
-        // and `write_style_text` escapes `</style`. Keep catalog text for those.
-        if needs_escape || memchr2(b'\r', 0, css.as_bytes()).is_some() {
-            if let Some(&index) = style_resource_index.get(name) {
-                set_component(&mut ineligible, index);
-            }
-        }
-    };
+    let mut ineligible_names = Vec::new();
     for (name, component) in &protocol.components {
-        check(name, &component.css);
+        scan_inline_css_resource(
+            name.as_str(),
+            &component.css,
+            &mut escape,
+            &mut ineligible_names,
+        );
     }
     for chunk in &protocol.style_chunks {
-        check(&chunk.name, &chunk.css);
+        scan_inline_css_resource(
+            chunk.name.as_str(),
+            &chunk.css,
+            &mut escape,
+            &mut ineligible_names,
+        );
+    }
+    let mut ineligible = Vec::new();
+    for name in ineligible_names {
+        if let Some(&index) = style_resource_index.get(name) {
+            set_component(&mut ineligible, index);
+        }
     }
     (escape, ineligible.into_boxed_slice())
 }

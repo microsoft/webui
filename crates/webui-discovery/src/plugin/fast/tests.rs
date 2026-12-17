@@ -381,3 +381,43 @@ fn fast_exported_styles_require_matching_stem_and_reject_sibling_override_confli
     .expect_err("expected conflict between exported button.styles.css and sibling button.link.css");
     assert!(err.to_string().contains("multiple stylesheet files"));
 }
+
+#[test]
+fn fast_package_styles_preserve_legacy_fallback_selection() {
+    let root = tempfile::TempDir::new().unwrap();
+    let pkg = root.path().join("pkg");
+    let dist = pkg.join("dist");
+    fs::create_dir_all(&dist).unwrap();
+
+    // Package shipping both `button.template-webui.css` and `button.styles.css`
+    // must keep selecting `button.styles.css` when no strategy override exists.
+    let template = dist.join("button.template-webui.html");
+    fs::write(&template, "<template>btn</template>").unwrap();
+    fs::write(
+        dist.join("button.template-webui.css"),
+        ":host { color: red; }",
+    )
+    .unwrap();
+    fs::write(dist.join("button.styles.css"), ":host { color: green; }").unwrap();
+
+    let canonical_root = pkg.canonicalize().unwrap();
+    let canonical_template = template.canonicalize().unwrap();
+    let (selected, strategy) = resolve_package_styles(&canonical_root, &canonical_template)
+        .unwrap()
+        .expect("expected package fallback stylesheet");
+    assert_eq!(strategy, None);
+    assert_eq!(
+        selected.file_name().and_then(|name| name.to_str()),
+        Some("button.styles.css")
+    );
+
+    // Plain `.html` package templates must not start selecting sibling `.css` files.
+    let plain_template = dist.join("plain-card.html");
+    fs::write(&plain_template, "<div>card</div>").unwrap();
+    fs::write(dist.join("plain-card.css"), "div { color: blue; }").unwrap();
+    let canonical_plain = plain_template.canonicalize().unwrap();
+    assert_eq!(
+        resolve_package_styles(&canonical_root, &canonical_plain).unwrap(),
+        None
+    );
+}

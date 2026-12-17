@@ -535,3 +535,27 @@ test('dynamic mixed-strategy closures fail fast when a resource strategy engine 
   }
 });
 
+test('lightLinkStyles rejects dynamically registered Shadow template containing authored <link rel="stylesheet">', async () => {
+  const shadowLinkEnv = installBrowserMocks({
+    state: {},
+    templates: {},
+  });
+  try {
+    const mod = await loadIsolated(`
+      export { startRuntime } from './runtime.js';
+      export { lightLinkStyles } from './styles/light-link.js';
+      export { requireComponentStyleRuntime } from './element/style-runtime.js';
+    `);
+    (mod.startRuntime as (c: unknown) => void)({ capabilities: [mod.lightLinkStyles] });
+    assert.throws(
+      () => (mod.requireComponentStyleRuntime as (r: string, m: unknown) => void)(
+        'shadow-card',
+        { v: 8, h: '<link rel="stylesheet" href="/shadow.css"><p></p>', sd: 1 },
+      ),
+      /linkStyles.*@microsoft\/webui-framework\/styles\/link\.js/,
+    );
+  } finally {
+    shadowLinkEnv.restore();
+  }
+});
+

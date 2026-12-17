@@ -88,13 +88,17 @@ export function requireComponentStyleRuntime(
   ownerDocument: Document = globalThis.document,
   ssrLight?: boolean,
 ): ComponentStyleRuntime | undefined {
-  if (componentStyleRuntime) return componentStyleRuntime;
+  const links = !componentStyleRuntime || (meta.sd && !componentStyleRuntime.il)
+    ? containsTemplateLinks(meta)
+    : false;
+  if (componentStyleRuntime && !links) {
+    return componentStyleRuntime;
+  }
   if (
-    containsTemplateLinks(meta) ||
+    links ||
     hasCatalogStyleWork(tag, ownerDocument, ssrLight)
   ) {
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-      const links = containsTemplateLinks(meta);
       const s = (ownerDocument?.defaultView ?? globalThis.window)?.__webui?.componentStyles;
       const k = links
         ? 'l'

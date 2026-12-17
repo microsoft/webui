@@ -7,8 +7,10 @@
  */
 
 import {
+  adoptPreparedSheets,
   COMPONENT_LAZY_OWNER,
   COMPONENT_ROOT_FRESH,
+  listenLink,
 } from './sheet-adopt.js';
 import { resolveAsset } from '../asset-base.js';
 import {
@@ -456,42 +458,213 @@ export function demoteAdoptedSheets(
   end: number,
   append: ResourceAppender,
   markers: Map<string, Element> | undefined,
-  linkSheet?: (owner: Document, r: { href: string; base?: string }) => CSSStyleSheet | undefined,
-): void {
-  const cur = (target as ShadowRoot).adoptedStyleSheets;
+  linkSheet?: (
+    owner: Document,
+    r: { href: string; base?: string },
+    existingOnly?: boolean,
+  ) => CSSStyleSheet | undefined,
+  linkElements?: HTMLLinkElement[],
+): Map<string, Element> | undefined {
+  const root = target as ShadowRoot;
+  const cur = root.adoptedStyleSheets;
   const mo = state.mo;
-  if (end < 0 || (!cur?.length && !mo?.size)) return;
-  let next = cur;
-  const anc = markerScope(target).firstElementChild;
+  if (end < 0 || (!cur?.length && !mo?.size)) return markers;
   const ids = new Set<string>(typeof state.i === 'string' ? [state.i] : state.i);
   mo?.forEach((_, id) => ids.add(id));
-  const me = state.me;
+  const pending: Array<[string, ComponentStyleResource | undefined, CSSStyleSheet | undefined, number]> = [];
   for (const id of ids) {
     const r = catalog.resources.get(id);
     const inMo = mo?.has(id);
     const s = inMo ? mo!.get(id)
-      : r?.kind === 'link' ? linkSheet?.(owningDocument(target), r)
+      : r?.kind === 'link' ? linkSheet?.(owningDocument(target), r, true)
       : (r as { sheet?: CSSStyleSheet } | undefined)?.sheet;
-    const has = s && next?.includes(s);
-    const idx = closure.indexOf(id);
-    if (inMo ? idx > end : !has) continue;
-    if (has) next = next!.filter(x => x !== s);
+    const pos = s && cur ? cur.indexOf(s) : -1;
+    if (inMo ? closure.indexOf(id) > end : pos < 0) continue;
+    pending.push([id, r, s, pos]);
+  }
+  if (!pending.length) return markers;
+  pending.sort((a, b) => (a[3] >>> 0) - (b[3] >>> 0));
+
+  const scope = markerScope(target);
+  markers ??= directResourceMarkers(target, state, catalog);
+  let anc: Element | null = scope.firstElementChild;
+  if (markers) for (const m of markers.values()) if (m.parentNode === scope) anc = m.nextElementSibling;
+  let next = cur;
+  const me = state.me;
+
+  for (let [id, r, s, pos] of pending) {
     mo?.delete(id);
     let el = me?.get(id);
     if (el) {
       me!.delete(id);
       markResourceInstalled(state, id, r, el);
     } else {
-      (markers ??= directResourceMarkers(target, state, catalog))?.get(id)?.remove();
-      markers?.delete(id);
-      state.m = undefined;
-      if (idx >= 0 && idx <= end) state.i = dropCompactId(state.i, id);
-      else if (r) el = append(target, catalog, id, r, anc, false);
+      const existing = markers?.get(id);
+      if (existing?.localName === 'link') {
+        (el = existing as HTMLLinkElement).disabled = false;
+      } else {
+        if (existing) { existing.remove(); markers!.delete(id); }
+        if (r && (el = append(target, catalog, id, r, anc, false))) {
+          markResourceInstalled(state, id, r, el);
+        }
+        state.m = undefined;
+      }
+      if (el?.localName === 'link' && !(el as HTMLLinkElement).sheet) {
+        const link = el as HTMLLinkElement;
+        linkElements?.push(link);
+        if (pos >= 0) {
+          pos = -1;
+          const onSettle: EventListener = () => {
+            listenLink(link, onSettle, true);
+            const sheets = root.adoptedStyleSheets;
+            if (sheets?.includes(s!)) root.adoptedStyleSheets = sheets.filter(x => x !== s);
+          };
+          listenLink(link, onSettle);
+        }
+      }
     }
-    if (el) markers?.set(id, el);
+    if (pos >= 0) next = next!.filter(x => x !== s);
+    if (el) (markers ??= new Map()).set(id, el);
   }
-  if (next !== cur) (target as ShadowRoot).adoptedStyleSheets = next!;
+  if (next !== cur) root.adoptedStyleSheets = next!;
+  return markers;
 }
+
+export type ShadowPromoteLinkOps = readonly [
+  tryAppendNative: (
+    target: ShadowRoot,
+    id: string,
+    resource: { href: string; base?: string },
+  ) => HTMLLinkElement | null | false,
+  promotedSheet: (
+    owner: Document,
+    resource: { href: string; base?: string },
+    existingOnly?: boolean,
+  ) => CSSStyleSheet | undefined,
+  install: (
+    host: HTMLElement,
+    target: ShadowRoot,
+    links: readonly HTMLLinkElement[],
+    flags: number,
+    startedAt?: number,
+  ) => void,
+  ...unknown[],
+];
+export type ShadowPromoteStyleOps = readonly [
+  append: (
+    target: StyleTarget,
+    catalog: DocumentCatalog,
+    id: string,
+    resource: Extract<ComponentStyleResource, { kind: 'style' }>,
+    before?: Element | null,
+  ) => Element,
+  promote: (
+    catalog: DocumentCatalog,
+    id: string,
+    resource: Extract<ComponentStyleResource, { kind: 'style' }>,
+    owner: Document,
+    flags: number,
+  ) => CSSStyleSheet | undefined,
+  ...unknown[],
+];
+
+/**
+ * Adopt shared sheets for every Link or inline Style resource a ShadowRoot
+ * closure still needs.
+ */
+export function adoptPromotedClosure(
+  target: ShadowRoot,
+  catalog: DocumentCatalog,
+  closure: readonly string[],
+  state: TargetStyleState,
+  flags: number,
+  opShadow?: ShadowPromoteLinkOps,
+  opStyle?: ShadowPromoteStyleOps,
+): boolean {
+  const owner = target.ownerDocument;
+  let ids: string[] | undefined;
+  let sheets: CSSStyleSheet[] | undefined;
+  let covered: Set<string> | undefined;
+  for (const id of closure) {
+    if (hasCompactId(state.i, id) || covered?.has(id)) continue;
+    const resource = catalog.resources.get(id);
+    if (!resource || resource.kind === 'module') continue;
+    const sheet = resource.kind === 'link'
+      ? opShadow?.[1](owner, resource)
+      : opStyle?.[1](catalog, id, resource, owner, flags);
+    if (!sheet) return false;
+    (sheets ??= []).push(sheet);
+    (ids ??= []).push(id);
+    const members = resource.members;
+    if (!members) continue;
+    covered ??= new Set();
+    for (const m of members) covered.add(m);
+  }
+  if (!ids || !adoptPreparedSheets(target, sheets!, flags)) return false;
+  for (const id of ids) {
+    markResourceInstalled(state, id, catalog.resources.get(id));
+  }
+  return true;
+}
+
+/** Install the only resource in a fresh ShadowRoot, avoiding a record when possible. */
+export function tryInstallFreshStyle(
+  rootId: string,
+  target: StyleTarget,
+  host: HTMLElement,
+  flags: number,
+  catalog: DocumentCatalog,
+  closure: readonly string[] | undefined,
+  opShadow?: ShadowPromoteLinkOps,
+  opStyle?: ShadowPromoteStyleOps,
+): boolean {
+  if (
+    (flags & COMPONENT_ROOT_FRESH) === 0 ||
+    closure?.length !== 1 ||
+    isDocument(target) ||
+    target.firstChild !== null ||
+    host.parentElement?.localName === 'webui-route' ||
+    targetStates.has(target)
+  ) {
+    return false;
+  }
+  const id = closure[0];
+  const resource = catalog.resources.get(id);
+  if (!resource) return false;
+  let unsettledLink: HTMLLinkElement | undefined;
+  if (opStyle && resource.kind === 'style') {
+    const sheet = opStyle[1](catalog, id, resource, target.ownerDocument, flags);
+    if (!sheet || !adoptPreparedSheets(target, [sheet], flags)) {
+      opStyle[0](target, catalog, id, resource);
+    }
+  } else if (opShadow && resource.kind === 'link' && !resource.members) {
+    const link = opShadow[0](target, id, resource);
+    if (link === false) return false;
+    if (link) unsettledLink = link;
+  } else {
+    return false;
+  }
+  if (rootId === id && !resource.members && !unsettledLink) {
+    targetStates.set(target, rootId);
+  } else {
+    const state: TargetStyleState = {};
+    markResourceInstalled(state, id, resource);
+    targetStates.set(target, state);
+    if (unsettledLink) opShadow?.[2](host, target, [unsettledLink], flags);
+    markClosureComplete(state, rootId);
+  }
+  return true;
+}
+
+export type ShadowPromoteOps = readonly [
+  typeof adoptPromotedClosure,
+  typeof tryInstallFreshStyle,
+];
+
+export const shadowPromoteOps: ShadowPromoteOps = [
+  adoptPromotedClosure,
+  tryInstallFreshStyle,
+];
 
 export function installOrderedElements(
   target: StyleTarget,

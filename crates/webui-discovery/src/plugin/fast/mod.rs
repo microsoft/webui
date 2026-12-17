@@ -477,10 +477,17 @@ fn resolve_package_styles(
     root: &Path,
     template: &Path,
 ) -> Result<Option<(PathBuf, Option<CssStrategy>)>> {
-    let stem = fast_style_prefix(template)
-        .or_else(|| template.file_stem().and_then(|value| value.to_str()))
-        .unwrap_or_default();
-    select_fast_style(stem, fast_template_style_candidates(template), Some(root))
+    let Some(prefix) = fast_style_prefix(template) else {
+        return Ok(None);
+    };
+    let Some(parent) = template.parent() else {
+        return Ok(None);
+    };
+    select_fast_style(
+        prefix,
+        style_candidates_for_stem(parent, prefix, true),
+        Some(root),
+    )
 }
 
 fn resolve_exported_style(

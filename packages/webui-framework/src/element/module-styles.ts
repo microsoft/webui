@@ -36,6 +36,8 @@ import {
 } from './style-common.js';
 import { enableModuleStyleEngine } from './styles.js';
 
+declare const __WEBUI_DEV__: boolean;
+
 export type CssModule = { default: CSSStyleSheet };
 export type CssModuleLoader = (specifier: string) => Promise<CssModule>;
 
@@ -110,7 +112,11 @@ function commitModules(
     ordered.length &&
     !adoptPreparedSheets(target, ordered, COMPONENT_LINKS_APPEND | COMPONENT_LINKS_STRICT)
   ) {
-    fail('Failed to adopt component module stylesheets.');
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? 'Failed to adopt component module stylesheets.'
+        : 'Invalid styles.',
+    );
   }
   const catalog = catalogFor(owningDocument(target));
   const markers = styleState.me;

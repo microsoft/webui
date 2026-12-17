@@ -53,15 +53,6 @@ pub(crate) fn parse_style_filename(name: &str) -> Option<(&str, Option<CssStrate
         .map(|(stem, strategy)| (stem, strategy.map(CssStrategy::from)))
 }
 
-/// Infer a per-component CSS strategy override from a stylesheet filename.
-///
-/// Returns `Some(strategy)` for `*.link.css`, `*.style.css`, and `*.module.css`,
-/// and `None` for plain `*.css` or any other filename.
-#[must_use]
-pub fn css_strategy_from_path(path: &Path) -> Option<CssStrategy> {
-    webui_protocol::css_strategy_from_style_path(path).map(CssStrategy::from)
-}
-
 /// A component discovered from an external source, ready for registration.
 #[derive(Debug, Clone)]
 pub struct DiscoveredComponent {
@@ -456,29 +447,5 @@ mod tests {
                 "expected None for {non_css}"
             );
         }
-    }
-
-    #[test]
-    fn css_strategy_from_path_inspects_only_file_name() {
-        assert_eq!(
-            css_strategy_from_path(Path::new("components/my-card.style.css/my-card.css")),
-            None
-        );
-        assert_eq!(
-            css_strategy_from_path(Path::new("dir.link.css/nav-link.css")),
-            None
-        );
-        assert_eq!(
-            css_strategy_from_path(Path::new("dir.link.css/nav-link.module.css")),
-            Some(CssStrategy::Module)
-        );
-        assert_eq!(
-            css_strategy_from_path(Path::new("components/.style.css")),
-            None
-        );
-        assert_eq!(
-            css_strategy_from_path(Path::new("components/my-card.Style.css")),
-            None
-        );
     }
 }
