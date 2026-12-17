@@ -16,7 +16,7 @@ categories = ["web-programming", "template-engine", "compilers"]
 name = "webui_codegen_js"
 
 [dependencies]
-microsoft-webui-protocol = { path = "../webui-protocol", version = "3.5.1" }
+microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.0" }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
