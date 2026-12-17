@@ -670,6 +670,10 @@ mod tests {
             generated.contains("in_entry_scope: bool"),
             "shared <for> reached from both entry and component must take in_entry_scope: bool"
         );
+        assert!(
+            generated.contains("if ctx.in_entry_scope { ctx.active_lazy_bits["),
+            "shared <for> body renderer must guard active_lazy_bits writes with ctx.in_entry_scope"
+        );
         Ok(())
     }
 }

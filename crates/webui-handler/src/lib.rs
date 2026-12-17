@@ -3851,9 +3851,10 @@ impl WebUIHandler {
         } else {
             false
         };
-        if newly_resolved {
-            context.route_chain = None;
+        if !newly_resolved {
+            return Ok(());
         }
+        context.route_chain = None;
         if context
             .protocol
             .style_closures

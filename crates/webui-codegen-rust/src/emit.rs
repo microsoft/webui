@@ -453,6 +453,9 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     if analyzed.has_dynamic_ifs_or_routes() {
         let _ = writeln!(out, "    active_lazy_bits: [u64; {lazy_words}],");
     }
+    if analyzed.has_entry_if {
+        let _ = writeln!(out, "    in_entry_scope: bool,");
+    }
     let _ = writeln!(out, "    buffered_style_source_scope: bool,");
     let _ = writeln!(out, "    head_end_emitted: bool,");
     let _ = writeln!(out, "    body_start_emitted: bool,");
@@ -525,6 +528,9 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     let _ = writeln!(out, "            inline_style_bits: [0u64; {style_words}],");
     if analyzed.has_dynamic_ifs_or_routes() {
         let _ = writeln!(out, "            active_lazy_bits: [0u64; {lazy_words}],");
+    }
+    if analyzed.has_entry_if {
+        let _ = writeln!(out, "            in_entry_scope: false,");
     }
     let _ = writeln!(out, "            buffered_style_source_scope,");
     let _ = writeln!(out, "            head_end_emitted: false,");
@@ -1123,6 +1129,10 @@ fn emit_components(
 
         let owns_css = codegen::component_owns_css_tree(comp_id, protocol);
         let track_shadow = owns_css && analyzed.has_dynamic_ifs_or_routes();
+        if analyzed.has_entry_if {
+            let _ = writeln!(out, "    let __prev_entry_scope = ctx.in_entry_scope;");
+            let _ = writeln!(out, "    ctx.in_entry_scope = false;");
+        }
         if track_shadow {
             let _ = writeln!(
                 out,
@@ -1143,6 +1153,9 @@ fn emit_components(
 
         if track_shadow {
             let _ = writeln!(out, "    ctx.shadow_roots.pop();");
+        }
+        if analyzed.has_entry_if {
+            let _ = writeln!(out, "    ctx.in_entry_scope = __prev_entry_scope;");
         }
         let _ = writeln!(out, "    Ok(())");
         let _ = writeln!(out, "}}\n");
@@ -1177,6 +1190,10 @@ fn emit_entries(
             .flatten();
         let track_shadow = owns_css && analyzed.has_dynamic_ifs_or_routes();
 
+        if analyzed.has_entry_if {
+            let is_entry = analyzed.entries_with_entry_if.contains(entry_id);
+            let _ = writeln!(out, "    ctx.in_entry_scope = {is_entry};");
+        }
         if track_shadow {
             let _ = writeln!(
                 out,

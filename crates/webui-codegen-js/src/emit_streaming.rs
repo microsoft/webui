@@ -1325,11 +1325,17 @@ fn emit_streaming_entry_if_entry(
     out.push_str(indent);
     out.push_str("if (ctx.str.resolvedEntryIfs.indexOf(");
     push_js_string(out, fragment_id);
-    out.push_str(") === -1) { ctx.str.resolvedEntryIfs.push(");
+    out.push_str(") === -1) {\n");
+    out.push_str(indent);
+    out.push_str("  ctx.str.resolvedEntryIfs.push(");
     push_js_string(out, fragment_id);
-    out.push_str("); if (ctx.activeEntryIfs !== null) ctx.activeEntryIfs.set.add(");
+    out.push_str(");\n");
+    out.push_str(indent);
+    out.push_str("  if (ctx.activeEntryIfs !== null) ctx.activeEntryIfs.set.add(");
     push_js_string(out, fragment_id);
-    out.push_str("); ctx.chainPlan = null; ctx.str.chainDirty = true; }\n");
+    out.push_str(");\n");
+    out.push_str(indent);
+    out.push_str("  ctx.chainPlan = null; ctx.str.chainDirty = true;\n");
     if analyzed
         .protocol
         .style_closures
@@ -1337,16 +1343,18 @@ fn emit_streaming_entry_if_entry(
         .is_some_and(|c| !c.component_tags.is_empty() || !c.style_chunks.is_empty())
     {
         out.push_str(indent);
-        out.push_str("_strWrite(ctx, _emitStyleClosure(ctx, ");
+        out.push_str("  _strWrite(ctx, _emitStyleClosure(ctx, ");
         push_js_string(out, fragment_id);
         out.push_str(", 0));\n");
         out.push_str(indent);
-        out.push_str("if (ctx.str.capEntryIfs.indexOf(");
+        out.push_str("  if (ctx.str.capEntryIfs.indexOf(");
         push_js_string(out, fragment_id);
         out.push_str(") === -1) ctx.str.capEntryIfs.push(");
         push_js_string(out, fragment_id);
         out.push_str(");\n");
     }
+    out.push_str(indent);
+    out.push_str("}\n");
 }
 
 fn emit_streaming_if<'a>(
@@ -2034,7 +2042,7 @@ function* _strRenderOutlet(ctx) {
         "false"
     };
     let has_entry_if = if analyzed.flags.has_entry_if {
-        "true"
+        "!!(_ENTRY_META[entryId] && _ENTRY_META[entryId].eif)"
     } else {
         "false"
     };

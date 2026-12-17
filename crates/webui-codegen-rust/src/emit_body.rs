@@ -740,7 +740,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                 let mask = 1u64 << (bit % 64);
                 let _ = writeln!(
                     self.out,
-                    "{inner}ctx.active_lazy_bits[{word}] |= {mask:#x}u64;"
+                    "{inner}if ctx.in_entry_scope {{ ctx.active_lazy_bits[{word}] |= {mask:#x}u64; }}"
                 );
             }
         }
@@ -954,6 +954,14 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
             );
         }
 
+        if self.analyzed.has_entry_if {
+            let _ = writeln!(
+                self.out,
+                "{inner}let __saved_entry_scope = ctx.in_entry_scope;"
+            );
+            let _ = writeln!(self.out, "{inner}ctx.in_entry_scope = false;");
+        }
+
         if !route.content_fragment_id.is_empty() {
             if let Some(&cslot) = self.analyzed.fragment_slots.get(&route.content_fragment_id) {
                 emit_shared_subfragment_call(self.out, &inner, cslot, scope);
@@ -990,6 +998,9 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
             let _ = writeln!(self.out, "{inner}out.write({})?;", rust_str_lit(&close_tag));
         }
 
+        if self.analyzed.has_entry_if {
+            let _ = writeln!(self.out, "{inner}ctx.in_entry_scope = __saved_entry_scope;");
+        }
         if self.analyzed.css_strategy == CssStrategy::Style && self.plugin == CodegenPlugin::WebUI {
             let _ = writeln!(
                 self.out,

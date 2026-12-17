@@ -280,6 +280,59 @@ mod tests {
     }
 
     #[test]
+    fn multi_entry_keeps_static_cache_for_entries_without_entry_if() {
+        let mut proto = WebUIProtocol::default();
+        proto.fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<html><head></head><body>"),
+                    WebUIFragment::if_cond(ConditionExpr::identifier("showFeed"), "if-feed"),
+                    WebUIFragment::raw("</body></html>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        proto.fragments.insert(
+            "if-feed".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::component("feed-box")],
+                contains_boundary: false,
+            },
+        );
+        proto.fragments.insert(
+            "static.html".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw(
+                    "<html><head></head><body>Hi</body></html>",
+                )],
+                contains_boundary: false,
+            },
+        );
+        proto.fragments.insert(
+            "feed-box".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<div>feed</div>")],
+                contains_boundary: false,
+            },
+        );
+        proto
+            .components
+            .insert("feed-box".to_owned(), ComponentData::default());
+        proto.populate_style_closures(&["index.html", "static.html"]);
+
+        let js = emit(&proto, &JsSsrOptions::default()).expect("emit");
+        assert!(
+            js.contains("if (!ctx.hasEntryIf) {"),
+            "multi-entry bundle must keep _STATIC_CACHE fast path for entries without entry <if>"
+        );
+        assert!(
+            js.contains("hasEntryIf: !!(meta && meta.eif)"),
+            "ctx.hasEntryIf must be derived per-entry from _ENTRY_META"
+        );
+    }
+
+    #[test]
     fn emit_rejects_invalid_component_template_json() {
         let mut proto = WebUIProtocol::default();
         proto.components.insert(

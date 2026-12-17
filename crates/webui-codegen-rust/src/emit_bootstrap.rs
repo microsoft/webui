@@ -1764,7 +1764,7 @@ fn emit_dynamic_body_end_fn(
         );
         let _ = writeln!(
             out,
-            "    let __entry_if_merge = __merged_entry_units.as_deref().map(|__u| (entry_id, __u));"
+            "    let __entry_if_merge = __merged_entry_units.as_deref().map(|__u| aot::routes::EntryStyleUnits {{ entry_id, units: __u }});"
         );
         let _ = writeln!(out, "    let __styles_out = {{");
         let _ = writeln!(

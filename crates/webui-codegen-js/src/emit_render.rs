@@ -352,12 +352,15 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
         );
     }
 
-    if !analyzed.flags.has_routes
+    let static_eligible = !analyzed.flags.has_routes
         && !analyzed.flags.has_lazy_if
-        && !analyzed.flags.has_entry_if
         && !analyzed.flags.has_virtual
-        && !(analyzed.flags.has_style_only_inlined && analyzed.css_strategy != CssStrategy::Style)
-    {
+        && !(analyzed.flags.has_style_only_inlined && analyzed.css_strategy != CssStrategy::Style);
+
+    if static_eligible {
+        if analyzed.flags.has_entry_if {
+            out.push_str("  if (!ctx.hasEntryIf) {\n");
+        }
         out.push_str(
             r#"  const plan = _getStaticPlan(ctx.entryId);
   const reach = plan.reach;
@@ -421,10 +424,15 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
   if (ctx.bodyInject !== null) res += ctx.bodyInject;
   if (ctx.inj.be !== null) res += ctx.inj.be;
   return res;
-}
 "#,
         );
-    } else {
+        if analyzed.flags.has_entry_if {
+            out.push_str("  }\n");
+        } else {
+            out.push_str("}\n");
+        }
+    }
+    if !static_eligible || analyzed.flags.has_entry_if {
         out.push_str(
             r#"  if (ctx.hasEntryIf) _ensureEntryIfs(ctx, s);
   const reach = ctx.reach !== null
@@ -1722,7 +1730,8 @@ fn emit_entry_doctype_table(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
             })
             .flatten();
 
-        if !owns_css && (has_head_end || !analyzed.flags.has_style_closures) {
+        let has_entry_if = analyzed.entry_if_containers.contains(frag_id);
+        if !owns_css && !has_entry_if && (has_head_end || !analyzed.flags.has_style_closures) {
             continue;
         }
         if !first {
@@ -1734,6 +1743,9 @@ fn emit_entry_doctype_table(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
         out.push_str(if owns_css { "true" } else { "false" });
         out.push_str(",head:");
         out.push_str(if has_head_end { "true" } else { "false" });
+        if has_entry_if {
+            out.push_str(",eif:true");
+        }
         if let Some((raw, end)) = doctype_split {
             out.push_str(",dp:");
             push_js_string(out, &raw[..end]);
@@ -1752,7 +1764,7 @@ fn emit_public_render(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
         "false"
     };
     let has_entry_if = if analyzed.flags.has_entry_if {
-        "true"
+        "!!(meta && meta.eif)"
     } else {
         "false"
     };
@@ -1782,13 +1794,13 @@ fn emit_public_render(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     out.push_str("  const inj = _resolveInject(s);\n");
     out.push_str("  const ab = _effBase(inj);\n");
     out.push_str("  const _so = _isObj(s);\n");
+    out.push_str("  const meta = _ENTRY_META[entryId];\n");
     let _ = writeln!(
         out,
         "  const ctx = {{ out: \"\", entryId, reqPath, routeBase: \"/\", routeChildren: [], routeChainIdx: 0, nonce, headInject, bodyInject, invOpt, sInvOpt, inj, ab, fastShadow: {fast_shadow_cond}, rc: new Uint8Array(_RC_BYTES), bis: new Uint8Array(_BIS_BYTES), bss: _HYDRATION && !zstr, ssr: [], dsr: new Set(), ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false, bodyEndEmitted: false, casEmitted: false, chainPlan: null, reach: null, hasLazy: {has_lazy}, activeLazy: null, hasEntryIf: {has_entry_if}, entryIfResolved: false, activeEntryIfs: null, str: null, zstr, zhead: false, zbody: false }};"
     );
     out.push_str(
-        r#"  const meta = _ENTRY_META[entryId];
-  let html;
+        r#"  let html;
   if (meta && meta.owns) {
     ctx.ssr.push({ tag: entryId, routed: [] });
     html = fn(ctx, s, _so, null, null);

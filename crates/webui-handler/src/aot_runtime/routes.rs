@@ -497,6 +497,16 @@ pub struct DynamicStyleFilter<'a> {
     pub known_style_inventory: &'a [u8],
 }
 
+/// Pre-ordered merged style unit indices replacing an entry document's closure
+/// when one or more entry-scoped `<if>` branches are active.
+#[derive(Clone, Copy)]
+pub struct EntryStyleUnits<'a> {
+    /// Entry document root ID whose serialized closure is replaced.
+    pub entry_id: &'a str,
+    /// Ordered style-resource unit indices in exact cascade order.
+    pub units: &'a [u32],
+}
+
 pub fn write_dynamic_component_styles_filtered<W: ResponseWriter + ?Sized>(
     writer: &mut W,
     meta: &StaticProtocolMeta,
@@ -523,7 +533,7 @@ pub fn write_dynamic_component_styles_filtered_merged<W: ResponseWriter + ?Sized
     writer: &mut W,
     meta: &StaticProtocolMeta,
     style_roots: &[StaticStyleRoot],
-    entry_if_merge: Option<(&str, &[u32])>,
+    entry_if_merge: Option<EntryStyleUnits<'_>>,
     filter: DynamicStyleFilter<'_>,
 ) -> Result<DynamicStylesOutput> {
     let DynamicStyleFilter {
@@ -567,9 +577,9 @@ pub fn write_dynamic_component_styles_filtered_merged<W: ResponseWriter + ?Sized
         unique_roots.push(entry);
     }
 
-    if let Some((_, merged_units)) = entry_if_merge {
+    if let Some(merge) = entry_if_merge {
         if meta.has_style_chunks {
-            for &res_idx in merged_units {
+            for &res_idx in merge.units {
                 if let Some(res) = meta.style_resources.get(res_idx as usize) {
                     if res.is_chunk {
                         covered.extend(res.members.iter().copied());
@@ -596,8 +606,8 @@ pub fn write_dynamic_component_styles_filtered_merged<W: ResponseWriter + ?Sized
 
     for entry in unique_roots {
         let merged_for_entry = entry_if_merge
-            .filter(|(eid, _)| *eid == entry.root)
-            .map(|(_, units)| units);
+            .filter(|m| m.entry_id == entry.root)
+            .map(|m| m.units);
         if merged_for_entry.is_none()
             && is_closure_covered(entry.uses_chunks, entry.component_tags, &covered)
         {
