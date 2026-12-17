@@ -307,7 +307,9 @@ fn parity_routes_outlets_mpa_and_partials() {
         "appTitle": "Contacts App",
         "welcome": "Hello Home",
         "formTitle": "Add Contact",
-        "contactName": "Ada Lovelace"
+        "contactName": "Ada Lovelace",
+        "detailA": "Shared A Detail",
+        "detailB": "Shared B Detail"
     });
     let runtime_proto = Protocol::from_protobuf(fx::ROUTING_PROTO).unwrap();
 
@@ -316,6 +318,7 @@ fn parity_routes_outlets_mpa_and_partials() {
         "/contacts",
         "/contacts/add",
         "/contacts/42",
+        "/shared-b/detail",
         "/missing",
     ] {
         let opts = RenderOptions::new("index.html", path);

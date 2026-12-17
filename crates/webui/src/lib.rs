@@ -1143,12 +1143,15 @@ fn build_protocol_inner_with_sources(
     }
 
     // CSS order is load-bearing, so compute this independently from the sorted
-    // component-asset reachability sets. `--keep-client-templates` preserves
+    // component-asset reachability sets. `--keep-client-templates` and FAST
+    // plugins (which do not support deferred fragment delivery) preserve
     // entry-document `<if>` branches for imperative client mounting.
+    let prune_entry_ifs =
+        !options.keep_client_templates && matches!(options.plugin, None | Some(Plugin::WebUI));
     protocol.populate_style_closures_with_options(
         &[options.entry.as_str()],
         &inlined_style_deps,
-        !options.keep_client_templates,
+        prune_entry_ifs,
     );
 
     if options.css_bundle {

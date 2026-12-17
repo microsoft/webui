@@ -441,6 +441,12 @@ fn fixture_specs() -> Vec<FixtureSpec<'static>> {
     <route path="./add" component="r-contact-add" exact></route>
     <route path="./:id" component="r-contact-detail" pending="r-loading" error="r-error" cache-tags="contact:{id}" invalidates="contacts,contact:{id}"></route>
   </route>
+  <route path="/shared-a" component="r-shared-shell">
+    <route path="./detail" component="r-shared-a-detail" exact></route>
+  </route>
+  <route path="/shared-b" component="r-shared-shell">
+    <route path="./detail" component="r-shared-b-detail" exact></route>
+  </route>
 </body>
 </html>"#,
                 ),
@@ -480,6 +486,18 @@ fn fixture_specs() -> Vec<FixtureSpec<'static>> {
                 (
                     "r-error/r-error.html",
                     r#"<template><div class="error">Error</div></template>"#,
+                ),
+                (
+                    "r-shared-shell/r-shared-shell.html",
+                    r#"<template><section class="shared-shell"><outlet /></section></template>"#,
+                ),
+                (
+                    "r-shared-a-detail/r-shared-a-detail.html",
+                    r#"<template><p class="detail-a">{{detailA}}</p></template>"#,
+                ),
+                (
+                    "r-shared-b-detail/r-shared-b-detail.html",
+                    r#"<template><p class="detail-b">{{detailB}}</p></template>"#,
                 ),
             ],
         },

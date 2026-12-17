@@ -1597,11 +1597,8 @@ fn emit_dynamic_route_and_reachability_helpers(
     let _ = writeln!(out, "                }}");
     let _ = writeln!(out, "                FragEdge::Route(__ridx) => {{");
     let _ = writeln!(out, "                    if let (Some(__routes), Some((__midx, __m))) = (__info.route_group, &__best_route) {{");
-    let _ = writeln!(out, "                        if *__midx == __ridx {{");
-    let _ = writeln!(
-        out,
-        "                            let __r = &__routes[*__midx];"
-    );
+    let _ = writeln!(out, "                        let __r = &__routes[__ridx];");
+    let _ = writeln!(out, "                        if *__midx == __ridx || (!__r.component.is_empty() && __r.component == __routes[*__midx].component) {{");
     let _ = writeln!(out, "                            if !__r.content_fragment_id.is_empty() {{ __stack.push((__r.content_fragment_id, None, __base.clone(), false)); }}");
     let _ = writeln!(out, "                            let __rbase = aot::routes::next_route_base(request_path, __m.consumed_segments);");
     let _ = writeln!(

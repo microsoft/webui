@@ -984,6 +984,54 @@ fn keep_client_templates_preserves_false_entry_if_for_imperative_mounts() {
             "keep_client_templates must preserve false-branch CSS ({css:?}, bundle={css_bundle}): closure={index_closure:?}"
         );
     }
+
+    // FAST plugins (FastV2 / FastV3) also disable entry-<if> pruning so
+    // imperative FAST client creation and renderPartial retain templates.
+    for plugin in [Plugin::FastV2, Plugin::FastV3] {
+        let dir = TempDir::new().expect("tempdir");
+        let app_dir = dir.path().join("app");
+        for (name, content) in &[
+            (
+                "page.html",
+                "<!doctype html><html><head><title>FAST</title></head><body><if condition=\"show\"><fast-card></fast-card></if></body></html>",
+            ),
+            ("fast-card/fast-card.html", "<div>FAST</div>"),
+            ("fast-card/fast-card.css", "div { color: navy; }\n"),
+        ] {
+            let p = app_dir.join(name);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&p, content).unwrap();
+        }
+        let res = build(BuildOptions {
+            app_dir,
+            entry: "page.html".to_owned(),
+            css: CssStrategy::Link,
+            dom: DomStrategy::Shadow,
+            plugin: Some(plugin),
+            ..BuildOptions::default()
+        })
+        .expect("build FAST");
+        assert!(
+            res.protocol
+                .prunable_entry_if_fragments(&["page.html"])
+                .is_empty(),
+            "{plugin:?} must not prune entry <if> branches"
+        );
+        let protocol = Protocol::from_protobuf(&res.protocol_bytes).expect("decode");
+        let partial = protocol
+            .render_partial(json!({}), "page.html", "/", "")
+            .expect("FAST partial");
+        let pjson: Value = serde_json::from_str(&partial).unwrap();
+        assert!(
+            pjson["templates"]
+                .as_object()
+                .unwrap()
+                .contains_key("fast-card"),
+            "{plugin:?} render_partial with falsy entry <if> must keep fast-card template"
+        );
+    }
 }
 
 #[test]
