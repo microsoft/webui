@@ -763,6 +763,9 @@ function _closureUnits(closure) {
   return out;
 }
 function _emitStyleClosure(ctx, root, install) {
+  return _emitStyleClosureRange(ctx, root, 0, -1, install);
+}
+function _emitStyleClosureRange(ctx, root, start, end, install) {
   if (!_HAS_CLOSURES) return "";
   const closure = _CLOSURES[root];
   if (!closure) return "";
@@ -773,10 +776,11 @@ function _emitStyleClosure(ctx, root, install) {
     shadowStatic = _CLOSURES[sr.tag];
   }
   const units = _closureUnits(closure);
+  const stop = end < 0 || end > units.length ? units.length : end;
   const emitted = new Set();
   const ab = ctx.ab;
   let res = "";
-  for (let i = 0; i < units.length; i++) {
+  for (let i = start; i < stop; i++) {
     const u = units[i];
     if (emitted.has(u.name)) continue;
     emitted.add(u.name);
@@ -1373,9 +1377,10 @@ function _collectStyleDelta(roots, styleInvBits, inlineSourceBits, chunksIndexed
   }
   const resMap = Object.create(null);
   const clMap = Object.create(null);
-  const appendClosure = (cl, emitted, ord) => {
+  const appendClosureRange = (cl, start, end, emitted, ord) => {
     const units = _closureUnits(cl);
-    for (let j = 0; j < units.length; j++) {
+    const stop = end < 0 || end > units.length ? units.length : end;
+    for (let j = start; j < stop; j++) {
       const u = units[j];
       if (emitted.has(u.name)) continue;
       emitted.add(u.name);
@@ -1410,11 +1415,27 @@ function _collectStyleDelta(roots, styleInvBits, inlineSourceBits, chunksIndexed
     if (!isMergedEntry && cl.c.length === 0 && cl.t.length > 0 && cl.t.every((t) => covered.has(t))) continue;
     const emitted = new Set();
     const ord = [];
-    appendClosure(cl, emitted, ord);
-    if (isMergedEntry) {
-      for (let k = 0; k < entryMerge.ifs.length; k++) {
-        const icl = _CLOSURES[entryMerge.ifs[k]];
-        if (icl) appendClosure(icl, emitted, ord);
+    const eplan = isMergedEntry ? _EPLAN[root] : undefined;
+    if (eplan !== undefined) {
+      let pc = 0;
+      while (pc < eplan.length) {
+        const op = eplan[pc];
+        if (op[0] === 0) {
+          const ocl = _CLOSURES[op[1]];
+          if (ocl) appendClosureRange(ocl, op[2], op[3], emitted, ord);
+          pc++;
+        } else {
+          if (entryMerge.set.has(op[1])) pc++;
+          else pc = op[2];
+        }
+      }
+    } else {
+      appendClosureRange(cl, 0, -1, emitted, ord);
+      if (isMergedEntry) {
+        for (let k = 0; k < entryMerge.ifs.length; k++) {
+          const icl = _CLOSURES[entryMerge.ifs[k]];
+          if (icl) appendClosureRange(icl, 0, -1, emitted, ord);
+        }
       }
     }
     clMap[root] = ord;
@@ -1596,7 +1617,7 @@ fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
       if (e.k === 0) stack.push({ id: e.id, inv: true, base: q.base, inE: false });
       else if (e.k === 1) stack.push({ id: e.id, inv: false, base: q.base, inE: q.inE });
       else if (e.k === 2) {
-        if (e.lz ? (activeLazy !== null && activeLazy.has(e.id)) : (!q.inE || activeEntryIfs.set.has(e.id))) {
+        if (e.lz ? (activeLazy !== null && activeLazy.has(e.id)) : (!q.inE || !e.pe || activeEntryIfs.set.has(e.id))) {
           stack.push({ id: e.id, inv: false, base: q.base, inE: q.inE });
         }
       } else if (e.k === 3) {
@@ -1670,7 +1691,7 @@ fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
       if (e.k === 0) stack.push({ id: e.id, base: q.base, doc: q.doc && !(_COMP[e.id] && _COMP[e.id].sh), inE: false });
       else if (e.k === 1) stack.push({ id: e.id, base: q.base, doc: q.doc, inE: q.inE });
       else if (e.k === 2) {
-        if (!q.inE || activeEntryIfs.set.has(e.id)) stack.push({ id: e.id, base: q.base, doc: q.doc, inE: q.inE });
+        if (e.lz || !q.inE || !e.pe || activeEntryIfs.set.has(e.id)) stack.push({ id: e.id, base: q.base, doc: q.doc, inE: q.inE });
       } else if (e.k === 4) {
         const r = g.r[e.ri];
         if (best !== null && best.r.f === r.f && r.f) {
@@ -1715,7 +1736,7 @@ function _collectInvAndChain(entryId, reqPath, activeLazy, activeEntryIfs = null
       if (e.k === 0) stack.push({ id: e.id, inv: true, base: q.base, inE: false });
       else if (e.k === 1 || e.k === 3) stack.push({ id: e.id, inv: false, base: q.base, inE: q.inE });
       else if (e.k === 2) {
-        if (e.lz ? (activeLazy !== null && activeLazy.has(e.id)) : (!q.inE || activeEntryIfs.set.has(e.id))) {
+        if (e.lz ? (activeLazy !== null && activeLazy.has(e.id)) : (!q.inE || !e.pe || activeEntryIfs.set.has(e.id))) {
           stack.push({ id: e.id, inv: false, base: q.base, inE: q.inE });
         }
       } else if (e.k === 4) {

@@ -3610,6 +3610,16 @@ impl WebUIHandler {
         install: StyleClosureInstall,
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
+        self.emit_component_style_closure_range(root, None, install, context)
+    }
+
+    fn emit_component_style_closure_range(
+        &self,
+        root: &str,
+        range: Option<std::ops::Range<usize>>,
+        install: StyleClosureInstall,
+        context: &mut WebUIProcessContext,
+    ) -> Result<()> {
         if context.protocol.style_closures.is_empty() {
             return Ok(());
         }
@@ -3664,9 +3674,10 @@ impl WebUIHandler {
         // so the emitted cascade is identical either way. Bundling is a
         // build-wide decision, so the two never mix within one protocol.
         let unit_count = WebUIProtocol::style_closure_unit_count(closure);
+        let range = range.unwrap_or(0..unit_count);
         let mut emitted_resources = EmittedStyleUnits::new();
 
-        for position in 0..unit_count {
+        for position in range {
             let unit = context
                 .protocol
                 .style_closure_unit(closure, &context.style_chunk_index, position)
@@ -3831,28 +3842,66 @@ impl WebUIHandler {
         Ok(())
     }
 
-    pub(crate) fn emit_active_entry_if_styles(
+    pub(crate) fn emit_entry_document_styles(
         &self,
+        entry_id: &str,
         context: &mut WebUIProcessContext<'_, '_, '_>,
     ) -> Result<()> {
-        if context.lazy_index.is_none() {
-            return Ok(());
-        }
+        let plan = context.lazy_index.and_then(|index| {
+            context
+                .render_fragments
+                .index(entry_id)
+                .and_then(|slot| index.entry_style_plan(slot))
+        });
+        let Some(plan) = plan else {
+            return self.emit_component_style_closure(
+                entry_id,
+                StyleClosureInstall::Static,
+                context,
+            );
+        };
         Self::ensure_active_ifs(context)?;
         let Some(active) = context.active_ifs.take() else {
-            return Ok(());
+            return self.emit_component_style_closure(
+                entry_id,
+                StyleClosureInstall::Static,
+                context,
+            );
         };
         let result = (|| {
-            for &if_id in &active.entry_ifs {
-                if context.protocol.style_closures.contains_key(if_id) {
-                    self.emit_component_style_closure(if_id, StyleClosureInstall::Static, context)?;
-                    if let Some(streaming) = context.streaming.as_deref_mut() {
-                        if !streaming
-                            .shell_entry_if_styles
-                            .iter()
-                            .any(|existing| existing == if_id)
-                        {
-                            streaming.shell_entry_if_styles.push(if_id.to_owned());
+            let mut pc = 0usize;
+            while pc < plan.len() {
+                match &plan[pc] {
+                    crate::lazy::CompiledEntryStyleOp::Units { owner, start, end } => {
+                        self.emit_component_style_closure_range(
+                            owner.as_ref(),
+                            Some(*start..*end),
+                            StyleClosureInstall::Static,
+                            context,
+                        )?;
+                        pc += 1;
+                    }
+                    crate::lazy::CompiledEntryStyleOp::EnterIf { if_id, skip_to } => {
+                        if active.contains_entry_if(if_id.as_ref()) {
+                            if let Some(streaming) = context.streaming.as_deref_mut() {
+                                if !streaming
+                                    .shell_entry_if_styles
+                                    .iter()
+                                    .any(|existing| existing == if_id.as_ref())
+                                {
+                                    streaming.shell_entry_if_styles.push(if_id.to_string());
+                                }
+                                if !streaming
+                                    .resolved_entry_ifs
+                                    .iter()
+                                    .any(|existing| existing == if_id.as_ref())
+                                {
+                                    streaming.resolved_entry_ifs.push(if_id.to_string());
+                                }
+                            }
+                            pc += 1;
+                        } else {
+                            pc = *skip_to;
                         }
                     }
                 }
@@ -3865,12 +3914,40 @@ impl WebUIHandler {
 
     pub(crate) fn ensure_request_route_chain(context: &mut WebUIProcessContext) {
         if context.route_chain.is_none() {
+            let streaming_selection = context.streaming.as_ref().and_then(|streaming| {
+                if streaming.resolved_entry_ifs.is_empty() && context.active_ifs.is_some() {
+                    return None;
+                }
+                let has_entry_ifs = context.lazy_index.is_some_and(|index| {
+                    context
+                        .render_fragments
+                        .index(context.entry_id)
+                        .is_some_and(|slot| {
+                            index.is_entry_doc(slot) && index.relevant_in_scope(slot, false, true)
+                        })
+                });
+                if !has_entry_ifs {
+                    return None;
+                }
+                let mut sel = crate::lazy::LazySelection {
+                    lazy: HashSet::new(),
+                    entry_ifs: Vec::with_capacity(streaming.resolved_entry_ifs.len()),
+                    has_entry_ifs: true,
+                };
+                for id in &streaming.resolved_entry_ifs {
+                    if let Some((key, _)) = context.protocol.fragments.get_key_value(id.as_str()) {
+                        sel.record_entry_if(key.as_str());
+                    }
+                }
+                Some(sel)
+            });
+            let active = streaming_selection.as_ref().or(context.active_ifs.as_ref());
             let plan = crate::route_handler::collect_route_chain_plan_with_selection(
                 context.protocol,
                 context.entry_id,
                 context.request_path,
                 context.route_index,
-                context.active_ifs.as_ref(),
+                active,
             );
             context.route_document_style_targets = plan.document_style_targets;
             context.route_chain = Some(plan.entries);
@@ -4770,8 +4847,7 @@ impl WebUIHandler {
 
             if !context.protocol.style_closures.is_empty() {
                 let entry_id = context.entry_id;
-                self.emit_component_style_closure(entry_id, StyleClosureInstall::Static, context)?;
-                self.emit_active_entry_if_styles(context)?;
+                self.emit_entry_document_styles(entry_id, context)?;
                 let mut preloaded = Vec::new();
                 self.emit_active_route_styles(&mut preloaded, context)?;
                 self.emit_reachable_shadow_preloads(&mut preloaded, context)?;
@@ -5028,11 +5104,22 @@ impl WebUIHandler {
                         .map(String::as_str)
                         .filter(|id| route_handler::is_style_root(context.protocol, id)),
                 );
+                let entry_style_plan = context.lazy_index.and_then(|index| {
+                    context
+                        .render_fragments
+                        .index(context.entry_id)
+                        .and_then(|slot| index.entry_style_plan(slot))
+                });
                 let entry_if_merge = context
                     .active_ifs
                     .as_ref()
                     .filter(|active| !active.entry_ifs.is_empty())
-                    .map(|active| (context.entry_id, active.entry_ifs.as_slice()));
+                    .zip(entry_style_plan)
+                    .map(|(active, plan)| crate::route_handler::EntryStyleMerge {
+                        entry_id: context.entry_id,
+                        plan,
+                        active_ifs: active.entry_ifs.as_slice(),
+                    });
                 let mut component_styles =
                     crate::route_handler::collect_borrowed_component_style_delta_merged(
                         context.protocol,
@@ -5262,26 +5349,47 @@ impl WebUIHandler {
                 if let Some(lazy_index) = context.lazy_index {
                     let slot =
                         target.or_else(|| context.render_fragments.index(&if_cond.fragment_id));
-                    if slot.is_some_and(|s| lazy_index.is_entry_if(s))
-                        && context
+                    if slot.is_some_and(|s| lazy_index.is_entry_if(s)) {
+                        let newly_resolved =
+                            if let Some(streaming) = context.streaming.as_deref_mut() {
+                                if !streaming
+                                    .resolved_entry_ifs
+                                    .iter()
+                                    .any(|existing| existing == &if_cond.fragment_id)
+                                {
+                                    streaming
+                                        .resolved_entry_ifs
+                                        .push(if_cond.fragment_id.clone());
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                        if newly_resolved {
+                            context.route_chain = None;
+                        }
+                        if context
                             .protocol
                             .style_closures
                             .contains_key(&if_cond.fragment_id)
-                    {
-                        self.emit_component_style_closure(
-                            &if_cond.fragment_id,
-                            StyleClosureInstall::Static,
-                            context,
-                        )?;
-                        if let Some(streaming) = context.streaming.as_deref_mut() {
-                            if !streaming
-                                .checkpoint_entry_if_styles
-                                .iter()
-                                .any(|existing| existing == &if_cond.fragment_id)
-                            {
-                                streaming
+                        {
+                            self.emit_component_style_closure(
+                                &if_cond.fragment_id,
+                                StyleClosureInstall::Static,
+                                context,
+                            )?;
+                            if let Some(streaming) = context.streaming.as_deref_mut() {
+                                if !streaming
                                     .checkpoint_entry_if_styles
-                                    .push(if_cond.fragment_id.clone());
+                                    .iter()
+                                    .any(|existing| existing == &if_cond.fragment_id)
+                                {
+                                    streaming
+                                        .checkpoint_entry_if_styles
+                                        .push(if_cond.fragment_id.clone());
+                                }
                             }
                         }
                     }
@@ -5694,12 +5802,7 @@ impl WebUIHandler {
 
         let render_result = if let Some((first_raw, split)) = doctype_split {
             context.writer.write(&first_raw[..split])?;
-            self.emit_component_style_closure(
-                options.entry_id,
-                StyleClosureInstall::Static,
-                &mut context,
-            )?;
-            self.emit_active_entry_if_styles(&mut context)?;
+            self.emit_entry_document_styles(options.entry_id, &mut context)?;
             self.emit_active_route_styles(&mut Vec::new(), &mut context)?;
             context.writer.write(&first_raw[split..])?;
             self.process_fragment_from(entry, 1, &mut context)
@@ -5708,12 +5811,7 @@ impl WebUIHandler {
                 && !has_document_head_boundary
                 && !document.style_closures.is_empty()
             {
-                self.emit_component_style_closure(
-                    options.entry_id,
-                    StyleClosureInstall::Static,
-                    &mut context,
-                )?;
-                self.emit_active_entry_if_styles(&mut context)?;
+                self.emit_entry_document_styles(options.entry_id, &mut context)?;
                 self.emit_active_route_styles(&mut Vec::new(), &mut context)?;
             }
             self.process_fragment(entry, &mut context)

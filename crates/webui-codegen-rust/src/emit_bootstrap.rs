@@ -241,7 +241,10 @@ pub(crate) fn emit_head_end_hook(
 
     // 4. Document static style closure + active route styles + Shadow Link preloads.
     if analyzed.has_style_closures {
-        emit_document_static_closure(out, &inner, entry_id, analyzed, plugin);
+        let entry_has_entry_if = analyzed.entries_with_entry_if.contains(entry_id);
+        if !entry_has_entry_if {
+            emit_document_static_closure(out, &inner, entry_id, analyzed, plugin);
+        }
         if analyzed.has_dynamic_ifs_or_routes() {
             let entry_lit = rust_str_lit(entry_id);
             let _ = writeln!(
@@ -992,7 +995,7 @@ pub(crate) fn emit_dynamic_protocol_helpers(
 
     // Dynamic style closure emitter by root name (used by routes, lazy <if>, entry <if>, and dynamic head_end).
     if analyzed.has_dynamic_ifs_or_routes() {
-        emit_dynamic_style_helpers(out, analyzed, plugin);
+        emit_dynamic_style_helpers(out, protocol, analyzed, plugin);
         emit_dynamic_route_and_reachability_helpers(out, protocol, analyzed);
         if plugin == CodegenPlugin::WebUI {
             emit_dynamic_body_end_fn(out, protocol, analyzed);
@@ -1005,6 +1008,7 @@ pub(crate) fn emit_dynamic_protocol_helpers(
 
 fn emit_dynamic_style_helpers(
     out: &mut String,
+    protocol: &WebUIProtocol,
     analyzed: &AnalyzedProtocol,
     plugin: CodegenPlugin,
 ) {
@@ -1013,15 +1017,25 @@ fn emit_dynamic_style_helpers(
 
     let _ = writeln!(
         out,
-        "fn emit_style_closure_by_name<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, root: &str, is_static: bool, is_lazy: bool) -> aot::Result<()> {{"
+        "#[allow(dead_code)]\nfn emit_style_closure_by_name<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, root: &str, is_static: bool, is_lazy: bool) -> aot::Result<()> {{"
     );
     let _ = writeln!(
         out,
         "    let Some(__units) = style_closure_units_for(root) else {{ return Ok(()); }};"
     );
+    let _ = writeln!(
+        out,
+        "    emit_style_closure_units(out, ctx, __units, is_static, is_lazy)"
+    );
+    let _ = writeln!(out, "}}\n");
+
+    let _ = writeln!(
+        out,
+        "fn emit_style_closure_units<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, units: &[u32], is_static: bool, is_lazy: bool) -> aot::Result<()> {{"
+    );
     let _ = writeln!(out, "    let __is_doc = ctx.shadow_roots.is_empty();");
     let _ = writeln!(out, "    let __shadow_static: &[u32] = if !is_static {{ ctx.shadow_roots.last().and_then(|sr| style_closure_units_for(sr.root)).unwrap_or(&[]) }} else {{ &[] }};");
-    let _ = writeln!(out, "    for &__res_idx in __units {{");
+    let _ = writeln!(out, "    for &__res_idx in units {{");
     let _ = writeln!(
         out,
         "        let Some(__res) = STYLE_RESOURCES.get(__res_idx as usize) else {{ continue; }};"
@@ -1083,29 +1097,24 @@ fn emit_dynamic_style_helpers(
     let _ = writeln!(out, "    Ok(())");
     let _ = writeln!(out, "}}\n");
 
+    if analyzed.has_entry_if {
+        emit_entry_style_plan_helpers(out, protocol, analyzed);
+    }
+
     let _ = writeln!(out, "#[allow(dead_code, unused_variables)]");
     let _ = writeln!(
         out,
         "fn emit_active_route_and_shadow_styles<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, entry_id: &str, include_reachable_shadow: bool) -> aot::Result<()> {{"
     );
-    if analyzed.has_lazy || analyzed.has_entry_if {
+    if analyzed.has_entry_if {
         let _ = writeln!(
             out,
             "    let __head_bits = select_lazy_for_entry(entry_id, ctx.root, ctx.request_path)?;"
         );
-        if analyzed.has_entry_if {
-            for (if_id, bit) in &analyzed.entry_if_fragments {
-                if analyzed.style_closures.contains_key(if_id) {
-                    let word = (bit / 64) as usize;
-                    let mask = 1u64 << (bit % 64);
-                    let _ = writeln!(
-                        out,
-                        "    if (__head_bits[{word}] & {mask:#x}u64) != 0 {{ emit_style_closure_by_name(out, ctx, {}, true, false)?; }}",
-                        rust_str_lit(if_id)
-                    );
-                }
-            }
-        }
+        let _ = writeln!(
+            out,
+            "    emit_entry_document_styles(out, ctx, entry_id, &__head_bits)?;"
+        );
         let _ = writeln!(
             out,
             "    let (__chain, __doc_targets) = collect_route_chain_for(entry_id, ctx.request_path, false, Some(&__head_bits));"
@@ -1136,10 +1145,19 @@ fn emit_dynamic_style_helpers(
     let _ = writeln!(out, "    }}");
     if is_link {
         let _ = writeln!(out, "    if include_reachable_shadow {{");
-        if analyzed.has_lazy || analyzed.has_entry_if {
+        if analyzed.has_entry_if {
             let _ = writeln!(
                 out,
                 "        let __reachable = collect_reachable_for(entry_id, ctx.request_path, &__head_bits);"
+            );
+        } else if analyzed.has_lazy {
+            let _ = writeln!(
+                out,
+                "        let __head_lazy = select_lazy_for_entry(entry_id, ctx.root, ctx.request_path)?;"
+            );
+            let _ = writeln!(
+                out,
+                "        let __reachable = collect_reachable_for(entry_id, ctx.request_path, &__head_lazy);"
             );
         } else {
             let _ = writeln!(
@@ -1273,12 +1291,13 @@ fn emit_dynamic_route_and_reachability_helpers(
         "fn frag_walk_info(id: &str) -> Option<FragWalkInfo> {{"
     );
     let _ = writeln!(out, "    match id {{");
+    let entry_docs = protocol.entry_document_fragments();
     for frag_id in &analyzed.fragment_ids {
         let Some(list) = protocol.fragments.get(frag_id) else {
             continue;
         };
         let uses_shadow = protocol.component_uses_shadow_dom(frag_id);
-        let is_entry_doc = protocol.is_entry_document_fragment(frag_id);
+        let is_entry_doc = entry_docs.contains(frag_id.as_str());
         let route_group_expr = match analyzed.fragment_route_group.get(frag_id) {
             Some(&g) => format!("Some(ROUTE_GROUP_{g})"),
             None => "None".to_owned(),
@@ -1741,27 +1760,11 @@ fn emit_dynamic_body_end_fn(
     if analyzed.has_entry_if {
         let _ = writeln!(
             out,
-            "    let mut __entry_if_roots: Vec<aot::routes::StaticStyleRoot> = Vec::new();"
+            "    let __merged_entry_units = collect_entry_merged_style_units(entry_id, &ctx.active_lazy_bits);"
         );
         let _ = writeln!(
             out,
-            "    if PROTOCOL_META.has_style_closures && frag_walk_info(entry_id).is_some_and(|i| i.is_entry_doc) {{"
-        );
-        for (if_id, bit) in &analyzed.entry_if_fragments {
-            if analyzed.style_closures.contains_key(if_id) {
-                let word = (bit / 64) as usize;
-                let mask = 1u64 << (bit % 64);
-                let _ = writeln!(
-                    out,
-                    "        if (ctx.active_lazy_bits[{word}] & {mask:#x}u64) != 0 {{ if let Some(__r) = named_style_closure({}) {{ __entry_if_roots.push(__r); }} }}",
-                    rust_str_lit(if_id)
-                );
-            }
-        }
-        let _ = writeln!(out, "    }}");
-        let _ = writeln!(
-            out,
-            "    let __entry_if_merge = (!__entry_if_roots.is_empty()).then_some((entry_id, __entry_if_roots.as_slice()));"
+            "    let __entry_if_merge = __merged_entry_units.as_deref().map(|__u| (entry_id, __u));"
         );
         let _ = writeln!(out, "    let __styles_out = {{");
         let _ = writeln!(
@@ -2017,6 +2020,116 @@ fn emit_dynamic_body_end_fn(
     let _ = writeln!(out, "    out.write(\"}}</script>\\n\")?;");
     let _ = writeln!(out, "    Ok(())");
     let _ = writeln!(out, "}}\n");
+}
+
+fn emit_entry_style_plan_helpers(
+    out: &mut String,
+    protocol: &WebUIProtocol,
+    analyzed: &AnalyzedProtocol,
+) {
+    let mut entry_ids: Vec<&str> = analyzed
+        .entries_with_entry_if
+        .iter()
+        .map(String::as_str)
+        .collect();
+    entry_ids.sort_unstable();
+
+    let _ = writeln!(out, "#[allow(dead_code, unused_variables)]");
+    let _ = writeln!(
+        out,
+        "fn emit_entry_document_styles<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, entry_id: &str, active_bits: &[u64]) -> aot::Result<()> {{"
+    );
+    let _ = writeln!(out, "    match entry_id {{");
+    for &entry_id in &entry_ids {
+        let plan = protocol.entry_style_plan(entry_id);
+        if plan.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "        {} => {{", rust_str_lit(entry_id));
+        emit_entry_style_plan_body(out, &plan, analyzed, true);
+        let _ = writeln!(out, "            Ok(())");
+        let _ = writeln!(out, "        }}");
+    }
+    let _ = writeln!(out, "        _ => Ok(()),");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}\n");
+
+    let _ = writeln!(out, "#[allow(dead_code, unused_variables)]");
+    let _ = writeln!(
+        out,
+        "fn collect_entry_merged_style_units(entry_id: &str, active_bits: &[u64]) -> Option<Vec<u32>> {{"
+    );
+    let _ = writeln!(out, "    match entry_id {{");
+    for &entry_id in &entry_ids {
+        let plan = protocol.entry_style_plan(entry_id);
+        if plan.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "        {} => {{", rust_str_lit(entry_id));
+        let _ = writeln!(out, "            let mut __merged: Vec<u32> = Vec::new();");
+        emit_entry_style_plan_body(out, &plan, analyzed, false);
+        let _ = writeln!(out, "            Some(__merged)");
+        let _ = writeln!(out, "        }}");
+    }
+    let _ = writeln!(out, "        _ => None,");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}\n");
+}
+
+fn emit_entry_style_plan_body(
+    out: &mut String,
+    plan: &[webui_protocol::EntryStyleOp<'_>],
+    analyzed: &AnalyzedProtocol,
+    emit_html: bool,
+) {
+    let mut close_at: Vec<usize> = Vec::new();
+    for (pc, op) in plan.iter().enumerate() {
+        while close_at.last().copied() == Some(pc) {
+            close_at.pop();
+            let ind = " ".repeat(12 + close_at.len() * 4);
+            let _ = writeln!(out, "{ind}}}");
+        }
+        let ind = " ".repeat(12 + close_at.len() * 4);
+        match *op {
+            webui_protocol::EntryStyleOp::Units { owner, start, end } => {
+                let Some(closure) = analyzed.style_closures.get(owner) else {
+                    continue;
+                };
+                let slice = closure.unit_indices.get(start..end).unwrap_or(&[]);
+                if slice.is_empty() {
+                    continue;
+                }
+                let lits: Vec<String> = slice.iter().map(|&u| format!("{u}u32")).collect();
+                if emit_html {
+                    let _ = writeln!(
+                        out,
+                        "{ind}emit_style_closure_units(out, ctx, &[{}], true, false)?;",
+                        lits.join(", ")
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{ind}__merged.extend_from_slice(&[{}]);",
+                        lits.join(", ")
+                    );
+                }
+            }
+            webui_protocol::EntryStyleOp::EnterIf { if_id, skip_to } => {
+                if let Some(&bit) = analyzed.lazy_fragment_bits.get(if_id) {
+                    let word = (bit / 64) as usize;
+                    let mask = 1u64 << (bit % 64);
+                    let _ = writeln!(out, "{ind}if (active_bits[{word}] & {mask:#x}u64) != 0 {{");
+                } else {
+                    let _ = writeln!(out, "{ind}if false {{");
+                }
+                close_at.push(skip_to);
+            }
+        }
+    }
+    while close_at.pop().is_some() {
+        let ind = " ".repeat(12 + close_at.len() * 4);
+        let _ = writeln!(out, "{ind}}}");
+    }
 }
 
 fn emit_routeless_partial_helpers(

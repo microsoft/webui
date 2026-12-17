@@ -557,6 +557,62 @@ enum StyleClosureOp<'a> {
     Component(&'a str),
 }
 
+#[derive(Clone, Copy)]
+enum EntryTagStep<'a> {
+    Slice { start: usize, end: usize },
+    If(&'a str),
+}
+
+#[derive(Clone, Copy)]
+enum EntryUnitStep<'a> {
+    Units { start: usize, end: usize },
+    If(&'a str),
+}
+
+fn contains_html_open_tag(raw: &str, tag: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    if tag_bytes.is_empty() || bytes.len() < tag_bytes.len() + 2 {
+        return false;
+    }
+    let mut offset = 0usize;
+    while let Some(rel) = raw[offset..].find('<') {
+        let start = offset + rel + 1;
+        let end = start + tag_bytes.len();
+        if end < bytes.len()
+            && bytes[start..end].eq_ignore_ascii_case(tag_bytes)
+            && matches!(bytes[end], b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')
+        {
+            return true;
+        }
+        offset = start;
+    }
+    false
+}
+
+/// One instruction in a precomputed, source-ordered style composition plan for
+/// an SSR-only entry document containing entry-scoped `<if>` directives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryStyleOp<'a> {
+    /// Deliver units `start..end` of `style_closures[owner]` in cascade order.
+    Units {
+        /// Closure root in `protocol.style_closures`.
+        owner: &'a str,
+        /// Inclusive start unit position in `owner`'s closure.
+        start: usize,
+        /// Exclusive end unit position in `owner`'s closure.
+        end: usize,
+    },
+    /// Enter an entry-scoped `<if>` subtree when `if_id` is active; otherwise
+    /// jump `pc` directly to `skip_to`.
+    EnterIf {
+        /// Fragment ID of the entry-scoped `<if>` body.
+        if_id: &'a str,
+        /// Instruction index immediately after this conditional's ops.
+        skip_to: usize,
+    },
+}
+
 /// One delivery unit of a style closure, resolved in cascade order.
 ///
 /// A bundled build delivers merged chunks; otherwise every component delivers
@@ -654,18 +710,85 @@ impl WebUiProtocol {
             .map(|closure| closure.component_tags.as_slice())
     }
 
+    /// Collect all fragment IDs that are non-entry targets (components, lazy
+    /// client fragments, route targets, and child control-flow/template/fallback
+    /// subfragments).
+    fn non_entry_fragment_ids(&self) -> HashSet<&str> {
+        let mut non_entry: HashSet<&str> = HashSet::new();
+        for key in self.components.keys() {
+            non_entry.insert(key.as_str());
+        }
+        for key in self.client_fragments.keys() {
+            non_entry.insert(key.as_str());
+        }
+        for list in self.fragments.values() {
+            for fragment in &list.fragments {
+                match fragment.fragment.as_ref() {
+                    Some(web_ui_fragment::Fragment::Component(comp)) => {
+                        non_entry.insert(comp.fragment_id.as_str());
+                    }
+                    Some(web_ui_fragment::Fragment::IfCond(cond)) => {
+                        non_entry.insert(cond.fragment_id.as_str());
+                    }
+                    Some(web_ui_fragment::Fragment::ForLoop(repeat)) => {
+                        non_entry.insert(repeat.fragment_id.as_str());
+                    }
+                    Some(web_ui_fragment::Fragment::Attribute(attr))
+                        if !attr.template.is_empty() =>
+                    {
+                        non_entry.insert(attr.template.as_str());
+                    }
+                    Some(web_ui_fragment::Fragment::Boundary(boundary))
+                        if !boundary.fallback_fragment_id.is_empty() =>
+                    {
+                        non_entry.insert(boundary.fallback_fragment_id.as_str());
+                    }
+                    Some(web_ui_fragment::Fragment::Route(route)) => {
+                        let mut stack = vec![route];
+                        while let Some(r) = stack.pop() {
+                            for id in [
+                                r.fragment_id.as_str(),
+                                r.pending_component.as_str(),
+                                r.error_component.as_str(),
+                                r.content_fragment_id.as_str(),
+                            ] {
+                                if !id.is_empty() {
+                                    non_entry.insert(id);
+                                }
+                            }
+                            stack.extend(r.children.iter());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        non_entry
+    }
+
+    /// Return the set of fragment IDs that are SSR-only entry document roots,
+    /// determined from actual protocol ownership and references rather than
+    /// fragment-ID spelling.
+    #[must_use]
+    pub fn entry_document_fragments(&self) -> HashSet<&str> {
+        let non_entry = self.non_entry_fragment_ids();
+        self.fragments
+            .keys()
+            .map(String::as_str)
+            .filter(|id| !non_entry.contains(*id))
+            .collect()
+    }
+
     /// Return whether `fragment_id` names an SSR-only entry document rather
-    /// than a compiled component or client-owned lazy fragment.
+    /// than a compiled component, child subfragment, or client-owned lazy
+    /// fragment.
     ///
     /// Entry documents are never compiled into client `TemplateElement`s, so
     /// their `<if>` directives cannot re-evaluate in the browser.
     #[must_use]
     pub fn is_entry_document_fragment(&self, fragment_id: &str) -> bool {
-        !self.components.contains_key(fragment_id)
-            && !self.client_fragments.contains_key(fragment_id)
-            && (!fragment_id.contains('-')
-                || fragment_id.contains('.')
-                || fragment_id.contains('/'))
+        self.fragments.contains_key(fragment_id)
+            && !self.non_entry_fragment_ids().contains(fragment_id)
     }
 
     /// Collect all non-lazy `<if>` fragment IDs reachable directly from
@@ -674,13 +797,22 @@ impl WebUiProtocol {
     /// Traversal is iterative and deterministic (document order, deduplicated).
     #[must_use]
     pub fn entry_if_fragments(&self, entry_fragments: &[&str]) -> Vec<String> {
+        let entry_docs = self.entry_document_fragments();
+        self.entry_if_fragments_with_docs(entry_fragments, &entry_docs)
+    }
+
+    fn entry_if_fragments_with_docs(
+        &self,
+        entry_fragments: &[&str],
+        entry_docs: &HashSet<&str>,
+    ) -> Vec<String> {
         let mut entry_ifs = Vec::new();
         let mut seen_ifs = HashSet::new();
         let mut visited = HashSet::new();
         let mut ordered_work: Vec<(&str, bool)> = entry_fragments
             .iter()
             .rev()
-            .filter(|entry| self.is_entry_document_fragment(entry))
+            .filter(|entry| entry_docs.contains(**entry))
             .map(|entry| (*entry, false))
             .collect();
 
@@ -715,6 +847,455 @@ impl WebUiProtocol {
         entry_ifs
     }
 
+    /// Return whether an entry-scoped `<if>` fragment ID is actively pruned
+    /// under this protocol's compiled style-closure metadata.
+    ///
+    /// Builds compiled with `--keep-client-templates` omit entry `<if>` roots
+    /// from `style_closures` (leaving their styles in the entry closure),
+    /// disabling pruning without requiring a `.proto` schema change.
+    #[must_use]
+    pub fn is_prunable_entry_if(&self, if_id: &str) -> bool {
+        self.style_closures.is_empty() || self.style_closures.contains_key(if_id)
+    }
+
+    /// Return the subset of [`Self::entry_if_fragments`] eligible for pruning
+    /// under this protocol's compiled `style_closures`.
+    #[must_use]
+    pub fn prunable_entry_if_fragments(&self, entry_fragments: &[&str]) -> Vec<String> {
+        self.entry_if_fragments(entry_fragments)
+            .into_iter()
+            .filter(|id| self.is_prunable_entry_if(id))
+            .collect()
+    }
+
+    /// Compute split positions in `style_closures[root].component_tags` where a
+    /// prunable entry-scoped `<if>` sits between tags `pos - 1` and `pos`.
+    ///
+    /// Used by CSS bundling so chunks never merge stylesheets from before and
+    /// after an entry `<if>`, preserving exact source-order cascade when the
+    /// conditional activates.
+    #[must_use]
+    pub fn entry_style_tag_splits(&self, root: &str) -> Vec<usize> {
+        let Some(closure) = self.style_closures.get(root) else {
+            return Vec::new();
+        };
+        if closure.component_tags.len() <= 1 {
+            return Vec::new();
+        }
+        let steps = self.entry_root_tag_steps(root, &closure.component_tags);
+        let mut splits = Vec::new();
+        for step in steps {
+            if let EntryTagStep::Slice { end, .. } = step {
+                if end > 0 && end < closure.component_tags.len() && splits.last() != Some(&end) {
+                    splits.push(end);
+                }
+            }
+        }
+        splits
+    }
+
+    /// Precompute a flat, iterative, source-ordered style composition plan for
+    /// an entry document root `entry_id` and all nested prunable entry `<if>`s.
+    ///
+    /// Returns an empty `Vec` when `entry_id` has no prunable entry `<if>`s or
+    /// no `style_closures`.
+    #[must_use]
+    pub fn entry_style_plan<'a>(&'a self, entry_id: &'a str) -> Vec<EntryStyleOp<'a>> {
+        if self.style_closures.is_empty() || !self.is_entry_document_fragment(entry_id) {
+            return Vec::new();
+        }
+        let prunable = self.prunable_entry_if_fragments(&[entry_id]);
+        if prunable.is_empty() {
+            return Vec::new();
+        }
+        let Some((entry_key, _)) = self.fragments.get_key_value(entry_id) else {
+            return Vec::new();
+        };
+
+        enum ExpandFrame<'p> {
+            Steps {
+                owner: &'p str,
+                steps: Vec<EntryUnitStep<'p>>,
+                index: usize,
+            },
+            PatchIf(usize),
+        }
+
+        let mut ops: Vec<EntryStyleOp<'a>> = Vec::new();
+        let mut visited: HashSet<&'a str> = HashSet::new();
+        let root_steps = self.entry_root_unit_steps(entry_key.as_str());
+        let mut expand: Vec<ExpandFrame<'a>> = vec![ExpandFrame::Steps {
+            owner: entry_key.as_str(),
+            steps: root_steps,
+            index: 0,
+        }];
+        visited.insert(entry_key.as_str());
+
+        while let Some(frame) = expand.pop() {
+            match frame {
+                ExpandFrame::PatchIf(idx) => {
+                    let target = ops.len();
+                    if let Some(EntryStyleOp::EnterIf { skip_to, .. }) = ops.get_mut(idx) {
+                        *skip_to = target;
+                    }
+                }
+                ExpandFrame::Steps {
+                    owner,
+                    steps,
+                    mut index,
+                } => {
+                    while index < steps.len() {
+                        let step = steps[index];
+                        index += 1;
+                        match step {
+                            EntryUnitStep::Units { start, end } => {
+                                if start < end {
+                                    ops.push(EntryStyleOp::Units { owner, start, end });
+                                }
+                            }
+                            EntryUnitStep::If(if_id) => {
+                                if !visited.insert(if_id) {
+                                    continue;
+                                }
+                                let enter_idx = ops.len();
+                                ops.push(EntryStyleOp::EnterIf {
+                                    if_id,
+                                    skip_to: enter_idx + 1,
+                                });
+                                expand.push(ExpandFrame::Steps {
+                                    owner,
+                                    steps,
+                                    index,
+                                });
+                                expand.push(ExpandFrame::PatchIf(enter_idx));
+                                let child_steps = self.entry_root_unit_steps(if_id);
+                                expand.push(ExpandFrame::Steps {
+                                    owner: if_id,
+                                    steps: child_steps,
+                                    index: 0,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        ops
+    }
+
+    fn entry_root_unit_steps<'a>(&'a self, root: &'a str) -> Vec<EntryUnitStep<'a>> {
+        let Some(closure) = self.style_closures.get(root) else {
+            return Vec::new();
+        };
+        let tag_steps = self.entry_root_tag_steps(root, &closure.component_tags);
+        self.map_tag_steps_to_units(closure, &tag_steps)
+    }
+
+    fn entry_root_tag_steps<'a>(
+        &'a self,
+        root: &'a str,
+        closure_tags: &[String],
+    ) -> Vec<EntryTagStep<'a>> {
+        let mut tag_positions: HashMap<&str, usize> = HashMap::with_capacity(closure_tags.len());
+        for (pos, tag) in closure_tags.iter().enumerate() {
+            tag_positions.insert(tag.as_str(), pos);
+        }
+
+        // Identify any compile-time inlined leaf tags in `closure_tags` that no
+        // longer exist as `Fragment::Component` targets so direct occurrences
+        // inside entry `Fragment::Raw` chunks still advance `seen_end`.
+        let inlined_direct_tags: Vec<(&str, usize)> = closure_tags
+            .iter()
+            .enumerate()
+            .filter(|(_, tag)| !self.fragments.contains_key(tag.as_str()))
+            .map(|(pos, tag)| (tag.as_str(), pos))
+            .collect();
+
+        // Collect source-ordered component tags and prunable entry `<if>` sites
+        // within `root` (following `<for>` and template attributes, without
+        // crossing components, routes, or nested entry `<if>` bodies).
+        enum ScanOp<'p> {
+            EntryFrag(&'p str),
+            LightComp(&'p str),
+            RawChunk(&'p str),
+            PrunableIf(&'p str),
+        }
+
+        let mut steps: Vec<EntryTagStep<'a>> = Vec::new();
+        let mut seen_ifs: HashSet<&'a str> = HashSet::new();
+        let mut visited_entry: HashSet<&'a str> = HashSet::new();
+        let mut emitted_up_to = 0usize;
+        let mut seen_end = 0usize;
+        let mut stack: Vec<ScanOp<'a>> = vec![ScanOp::EntryFrag(root)];
+
+        while let Some(op) = stack.pop() {
+            match op {
+                ScanOp::EntryFrag(fid) => {
+                    if !visited_entry.insert(fid) {
+                        continue;
+                    }
+                    let Some(list) = self.fragments.get(fid) else {
+                        continue;
+                    };
+                    for fragment in list.fragments.iter().rev() {
+                        match fragment.fragment.as_ref() {
+                            Some(web_ui_fragment::Fragment::Component(comp)) => {
+                                stack.push(ScanOp::LightComp(comp.fragment_id.as_str()));
+                            }
+                            Some(web_ui_fragment::Fragment::Raw(raw))
+                                if !inlined_direct_tags.is_empty() =>
+                            {
+                                stack.push(ScanOp::RawChunk(raw.value.as_str()));
+                            }
+                            Some(web_ui_fragment::Fragment::ForLoop(fl)) => {
+                                stack.push(ScanOp::EntryFrag(fl.fragment_id.as_str()));
+                            }
+                            Some(web_ui_fragment::Fragment::Attribute(attr))
+                                if !attr.template.is_empty() =>
+                            {
+                                stack.push(ScanOp::EntryFrag(attr.template.as_str()));
+                            }
+                            Some(web_ui_fragment::Fragment::IfCond(cond)) if !cond.lazy => {
+                                if self.is_prunable_entry_if(&cond.fragment_id) {
+                                    stack.push(ScanOp::PrunableIf(cond.fragment_id.as_str()));
+                                } else {
+                                    stack.push(ScanOp::EntryFrag(cond.fragment_id.as_str()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ScanOp::RawChunk(raw) => {
+                    for &(tag, pos) in &inlined_direct_tags {
+                        if pos + 1 > seen_end && contains_html_open_tag(raw, tag) {
+                            seen_end = pos + 1;
+                        }
+                    }
+                }
+                ScanOp::PrunableIf(if_id) => {
+                    if seen_ifs.insert(if_id) {
+                        if seen_end > emitted_up_to {
+                            steps.push(EntryTagStep::Slice {
+                                start: emitted_up_to,
+                                end: seen_end,
+                            });
+                            emitted_up_to = seen_end;
+                        }
+                        steps.push(EntryTagStep::If(if_id));
+                    }
+                }
+                ScanOp::LightComp(tag) => {
+                    if self.component_uses_shadow_dom(tag) {
+                        continue;
+                    }
+                    if let Some(&pos) = tag_positions.get(tag) {
+                        if pos + 1 > seen_end {
+                            seen_end = pos + 1;
+                        }
+                    }
+                    // Each Light component's own precomputed closure already
+                    // includes every Light descendant (including compile-time
+                    // inlined `#762` leaf styles) discovered when `build_style_closure`
+                    // first visited `tag`.
+                    if let Some(comp_closure) = self.style_closures.get(tag) {
+                        for descendant_tag in &comp_closure.component_tags {
+                            if let Some(&pos) = tag_positions.get(descendant_tag.as_str()) {
+                                if pos + 1 > seen_end {
+                                    seen_end = pos + 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if emitted_up_to < closure_tags.len() {
+            steps.push(EntryTagStep::Slice {
+                start: emitted_up_to,
+                end: closure_tags.len(),
+            });
+        }
+        steps
+    }
+
+    fn map_tag_steps_to_units<'a>(
+        &'a self,
+        closure: &ComponentStyleClosure,
+        tag_steps: &[EntryTagStep<'a>],
+    ) -> Vec<EntryUnitStep<'a>> {
+        if closure.style_chunks.is_empty() {
+            return tag_steps
+                .iter()
+                .map(|step| match *step {
+                    EntryTagStep::Slice { start, end } => EntryUnitStep::Units { start, end },
+                    EntryTagStep::If(id) => EntryUnitStep::If(id),
+                })
+                .collect();
+        }
+        // Map each tag position in `closure.component_tags` to its chunk index
+        // position in `0..closure.style_chunks.len()`.
+        let mut tag_to_unit = vec![0usize; closure.component_tags.len()];
+        let mut chunk_pos = 0usize;
+        for (tag_idx, tag) in closure.component_tags.iter().enumerate() {
+            while chunk_pos + 1 < closure.style_chunks.len() {
+                let cur_chunk = closure.style_chunks[chunk_pos];
+                if self
+                    .style_chunk_members(cur_chunk)
+                    .is_some_and(|members| members.iter().any(|m| m == tag))
+                {
+                    break;
+                }
+                chunk_pos += 1;
+            }
+            tag_to_unit[tag_idx] = chunk_pos;
+        }
+
+        let mut out = Vec::with_capacity(tag_steps.len());
+        let mut unit_emitted = 0usize;
+        for step in tag_steps {
+            match *step {
+                EntryTagStep::Slice { start, end } => {
+                    if start < end {
+                        let unit_start = tag_to_unit[start].max(unit_emitted);
+                        let unit_end = (tag_to_unit[end - 1] + 1).min(closure.style_chunks.len());
+                        if unit_start < unit_end {
+                            out.push(EntryUnitStep::Units {
+                                start: unit_start,
+                                end: unit_end,
+                            });
+                            unit_emitted = unit_end;
+                        }
+                    }
+                }
+                EntryTagStep::If(id) => out.push(EntryUnitStep::If(id)),
+            }
+        }
+        if unit_emitted < closure.style_chunks.len() {
+            out.push(EntryUnitStep::Units {
+                start: unit_emitted,
+                end: closure.style_chunks.len(),
+            });
+        }
+        out
+    }
+
+    /// Collect entry `<if>` IDs that lie inside a streaming `<boundary>` and
+    /// reach a hostless `style_only_inlined` stylesheet on a routed Link build.
+    ///
+    /// Retaining those closures on the entry document preserves permanent
+    /// `RouteLinks` document ownership without mutating an immutable catalog
+    /// closure after the first streaming checkpoint.
+    fn boundary_hostless_routed_link_ifs(
+        &self,
+        entry_fragments: &[&str],
+        entry_docs: &HashSet<&str>,
+        inlined_style_deps: &HashMap<String, Vec<(usize, String)>>,
+    ) -> HashSet<String> {
+        let mut retained = HashSet::new();
+        if self.css_strategy() != CssStrategy::Link {
+            return retained;
+        }
+        let has_routes = self.fragments.values().any(|list| {
+            list.fragments.iter().any(|f| {
+                matches!(
+                    f.fragment.as_ref(),
+                    Some(web_ui_fragment::Fragment::Route(_))
+                )
+            })
+        });
+        let has_boundaries = self.fragments.values().any(|list| list.contains_boundary);
+        if !has_routes || !has_boundaries {
+            return retained;
+        }
+
+        // Collect all entry `<if>`s reached while inside a `<boundary>` span.
+        let mut visited: HashSet<(&str, bool)> = HashSet::new();
+        let mut stack: Vec<(&str, bool)> = entry_fragments
+            .iter()
+            .filter(|entry| entry_docs.contains(**entry))
+            .map(|entry| (*entry, false))
+            .collect();
+        let mut boundary_ifs: Vec<&str> = Vec::new();
+
+        while let Some((fid, in_boundary)) = stack.pop() {
+            if !visited.insert((fid, in_boundary)) {
+                continue;
+            }
+            let Some(list) = self.fragments.get(fid) else {
+                continue;
+            };
+            let mut depth = usize::from(in_boundary);
+            for frag in &list.fragments {
+                match frag.fragment.as_ref() {
+                    Some(web_ui_fragment::Fragment::Boundary(_)) => depth += 1,
+                    Some(web_ui_fragment::Fragment::BoundaryEnd(_)) => {
+                        depth = depth.saturating_sub(1);
+                    }
+                    Some(web_ui_fragment::Fragment::ForLoop(fl)) => {
+                        stack.push((fl.fragment_id.as_str(), depth > 0));
+                    }
+                    Some(web_ui_fragment::Fragment::Attribute(a)) if !a.template.is_empty() => {
+                        stack.push((a.template.as_str(), depth > 0));
+                    }
+                    Some(web_ui_fragment::Fragment::IfCond(ic)) if !ic.lazy => {
+                        if depth > 0 {
+                            boundary_ifs.push(ic.fragment_id.as_str());
+                        }
+                        stack.push((ic.fragment_id.as_str(), depth > 0));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Retain any boundary-enclosed entry `<if>` that reaches a hostless
+        // style-only inlined CSS dependency (not backed by a custom-element host).
+        for if_id in boundary_ifs {
+            let mut seen = HashSet::new();
+            let mut work = vec![if_id];
+            let mut has_hostless = false;
+            while let Some(fid) = work.pop() {
+                if !seen.insert(fid) {
+                    continue;
+                }
+                if let Some(deps) = inlined_style_deps.get(fid) {
+                    if deps.iter().any(|(_, tag)| {
+                        !self.fragments.contains_key(tag)
+                            && self.component_style_resource(tag).is_some()
+                    }) {
+                        has_hostless = true;
+                        break;
+                    }
+                }
+                let Some(list) = self.fragments.get(fid) else {
+                    continue;
+                };
+                for frag in &list.fragments {
+                    match frag.fragment.as_ref() {
+                        Some(web_ui_fragment::Fragment::ForLoop(fl)) => {
+                            work.push(fl.fragment_id.as_str());
+                        }
+                        Some(web_ui_fragment::Fragment::IfCond(ic)) if !ic.lazy => {
+                            work.push(ic.fragment_id.as_str());
+                        }
+                        Some(web_ui_fragment::Fragment::Attribute(a)) if !a.template.is_empty() => {
+                            work.push(a.template.as_str());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if has_hostless {
+                retained.insert(if_id.to_owned());
+            }
+        }
+        retained
+    }
+
     /// Precompute ordered style-resource closures for entry fragments and every
     /// compiled component, lazy-region, and entry-conditional root.
     ///
@@ -724,7 +1305,7 @@ impl WebUiProtocol {
     /// Activated roots install their own closures.
     pub fn populate_style_closures(&mut self, entry_fragments: &[&str]) {
         let empty = HashMap::new();
-        self.populate_style_closures_with_inlined(entry_fragments, &empty);
+        self.populate_style_closures_with_options(entry_fragments, &empty, true);
     }
 
     /// Precompute ordered style-resource closures while incorporating
@@ -735,15 +1316,40 @@ impl WebUiProtocol {
         entry_fragments: &[&str],
         inlined_style_deps: &HashMap<String, Vec<(usize, String)>>,
     ) {
+        self.populate_style_closures_with_options(entry_fragments, inlined_style_deps, true);
+    }
+
+    /// Precompute ordered style-resource closures with explicit control over
+    /// entry-document `<if>` pruning (`prune_entry_ifs = false` when
+    /// `--keep-client-templates` is enabled for imperative client mounting).
+    pub fn populate_style_closures_with_options(
+        &mut self,
+        entry_fragments: &[&str],
+        inlined_style_deps: &HashMap<String, Vec<(usize, String)>>,
+        prune_entry_ifs: bool,
+    ) {
         // Chunks are planned from the closures this call rebuilds, so any
         // previously planned bundle is stale the moment closures change.
         self.style_chunks.clear();
-        let entry_ifs = self.entry_if_fragments(entry_fragments);
+        let entry_docs = self.entry_document_fragments();
+        let retained_boundary_ifs = if prune_entry_ifs {
+            self.boundary_hostless_routed_link_ifs(entry_fragments, &entry_docs, inlined_style_deps)
+        } else {
+            HashSet::new()
+        };
+        let entry_ifs: Vec<String> = if prune_entry_ifs {
+            self.entry_if_fragments_with_docs(entry_fragments, &entry_docs)
+                .into_iter()
+                .filter(|id| !retained_boundary_ifs.contains(id))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let entry_if_set: HashSet<&str> = entry_ifs.iter().map(String::as_str).collect();
         let entry_doc_set: HashSet<&str> = entry_fragments
             .iter()
             .copied()
-            .filter(|entry| self.is_entry_document_fragment(entry))
+            .filter(|entry| entry_docs.contains(*entry))
             .collect();
 
         let mut roots: Vec<String> = entry_fragments
@@ -791,9 +1397,15 @@ impl WebUiProtocol {
         self.style_closures = roots
             .into_iter()
             .map(|root| {
-                let stop_at_entry_if =
-                    entry_doc_set.contains(root.as_str()) || entry_if_set.contains(root.as_str());
-                let closure = self.build_style_closure(&root, inlined_style_deps, stop_at_entry_if);
+                let stop_at_entry_if = prune_entry_ifs
+                    && (entry_doc_set.contains(root.as_str())
+                        || entry_if_set.contains(root.as_str()));
+                let closure = self.build_style_closure(
+                    &root,
+                    inlined_style_deps,
+                    stop_at_entry_if,
+                    &entry_if_set,
+                );
                 (root, closure)
             })
             .collect();
@@ -804,6 +1416,7 @@ impl WebUiProtocol {
         root: &'a str,
         inlined_style_deps: &'a HashMap<String, Vec<(usize, String)>>,
         stop_at_entry_if: bool,
+        detached_entry_ifs: &HashSet<&str>,
     ) -> ComponentStyleClosure {
         let mut component_tags = Vec::new();
         let mut seen_styles = HashSet::new();
@@ -852,13 +1465,15 @@ impl WebUiProtocol {
                                     in_entry_scope,
                                 });
                             }
-                            Some(web_ui_fragment::Fragment::IfCond(if_cond))
-                                if !if_cond.lazy && !in_entry_scope =>
-                            {
-                                work.push(StyleClosureOp::Fragment {
-                                    id: &if_cond.fragment_id,
-                                    in_entry_scope: false,
-                                });
+                            Some(web_ui_fragment::Fragment::IfCond(if_cond)) if !if_cond.lazy => {
+                                if !in_entry_scope
+                                    || !detached_entry_ifs.contains(if_cond.fragment_id.as_str())
+                                {
+                                    work.push(StyleClosureOp::Fragment {
+                                        id: &if_cond.fragment_id,
+                                        in_entry_scope,
+                                    });
+                                }
                             }
                             Some(web_ui_fragment::Fragment::Attribute(attribute))
                                 if !attribute.template.is_empty() =>

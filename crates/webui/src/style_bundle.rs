@@ -156,12 +156,33 @@ fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePla
         .collect();
     let mut owner = vec![usize::MAX; components.len()];
     let mut chunks: Vec<Vec<usize>> = Vec::new();
+    let entry_scope_roots: std::collections::HashSet<String> = {
+        let mut set: std::collections::HashSet<String> = protocol
+            .prunable_entry_if_fragments(&[entry])
+            .into_iter()
+            .collect();
+        if !set.is_empty() {
+            set.insert(entry.to_owned());
+        }
+        set
+    };
     for root in &roots {
         let members: Vec<usize> = closure_tags(protocol, root)
             .iter()
             .filter_map(|tag| index.get(tag.as_str()).copied())
             .collect();
-        assign_chunks(&members, &isolated, &consumers, &mut owner, &mut chunks);
+        let splits = if entry_scope_roots.contains(*root) {
+            protocol.entry_style_tag_splits(root)
+        } else {
+            Vec::new()
+        };
+        assign_chunks(
+            &members,
+            &splits,
+            (&isolated, &consumers),
+            &mut owner,
+            &mut chunks,
+        );
     }
 
     split_incompatible_chunks(protocol, &roots, &index, &mut owner, &mut chunks);
@@ -193,20 +214,27 @@ fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePla
 
 /// Assign every still-unowned component of one closure to a chunk.
 ///
-/// Already-owned components and `isolated` components act as boundaries; the
-/// contiguous unowned stretches between them are grouped by identical consumer
-/// sets. Splitting at already-owned members rather than filtering them out
-/// keeps every chunk contiguous in closure order so later compatibility checks
-/// do not shatter unrelated neighbors.
+/// Already-owned components, `isolated` components, and `splits` (entry-`<if>`
+/// insertion points) act as boundaries; the contiguous unowned stretches
+/// between them are grouped by identical consumer sets. Splitting at these
+/// boundaries keeps every chunk contiguous in closure order so later
+/// compatibility checks do not shatter neighbors and active entry `<if>` styles
+/// can be interleaved in exact source order.
 fn assign_chunks(
     members: &[usize],
-    isolated: &[bool],
-    consumers: &ConsumerMatrix,
+    splits: &[usize],
+    rules: (&[bool], &ConsumerMatrix),
     owner: &mut [usize],
     chunks: &mut Vec<Vec<usize>>,
 ) {
+    let (isolated, consumers) = rules;
     let mut start = 0;
+    let mut split_idx = 0;
     while start < members.len() {
+        while split_idx < splits.len() && splits[split_idx] <= start {
+            split_idx += 1;
+        }
+        let next_split = splits.get(split_idx).copied().unwrap_or(members.len());
         let component = members[start];
         if owner[component] != usize::MAX {
             start += 1;
@@ -219,7 +247,11 @@ fn assign_chunks(
             continue;
         }
         let mut end = start;
-        while end < members.len() && owner[members[end]] == usize::MAX && !isolated[members[end]] {
+        while end < next_split
+            && end < members.len()
+            && owner[members[end]] == usize::MAX
+            && !isolated[members[end]]
+        {
             end += 1;
         }
         let segment = &members[start..end];
@@ -377,7 +409,7 @@ fn collect_roots<'a>(protocol: &'a WebUIProtocol, entry: &'a str) -> Vec<&'a str
             collect_route_roots(protocol, route, entry, &mut roots);
         }
     }
-    let entry_ifs = protocol.entry_if_fragments(&[entry]);
+    let entry_ifs = protocol.prunable_entry_if_fragments(&[entry]);
     for id in &entry_ifs {
         if let Some((key, _)) = protocol.style_closures.get_key_value(id.as_str()) {
             roots.push(key.as_str());

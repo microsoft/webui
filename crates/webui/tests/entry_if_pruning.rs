@@ -892,3 +892,420 @@ fn component_asset_roots_and_required_capabilities_preserved() {
     assert!(html_true.contains("content-feed"));
     assert!(html_true.contains("asset-dialog"));
 }
+
+#[test]
+fn keep_client_templates_preserves_false_entry_if_for_imperative_mounts() {
+    let files = multi_cohort_files();
+    for (css, css_bundle) in [
+        (CssStrategy::Link, false),
+        (CssStrategy::Style, false),
+        (CssStrategy::Module, false),
+        (CssStrategy::Link, true),
+    ] {
+        let dir = TempDir::new().expect("tempdir");
+        let app_dir = dir.path().join("app");
+        for (name, content) in &files {
+            let p = app_dir.join(name);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&p, content).unwrap();
+        }
+        let res = build(BuildOptions {
+            app_dir,
+            entry: "index.html".to_owned(),
+            css,
+            dom: DomStrategy::Light,
+            css_bundle,
+            keep_client_templates: true,
+            plugin: Some(Plugin::WebUI),
+            ..BuildOptions::default()
+        })
+        .expect("build with keep_client_templates");
+
+        assert!(
+            res.protocol
+                .prunable_entry_if_fragments(&["index.html"])
+                .is_empty(),
+            "keep_client_templates must disable prunable entry <if> fragments"
+        );
+        let js_src = emit_js_ssr_from_protobuf(
+            &res.protocol_bytes,
+            &JsSsrOptions {
+                plugin: JsSsrPlugin::WebUI,
+                ..JsSsrOptions::default()
+            },
+        )
+        .expect("js ssr");
+        let js_path = dir.path().join("ssr.mjs");
+        fs::write(&js_path, js_src).unwrap();
+        let protocol = Protocol::from_protobuf(&res.protocol_bytes).expect("decode");
+
+        let state_false = json!({
+            "headerTitle": "Dash",
+            "badgeText": "v1",
+            "showNotice": false,
+            "showFeed": false
+        });
+        let html_rust = render_rust(&protocol, &state_false, "/");
+        let html_js = render_js(&js_path, &state_false, "/");
+        assert_eq!(
+            html_rust, html_js,
+            "keep_client_templates parity ({css:?}, bundle={css_bundle})"
+        );
+        let data = extract_webui_data(&html_rust);
+        assert!(
+            data["templates"]
+                .as_object()
+                .unwrap()
+                .contains_key("content-feed"),
+            "keep_client_templates must preserve false-branch templates"
+        );
+        let index_closure: Vec<&str> = data["componentStyles"]["closures"]["index.html"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        let has_feed_css = index_closure.contains(&"content-feed")
+            || res.protocol.style_chunks.iter().any(|chunk| {
+                index_closure.contains(&chunk.name.as_str())
+                    && chunk.component_tags.iter().any(|t| t == "content-feed")
+            });
+        assert!(
+            has_feed_css,
+            "keep_client_templates must preserve false-branch CSS ({css:?}, bundle={css_bundle}): closure={index_closure:?}"
+        );
+    }
+}
+
+#[test]
+fn entry_if_css_cascade_order_and_loop_order_independence() {
+    let files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Cascade Order</title></head>
+<body>
+  <first-box></first-box>
+  <if condition="showA">
+    <a-card></a-card>
+  </if>
+  <b-card></b-card>
+  <for each="row in rows">
+    <if condition="row.isC">
+      <c-card></c-card>
+    </if>
+    <if condition="row.isD">
+      <d-card></d-card>
+    </if>
+  </for>
+</body>
+</html>"#,
+        ),
+        ("first-box/first-box.html", "<div class=\"first\">1</div>"),
+        ("first-box/first-box.css", ".first { color: #111; }\n"),
+        ("a-card/a-card.html", "<div class=\"a\">A</div>"),
+        ("a-card/a-card.css", ".a { color: #222; }\n"),
+        ("b-card/b-card.html", "<div class=\"b\">B</div>"),
+        ("b-card/b-card.css", ".b { color: #333; }\n"),
+        ("c-card/c-card.html", "<div class=\"c\">C</div>"),
+        ("c-card/c-card.css", ".c { color: #444; }\n"),
+        ("d-card/d-card.html", "<div class=\"d\">D</div>"),
+        ("d-card/d-card.css", ".d { color: #555; }\n"),
+    ];
+
+    for (css, bundle) in [
+        (CssStrategy::Link, false),
+        (CssStrategy::Style, false),
+        (CssStrategy::Module, false),
+        (CssStrategy::Link, true),
+    ] {
+        let (_dir, _res, protocol, js_path) =
+            build_fixture(&files, css, DomStrategy::Light, bundle);
+
+        // Rows trigger D before C in runtime iteration order, while protocol source order is
+        // first-box -> a-card -> b-card -> c-card -> d-card.
+        let state = json!({
+            "showA": true,
+            "rows": [
+                { "isC": false, "isD": true },
+                { "isC": true, "isD": false }
+            ]
+        });
+        let html_rust = render_rust(&protocol, &state, "/");
+        let html_js = render_js(&js_path, &state, "/");
+        assert_eq!(
+            html_rust, html_js,
+            "cascade order parity ({css:?}, bundle={bundle})"
+        );
+
+        let head = html_rust.split("</head>").next().unwrap_or("");
+        let pos_first = head
+            .find("data-webui-resource=\"first-box\"")
+            .expect("first-box");
+        let pos_a = head.find("data-webui-resource=\"a-card\"").expect("a-card");
+        let pos_b = head.find("data-webui-resource=\"b-card\"").expect("b-card");
+        let pos_c = head.find("data-webui-resource=\"c-card\"").expect("c-card");
+        let pos_d = head.find("data-webui-resource=\"d-card\"").expect("d-card");
+        assert!(
+            pos_first < pos_a && pos_a < pos_b && pos_b < pos_c && pos_c < pos_d,
+            "head CSS must preserve exact source order ({css:?}, bundle={bundle}): {head}"
+        );
+
+        let data = extract_webui_data(&html_rust);
+        let closure: Vec<&str> = data["componentStyles"]["closures"]["index.html"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            closure,
+            vec!["first-box", "a-card", "b-card", "c-card", "d-card"],
+            "componentStyles.closures[index.html] must match exact source order ({css:?}, bundle={bundle})"
+        );
+    }
+}
+
+#[test]
+fn matches_route_preserves_routes_beneath_lazy_if() {
+    let files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Lazy Route</title></head>
+<body>
+  <if condition="showLazy" lazy>
+    <route path="/lazy-page" component="lazy-page"></route>
+  </if>
+</body>
+</html>"#,
+        ),
+        ("lazy-page/lazy-page.html", "<main>Lazy</main>"),
+        ("lazy-page/lazy-page.css", "main { color: green; }\n"),
+    ];
+    let dir = TempDir::new().expect("tempdir");
+    let app_dir = dir.path().join("app");
+    for (name, content) in &files {
+        let p = app_dir.join(name);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, content).unwrap();
+    }
+    let res = build(BuildOptions {
+        app_dir,
+        entry: "index.html".to_owned(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("build lazy route");
+    let protocol = Protocol::from_protobuf(&res.protocol_bytes).expect("decode");
+
+    assert!(
+        protocol.matches_route("index.html", "/lazy-page"),
+        "matches_route must still discover routes inside <if lazy>"
+    );
+    let html_true = render_rust(&protocol, &json!({ "showLazy": true }), "/lazy-page");
+    assert!(html_true.contains("lazy-page"));
+}
+
+#[test]
+fn streaming_boundary_entry_if_refreshes_route_chain_and_preserves_routed_w_inline() {
+    // 1. Streaming boundary-enclosed entry <if> containing <route> must refresh the cached route
+    //    chain when the boundary resolves showRoutes=true, so Checkpoint 1 publishes `chain`.
+    let route_files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Streaming Boundary Route</title></head>
+<body>
+  <boundary name="nav">
+    <if condition="showRoutes">
+      <route path="/" component="home-page"></route>
+    </if>
+  </boundary>
+</body>
+</html>"#,
+        ),
+        ("home-page/home-page.html", "<main>Home</main>"),
+        ("home-page/home-page.css", "main { color: navy; }\n"),
+    ];
+    let (_dir, _res, protocol, _js_path) =
+        build_fixture(&route_files, CssStrategy::Link, DomStrategy::Light, false);
+    let protocol = Arc::new(protocol);
+    let handler = Arc::new(WebUIHandler::with_plugin(|| {
+        Box::new(WebUIHydrationPlugin::new())
+    }));
+    let mut session = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&protocol),
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("session");
+    let step0 = session.start(&json!({})).expect("start");
+    let b_nav = step0.boundary.expect("nav boundary").instance_id;
+    let step1 = session
+        .resume(b_nav, &json!({ "showRoutes": true }), BoundaryMode::Final)
+        .expect("resume nav");
+    let step2 = session.advance().expect("finish");
+    assert!(step2.done);
+    let full = format!(
+        "{}{}{}",
+        String::from_utf8(step0.bytes).unwrap(),
+        String::from_utf8(step1.bytes).unwrap(),
+        String::from_utf8(step2.bytes).unwrap(),
+    );
+    assert!(
+        full.contains("\"component\":\"home-page\""),
+        "Checkpoint 1 must publish refreshed route chain after boundary entry <if> resolves: {full}"
+    );
+
+    // 2. Routed Link streaming page with boundary-enclosed entry <if> containing hostless
+    //    <template w-inline> CSS keeps document-lifetime ownership in index.html's closure.
+    let w_inline_files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Routed Inline Boundary</title></head>
+<body>
+  <route path="/" component="home-page"></route>
+  <boundary name="late" defer>
+    <fallback><div>Loading</div></fallback>
+    <if condition="showLate">
+      <inline-pill text="Late"></inline-pill>
+    </if>
+  </boundary>
+</body>
+</html>"#,
+        ),
+        ("home-page/home-page.html", "<main>Home</main>"),
+        ("home-page/home-page.css", "main { color: navy; }\n"),
+        (
+            "inline-pill/inline-pill.html",
+            "<template w-inline><span class=\"pill\">{{text}}</span></template>",
+        ),
+        ("inline-pill/inline-pill.css", ".pill { color: teal; }\n"),
+    ];
+    let (_dir2, res2, _proto2, _js2) = build_fixture(
+        &w_inline_files,
+        CssStrategy::Link,
+        DomStrategy::Light,
+        false,
+    );
+    assert!(
+        res2.protocol
+            .style_closures
+            .get("index.html")
+            .is_some_and(|c| c.component_tags.iter().any(|t| t == "inline-pill")),
+        "routed Link boundary-enclosed hostless w-inline CSS must stay in index.html closure"
+    );
+}
+
+#[test]
+fn hyphenated_entry_document_id_prunes_false_entry_if() {
+    let files = vec![
+        (
+            "landing-page",
+            r#"<!doctype html>
+<html>
+<head><title>Landing</title></head>
+<body>
+  <app-header title="{{title}}"></app-header>
+  <if condition="showFeed">
+    <content-feed></content-feed>
+  </if>
+</body>
+</html>"#,
+        ),
+        ("app-header/app-header.html", "<header>{{title}}</header>"),
+        ("app-header/app-header.css", "header { color: #111; }\n"),
+        ("content-feed/content-feed.html", "<section>Feed</section>"),
+        (
+            "content-feed/content-feed.css",
+            "section { color: #222; }\n",
+        ),
+    ];
+    let dir = TempDir::new().expect("tempdir");
+    let app_dir = dir.path().join("app");
+    for (name, content) in &files {
+        let p = app_dir.join(name);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, content).unwrap();
+    }
+    let res = build(BuildOptions {
+        app_dir,
+        entry: "landing-page".to_owned(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("build hyphenated entry");
+
+    assert!(
+        res.protocol.is_entry_document_fragment("landing-page"),
+        "hyphenated entry document must be detected structurally"
+    );
+    assert!(
+        !res.protocol
+            .prunable_entry_if_fragments(&["landing-page"])
+            .is_empty(),
+        "hyphenated entry document <if> must be prunable"
+    );
+
+    let js_src = emit_js_ssr_from_protobuf(
+        &res.protocol_bytes,
+        &JsSsrOptions {
+            plugin: JsSsrPlugin::WebUI,
+            ..JsSsrOptions::default()
+        },
+    )
+    .expect("js ssr");
+    let js_path = dir.path().join("ssr.mjs");
+    fs::write(&js_path, js_src).unwrap();
+    let protocol = Protocol::from_protobuf(&res.protocol_bytes).expect("decode");
+
+    let state_false = json!({ "title": "Hi", "showFeed": false });
+    let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+    let mut writer = StringWriter::default();
+    handler
+        .render(
+            &protocol,
+            &state_false,
+            &RenderOptions::new("landing-page", "/"),
+            &mut writer,
+        )
+        .expect("rust render");
+    let html_rust = writer.0;
+    let out = Command::new("node")
+        .arg("-e")
+        .arg(
+            "import(process.argv[1]).then(m => { process.stdout.write(m.render(JSON.parse(process.argv[2]), { entry: 'landing-page', requestPath: '/' })); })",
+        )
+        .arg(format!(
+            "file:///{}",
+            js_path.to_string_lossy().replace('\\', "/")
+        ))
+        .arg(serde_json::to_string(&state_false).unwrap())
+        .output()
+        .expect("node");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let html_js = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(html_rust, html_js);
+    assert!(html_rust.contains("app-header"));
+    assert!(!html_rust.contains("content-feed"));
+}

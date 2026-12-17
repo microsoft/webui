@@ -1197,8 +1197,11 @@ fn emit_entries(
                     "    out.write({})?;",
                     rust_str_lit(&raw.value[..split])
                 );
-                emit_document_static_closure(out, "    ", entry_id, analyzed, plugin);
-                if analyzed.has_routes || analyzed.has_entry_if {
+                let entry_has_entry_if = analyzed.entries_with_entry_if.contains(entry_id);
+                if !entry_has_entry_if {
+                    emit_document_static_closure(out, "    ", entry_id, analyzed, plugin);
+                }
+                if analyzed.has_routes || entry_has_entry_if {
                     let _ = writeln!(
                         out,
                         "    emit_active_route_and_shadow_styles(out, ctx, {}, false)?;",
@@ -1223,8 +1226,11 @@ fn emit_entries(
                     let _ = writeln!(out, "}}\n");
                     continue;
                 }
-                emit_document_static_closure(out, "    ", entry_id, analyzed, plugin);
-                if analyzed.has_routes || analyzed.has_entry_if {
+                let entry_has_entry_if = analyzed.entries_with_entry_if.contains(entry_id);
+                if !entry_has_entry_if {
+                    emit_document_static_closure(out, "    ", entry_id, analyzed, plugin);
+                }
+                if analyzed.has_routes || entry_has_entry_if {
                     let _ = writeln!(
                         out,
                         "    emit_active_route_and_shadow_styles(out, ctx, {}, false)?;",

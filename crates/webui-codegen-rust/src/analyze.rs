@@ -58,7 +58,6 @@ pub(crate) struct AnalyzedProtocol {
     pub(crate) component_bit_words: usize,
     pub(crate) style_bit_words: usize,
     pub(crate) lazy_fragment_bits: HashMap<String, u32>,
-    pub(crate) entry_if_fragments: Vec<(String, u32)>,
     pub(crate) entry_if_set: HashSet<String>,
     pub(crate) entries_with_entry_if: HashSet<String>,
     pub(crate) lazy_bit_words: usize,
@@ -224,16 +223,14 @@ pub(crate) fn analyze_protocol(
     let mut graph = analyze_fragment_graph(protocol, &fragment_ids)?;
     let (entry_if_ordered, entry_if_set, entries_with_entry_if, in_entry_scope_slots) =
         collect_entry_if_info(protocol, &fragment_ids, &fragment_slots);
-    let mut entry_if_fragments = Vec::with_capacity(entry_if_ordered.len());
-    for id in entry_if_ordered {
+    for id in &entry_if_ordered {
         let next_bit = u32::try_from(graph.lazy_fragment_bits.len()).unwrap_or(u32::MAX);
-        let bit = *graph
+        graph
             .lazy_fragment_bits
             .entry(id.clone())
             .or_insert(next_bit);
-        entry_if_fragments.push((id, bit));
     }
-    let has_entry_if = !entry_if_fragments.is_empty();
+    let has_entry_if = !entry_if_ordered.is_empty();
     let component_props = analyze_component_props(protocol, &fragment_ids, &graph);
 
     let (route_groups, fragment_route_group) =
@@ -356,7 +353,6 @@ pub(crate) fn analyze_protocol(
         component_bit_words: max_comp_bit.div_ceil(64).max(1),
         style_bit_words: max_style_bit.div_ceil(64).max(1),
         lazy_fragment_bits: graph.lazy_fragment_bits,
-        entry_if_fragments,
         entry_if_set,
         entries_with_entry_if,
         lazy_bit_words,
@@ -1546,53 +1542,10 @@ fn collect_entry_if_info(
     fragment_ids: &[String],
     fragment_slots: &HashMap<String, usize>,
 ) -> (Vec<String>, HashSet<String>, HashSet<String>, Vec<bool>) {
-    let mut child_subfragments = vec![false; fragment_ids.len()];
-    for list in protocol.fragments.values() {
-        for frag in &list.fragments {
-            match frag.fragment.as_ref() {
-                Some(Fragment::IfCond(c)) => {
-                    if let Some(&s) = fragment_slots.get(&c.fragment_id) {
-                        child_subfragments[s] = true;
-                    }
-                }
-                Some(Fragment::ForLoop(f)) => {
-                    if let Some(&s) = fragment_slots.get(&f.fragment_id) {
-                        child_subfragments[s] = true;
-                    }
-                }
-                Some(Fragment::Attribute(a)) if !a.template.is_empty() => {
-                    if let Some(&s) = fragment_slots.get(&a.template) {
-                        child_subfragments[s] = true;
-                    }
-                }
-                Some(Fragment::Boundary(b)) if !b.fallback_fragment_id.is_empty() => {
-                    if let Some(&s) = fragment_slots.get(&b.fallback_fragment_id) {
-                        child_subfragments[s] = true;
-                    }
-                }
-                Some(Fragment::Route(r)) => {
-                    let mut stack = vec![r];
-                    while let Some(rt) = stack.pop() {
-                        if !rt.content_fragment_id.is_empty() {
-                            if let Some(&s) = fragment_slots.get(&rt.content_fragment_id) {
-                                child_subfragments[s] = true;
-                            }
-                        }
-                        stack.extend(rt.children.iter());
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
+    let entry_docs = protocol.entry_document_fragments();
     let entry_roots: Vec<&str> = fragment_ids
         .iter()
-        .enumerate()
-        .filter_map(|(slot, id)| {
-            (!child_subfragments[slot] && protocol.is_entry_document_fragment(id))
-                .then_some(id.as_str())
-        })
+        .filter_map(|id| entry_docs.contains(id.as_str()).then_some(id.as_str()))
         .collect();
 
     let mut in_entry_scope = vec![false; fragment_ids.len()];
@@ -1601,7 +1554,7 @@ fn collect_entry_if_info(
     let mut entries_with_entry_if = HashSet::new();
 
     for &entry in &entry_roots {
-        let ifs = protocol.entry_if_fragments(&[entry]);
+        let ifs = protocol.prunable_entry_if_fragments(&[entry]);
         if !ifs.is_empty() {
             entries_with_entry_if.insert(entry.to_owned());
             for id in ifs {
@@ -1669,7 +1622,7 @@ fn compute_lazy_flags(
                 Some(Fragment::IfCond(cond)) => {
                     if cond.lazy {
                         flags[slot] |= LAZY_FLAG_HAS_LAZY;
-                    } else if slot_in_entry {
+                    } else if slot_in_entry && protocol.is_prunable_entry_if(&cond.fragment_id) {
                         entry_flags[slot] |= LAZY_FLAG_HAS_ENTRY_IF;
                     }
                     if slot_in_entry {

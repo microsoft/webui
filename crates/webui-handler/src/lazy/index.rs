@@ -4,15 +4,31 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
-use webui_protocol::{web_ui_fragment::Fragment, FragmentList, WebUIProtocol, WebUiFragmentRoute};
+use webui_protocol::{
+    web_ui_fragment::Fragment, EntryStyleOp, FragmentList, WebUIProtocol, WebUiFragmentRoute,
+};
 
 pub(super) const HAS_LAZY: u8 = 1;
 pub(super) const HAS_OUTLET: u8 = 2;
 pub(super) const HAS_ENTRY_IF: u8 = 4;
 
+pub(crate) enum CompiledEntryStyleOp {
+    Units {
+        owner: Arc<str>,
+        start: usize,
+        end: usize,
+    },
+    EnterIf {
+        if_id: Arc<str>,
+        skip_to: usize,
+    },
+}
+
 pub(crate) struct LazyIndex {
     pub(super) records: Box<[RecordPlan]>,
+    entry_doc_slots: Box<[bool]>,
     entry_if_targets: Box<[bool]>,
+    entry_style_plans: HashMap<usize, Box<[CompiledEntryStyleOp]>>,
 }
 
 pub(super) struct RecordPlan {
@@ -40,50 +56,17 @@ impl LazyIndex {
         ids: &[Arc<str>],
         slots: &HashMap<Arc<str>, u32>,
     ) -> Option<Self> {
-        let mut child_subfragments = vec![false; ids.len()];
-        for list in protocol.fragments.values() {
-            for fragment in &list.fragments {
-                match fragment.fragment.as_ref() {
-                    Some(Fragment::IfCond(condition)) => {
-                        if let Some(&slot) = slots.get(condition.fragment_id.as_str()) {
-                            child_subfragments[slot as usize] = true;
-                        }
-                    }
-                    Some(Fragment::ForLoop(repeat)) => {
-                        if let Some(&slot) = slots.get(repeat.fragment_id.as_str()) {
-                            child_subfragments[slot as usize] = true;
-                        }
-                    }
-                    Some(Fragment::Attribute(attr)) if !attr.template.is_empty() => {
-                        if let Some(&slot) = slots.get(attr.template.as_str()) {
-                            child_subfragments[slot as usize] = true;
-                        }
-                    }
-                    Some(Fragment::Route(route)) => {
-                        mark_route_content_subfragments(route, slots, &mut child_subfragments);
-                    }
-                    Some(Fragment::Boundary(boundary))
-                        if !boundary.fallback_fragment_id.is_empty() =>
-                    {
-                        if let Some(&slot) = slots.get(boundary.fallback_fragment_id.as_str()) {
-                            child_subfragments[slot as usize] = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
+        let entry_docs = protocol.entry_document_fragments();
+        let mut entry_doc_slots = vec![false; ids.len()];
         let mut in_entry_scope = vec![false; ids.len()];
         let mut entry_if_targets = vec![false; ids.len()];
-        let mut entry_work: Vec<usize> = ids
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, id)| {
-                (!child_subfragments[slot] && protocol.is_entry_document_fragment(id.as_ref()))
-                    .then_some(slot)
-            })
-            .collect();
+        let mut entry_work: Vec<usize> = Vec::new();
+        for (slot, id) in ids.iter().enumerate() {
+            if entry_docs.contains(id.as_ref()) {
+                entry_doc_slots[slot] = true;
+                entry_work.push(slot);
+            }
+        }
         let mut has_any_entry_if = false;
         while let Some(slot) = entry_work.pop() {
             if in_entry_scope[slot] {
@@ -97,7 +80,9 @@ impl LazyIndex {
                 match fragment.fragment.as_ref() {
                     Some(Fragment::IfCond(condition)) => {
                         if let Some(&child) = slots.get(condition.fragment_id.as_str()) {
-                            if !condition.lazy {
+                            if !condition.lazy
+                                && protocol.is_prunable_entry_if(&condition.fragment_id)
+                            {
                                 entry_if_targets[child as usize] = true;
                                 has_any_entry_if = true;
                             }
@@ -144,7 +129,9 @@ impl LazyIndex {
                     Some(Fragment::IfCond(condition)) => {
                         if condition.lazy {
                             flags[slot] |= HAS_LAZY;
-                        } else if slot_in_entry {
+                        } else if slot_in_entry
+                            && protocol.is_prunable_entry_if(&condition.fragment_id)
+                        {
                             entry_flags[slot] |= HAS_ENTRY_IF;
                         }
                         if slot_in_entry {
@@ -190,6 +177,46 @@ impl LazyIndex {
             *combined |= entry_only;
         }
 
+        let mut entry_style_plans = HashMap::new();
+        if has_any_entry_if && !protocol.style_closures.is_empty() {
+            for (slot, id) in ids.iter().enumerate() {
+                if !entry_doc_slots[slot] || flags[slot] & HAS_ENTRY_IF == 0 {
+                    continue;
+                }
+                let plan = protocol.entry_style_plan(id.as_ref());
+                if plan.is_empty() {
+                    continue;
+                }
+                let compiled: Vec<CompiledEntryStyleOp> = plan
+                    .into_iter()
+                    .map(|op| match op {
+                        EntryStyleOp::Units { owner, start, end } => {
+                            let interned = slots
+                                .get(owner)
+                                .and_then(|&s| ids.get(s as usize))
+                                .map_or_else(|| Arc::from(owner), Arc::clone);
+                            CompiledEntryStyleOp::Units {
+                                owner: interned,
+                                start,
+                                end,
+                            }
+                        }
+                        EntryStyleOp::EnterIf { if_id, skip_to } => {
+                            let interned = slots
+                                .get(if_id)
+                                .and_then(|&s| ids.get(s as usize))
+                                .map_or_else(|| Arc::from(if_id), Arc::clone);
+                            CompiledEntryStyleOp::EnterIf {
+                                if_id: interned,
+                                skip_to,
+                            }
+                        }
+                    })
+                    .collect();
+                entry_style_plans.insert(slot, compiled.into_boxed_slice());
+            }
+        }
+
         let records = ids
             .iter()
             .zip(flags)
@@ -207,7 +234,9 @@ impl LazyIndex {
             .collect();
         Some(Self {
             records,
+            entry_doc_slots: entry_doc_slots.into_boxed_slice(),
             entry_if_targets: entry_if_targets.into_boxed_slice(),
+            entry_style_plans,
         })
     }
 
@@ -225,24 +254,18 @@ impl LazyIndex {
     }
 
     #[inline]
+    pub(crate) fn is_entry_doc(&self, slot: usize) -> bool {
+        self.entry_doc_slots.get(slot).copied().unwrap_or(false)
+    }
+
+    #[inline]
     pub(crate) fn is_entry_if(&self, slot: usize) -> bool {
         self.entry_if_targets.get(slot).copied().unwrap_or(false)
     }
-}
 
-fn mark_route_content_subfragments(
-    route: &WebUiFragmentRoute,
-    slots: &HashMap<Arc<str>, u32>,
-    child_subfragments: &mut [bool],
-) {
-    let mut pending = vec![route];
-    while let Some(route) = pending.pop() {
-        if !route.content_fragment_id.is_empty() {
-            if let Some(&slot) = slots.get(route.content_fragment_id.as_str()) {
-                child_subfragments[slot as usize] = true;
-            }
-        }
-        pending.extend(&route.children);
+    #[inline]
+    pub(crate) fn entry_style_plan(&self, slot: usize) -> Option<&[CompiledEntryStyleOp]> {
+        self.entry_style_plans.get(&slot).map(Box::as_ref)
     }
 }
 

@@ -1475,22 +1475,43 @@ fn parity_entry_if_cohort_pruning_and_partial() {
     let rt_proto = Protocol::from_protobuf(fx::ENTRY_IF_COHORT_PROTO).unwrap();
     let opts = RenderOptions::new("index.html", "/");
 
-    for show_feed in [false, true] {
+    for (show_feed, show_tag) in [(false, false), (true, false), (true, true)] {
         let state = json!({
             "headerTitle": "Portal",
             "showNotice": false,
             "showFeed": show_feed,
-            "feedHeading": "Updates"
+            "feedHeading": "Updates",
+            "rowsA": [{ "showTag": false }],
+            "rowsB": [{ "showTag": show_tag }]
         });
         let rt = render_runtime(fx::ENTRY_IF_COHORT_PROTO, true, &state, &opts).unwrap();
         let aot = fx::entry_if_cohort::render_to_bytes(&state, &opts).unwrap();
-        assert_bytes_eq(&format!("entry_if_cohort/html/show={show_feed}"), &aot, &rt);
+        assert_bytes_eq(
+            &format!("entry_if_cohort/html/show={show_feed},tag={show_tag}"),
+            &aot,
+            &rt,
+        );
 
         let html = std::str::from_utf8(&aot).unwrap();
         assert!(html.contains("cohort-header"));
         assert!(html.contains("cohort-notice"));
+        assert!(html.contains("cohort-footer"));
         assert_eq!(html.contains("cohort-feed"), show_feed);
         assert_eq!(html.contains("cohort-card"), show_feed);
+        assert_eq!(html.contains("cohort-tag"), show_tag);
+        if show_feed {
+            let head = html.split("</head>").next().unwrap_or("");
+            let feed_pos = head
+                .find("cohort-feed")
+                .unwrap_or_else(|| panic!("missing cohort-feed in head: {head}"));
+            let footer_pos = head
+                .find("cohort-footer")
+                .unwrap_or_else(|| panic!("missing cohort-footer in head: {head}"));
+            assert!(
+                feed_pos < footer_pos,
+                "active entry <if> CSS must precede post-<if> cohort-footer CSS in <head>: {head}"
+            );
+        }
 
         let rt_partial = rt_proto
             .render_partial(state.clone(), "index.html", "/", "")
@@ -1498,10 +1519,11 @@ fn parity_entry_if_cohort_pruning_and_partial() {
         let aot_partial =
             fx::entry_if_cohort::render_partial(&state, "index.html", "/", "").unwrap();
         assert_bytes_eq(
-            &format!("entry_if_cohort/partial/show={show_feed}"),
+            &format!("entry_if_cohort/partial/show={show_feed},tag={show_tag}"),
             aot_partial.as_bytes(),
             rt_partial.as_bytes(),
         );
         assert_eq!(aot_partial.contains("cohort-feed"), show_feed);
+        assert_eq!(aot_partial.contains("cohort-tag"), show_tag);
     }
 }

@@ -29,6 +29,8 @@ document evaluates to `false` for a request (including nested `<if>` blocks and
 `<if>` inside an entry `<for>` where no iteration matches), WebUI automatically
 omits that branch's exclusive component templates, stylesheets, and projected
 hydration state from the response without requiring `lazy` or extra syntax.
+Passing `--keep-client-templates` disables entry-document pruning so components
+created imperatively on the client keep their templates and stylesheets.
 When the condition is `true`, the branch renders and hydrates eagerly with zero
 extra network requests.
 

@@ -368,6 +368,43 @@ fn emit_style_tables(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
         out.push_str("]}");
     }
     out.push_str("});\n");
+
+    out.push_str("const _EPLAN = Object.assign(Object.create(null), {");
+    let mut ep_first = true;
+    for &entry_id in &analyzed.fragment_ids {
+        if !analyzed.entries_with_entry_if.contains(entry_id) {
+            continue;
+        }
+        let plan = analyzed.protocol.entry_style_plan(entry_id);
+        if plan.is_empty() {
+            continue;
+        }
+        if !ep_first {
+            out.push(',');
+        }
+        ep_first = false;
+        push_js_string(out, entry_id);
+        out.push_str(":[");
+        for (i, op) in plan.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            match op {
+                webui_protocol::EntryStyleOp::Units { owner, start, end } => {
+                    out.push_str("[0,");
+                    push_js_string(out, owner);
+                    let _ = write!(out, ",{start},{end}]");
+                }
+                webui_protocol::EntryStyleOp::EnterIf { if_id, skip_to } => {
+                    out.push_str("[1,");
+                    push_js_string(out, if_id);
+                    let _ = write!(out, ",{skip_to}]");
+                }
+            }
+        }
+        out.push(']');
+    }
+    out.push_str("});\n");
 }
 
 fn emit_fragment_graph(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
@@ -412,6 +449,11 @@ fn emit_fragment_graph(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
                     push_js_string(out, &ic.fragment_id);
                     if ic.lazy {
                         out.push_str(",lz:true");
+                    } else if analyzed
+                        .entry_if_fragments
+                        .contains(ic.fragment_id.as_str())
+                    {
+                        out.push_str(",pe:true");
                     }
                     out.push('}');
                 }

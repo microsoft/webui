@@ -292,8 +292,20 @@ impl WebUIHandler {
             .into_iter()
             .chain(extra_roots_for_later.iter().copied())
             .chain(new_template_tags.iter().copied());
+        let entry_style_plan = context.lazy_index.and_then(|index| {
+            context
+                .render_fragments
+                .index(context.entry_id)
+                .and_then(|slot| index.entry_style_plan(slot))
+        });
         let entry_if_merge = (first_checkpoint && !merged_entry_ifs.is_empty())
-            .then_some((context.entry_id, merged_entry_ifs.as_slice()));
+            .then_some(entry_style_plan)
+            .flatten()
+            .map(|plan| crate::route_handler::EntryStyleMerge {
+                entry_id: context.entry_id,
+                plan,
+                active_ifs: merged_entry_ifs.as_slice(),
+            });
         let mut component_styles = {
             let style_inventory = context.streaming.as_ref().map_or(&[][..], |streaming| {
                 streaming.style_resource_inventory.as_slice()

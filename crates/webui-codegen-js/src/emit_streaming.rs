@@ -621,7 +621,7 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
     ? [ctx.entryId].concat(newTmplTags)
     : (extraLater.length > 0 ? extraLater.concat(newTmplTags) : newTmplTags);
   const entryMerge = (firstCheckpoint && mergedEifs.length > 0)
-    ? { entry: ctx.entryId, ifs: mergedEifs }
+    ? { entry: ctx.entryId, ifs: mergedEifs, set: new Set(mergedEifs) }
     : null;
   const styles = _collectStyleDelta(styleRoots, st.sentStyles, st.inlineStyleSrcs, true, entryMerge);
   st.inlineStyleSrcs = [];
@@ -1359,19 +1359,29 @@ fn emit_streaming_if<'a>(
     } else if analyzed
         .entry_if_fragments
         .contains(if_cond.fragment_id.as_str())
-        && analyzed
+    {
+        g.out.push_str("    if (ctx.str.resolvedEntryIfs.indexOf(");
+        push_js_string(g.out, &if_cond.fragment_id);
+        g.out.push_str(") === -1) { ctx.str.resolvedEntryIfs.push(");
+        push_js_string(g.out, &if_cond.fragment_id);
+        g.out
+            .push_str("); if (ctx.activeEntryIfs !== null) ctx.activeEntryIfs.set.add(");
+        push_js_string(g.out, &if_cond.fragment_id);
+        g.out.push_str("); ctx.chainPlan = null; }\n");
+        if analyzed
             .protocol
             .style_closures
             .contains_key(&if_cond.fragment_id)
-    {
-        g.out.push_str("    _strWrite(ctx, _emitStyleClosure(ctx, ");
-        push_js_string(g.out, &if_cond.fragment_id);
-        g.out.push_str(", 0));\n");
-        g.out.push_str("    if (ctx.str.capEntryIfs.indexOf(");
-        push_js_string(g.out, &if_cond.fragment_id);
-        g.out.push_str(") === -1) ctx.str.capEntryIfs.push(");
-        push_js_string(g.out, &if_cond.fragment_id);
-        g.out.push_str(");\n");
+        {
+            g.out.push_str("    _strWrite(ctx, _emitStyleClosure(ctx, ");
+            push_js_string(g.out, &if_cond.fragment_id);
+            g.out.push_str(", 0));\n");
+            g.out.push_str("    if (ctx.str.capEntryIfs.indexOf(");
+            push_js_string(g.out, &if_cond.fragment_id);
+            g.out.push_str(") === -1) ctx.str.capEntryIfs.push(");
+            push_js_string(g.out, &if_cond.fragment_id);
+            g.out.push_str(");\n");
+        }
     }
     if target_list.contains_boundary {
         let slot = analyzed
@@ -2240,6 +2250,7 @@ export function streamResponse(options) {{
     capSeen: new Set(),
     shellEntryIfs: [],
     capEntryIfs: [],
+    resolvedEntryIfs: [],
     keyed: Object.create(null),
     keyedCount: 0,
     committedModes: [],

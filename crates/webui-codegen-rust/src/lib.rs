@@ -530,4 +530,146 @@ mod tests {
         assert!(first.contains("\"x-alpha\" | \"x-mid\" | \"x-zeta\""));
         Ok(())
     }
+
+    #[test]
+    fn lazy_only_style_page_skips_head_time_lazy_selection() -> Result<()> {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<html><head></head><body>"),
+                    WebUIFragment::component("app-shell"),
+                    WebUIFragment::raw("</body></html>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        let mut lazy_if =
+            WebUIFragment::if_cond(ConditionExpr::identifier("showLazy"), "if-lazy-0");
+        if let Some(webui_protocol::web_ui_fragment::Fragment::IfCond(ref mut ic)) =
+            lazy_if.fragment
+        {
+            ic.lazy = true;
+        }
+        fragments.insert(
+            "app-shell".to_owned(),
+            FragmentList {
+                fragments: vec![lazy_if],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "if-lazy-0".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::component("lazy-panel")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "lazy-panel".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<div>lazy</div>")],
+                contains_boundary: false,
+            },
+        );
+        let mut protocol = WebUIProtocol::new(fragments);
+        protocol.css_strategy = webui_protocol::CssStrategy::Style as i32;
+        protocol.components.insert(
+            "app-shell".to_owned(),
+            webui_protocol::ComponentData {
+                css: ".shell { color: #111; }".to_owned(),
+                ..webui_protocol::ComponentData::default()
+            },
+        );
+        protocol.components.insert(
+            "lazy-panel".to_owned(),
+            webui_protocol::ComponentData {
+                css: ".panel { color: #222; }".to_owned(),
+                ..webui_protocol::ComponentData::default()
+            },
+        );
+        protocol.populate_style_closures(&["index.html"]);
+
+        let generated = Codegen::from_protocol(protocol).generate_string()?;
+        let fn_start = generated
+            .find("fn emit_active_route_and_shadow_styles")
+            .expect("emit_active_route_and_shadow_styles must exist");
+        let fn_end = generated[fn_start..]
+            .find("\n}\n")
+            .expect("function closing brace");
+        let fn_body = &generated[fn_start..fn_start + fn_end];
+        assert!(
+            !fn_body.contains("select_lazy_for_entry"),
+            "lazy-only Style page must not run select_lazy_for_entry during <head>:\n{fn_body}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_named_for_propagates_entry_scope_to_select_lazy_sub() -> Result<()> {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::for_loop("row", "rowsA", "shared-rows"),
+                    WebUIFragment::for_loop("row", "rowsB", "shared-rows"),
+                    WebUIFragment::component("host-box"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "host-box".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::for_loop("row", "rowsC", "shared-rows")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "shared-rows".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::if_cond(
+                    ConditionExpr::identifier("row.show"),
+                    "if-row-item",
+                )],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "if-row-item".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::component("row-badge")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "row-badge".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<span>ok</span>")],
+                contains_boundary: false,
+            },
+        );
+        let mut protocol = WebUIProtocol::new(fragments);
+        protocol.components.insert(
+            "host-box".to_owned(),
+            webui_protocol::ComponentData::default(),
+        );
+        protocol.components.insert(
+            "row-badge".to_owned(),
+            webui_protocol::ComponentData {
+                css: ".badge { color: red; }".to_owned(),
+                ..webui_protocol::ComponentData::default()
+            },
+        );
+        protocol.populate_style_closures(&["index.html"]);
+
+        let generated = Codegen::from_protocol(protocol).generate_string()?;
+        assert!(
+            generated.contains("in_entry_scope: bool"),
+            "shared <for> reached from both entry and component must take in_entry_scope: bool"
+        );
+        Ok(())
+    }
 }

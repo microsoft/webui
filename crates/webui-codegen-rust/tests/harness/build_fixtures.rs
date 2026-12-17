@@ -1342,6 +1342,13 @@ DepsHost.define('deps-host');"#,
   <if condition="showFeed">
     <cohort-feed heading="{{feedHeading}}"></cohort-feed>
   </if>
+  <cohort-footer></cohort-footer>
+  <for id="shared-entry-rows" each="row in rowsA">
+    <if condition="row.showTag">
+      <cohort-tag></cohort-tag>
+    </if>
+  </for>
+  <for id="shared-entry-rows" each="row in rowsB" />
 </body>
 </html>"#,
                 ),
@@ -1370,6 +1377,16 @@ DepsHost.define('deps-host');"#,
                     r#"<template><article class="cd">Card</article></template>"#,
                 ),
                 ("cohort-card/cohort-card.css", r#".cd { border: 1px solid #ddd; }"#),
+                (
+                    "cohort-footer/cohort-footer.html",
+                    r#"<template><footer class="ft">Footer</footer></template>"#,
+                ),
+                ("cohort-footer/cohort-footer.css", r#".ft { margin-top: 8px; }"#),
+                (
+                    "cohort-tag/cohort-tag.html",
+                    r#"<template><span class="tg">Tag</span></template>"#,
+                ),
+                ("cohort-tag/cohort-tag.css", r#".tg { font-weight: 600; }"#),
             ],
         },
     ]

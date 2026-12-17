@@ -1207,26 +1207,45 @@ impl ContinuationVm {
                 )?;
             } else if let Some(lazy_index) = context.lazy_index {
                 let slot = fragment_slot(protocol, &if_cond.fragment_id)?;
-                if lazy_index.is_entry_if(slot as usize)
-                    && context
+                if lazy_index.is_entry_if(slot as usize) {
+                    let newly_resolved = {
+                        let streaming = streaming_state(context)?;
+                        if !streaming
+                            .resolved_entry_ifs
+                            .iter()
+                            .any(|existing| existing == &if_cond.fragment_id)
+                        {
+                            streaming
+                                .resolved_entry_ifs
+                                .push(if_cond.fragment_id.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if newly_resolved {
+                        context.route_chain = None;
+                    }
+                    if context
                         .protocol
                         .style_closures
                         .contains_key(&if_cond.fragment_id)
-                {
-                    handler.emit_component_style_closure(
-                        &if_cond.fragment_id,
-                        crate::StyleClosureInstall::Static,
-                        context,
-                    )?;
-                    let streaming = streaming_state(context)?;
-                    if !streaming
-                        .checkpoint_entry_if_styles
-                        .iter()
-                        .any(|existing| existing == &if_cond.fragment_id)
                     {
-                        streaming
+                        handler.emit_component_style_closure(
+                            &if_cond.fragment_id,
+                            crate::StyleClosureInstall::Static,
+                            context,
+                        )?;
+                        let streaming = streaming_state(context)?;
+                        if !streaming
                             .checkpoint_entry_if_styles
-                            .push(if_cond.fragment_id.clone());
+                            .iter()
+                            .any(|existing| existing == &if_cond.fragment_id)
+                        {
+                            streaming
+                                .checkpoint_entry_if_styles
+                                .push(if_cond.fragment_id.clone());
+                        }
                     }
                 }
             }

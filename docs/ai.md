@@ -320,7 +320,8 @@ array or string does work: `<if condition="items.length > 3">`.
 An `<if>` placed directly in an SSR-only entry document (such as `index.html`,
 outside any component template) automatically omits its exclusive component
 templates, stylesheets, and hydration state when false on the server - no `lazy`
-attribute or pack loader is needed for server-decided cohort gates. Inside a
+attribute or pack loader is needed for server-decided cohort gates (disabled when
+`--keep-client-templates` is enabled). Inside a
 component template, `<if>` stays reactive on the client unless marked `lazy`.
 
 ### Lazy conditional bodies

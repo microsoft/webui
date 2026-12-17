@@ -195,7 +195,13 @@ fn emit_shared_render_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>)
   return s;
 }
 function _ensureChain(ctx) {
-  if (ctx.chainPlan === null) ctx.chainPlan = _collectChainPlan(ctx.entryId, ctx.reqPath, ctx.activeEntryIfs);
+  if (ctx.chainPlan === null) {
+    let eif = ctx.activeEntryIfs;
+    if (ctx.str !== null && ctx.hasEntryIf) {
+      if (eif === null) eif = { list: ctx.str.resolvedEntryIfs, set: new Set(ctx.str.resolvedEntryIfs) };
+    }
+    ctx.chainPlan = _collectChainPlan(ctx.entryId, ctx.reqPath, eif);
+  }
   return ctx.chainPlan;
 }
 function _emitActiveRouteStyles(ctx, preloaded) {
@@ -216,16 +222,27 @@ function _ensureEntryIfs(ctx, s) {
   ctx.activeEntryIfs = _selectEntryIfs(ctx.entryId, s, ctx.str !== null);
   return ctx.activeEntryIfs;
 }
-function _emitActiveEntryIfStyles(ctx, s) {
+function _emitEntryDocStyles(ctx, s) {
+  const eplan = _EPLAN[ctx.entryId];
+  if (eplan === undefined) return _emitStyleClosure(ctx, ctx.entryId, 0);
   const eif = _ensureEntryIfs(ctx, s);
-  if (eif === null) return "";
-  let res = "";
-  for (let i = 0; i < eif.list.length; i++) {
-    const id = eif.list[i];
-    if (_CLOSURES[id]) {
-      res += _emitStyleClosure(ctx, id, 0);
-      if (ctx.str !== null && ctx.str.shellEntryIfs.indexOf(id) === -1) {
-        ctx.str.shellEntryIfs.push(id);
+  if (eif === null) return _emitStyleClosure(ctx, ctx.entryId, 0);
+  let res = "", pc = 0;
+  while (pc < eplan.length) {
+    const op = eplan[pc];
+    if (op[0] === 0) {
+      res += _emitStyleClosureRange(ctx, op[1], op[2], op[3], 0);
+      pc++;
+    } else {
+      const id = op[1];
+      if (eif.set.has(id)) {
+        if (ctx.str !== null) {
+          if (ctx.str.shellEntryIfs.indexOf(id) === -1) ctx.str.shellEntryIfs.push(id);
+          if (ctx.str.resolvedEntryIfs.indexOf(id) === -1) ctx.str.resolvedEntryIfs.push(id);
+        }
+        pc++;
+      } else {
+        pc = op[2];
       }
     }
   }
@@ -243,8 +260,7 @@ function _emitHeadEnd(ctx, s) {
     res += t + ">" + _RENDER_CSS + "</style>";
   }
   if (_HAS_CLOSURES) {
-    res += _emitStyleClosure(ctx, ctx.entryId, 0);
-    if (ctx.hasEntryIf) res += _emitActiveEntryIfStyles(ctx, s);
+    res += _emitEntryDocStyles(ctx, s);
     const preloaded = new Set();
     res += _emitActiveRouteStyles(ctx, preloaded);
     if (_CSS_STRAT === 0) {
@@ -468,7 +484,7 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
     if (_isStyleRoot(reach[i])) styleRoots.push(reach[i]);
   }
   const entryMerge = (ctx.activeEntryIfs !== null && ctx.activeEntryIfs.list.length > 0)
-    ? { entry: ctx.entryId, ifs: ctx.activeEntryIfs.list }
+    ? { entry: ctx.entryId, ifs: ctx.activeEntryIfs.list, set: ctx.activeEntryIfs.set }
     : null;
   const styles = _collectStyleDelta(styleRoots, knownStyleInv.length > 0 ? knownStyleInv : null, _CSS_STRAT === 1 ? ctx.bis : null, true, entryMerge);
 "#,
@@ -820,22 +836,35 @@ fn emit_fragment_function<'a>(
                                 && analyzed
                                     .entry_if_fragments
                                     .contains(if_cond.fragment_id.as_str())
-                                && analyzed
-                                    .protocol
-                                    .style_closures
-                                    .contains_key(&if_cond.fragment_id)
                             {
                                 em.chunks.flush(em.out);
                                 push_indent(em.out, em.chunks.indent);
                                 em.out.push_str(
-                                    "if (ctx.str !== null) { out += _emitStyleClosure(ctx, ",
+                                    "if (ctx.str !== null) { if (ctx.str.resolvedEntryIfs.indexOf(",
                                 );
                                 push_js_string(em.out, &if_cond.fragment_id);
-                                em.out.push_str(", 0); if (ctx.str.capEntryIfs.indexOf(");
+                                em.out
+                                    .push_str(") === -1) { ctx.str.resolvedEntryIfs.push(");
                                 push_js_string(em.out, &if_cond.fragment_id);
-                                em.out.push_str(") === -1) ctx.str.capEntryIfs.push(");
+                                em.out.push_str(
+                                    "); if (ctx.activeEntryIfs !== null) ctx.activeEntryIfs.set.add(",
+                                );
                                 push_js_string(em.out, &if_cond.fragment_id);
-                                em.out.push_str("); }\n");
+                                em.out.push_str("); ctx.chainPlan = null; }");
+                                if analyzed
+                                    .protocol
+                                    .style_closures
+                                    .contains_key(&if_cond.fragment_id)
+                                {
+                                    em.out.push_str(" out += _emitStyleClosure(ctx, ");
+                                    push_js_string(em.out, &if_cond.fragment_id);
+                                    em.out.push_str(", 0); if (ctx.str.capEntryIfs.indexOf(");
+                                    push_js_string(em.out, &if_cond.fragment_id);
+                                    em.out.push_str(") === -1) ctx.str.capEntryIfs.push(");
+                                    push_js_string(em.out, &if_cond.fragment_id);
+                                    em.out.push_str(");");
+                                }
+                                em.out.push_str(" }\n");
                             }
                             if let Some(body) = inline_body {
                                 stack.push(EmitFrame::Slice {
@@ -1766,10 +1795,10 @@ fn emit_public_render(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     ctx.ssr.pop();
   } else if (meta && !meta.head && _HAS_CLOSURES) {
     if (meta.dp !== undefined) {
-      let head = meta.dp + _emitStyleClosure(ctx, entryId, 0) + (ctx.hasEntryIf ? _emitActiveEntryIfStyles(ctx, s) : "") + _emitActiveRouteStyles(ctx, new Set());
+      let head = meta.dp + _emitEntryDocStyles(ctx, s) + _emitActiveRouteStyles(ctx, new Set());
       html = head + fn(ctx, s, _so, null, null).slice(meta.dl);
     } else {
-      let head = _emitStyleClosure(ctx, entryId, 0) + (ctx.hasEntryIf ? _emitActiveEntryIfStyles(ctx, s) : "") + _emitActiveRouteStyles(ctx, new Set());
+      let head = _emitEntryDocStyles(ctx, s) + _emitActiveRouteStyles(ctx, new Set());
       html = head + fn(ctx, s, _so, null, null);
     }
   } else {
@@ -1835,7 +1864,11 @@ fn emit_entry_if_selector(
                         out.push_str("  if (!skipB) {\n");
                     }
                     let _ = writeln!(out, "{indent}if ({cond_expr}) {{");
-                    if !if_cond.lazy {
+                    if !if_cond.lazy
+                        && analyzed
+                            .entry_if_fragments
+                            .contains(if_cond.fragment_id.as_str())
+                    {
                         out.push_str(indent);
                         out.push_str("  if (!outS.has(");
                         push_js_string(out, &if_cond.fragment_id);

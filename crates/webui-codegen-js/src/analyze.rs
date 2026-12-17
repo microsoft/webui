@@ -316,42 +316,12 @@ fn collect_entry_if_info<'a>(
     protocol: &'a WebUIProtocol,
     fragment_ids: &[&'a str],
 ) -> (HashSet<&'a str>, HashSet<&'a str>, HashSet<&'a str>) {
-    let mut child_subfragments: HashSet<&'a str> = HashSet::new();
-    for list in protocol.fragments.values() {
-        for frag in &list.fragments {
-            match frag.fragment.as_ref() {
-                Some(Fragment::IfCond(c)) => {
-                    child_subfragments.insert(c.fragment_id.as_str());
-                }
-                Some(Fragment::ForLoop(f)) => {
-                    child_subfragments.insert(f.fragment_id.as_str());
-                }
-                Some(Fragment::Attribute(a)) if !a.template.is_empty() => {
-                    child_subfragments.insert(a.template.as_str());
-                }
-                Some(Fragment::Boundary(b)) if !b.fallback_fragment_id.is_empty() => {
-                    child_subfragments.insert(b.fallback_fragment_id.as_str());
-                }
-                Some(Fragment::Route(r)) => {
-                    let mut stack = vec![r];
-                    while let Some(rt) = stack.pop() {
-                        if !rt.content_fragment_id.is_empty() {
-                            child_subfragments.insert(rt.content_fragment_id.as_str());
-                        }
-                        stack.extend(rt.children.iter());
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let mut entry_roots: Vec<&'a str> = Vec::new();
-    for &id in fragment_ids {
-        if !child_subfragments.contains(id) && protocol.is_entry_document_fragment(id) {
-            entry_roots.push(id);
-        }
-    }
+    let entry_docs = protocol.entry_document_fragments();
+    let entry_roots: Vec<&'a str> = fragment_ids
+        .iter()
+        .copied()
+        .filter(|id| entry_docs.contains(id))
+        .collect();
 
     let mut entry_ifs: HashSet<&'a str> = HashSet::new();
     let mut in_entry_scope: HashSet<&'a str> = HashSet::new();
@@ -370,7 +340,7 @@ fn collect_entry_if_info<'a>(
             match frag.fragment.as_ref() {
                 Some(Fragment::IfCond(c)) => {
                     let child = c.fragment_id.as_str();
-                    if !c.lazy {
+                    if !c.lazy && protocol.is_prunable_entry_if(child) {
                         entry_ifs.insert(child);
                         direct_containers.push(id);
                     }

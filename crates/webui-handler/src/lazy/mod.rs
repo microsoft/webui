@@ -17,7 +17,7 @@ use webui_protocol::{
 };
 use webui_state::{StateArrayRef, StateRef};
 
-pub(crate) use index::LazyIndex;
+pub(crate) use index::{CompiledEntryStyleOp, LazyIndex};
 
 #[derive(Default)]
 pub(crate) struct LazySelection<'a> {
@@ -109,7 +109,7 @@ pub(crate) fn select<'protocol>(
         .render
         .index(input.entry)
         .ok_or_else(|| HandlerError::MissingFragment(input.entry.to_owned()))?;
-    let entry_is_doc = input.protocol.is_entry_document_fragment(input.entry);
+    let entry_is_doc = input.index.is_entry_doc(slot);
     let record_flags = input.index.records[slot].flags;
     let has_entry_ifs = entry_is_doc && (record_flags & HAS_ENTRY_IF != 0);
     if (record_flags & HAS_LAZY == 0) && !has_entry_ifs {
@@ -284,11 +284,13 @@ fn step_entry_record<'protocol, 'state>(
                 if !values.condition(expr)? {
                     continue;
                 }
-                state.active.record_entry_if(cond.fragment_id.as_str());
                 let target = input
                     .render
                     .index(&cond.fragment_id)
                     .ok_or_else(|| HandlerError::MissingFragment(cond.fragment_id.clone()))?;
+                if input.index.is_entry_if(target) {
+                    state.active.record_entry_if(cond.fragment_id.as_str());
+                }
                 if input.index.records[target].flags & HAS_ENTRY_IF != 0 {
                     state.frames.push(EntryFrame::Record {
                         slot,
@@ -556,7 +558,7 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                     _ => return Err(invalid_plan()),
                 };
                 let target = self.target(&condition.fragment_id)?;
-                let is_entry_if = in_entry_scope && !lazy;
+                let is_entry_if = in_entry_scope && !lazy && self.input.index.is_entry_if(target);
                 if !lazy && !is_entry_if && !self.relevant(target, in_entry_scope) {
                     return Ok(());
                 }

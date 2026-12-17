@@ -505,13 +505,13 @@ pub fn write_dynamic_component_styles_filtered<W: ResponseWriter + ?Sized>(
 }
 
 /// Variant of [`write_dynamic_component_styles_filtered`] that optionally
-/// merges active entry-document `<if>` style closures into `entry_id`'s
-/// serialized closure entry.
+/// replaces `entry_id`'s serialized closure units with a pre-ordered, merged
+/// slice composed from the entry document and its active entry `<if>` branches.
 pub fn write_dynamic_component_styles_filtered_merged<W: ResponseWriter + ?Sized>(
     writer: &mut W,
     meta: &StaticProtocolMeta,
     style_roots: &[StaticStyleRoot],
-    entry_if_merge: Option<(&str, &[StaticStyleRoot])>,
+    entry_if_merge: Option<(&str, &[u32])>,
     filters: (&[u64], &[u8]),
 ) -> Result<DynamicStylesOutput> {
     let (inline_source_bits, known_style_inventory) = filters;
@@ -552,14 +552,12 @@ pub fn write_dynamic_component_styles_filtered_merged<W: ResponseWriter + ?Sized
         unique_roots.push(entry);
     }
 
-    if let Some((_, merged_ifs)) = entry_if_merge {
+    if let Some((_, merged_units)) = entry_if_merge {
         if meta.has_style_chunks {
-            for &entry in merged_ifs {
-                if entry.uses_chunks {
-                    for &res_idx in entry.units {
-                        if let Some(res) = meta.style_resources.get(res_idx as usize) {
-                            covered.extend(res.members.iter().copied());
-                        }
+            for &res_idx in merged_units {
+                if let Some(res) = meta.style_resources.get(res_idx as usize) {
+                    if res.is_chunk {
+                        covered.extend(res.members.iter().copied());
                     }
                 }
             }
@@ -576,25 +574,24 @@ pub fn write_dynamic_component_styles_filtered_merged<W: ResponseWriter + ?Sized
         }
     }
 
-    let mut closures: Vec<(&str, Vec<u32>)> = Vec::with_capacity(unique_roots.len());
+    let mut closures: Vec<(&str, std::borrow::Cow<'_, [u32]>)> =
+        Vec::with_capacity(unique_roots.len());
     let mut resource_indices: Vec<u32> = Vec::new();
     let mut seen_resources: HashSet<u32> = HashSet::new();
 
     for entry in unique_roots {
-        let is_merged_entry = entry_if_merge.is_some_and(|(eid, _)| eid == entry.root);
-        if !is_merged_entry && is_closure_covered(entry.uses_chunks, entry.component_tags, &covered)
+        let merged_for_entry = entry_if_merge
+            .filter(|(eid, _)| *eid == entry.root)
+            .map(|(_, units)| units);
+        if merged_for_entry.is_none()
+            && is_closure_covered(entry.uses_chunks, entry.component_tags, &covered)
         {
             continue;
         }
-        let mut units_out: Vec<u32> = Vec::with_capacity(entry.units.len());
-        let mut emitted_names: HashSet<&str> = HashSet::new();
-        let extra_slices: &[StaticStyleRoot] = if is_merged_entry {
-            entry_if_merge.map_or(&[], |(_, ifs)| ifs)
-        } else {
-            &[]
-        };
-        for slice in std::iter::once(entry.units).chain(extra_slices.iter().map(|e| e.units)) {
-            for &res_idx in slice {
+        if let Some(merged_units) = merged_for_entry {
+            let mut units_out: Vec<u32> = Vec::with_capacity(merged_units.len());
+            let mut emitted_names: HashSet<&str> = HashSet::with_capacity(merged_units.len());
+            for &res_idx in merged_units {
                 let Some(res) = meta.style_resources.get(res_idx as usize) else {
                     continue;
                 };
@@ -608,8 +605,20 @@ pub fn write_dynamic_component_styles_filtered_merged<W: ResponseWriter + ?Sized
                     resource_indices.push(res_idx);
                 }
             }
+            closures.push((entry.root, std::borrow::Cow::Owned(units_out)));
+        } else {
+            closures.push((entry.root, std::borrow::Cow::Borrowed(entry.units)));
+            for &res_idx in entry.units {
+                if let Some(res) = meta.style_resources.get(res_idx as usize) {
+                    if crate::route_handler::has_component(known_style_inventory, res.style_bit) {
+                        continue;
+                    }
+                }
+                if seen_resources.insert(res_idx) {
+                    resource_indices.push(res_idx);
+                }
+            }
         }
-        closures.push((entry.root, units_out));
     }
 
     closures.sort_unstable_by_key(|(root, _)| *root);
