@@ -733,12 +733,8 @@ fn streaming_ssr_entry_if_outside_and_inside_deferred_boundary() {
                 .expect("start");
             let head_html = String::from_utf8(step0.bytes).unwrap();
             assert!(
-                !head_html.contains("shell-banner"),
-                "head leaked shell-banner: {head_html}"
-            );
-            assert!(
                 !head_html.contains("stream-feed"),
-                "head leaked stream-feed: {head_html}"
+                "head leaked trailing deferred boundary stream-feed: {head_html}"
             );
             let b_shell = step0.boundary.expect("shell boundary").instance_id;
             let step_shell = session
@@ -750,8 +746,8 @@ fn streaming_ssr_entry_if_outside_and_inside_deferred_boundary() {
                 .expect("resume shell false");
             let shell_html = String::from_utf8(step_shell.bytes).unwrap();
             assert!(
-                !shell_html.contains("shell-banner"),
-                "false shell leaked shell-banner: {shell_html}"
+                !shell_html.contains("<shell-banner") && !shell_html.contains("\"templates\""),
+                "false shell leaked shell-banner markup or template: {shell_html}"
             );
             let step_feed_disc = session.advance().expect("advance to feed");
             let b_feed = step_feed_disc.boundary.expect("feed boundary").instance_id;
@@ -786,12 +782,12 @@ fn streaming_ssr_entry_if_outside_and_inside_deferred_boundary() {
                 .expect("start");
             let head_html = String::from_utf8(step0.bytes).unwrap();
             assert!(
-                !head_html.contains("shell-banner"),
-                "head must NOT pre-emit boundary-enclosed shell-banner CSS: {head_html}"
+                head_html.contains("data-webui-resource=\"shell-banner\""),
+                "earlier deferrable boundary keeps eager head CSS to preserve cascade order: {head_html}"
             );
             assert!(
                 !head_html.contains("stream-feed"),
-                "head must NOT pre-emit deferred boundary stream-feed CSS: {head_html}"
+                "head must NOT pre-emit trailing deferred boundary stream-feed CSS: {head_html}"
             );
             let b_shell = step0.boundary.expect("shell boundary").instance_id;
             let step_shell = session
@@ -802,10 +798,6 @@ fn streaming_ssr_entry_if_outside_and_inside_deferred_boundary() {
                 )
                 .expect("resume shell true");
             let shell_html = String::from_utf8(step_shell.bytes).unwrap();
-            assert!(
-                shell_html.contains("data-webui-resource=\"shell-banner\""),
-                "{shell_html}"
-            );
             assert!(shell_html.contains("<shell-banner"), "{shell_html}");
             let step_feed_disc = session.advance().expect("advance to feed");
             let b_feed = step_feed_disc.boundary.expect("feed boundary").instance_id;
@@ -1308,4 +1300,415 @@ fn hyphenated_entry_document_id_prunes_false_entry_if() {
     assert_eq!(html_rust, html_js);
     assert!(html_rust.contains("app-header"));
     assert!(!html_rust.contains("content-feed"));
+}
+
+#[test]
+fn reused_named_for_preserves_component_reactive_visit_and_dual_entry_gate_css() {
+    // 1. Named <for> visited first in entry scope (false) and later inside a matched
+    //    inline <route> body (non-entry reactive scope) must keep the component's template intact.
+    let files_scope = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Shared Scope</title></head>
+<body>
+  <for id="shared-items" each="row in entryRows">
+    <if condition="row.show">
+      <item-badge label="{{row.label}}"></item-badge>
+    </if>
+  </for>
+  <route path="/" component="route-shell" exact>
+    <boundary name="r-body">
+      <for id="shared-items" each="row in routeRows" />
+    </boundary>
+  </route>
+</body>
+</html>"#,
+        ),
+        (
+            "route-shell/route-shell.html",
+            "<main class=\"shell\"></main>",
+        ),
+        (
+            "item-badge/item-badge.html",
+            "<span class=\"badge\">{{label}}</span>",
+        ),
+        ("item-badge/item-badge.css", ".badge { color: purple; }\n"),
+    ];
+    let (_d1, _r1, proto1, js1) =
+        build_fixture(&files_scope, CssStrategy::Link, DomStrategy::Light, false);
+    let state1 = json!({
+        "entryRows": [{ "show": false, "label": "off" }],
+        "routeRows": [{ "show": false, "label": "reactive" }]
+    });
+    let h1 = render_rust(&proto1, &state1, "/");
+    assert_eq!(h1, render_js(&js1, &state1, "/"));
+    let d1 = extract_webui_data(&h1);
+    assert!(
+        d1["templates"]
+            .as_object()
+            .unwrap()
+            .contains_key("item-badge"),
+        "route/component visit of reused named <for> must keep item-badge template: {h1}"
+    );
+
+    // 2. Named <for> reused under two entry gates: first gate false, second gate true
+    //    must still expand the shared inner <if> in entry_style_plan (CSS + closure).
+    let files_dual = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Dual Entry Gates</title></head>
+<body>
+  <if condition="gateA">
+    <for id="dual-rows" each="row in rowsA">
+      <if condition="row.show">
+        <dual-badge></dual-badge>
+      </if>
+    </for>
+  </if>
+  <if condition="gateB">
+    <for id="dual-rows" each="row in rowsB" />
+  </if>
+</body>
+</html>"#,
+        ),
+        ("dual-badge/dual-badge.html", "<span class=\"db\">DB</span>"),
+        ("dual-badge/dual-badge.css", ".db { color: orange; }\n"),
+    ];
+    let (_d2, _r2, proto2, js2) =
+        build_fixture(&files_dual, CssStrategy::Link, DomStrategy::Light, false);
+    let state2 = json!({
+        "gateA": false,
+        "rowsA": [{ "show": false }],
+        "gateB": true,
+        "rowsB": [{ "show": true }]
+    });
+    let h2 = render_rust(&proto2, &state2, "/");
+    assert_eq!(h2, render_js(&js2, &state2, "/"));
+    assert!(
+        h2.contains("data-webui-resource=\"dual-badge\""),
+        "second entry gate must still emit shared inner <if> CSS: {h2}"
+    );
+    let d2 = extract_webui_data(&h2);
+    assert!(
+        d2["componentStyles"]["closures"]["index.html"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "dual-badge"),
+        "second entry gate must include dual-badge in merged entry closure: {d2}"
+    );
+}
+
+#[test]
+fn hostless_w_inline_before_entry_if_preserves_cascade_and_prunes_false_templates() {
+    let files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Hostless Order</title></head>
+<body>
+  <inline-pill text="Before"></inline-pill>
+  <if condition="showA">
+    <a-card secret="{{secretA}}"></a-card>
+  </if>
+  <b-card></b-card>
+</body>
+</html>"#,
+        ),
+        (
+            "inline-pill/inline-pill.html",
+            "<template w-inline><span class=\"pill\">{{text}}</span></template>",
+        ),
+        ("inline-pill/inline-pill.css", ".pill { color: #111; }\n"),
+        (
+            "a-card/a-card.html",
+            "<div class=\"a-card\">{{secret}}</div>",
+        ),
+        (
+            "a-card/a-card.ts",
+            r#"import { WebUIElement, observable } from '@microsoft/webui-framework';
+export class ACard extends WebUIElement { @observable secret = ''; }
+ACard.define('a-card');"#,
+        ),
+        ("a-card/a-card.css", ".a-card { color: #222; }\n"),
+        ("b-card/b-card.html", "<div class=\"b-card\">B</div>"),
+        ("b-card/b-card.css", ".b-card { color: #333; }\n"),
+    ];
+
+    for (css, bundle) in [
+        (CssStrategy::Link, false),
+        (CssStrategy::Style, false),
+        (CssStrategy::Link, true),
+    ] {
+        let (_dir, res, protocol, js_path) = build_fixture(&files, css, DomStrategy::Light, bundle);
+
+        // True: inline-pill MUST precede a-card which precedes b-card in cascade order.
+        let s_true = json!({ "showA": true, "secretA": "visible" });
+        let h_true = render_rust(&protocol, &s_true, "/");
+        assert_eq!(h_true, render_js(&js_path, &s_true, "/"));
+        if !bundle {
+            let head = h_true.split("</head>").next().unwrap_or("");
+            let p_pill = head
+                .find("data-webui-resource=\"inline-pill\"")
+                .expect("inline-pill");
+            let p_a = head.find("data-webui-resource=\"a-card\"").expect("a-card");
+            let p_b = head.find("data-webui-resource=\"b-card\"").expect("b-card");
+            assert!(
+                p_pill < p_a && p_a < p_b,
+                "hostless w-inline CSS must precede entry <if> CSS ({css:?}): {head}"
+            );
+        } else {
+            let tags = &res.protocol.style_closures["index.html"].component_tags;
+            assert_eq!(tags, &vec!["inline-pill", "a-card", "b-card"]);
+        }
+
+        // False: a-card template & projected state are STILL pruned even though CSS stays eager!
+        let s_false = json!({ "showA": false, "secretA": "hidden-secret" });
+        let h_false = render_rust(&protocol, &s_false, "/");
+        assert_eq!(h_false, render_js(&js_path, &s_false, "/"));
+        let d_false = extract_webui_data(&h_false);
+        assert!(
+            !d_false["templates"]
+                .as_object()
+                .unwrap()
+                .contains_key("a-card"),
+            "false entry <if> must still prune a-card template ({css:?}, bundle={bundle})"
+        );
+        assert!(
+            !h_false.contains("hidden-secret"),
+            "false entry <if> must still prune a-card projected state"
+        );
+    }
+}
+
+#[test]
+fn streaming_boundary_cascade_order_late_route_chain_and_inline_loop_css() {
+    // 1. Deferred second boundary enabling a <route> publishes chain on Checkpoint 2
+    //    in both native Rust handler and AOT JS streaming.
+    let route_files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Late Route Chain</title></head>
+<body>
+  <boundary name="shell"><div class="shell">Shell</div></boundary>
+  <boundary name="nav" defer>
+    <fallback><div>Loading nav...</div></fallback>
+    <if condition="showRoutes">
+      <route path="/" component="home-page"></route>
+    </if>
+  </boundary>
+</body>
+</html>"#,
+        ),
+        ("home-page/home-page.html", "<main>Home</main>"),
+        ("home-page/home-page.css", "main { color: navy; }\n"),
+    ];
+    let (_d1, _r1, proto1, js1) =
+        build_fixture(&route_files, CssStrategy::Link, DomStrategy::Light, false);
+    let proto1 = Arc::new(proto1);
+    let handler = Arc::new(WebUIHandler::with_plugin(|| {
+        Box::new(WebUIHydrationPlugin::new())
+    }));
+    let mut session = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&proto1),
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("session");
+    let st0 = session.start(&json!({})).expect("start");
+    let b_shell = st0.boundary.expect("shell").instance_id;
+    let st1 = session
+        .resume(b_shell, &json!({}), BoundaryMode::Final)
+        .expect("resume shell");
+    let cp1_html = String::from_utf8(st1.bytes).unwrap();
+    assert!(
+        !cp1_html.contains("\"component\":\"home-page\""),
+        "Checkpoint 1 must not publish unresolved route: {cp1_html}"
+    );
+    let st2 = session.advance().expect("discover nav");
+    let b_nav = st2.boundary.expect("nav").instance_id;
+    let _ = session.advance().expect("defer nav");
+    let st3 = session
+        .resume(b_nav, &json!({ "showRoutes": true }), BoundaryMode::Final)
+        .expect("resume nav");
+    let cp2_html = String::from_utf8(st3.bytes).unwrap();
+    assert!(
+        cp2_html.contains("\"component\":\"home-page\""),
+        "Checkpoint 2 must publish late route chain: {cp2_html}"
+    );
+
+    // Verify AOT JS streaming publishes the exact same late route chain in Checkpoint 2.
+    let js_stream_runner = format!(
+        r#"import * as m from {};
+const dec = (b) => Buffer.from(b).toString('utf8');
+const s = m.streamResponse({{ entry: 'index.html', requestPath: '/' }});
+const r0 = s.start({{}});
+const r1 = s.resume(r0.boundary.instanceId, {{}}, 'final');
+const r2 = s.advance();
+s.advance();
+const r3 = s.resume(r2.boundary.instanceId, {{ showRoutes: true }}, 'final');
+console.log(JSON.stringify({{ cp1: dec(r1.bytes), cp2: dec(r3.bytes) }}));"#,
+        serde_json::to_string(&format!(
+            "file:///{}",
+            js1.to_string_lossy().replace('\\', "/")
+        ))
+        .unwrap()
+    );
+    let js_out = Command::new("node")
+        .args(["--input-type=module", "-e", &js_stream_runner])
+        .output()
+        .expect("node streaming");
+    assert!(
+        js_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&js_out.stderr)
+    );
+    let js_res: Value = serde_json::from_slice(&js_out.stdout).expect("json");
+    assert!(
+        !js_res["cp1"]
+            .as_str()
+            .unwrap()
+            .contains("\"component\":\"home-page\""),
+        "JS Checkpoint 1 must not publish unresolved route"
+    );
+    assert!(
+        js_res["cp2"]
+            .as_str()
+            .unwrap()
+            .contains("\"component\":\"home-page\""),
+        "JS Checkpoint 2 must publish late route chain: {}",
+        js_res["cp2"]
+    );
+
+    // 2. Single-use <for> -> <if> -> styled hostless w-inline inside a streaming boundary
+    //    must emit its branch CSS in AOT JS Style builds (inlined non-boundary arm).
+    let inline_loop_files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Inline Loop Streaming</title></head>
+<body>
+  <boundary name="list" defer>
+    <fallback><div>Loading</div></fallback>
+    <for each="row in rows">
+      <if condition="row.show">
+        <inline-pill text="{{row.text}}"></inline-pill>
+      </if>
+    </for>
+  </boundary>
+</body>
+</html>"#,
+        ),
+        (
+            "inline-pill/inline-pill.html",
+            "<template w-inline><span class=\"pill\">{{text}}</span></template>",
+        ),
+        ("inline-pill/inline-pill.css", ".pill { color: #0a7; }\n"),
+    ];
+    let (_d2, _r2, _proto2, js2) = build_fixture(
+        &inline_loop_files,
+        CssStrategy::Style,
+        DomStrategy::Light,
+        false,
+    );
+    let js_loop_runner = format!(
+        r#"import * as m from {};
+const dec = (b) => Buffer.from(b).toString('utf8');
+const s = m.streamResponse({{ entry: 'index.html', requestPath: '/' }});
+const r0 = s.start({{}});
+s.advance();
+const r1 = s.resume(r0.boundary.instanceId, {{ rows: [{{ show: true, text: 'Hi' }}] }}, 'final');
+console.log(JSON.stringify(dec(r1.bytes)));"#,
+        serde_json::to_string(&format!(
+            "file:///{}",
+            js2.to_string_lossy().replace('\\', "/")
+        ))
+        .unwrap()
+    );
+    let js_loop_out = Command::new("node")
+        .args(["--input-type=module", "-e", &js_loop_runner])
+        .output()
+        .expect("node loop streaming");
+    assert!(
+        js_loop_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&js_loop_out.stderr)
+    );
+    let loop_html: String = serde_json::from_slice(&js_loop_out.stdout).expect("json");
+    assert!(
+        loop_html.contains("data-webui-resource=\"inline-pill\""),
+        "AOT JS inline streaming <for>-><if> must emit w-inline branch CSS: {loop_html}"
+    );
+
+    // 3. Routed Link streaming boundary with hostless w-inline + sibling component:
+    //    keeps w-inline CSS in index.html closure while STILL pruning sibling component template!
+    let mixed_files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Routed Mixed Boundary</title></head>
+<body>
+  <route path="/" component="home-page"></route>
+  <boundary name="late" defer>
+    <fallback><div>Loading</div></fallback>
+    <if condition="showLate">
+      <inline-pill text="Late"></inline-pill>
+      <late-widget secret="{{lateSecret}}"></late-widget>
+    </if>
+  </boundary>
+</body>
+</html>"#,
+        ),
+        ("home-page/home-page.html", "<main>Home</main>"),
+        ("home-page/home-page.css", "main { color: navy; }\n"),
+        (
+            "inline-pill/inline-pill.html",
+            "<template w-inline><span class=\"pill\">{{text}}</span></template>",
+        ),
+        ("inline-pill/inline-pill.css", ".pill { color: teal; }\n"),
+        (
+            "late-widget/late-widget.html",
+            "<section class=\"lw\">{{secret}}</section>",
+        ),
+        (
+            "late-widget/late-widget.ts",
+            r#"import { WebUIElement, observable } from '@microsoft/webui-framework';
+export class LateWidget extends WebUIElement { @observable secret = ''; }
+LateWidget.define('late-widget');"#,
+        ),
+        ("late-widget/late-widget.css", ".lw { color: #555; }\n"),
+    ];
+    let (_d3, res3, proto3, js3) =
+        build_fixture(&mixed_files, CssStrategy::Link, DomStrategy::Light, false);
+    assert!(
+        res3.protocol.style_closures["index.html"]
+            .component_tags
+            .iter()
+            .any(|t| t == "inline-pill"),
+        "routed Link hostless w-inline CSS must stay in index.html closure"
+    );
+    let s3_false = json!({ "showLate": false, "lateSecret": "secret-val" });
+    let h3_false = render_rust(&proto3, &s3_false, "/");
+    assert_eq!(h3_false, render_js(&js3, &s3_false, "/"));
+    let d3_false = extract_webui_data(&h3_false);
+    assert!(
+        !d3_false["templates"]
+            .as_object()
+            .unwrap()
+            .contains_key("late-widget"),
+        "conservative CSS retention must NOT disable template pruning for false branch"
+    );
+    assert!(
+        !h3_false.contains("secret-val"),
+        "conservative CSS retention must NOT disable state pruning for false branch"
+    );
 }

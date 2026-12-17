@@ -953,6 +953,13 @@ pub(crate) struct EntryStyleMerge<'a> {
     pub(crate) active_ifs: &'a [&'a str],
 }
 
+/// Lookup tables required when collecting a borrowed component style delta.
+#[derive(Clone, Copy)]
+pub(crate) struct StyleDeltaIndexes<'a> {
+    pub(crate) style_resource_index: &'a HashMap<String, u32>,
+    pub(crate) chunk_index: &'a HashMap<&'a str, u32>,
+}
+
 pub(crate) fn collect_borrowed_component_style_delta<'a>(
     protocol: &'a WebUIProtocol,
     roots: impl IntoIterator<Item = &'a str>,
@@ -965,7 +972,10 @@ pub(crate) fn collect_borrowed_component_style_delta<'a>(
         roots,
         None,
         style_inventory,
-        (style_resource_index, chunk_index),
+        StyleDeltaIndexes {
+            style_resource_index,
+            chunk_index,
+        },
     )
 }
 
@@ -974,9 +984,12 @@ pub(crate) fn collect_borrowed_component_style_delta_merged<'a>(
     roots: impl IntoIterator<Item = &'a str>,
     entry_if_merge: Option<EntryStyleMerge<'a>>,
     style_inventory: &[u8],
-    indexes: (&HashMap<String, u32>, &HashMap<&str, u32>),
+    indexes: StyleDeltaIndexes<'_>,
 ) -> Result<BorrowedComponentStyleDelta<'a>, HandlerError> {
-    let (style_resource_index, chunk_index) = indexes;
+    let StyleDeltaIndexes {
+        style_resource_index,
+        chunk_index,
+    } = indexes;
     if protocol.style_closures.is_empty() {
         if protocol
             .components
@@ -2868,8 +2881,10 @@ fn should_follow_if(
 /// Key identifying an already-walked fragment.
 ///
 /// Route-insensitive walks collapse every base into `None` so a fragment is
-/// visited once regardless of the path that reached it.
-type VisitedKey<'protocol> = (&'protocol str, Option<u32>);
+/// visited once regardless of the path that reached it. Scope (`in_entry_scope`)
+/// is always included because entry-scope visits prune inactive entry `<if>`
+/// branches while component/route visits keep them reactive.
+type VisitedKey<'protocol> = (&'protocol str, Option<u32>, bool);
 
 #[inline]
 fn mark_fragment_visited<'protocol>(
@@ -2877,7 +2892,11 @@ fn mark_fragment_visited<'protocol>(
     queued: &QueuedFragment<'protocol>,
     route_sensitive: bool,
 ) -> bool {
-    visited.insert((queued.id, route_sensitive.then_some(queued.route_base)))
+    visited.insert((
+        queued.id,
+        route_sensitive.then_some(queued.route_base),
+        queued.in_entry_scope,
+    ))
 }
 
 /// Shared context for route child walkers, bundling common parameters
@@ -4427,7 +4446,11 @@ pub(crate) fn collect_route_chain_plan_with_selection(
 
     while let Some(queued) = stack.pop() {
         if queued.id.is_empty()
-            || !visited_fragments.insert((queued.id.clone(), queued.route_base.clone()))
+            || !visited_fragments.insert((
+                queued.id.clone(),
+                queued.route_base.clone(),
+                queued.in_entry_scope,
+            ))
         {
             continue;
         }

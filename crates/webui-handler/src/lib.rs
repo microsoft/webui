@@ -3698,8 +3698,11 @@ impl WebUIHandler {
                     "component style closure `{root}` references missing resource `{name}`"
                 )),
             })?;
-            if is_document_tree && !context.document_style_resources.insert(name.to_string()) {
-                continue;
+            if is_document_tree {
+                if context.document_style_resources.contains(name) {
+                    continue;
+                }
+                context.document_style_resources.insert(name.to_string());
             }
             if let Some(static_closure) = shadow_static_closure {
                 let resource_index = match chunk {
@@ -3815,6 +3818,58 @@ impl WebUIHandler {
                         context.writer.write(resource)?;
                     }
                     context.writer.write("</style>")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_streaming_entry_if(
+        &self,
+        slot: usize,
+        fragment_id: &str,
+        context: &mut WebUIProcessContext<'_, '_, '_>,
+    ) -> Result<()> {
+        let Some(lazy_index) = context.lazy_index else {
+            return Ok(());
+        };
+        if !lazy_index.is_entry_if(slot) {
+            return Ok(());
+        }
+        let newly_resolved = if let Some(streaming) = context.streaming.as_deref_mut() {
+            if !streaming
+                .resolved_entry_ifs
+                .iter()
+                .any(|existing| existing == fragment_id)
+            {
+                streaming.resolved_entry_ifs.push(fragment_id.to_owned());
+                streaming.route_chain_dirty = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if newly_resolved {
+            context.route_chain = None;
+        }
+        if context
+            .protocol
+            .style_closures
+            .get(fragment_id)
+            .is_some_and(|c| !c.component_tags.is_empty() || !c.style_chunks.is_empty())
+        {
+            self.emit_component_style_closure(fragment_id, StyleClosureInstall::Static, context)?;
+            if let Some(streaming) = context.streaming.as_deref_mut() {
+                if !streaming
+                    .checkpoint_entry_if_styles
+                    .iter()
+                    .any(|existing| existing == fragment_id)
+                {
+                    streaming
+                        .checkpoint_entry_if_styles
+                        .push(fragment_id.to_owned());
                 }
             }
         }
@@ -5126,7 +5181,10 @@ impl WebUIHandler {
                         style_roots,
                         entry_if_merge,
                         &known_style_inventory,
-                        (context.style_resource_index, &context.style_chunk_index),
+                        crate::route_handler::StyleDeltaIndexes {
+                            style_resource_index: context.style_resource_index,
+                            chunk_index: &context.style_chunk_index,
+                        },
                     )?;
                 // Include CSS resources belonging to style-only compile-time
                 // inlined Light-DOM leaf components that are not in `reachable`.
@@ -5346,53 +5404,9 @@ impl WebUIHandler {
                     context,
                 )?;
             } else if context.streaming.is_some() {
-                if let Some(lazy_index) = context.lazy_index {
-                    let slot =
-                        target.or_else(|| context.render_fragments.index(&if_cond.fragment_id));
-                    if slot.is_some_and(|s| lazy_index.is_entry_if(s)) {
-                        let newly_resolved =
-                            if let Some(streaming) = context.streaming.as_deref_mut() {
-                                if !streaming
-                                    .resolved_entry_ifs
-                                    .iter()
-                                    .any(|existing| existing == &if_cond.fragment_id)
-                                {
-                                    streaming
-                                        .resolved_entry_ifs
-                                        .push(if_cond.fragment_id.clone());
-                                    true
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            };
-                        if newly_resolved {
-                            context.route_chain = None;
-                        }
-                        if context
-                            .protocol
-                            .style_closures
-                            .contains_key(&if_cond.fragment_id)
-                        {
-                            self.emit_component_style_closure(
-                                &if_cond.fragment_id,
-                                StyleClosureInstall::Static,
-                                context,
-                            )?;
-                            if let Some(streaming) = context.streaming.as_deref_mut() {
-                                if !streaming
-                                    .checkpoint_entry_if_styles
-                                    .iter()
-                                    .any(|existing| existing == &if_cond.fragment_id)
-                                {
-                                    streaming
-                                        .checkpoint_entry_if_styles
-                                        .push(if_cond.fragment_id.clone());
-                                }
-                            }
-                        }
-                    }
+                let slot = target.or_else(|| context.render_fragments.index(&if_cond.fragment_id));
+                if let Some(slot) = slot {
+                    self.record_streaming_entry_if(slot, &if_cond.fragment_id, context)?;
                 }
             }
             if if_cond.lazy && context.streaming.is_some() {

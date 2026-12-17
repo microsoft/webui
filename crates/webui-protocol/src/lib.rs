@@ -564,30 +564,21 @@ enum EntryTagStep<'a> {
 }
 
 #[derive(Clone, Copy)]
+enum EntryCascadeEvent<'a> {
+    LightStyle {
+        in_boundary: bool,
+    },
+    BoundaryIf {
+        if_id: &'a str,
+        in_defer: bool,
+        has_style: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
 enum EntryUnitStep<'a> {
     Units { start: usize, end: usize },
     If(&'a str),
-}
-
-fn contains_html_open_tag(raw: &str, tag: &str) -> bool {
-    let bytes = raw.as_bytes();
-    let tag_bytes = tag.as_bytes();
-    if tag_bytes.is_empty() || bytes.len() < tag_bytes.len() + 2 {
-        return false;
-    }
-    let mut offset = 0usize;
-    while let Some(rel) = raw[offset..].find('<') {
-        let start = offset + rel + 1;
-        let end = start + tag_bytes.len();
-        if end < bytes.len()
-            && bytes[start..end].eq_ignore_ascii_case(tag_bytes)
-            && matches!(bytes[end], b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')
-        {
-            return true;
-        }
-        offset = start;
-    }
-    false
 }
 
 /// One instruction in a precomputed, source-ordered style composition plan for
@@ -869,11 +860,11 @@ impl WebUiProtocol {
     }
 
     /// Compute split positions in `style_closures[root].component_tags` where a
-    /// prunable entry-scoped `<if>` sits between tags `pos - 1` and `pos`.
+    /// detached entry-scoped `<if>` with styles sits between tags `pos - 1` and `pos`.
     ///
     /// Used by CSS bundling so chunks never merge stylesheets from before and
-    /// after an entry `<if>`, preserving exact source-order cascade when the
-    /// conditional activates.
+    /// after a detached entry `<if>`, preserving exact source-order cascade
+    /// when the conditional activates.
     #[must_use]
     pub fn entry_style_tag_splits(&self, root: &str) -> Vec<usize> {
         let Some(closure) = self.style_closures.get(root) else {
@@ -884,14 +875,62 @@ impl WebUiProtocol {
         }
         let steps = self.entry_root_tag_steps(root, &closure.component_tags);
         let mut splits = Vec::new();
+        let mut pending_split: Option<usize> = None;
         for step in steps {
-            if let EntryTagStep::Slice { end, .. } = step {
-                if end > 0 && end < closure.component_tags.len() && splits.last() != Some(&end) {
-                    splits.push(end);
+            match step {
+                EntryTagStep::Slice { end, .. } => {
+                    if end > 0 && end < closure.component_tags.len() {
+                        pending_split = Some(end);
+                    }
+                }
+                EntryTagStep::If(if_id) => {
+                    if let Some(pos) = pending_split {
+                        if self.entry_if_has_detached_styles(if_id) && splits.last() != Some(&pos) {
+                            splits.push(pos);
+                            pending_split = None;
+                        }
+                    }
                 }
             }
         }
         splits
+    }
+
+    fn entry_if_has_detached_styles(&self, root_if: &str) -> bool {
+        let mut visited = HashSet::new();
+        let mut stack = vec![root_if];
+        while let Some(fid) = stack.pop() {
+            if !visited.insert(fid) {
+                continue;
+            }
+            if self
+                .style_closures
+                .get(fid)
+                .is_some_and(|closure| !closure.component_tags.is_empty())
+            {
+                return true;
+            }
+            let Some(list) = self.fragments.get(fid) else {
+                continue;
+            };
+            for fragment in &list.fragments {
+                match fragment.fragment.as_ref() {
+                    Some(web_ui_fragment::Fragment::ForLoop(fl)) => {
+                        stack.push(fl.fragment_id.as_str());
+                    }
+                    Some(web_ui_fragment::Fragment::Attribute(attr))
+                        if !attr.template.is_empty() =>
+                    {
+                        stack.push(attr.template.as_str());
+                    }
+                    Some(web_ui_fragment::Fragment::IfCond(cond)) if !cond.lazy => {
+                        stack.push(cond.fragment_id.as_str());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
     }
 
     /// Precompute a flat, iterative, source-ordered style composition plan for
@@ -918,24 +957,32 @@ impl WebUiProtocol {
                 steps: Vec<EntryUnitStep<'p>>,
                 index: usize,
             },
-            PatchIf(usize),
+            PatchIf {
+                enter_idx: usize,
+                if_id: &'p str,
+            },
         }
 
         let mut ops: Vec<EntryStyleOp<'a>> = Vec::new();
-        let mut visited: HashSet<&'a str> = HashSet::new();
+        let mut active_path: HashSet<&'a str> = HashSet::new();
         let root_steps = self.entry_root_unit_steps(entry_key.as_str());
         let mut expand: Vec<ExpandFrame<'a>> = vec![ExpandFrame::Steps {
             owner: entry_key.as_str(),
             steps: root_steps,
             index: 0,
         }];
-        visited.insert(entry_key.as_str());
+        active_path.insert(entry_key.as_str());
 
         while let Some(frame) = expand.pop() {
             match frame {
-                ExpandFrame::PatchIf(idx) => {
+                ExpandFrame::PatchIf { enter_idx, if_id } => {
+                    active_path.remove(if_id);
                     let target = ops.len();
-                    if let Some(EntryStyleOp::EnterIf { skip_to, .. }) = ops.get_mut(idx) {
+                    if target == enter_idx + 1 {
+                        ops.pop();
+                    } else if let Some(EntryStyleOp::EnterIf { skip_to, .. }) =
+                        ops.get_mut(enter_idx)
+                    {
                         *skip_to = target;
                     }
                 }
@@ -954,7 +1001,7 @@ impl WebUiProtocol {
                                 }
                             }
                             EntryUnitStep::If(if_id) => {
-                                if !visited.insert(if_id) {
+                                if !active_path.insert(if_id) {
                                     continue;
                                 }
                                 let enter_idx = ops.len();
@@ -967,7 +1014,7 @@ impl WebUiProtocol {
                                     steps,
                                     index,
                                 });
-                                expand.push(ExpandFrame::PatchIf(enter_idx));
+                                expand.push(ExpandFrame::PatchIf { enter_idx, if_id });
                                 let child_steps = self.entry_root_unit_steps(if_id);
                                 expand.push(ExpandFrame::Steps {
                                     owner: if_id,
@@ -993,6 +1040,61 @@ impl WebUiProtocol {
         self.map_tag_steps_to_units(closure, &tag_steps)
     }
 
+    fn is_absorbed_entry_if(&self, if_id: &str, tag_positions: &HashMap<&str, usize>) -> bool {
+        let Some(closure) = self.style_closures.get(if_id) else {
+            return true;
+        };
+        if !closure.component_tags.is_empty() {
+            return false;
+        }
+        let mut visited = HashSet::new();
+        let mut stack = vec![if_id];
+        while let Some(fid) = stack.pop() {
+            if !visited.insert(fid) {
+                continue;
+            }
+            let Some(list) = self.fragments.get(fid) else {
+                continue;
+            };
+            for fragment in &list.fragments {
+                match fragment.fragment.as_ref() {
+                    Some(web_ui_fragment::Fragment::Component(comp)) => {
+                        let tag = comp.fragment_id.as_str();
+                        if !self.component_uses_shadow_dom(tag)
+                            && (tag_positions.contains_key(tag)
+                                || self.style_closures.get(tag).is_some_and(|c| {
+                                    c.component_tags
+                                        .iter()
+                                        .any(|d| tag_positions.contains_key(d.as_str()))
+                                }))
+                        {
+                            return true;
+                        }
+                    }
+                    Some(web_ui_fragment::Fragment::ForLoop(fl)) => {
+                        stack.push(fl.fragment_id.as_str());
+                    }
+                    Some(web_ui_fragment::Fragment::Attribute(attr))
+                        if !attr.template.is_empty() =>
+                    {
+                        stack.push(attr.template.as_str());
+                    }
+                    Some(web_ui_fragment::Fragment::IfCond(cond)) if !cond.lazy => {
+                        let child_detached = self
+                            .style_closures
+                            .get(&cond.fragment_id)
+                            .is_some_and(|c| !c.component_tags.is_empty());
+                        if !child_detached {
+                            stack.push(cond.fragment_id.as_str());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
     fn entry_root_tag_steps<'a>(
         &'a self,
         root: &'a str,
@@ -1003,23 +1105,13 @@ impl WebUiProtocol {
             tag_positions.insert(tag.as_str(), pos);
         }
 
-        // Identify any compile-time inlined leaf tags in `closure_tags` that no
-        // longer exist as `Fragment::Component` targets so direct occurrences
-        // inside entry `Fragment::Raw` chunks still advance `seen_end`.
-        let inlined_direct_tags: Vec<(&str, usize)> = closure_tags
-            .iter()
-            .enumerate()
-            .filter(|(_, tag)| !self.fragments.contains_key(tag.as_str()))
-            .map(|(pos, tag)| (tag.as_str(), pos))
-            .collect();
-
-        // Collect source-ordered component tags and prunable entry `<if>` sites
-        // within `root` (following `<for>` and template attributes, without
-        // crossing components, routes, or nested entry `<if>` bodies).
+        // Collect source-ordered component tags and detached entry `<if>` sites
+        // within `root` (following `<for>`, template attributes, and absorbed
+        // entry `<if>`s, without crossing components, routes, or detached
+        // entry `<if>` bodies).
         enum ScanOp<'p> {
             EntryFrag(&'p str),
             LightComp(&'p str),
-            RawChunk(&'p str),
             PrunableIf(&'p str),
         }
 
@@ -1044,11 +1136,6 @@ impl WebUiProtocol {
                             Some(web_ui_fragment::Fragment::Component(comp)) => {
                                 stack.push(ScanOp::LightComp(comp.fragment_id.as_str()));
                             }
-                            Some(web_ui_fragment::Fragment::Raw(raw))
-                                if !inlined_direct_tags.is_empty() =>
-                            {
-                                stack.push(ScanOp::RawChunk(raw.value.as_str()));
-                            }
                             Some(web_ui_fragment::Fragment::ForLoop(fl)) => {
                                 stack.push(ScanOp::EntryFrag(fl.fragment_id.as_str()));
                             }
@@ -1058,20 +1145,15 @@ impl WebUiProtocol {
                                 stack.push(ScanOp::EntryFrag(attr.template.as_str()));
                             }
                             Some(web_ui_fragment::Fragment::IfCond(cond)) if !cond.lazy => {
-                                if self.is_prunable_entry_if(&cond.fragment_id) {
+                                if self.is_prunable_entry_if(&cond.fragment_id)
+                                    && !self.is_absorbed_entry_if(&cond.fragment_id, &tag_positions)
+                                {
                                     stack.push(ScanOp::PrunableIf(cond.fragment_id.as_str()));
                                 } else {
                                     stack.push(ScanOp::EntryFrag(cond.fragment_id.as_str()));
                                 }
                             }
                             _ => {}
-                        }
-                    }
-                }
-                ScanOp::RawChunk(raw) => {
-                    for &(tag, pos) in &inlined_direct_tags {
-                        if pos + 1 > seen_end && contains_html_open_tag(raw, tag) {
-                            seen_end = pos + 1;
                         }
                     }
                 }
@@ -1296,6 +1378,352 @@ impl WebUiProtocol {
         retained
     }
 
+    fn fragment_has_light_style(
+        &self,
+        root: &str,
+        inlined_style_deps: &HashMap<String, Vec<(usize, String)>>,
+    ) -> bool {
+        let mut visited = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(fid) = stack.pop() {
+            if !visited.insert(fid) {
+                continue;
+            }
+            if !self.component_uses_shadow_dom(fid) && self.component_style_resource(fid).is_some()
+            {
+                return true;
+            }
+            if let Some(deps) = inlined_style_deps.get(fid) {
+                if deps.iter().any(|(_, tag)| {
+                    !self.component_uses_shadow_dom(tag)
+                        && self.component_style_resource(tag).is_some()
+                }) {
+                    return true;
+                }
+            }
+            let Some(list) = self.fragments.get(fid) else {
+                continue;
+            };
+            for frag in &list.fragments {
+                match frag.fragment.as_ref() {
+                    Some(web_ui_fragment::Fragment::Component(comp)) => {
+                        if !self.component_uses_shadow_dom(&comp.fragment_id) {
+                            stack.push(comp.fragment_id.as_str());
+                        }
+                    }
+                    Some(web_ui_fragment::Fragment::ForLoop(fl)) => {
+                        stack.push(fl.fragment_id.as_str());
+                    }
+                    Some(web_ui_fragment::Fragment::IfCond(ic)) if !ic.lazy => {
+                        stack.push(ic.fragment_id.as_str());
+                    }
+                    Some(web_ui_fragment::Fragment::Attribute(a)) if !a.template.is_empty() => {
+                        stack.push(a.template.as_str());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    fn collect_entry_cascade_events<'a>(
+        &'a self,
+        root: &'a str,
+        inlined_style_deps: &'a HashMap<String, Vec<(usize, String)>>,
+        initial_boundary: (usize, usize),
+        stop_at_if: bool,
+    ) -> Vec<EntryCascadeEvent<'a>> {
+        enum Op<'p> {
+            Enter { fid: &'p str, index: usize },
+        }
+        let mut events = Vec::new();
+        let mut active = HashSet::new();
+        let mut stack = vec![Op::Enter {
+            fid: root,
+            index: 0,
+        }];
+        active.insert(root);
+        let (mut b_depth, mut d_depth) = initial_boundary;
+        let mut defer_stack: Vec<bool> = Vec::new();
+
+        while let Some(Op::Enter { fid, mut index }) = stack.pop() {
+            let Some(list) = self.fragments.get(fid) else {
+                active.remove(fid);
+                continue;
+            };
+            let inlined = inlined_style_deps.get(fid).map_or(&[][..], Vec::as_slice);
+            let mut descended = false;
+            while index < list.fragments.len() {
+                let frag_index = index;
+                index += 1;
+                if inlined.iter().any(|(pos, tag)| {
+                    *pos == frag_index
+                        && !self.component_uses_shadow_dom(tag)
+                        && self.component_style_resource(tag).is_some()
+                }) {
+                    events.push(EntryCascadeEvent::LightStyle {
+                        in_boundary: b_depth > 0,
+                    });
+                }
+                match list.fragments[frag_index].fragment.as_ref() {
+                    Some(web_ui_fragment::Fragment::Boundary(b)) => {
+                        b_depth += 1;
+                        if b.deferrable {
+                            d_depth += 1;
+                        }
+                        defer_stack.push(b.deferrable);
+                    }
+                    Some(web_ui_fragment::Fragment::BoundaryEnd(_)) => {
+                        b_depth = b_depth.saturating_sub(1);
+                        if defer_stack.pop().unwrap_or(false) {
+                            d_depth = d_depth.saturating_sub(1);
+                        }
+                    }
+                    Some(web_ui_fragment::Fragment::Component(comp)) => {
+                        if !self.component_uses_shadow_dom(&comp.fragment_id)
+                            && self.fragment_has_light_style(&comp.fragment_id, inlined_style_deps)
+                        {
+                            events.push(EntryCascadeEvent::LightStyle {
+                                in_boundary: b_depth > 0,
+                            });
+                        }
+                    }
+                    Some(web_ui_fragment::Fragment::ForLoop(fl)) => {
+                        let target = fl.fragment_id.as_str();
+                        if active.insert(target) {
+                            stack.push(Op::Enter { fid, index });
+                            stack.push(Op::Enter {
+                                fid: target,
+                                index: 0,
+                            });
+                            descended = true;
+                            break;
+                        }
+                    }
+                    Some(web_ui_fragment::Fragment::Attribute(a)) if !a.template.is_empty() => {
+                        let target = a.template.as_str();
+                        if active.insert(target) {
+                            stack.push(Op::Enter { fid, index });
+                            stack.push(Op::Enter {
+                                fid: target,
+                                index: 0,
+                            });
+                            descended = true;
+                            break;
+                        }
+                    }
+                    Some(web_ui_fragment::Fragment::IfCond(ic)) if !ic.lazy => {
+                        let target = ic.fragment_id.as_str();
+                        if b_depth > 0 {
+                            events.push(EntryCascadeEvent::BoundaryIf {
+                                if_id: target,
+                                in_defer: d_depth > 0,
+                                has_style: self
+                                    .fragment_has_light_style(target, inlined_style_deps),
+                            });
+                        } else if self.fragment_has_light_style(target, inlined_style_deps) {
+                            events.push(EntryCascadeEvent::LightStyle { in_boundary: false });
+                        }
+                        if !stop_at_if && active.insert(target) {
+                            stack.push(Op::Enter { fid, index });
+                            stack.push(Op::Enter {
+                                fid: target,
+                                index: 0,
+                            });
+                            descended = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !descended {
+                active.remove(fid);
+            }
+        }
+        events
+    }
+
+    /// Collect boundary-enclosed entry `<if>` IDs whose Light-DOM CSS would be
+    /// emitted out of source order if deferred until streaming resume:
+    /// - inside any `<boundary>` before a later non-boundary Light-DOM style;
+    /// - inside a `defer` `<boundary>` before any later Light-DOM style;
+    /// - nested inside a boundary `<if>` before a later Light-DOM sibling.
+    fn boundary_cascade_unsafe_ifs(
+        &self,
+        entry_fragments: &[&str],
+        entry_docs: &HashSet<&str>,
+        inlined_style_deps: &HashMap<String, Vec<(usize, String)>>,
+    ) -> HashSet<String> {
+        let mut eager = HashSet::new();
+        if !self.fragments.values().any(|list| list.contains_boundary) {
+            return eager;
+        }
+        let mut queue: Vec<(&str, bool)> = Vec::new();
+        let mut queued: HashSet<&str> = HashSet::new();
+
+        for &entry in entry_fragments {
+            if !entry_docs.contains(entry) {
+                continue;
+            }
+            let events = self.collect_entry_cascade_events(entry, inlined_style_deps, (0, 0), true);
+            let mut seen_later_doc_style = false;
+            let mut seen_later_any_style = false;
+            for event in events.iter().rev() {
+                match *event {
+                    EntryCascadeEvent::LightStyle { in_boundary } => {
+                        if !in_boundary {
+                            seen_later_doc_style = true;
+                        }
+                        seen_later_any_style = true;
+                    }
+                    EntryCascadeEvent::BoundaryIf {
+                        if_id,
+                        in_defer,
+                        has_style,
+                    } => {
+                        let parent_eager = has_style
+                            && (seen_later_doc_style || (in_defer && seen_later_any_style));
+                        if parent_eager {
+                            eager.insert(if_id.to_owned());
+                        }
+                        if queued.insert(if_id) {
+                            queue.push((if_id, parent_eager));
+                        }
+                        if has_style {
+                            seen_later_any_style = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Propagate eagerness to nested `<if>`s inside eager boundary `<if>`s
+        // and keep any nested `<if>` preceding a later Light-DOM style inside
+        // a detached outer boundary `<if>` eager in that outer closure.
+        while let Some((if_id, parent_eager)) = queue.pop() {
+            let events = self.collect_entry_cascade_events(if_id, inlined_style_deps, (1, 0), true);
+            let mut seen_later_style = false;
+            for event in events.iter().rev() {
+                match *event {
+                    EntryCascadeEvent::LightStyle { .. } => {
+                        seen_later_style = true;
+                    }
+                    EntryCascadeEvent::BoundaryIf {
+                        if_id: child_id,
+                        has_style,
+                        ..
+                    } => {
+                        let child_eager = has_style && (parent_eager || seen_later_style);
+                        if child_eager {
+                            eager.insert(child_id.to_owned());
+                        }
+                        if queued.insert(child_id) {
+                            queue.push((child_id, child_eager));
+                        }
+                        if has_style {
+                            seen_later_style = true;
+                        }
+                    }
+                }
+            }
+        }
+        eager
+    }
+
+    /// Collect entry `<if>` IDs immediately preceded (without an intervening
+    /// styled `Fragment::Component` anchor) by a direct hostless styled
+    /// `<template w-inline>` dependency in an entry-scope fragment.
+    fn hostless_preceded_entry_ifs(
+        &self,
+        entry_fragments: &[&str],
+        entry_docs: &HashSet<&str>,
+        all_entry_ifs: &[String],
+        inlined_style_deps: &HashMap<String, Vec<(usize, String)>>,
+    ) -> HashSet<String> {
+        let mut eager = HashSet::new();
+        if inlined_style_deps.is_empty() {
+            return eager;
+        }
+        let mut roots: Vec<&str> = entry_fragments
+            .iter()
+            .copied()
+            .filter(|entry| entry_docs.contains(*entry))
+            .collect();
+        roots.extend(all_entry_ifs.iter().map(String::as_str));
+
+        for root in roots {
+            let mut active = HashSet::new();
+            let mut stack = vec![(root, 0usize)];
+            active.insert(root);
+            let mut ambiguous_hostless = false;
+            while let Some((fid, mut index)) = stack.pop() {
+                let Some(list) = self.fragments.get(fid) else {
+                    active.remove(fid);
+                    continue;
+                };
+                let inlined = inlined_style_deps.get(fid).map_or(&[][..], Vec::as_slice);
+                let mut descended = false;
+                while index < list.fragments.len() {
+                    let frag_index = index;
+                    index += 1;
+                    if inlined.iter().any(|(pos, tag)| {
+                        *pos == frag_index
+                            && !self.fragments.contains_key(tag)
+                            && !self.component_uses_shadow_dom(tag)
+                            && self.component_style_resource(tag).is_some()
+                    }) {
+                        ambiguous_hostless = true;
+                    }
+                    match list.fragments[frag_index].fragment.as_ref() {
+                        Some(web_ui_fragment::Fragment::Component(comp)) => {
+                            if !self.component_uses_shadow_dom(&comp.fragment_id)
+                                && self
+                                    .fragment_has_light_style(&comp.fragment_id, inlined_style_deps)
+                            {
+                                ambiguous_hostless = false;
+                            }
+                        }
+                        Some(web_ui_fragment::Fragment::ForLoop(fl)) => {
+                            let target = fl.fragment_id.as_str();
+                            if active.insert(target) {
+                                stack.push((fid, index));
+                                stack.push((target, 0));
+                                descended = true;
+                                break;
+                            }
+                        }
+                        Some(web_ui_fragment::Fragment::Attribute(a)) if !a.template.is_empty() => {
+                            let target = a.template.as_str();
+                            if active.insert(target) {
+                                stack.push((fid, index));
+                                stack.push((target, 0));
+                                descended = true;
+                                break;
+                            }
+                        }
+                        Some(web_ui_fragment::Fragment::IfCond(ic))
+                            if !ic.lazy
+                                && ambiguous_hostless
+                                && self.fragment_has_light_style(
+                                    &ic.fragment_id,
+                                    inlined_style_deps,
+                                ) =>
+                        {
+                            eager.insert(ic.fragment_id.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                if !descended {
+                    active.remove(fid);
+                }
+            }
+        }
+        eager
+    }
+
     /// Precompute ordered style-resource closures for entry fragments and every
     /// compiled component, lazy-region, and entry-conditional root.
     ///
@@ -1332,31 +1760,52 @@ impl WebUiProtocol {
         // previously planned bundle is stale the moment closures change.
         self.style_chunks.clear();
         let entry_docs = self.entry_document_fragments();
-        let retained_boundary_ifs = if prune_entry_ifs {
-            self.boundary_hostless_routed_link_ifs(entry_fragments, &entry_docs, inlined_style_deps)
-        } else {
-            HashSet::new()
-        };
-        let entry_ifs: Vec<String> = if prune_entry_ifs {
+        let all_entry_ifs: Vec<String> = if prune_entry_ifs {
             self.entry_if_fragments_with_docs(entry_fragments, &entry_docs)
-                .into_iter()
-                .filter(|id| !retained_boundary_ifs.contains(id))
-                .collect()
         } else {
             Vec::new()
         };
-        let entry_if_set: HashSet<&str> = entry_ifs.iter().map(String::as_str).collect();
+        let mut eager_css_ifs: HashSet<String> = if prune_entry_ifs {
+            let mut set = self.boundary_hostless_routed_link_ifs(
+                entry_fragments,
+                &entry_docs,
+                inlined_style_deps,
+            );
+            set.extend(self.boundary_cascade_unsafe_ifs(
+                entry_fragments,
+                &entry_docs,
+                inlined_style_deps,
+            ));
+            set.extend(self.hostless_preceded_entry_ifs(
+                entry_fragments,
+                &entry_docs,
+                &all_entry_ifs,
+                inlined_style_deps,
+            ));
+            set
+        } else {
+            HashSet::new()
+        };
+        let detached_entry_ifs: HashSet<&str> = all_entry_ifs
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !eager_css_ifs.contains(*id))
+            .collect();
         let entry_doc_set: HashSet<&str> = entry_fragments
             .iter()
             .copied()
             .filter(|entry| entry_docs.contains(*entry))
             .collect();
 
+        // Always include every prunable entry `<if>` in `style_closures` (with
+        // an empty closure when its CSS stays eager in an enclosing root) so
+        // `is_prunable_entry_if()` continues to prune false-branch templates
+        // and projected hydration state while keeping CSS ownership safe.
         let mut roots: Vec<String> = entry_fragments
             .iter()
             .map(|root| (*root).to_string())
             .collect();
-        roots.extend(entry_ifs.iter().cloned());
+        roots.extend(all_entry_ifs.iter().cloned());
         roots.extend(
             self.components
                 .keys()
@@ -1387,6 +1836,7 @@ impl WebUiProtocol {
                 .any(|component| !component.css.is_empty()),
         };
         if !has_style_resources {
+            eager_css_ifs.clear();
             self.style_closures = roots
                 .into_iter()
                 .map(|root| (root, ComponentStyleClosure::default()))
@@ -1397,14 +1847,17 @@ impl WebUiProtocol {
         self.style_closures = roots
             .into_iter()
             .map(|root| {
+                if eager_css_ifs.contains(root.as_str()) {
+                    return (root, ComponentStyleClosure::default());
+                }
                 let stop_at_entry_if = prune_entry_ifs
                     && (entry_doc_set.contains(root.as_str())
-                        || entry_if_set.contains(root.as_str()));
+                        || detached_entry_ifs.contains(root.as_str()));
                 let closure = self.build_style_closure(
                     &root,
                     inlined_style_deps,
                     stop_at_entry_if,
-                    &entry_if_set,
+                    &detached_entry_ifs,
                 );
                 (root, closure)
             })

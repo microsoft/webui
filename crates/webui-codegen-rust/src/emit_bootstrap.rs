@@ -1379,7 +1379,7 @@ fn emit_dynamic_route_and_reachability_helpers(
         "    let mut __chain: Vec<aot::routes::RouteChainEntry> = Vec::new();"
     );
     let _ = writeln!(out, "    let mut __doc_targets: Vec<bool> = Vec::new();");
-    let _ = writeln!(out, "    let mut __visited: std::collections::HashSet<(&str, String)> = std::collections::HashSet::new();");
+    let _ = writeln!(out, "    let mut __visited: std::collections::HashSet<(&str, String, bool)> = std::collections::HashSet::new();");
     let _ = writeln!(out, "    let __root_info = frag_walk_info(entry_id);");
     let _ = writeln!(
         out,
@@ -1396,7 +1396,7 @@ fn emit_dynamic_route_and_reachability_helpers(
     );
     let _ = writeln!(
         out,
-        "        if __id.is_empty() || !__visited.insert((__id, __base.clone())) {{ continue; }}"
+        "        if __id.is_empty() || !__visited.insert((__id, __base.clone(), __in_entry)) {{ continue; }}"
     );
     let _ = writeln!(
         out,
@@ -1509,7 +1509,7 @@ fn emit_dynamic_route_and_reachability_helpers(
         out,
         "    let __segments = aot::routes::split_path(request_path);"
     );
-    let _ = writeln!(out, "    let mut __visited: std::collections::HashSet<(&str, String)> = std::collections::HashSet::new();");
+    let _ = writeln!(out, "    let mut __visited: std::collections::HashSet<(&str, String, bool)> = std::collections::HashSet::new();");
     let _ = writeln!(
         out,
         "    let mut __seen_comp: Vec<bool> = vec![false; COMPONENTS.len()];"
@@ -1543,7 +1543,7 @@ fn emit_dynamic_route_and_reachability_helpers(
     let _ = writeln!(out, "        }}");
     let _ = writeln!(
         out,
-        "        if !__visited.insert((__id, __base.clone())) {{ continue; }}"
+        "        if !__visited.insert((__id, __base.clone(), __in_entry)) {{ continue; }}"
     );
     let _ = writeln!(out, "        if let Some(__c) = __cf {{");
     let _ = writeln!(
@@ -1771,7 +1771,7 @@ fn emit_dynamic_body_end_fn(
             out,
             "        let mut __cs_sink = aot::StringSink(&mut __comp_styles_buf);"
         );
-        let _ = writeln!(out, "        aot::routes::write_dynamic_component_styles_filtered_merged(&mut __cs_sink, &PROTOCOL_META, &__style_roots, __entry_if_merge, (&ctx.inline_style_bits, &__known_style_inv))?");
+        let _ = writeln!(out, "        aot::routes::write_dynamic_component_styles_filtered_merged(&mut __cs_sink, &PROTOCOL_META, &__style_roots, __entry_if_merge, aot::routes::DynamicStyleFilter {{ inline_source_bits: &ctx.inline_style_bits, known_style_inventory: &__known_style_inv }})?");
         let _ = writeln!(out, "    }};");
     } else {
         let _ = writeln!(out, "    let __styles_out = {{");

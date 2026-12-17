@@ -138,7 +138,9 @@ omitted from initial `#webui-data.templates` altogether — avoiding both wire
 bytes and custom-element upgrades while leaving semantic tags intact for CSS
 `@scope`. Pass `--keep-client-templates` to `webui build` or `webui serve` (or
 `keepClientTemplates: true` in `BuildOptions`) if a host imperatively creates
-SSR-only tags via `document.createElement()`; `webui app build` enables this
+SSR-only or false-branch entry-`<if>` tags via `document.createElement()` — it
+preserves root `TemplateMeta.h` HTML as well as false entry-`<if>` templates,
+stylesheets, and projected hydration state; `webui app build` enables this
 automatically when source scripts reference `createElement`.
 
 ### Automatic inlining of pure Light-DOM scriptless leaves

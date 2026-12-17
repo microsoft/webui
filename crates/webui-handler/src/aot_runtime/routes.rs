@@ -488,6 +488,15 @@ pub fn write_merged_inventory_hex<W: ResponseWriter + ?Sized>(
 
 /// Variant of [`write_dynamic_component_styles`] that omits style resources
 /// already present in `known_style_inventory`.
+/// Request-scoped style-filtering bitsets for AOT dynamic `componentStyles`.
+#[derive(Clone, Copy)]
+pub struct DynamicStyleFilter<'a> {
+    /// Bitset of inline `<style>` resources already emitted in the document.
+    pub inline_source_bits: &'a [u64],
+    /// Client-known style resource inventory bitset.
+    pub known_style_inventory: &'a [u8],
+}
+
 pub fn write_dynamic_component_styles_filtered<W: ResponseWriter + ?Sized>(
     writer: &mut W,
     meta: &StaticProtocolMeta,
@@ -500,7 +509,10 @@ pub fn write_dynamic_component_styles_filtered<W: ResponseWriter + ?Sized>(
         meta,
         style_roots,
         None,
-        (inline_source_bits, known_style_inventory),
+        DynamicStyleFilter {
+            inline_source_bits,
+            known_style_inventory,
+        },
     )
 }
 
@@ -512,9 +524,12 @@ pub fn write_dynamic_component_styles_filtered_merged<W: ResponseWriter + ?Sized
     meta: &StaticProtocolMeta,
     style_roots: &[StaticStyleRoot],
     entry_if_merge: Option<(&str, &[u32])>,
-    filters: (&[u64], &[u8]),
+    filter: DynamicStyleFilter<'_>,
 ) -> Result<DynamicStylesOutput> {
-    let (inline_source_bits, known_style_inventory) = filters;
+    let DynamicStyleFilter {
+        inline_source_bits,
+        known_style_inventory,
+    } = filter;
     let strategy_wire = meta.css_strategy.wire_name();
 
     if !meta.has_style_closures || style_roots.is_empty() {

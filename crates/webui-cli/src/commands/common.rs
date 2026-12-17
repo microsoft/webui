@@ -83,8 +83,9 @@ pub struct AppArgs {
     #[arg(long)]
     pub minify: bool,
 
-    /// Preserve root `TemplateMeta.h` static HTML in initial `#webui-data` and
-    /// streaming checkpoints even for components proven SSR-only.
+    /// Preserve root `TemplateMeta.h` static HTML for SSR-only components and
+    /// disable entry-document `<if>` pruning (keeping false-branch templates,
+    /// CSS, and projected state for imperative client `document.createElement()` mounts).
     #[arg(long)]
     pub keep_client_templates: bool,
 }

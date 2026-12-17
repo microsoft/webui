@@ -211,7 +211,8 @@ impl WebUIHandler {
             requires_full_state,
         };
         let state_ref = plan_range_state_ref(&mut range_state, &range_input, &mut hydration_reads);
-        let chain = if first_checkpoint {
+        let chain_dirty = std::mem::take(&mut streaming_state(context)?.route_chain_dirty);
+        let chain = if first_checkpoint || chain_dirty {
             crate::WebUIHandler::ensure_request_route_chain(context);
             match context.route_chain.as_deref() {
                 Some(chain) => chain
@@ -315,7 +316,10 @@ impl WebUIHandler {
                 style_roots,
                 entry_if_merge,
                 style_inventory,
-                (context.style_resource_index, &context.style_chunk_index),
+                crate::route_handler::StyleDeltaIndexes {
+                    style_resource_index: context.style_resource_index,
+                    chunk_index: &context.style_chunk_index,
+                },
             )?
         };
         {

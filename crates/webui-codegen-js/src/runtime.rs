@@ -1591,7 +1591,7 @@ fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
       seen.add(q.id);
       out.push(q.id);
     }
-    const vk = routeSens ? q.id + "\0" + q.base : q.id;
+    const vk = (routeSens ? q.id + "\0" + q.base : q.id) + (q.inE ? "\x01" : "\x02");
     if (visited.has(vk)) continue;
     visited.add(vk);
     const cf = _CFRAG[q.id];
@@ -1680,7 +1680,7 @@ fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
   while (stack.length > 0) {
     const q = stack.pop();
     if (!q.id) continue;
-    const vk = q.id + "\0" + q.base;
+    const vk = q.id + "\0" + q.base + (q.inE ? "\x01" : "\x02");
     if (visited.has(vk)) continue;
     visited.add(vk);
     const g = _FGRAPH[q.id];
@@ -1723,7 +1723,7 @@ function _collectInvAndChain(entryId, reqPath, activeLazy, activeEntryIfs = null
     const q = stack.pop();
     if (!q.id) continue;
     if ((q.inv || _h(_CFRAG, q.id)) && !seen.has(q.id)) { seen.add(q.id); comps.push(q.id); }
-    const vk = q.id + "\0" + q.base;
+    const vk = q.id + "\0" + q.base + (q.inE ? "\x01" : "\x02");
     if (visited.has(vk)) continue;
     visited.add(vk);
     const cf = _CFRAG[q.id];

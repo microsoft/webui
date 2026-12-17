@@ -574,8 +574,10 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
   } else {
     stateJson = _writeSelectedState(ctx.s, surf.mode, surf.keys, reads, st.keyJson);
   }
+  const chainDirty = st.chainDirty;
+  st.chainDirty = false;
   let chainJson = [];
-  if (firstCheckpoint && _HAS_ROUTES) {
+  if ((firstCheckpoint || chainDirty) && _HAS_ROUTES) {
     const entries = _ensureChain(ctx).entries;
     chainJson = new Array(entries.length);
     for (let i = 0; i < entries.length; i++) chainJson[i] = _chainEntryJson(entries[i]);
@@ -1314,6 +1316,39 @@ fn emit_streaming_component(
     Ok(())
 }
 
+fn emit_streaming_entry_if_entry(
+    out: &mut String,
+    analyzed: &AnalyzedProtocol<'_>,
+    fragment_id: &str,
+    indent: &str,
+) {
+    out.push_str(indent);
+    out.push_str("if (ctx.str.resolvedEntryIfs.indexOf(");
+    push_js_string(out, fragment_id);
+    out.push_str(") === -1) { ctx.str.resolvedEntryIfs.push(");
+    push_js_string(out, fragment_id);
+    out.push_str("); if (ctx.activeEntryIfs !== null) ctx.activeEntryIfs.set.add(");
+    push_js_string(out, fragment_id);
+    out.push_str("); ctx.chainPlan = null; ctx.str.chainDirty = true; }\n");
+    if analyzed
+        .protocol
+        .style_closures
+        .get(fragment_id)
+        .is_some_and(|c| !c.component_tags.is_empty() || !c.style_chunks.is_empty())
+    {
+        out.push_str(indent);
+        out.push_str("_strWrite(ctx, _emitStyleClosure(ctx, ");
+        push_js_string(out, fragment_id);
+        out.push_str(", 0));\n");
+        out.push_str(indent);
+        out.push_str("if (ctx.str.capEntryIfs.indexOf(");
+        push_js_string(out, fragment_id);
+        out.push_str(") === -1) ctx.str.capEntryIfs.push(");
+        push_js_string(out, fragment_id);
+        out.push_str(");\n");
+    }
+}
+
 fn emit_streaming_if<'a>(
     g: &mut StreamGen<'a, '_>,
     frag_id: &'a str,
@@ -1360,28 +1395,7 @@ fn emit_streaming_if<'a>(
         .entry_if_fragments
         .contains(if_cond.fragment_id.as_str())
     {
-        g.out.push_str("    if (ctx.str.resolvedEntryIfs.indexOf(");
-        push_js_string(g.out, &if_cond.fragment_id);
-        g.out.push_str(") === -1) { ctx.str.resolvedEntryIfs.push(");
-        push_js_string(g.out, &if_cond.fragment_id);
-        g.out
-            .push_str("); if (ctx.activeEntryIfs !== null) ctx.activeEntryIfs.set.add(");
-        push_js_string(g.out, &if_cond.fragment_id);
-        g.out.push_str("); ctx.chainPlan = null; }\n");
-        if analyzed
-            .protocol
-            .style_closures
-            .contains_key(&if_cond.fragment_id)
-        {
-            g.out.push_str("    _strWrite(ctx, _emitStyleClosure(ctx, ");
-            push_js_string(g.out, &if_cond.fragment_id);
-            g.out.push_str(", 0));\n");
-            g.out.push_str("    if (ctx.str.capEntryIfs.indexOf(");
-            push_js_string(g.out, &if_cond.fragment_id);
-            g.out.push_str(") === -1) ctx.str.capEntryIfs.push(");
-            push_js_string(g.out, &if_cond.fragment_id);
-            g.out.push_str(");\n");
-        }
+        emit_streaming_entry_if_entry(g.out, analyzed, &if_cond.fragment_id, "    ");
     }
     if target_list.contains_boundary {
         let slot = analyzed
@@ -1618,6 +1632,18 @@ fn emit_inline_streaming_non_boundary<'a>(
                                 buf.push_str("      _strWrite(ctx, \"<!--wc-->\");\n");
                             }
                             let _ = writeln!(buf, "      if ({ce}) {{");
+                            if !ic.lazy
+                                && analyzed
+                                    .entry_if_fragments
+                                    .contains(ic.fragment_id.as_str())
+                            {
+                                emit_streaming_entry_if_entry(
+                                    &mut buf,
+                                    analyzed,
+                                    &ic.fragment_id,
+                                    "        ",
+                                );
+                            }
                             let inline_body = if depth < MAX_INLINE_DEPTH
                                 && analyzed.inline_fragments.contains(ic.fragment_id.as_str())
                             {
@@ -2251,6 +2277,7 @@ export function streamResponse(options) {{
     shellEntryIfs: [],
     capEntryIfs: [],
     resolvedEntryIfs: [],
+    chainDirty: false,
     keyed: Object.create(null),
     keyedCount: 0,
     committedModes: [],

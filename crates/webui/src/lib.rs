@@ -398,9 +398,11 @@ pub struct BuildOptions {
     /// opens a manifest file; the compiled protocol is fully self-contained.
     pub projection_manifests: Vec<ProjectionManifestSource>,
     /// Keep root `TemplateMeta.h` static HTML in initial `#webui-data` and
-    /// streaming checkpoints even for components proven SSR-only.
+    /// streaming checkpoints even for components proven SSR-only, and disable
+    /// automatic entry-document `<if>` pruning so false-branch component
+    /// templates, stylesheets, and projected hydration state stay available.
     ///
-    /// Opt-out for hosts that imperatively instantiate SSR-only components via
+    /// Opt-out for hosts that imperatively instantiate components via
     /// `document.createElement()` on the client.
     pub keep_client_templates: bool,
 }

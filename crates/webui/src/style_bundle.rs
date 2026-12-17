@@ -179,7 +179,10 @@ fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePla
         assign_chunks(
             &members,
             &splits,
-            (&isolated, &consumers),
+            ChunkAssignRules {
+                isolated: &isolated,
+                consumers: &consumers,
+            },
             &mut owner,
             &mut chunks,
         );
@@ -212,6 +215,12 @@ fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePla
     }))
 }
 
+/// Constraints governing how contiguous unowned components may be grouped.
+struct ChunkAssignRules<'a> {
+    isolated: &'a [bool],
+    consumers: &'a ConsumerMatrix,
+}
+
 /// Assign every still-unowned component of one closure to a chunk.
 ///
 /// Already-owned components, `isolated` components, and `splits` (entry-`<if>`
@@ -223,11 +232,14 @@ fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePla
 fn assign_chunks(
     members: &[usize],
     splits: &[usize],
-    rules: (&[bool], &ConsumerMatrix),
+    rules: ChunkAssignRules<'_>,
     owner: &mut [usize],
     chunks: &mut Vec<Vec<usize>>,
 ) {
-    let (isolated, consumers) = rules;
+    let ChunkAssignRules {
+        isolated,
+        consumers,
+    } = rules;
     let mut start = 0;
     let mut split_idx = 0;
     while start < members.len() {
