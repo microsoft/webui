@@ -253,7 +253,8 @@ detached entry-document `<if>` bodies are emitted into the Document tree in
 source order and merged into the entry closure; inactive entry-document `<if>`
 branches contribute no templates or projected state (and no detached CSS)
 because entry documents are SSR-only and never re-evaluate conditions in the
-browser (unless `--keep-client-templates` opts out for imperative client mounts). Active lazy bodies emit their styles before their
+browser (FAST-plugin builds retain these branches automatically, and
+`--keep-client-templates` opts out for imperative client mounts). Active lazy bodies emit their styles before their
 content, and browser activation installs their ordered closure in the
 containing CSS tree before mounting.
 Styles shared with eager consumers remain eager and are reused. The handler

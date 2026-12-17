@@ -317,14 +317,15 @@ Each side of a comparison is either a literal (number, quoted string, `true`,
 server send a precomputed `lastIndex` (or `isLast`) instead. Bare `.length` on an
 array or string does work: `<if condition="items.length > 3">`.
 
-An `<if>` placed directly in an SSR-only entry document (such as `index.html`,
-outside any component template) automatically omits its exclusive component
-templates and projected hydration state when false on the server, and omits its
-exclusive stylesheets whenever safe for Light-DOM cascade order and routed
-document-lifetime ownership - no `lazy` attribute or pack loader is needed for
-server-decided cohort gates (disabled when `--keep-client-templates` is enabled).
-Inside a component template, `<if>` stays reactive on the client unless marked
-`lazy`.
+In WebUI-plugin and plain SSR builds, an `<if>` placed directly in an SSR-only
+entry document (such as `index.html`, outside any component template)
+automatically omits its exclusive component templates and projected hydration
+state when false on the server, and omits its exclusive stylesheets whenever
+safe for Light-DOM cascade order and routed document-lifetime ownership - no
+`lazy` attribute or pack loader is needed for server-decided cohort gates
+(FAST builds retain these branches automatically, and `--keep-client-templates`
+opts out for imperative client mounts). Inside a component template, `<if>`
+stays reactive on the client unless marked `lazy`.
 
 ### Lazy conditional bodies
 
