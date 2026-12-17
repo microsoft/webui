@@ -544,9 +544,17 @@ test('lightLinkStyles rejects dynamically registered Shadow template containing 
     const mod = await loadIsolated(`
       export { startRuntime } from './runtime.js';
       export { lightLinkStyles } from './styles/light-link.js';
-      export { requireComponentStyleRuntime } from './element/style-runtime.js';
+      export { componentStyleRuntime, requireComponentStyleRuntime } from './element/style-runtime.js';
     `);
-    (mod.startRuntime as (c: unknown) => void)({ capabilities: [mod.lightLinkStyles] });
+    (mod.startRuntime as (c: unknown) => void)({ styles: [mod.lightLinkStyles] });
+    assert.ok(mod.componentStyleRuntime, 'lightLinkStyles must be installed');
+    assert.ok(
+      (mod.requireComponentStyleRuntime as (r: string, m: unknown) => unknown)(
+        'plain-shadow',
+        { v: 8, h: '<p></p>', sd: 1 },
+      ),
+      'plain Shadow template without links stays allowed',
+    );
     assert.throws(
       () => (mod.requireComponentStyleRuntime as (r: string, m: unknown) => void)(
         'shadow-card',
@@ -556,6 +564,34 @@ test('lightLinkStyles rejects dynamically registered Shadow template containing 
     );
   } finally {
     shadowLinkEnv.restore();
+  }
+});
+
+test('inlineStyles and moduleStyles allow Shadow templates containing authored <link rel="stylesheet">', async () => {
+  for (const [fn, sub] of [['inlineStyles', 'style'], ['moduleStyles', 'module']] as const) {
+    const env = installBrowserMocks({
+      state: {},
+      templates: {},
+    });
+    try {
+      const mod = await loadIsolated(`
+        export { startRuntime } from './runtime.js';
+        export { ${fn} as installer } from './styles/${sub}.js';
+        export { componentStyleRuntime, requireComponentStyleRuntime } from './element/style-runtime.js';
+      `);
+      (mod.startRuntime as (c: unknown) => void)({ styles: [mod.installer] });
+      assert.ok(mod.componentStyleRuntime, `${fn} must be installed`);
+      assert.equal(
+        (mod.requireComponentStyleRuntime as (r: string, m: unknown) => unknown)(
+          'shadow-card',
+          { v: 8, h: '<link rel="stylesheet" href="/shadow.css"><p></p>', sd: 1 },
+        ),
+        mod.componentStyleRuntime,
+        `${fn} must preserve native authored Shadow <link> stylesheets`,
+      );
+    } finally {
+      env.restore();
+    }
   }
 });
 

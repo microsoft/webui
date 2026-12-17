@@ -2806,4 +2806,66 @@ describe('inline style CSSStyleSheet promotion', () => {
       });
     });
   });
+
+  test('demoteAdoptedSheets retains the working adopted sheet if the replacement link fails', async () => {
+    let pending: Promise<void> | undefined;
+    let sharedSheet: CSSStyleSheet | undefined;
+    let r2: ShadowRoot | undefined;
+    withInlineConstructableSheets(() => {
+      const doc = fakeDocument();
+      withAuthorizedLinkTiming(doc, () => {
+        const host = fakeHost(doc);
+        registerComponentStyles({
+          version: 1,
+          strategy: 'link',
+          resources: {
+            'shared-link': { kind: 'link', href: '/shared-fail.css' },
+            'later-style': { kind: 'style', css: '@import url("/later-fail.css"); .l{color:blue}' },
+          },
+          closures: {
+            'comp-shared': ['shared-link'],
+            'comp-later': ['later-style'],
+          },
+        }, doc);
+
+        // Prime shared-link promotion via first root.
+        const r1 = fakeShadow(doc);
+        Object.defineProperty(r1, 'firstChild', { get: () => null });
+        installMountedComponentStyles('comp-shared', r1, host, COMPONENT_ROOT_FRESH | COMPONENT_LINKS_EAGER);
+        const l1 = (r1 as unknown as FakeParent).children.find((c) => c.localName === 'link')!;
+        l1.sheet = {
+          cssRules: [{ cssText: '.shared{color:teal}' }],
+          href: l1.href,
+        } as unknown as CSSStyleSheet;
+        l1.dispatchEvent(new Event('load'));
+        sharedSheet = r1.adoptedStyleSheets[0];
+        assert.ok(sharedSheet, 'first root promotes shared-link');
+
+        // Second fresh root adopts shared-link.
+        r2 = fakeShadow(doc);
+        Object.defineProperty(r2, 'firstChild', { get: () => null });
+        installMountedComponentStyles('comp-shared', r2, host, COMPONENT_ROOT_FRESH);
+        assert.deepEqual(r2.adoptedStyleSheets, [sharedSheet]);
+
+        // Lazy install demotes shared-link to a replacement <link>; simulate load failure.
+        pending = installLazyComponentStyles('comp-later', r2, host);
+        assert.ok(pending);
+        const demotedLink = (r2 as unknown as FakeParent).children.find((c) => c.localName === 'link')!;
+        assert.ok(demotedLink);
+        demotedLink.dispatchEvent(new Event('error'));
+        assert.deepEqual(
+          r2.adoptedStyleSheets,
+          [sharedSheet],
+          'working adopted sheet must remain active when replacement link fails',
+        );
+        assert.equal(
+          (r2 as unknown as FakeParent).children.find((c) => c.localName === 'link'),
+          undefined,
+          'failed replacement link is removed by lazy error handling',
+        );
+      });
+    });
+    await assert.rejects(pending!, /Stylesheet failed to load/);
+    assert.deepEqual(r2!.adoptedStyleSheets, [sharedSheet]);
+  });
 });

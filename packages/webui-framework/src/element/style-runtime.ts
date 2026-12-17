@@ -6,6 +6,7 @@ import type { TemplateMeta } from '../template-types.js';
 import { fail } from '../fail.js';
 import type { ComponentStyles } from './style-catalog.js';
 import {
+  installedStyleCaps,
   styleBagsFor,
   styleCatalogBridge,
 } from './style-catalog-contract.js';
@@ -88,7 +89,7 @@ export function requireComponentStyleRuntime(
   ownerDocument: Document = globalThis.document,
   ssrLight?: boolean,
 ): ComponentStyleRuntime | undefined {
-  const links = !componentStyleRuntime || (meta.sd && !componentStyleRuntime.il)
+  const links = !componentStyleRuntime || (meta.sd && (installedStyleCaps & 3) === 1)
     ? containsTemplateLinks(meta)
     : false;
   if (componentStyleRuntime && !links) {

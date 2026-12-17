@@ -514,10 +514,12 @@ export function demoteAdoptedSheets(
         linkElements?.push(link);
         if (pos >= 0) {
           pos = -1;
-          const onSettle: EventListener = () => {
+          const onSettle: EventListener = e => {
             listenLink(link, onSettle, true);
-            const sheets = root.adoptedStyleSheets;
-            if (sheets?.includes(s!)) root.adoptedStyleSheets = sheets.filter(x => x !== s);
+            if (e.type === 'load') {
+              const sheets = root.adoptedStyleSheets;
+              if (sheets?.includes(s!)) root.adoptedStyleSheets = sheets.filter(x => x !== s);
+            }
           };
           listenLink(link, onSettle);
         }
