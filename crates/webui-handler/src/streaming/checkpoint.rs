@@ -213,7 +213,13 @@ impl WebUIHandler {
         let state_ref = plan_range_state_ref(&mut range_state, &range_input, &mut hydration_reads);
         let chain_dirty = std::mem::take(&mut streaming_state(context)?.route_chain_dirty);
         let chain = if first_checkpoint || chain_dirty {
-            if context.lazy_index.is_some() {
+            let has_entry_ifs = context.lazy_index.is_some_and(|index| {
+                context
+                    .render_fragments
+                    .index(context.entry_id)
+                    .is_some_and(|slot| index.entry_has_entry_ifs(slot))
+            });
+            if has_entry_ifs {
                 // Recompute checkpoint route chain strictly from actually
                 // executed entry `<if>` gates, never from head-time prediction.
                 context.active_ifs = None;

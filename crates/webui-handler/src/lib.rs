@@ -3917,9 +3917,7 @@ impl WebUIHandler {
             context
                 .render_fragments
                 .index(entry_id)
-                .is_some_and(|slot| {
-                    index.is_entry_doc(slot) && index.relevant_in_scope(slot, false, true)
-                })
+                .is_some_and(|slot| index.entry_has_entry_ifs(slot))
         });
         if entry_has_entry_if {
             Self::ensure_active_ifs(context)?;
@@ -3991,9 +3989,7 @@ impl WebUIHandler {
                     context
                         .render_fragments
                         .index(context.entry_id)
-                        .is_some_and(|slot| {
-                            index.is_entry_doc(slot) && index.relevant_in_scope(slot, false, true)
-                        })
+                        .is_some_and(|slot| index.entry_has_entry_ifs(slot))
                 });
                 if !has_entry_ifs {
                     return None;

@@ -287,6 +287,15 @@ impl LazyIndex {
     }
 
     #[inline]
+    pub(crate) fn entry_has_entry_ifs(&self, slot: usize) -> bool {
+        self.is_entry_doc(slot)
+            && self
+                .records
+                .get(slot)
+                .is_some_and(|record| record.flags & HAS_ENTRY_IF != 0)
+    }
+
+    #[inline]
     pub(crate) fn is_entry_if(&self, slot: usize) -> bool {
         self.entry_if_targets.get(slot).copied().unwrap_or(false)
     }
