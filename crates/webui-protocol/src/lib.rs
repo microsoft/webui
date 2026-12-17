@@ -1337,16 +1337,7 @@ impl WebUiProtocol {
                         }
                     }
                     Some(web_ui_fragment::Fragment::Route(r)) => {
-                        if self
-                            .fragments
-                            .get(&r.fragment_id)
-                            .is_some_and(|l| l.contains_boundary)
-                            || (!r.content_fragment_id.is_empty()
-                                && self
-                                    .fragments
-                                    .get(&r.content_fragment_id)
-                                    .is_some_and(|l| l.contains_boundary))
-                        {
+                        if self.route_subtree_contains_boundary(r) {
                             suspended = true;
                         }
                     }
@@ -1392,6 +1383,30 @@ impl WebUiProtocol {
             }
         }
         retained
+    }
+
+    /// Return whether `route` or any nested child route references a fragment
+    /// containing a streaming `<boundary>` (component or inline route content).
+    #[must_use]
+    pub fn route_subtree_contains_boundary(&self, route: &WebUiFragmentRoute) -> bool {
+        let mut stack = vec![route];
+        while let Some(cur) = stack.pop() {
+            if (!cur.fragment_id.is_empty()
+                && self
+                    .fragments
+                    .get(&cur.fragment_id)
+                    .is_some_and(|l| l.contains_boundary))
+                || (!cur.content_fragment_id.is_empty()
+                    && self
+                        .fragments
+                        .get(&cur.content_fragment_id)
+                        .is_some_and(|l| l.contains_boundary))
+            {
+                return true;
+            }
+            stack.extend(&cur.children);
+        }
+        false
     }
 
     fn fragment_has_light_style(
@@ -1533,16 +1548,7 @@ impl WebUiProtocol {
                         }
                     }
                     Some(web_ui_fragment::Fragment::Route(r)) => {
-                        if self
-                            .fragments
-                            .get(&r.fragment_id)
-                            .is_some_and(|l| l.contains_boundary)
-                            || (!r.content_fragment_id.is_empty()
-                                && self
-                                    .fragments
-                                    .get(&r.content_fragment_id)
-                                    .is_some_and(|l| l.contains_boundary))
-                        {
+                        if self.route_subtree_contains_boundary(r) {
                             seen_boundary = true;
                         }
                     }

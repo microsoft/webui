@@ -433,6 +433,15 @@ fn step_entry_record<'protocol, 'state>(
                 });
                 return Ok(());
             }
+            Step::Route(position) if input.skip_boundaries => {
+                if let Some(Fragment::Route(route)) = record.fragments[*position].fragment.as_ref()
+                {
+                    if input.protocol.route_subtree_contains_boundary(route) {
+                        state.frames.clear();
+                        return Ok(());
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -705,10 +714,26 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                 else {
                     return Err(invalid_plan());
                 };
-                if !self.relevant(self.target(&repeat.fragment_id)?, in_entry_scope) {
+                let target = self.target(&repeat.fragment_id)?;
+                let relevant = self.relevant(target, in_entry_scope);
+                let target_has_boundary = in_entry_scope
+                    && self.input.skip_boundaries
+                    && self
+                        .input
+                        .protocol
+                        .fragments
+                        .get(&repeat.fragment_id)
+                        .is_some_and(|l| l.contains_boundary);
+                if !relevant && !target_has_boundary {
                     return Ok(());
                 }
                 let items = self.values().collection(&repeat.collection)?;
+                if !relevant {
+                    if !items.is_empty() {
+                        self.frames.clear();
+                    }
+                    return Ok(());
+                }
                 let last = self.scopes.len() - 1;
                 let owned = self.scopes[last].owned.remove(repeat.item.as_str());
                 let borrowed = self.scopes[last].borrowed.remove(&repeat.item);
@@ -731,6 +756,13 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                     return Err(invalid_plan());
                 };
                 if let Some(consumed) = consumed {
+                    if in_entry_scope
+                        && self.input.skip_boundaries
+                        && self.input.protocol.route_subtree_contains_boundary(route)
+                    {
+                        self.frames.clear();
+                        return Ok(());
+                    }
                     self.route(route, consumed)?;
                 }
                 Ok(())

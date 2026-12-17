@@ -1914,6 +1914,11 @@ fn emit_entry_if_selector(
                 {
                     out.push_str("  if (skipB) { lim.stop = true; lim.d--; return; }\n");
                 }
+                Some(Fragment::Route(route))
+                    if bdepth == 0 && analyzed.protocol.route_subtree_contains_boundary(route) =>
+                {
+                    out.push_str("  if (skipB) { lim.stop = true; lim.d--; return; }\n");
+                }
                 Some(Fragment::IfCond(if_cond)) => {
                     let cond_expr = emit_if_condition(analyzed.protocol, frag_id, if_cond, &scope)?;
                     let indent = if bdepth > 0 { "    " } else { "  " };

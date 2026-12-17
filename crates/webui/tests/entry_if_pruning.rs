@@ -2348,4 +2348,68 @@ console.log(JSON.stringify({{ done: r2.done }}));"#,
         vec!["a-card", "b-card"],
         "entry <if> after boundary-bearing component before <b-card> must keep head cascade order"
     );
+
+    // 13. Boundary-bearing <route> before a post-route <for> with `items: null` at start()
+    //     must stop head-time speculation (both Rust handler and AOT JS).
+    let route_b_files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Route Boundary Before For</title></head>
+<body>
+  <route path="/" component="r-page" exact></route>
+  <for each="row in items">
+    <if condition="row.show"><a-card></a-card></if>
+  </for>
+</body>
+</html>"#,
+        ),
+        (
+            "r-page/r-page.html",
+            "<main><boundary name=\"rb\"><span>RB</span></boundary></main>",
+        ),
+        ("a-card/a-card.html", "<div class=\"ac\">A</div>"),
+        ("a-card/a-card.css", ".ac { color: #111; }\n"),
+    ];
+    let (_d14, _r14, proto14, js14) =
+        build_fixture(&route_b_files, CssStrategy::Link, DomStrategy::Light, false);
+    let proto14 = Arc::new(proto14);
+    let mut sess14 = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&proto14),
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("session14");
+    let st14_0 = sess14
+        .start(&json!({ "items": null }))
+        .expect("start14 with route boundary and null items");
+    let b14 = st14_0.boundary.expect("rb").instance_id;
+    let _ = sess14
+        .resume(b14, &json!({ "items": [] }), BoundaryMode::Final)
+        .expect("resume14");
+    assert!(sess14.advance().expect("finish14").done);
+
+    let js14_runner = format!(
+        r#"import * as m from {};
+const s = m.streamResponse({{ entry: 'index.html', requestPath: '/' }});
+const r0 = s.start({{ items: null }});
+s.resume(r0.boundary.instanceId, {{ items: [] }}, 'final');
+const r2 = s.advance();
+console.log(JSON.stringify({{ done: r2.done }}));"#,
+        serde_json::to_string(&format!(
+            "file:///{}",
+            js14.to_string_lossy().replace('\\', "/")
+        ))
+        .unwrap()
+    );
+    let js14_out = Command::new("node")
+        .args(["--input-type=module", "-e", &js14_runner])
+        .output()
+        .expect("node route boundary");
+    assert!(
+        js14_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&js14_out.stderr)
+    );
 }
