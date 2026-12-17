@@ -1429,7 +1429,7 @@ impl WebUiProtocol {
                 Some(web_ui_fragment::Fragment::ForLoop(fl)) => {
                     frags.push(fl.fragment_id.as_str());
                 }
-                Some(web_ui_fragment::Fragment::IfCond(ic)) if !ic.lazy => {
+                Some(web_ui_fragment::Fragment::IfCond(ic)) => {
                     frags.push(ic.fragment_id.as_str());
                 }
                 Some(web_ui_fragment::Fragment::Attribute(a)) if !a.template.is_empty() => {
@@ -1475,25 +1475,6 @@ impl WebUiProtocol {
                 return false;
             }
         }
-    }
-
-    fn component_entry_cascade_style(
-        &self,
-        fid: &str,
-        in_boundary: bool,
-        inlined_style_deps: &HashMap<String, Vec<(usize, String)>>,
-    ) -> Option<EntryCascadeEvent<'static>> {
-        if self.component_uses_shadow_dom(fid) {
-            return None;
-        }
-        let has_light = self.fragment_has_light_style(fid, inlined_style_deps);
-        if has_light && !in_boundary {
-            return Some(EntryCascadeEvent::LightStyle { in_boundary: false });
-        }
-        if self.has_document_light_route_style(Vec::new(), vec![fid], inlined_style_deps) {
-            return Some(EntryCascadeEvent::LightStyle { in_boundary: false });
-        }
-        has_light.then_some(EntryCascadeEvent::LightStyle { in_boundary })
     }
 
     fn fragment_has_light_style(
@@ -1626,24 +1607,17 @@ impl WebUiProtocol {
                         {
                             seen_boundary = true;
                         }
-                        if let Some(ev) = self.component_entry_cascade_style(
-                            &comp.fragment_id,
-                            b_depth > 0,
-                            inlined_style_deps,
-                        ) {
-                            events.push(ev);
+                        if !self.component_uses_shadow_dom(&comp.fragment_id)
+                            && self.fragment_has_light_style(&comp.fragment_id, inlined_style_deps)
+                        {
+                            events.push(EntryCascadeEvent::LightStyle {
+                                in_boundary: b_depth > 0,
+                            });
                         }
                     }
                     Some(web_ui_fragment::Fragment::Route(r)) => {
                         if self.route_subtree_contains_boundary(r) {
                             seen_boundary = true;
-                        }
-                        if self.has_document_light_route_style(
-                            vec![r],
-                            Vec::new(),
-                            inlined_style_deps,
-                        ) {
-                            events.push(EntryCascadeEvent::LightStyle { in_boundary: false });
                         }
                     }
                     Some(web_ui_fragment::Fragment::ForLoop(fl)) => {
@@ -1692,20 +1666,8 @@ impl WebUiProtocol {
                                     .fragment_has_light_style(target, inlined_style_deps),
                                 loop_id: outer_loop_id,
                             });
-                            if self.has_document_light_route_style(
-                                Vec::new(),
-                                vec![target],
-                                inlined_style_deps,
-                            ) {
-                                events.push(EntryCascadeEvent::LightStyle { in_boundary: false });
-                            }
                         } else if !descends_for_boundary
-                            && (self.fragment_has_light_style(target, inlined_style_deps)
-                                || self.has_document_light_route_style(
-                                    Vec::new(),
-                                    vec![target],
-                                    inlined_style_deps,
-                                ))
+                            && self.fragment_has_light_style(target, inlined_style_deps)
                         {
                             events.push(EntryCascadeEvent::LightStyle { in_boundary: false });
                         }
@@ -1754,11 +1716,18 @@ impl WebUiProtocol {
             if !entry_docs.contains(entry) {
                 continue;
             }
-            let Some(events) =
+            let Some(mut events) =
                 self.collect_entry_cascade_events(entry, inlined_style_deps, (0, 0), &mut budget)
             else {
                 return all_entry_ifs.iter().cloned().collect();
             };
+            // `emit_active_route_styles` runs after the entire entry style plan
+            // in `<head>`, so any entry-reachable document-target Light-DOM
+            // route CSS acts as a trailing document style for every post-stop
+            // `BoundaryIf` in this entry document.
+            if self.has_document_light_route_style(Vec::new(), vec![entry], inlined_style_deps) {
+                events.push(EntryCascadeEvent::LightStyle { in_boundary: false });
+            }
             let mut loop_styled_counts: HashMap<u32, usize> = HashMap::new();
             for event in &events {
                 if let EntryCascadeEvent::BoundaryIf {

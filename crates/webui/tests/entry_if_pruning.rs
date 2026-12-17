@@ -2533,4 +2533,337 @@ console.log(JSON.stringify({{ html, done: r.done }}));"#,
         js_if_pos < js_route_pos,
         "AOT JS Style stream must emit post-boundary <if> CSS before later matched <route> CSS: {js15_html}"
     );
+
+    // 15. Trigger A: `<route path="/" component="r-page" exact>` where `r-page` has Light CSS
+    //     and owns `<boundary name="rb">`, followed by `<if condition="show"><footer-card/></if>`.
+    //     `emit_active_route_styles` runs after the entry style plan in `<head>`, so `footer-card`
+    //     must stay eager in `index.html` and precede `r-page` CSS in both Rust and AOT JS.
+    let trig_a_files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Route Before If Style</title></head>
+<body>
+  <route path="/" component="r-page" exact></route>
+  <if condition="show"><boundary name="b2"><footer-card></footer-card></boundary></if>
+</body>
+</html>"#,
+        ),
+        (
+            "r-page/r-page.html",
+            "<main class=\"shared\"><boundary name=\"rb\"><span>Page</span></boundary></main>",
+        ),
+        ("r-page/r-page.css", ".shared { color: rgb(71, 72, 73); }\n"),
+        (
+            "footer-card/footer-card.html",
+            "<footer class=\"shared\">Footer</footer>",
+        ),
+        (
+            "footer-card/footer-card.css",
+            ".shared { color: rgb(81, 82, 83); }\n",
+        ),
+    ];
+    let (_d16, res16, proto16, js16) =
+        build_fixture(&trig_a_files, CssStrategy::Style, DomStrategy::Light, false);
+    assert_eq!(
+        res16.protocol.style_closures["index.html"].component_tags,
+        vec!["footer-card"],
+        "Trigger A: post-route entry <if> must stay eager in index.html ahead of trailing route CSS"
+    );
+    let proto16 = Arc::new(proto16);
+    let mut sess16 = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&proto16),
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("session16");
+    let st16_0 = sess16.start(&json!({ "show": true })).expect("start16");
+    let mut bytes16 = st16_0.bytes;
+    let mut pending16 = st16_0.boundary;
+    while let Some(b) = pending16 {
+        let step = sess16
+            .resume(b.instance_id, &json!({ "show": true }), BoundaryMode::Final)
+            .expect("resume16");
+        bytes16.extend_from_slice(&step.bytes);
+        if step.done {
+            pending16 = None;
+        } else if step.boundary.is_some() {
+            pending16 = step.boundary;
+        } else {
+            let adv = sess16.advance().expect("advance16");
+            bytes16.extend_from_slice(&adv.bytes);
+            pending16 = adv.boundary;
+        }
+    }
+    let html16 = String::from_utf8(bytes16).expect("utf8 html16");
+    let a_footer_pos = html16
+        .find("rgb(81, 82, 83)")
+        .expect("footer-card CSS in Rust stream");
+    let a_route_pos = html16
+        .find("rgb(71, 72, 73)")
+        .expect("r-page CSS in Rust stream");
+    assert!(
+        a_footer_pos < a_route_pos,
+        "Trigger A Rust: footer-card CSS must precede r-page CSS: {html16}"
+    );
+    let js16_runner = format!(
+        r#"import * as m from {};
+const dec = (b) => new TextDecoder().decode(b);
+const s = m.streamResponse({{ entry: 'index.html', requestPath: '/' }});
+let r = s.start({{ show: true }});
+let html = dec(r.bytes);
+while (!r.done) {{
+  r = r.boundary ? s.resume(r.boundary.instanceId, {{ show: true }}, 'final') : s.advance();
+  html += dec(r.bytes);
+}}
+console.log(JSON.stringify({{ html, done: r.done }}));"#,
+        serde_json::to_string(&format!(
+            "file:///{}",
+            js16.to_string_lossy().replace('\\', "/")
+        ))
+        .unwrap()
+    );
+    let js16_out = Command::new("node")
+        .args(["--input-type=module", "-e", &js16_runner])
+        .output()
+        .expect("node trig A");
+    assert!(
+        js16_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&js16_out.stderr)
+    );
+    let js16_val: Value = serde_json::from_slice(&js16_out.stdout).expect("json16");
+    let js16_html = js16_val["html"].as_str().expect("html16");
+    assert!(
+        js16_html.find("rgb(81, 82, 83)").unwrap() < js16_html.find("rgb(71, 72, 73)").unwrap(),
+        "Trigger A AOT JS: footer-card CSS must precede r-page CSS: {js16_html}"
+    );
+
+    // 16. Trigger B (mixed-native vs entry-only native & AOT JS) + `<if lazy>`-wrapped route:
+    //     Unmatched boundary-bearing sibling `<route path="/other">` followed by matched styled
+    //     `<route path="/">` and `<if condition="show"><footer-card/></if>`. Both AOT JS and
+    //     mixed-native (with `<if lazy>`) must emit `footer-card` CSS in `<head>` before route CSS.
+    let trig_b_js_files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Unmatched Route Sibling</title></head>
+<body>
+  <route path="/other" component="other-page" exact></route>
+  <route path="/" component="home-page" exact></route>
+  <if condition="show"><boundary name="b2"><footer-card></footer-card></boundary></if>
+</body>
+</html>"#,
+        ),
+        (
+            "other-page/other-page.html",
+            "<section><boundary name=\"ob\"><span>Other</span></boundary></section>",
+        ),
+        (
+            "home-page/home-page.html",
+            "<main class=\"shared\"><boundary name=\"hb\"><span>Home</span></boundary></main>",
+        ),
+        (
+            "home-page/home-page.css",
+            ".shared { color: rgb(91, 92, 93); }\n",
+        ),
+        (
+            "footer-card/footer-card.html",
+            "<footer class=\"shared\">Footer</footer>",
+        ),
+        (
+            "footer-card/footer-card.css",
+            ".shared { color: rgb(101, 102, 103); }\n",
+        ),
+    ];
+    let (_d17, res17, _proto17, js17) = build_fixture(
+        &trig_b_js_files,
+        CssStrategy::Style,
+        DomStrategy::Light,
+        false,
+    );
+    assert_eq!(
+        res17.protocol.style_closures["index.html"].component_tags,
+        vec!["footer-card"],
+        "Trigger B: entry <if> after unmatched boundary-bearing route must stay eager in index.html"
+    );
+    let js17_runner = format!(
+        r#"import * as m from {};
+const dec = (b) => new TextDecoder().decode(b);
+const s = m.streamResponse({{ entry: 'index.html', requestPath: '/' }});
+let r = s.start({{ show: true }});
+let html = dec(r.bytes);
+while (!r.done) {{
+  r = r.boundary ? s.resume(r.boundary.instanceId, {{ show: true }}, 'final') : s.advance();
+  html += dec(r.bytes);
+}}
+console.log(JSON.stringify({{ html, done: r.done }}));"#,
+        serde_json::to_string(&format!(
+            "file:///{}",
+            js17.to_string_lossy().replace('\\', "/")
+        ))
+        .unwrap()
+    );
+    let js17_out = Command::new("node")
+        .args(["--input-type=module", "-e", &js17_runner])
+        .output()
+        .expect("node trig B");
+    assert!(
+        js17_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&js17_out.stderr)
+    );
+    let js17_val: Value = serde_json::from_slice(&js17_out.stdout).expect("json17");
+    let js17_html = js17_val["html"].as_str().expect("html17");
+    let js_b_head_end = js17_html.find("</head>").expect("head end in JS B");
+    let js_b_footer = js17_html.find("rgb(101, 102, 103)").expect("JS B footer");
+    let js_b_home = js17_html.find("rgb(91, 92, 93)").expect("JS B home");
+    assert!(
+        js_b_footer < js_b_home && js_b_home < js_b_head_end,
+        "Trigger B AOT JS: footer-card CSS must precede home-page CSS in <head>: {js17_html}"
+    );
+
+    // Mixed-native variant (adds an `<if lazy>` wrapping the styled route, exercising both
+    // `Selection::step` on the unmatched boundary-bearing route AND lazy-wrapped route discovery).
+    let mixed_dir = TempDir::new().expect("mixed tempdir");
+    let mixed_app = mixed_dir.path().join("app");
+    for (name, content) in [
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Mixed Native Route Cascade</title></head>
+<body>
+  <route path="/other" component="other-page" exact></route>
+  <if condition="show"><boundary name="b2"><footer-card></footer-card></boundary></if>
+  <if condition="showRoute" lazy><route path="/" component="home-page" exact></route></if>
+</body>
+</html>"#,
+        ),
+        (
+            "other-page/other-page.html",
+            "<section><boundary name=\"ob\"><span>Other</span></boundary></section>",
+        ),
+        (
+            "home-page/home-page.html",
+            "<main class=\"shared\"><boundary name=\"hb\"><span>Home</span></boundary></main>",
+        ),
+        (
+            "home-page/home-page.css",
+            ".shared { color: rgb(91, 92, 93); }\n",
+        ),
+        (
+            "footer-card/footer-card.html",
+            "<footer class=\"shared\">Footer</footer>",
+        ),
+        (
+            "footer-card/footer-card.css",
+            ".shared { color: rgb(101, 102, 103); }\n",
+        ),
+    ] {
+        let p = mixed_app.join(name);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, content).unwrap();
+    }
+    let mixed_res = build(BuildOptions {
+        app_dir: mixed_app,
+        entry: "index.html".to_owned(),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("mixed build");
+    assert_eq!(
+        mixed_res.protocol.style_closures["index.html"].component_tags,
+        vec!["footer-card"],
+        "mixed-native + lazy-wrapped route: footer-card must stay eager in index.html closure"
+    );
+    let mixed_proto =
+        Arc::new(Protocol::from_protobuf(&mixed_res.protocol_bytes).expect("mixed protocol"));
+    let mut sess18 = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&mixed_proto),
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("session18");
+    let mixed_state = json!({ "show": true, "showRoute": true });
+    let st18_0 = sess18.start(&mixed_state).expect("start18");
+    let mut bytes18 = st18_0.bytes;
+    let mut pending18 = st18_0.boundary;
+    while let Some(b) = pending18 {
+        let step = sess18
+            .resume(b.instance_id, &mixed_state, BoundaryMode::Final)
+            .expect("resume18");
+        bytes18.extend_from_slice(&step.bytes);
+        if step.done {
+            pending18 = None;
+        } else if step.boundary.is_some() {
+            pending18 = step.boundary;
+        } else {
+            let adv = sess18.advance().expect("advance18");
+            bytes18.extend_from_slice(&adv.bytes);
+            pending18 = adv.boundary;
+        }
+    }
+    let html18 = String::from_utf8(bytes18).expect("utf8 html18");
+    let mix_head_end = html18.find("</head>").expect("head end in mixed native");
+    let mix_footer = html18
+        .find("rgb(101, 102, 103)")
+        .expect("mixed native footer CSS");
+    let mix_home = html18
+        .find("rgb(91, 92, 93)")
+        .expect("mixed native home CSS");
+    assert!(
+        mix_footer < mix_home && mix_home < mix_head_end,
+        "Trigger B mixed-native: footer-card CSS must precede lazy-wrapped route CSS in <head>: {html18}"
+    );
+
+    // Control: an `<if lazy>` wrapping ONLY an ordinary styled Light component (no `<route>`)
+    // must NOT force an unrelated post-boundary entry `<if>` eager in `index.html`.
+    let lazy_ctrl_dir = TempDir::new().expect("lazy ctrl tempdir");
+    let lazy_ctrl_app = lazy_ctrl_dir.path().join("app");
+    for (name, content) in [
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Lazy Non-Route Control</title></head>
+<body>
+  <boundary name="b1"><div class="b1">B1</div></boundary>
+  <if condition="show"><footer-card></footer-card></if>
+  <if condition="showLazy" lazy><lazy-card></lazy-card></if>
+</body>
+</html>"#,
+        ),
+        ("footer-card/footer-card.html", "<footer>Footer</footer>"),
+        ("footer-card/footer-card.css", "footer { color: #111; }\n"),
+        ("lazy-card/lazy-card.html", "<aside>Lazy</aside>"),
+        ("lazy-card/lazy-card.css", "aside { color: #222; }\n"),
+    ] {
+        let p = lazy_ctrl_app.join(name);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, content).unwrap();
+    }
+    let lazy_ctrl_res = build(BuildOptions {
+        app_dir: lazy_ctrl_app,
+        entry: "index.html".to_owned(),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("lazy ctrl build");
+    assert!(
+        lazy_ctrl_res.protocol.style_closures["index.html"]
+            .component_tags
+            .is_empty(),
+        "ordinary lazy-body CSS (without a route) must NOT force post-boundary entry <if> eager"
+    );
 }
