@@ -1369,6 +1369,14 @@ impl WebUiProtocol {
                             suspended = true;
                         }
                     }
+                    Some(web_ui_fragment::Fragment::IfCond(ic))
+                        if self
+                            .fragments
+                            .get(&ic.fragment_id)
+                            .is_some_and(|l| l.contains_boundary) =>
+                    {
+                        suspended = true;
+                    }
                     _ => {}
                 }
             }
@@ -1682,6 +1690,14 @@ impl WebUiProtocol {
                             descended = true;
                             break;
                         }
+                    }
+                    Some(web_ui_fragment::Fragment::IfCond(ic))
+                        if self
+                            .fragments
+                            .get(&ic.fragment_id)
+                            .is_some_and(|l| l.contains_boundary) =>
+                    {
+                        seen_boundary = true;
                     }
                     _ => {}
                 }

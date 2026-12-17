@@ -2953,4 +2953,142 @@ console.log(JSON.stringify({{ html, done: r.done }}));"#,
             .is_some_and(|t| t.contains_key("footer-card")),
         "unpopulated style_closures must retain false-branch templates in render_partial: {partial_json}"
     );
+
+    // 19. Active `<if lazy>` wrapping a `<boundary>` before `<if condition="show"><footer-card/></if><late-card/>`
+    //     must treat the lazy boundary as a suspension point in both `collect_entry_cascade_events`
+    //     (preserving `[footer-card, late-card]` head cascade order in Style strategy) and
+    //     `boundary_hostless_routed_link_ifs` (retaining post-lazy-boundary CSS in routed Link mode).
+    let lazy_cascade_dir = TempDir::new().expect("lazy cascade tempdir");
+    let lazy_cascade_app = lazy_cascade_dir.path().join("app");
+    for (name, content) in [
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Lazy Boundary Cascade</title></head>
+<body>
+  <if condition="showLazy" lazy>
+    <boundary name="lb"><div class="lb">LB</div></boundary>
+  </if>
+  <if condition="show"><boundary name="fb"><footer-card></footer-card></boundary></if>
+  <boundary name="lcb"><late-card></late-card></boundary>
+</body>
+</html>"#,
+        ),
+        (
+            "footer-card/footer-card.html",
+            "<footer class=\"shared\">Footer</footer>",
+        ),
+        (
+            "footer-card/footer-card.css",
+            ".shared { color: rgb(121, 122, 123); }\n",
+        ),
+        (
+            "late-card/late-card.html",
+            "<aside class=\"shared\">Late</aside>",
+        ),
+        (
+            "late-card/late-card.css",
+            ".shared { color: rgb(131, 132, 133); }\n",
+        ),
+    ] {
+        let p = lazy_cascade_app.join(name);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, content).unwrap();
+    }
+    let lazy_cascade_res = build(BuildOptions {
+        app_dir: lazy_cascade_app,
+        entry: "index.html".to_owned(),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("lazy cascade build");
+    assert_eq!(
+        lazy_cascade_res.protocol.style_closures["index.html"].component_tags,
+        vec!["footer-card", "late-card"],
+        "entry <if> after boundary-bearing <if lazy> before <late-card> must keep head cascade order"
+    );
+    let lazy_cascade_proto =
+        Arc::new(Protocol::from_protobuf(&lazy_cascade_res.protocol_bytes).expect("lc proto"));
+    let mut sess20 = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&lazy_cascade_proto),
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("session20");
+    let lc_state = json!({ "showLazy": true, "show": true });
+    let st20_0 = sess20.start(&lc_state).expect("start20");
+    let mut bytes20 = st20_0.bytes;
+    let mut pending20 = st20_0.boundary;
+    while let Some(b) = pending20 {
+        let step = sess20
+            .resume(b.instance_id, &lc_state, BoundaryMode::Final)
+            .expect("resume20");
+        bytes20.extend_from_slice(&step.bytes);
+        if step.done {
+            pending20 = None;
+        } else if step.boundary.is_some() {
+            pending20 = step.boundary;
+        } else {
+            let adv = sess20.advance().expect("advance20");
+            bytes20.extend_from_slice(&adv.bytes);
+            pending20 = adv.boundary;
+        }
+    }
+    let html20 = String::from_utf8(bytes20).expect("utf8 html20");
+    let lc_head_end = html20.find("</head>").expect("head end");
+    let lc_footer = html20.find("rgb(121, 122, 123)").expect("footer CSS");
+    let lc_late = html20.find("rgb(131, 132, 133)").expect("late CSS");
+    assert!(
+        lc_footer < lc_late && lc_late < lc_head_end,
+        "mixed-native Style stream must emit footer-card CSS before late-card CSS in <head>: {html20}"
+    );
+
+    // Routed Link counterpart: `<if lazy>` boundary before a styled entry `<if>` must also
+    // retain document ownership in `index.html`'s closure (`boundary_hostless_routed_link_ifs`).
+    let lazy_link_dir = TempDir::new().expect("lazy link tempdir");
+    let lazy_link_app = lazy_link_dir.path().join("app");
+    for (name, content) in [
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Lazy Boundary Routed Link</title></head>
+<body>
+  <if condition="showLazy" lazy>
+    <boundary name="lb"><div class="lb">LB</div></boundary>
+  </if>
+  <if condition="show"><footer-card></footer-card></if>
+  <route path="/" component="home-page" exact></route>
+</body>
+</html>"#,
+        ),
+        ("footer-card/footer-card.html", "<footer>Footer</footer>"),
+        ("footer-card/footer-card.css", "footer { color: #111; }\n"),
+        ("home-page/home-page.html", "<main>Home</main>"),
+    ] {
+        let p = lazy_link_app.join(name);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, content).unwrap();
+    }
+    let lazy_link_res = build(BuildOptions {
+        app_dir: lazy_link_app,
+        entry: "index.html".to_owned(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("lazy link build");
+    assert_eq!(
+        lazy_link_res.protocol.style_closures["index.html"].component_tags,
+        vec!["footer-card"],
+        "routed Link entry must retain post-lazy-boundary <if> CSS in index.html closure"
+    );
 }
