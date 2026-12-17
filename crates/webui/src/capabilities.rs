@@ -248,11 +248,18 @@ fn derive_style_capabilities(
     keep_client_templates: bool,
 ) -> Vec<RequiredStyleCapability> {
     let mut needs = StyleStrategyNeeds::default();
-    let uses_link = protocol.uses_css_strategy(CssStrategy::Link);
+    let mut has_non_link_shadow_authored_link = false;
+    let mut has_non_link_light_authored_link = false;
 
     for (tag, comp) in &protocol.components {
-        if uses_link && contains_link_start_tag(&comp.template_json) {
-            needs.shadow_link = true;
+        if contains_link_start_tag(&comp.template_json) {
+            if protocol.component_css_strategy(tag) == CssStrategy::Link {
+                needs.shadow_link = true;
+            } else if comp.uses_shadow_dom {
+                has_non_link_shadow_authored_link = true;
+            } else {
+                has_non_link_light_authored_link = true;
+            }
         }
         let has_own_styles = !comp.css.is_empty() || !comp.css_href.is_empty();
         if comp.uses_shadow_dom {
@@ -288,6 +295,20 @@ fn derive_style_capabilities(
             .get(&preload.root)
             .is_some_and(|c| !c.uses_shadow_dom);
         needs.record(CssStrategy::Link, is_shadow);
+    }
+
+    // Authored `<link rel="stylesheet">` elements require a component style
+    // runtime to be installed at all, and Shadow templates with authored links
+    // cannot run with `lightLinkStyles` alone (`installedStyleCaps === 1`).
+    let has_any = needs.shadow_link || needs.light_link || needs.style || needs.module;
+    if (!has_any && (has_non_link_light_authored_link || has_non_link_shadow_authored_link))
+        || (has_non_link_shadow_authored_link
+            && needs.light_link
+            && !needs.shadow_link
+            && !needs.style
+            && !needs.module)
+    {
+        needs.shadow_link = true;
     }
 
     let mut strategies = Vec::with_capacity(3);
@@ -1690,6 +1711,131 @@ mod tests {
             caps.style_strategies,
             vec![RequiredStyleCapability::Style, RequiredStyleCapability::Link],
             "Light lazy owner nested inside a Shadow shell must require Shadow Link (linkStyles), not LightLink"
+        );
+    }
+
+    #[test]
+    fn authored_link_respects_per_component_effective_strategy() {
+        // Case 1: Under Link default, a Shadow component overriding to .style.css with an authored <link>
+        // should NOT require Link capability when no component actually uses Link delivery.
+        let mut style_override = WebUIProtocol {
+            css_strategy: CssStrategy::Link as i32,
+            ..Default::default()
+        };
+        style_override.components.insert(
+            "shadow-styled".to_string(),
+            ComponentData {
+                css: ":host { display: block; }".to_string(),
+                css_strategy: Some(CssStrategy::Style as i32),
+                template_json:
+                    r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/theme.css\"><p></p>","sd":1}"#
+                        .to_string(),
+                uses_shadow_dom: true,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            derive_required_capabilities(&style_override, false).style_strategies,
+            vec![RequiredStyleCapability::Style],
+            "Shadow .style.css override with authored <link> must not pull Link under Link default"
+        );
+
+        // Case 2: Under Style default, a no-CSS component with an authored <link> must still require
+        // a style installer (Link) rather than reporting empty capabilities.
+        let mut no_css_under_style = WebUIProtocol {
+            css_strategy: CssStrategy::Style as i32,
+            ..Default::default()
+        };
+        no_css_under_style.components.insert(
+            "authored-only".to_string(),
+            ComponentData {
+                template_json:
+                    r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/theme.css\"><p></p>","sd":1}"#
+                        .to_string(),
+                uses_shadow_dom: true,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            derive_required_capabilities(&no_css_under_style, false).style_strategies,
+            vec![RequiredStyleCapability::Link],
+            "no-CSS component with authored <link> under Style default must still require a style installer"
+        );
+
+        // Case 3: Light .link.css + Shadow .style.css with authored <link> keeps [Style, LightLink]
+        // (matching runtime guard where [lightLinkStyles, inlineStyles] has installedStyleCaps === 5).
+        let mut mixed_light_link_and_shadow_style = WebUIProtocol {
+            css_strategy: CssStrategy::Style as i32,
+            ..Default::default()
+        };
+        mixed_light_link_and_shadow_style.components.insert(
+            "light-link-leaf".to_string(),
+            ComponentData {
+                css_href: "/light-link-leaf.css".to_string(),
+                css_strategy: Some(CssStrategy::Link as i32),
+                template_json: r#"{"v":8,"h":"<span></span>"}"#.to_string(),
+                uses_shadow_dom: false,
+                ssr_only_html: false,
+                ..Default::default()
+            },
+        );
+        mixed_light_link_and_shadow_style.components.insert(
+            "shadow-authored".to_string(),
+            ComponentData {
+                css: ":host { display: block; }".to_string(),
+                template_json:
+                    r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/ext.css\"><p></p>","sd":1}"#
+                        .to_string(),
+                uses_shadow_dom: true,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            derive_required_capabilities(&mixed_light_link_and_shadow_style, false)
+                .style_strategies,
+            vec![
+                RequiredStyleCapability::Style,
+                RequiredStyleCapability::LightLink
+            ],
+            "Light .link.css plus Shadow .style.css with authored <link> stays [Style, LightLink]"
+        );
+
+        // Case 4: Light .link.css + no-CSS Shadow component with authored <link> under Style default
+        // upgrades LightLink to Link because lightLinkStyles alone (installedStyleCaps === 1) rejects it.
+        let mut light_link_only_and_shadow_authored = WebUIProtocol {
+            css_strategy: CssStrategy::Style as i32,
+            ..Default::default()
+        };
+        light_link_only_and_shadow_authored.components.insert(
+            "light-link-leaf".to_string(),
+            ComponentData {
+                css_href: "/light-link-leaf.css".to_string(),
+                css_strategy: Some(CssStrategy::Link as i32),
+                template_json: r#"{"v":8,"h":"<span></span>"}"#.to_string(),
+                uses_shadow_dom: false,
+                ssr_only_html: false,
+                ..Default::default()
+            },
+        );
+        light_link_only_and_shadow_authored.components.insert(
+            "shadow-authored".to_string(),
+            ComponentData {
+                template_json:
+                    r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/ext.css\"><p></p>","sd":1}"#
+                        .to_string(),
+                uses_shadow_dom: true,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            derive_required_capabilities(&light_link_only_and_shadow_authored, false)
+                .style_strategies,
+            vec![RequiredStyleCapability::Link],
+            "LightLink-only plus Shadow authored <link> must upgrade LightLink to Link"
         );
     }
 }

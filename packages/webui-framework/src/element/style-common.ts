@@ -45,6 +45,8 @@ export interface TargetStyleState {
   me?: Map<string, Element>;
   mo?: ModuleAdoptionState;
   dl?: DocumentLinks;
+  /** First route-preinstalled Link added while adopted sheets existed. */
+  p?: Element;
 }
 
 /** Renderer-owned native links. Only routed Link documents allocate this index. */
@@ -111,9 +113,12 @@ function linkSource(doc: Document, state: TargetStyleState, catalog: DocumentCat
       else uses.set(owner, new Set(ids));
     },
     install(ids) {
-      installOrderedElements(doc, catalog, ids, state, directResourceMarkers(doc, state, catalog), (_t, _c, id, r, b, s) =>
-        r.kind === 'link' ? appendStyleLink(doc, id, r, b, s) : undefined,
-      );
+      const pre = state.mo?.size || doc.adoptedStyleSheets?.length;
+      installOrderedElements(doc, catalog, ids, state, directResourceMarkers(doc, state, catalog), (_t, _c, id, r, b, s) => {
+        const el = r.kind === 'link' ? appendStyleLink(doc, id, r, b, s) : undefined;
+        if (pre && el) state.p ??= el;
+        return el;
+      });
     },
   };
 }
@@ -283,15 +288,6 @@ export function markResourceInstalled(
   }
 }
 
-function isMatchingResourceMarker(
-  candidate: Element,
-  resource: ComponentStyleResource,
-): boolean {
-  const strategy = candidate.getAttribute('data-webui-strategy');
-  return (strategy === null || strategy === resource.kind) &&
-    candidate.localName === (resource.kind === 'link' ? 'link' : 'style');
-}
-
 export function scanSsrMarkerElements(
   candidates: ArrayLike<Element>,
   catalog: DocumentCatalog,
@@ -303,8 +299,16 @@ export function scanSsrMarkerElements(
     const candidate = candidates[i];
     const id = candidate.getAttribute('data-webui-resource');
     if (id === null) continue;
+    const strategy = candidate.getAttribute('data-webui-strategy');
     const resource = catalog.resources.get(id);
-    if (!resource || !isMatchingResourceMarker(candidate, resource)) continue;
+    if (
+      !resource ||
+      (strategy !== null && strategy !== resource.kind) ||
+      candidate.localName !== (resource.kind === 'link' ? 'link' : 'style')
+    ) {
+      if (strategy !== 'module') catalog.n = 1;
+      continue;
+    }
     const kind = resource.kind;
     if (kind === 'style') {
       if (resource.css === null) resolveInlineStyle(catalog, id, candidate.textContent ?? '');
@@ -487,8 +491,12 @@ export function demoteAdoptedSheets(
 
   const scope = markerScope(target);
   markers ??= directResourceMarkers(target, state, catalog);
-  let anc: Element | null = scope.firstElementChild;
-  if (markers) for (const m of markers.values()) if (m.parentNode === scope) anc = m.nextElementSibling;
+  const pre = state.p;
+  state.p = undefined;
+  let anc: Element | null = pre?.parentNode === scope ? pre : scope.firstElementChild;
+  if (anc !== pre && markers) {
+    for (const m of markers.values()) if (m.parentNode === scope) anc = m.nextElementSibling;
+  }
   let next = cur;
   const me = state.me;
 

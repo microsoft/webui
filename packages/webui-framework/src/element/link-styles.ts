@@ -356,12 +356,11 @@ export function installComponentLinkStyles(
   // Memory-cached links expose their native sheets on insertion. Settle them
   // before the template is wired: nothing paints in between, so no guard or
   // load wait is needed, and later mounts in this pass can share the result.
+  const prevAdopted = root.adoptedStyleSheets?.length;
   if (preloadsSettled && links.every(link => !requiresNativeLoad(link) || !!link.sheet)) {
     if (!preloadFailed) {
       authorizeLoadedLinks(links, records, timingStartedAt);
-      if (share) {
-        shareLoadedLinks(root, links, records, flags);
-      }
+      if (share) shareLoadedLinks(root, links, records, flags, prevAdopted);
     }
     releasePreloads();
     return;
@@ -400,7 +399,7 @@ export function installComponentLinkStyles(
     if (cancelled) return;
     if (!preloadErrored) {
       authorizeLoadedLinks(links, records, timingStartedAt);
-      if (share) shareLoadedLinks(root, links, records, flags & ~COMPONENT_ROOT_FRESH);
+      if (share) shareLoadedLinks(root, links, records, flags & ~COMPONENT_ROOT_FRESH, prevAdopted);
     }
     reveal();
   };
@@ -976,9 +975,18 @@ function shareLoadedLinks(
   links: readonly HTMLLinkElement[],
   records: readonly ComponentLinkRecord[],
   flags: number,
+  prev: number | undefined,
 ): boolean {
+  if (root.adoptedStyleSheets?.length !== prev) return false;
+  for (let el = links[0].nextElementSibling; el; el = el.nextElementSibling) {
+    if (el.getAttribute('data-webui-resource') && !links.includes(el as HTMLLinkElement)) {
+      return false;
+    }
+  }
   const sheets = new Array<CSSStyleSheet>(links.length);
   for (let i = 0; i < links.length; i++) {
+    const p = links[i].parentNode;
+    if (p !== undefined && p !== root) return false;
     const record = records[i];
     const sheet =
       record.sh ??

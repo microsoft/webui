@@ -2888,4 +2888,247 @@ describe('inline style CSSStyleSheet promotion', () => {
     await assert.rejects(pending!, /Stylesheet failed to load/);
     assert.deepEqual(r2!.adoptedStyleSheets, [sharedSheet]);
   });
+
+  test('pending shadow link does not promote above a later DOM style or adopted module in the same root', async () => {
+    withInlineConstructableSheets(() => {
+      const doc = fakeDocument();
+      withAuthorizedLinkTiming(doc, () => {
+        const host = fakeHost(doc);
+        const modSheet = { cssRules: [] } as unknown as CSSStyleSheet;
+        setCssModuleLoaderForTests(() => Promise.resolve({ default: modSheet }));
+        try {
+          registerComponentStyles({
+            version: 1,
+            strategy: 'link',
+            resources: {
+              'early-link': { kind: 'link', href: '/early.css' },
+              'early-link-2': { kind: 'link', href: '/early-2.css' },
+              'later-style': { kind: 'style', css: '@import url("/later-s.css"); .s{color:blue}' },
+              'later-mod': { kind: 'module', specifier: '#webui-style/later-mod', css: '.m{color:green}' },
+            },
+            closures: {
+              'comp-link': ['early-link'],
+              'comp-link-2': ['early-link-2'],
+              'comp-style': ['later-style'],
+              'comp-mod': ['later-mod'],
+            },
+          }, doc);
+
+          // Case 1: pending eager Link followed by a later non-promotable Style in DOM.
+          const rootWithStyle = fakeShadow(doc);
+          Object.defineProperty(rootWithStyle, 'firstChild', { get: () => null });
+          installMountedComponentStyles('comp-link', rootWithStyle, host, COMPONENT_ROOT_FRESH | COMPONENT_LINKS_EAGER);
+          const link1 = (rootWithStyle as unknown as FakeParent).children.find((c) => c.localName === 'link')!;
+          assert.ok(link1);
+
+          installComponentStyles('comp-style', rootWithStyle, host);
+          link1.sheet = {
+            cssRules: [{ cssText: '.early{color:red}' }],
+            href: link1.href,
+          } as unknown as CSSStyleSheet;
+          link1.dispatchEvent(new Event('load'));
+          assert.deepEqual(
+            rootWithStyle.adoptedStyleSheets,
+            [],
+            'early-link must not promote to adoptedStyleSheets above later-style',
+          );
+          assert.equal((link1 as unknown as { disabled: boolean }).disabled, false);
+          assert.deepEqual(
+            (rootWithStyle as unknown as FakeParent).children
+              .map((c) => c.getAttribute('data-webui-resource'))
+              .filter(Boolean),
+            ['early-link', 'later-style'],
+          );
+
+          // Case 2: pending eager Link followed by a later adopted Module.
+          const rootWithMod = fakeShadow(doc);
+          Object.defineProperty(rootWithMod, 'firstChild', { get: () => null });
+          installMountedComponentStyles('comp-link-2', rootWithMod, host, COMPONENT_ROOT_FRESH | COMPONENT_LINKS_EAGER);
+          const link2 = (rootWithMod as unknown as FakeParent).children.find((c) => c.localName === 'link')!;
+          assert.ok(link2);
+
+          rootWithMod.adoptedStyleSheets = [modSheet];
+          link2.sheet = {
+            cssRules: [{ cssText: '.early2{color:red}' }],
+            href: link2.href,
+          } as unknown as CSSStyleSheet;
+          link2.dispatchEvent(new Event('load'));
+          assert.deepEqual(
+            rootWithMod.adoptedStyleSheets,
+            [modSheet],
+            'early-link-2 must not promote above an already-adopted later module sheet',
+          );
+          assert.equal((link2 as unknown as { disabled: boolean }).disabled, false);
+        } finally {
+          setCssModuleLoaderForTests(undefined);
+        }
+      });
+    });
+
+    // Case 3: pending lazy Link followed by an adopted sheet while waiting.
+    let lazyDone: Promise<void> | undefined;
+    let lazyRoot!: ShadowRoot;
+    const lazyModSheet = { cssRules: [] } as unknown as CSSStyleSheet;
+    withInlineConstructableSheets(() => {
+      const doc = fakeDocument();
+      withAuthorizedLinkTiming(doc, () => {
+        const host = fakeHost(doc);
+        registerComponentStyles({
+          version: 1,
+          strategy: 'link',
+          resources: {
+            'lazy-early-link': { kind: 'link', href: '/lazy-early.css' },
+          },
+          closures: {
+            'comp-lazy-link': ['lazy-early-link'],
+          },
+        }, doc);
+        lazyRoot = fakeShadow(doc);
+        Object.defineProperty(lazyRoot, 'firstChild', { get: () => null });
+        lazyDone = installLazyComponentStyles('comp-lazy-link', lazyRoot, host);
+        assert.ok(lazyDone);
+        const link3 = (lazyRoot as unknown as FakeParent).children.find((c) => c.localName === 'link')!;
+        lazyRoot.adoptedStyleSheets = [lazyModSheet];
+        link3.sheet = {
+          cssRules: [{ cssText: '.lazy-early{color:red}' }],
+          href: link3.href,
+        } as unknown as CSSStyleSheet;
+        link3.dispatchEvent(new Event('load'));
+      });
+    });
+    await lazyDone;
+    assert.deepEqual(
+      lazyRoot.adoptedStyleSheets,
+      [lazyModSheet],
+      'lazy link must not promote above sheets adopted while it was loading',
+    );
+  });
+
+  test('SSR module marker stays in DOM when followed by a separate head or nested route non-module marker', async () => {
+    const sheetA = { cssRules: [] } as unknown as CSSStyleSheet;
+    setCssModuleLoaderForTests(() => Promise.resolve({ default: sheetA }));
+    try {
+      // Case 1: separate non-module link in <head> outside mod-a's own closure.
+      const doc1 = fakeDocument() as Document & { adoptedStyleSheets: CSSStyleSheet[] };
+      doc1.adoptedStyleSheets = [];
+      const head1 = doc1.head as unknown as FakeParent;
+      const ssrMod1 = new FakeElement('style');
+      ssrMod1.setAttribute('data-webui-resource', 'mod-a');
+      ssrMod1.setAttribute('data-webui-strategy', 'module');
+      ssrMod1.textContent = '.a{color:red}';
+      head1.appendChild(ssrMod1);
+      const otherLink = new FakeElement('link');
+      otherLink.setAttribute('rel', 'stylesheet');
+      otherLink.setAttribute('href', 'https://example.test/other.css');
+      otherLink.setAttribute('data-webui-resource', 'other-link');
+      otherLink.setAttribute('data-webui-strategy', 'link');
+      head1.appendChild(otherLink);
+
+      registerComponentStyles({
+        version: 1,
+        strategy: 'module',
+        resources: {
+          'mod-a': { kind: 'module', specifier: '#webui-style/mod-a', css: '.a{color:red}' },
+          'other-link': { kind: 'link', href: '/other.css' },
+        },
+        closures: {
+          'comp-a': ['mod-a'],
+          'comp-other': ['other-link'],
+        },
+      }, doc1);
+      await installComponentStyles('comp-a', doc1, {} as HTMLElement);
+      assert.deepEqual(
+        doc1.adoptedStyleSheets,
+        [],
+        'mod-a must not promote above a later non-module link in <head>',
+      );
+      assert.deepEqual(
+        head1.children.map((c) => c.getAttribute('data-webui-resource')),
+        ['mod-a', 'other-link'],
+      );
+
+      // Case 2: nested non-module marker (e.g. inside <webui-route> in body) after mod-a in <head>.
+      const doc2 = fakeDocument() as Document & { adoptedStyleSheets: CSSStyleSheet[] };
+      doc2.adoptedStyleSheets = [];
+      const head2 = doc2.head as unknown as FakeParent;
+      const ssrMod2 = new FakeElement('style');
+      ssrMod2.setAttribute('data-webui-resource', 'mod-a');
+      ssrMod2.setAttribute('data-webui-strategy', 'module');
+      ssrMod2.textContent = '.a{color:red}';
+      head2.appendChild(ssrMod2);
+      const nestedRouteLink = new FakeElement('link');
+      nestedRouteLink.setAttribute('rel', 'stylesheet');
+      nestedRouteLink.setAttribute('href', 'https://example.test/route.css');
+      nestedRouteLink.setAttribute('data-webui-resource', 'route-link');
+      nestedRouteLink.setAttribute('data-webui-strategy', 'link');
+      head2.appendNested(nestedRouteLink);
+
+      registerComponentStyles({
+        version: 1,
+        strategy: 'module',
+        resources: {
+          'mod-a': { kind: 'module', specifier: '#webui-style/mod-a', css: '.a{color:red}' },
+        },
+        closures: {
+          'comp-a': ['mod-a'],
+        },
+      }, doc2);
+      await installComponentStyles('comp-a', doc2, {} as HTMLElement);
+      assert.deepEqual(
+        doc2.adoptedStyleSheets,
+        [],
+        'mod-a must not promote above a later nested <webui-route> non-module marker',
+      );
+      assert.deepEqual(
+        head2.children.map((c) => c.getAttribute('data-webui-resource')),
+        ['mod-a'],
+      );
+    } finally {
+      setCssModuleLoaderForTests(undefined);
+    }
+  });
+
+  test('demoteAdoptedSheets anchors before a route-preinstalled document link so cascade order stays [A, B, C]', async () => {
+    const doc = fakeDocument() as Document & { adoptedStyleSheets: CSSStyleSheet[] };
+    doc.adoptedStyleSheets = [];
+    const head = doc.head as unknown as FakeParent;
+    const modSheet = { cssRules: [] } as unknown as CSSStyleSheet;
+    setCssModuleLoaderForTests(() => Promise.resolve({ default: modSheet }));
+    try {
+      registerComponentStyles({
+        version: 1,
+        strategy: 'module',
+        resources: {
+          'mod-a': { kind: 'module', specifier: '#webui-style/mod-a', css: '.a{color:red}' },
+          'route-b': { kind: 'link', href: '/route-b.css' },
+          'style-c': { kind: 'style', css: '.c{color:blue}' },
+        },
+        closures: {
+          'comp-a': ['mod-a'],
+          'comp-c': ['style-c'],
+        },
+      }, doc);
+
+      // 1. Mount module A (adopted into document.adoptedStyleSheets).
+      const host = Object.assign(fakeHost(doc), { closest: () => null }) as unknown as HTMLElement;
+      await installComponentStyles('comp-a', doc, host);
+      assert.deepEqual(doc.adoptedStyleSheets, [modSheet]);
+
+      // 2. Router preinstalls route link B via documentLinks(doc).install(['route-b']) without demoting A.
+      documentLinks(doc).install(['route-b']);
+
+      // 3. Later mount of non-module style C demotes A; A must be inserted BEFORE route-b, not after.
+      await installComponentStyles('comp-c', doc, host);
+      assert.deepEqual(doc.adoptedStyleSheets, []);
+      assert.deepEqual(
+        head.children
+          .map((c) => c.getAttribute('data-webui-resource'))
+          .filter(Boolean),
+        ['mod-a', 'route-b', 'style-c'],
+        'demoted mod-a must precede route-preinstalled link B and incoming style C',
+      );
+    } finally {
+      setCssModuleLoaderForTests(undefined);
+    }
+  });
 });

@@ -233,8 +233,10 @@ function finalizeLazyStyles(
       add((markers ??= directResourceMarkers(target, state, catalog))?.get(id) as HTMLLinkElement | undefined);
     }
   }
+  const prev = target.adoptedStyleSheets?.length;
   const done = (): void => {
     if (!isDocument(target) && linkElements?.length) {
+      if (target.adoptedStyleSheets?.length !== prev) lazyFlags |= COMPONENT_LINKS_NO_SHARE;
       opShadow?.[2](host, target, linkElements, COMPONENT_LINKS_EAGER | COMPONENT_LINKS_APPEND | lazyFlags);
     }
     if (!ready) markClosureComplete(state, rootId);
@@ -335,6 +337,7 @@ function installStyles(
   }
 
   let lastNonMod = -1;
+  let lastNewNonMod = -1;
   let noShare = 0;
   let nonLink = 0;
   let hasElementWork = false;
@@ -358,6 +361,7 @@ function installStyles(
     if (!installed) {
       const c = 'l_sm'.indexOf(k[0]) || (isShadow ? 1 : 0);
       if (miss < 0 && !(installedStyleCaps & (1 << c))) miss = c;
+      if (k !== 'module' && lastNewNonMod < 0) lastNewNonMod = i;
       if (lastNonMod >= 0) hasElementWork = true;
     }
   }
@@ -369,7 +373,7 @@ function installStyles(
     fail('Missing.');
   }
 
-  const ord = opMod?.[1](target, catalog, closure, state, appendResource, lastNonMod);
+  const ord = opMod?.[1](target, catalog, closure, state, appendResource, hasElementWork ? lastNonMod : -1);
 
   let linkElements: HTMLLinkElement[] | undefined;
   if (hasElementWork || ord) {
@@ -391,7 +395,7 @@ function installStyles(
         catalog,
         closure,
         state,
-        lastNonMod,
+        lastNewNonMod,
         fn,
         markers,
         opShadow?.[1],

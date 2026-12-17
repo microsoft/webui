@@ -89,7 +89,7 @@ export function requireComponentStyleRuntime(
   ownerDocument: Document = globalThis.document,
   ssrLight?: boolean,
 ): ComponentStyleRuntime | undefined {
-  const links = !componentStyleRuntime || (meta.sd && (installedStyleCaps & 3) === 1)
+  const links = !componentStyleRuntime || (meta.sd && installedStyleCaps === 1)
     ? containsTemplateLinks(meta)
     : false;
   if (componentStyleRuntime && !links) {

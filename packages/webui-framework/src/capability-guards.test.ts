@@ -595,3 +595,28 @@ test('inlineStyles and moduleStyles allow Shadow templates containing authored <
   }
 });
 
+test('composed [lightLinkStyles, inlineStyles/moduleStyles] allows Shadow authored <link>, matching standalone inlineStyles/moduleStyles', async () => {
+  for (const [fn, sub] of [['inlineStyles', 'style'], ['moduleStyles', 'module']] as const) {
+    const env = installBrowserMocks({ state: {}, templates: {} });
+    try {
+      const mod = await loadIsolated(`
+        export { startRuntime } from './runtime.js';
+        export { lightLinkStyles } from './styles/light-link.js';
+        export { ${fn} as secondary } from './styles/${sub}.js';
+        export { componentStyleRuntime, requireComponentStyleRuntime } from './element/style-runtime.js';
+      `);
+      (mod.startRuntime as (c: unknown) => void)({ styles: [mod.lightLinkStyles, mod.secondary] });
+      assert.equal(
+        (mod.requireComponentStyleRuntime as (r: string, m: unknown) => unknown)(
+          'shadow-card',
+          { v: 8, h: '<link rel="stylesheet" href="/shadow.css"><p></p>', sd: 1 },
+        ),
+        mod.componentStyleRuntime,
+        `[lightLinkStyles, ${fn}] must allow Shadow authored <link>`,
+      );
+    } finally {
+      env.restore();
+    }
+  }
+});
+
