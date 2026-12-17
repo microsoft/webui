@@ -454,6 +454,7 @@ mod tests {
             route_document_style_targets: Vec::new(),
             reachable_components: None,
             active_ifs: None,
+            in_entry_scope: false,
             streaming: Some(&mut streaming),
             json_scratch: Vec::new(),
             scope_pool: Vec::new(),

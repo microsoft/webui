@@ -27,10 +27,14 @@ Entry documents such as `index.html` render only on the server and are never
 compiled into reactive client templates. When an `<if>` directly in an entry
 document evaluates to `false` for a request (including nested `<if>` blocks and
 `<if>` inside an entry `<for>` where no iteration matches), WebUI automatically
-omits that branch's exclusive component templates, stylesheets, and projected
-hydration state from the response without requiring `lazy` or extra syntax.
+omits that branch's exclusive component templates and projected hydration state
+from the response — and omits its exclusive stylesheets whenever doing so
+preserves Light-DOM cascade order and routed document-lifetime ownership (some
+streaming-boundary or hostless-inline placements retain eager CSS while still
+pruning templates and state) — without requiring `lazy` or extra syntax.
 Passing `--keep-client-templates` disables entry-document pruning so components
-created imperatively on the client keep their templates and stylesheets.
+created imperatively on the client keep their templates, stylesheets, and
+projected state.
 When the condition is `true`, the branch renders and hydrates eagerly with zero
 extra network requests.
 

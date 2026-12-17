@@ -1343,8 +1343,19 @@ fn reused_named_for_preserves_component_reactive_visit_and_dual_entry_gate_css()
         "routeRows": [{ "show": false, "label": "reactive" }]
     });
     let h1 = render_rust(&proto1, &state1, "/");
-    assert_eq!(h1, render_js(&js1, &state1, "/"));
+    let h1_js = render_js(&js1, &state1, "/");
+    // Compare markup before `#webui-data` verbatim and parsed `#webui-data` JSON
+    // for value equality so `serde_json/preserve_order` feature unification does
+    // not cause key-order sensitivity on `chain` objects.
+    let (h1_markup, _) = h1
+        .split_once(r#"<script type="application/json" id="webui-data">"#)
+        .expect("rust webui-data");
+    let (h1_js_markup, _) = h1_js
+        .split_once(r#"<script type="application/json" id="webui-data">"#)
+        .expect("js webui-data");
+    assert_eq!(h1_markup, h1_js_markup);
     let d1 = extract_webui_data(&h1);
+    assert_eq!(d1, extract_webui_data(&h1_js));
     assert!(
         d1["templates"]
             .as_object()
@@ -1710,5 +1721,153 @@ LateWidget.define('late-widget');"#,
     assert!(
         !h3_false.contains("secret-val"),
         "conservative CSS retention must NOT disable state pruning for false branch"
+    );
+
+    // 4. Route-only entry <if> (empty entry_style_plan) must still resolve entry conditions
+    //    before head-time route discovery so showRoutes=false omits route CSS and chain.
+    let route_only_files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Route Only Gate</title></head>
+<body>
+  <if condition="showRoutes">
+    <route path="/" component="home-page"></route>
+  </if>
+</body>
+</html>"#,
+        ),
+        ("home-page/home-page.html", "<main>Home</main>"),
+        ("home-page/home-page.css", "main { color: navy; }\n"),
+    ];
+    let (_d4, _r4, proto4, js4) = build_fixture(
+        &route_only_files,
+        CssStrategy::Link,
+        DomStrategy::Light,
+        false,
+    );
+    let h4_false = render_rust(&proto4, &json!({ "showRoutes": false }), "/");
+    let h4_false_js = render_js(&js4, &json!({ "showRoutes": false }), "/");
+    assert_eq!(h4_false, h4_false_js);
+    assert!(
+        !h4_false.contains("home-page"),
+        "false route-only entry <if> must omit home-page CSS and chain: {h4_false}"
+    );
+    let h4_true = render_rust(&proto4, &json!({ "showRoutes": true }), "/");
+    assert!(h4_true.contains("home-page.css"));
+    assert!(h4_true.contains("\"component\":\"home-page\""));
+
+    // 5. Repeated component after hostless w-inline does NOT clear hostless cascade ambiguity,
+    //    and <if outer><boundary><if inner><a-card/></if></boundary></if><b-card/> preserves head order.
+    let repeated_files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Repeated Anchor</title></head>
+<body>
+  <same-box></same-box>
+  <inline-pill text="Mid"></inline-pill>
+  <same-box></same-box>
+  <if condition="showA">
+    <a-card></a-card>
+  </if>
+  <tail-box></tail-box>
+</body>
+</html>"#,
+        ),
+        ("same-box/same-box.html", "<div class=\"sb\">S</div>"),
+        ("same-box/same-box.css", ".sb { color: #111; }\n"),
+        (
+            "inline-pill/inline-pill.html",
+            "<template w-inline><span class=\"pill\">{{text}}</span></template>",
+        ),
+        ("inline-pill/inline-pill.css", ".pill { color: #222; }\n"),
+        ("a-card/a-card.html", "<div class=\"ac\">A</div>"),
+        ("a-card/a-card.css", ".ac { color: #333; }\n"),
+        ("tail-box/tail-box.html", "<div class=\"tb\">T</div>"),
+        ("tail-box/tail-box.css", ".tb { color: #444; }\n"),
+    ];
+    let (_d5, _r5, proto5, js5) = build_fixture(
+        &repeated_files,
+        CssStrategy::Link,
+        DomStrategy::Light,
+        false,
+    );
+    let h5 = render_rust(&proto5, &json!({ "showA": true }), "/");
+    assert_eq!(h5, render_js(&js5, &json!({ "showA": true }), "/"));
+    let head5 = h5.split("</head>").next().unwrap_or("");
+    let p_sb = head5.find("data-webui-resource=\"same-box\"").unwrap();
+    let p_ip = head5.find("data-webui-resource=\"inline-pill\"").unwrap();
+    let p_ac = head5.find("data-webui-resource=\"a-card\"").unwrap();
+    let p_tb = head5.find("data-webui-resource=\"tail-box\"").unwrap();
+    assert!(
+        p_sb < p_ip && p_ip < p_ac && p_ac < p_tb,
+        "repeated same-box must not reverse inline-pill vs a-card cascade: {head5}"
+    );
+
+    let nested_b_files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Nested Boundary</title></head>
+<body>
+  <if condition="outer">
+    <boundary name="b">
+      <if condition="inner"><a-card></a-card></if>
+    </boundary>
+  </if>
+  <boundary name="b2"><b-card></b-card></boundary>
+</body>
+</html>"#,
+        ),
+        ("a-card/a-card.html", "<div class=\"ac\">A</div>"),
+        ("a-card/a-card.css", ".ac { color: #111; }\n"),
+        ("b-card/b-card.html", "<div class=\"bc\">B</div>"),
+        ("b-card/b-card.css", ".bc { color: #222; }\n"),
+    ];
+    let (_d6, _res6, proto6, _js6) = build_fixture(
+        &nested_b_files,
+        CssStrategy::Link,
+        DomStrategy::Light,
+        false,
+    );
+    let proto6 = Arc::new(proto6);
+    // When outer=true (evaluated in <head>), inner's CSS is absorbed into outer so
+    // <head> emits a-card BEFORE b-card even though inner sits inside <boundary>!
+    let mut sess6 = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&proto6),
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("session6");
+    let step6 = sess6.start(&json!({ "outer": true })).expect("start6");
+    let head6 = String::from_utf8(step6.bytes).unwrap();
+    let p_a6 = head6
+        .find("data-webui-resource=\"a-card\"")
+        .expect("a-card in head when outer=true");
+    let p_b6 = head6
+        .find("data-webui-resource=\"b-card\"")
+        .expect("b-card in head");
+    assert!(
+        p_a6 < p_b6,
+        "boundary nested inside outer entry <if> before <b-card> must preserve head cascade order: {head6}"
+    );
+    // And when outer=false, a-card CSS is still completely pruned from <head>!
+    let mut sess6_off = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&proto6),
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("session6_off");
+    let step6_off = sess6_off
+        .start(&json!({ "outer": false }))
+        .expect("start6_off");
+    let head6_off = String::from_utf8(step6_off.bytes).unwrap();
+    assert!(
+        !head6_off.contains("a-card"),
+        "false outer entry <if> must still prune nested boundary a-card CSS: {head6_off}"
     );
 }

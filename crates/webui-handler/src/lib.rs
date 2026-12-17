@@ -1483,6 +1483,10 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// Active `<if lazy>` and entry-document `<if>` fragment IDs resolved once
     /// per render when `lazy_index` is present.
     pub(crate) active_ifs: Option<crate::lazy::LazySelection<'protocol>>,
+    /// True while executing directly inside an SSR-only entry document (outside
+    /// any component or matched route body), so reused named `<for>` loops
+    /// inside components/routes never record entry-`<if>` activations.
+    pub(crate) in_entry_scope: bool,
     /// Present only for the opt-in progressive streaming render path.
     pub(crate) streaming: Option<&'output mut StreamingRenderState<'protocol, 'output>>,
     /// Reusable serialization scratch buffer, owned by the render context.
@@ -3830,6 +3834,9 @@ impl WebUIHandler {
         fragment_id: &str,
         context: &mut WebUIProcessContext<'_, '_, '_>,
     ) -> Result<()> {
+        if !context.in_entry_scope {
+            return Ok(());
+        }
         let Some(lazy_index) = context.lazy_index else {
             return Ok(());
         };
@@ -3903,6 +3910,7 @@ impl WebUIHandler {
         entry_id: &str,
         context: &mut WebUIProcessContext<'_, '_, '_>,
     ) -> Result<()> {
+        Self::ensure_active_ifs(context)?;
         let plan = context.lazy_index.and_then(|index| {
             context
                 .render_fragments
@@ -3916,7 +3924,6 @@ impl WebUIHandler {
                 context,
             );
         };
-        Self::ensure_active_ifs(context)?;
         let Some(active) = context.active_ifs.take() else {
             return self.emit_component_style_closure(
                 entry_id,
@@ -3985,11 +3992,20 @@ impl WebUIHandler {
                 if !has_entry_ifs {
                     return None;
                 }
+                let base_entry_ifs = context
+                    .active_ifs
+                    .as_ref()
+                    .map_or(&[][..], |a| a.entry_ifs.as_slice());
                 let mut sel = crate::lazy::LazySelection {
                     lazy: HashSet::new(),
-                    entry_ifs: Vec::with_capacity(streaming.resolved_entry_ifs.len()),
+                    entry_ifs: Vec::with_capacity(
+                        base_entry_ifs.len() + streaming.resolved_entry_ifs.len(),
+                    ),
                     has_entry_ifs: true,
                 };
+                for &id in base_entry_ifs {
+                    sel.record_entry_if(id);
+                }
                 for id in &streaming.resolved_entry_ifs {
                     if let Some((key, _)) = context.protocol.fragments.get_key_value(id.as_str()) {
                         sel.record_entry_if(key.as_str());
@@ -4283,6 +4299,8 @@ impl WebUIHandler {
 
             let saved_buffered_style_scope = context.buffered_style_source_scope;
             context.buffered_style_source_scope &= route_frag.streaming_style_source;
+            let saved_in_entry_scope = context.in_entry_scope;
+            context.in_entry_scope = false;
 
             if !route_frag.content_fragment_id.is_empty() {
                 self.process_fragment_target(None, &route_frag.content_fragment_id, context)?;
@@ -4323,6 +4341,7 @@ impl WebUIHandler {
                 context.writer.write(&route_frag.fragment_id)?;
                 context.writer.write(">")?;
             }
+            context.in_entry_scope = saved_in_entry_scope;
             context.buffered_style_source_scope = saved_buffered_style_scope;
             if let Some(saved) = saved_route_base {
                 context.route_base = saved;
@@ -4461,7 +4480,9 @@ impl WebUIHandler {
             }
         }
 
+        let saved_in_entry_scope = std::mem::replace(&mut context.in_entry_scope, false);
         let render_result = self.process_fragment_target(target.fragment(), fragment_id, context);
+        context.in_entry_scope = saved_in_entry_scope;
         context.visible_loop_scope = saved_loop_scope;
 
         if owns_css_tree {
@@ -5800,6 +5821,12 @@ impl WebUIHandler {
             route_document_style_targets: Vec::new(),
             reachable_components: None,
             active_ifs: None,
+            in_entry_scope: protocol.lazy_index().is_some_and(|idx| {
+                protocol
+                    .render_fragments()
+                    .index(options.entry_id)
+                    .is_some_and(|slot| idx.is_entry_doc(slot))
+            }),
             streaming: None,
             json_scratch: Vec::new(),
             scope_pool: Vec::new(),

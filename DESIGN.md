@@ -246,12 +246,14 @@ For each Document or ShadowRoot entry, compilation records a style closure in
 cascade order. Light descendants contribute to their parent's CSS tree;
 Shadow descendants start a new tree. Route-specific closures follow the
 selected route. Entry-document `<if>` bodies (outside any component template)
-and lazy bodies have separate closures; their exclusive Light CSS does not
-enter the enclosing eager closure, including when bundling. Active entry-document
-`<if>` bodies are emitted into the Document tree and merged into the entry
-closure; inactive entry-document `<if>` branches contribute no templates, CSS,
-or projected state because entry documents are SSR-only and never re-evaluate
-conditions in the browser. Active lazy bodies emit their styles before their
+and lazy bodies have separate closures; their exclusive Light CSS stays out of
+the enclosing eager closure (including when bundling) whenever detaching it
+preserves Light-DOM cascade order and routed document-lifetime ownership. Active
+detached entry-document `<if>` bodies are emitted into the Document tree in
+source order and merged into the entry closure; inactive entry-document `<if>`
+branches contribute no templates or projected state (and no detached CSS)
+because entry documents are SSR-only and never re-evaluate conditions in the
+browser (unless `--keep-client-templates` opts out for imperative client mounts). Active lazy bodies emit their styles before their
 content, and browser activation installs their ordered closure in the
 containing CSS tree before mounting.
 Styles shared with eager consumers remain eager and are reused. The handler

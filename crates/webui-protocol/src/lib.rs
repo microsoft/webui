@@ -557,6 +557,10 @@ enum StyleClosureOp<'a> {
     Component(&'a str),
 }
 
+/// Upper bound on expanded `EntryStyleOp` instructions per entry document so
+/// pathological DAGs of reused named `<for>` loops cannot exhaust memory.
+const MAX_ENTRY_STYLE_OPS: usize = 4096;
+
 #[derive(Clone, Copy)]
 enum EntryTagStep<'a> {
     Slice { start: usize, end: usize },
@@ -997,12 +1001,18 @@ impl WebUiProtocol {
                         match step {
                             EntryUnitStep::Units { start, end } => {
                                 if start < end {
+                                    if ops.len() >= MAX_ENTRY_STYLE_OPS {
+                                        return Vec::new();
+                                    }
                                     ops.push(EntryStyleOp::Units { owner, start, end });
                                 }
                             }
                             EntryUnitStep::If(if_id) => {
                                 if !active_path.insert(if_id) {
                                     continue;
+                                }
+                                if ops.len() >= MAX_ENTRY_STYLE_OPS {
+                                    return Vec::new();
                                 }
                                 let enter_idx = ops.len();
                                 ops.push(EntryStyleOp::EnterIf {
@@ -1515,6 +1525,11 @@ impl WebUiProtocol {
                     }
                     Some(web_ui_fragment::Fragment::IfCond(ic)) if !ic.lazy => {
                         let target = ic.fragment_id.as_str();
+                        let descends_for_boundary = b_depth == 0
+                            && self
+                                .fragments
+                                .get(target)
+                                .is_some_and(|l| l.contains_boundary);
                         if b_depth > 0 {
                             events.push(EntryCascadeEvent::BoundaryIf {
                                 if_id: target,
@@ -1522,10 +1537,12 @@ impl WebUiProtocol {
                                 has_style: self
                                     .fragment_has_light_style(target, inlined_style_deps),
                             });
-                        } else if self.fragment_has_light_style(target, inlined_style_deps) {
+                        } else if !descends_for_boundary
+                            && self.fragment_has_light_style(target, inlined_style_deps)
+                        {
                             events.push(EntryCascadeEvent::LightStyle { in_boundary: false });
                         }
-                        if !stop_at_if && active.insert(target) {
+                        if (!stop_at_if || descends_for_boundary) && active.insert(target) {
                             stack.push(Op::Enter { fid, index });
                             stack.push(Op::Enter {
                                 fid: target,
@@ -1632,9 +1649,63 @@ impl WebUiProtocol {
         eager
     }
 
+    /// Record all Light-DOM style tags reachable from component `root_tag` into
+    /// `seen_styles` and return whether at least one tag was newly discovered.
+    fn record_component_light_styles<'a>(
+        &'a self,
+        root_tag: &'a str,
+        inlined_style_deps: &'a HashMap<String, Vec<(usize, String)>>,
+        seen_styles: &mut HashSet<&'a str>,
+    ) -> bool {
+        let mut added_new = false;
+        let mut visited = HashSet::new();
+        let mut stack = vec![root_tag];
+        while let Some(fid) = stack.pop() {
+            if !visited.insert(fid) {
+                continue;
+            }
+            if !self.component_uses_shadow_dom(fid) && self.component_style_resource(fid).is_some()
+            {
+                added_new |= seen_styles.insert(fid);
+            }
+            if let Some(deps) = inlined_style_deps.get(fid) {
+                for (_, tag) in deps {
+                    if !self.component_uses_shadow_dom(tag)
+                        && self.component_style_resource(tag).is_some()
+                    {
+                        added_new |= seen_styles.insert(tag.as_str());
+                    }
+                }
+            }
+            let Some(list) = self.fragments.get(fid) else {
+                continue;
+            };
+            for frag in &list.fragments {
+                match frag.fragment.as_ref() {
+                    Some(web_ui_fragment::Fragment::Component(comp)) => {
+                        if !self.component_uses_shadow_dom(&comp.fragment_id) {
+                            stack.push(comp.fragment_id.as_str());
+                        }
+                    }
+                    Some(web_ui_fragment::Fragment::ForLoop(fl)) => {
+                        stack.push(fl.fragment_id.as_str());
+                    }
+                    Some(web_ui_fragment::Fragment::IfCond(ic)) if !ic.lazy => {
+                        stack.push(ic.fragment_id.as_str());
+                    }
+                    Some(web_ui_fragment::Fragment::Attribute(a)) if !a.template.is_empty() => {
+                        stack.push(a.template.as_str());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        added_new
+    }
+
     /// Collect entry `<if>` IDs immediately preceded (without an intervening
-    /// styled `Fragment::Component` anchor) by a direct hostless styled
-    /// `<template w-inline>` dependency in an entry-scope fragment.
+    /// newly discovered styled `Fragment::Component` anchor) by a direct
+    /// hostless styled `<template w-inline>` dependency in an entry-scope fragment.
     fn hostless_preceded_entry_ifs(
         &self,
         entry_fragments: &[&str],
@@ -1657,6 +1728,7 @@ impl WebUiProtocol {
             let mut active = HashSet::new();
             let mut stack = vec![(root, 0usize)];
             active.insert(root);
+            let mut seen_styles: HashSet<&str> = HashSet::new();
             let mut ambiguous_hostless = false;
             while let Some((fid, mut index)) = stack.pop() {
                 let Some(list) = self.fragments.get(fid) else {
@@ -1668,19 +1740,24 @@ impl WebUiProtocol {
                 while index < list.fragments.len() {
                     let frag_index = index;
                     index += 1;
-                    if inlined.iter().any(|(pos, tag)| {
-                        *pos == frag_index
+                    for (pos, tag) in inlined {
+                        if *pos == frag_index
                             && !self.fragments.contains_key(tag)
                             && !self.component_uses_shadow_dom(tag)
                             && self.component_style_resource(tag).is_some()
-                    }) {
-                        ambiguous_hostless = true;
+                            && seen_styles.insert(tag.as_str())
+                        {
+                            ambiguous_hostless = true;
+                        }
                     }
                     match list.fragments[frag_index].fragment.as_ref() {
                         Some(web_ui_fragment::Fragment::Component(comp)) => {
                             if !self.component_uses_shadow_dom(&comp.fragment_id)
-                                && self
-                                    .fragment_has_light_style(&comp.fragment_id, inlined_style_deps)
+                                && self.record_component_light_styles(
+                                    &comp.fragment_id,
+                                    inlined_style_deps,
+                                    &mut seen_styles,
+                                )
                             {
                                 ambiguous_hostless = false;
                             }
@@ -1844,6 +1921,18 @@ impl WebUiProtocol {
             return;
         }
 
+        let check_plan_overflow = prune_entry_ifs && !detached_entry_ifs.is_empty();
+        let checked_entries: Vec<String> = if check_plan_overflow {
+            entry_fragments
+                .iter()
+                .copied()
+                .filter(|entry| entry_doc_set.contains(*entry))
+                .map(str::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         self.style_closures = roots
             .into_iter()
             .map(|root| {
@@ -1862,6 +1951,43 @@ impl WebUiProtocol {
                 (root, closure)
             })
             .collect();
+
+        // Guard against pathological DAGs of reused named `<for>` loops whose
+        // expanded `entry_style_plan` would exceed `MAX_ENTRY_STYLE_OPS`: keep
+        // CSS eager in the entry closure while keeping templates/state prunable.
+        if !checked_entries.is_empty() {
+            let mut overflowed_entries: Vec<String> = Vec::new();
+            for entry in &checked_entries {
+                if self.entry_style_plan(entry).is_empty() {
+                    let has_detached =
+                        self.entry_if_fragments(&[entry.as_str()]).iter().any(|id| {
+                            self.style_closures
+                                .get(id)
+                                .is_some_and(|c| !c.component_tags.is_empty())
+                        });
+                    if has_detached {
+                        overflowed_entries.push(entry.clone());
+                    }
+                }
+            }
+            if !overflowed_entries.is_empty() {
+                let empty_detached: HashSet<&str> = HashSet::new();
+                for entry in overflowed_entries {
+                    let closure = self.build_style_closure(
+                        &entry,
+                        inlined_style_deps,
+                        false,
+                        &empty_detached,
+                    );
+                    let entry_ifs = self.entry_if_fragments(&[entry.as_str()]);
+                    self.style_closures.insert(entry, closure);
+                    for if_id in entry_ifs {
+                        self.style_closures
+                            .insert(if_id, ComponentStyleClosure::default());
+                    }
+                }
+            }
+        }
     }
 
     fn build_style_closure<'a>(

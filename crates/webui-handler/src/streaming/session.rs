@@ -434,6 +434,7 @@ struct PersistentRenderState {
     body_start_emitted: bool,
     component_asset_styles_emitted: bool,
     body_end_emitted: bool,
+    in_entry_scope: bool,
     route_chain_index: usize,
     route_chain: Option<Vec<crate::route_handler::RouteChainEntry>>,
     route_document_style_targets: Vec<bool>,
@@ -444,7 +445,7 @@ struct PersistentRenderState {
 }
 
 impl PersistentRenderState {
-    fn new(plugin: Option<Box<dyn HandlerPlugin>>) -> Self {
+    fn new(plugin: Option<Box<dyn HandlerPlugin>>, in_entry_scope: bool) -> Self {
         Self {
             local_vars: crate::ScopeMap::default(),
             component_attrs: crate::ScopeMap::default(),
@@ -459,6 +460,7 @@ impl PersistentRenderState {
             body_start_emitted: false,
             component_asset_styles_emitted: false,
             body_end_emitted: false,
+            in_entry_scope,
             route_chain_index: 0,
             route_chain: None,
             route_document_style_targets: Vec::new(),
@@ -520,7 +522,15 @@ impl SessionCore {
             done: false,
             failed: false,
             awaiting_advance: false,
-            render: PersistentRenderState::new(handler.plugin_factory.map(|factory| factory())),
+            render: PersistentRenderState::new(
+                handler.plugin_factory.map(|factory| factory()),
+                protocol.lazy_index().is_some_and(|idx| {
+                    protocol
+                        .render_fragments()
+                        .index(entry_id)
+                        .is_some_and(|slot| idx.is_entry_doc(slot))
+                }),
+            ),
             streaming: StreamingProgress::new(
                 protocol.component_index().len(),
                 protocol.style_resource_index().len(),
@@ -1063,6 +1073,7 @@ impl SessionCore {
             route_document_style_targets: std::mem::take(&mut render.route_document_style_targets),
             reachable_components: std::mem::take(&mut render.reachable_components),
             active_ifs: None,
+            in_entry_scope: render.in_entry_scope,
             streaming: Some(&mut streaming),
             json_scratch: std::mem::take(&mut render.json_scratch),
             scope_pool: std::mem::take(&mut render.scope_pool),
@@ -1087,6 +1098,7 @@ impl SessionCore {
         render.route_children =
             Cow::Owned(std::mem::take(&mut context.route_children).into_owned());
         render.head_end_emitted = context.head_end_emitted;
+        render.in_entry_scope = context.in_entry_scope;
         render.body_start_emitted = context.body_start_emitted;
         render.component_asset_styles_emitted = context.component_asset_styles_emitted;
         render.body_end_emitted = context.body_end_emitted;

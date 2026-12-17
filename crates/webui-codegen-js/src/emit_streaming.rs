@@ -1305,10 +1305,21 @@ fn emit_streaming_component(
         "  const {ssvar} = ctx.str.styleSrcScope; ctx.str.styleSrcScope = {ssvar} && {};",
         comp.streaming_style_source
     );
+    let ievar = if analyzed.flags.has_entry_if {
+        let v = format!("_ie{}", *temp_id);
+        *temp_id += 1;
+        let _ = writeln!(out, "  const {v} = ctx.inE; ctx.inE = false;");
+        Some(v)
+    } else {
+        None
+    };
     let _ = writeln!(
         out,
         "  yield* _sf{target_slot}(ctx, {pvar}, null); s = ctx.s; _so = ctx._so;"
     );
+    if let Some(v) = ievar {
+        let _ = writeln!(out, "  ctx.inE = {v};");
+    }
     let _ = writeln!(out, "  ctx.str.styleSrcScope = {ssvar};");
     if owns {
         out.push_str("  ctx.ssr.pop();\n");
@@ -1323,7 +1334,7 @@ fn emit_streaming_entry_if_entry(
     indent: &str,
 ) {
     out.push_str(indent);
-    out.push_str("if (ctx.str.resolvedEntryIfs.indexOf(");
+    out.push_str("if (ctx.inE && ctx.str.resolvedEntryIfs.indexOf(");
     push_js_string(out, fragment_id);
     out.push_str(") === -1) {\n");
     out.push_str(indent);
@@ -1987,6 +1998,8 @@ function* _strRenderRoute(ctx, r, best) {
   ctx.routeBase = _computeBase(ctx.reqPath, best.m.consumed);
   const savedCh = ctx.routeChildren;
   ctx.routeChildren = r.ch;
+  const savedInE = ctx.inE;
+  ctx.inE = false;
   if (r.cf) {
     const cfGen = _SFNS[r.cf];
     if (cfGen) yield* cfGen(ctx, null, null);
@@ -1997,6 +2010,7 @@ function* _strRenderRoute(ctx, r, best) {
     if (!(_HAS_CLOSURES && comp && comp.sh)) ctx.out += _emitStyleClosure(ctx, r.f, 1);
     yield* _strRenderGenComponent(ctx, r.f);
   }
+  ctx.inE = savedInE;
   ctx.routeBase = savedBase;
   ctx.routeChildren = savedCh;
   ctx.out += "</webui-route>";
@@ -2299,7 +2313,7 @@ export function streamResponse(options) {{
     bis: new Uint8Array(_BIS_BYTES), bss: false, ssr: [], dsr: new Set(),
     ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false,
     bodyEndEmitted: false, casEmitted: false, chainPlan: null, reach: null,
-    hasLazy: {has_lazy}, activeLazy: null, hasEntryIf: {has_entry_if}, entryIfResolved: false, activeEntryIfs: null, str: st,
+    hasLazy: {has_lazy}, activeLazy: null, hasEntryIf: {has_entry_if}, inE: {has_entry_if}, entryIfResolved: false, activeEntryIfs: null, str: st,
   }};
   function stepGen(arg) {{
     try {{

@@ -223,10 +223,9 @@ function _ensureEntryIfs(ctx, s) {
   return ctx.activeEntryIfs;
 }
 function _emitEntryDocStyles(ctx, s) {
-  const eplan = _EPLAN[ctx.entryId];
-  if (eplan === undefined) return _emitStyleClosure(ctx, ctx.entryId, 0);
   const eif = _ensureEntryIfs(ctx, s);
-  if (eif === null) return _emitStyleClosure(ctx, ctx.entryId, 0);
+  const eplan = _EPLAN[ctx.entryId];
+  if (eplan === undefined || eif === null) return _emitStyleClosure(ctx, ctx.entryId, 0);
   let res = "", pc = 0;
   while (pc < eplan.length) {
     const op = eplan[pc];
@@ -567,9 +566,11 @@ fn emit_route_render_helpers(out: &mut String, _analyzed: &AnalyzedProtocol<'_>)
   if (idx !== undefined) ctx.rc[idx >> 3] |= (1 << (idx & 7));
   const owns = _HAS_CLOSURES && !!(c && c.sh);
   if (owns) ctx.ssr.push({ tag, routed: [] });
+  const savedInE = ctx.inE; ctx.inE = false;
   const fn = _FNS[tag];
   if (!fn) throw new Error("Missing fragment: " + tag);
   res += fn(ctx, s, _so, null, null);
+  ctx.inE = savedInE;
   if (owns) ctx.ssr.pop();
   if (savedStrBss) ctx.str.styleSrcScope = true;
   ctx.bss = savedBss;
@@ -590,6 +591,8 @@ function _renderRoute(ctx, s, _so, r, best) {
   ctx.routeChildren = r.ch;
   const savedBss = ctx.bss;
   ctx.bss = ctx.bss && r.ss;
+  const savedInE = ctx.inE;
+  ctx.inE = false;
   if (r.cf) {
     const cfFn = _FNS[r.cf];
     if (!cfFn) throw new Error("Missing fragment: " + r.cf);
@@ -605,6 +608,7 @@ function _renderRoute(ctx, s, _so, r, best) {
     res += _renderGeneratedComponent(ctx, s, _so, r.f, r.ss);
     res += "</" + r.f + ">";
   }
+  ctx.inE = savedInE;
   ctx.bss = savedBss;
   ctx.routeBase = savedBase;
   ctx.routeChildren = savedChildren;
@@ -629,6 +633,8 @@ function _renderOutlet(ctx, s, _so, outletStyleSource) {
     const allowBss = outletStyleSource && mc.ss;
     const savedBss = ctx.bss;
     ctx.bss = ctx.bss && allowBss;
+    const savedInE = ctx.inE;
+    ctx.inE = false;
     const comp = _COMP[mc.f];
     if (!(_HAS_CLOSURES && comp && comp.sh)) res += _emitStyleClosure(ctx, mc.f, 1);
     if (mc.cf) {
@@ -641,6 +647,7 @@ function _renderOutlet(ctx, s, _so, outletStyleSource) {
     if (ctx.str !== null) res += _strPrepGenRootStr(ctx, mc.f);
     res += ">";
     res += _renderGeneratedComponent(ctx, s, _so, mc.f, allowBss);
+    ctx.inE = savedInE;
     ctx.bss = savedBss;
     res += "</" + mc.f + "></webui-route>";
     ctx.routeBase = savedBase;
@@ -848,7 +855,7 @@ fn emit_fragment_function<'a>(
                                 em.chunks.flush(em.out);
                                 push_indent(em.out, em.chunks.indent);
                                 em.out.push_str(
-                                    "if (ctx.str !== null) { if (ctx.str.resolvedEntryIfs.indexOf(",
+                                    "if (ctx.inE && ctx.str !== null && ctx.str.resolvedEntryIfs.indexOf(",
                                 );
                                 push_js_string(em.out, &if_cond.fragment_id);
                                 em.out
@@ -858,11 +865,16 @@ fn emit_fragment_function<'a>(
                                     "); if (ctx.activeEntryIfs !== null) ctx.activeEntryIfs.set.add(",
                                 );
                                 push_js_string(em.out, &if_cond.fragment_id);
-                                em.out.push_str("); ctx.chainPlan = null; }");
+                                em.out.push_str(
+                                    "); ctx.chainPlan = null; ctx.str.chainDirty = true;",
+                                );
                                 if analyzed
                                     .protocol
                                     .style_closures
-                                    .contains_key(&if_cond.fragment_id)
+                                    .get(&if_cond.fragment_id)
+                                    .is_some_and(|c| {
+                                        !c.component_tags.is_empty() || !c.style_chunks.is_empty()
+                                    })
                                 {
                                     em.out.push_str(" out += _emitStyleClosure(ctx, ");
                                     push_js_string(em.out, &if_cond.fragment_id);
@@ -1564,9 +1576,21 @@ impl RenderEmitter<'_> {
             None
         };
 
+        let track_entry_scope =
+            self.analyzed.flags.has_boundaries && self.analyzed.flags.has_entry_if;
+        let ine_var = if track_entry_scope {
+            self.chunks.flush(self.out);
+            let v = format!("_ie{}", self.next_id());
+            push_indent(self.out, self.chunks.indent);
+            let _ = writeln!(self.out, "const {v} = ctx.inE; ctx.inE = false;");
+            Some(v)
+        } else {
+            None
+        };
+
         let props_expr = inline_props_var.unwrap_or("(ctx.col ? (ctx.col = false, ctx.ca) : null)");
 
-        if owns_css_tree || sbss_vars.is_some() {
+        if owns_css_tree || sbss_vars.is_some() || ine_var.is_some() {
             push_indent(self.out, self.chunks.indent);
             let _ = writeln!(
                 self.out,
@@ -1577,6 +1601,12 @@ impl RenderEmitter<'_> {
                 self.out,
                 format!("_f{target_slot}(ctx,s,_so,{props_expr},null)"),
             );
+        }
+
+        if let Some(v) = ine_var {
+            self.chunks.flush(self.out);
+            push_indent(self.out, self.chunks.indent);
+            let _ = writeln!(self.out, "ctx.inE = {v};");
         }
 
         if let Some((bss_var, sss_var)) = sbss_vars {
@@ -1797,7 +1827,7 @@ fn emit_public_render(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     out.push_str("  const meta = _ENTRY_META[entryId];\n");
     let _ = writeln!(
         out,
-        "  const ctx = {{ out: \"\", entryId, reqPath, routeBase: \"/\", routeChildren: [], routeChainIdx: 0, nonce, headInject, bodyInject, invOpt, sInvOpt, inj, ab, fastShadow: {fast_shadow_cond}, rc: new Uint8Array(_RC_BYTES), bis: new Uint8Array(_BIS_BYTES), bss: _HYDRATION && !zstr, ssr: [], dsr: new Set(), ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false, bodyEndEmitted: false, casEmitted: false, chainPlan: null, reach: null, hasLazy: {has_lazy}, activeLazy: null, hasEntryIf: {has_entry_if}, entryIfResolved: false, activeEntryIfs: null, str: null, zstr, zhead: false, zbody: false }};"
+        "  const ctx = {{ out: \"\", entryId, reqPath, routeBase: \"/\", routeChildren: [], routeChainIdx: 0, nonce, headInject, bodyInject, invOpt, sInvOpt, inj, ab, fastShadow: {fast_shadow_cond}, rc: new Uint8Array(_RC_BYTES), bis: new Uint8Array(_BIS_BYTES), bss: _HYDRATION && !zstr, ssr: [], dsr: new Set(), ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false, bodyEndEmitted: false, casEmitted: false, chainPlan: null, reach: null, hasLazy: {has_lazy}, activeLazy: null, hasEntryIf: {has_entry_if}, inE: {has_entry_if}, entryIfResolved: false, activeEntryIfs: null, str: null, zstr, zhead: false, zbody: false }};"
     );
     out.push_str(
         r#"  let html;

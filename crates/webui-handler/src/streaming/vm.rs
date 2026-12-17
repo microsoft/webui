@@ -281,6 +281,7 @@ enum Frame {
 struct RouteEndFrame {
     saved_route_base: Box<str>,
     saved_route_children: Vec<WebUiFragmentRoute>,
+    saved_in_entry_scope: bool,
 }
 
 struct ComponentEndFrame {
@@ -288,6 +289,7 @@ struct ComponentEndFrame {
     component_slot: u32,
     owns_css_tree: bool,
     saved_style_source_scope: bool,
+    saved_in_entry_scope: bool,
 }
 
 struct FragmentFrame {
@@ -764,6 +766,7 @@ impl ContinuationVm {
                     context.writer.write("</webui-route>")?;
                     context.route_base = Cow::Owned(frame.saved_route_base.into_string());
                     context.route_children = Cow::Owned(frame.saved_route_children);
+                    context.in_entry_scope = frame.saved_in_entry_scope;
                 }
                 Frame::Outlet(frame) => self.step_outlet(frame, handler, protocol, context)?,
             }
@@ -1146,11 +1149,13 @@ impl ContinuationVm {
             plugin.push_scope();
         }
         let saved_style_source_scope = streaming_state(context)?.enter_style_source_scope(origin);
+        let saved_in_entry_scope = std::mem::replace(&mut context.in_entry_scope, false);
         self.push(Frame::ComponentEnd(Box::new(ComponentEndFrame {
             saved_local_vars,
             component_slot: slot,
             owns_css_tree,
             saved_style_source_scope,
+            saved_in_entry_scope,
         })))?;
         self.push(Frame::EnterFragment(slot))?;
         Ok(())
@@ -1170,6 +1175,7 @@ impl ContinuationVm {
         context.component_attrs.clear();
         context.component_borrowed_attrs.clear();
         context.collecting_component_attrs = false;
+        context.in_entry_scope = frame.saved_in_entry_scope;
         streaming_state(context)?.restore_style_source_scope(frame.saved_style_source_scope);
         if frame.owns_css_tree {
             let component = protocol
@@ -1199,6 +1205,7 @@ impl ContinuationVm {
             plugin.on_if_start(&if_cond.fragment_id, context.writer)?;
         }
         if condition_met {
+            let slot = fragment_slot(protocol, &if_cond.fragment_id)?;
             if if_cond.lazy {
                 handler.emit_component_style_closure(
                     &if_cond.fragment_id,
@@ -1206,13 +1213,11 @@ impl ContinuationVm {
                     context,
                 )?;
             } else {
-                let slot = fragment_slot(protocol, &if_cond.fragment_id)?;
                 handler.record_streaming_entry_if(slot as usize, &if_cond.fragment_id, context)?;
             }
             if let Some(plugin) = context.plugin.as_mut() {
                 plugin.push_scope();
             }
-            let slot = fragment_slot(protocol, &if_cond.fragment_id)?;
             self.push(Frame::IfEnd { slot })?;
             self.push(Frame::EnterFragment(slot))?;
         } else if let Some(plugin) = context.plugin.as_mut() {
@@ -1719,9 +1724,11 @@ impl ContinuationVm {
             Cow::Owned(route.children.clone()),
         )
         .into_owned();
+        let saved_in_entry_scope = std::mem::replace(&mut context.in_entry_scope, false);
         self.push(Frame::RouteEnd(Box::new(RouteEndFrame {
             saved_route_base,
             saved_route_children,
+            saved_in_entry_scope,
         })))?;
         if !route.fragment_id.is_empty() {
             self.push(Frame::GeneratedComponentStart {
