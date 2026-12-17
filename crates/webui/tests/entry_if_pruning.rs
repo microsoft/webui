@@ -2092,4 +2092,87 @@ LateWidget.define('late-widget');"#,
         partial_chain, ssr_chain,
         "partial chain order must match SSR document order"
     );
+
+    // 9. Post-boundary entry <if> predicted true at start() but flipped false on resume()
+    //    must NOT be advertised in Checkpoint 1's route chain (both native Rust and AOT JS).
+    let flip_files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Flip Post-Boundary Route</title></head>
+<body>
+  <boundary name="b1"><div class="b1">B1</div></boundary>
+  <if condition="showRoutes">
+    <boundary name="b2">
+      <route path="/" component="home-page"></route>
+    </boundary>
+  </if>
+</body>
+</html>"#,
+        ),
+        ("home-page/home-page.html", "<main>Home</main>"),
+        ("home-page/home-page.css", "main { color: navy; }\n"),
+    ];
+    let (_d10, _r10, proto10, js10) =
+        build_fixture(&flip_files, CssStrategy::Link, DomStrategy::Light, false);
+    let proto10 = Arc::new(proto10);
+    let mut sess10 = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&proto10),
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("session10");
+    let st10_0 = sess10
+        .start(&json!({ "showRoutes": true }))
+        .expect("start10");
+    let b10 = st10_0.boundary.expect("b1").instance_id;
+    let st10_1 = sess10
+        .resume(b10, &json!({ "showRoutes": false }), BoundaryMode::Final)
+        .expect("resume10");
+    let st10_2 = sess10.advance().expect("finish10");
+    assert!(st10_2.done);
+    let cp10_html = format!(
+        "{}{}",
+        String::from_utf8(st10_1.bytes).unwrap(),
+        String::from_utf8(st10_2.bytes).unwrap()
+    );
+    assert!(
+        !cp10_html.contains("\"component\":\"home-page\""),
+        "flipped post-boundary entry <if> must not publish unrendered route in Rust checkpoint: {cp10_html}"
+    );
+
+    let js_flip_runner = format!(
+        r#"import * as m from {};
+const dec = (b) => Buffer.from(b).toString('utf8');
+const s = m.streamResponse({{ entry: 'index.html', requestPath: '/' }});
+const r0 = s.start({{ showRoutes: true }});
+const r1 = s.resume(r0.boundary.instanceId, {{ showRoutes: false }}, 'final');
+const r2 = s.advance();
+console.log(JSON.stringify({{ cp: dec(r1.bytes) + dec(r2.bytes), done: r2.done }}));"#,
+        serde_json::to_string(&format!(
+            "file:///{}",
+            js10.to_string_lossy().replace('\\', "/")
+        ))
+        .unwrap()
+    );
+    let js_flip_out = Command::new("node")
+        .args(["--input-type=module", "-e", &js_flip_runner])
+        .output()
+        .expect("node flip");
+    assert!(
+        js_flip_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&js_flip_out.stderr)
+    );
+    let js_flip: Value = serde_json::from_slice(&js_flip_out.stdout).expect("json");
+    assert_eq!(js_flip["done"], true);
+    assert!(
+        !js_flip["cp"]
+            .as_str()
+            .unwrap()
+            .contains("\"component\":\"home-page\""),
+        "flipped post-boundary entry <if> must not publish unrendered route in JS checkpoint: {}",
+        js_flip["cp"]
+    );
 }

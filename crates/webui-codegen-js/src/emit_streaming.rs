@@ -578,7 +578,9 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
   st.chainDirty = false;
   let chainJson = [];
   if ((firstCheckpoint || chainDirty) && _HAS_ROUTES) {
-    const entries = _ensureChain(ctx).entries;
+    const entries = ctx.hasEntryIf
+      ? _collectChainPlan(ctx.entryId, ctx.reqPath, { list: st.resolvedEntryIfs, set: new Set(st.resolvedEntryIfs) }).entries
+      : _ensureChain(ctx).entries;
     chainJson = new Array(entries.length);
     for (let i = 0; i < entries.length; i++) chainJson[i] = _chainEntryJson(entries[i]);
   }

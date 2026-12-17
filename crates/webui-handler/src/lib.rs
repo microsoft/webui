@@ -3903,17 +3903,6 @@ impl WebUIHandler {
         })?;
         if active.has_entry_ifs {
             context.route_chain = None;
-            if let Some(streaming) = context.streaming.as_deref_mut() {
-                for &id in &active.entry_ifs {
-                    if !streaming
-                        .resolved_entry_ifs
-                        .iter()
-                        .any(|existing| existing == id)
-                    {
-                        streaming.resolved_entry_ifs.push(id.to_owned());
-                    }
-                }
-            }
         }
         context.active_ifs = Some(active);
         Ok(())
@@ -3977,13 +3966,6 @@ impl WebUIHandler {
                                     .any(|existing| existing == if_id.as_ref())
                                 {
                                     streaming.shell_entry_if_styles.push(if_id.to_string());
-                                }
-                                if !streaming
-                                    .resolved_entry_ifs
-                                    .iter()
-                                    .any(|existing| existing == if_id.as_ref())
-                                {
-                                    streaming.resolved_entry_ifs.push(if_id.to_string());
                                 }
                             }
                             pc += 1;

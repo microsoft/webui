@@ -237,7 +237,6 @@ function _emitEntryDocStyles(ctx, s) {
       if (eif.set.has(id)) {
         if (ctx.str !== null) {
           if (ctx.str.shellEntryIfs.indexOf(id) === -1) ctx.str.shellEntryIfs.push(id);
-          if (ctx.str.resolvedEntryIfs.indexOf(id) === -1) ctx.str.resolvedEntryIfs.push(id);
         }
         pc++;
       } else {
