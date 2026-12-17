@@ -2289,38 +2289,58 @@ describe('inline style CSSStyleSheet promotion', () => {
     void host;
   });
 
-  test('shadow mount with mixed module and link closure still passes shadow mode to link installer', () => {
-    const doc = fakeDocument();
-    const root = fakeShadow(doc);
-    const host = {} as HTMLElement;
-    const modSheet = { cssRules: [] } as unknown as CSSStyleSheet;
-    setCssModuleLoaderForTests(() => Promise.resolve({ default: modSheet }));
-    try {
-      registerComponentStyles({
-        version: 1,
-        strategy: 'link',
-        resources: {
-          'mix-mod': { kind: 'module', specifier: '#webui-style/mix-mod', css: '.m{color:green}' },
-          'mix-link': { kind: 'link', href: '/mix-link.css' },
-        },
-        closures: {
-          'mix-host': ['mix-mod', 'mix-link'],
-        },
-      }, doc);
-      installComponentStyles('mix-host', root, host);
-      const shadowLinks = (root as unknown as FakeParent).children.filter(
-        (child) => child.localName === 'link',
-      );
-      assert.equal(shadowLinks.length, 1, 'link resource in mixed module+link shadow closure must mount in shadow root');
-      assert.equal(shadowLinks[0].getAttribute('data-webui-resource'), 'mix-link');
-      assert.equal(
-        (doc.head as unknown as FakeParent).children.filter((c) => c.localName === 'link').length,
-        0,
-        'shadow mixed closure link must not be appended into document.head',
-      );
-    } finally {
-      setCssModuleLoaderForTests(undefined);
-    }
+  test('shadow mount with mixed module and link closure still applies FOUC guard and link settlement', () => {
+    withInlineConstructableSheets(() => {
+      const doc = fakeDocument();
+      withAuthorizedLinkTiming(doc, () => {
+        const root = fakeShadow(doc);
+        Object.defineProperty(root, 'firstChild', { get: () => null });
+        const host = fakeHost(doc);
+        const modSheet = { cssRules: [] } as unknown as CSSStyleSheet;
+        const guardEvents: number[] = [];
+        setCssModuleLoaderForTests(() => Promise.resolve({ default: modSheet }));
+        setLinkGuardHook((_h, state) => { guardEvents.push(state); });
+        try {
+          registerComponentStyles({
+            version: 1,
+            strategy: 'link',
+            resources: {
+              'mix-mod': { kind: 'module', specifier: '#webui-style/mix-mod', css: '.m{color:green}' },
+              'mix-link': { kind: 'link', href: '/mix-link.css' },
+            },
+            closures: {
+              'mix-host': ['mix-mod', 'mix-link'],
+            },
+          }, doc);
+          installMountedComponentStyles('mix-host', root, host, COMPONENT_ROOT_FRESH);
+          const children = (root as unknown as FakeParent).children;
+          assert.deepEqual(
+            children.map((child) => child.getAttribute('data-webui-resource')).filter(Boolean),
+            ['mix-mod', 'mix-link'],
+            'mixed [module, link] shadow closure must preserve DOM cascade order',
+          );
+          const shadowLinks = children.filter((child) => child.localName === 'link');
+          assert.equal(shadowLinks.length, 1, 'link resource in mixed module+link shadow closure must mount in shadow root');
+          assert.equal(
+            (doc.head as unknown as FakeParent).children.filter((c) => c.localName === 'link').length,
+            0,
+            'shadow mixed closure link must not be appended into document.head',
+          );
+          assert.deepEqual(guardEvents, [0], 'mixed [module, link] shadow mount must invoke opShadow[2] FOUC guard');
+          assert.equal(host.style.getPropertyValue('visibility'), 'hidden', 'host stays hidden until shadow link settles');
+          assert.equal(host.style.getPropertyValue('transition-property'), 'none', 'host suppresses transitions while guarded');
+
+          shadowLinks[0].sheet = { cssRules: [] } as unknown as CSSStyleSheet;
+          shadowLinks[0].dispatchEvent(new Event('load'));
+          assert.equal(host.style.getPropertyValue('visibility'), '', 'FOUC guard lifts when shadow link loads');
+          assert.equal(host.style.getPropertyValue('transition-property'), '', 'transition guard lifts when shadow link loads');
+          assert.ok(guardEvents.includes(2), 'Link load guard reports settlement on load');
+        } finally {
+          setLinkGuardHook(undefined);
+          setCssModuleLoaderForTests(undefined);
+        }
+      });
+    });
   });
 
   test('preserves Light-DOM SSR cascade order when an SSR module marker precedes a non-module resource marker', async () => {
