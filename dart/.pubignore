@@ -1,0 +1,13 @@
+# Local build, compiled template, and package resolution outputs
+build/
+coverage/
+dist/
+doc/
+pubspec.lock
+pubspec_overrides.yaml
+
+# Internal monorepo tests, fixtures, benchmarks, and binding generator
+benchmark/
+test/
+testdata/
+tool/

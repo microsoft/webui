@@ -2028,7 +2028,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "microsoft-webui"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "actix-web",
  "brotli",
@@ -2061,7 +2061,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-cli"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "actix-web",
  "anyhow",
@@ -2094,7 +2094,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-codegen-js"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "microsoft-webui-protocol",
  "serde_json",
@@ -2103,7 +2103,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-codegen-rust"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "microsoft-webui-handler",
  "microsoft-webui-protocol",
@@ -2114,11 +2114,11 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-css"
-version = "3.5.1"
+version = "3.6.0"
 
 [[package]]
 name = "microsoft-webui-dev-server"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "actix-web",
  "anyhow",
@@ -2152,7 +2152,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-discovery"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "anyhow",
  "expand-tilde",
@@ -2165,7 +2165,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-expressions"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "criterion",
  "microsoft-webui-protocol",
@@ -2177,7 +2177,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-ffi"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "cbindgen",
  "criterion",
@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-handler"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "criterion",
  "memchr",
@@ -2205,7 +2205,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-node"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "microsoft-webui",
  "microsoft-webui-handler",
@@ -2220,7 +2220,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-parser"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "clap",
  "criterion",
@@ -2236,7 +2236,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-press"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "actix-web",
  "anyhow",
@@ -2263,7 +2263,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-projection"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "oxc",
  "serde",
@@ -2272,7 +2272,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-protocol"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "criterion",
  "memchr",
@@ -2286,7 +2286,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-state"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "criterion",
  "microsoft-webui-state-derive",
@@ -2298,7 +2298,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-state-derive"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2307,7 +2307,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-test-utils"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "microsoft-webui-protocol",
  "serde_json",
@@ -2316,7 +2316,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-tokens"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -2325,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-wasm"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "js-sys",
  "microsoft-webui-handler",
