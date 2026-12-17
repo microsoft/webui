@@ -1770,6 +1770,13 @@ LateWidget.define('late-widget');"#,
             .any(|t| t == "inline-pill"),
         "routed Link hostless w-inline CSS must stay in index.html closure"
     );
+    assert!(
+        res3.protocol.style_closures["index.html"]
+            .component_tags
+            .iter()
+            .any(|t| t == "late-widget"),
+        "routed Link streaming boundary Light-DOM CSS must stay in index.html closure for RouteLinks lifetime"
+    );
     let s3_false = json!({ "showLate": false, "lateSecret": "secret-val" });
     let h3_false = render_rust(&proto3, &s3_false, "/");
     assert_eq!(h3_false, render_js(&js3, &s3_false, "/"));

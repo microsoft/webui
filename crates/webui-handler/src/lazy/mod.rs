@@ -135,11 +135,8 @@ pub(crate) fn select<'protocol>(
     let mut steps = 0;
     let mut entry_budget_exceeded = false;
     while let Some(frame) = selection.frames.pop() {
-        if selection.frames.len() > MAX_PLAN_DEPTH {
-            return Err(selection_limit());
-        }
         steps += 1;
-        if steps > MAX_PLAN_STEPS {
+        if steps > MAX_PLAN_STEPS || selection.frames.len() > MAX_PLAN_DEPTH {
             if has_entry_ifs {
                 entry_budget_exceeded = true;
                 break;
@@ -237,14 +234,11 @@ fn select_entry_ifs_only<'protocol, 'state>(
     });
     let mut steps = 0usize;
     while let Some(frame) = state.frames.pop() {
-        if state.frames.len() > MAX_PLAN_DEPTH {
-            return Err(selection_limit());
-        }
         steps += 1;
-        if steps > MAX_PLAN_STEPS {
-            // Entry-only pruning is an optimization: if an unusually large
-            // entry loop exceeds the selector work budget, fall back to
-            // conservative inclusion (marking all prunable entry `<if>` IDs
+        if steps > MAX_PLAN_STEPS || state.frames.len() > MAX_PLAN_DEPTH {
+            // Entry-only pruning is an optimization: if an unusually large or
+            // deeply nested entry loop exceeds the selector budget, fall back
+            // to conservative inclusion (marking all prunable entry `<if>` IDs
             // active so templates, state, and detached CSS remain consistent).
             return Ok(LazySelection {
                 lazy: HashSet::new(),

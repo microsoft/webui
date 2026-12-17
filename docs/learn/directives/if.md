@@ -23,22 +23,21 @@ The welcome message renders when `isLoggedIn` is truthy in the current state.
 
 ## Entry-document pruning
 
-Entry documents such as `index.html` render only on the server and are never
-compiled into reactive client templates. In WebUI-plugin and plain SSR builds,
-when an `<if>` directly in an entry document evaluates to `false` for a request
-(including nested `<if>` blocks and `<if>` inside an entry `<for>` where no
-iteration matches), WebUI automatically omits that branch's exclusive component
-templates and projected hydration state from the response - and omits its
-exclusive stylesheets whenever doing so preserves Light-DOM cascade order and
-routed document-lifetime ownership (some streaming-boundary or hostless-inline
-placements retain eager CSS while still pruning templates and state) - without
-requiring `lazy` or extra syntax. FAST builds (`fast-v2` / `fast-v3`) retain
-entry `<if>` branches automatically; in WebUI builds, passing
-`--keep-client-templates` disables entry-document pruning so components created
-imperatively on the client keep their templates, stylesheets, and projected
-state.
+Entry documents such as `index.html` render only on the server and never
+re-evaluate `<if>` in the browser. In WebUI and plain SSR builds, when an
+`<if>` directly in an entry document is `false` for a request (including nested
+`<if>` blocks and `<if>` inside an entry `<for>` where no item matches), WebUI
+automatically omits that branch's exclusive component templates and hydration
+state, and omits its exclusive stylesheets whenever safe for page styling - no
+`lazy` attribute or extra syntax is required.
+
 When the condition is `true`, the branch renders and hydrates eagerly with zero
 extra network requests.
+
+To opt out when components inside a false entry `<if>` are created imperatively
+on the client with `document.createElement()`, pass `--keep-client-templates`
+(or `keepClientTemplates: true`). FAST builds (`fast-v2` / `fast-v3`) retain
+entry `<if>` branches automatically.
 
 `<if>` directives inside component templates remain reactive in the browser and
 still deliver their client templates and styles unless marked `lazy`.

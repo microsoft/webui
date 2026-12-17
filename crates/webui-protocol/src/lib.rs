@@ -1345,44 +1345,13 @@ impl WebUiProtocol {
             }
         }
 
-        // Retain any boundary-enclosed entry `<if>` that reaches a hostless
-        // style-only inlined CSS dependency (not backed by a custom-element host).
+        // Retain any boundary-enclosed entry `<if>` that reaches a Light-DOM
+        // stylesheet (dormant shell component or hostless `w-inline`) so
+        // Checkpoint 1's immutable `index.html` closure preserves permanent
+        // `RouteLinks` document ownership across later route navigations while
+        // false-branch templates and projected state remain pruned.
         for if_id in boundary_ifs {
-            let mut seen = HashSet::new();
-            let mut work = vec![if_id];
-            let mut has_hostless = false;
-            while let Some(fid) = work.pop() {
-                if !seen.insert(fid) {
-                    continue;
-                }
-                if let Some(deps) = inlined_style_deps.get(fid) {
-                    if deps.iter().any(|(_, tag)| {
-                        !self.fragments.contains_key(tag)
-                            && self.component_style_resource(tag).is_some()
-                    }) {
-                        has_hostless = true;
-                        break;
-                    }
-                }
-                let Some(list) = self.fragments.get(fid) else {
-                    continue;
-                };
-                for frag in &list.fragments {
-                    match frag.fragment.as_ref() {
-                        Some(web_ui_fragment::Fragment::ForLoop(fl)) => {
-                            work.push(fl.fragment_id.as_str());
-                        }
-                        Some(web_ui_fragment::Fragment::IfCond(ic)) if !ic.lazy => {
-                            work.push(ic.fragment_id.as_str());
-                        }
-                        Some(web_ui_fragment::Fragment::Attribute(a)) if !a.template.is_empty() => {
-                            work.push(a.template.as_str());
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if has_hostless {
+            if self.fragment_has_light_style(if_id, inlined_style_deps) {
                 retained.insert(if_id.to_owned());
             }
         }
