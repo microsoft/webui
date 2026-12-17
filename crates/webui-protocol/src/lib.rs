@@ -1409,6 +1409,93 @@ impl WebUiProtocol {
         false
     }
 
+    fn push_light_route_scan_children<'a>(
+        &'a self,
+        fid: &'a str,
+        routes: &mut Vec<&'a WebUiFragmentRoute>,
+        frags: &mut Vec<&'a str>,
+    ) {
+        let Some(list) = self.fragments.get(fid) else {
+            return;
+        };
+        for frag in &list.fragments {
+            match frag.fragment.as_ref() {
+                Some(web_ui_fragment::Fragment::Route(r)) => routes.push(r),
+                Some(web_ui_fragment::Fragment::Component(comp))
+                    if !self.component_uses_shadow_dom(&comp.fragment_id) =>
+                {
+                    frags.push(comp.fragment_id.as_str());
+                }
+                Some(web_ui_fragment::Fragment::ForLoop(fl)) => {
+                    frags.push(fl.fragment_id.as_str());
+                }
+                Some(web_ui_fragment::Fragment::IfCond(ic)) if !ic.lazy => {
+                    frags.push(ic.fragment_id.as_str());
+                }
+                Some(web_ui_fragment::Fragment::Attribute(a)) if !a.template.is_empty() => {
+                    frags.push(a.template.as_str());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn has_document_light_route_style<'a>(
+        &'a self,
+        mut routes: Vec<&'a WebUiFragmentRoute>,
+        mut frags: Vec<&'a str>,
+        inlined_style_deps: &HashMap<String, Vec<(usize, String)>>,
+    ) -> bool {
+        let mut visited = HashSet::new();
+        loop {
+            if let Some(cur) = routes.pop() {
+                let content = cur.content_fragment_id.as_str();
+                if !content.is_empty() {
+                    if self.fragment_has_light_style(content, inlined_style_deps) {
+                        return true;
+                    }
+                    frags.push(content);
+                }
+                let comp = cur.fragment_id.as_str();
+                if !comp.is_empty() {
+                    if self.component_uses_shadow_dom(comp) {
+                        continue;
+                    }
+                    if self.fragment_has_light_style(comp, inlined_style_deps) {
+                        return true;
+                    }
+                    frags.push(comp);
+                }
+                routes.extend(&cur.children);
+            } else if let Some(fid) = frags.pop() {
+                if visited.insert(fid) {
+                    self.push_light_route_scan_children(fid, &mut routes, &mut frags);
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+
+    fn component_entry_cascade_style(
+        &self,
+        fid: &str,
+        in_boundary: bool,
+        inlined_style_deps: &HashMap<String, Vec<(usize, String)>>,
+    ) -> Option<EntryCascadeEvent<'static>> {
+        if self.component_uses_shadow_dom(fid) {
+            return None;
+        }
+        let has_light = self.fragment_has_light_style(fid, inlined_style_deps);
+        if has_light && !in_boundary {
+            return Some(EntryCascadeEvent::LightStyle { in_boundary: false });
+        }
+        if self.has_document_light_route_style(Vec::new(), vec![fid], inlined_style_deps) {
+            return Some(EntryCascadeEvent::LightStyle { in_boundary: false });
+        }
+        has_light.then_some(EntryCascadeEvent::LightStyle { in_boundary })
+    }
+
     fn fragment_has_light_style(
         &self,
         root: &str,
@@ -1539,17 +1626,24 @@ impl WebUiProtocol {
                         {
                             seen_boundary = true;
                         }
-                        if !self.component_uses_shadow_dom(&comp.fragment_id)
-                            && self.fragment_has_light_style(&comp.fragment_id, inlined_style_deps)
-                        {
-                            events.push(EntryCascadeEvent::LightStyle {
-                                in_boundary: b_depth > 0,
-                            });
+                        if let Some(ev) = self.component_entry_cascade_style(
+                            &comp.fragment_id,
+                            b_depth > 0,
+                            inlined_style_deps,
+                        ) {
+                            events.push(ev);
                         }
                     }
                     Some(web_ui_fragment::Fragment::Route(r)) => {
                         if self.route_subtree_contains_boundary(r) {
                             seen_boundary = true;
+                        }
+                        if self.has_document_light_route_style(
+                            vec![r],
+                            Vec::new(),
+                            inlined_style_deps,
+                        ) {
+                            events.push(EntryCascadeEvent::LightStyle { in_boundary: false });
                         }
                     }
                     Some(web_ui_fragment::Fragment::ForLoop(fl)) => {
@@ -1598,8 +1692,20 @@ impl WebUiProtocol {
                                     .fragment_has_light_style(target, inlined_style_deps),
                                 loop_id: outer_loop_id,
                             });
+                            if self.has_document_light_route_style(
+                                Vec::new(),
+                                vec![target],
+                                inlined_style_deps,
+                            ) {
+                                events.push(EntryCascadeEvent::LightStyle { in_boundary: false });
+                            }
                         } else if !descends_for_boundary
-                            && self.fragment_has_light_style(target, inlined_style_deps)
+                            && (self.fragment_has_light_style(target, inlined_style_deps)
+                                || self.has_document_light_route_style(
+                                    Vec::new(),
+                                    vec![target],
+                                    inlined_style_deps,
+                                ))
                         {
                             events.push(EntryCascadeEvent::LightStyle { in_boundary: false });
                         }

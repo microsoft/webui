@@ -2412,4 +2412,125 @@ console.log(JSON.stringify({{ done: r2.done }}));"#,
         "{}",
         String::from_utf8_lossy(&js14_out.stderr)
     );
+
+    // 14. Style-strategy Light-DOM cascade: `<boundary> -> styled <if> -> matched <route>`
+    //     must emit the `<if>` component's `<style>` BEFORE the matched route's `<style>`
+    //     in `<head>` (matching source order & pre-pruning baseline) for both Rust and AOT JS.
+    let style_route_files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Boundary If Before Route Style</title></head>
+<body>
+  <boundary name="b1"><div class="b1">B1</div></boundary>
+  <if condition="showIf"><boundary name="b2"><if-card></if-card></boundary></if>
+  <boundary name="b3"><route path="/" component="route-card" exact></route></boundary>
+</body>
+</html>"#,
+        ),
+        ("if-card/if-card.html", "<div class=\"shared\">IF</div>"),
+        (
+            "if-card/if-card.css",
+            ".shared { color: rgb(11, 22, 33); }\n",
+        ),
+        (
+            "route-card/route-card.html",
+            "<div class=\"shared\">ROUTE</div>",
+        ),
+        (
+            "route-card/route-card.css",
+            ".shared { color: rgb(44, 55, 66); }\n",
+        ),
+    ];
+    let (_d15, res15, proto15, js15) = build_fixture(
+        &style_route_files,
+        CssStrategy::Style,
+        DomStrategy::Light,
+        false,
+    );
+    assert_eq!(
+        res15.protocol.style_closures["index.html"].component_tags,
+        vec!["if-card"],
+        "post-boundary <if> preceding a document-target styled <route> must stay eager in index.html closure"
+    );
+    let proto15 = Arc::new(proto15);
+    let mut sess15 = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&proto15),
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("session15");
+    let st15_0 = sess15.start(&json!({ "showIf": true })).expect("start15");
+    let mut bytes15 = st15_0.bytes;
+    let mut pending = st15_0.boundary;
+    while let Some(b) = pending {
+        let step = sess15
+            .resume(
+                b.instance_id,
+                &json!({ "showIf": true }),
+                BoundaryMode::Final,
+            )
+            .expect("resume15");
+        bytes15.extend_from_slice(&step.bytes);
+        if step.done {
+            pending = None;
+        } else if step.boundary.is_some() {
+            pending = step.boundary;
+        } else {
+            let adv = sess15.advance().expect("advance15");
+            bytes15.extend_from_slice(&adv.bytes);
+            pending = adv.boundary;
+        }
+    }
+    let html15 = String::from_utf8(bytes15).expect("utf8 html15");
+    let if_pos = html15
+        .find("rgb(11, 22, 33)")
+        .expect("if-card style present in Rust stream");
+    let route_pos = html15
+        .find("rgb(44, 55, 66)")
+        .expect("route-card style present in Rust stream");
+    assert!(
+        if_pos < route_pos,
+        "Rust Style stream must emit post-boundary <if> CSS before later matched <route> CSS: {html15}"
+    );
+
+    let js15_runner = format!(
+        r#"import * as m from {};
+const dec = (b) => new TextDecoder().decode(b);
+const s = m.streamResponse({{ entry: 'index.html', requestPath: '/' }});
+let r = s.start({{ showIf: true }});
+let html = dec(r.bytes);
+while (!r.done) {{
+  r = r.boundary ? s.resume(r.boundary.instanceId, {{ showIf: true }}, 'final') : s.advance();
+  html += dec(r.bytes);
+}}
+console.log(JSON.stringify({{ html, done: r.done }}));"#,
+        serde_json::to_string(&format!(
+            "file:///{}",
+            js15.to_string_lossy().replace('\\', "/")
+        ))
+        .unwrap()
+    );
+    let js15_out = Command::new("node")
+        .args(["--input-type=module", "-e", &js15_runner])
+        .output()
+        .expect("node style route cascade");
+    assert!(
+        js15_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&js15_out.stderr)
+    );
+    let js15_val: Value = serde_json::from_slice(&js15_out.stdout).expect("json15");
+    let js15_html = js15_val["html"].as_str().expect("html15");
+    let js_if_pos = js15_html
+        .find("rgb(11, 22, 33)")
+        .expect("if-card style present in AOT JS stream");
+    let js_route_pos = js15_html
+        .find("rgb(44, 55, 66)")
+        .expect("route-card style present in AOT JS stream");
+    assert!(
+        js_if_pos < js_route_pos,
+        "AOT JS Style stream must emit post-boundary <if> CSS before later matched <route> CSS: {js15_html}"
+    );
 }
