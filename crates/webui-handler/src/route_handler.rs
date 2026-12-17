@@ -3498,16 +3498,98 @@ fn collect_inventory_and_chain<'protocol>(
     let mut component_ids: Vec<String> = Vec::new();
     let mut chain = Vec::new();
     let mut arena = RouteBaseArena::new();
-    let mut stack = vec![QueuedFragment {
+    enum InvChainStep<'protocol> {
+        Frag(QueuedFragment<'protocol>),
+        Route {
+            route_frag: &'protocol WebUIFragmentRoute,
+            rm: route_matcher::RouteMatch,
+            route_base: u32,
+        },
+    }
+
+    let mut stack: Vec<InvChainStep<'protocol>> = vec![InvChainStep::Frag(QueuedFragment {
         id: entry_id,
         inventoryable: false,
         route_base: RouteBaseArena::ROOT,
         in_entry_scope: index
             .active_lazy
             .is_some_and(|selection| selection.has_entry_ifs),
-    }];
+    })];
 
-    while let Some(queued) = stack.pop() {
+    while let Some(step) = stack.pop() {
+        let queued = match step {
+            InvChainStep::Frag(queued) => queued,
+            InvChainStep::Route {
+                route_frag,
+                rm,
+                route_base,
+            } => {
+                if !route_frag.fragment_id.is_empty() {
+                    chain.push(RouteChainEntry {
+                        component: route_frag.fragment_id.clone(),
+                        path: route_frag.path.clone(),
+                        params: rm.params,
+                        exact: route_frag.exact,
+                        allowed_query: route_frag.allowed_query.clone(),
+                        keep_alive: route_frag.keep_alive,
+                        cache_tags: route_frag.cache_tags.clone(),
+                        invalidates: route_frag.invalidates.clone(),
+                        pending_component: route_frag.pending_component.clone(),
+                        error_component: route_frag.error_component.clone(),
+                    });
+
+                    let child_route_base = arena.intern_owned(route_matcher::compute_route_base(
+                        request_path,
+                        rm.consumed_segments,
+                    ));
+
+                    let is_inventoryable = protocol
+                        .components
+                        .get(&route_frag.fragment_id)
+                        .is_some_and(has_template_payload);
+                    let mut route_sub = vec![QueuedFragment {
+                        id: &route_frag.fragment_id,
+                        inventoryable: is_inventoryable,
+                        route_base: child_route_base,
+                        in_entry_scope: false,
+                    }];
+                    collect_route_boundary_components(
+                        std::slice::from_ref(route_frag),
+                        child_route_base,
+                        protocol,
+                        &mut route_sub,
+                    );
+                    if !route_frag.children.is_empty() {
+                        walk_children_for_inventory_and_chain(
+                            &route_frag.children,
+                            child_route_base,
+                            ChainWalkSinks {
+                                stack: &mut route_sub,
+                                chain: &mut chain,
+                                arena: &mut arena,
+                            },
+                            &ChildWalkCtx {
+                                request_path,
+                                protocol,
+                                route_index: index.route_index,
+                            },
+                        );
+                    }
+                    for item in route_sub.into_iter().rev() {
+                        stack.push(InvChainStep::Frag(item));
+                    }
+                }
+                if !route_frag.content_fragment_id.is_empty() {
+                    stack.push(InvChainStep::Frag(QueuedFragment {
+                        id: &route_frag.content_fragment_id,
+                        inventoryable: false,
+                        route_base,
+                        in_entry_scope: false,
+                    }));
+                }
+                continue;
+            }
+        };
         if queued.id.is_empty() {
             continue;
         }
@@ -3523,13 +3605,13 @@ fn collect_inventory_and_chain<'protocol>(
             continue;
         }
         if let Some(fragment) = protocol.client_fragments.get(queued.id) {
-            for dependency in &fragment.dependencies {
-                stack.push(QueuedFragment {
+            for dependency in fragment.dependencies.iter().rev() {
+                stack.push(InvChainStep::Frag(QueuedFragment {
                     id: dependency,
                     inventoryable: true,
                     route_base: queued.route_base,
                     in_entry_scope: false,
-                });
+                }));
             }
         }
 
@@ -3547,22 +3629,20 @@ fn collect_inventory_and_chain<'protocol>(
         for frag in frag_list.fragments.iter().rev() {
             match frag.fragment.as_ref() {
                 Some(Fragment::Component(component)) => {
-                    // Inventory: components are inventoryable
-                    stack.push(QueuedFragment {
+                    stack.push(InvChainStep::Frag(QueuedFragment {
                         id: &component.fragment_id,
                         inventoryable: true,
                         route_base: queued.route_base,
                         in_entry_scope: false,
-                    });
+                    }));
                 }
                 Some(Fragment::ForLoop(for_loop)) => {
-                    // Inventory: follow control-flow edges conservatively
-                    stack.push(QueuedFragment {
+                    stack.push(InvChainStep::Frag(QueuedFragment {
                         id: &for_loop.fragment_id,
                         inventoryable: false,
                         route_base: queued.route_base,
                         in_entry_scope: queued.in_entry_scope,
-                    });
+                    }));
                 }
                 Some(Fragment::IfCond(if_cond))
                     if should_follow_if(
@@ -3572,92 +3652,33 @@ fn collect_inventory_and_chain<'protocol>(
                         index.active_lazy,
                     ) =>
                 {
-                    stack.push(QueuedFragment {
+                    stack.push(InvChainStep::Frag(QueuedFragment {
                         id: &if_cond.fragment_id,
                         inventoryable: false,
                         route_base: queued.route_base,
                         in_entry_scope: queued.in_entry_scope,
-                    });
+                    }));
                 }
 
                 Some(Fragment::Attribute(attr)) if !attr.template.is_empty() => {
-                    stack.push(QueuedFragment {
+                    stack.push(InvChainStep::Frag(QueuedFragment {
                         id: &attr.template,
                         inventoryable: false,
                         route_base: queued.route_base,
                         in_entry_scope: queued.in_entry_scope,
-                    });
+                    }));
                 }
                 Some(Fragment::Route(route_frag)) => {
                     let is_selected = matched_route
                         .as_ref()
                         .is_some_and(|(best_key, _)| best_key == route_frag.fragment_id.as_str());
-                    if is_selected && !route_frag.content_fragment_id.is_empty() {
-                        stack.push(QueuedFragment {
-                            id: &route_frag.content_fragment_id,
-                            inventoryable: false,
-                            route_base: queued.route_base,
-                            in_entry_scope: false,
-                        });
-                    }
-                    if is_selected && !route_frag.fragment_id.is_empty() {
+                    if is_selected {
                         if let Some((_, ref rm)) = matched_route {
-                            // Chain: record matched route entry
-                            chain.push(RouteChainEntry {
-                                component: route_frag.fragment_id.clone(),
-                                path: route_frag.path.clone(),
-                                params: rm.params.clone(),
-                                exact: route_frag.exact,
-                                allowed_query: route_frag.allowed_query.clone(),
-                                keep_alive: route_frag.keep_alive,
-                                cache_tags: route_frag.cache_tags.clone(),
-                                invalidates: route_frag.invalidates.clone(),
-                                pending_component: route_frag.pending_component.clone(),
-                                error_component: route_frag.error_component.clone(),
+                            stack.push(InvChainStep::Route {
+                                route_frag,
+                                rm: rm.clone(),
+                                route_base: queued.route_base,
                             });
-
-                            let child_route_base =
-                                arena.intern_owned(route_matcher::compute_route_base(
-                                    request_path,
-                                    rm.consumed_segments,
-                                ));
-
-                            // Inventory: follow matched route component
-                            let is_inventoryable = protocol
-                                .components
-                                .get(&route_frag.fragment_id)
-                                .is_some_and(has_template_payload);
-                            stack.push(QueuedFragment {
-                                id: &route_frag.fragment_id,
-                                inventoryable: is_inventoryable,
-                                route_base: child_route_base,
-                                in_entry_scope: false,
-                            });
-
-                            collect_route_boundary_components(
-                                std::slice::from_ref(route_frag),
-                                child_route_base,
-                                protocol,
-                                &mut stack,
-                            );
-
-                            // Both: walk nested child routes
-                            if !route_frag.children.is_empty() {
-                                walk_children_for_inventory_and_chain(
-                                    &route_frag.children,
-                                    child_route_base,
-                                    ChainWalkSinks {
-                                        stack: &mut stack,
-                                        chain: &mut chain,
-                                        arena: &mut arena,
-                                    },
-                                    &ChildWalkCtx {
-                                        request_path,
-                                        protocol,
-                                        route_index: index.route_index,
-                                    },
-                                );
-                            }
                         }
                     }
                 }
@@ -4433,18 +4454,82 @@ pub(crate) fn collect_route_chain_plan_with_selection(
     route_index: &CompiledRouteIndex,
     active: Option<&crate::lazy::LazySelection<'_>>,
 ) -> RouteChainPlan {
+    enum RouteChainStep<'a> {
+        Frag(RouteChainWork),
+        Route {
+            route_frag: &'a WebUIFragmentRoute,
+            rm: route_matcher::RouteMatch,
+            targets_document: bool,
+        },
+    }
+
     let mut chain = Vec::new();
     let mut document_style_targets = Vec::new();
     let mut matched_inline_content = false;
     let mut visited_fragments = HashSet::new();
-    let mut stack = vec![RouteChainWork {
+    let mut stack: Vec<RouteChainStep<'_>> = vec![RouteChainStep::Frag(RouteChainWork {
         id: entry_id.to_string(),
         route_base: "/".to_string(),
         targets_document: !protocol.component_uses_shadow_dom(entry_id),
         in_entry_scope: active.is_some_and(|selection| selection.has_entry_ifs),
-    }];
+    })];
 
-    while let Some(queued) = stack.pop() {
+    while let Some(step) = stack.pop() {
+        let queued = match step {
+            RouteChainStep::Frag(queued) => queued,
+            RouteChainStep::Route {
+                route_frag,
+                rm,
+                targets_document: parent_targets_document,
+            } => {
+                if !route_frag.fragment_id.is_empty() {
+                    let targets_document = parent_targets_document
+                        && !protocol.component_uses_shadow_dom(&route_frag.fragment_id);
+                    chain.push(RouteChainEntry {
+                        component: route_frag.fragment_id.clone(),
+                        path: route_frag.path.clone(),
+                        params: rm.params,
+                        exact: route_frag.exact,
+                        allowed_query: route_frag.allowed_query.clone(),
+                        keep_alive: route_frag.keep_alive,
+                        cache_tags: route_frag.cache_tags.clone(),
+                        invalidates: route_frag.invalidates.clone(),
+                        pending_component: route_frag.pending_component.clone(),
+                        error_component: route_frag.error_component.clone(),
+                    });
+                    document_style_targets.push(targets_document);
+
+                    let child_route_base =
+                        route_matcher::compute_route_base(request_path, rm.consumed_segments);
+
+                    stack.push(RouteChainStep::Frag(RouteChainWork {
+                        id: route_frag.fragment_id.clone(),
+                        route_base: child_route_base.clone(),
+                        targets_document,
+                        in_entry_scope: false,
+                    }));
+
+                    let mut output = RouteChainOutput {
+                        entries: &mut chain,
+                        document_style_targets: &mut document_style_targets,
+                    };
+                    collect_chain_from_children(
+                        &route_frag.children,
+                        &child_route_base,
+                        targets_document,
+                        &mut output,
+                        &mut ChildWalkCtx {
+                            request_path,
+                            protocol,
+                            route_index,
+                        },
+                    );
+                } else if !route_frag.content_fragment_id.is_empty() {
+                    matched_inline_content = true;
+                }
+                continue;
+            }
+        };
         if queued.id.is_empty()
             || !visited_fragments.insert((
                 queued.id.clone(),
@@ -4469,87 +4554,46 @@ pub(crate) fn collect_route_chain_plan_with_selection(
         for frag in frag_list.fragments.iter().rev() {
             match frag.fragment.as_ref() {
                 Some(Fragment::Component(component)) => {
-                    stack.push(RouteChainWork {
+                    stack.push(RouteChainStep::Frag(RouteChainWork {
                         id: component.fragment_id.clone(),
                         route_base: queued.route_base.clone(),
                         targets_document: queued.targets_document
                             && !protocol.component_uses_shadow_dom(&component.fragment_id),
                         in_entry_scope: false,
-                    });
+                    }));
                 }
                 Some(Fragment::ForLoop(for_loop)) => {
-                    stack.push(RouteChainWork {
+                    stack.push(RouteChainStep::Frag(RouteChainWork {
                         id: for_loop.fragment_id.clone(),
                         route_base: queued.route_base.clone(),
                         targets_document: queued.targets_document,
                         in_entry_scope: queued.in_entry_scope,
-                    });
+                    }));
                 }
                 Some(Fragment::IfCond(if_cond))
                     if if_cond.lazy
                         || should_follow_if(protocol, if_cond, queued.in_entry_scope, active) =>
                 {
-                    stack.push(RouteChainWork {
+                    stack.push(RouteChainStep::Frag(RouteChainWork {
                         id: if_cond.fragment_id.clone(),
                         route_base: queued.route_base.clone(),
                         targets_document: queued.targets_document,
                         in_entry_scope: queued.in_entry_scope,
-                    });
+                    }));
                 }
 
                 Some(Fragment::Route(route_frag)) => {
                     let is_selected = matched_route
                         .as_ref()
                         .is_some_and(|(best_key, _)| best_key == route_frag.fragment_id.as_str());
-                    if is_selected && !route_frag.fragment_id.is_empty() {
+                    if is_selected {
                         if let Some((_, ref rm)) = matched_route {
-                            let targets_document = queued.targets_document
-                                && !protocol.component_uses_shadow_dom(&route_frag.fragment_id);
-                            chain.push(RouteChainEntry {
-                                component: route_frag.fragment_id.clone(),
-                                path: route_frag.path.clone(),
-                                params: rm.params.clone(),
-                                exact: route_frag.exact,
-                                allowed_query: route_frag.allowed_query.clone(),
-                                keep_alive: route_frag.keep_alive,
-                                cache_tags: route_frag.cache_tags.clone(),
-                                invalidates: route_frag.invalidates.clone(),
-                                pending_component: route_frag.pending_component.clone(),
-                                error_component: route_frag.error_component.clone(),
+                            stack.push(RouteChainStep::Route {
+                                route_frag,
+                                rm: rm.clone(),
+                                targets_document: queued.targets_document,
                             });
-                            document_style_targets.push(targets_document);
-
-                            let child_route_base = route_matcher::compute_route_base(
-                                request_path,
-                                rm.consumed_segments,
-                            );
-
-                            stack.push(RouteChainWork {
-                                id: route_frag.fragment_id.clone(),
-                                route_base: child_route_base.clone(),
-                                targets_document,
-                                in_entry_scope: false,
-                            });
-
-                            // Walk nested children iteratively
-                            let mut output = RouteChainOutput {
-                                entries: &mut chain,
-                                document_style_targets: &mut document_style_targets,
-                            };
-                            collect_chain_from_children(
-                                &route_frag.children,
-                                &child_route_base,
-                                targets_document,
-                                &mut output,
-                                &mut ChildWalkCtx {
-                                    request_path,
-                                    protocol,
-                                    route_index,
-                                },
-                            );
                         }
-                    } else if is_selected && !route_frag.content_fragment_id.is_empty() {
-                        matched_inline_content = true;
                     }
                 }
                 _ => {}

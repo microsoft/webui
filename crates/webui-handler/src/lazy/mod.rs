@@ -157,7 +157,8 @@ pub(crate) fn select<'protocol>(
     // activate all prunable entry `<if>` branches so templates, state, and CSS
     // remain consistent.
     selection.frames.clear();
-    selection.scopes.truncate(1);
+    selection.scopes.clear();
+    selection.scopes.push(Scope::new(0));
     selection.loops.clear();
     selection.base = Cow::Borrowed("/");
     selection.children = &[];

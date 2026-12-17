@@ -1888,7 +1888,10 @@ fn emit_entry_if_selector(
         };
         let _ = writeln!(
             out,
-            "function _selIf{slot}(s, _so, lp, skipB, outL, outS) {{"
+            "function _selIf{slot}(s, _so, lp, skipB, outL, outS, lim) {{"
+        );
+        out.push_str(
+            "  if (++lim.s > 1000000 || ++lim.d > 256) { lim.hit = true; lim.d--; return; }\n",
         );
         let mut bdepth = 0usize;
         for frag in &list.fragments {
@@ -1905,7 +1908,7 @@ fn emit_entry_if_selector(
                     if bdepth > 0 {
                         out.push_str("  if (!skipB) {\n");
                     }
-                    let _ = writeln!(out, "{indent}if ({cond_expr}) {{");
+                    let _ = writeln!(out, "{indent}if (!lim.hit && ({cond_expr})) {{");
                     if !if_cond.lazy
                         && analyzed
                             .entry_if_fragments
@@ -1929,7 +1932,7 @@ fn emit_entry_if_selector(
                         {
                             let _ = writeln!(
                                 out,
-                                "{indent}  _selIf{child_slot}(s, _so, lp, skipB, outL, outS);"
+                                "{indent}  _selIf{child_slot}(s, _so, lp, skipB, outL, outS, lim);"
                             );
                         }
                     }
@@ -1959,12 +1962,13 @@ fn emit_entry_if_selector(
                         out.push_str(");\n");
                         let _ = writeln!(
                             out,
-                            "{indent}if (_ea{id} !== null) for (let _ei{id} = 0; _ei{id} < _ea{id}.length; _ei{id}++) {{"
+                            "{indent}if (_ea{id} !== null) for (let _ei{id} = 0; _ei{id} < _ea{id}.length && !lim.hit; _ei{id}++) {{"
                         );
                         out.push_str(indent);
                         let _ = write!(out, "  _selIf{child_slot}(s, _so, {{n:");
                         push_js_string(out, &for_loop.item);
-                        let _ = writeln!(out, ",v:_ea{id}[_ei{id}],p:lp}}, skipB, outL, outS);");
+                        let _ =
+                            writeln!(out, ",v:_ea{id}[_ei{id}],p:lp}}, skipB, outL, outS, lim);");
                         let _ = writeln!(out, "{indent}}}");
                         if bdepth > 0 {
                             out.push_str("  }\n");
@@ -1974,12 +1978,35 @@ fn emit_entry_if_selector(
                 _ => {}
             }
         }
-        out.push_str("}\n");
+        out.push_str("  lim.d--;\n}\n");
     }
+
+    out.push_str("const _ALL_EIFS = Object.assign(Object.create(null), {");
+    let mut first_all = true;
+    for &entry_id in &analyzed.fragment_ids {
+        if !analyzed.entries_with_entry_if.contains(entry_id) {
+            continue;
+        }
+        if !first_all {
+            out.push(',');
+        }
+        first_all = false;
+        push_js_string(out, entry_id);
+        out.push_str(":[");
+        let all_ids = analyzed.protocol.prunable_entry_if_fragments(&[entry_id]);
+        for (i, id) in all_ids.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_js_string(out, id);
+        }
+        out.push(']');
+    }
+    out.push_str("});\n");
 
     out.push_str("function _selectEntryIfs(entryId, s, skipB) {\n");
     out.push_str("  const _so = _isObj(s);\n");
-    out.push_str("  const list = [], set = new Set();\n");
+    out.push_str("  const list = [], set = new Set(), lim = { s: 0, d: 0, hit: false };\n");
     out.push_str("  switch (entryId) {\n");
     for &entry_id in &analyzed.fragment_ids {
         if !analyzed.entries_with_entry_if.contains(entry_id) {
@@ -1990,12 +2017,20 @@ fn emit_entry_if_selector(
             push_js_string(out, entry_id);
             let _ = writeln!(
                 out,
-                ": _selIf{slot}(s, _so, null, skipB, list, set); return {{ list, set }};"
+                ": _selIf{slot}(s, _so, null, skipB, list, set, lim); break;"
             );
         }
     }
     out.push_str("    default: return null;\n");
     out.push_str("  }\n");
+    out.push_str("  if (lim.hit) {\n");
+    out.push_str("    const all = _ALL_EIFS[entryId] || [];\n");
+    out.push_str("    list.length = 0; set.clear();\n");
+    out.push_str(
+        "    for (let i = 0; i < all.length; i++) { list.push(all[i]); set.add(all[i]); }\n",
+    );
+    out.push_str("  }\n");
+    out.push_str("  return { list, set };\n");
     out.push_str("}\n");
     Ok(())
 }
