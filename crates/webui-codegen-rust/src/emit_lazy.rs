@@ -54,6 +54,9 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
     let _ = writeln!(out, "    active_lazy_bits: [u64; {lazy_words}],");
     let _ = writeln!(out, "    steps: usize,");
     let _ = writeln!(out, "    depth: usize,");
+    if analyzed.has_lazy && analyzed.has_entry_if {
+        let _ = writeln!(out, "    skip_entry_ifs: bool,");
+    }
     if analyzed.has_routes {
         let _ = writeln!(out, "    route_base: std::borrow::Cow<'opt, str>,");
         let _ = writeln!(
@@ -79,6 +82,9 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
     let _ = writeln!(out, "            active_lazy_bits: [0u64; {lazy_words}],");
     let _ = writeln!(out, "            steps: 0,");
     let _ = writeln!(out, "            depth: 0,");
+    if analyzed.has_lazy && analyzed.has_entry_if {
+        let _ = writeln!(out, "            skip_entry_ifs: false,");
+    }
     if analyzed.has_routes {
         let _ = writeln!(
             out,
@@ -154,17 +160,26 @@ fn emit_select_lazy_for_entry(out: &mut String, analyzed: &AnalyzedProtocol) {
     for entry_id in &analyzed.entry_targets {
         if let Some(&slot) = analyzed.fragment_slots.get(entry_id) {
             let flags = analyzed.effective_lazy_flag(slot);
-            if flags & LAZY_FLAG_HAS_LAZY != 0 {
+            let bits_lit: Vec<String> = all_entry_bits
+                .iter()
+                .map(|w| format!("{w:#x}u64"))
+                .collect();
+            let has_lazy = flags & LAZY_FLAG_HAS_LAZY != 0;
+            let has_entry = flags & LAZY_FLAG_HAS_ENTRY_IF != 0;
+            if has_lazy && has_entry {
+                let _ = writeln!(
+                    out,
+                    "        {} => {{ if let Err(__err) = select_lazy_entry_{slot}(&mut ctx) {{ if ctx.steps > aot::LAZY_MAX_STEPS && ctx.depth <= aot::LAZY_MAX_DEPTH {{ ctx = LazySelectCtx::new(root, request_path); ctx.skip_entry_ifs = true; select_lazy_entry_{slot}(&mut ctx)?; let __all = [{}]; for (__dst, __src) in ctx.active_lazy_bits.iter_mut().zip(__all.iter()) {{ *__dst |= *__src; }} }} else {{ return Err(__err); }} }} }}",
+                    rust_str_lit(entry_id),
+                    bits_lit.join(", ")
+                );
+            } else if has_lazy {
                 let _ = writeln!(
                     out,
                     "        {} => select_lazy_entry_{slot}(&mut ctx)?,",
                     rust_str_lit(entry_id)
                 );
-            } else if flags & LAZY_FLAG_HAS_ENTRY_IF != 0 {
-                let bits_lit: Vec<String> = all_entry_bits
-                    .iter()
-                    .map(|w| format!("{w:#x}u64"))
-                    .collect();
+            } else if has_entry {
                 let _ = writeln!(
                     out,
                     "        {} => {{ if let Err(__err) = select_lazy_entry_{slot}(&mut ctx) {{ if ctx.steps > aot::LAZY_MAX_STEPS && ctx.depth <= aot::LAZY_MAX_DEPTH {{ return Ok([{}]); }} return Err(__err); }} }}",
@@ -1011,8 +1026,14 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
         }
 
         let guard_outlet = target_flags == LAZY_FLAG_HAS_OUTLET;
+        let guard_entry_only = self.analyzed.has_lazy
+            && self.analyzed.has_entry_if
+            && target_flags == LAZY_FLAG_HAS_ENTRY_IF;
         let base_n = if guard_outlet {
             let _ = writeln!(self.out, "{ind}if !ctx.route_children.is_empty() {{");
+            indent_n + 4
+        } else if guard_entry_only {
+            let _ = writeln!(self.out, "{ind}if !ctx.skip_entry_ifs {{");
             indent_n + 4
         } else {
             indent_n
@@ -1054,7 +1075,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
         });
 
         let mut close_blocks = Vec::with_capacity(4);
-        if guard_outlet {
+        if guard_outlet || guard_entry_only {
             close_blocks.push((indent_n, CloseTrailer::None));
         }
         close_blocks.push((base_n, CloseTrailer::RepeatEnd));

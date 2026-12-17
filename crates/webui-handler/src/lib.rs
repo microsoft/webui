@@ -3901,6 +3901,20 @@ impl WebUIHandler {
             routes: context.route_index,
             skip_boundaries: context.streaming.is_some(),
         })?;
+        if active.has_entry_ifs {
+            context.route_chain = None;
+            if let Some(streaming) = context.streaming.as_deref_mut() {
+                for &id in &active.entry_ifs {
+                    if !streaming
+                        .resolved_entry_ifs
+                        .iter()
+                        .any(|existing| existing == id)
+                    {
+                        streaming.resolved_entry_ifs.push(id.to_owned());
+                    }
+                }
+            }
+        }
         context.active_ifs = Some(active);
         Ok(())
     }

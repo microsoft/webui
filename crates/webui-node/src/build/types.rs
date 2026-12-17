@@ -256,7 +256,9 @@ pub struct JsBuildOptions {
     /// Inline manifest objects with their logical paths.
     pub projection_manifest_objects: Option<Vec<JsProjectionManifest>>,
     /// Preserve root `TemplateMeta.h` static HTML in initial `#webui-data`
-    /// even for components proven SSR-only.
+    /// even for components proven SSR-only, and disable automatic
+    /// entry-document `<if>` pruning so false-branch templates, CSS, and
+    /// projected hydration state remain available for imperative mounts.
     pub keep_client_templates: Option<bool>,
     /// Emit an ahead-of-time JavaScript ESM SSR module (`jsSsr` and
     /// `jsSsrDeclaration`) directly from the compiled protocol in memory.

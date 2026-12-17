@@ -188,7 +188,16 @@ fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePla
         );
     }
 
-    split_incompatible_chunks(protocol, &roots, &index, &mut owner, &mut chunks);
+    split_incompatible_chunks(
+        protocol,
+        &ChunkCheckRoots {
+            roots: &roots,
+            entry_scope_roots: &entry_scope_roots,
+        },
+        &index,
+        &mut owner,
+        &mut chunks,
+    );
 
     let chunk_drafts = chunks
         .iter()
@@ -278,8 +287,14 @@ fn assign_chunks(
     }
 }
 
+struct ChunkCheckRoots<'a> {
+    roots: &'a [&'a str],
+    entry_scope_roots: &'a std::collections::HashSet<String>,
+}
+
 /// Break apart any chunk whose members are not contiguous and identically
-/// ordered in every closure that consumes it.
+/// ordered in every closure that consumes it, or whose members straddle a
+/// detached entry-`<if>` insertion split in an entry-scope closure.
 ///
 /// A chunk is contiguous in a closure exactly when walking that closure visits
 /// the chunk in one uninterrupted stretch. Member positions also have to advance
@@ -287,7 +302,7 @@ fn assign_chunks(
 /// silently change the cascade after concatenation.
 fn split_incompatible_chunks(
     protocol: &WebUIProtocol,
-    roots: &[&str],
+    check_roots: &ChunkCheckRoots<'_>,
     index: &HashMap<&str, usize>,
     owner: &mut [usize],
     chunks: &mut Vec<Vec<usize>>,
@@ -303,10 +318,11 @@ fn split_incompatible_chunks(
     }
 
     let mut touched = Vec::with_capacity(chunks.len());
-    for root in roots {
+    for root in check_roots.roots {
         let mut current = usize::MAX;
         touched.clear();
-        for tag in closure_tags(protocol, root) {
+        let tags = closure_tags(protocol, root);
+        for tag in tags {
             let Some(component) = index.get(tag.as_str()) else {
                 continue;
             };
@@ -327,6 +343,21 @@ fn split_incompatible_chunks(
                 incompatible[chunk] = true;
             }
             next_member[chunk] += 1;
+        }
+        if check_roots.entry_scope_roots.contains(*root) {
+            for split in protocol.entry_style_tag_splits(root) {
+                if split > 0 && split < tags.len() {
+                    if let (Some(&left), Some(&right)) = (
+                        index.get(tags[split - 1].as_str()),
+                        index.get(tags[split].as_str()),
+                    ) {
+                        let lc = owner[left];
+                        if lc != usize::MAX && lc == owner[right] {
+                            incompatible[lc] = true;
+                        }
+                    }
+                }
+            }
         }
         for &chunk in &touched {
             seen[chunk] = false;

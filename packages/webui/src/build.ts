@@ -161,7 +161,9 @@ export interface BuildOptions {
   projectionManifestObjects?: Array<{ path: string; manifest: unknown }>;
   /**
    * Preserve root `TemplateMeta.h` static HTML in initial `#webui-data` and
-   * streaming checkpoints even for components proven SSR-only.
+   * streaming checkpoints even for components proven SSR-only, and disable
+   * automatic entry-document `<if>` pruning so false-branch templates, CSS,
+   * and projected hydration state remain available for imperative mounts.
    */
   keepClientTemplates?: boolean;
   /**
