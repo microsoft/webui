@@ -114,7 +114,7 @@ Choose or omit each option to tree-shake unused bytes:
 - `styles: moduleStyles` (`@microsoft/webui-framework/styles/module.js`) for `--css module` builds.
 - Bare `startRuntime()` (omit `styles`) for styleless apps or Light DOM SSR-only Link/Style pages where `<head>` owns CSS.
 - `staticHosts` (`@microsoft/webui-framework/static-hosts.js`) only when scriptless components mount dynamically in routes, `<if>`, or `<for>` (or via imperative client creation or browser-applied state updates).
-- `renderCompletion` (`@microsoft/webui-framework/render-completion.js`) only when application code calls `$whenRendered()` directly (auto-enabled when `@microsoft/webui-framework/lazy.js` or `@microsoft/webui-framework/virtual/*` is imported).
+- `renderCompletion` (`@microsoft/webui-framework/render-completion.js`) only when application code calls `$whenRendered()` directly (auto-enabled when `@microsoft/webui-framework/lazy.js` or `@microsoft/webui-framework/virtual/*` is imported). Pass `renderCompletion: hydrationCompletion` from `@microsoft/webui-framework/hydration.js` instead when you also need `$whenHydrated()` / `whenHydrated()`.
 
 If you are migrating from the removed side-effect `import '@microsoft/webui-framework'`
 and want all runtime features enabled before trimming unused imports, pass the
@@ -163,7 +163,9 @@ discovery.
 - Client-created components, successfully hydrated reconnects, and eager
   instance overrides mount eagerly.
 - `hydratedCallback()` is the cross-policy signal for work that requires
-  bindings or `w-ref` values.
+  bindings or `w-ref` values. External callers can passively await upgrade and
+  initial hydration with `whenHydrated(el)` or `el.$whenHydrated()` from
+  `@microsoft/webui-framework/hydration.js` without forcing deferred hydration.
 - `this.$hydratedFromSSR` is a read-only boolean reporting whether the instance's
   initial mount hydrated existing SSR DOM (`true` across eager, lazy-deferred,
   and streamed SSR, including while still deferred, and sticky across
@@ -171,6 +173,14 @@ discovery.
   `static loader()` + `ssrFresh` for route-level data, and check
   `this.$hydratedFromSSR` in component-level islands that fetch data on mount.
 - Missing optional coordinator/browser support falls back to eager hydration.
+- SSR bootstrap state (`#webui-data.state`) remains available while active
+  SSR-open `<if lazy>` scripts and interaction boundaries settle (up to a
+  15-second safety timeout), and is released automatically afterwards or on
+  soft navigation so startup payloads are never retained indefinitely.
+  Applications can read initial server-projected state before release via
+  `getSSRState(key?)` (from `@microsoft/webui-framework`, `runtime.js`, or
+  `templates.js`) and hold the bootstrap window across custom asynchronous
+  component-module imports via `retainSSRState(promise?, timeoutMs?)`.
 
 See the [Lazy Component Policy](/learn/directives/lazy) reference for
 the complete policy matrix, required reservation syntax, combinations, and
@@ -342,7 +352,8 @@ The host receives a descriptor when rendering reaches `search-ready`.
 allowing `<search-box>` to hydrate once its code and metadata are ready.
 `advance` continues through the parent section and the next boundary or
 response end - or, when called on a pending `deferrable` Document-HTML
-boundary, emits its placeholder (`<fallback>` if authored) and parks it so the
+boundary, emits its placeholder ([`<fallback>`](/learn/directives/boundary#fallback-markup)
+if authored, or an empty marker placeholder by default) and parks it so the
 rest of the shell flushes immediately and deferred boundaries resolve out of
 order at the tail of `<body>`.
 

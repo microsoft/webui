@@ -119,13 +119,20 @@ export type CompiledEventArg =
   | ['b', number]
   | ['z'];
 export type CompiledEventArgs = CompiledEventArg[];
+/** Bitmask for compiled `@event` listener modifiers (`1` = capture, `2` = passive). */
+export type EventListenerFlags = 1 | 2 | 3;
+
 export type CompiledEventBindingMeta = [
   handler: string,
   args: CompiledEventArgs,
   target: TemplateNodeIndex,
   usesEvent?: 1,
 ];
-export type CompiledEventGroupMeta = [name: string, bindings: CompiledEventBindingMeta[]];
+export type CompiledEventGroupMeta = [
+  name: string,
+  bindings: CompiledEventBindingMeta[],
+  flags?: EventListenerFlags,
+];
 
 /**
  * Pre-order static element topology, starting with the section root. Each
@@ -245,18 +252,16 @@ export interface TemplateBlockMeta {
   fc?: 1;
   /**
    * Build-time `<for>` row identity-skip capability:
-   * - `1`: shallow item paths only (depth <= 1, no complex `:prop` item
-   *   bindings, no nested `<for>` over item collections) and no native live
-   *   properties reading `itemVar` — collection-only updates may skip unchanged
-   *   primitives and `Object.freeze()` rows (whose bound property values are
-   *   immutable primitives or frozen objects/arrays).
-   * - `2`: no native live properties reading `itemVar`, but item paths traverse
-   *   nested sub-objects/collections — collection-only updates may skip
-   *   unchanged primitive rows only.
+   * - `3`: compiler-verified that no native live properties (`:value`, `:checked`, ...)
+   *   read `itemVar` or any derived nested loop alias — collection-only updates
+   *   skip any reused row whose item satisfies `Object.is(prevItem, nextItem)`
+   *   (WebUI's immutable-item contract; replace the item object when its fields change).
+   * - `1 | 2`: legacy v8 skip hints emitted before nested derived-alias live-input
+   *   verification; reconciled conservatively without object skipping.
    * - absent: uncompiled/legacy metadata or contains native live-property item
-   *   bindings (`:value`, `:checked`, ...) — never skip reused rows.
+   *   bindings — never skip reused rows.
    */
-  fs?: 1 | 2;
+  fs?: 1 | 2 | 3;
 }
 
 export const TEMPLATE_META_VERSION = 8;
@@ -287,9 +292,11 @@ export interface TemplateMeta extends TemplateBlockMeta {
    * paths its pack registers, so they can download beside the pack.
    */
   lc?: Readonly<Record<string, readonly string[]>>;
+  /** Bundled JS module chunk hrefs for `assets-only` / `compile` lazy prefetch. */
+  lm?: Readonly<Record<string, readonly string[]>>;
   /** Flat table of local conditional and repeat bodies, indexed from this owner. */
   b?: TemplateBlockMeta[];
-  re?: [string, string, CompiledEventArgs][];
+  re?: [string, string, CompiledEventArgs, EventListenerFlags?][];
   /** Component-level state roots referenced by template bindings. */
   tr?: string[];
   /** Descendant state roots captured from bootstrap for client-created children (`1` forwards all bootstrap keys). */

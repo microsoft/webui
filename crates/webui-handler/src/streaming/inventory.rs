@@ -438,6 +438,8 @@ mod tests {
             body_inject: None,
             mpa_navigation: None,
             mpa_route_patterns: None,
+            client_inventory: None,
+            client_style_inventory: None,
             has_style_only_inlined: protocol.has_style_only_inlined(),
             state_inject: crate::StateInject::resolve(webui_state::StateSource::as_state_ref(
                 &state,

@@ -165,6 +165,7 @@ Prefer a built-in HTML element or modern CSS feature over a hand-built one.
 | Text that never changes on the client | server state JSON | `@observable` |
 | Focus / scroll / measure | `w-ref="{el}"` + a `.ts` file | `querySelector` |
 | Custom form control (FACE) | `WebUIFormElement` from `@microsoft/webui-framework/form.js` | Manual `attachInternals()` + hand-rolled disabled/validity plumbing |
+| High-frequency token streaming | `createStreamText()` from `@microsoft/webui-framework/stream-text.js` + `w-ref` | Reassigning a growing `@observable` string on every token |
 
 ## Mental model
 
@@ -343,9 +344,24 @@ this.settingsDialog.showModal();
   (default `--out`).
   Never edit generated files or register custom loaders. Without lazy regions,
   skip the integration.
-- Bare `lazy` is demand-loaded. Use `$prefetch(path?)` for selective warming;
-  `lazy="intent"` warms on interactions anywhere in the owner. Read the guide
-  before choosing owner-wide intent, idle, or eager prefetch.
+- Bare `lazy` is demand-loaded. Use `$prefetch(path?)` for selective warming, or
+  `prefetchLazy(target, { path?, mode?: 'assets-only' | 'compile' | 'ready', concurrency?, signal? })`
+  from `@microsoft/webui-framework/lazy-prefetch.js` to warm packs, stylesheets,
+  and module chunks in HTTP cache without retaining `TemplateMeta` objects or
+  evaluating custom-element modules (`'assets-only'`). `lazy="intent"` warms on
+  interactions anywhere in the owner.
+- Sibling lazy packs automatically extract shared component payloads into
+  content-addressed `_webui/packs/shared.<hash>.json` chunks, and nested lazy
+  owners split into co-imported `lazy.<owner>.webui.js` sidecars. For warm
+  full-page loads, pass build-guarded `inventory` (`"<buildId>:<hex>"`) on
+  `RenderOptions` / `StreamOptions` alongside
+  `protocol.renderSharedTemplatesModule()` so `#webui-data` omits
+  already-registered templates (pass `styleInventory` only when those
+  `componentStyles` definitions are already registered in the current document).
+  Full-page HTML rendered with `inventory` / `styleInventory` depends on
+  per-client state: serve the HTML with `Cache-Control: private` / `no-store`
+  (or `Vary` on the header or cookie carrying the inventory), while keeping the
+  content-addressed `templates.<hash>.js` module immutable-cacheable.
 - Inline bodies do not split their owner's JavaScript. Put expensive behavior
   in independently loadable child components and enable bundler code splitting.
   The integration loads templates and component scripts before rendering.
@@ -359,7 +375,8 @@ this.settingsDialog.showModal();
 - State remains application-owned; lazy regions never fetch it. Await
   `$whenRendered()` only before using body DOM; it is a pure completion observer
   and never retries failed regions. Handle activation failures through its
-  rejection or the owner's `lazyerror` event; reset and re-enable the condition
+  rejection or the owner's `lazyerror` (`{ region, url, error, transient }`) and
+  `lazyload` (`{ region, url, recovered }`) events; reset and re-enable the condition
   to retry transient failures. Terminal failures (HTTP `404`/`410` packs, pack
   mismatches, missing script declarations, and native `import()` fetch/parse
   failures) are not retried and are reported at most once per owner (and once
@@ -387,8 +404,8 @@ setup, module mapping, prefetch behavior, and error handling.
   <div>{{item.name}} - {{item.price}}</div>
 </for>
 
-<for each="item in reorderableItems">
-  <todo-row key="{{item.id}}" title="{{item.title}}"></todo-row>
+<for each="item in reorderableItems" key="{{item.id}}">
+  <todo-row title="{{item.title}}"></todo-row>
 </for>
 ```
 
@@ -418,9 +435,23 @@ setup, module mapping, prefetch behavior, and error handling.
   validation and keys.
 - Repeats reconcile by array position by default; item attributes never act as
   keys, and `data-key` is an ordinary application attribute.
-- Add compiler-only `key="{{item.id}}"` to the first concrete child to preserve
-  identity across reorder. Leading `<if>` wrappers are transparent; `key`
-  directly on `<if>`, `<for>`, or `<outlet>` is invalid.
+- Add compiler-only `key="{{item.id}}"` directly on `<for>` (recommended,
+  especially for multi-element bodies and `<if>` branches) or on the first
+  concrete child element to preserve identity across reorder. Leading `<if>`
+  wrappers are transparent; putting `key` on `<if>`, `<outlet>`, a self-closing
+  `<for id="..." />` reference, or both `<for>` and a child element fails with
+  `invalid-for-key`.
+- **Immutable row updates (default `Object.is` skipping):** `<for>` skips
+  reconciling reused rows whose item reference satisfies
+  `Object.is(prevItem, nextItem)` (for primitives and objects alike, including
+  nested paths, `:prop` bindings, and nested `<for>` loops; rows binding native
+  live form-control properties like `:value` or `:checked` to the item always
+  reconcile). Always replace the changed item object when updating a row
+  (`this.items = this.items.map(i => i.id === id ? { ...i, done: true } : i)`)
+  and keep unchanged item references intact when appending or editing so
+  untouched rows skip in O(1). Never mutate an item in place and shallow-copy
+  the array (`item.done = true; this.items = [...this.items]`) — unchanged
+  references will be skipped.
 - `key="{{item}}"` supports arrays of unique string or finite-number primitives.
   Key paths must be rooted at the loop variable or the build fails with
   `invalid-for-key`. Duplicate or invalid runtime keys warn once and fall back
@@ -541,24 +572,35 @@ updates through the live binding.
 ```html
 <button @click="{handleClick()}">Click me</button>
 <input @keydown="{onKeydown(e)}" />
-<button @click="{selectItem(item.id, 'details', e)}">Select</button>
-<div @mouseenter="{onHover()}" @mouseleave="{onLeave()}">Hover</div>
+<button @click="{selectItem(item.id, 'details', $event)}">Select</button>
+<div @focus.capture="{onFocusCapture(e)}" @wheel.passive="{onWheel()}">Track</div>
+<div @focusin="{onFocusIn(e)}" @focusout="{onFocusOut(e)}">Bubbling focus</div>
 ```
 
-Handler arguments can be `e`, dotted component or repeat-scope paths, or
-string/number/boolean/null literals. Nested JavaScript expressions are not
-parsed in templates. An `@event` requires a `.ts` file on that component.
+Handler arguments can be `e` (or `$event`), dotted component or repeat-scope
+paths, or string/number/boolean/null literals. Nested JavaScript expressions
+are not parsed in templates. An `@event` requires a `.ts` file on that
+component.
+
+Event names accept optional `.capture` and `.passive` listener modifiers (which
+can be combined as `@scroll.capture.passive="{onScroll(e)}"`; unknown or
+duplicate modifiers fail the build with `invalid-event-modifier`). Because `.`
+is reserved for modifiers, name custom events with hyphens (`cart-updated`) or
+colons (`cart:updated`) rather than dots. Prefer
+`@focusin` / `@focusout` when bubbling focus events suffice, or `@focus.capture`
+/ `@blur.capture` when capturing non-bubbling events on an ancestor or host.
 
 Each `@event` attaches directly to the element it is written on rather than
 delegating to a global or per-block root listener. Listeners use a shared
 `EventListenerObject` dispatch function (no per-binding closure allocations),
 exact-capacity per-block tracking arrays, and deterministic
-`removeEventListener` cleanup on block removal and component disconnect. Direct
-dispatch invokes only the bound element's listener with native
-`event.currentTarget`, preserves `stopPropagation()`, and supports non-bubbling
-events (`@focus`, `@blur`, `@mouseenter`, `@load`, `@error`, `@toggle`). For
-very long lists, use root host events on `<template shadowrootmode="open">`
-with `e.composedPath()[0]` to trade per-row listeners for one handler, or defer
+`removeEventListener` cleanup (with matching capture flag) on block removal and
+component disconnect. Direct dispatch invokes only the bound element's listener
+with native `event.currentTarget`, preserves `stopPropagation()`, and supports
+non-bubbling events (`@focus`, `@blur`, `@mouseenter`, `@load`, `@error`,
+`@toggle`). For very long lists, use root host events on either a Light DOM
+`<template @click="{...}">` or `<template shadowrootmode="open" @click="{...}">`
+to trade per-row listeners for one handler on the host element, or defer
 listener attachment until activation with `w-hydrate="lazy"`,
 `w-render="lazy"`, or `w-hydrate="interaction"`.
 
@@ -594,9 +636,13 @@ Unwrapped components default to Shadow. In a `--dom light` build they use
 authored/global Light DOM:
 
 A sole bare top-level `<template>` is also an explicit Light wrapper and is
-unwrapped, even when the build fallback is Shadow. Templates with attributes or
-`w-render`/`w-hydrate` are not mode selectors; nested templates remain inert
-template content.
+unwrapped, even when the build fallback is Shadow. A sole top-level `<template>`
+carrying only root directives (`@event*`, `w-render`, `w-hydrate`,
+`w-reserve-block-size`) unwraps cleanly in Light DOM and registers its `@event`
+bindings as host-root listeners. Mixing root directives with arbitrary HTML
+attributes on the root `<template>` fails the build with
+`invalid-root-template-attribute`; nested templates remain inert template
+content.
 
 ```html
 <!-- my-card.html -->
@@ -604,44 +650,61 @@ template content.
 <p>{{description}}</p>
 ```
 
+**Compile-time Light DOM fragments and static `<slot>` (`<template w-inline>`):**
+Wrap a scriptless Light DOM primitive in `<template w-inline>` to expand it
+directly into its caller at build time with zero custom-element wrapper tags,
+zero `customElements.define` registrations, and zero client template bytes
+(preserving native `<button>`/`<dialog>` form association, ARIA, and CSS `>`
+child combinators), or use `<template w-inline="host">` to keep the outer host
+tag while still projecting static `<slot>` / `<slot name="...">` content at
+compile time:
+
+```html
+<!-- ui-button.html (no .ts file) -->
+<template w-inline>
+  <button type="button" class="ui-btn ui-btn--{{variant}}">
+    <span class="ui-btn__icon"><slot name="icon"></slot></span>
+    <span class="ui-btn__label"><slot>Submit</slot></span>
+  </button>
+</template>
+```
+
+- Caller slotted children evaluate in the **caller's** scope; `<slot>` fallback
+  markup evaluates in the **fragment's** prop scope. Omitted fragment props
+  never inherit same-named caller fields.
+- Unmatched caller attributes (`class` and `style` merged, other attributes
+  overriding defaults, plus `@event` and `w-ref`) pass through onto the sole
+  root element, or onto the element marked `w-attrs` in a multi-root fragment.
+- Paired `.css` stays in the owning CSS tree's cascade order.
+
 In a Light build, use a sole top-level
-`<template shadowrootmode="open">` when the component must remain Shadow for a
-native `<slot>`, native isolation, CSS-heavy frequent restyling, or root host
+`<template shadowrootmode="open">` when the component must remain Shadow for
+runtime `<slot>` projection, native isolation, or CSS-heavy frequent restyling.
+Use a top-level `<template @click="{...}">` in Light DOM (or
+`<template shadowrootmode="open" @click="{...}">` in Shadow DOM) for root host
 events:
 
 ```html
-<!-- todo-app.html -->
-<template shadowrootmode="open"
-  @toggle-item="{onToggleItem(e)}"
-  @delete-item="{onDeleteItem(e)}"
->
+<!-- row-list.html (Light DOM host-root delegation) -->
+<template @click="{onRowClick(e)}" @focus.capture="{onRowFocus(e)}">
   <for each="item in items">
-    <todo-item id="{{item.id}}"></todo-item>
+    <li data-id="{{item.id}}">{{item.title}}</li>
   </for>
 </template>
 ```
 
-The wrapper must contain the complete component. `closed`, a dynamic or invalid
-value, placement on another element, multiple declarations, or extra top-level
-content fails the build. `<slot>` is a build error only when the effective mode
-is Light.
+The Shadow wrapper must contain the complete component. `closed`, a dynamic or
+invalid value, placement on another element, multiple declarations, or extra
+top-level content fails the build. `<slot>` is a build error on standalone
+Light DOM components that are neither Shadow nor `<template w-inline>`.
 
-Root host events catch custom events bubbling up from child components. To
-cross any Shadow boundary between the child and the listener, an event must
-bubble and be `composed`; `this.$emit()` always sets both so Light components
-nested in a Shadow tree work too. A hand-built `new CustomEvent(name)` defaults
-to neither and will never reach the root - pass
-`{ bubbles: true, composed: true }` or bind it on the child element.
-
-The binding sits on the host element, so it also catches events targeted at the
-host itself - what host-interactive components (host `tabindex`, presentational
-shadow content) rely on. It does not see non-composed events (`change`,
-`submit`, `select`, media); bind those per element.
-
-One root listener also serves an arbitrarily large `<for>`, so this is the way
-to trade per-row listeners for a single handler on a very long list. For rows
-inside the shadow tree `e.target` is the host, so use `e.composedPath()[0]` to
-find the element that was hit.
+Root host events attach directly to the host element. In Shadow DOM, events
+from inside the shadow tree must bubble and be `composed` (`this.$emit()` sets
+both) and `e.target` is retargeted to the host, so inspect `e.composedPath()[0]`.
+In Light DOM, there is no shadow boundary: bubbling events and `.capture`
+listeners on `<template>` see real inner `e.target` elements directly. One root
+listener serves an arbitrarily large `<for>` list instead of attaching one
+listener per row.
 
 ### Outlet
 
@@ -1005,10 +1068,13 @@ Deferred hydration does not defer image fetching; use native `loading="lazy"`.
 | Method / property | Description |
 |---|---|
 | `this.$emit(name, detail?)` | Dispatch a bubbling CustomEvent |
-| `await this.$whenRendered(callback?)` | Wait for pending rendering, activated lazy regions, and affected WebUI descendants before using the updated DOM; pass a callback to run DOM work only while the same connection stays active and settle `undefined` on teardown |
+| `await this.$whenRendered(callback?)` | Wait for pending rendering, activated lazy regions, and affected WebUI descendants before using the updated DOM (survives synchronous connected DOM moves); pass a callback to run DOM work only while the same connection stays active and settle `undefined` on teardown |
+| `await this.$whenHydrated(callback?)` | Opt-in (`@microsoft/webui-framework/hydration.js`): passively await custom-element upgrade and initial hydration or mount without forcing deferred hydration (also exported as standalone `whenHydrated(element, callback?)`) |
 | `<property>Changed(oldValue, newValue)` | For `@attr` and `@observable`, run once after the component mounts with `oldValue` undefined, then synchronously on each live assignment |
 | `protected hydratedCallback()` | Run synchronously once after the first successful hydration or client mount |
 | `this.$hydratedFromSSR` | Read-only boolean: `true` if the instance's initial mount hydrated existing SSR DOM (eager, deferred, or streamed), `false` for client-created mounts; sticky across reconnect |
+| `getSSRState(key?)` | Read initial server-projected state from `#webui-data` while the startup bootstrap window is open (`undefined` once released) |
+| `retainSSRState(promise?, timeoutMs?)` | Hold `#webui-data` bootstrap state across an async component-module import; auto-releases on settlement, timeout, or route change |
 | `static define(tagName)` | Register as a custom element |
 | Generated component asset root | Import a stable generated `<tag>.webui.js` payload, then wrap its default export with `defineComponentAsset()` |
 
@@ -1022,11 +1088,15 @@ this.actionButton.focus(); // w-ref="{actionButton}" on the conditional button
 ```
 
 Call it after mounting. It includes affected WebUI descendants, not unrelated
-future work or paint. By default, routine disconnect or destruction abandons
-pending waits without rejection or post-await effects; reconnect does not
-revive them, and calls while disconnected are also abandoned. No caller-side
-teardown checks, revision counters, or scheduling workarounds are needed.
-Cancelled or moved captured descendant work also abandons the affected wait.
+future work or paint. By default, genuine disconnect or destruction abandons
+pending waits without rejection or post-await effects; reconnect after removal
+does not revive them, and calls while disconnected are also abandoned.
+Synchronous connected DOM moves (such as `<for>` reorders via `moveBefore()` or
+fallback `insertBefore()`, or reparenting a connected element) keep the moved
+element's own waits alive and prune only ancestor waits whose scope it left. No
+caller-side teardown checks, revision counters, or scheduling workarounds are
+needed. Cancelled captured descendant work or descendant moves outside the
+waited ancestor's scope still abandon that ancestor wait.
 When an async method must run cleanup or return a result to its caller on
 teardown (for example `await dialog.openFor(anchor)`), pass a callback to
 `this.$whenRendered(() => { ... })`: WebUI invokes it only while the same
@@ -1149,7 +1219,10 @@ entry, opting into only the capabilities your app uses:
   (or imperatively on the client).
 - **`renderCompletion`** (`@microsoft/webui-framework/render-completion.js`) -
   opt in only when app code calls `$whenRendered()` directly (auto-enabled by
-  `lazy.js` and `virtual/*`).
+  `lazy.js` and `virtual/*`). Pass `renderCompletion: hydrationCompletion` from
+  `@microsoft/webui-framework/hydration.js` (or call standalone `whenHydrated(el)`)
+  when code needs to passively await custom-element upgrade or deferred/pre-mount
+  hydration via `$whenHydrated()` without forcing activation.
 
 `startRuntime()` validates `#webui-data` capabilities immediately at startup and
 throws an actionable error naming the exact missing import if a required style
@@ -1193,13 +1266,13 @@ styleless Light DOM SSR-only scriptless components omit their
 `protocol.bin` for partial navigation (opt out of SSR-only elision with
 `--keep-client-templates` on `webui build`/`webui serve`; `webui app build`
 preserves elided templates automatically when source calls `createElement`).
-One-shot builds (`webui build`, `webui serve`, and `webui::build()` without
-`--keep-client-templates` or a pending projection manifest) also automatically
-inline eligible pure Light-DOM scriptless leaf components into their enclosing
-templates with zero configuration, keeping the outer `<leaf-tag>`, parent
-bindings, and CSS cascade intact without `customElements.define()` upgrades
-(split `webui app build`/`webui app dev` and `prepare_build`/`prepareBuild`
-keep standalone templates).
+WebUI builds (`webui build`, `webui serve`, `webui app build`, `webui::build()`,
+and `prepare_build`/`prepareBuild` without `--keep-client-templates` or a
+pending projection manifest barrier) also automatically inline eligible pure
+Light-DOM scriptless leaf components into their enclosing templates with zero
+configuration, keeping the outer `<leaf-tag>`, parent bindings, and CSS cascade
+intact without `customElements.define()` upgrades (split builds pre-scan local
+registrations and dematerialize any tag claimed by a late projection manifest).
 For O(interacted) startup on multi-island pages, `installIslandDelegation()`
 from `@microsoft/webui-framework/island-delegation.js` (~1.8 KB gzip) defers
 loading and hydrating each island until first interaction (with ancestor-first
@@ -1687,6 +1760,44 @@ const value = this.shadowRoot.querySelector('.count').textContent;
 Use `@observable` for state TypeScript changes, template bindings for output,
 and `w-ref` only for imperative APIs.
 
+### Mutating `<for>` items in place (Dos and Don'ts)
+
+Both `@observable` and `<for>` compare references with `Object.is`. When an
+array updates, `<for>` skips any reused row whose item reference is unchanged.
+
+```typescript
+// DON'T: mutates an item in place — Object.is(oldItem, newItem) is true, so the row skips!
+const item = this.items.find(i => i.id === id);
+if (item) {
+  item.done = !item.done;
+  this.items = [...this.items];
+}
+
+// DON'T: mutates a nested object in place — same outer item reference, so the row skips!
+item.author.name = 'New Name';
+this.items = [...this.items];
+
+// DON'T: clones every item unconditionally — defeats O(1) row skipping on unchanged rows!
+this.items = this.items.map(i => ({ ...i }));
+
+// DO: replace only the changed item (and any edited nested object along its path)
+this.items = this.items.map(i =>
+  i.id === id ? { ...i, done: !i.done } : i,
+);
+
+// DO: replace the item when updating a nested field
+this.items = this.items.map(i =>
+  i.id === id ? { ...i, author: { ...i.author, name: 'New Name' } } : i,
+);
+
+// DO: append/prepend while keeping existing item references unchanged (O(1) skip for existing rows)
+this.items = [...this.items, newItem];
+```
+
+Outer `@observable` changes (for example `this.activeId = id` or
+`this.theme = 'dark'`) still update every row that reads them automatically —
+you do **not** need to clone list items when only outer state changes.
+
 ### Hand-built platform primitives
 
 ```html
@@ -1731,6 +1842,9 @@ Before emitting WebUI code, confirm:
       fetch, or public API - not by default.
 - [ ] Every `@observable` / `@attr` is read or written by TypeScript, or is
       public API. Otherwise it moved to the state JSON.
+- [ ] List updates replace changed item objects (`items.map(i => i.id === id ? { ...i, done: true } : i)`)
+      instead of mutating items in place before `[...items]`, and reuse
+      unchanged item references when appending or editing.
 - [ ] No observable mirrors an expression the template can evaluate.
 - [ ] Every `{{binding}}`, `<if>`, and `<for>` path exists in the state JSON.
 - [ ] Every `w-ref` uses braces.
@@ -1739,10 +1853,13 @@ Before emitting WebUI code, confirm:
 - [ ] `::view-transition-*` rules are in the entry template, not component CSS.
 - [ ] `prefers-reduced-motion` is honored wherever motion is used.
 - [ ] No conditions mix `&&` with `||`, use parentheses, or use a ternary.
-- [ ] Every native `<slot>` resolves to Shadow DOM; in a `--dom light` build its
-      component authors a sole top-level `<template shadowrootmode="open">`.
+- [ ] Every runtime native `<slot>` resolves to Shadow DOM (`<template shadowrootmode="open">`
+      in a `--dom light` build); Light DOM static `<slot>` projection uses
+      `<template w-inline>` or `<template w-inline="host">`.
 - [ ] A sole bare top-level `<template>` is an explicit Light wrapper and is
-      unwrapped even when the build fallback is Shadow.
+      unwrapped even when the build fallback is Shadow; a directive-bearing
+      `<template @event>` without `shadowrootmode` follows the build fallback
+      (unwrapped in Light builds, Shadow in Shadow builds).
 
 ## Build and run
 

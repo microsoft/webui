@@ -498,7 +498,10 @@ fn build_consumers(route_roots: &[RouteRoot], packs: &[LazyPackFile]) -> Vec<Con
         });
     }
 
-    let mut sorted_packs: Vec<&LazyPackFile> = packs.iter().collect();
+    let mut sorted_packs: Vec<&LazyPackFile> = packs
+        .iter()
+        .filter(|pack| !pack.is_shared_chunk())
+        .collect();
     sorted_packs.sort_unstable_by(|left, right| left.region.cmp(&right.region));
     for pack in sorted_packs {
         consumers.push(Consumer::Lazy {
@@ -526,7 +529,7 @@ fn collect_non_entry_tags<'a>(
             }
         }
     }
-    for pack in packs {
+    for pack in packs.iter().filter(|pack| !pack.is_shared_chunk()) {
         for tag in &pack.components {
             if !entry_tags.contains(tag.as_str()) {
                 if let Some((key, _)) = resolved_modules.get_key_value(tag.as_str()) {
@@ -566,7 +569,11 @@ impl NonEntryGrouping<'_> {
             }
         }
 
-        let mut sorted_packs: Vec<&LazyPackFile> = self.packs.iter().collect();
+        let mut sorted_packs: Vec<&LazyPackFile> = self
+            .packs
+            .iter()
+            .filter(|pack| !pack.is_shared_chunk())
+            .collect();
         sorted_packs.sort_unstable_by(|left, right| left.region.cmp(&right.region));
         for (offset, pack) in sorted_packs.iter().enumerate() {
             let consumer_idx = self.route_roots.len() + offset;

@@ -63,6 +63,7 @@ enforces production bundle ceilings in CI (minified ESM with
 | Opt-in capability composition (`startRuntime({ styles, staticHosts, renderCompletion })`) | Pure-ESM opt-in for only the CSS strategy your build uses (`lightLinkStyles`, `linkStyles`, `inlineStyles`, `moduleStyles`), dormant `staticHosts`, and `$whenRendered()` `renderCompletion` - tree-shakes in every bundler with zero defines | Per-strategy module exclusions and gzip ceilings enforced in `bundle-boundaries.test.ts` |
 | Template-pruned runtime (`__WEBUI_FEATURES__` / `createRuntimeDefines()`) | 6-bit protocol-derived bitmask (`FOR`, `RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`, `FORMS`) dropping unused `TemplateElement` subsystems automatically in `webui app build` or via `createRuntimeDefines()` in custom bundlers | Per-profile exclusions, gzip ceilings, and Rolldown DCE tests enforced in `bundle-boundaries.test.ts` and `treeshake_defines.rs` |
 | Per-island event delegation (`island-delegation.js`) | ~1.8 KB gzip global document-level event delegator (`installIslandDelegation()`) with zero framework core imports, zero `customElements.define()`, and zero `#webui-data` parse at page load; loads and replays clicks and coalesced `input`/`change` edits per interacted island | Raw/gzip ceilings and core-exclusion assertions enforced in `bundle-boundaries.test.ts` and `island-delegation.spec.ts` |
+| Opt-in streaming text (`stream-text.js`) | ~630 B gzip standalone `createStreamText()` rAF-coalesced `Text.appendData()` sink with zero framework core imports and 0 B impact on `startRuntime()` when unused | Core-exclusion and single-module depth-1 ESM ceiling enforced in `bundle-boundaries.test.ts` and `index-decoupling.test.ts` |
 | Progressive streaming early bootstrap (`streaming-runtime.js`) | Streams and gates checkpoints before the application bundle loads, without pulling in authored rendering or routing | Raw and gzip bootstrap ceilings enforced in `bundle-boundaries.test.ts` and `streaming-bootstrap.spec.ts` |
 | Optional `<if lazy>` runtime (`lazy.js`) | Added over the buffered runtime only when lazy template packs are used (automatically enabling `renderCompletion`), with no routing or unselected CSS dependency | Incremental and total Brotli ceilings enforced in `bundle-boundaries.test.ts` |
 | Component-assets startup (`--emit-component-assets`) | Startup graph for non-routed deferred UI; deferred component chunks load on demand | Startup and cold-chunk ceilings enforced in `examples/app/component-assets/tests/performance-budget.mjs` |
@@ -142,19 +143,24 @@ automatically when source scripts reference `createElement`.
 
 ### Automatic inlining of pure Light-DOM scriptless leaves
 
-With zero configuration, one-shot `--plugin webui` builds (`webui build` and
-`webui serve`) automatically inline small, pure Light-DOM scriptless leaf
-components (no `.ts`/`.js` file, no Shadow root, and no `w-render`/`w-hydrate`
-policy) into their enclosing templates at build time:
+With zero configuration, `--plugin webui` builds (`webui build`, `webui serve`,
+and split `prepareBuild()` / `webui app build` / `webui app dev` workflows)
+automatically inline small, pure Light-DOM scriptless leaf components (no
+`.ts`/`.js` file, no shared `.define('tag')` registration, no Shadow root, and
+no `w-render`/`w-hydrate` policy) into their enclosing templates at build time:
 
 - Your outer `<my-leaf ...>` tag, attributes, reactive `:prop` updates from the
   parent, and paired `.css` cascade stay identical.
 - Inlined leaves skip `customElements.define()`, eliminating per-instance
   browser upgrades and SSR scope switches.
-- Split builds (`webui app build` / `webui app dev`) and
-  `--keep-client-templates` keep standalone templates intact (useful if you
-  imperatively call `document.createElement('my-leaf')` or register the tag
-  from a shared script).
+- In split `prepareBuild()` workflows, a bounded local `.define('tag')` scan
+  preserves non-sibling registered classes up front, and `finish()` dematerializes
+  any leaf claimed by a late projection manifest. Pass `--keep-client-templates`
+  when you imperatively call `document.createElement('my-leaf')`.
+- For zero-wrapper hostless composition with static Light DOM `<slot>` projection
+  and caller attribute merging, wrap a scriptless Light DOM template in
+  `<template w-inline>` (or `<template w-inline="host">` to keep the outer tag
+  while projecting static slots at compile time).
 
 ## Project only the state hydration needs
 

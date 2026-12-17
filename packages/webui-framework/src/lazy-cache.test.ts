@@ -38,9 +38,9 @@ Object.assign(globalThis, {
 });
 
 function releaseAtIdle(runtime: typeof import('./lazy-runtime.js'), handle: LazyCondHandle): void {
-  handle.owner.conds[handle.index] = { meta: { h: '' } } as TemplateInstance;
+  handle[0].conds[handle[1]] = { meta: { h: '' } } as TemplateInstance;
   runtime.opened(id, handle);
-  handle.owner.conds[handle.index] = {} as Comment;
+  handle[0].conds[handle[1]] = {} as Comment;
   runtime.disposed();
   for (const callback of idleCallbacks.splice(0)) callback();
 }

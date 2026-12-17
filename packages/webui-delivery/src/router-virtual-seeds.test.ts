@@ -178,8 +178,8 @@ describe('WebUIRouter initial virtualSeeds cleanup with deferred end-anchored ho
       ownerDocument: fakeDoc,
       chatMessages: messages,
       $shouldApplySSRBootstrapState: () => false,
-      $applyInitialState() {},
-      $applyPendingParentState() {},
+      $ai() {},
+      $pp() {},
       $read: (path: string) => (path === 'chatMessages' ? messages : undefined),
       $block: () => ({ v: 1, h: '<div></div>' }),
       $hydrate(_root: unknown, _meta: unknown, scope: { value?: { id?: string } }, start: TestNode) {

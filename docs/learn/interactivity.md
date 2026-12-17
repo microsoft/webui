@@ -58,6 +58,7 @@ wait for it to arrive. Repeated startup calls do not repeat installation.
 | `styles/module.js` | `moduleStyles` — CSS Modules import-map and `with { type: 'css' }` loader (`--css module`) |
 | `static-hosts.js` | `staticHosts` — compiler-owned dormant custom-element host runtime for scriptless components |
 | `render-completion.js` | `renderCompletion` — opt-in `$whenRendered()` observer (auto-enabled by `lazy.js` and `virtual/*`) |
+| `hydration.js` | `hydrationCompletion` and `whenHydrated()` — opt-in `$whenHydrated()` / pre-upgrade hydration completion |
 | `templates.js` | `getTemplate()` and `registerTemplateData(templates, componentStyles?)` without installing a renderer |
 | `template-cache.js` | Optional lifetime-aware template collection |
 | `lazy.js` | Loads `<if lazy>` packs and releases inactive regions; import through generated `lazy.webui.js`. Bare lazy is activation-only; use selective idle or path prefetch for warming |
@@ -66,6 +67,7 @@ wait for it to arrive. Repeated startup calls do not repeat installation.
 | `interaction-hydration.js` | Interaction-based activation |
 | `island-delegation.js` | ~1.7 KB gzip per-island event-delegated resumable loader |
 | `form.js` | Opt-in `WebUIFormElement` base class for Form-Associated Custom Elements |
+| `stream-text.js` | Opt-in `createStreamText()` rAF-coalesced `Text.appendData()` primitive for high-frequency token streaming (0 B when unused) |
 
 ### Releasing unused templates
 
@@ -253,18 +255,23 @@ fail in effective Light CSS.
 ```
 
 The open template must be the sole top-level element and wrap the complete
-component. Use it when the component needs native `<slot>` composition, a
-native Shadow boundary, or **root host events** - listeners on the component
-root that catch events bubbling up from child components (`@toggle-item`,
-`@delete-item` above). `closed`, another value, invalid placement, multiple
-wrappers, or extra top-level content fails the build. A native `<slot>` fails
-only when the component's effective mode is Light.
+component. Use it when the component needs runtime Shadow `<slot>` composition
+or a native Shadow boundary. **Root host events** - listeners on the component
+root that catch events from child elements (`@toggle-item`, `@delete-item`,
+`@click`, `@focus.capture`) - work on both `<template shadowrootmode="open">`
+in Shadow DOM and a sole top-level `<template @event="{...}">` in Light DOM.
+For stateless Light DOM primitives that need compile-time `<slot>` projection
+and zero wrapper elements, wrap the template in `<template w-inline>` (or
+`<template w-inline="host">` to keep the host tag). `closed`, another value,
+invalid placement, multiple wrappers, or extra top-level content fails the
+build. A native `<slot>` fails only on standalone Light DOM components that are
+neither Shadow nor `<template w-inline>`.
 
-To reach a root binding from a **child component**, an event must **bubble** and be **composed** whenever any Shadow boundary exists between the child and the listener. `this.$emit()` always sets both, including for a Light component nested in another component's Shadow tree. A hand-built `new CustomEvent('my-event')` defaults to neither and will never arrive - bind it on the child element instead, or pass `{ bubbles: true, composed: true }` yourself.
+To reach a root binding from a **child component** across a Shadow boundary, an event must **bubble** and be **composed** (`this.$emit()` always sets both, including for a Light component nested in another component's Shadow tree). A hand-built `new CustomEvent('my-event')` defaults to neither - bind it on the child element instead, or pass `{ bubbles: true, composed: true }` yourself. In Light DOM, there is no shadow boundary, so bubbling events and `.capture` listeners on `<template>` see inner `e.target` elements directly.
 
-A root binding lives on the **host element**, so it also catches events targeted at the host itself - what host-interactive components (host `tabindex`, presentational shadow content) rely on. It does not see non-composed events (`change`, `submit`, `select`, media events), which stop at the shadow boundary because they identify one specific inner element; bind those per element - `<input @change="{onChange(e)}">`.
+A root binding lives on the **host element**, so it also catches events targeted at the host itself - what host-interactive components (host `tabindex`, presentational shadow content) rely on. Across a shadow boundary it does not see non-composed events (`change`, `submit`, `select`, media events); bind those per element - `<input @change="{onChange(e)}">`.
 
-Since the listener is on the host, `e.target` is the host for events raised inside the shadow tree. Use `e.composedPath()[0]` to get the element that was actually hit.
+In Shadow DOM, `e.target` is retargeted to the host for events raised inside the shadow tree; use `e.composedPath()[0]` to get the element that was actually hit.
 
 Decorators define how properties behave and how they connect to the template.
 
@@ -373,14 +380,18 @@ user callbacks, or non-WebUI rendering. Completion does not imply layout or
 paint, loaded images or fonts, or finished animations. Use this method instead
 of timers or counting microtasks.
 
-Call it after the component mounts. If it disconnects or is destroyed while
-the wait is pending, the framework abandons that wait by default: it neither
-rejects nor resumes the code after `await`. Reconnecting does not revive an old
-wait; new interactions can await rendering normally. A call made while
-disconnected is also abandoned. The same cancellation behavior applies if
-captured descendant work is removed, moves outside the component, or an
-activated lazy region is cancelled independently. Structural removal performed
-by the captured render still completes normally for the parent.
+Call it after the component mounts. If it genuinely disconnects or is destroyed
+while the wait is pending, the framework abandons that wait by default: it
+neither rejects nor resumes the code after `await`. Reconnecting after removal
+does not revive an old wait; new interactions can await rendering normally. A
+call made while disconnected is also abandoned. Synchronous connected DOM moves
+(such as `<for>` reorders via `moveBefore()` or fallback `insertBefore()`, or
+reparenting a connected element with `insertBefore()` / `appendChild()`) keep
+the moved element's own waits alive and prune only ancestor waits whose scope
+it left. The same cancellation behavior applies if captured descendant work is
+removed, moves outside the component, or an activated lazy region is cancelled
+independently. Structural removal performed by the captured render still
+completes normally for the parent.
 Abandoned promises stay pending, so do not use plain `$whenRendered()` as a
 general-purpose task or teardown signal.
 
@@ -422,6 +433,41 @@ Genuine failures still reject and belong at your application's error boundary:
 Stylesheet waits have no deadline. Once a promise has settled, later teardown
 cannot cancel its continuation. The DOM can change again before your code
 resumes; focus selection and avoiding focus theft remain application policy.
+
+### Wait for Hydration or Upgrade (`$whenHydrated()` / `whenHydrated()`)
+
+`$whenRendered()` observes reactive updates on an already-mounted component and
+rejects with `InvalidStateError` when called before mount or while hydration is
+deferred. When application code needs to wait passively for a component to
+upgrade and finish its initial hydration or mount - for example a
+`w-hydrate="lazy"`, `w-render="lazy"`, `w-hydrate="interaction"`, streamed
+`<boundary>`, pre-mount `createElement()`, or not-yet-upgraded custom element -
+opt into `@microsoft/webui-framework/hydration.js`:
+
+```typescript
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { hydrationCompletion, whenHydrated } from '@microsoft/webui-framework/hydration.js';
+
+// Installs both $whenRendered() and $whenHydrated() on TemplateElement:
+startRuntime({ renderCompletion: hydrationCompletion });
+
+// Works even before the custom element's class has upgraded:
+const panel = document.querySelector('my-lazy-panel')!;
+await whenHydrated(panel);
+
+// Guarded callback form (skips and resolves undefined if disconnected before delivery):
+const height = await whenHydrated(panel, () => panel.offsetHeight);
+
+// Inside a TemplateElement subclass method, you can also call this.$whenHydrated():
+// const height = await this.$whenHydrated(() => this.panelEl.offsetHeight);
+```
+
+`$whenHydrated()` / `whenHydrated()` never forces deferred hydration to run
+early, survives synchronous connected DOM moves, skips guarded callbacks on
+disconnect (`undefined`), and rejects without hanging on missing template
+metadata, mount or `hydratedCallback()` errors, abandoned streaming boundaries,
+or enclosing `lazyerror` failures. Apps that do not import
+`@microsoft/webui-framework/hydration.js` ship zero bytes for it.
 
 ### Migrating render calls
 
@@ -722,10 +768,15 @@ Direct listeners also preserve standard DOM semantics:
 
 When you want even fewer startup or per-row listeners:
 
-- **Single-listener root host events:** on very long lists, bind bubbling,
-  composed events (such as `this.$emit()`) on `<template shadowrootmode="open">`
-  and inspect `e.composedPath()[0]`. Direct bindings remain simpler when a
-  handler needs loop-item state or non-composed events (`change`, `submit`).
+- **Single-listener root host events:** on very long lists, bind events on a
+  top-level Light DOM `<template @click="{...}" @focus.capture="{...}">` (reading
+  `e.target` directly) or on `<template shadowrootmode="open">` (inspecting
+  `e.composedPath()[0]`). Use `.capture` and `.passive` modifiers on any
+  element or root `@event` binding when capture-phase interception or passive
+  scroll/wheel listeners are needed. Because `.` is reserved for listener
+  modifiers, name custom events with hyphens (`cart-updated`) or colons
+  (`cart:updated`) rather than dots. Direct bindings remain simpler when a
+  handler needs loop-item state or non-composed events across a shadow boundary.
 - **Deferred listener attachment:** components using `w-hydrate="lazy"`,
   `w-render="lazy"`, or `w-hydrate="interaction"` do not attach event listeners
   until they activate, keeping offscreen or unused listener counts at zero
@@ -928,6 +979,105 @@ Follow these rules whether extending `WebUIFormElement` or calling
   render styled on the server's first paint. Use `internals.states`
   (`:state(dirty)`, `:state(dragging)`) via `$setState()` for internal
   runtime-only states so you avoid mutating host DOM attributes.
+
+## Streaming Text (`stream-text.js`)
+
+For high-frequency text streaming (such as live token or log streams arriving at
+50-200+ chunks/sec), replacing an `@observable` string on every chunk copies the
+full accumulated prefix on each update and resets active user text selection.
+
+Use the opt-in pure-ESM `@microsoft/webui-framework/stream-text.js` subpath
+(**0 B** in `startRuntime()` when unused) to coalesce incoming deltas into a
+single `CharacterData.prototype.appendData(delta)` write per animation frame:
+
+```typescript
+import { WebUIElement } from '@microsoft/webui-framework';
+import { createStreamText, type StreamText } from '@microsoft/webui-framework/stream-text.js';
+
+export class LiveTranscript extends WebUIElement {
+  outputEl!: HTMLParagraphElement;
+  private stream?: StreamText;
+  private transcript = '';
+
+  private ensureStream(): StreamText {
+    const stream = (this.stream ??= createStreamText({
+      onFlush: (_delta, _totalLength) => {
+        // Optional post-commit hook (for example auto-scroll when pinned).
+      },
+    }));
+    // Keep detached while disconnected so offline chunks stay buffered in `pending`;
+    // on connect/remount, restore saved text without discarding buffered chunks.
+    if (this.isConnected && this.outputEl && stream.node?.parentNode !== this.outputEl) {
+      const pending = stream.pending;
+      stream.attach(this.outputEl);
+      if (this.transcript && stream.node) {
+        stream.reset(this.transcript);
+        if (pending) stream.append(pending);
+      }
+    }
+    return stream;
+  }
+
+  protected override hydratedCallback(): void {
+    this.ensureStream();
+  }
+
+  override connectedCallback(): void {
+    super.connectedCallback();
+    if (this.outputEl) this.ensureStream();
+  }
+
+  pushChunk(delta: string): void {
+    this.ensureStream().append(delta);
+  }
+
+  finishStream(): string {
+    const stream = this.ensureStream();
+    if (stream.node) {
+      this.transcript = stream.finalize();
+    } else {
+      // Disconnected: merge buffered offline deltas into the saved prefix once and clear pending.
+      this.transcript += stream.finalize();
+      stream.dispose();
+    }
+    return this.transcript;
+  }
+
+  override disconnectedCallback(): void {
+    // Flush pending deltas before disposing so temporary disconnects never drop text;
+    // save the accumulated text if the host can structurally remount on reconnect.
+    if (this.stream) {
+      this.transcript = this.stream.finalize();
+      this.stream.dispose();
+    }
+    super.disconnectedCallback();
+  }
+}
+
+LiveTranscript.define('live-transcript');
+```
+
+```html
+<!-- live-transcript.html -->
+<!-- Keep the streaming target free of reactive text bindings so updates never overwrite streamed text. -->
+<p class="output" w-ref="{outputEl}"></p>
+```
+
+- **`attach(target)`** binds a `Text` node or container `Element`. When given an
+  element whose `lastChild` is already a `Text` node (such as static SSR text),
+  it adopts that node in place without creating extra DOM nodes. Avoid sharing
+  the same target with a reactive `{{...}}` binding whose updates or remounts
+  would overwrite committed streamed text.
+- **`append(chunk)`** buffers deltas (even before `attach()`) and commits at
+  most one `appendData()` per `requestAnimationFrame` (falling back to
+  `queueMicrotask` when `requestAnimationFrame` is unavailable), preserving
+  active `Selection` ranges inside already-streamed prefix text.
+- **`flush()`**, **`reset(initialText?)`**, **`finalize()`**, and
+  **`dispose()`** provide synchronous commit, tail-block handoff (for promoting
+  completed blocks into `<for>`), final text retrieval, and cleanup.
+  `dispose()` discards any buffered unflushed delta and removes the controller
+  from the shared frame queue - call `flush()` or `finalize()` first when you
+  want pending text committed before detaching.
 
 ## Loading Static Component Assets
 

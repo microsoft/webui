@@ -33,9 +33,10 @@ pub struct PreparedBuild {
 /// Write the generated module and component assets, bundle the client, then
 /// call [`PreparedBuild::finish`], optionally with managed-bundle proof.
 ///
-/// Because managed-bundle class ownership can arrive later in `finish()`,
-/// compile-time Light-DOM leaf inlining is deferred on split builds so a leaf
-/// class declared in a shared module never loses its standalone template.
+/// Local `.define('tag')` registrations are pre-scanned before template
+/// compilation so pure Light-DOM scriptless leaves inline in a single pass,
+/// while late projection manifests claiming an inlined tag deterministically
+/// dematerialize that tag during `finish()`.
 pub fn prepare_build(options: BuildOptions) -> Result<PreparedBuild, WebUIError> {
     prepare_build_inner(options, true)
 }
@@ -51,23 +52,38 @@ pub(crate) fn prepare_build_for_build(options: BuildOptions) -> Result<PreparedB
     prepare_build_inner(options, has_pending)
 }
 
-fn prepare_build_inner(
-    options: BuildOptions,
-    allow_late_manifests: bool,
-) -> Result<PreparedBuild, WebUIError> {
-    let started = Instant::now();
-    if let Some(base) = options.asset_base.as_deref() {
-        validate_asset_base(base).map_err(invalid_asset_base_option)?;
-    }
-    lazy_scripts::validate_mappings(&options.component_modules)?;
-    let mut raw = build_protocol_inner(&options, allow_late_manifests)?;
-    // Pack payloads and generated imports do not depend on state projection.
+struct PreparedArtifacts {
+    lazy_pack_files: Vec<LazyPackFile>,
+    lazy_scripts_module: Option<GeneratedModule>,
+    chunk_groups: Vec<ChunkGroup>,
+}
+
+fn derive_prepared_artifacts(
+    options: &BuildOptions,
+    raw: &mut RawBuildOutput,
+) -> Result<PreparedArtifacts, WebUIError> {
     let mut lazy_pack_files = webui_handler::lazy_packs::emit(&mut raw.protocol)?;
-    let startup = if lazy_pack_files.is_empty() {
-        HashSet::new()
+    let (startup, lazy_only_owners) = if lazy_pack_files.is_empty() {
+        (HashSet::new(), std::collections::BTreeSet::new())
     } else {
-        webui_handler::lazy_packs::startup_components(&raw.protocol, &options.entry)
+        let startup = webui_handler::lazy_packs::startup_components(&raw.protocol, &options.entry);
+        let non_lazy = lazy_defeats::non_lazy_template_components(&raw.protocol, &options.entry);
+        let asset_roots: HashSet<&str> = options
+            .component_asset_roots
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let owners: std::collections::BTreeSet<String> = lazy_pack_files
+            .iter()
+            .filter(|pack| !pack.is_shared_chunk())
+            .map(|pack| pack.owner.as_str())
+            .filter(|owner| !non_lazy.contains(owner) && !asset_roots.contains(owner))
+            .map(str::to_owned)
+            .collect();
+        (startup, owners)
     };
+    let owner_refs: std::collections::BTreeSet<&str> =
+        lazy_only_owners.iter().map(String::as_str).collect();
     let modules_dir = options.modules_out.as_deref().unwrap_or(&options.app_dir);
     let lazy_scripts_module = lazy_scripts::resolve(
         &mut lazy_pack_files,
@@ -76,6 +92,7 @@ fn prepare_build_inner(
             mappings: &options.component_modules,
             modules_dir,
             startup: &startup,
+            lazy_only_owners: &owner_refs,
         },
         &mut raw.warnings,
     )?;
@@ -100,6 +117,29 @@ fn prepare_build_inner(
         component_scripts: &raw.component_scripts,
         component_modules: &options.component_modules,
     });
+    Ok(PreparedArtifacts {
+        lazy_pack_files,
+        lazy_scripts_module,
+        chunk_groups,
+    })
+}
+
+fn prepare_build_inner(
+    options: BuildOptions,
+    allow_late_manifests: bool,
+) -> Result<PreparedBuild, WebUIError> {
+    let started = Instant::now();
+    if let Some(base) = options.asset_base.as_deref() {
+        validate_asset_base(base).map_err(invalid_asset_base_option)?;
+    }
+    lazy_scripts::validate_mappings(&options.component_modules)?;
+    let mut raw = build_protocol_inner(&options, allow_late_manifests)?;
+    // Pack payloads and generated imports do not depend on state projection.
+    let PreparedArtifacts {
+        lazy_pack_files,
+        lazy_scripts_module,
+        chunk_groups,
+    } = derive_prepared_artifacts(&options, &mut raw)?;
     let runtime_features = raw.runtime_features;
     Ok(PreparedBuild {
         options,
@@ -138,23 +178,50 @@ impl PreparedBuild {
         )
     }
 
-    /// Compile-time bundler defines (`__WEBUI_FEATURES__`) derived from the
-    /// compiled protocol.
+    /// Compile-time bundler defines (`__WEBUI_DEV__ = "false"` and
+    /// `__WEBUI_FEATURES__`) derived from the compiled protocol.
+    ///
+    /// Always emits the production `__WEBUI_DEV__ = "false"` default, which takes
+    /// precedence over `ClientBuildOptions.development` because bundlers only
+    /// supply `__WEBUI_DEV__` when absent. Development callers should use
+    /// [`Self::runtime_defines_with_mode`] or
+    /// [`Self::runtime_defines_for_source_with_mode`].
     #[must_use]
     pub fn runtime_defines(&self) -> BTreeMap<String, String> {
         runtime_features::runtime_defines(self.runtime_features)
     }
 
-    /// Compile-time bundler defines narrowed by bounded static inspection of
-    /// authored browser scripts under `source_dir`.
+    /// Compile-time bundler defines (`__WEBUI_DEV__` and `__WEBUI_FEATURES__`)
+    /// derived from the compiled protocol with explicit development mode.
+    #[must_use]
+    pub fn runtime_defines_with_mode(&self, development: bool) -> BTreeMap<String, String> {
+        runtime_features::runtime_defines_with_mode(self.runtime_features, development)
+    }
+
+    /// Production compile-time bundler defines (`__WEBUI_DEV__ = "false"` and
+    /// `__WEBUI_FEATURES__`) narrowed by bounded static inspection of authored
+    /// browser scripts under `source_dir`.
+    ///
+    /// Development callers should use
+    /// [`Self::runtime_defines_for_source_with_mode`].
     #[must_use]
     pub fn runtime_defines_for_source(&self, source_dir: &Path) -> BTreeMap<String, String> {
+        self.runtime_defines_for_source_with_mode(source_dir, false)
+    }
+
+    /// Compile-time bundler defines narrowed by `source_dir` with explicit dev mode.
+    #[must_use]
+    pub fn runtime_defines_for_source_with_mode(
+        &self,
+        source_dir: &Path,
+        development: bool,
+    ) -> BTreeMap<String, String> {
         let features = runtime_features::refine_runtime_features_for_source(
             &self.raw.protocol,
             self.runtime_features,
             source_dir,
         );
-        runtime_features::runtime_defines(features)
+        runtime_features::runtime_defines_with_mode(features, development)
     }
 
     /// Generated lazy behavior imports to write before bundling the client.
@@ -169,7 +236,11 @@ impl PreparedBuild {
         &self.raw.component_asset_files
     }
 
-    /// Projection-independent pack payloads and region metadata.
+    /// Pre-projection pack metadata for inspection before bundling.
+    ///
+    /// Publish final pack payloads from [`BuildResult::lazy_pack_files`]
+    /// returned by [`Self::finish`], which updates pack hashes and nested `lp`
+    /// references when projection adds `lm` module-chunk hints.
     #[must_use]
     pub fn lazy_pack_files(&self) -> &[LazyPackFile] {
         &self.lazy_pack_files
@@ -215,8 +286,35 @@ impl PreparedBuild {
         self.options
             .projection_manifests
             .extend(projection_manifests);
+        self.dematerialize_late_manifest_leaves_if_needed()?;
         let attr_properties =
-            apply_projection(&mut self.raw, &self.options, &self.lazy_pack_files)?;
+            apply_projection(&mut self.raw, &self.options, &mut self.lazy_pack_files)?;
+        let module_chunks: std::collections::HashMap<String, Vec<String>> = self
+            .lazy_pack_files
+            .iter()
+            .filter(|pack| !pack.is_shared_chunk() && !pack.module_chunks.is_empty())
+            .map(|pack| (pack.region.clone(), pack.module_chunks.clone()))
+            .collect();
+        if !module_chunks.is_empty() {
+            let mut scripts_by_region: std::collections::HashMap<
+                String,
+                Vec<webui_handler::lazy_packs::LazyScript>,
+            > = self
+                .lazy_pack_files
+                .drain(..)
+                .filter(|pack| !pack.is_shared_chunk())
+                .map(|pack| (pack.region, pack.scripts))
+                .collect();
+            self.lazy_pack_files = webui_handler::lazy_packs::emit_with_module_chunks(
+                &mut self.raw.protocol,
+                &module_chunks,
+            )?;
+            for pack in &mut self.lazy_pack_files {
+                if let Some(scripts) = scripts_by_region.remove(&pack.region) {
+                    pack.scripts = scripts;
+                }
+            }
+        }
         finalize_hydration_reads(&mut self.raw);
         // Prune always-serialized `@attr` keys AFTER `finalize_hydration_reads`
         // so reactive read seeds retain the full authored `@attr` surface (e.g.
@@ -270,12 +368,153 @@ impl PreparedBuild {
             stats,
         })
     }
+
+    fn dematerialize_late_manifest_leaves_if_needed(&mut self) -> Result<(), WebUIError> {
+        if self.options.plugin != Some(Plugin::WebUI) || self.raw.preloaded_projection.is_some() {
+            return Ok(());
+        }
+        if self.options.projection_manifests.is_empty() {
+            if !self.raw.ownership_scan_complete && !self.raw.inlined_fragment_tags.is_empty() {
+                return Err(crate::unverified_inline_fragment_ownership_error(
+                    &self.raw.inlined_fragment_tags,
+                ));
+            }
+            return Ok(());
+        }
+        // Resolve all manifest sources (including `Pending` barriers) so both
+        // explicit `<template w-inline>` fragments and auto-inlined leaves are
+        // checked against final bundle class ownership.
+        let preloaded = projection::load_and_merge_preloaded(&self.options.projection_manifests)?;
+        let Some(loaded) = preloaded else {
+            if !self.raw.ownership_scan_complete && !self.raw.inlined_fragment_tags.is_empty() {
+                return Err(crate::unverified_inline_fragment_ownership_error(
+                    &self.raw.inlined_fragment_tags,
+                ));
+            }
+            return Ok(());
+        };
+        if let Some(frag_tag) = loaded
+            .snapshot
+            .components
+            .keys()
+            .find(|tag| self.raw.inlined_fragment_tags.contains(*tag))
+        {
+            return Err(WebUIError::Parse {
+                context: format!("Failed to finalize {}", self.options.entry),
+                source: webui_parser::Diagnostic::error(format!(
+                    "`<template w-inline>` fragment <{frag_tag}> cannot have a client script"
+                ))
+                .code(webui_parser::codes::INLINE_FRAGMENT_WITH_SCRIPT)
+                .component(frag_tag)
+                .help(format!(
+                    "remove the client class registration for <{frag_tag}> to keep it a zero-runtime hostless fragment, or drop `w-inline` to use a custom element host"
+                ))
+                .into(),
+            });
+        }
+        let mut colliding_leaves: Vec<String> = loaded
+            .snapshot
+            .components
+            .keys()
+            .filter(|tag| self.raw.inlined_leaf_tags.contains(*tag))
+            .cloned()
+            .collect();
+        if !colliding_leaves.is_empty() {
+            colliding_leaves.sort_unstable();
+            let prev_runtime_features = self.runtime_features;
+            let prev_capabilities = self.raw.required_capabilities.clone();
+            let late_owned: Vec<String> = loaded.snapshot.components.keys().cloned().collect();
+            let retained = self.raw.retained_sources.take().ok_or_else(|| {
+                WebUIError::InvalidBuildOptions(
+                    "missing retained preparation sources for late-manifest leaf dematerialization"
+                        .to_string(),
+                )
+            })?;
+            // Keep `allow_late_manifests = true` so component-asset descendants
+            // stay materialized and generated `.webui.js` inputs remain stable.
+            self.raw = crate::build_protocol_from_retained_sources(
+                &self.options,
+                true,
+                &late_owned,
+                retained,
+            )?;
+            let widened = self.raw.runtime_features & !prev_runtime_features;
+            if widened != 0 {
+                return Err(WebUIError::InvalidBuildOptions(format!(
+                    "late projection manifest dematerialized inlined Light DOM component(s) ({}) that require additional runtime feature bits (0x{widened:x}) absent from `prepared.runtime_defines()` (0x{prev_runtime_features:x}); declare those components in `component_modules`, pass the projection manifest before bundling, or set `keep_client_templates: true`",
+                    colliding_leaves.join(", ")
+                )));
+            }
+            if capabilities_widened(&prev_capabilities, &self.raw.required_capabilities) {
+                return Err(WebUIError::InvalidBuildOptions(format!(
+                    "late projection manifest dematerialized inlined Light DOM component(s) ({}) that require additional runtime capabilities ({:?}) absent from `prepared.required_capabilities()` ({prev_capabilities:?}); declare those components in `component_modules`, pass the projection manifest before bundling, or set `keep_client_templates: true`",
+                    colliding_leaves.join(", "),
+                    self.raw.required_capabilities,
+                )));
+            }
+            self.raw.preloaded_projection = Some(loaded);
+            let PreparedArtifacts {
+                lazy_pack_files,
+                lazy_scripts_module,
+                chunk_groups,
+            } = derive_prepared_artifacts(&self.options, &mut self.raw)?;
+            let packs_changed = !self.lazy_pack_files.is_empty()
+                && lazy_pack_files
+                    .iter()
+                    .map(|p| (&p.file_name, &p.content))
+                    .ne(self
+                        .lazy_pack_files
+                        .iter()
+                        .map(|p| (&p.file_name, &p.content)));
+            if packs_changed {
+                return Err(WebUIError::InvalidBuildOptions(format!(
+                    "late projection manifest dematerialized inlined Light DOM component(s) ({}) inside a lazy region, changing already-prepared lazy pack files; declare those components in `component_modules`, pass the projection manifest before bundling, or set `keep_client_templates: true`",
+                    colliding_leaves.join(", ")
+                )));
+            }
+            self.lazy_pack_files = lazy_pack_files;
+            self.lazy_scripts_module = lazy_scripts_module;
+            self.chunk_groups = chunk_groups;
+            self.runtime_features = self.raw.runtime_features;
+        } else {
+            let mut fresh = loaded;
+            fresh.mark_freshly_validated();
+            self.raw.preloaded_projection = Some(fresh);
+        }
+        Ok(())
+    }
+}
+
+fn capabilities_widened(prev: &RequiredCapabilities, next: &RequiredCapabilities) -> bool {
+    let RequiredCapabilities {
+        styles: next_styles,
+        static_hosts: next_static_hosts,
+        streaming: next_streaming,
+        streaming_spans: next_streaming_spans,
+        streaming_styles: next_streaming_styles,
+        streaming_static_hosts: next_streaming_static_hosts,
+    } = next;
+    let styles_widened = match (prev.styles, *next_styles) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(p), Some(n)) => {
+            p != n
+                && !(p == crate::RequiredStyleCapability::Link
+                    && n == crate::RequiredStyleCapability::LightLink)
+        }
+    };
+    styles_widened
+        || (*next_static_hosts && !prev.static_hosts)
+        || (*next_streaming && !prev.streaming)
+        || (*next_streaming_spans && !prev.streaming_spans)
+        || (*next_streaming_styles && !prev.streaming_styles)
+        || (*next_streaming_static_hosts && !prev.streaming_static_hosts)
 }
 
 fn apply_projection(
     raw: &mut RawBuildOutput,
     options: &BuildOptions,
-    lazy_pack_files: &[LazyPackFile],
+    lazy_pack_files: &mut [LazyPackFile],
 ) -> Result<BTreeMap<String, BTreeMap<String, String>>, WebUIError> {
     if options.plugin != Some(Plugin::WebUI) {
         return if options.projection_manifests.is_empty() {
@@ -307,9 +546,6 @@ fn apply_projection(
     projection::validate_coverage(&merged.components, &scripted_tags)?;
     let mut attr_properties = BTreeMap::new();
     for artifact in &raw.component_templates {
-        if !artifact.is_scripted {
-            continue;
-        }
         let Some(entry) = merged.components.get(&artifact.tag_name) else {
             continue;
         };
@@ -328,6 +564,14 @@ fn apply_projection(
     let mut preloads = module_preload::resolve(&merged.entry_closures, &raw.module_entry_srcs);
     raw.protocol.module_preloads = preloads.hrefs;
     raw.warnings.append(&mut preloads.warnings);
+    if merged.uses_lazy_prefetch {
+        module_preload::resolve_lazy_pack_chunks(
+            &merged,
+            &raw.module_entry_srcs,
+            lazy_pack_files,
+            &mut raw.warnings,
+        );
+    }
     lazy_defeats::detect_manifest_defeats(
         &lazy_defeats::ManifestDefeatInput {
             protocol: &raw.protocol,
@@ -536,5 +780,88 @@ mod tests {
             .unwrap_err()
             .chain_message();
         assert!(err.contains(projection::codes::STALE_INPUT), "{err}");
+    }
+
+    #[test]
+    fn runtime_defines_methods_emit_expected_dev_flag_and_feature_mask() {
+        let app = create_shared_leaf_app();
+        let options = BuildOptions {
+            app_dir: app.path().to_path_buf(),
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            plugin: Some(Plugin::WebUI),
+            ..BuildOptions::default()
+        };
+        let prepared = prepare_build_for_build(options).unwrap();
+
+        let prod_default = prepared.runtime_defines();
+        assert_eq!(
+            prod_default.get("__WEBUI_DEV__").map(String::as_str),
+            Some("false")
+        );
+        assert!(prod_default.contains_key("__WEBUI_FEATURES__"));
+
+        let dev_explicit = prepared.runtime_defines_with_mode(true);
+        assert_eq!(
+            dev_explicit.get("__WEBUI_DEV__").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            dev_explicit.get("__WEBUI_FEATURES__"),
+            prod_default.get("__WEBUI_FEATURES__")
+        );
+
+        let prod_explicit = prepared.runtime_defines_with_mode(false);
+        assert_eq!(
+            prod_explicit.get("__WEBUI_DEV__").map(String::as_str),
+            Some("false")
+        );
+
+        let source_prod_default = prepared.runtime_defines_for_source(app.path());
+        assert_eq!(
+            source_prod_default.get("__WEBUI_DEV__").map(String::as_str),
+            Some("false")
+        );
+        assert!(source_prod_default.contains_key("__WEBUI_FEATURES__"));
+
+        let source_dev = prepared.runtime_defines_for_source_with_mode(app.path(), true);
+        assert_eq!(
+            source_dev.get("__WEBUI_DEV__").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            source_dev.get("__WEBUI_FEATURES__"),
+            source_prod_default.get("__WEBUI_FEATURES__")
+        );
+
+        let source_prod = prepared.runtime_defines_for_source_with_mode(app.path(), false);
+        assert_eq!(
+            source_prod.get("__WEBUI_DEV__").map(String::as_str),
+            Some("false")
+        );
+    }
+
+    #[test]
+    fn capabilities_widened_detects_new_static_hosts_and_style_upgrades() {
+        let base = RequiredCapabilities::default();
+        assert!(!capabilities_widened(&base, &base));
+
+        let with_static = RequiredCapabilities {
+            static_hosts: true,
+            ..base.clone()
+        };
+        assert!(capabilities_widened(&base, &with_static));
+        assert!(!capabilities_widened(&with_static, &base));
+
+        let link = RequiredCapabilities {
+            styles: Some(crate::RequiredStyleCapability::Link),
+            ..base.clone()
+        };
+        let light_link = RequiredCapabilities {
+            styles: Some(crate::RequiredStyleCapability::LightLink),
+            ..base
+        };
+        assert!(!capabilities_widened(&link, &light_link));
+        assert!(capabilities_widened(&light_link, &link));
     }
 }

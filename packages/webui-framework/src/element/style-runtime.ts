@@ -59,18 +59,13 @@ export function requestLazyComponentStyles(): void {
 
 export function installComponentStyleRuntime(runtime: ComponentStyleRuntime): void {
   if (componentStyleRuntime && componentStyleRuntime !== runtime) {
-    fail('A component style runtime is already installed. Import one shared framework instance.');
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? 'A component style runtime is already installed. Import one shared framework instance.'
+        : 'Invalid.',
+    );
   }
   componentStyleRuntime = runtime;
-}
-
-function rawHasStyleWork(
-  styles: ComponentStyles | undefined,
-  rootId: string,
-  onlyModule: boolean,
-): boolean {
-  return (!onlyModule || styles?.strategy === 'module')
-    && (styles?.closures?.[rootId]?.length ?? 0) > 0;
 }
 
 /** Whether one component has registered or pre-startup queued style work. */
@@ -80,17 +75,12 @@ export function hasCatalogStyleWork(
   onlyModule = false,
 ): boolean {
   if (styleCatalogBridge) return styleCatalogBridge[4](rootId, document, onlyModule);
-  const bag = (document?.defaultView ?? globalThis.window)?.__webui;
-  if (rawHasStyleWork(bag?.componentStyles, rootId, onlyModule)) return true;
+  const has = (styles: ComponentStyles | undefined): boolean =>
+    (!onlyModule || styles?.strategy === 'module') && (styles?.closures?.[rootId]?.length ?? 0) > 0;
+  if (has((document?.defaultView ?? globalThis.window)?.__webui?.componentStyles)) return true;
   if (pendingCatalogStyles) {
-    for (let i = 0; i < pendingCatalogStyles.length; i++) {
-      const entry = pendingCatalogStyles[i];
-      if (
-        (entry[1] ?? globalThis.document) === document &&
-        rawHasStyleWork(entry[0] as ComponentStyles | undefined, rootId, onlyModule)
-      ) {
-        return true;
-      }
+    for (const [s, d = globalThis.document] of pendingCatalogStyles) {
+      if (d === document && has(s as ComponentStyles | undefined)) return true;
     }
   }
   return false;
@@ -105,15 +95,15 @@ export function requireComponentStyleRuntime(
   if (componentStyleRuntime && (!meta.sd || installedStyleCaps !== 1)) return componentStyleRuntime;
   const links = containsTemplateLinks(meta);
   if (links || hasCatalogStyleWork(tag, ownerDocument, ssrLight && !componentStyleRuntime)) {
-    let h = '';
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
       const s = links ? 'link' : (ownerDocument?.defaultView ?? globalThis.window)?.__webui?.componentStyles?.strategy;
-      h = s === 'module' ? " (import { moduleStyles } from '@microsoft/webui-framework/styles/module.js')"
+      const h = s === 'module' ? " (import { moduleStyles } from '@microsoft/webui-framework/styles/module.js')"
         : s === 'style' ? " (import { inlineStyles } from '@microsoft/webui-framework/styles/style.js')"
         : s === 'link' ? (meta.sd || links ? " (import { linkStyles } from '@microsoft/webui-framework/styles/link.js')" : " (import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js')")
         : '';
+      fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>${h}.`);
     }
-    fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>${h}.`);
+    fail('Missing.');
   }
   return componentStyleRuntime;
 }

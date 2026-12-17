@@ -154,36 +154,79 @@ Because identity is positional, reordering items does not move their existing
 subtrees by logical item. Browser-owned state such as focus or an uncontrolled
 input value remains associated with its position.
 
-### Mutable vs. frozen row items
+### Immutable row updates (`Object.is` skipping)
 
 When a collection updates, WebUI scopes reused row updates to item-dependent
-bindings (skipping unchanged outer-scope bindings inside each row):
+bindings (skipping unchanged outer-scope bindings inside each row) and compares
+each reused item against its previous value with `Object.is(prevItem, nextItem)`:
 
-- **Mutable (non-frozen) objects** always re-evaluate their item bindings, so
-  in-place mutations followed by reassigning the collection continue to update.
-- **Primitive items** (`string`, `number`, `boolean`, `null`, `undefined`) and
-  **`Object.freeze()` row objects** whose template reads only direct item
-  properties (and has no native live-property bindings such as `:value` or
-  `:checked` referencing the item) are skipped in O(1) when the same value or
-  reference remains at that row.
-- **Frozen row stability contract:** `Object.freeze()` rows are treated as
-  immutable value snapshots whose bound properties hold stable immutable values
-  (primitives or frozen nested objects/arrays — not getters reading external
-  mutable state and not mutable arrays/objects mutated in place). Replace the
-  frozen row object with a new snapshot—or trigger an explicit full refresh—if
-  its bound values change.
+- **Unchanged rows skip in O(1) by default:** When the same primitive value or
+  object reference remains at a row, WebUI skips reconciling that row's item
+  bindings — including multi-segment paths (`entry.author.name`), forwarded
+  `:prop` bindings to child components, and nested `<for>` loops. Appending to a
+  list with `this.entries = [...this.entries, next]` only renders the newly
+  appended row.
+- **Replace the changed item object when updating a row:** Matching `@observable`,
+  treat `<for>` row items as immutable snapshots. Replace the edited item (and
+  any mutated nested object along its path) rather than mutating it in place:
+
+  ```typescript
+  // ✅ Replaces only the toggled item; all other rows keep their reference and skip in O(1)
+  this.items = this.items.map(item =>
+    item.id === id ? { ...item, done: !item.done } : item,
+  );
+
+  // ❌ Mutating in place keeps the same object reference — the row will be skipped
+  const item = this.items.find(i => i.id === id);
+  if (item) {
+    item.done = !item.done;
+    this.items = [...this.items];
+  }
+  ```
+
+- **Outer state, live form controls, and virtualized lists:** Updating an outer
+  `@observable` referenced inside a `<for>` body (such as `activeId` or `theme`)
+  still updates every row automatically without cloning items. Rows whose
+  subtree binds a native live form-control property (`:value`, `:checked`,
+  `:selected`, `:indeterminate`) to the loop item (or a derived nested loop
+  alias) always reconcile against live browser state. Virtualized `<for>` lists
+  and 2D grids (`virtual-row-size`) already bound mounted DOM to the small
+  visible window and reconcile their retained visible rows unconditionally.
 
 ### Explicit keys
 
 Use an explicit key when reordered, prepended, or removed items must retain
 their existing DOM and component-local state. Keyed updates move only the
-minimum out-of-order subset of items. On browsers that support atomic
-`moveBefore()`, moved items stay connected without firing
+minimum out-of-order subset of items, and contiguous newly mounted or inserted
+rows are coalesced into a single `DocumentFragment` insertion. On browsers that
+support atomic `moveBefore()`, moved items stay connected without firing
 `disconnectedCallback()` or `connectedCallback()`, preserving live DOM state
 such as focus and active custom elements. When `moveBefore()` is unavailable or
 falls back to `insertBefore()`, WebUI still retains node identity and restores
 focus when possible, though custom elements run `disconnectedCallback()` and
 `connectedCallback()` during the move:
+
+```html
+<for each="item in items" key="{{item.id}}">
+  <todo-row title="{{item.title}}"></todo-row>
+</for>
+```
+
+Authoring `key` directly on `<for>` also supports multi-element bodies (such as
+`<dt>` + `<dd>` pairs) and mutually exclusive `<if>` branches without repeating
+`key` on each child:
+
+```html
+<dl>
+  <for each="entry in entries" key="{{entry.slug}}">
+    <dt>{{entry.term}}</dt>
+    <dd>{{entry.definition}}</dd>
+  </for>
+</dl>
+```
+
+You may alternatively place `key="{{item.id}}"` on the first concrete element
+inside `<for>` (leading `<if>` wrappers are transparent):
 
 ```html
 <for each="item in items">
@@ -194,16 +237,15 @@ focus when possible, though custom elements run `disconnectedCallback()` and
 For an array of unique strings or finite numbers, key the item itself:
 
 ```html
-<for each="tag in tags">
-  <span key="{{tag}}">{{tag}}</span>
+<for each="tag in tags" key="{{tag}}">
+  <span>{{tag}}</span>
 </for>
 ```
 
-The `key` attribute must be on the first concrete element inside `<for>`. If
-that element is wrapped by one or more leading `<if>` directives, put `key` on
-the concrete element inside the conditional. A nested `<for>` owns its own
-child key. Putting `key` directly on `<if>`, `<for>`, or `<outlet>` fails with
-`invalid-for-key`.
+Specify `key` on `<for>` or on its first concrete child element, not both. A
+nested `<for>` owns its own key. Putting `key` on `<if>`, `<outlet>`, a
+self-closing `<for id="..." />` reference, or both `<for>` and a child element
+fails with `invalid-for-key`.
 
 The value must be a single binding to the loop variable or a dot-separated
 property path rooted at it. Calls, brackets, operators, static values, empty

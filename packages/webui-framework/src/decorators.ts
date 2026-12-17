@@ -82,6 +82,9 @@ interface AttrDefinition {
 /** Marks the attribute currently being reflected so the reverse
  *  attributeChangedCallback path does not echo it back into the property. */
 const reflectingAttribute = Symbol('webui.reflectingAttribute');
+/** Tracks captured `$pu` keys superseded by an explicit detached post-upgrade write. */
+const detachedWritten = Symbol();
+type CapturedPreUpgrade = Record<string, unknown> & { [detachedWritten]?: Set<string> };
 
 const EMPTY_SET: Set<string> = Object.freeze(new Set<string>()) as Set<string>;
 
@@ -165,19 +168,10 @@ function reflectPropertyToAttribute(
 ): void {
   const element = instance as unknown as HTMLElement;
   const attrName = definition.a;
-  let attrValue: string | null;
-
-  if (definition.b) {
-    const shouldHaveAttribute = Boolean(value);
-    if (element.hasAttribute(attrName) === shouldHaveAttribute) return;
-    attrValue = shouldHaveAttribute ? '' : null;
-  } else if (value == null) {
-    if (!element.hasAttribute(attrName)) return;
-    attrValue = null;
-  } else {
-    attrValue = typeof value === 'string' ? value : String(value);
-    if (element.getAttribute(attrName) === attrValue) return;
-  }
+  const attrValue = definition.b
+    ? (value ? '' : null)
+    : value == null ? null : String(value);
+  if (definition.b ? element.hasAttribute(attrName) === !!value : element.getAttribute(attrName) === attrValue) return;
   instance[reflectingAttribute] = attrName;
   try {
     if (attrValue === null) element.removeAttribute(attrName);
@@ -223,38 +217,35 @@ function createReactiveProperty(
       return this[backingKey];
     },
     set(this: ReactiveInstance, newValue: unknown) {
-      const captured = this['$pu'] as Map<string, unknown> | undefined;
+      const captured = this['$pu'] as CapturedPreUpgrade | undefined;
       // :defined stays false during an upgrade's constructor and field initializers.
-      if (captured?.has(name) && (this as unknown as HTMLElement).matches(':defined')) {
-        captured.delete(name);
-        if (captured.size === 0) this['$pu'] = undefined;
+      if (captured && name in captured && (this as unknown as HTMLElement).matches(':defined')) {
+        if ((this as unknown as HTMLElement).isConnected) {
+          delete captured[name];
+          if (!Object.keys(captured).length) this['$pu'] = undefined;
+        } else {
+          captured[name] = newValue;
+          (captured[detachedWritten] ??= new Set()).add(name);
+        }
       }
       const oldValue = this[backingKey];
       if (Object.is(oldValue, newValue)) {
         if (this['$deferredSSR'] === true) {
-          const update = this[REQUEST_UPDATE] as
-            | ((path?: string) => void)
-            | undefined;
-          if (update) update.call(this, name);
+          (this[REQUEST_UPDATE] as ((path?: string) => void) | undefined)?.call(this, name);
         }
         return;
       }
       this[backingKey] = newValue;
 
-      if (attrDefinition) {
-        const checkReflection = this['$canRunAuthoredEffects'];
-        if (typeof checkReflection === 'function' &&
-            (checkReflection as () => boolean).call(this)) {
-          reflectPropertyToAttribute(this, attrDefinition, newValue);
-        }
+      if (attrDefinition && (this['$ce'] as (() => boolean) | undefined)?.()) {
+        reflectPropertyToAttribute(this, attrDefinition, newValue);
       }
 
       const callback = this[changedKey];
       if (typeof callback === 'function') {
         const record = this['$rc'];
         if (typeof record === 'function') {
-          (record as (name: string, old: unknown) => void)
-            .call(this, name, oldValue);
+          (record as (name: string, old: unknown) => void).call(this, name, oldValue);
         } else {
           invokeRenderCallback(
             this as unknown as HTMLElement,
@@ -266,8 +257,7 @@ function createReactiveProperty(
       }
 
       if (this['$ready'] === true || (this as unknown as HTMLElement).isConnected) {
-        const upd = this[REQUEST_UPDATE] as ((path?: string) => void) | undefined;
-        if (upd) upd.call(this, name);
+        (this[REQUEST_UPDATE] as ((path?: string) => void) | undefined)?.call(this, name);
       }
     },
     enumerable: true,
@@ -362,10 +352,15 @@ function applyAttr(
         (this as ReactiveInstance)[reflectingAttribute] !== attribute
       ) {
         // Initial attribute reactions must not replace pre-upgrade own properties.
-        const captured = this['$pu'];
+        const p = definition.p;
+        const captured = this['$pu'] as CapturedPreUpgrade | undefined;
         if (captured) this['$pu'] = undefined;
         try {
-          this[definition.p] = definition.b ? newVal !== null : newVal;
+          const val = definition.b ? newVal !== null : newVal;
+          this[p] = val;
+          if (captured && p in captured && (oldVal !== null || captured[detachedWritten]?.has(p))) {
+            captured[p] = val;
+          }
         } finally {
           if (captured) this['$pu'] = captured;
         }

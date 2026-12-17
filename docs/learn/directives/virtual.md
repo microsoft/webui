@@ -66,7 +66,7 @@ instances (`connectedCallback`) when scrolled back in:
 
 Every virtualized `<for>` requires one sizing attribute (`virtual-row-size` for
 fixed heights, or `virtual-estimate-size` for **variable row heights**) and a
-compiler-only `key` attribute on the row root element. Sizing attributes accept
+compiler-only `key` attribute on `<for>` or on its row root element (not both). Sizing attributes accept
 bare pixel numbers (`"44"`) or CSS length units (`px`, `rem`, `em`, `lh`, `vh`,
 `vw`, `pt`, etc. — e.g. `"2.75rem"` or `"3em"`). Non-pixel units emit native CSS
 units in SSR spacers and resolve live on the client via an inert `ResizeObserver`
@@ -76,7 +76,7 @@ probe with zero per-scroll style readbacks.
 | --- | --- |
 | `virtual-row-size="<length>"` | Fixed row height (e.g. `"44"`, `"44px"`, `"2.75rem"`, `"3em"`). Mutually exclusive with `virtual-estimate-size`. |
 | `virtual-estimate-size="<length>"` | **Variable row heights:** initial height estimate (e.g. `"148"`, `"9rem"`) measured automatically via a single Document-shared `ResizeObserver` and Fenwick prefix tree (import `@microsoft/webui-framework/virtual/measured.js`). Mutually exclusive with `virtual-row-size`. |
-| `key="{{item.id}}"` | Required on the row root element to keep identity, focus, IME, and popovers attached to items. |
+| `key="{{item.id}}"` | Required on `<for>` or on its row root element (not both) to keep identity, focus, IME, and popovers attached to items. |
 | `virtual-scroll-root="#id" \| "window"` | Optional. Defaults to the immediate parent of `<for>`. Use `#id` for an ancestor scroll container in the same template (such as a wrapper around `<table><tbody>` or a shared header+list pane) or `"window"` for full-page scrolling. |
 | `virtual-anchor="start" \| "end"` | Optional. Defaults to `"start"`. Use `"end"` for chat transcripts and live log feeds that follow the bottom, detach on upward scroll, reattach at the bottom, and keep reading position stable when older items prepend. |
 | `virtual-count="{{total}}"` + `virtual-start="{{offset}}"` + `@virtual-range="{onRange(e)}"` | Optional sparse / server-windowed mode for very large datasets where the page keeps only a bounded slice in memory. State and fetching remain application-owned. |

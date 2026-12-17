@@ -4,7 +4,7 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { getTemplate } from './template.js';
+import { getTemplate, registerTemplateData } from './template.js';
 import { ensureStyleCatalogBridge } from './element/style-catalog.js';
 
 ensureStyleCatalogBridge();
@@ -13,7 +13,7 @@ ensureStyleCatalogBridge();
 // state. This lives in its own file so the latch starts clean; `node --test`
 // gives every test file its own process.
 describe('SSR data block loading', () => {
-  test('publishes parsed data even when componentStyles are rejected', () => {
+  test('publishes parsed data even when componentStyles are rejected and preserves pre-registered templates', () => {
     const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
     const previousDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
     let parses = 0;
@@ -27,13 +27,15 @@ describe('SSR data block loading', () => {
       });
       Object.defineProperty(globalThis, 'document', {
         value: {
+          readyState: 'complete',
           getElementById(id: string) {
             if (id !== 'webui-data') return null;
             return {
               get textContent(): string {
                 parses++;
                 // `componentStyles` is version 2, which registration rejects.
-                return '{"state":{"title":"Hello"},"componentStyles":{"version":2},"templates":{"greeting":{"v":8,"h":"<p></p>"}}}';
+                // `shared-shell` overlaps a pre-registered template; `greeting` is route-delta.
+                return '{"state":{"title":"Hello"},"componentStyles":{"version":2},"templates":{"shared-shell":{"v":8,"h":"<p>overwritten</p>"},"greeting":{"v":8,"h":"<p></p>"}}}';
               },
               remove() { removed++; },
             };
@@ -42,6 +44,10 @@ describe('SSR data block loading', () => {
         configurable: true,
         writable: true,
       });
+
+      const cachedShell = { v: 8 as const, h: '<nav>cached</nav>' };
+      const cachedBadge = { v: 8 as const, h: '<span>badge</span>' };
+      registerTemplateData({ 'shared-shell': cachedShell, 'shared-badge': cachedBadge });
 
       assert.throws(() => getTemplate('greeting'), /componentStyles must use version 1/);
 
@@ -53,6 +59,16 @@ describe('SSR data block loading', () => {
       assert.ok(
         window.__webui!.templates!.greeting,
         'templates that parsed correctly must survive a style registration failure',
+      );
+      assert.equal(
+        getTemplate('shared-badge'),
+        cachedBadge,
+        'pre-registered shared templates must survive lazy #webui-data parsing',
+      );
+      assert.equal(
+        getTemplate('shared-shell'),
+        cachedShell,
+        'already-normalized pre-registered template identity must win over duplicate #webui-data entry',
       );
 
       assert.equal(getTemplate('greeting')?.h, '<p></p>');

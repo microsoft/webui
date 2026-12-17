@@ -37,11 +37,12 @@ let requested: Set<string> | undefined;
 let warned: Set<string> | undefined;
 let warnedUnscripted = false;
 
+/** Shared read-only view of lazy script loads/loaders for optional hydration waiters. */
+export const lazyScriptState = [loads, loaders] as const;
+
 /** Register generated dependencies and their dynamic imports. */
 export function addScripts(regions: LazyRegions, scripts: LazyScriptLoaders): void {
-  for (const region in regions) {
-    loaders.set(region, [regions[region], scripts]);
-  }
+  for (const region in regions) loaders.set(region, [regions[region], scripts]);
   if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
     afterLoad(() => warnStartupDefinitions(hasPendingTemplateDefinition));
   }
@@ -56,30 +57,33 @@ export function loadScripts(
   region: string,
   failure?: { readonly value: unknown },
 ): Promise<unknown> | undefined {
-  const entry = loaders.get(region);
-  if (!entry) return;
+  let k = '';
+  let entry = loaders.get(region);
+  if (!entry && !(entry = loaders.get(k = 'lazy:' + region.split(':')[0])) && !loads.has(k)) return;
   let waits: Promise<unknown>[] | undefined;
-  for (const tag of entry[0]) {
+  for (const tag of k ? [k] : entry![0]) {
     const cur = loads.get(tag);
     const prev = Array.isArray(cur) ? cur : undefined;
     if (failure) {
       if (prev && Object.is(prev[0], failure.value)) return prev as unknown as Promise<unknown>;
       continue;
     }
-    if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) (requested ??= new Set()).add(tag);
-    if (!cur && declared(tag)) continue;
+    if (!k) {
+      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) (requested ??= new Set()).add(tag);
+      if (!cur && declared(tag)) continue;
+    }
     let loading = prev ? prev[1] : cur as Promise<void> | undefined;
     if (!loading) {
       let missing = false;
       loads.set(tag, loading = (async () => {
-        await entry[1][tag]?.();
-        if (!declared(tag)) {
+        await entry?.[1][tag]?.();
+        if (k) loaders.delete(k);
+        else if (!declared(tag)) {
           missing = true;
           fail(
-            `Lazy module did not declare <${tag}>.` +
-              (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-                ? ' Rebuild matching lazy.webui.js and component modules.'
-                : ''),
+            typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+              ? `Lazy module did not declare <${tag}>. Rebuild matching lazy.webui.js and component modules.`
+              : tag,
           );
         }
         loads.delete(tag);
@@ -99,7 +103,7 @@ export function loadScripts(
     }
     (waits ??= []).push(loading);
   }
-  return waits && Promise.all(waits);
+  return k ? waits?.[0].then(() => loadScripts(region)) : waits && Promise.all(waits);
 }
 
 function declared(tag: string): boolean {

@@ -15,7 +15,10 @@
 //! graph analyses and template rewrites are strictly iterative (no recursion,
 //! no regex) and bounded by explicit depth and byte-growth budgets.
 
+pub(crate) mod fragment;
+mod fragment_rewrite;
 mod rewrite;
+pub(crate) mod slots;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -116,9 +119,17 @@ pub(crate) struct InlinePlanInput<'a> {
     pub(crate) component_asset_roots: &'a HashSet<String>,
     pub(crate) external_client_owned: &'a HashSet<String>,
     pub(crate) already_materialized: &'a WebUIFragmentRecords,
+    pub(crate) allow_late_manifests: bool,
+    pub(crate) fragment_plan: Option<&'a fragment::FragmentPlan>,
 }
 
 impl InlinePlan {
+    pub(crate) fn committed_leaf_tags(&self) -> Vec<String> {
+        let mut tags: Vec<String> = self.leaves.keys().cloned().collect();
+        tags.sort_unstable();
+        tags
+    }
+
     /// Analyze the reachable component graph from `entry_html` and build an
     /// all-or-nothing inlining plan.
     pub(crate) fn build(input: InlinePlanInput<'_>) -> Self {
@@ -130,6 +141,8 @@ impl InlinePlan {
             component_asset_roots,
             external_client_owned,
             already_materialized,
+            allow_late_manifests,
+            fragment_plan,
         } = input;
         if registry.is_empty() {
             return Self::empty();
@@ -177,13 +190,29 @@ impl InlinePlan {
         let mut infos: BTreeMap<String, ComponentInfo> = BTreeMap::new();
         let mut work = seeds;
         while let Some(tag) = work.pop() {
-            if infos.contains_key(&tag) {
+            if infos.contains_key(&tag) || fragment_plan.is_some_and(|fp| fp.contains(&tag)) {
                 continue;
             }
             let Some(component) = registry.get(&tag) else {
                 continue;
             };
-            let scan = scan_html_graph(&component.html_content, registry, &condition_parser);
+            let expanded_comp_html = fragment_plan
+                .and_then(|fp| {
+                    fp.expand_caller(
+                        &tag,
+                        &component.html_content,
+                        Some(&component.html_content),
+                        &condition_parser,
+                    )
+                    .ok()
+                    .flatten()
+                })
+                .map(|exp| exp.html);
+            let has_expanded_fragment = expanded_comp_html.is_some();
+            let comp_source = expanded_comp_html
+                .as_deref()
+                .unwrap_or(&component.html_content);
+            let scan = scan_html_graph(comp_source, registry, &condition_parser);
             for target in &scan.route_targets {
                 non_inlinable.insert(target.clone());
                 work.push(target.clone());
@@ -191,15 +220,23 @@ impl InlinePlan {
             for child in &scan.boundary_children {
                 non_inlinable.insert(child.clone());
             }
-            let (effective_body, leaf_ok, free_roots) =
-                analyze_candidate(component, registry, dom_strategy, &scan, &condition_parser);
+            let (effective_body, leaf_ok, free_roots) = analyze_candidate(
+                component,
+                comp_source,
+                registry,
+                dom_strategy,
+                (&scan, &condition_parser),
+            );
             for (child, props) in scan.passed_props {
                 passed_props_to.entry(child).or_default().extend(props);
             }
             for child in &scan.direct_children {
                 work.push(child.clone());
             }
-            if !leaf_ok {
+            // Conservatively keep components containing expanded `<template w-inline>`
+            // fragments materialized so fragment style sites and `w-inline="host"`
+            // wrappers stay attached to their compiled parent record.
+            if !leaf_ok || has_expanded_fragment {
                 non_inlinable.insert(tag.clone());
             }
             let is_scripted = component.is_client_owned || external_client_owned.contains(&tag);
@@ -222,9 +259,16 @@ impl InlinePlan {
         }
 
         // Preserve specs/component-assets.md style-coverage contract: CSS-bearing
-        // components reachable from component asset roots stay materialized.
+        // components reachable from component asset roots stay materialized, and
+        // on split builds all asset-root descendants stay materialized so
+        // generated `.webui.js` modules never depend on late manifest ownership.
         if !component_asset_roots.is_empty() {
-            mark_asset_root_css_non_inlinable(component_asset_roots, &infos, &mut non_inlinable);
+            mark_asset_root_css_non_inlinable(
+                component_asset_roots,
+                &infos,
+                allow_late_manifests,
+                &mut non_inlinable,
+            );
         }
 
         // Cycles cannot be inlined; let HtmlParser report RECURSIVE_TEMPLATE.
@@ -280,8 +324,8 @@ impl InlinePlan {
                     let shadowed = parent_shadowed_roots.get(tag).cloned().unwrap_or_default();
                     let Some((expanded, max_child_depth)) = expand_html_with_leaves(
                         &info.effective_body,
-                        info.is_scripted,
-                        &shadowed,
+                        (&[], &[]),
+                        (info.is_scripted, &shadowed),
                         &leaves,
                         &condition_parser,
                     ) else {
@@ -365,7 +409,9 @@ impl InlinePlan {
         }
     }
 
-    /// Expand committed inlined leaf children inside `parent_tag`'s built HTML.
+    /// Expand committed inlined leaf children inside `parent_tag`'s built HTML,
+    /// accurately remapping any pre-existing fragment host offsets and style
+    /// sites across the expanded output.
     ///
     /// Returns `None` without allocating when `parent_tag` has no inlined
     /// children.
@@ -374,6 +420,7 @@ impl InlinePlan {
         parent_tag: &str,
         built_html: &str,
         parent_is_scripted: bool,
+        (seed_hosts, seed_styles): (&[usize], &[(usize, String)]),
     ) -> Option<InlinedTemplate> {
         if self.leaves.is_empty() || !self.parents_with_inlined_children.contains(parent_tag) {
             return None;
@@ -386,8 +433,8 @@ impl InlinePlan {
         let condition_parser = ConditionParser::new();
         let (expanded, _) = expand_html_with_leaves(
             built_html,
-            parent_is_scripted,
-            shadowed,
+            (seed_hosts, seed_styles),
+            (parent_is_scripted, shadowed),
             &self.leaves,
             &condition_parser,
         )?;
@@ -436,29 +483,30 @@ fn within_leaf_size_budget(body_len: usize, call_sites: usize) -> bool {
 
 fn analyze_candidate(
     component: &Component,
+    comp_source: &str,
     registry: &ComponentRegistry,
     dom_strategy: DomStrategy,
-    scan: &ComponentScan,
-    condition_parser: &ConditionParser,
+    (scan, condition_parser): (&ComponentScan, &ConditionParser),
 ) -> (String, bool, BTreeSet<String>) {
     let authored = registry.component_authored_source(&component.tag_name);
     let dom = match analyze_component_dom_with_diagnostic_source(
         &component.tag_name,
-        &component.html_content,
+        comp_source,
         dom_strategy,
         authored.as_deref(),
     ) {
         Ok(dom) => dom,
-        Err(_) => return (component.html_content.clone(), false, BTreeSet::new()),
+        Err(_) => return (comp_source.to_string(), false, BTreeSet::new()),
     };
 
-    let policy_authored =
-        match parse_component_render_policy(&component.tag_name, &component.html_content) {
-            Ok(policy) => policy.is_authored(),
-            Err(_) => return (component.html_content.clone(), false, BTreeSet::new()),
-        };
+    let policy_authored = match parse_component_render_policy(&component.tag_name, comp_source) {
+        Ok(policy) => {
+            policy.is_authored() || crate::is_root_directive_template_wrapper(comp_source)
+        }
+        Err(_) => return (comp_source.to_string(), false, BTreeSet::new()),
+    };
 
-    let effective_body = extract_effective_body(&component.html_content, dom.authored_light_root);
+    let effective_body = extract_effective_body(comp_source, dom.authored_light_root);
     let free_roots = collect_free_roots(&effective_body, condition_parser);
     let css_ok = if !dom.uses_shadow_dom {
         component
@@ -471,6 +519,7 @@ fn analyze_candidate(
 
     let leaf_ok = !component.is_client_owned
         && !dom.uses_shadow_dom
+        && dom.inline_fragment_root.is_none()
         && !policy_authored
         && !scan.leaf_disqualified
         && css_ok
@@ -493,7 +542,7 @@ fn extract_effective_body(html: &str, authored_light_root: Option<(usize, usize)
     strip_html_comments(raw)
 }
 
-fn strip_html_comments(input: &str) -> String {
+pub(crate) fn strip_html_comments(input: &str) -> String {
     if !input.contains("<!--") {
         return input.to_string();
     }
@@ -683,13 +732,21 @@ fn is_forbidden_leaf_element(el: &Element<'_>) -> bool {
         return el.attr("condition").is_none();
     }
     if name == "for" {
-        if el.has_attr("id") || el.has_attr("template") || el.has_attr("key") {
+        if el.has_attr("id") || el.has_attr("template") {
             return true;
         }
-        if el.attrs().any(|a| a.name.starts_with("virtual-")) {
+        if el.attrs().any(|a| !matches!(a.name, "each" | "key")) {
             return true;
         }
-        return el.attr("each").and_then(split_for_each).is_none();
+        let Some((item_var, _)) = el.attr("each").and_then(split_for_each) else {
+            return true;
+        };
+        if let Some(raw_key) = el.attr("key") {
+            if crate::parse_relative_repeat_key_expr("", item_var, raw_key).is_err() {
+                return true;
+            }
+        }
+        return false;
     }
     name.eq_ignore_ascii_case("slot")
         || name.eq_ignore_ascii_case("script")
@@ -704,8 +761,15 @@ fn is_forbidden_leaf_element(el: &Element<'_>) -> bool {
 
 fn element_has_forbidden_leaf_attrs(el: &Element<'_>, condition_parser: &ConditionParser) -> bool {
     let is_custom = el.name().contains('-');
+    let is_slot = el.name().eq_ignore_ascii_case("slot");
     for attr in el.attrs() {
         let name = attr.name;
+        if is_slot
+            && (!name.eq_ignore_ascii_case("name")
+                || attr.value.is_some_and(HtmlParser::contains_handlebars))
+        {
+            return true;
+        }
         if name.starts_with('@')
             || name == "w-ref"
             || name == "virtual-sticky"
@@ -809,6 +873,7 @@ fn collect_passed_prop_names(el: &Element<'_>) -> Vec<String> {
 fn mark_asset_root_css_non_inlinable(
     roots: &HashSet<String>,
     infos: &BTreeMap<String, ComponentInfo>,
+    all_descendants: bool,
     non_inlinable: &mut HashSet<String>,
 ) {
     let mut visited = HashSet::new();
@@ -820,7 +885,7 @@ fn mark_asset_root_css_non_inlinable(
         let Some(info) = infos.get(tag) else {
             continue;
         };
-        if info.has_css {
+        if all_descendants || info.has_css {
             non_inlinable.insert(tag.to_string());
         }
         for child in &info.direct_children {
@@ -1111,33 +1176,55 @@ fn dry_run_parent_call_sites(
 }
 
 /// Expand all committed leaf call sites in `source` iteratively in exact
-/// left-to-right document order.
+/// left-to-right document order while remapping any pre-existing fragment host
+/// offsets and style sites (`seed_hosts`, `seed_styles`) to exact post-expansion
+/// offsets.
 fn expand_html_with_leaves(
     source: &str,
-    parent_is_scripted: bool,
-    parent_shadowed_roots: &HashSet<String>,
+    (seed_hosts, seed_styles): (&[usize], &[(usize, String)]),
+    (parent_is_scripted, parent_shadowed_roots): (bool, &HashSet<String>),
     leaves: &HashMap<String, CommittedLeaf>,
     condition_parser: &ConditionParser,
 ) -> Option<(InlinedTemplate, usize)> {
     enum Op<'a> {
         Range(Range<usize>),
-        EmitClose(&'a str),
+        EmitClose(&'a str, usize),
         PopLoop,
         ExitBoundary,
     }
     let mut output = String::with_capacity(source.len());
-    let mut inlined_host_offsets = Vec::new();
-    let mut inlined_style_sites = Vec::new();
+    let mut inlined_host_offsets = Vec::with_capacity(seed_hosts.len());
+    let mut inlined_style_sites = Vec::with_capacity(seed_styles.len());
     let mut inlined_tags = Vec::new();
     let mut seen_tags = HashSet::new();
     let mut loop_vars: Vec<String> = Vec::new();
     let mut in_boundary = false;
     let mut max_child_depth = 0usize;
+    let mut seed_style_cursor = 0usize;
     let mut ops = vec![Op::Range(0..source.len())];
+
+    let flush_seed_styles_up_to =
+        |up_to: usize,
+         out_pos: usize,
+         cursor: &mut usize,
+         out_styles: &mut Vec<(usize, String)>| {
+            while *cursor < seed_styles.len() && seed_styles[*cursor].0 <= up_to {
+                out_styles.push((out_pos, seed_styles[*cursor].1.clone()));
+                *cursor += 1;
+            }
+        };
 
     while let Some(op) = ops.pop() {
         match op {
-            Op::EmitClose(name) => {
+            Op::EmitClose(name, content_end) => {
+                if !seed_styles.is_empty() {
+                    flush_seed_styles_up_to(
+                        content_end,
+                        output.len(),
+                        &mut seed_style_cursor,
+                        &mut inlined_style_sites,
+                    );
+                }
                 output.push_str("</");
                 output.push_str(name);
                 output.push('>');
@@ -1149,13 +1236,43 @@ fn expand_html_with_leaves(
                 in_boundary = false;
             }
             Op::Range(range) => {
+                let mut pos = range.start;
                 for event in Walker::new_range(source, range.start, range.end) {
                     match event {
-                        Event::Text(text) => output.push_str(text),
+                        Event::Text(text) => {
+                            let t_end = pos + text.len();
+                            if !seed_styles.is_empty() && t_end > pos {
+                                flush_seed_styles_up_to(
+                                    t_end - 1,
+                                    output.len(),
+                                    &mut seed_style_cursor,
+                                    &mut inlined_style_sites,
+                                );
+                            }
+                            output.push_str(text);
+                            pos = t_end;
+                        }
                         Event::Comment(r) | Event::Declaration(r) | Event::ClosingTag(r) => {
-                            output.push_str(&source[r]);
+                            if !seed_styles.is_empty() && r.end > r.start {
+                                flush_seed_styles_up_to(
+                                    r.end - 1,
+                                    output.len(),
+                                    &mut seed_style_cursor,
+                                    &mut inlined_style_sites,
+                                );
+                            }
+                            output.push_str(&source[r.clone()]);
+                            pos = r.end;
                         }
                         Event::Element(el) => {
+                            if !seed_styles.is_empty() {
+                                flush_seed_styles_up_to(
+                                    el.start,
+                                    output.len(),
+                                    &mut seed_style_cursor,
+                                    &mut inlined_style_sites,
+                                );
+                            }
                             let tail = el.close_end()..range.end;
                             if !tail.is_empty() {
                                 ops.push(Op::Range(tail));
@@ -1183,7 +1300,7 @@ fn expand_html_with_leaves(
                                             output.push_str("/>");
                                         } else {
                                             output.push('>');
-                                            ops.push(Op::EmitClose(el.name()));
+                                            ops.push(Op::EmitClose(el.name(), el.content_end()));
                                             let inner = el.inner();
                                             if !inner.is_empty() {
                                                 ops.push(Op::Range(inner));
@@ -1229,10 +1346,14 @@ fn expand_html_with_leaves(
                                 }
                             }
 
+                            if !seed_hosts.is_empty() && seed_hosts.binary_search(&el.start).is_ok()
+                            {
+                                inlined_host_offsets.push(output.len());
+                            }
                             output.push_str(el.opening());
                             if !el.self_closing() && !el.is_void() {
                                 if el.close_end() > el.content_end() {
-                                    ops.push(Op::EmitClose(el.name()));
+                                    ops.push(Op::EmitClose(el.name(), el.content_end()));
                                 }
                                 let inner = el.inner();
                                 if el.name() == "boundary" {
@@ -1265,6 +1386,14 @@ fn expand_html_with_leaves(
                 }
             }
         }
+    }
+    if !seed_styles.is_empty() {
+        flush_seed_styles_up_to(
+            usize::MAX,
+            output.len(),
+            &mut seed_style_cursor,
+            &mut inlined_style_sites,
+        );
     }
 
     Some((

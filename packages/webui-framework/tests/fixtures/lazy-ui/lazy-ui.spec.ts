@@ -497,3 +497,55 @@ test('transient 503 failure does not retry on ancestor $whenRendered but recover
   await expect(page.locator('test-lazy-search .suggestions')).toHaveCount(1);
   finishLoading();
 });
+
+test('whenHydrated uses real lazy-entry _ls publication for lazy upgrades and terminal script failures', async ({ page }) => {
+  await page.goto('/lazy-ui/fixture.html?initial=0&search=1');
+  await ready(page, ['test-lazy-search']);
+
+  const upgradeResult = await page.evaluate(async () => {
+    const webui = window.__webui as { _ls?: unknown } | undefined;
+    const lsPublished = Array.isArray(webui?._ls);
+    const search = document.querySelector('test-lazy-search') as LazySearch;
+    const pendingChip = document.createElement('test-lazy-search-chip');
+    search.appendChild(pendingChip);
+    const chipWait = window.__lazyFixture.whenHydrated(pendingChip, () => pendingChip.matches(':defined'));
+    search.suggesting = true;
+    await search.$whenRendered();
+    const chipDefined = await chipWait;
+    pendingChip.remove();
+    return { lsPublished, chipDefined };
+  });
+
+  expect(upgradeResult.lsPublished).toBe(true);
+  expect(upgradeResult.chipDefined).toBe(true);
+
+  // Fresh page: override the region's generated script loader with a failing module so
+  // real lazy-entry.js activation populates window.__webui._ls and dispatches lazyerror.
+  await page.goto('/lazy-ui/fixture.html?initial=0&search=1');
+  await ready(page, ['test-lazy-search']);
+  const failureResult = await page.evaluate(async () => {
+    const search = document.querySelector('test-lazy-search') as LazySearch;
+    search.addEventListener('lazyerror', event => event.preventDefault());
+    const failErr = new SyntaxError('broken lazy script module');
+    window.__lazyFixture.registerLazyScripts(
+      { 'test-lazy-search::lazy:@0': ['test-broken-lazy-chip'] },
+      { 'test-broken-lazy-chip': () => Promise.reject(failErr) },
+    );
+    const brokenChip = document.createElement('test-broken-lazy-chip');
+    search.appendChild(brokenChip);
+    const existingWait = window.__lazyFixture.whenHydrated(brokenChip);
+    search.suggesting = true;
+    let ownerErr = '';
+    try { await search.$whenRendered(); } catch (e) { ownerErr = String(e); }
+    let existingMsg = '';
+    try { await existingWait; } catch (e) { existingMsg = String(e); }
+    let lateMsg = '';
+    try { await window.__lazyFixture.whenHydrated(brokenChip); } catch (e) { lateMsg = String(e); }
+    brokenChip.remove();
+    return { ownerErr, existingMsg, lateMsg };
+  });
+
+  expect(failureResult.ownerErr).toContain('broken lazy script module');
+  expect(failureResult.existingMsg).toContain('broken lazy script module');
+  expect(failureResult.lateMsg).toContain('broken lazy script module');
+});

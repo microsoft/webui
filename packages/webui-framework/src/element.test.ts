@@ -295,3 +295,148 @@ describe('WebUIElement.$whenRendered', () => {
     assert.equal(abandoned, false);
   });
 });
+
+describe('WebUIElement — pre-upgrade own property capture', () => {
+  test('captures non-enumerable own properties and tracks detached post-upgrade writes on undecorated template roots', () => {
+    const tag = 'pre-upgrade-non-enum';
+    window.__webui!.templates![tag] = { v: 8, h: '<p></p>', tr: ['title', 'hiddenProp'] };
+
+    let isDefined = false;
+    const BaseHTMLElement = globalThis.HTMLElement;
+    let seedOnConstruct: ((inst: Record<string, unknown>) => void) | undefined;
+    const origCtor = BaseHTMLElement;
+
+    // Seed pre-upgrade own properties on `this` inside `HTMLElement` before `WebUIElement`'s constructor body runs,
+    // matching how the browser upgrades an existing DOM node carrying pre-upgrade expandos.
+    const HookedHTMLElement = class extends origCtor {
+      constructor() {
+        super();
+        seedOnConstruct?.(this as unknown as Record<string, unknown>);
+      }
+    };
+    const origProto = Object.getPrototypeOf(WebUIElement);
+    Object.setPrototypeOf(WebUIElement, HookedHTMLElement);
+    try {
+      class PlainRoot extends WebUIElement {
+        title = 'Default Constructor Field';
+      }
+
+      seedOnConstruct = (inst) => {
+        inst.localName = tag;
+        inst.tagName = tag.toUpperCase();
+        inst.matches = (sel: string) => sel === ':defined' && isDefined;
+        inst.title = 'Pre-Upgrade Title';
+        Object.defineProperty(inst, 'hiddenProp', {
+          value: 'Non-Enum Value',
+          enumerable: false,
+          configurable: true,
+          writable: true,
+        });
+      };
+
+      const el = new PlainRoot() as unknown as Record<string, unknown>;
+      const pu = el.$pu as Record<string, unknown>;
+      assert.equal(pu.title, 'Pre-Upgrade Title', 'pre-:defined class field default must not clobber pre-upgrade write');
+      assert.equal(pu.hiddenProp, 'Non-Enum Value', 'non-enumerable own property must be captured in $pu');
+
+      // Once `:defined` is true (detached post-upgrade write before connectedCallback), write MUST win!
+      isDefined = true;
+      el.title = 'Post-Upgrade Detached Write';
+      assert.equal(pu.title, 'Post-Upgrade Detached Write');
+      assert.equal(el.title, 'Post-Upgrade Detached Write');
+    } finally {
+      Object.setPrototypeOf(WebUIElement, origProto);
+    }
+  });
+});
+
+describe('WebUIElement — event listener modifiers and Light DOM root events', () => {
+  test('wires default, capture, passive, and capture+passive element and root listeners and removes with matching capture flag', () => {
+    type RecordedCall = { type: string; listener: EventListenerObject; options: unknown };
+    const added: RecordedCall[] = [];
+    const removed: RecordedCall[] = [];
+    const makeNode = () => ({
+      nodeType: 1,
+      addEventListener(type: string, listener: EventListenerObject, options?: unknown) {
+        added.push({ type, listener, options });
+      },
+      removeEventListener(type: string, listener: EventListenerObject, options?: unknown) {
+        removed.push({ type, listener, options });
+      },
+    });
+
+    class ListHost extends WebUIElement {
+      calls: string[] = [];
+      override addEventListener(type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions): void {
+        added.push({ type, listener: listener as EventListenerObject, options });
+      }
+      override removeEventListener(type: string, listener: EventListenerOrEventListenerObject, options?: boolean | EventListenerOptions): void {
+        removed.push({ type, listener: listener as EventListenerObject, options });
+      }
+      onPlain(ev: unknown): void { this.calls.push(`plain:${(ev as { tag: string }).tag}`); }
+      onFocusCapture(ev: unknown): void { this.calls.push(`capture:${(ev as { tag: string }).tag}`); }
+      onWheelPassive(): void { this.calls.push('passive'); }
+      onScrollBoth(): void { this.calls.push('both'); }
+      onRootClick(ev: unknown): void { this.calls.push(`root:${(ev as { rowId: number }).rowId}`); }
+    }
+
+    const host = new ListHost();
+    const targetA = makeNode();
+    const targetB = makeNode();
+    const meta: TemplateMeta = {
+      v: 8,
+      h: '<div><button></button></div>',
+      eg: [
+        ['click', [['onPlain', [['e']], 1]]],
+        ['focus', [['onFocusCapture', [['e']], 1, 1]], 1],
+        ['wheel', [['onWheelPassive', [], 2]], 2],
+        ['scroll', [['onScrollBoth', [], 2]], 3],
+      ],
+      re: [
+        ['click', 'onRootClick', [['e']], 1],
+      ],
+    };
+    const instance = {
+      meta,
+      container: null,
+      nodes: [],
+      targets: [],
+      conds: [],
+      repeats: [],
+    };
+
+    (host as unknown as {
+      $finalize(inst: unknown, m: TemplateMeta, els: readonly unknown[]): void;
+    }).$finalize(instance, meta, [undefined, targetA, targetB]);
+
+    assert.equal(added.length, 5);
+    assert.equal(added[0].type, 'click');
+    assert.equal(added[0].options, undefined);
+    assert.equal(added[1].type, 'focus');
+    assert.equal(added[1].options, true);
+    assert.equal(added[2].type, 'wheel');
+    assert.deepEqual(added[2].options, { capture: false, passive: true });
+    assert.equal(added[3].type, 'scroll');
+    assert.deepEqual(added[3].options, { capture: true, passive: true });
+    assert.equal(added[4].type, 'click');
+    assert.equal(added[4].options, true);
+
+    // Simulate single host-root listener handling 200 Light DOM rows with 1 listener
+    for (let row = 0; row < 200; row++) {
+      added[4].listener.handleEvent({ rowId: row } as unknown as Event);
+    }
+    assert.equal(host.calls.length, 200);
+    assert.equal(host.calls[0], 'root:0');
+    assert.equal(host.calls[199], 'root:199');
+
+    // Teardown via $destroy() must pass matching boolean capture flags to removeEventListener
+    (host as unknown as { $root: unknown }).$root = instance;
+    host.$destroy();
+    assert.equal(removed.length, 5);
+    assert.equal(removed[0].options, false);
+    assert.equal(removed[1].options, true);
+    assert.equal(removed[2].options, false);
+    assert.equal(removed[3].options, true);
+    assert.equal(removed[4].options, true);
+  });
+});

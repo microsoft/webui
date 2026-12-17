@@ -132,7 +132,7 @@ function registerTemplate(tag: string): void {
 }
 
 interface PendingParentStateConsumer {
-  $applyPendingParentState(replayAfterHydration: boolean): void;
+  $pp(replayAfterHydration: boolean): void;
 }
 
 test('condition evaluation retains owner, path table, and nested repeat scope across re-entrant calls', async () => {
@@ -193,7 +193,7 @@ test('$hasStateRoot checks dotted path ownership on projected template state and
   });
   const host = new TemplateElement();
   (host as unknown as { localName: string }).localName = tag;
-  host['$applyInitialState']({
+  host['$ai']({
     strings: {
       close: 'Localized Close',
       compact: { length: 2048 },
@@ -210,8 +210,8 @@ test('$hasStateRoot checks dotted path ownership on projected template state and
   assert.equal(host.$hasStateRoot('strings.staticList'), false);
   assert.equal(host.$hasStateRoot('strings.toString'), false);
 
-  // Explicit $setTemplateState clears partiality so authoritative deletions apply.
-  host['$setTemplateState']('strings', {});
+  // Explicit $st clears partiality so authoritative deletions apply.
+  host['$st']('strings', {});
   assert.equal(host.$hasStateRoot('strings.close'), true);
 
   const partialScope = {
@@ -236,7 +236,7 @@ test('$shouldApplyTemplateStateFromSSR honors existing host attributes including
   (host as unknown as { localName: string }).localName = tag;
   host.setAttribute('label', 'Local');
   host.setAttribute('item-label', 'Local Item');
-  host['$applyInitialState']({
+  host['$ai']({
     label: 'Global',
     itemLabel: 'Global Item',
     strings: { close: 'Close' },
@@ -253,7 +253,7 @@ test('targeted reactive flush updates when a partial root exists even if an opti
   });
   const host = new TemplateElement();
   (host as unknown as { localName: string }).localName = tag;
-  host['$applyInitialState']({ strings: { close: 'Close' } });
+  host['$ai']({ strings: { close: 'Close' } });
   // Strict partial check rejects unprojected sibling during hydration/reconnect.
   assert.equal(host.$hasStateRoot('strings.suffix'), false);
   // During a targeted reactive flush (e.g. deferred host with $guardUnknownState),
@@ -275,7 +275,7 @@ test('targeted reactive flush updates when a partial root exists even if an opti
     count: '1',
     $meta: meta,
     $ready: true,
-    $guardUnknownState: true,
+    $gu: true,
     $root: { meta, container: null, nodes: [], targets: [probe], conds: [], repeats: [] },
   });
   (host as unknown as Record<symbol, (p: string) => void>)[Symbol.for('microsoft.webui.requestUpdate')]('count');
@@ -292,11 +292,11 @@ test('boundary activation preserves explicit setState $ds updates and attribute-
   const host = new TemplateElement();
   (host as unknown as { localName: string; $deferredSSR: boolean }).localName = tag;
   host.setAttribute('label', 'Local');
-  // Pre-deferral attribute initialization (not recorded in $deferredWrites)
+  // Pre-deferral attribute initialization (not recorded in $dr)
   host.attributeChangedCallback('label', null, 'Local');
   // Simulate deferred streamed host primed with older global bootstrap state
   (host as unknown as { $deferredSSR: boolean }).$deferredSSR = true;
-  host['$applyInitialState']({
+  host['$ai']({
     serverOnly: 'Stale global',
     strings: { close: 'Stale global close' },
   });
@@ -325,7 +325,7 @@ test('$destroy retains $pr and $ds alongside retained component state', () => {
   });
   const host = new TemplateElement();
   (host as unknown as { localName: string }).localName = tag;
-  host['$applyInitialState']({ strings: { close: 'Close' }, extra: 42 });
+  host['$ai']({ strings: { close: 'Close' }, extra: 42 });
   assert.equal(host.$hasStateRoot('strings.title'), false);
 
   host.$destroy();
@@ -361,7 +361,7 @@ test('parent render flush keeps partial-path checks strict for synchronously act
   class DeferredStaticChild extends TemplateElement {
     protected override $shouldDeferSSRHydration(): boolean { return true; }
     protected override $shouldApplySSRBootstrapState(): boolean { return false; }
-    protected override $afterExternalStateWrite(applied: boolean): void {
+    protected override $ew(applied: boolean): void {
       if (applied) this.$activateDeferredSSR();
     }
     override setAttribute(name: string, value: string): void {
@@ -413,7 +413,7 @@ test('parent render flush keeps partial-path checks strict for synchronously act
     $hydrated: true,
     $root: parentRoot,
   });
-  parent['$applyInitialState']({ strings: { close: 'Parent Close' } });
+  parent['$ai']({ strings: { close: 'Parent Close' } });
 
   parent[REQUEST_UPDATE]('count');
   parent[FLUSH_UPDATES]();
@@ -784,7 +784,7 @@ test('registered constructors retain attribute names, not complete template meta
     static readonly observedAttributes = ['title'];
 
     templateMetadata(): TemplateMeta | undefined {
-      return this.$currentTemplateMetadata();
+      return this.$cm();
     }
   }
   try {
@@ -955,12 +955,12 @@ test('single dirty paths allocate no collection and promotion preserves reentran
   });
   element[REQUEST_UPDATE]('first');
   element[REQUEST_UPDATE]('first');
-  assert.equal(element['$dirtyPaths'], 'first');
+  assert.equal(element['$dp'], 'first');
   element[REQUEST_UPDATE]('second');
-  assert.deepEqual(element['$dirtyPaths'], new Set(['first', 'second']));
+  assert.deepEqual(element['$dp'], new Set(['first', 'second']));
   element[FLUSH_UPDATES]();
   assert.deepEqual(applied, ['first', 'second', 'first']);
-  assert.equal(element['$dirtyPaths'], null);
+  assert.equal(element['$dp'], null);
 });
 
 test('flat reactive plans are shared without allocating instance indexes', () => {
@@ -1231,7 +1231,7 @@ describe('TemplateElement complex-property delivery', () => {
 
     assert.equal(Object.hasOwn(child, 'payload'), false);
     (child as unknown as PendingParentStateConsumer)
-      .$applyPendingParentState(false);
+      .$pp(false);
     assert.deepEqual(child._payload, { label: 'from parent' });
     assert.equal(Object.hasOwn(child, 'payload'), false);
   });
@@ -1279,7 +1279,7 @@ describe('TemplateElement.connectedCallback — streamed-host (data-ws) deferral
       assert.equal((el as unknown as { $ready: boolean }).$ready, true);
       assert.equal(el.$hydratedFromSSR, true);
       assert.equal(el['$hydrated'], false);
-      for (const key of ['$root', '$templateState', '$dirtyPaths', '$mountPhase', RENDER_PENDING]) {
+      for (const key of ['$root', '$ts', '$dp', '$mp', RENDER_PENDING]) {
         assert.equal(Object.hasOwn(el, key), false, `dormant host allocated ${String(key)}`);
       }
       // The marker stays until the boundary activates the instance.
@@ -1296,7 +1296,7 @@ describe('TemplateElement.connectedCallback — streamed-host (data-ws) deferral
     let received: Record<string, unknown> | undefined;
 
     class PendingResumeElement extends TemplateElement {
-      protected override $didDeferSSRHydration(): void {
+      protected override $dd(): void {
         ordinaryDeferrals++;
       }
     }
@@ -1663,7 +1663,7 @@ describe('TemplateElement — streamed-host activation ownership', () => {
         return false;
       }
 
-      protected override $afterExternalStateWrite(applied: boolean): void {
+      protected override $ew(applied: boolean): void {
         if (applied) this.$activateDeferredSSR();
       }
 
@@ -1767,7 +1767,7 @@ describe('TemplateElement.define — ordinary (non-streaming) authored definitio
 
       const el = new (ctor as CustomElementConstructor)() as unknown as {
         attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null): void;
-        $templateState: Record<string, unknown> | null;
+        $ts: Record<string, unknown> | null;
       };
       Object.defineProperty(el, 'localName', { value: tag });
 
@@ -1776,7 +1776,7 @@ describe('TemplateElement.define — ordinary (non-streaming) authored definitio
       el.attributeChangedCallback('title', null, 'Hello from router nav');
 
       assert.equal(
-        el.$templateState?.title,
+        el.$ts?.title,
         'Hello from router nav',
         'the template-only binding must receive and update from the client-created host attribute',
       );
@@ -1891,8 +1891,8 @@ describe('TemplateElement — deferred SSR seeding and hydration unblock orderin
     parentNode: ParentNode | null;
     _label?: unknown;
     $deferredSSR: boolean;
-    $deferredWrites?: Set<string>;
-    $applyPendingParentState(replayAfterHydration: boolean): void;
+    $dr?: Set<string>;
+    $pp(replayAfterHydration: boolean): void;
   };
 
   test('SSR complex-property seeding to an unhydrated deferred child does not block completion or wake dormant hosts', async () => {
@@ -1905,7 +1905,7 @@ describe('TemplateElement — deferred SSR seeding and hydration unblock orderin
         return new Set(['label']);
       }
 
-      protected override $afterExternalStateWrite(applied: boolean): void {
+      protected override $ew(applied: boolean): void {
         if (applied) externalWrites++;
       }
     }
@@ -1927,10 +1927,10 @@ describe('TemplateElement — deferred SSR seeding and hydration unblock orderin
       writeComplexProperty(child, 'label', 'server', false);
 
       assert.equal(externalWrites, 0, 'SSR seeding must not wake a dormant deferred host');
-      assert.equal(childRaw.$deferredWrites, undefined, 'SSR seeding must not schedule deferred replay');
+      assert.equal(childRaw.$dr, undefined, 'SSR seeding must not schedule deferred replay');
       await whenRendered(parent);
 
-      childRaw.$applyPendingParentState(true);
+      childRaw.$pp(true);
       assert.equal(childRaw._label, 'server');
     } finally {
       unblockRenderWork(child);
@@ -2019,11 +2019,11 @@ describe('TemplateElement — deferred SSR seeding and hydration unblock orderin
     try {
       // Pre-existing live write while deferred must stay blocked when SSR seed is consumed.
       childRaw._label = 'live';
-      childRaw.$deferredWrites = new Set(['label']);
+      childRaw.$dr = new Set(['label']);
       blockRenderWork(child, 'hydration is deferred');
       writeComplexProperty(child, 'label', 'server', false);
 
-      childRaw.$applyPendingParentState(true);
+      childRaw.$pp(true);
       assert.equal(childRaw._label, 'live', 'newer live write must win over SSR parent seed');
       await assert.rejects(whenRendered(parent), { name: 'InvalidStateError' });
       unblockRenderWork(child);
@@ -2039,12 +2039,17 @@ describe('TemplateElement — deferred SSR seeding and hydration unblock orderin
       } as unknown as Element;
       writeComplexProperty(unupgraded, 'label', 'live-pre-upgrade', true);
       Object.setPrototypeOf(unupgraded, DeferredChild.prototype);
-      const upgraded = unupgraded as unknown as DeferredChildHost;
+      const upgraded = unupgraded as unknown as DeferredChildHost & { $hw(): boolean };
       upgraded.$deferredSSR = true;
 
-      upgraded.$applyPendingParentState(true);
-      assert.equal(upgraded._label, 'live-pre-upgrade');
+      // SSR seed stays untouched while deferred; live delta remains queued until activation.
+      upgraded.$pp(true);
+      assert.equal(upgraded._label, undefined);
+      assert.equal(upgraded.$hw(), true);
       await assert.rejects(whenRendered(parent), { name: 'InvalidStateError' });
+      upgraded.$deferredSSR = false;
+      const delta = (upgraded.$pp(true) as unknown as Record<string, unknown> | undefined);
+      assert.equal(delta?.label, 'live-pre-upgrade');
       unblockRenderWork(unupgraded);
     } finally {
       unblockRenderWork(child);
@@ -2089,7 +2094,7 @@ describe('TemplateElement — deferred SSR seeding and hydration unblock orderin
       nextSibling: null;
       _payload?: unknown;
       $hydrated: boolean;
-      $mountPhase: number;
+      $mp: number;
     };
     childRaw.tagName = childTag.toUpperCase();
     childRaw.nodeType = 1;
@@ -2097,12 +2102,12 @@ describe('TemplateElement — deferred SSR seeding and hydration unblock orderin
     childRaw.childNodes.push({});
     child.connectedCallback();
     assert.equal(childRaw.$hydrated, true);
-    assert.notEqual(childRaw.$mountPhase, 0);
+    assert.notEqual(childRaw.$mp, 0);
 
     // Destroy simulates disconnect microtask teardown before reconnect.
     child.$destroy();
     assert.equal(childRaw.$hydrated, false);
-    assert.notEqual(childRaw.$mountPhase, 0);
+    assert.notEqual(childRaw.$mp, 0);
 
     const stale = { version: 1 };
     writeComplexProperty(child, 'payload', stale, false);
@@ -2135,12 +2140,12 @@ describe('TemplateElement — deferred SSR seeding and hydration unblock orderin
       tagName: string;
       isConnected: boolean;
       childNodes: unknown[];
-      $mountPhase: number;
+      $mp: number;
     };
     parentRaw.tagName = parentTag.toUpperCase();
     parentRaw.isConnected = true;
     parentRaw.childNodes.push(child);
-    parentRaw.$mountPhase = 2;
+    parentRaw.$mp = 2;
     parent.connectedCallback();
 
     assert.equal(consumePendingParentState(child), undefined);
@@ -3137,8 +3142,8 @@ describe('TemplateElement — nested root structural block placement and movemen
     let labelReads = 0;
 
     type Row = { id: string; label: string };
-    // Read-counting spy returning a constant value (frozen rows must expose
-    // stable bound properties under the fs:1 contract).
+    // Read-counting spy returning a constant value (rows must expose
+    // stable bound properties under the fs:3 contract).
     const mkRow = (id: string, label: string): Row => {
       const obj = { id };
       Object.defineProperty(obj, 'label', {
@@ -3158,7 +3163,7 @@ describe('TemplateElement — nested root structural block placement and movemen
         [[1, 0], [1]], // row.label
         [[2, 0], [2]], // theme
       ],
-      fs: 1,
+      fs: 3,
       dp: { row: [0], theme: [1] },
     };
     const meta: TemplateMeta = {
@@ -3278,7 +3283,7 @@ describe('TemplateElement — nested root structural block placement and movemen
         [[1, 0], [1]], // row.name
         [[2, 0], [2]], // state.theme
       ],
-      fs: 1,
+      fs: 3,
       dp: { row: [0], state: [1] },
     };
     const meta: TemplateMeta = {
@@ -3350,7 +3355,7 @@ describe('TemplateElement — nested root structural block placement and movemen
         h: '<li></li>',
         l: [3, 1],
         tx: [[[1, 0], [1]]],
-        fs: 1,
+        fs: 3,
       };
       const meta: TemplateMeta = {
         v: 8,
@@ -3395,11 +3400,11 @@ describe('TemplateElement — nested root structural block placement and movemen
       Object.defineProperty(host, '$meta', { value: meta, writable: true });
       Object.defineProperty(host, '$deferredSSR', { value: true, writable: true });
       Object.defineProperty(host, '$ready', { value: true, writable: true });
-      Object.defineProperty(host, '$templateState', {
+      Object.defineProperty(host, '$ts', {
         value: Object.assign(Object.create(null) as Record<string, unknown>, { items: nextItems }),
         writable: true,
       });
-      Object.defineProperty(host, '$deferredWrites', { value: new Set(['items']), writable: true });
+      Object.defineProperty(host, '$dr', { value: new Set(['items']), writable: true });
 
       (host as unknown as { $activateDeferredSSR(): void }).$activateDeferredSSR();
       assert.equal(ssrText.data, expectedText);
@@ -3418,7 +3423,7 @@ describe('TemplateElement — nested root structural block placement and movemen
     const rowBlock: TemplateBlockMeta = {
       h: '<li><span></span><em></em></li>',
       tx: [[[1, 0], [1]], [[2, 0], [2]]],
-      fs: 1,
+      fs: 3,
       dp: { row: [0], theme: [1] },
     };
     const meta: TemplateMeta = {
@@ -3950,4 +3955,933 @@ test('updateRoot descends into single-root dp-less conditional subtrees', () => 
   host[FLUSH_UPDATES]();
   assert.equal(outerText.data, '7', 'dp-less single-root outer conditional updates on root dirty flush');
   assert.equal(innerText.data, '7', 'nested dp-less conditional updates via $updateInstance descent');
+});
+
+test('late-chunk :prop handoff hydrates SSR priming before replaying live parent delta and pre-upgrade expandos', async () => {
+  const tag = 'test-late-prop-handoff';
+  const rowBlock: TemplateBlockMeta = {
+    h: '<li></li>',
+    l: [2, 1],
+    tx: [[[1, 0], [2]]],
+    dp: { item: [0] },
+    fs: 1,
+  };
+  registerTemplateData({
+    [tag]: {
+      v: TEMPLATE_META_VERSION,
+      h: '<ul></ul><span></span>',
+      l: [4, 1, 1],
+      tx: [[[2, 0], [3]]],
+      r: [[0, 'item', 0, [1, 0], 1]],
+      b: [rowBlock],
+      dp: { items: [1], label: [0] },
+      p: ['items', 'id', ['item', 'text'], 'label'],
+      tr: ['items', 'label'],
+    },
+  });
+
+  type LinkNode = {
+    nodeType: number;
+    localName?: string;
+    tagName?: string;
+    data?: string;
+    parentNode: LinkNode | null;
+    previousSibling: LinkNode | null;
+    nextSibling: LinkNode | null;
+    firstChild: LinkNode | null;
+    lastChild: LinkNode | null;
+    childNodes: LinkNode[];
+    isConnected: boolean;
+    ownerDocument: unknown;
+    appendChild(child: LinkNode): LinkNode;
+    insertBefore(child: LinkNode, ref: LinkNode | null): LinkNode;
+    removeChild(child: LinkNode): LinkNode;
+    remove(): void;
+  };
+  const makeNode = (nodeType: number, extra: Partial<LinkNode> = {}): LinkNode => {
+    const node: LinkNode = {
+      nodeType,
+      parentNode: null,
+      previousSibling: null,
+      nextSibling: null,
+      firstChild: null,
+      lastChild: null,
+      childNodes: [],
+      isConnected: true,
+      ownerDocument: null,
+      appendChild(child) {
+        return node.insertBefore(child, null);
+      },
+      insertBefore(child, ref) {
+        if (child.nodeType === 11) {
+          while (child.firstChild) node.insertBefore(child.firstChild, ref);
+          return child;
+        }
+        if (child.parentNode) child.parentNode.removeChild(child);
+        child.parentNode = node;
+        if (!ref) {
+          child.previousSibling = node.lastChild;
+          child.nextSibling = null;
+          if (node.lastChild) node.lastChild.nextSibling = child;
+          else node.firstChild = child;
+          node.lastChild = child;
+          node.childNodes.push(child);
+        } else {
+          const prev = ref.previousSibling;
+          child.previousSibling = prev;
+          child.nextSibling = ref;
+          if (prev) prev.nextSibling = child;
+          else node.firstChild = child;
+          ref.previousSibling = child;
+          const idx = node.childNodes.indexOf(ref);
+          if (idx >= 0) node.childNodes.splice(idx, 0, child);
+          else node.childNodes.push(child);
+        }
+        return child;
+      },
+      removeChild(child) {
+        if (child.parentNode !== node) return child;
+        if (child.previousSibling) child.previousSibling.nextSibling = child.nextSibling;
+        else node.firstChild = child.nextSibling;
+        if (child.nextSibling) child.nextSibling.previousSibling = child.previousSibling;
+        else node.lastChild = child.previousSibling;
+        child.parentNode = child.previousSibling = child.nextSibling = null;
+        const idx = node.childNodes.indexOf(child);
+        if (idx >= 0) node.childNodes.splice(idx, 1);
+        return child;
+      },
+      remove() {
+        node.parentNode?.removeChild(node);
+      },
+      ...extra,
+    };
+    return node;
+  };
+
+  const doc = {
+    createComment: (data: string) => makeNode(8, { data, ownerDocument: null }),
+    createTextNode: (data: string) => makeNode(3, { data, ownerDocument: null }),
+    createDocumentFragment: () => makeNode(11),
+    createElement: (name: string) => makeNode(1, { localName: name, tagName: name.toUpperCase() }),
+    importNode(frag: { cloneNode(): LinkNode }) { return frag.cloneNode(); },
+  };
+  const ul = makeNode(1, { localName: 'ul', tagName: 'UL', ownerDocument: doc });
+  const liA = makeNode(1, { localName: 'li', tagName: 'LI', ownerDocument: doc });
+  liA.appendChild(makeNode(3, { data: 'Alpha', ownerDocument: doc }));
+  const liB = makeNode(1, { localName: 'li', tagName: 'LI', ownerDocument: doc });
+  liB.appendChild(makeNode(3, { data: 'Beta', ownerDocument: doc }));
+  ul.appendChild(doc.createComment('wr'));
+  ul.appendChild(doc.createComment('wi'));
+  ul.appendChild(liA);
+  ul.appendChild(doc.createComment('wi'));
+  ul.appendChild(liB);
+  ul.appendChild(doc.createComment('/wr'));
+  const span = makeNode(1, { localName: 'span', tagName: 'SPAN', ownerDocument: doc });
+  const spanText = makeNode(3, { data: 'SSR Label', ownerDocument: doc });
+  span.appendChild(spanText);
+
+  class LateChild extends TemplateElement {
+    _items: unknown;
+    _label: unknown;
+    get items(): unknown { return this._items; }
+    set items(v: unknown) { this._items = v; this[REQUEST_UPDATE]('items'); }
+    get label(): unknown { return this._label; }
+    set label(v: unknown) { this._label = v; this[REQUEST_UPDATE]('label'); }
+    protected override $observableNames(): Set<string> {
+      return new Set(['items', 'label']);
+    }
+    override $createBlockInstance(
+      _blockIndex: unknown,
+      scope: { name: string; value: unknown; known?: boolean },
+      parent: TemplateInstance,
+      container: ParentNode & Node,
+    ): TemplateInstance {
+      const li = makeNode(1, { localName: 'li', tagName: 'LI', ownerDocument: doc });
+      const text = makeNode(3, { data: '', ownerDocument: doc });
+      li.appendChild(text);
+      const inst: TemplateInstance = {
+        meta: rowBlock,
+        scope,
+        parent,
+        container,
+        nodes: [li as unknown as Node],
+        targets: [text as unknown as Node],
+        conds: [],
+        repeats: [],
+      };
+      this.$updateInstance(inst, false);
+      return inst;
+    }
+  }
+
+  const host = new LateChild();
+  const hostRaw = host as unknown as {
+    localName: string;
+    tagName: string;
+    isConnected: boolean;
+    ownerDocument: unknown;
+    childNodes: unknown[];
+  };
+  hostRaw.localName = tag;
+  hostRaw.tagName = tag.toUpperCase();
+  hostRaw.isConnected = true;
+  hostRaw.ownerDocument = doc;
+  hostRaw.childNodes.push(ul, span);
+  ul.nextSibling = span;
+  span.previousSibling = ul;
+  ul.parentNode = hostRaw as unknown as LinkNode;
+  span.parentNode = hostRaw as unknown as LinkNode;
+
+  const rowA = Object.freeze({ id: 'a', text: 'Alpha' });
+  const rowB = Object.freeze({ id: 'b', text: 'Beta' });
+  const rowZ = Object.freeze({ id: 'z', text: 'Prepended' });
+
+  // 1) SSR priming (replay = false) queued first, then live parent mutation (replay = true) before upgrade.
+  const preUpgradeView = host as unknown as Element;
+  const origProto = Object.getPrototypeOf(host);
+  Object.setPrototypeOf(host, Object.prototype);
+  Object.defineProperty(host, 'localName', { value: tag, configurable: true });
+  writeComplexProperty(preUpgradeView, 'items', [rowA, rowB], false);
+  writeComplexProperty(preUpgradeView, 'items', [rowZ, rowA, rowB], true);
+  // 2) Pre-upgrade own expando property captured by WebUIElement constructor.
+  host.$pu = { label: 'Live Expando Label' };
+  Reflect.deleteProperty(host, 'localName');
+  Object.setPrototypeOf(host, origProto);
+
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (msg?: unknown) => { warnings.push(String(msg)); };
+  try {
+    host.connectedCallback();
+    await new Promise((r) => setTimeout(r, 15));
+  } finally {
+    console.warn = origWarn;
+  }
+
+  const finalLis = ul.childNodes.filter((n) => n.nodeType === 1);
+  assert.deepEqual(warnings, [], 'must not emit repeat-count or hydration-mismatch warnings');
+  assert.equal(finalLis.length, 3);
+  assert.equal(finalLis[1], liA, 'SSR row A DOM node identity must be preserved across prepend');
+  assert.equal(finalLis[2], liB, 'SSR row B DOM node identity must be preserved across prepend');
+  assert.deepEqual(finalLis.map((n) => n.firstChild?.data), ['Prepended', 'Alpha', 'Beta']);
+  assert.equal(spanText.data, 'Live Expando Label', 'pre-upgrade expando must replay onto hydrated SSR DOM');
+});
+
+test('hydration mismatch snapshots synchronously so async post-hydration mutations never false-positive', async () => {
+  const tag = 'test-sync-mismatch-snapshot';
+  registerTemplateData({
+    [tag]: {
+      v: TEMPLATE_META_VERSION,
+      h: '<div></div>',
+      l: [2, 0],
+      a: [['data-title', 0, 0]],
+      ag: [[1, 0, 1]],
+      dp: { title: [0] },
+      p: ['title'],
+      tr: ['title'],
+    },
+  });
+  const prevState = window.__webui?.state;
+  window.__webui!.state = { title: 'Server Title' };
+
+  const attrs = new Map<string, string>([['data-title', 'Server Title']]);
+  const inner = {
+    nodeType: 1,
+    localName: 'div',
+    firstChild: null,
+    lastChild: null,
+    nextSibling: null,
+    hasAttribute: (n: string) => attrs.has(n),
+    getAttribute: (n: string) => attrs.get(n) ?? null,
+    setAttribute: (n: string, v: string) => attrs.set(n, v),
+    removeAttribute: (n: string) => attrs.delete(n),
+  };
+
+  class AsyncMutator extends TemplateElement {
+    _title = 'Client Default';
+    protected override $observableNames(): Set<string> {
+      return new Set(['title']);
+    }
+    get title(): string { return this._title; }
+    set title(v: string) {
+      this._title = v;
+      this[REQUEST_UPDATE]('title');
+    }
+    protected override hydratedCallback(): void {
+      queueMicrotask(() => {
+        this.title = 'Valid Async Update';
+      });
+    }
+  }
+
+  const host = new AsyncMutator();
+  const raw = host as unknown as {
+    localName: string;
+    tagName: string;
+    isConnected: boolean;
+    childNodes: unknown[];
+  };
+  raw.localName = tag;
+  raw.tagName = tag.toUpperCase();
+  raw.isConnected = true;
+  raw.childNodes.push(inner);
+  // Simulate a pre-hydration field initializer write recorded in $pw before SSR state seeds.
+  host[REQUEST_UPDATE]('title');
+
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (msg?: unknown) => { warnings.push(String(msg)); };
+  try {
+    host.connectedCallback();
+    await new Promise((r) => setTimeout(r, 25));
+  } finally {
+    console.warn = origWarn;
+    window.__webui!.state = prevState;
+  }
+
+  assert.deepEqual(warnings, [], 'seeded SSR state + valid async post-hydration update must not warn');
+  assert.equal(attrs.get('data-title'), 'Valid Async Update');
+});
+
+test('empty client-created Light DOM child with queued SSR seed still clones template as client mount', () => {
+  const tag = 'test-empty-client-pending-seed';
+  registerTemplateData({ [tag]: { v: TEMPLATE_META_VERSION, h: '<p>Client</p>', l: [2, 0], tr: ['label'] } });
+  let cloned = 0;
+  const fakeDoc = globalThis.document as unknown as {
+    createElement?: () => unknown;
+    createDocumentFragment?: () => unknown;
+    importNode?: () => unknown;
+  };
+  const origCreateElement = fakeDoc.createElement;
+  const origCreateFragment = fakeDoc.createDocumentFragment;
+  const origImportNode = fakeDoc.importNode;
+  const fakeCE = globalThis.customElements as unknown as { upgrade?: () => void };
+  const origUpgrade = fakeCE.upgrade;
+
+  fakeDoc.createElement = () => ({
+    innerHTML: '',
+    content: {
+      childNodes: [],
+      firstChild: null,
+      cloneNode: () => {
+        cloned++;
+        return { childNodes: [], firstChild: null };
+      },
+    },
+  });
+  fakeDoc.createDocumentFragment = () => ({ childNodes: [], firstChild: null, appendChild() {} });
+  fakeDoc.importNode = () => {
+    cloned++;
+    return { childNodes: [], firstChild: null };
+  };
+  fakeCE.upgrade = () => {};
+
+  try {
+    class EmptyClientChild extends TemplateElement {}
+    const el = new EmptyClientChild();
+    const raw = el as unknown as {
+      localName: string;
+      tagName: string;
+      isConnected: boolean;
+      childNodes: unknown[];
+      appendChild(node: unknown): unknown;
+    };
+    raw.localName = tag;
+    raw.tagName = tag.toUpperCase();
+    raw.isConnected = true;
+    raw.appendChild = (node: unknown) => {
+      raw.childNodes.push(node);
+      return node;
+    };
+
+    // Queue an SSR seed on an empty Light DOM host — must NOT trick mountTemplate into SSR mode.
+    writeComplexProperty(el, 'label', 'Seeded', false);
+    el.connectedCallback();
+    assert.equal(el.$hydratedFromSSR, false, 'empty client-created host must not be classified as SSR');
+    assert.equal(cloned, 1, 'empty client-created host must clone its client template');
+  } finally {
+    fakeDoc.createElement = origCreateElement;
+    fakeDoc.createDocumentFragment = origCreateFragment;
+    fakeDoc.importNode = origImportNode;
+    fakeCE.upgrade = origUpgrade;
+  }
+});
+
+test('pre-upgrade expando and queued live :prop preserve chronological write order in both directions', () => {
+  const tag = 'test-expando-prop-ordering';
+  registerTemplateData({ [tag]: { v: TEMPLATE_META_VERSION, h: '', l: [0], tr: ['label'] } });
+
+  // Case 1: expando written first, then newer live :prop -> live :prop deletes stale expando and wins.
+  const first = Object.assign(new HTMLElement(), {
+    localName: tag,
+    tagName: tag.toUpperCase(),
+  }) as unknown as Element & Record<string, unknown>;
+  first.label = 'older-expando';
+  writeComplexProperty(first, 'label', 'newer-prop', true);
+  assert.equal(Object.hasOwn(first, 'label'), false, 'newer live :prop must clear superseded own expando');
+  const p1 = consumePendingParentState(first);
+  assert.equal(p1?.d?.label, 'newer-prop');
+
+  // Case 2: live :prop written first, then newer expando -> expando stays on element and wins on replay.
+  const second = Object.assign(new HTMLElement(), {
+    localName: tag,
+    tagName: tag.toUpperCase(),
+  }) as unknown as Element & Record<string, unknown>;
+  writeComplexProperty(second, 'label', 'older-prop', true);
+  second.label = 'newer-expando';
+  assert.equal(Object.hasOwn(second, 'label'), true);
+  assert.equal(second.label, 'newer-expando');
+});
+
+test('deferred SSR activation keeps newer $dr writes over older queued live delta and stashed pre-upgrade values', () => {
+  const tag = 'test-deferred-dr-precedence';
+  registerTemplateData({
+    [tag]: {
+      v: TEMPLATE_META_VERSION,
+      h: '<span></span>',
+      l: [2, 1],
+      tx: [[[1, 0], [0]]],
+      dp: { label: [0] },
+      p: ['label'],
+      tr: ['label'],
+    },
+  });
+
+  const textNode = { nodeType: 3, data: 'SSR', nextSibling: null };
+  const span = {
+    nodeType: 1,
+    localName: 'span',
+    firstChild: textNode,
+    lastChild: textNode,
+    childNodes: [textNode],
+    nextSibling: null,
+  };
+
+  class DeferredPrecedence extends TemplateElement {
+    _label = 'SSR';
+    protected override $observableNames(): Set<string> {
+      return new Set(['label']);
+    }
+    protected override $shouldDeferSSRHydration(): boolean {
+      return true;
+    }
+    get label(): string { return this._label; }
+    set label(v: string) {
+      this._label = v;
+      this[REQUEST_UPDATE]('label');
+    }
+  }
+
+  const host = new DeferredPrecedence();
+  const raw = host as unknown as {
+    localName: string;
+    tagName: string;
+    isConnected: boolean;
+    childNodes: unknown[];
+    $deferredSSR: boolean;
+    $activateDeferredSSR(): void;
+  };
+  raw.localName = tag;
+  raw.tagName = tag.toUpperCase();
+  raw.isConnected = true;
+  raw.childNodes.push(span);
+
+  // Queue an older live delta before deferred mount.
+  writeComplexProperty(host, 'label', 'older-queued-delta', true);
+  host.connectedCallback();
+  assert.equal(raw.$deferredSSR, true);
+
+  // Newer write while deferred lands in `$dr` and must supersede older queued delta on activation.
+  host.label = 'newest-deferred-write';
+  raw.$activateDeferredSSR();
+  assert.equal(host.label, 'newest-deferred-write');
+  assert.equal(textNode.data, 'newest-deferred-write');
+});
+
+test('hydration mismatch snapshot captures nested object leaf values synchronously before post-mount mutation', async () => {
+  const tag = 'test-sync-nested-mismatch-snapshot';
+  registerTemplateData({
+    [tag]: {
+      v: TEMPLATE_META_VERSION,
+      h: '<div><span></span></div>',
+      l: [2, 2, 1],
+      tx: [[[2, 0], [0]]],
+      dp: { profile: [0] },
+      p: [['profile', 'name']],
+      tr: ['profile'],
+    },
+  });
+
+  const textNode = { nodeType: 3, data: 'Server Name', nextSibling: null };
+  const span = {
+    nodeType: 1,
+    localName: 'span',
+    firstChild: textNode,
+    lastChild: textNode,
+    childNodes: [textNode],
+    nextSibling: null,
+  };
+  const div = {
+    nodeType: 1,
+    localName: 'div',
+    firstChild: span,
+    lastChild: span,
+    childNodes: [span],
+    nextSibling: null,
+  };
+
+  class NestedMutator extends TemplateElement {
+    profile = { name: 'Server Name' };
+    protected override $observableNames(): Set<string> {
+      return new Set(['profile']);
+    }
+    protected override hydratedCallback(): void {
+      // Mutate nested object synchronously after hydration completes: snapshot already
+      // captured 'Server Name' (matching SSR DOM), so no false-positive warning may fire.
+      this.profile.name = 'Mutated After Hydration';
+    }
+  }
+
+  const host = new NestedMutator();
+  const raw = host as unknown as {
+    localName: string;
+    tagName: string;
+    isConnected: boolean;
+    childNodes: unknown[];
+  };
+  raw.localName = tag;
+  raw.tagName = tag.toUpperCase();
+  raw.isConnected = true;
+  raw.childNodes.push(div);
+  host[REQUEST_UPDATE]('profile');
+
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (msg?: unknown) => { warnings.push(String(msg)); };
+  try {
+    host.connectedCallback();
+    await new Promise((r) => setTimeout(r, 25));
+  } finally {
+    console.warn = origWarn;
+  }
+
+  assert.deepEqual(warnings, [], 'mutating nested object properties after hydration must not trigger a false mismatch');
+});
+
+test('captured undecorated meta.tr own property preserves own-property identity on immediate and deferred SSR and respects detached native field writes', async () => {
+  const { capturePreUpgrade } = await import('./template-element.js');
+  const tag = 'test-own-prop-identity';
+  registerTemplateData({
+    [tag]: {
+      v: TEMPLATE_META_VERSION,
+      h: '<span></span>',
+      l: [2, 1],
+      tx: [[[1, 0], [0]]],
+      dp: { label: [0] },
+      p: ['label'],
+      tr: ['label'],
+    },
+  });
+
+  // 1. Immediate SSR mount: captured own property is restored onto `this.label` (not buried in $ts).
+  const textA = { nodeType: 3, data: 'SSR', nextSibling: null };
+  const spanA = { nodeType: 1, localName: 'span', firstChild: textA, lastChild: textA, childNodes: [textA], nextSibling: null };
+  let seenInHydrated: unknown;
+  class OwnRootEl extends TemplateElement {
+    protected override hydratedCallback(): void {
+      seenInHydrated = (this as unknown as { label?: unknown }).label;
+    }
+  }
+  const hostA = new OwnRootEl();
+  const rawA = hostA as unknown as Record<string, unknown> & {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    matches(sel: string): boolean;
+  };
+  rawA.localName = tag;
+  rawA.tagName = tag.toUpperCase();
+  rawA.isConnected = true;
+  rawA.matches = () => false;
+  rawA.childNodes.push(spanA);
+  rawA.label = 'Pre-Upgrade Own';
+  capturePreUpgrade(hostA, new Set());
+  hostA.connectedCallback();
+  assert.equal(seenInHydrated, 'Pre-Upgrade Own', 'hydratedCallback must read restored own property on `this`');
+  assert.equal(Object.hasOwn(hostA, 'label'), true);
+  assert.equal(textA.data, 'Pre-Upgrade Own');
+
+  // 2. Detached native class-field replacement + post-upgrade detached write preserves newer write on connect!
+  const textB = { nodeType: 3, data: 'SSR', nextSibling: null };
+  const spanB = { nodeType: 1, localName: 'span', firstChild: textB, lastChild: textB, childNodes: [textB], nextSibling: null };
+  const hostB = new OwnRootEl();
+  const rawB = hostB as unknown as Record<string, unknown> & {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    matches(sel: string): boolean;
+  };
+  rawB.localName = tag;
+  rawB.tagName = tag.toUpperCase();
+  rawB.isConnected = false; // Detached upgrade!
+  rawB.matches = () => false;
+  rawB.childNodes.push(spanB);
+  rawB.label = 'Stale Pre-Upgrade';
+  capturePreUpgrade(hostB, new Set());
+  // Native JS class field initializer replaces temporary accessor via [[DefineOwnProperty]].
+  Object.defineProperty(rawB, 'label', { value: 'Class Default', writable: true, enumerable: true, configurable: true });
+  // Post-upgrade detached assignment updates the data property before connection.
+  rawB.label = 'Post-Upgrade Detached';
+  rawB.isConnected = true;
+  hostB.connectedCallback();
+  assert.equal(rawB.label, 'Post-Upgrade Detached');
+  assert.equal(textB.data, 'Post-Upgrade Detached');
+
+  // 3. Client mount: newer pre-upgrade expando wins over older queued live :prop!
+  const clientTag = 'test-client-expando-order';
+  registerTemplateData({ [clientTag]: { v: TEMPLATE_META_VERSION, h: '<p></p>', l: [2, 0], tr: ['label'] } });
+  const fakeDoc = globalThis.document as unknown as {
+    createElement?: () => unknown;
+    createDocumentFragment?: () => unknown;
+    importNode?: () => unknown;
+  };
+  const origCE = fakeDoc.createElement;
+  const origDF = fakeDoc.createDocumentFragment;
+  const origIN = fakeDoc.importNode;
+  const fakeCustom = globalThis.customElements as unknown as { upgrade?: () => void };
+  const origUp = fakeCustom.upgrade;
+  fakeDoc.createElement = () => ({ innerHTML: '', content: { childNodes: [], firstChild: null } });
+  fakeDoc.createDocumentFragment = () => ({ childNodes: [], firstChild: null, appendChild() {} });
+  fakeDoc.importNode = () => ({ childNodes: [], firstChild: null });
+  fakeCustom.upgrade = () => {};
+  try {
+    const hostC = new OwnRootEl();
+    const rawC = hostC as unknown as Record<string, unknown> & {
+      localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+      matches(sel: string): boolean; appendChild(n: unknown): unknown;
+    };
+    rawC.localName = clientTag;
+    rawC.tagName = clientTag.toUpperCase();
+    rawC.isConnected = true;
+    rawC.matches = () => false;
+    rawC.appendChild = (n: unknown) => (rawC.childNodes.push(n), n);
+    // Queue older live :prop FIRST, then write newer expando SECOND.
+    writeComplexProperty(hostC, 'label', 'older-prop', true);
+    rawC.label = 'newer-expando';
+    capturePreUpgrade(hostC, new Set());
+    hostC.connectedCallback();
+    assert.equal(rawC.label, 'newer-expando', 'client mount must apply pre-upgrade expando after older queued :prop');
+
+    // Reverse order: pre-upgrade expando -> detached upgrade -> newer live :prop BEFORE first connect!
+    const hostC2 = new OwnRootEl();
+    const rawC2 = hostC2 as unknown as Record<string, unknown> & {
+      localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+      matches(sel: string): boolean; appendChild(n: unknown): unknown;
+    };
+    rawC2.localName = clientTag;
+    rawC2.tagName = clientTag.toUpperCase();
+    rawC2.isConnected = false; // Detached upgrade
+    rawC2.matches = () => true;
+    rawC2.appendChild = (n: unknown) => (rawC2.childNodes.push(n), n);
+    rawC2.label = 'older-expando';
+    capturePreUpgrade(hostC2, new Set());
+    // Parent writes newer live :prop while child is upgraded but still detached!
+    writeComplexProperty(hostC2, 'label', 'newer-live-prop', true);
+    rawC2.isConnected = true;
+    hostC2.connectedCallback();
+    assert.equal(hostC2.$resolveValue('label'), 'newer-live-prop', 'newer detached live :prop must supersede older pre-upgrade expando');
+  } finally {
+    fakeDoc.createElement = origCE;
+    fakeDoc.createDocumentFragment = origDF;
+    fakeDoc.importNode = origIN;
+    fakeCustom.upgrade = origUp;
+  }
+
+  // 4. Deferred SSR child with captured undecorated root: pending.s SSR priming must not overwrite $pu,
+  //    and $destroy() before mount must restore an ordinary own data property without leaving an orphaned accessor.
+  class DeferredOwnRootEl extends TemplateElement {
+    protected override $shouldDeferSSRHydration(): boolean { return true; }
+  }
+  const textD = { nodeType: 3, data: 'SSR', nextSibling: null };
+  const spanD = { nodeType: 1, localName: 'span', firstChild: textD, lastChild: textD, childNodes: [textD], nextSibling: null };
+  const hostD = new DeferredOwnRootEl();
+  const rawD = hostD as unknown as Record<string, unknown> & {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    matches(sel: string): boolean; $activateDeferredSSR(): void;
+  };
+  rawD.localName = tag;
+  rawD.tagName = tag.toUpperCase();
+  rawD.isConnected = true;
+  rawD.matches = () => true;
+  rawD.childNodes.push(spanD);
+  rawD.label = 'Captured Pre-Upgrade';
+  capturePreUpgrade(hostD, new Set());
+  // Queue an older SSR seed (replayAfterHydration = false) before deferred mount.
+  writeComplexProperty(hostD, 'label', 'Older SSR Seed', false);
+  hostD.connectedCallback();
+  // Activate deferred SSR: captured pre-upgrade value must survive pending.s priming!
+  rawD.$activateDeferredSSR();
+  assert.equal(rawD.label, 'Captured Pre-Upgrade', 'pending.s SSR seed must not overwrite captured $pu value');
+  assert.equal(textD.data, 'Captured Pre-Upgrade');
+
+  // Destroying a never-mounted deferred host must remove the temporary accessor and restore a plain own property.
+  const hostE = new DeferredOwnRootEl();
+  const rawE = hostE as unknown as Record<string, unknown> & {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    matches(sel: string): boolean;
+  };
+  rawE.localName = tag;
+  rawE.tagName = tag.toUpperCase();
+  rawE.isConnected = true;
+  rawE.matches = () => true;
+  rawE.childNodes.push({ nodeType: 1, localName: 'span', firstChild: null, lastChild: null, childNodes: [], nextSibling: null });
+  rawE.label = 'Restored On Destroy';
+  capturePreUpgrade(hostE, new Set());
+  hostE.connectedCallback();
+  hostE.$destroy();
+  const descAfterDestroy = Object.getOwnPropertyDescriptor(hostE, 'label');
+  assert.ok(descAfterDestroy && 'value' in descAfterDestroy, '$destroy must replace temporary accessor with plain own data property');
+  assert.equal(descAfterDestroy.value, 'Restored On Destroy');
+
+  // 5. Upgraded detached child with authored non-observable own field `label = null` receiving a live :prop write
+  //    preserves `this.label` and schedules reactive DOM updates after SSR adoption.
+  class AuthoredFieldEl extends TemplateElement {
+    label: string | null = null;
+  }
+  const textF = { nodeType: 3, data: 'SSR', nextSibling: null };
+  const spanF = { nodeType: 1, localName: 'span', firstChild: textF, lastChild: textF, childNodes: [textF], nextSibling: null };
+  const hostF = new AuthoredFieldEl();
+  const rawF = hostF as unknown as {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+  };
+  rawF.localName = tag;
+  rawF.tagName = tag.toUpperCase();
+  rawF.isConnected = false; // Upgraded and detached
+  rawF.childNodes.push(spanF);
+  writeComplexProperty(hostF, 'label', 'Live Authored Value', true);
+  assert.equal(Object.hasOwn(hostF, 'label'), true, 'live :prop write on upgraded detached host must not delete authored own field');
+  rawF.isConnected = true;
+  hostF.connectedCallback();
+  assert.equal(hostF.label, 'Live Authored Value', 'authored own field must receive live :prop value');
+  assert.equal(textF.data, 'Live Authored Value', 'non-observable authored field replay must request targeted DOM update');
+
+  // 6. Upgraded detached host with captured undecorated `$pu` property overwritten by a live :prop write
+  //    preserves `this.label` as an own property on mount instead of demoting it into `$ts`.
+  const textG = { nodeType: 3, data: 'SSR', nextSibling: null };
+  const spanG = { nodeType: 1, localName: 'span', firstChild: textG, lastChild: textG, childNodes: [textG], nextSibling: null };
+  const hostG = new TemplateElement();
+  const rawG = hostG as unknown as Record<string, unknown> & {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    matches(sel: string): boolean;
+  };
+  rawG.localName = tag;
+  rawG.tagName = tag.toUpperCase();
+  rawG.isConnected = false;
+  rawG.matches = () => true;
+  rawG.childNodes.push(spanG);
+  rawG.label = 'Pre-Upgrade Label';
+  capturePreUpgrade(hostG, new Set());
+  writeComplexProperty(hostG, 'label', 'Detached Live Override', true);
+  rawG.isConnected = true;
+  hostG.connectedCallback();
+  assert.equal(Object.hasOwn(hostG, 'label'), true, 'captured undecorated meta.tr property must remain an own property after live :prop override');
+  assert.equal(rawG.label, 'Detached Live Override');
+  assert.equal(textG.data, 'Detached Live Override');
+
+  // 7. Destroying a deferred never-mounted host restores observable properties through their
+  //    prototype setter (so reconnecting keeps reactivity intact without shadowing) while restoring
+  //    non-observable template roots as plain own data properties (so getter-only accessors never throw).
+  let deferH = true;
+  class DeferredAccessorEl extends TemplateElement {
+    private _label = 'init';
+    get label(): string { return this._label; }
+    set label(v: string) { this._label = v; this[REQUEST_UPDATE]('label'); }
+    get title(): string { return 'readonly-proto'; }
+    protected override $observableNames(): Set<string> { return new Set(['label']); }
+    protected override $shouldDeferSSRHydration(): boolean { return deferH; }
+  }
+  const textH = { nodeType: 3, data: 'SSR', nextSibling: null };
+  const spanH = { nodeType: 1, localName: 'span', firstChild: textH, lastChild: textH, childNodes: [textH], nextSibling: null };
+  const hostH = new DeferredAccessorEl();
+  const rawH = hostH as unknown as Record<string, unknown> & {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    matches(sel: string): boolean;
+  };
+  rawH.localName = tag;
+  rawH.tagName = tag.toUpperCase();
+  rawH.isConnected = true;
+  rawH.matches = () => true;
+  rawH.childNodes.push(spanH);
+  Object.defineProperty(hostH, 'label', { value: 'Pre-Upgrade Obs', configurable: true, writable: true, enumerable: true });
+  Object.defineProperty(hostH, 'title', { value: 'Pre-Upgrade Readonly', configurable: true, writable: true, enumerable: true });
+  window.__webui!.templates![tag].tr = ['label', 'title'];
+  capturePreUpgrade(hostH, new Set(['label']));
+  hostH.connectedCallback();
+  assert.doesNotThrow(() => hostH.$destroy(), '$destroy must not throw on getter-only prototype accessor');
+  assert.equal(Object.hasOwn(hostH, 'label'), false, '@observable must not be shadowed by an own data property after $destroy');
+  assert.equal(hostH.label, 'Pre-Upgrade Obs');
+  assert.equal(hostH.title, 'Pre-Upgrade Readonly');
+  await assert.doesNotReject(() => whenRendered(hostH), '$destroy must not leave deferred host tracked as blocked');
+
+  // Reconnect after $destroy() and verify reactive @observable writes still update the DOM.
+  deferH = false;
+  hostH.connectedCallback();
+  hostH.label = 'After Reconnect';
+  hostH[FLUSH_UPDATES]();
+  assert.equal(textH.data, 'After Reconnect', '@observable write after destroy + reconnect must still update DOM');
+
+  // 8. Deferred @attr write via setAttribute() before $destroy() must not be overwritten by stale $pu.
+  const { attr } = await import('./decorators.js');
+  let deferI = true;
+  class DeferredAttrEl extends TemplateElement {
+    declare label: string;
+    protected override $observableNames(): Set<string> { return new Set(['label']); }
+    protected override $shouldDeferSSRHydration(): boolean { return deferI; }
+  }
+  attr(DeferredAttrEl.prototype, 'label');
+  const textI = { nodeType: 3, data: 'SSR', nextSibling: null };
+  const spanI = { nodeType: 1, localName: 'span', firstChild: textI, lastChild: textI, childNodes: [textI], nextSibling: null };
+  const attrsI = new Map<string, string>([['label', 'A']]);
+  const hostI = new DeferredAttrEl();
+  const rawI = hostI as unknown as Record<string, unknown> & {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    matches(sel: string): boolean;
+    getAttribute(n: string): string | null;
+    setAttribute(n: string, v: string): void;
+    hasAttribute(n: string): boolean;
+    removeAttribute(n: string): void;
+  };
+  rawI.localName = tag;
+  rawI.tagName = tag.toUpperCase();
+  rawI.isConnected = true;
+  rawI.matches = () => true;
+  rawI.childNodes.push(spanI);
+  rawI.getAttribute = (n: string) => attrsI.get(n) ?? null;
+  rawI.hasAttribute = (n: string) => attrsI.has(n);
+  rawI.setAttribute = (n: string, v: string) => {
+    const prev = attrsI.get(n) ?? null;
+    attrsI.set(n, v);
+    hostI.attributeChangedCallback(n, prev, v);
+  };
+  rawI.removeAttribute = (n: string) => {
+    const prev = attrsI.get(n) ?? null;
+    attrsI.delete(n);
+    hostI.attributeChangedCallback(n, prev, null);
+  };
+  Object.defineProperty(hostI, 'label', { value: 'A', configurable: true, writable: true, enumerable: true });
+  capturePreUpgrade(hostI, new Set(['label']));
+  hostI.connectedCallback(); // defers SSR hydration
+  rawI.setAttribute('label', 'B'); // deferred @attr write while $pu still holds 'A'
+  assert.equal(hostI.label, 'B');
+  hostI.$destroy();
+  assert.equal(hostI.label, 'B', '$destroy must not overwrite newer deferred @attr write with stale $pu');
+  assert.equal(attrsI.get('label'), 'B', '$destroy must not reflect stale $pu back onto the attribute');
+  deferI = false;
+  hostI.connectedCallback(); // reconnect and hydrate
+  assert.equal(hostI.label, 'B');
+  hostI.label = 'C';
+  hostI[FLUSH_UPDATES]();
+  assert.equal(textI.data, 'C', '@attr remains reactive after deferred write + destroy + reconnect');
+  assert.equal(attrsI.get('label'), 'C', '@attr continues reflecting to its attribute after destroy + reconnect');
+
+  // 9. Detached SSR host with captured @observable overwritten before connection replays the newer write after SSR adoption.
+  class DetachedObsEl extends TemplateElement {
+    declare label: string;
+    protected override $observableNames(): Set<string> { return new Set(['label']); }
+  }
+  attr(DetachedObsEl.prototype, 'label');
+  const textJ = { nodeType: 3, data: 'SSR', nextSibling: null };
+  const spanJ = { nodeType: 1, localName: 'span', firstChild: textJ, lastChild: textJ, childNodes: [textJ], nextSibling: null };
+  const hostJ = new DetachedObsEl();
+  const rawJ = hostJ as unknown as Record<string, unknown> & {
+    localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+    matches(sel: string): boolean;
+  };
+  rawJ.localName = tag;
+  rawJ.tagName = tag.toUpperCase();
+  rawJ.isConnected = false;
+  rawJ.matches = () => true;
+  rawJ.childNodes.push(spanJ);
+  Object.defineProperty(hostJ, 'label', { value: 'Pre-Upgrade', configurable: true, writable: true, enumerable: true });
+  capturePreUpgrade(hostJ, new Set(['label']));
+  hostJ.label = 'Post-Upgrade Detached';
+  const prevStateJ = window.__webui!.state;
+  window.__webui!.state = { label: 'Older SSR State' };
+  try {
+    rawJ.isConnected = true;
+    hostJ.connectedCallback();
+    hostJ[FLUSH_UPDATES]();
+  } finally {
+    window.__webui!.state = prevStateJ;
+  }
+  assert.equal(hostJ.label, 'Post-Upgrade Detached', 'post-upgrade detached write must survive SSR bootstrap seeding');
+  assert.equal(textJ.data, 'Post-Upgrade Detached', 'post-upgrade detached write must replay to SSR DOM after adoption');
+
+  // 10. Detached upgrade -> property write -> setAttribute -> connect: the later explicit setAttribute
+  //     must win across property, attribute, and bound DOM (both without and with an initial SSR attribute),
+  //     while an upgrade-time attribute reaction alone still preserves the pre-upgrade capture.
+  const { syncAttrProperties } = await import('./decorators.js');
+  class DetachedAttrOrderEl extends TemplateElement {
+    declare label: string;
+    protected override $observableNames(): Set<string> { return new Set(['label']); }
+    protected override $sas(key: string): boolean { return !this.hasAttribute(key); }
+    protected override $sa(): void { if (this.isConnected) syncAttrProperties(this, this.constructor as Function); }
+  }
+  attr(DetachedAttrOrderEl.prototype, 'label');
+
+  const runDetachedAttrCase = (initialAttr: string | null, propWrite: string | null, attrWrite: string | null) => {
+    const textNode = { nodeType: 3, data: 'SSR', nextSibling: null };
+    const spanNode = { nodeType: 1, localName: 'span', firstChild: textNode, lastChild: textNode, childNodes: [textNode], nextSibling: null };
+    const attrs = new Map<string, string>(initialAttr !== null ? [['label', initialAttr]] : []);
+    const el = new DetachedAttrOrderEl();
+    const raw = el as unknown as Record<string, unknown> & {
+      localName: string; tagName: string; isConnected: boolean; childNodes: unknown[];
+      matches(sel: string): boolean;
+      getAttribute(n: string): string | null;
+      setAttribute(n: string, v: string): void;
+      hasAttribute(n: string): boolean;
+      removeAttribute(n: string): void;
+    };
+    raw.localName = tag;
+    raw.tagName = tag.toUpperCase();
+    raw.isConnected = false;
+    raw.matches = () => true;
+    raw.childNodes.push(spanNode);
+    raw.getAttribute = (n: string) => attrs.get(n) ?? null;
+    raw.hasAttribute = (n: string) => attrs.has(n);
+    raw.setAttribute = (n: string, v: string) => {
+      const prev = attrs.get(n) ?? null;
+      attrs.set(n, v);
+      el.attributeChangedCallback(n, prev, v);
+    };
+    raw.removeAttribute = (n: string) => {
+      const prev = attrs.get(n) ?? null;
+      attrs.delete(n);
+      el.attributeChangedCallback(n, prev, null);
+    };
+    Object.defineProperty(el, 'label', { value: 'A', configurable: true, writable: true, enumerable: true });
+    capturePreUpgrade(el, new Set(['label']));
+    if (initialAttr !== null) el.attributeChangedCallback('label', null, initialAttr);
+    if (propWrite !== null) el.label = propWrite;
+    if (attrWrite !== null) raw.setAttribute('label', attrWrite);
+    raw.isConnected = true;
+    el.connectedCallback();
+    el[FLUSH_UPDATES]();
+    return { prop: el.label, attr: attrs.get('label') ?? null, dom: textNode.data };
+  };
+
+  // Without initial attribute: pre-upgrade 'A' -> prop 'B' -> setAttribute 'C' -> connect => 'C' everywhere.
+  assert.deepEqual(
+    runDetachedAttrCase(null, 'B', 'C'),
+    { prop: 'C', attr: 'C', dom: 'C' },
+    'detached prop write followed by setAttribute (no initial attr) must end at setAttribute value',
+  );
+  // With initial attribute: pre-upgrade 'A' -> upgrade attr 'init' -> prop 'B' -> setAttribute 'C' -> connect => 'C'.
+  assert.deepEqual(
+    runDetachedAttrCase('init', 'B', 'C'),
+    { prop: 'C', attr: 'C', dom: 'C' },
+    'detached prop write followed by setAttribute (with initial attr) must end at setAttribute value',
+  );
+  // Upgrade-time reaction alone must still preserve pre-upgrade capture 'A' over initial attribute 'init'.
+  assert.deepEqual(
+    runDetachedAttrCase('init', null, null),
+    { prop: 'A', attr: 'A', dom: 'A' },
+    'upgrade-time attribute reaction must not overwrite pre-upgrade own property capture',
+  );
 });

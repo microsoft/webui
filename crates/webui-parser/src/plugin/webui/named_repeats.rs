@@ -524,6 +524,20 @@ mod tests {
             collect_template_build_metadata(&meta).roots,
             ["first", "second"]
         );
+
+        // Forward references also inherit `key` authored directly on `<for id="...">`.
+        let direct = r#"<for id="node" each="item in first"/><for id="node" each="item in second" key="{{item.id}}"><span>{{item.meta.name}}</span><for id="node" each="item in item.children"/></for>"#;
+        let direct_json = generate_compiled_template("test-tree-key", direct).unwrap();
+        assert!(direct_json.contains(r#""fs":3"#), "{direct_json}");
+        let direct_meta = compile_to_metadata("test-tree-key", direct.into(), Vec::new()).unwrap();
+        for repeat in direct_meta
+            .root
+            .repeats
+            .iter()
+            .chain(&direct_meta.blocks[0].repeats)
+        {
+            assert_eq!(repeat.key_path.as_deref(), Some("id"));
+        }
     }
 
     #[test]

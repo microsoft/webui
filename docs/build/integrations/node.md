@@ -208,6 +208,7 @@ Bun.serve({
 | `protocol.streamResponse(options?)` | Open a [progressive streaming session](#progressive-streaming) that returns one `Buffer` per host call |
 | `protocol.renderPartial(state, entry, requestPath, inventory)` | Produce a complete partial-navigation JSON response |
 | `protocol.renderComponentTemplates(tags, inventory)` | Return on-demand template payloads |
+| `protocol.renderSharedTemplatesModule(entry?)` | Emit a content-addressed ES module (`{ fileName, content, buildId, inventory, cookieValue, components }`) registering compiled component templates for warm-load HTTP caching; bundle it (or map `@microsoft/webui-framework/templates.js` via `<script type="importmap">`), include `<script type="module" src="...">` before hydration on pages using `inventory`, persist `cookieValue` in a cookie/header, and memoize per `(buildId, entry)` or `fileName` |
 | `protocol.tokens()` | Return CSS token names in build order |
 | `inspect(protocol)` | Convert protocol to JSON for debugging |
 | `partialContentType(accept, options?)` | Negotiate partial-navigation `Content-Type` (`application/json` when accepted for buffered partials; `application/x-ndjson` when `{ streaming: true }` and accepted) |
@@ -224,7 +225,7 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 | API | Description |
 |----------|-------------|
 | `build(options)` | Build templates into a protocol. Returns `{ protocol, cssFiles, componentAssetFiles, lazyPackFiles, lazyScriptsModule?, chunkGroups, runtimeFeatures, requiredCapabilities, jsSsr?, jsSsrDeclaration?, metafile?, warnings, stats }` |
-| `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `chunkGroups`, `runtimeFeatures`, `requiredCapabilities`, `lazyPackFiles`, and `lazyScriptsModule` |
+| `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `chunkGroups`, `runtimeFeatures`, `requiredCapabilities`, `lazyScriptsModule`, and pre-projection `lazyPackFiles` (publish final pack files from `finish().lazyPackFiles`) |
 | `emitJsSsr(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into `{ code, declaration }` (`.ssr.mjs` and `.ssr.d.mts`) |
 | `verifyRuntimeCapabilities(built, options)` | Verify client bundle evidence (`{ metafile }`, `{ modules }`, or `{ sources }`) against `built.requiredCapabilities` without throwing |
 | `assertClientCapabilities(built, options)` | Verify client bundle evidence against `built.requiredCapabilities` and throw an actionable error if any required capability import is missing |
@@ -239,6 +240,11 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 |-------|------|---------|-------------|
 | `entry` | `string` | `"index.html"` | Fragment ID to start rendering from |
 | `requestPath` | `string` | `"/"` | URL path to match routes against |
+| `nonce` | `string` | - | CSP nonce written onto framework `<script>` and `<style>` elements |
+| `headInject` | `string` | - | Raw HTML injected immediately before `</head>` |
+| `bodyInject` | `string` | - | Raw HTML injected immediately before `</body>` |
+| `inventory` | `string` | - | Client component template inventory (`"<buildId>:<hex>"` recommended for HTTP-derived cookies/headers, or strict `"<hex>"` for trusted callers) omitting already-cached `templates` from `#webui-data` when a preloaded shared template module already registered them in the document (stale or malformed `<buildId>:<hex>` tokens safely fall back to full cold emission). Responses rendered with `inventory` or `styleInventory` must use `Cache-Control: private` / `no-store` (or `Vary` on the header/cookie carrying the inventory) so shared CDN caches never serve warm HTML to cold clients, while the content-addressed `templates.<hash>.js` module stays immutable-cacheable |
+| `styleInventory` | `string` | - | Client style resource inventory (`"<buildId>:<hex>"` or `"<hex>"`) omitting `componentStyles` resources already registered in the current document (do not pass across a fresh full-page navigation from HTTP-cached `.css` files alone, because `link`, `style`, and `module` strategies still need `componentStyles` resource entries registered in the new `Document`) |
 `state` accepts a JavaScript object (auto-serialized), a pre-stringified JSON
 string, or a UTF-8 `Buffer` / `Uint8Array` (borrowed zero-copy across N-API into
 a flat JSON tape).
@@ -414,6 +420,7 @@ Omit unused options to tree-shake bytes:
 - Bare `startRuntime()` for styleless apps or Light DOM SSR-only Link/Style pages where `<head>` owns CSS.
 - `staticHosts` (`@microsoft/webui-framework/static-hosts.js`) only when scriptless components mount dynamically in routes, `<if>`, or `<for>`.
 - `renderCompletion` (`@microsoft/webui-framework/render-completion.js`) only when calling `$whenRendered()` directly (auto-enabled by `lazy.js` and `virtual/*`).
+- `renderCompletion: hydrationCompletion` (`@microsoft/webui-framework/hydration.js`) when calling `$whenHydrated()` or standalone `whenHydrated()`.
 
 `startRuntime()` also validates `#webui-data` capabilities immediately at
 startup and throws an actionable error naming the exact missing import if a
@@ -718,6 +725,9 @@ const lazy = result.lazyScriptsModule;
 if (lazy) {
   writeFileSync(join('.webui', lazy.fileName), lazy.content);
   writeFileSync(join('.webui', lazy.declaration.fileName), lazy.declaration.content);
+  for (const sidecar of lazy.sidecars) {
+    writeFileSync(join('.webui', sidecar.fileName), sidecar.content);
+  }
 }
 ```
 
@@ -734,17 +744,19 @@ Each `lazyPackFiles` item reports its pack:
 | `fileName` | `string` | Content-addressed file name |
 | `content` | `string` | JSON pack content |
 | `path` | `string` | `_webui/packs/<fileName>`, relative to the asset base |
-| `region` | `string` | Region identity, such as `app-shell::lazy:@0` |
-| `owner` | `string` | Component whose template declares the region |
+| `region` | `string` | Region identity (`app-shell::lazy:@0`), or `_webui/packs/shared.<hash>.json` for deduplicated shared chunks |
+| `owner` | `string` | Component whose template declares the region, or `"_shared"` for shared component chunks (write all entries to disk, and filter `pack.owner !== "_shared"` when indexing region metadata) |
 | `trigger` | `"intent" \| "idle" \| "eager" \| "demand"` | The region's `lazy` value |
 | `hash` | `string` | Content hash from the file name |
 | `bytes` | `number` | Size of `content` in bytes |
 | `brotliBytes` | `number` | Brotli size at quality 11; present only when `metafile: true` |
 | `scripts` | `string[]` | Module specifiers `lazy.webui.js` loads with the region |
 | `stylesheets` | `string[]` | Stylesheet paths, relative to the asset base, that the region loads with its pack in a `css: "link"` build: entries of `cssFiles`, including bundled chunks. Always present; empty for `"style"` and `"module"` builds, whose packs carry the CSS |
+| `sharedPacks` | `string[]` | Content-addressed shared component pack paths (`_webui/packs/shared.<hash>.json`), relative to the asset base, loaded alongside this pack |
+| `moduleChunks` | `string[]` | Browser-servable JS module chunk URLs recorded when `prefetchLazy()` is bundled with projection manifests |
 
-To precache a region in a service worker, cache its `path`, its `stylesheets`,
-and the bundler outputs for its `scripts`.
+To precache a region in a service worker, cache its `path`, its `sharedPacks`,
+its `stylesheets`, and the bundler outputs for its `scripts` (or `moduleChunks`).
 
 Templates reference packs by the path `_webui/packs/<file>`, relative to the
 asset base. To publish the output elsewhere, such as a CDN, pass `assetBase`

@@ -1039,11 +1039,15 @@ struct LazyDefinition {
     id: String,
 }
 
-type EventBinding = (String, String, Vec<EventArg>);
+/// Listener option bitflags emitted on `eg` groups and `re` root events.
+const EVENT_FLAG_CAPTURE: u8 = 1;
+const EVENT_FLAG_PASSIVE: u8 = 2;
+
+type EventBinding = (String, String, Vec<EventArg>, u8);
 
 /// Result of parsing one `@event` attribute: the event binding
-/// (`event_name`, `handler_name`, `args`) plus the number of bytes consumed.
-type ParsedEventAttr = (String, String, Vec<EventArg>, usize);
+/// (`event_name`, `handler_name`, `args`, `flags`) plus the number of bytes consumed.
+type ParsedEventAttr = (String, String, Vec<EventArg>, u8, usize);
 
 #[derive(Clone, Debug, PartialEq)]
 enum EventArg {
@@ -1256,35 +1260,54 @@ fn generate_compiled_template_with_root_source(
     let tag_name = options.owner;
     let source = TemplateSource::from(html_content);
     let trimmed = html_content.trim();
+    let raw_root = root_event_source.trim();
     let shadow_wrapper = parse_shadow_template_wrapper(trimmed);
-    let authored_shadow_root = shadow_wrapper.is_some();
-    let mut root_events = if authored_shadow_root {
+    // Only unwrap a Light DOM root `<template>` wrapper when `html_content` is
+    // still the unprocessed authored source (`trimmed == raw_root`). Once
+    // `HtmlParser` has unwrapped the outer Light DOM root wrapper, any nested
+    // `<template>` inside `html_content` is a literal inert `<template>`.
+    let light_wrapper = if shadow_wrapper.is_none() && trimmed == raw_root {
+        parse_light_root_template_wrapper(trimmed)
+    } else {
+        None
+    };
+    let mut root_events = if shadow_wrapper.is_some() || light_wrapper.is_some() {
         extract_root_events(tag_name, trimmed)?
     } else {
         Vec::new()
     };
-    let raw_root = root_event_source.trim();
     if root_events.is_empty()
         && raw_root != trimmed
-        && parse_shadow_template_wrapper(raw_root).is_some()
+        && (parse_shadow_template_wrapper(raw_root).is_some()
+            || parse_light_root_template_wrapper(raw_root).is_some())
     {
         root_events = extract_root_events(tag_name, raw_root)?;
     }
-    let (body, shadow_emit) = match shadow_wrapper {
-        Some(wrapper) => {
-            let leading = html_content.len() - html_content.trim_start().len();
-            (
-                source.slice(leading + wrapper.body.start..leading + wrapper.body.end),
-                ShadowRootEmitOptions {
-                    shadow_dom: true,
-                    delegates_focus: wrapper.delegates_focus,
-                    clonable: wrapper.clonable,
-                    serializable: wrapper.serializable,
-                    reference_target: wrapper.reference_target,
-                },
-            )
-        }
-        None => (
+    let leading = html_content.len() - html_content.trim_start().len();
+    let (body, shadow_emit) = match (shadow_wrapper, light_wrapper) {
+        (Some(wrapper), _) => (
+            source.slice(leading + wrapper.body.start..leading + wrapper.body.end),
+            ShadowRootEmitOptions {
+                shadow_dom: true,
+                delegates_focus: wrapper.delegates_focus,
+                clonable: wrapper.clonable,
+                serializable: wrapper.serializable,
+                reference_target: wrapper.reference_target,
+            },
+        ),
+        (None, Some(body_range)) => (
+            source
+                .slice(leading + body_range.start..leading + body_range.end)
+                .trim_boundary_formatting(),
+            ShadowRootEmitOptions {
+                shadow_dom: options.shadow_dom,
+                delegates_focus: false,
+                clonable: false,
+                serializable: false,
+                reference_target: None,
+            },
+        ),
+        (None, None) => (
             source.clone().trim_boundary_formatting(),
             ShadowRootEmitOptions {
                 shadow_dom: options.shadow_dom,
@@ -1405,7 +1428,7 @@ fn emit_compiled_template_payload(
     // re: root events
     if !meta.root_events.is_empty() {
         out.push_str(",\"re\":[");
-        for (i, (event, handler, args)) in meta.root_events.iter().enumerate() {
+        for (i, (event, handler, args, flags)) in meta.root_events.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
@@ -1415,6 +1438,9 @@ fn emit_compiled_template_payload(
             emit_js_string(handler, &mut out);
             out.push(',');
             emit_js_event_args(args, &mut out);
+            if *flags != 0 {
+                let _ = write!(out, ",{flags}");
+            }
             out.push(']');
         }
         out.push(']');
@@ -1565,11 +1591,12 @@ fn event_args_use_event(args: &[EventArg]) -> bool {
 
 struct EventGroup<'a> {
     event: &'a str,
+    flags: u8,
     bindings: Vec<usize>,
 }
 
 fn emit_js_event_groups(events: &[EventBinding], targets: &[usize], out: &mut String) {
-    let groups = collect_event_groups(events);
+    let groups = collect_event_groups(events, targets);
     out.push_str(",\"eg\":[");
     for (group_index, group) in groups.iter().enumerate() {
         if group_index > 0 {
@@ -1582,7 +1609,7 @@ fn emit_js_event_groups(events: &[EventBinding], targets: &[usize], out: &mut St
             if binding_index > 0 {
                 out.push(',');
             }
-            let (_, handler, args) = &events[*event_index];
+            let (_, handler, args, _) = &events[*event_index];
             let target = targets[*event_index];
             out.push('[');
             emit_js_string(handler, out);
@@ -1595,23 +1622,42 @@ fn emit_js_event_groups(events: &[EventBinding], targets: &[usize], out: &mut St
             }
             out.push(']');
         }
-        out.push_str("]]");
+        out.push(']');
+        if group.flags != 0 {
+            let _ = write!(out, ",{}", group.flags);
+        }
+        out.push(']');
     }
     out.push(']');
 }
 
-fn collect_event_groups(events: &[EventBinding]) -> Vec<EventGroup<'_>> {
-    let mut groups: Vec<EventGroup<'_>> = Vec::with_capacity(events.len());
-    let mut group_indices = std::collections::HashMap::<&str, usize>::with_capacity(events.len());
-    for (index, (event, _, _)) in events.iter().enumerate() {
-        let event_name = event.as_str();
-        if let Some(group_index) = group_indices.get(event_name).copied() {
-            groups[group_index].bindings.push(index);
-            continue;
+fn collect_event_groups<'a>(events: &'a [EventBinding], targets: &[usize]) -> Vec<EventGroup<'a>> {
+    let mut groups: Vec<EventGroup<'a>> = Vec::with_capacity(events.len());
+    let mut group_indices =
+        std::collections::HashMap::<(&'a str, u8), usize>::with_capacity(events.len());
+    let mut last_group_for_target_event =
+        std::collections::HashMap::<(usize, &'a str), usize>::with_capacity(events.len());
+
+    for (index, (event, _, _, flags)) in events.iter().enumerate() {
+        let key = (event.as_str(), *flags);
+        let order_key = (targets[index], event.as_str());
+        let min_group = last_group_for_target_event
+            .get(&order_key)
+            .copied()
+            .unwrap_or(0);
+        if let Some(group_index) = group_indices.get(&key).copied() {
+            if group_index >= min_group {
+                groups[group_index].bindings.push(index);
+                last_group_for_target_event.insert(order_key, group_index);
+                continue;
+            }
         }
-        group_indices.insert(event_name, groups.len());
+        let new_index = groups.len();
+        group_indices.insert(key, new_index);
+        last_group_for_target_event.insert(order_key, new_index);
         groups.push(EventGroup {
-            event: event_name,
+            event: event.as_str(),
+            flags: *flags,
             bindings: vec![index],
         });
     }
@@ -1831,7 +1877,7 @@ fn add_event_roots(
     scopes: &[RootScope<'_>],
     scope: Option<usize>,
 ) {
-    for (_, _, args) in events {
+    for (_, _, args, _) in events {
         for arg in args {
             if let EventArg::Path(path) = arg {
                 if !path.is_empty() && !is_scoped_path(path, scopes, scope) {
@@ -2418,10 +2464,10 @@ fn compile_section<'a>(
 
         // @event attributes → replace with a per-element event-count marker
         if bytes[i] == b'@' && is_inside_tag(input, i) {
-            if let Some((event_name, handler, args, consumed)) =
+            if let Some((event_name, handler, args, flags, consumed)) =
                 parse_event_attr(component, input, i)?
             {
-                meta.events.push((event_name, handler, args));
+                meta.events.push((event_name, handler, args, flags));
                 meta.html.push_str("data-ev=\"1\"");
                 i += consumed;
                 continue;
@@ -3757,6 +3803,33 @@ fn parse_shadow_template_wrapper(html: &str) -> Option<ShadowTemplateWrapper<'_>
     })
 }
 
+/// Return the body byte range of a sole top-level Light DOM `<template>`
+/// wrapper carrying only component-root directives (`@event*`, `w-render`,
+/// `w-hydrate`, `w-reserve-block-size`) or no attributes.
+fn parse_light_root_template_wrapper(html: &str) -> Option<Range<usize>> {
+    let (trimmed, offset) = leading_content(html);
+    let tag = parse_tag(trimmed)?;
+    if tag.closing || tag.self_closing || !tag.name.eq_ignore_ascii_case("template") {
+        return None;
+    }
+    for attr in tag.attrs() {
+        if attr.name.eq_ignore_ascii_case("shadowrootmode")
+            || attr.name.eq_ignore_ascii_case("w-inline")
+        {
+            return None;
+        }
+        if !crate::is_component_root_directive_attr(attr.name) {
+            return None;
+        }
+    }
+    let inner_start = tag.close + 1;
+    let (inner_end, close_end) = find_matching_end(trimmed, tag.name, inner_start)?;
+    let (tail_after_comments, _) = leading_content(&trimmed[close_end..]);
+    tail_after_comments
+        .is_empty()
+        .then_some(offset + inner_start..offset + inner_end)
+}
+
 /// Parse `<if condition="EXPR">BODY</if>` → `(condition, body, bytes_consumed)`.
 ///
 /// Nested blocks are compiled separately into their owning metadata sections.
@@ -3809,7 +3882,6 @@ fn parse_for_block<'a>(
             "each" if each.is_none() => each = Some(attr.value),
             "id" => has_id = true,
             "template" => return Err(crate::unsupported_for_template(component)),
-            "key" => return Err(invalid_repeat_key_placement(component, tag.name).into()),
             _ => {}
         }
     }
@@ -3818,7 +3890,8 @@ fn parse_for_block<'a>(
     } else {
         None
     };
-    let (body_end, close_end) = if tag.self_closing && id.is_some() {
+    let is_reference = tag.self_closing && id.is_some();
+    let (body_end, close_end) = if is_reference {
         (tag.close + 1, tag.close + 1)
     } else {
         let Some(bounds) = find_matching_end(input, tag.name, tag.close + 1) else {
@@ -3831,6 +3904,7 @@ fn parse_for_block<'a>(
     };
 
     let (item_var, collection) = crate::parse_for_each(component, each_val)?;
+    let for_key = crate::parse_for_tag_key(component, item_var, &tag, is_reference)?;
     let mut body = source
         .slice(tag.close + 1..body_end)
         .trim_boundary_formatting();
@@ -3873,8 +3947,11 @@ fn parse_for_block<'a>(
             component,
             item_var,
             body.html(),
-            initial_container,
-            &attrs,
+            &crate::virtual_repeat::VirtualBodyContext {
+                container_kind: initial_container,
+                attrs: &attrs,
+                for_key_path: for_key.as_deref(),
+            },
         )?;
         body.repeat_keys = analysis
             .key_attr_ranges
@@ -3888,6 +3965,11 @@ fn parse_for_block<'a>(
             .collect();
         let plan = CompiledVirtualPlan::from_parsed(0, &attrs, &analysis, range_handler);
         (Some(analysis.key_path), Some(plan))
+    } else if let Some(fk) = for_key {
+        reject_duplicate_for_and_child_key(component, body.html())?;
+        body.repeat_keys.clear();
+        body.sticky_offsets.clear();
+        (Some(fk), None)
     } else {
         let repeat_key = first_child_repeat_key(component, item_var, body.html())?;
         body.repeat_keys = repeat_key
@@ -3910,14 +3992,6 @@ fn parse_for_block<'a>(
         offset: source.range.start,
         consumed: close_end,
     }))
-}
-
-fn relative_repeat_key<'a>(item_var: &str, key: &'a str) -> Option<&'a str> {
-    if key == item_var {
-        return Some("");
-    }
-    let relative = key.strip_prefix(item_var)?.strip_prefix('.')?;
-    (!relative.is_empty() && is_valid_event_path(relative)).then_some(relative)
 }
 
 fn skip_repeat_key_trivia<'a>(mut input: &'a str, offset: &mut usize) -> Option<&'a str> {
@@ -3965,7 +4039,7 @@ fn first_child_repeat_key(
             }
             key_attr = Some(attr);
         }
-        if matches!(tag.name, "if" | "for" | "outlet") && key_attr.is_some() {
+        if matches!(tag.name, "if" | "outlet") && key_attr.is_some() {
             return Err(invalid_repeat_key_placement(component, tag.name).into());
         }
         if tag.name == "if" {
@@ -3983,7 +4057,11 @@ fn first_child_repeat_key(
         let Some(attr) = key_attr else {
             return Ok(None);
         };
-        let path = parse_repeat_key(component, item_var, attr.value.unwrap_or_default())?;
+        let path = crate::parse_relative_repeat_key_expr(
+            component,
+            item_var,
+            attr.value.unwrap_or_default(),
+        )?;
         return Ok(Some(ParsedRepeatKey {
             path,
             attr_range: (offset + attr.raw_range.start)..(offset + attr.raw_range.end),
@@ -3991,32 +4069,69 @@ fn first_child_repeat_key(
     }
 }
 
-fn parse_repeat_key(component: &str, item_var: &str, raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    let key = trimmed
-        .strip_prefix("{{")
-        .and_then(|value| value.strip_suffix("}}"))
-        .filter(|value| !value.starts_with('{') && !value.ends_with('}'))
-        .map(str::trim);
-    let Some(key) = key else {
-        return Err(invalid_repeat_key(component, item_var, raw).into());
-    };
-    let Some(relative) = relative_repeat_key(item_var, key) else {
-        return Err(invalid_repeat_key(component, item_var, raw).into());
-    };
-    Ok(relative.to_string())
+pub(crate) fn reject_duplicate_for_and_child_key(component: &str, body: &str) -> Result<()> {
+    let mut stack = vec![body];
+    while let Some(mut remaining) = stack.pop() {
+        let mut offset = 0usize;
+        while let Some(trimmed) = skip_repeat_key_trivia(remaining, &mut offset) {
+            let Some(tag) = parse_tag(trimmed) else {
+                let search_from = usize::from(trimmed.starts_with('<'));
+                let Some(rel) = trimmed[search_from..].find('<') else {
+                    break;
+                };
+                remaining = &trimmed[search_from + rel..];
+                continue;
+            };
+            let after_tag = tag.close + 1;
+            if tag.closing {
+                remaining = &trimmed[after_tag..];
+                continue;
+            }
+            if tag.name == "for" {
+                if tag.self_closing {
+                    remaining = &trimmed[after_tag..];
+                } else if let Some((_, close_end)) = find_matching_end(trimmed, "for", after_tag) {
+                    remaining = &trimmed[close_end..];
+                } else {
+                    break;
+                }
+                continue;
+            }
+            if tag.attrs().any(|attr| attr.name == "key") {
+                return Err(duplicate_repeat_key(component).into());
+            }
+            if !tag.self_closing && webui_protocol::html_scan::is_raw_text_element(tag.name) {
+                let end = webui_protocol::html_scan::find_raw_text_close(
+                    trimmed.as_bytes(),
+                    after_tag,
+                    tag.name,
+                );
+                remaining = &trimmed[end..];
+                continue;
+            }
+            if tag.name == "if" && !tag.self_closing {
+                if let Some((body_end, close_end)) = find_matching_end(trimmed, "if", after_tag) {
+                    stack.push(&trimmed[after_tag..body_end]);
+                    remaining = &trimmed[close_end..];
+                    continue;
+                }
+                break;
+            }
+            remaining = &trimmed[after_tag..];
+        }
+    }
+    Ok(())
 }
 
 #[cold]
 #[inline(never)]
-fn invalid_repeat_key(component: &str, item_var: &str, key: &str) -> Diagnostic {
-    Diagnostic::error("invalid repeat key expression")
+fn duplicate_repeat_key(component: &str) -> Diagnostic {
+    Diagnostic::error("duplicate repeat key on <for> and child element")
         .code(codes::INVALID_FOR_KEY)
         .component(component)
-        .snippet(key)
-        .help(format!(
-            "use key=\"{{{{{item_var}}}}}\" or key=\"{{{{{item_var}.id}}}}\" on the first concrete element inside <for>"
-        ))
+        .element("for")
+        .snippet("key")
+        .help("specify key on <for> or on its first concrete child element, not both")
 }
 
 #[cold]
@@ -4028,7 +4143,7 @@ fn invalid_repeat_key_placement(component: &str, element: &str) -> Diagnostic {
         .element(element)
         .snippet("key")
         .help(
-            "place the key attribute on the first concrete element rendered by <for>, not on <if>, <for>, or <outlet>",
+            "place the key attribute on <for> or on the first concrete element rendered by <for>, not on <if> or <outlet>",
         )
 }
 
@@ -4078,6 +4193,66 @@ fn scriptless_client_property(component: &str) -> Diagnostic {
         )
 }
 
+#[cold]
+#[inline(never)]
+fn invalid_event_modifier(
+    component: &str,
+    element: Option<&str>,
+    raw_attr: &str,
+    bad_modifier: &str,
+) -> Diagnostic {
+    let mut help = String::from(
+        "supported @event listener modifiers are `.capture` and `.passive` (for example `@scroll.passive=\"{onScroll(e)}\"`); `.` is reserved for modifiers, so use hyphens or colons (for example `@cart-updated` or `@cart:updated`) for custom event names",
+    );
+    if !bad_modifier.is_empty() && !matches!(bad_modifier, "capture" | "passive") {
+        if let Some(suggestion) =
+            crate::suggest::closest_match(bad_modifier, ["capture", "passive"].into_iter())
+        {
+            help = format!("did you mean `.{suggestion}`? {help}");
+        }
+    }
+    let mut diag = Diagnostic::error(format!("invalid event modifier in @{raw_attr}"))
+        .code(codes::INVALID_EVENT_MODIFIER)
+        .component(component)
+        .snippet(format!("@{raw_attr}"))
+        .help(help);
+    if let Some(tag) = element {
+        diag = diag.element(tag);
+    }
+    diag
+}
+
+fn parse_event_name_and_flags<'a>(
+    component: &str,
+    element: Option<&str>,
+    raw_name: &'a str,
+) -> Result<(&'a str, u8)> {
+    let Some((base, modifiers)) = raw_name.split_once('.') else {
+        if raw_name.is_empty() {
+            return Err(invalid_event_modifier(component, element, raw_name, "").into());
+        }
+        return Ok((raw_name, 0));
+    };
+    if base.is_empty() || modifiers.is_empty() {
+        return Err(invalid_event_modifier(component, element, raw_name, modifiers).into());
+    }
+    let mut flags = 0u8;
+    for part in modifiers.split('.') {
+        let bit = match part {
+            "capture" => EVENT_FLAG_CAPTURE,
+            "passive" => EVENT_FLAG_PASSIVE,
+            other => {
+                return Err(invalid_event_modifier(component, element, raw_name, other).into());
+            }
+        };
+        if (flags & bit) != 0 {
+            return Err(invalid_event_modifier(component, element, raw_name, part).into());
+        }
+        flags |= bit;
+    }
+    Ok((base, flags))
+}
+
 /// Parse `@event="{handler()}"` or `@event={handler()}` into event metadata.
 ///
 /// Supports three value quoting styles:
@@ -4085,14 +4260,20 @@ fn scriptless_client_property(component: &str) -> Diagnostic {
 /// - `@click={onClick()}` — unquoted braces
 /// - `@click='onClick()'` — single-quoted
 ///
-/// The handler name and full argument list are extracted from the function call syntax.
-/// `component` is the owning component tag, used only for error messages.
+/// Listener option modifiers `.capture` and `.passive` are parsed from the
+/// attribute name into compact bitflags.
 fn parse_event_attr(component: &str, input: &str, pos: usize) -> Result<Option<ParsedEventAttr>> {
     let remaining = &input[pos..];
     let Some(eq_pos) = remaining.find('=') else {
         return Ok(None);
     };
-    let event_name = remaining[1..eq_pos].to_string(); // skip @
+    let raw_event_name = &remaining[1..eq_pos]; // skip @
+    if raw_event_name
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+    {
+        return Ok(None);
+    }
 
     let after_eq = &remaining[eq_pos + 1..];
     if after_eq.is_empty() {
@@ -4122,6 +4303,7 @@ fn parse_event_attr(component: &str, input: &str, pos: usize) -> Result<Option<P
         return Ok(None);
     };
 
+    let (base_name, flags) = parse_event_name_and_flags(component, None, raw_event_name)?;
     let inner = raw_value
         .trim()
         .strip_prefix('{')
@@ -4134,12 +4316,16 @@ fn parse_event_attr(component: &str, input: &str, pos: usize) -> Result<Option<P
         return Ok(None);
     }
     match parse_event_handler(inner) {
-        EventHandler::Valid(handler_name, args) => {
-            Ok(Some((event_name, handler_name, args, total_consumed)))
-        }
+        EventHandler::Valid(handler_name, args) => Ok(Some((
+            base_name.to_string(),
+            handler_name,
+            args,
+            flags,
+            total_consumed,
+        ))),
         EventHandler::Empty => Ok(None),
         EventHandler::Invalid(_raw) => {
-            Err(invalid_event_handler(component, None, &event_name, inner).into())
+            Err(invalid_event_handler(component, None, raw_event_name, inner).into())
         }
     }
 }
@@ -4274,19 +4460,25 @@ fn parse_regular_tag(
             return Err(crate::virtual_repeat::invalid_virtual_sticky_error(component).into());
         }
 
-        if let Some(event_name) = name.strip_prefix('@') {
+        if let Some(raw_event_name) = name.strip_prefix('@') {
+            let (base_name, flags) =
+                parse_event_name_and_flags(component, Some(tag_name), raw_event_name)?;
             let Some(raw_value) = value else {
                 continue;
             };
             match parse_event_handler(raw_value) {
                 EventHandler::Valid(handler_name, args) => {
                     meta.events
-                        .push((event_name.to_string(), handler_name, args));
+                        .push((base_name.to_string(), handler_name, args, flags));
                 }
                 EventHandler::Invalid(raw) => {
-                    return Err(
-                        invalid_event_handler(component, Some(tag_name), event_name, &raw).into(),
-                    );
+                    return Err(invalid_event_handler(
+                        component,
+                        Some(tag_name),
+                        raw_event_name,
+                        &raw,
+                    )
+                    .into());
                 }
                 EventHandler::Empty => {}
             }
@@ -4477,11 +4669,12 @@ enum EventHandler {
 }
 
 fn parse_event_handler(raw_value: &str) -> EventHandler {
-    let inner = raw_value
+    let decoded = html_escape::decode_html_entities(raw_value);
+    let inner = decoded
         .trim()
         .strip_prefix('{')
         .and_then(|s| s.strip_suffix('}'))
-        .unwrap_or(raw_value)
+        .unwrap_or(decoded.as_ref())
         .trim();
     if inner.is_empty() {
         return EventHandler::Empty;
@@ -4565,7 +4758,7 @@ fn parse_event_arg(arg: &str) -> Option<EventArg> {
     if arg.is_empty() {
         return None;
     }
-    if arg == "e" {
+    if arg == "e" || arg == "$event" {
         return Some(EventArg::Event);
     }
     if arg == "true" {
@@ -4598,11 +4791,27 @@ fn parse_quoted_event_string(arg: &str) -> Option<String> {
     if (quote != b'"' && quote != b'\'') || bytes[bytes.len() - 1] != quote {
         return None;
     }
-    Some(
-        arg[1..arg.len() - 1]
-            .replace("\\\"", "\"")
-            .replace("\\'", "'"),
-    )
+    let inner = &arg[1..arg.len() - 1];
+    if !inner.contains('\\') {
+        return Some(inner.to_string());
+    }
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some(esc @ ('"' | '\'' | '\\')) => out.push(esc),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
 }
 
 fn is_number_literal(arg: &str) -> bool {
@@ -4618,42 +4827,11 @@ fn is_quoted_event_arg_start(arg: &str) -> bool {
 }
 
 fn is_valid_event_path(path: &str) -> bool {
-    let mut parts = path.split('.');
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    if !is_valid_identifier(first) {
-        return false;
-    }
-    for part in parts {
-        if part.is_empty() || (!is_valid_identifier(part) && !is_ascii_digits(part)) {
-            return false;
-        }
-    }
-    true
+    crate::is_valid_dotted_member_path(path)
 }
 
 fn is_valid_identifier(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    if !is_identifier_start(first) {
-        return false;
-    }
-    bytes.all(is_identifier_continue)
-}
-
-fn is_identifier_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$'
-}
-
-fn is_identifier_continue(byte: u8) -> bool {
-    is_identifier_start(byte) || byte.is_ascii_digit()
-}
-
-fn is_ascii_digits(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+    crate::is_valid_js_identifier(value)
 }
 
 fn extract_single_handlebars(value: &str) -> Option<String> {
@@ -4731,23 +4909,32 @@ fn extract_root_events(component: &str, html: &str) -> Result<Vec<EventBinding>>
     if root.closing || !root.name.eq_ignore_ascii_case("template") {
         return Ok(Vec::new());
     }
-    let tag = &html[..root.close];
     let mut events = Vec::new();
-    let bytes = tag.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        if bytes[i] == b'@' {
-            if let Some((name, handler, args, consumed)) = parse_event_attr(component, tag, i)? {
-                events.push((name, handler, args));
-                i += consumed;
-                continue;
+    for attr in root.attrs() {
+        let Some(raw_event_name) = attr.name.strip_prefix('@') else {
+            continue;
+        };
+        let (base_name, flags) =
+            parse_event_name_and_flags(component, Some("template"), raw_event_name)?;
+        let Some(raw_value) = attr.value else {
+            continue;
+        };
+        match parse_event_handler(raw_value) {
+            EventHandler::Valid(handler_name, args) => {
+                events.push((base_name.to_string(), handler_name, args, flags));
             }
+            EventHandler::Invalid(raw) => {
+                return Err(invalid_event_handler(
+                    component,
+                    Some("template"),
+                    raw_event_name,
+                    &raw,
+                )
+                .into());
+            }
+            EventHandler::Empty => {}
         }
-        i += 1;
     }
-
     Ok(events)
 }
 
@@ -4871,6 +5058,7 @@ mod tests {
                 "click".into(),
                 "open".into(),
                 vec![EventArg::Path("host.id".into())],
+                0,
             )],
         )
         .unwrap();
@@ -5884,24 +6072,97 @@ mod tests {
     }
 
     #[test]
-    fn test_metadata_rejects_key_on_for_directive() {
-        let err = super::generate_compiled_template(
+    fn test_metadata_emits_key_on_for_directive_and_multi_node_bodies() {
+        let single = generate_compiled_template(
             "my-comp",
             r#"<for each="item in items" key="{{item.id}}"><span>{{item.name}}</span></for>"#,
-        )
-        .expect_err("key on <for> must fail compilation");
+        );
+        assert!(single.contains(r#""r":[[0,"item",0,[0,0],1]]"#), "{single}");
+        assert!(
+            single.contains(r#""p":["items","id",["item","name"]]"#),
+            "{single}"
+        );
+        assert!(!single.contains("key="));
 
-        let crate::ParserError::Template(diag) = err else {
+        // Multi-element body (<dt> + <dd>) and <if>-branched body both work cleanly with <for key="...">
+        let pairs = generate_compiled_template(
+            "my-comp",
+            r#"<dl><for each="entry in entries" key="{{entry.slug}}"><dt>{{entry.term}}</dt><dd>{{entry.def}}</dd></for></dl>"#,
+        );
+        assert!(pairs.contains(r#""r":[[0,"entry",0,[1,0],1]]"#), "{pairs}");
+        assert!(pairs.contains(r#""p":["entries","slug","#), "{pairs}");
+
+        // Duplicate key on both <for> and child fails with INVALID_FOR_KEY
+        let dup_err = super::generate_compiled_template(
+            "my-comp",
+            r#"<for each="item in items" key="{{item.id}}"><span key="{{item.id}}">{{item.name}}</span></for>"#,
+        )
+        .expect_err("duplicate key on <for> and child must fail");
+        let crate::ParserError::Template(diag) = dup_err else {
             panic!("expected template diagnostic");
         };
         assert_eq!(diag.error_code(), Some(codes::INVALID_FOR_KEY));
+
+        // Key on self-closing <for id="..." /> reference fails with INVALID_FOR_KEY
+        let ref_err = super::generate_compiled_template(
+            "my-comp",
+            r#"<for id="node" each="n in tree"><div>{{n.name}}</div><for id="node" each="n in n.children" key="{{n.id}}" /></for>"#,
+        )
+        .expect_err("key on self-closing <for> reference must fail");
+        let crate::ParserError::Template(ref_diag) = ref_err else {
+            panic!("expected template diagnostic");
+        };
+        assert_eq!(ref_diag.error_code(), Some(codes::INVALID_FOR_KEY));
+
+        // Placement parity: `item.$id` and tuple-row `item.0` succeed, while `item.foo-bar` and `item.1abc` fail in both placements.
+        for valid in ["{{item.$id}}", "{{item.0}}"] {
+            let direct = generate_compiled_template(
+                "my-comp",
+                &format!(
+                    r#"<for each="item in items" key="{valid}"><span>{{{{item.name}}}}</span></for>"#
+                ),
+            );
+            let child = generate_compiled_template(
+                "my-comp",
+                &format!(
+                    r#"<for each="item in items"><span key="{valid}">{{{{item.name}}}}</span></for>"#
+                ),
+            );
+            assert_eq!(direct, child);
+        }
+        for bad in ["{{item.foo-bar}}", "{{item.1abc}}"] {
+            for tpl in [
+                format!(
+                    r#"<for each="item in items" key="{bad}"><span>{{{{item.name}}}}</span></for>"#
+                ),
+                format!(
+                    r#"<for each="item in items"><span key="{bad}">{{{{item.name}}}}</span></for>"#
+                ),
+            ] {
+                let err = super::generate_compiled_template("my-comp", &tpl)
+                    .expect_err("invalid key path must fail identically on <for> and child");
+                let crate::ParserError::Template(d) = err else {
+                    panic!("expected template diagnostic");
+                };
+                assert_eq!(d.error_code(), Some(codes::INVALID_FOR_KEY));
+            }
+        }
+
+        // Leading nested `<for key="...">` belongs to the inner loop across unkeyed/keyed outer loops and `<if>` wrappers.
+        for nested in [
+            r#"<for each="group in groups"><for each="item in group.items" key="{{item.id}}"><span>{{item.name}}</span></for></for>"#,
+            r#"<for each="group in groups" key="{{group.id}}"><for each="item in group.items" key="{{item.id}}"><span>{{item.name}}</span></for></for>"#,
+            r#"<for each="group in groups"><if condition="group.open"><for each="item in group.items" key="{{item.id}}"><span>{{item.name}}</span></for></if></for>"#,
+        ] {
+            let compiled = generate_compiled_template("my-comp", nested);
+            assert!(compiled.contains(r#""id""#), "{compiled}");
+        }
     }
 
     #[test]
     fn test_metadata_rejects_key_on_repeat_child_directive() {
         let templates = [
             r#"<for each="item in items"><if key="{{item.id}}" condition="item.visible"><span>{{item.name}}</span></if></for>"#,
-            r#"<for each="item in items"><for key="{{item.id}}" each="child in item.children"><span>{{child}}</span></for></for>"#,
             r#"<for each="item in items"><outlet key="{{item.id}}" /></for>"#,
         ];
 
@@ -5912,7 +6173,27 @@ mod tests {
                 panic!("expected template diagnostic");
             };
             assert_eq!(diag.error_code(), Some(codes::INVALID_FOR_KEY));
+            assert!(
+                diag.to_string().contains("invalid repeat key placement"),
+                "expected placement error, got: {diag}"
+            );
         }
+    }
+
+    #[test]
+    fn test_metadata_rejects_nested_for_key_rooted_at_outer_item() {
+        let template = r#"<for each="item in items"><for key="{{item.id}}" each="child in item.children"><span>{{child}}</span></for></for>"#;
+        let err = super::generate_compiled_template("my-comp", template)
+            .expect_err("nested <for key> rooted at outer item must fail compilation");
+        let crate::ParserError::Template(diag) = err else {
+            panic!("expected template diagnostic");
+        };
+        assert_eq!(diag.error_code(), Some(codes::INVALID_FOR_KEY));
+        let rendered = diag.to_string();
+        assert!(
+            rendered.contains("child"),
+            "expected key-root diagnostic naming inner loop variable `child`, got: {rendered}"
+        );
     }
 
     #[test]
@@ -6026,7 +6307,7 @@ mod tests {
         assert_eq!(
             diag.help_text(),
             Some(
-                "place the key attribute on the first concrete element rendered by <for>, not on <if>, <for>, or <outlet>"
+                "place the key attribute on <for> or on the first concrete element rendered by <for>, not on <if> or <outlet>"
             )
         );
     }

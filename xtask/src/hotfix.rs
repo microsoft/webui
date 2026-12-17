@@ -316,7 +316,7 @@ fn populate_hotfix_worktree(
         git(worktree, &["cherry-pick", "-x", fix_commit])?;
     }
 
-    let updated = version::update_workspace(worktree, &plan.version)?;
+    let updated = version::update_hotfix_worktree(worktree, &plan.version)?;
     if updated.is_empty() {
         return Err(format!(
             "Version {} did not update any workspace files",

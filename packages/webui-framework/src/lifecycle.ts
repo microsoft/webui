@@ -56,24 +56,20 @@ let phase = HydrationPhase.DocumentReady;
 export function installHydrationLifecycle(): void {
   if (phase & HydrationPhase.Installed) return;
   phase |= HydrationPhase.Installed;
-  const hasBrowserDocument =
-    typeof document !== 'undefined' &&
-    typeof document.addEventListener === 'function';
+  const hasDoc = typeof document < 'u' && !!document.addEventListener;
   // The head marker precedes runtime startup, even when the independent
   // streaming coordinator arrives later. Reserve its completion gate once.
-  if (hasBrowserDocument && isStreamingHydrationMode()) beginStreamingGate();
-  const navigationTiming = hasBrowserDocument
-    ? performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined
-    : undefined;
-  if (!hasBrowserDocument ||
+  if (hasDoc && isStreamingHydrationMode()) beginStreamingGate();
+  if (!hasDoc ||
     document.readyState === 'complete' ||
-    (navigationTiming?.domContentLoadedEventStart ?? 0) > 0) return;
+    ((performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined)?.domContentLoadedEventStart ?? 0) > 0) return;
   phase &= ~HydrationPhase.DocumentReady;
-  document.addEventListener('DOMContentLoaded', markDocumentReady, { once: true });
+  const o = { once: true };
+  document.addEventListener('DOMContentLoaded', markDocumentReady, o);
   // A late-loaded module can miss DOMContentLoaded when navigation timing is
   // unavailable. `load` is the next authoritative signal and cannot race
   // parser module startup.
-  window.addEventListener('load', markDocumentReady, { once: true });
+  window.addEventListener('load', markDocumentReady, o);
 }
 
 function markDocumentReady(): void {
@@ -108,9 +104,11 @@ let streamingGate: StreamingGate | undefined;
  * Call before a component begins hydration.
  * Increments the pending counter and (once) places the global start mark.
  */
+const TOTAL_MARK = 'webui:hydrate:total';
+
 export function hydrationStart(): void {
   if (!(phase & HydrationPhase.Started)) {
-    performance.mark('webui:hydrate:total:start');
+    performance.mark(`${TOTAL_MARK}:start`);
     phase |= HydrationPhase.Started;
   }
   pendingCount++;
@@ -205,12 +203,8 @@ function tryComplete(): void {
   // A streaming page with no components at all reaches terminal without ever
   // calling hydrationStart(), so there is no start mark to measure against.
   if (phase & HydrationPhase.Started) {
-    performance.mark('webui:hydrate:total:end');
-    performance.measure(
-      'webui:hydrate:total',
-      'webui:hydrate:total:start',
-      'webui:hydrate:total:end',
-    );
+    performance.mark(`${TOTAL_MARK}:end`);
+    performance.measure(TOTAL_MARK, `${TOTAL_MARK}:start`, `${TOTAL_MARK}:end`);
   }
   window.dispatchEvent(new Event('webui:hydration-complete'));
 }

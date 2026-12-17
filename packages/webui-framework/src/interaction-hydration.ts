@@ -1,6 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+import type { HydrationBridge, HydrationEvent } from './hydration-completion-contract.js';
+
+const HYDRATION_INTERACTION_FAILED: HydrationEvent = 2;
+
 export {
   installIslandDelegation,
   isIslandReplay,
@@ -45,6 +49,7 @@ interface DisposalSlot {
 }
 
 const installedBoundaries = new WeakMap<Element, InstalledBoundary>();
+const failedBoundaries = new WeakMap<Element, { readonly e: unknown }>();
 let compilerRoot: WeakRef<Element> | undefined;
 
 interface ReplayTrail {
@@ -107,6 +112,14 @@ export function isInteractionReplay(event: Event): boolean {
   return interactionReplays.has(event);
 }
 
+function publishBridge(): HydrationBridge | undefined {
+  if (typeof window > 'u') return;
+  const w = (window.__webui ??= {}) as HydrationBridge;
+  w._ib = installedBoundaries;
+  w._if = failedBoundaries;
+  return w;
+}
+
 /**
  * Install a small interaction boundary that loads the full component graph on
  * demand. An unmodified primary click is replayed after `load()` resolves.
@@ -119,6 +132,8 @@ export function installInteractionHydration(
   const root = options.root ?? compilerMarkedRoot();
   const existing = installedBoundaries.get(root);
   if (existing) return existing.dispose;
+  failedBoundaries.delete(root);
+  publishBridge();
 
   let loading: Promise<void> | undefined;
   let listening = true;
@@ -152,6 +167,31 @@ export function installInteractionHydration(
     }
   };
 
+  const bag = typeof window < 'u'
+    ? (window.__webui ??= {}) as { _sl?: number; _rb?: () => void; _ic?: number }
+    : undefined;
+  let leaseHeld = false;
+  let leaseTimer: ReturnType<typeof setTimeout> | undefined;
+  const releaseLease = (): void => {
+    if (!leaseHeld) return;
+    leaseHeld = false;
+    if (leaseTimer !== undefined) {
+      clearTimeout(leaseTimer);
+      leaseTimer = undefined;
+    }
+    if (bag && bag._sl && !--bag._sl) {
+      delete bag._sl;
+      bag._rb?.();
+    }
+  };
+  if (bag) {
+    leaseHeld = true;
+    bag._sl = (bag._sl ?? 0) + 1;
+    bag._ic = (bag._ic ?? 0) + 1;
+    leaseTimer = setTimeout(releaseLease, 15_000);
+    (leaseTimer as { unref?: () => void }).unref?.();
+  }
+
   const remove = (): void => {
     if (!listening) return;
     listening = false;
@@ -169,6 +209,8 @@ export function installInteractionHydration(
     root.removeEventListener('click', replay, true);
     installedBoundaries.delete(root);
     disposal.callback = undefined;
+    if (bag && bag._ic && !--bag._ic) delete bag._ic;
+    releaseLease();
   };
 
   const finishEdit = (item: PendingInteractionEdit, ok: boolean): void => {
@@ -201,6 +243,10 @@ export function installInteractionHydration(
       },
       (error) => {
         remove();
+        if (!disposed) {
+          failedBoundaries.set(root, { e: error });
+          publishBridge()?._hc?.(root, HYDRATION_INTERACTION_FAILED, error);
+        }
         reportFailure(error, options.onError);
         throw error;
       },

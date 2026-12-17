@@ -35,6 +35,12 @@
         "default": "./dist/lazy-entry.js"
       }
     },
+    "./lazy-prefetch.js": {
+      "import": {
+        "types": "./dist/lazy-prefetch-entry.d.ts",
+        "default": "./dist/lazy-prefetch-entry.js"
+      }
+    },
     "./template-cache.js": {
       "import": {
         "types": "./dist/template-cache-entry.d.ts",
@@ -57,6 +63,12 @@
       "import": {
         "types": "./dist/render-completion-entry.d.ts",
         "default": "./dist/render-completion-entry.js"
+      }
+    },
+    "./hydration.js": {
+      "import": {
+        "types": "./dist/hydration-completion.d.ts",
+        "default": "./dist/hydration-completion.js"
       }
     },
     "./templates.js": {
@@ -189,6 +201,12 @@
       "import": {
         "types": "./dist/form.d.ts",
         "default": "./dist/form.js"
+      }
+    },
+    "./stream-text.js": {
+      "import": {
+        "types": "./dist/stream-text.d.ts",
+        "default": "./dist/stream-text.js"
       }
     }
   },

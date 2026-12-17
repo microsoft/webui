@@ -108,6 +108,26 @@ test('identical condition plans reuse metadata, but changed conditions conflict'
   assert.throws(() => registerTemplateData({ 'x-card': template([1]) }), /conflicts with a live compiled template/);
 }));
 
+test('SSR-elided template upgrades cleanly to full template and preserves full HTML against later se:1', () => withCache(() => {
+  const elided: TemplateMeta = { v: 8, h: '', se: 1, tr: ['title'], ta: ['title'] };
+  const full: TemplateMeta = { v: 8, h: '<p>Full</p>', tr: ['title'], ta: ['title'] };
+  registerTemplateData({ 'x-elided': elided });
+  registerTemplateData({ 'x-elided': full });
+  assert.equal(getTemplate('x-elided')?.h, '<p>Full</p>');
+  assert.equal(getTemplate('x-elided')?.se, undefined);
+
+  // A subsequent elided registration must keep the full client HTML without conflicting.
+  registerTemplateData({ 'x-elided': { v: 8, h: '', se: 1, tr: ['title'], ta: ['title'] } });
+  assert.equal(getTemplate('x-elided')?.h, '<p>Full</p>');
+  assert.equal(getTemplate('x-elided')?.se, undefined);
+
+  // Genuine metadata mismatch across elided -> full still throws a conflict.
+  assert.throws(
+    () => registerTemplateData({ 'x-elided': { v: 8, h: '', se: 1, tr: ['other'], ta: ['other'] } }),
+    /conflicts with a live compiled template/,
+  );
+}));
+
 test('conflicting batches fail before publishing any new template', () => withCache(() => {
   const original: TemplateMeta = { v: 8, h: '<p>Original</p>' };
   registerTemplateData({ 'x-card': original });

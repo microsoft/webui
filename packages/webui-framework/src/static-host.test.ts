@@ -394,27 +394,59 @@ describe('dormant template host runtime', () => {
     const SeededCtor = registry.get(seededTag)!;
     Object.setPrototypeOf(seeded, SeededCtor.prototype);
     const seededHost = seeded as unknown as {
-      $didDeferSSRHydration(): void;
+      $dd(): void;
       $shouldActivateOnBoundaryCommit(): boolean;
       $activateDeferredSSR(): void;
     };
     let seededActivations = 0;
     seededHost.$activateDeferredSSR = () => { seededActivations++; };
-    seededHost.$didDeferSSRHydration();
+    seededHost.$dd();
     assert.equal(seededActivations, 0, 'SSR seeding must keep the static host dormant');
     assert.equal(seededHost.$shouldActivateOnBoundaryCommit(), false);
 
     const LiveCtor = registry.get(liveTag)!;
     Object.setPrototypeOf(live, LiveCtor.prototype);
     const liveHost = live as unknown as {
-      $didDeferSSRHydration(): void;
+      $dd(): void;
       $shouldActivateOnBoundaryCommit(): boolean;
       $activateDeferredSSR(): void;
     };
     let liveActivations = 0;
     liveHost.$activateDeferredSSR = () => { liveActivations++; };
     assert.equal(liveHost.$shouldActivateOnBoundaryCommit(), true);
-    liveHost.$didDeferSSRHydration();
+    liveHost.$dd();
     assert.equal(liveActivations, 1, 'a pre-upgrade live write must wake the static host on upgrade');
+  });
+
+  test('noop host preserves live delta over older SSR seed on inherited setters like title', () => {
+    const tag = `noop-inherited-setter-${Date.now()}`;
+    registerTemplate(tag, { v: 8, h: '', se: 1, th: 1 });
+
+    // Pre-upgrade parent writes arrive BEFORE the static host is defined.
+    const host = Object.assign(new HTMLElement(), {
+      localName: tag,
+      tagName: tag.toUpperCase(),
+      isConnected: true,
+      firstChild: {},
+    }) as HTMLElement & { title?: string };
+    writeComplexProperty(host, 'title', 'SSR Seed Title', false);
+    writeComplexProperty(host, 'title', 'Live Delta Title', true);
+
+    // Now the static-host runtime defines the NoopTemplateHost subclass.
+    window.dispatchEvent(new CustomEvent('webui:templates-registered', {
+      detail: { templates: { [tag]: window.__webui!.templates![tag] } },
+    }));
+    const NoopCtor = registry.get(tag)!;
+    let titleValue = '';
+    Object.defineProperty(NoopCtor.prototype, 'title', {
+      get() { return titleValue; },
+      set(v: string) { titleValue = v; },
+      configurable: true,
+    });
+
+    Object.setPrototypeOf(host, NoopCtor.prototype);
+    (host as unknown as { connectedCallback(): void }).connectedCallback();
+
+    assert.equal(titleValue, 'Live Delta Title', 'older SSR seed must not overwrite newer live delta on inherited setter');
   });
 });

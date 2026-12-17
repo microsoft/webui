@@ -29,7 +29,10 @@ import {
   resolve,
   warmTemplatePack,
   watch,
+  type LazyErrorDetail,
+  type LazyLoadDetail,
 } from './lazy-runtime.js';
+import { addScripts, lazyScriptState } from './lazy-scripts.js';
 import {
   installRenderCompletionRuntime,
   renderWork,
@@ -43,6 +46,9 @@ import {
 } from './element/style-runtime.js';
 import type { TemplateInstance } from './element/types.js';
 import type { TemplateMeta } from './template-types.js';
+import type { HydrationBridge } from './hydration-completion-contract.js';
+
+export type { LazyErrorDetail, LazyLoadDetail };
 
 requestLazyComponentStyles();
 
@@ -65,11 +71,8 @@ declare module './template-element.js' {
 
 declare global {
   interface HTMLElementEventMap {
-    /**
-     * A lazy region of this element failed to load its pack or scripts.
-     * Cancel the event to handle the error instead of reporting it.
-     */
-    lazyerror: CustomEvent<{ error: unknown }>;
+    lazyerror: CustomEvent<LazyErrorDetail>;
+    lazyload: CustomEvent<LazyLoadDetail>;
   }
 }
 
@@ -84,6 +87,8 @@ interface Host extends HTMLElement {
   $mount(...args: unknown[]): void;
   $prefetch(path?: string): void;
 }
+
+declare const __WEBUI_DEV__: boolean;
 
 const element = TemplateElement.prototype as unknown as Host;
 const {
@@ -101,30 +106,31 @@ Object.assign(element, {
     if (!entry) return;
     const region = entry[1];
     const slot = owner.conds[index];
-    if (typeof region !== 'string' || (slot && (slot as TemplateInstance).meta)) return toggle.call(this, owner, index, rk, cs);
+    if (typeof region !== 'string' || (slot as TemplateInstance | undefined)?.meta) return toggle.call(this, owner, index, rk, cs);
     const m = owner.fragment ?? this.$meta;
     if (!evalCondition(this as unknown as TemplateElement, entry[0], owner.scope, m?.p)) {
       return cancelActivation(this, findLazyHandle(owner, index));
     }
     const handle = getLazyHandle(owner, index, region);
     const c = (slot as Comment | undefined)?.parentNode ? m : undefined;
-    if (activate(this, handle, c?.lp?.[region], c?.lc?.[region], pm => (
+    const url = c?.lp?.[region];
+    if (activate(this, handle, url, c?.lc?.[region], pm => (
       requireComponentStyleRuntime(region, pm, this.ownerDocument)
         ?.lz?.(region, styleTargetFor(this), this, waitLazyLinks)
     ))) return;
     toggle.call(this, owner, index, rk, cs);
-    if ((owner.conds[index] as TemplateInstance | undefined)?.meta) opened(region, handle);
+    if ((owner.conds[index] as TemplateInstance | undefined)?.meta) opened(region, handle, this, url);
   },
   $mount(this: Host, ...args: unknown[]): void {
-    const previous = mounting;
+    const prev = mounting;
     const w = joinHydratedMount(this, lastInstanceNode) ? renderWork : undefined;
-    const previousRender = w?.enter(this);
+    const r = w?.n(this);
     mounting = this;
     try {
       mount.apply(this, args);
     } finally {
-      mounting = previous;
-      w?.leave(this, previousRender);
+      mounting = prev;
+      w?.l(this, r);
     }
     watch(this);
   },
@@ -161,15 +167,24 @@ function waitLazyLinks(
     const settled: EventListener = event => {
       const ok = event.type === 'load';
       link.removeEventListener(ok ? 'error' : 'load', settled);
-      if (ok) return resolve();
-      onError(link);
-      reject(new Error(`[WebUI] Stylesheet failed to load: ${link.href}`));
+      if (ok) resolve();
+      else {
+        onError(link);
+        reject(new Error(
+          typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+            ? `[WebUI] Stylesheet failed to load: ${link.href}`
+            : link.href,
+        ));
+      }
     };
-    for (const type of ['load', 'error']) link.addEventListener(type, settled, { once: true });
+    const o = { once: true };
+    link.addEventListener('load', settled, o);
+    link.addEventListener('error', settled, o);
   }))).then(done);
 }
 
 installRenderCompletionRuntime();
+((window.__webui ??= {}) as HydrationBridge)._ls = lazyScriptState;
 window.__webuiPrefetchLazy = warmTemplatePack;
 installLazyResolver(resolve, (meta, instance) => {
   // A region body rendered by the server hydrates with its templates but not
@@ -183,4 +198,4 @@ installLazyResolver(resolve, (meta, instance) => {
  * @internal Compiler-to-runtime bridge for generated `lazy.webui.js` only.
  * Registration starts no loads. This is not an application loader API.
  */
-export { addScripts as registerGeneratedLazyScripts } from './lazy-scripts.js';
+export { addScripts as registerGeneratedLazyScripts };

@@ -136,49 +136,61 @@ parser rejects invalid structure and unsupported syntax with source-located
 diagnostics, rather than trying to repair arbitrary browser HTML.
 
 A lazy `<if>` is an ordinary conditional with a delivery annotation and an
-optional prefetch trigger (intent, idle, eager, or demand). Its body retains the
-enclosing template's state, lexical scope, refs, and event ownership; identities
-are compiler-owned. Compilation separates that body's client payload from eager
-owner metadata without introducing a custom-element host. The protocol retains
-both server instructions and independently deliverable client sections; private
-sub-blocks travel together, while genuinely shared blocks remain reusable.
+optional prefetch trigger (intent, idle, eager, or demand). Its
+body retains the enclosing template's state, lexical scope, refs, and event
+ownership; identities are compiler-owned. Compilation separates that body's
+client payload from eager owner metadata without introducing a custom-element
+host. The protocol retains both server instructions and independently
+deliverable client sections; private sub-blocks travel together, while
+genuinely shared blocks remain reusable.
 
 At build time each lazy region becomes an immutable, content-addressed template
 pack: its client closure minus what the owner already guarantees, plus the
-inventory bits that closure sets. Nested regions are separate packs. The
-template containing a region's condition records the pack's path, and in link
-builds the stylesheets the pack registers, so the browser can fetch them in
-parallel instead of discovering them inside the pack. Packs that reference
-other packs are therefore rendered in dependency order and build identity is
-assigned afterwards over final metadata. Packs are static files with no
-per-request rendering, state, or host API.
+inventory bits that closure sets. Ordinary component templates and styles shared
+across sibling lazy packs are extracted into content-addressed shared pack
+chunks referenced by their consuming packs so repeated components are stored and
+transferred once. Nested regions are separate packs. The template containing a
+region's condition records the pack's path, in link builds the stylesheets the
+pack registers, and when bundle projection is supplied the non-startup module
+chunks the region introduces, so the browser can fetch them in parallel instead
+of discovering them inside the pack. Packs that reference other packs are
+therefore rendered in dependency order and build identity is assigned afterwards
+over final metadata. Packs are static files with no per-request rendering,
+state, or host API.
 
 Packs carry template data only. The code of the components a region introduces
-belongs to the application's bundler: the build emits one installer containing
+belongs to the application's bundler: the build emits `lazy.webui.js` containing
 compiler-owned region-to-tag dependencies and dynamic imports of component
-modules the startup page does not already load. Registration starts no imports;
-bare lazy activates only when its condition holds, with explicit per-declaration
-idle warming and dependency-path prefetch available separately. A single build
-registers its complete graph even if page behavior is dynamically imported;
-independently built documents have independent graphs. Region scripts
-therefore follow the bundler's splitting, public path,
-fingerprinting, and manifests, while template data stays a JSON artifact the
-browser can free when the region closes. WebUI never fetches or evaluates
-application JavaScript itself.
+modules the startup page does not already load, partitioning nested regions of
+lazy-only owners into co-imported `lazy.<owner>.webui.js` sidecars so startup
+registration carries only startup- and route-reachable owners. Registration
+starts no imports; bare lazy activates only when its condition holds, with
+explicit per-declaration idle warming, dependency-path prefetch, and an opt-in
+steerable prefetch scheduler (`assets-only`, `compile`, or `ready`) available
+separately. Independently built documents have independent graphs. Region
+scripts therefore follow the bundler's splitting, public path, fingerprinting,
+and manifests, while template data stays a JSON artifact the browser can free
+when the region closes. WebUI never fetches or evaluates application JavaScript
+itself.
 
 Component templates may share named loop bodies without expanding them at each
 callsite. Structural recursion through component templates is invalid; finite
 data-driven loop reuse is supported. Lexical scopes are compiled so the
 handler can evaluate a loop item's fields alongside global state without
-copying the state tree. When compiling a one-shot build for the WebUI plugin
-with complete up-front client class ownership, pure Light-DOM scriptless leaf
-components (no authored client module, Shadow root, or work policy) may be
-inlined into enclosing component templates all-or-nothing at build time within
-explicit depth and growth budgets, preserving their outer host tag, non-complex
-attributes, and ordered CSS style closures without shipping a standalone
-custom-element host or per-instance upgrade. Split builds that defer class
-ownership until after template compilation skip this inlining pass so
-standalone metadata remains intact.
+copying the state tree. Pure Light-DOM scriptless leaf components (no authored
+client module, Shadow root, or work policy) may be inlined into enclosing
+component templates all-or-nothing at build time within explicit depth and
+growth budgets, preserving their outer host tag, non-complex attributes, and
+ordered CSS style closures without shipping a standalone custom-element host or
+per-instance upgrade. Split builds (`prepare_build`) participate by pre-scanning
+local client registrations before compilation and dematerializing any tag that
+a late bundle proof claims at finalization. Separately, stateless Light-DOM
+components wrapped in `<template w-inline>` (hostless) or
+`<template w-inline="host">` (wrapper-preserving) opt into compile-time
+expansion with static `<slot>` / `<slot name>` projection, strict lexical prop
+isolation, and caller attribute, event, and `w-ref` passthrough while keeping
+their paired CSS in exact cascade order and emitting zero standalone client
+template metadata.
 
 Framework-specific source conversion and hydration metadata belong to paired
 **discovery, parser, and handler plugins**. The protocol carries opaque plugin
@@ -325,7 +337,12 @@ can choose the appropriate response and log failures after output commits.
 The handler writes response metadata at structural document boundaries
 identified by the compiler, never by scanning rendered HTML for closing tags.
 For non-streaming WebUI pages, inert `#webui-data` contains the startup route
-chain, inventory, styles, templates, and appropriately projected state.
+chain, inventory, styles, templates, and appropriately projected state; when a
+request supplies build-qualified client template or style inventories (for
+example after caching a content-addressed shared template module across visits),
+already-present templates and style resources are omitted from `#webui-data` and
+progressive checkpoints while preserving route chain, stylesheet links, and
+projected state.
 The compiler lowers client condition expressions into data-only plans carried
 with template metadata. Browsers run the plans without parsing expressions or
 executing response text as JavaScript. Server output is useful without these extras when no
@@ -488,12 +505,14 @@ state needed to reconcile on reconnect.
 
 Event bindings attach directly to their bound elements rather than delegating
 through a global or per-block root listener, preserving native `currentTarget`,
-`stopPropagation()`, and non-bubbling events. Each binding uses a shared
-`EventListenerObject` dispatch function without per-binding closures, tracks
-listeners in an exact-capacity array per template block, and removes every
-owned listener deterministically on block teardown or component disconnect.
-Root host listeners on an open Shadow root provide an opt-in single-listener
-path for bubbling, composed events across large repeated lists.
+`stopPropagation()`, and non-bubbling events, with optional `.capture` and
+`.passive` listener option modifiers carried as compact bitflags. Each binding
+uses a shared `EventListenerObject` dispatch function without per-binding
+closures, tracks listeners in an exact-capacity array per template block, and
+removes every owned listener deterministically (including matching capture
+phase) on block teardown or component disconnect. Root host listeners on either
+an open Shadow root or a top-level Light DOM `<template>` wrapper provide an
+opt-in single-listener path across large repeated lists.
 
 One browser render scheduler owns the queue of ready component updates and
 drains their synchronous consequences in the same microtask. Resource-gated

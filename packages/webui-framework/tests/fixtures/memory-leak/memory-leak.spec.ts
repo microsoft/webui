@@ -238,4 +238,32 @@ test.describe('WeakRef memory-leak gate (--expose-gc)', () => {
       `bulk lazy unmount retained ${bulkGc.alive}/${bulkGc.total} WeakRefs`,
     ).toBe(0);
   });
+
+  test('7. window.__webui.state held by retainSSRState() is garbage-collected once leases settle', async ({ page }) => {
+    const result = await page.evaluate(() => window.__leakHarness.runSSRStateLeaseScenario());
+    expect(result.visibleWhileLeased).toBe(true);
+    expect(result.clearedAfterRelease).toBe(true);
+    expect(result.tracked).toBe(2);
+
+    const stateGc = await waitForCollection(page, cdp, 'ssr-state-lease');
+    expect(
+      stateGc.alive,
+      `SSR bootstrap state lease retained ${stateGc.alive}/${stateGc.total} WeakRefs`,
+    ).toBe(0);
+  });
+
+  test('8. 400 concurrent $whenRendered() and $whenHydrated() waits retain zero roots or closures after disconnect', async ({ page }) => {
+    const res = await page.evaluate(() =>
+      window.__leakHarness.runRenderAndHydrationWaitsScenario(400),
+    );
+    expect(res.preMountHydrated).toBe(true);
+    expect(res.resolvedWaits).toBe(400);
+    expect(res.tracked).toBe(1_303);
+
+    const gc = await waitForCollection(page, cdp, 'when-rendered-hydrated');
+    expect(
+      gc.alive,
+      `concurrent $whenRendered()/$whenHydrated() retained ${gc.alive}/${gc.total} WeakRefs`,
+    ).toBe(0);
+  });
 });

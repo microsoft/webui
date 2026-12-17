@@ -3,12 +3,16 @@
 
 import {
   activateTemplateDefinitions,
+  getSSRState,
   getTemplateRegistry,
   installTemplateRegistry,
+  retainSSRState,
   setStaticBootstrapHold,
   templateRuntimeReady,
   type TemplateMeta,
 } from './template-registry.js';
+
+export { getSSRState, retainSSRState };
 import { fail } from './fail.js';
 import {
   installedStyleCaps,
@@ -31,12 +35,11 @@ function checkStyleBag(styles: unknown, t?: Record<string, TemplateMeta>): void 
     const m = t?.[tag];
     const i = c === 'm' ? 3 : c === 'l' && m?.sd ? 1 : m?.sd || m?.h || installedStyleCaps ? (c === 's' ? 2 : c === 'l' ? 0 : -1) : -1;
     if (i >= 0 && !(installedStyleCaps & (1 << i))) {
-      let h = '';
       if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
         const [fn, sub] = [['lightLinkStyles', 'light-link'], ['linkStyles', 'link'], ['inlineStyles', 'style'], ['moduleStyles', 'module']][i];
-        h = ` (import { ${fn} } from '@microsoft/webui-framework/styles/${sub}.js')`;
+        fail(`Pass { styles } to startRuntime() before mounting styled <${tag}> (import { ${fn} } from '@microsoft/webui-framework/styles/${sub}.js').`);
       }
-      fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>${h}.`);
+      fail('Missing.');
     }
   }
 }

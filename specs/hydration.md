@@ -89,7 +89,21 @@ completion.
 
 Captured pre-upgrade own properties survive constructor defaults and initial
 attribute reactions. An explicit property assignment after upgrade supersedes
-the captured value, including while the element remains detached.
+the captured value, including while the element remains detached. On SSR hosts,
+captured pre-upgrade properties and post-hydration parent complex-property
+updates (`replay = true`) are kept separate from initial SSR priming
+(`replay = false`) so the child adopts server-rendered DOM against SSR state
+first and replays live deltas immediately after hydration.
+
+Bootstrap metadata loaded from `#webui-data` merges losslessly with any
+templates, inventory bits, and fallback styles pre-registered before startup,
+preserving full client HTML over `"se": 1` SSR-elided entries. Bootstrap state
+(`window.__webui.state`) stays readable via `getSSRState(key?)` while active
+SSR-open lazy script loads, interaction boundaries, or explicit
+`retainSSRState()` leases are open, and releases automatically once every lease
+settles, times out, or a soft navigation replaces the page. Development-only
+hydration-mismatch checks snapshot state and DOM synchronously at hydration so
+asynchronous post-hydration updates never produce false positives.
 
 ### Affected-render completion
 
@@ -120,7 +134,10 @@ that checkpoint must still be accounted for.
 Each observation captures its root's visible ShadowRoot (or the root itself)
 as a positive containment hint. The hint never proves exclusion: live shadow
 host and assigned-slot traversal still determines ownership after movement,
-redistribution, or a late `attachShadow`. No child ancestry is cached.
+redistribution, or a late `attachShadow`. Child ancestry is never cached across
+turns; only a short-lived turn-scoped discovery index may exist while multiple
+boundaries open simultaneously, invalidated on topology mutations and bypassed
+for slotted targets and newly attached shadow roots.
 
 After enrollment closes, propagate membership only through synchronous work
 executing in captured renders and explicitly carried mount continuations.
@@ -130,23 +147,26 @@ are not automatically included. The boundary covers own DOM/refs and
 synchronous lifecycle work, not foreign component schedulers or paint.
 
 The scheduler's actual ready queue discovers work queued before a request;
-do not mirror updates in a second pending index. Cleared queue slots release
+do not mirror updates in a persistent second pending index. Cleared queue slots release
 completed targets. Explicit resource-gated mount work remains separate from
 the ready queue and does not block its drain. Neither path allocates per-job
 wrapper objects or eager promises. Blocked targets use weak
-references and retain no copied state or strong subtree ownership. Initial
-discovery scales with outstanding work and ancestry depth, not just affected
-bindings. Waiter membership exists only for requested boundaries: jobs share a
-single observer set unless requests overlap; allocate that set only when the
-first job enrolls. The opening set also owns the enrollment checkpoint rather
-than a second per-observation flag. Release membership on settlement,
-and bypass observer-scope bookkeeping when no boundary is requested. Allocate
-observation indexes on demand and weakly cache idle machinery so collection
-does not retain completed observer callbacks or lose pending mounts and tasks.
-Retire active hooks after the current stack has unwound; a callback can request
-a new boundary after an earlier boundary fails. Do not
-equate an empty instance queue or the startup hydration
-event with affected-descendant completion.
+references and retain no copied state or strong subtree ownership. Open
+boundaries are indexed by their root element (`completionsByRoot`), and
+opening enrollment and initial discovery share a turn-scoped ancestor index
+(discarded once enrollment closes or on topology changes, with slotted work
+and late `attachShadow()` roots checked live) so
+enrollment and discovery scale as `O(depth)` per pending target rather than
+`O(W * depth)` across open sibling waits. Waiter membership exists only for
+requested boundaries: jobs share a single observer set unless requests overlap;
+allocate that set only when the first job enrolls. Release membership on
+settlement, and bypass observer-scope bookkeeping when no boundary is
+requested. Allocate observation indexes on demand and weakly cache idle
+machinery so collection does not retain completed observer callbacks or lose
+pending mounts and tasks. Retire active hooks after the current stack has
+unwound; a callback can request a new boundary after an earlier boundary fails.
+Do not equate an empty instance queue or the startup hydration event with
+affected-descendant completion.
 
 Untouched dormant descendants do not participate. Seeding a child's property
 from an SSR parent is not pending render work: the server has already rendered
@@ -163,25 +183,29 @@ failure may preserve native-link fallback rendering while releasing the guard
 and rejecting the boundary. This does not impose a resource deadline or wait
 for all CSS on the page.
 
-Structural disposal retires removed descendant jobs. By default, root
-disconnection or explicit root destruction abandons that root's pending
-boundaries without fulfillment or rejection, including on same-stack reconnect.
-Calls made while disconnected return independent pending promises without
-starting observation. Reconnection requires a new boundary; it never revives
-old continuations. Abandonment releases observer membership and callbacks just
-like settlement, without keeping an application continuation alive in
-framework-owned storage. Loss or independent cancellation of captured
-descendant work also abandons the affected boundary rather than creating a
-synthetic error. When a `callback` is passed, completion stays cancellable until
-the delivery microtask enters `callback`: if the root stays connected in the
-same connection, `callback` runs synchronously with its result (or thrown
-error) settling the returned promise; across all cancellation paths (including
-calls made while disconnected, without starting observation, and disconnects or
-same-turn reconnects before delivery), `callback` is skipped and the promise
-resolves `undefined` so callers with `try/finally` cleanup or return values
-settle without sprinkling `isConnected` checks, allocating errors, or
-conflicting with plain overlapping waiters. Same-stack
-descendant moves that restore the scope remain valid.
+Structural disposal retires removed descendant jobs. Genuine disconnection
+(`!element.isConnected`) or explicit root destruction abandons that root's
+pending boundaries without fulfillment or rejection, including on same-stack
+`remove()` + `appendChild()` reconnect. Synchronous connected DOM moves
+(`insertBefore()`, `appendChild()`, `before()`, `after()`, and atomic
+`moveBefore()`) keep the moved element's own pending waits and live bindings
+intact without flushing mid-`[CEReactions]`, while pruning any ancestor waits
+whose rendered scope the moved element left. Calls made while disconnected
+return independent pending promises without starting observation. Reconnection
+requires a new boundary; it never revives old continuations. Abandonment
+releases observer membership and callbacks just like settlement, without
+keeping an application continuation alive in framework-owned storage. Loss or
+independent cancellation of captured descendant work also abandons the affected
+boundary rather than creating a synthetic error. When a `callback` is passed,
+completion stays cancellable until the delivery microtask enters `callback`: if
+the root stays connected in the same connection, `callback` runs synchronously
+with its result (or thrown error) settling the returned promise; across all
+cancellation paths (including calls made while disconnected, without starting
+observation, and genuine disconnects or same-turn remove/reconnect before
+delivery), `callback` is skipped and the promise resolves `undefined` so
+callers with `try/finally` cleanup or return values settle without sprinkling
+`isConnected` checks, allocating errors, or conflicting with plain overlapping
+waiters. Same-stack descendant moves that restore the scope remain valid.
 Destruction clears pending and weak blocked entries.
 Failures reject affected waiters with the original error without changing
 existing callback retry or unprocessed-path recovery behavior. Overlapping
@@ -189,6 +213,29 @@ waiters settle independently and exactly once; a settled boundary is never
 reopened. A genuine failure, including an original `AbortError`, is not
 reclassified as teardown cancellation. DOM is not frozen between settlement
 and an await continuation, and already-settled promises cannot be cancelled.
+
+### Component hydration and upgrade completion
+
+The opt-in `@microsoft/webui-framework/hydration.js` subpath provides
+`hydrationCompletion` (passed as `startRuntime({ renderCompletion: hydrationCompletion })`
+to install both `$whenRendered()` and `$whenHydrated()`) and the standalone
+`whenHydrated(element, callback?)` helper for elements whose custom-element
+class has not upgraded yet. Applications that do not import this subpath ship
+zero bytes of hydration-completion tracking.
+
+Unlike `$whenRendered()`, which observes pending reactive render batches on an
+already-mounted component and rejects while hydration is deferred or unmounted,
+`$whenHydrated()` / `whenHydrated()` passively awaits the element's own
+custom-element upgrade (`customElements.whenDefined`) and initial hydration or
+client mount (covering `w-hydrate="lazy"`, `w-render="lazy"`,
+`w-hydrate="interaction"`, ancestor hydration barriers, `<boundary>` commits,
+stylesheet-gated client mounts, and pre-mount `createElement()` instances).
+It never forces deferred hydration, survives synchronous connected DOM moves,
+uses weak element ownership so never-connected elements remain GC-eligible,
+abandons or skips guarded callbacks on post-mount disconnect/destruction, and
+rejects without hanging on missing template metadata, mount or
+`hydratedCallback` exceptions, abandoned streaming boundaries, or enclosing
+`lazyerror` failures.
 
 There is no flash of content, because the HTML was already on screen at step 2. There is no first render, because the framework never re-renders the DOM that SSR emitted.
 
@@ -296,38 +343,48 @@ Static-position bindings (text, attributes, events) do not have this problem. Th
 
 ### Compile-time inlining of pure Light-DOM scriptless leaves
 
-On one-shot builds with the WebUI plugin (excluding `--keep-client-templates`
-and pending projection manifests), `webui` and `webui-wasm` automatically run a
-bounded, iterative, all-or-nothing build-time inlining pass in `webui-parser`
-for pure Light-DOM scriptless leaf components (effective Light DOM, no authored
-`.ts`/`.js`, `component_modules`, or projection-manifest class, no CSS
-custom-property `--*` definitions, no `w-render`/`w-hydrate` work policy, no
+On `--plugin webui` builds (both one-shot `webui build` / `webui serve` and
+split `prepare_build` / `prepareBuild` workflows used by `webui app build` and
+`webui app dev`, excluding `--keep-client-templates` and explicit
+`ProjectionManifestSource::Pending` barriers), `webui` and `webui-wasm`
+automatically run a bounded, iterative, all-or-nothing build-time inlining pass
+in `webui-parser` for pure Light-DOM scriptless leaf components (effective Light
+DOM, no authored `.ts`/`.js`, `component_modules`, local `.define('tag')`
+registration, or projection-manifest class, no CSS custom-property `--*`
+definitions, no `w-render`/`w-hydrate` work policy, no
 `<slot>`/`<script>`/`<style>`/`<boundary>`/`<route>`/`<outlet>`/`<if lazy>`/
 named `<for id>`/virtual repeat/`@event`/`w-ref`). Direct low-level
 `HtmlParser` callers keep inlining disabled by default so consumers that do not
-forward style-only resources never lose leaf CSS. Split builds
-(`prepare_build` / `prepareBuild`, used by managed `webui app build` and
-`webui app dev`) and builds with `ProjectionManifestSource::Pending` skip this
-inlining pass before template compilation — even when no late manifest arrives
-at `finish()` — so standalone fragments and `TemplateMeta` remain intact if
-late class ownership is discovered during bundling; this is separate from
-SSR-only template elision (`--keep-client-templates`). Eligible leaves expand
-directly inside their preserved outer `<leaf-tag ...>` host element in
+forward style-only resources never lose leaf CSS. When no up-front projection
+manifest is pinned, a bounded Oxc local script scan discovers non-sibling
+`.define('tag')` registrations before compilation (failing closed when scanning
+is incomplete due to dynamic/computed `.define(...)`, symlinks, or file limits).
+In split `prepare_build` workflows, `finish()` checks late projection manifests
+against inlined leaves and dematerializes any colliding tag from retained
+in-memory preparation sources (failing closed if dematerialization would widen
+`__WEBUI_FEATURES__` beyond `prepared.runtime_defines()`). Eligible leaves
+expand directly inside their preserved outer `<leaf-tag ...>` host element in
 enclosing component templates while stripping `:prop` bindings from the host
 opening tag and substituting host inputs into the parent's scope (preserving
 shadowed-absent forwarding, missing-field dotted fallback, evaluated-boolean
 boundaries, and `<for>` variable alpha-capture safety).
 
-Because `window.customElements` is global per tag name, eligibility is
+For explicit hostless composition, `<template w-inline>` (and wrapper-preserving
+`<template w-inline="host">`) scriptless Light DOM fragments expand at compile
+time with static `<slot>` / `<slot name="...">` projection, strict lexical
+scope isolation, and caller attribute/`class`/`style`/`@event`/`w-ref`/`key`
+merging.
+
+Because `window.customElements` is global per tag name, leaf eligibility is
 all-or-nothing across the build: if any call site is top-level in the entry
 document, inside `<boundary>`, a `<route>` target, a component-asset root,
 carries `w-*` attributes, would violate unpassed-root soundness, exceeds the
 size/depth budget, or would inline a `<for>`-owning component into an eagerly
 hydrating scripted parent (defeating dormant `StaticTemplateHost` deferral),
-the tag is not inlined anywhere. Fully inlined leaves emit no `TemplateMeta`
-and never call `customElements.define()`, while any paired `.css` file stays
-registered as a style-only resource in exact cascade order within its enclosing
-`style_closures` and CSS token analysis.
+the tag is not inlined anywhere. Fully inlined leaves and `<template w-inline>`
+fragments emit no `TemplateMeta` and never call `customElements.define()`, while
+any paired `.css` file stays registered as a style-only resource in exact
+cascade order within its enclosing `style_closures` and CSS token analysis.
 
 ### Example
 
@@ -431,11 +488,11 @@ resources deliver the same metadata as JSON.
 | `c` | Conditional blocks with `[condition, blockRef, slot, trigger?]`; a lazy region's trigger is `1` intent, `2` idle, `3` eager, or `4` demand. |
 | `r` | Repeat blocks with `[collectionRef, itemVar, blockRef, slot, keyPathRef?]`. |
 | `dp` | Per-section compiled multi-root dependency map (`Record<string, number[]>`). Maps each reactive root key to packed signed slot integers targeting this section's `tx`, `a`, `c`, `r` bindings and negative child-block descent indices (`-1 - k` in reverse document order for LIFO stack push) for nested `<if>`/`<for>` blocks whose descendants read that root. On `<for>` blocks that also read outer roots (or contain nested `<for>` blocks), `dp` includes the block's own `itemVar` (empty `[]` when the body reads only outer roots) so collection updates reconcile only item-dependent bindings while legacy v8 blocks omitting `dp[itemVar]` fall back to full row updates; component root `dp` never leaks shadowed `itemVar` keys. |
-| `fs` | Optional build-time `<for>` row skip capability: `1` when the repeat subtree reads only shallow `itemVar` paths (depth ≤ 1, no complex `:prop` item bindings, no nested `<for>` over item collections) and has no native live-property (`:value`, `:checked`, …) bindings reading `itemVar` (safe to skip unchanged primitives and immutable `Object.isFrozen(item)` snapshots whose bound properties hold immutable primitives or frozen objects/arrays); `2` when no native live-property binding reads `itemVar` but item paths traverse nested sub-objects/collections (safe to skip unchanged primitives only); absent on uncompiled/legacy metadata or when any native live property reads `itemVar` (never skip). |
-| `eg` | Event bindings grouped by event name, with handler argument specs and target paths. |
+| `fs` | Optional build-time `<for>` row skip capability: `3` when compiler-verified that no native live-property (`:value`, `:checked`, …) binding reads `itemVar` or any nested loop alias derived from it (safe to skip any reused row satisfying `Object.is(prevItem, nextItem)` under WebUI's immutable-item contract, including unfrozen objects, deep paths, `:prop` child bindings, and nested `<for>` loops); legacy v8 `1` / `2` hints (emitted prior to nested derived-alias live-input verification) and absent `fs` (uncompiled metadata or native live-property item bindings) reconcile conservatively without skipping. |
+| `eg` | Event bindings grouped into `[name, bindings, flags?]` tuples, where `flags` is an optional bitmask (`1` = capture, `2` = passive, `3` = both; omitted when `0`). Grouping preserves per-element listener registration order across groups so same-element listeners with different modifier flags attach in authored order. |
 | `b` | Nested block table (sub-templates for conditional/repeat bodies). |
 | `sd` | Shadow DOM configuration when client-created instances attach a shadow root: `1` for a plain open shadow root (using a shared `{ mode: 'open' }` constant), or a pre-compiled `ShadowRootInit` object (`{ mode: 'open', delegatesFocus?, clonable?, serializable?, referenceTarget? }`) passed directly to `attachShadow`. Omitted for Light DOM. |
-| `re` | Root-level host events (attached to the host element; observe events targeted at the host itself plus anything bubbling to it - `composed` is required only to cross a shadow boundary). |
+| `re` | Root-level host events as individual `[name, handler, args, flags?]` tuples (same optional `flags` bitmask as `eg`: `1` = capture, `2` = passive, `3` = both; omitted when `0`), authored on a top-level `<template shadowrootmode="open" @event>` or unwrapped Light DOM `<template @event>` wrapper. Attached once to the custom-element host; observe events targeted at the host itself plus anything bubbling to it (`composed` is required only to cross a shadow boundary). |
 | `v` | Required format `8`, shared by ordinary components and hostless sections (adds per-section multi-root `dp` dependency maps and interned pre-split `p` path tables, replacing single-root `rp` and inline string path references; builds on v7 `ShadowRootInit` on `sd` and v6 native live-property attribute kinds `4..6`). Missing or different versions are rejected. |
 | `tr`, `ta` | Component-level state roots and corresponding observed attributes. When `tr` is present and `ta` is absent, each uppercase ASCII letter after the first character in a root becomes a hyphen and its lowercase form. Registration validates these roots. The renderer derives names at element definition or when resolving an attribute against refreshed metadata. Irregular and non-ASCII mappings use explicit `ta`. |
 | `d` | Sorted direct ordinary resource dependencies. Absence is empty. Route activation and nested lazy edges are excluded. |
@@ -443,6 +500,7 @@ resources deliver the same metadata as JSON.
 | `e` | `1` for a lazy region's root section; absent on internal shared sections. |
 | `lp` | Pack paths, relative to the asset base, for the lazy regions whose conditions this template contains, keyed by region identity. |
 | `lc` | Link builds only: for the same regions, the stylesheet paths, relative to the asset base, that each region's pack registers, in closure order without duplicates. Regions without any are left out, and the field is absent when none remain. The lazy runtime preloads them in parallel with the pack. |
+| `lm` | When `prefetchLazy` is retained in projection manifests: servable non-startup JS module chunk hrefs for each lazy region in this template, resolved against `document.baseURI`. Omitted when empty or when `prefetchLazy` is unused. |
 | `rf` | Compiler-owned refs `[name, elementIndex]`. Absence is proven empty; the renderer never scans attributes to reconstruct refs. |
 | `fc` | Present (`1`) when this section or a nested conditional/repeat block contains live form controls (`<input>`, `<textarea>`, `<select>`, `<option>`) or bindings on form-control properties (`value`, `checked`, `selected`, `indeterminate`). Absent on non-form templates so SSR hydration skips focus/selection snapshotting and pre-hydration edit checks with zero DOM reads. |
 
@@ -708,7 +766,8 @@ new writes, not an automatic retry of the failing path.
 - Structural changes (`<if>` toggle, `<for>` insert/remove) never invalidate or rebuild any per-instance dependency index (`$changeStructure()` is O(1)).
 - Flat `instance.targets[slot]` eliminates per-binding JS wrapper objects, cutting JS heap and GC work on large lists and wide component trees.
 - Pre-split `meta.p` path arrays and a dotless compiled-string fast path let hot bindings resolve single-segment roots without `indexOf('.')` scanning and traverse multi-segment paths without string slicing.
-- Collection-only `<for>` updates rebind reused row scopes before DOM placement, dispatch through `row.meta.dp[itemVar]` when present (skipping outer-scope bindings while falling back to full updates on legacy v8 blocks omitting `dp[itemVar]`), and skip unchanged primitive (`fs: 1 | 2`) and shallow-frozen (`fs: 1`) rows in O(1). Frozen rows must hold immutable bound property values (primitives or frozen nested objects/arrays; replace the frozen row snapshot if a value changes). Non-frozen mutable objects, rows with native live-property item bindings (absent `fs`), unknown-to-known SSR transitions, retries after a failed update, deferred-write SSR replays, full refreshes, and shared collection-root descents always reconcile.
+- Collection-only `<for>` updates rebind reused row scopes before DOM placement, dispatch through `row.meta.dp[itemVar]` when present (skipping outer-scope bindings while falling back to full updates on legacy v8 blocks omitting `dp[itemVar]`), and skip any reused row satisfying `Object.is(prevItem, nextItem)` (`fs: 3`, for primitives and objects alike, including deep paths, `:prop`, and nested `<for>`) in O(1). Replace the changed item object when a row's bound values change. Legacy v8 blocks carrying `fs: 1 | 2` or omitting `fs` (e.g., rows whose subtree binds a native live form-control property to `itemVar` or a derived nested loop alias), unknown-to-known SSR transitions, partial-scope transitions, retries after a failed update, deferred-write SSR replays, full refreshes, shared collection-root descents, and virtualized `<for>` visible windows always reconcile.
+- Contiguous newly created `<for>` rows (`>= 2` rows in positional mount/append or keyed middle/prepend runs) are coalesced into a single `DocumentFragment` insertion in forward document order, issuing one live `insertBefore` and preserving forward `connectedCallback()` ordering.
 - Single-path dirty tracking needs no collection allocation.
 
 ---
@@ -732,22 +791,29 @@ positions while bindings update to the new positional items.
 
 ### Explicit-key mode
 
+`<for each="item in items" key="{{item.id}}"><x></x></for>` or
 `<for each="item in items"><x key="{{item.id}}"></x></for>` compiles the
-relative path `id` from the first child as an optional fifth repeat metadata
-field. `key="{{item}}"` compiles an empty path and keys primitive items
-directly. `key` is compiler-only: it is omitted from SSR HTML, client `h`, and
-attribute metadata. `data-key` is an ordinary application attribute and has no
-identity semantics. Unkeyed repeat bindings do not allocate key state.
+relative path `id` as an optional fifth repeat metadata field (specifying `key`
+on both `<for>` and a child element fails with `invalid-for-key`). Direct
+`<for key="...">` placement also supports multi-element bodies and `<if>`
+branches without repeating `key` on each branch. `key="{{item}}"` compiles an
+empty path and keys primitive items directly. `key` is compiler-only: it is
+omitted from SSR HTML, client `h`, and attribute metadata. `data-key` is an
+ordinary application attribute and has no identity semantics. Unkeyed repeat
+bindings do not allocate key state.
 
 Explicit keys must resolve to unique strings or finite numbers. The runtime
 validates the complete next key set before changing DOM, scopes, or instances.
 Stable order, append, and truncate use the positional fast path, which skips
-re-placing reused rows and appends only newly created tail rows after the
-repeat's live end boundary. A real order change skips unchanged leading and
-trailing keys, maps only the changed middle keys to old indices in one reusable
-map, computes a longest increasing subsequence when surviving keys actually
-reordered so only the minimum out-of-order subset moves, and clears the map and
-scratch arrays afterward.
+re-placing reused rows and coalesces contiguous newly created tail rows into a
+single forward `DocumentFragment` insertion after the repeat's live end
+boundary. A real order change skips unchanged leading and trailing keys, maps
+only the changed middle keys to old indices in one reusable map, computes a
+longest increasing subsequence when surviving keys actually reordered so only
+the minimum out-of-order subset moves, coalesces each contiguous run of newly
+created middle/prepended rows into a single forward `DocumentFragment`
+insertion (preserving forward `connectedCallback()` order), and clears the map
+and scratch arrays afterward.
 Every key is read on every reconciliation, including in-place mutations.
 An unchanged prefix inherits its prior uniqueness proof without populating the
 scratch map.
@@ -821,10 +887,10 @@ On reactive flip:
 
 Two flavours:
 
-- **Element events** (`@click="{handler(item.id, e)}"`): wired during view finalization. The compiled metadata emits `eg` groups shaped as `[event, [[handler, argSpecs, targetPath, usesEvent?]]]`. Hydration resolves `targetPath` to the real element and retains the active scope frame so `argSpecs` resolve against the same repeat item or component state at dispatch time. Listeners attach to the bound element, so `event.currentTarget` is correct and `stopPropagation()` behaves as authored.
+- **Element events** (`@click="{handler(item.id, e)}"`, plus optional `.capture` / `.passive` modifiers and `$event` alias; `.` in `@event` attribute names is reserved for modifiers, so custom events use hyphens or colons rather than dots): wired during view finalization. The compiled metadata emits `eg` groups shaped as `[event, [[handler, argSpecs, targetPath, usesEvent?]], flags?]`, where optional `flags` is a bitmask (`1` = capture, `2` = passive, `3` = both; omitted when `0` so unmodified events add 0 bytes). Consecutive bindings sharing `(event, flags)` are grouped unless doing so would reorder two listeners targeting the same element with different modifier flags, preserving authored `addEventListener` registration order. Hydration resolves `targetPath` to the real element and retains the active scope frame so `argSpecs` resolve against the same repeat item or component state at dispatch time. Listeners attach to the bound element, so `event.currentTarget` is correct and `stopPropagation()` behaves as authored.
 
-  Bindings are never delegated to the render root. Finalization runs once per block instance and the render root is shared across instances, so delegating would stack one listener per block on the same node and fire all of them per dispatch — O(N) for no reduction in listener count. It would also miss non-bubbling events (`focus`, `blur`, `mouseenter`, `load`, `error`, `toggle`, media) and app-defined events dispatched without `bubbles: true`, which no shipped event-name table can cover.
-- **Root events** (`re` field): used for `@custom-event` on the component's `<template>` root. Attached to the **host element**, the only node that observes both events dispatched on the host itself (which never enter the shadow tree) and `composed` events on their way out of it. Non-composed events (`change`, `submit`, `select`, media) stop at the shadow root by design and are bound per element instead. Because the listener is on the host, `event.target` is retargeted to the host for inner events — use `event.composedPath()[0]` to recover the originating element.
+  Bindings are never delegated to the render root. Finalization runs once per block instance and the render root is shared across instances, so delegating would stack one listener per block on the same node and fire all of them per dispatch - O(N) for no reduction in listener count. It would also miss non-bubbling events (`focus`, `blur`, `mouseenter`, `load`, `error`, `toggle`, media) and app-defined events dispatched without `bubbles: true`, which no shipped event-name table can cover.
+- **Root events** (`re` field): used for `@event` (with optional `.capture` / `.passive` modifiers) on a component's top-level `<template shadowrootmode="open" @event>` or unwrapped Light DOM `<template @event>` wrapper. Emits individual `[event, handler, argSpecs, flags?]` tuples (same optional `flags` bitmask as `eg`, omitted when `0`) and attaches once to the **host element**. In Shadow DOM, the host observes events dispatched on the host itself and `composed` events crossing out of the shadow tree (`event.target` is retargeted to the host - use `event.composedPath()[0]`). In Light DOM, the wrapper is unwrapped (no inert `<template>` is rendered) and the host observes any bubbling event (or non-bubbling event such as `@focus.capture`) from descendant Light DOM nodes with `event.target` preserved, enabling 1-listener host delegation for repeated rows.
 
 Each direct listener is also its removal record and shares dispatch code;
 listeners do not allocate separate dispatch and removal closures. The view sizes

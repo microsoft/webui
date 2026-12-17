@@ -745,8 +745,43 @@ fn retains_inlined_entry_leaf_css_when_unrelated_component_asset_root_emits_file
 }
 
 #[test]
-fn prepare_build_defers_inlining_when_late_class_ownership_arrives_at_finish() {
-    let app = create_app(&[
+fn prepare_build_inlines_pure_leaves_and_preserves_shared_or_late_manifest_classes() {
+    use webui_protocol::projection_manifest::{
+        sha256_bytes as sha, ProjectionAdapter, ProjectionComponent, ProjectionManifest,
+        ProjectionProducer, PRODUCER_NAME, SCHEMA_ID,
+    };
+
+    // 1. Pure scriptless leaf in `prepare_build()` -> inlined!
+    let pure_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><page-host></page-host></body></html>",
+        ),
+        (
+            "page-host/page-host.html",
+            r#"<main><pure-leaf label="{{title}}"></pure-leaf></main>"#,
+        ),
+        (
+            "pure-leaf/pure-leaf.html",
+            r#"<span class="shared">{{label}}</span>"#,
+        ),
+        ("pure-leaf/pure-leaf.css", ".shared { color: navy; }"),
+    ]);
+    let pure_built = webui::prepare_build(light_webui_options(pure_app.path()))
+        .unwrap()
+        .finish(Vec::new())
+        .unwrap();
+    assert!(
+        !pure_built.protocol.fragments.contains_key("pure-leaf"),
+        "prepare_build() must inline pure scriptless Light-DOM leaves"
+    );
+    assert_eq!(
+        pure_built.protocol.style_closure("index.html").unwrap(),
+        ["pure-leaf"]
+    );
+
+    // 2. Non-sibling shared.ts inside app_dir calling SharedLeaf.define('shared-leaf') -> retained!
+    let local_shared_app = create_app(&[
         (
             "index.html",
             "<!doctype html><html><head></head><body><page-host></page-host></body></html>",
@@ -755,26 +790,115 @@ fn prepare_build_defers_inlining_when_late_class_ownership_arrives_at_finish() {
             "page-host/page-host.html",
             r#"<main><shared-leaf label="{{title}}"></shared-leaf></main>"#,
         ),
-        // No sibling shared-leaf.ts; class is defined in a shared module whose
-        // projection manifest is supplied only to `PreparedBuild::finish(...)`.
+        (
+            "shared.ts",
+            "class SharedLeaf extends HTMLElement { static define(_t: string) {} }\nSharedLeaf.define('shared-leaf');\n",
+        ),
         (
             "shared-leaf/shared-leaf.html",
             r#"<span class="shared">{{label}}</span>"#,
         ),
         ("shared-leaf/shared-leaf.css", ".shared { color: navy; }"),
     ]);
+    let local_shared_built = webui::prepare_build(light_webui_options(local_shared_app.path()))
+        .unwrap()
+        .finish(Vec::new())
+        .unwrap();
+    assert!(
+        local_shared_built
+            .protocol
+            .fragments
+            .contains_key("shared-leaf"),
+        "local shared.ts define('shared-leaf') must retain standalone template"
+    );
+    assert!(!local_shared_built.protocol.components["shared-leaf"]
+        .template_json
+        .is_empty());
 
-    let prepared = webui::prepare_build(light_webui_options(app.path())).unwrap();
-    let built = prepared.finish(Vec::new()).unwrap();
+    // 3. Late manifest supplied only to finish(...) claiming shared-leaf -> dematerialized cleanly!
+    let late_root = TempDir::new().unwrap();
+    let app_dir = late_root.path().join("web");
+    fs::create_dir_all(app_dir.join("page-host")).unwrap();
+    fs::create_dir_all(app_dir.join("shared-leaf")).unwrap();
+    fs::write(
+        app_dir.join("index.html"),
+        "<!doctype html><html><head></head><body><page-host></page-host></body></html>",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("page-host/page-host.html"),
+        r#"<main><shared-leaf label="{{title}}"></shared-leaf></main>"#,
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("shared-leaf/shared-leaf.html"),
+        r#"<span class="shared">{{label}}</span>"#,
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("shared-leaf/shared-leaf.css"),
+        ".shared { color: navy; }",
+    )
+    .unwrap();
+    let ext_ts = b"export {};";
+    let out_js = b"bundle-bytes";
+    fs::write(late_root.path().join("external-shared.ts"), ext_ts).unwrap();
+    fs::write(late_root.path().join("bundle.js"), out_js).unwrap();
+
+    // Control finish with no late manifest proves `shared-leaf` was inlined at prepare_build().
+    let control = webui::prepare_build(light_webui_options(&app_dir))
+        .unwrap()
+        .finish(Vec::new())
+        .unwrap();
+    assert!(
+        !control.protocol.fragments.contains_key("shared-leaf"),
+        "shared-leaf must be inlined during prepare_build() before late manifest arrives"
+    );
+
+    let prepared = webui::prepare_build(light_webui_options(&app_dir)).unwrap();
+    let mut manifest = ProjectionManifest {
+        schema: SCHEMA_ID.to_string(),
+        producer: ProjectionProducer {
+            name: PRODUCER_NAME.to_string(),
+            version: "3.5.1".to_string(),
+        },
+        adapter: ProjectionAdapter {
+            name: "test".to_string(),
+            bundler: "test@1".to_string(),
+        },
+        root: ".".to_string(),
+        analysis_hash: sha(b"analysis"),
+        build_id: String::new(),
+        inputs: std::collections::BTreeMap::from([("external-shared.ts".to_string(), sha(ext_ts))]),
+        outputs: std::collections::BTreeMap::from([("bundle.js".to_string(), sha(out_js))]),
+        components: std::collections::BTreeMap::from([(
+            "shared-leaf".to_string(),
+            ProjectionComponent {
+                module: "external-shared.ts".to_string(),
+                outputs: vec!["bundle.js".to_string()],
+                hydration_keys: Vec::new(),
+                navigation_keys: Vec::new(),
+                attr_properties: std::collections::BTreeMap::new(),
+            },
+        )]),
+        entry_closures: std::collections::BTreeMap::new(),
+    };
+    manifest.build_id = manifest.compute_build_id();
+    let built = prepared
+        .finish(vec![webui::ProjectionManifestSource::Inline {
+            manifest_path: late_root.path().join("projection.json"),
+            json: serde_json::to_string(&manifest).unwrap(),
+        }])
+        .unwrap();
     assert!(
         built.protocol.fragments.contains_key("shared-leaf"),
-        "split prepare_build must retain standalone template for late-owned leaf classes"
+        "late manifest claiming shared-leaf at finish() must dematerialize standalone template"
     );
     assert!(
         !built.protocol.components["shared-leaf"]
             .template_json
             .is_empty(),
-        "split prepare_build must retain TemplateMeta for shared-leaf"
+        "late manifest claiming shared-leaf must retain TemplateMeta"
     );
 }
 
@@ -1272,5 +1396,111 @@ fn low_level_parser_is_opt_in_multi_entry_dematerializes_and_diagnostics_keep_ex
     assert!(
         plugin_err.contains("ref-parent:3:"),
         "plugin error after multi-line inlined leaf must keep exact line 3: {plugin_err}"
+    );
+}
+
+#[test]
+fn direct_for_key_works_in_inlined_light_leaves_and_w_inline_fragments_and_rejects_invalid_keys() {
+    let valid_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><key-shell></key-shell><key-host></key-host></body></html>",
+        ),
+        (
+            "key-shell/key-shell.html",
+            "<section><key-leaf></key-leaf><extra-attr-leaf></extra-attr-leaf></section>",
+        ),
+        (
+            "key-host/key-host.html",
+            "<div><key-frag list=\"{{items}}\"></key-frag></div>",
+        ),
+        ("key-host/key-host.ts", "export {};"),
+        (
+            "key-leaf/key-leaf.html",
+            "<ul><for each=\"item in items\" key=\"{{item.id}}\"><li>{{item.name}}</li></for></ul>",
+        ),
+        (
+            "extra-attr-leaf/extra-attr-leaf.html",
+            "<ul><for each=\"item in items\" data-extra=\"1\"><li>{{item.name}}</li></for></ul>",
+        ),
+        (
+            "key-frag/key-frag.html",
+            "<template w-inline><dl><for each=\"entry in list\" key=\"{{entry.id}}\"><dt>{{entry.name}}</dt><dd>{{entry.id}}</dd></for></dl></template>",
+        ),
+    ]);
+    let built =
+        build(light_webui_options(valid_app.path())).expect("valid direct <for key> should build");
+    let html = render_ssr(
+        &built.protocol_bytes,
+        &json!({ "items": [{ "id": "a", "name": "Alpha" }] }),
+    )
+    .expect("render");
+    let data = extract_webui_data(&html);
+    let templates = data["templates"].as_object().expect("templates map");
+    assert!(
+        !templates.contains_key("key-leaf"),
+        "scriptless leaf with valid direct <for key> must be inlined into scriptless parent: {templates:?}"
+    );
+    assert!(
+        templates.contains_key("extra-attr-leaf"),
+        "leaf with unsupported extra <for> attribute must NOT be inlined: {templates:?}"
+    );
+    assert!(
+        !templates.contains_key("key-frag"),
+        "w-inline fragment with valid direct <for key> must be inlined: {templates:?}"
+    );
+    let shell_meta = templates["key-shell"].to_string();
+    assert!(
+        shell_meta.contains(r#""id""#),
+        "inlined leaf repeat metadata must retain key path `id`: {shell_meta}"
+    );
+    let host_meta = templates["key-host"].to_string();
+    assert!(
+        host_meta.contains(r#""id""#),
+        "inlined w-inline repeat metadata must retain key path `id`: {host_meta}"
+    );
+
+    // Invalid direct key inside a leaf must not bypass validation via inlining.
+    let bad_key_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><bad-host></bad-host></body></html>",
+        ),
+        ("bad-host/bad-host.html", "<bad-leaf></bad-leaf>"),
+        (
+            "bad-leaf/bad-leaf.html",
+            "<for each=\"item in items\" key=\"{{other.id}}\"><li>{{item.name}}</li></for>",
+        ),
+    ]);
+    let bad_err = build(light_webui_options(bad_key_app.path()))
+        .unwrap_err()
+        .chain_message();
+    assert!(
+        bad_err.contains("invalid repeat key") || bad_err.contains("invalid-for-key"),
+        "invalid <for key> inside leaf must fail build: {bad_err}"
+    );
+
+    // Unsupported extra attribute on `<for>` in `<template w-inline>` must be rejected.
+    let bad_attr_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head></head><body><attr-host></attr-host></body></html>",
+        ),
+        (
+            "attr-host/attr-host.html",
+            "<attr-frag list=\"{{items}}\"></attr-frag>",
+        ),
+        ("attr-host/attr-host.ts", "export {};"),
+        (
+            "attr-frag/attr-frag.html",
+            "<template w-inline><for each=\"entry in list\" foo=\"bar\"><span>{{entry.name}}</span></for></template>",
+        ),
+    ]);
+    let attr_err = build(light_webui_options(bad_attr_app.path()))
+        .unwrap_err()
+        .chain_message();
+    assert!(
+        attr_err.contains("not supported inside `<template w-inline>`"),
+        "unsupported <for> attribute in w-inline must fail: {attr_err}"
     );
 }
