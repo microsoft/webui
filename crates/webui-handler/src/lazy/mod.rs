@@ -311,8 +311,11 @@ fn step_entry_record<'protocol, 'state>(
         if input.skip_boundaries {
             match step {
                 Step::BoundaryStart => {
-                    boundary_depth += 1;
-                    continue;
+                    // Stop speculative head evaluation at the first streaming
+                    // suspension point so post-boundary `<for>`/`<if>` are not
+                    // evaluated against incomplete pre-resume state.
+                    state.frames.clear();
+                    return Ok(());
                 }
                 Step::BoundaryEnd => {
                     boundary_depth = boundary_depth.saturating_sub(1);
@@ -465,6 +468,10 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                 if self.input.skip_boundaries {
                     match step {
                         Step::BoundaryStart => {
+                            if in_entry_scope {
+                                self.frames.clear();
+                                return Ok(());
+                            }
                             self.frames.push(Frame::Record {
                                 slot,
                                 next: next + 1,

@@ -578,6 +578,7 @@ enum EntryCascadeEvent<'a> {
         if_id: &'a str,
         in_defer: bool,
         has_style: bool,
+        loop_id: Option<u32>,
     },
 }
 
@@ -1416,6 +1417,7 @@ impl WebUiProtocol {
     ) -> Option<Vec<EntryCascadeEvent<'a>>> {
         enum Op<'p> {
             Enter { fid: &'p str, index: usize },
+            ExitLoop,
         }
         let mut events = Vec::new();
         let mut active = HashSet::new();
@@ -1425,9 +1427,23 @@ impl WebUiProtocol {
         }];
         active.insert(root);
         let (mut b_depth, mut d_depth) = initial_boundary;
+        let mut seen_boundary = b_depth > 0;
+        let mut loop_depth = 0usize;
+        let mut next_loop_id = 0u32;
+        let mut outer_loop_id: Option<u32> = None;
         let mut defer_stack: Vec<bool> = Vec::new();
 
-        while let Some(Op::Enter { fid, mut index }) = stack.pop() {
+        while let Some(op) = stack.pop() {
+            let (fid, mut index) = match op {
+                Op::ExitLoop => {
+                    loop_depth = loop_depth.saturating_sub(1);
+                    if loop_depth == 0 {
+                        outer_loop_id = None;
+                    }
+                    continue;
+                }
+                Op::Enter { fid, index } => (fid, index),
+            };
             let Some(list) = self.fragments.get(fid) else {
                 active.remove(fid);
                 continue;
@@ -1453,6 +1469,7 @@ impl WebUiProtocol {
                 match list.fragments[frag_index].fragment.as_ref() {
                     Some(web_ui_fragment::Fragment::Boundary(b)) => {
                         b_depth += 1;
+                        seen_boundary = true;
                         if b.deferrable {
                             d_depth += 1;
                         }
@@ -1476,7 +1493,13 @@ impl WebUiProtocol {
                     Some(web_ui_fragment::Fragment::ForLoop(fl)) => {
                         let target = fl.fragment_id.as_str();
                         if active.insert(target) {
+                            if loop_depth == 0 {
+                                outer_loop_id = Some(next_loop_id);
+                                next_loop_id = next_loop_id.wrapping_add(1);
+                            }
+                            loop_depth += 1;
                             stack.push(Op::Enter { fid, index });
+                            stack.push(Op::ExitLoop);
                             stack.push(Op::Enter {
                                 fid: target,
                                 index: 0,
@@ -1500,16 +1523,18 @@ impl WebUiProtocol {
                     Some(web_ui_fragment::Fragment::IfCond(ic)) if !ic.lazy => {
                         let target = ic.fragment_id.as_str();
                         let descends_for_boundary = b_depth == 0
+                            && !seen_boundary
                             && self
                                 .fragments
                                 .get(target)
                                 .is_some_and(|l| l.contains_boundary);
-                        if b_depth > 0 {
+                        if b_depth > 0 || seen_boundary {
                             events.push(EntryCascadeEvent::BoundaryIf {
                                 if_id: target,
-                                in_defer: d_depth > 0,
+                                in_defer: d_depth > 0 || seen_boundary,
                                 has_style: self
                                     .fragment_has_light_style(target, inlined_style_deps),
+                                loop_id: outer_loop_id,
                             });
                         } else if !descends_for_boundary
                             && self.fragment_has_light_style(target, inlined_style_deps)
@@ -1536,10 +1561,11 @@ impl WebUiProtocol {
         Some(events)
     }
 
-    /// Collect boundary-enclosed entry `<if>` IDs whose Light-DOM CSS would be
-    /// emitted out of source order if deferred until streaming resume:
-    /// - inside any `<boundary>` before a later non-boundary Light-DOM style;
-    /// - inside a `defer` `<boundary>` before any later Light-DOM style;
+    /// Collect boundary-enclosed or post-boundary entry `<if>` IDs whose
+    /// Light-DOM CSS would be emitted out of source order if deferred until
+    /// streaming resume:
+    /// - inside or after a `<boundary>` before a later Light-DOM style;
+    /// - sibling styled entry `<if>`s inside a `<for>` within a streaming boundary;
     /// - nested inside a boundary `<if>` before a later Light-DOM sibling.
     fn boundary_cascade_unsafe_ifs(
         &self,
@@ -1565,6 +1591,17 @@ impl WebUiProtocol {
             else {
                 return all_entry_ifs.iter().cloned().collect();
             };
+            let mut loop_styled_counts: HashMap<u32, usize> = HashMap::new();
+            for event in &events {
+                if let EntryCascadeEvent::BoundaryIf {
+                    has_style: true,
+                    loop_id: Some(lid),
+                    ..
+                } = *event
+                {
+                    *loop_styled_counts.entry(lid).or_insert(0) += 1;
+                }
+            }
             let mut seen_later_doc_style = false;
             let mut seen_later_any_style = false;
             for event in events.iter().rev() {
@@ -1579,9 +1616,15 @@ impl WebUiProtocol {
                         if_id,
                         in_defer,
                         has_style,
+                        loop_id,
                     } => {
+                        let multi_loop_if = loop_id.is_some_and(|lid| {
+                            loop_styled_counts.get(&lid).copied().unwrap_or(0) >= 2
+                        });
                         let parent_eager = has_style
-                            && (seen_later_doc_style || (in_defer && seen_later_any_style));
+                            && (seen_later_doc_style
+                                || (in_defer && seen_later_any_style)
+                                || multi_loop_if);
                         if parent_eager {
                             eager.insert(if_id.to_owned());
                         }
@@ -1608,6 +1651,17 @@ impl WebUiProtocol {
             else {
                 return all_entry_ifs.iter().cloned().collect();
             };
+            let mut loop_styled_counts: HashMap<u32, usize> = HashMap::new();
+            for event in &events {
+                if let EntryCascadeEvent::BoundaryIf {
+                    has_style: true,
+                    loop_id: Some(lid),
+                    ..
+                } = *event
+                {
+                    *loop_styled_counts.entry(lid).or_insert(0) += 1;
+                }
+            }
             let mut seen_later_style = false;
             for event in events.iter().rev() {
                 match *event {
@@ -1617,9 +1671,14 @@ impl WebUiProtocol {
                     EntryCascadeEvent::BoundaryIf {
                         if_id: child_id,
                         has_style,
+                        loop_id,
                         ..
                     } => {
-                        let child_eager = has_style && (parent_eager || seen_later_style);
+                        let multi_loop_if = loop_id.is_some_and(|lid| {
+                            loop_styled_counts.get(&lid).copied().unwrap_or(0) >= 2
+                        });
+                        let child_eager =
+                            has_style && (parent_eager || seen_later_style || multi_loop_if);
                         if child_eager {
                             eager.insert(child_id.to_owned());
                         }

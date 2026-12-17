@@ -169,7 +169,7 @@ fn emit_select_lazy_for_entry(out: &mut String, analyzed: &AnalyzedProtocol) {
             if has_lazy && has_entry {
                 let _ = writeln!(
                     out,
-                    "        {} => {{ if let Err(__err) = select_lazy_entry_{slot}(&mut ctx) {{ if ctx.steps > aot::LAZY_MAX_STEPS && ctx.depth <= aot::LAZY_MAX_DEPTH {{ ctx = LazySelectCtx::new(root, request_path); ctx.skip_entry_ifs = true; select_lazy_entry_{slot}(&mut ctx)?; let __all = [{}]; for (__dst, __src) in ctx.active_lazy_bits.iter_mut().zip(__all.iter()) {{ *__dst |= *__src; }} }} else {{ return Err(__err); }} }} }}",
+                    "        {} => {{ if let Err(__err) = select_lazy_entry_{slot}(&mut ctx) {{ if ctx.steps > aot::LAZY_MAX_STEPS || ctx.depth > aot::LAZY_MAX_DEPTH {{ ctx = LazySelectCtx::new(root, request_path); ctx.skip_entry_ifs = true; select_lazy_entry_{slot}(&mut ctx)?; let __all = [{}]; for (__dst, __src) in ctx.active_lazy_bits.iter_mut().zip(__all.iter()) {{ *__dst |= *__src; }} }} else {{ return Err(__err); }} }} }}",
                     rust_str_lit(entry_id),
                     bits_lit.join(", ")
                 );
@@ -182,7 +182,7 @@ fn emit_select_lazy_for_entry(out: &mut String, analyzed: &AnalyzedProtocol) {
             } else if has_entry {
                 let _ = writeln!(
                     out,
-                    "        {} => {{ if let Err(__err) = select_lazy_entry_{slot}(&mut ctx) {{ if ctx.steps > aot::LAZY_MAX_STEPS && ctx.depth <= aot::LAZY_MAX_DEPTH {{ return Ok([{}]); }} return Err(__err); }} }}",
+                    "        {} => {{ if let Err(__err) = select_lazy_entry_{slot}(&mut ctx) {{ if ctx.steps > aot::LAZY_MAX_STEPS || ctx.depth > aot::LAZY_MAX_DEPTH {{ return Ok([{}]); }} return Err(__err); }} }}",
                     rust_str_lit(entry_id),
                     bits_lit.join(", ")
                 );

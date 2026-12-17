@@ -2175,4 +2175,78 @@ console.log(JSON.stringify({{ cp: dec(r1.bytes) + dec(r2.bytes), done: r2.done }
         "flipped post-boundary entry <if> must not publish unrendered route in JS checkpoint: {}",
         js_flip["cp"]
     );
+
+    // 10. Post-boundary <for> with `items: null` at start() and a valid array on resume()
+    //     must NOT throw during head-time streaming selection (both Rust and AOT JS), and
+    //     sibling entry <if>s inside a streaming boundary <for> retain source-order CSS.
+    let post_b_for_files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Post Boundary For</title></head>
+<body>
+  <boundary name="b1"><div class="b1">B1</div></boundary>
+  <for each="row in items">
+    <if condition="row.isA"><a-card></a-card></if>
+    <if condition="row.isB"><b-card></b-card></if>
+  </for>
+</body>
+</html>"#,
+        ),
+        ("a-card/a-card.html", "<div class=\"ac\">A</div>"),
+        ("a-card/a-card.css", ".ac { color: #111; }\n"),
+        ("b-card/b-card.html", "<div class=\"bc\">B</div>"),
+        ("b-card/b-card.css", ".bc { color: #222; }\n"),
+    ];
+    let (_d11, res11, proto11, js11) = build_fixture(
+        &post_b_for_files,
+        CssStrategy::Link,
+        DomStrategy::Light,
+        false,
+    );
+    assert_eq!(
+        res11.protocol.style_closures["index.html"].component_tags,
+        vec!["a-card", "b-card"],
+        "sibling entry <if>s in post-boundary <for> must retain source-order head CSS"
+    );
+    let proto11 = Arc::new(proto11);
+    let mut sess11 = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&proto11),
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("session11");
+    let st11_0 = sess11
+        .start(&json!({ "items": null }))
+        .expect("start11 with null items");
+    let b11 = st11_0.boundary.expect("b1").instance_id;
+    let _ = sess11
+        .resume(b11, &json!({ "items": [] }), BoundaryMode::Final)
+        .expect("resume11");
+    let st11_2 = sess11.advance().expect("finish11");
+    assert!(st11_2.done);
+
+    let js_null_runner = format!(
+        r#"import * as m from {};
+const s = m.streamResponse({{ entry: 'index.html', requestPath: '/' }});
+const r0 = s.start({{ items: null }});
+s.resume(r0.boundary.instanceId, {{ items: [] }}, 'final');
+const r2 = s.advance();
+console.log(JSON.stringify({{ done: r2.done }}));"#,
+        serde_json::to_string(&format!(
+            "file:///{}",
+            js11.to_string_lossy().replace('\\', "/")
+        ))
+        .unwrap()
+    );
+    let js_null_out = Command::new("node")
+        .args(["--input-type=module", "-e", &js_null_runner])
+        .output()
+        .expect("node null items");
+    assert!(
+        js_null_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&js_null_out.stderr)
+    );
 }

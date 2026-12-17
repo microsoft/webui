@@ -1896,6 +1896,9 @@ fn emit_entry_if_selector(
         for frag in &list.fragments {
             match frag.fragment.as_ref() {
                 Some(Fragment::Boundary(_)) => {
+                    if bdepth == 0 {
+                        out.push_str("  if (skipB) { lim.stop = true; lim.d--; return; }\n");
+                    }
                     bdepth += 1;
                 }
                 Some(Fragment::BoundaryEnd(_)) => {
@@ -1907,7 +1910,10 @@ fn emit_entry_if_selector(
                     if bdepth > 0 {
                         out.push_str("  if (!skipB) {\n");
                     }
-                    let _ = writeln!(out, "{indent}if (!lim.hit && ({cond_expr})) {{");
+                    let _ = writeln!(
+                        out,
+                        "{indent}if (!lim.hit && !lim.stop && ({cond_expr})) {{"
+                    );
                     if !if_cond.lazy
                         && analyzed
                             .entry_if_fragments
@@ -1955,19 +1961,21 @@ fn emit_entry_if_selector(
                         if bdepth > 0 {
                             out.push_str("  if (!skipB) {\n");
                         }
+                        let _ = writeln!(out, "{indent}if (!lim.hit && !lim.stop) {{");
                         out.push_str(indent);
-                        let _ = write!(out, "const _ea{id} = _arr({col_expr}, ");
+                        let _ = write!(out, "  const _ea{id} = _arr({col_expr}, ");
                         push_js_string(out, &for_loop.collection);
                         out.push_str(");\n");
                         let _ = writeln!(
                             out,
-                            "{indent}if (_ea{id} !== null) for (let _ei{id} = 0; _ei{id} < _ea{id}.length && !lim.hit; _ei{id}++) {{"
+                            "{indent}  if (_ea{id} !== null) for (let _ei{id} = 0; _ei{id} < _ea{id}.length && !lim.hit && !lim.stop; _ei{id}++) {{"
                         );
                         out.push_str(indent);
-                        let _ = write!(out, "  _selIf{child_slot}(s, _so, {{n:");
+                        let _ = write!(out, "    _selIf{child_slot}(s, _so, {{n:");
                         push_js_string(out, &for_loop.item);
                         let _ =
                             writeln!(out, ",v:_ea{id}[_ei{id}],p:lp}}, skipB, outL, outS, lim);");
+                        let _ = writeln!(out, "{indent}  }}");
                         let _ = writeln!(out, "{indent}}}");
                         if bdepth > 0 {
                             out.push_str("  }\n");
@@ -2005,7 +2013,9 @@ fn emit_entry_if_selector(
 
     out.push_str("function _selectEntryIfs(entryId, s, skipB) {\n");
     out.push_str("  const _so = _isObj(s);\n");
-    out.push_str("  const list = [], set = new Set(), lim = { s: 0, d: 0, hit: false };\n");
+    out.push_str(
+        "  const list = [], set = new Set(), lim = { s: 0, d: 0, hit: false, stop: false };\n",
+    );
     out.push_str("  switch (entryId) {\n");
     for &entry_id in &analyzed.fragment_ids {
         if !analyzed.entries_with_entry_if.contains(entry_id) {
