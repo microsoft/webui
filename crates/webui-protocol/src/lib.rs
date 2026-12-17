@@ -1306,7 +1306,8 @@ impl WebUiProtocol {
             return retained;
         }
 
-        // Collect all entry `<if>`s reached while inside a `<boundary>` span.
+        // Collect all entry `<if>`s reached inside or after any streaming
+        // suspension point (`<boundary>` or boundary-bearing component/route).
         let mut visited: HashSet<(&str, bool)> = HashSet::new();
         let mut stack: Vec<(&str, bool)> = entry_fragments
             .iter()
@@ -1315,31 +1316,65 @@ impl WebUiProtocol {
             .collect();
         let mut boundary_ifs: Vec<&str> = Vec::new();
 
-        while let Some((fid, in_boundary)) = stack.pop() {
-            if !visited.insert((fid, in_boundary)) {
+        while let Some((fid, in_or_after_boundary)) = stack.pop() {
+            if !visited.insert((fid, in_or_after_boundary)) {
                 continue;
             }
             let Some(list) = self.fragments.get(fid) else {
                 continue;
             };
-            let mut depth = usize::from(in_boundary);
+            let mut suspended = in_or_after_boundary;
             for frag in &list.fragments {
                 match frag.fragment.as_ref() {
-                    Some(web_ui_fragment::Fragment::Boundary(_)) => depth += 1,
-                    Some(web_ui_fragment::Fragment::BoundaryEnd(_)) => {
-                        depth = depth.saturating_sub(1);
+                    Some(web_ui_fragment::Fragment::Boundary(_)) => suspended = true,
+                    Some(web_ui_fragment::Fragment::Component(comp)) => {
+                        if self
+                            .fragments
+                            .get(&comp.fragment_id)
+                            .is_some_and(|l| l.contains_boundary)
+                        {
+                            suspended = true;
+                        }
+                    }
+                    Some(web_ui_fragment::Fragment::Route(r)) => {
+                        if self
+                            .fragments
+                            .get(&r.fragment_id)
+                            .is_some_and(|l| l.contains_boundary)
+                            || (!r.content_fragment_id.is_empty()
+                                && self
+                                    .fragments
+                                    .get(&r.content_fragment_id)
+                                    .is_some_and(|l| l.contains_boundary))
+                        {
+                            suspended = true;
+                        }
                     }
                     Some(web_ui_fragment::Fragment::ForLoop(fl)) => {
-                        stack.push((fl.fragment_id.as_str(), depth > 0));
+                        stack.push((fl.fragment_id.as_str(), suspended));
+                        if self
+                            .fragments
+                            .get(&fl.fragment_id)
+                            .is_some_and(|l| l.contains_boundary)
+                        {
+                            suspended = true;
+                        }
                     }
                     Some(web_ui_fragment::Fragment::Attribute(a)) if !a.template.is_empty() => {
-                        stack.push((a.template.as_str(), depth > 0));
+                        stack.push((a.template.as_str(), suspended));
                     }
                     Some(web_ui_fragment::Fragment::IfCond(ic)) if !ic.lazy => {
-                        if depth > 0 {
+                        if suspended {
                             boundary_ifs.push(ic.fragment_id.as_str());
                         }
-                        stack.push((ic.fragment_id.as_str(), depth > 0));
+                        stack.push((ic.fragment_id.as_str(), suspended));
+                        if self
+                            .fragments
+                            .get(&ic.fragment_id)
+                            .is_some_and(|l| l.contains_boundary)
+                        {
+                            suspended = true;
+                        }
                     }
                     _ => {}
                 }
@@ -1482,12 +1517,33 @@ impl WebUiProtocol {
                         }
                     }
                     Some(web_ui_fragment::Fragment::Component(comp)) => {
+                        if self
+                            .fragments
+                            .get(&comp.fragment_id)
+                            .is_some_and(|l| l.contains_boundary)
+                        {
+                            seen_boundary = true;
+                        }
                         if !self.component_uses_shadow_dom(&comp.fragment_id)
                             && self.fragment_has_light_style(&comp.fragment_id, inlined_style_deps)
                         {
                             events.push(EntryCascadeEvent::LightStyle {
                                 in_boundary: b_depth > 0,
                             });
+                        }
+                    }
+                    Some(web_ui_fragment::Fragment::Route(r)) => {
+                        if self
+                            .fragments
+                            .get(&r.fragment_id)
+                            .is_some_and(|l| l.contains_boundary)
+                            || (!r.content_fragment_id.is_empty()
+                                && self
+                                    .fragments
+                                    .get(&r.content_fragment_id)
+                                    .is_some_and(|l| l.contains_boundary))
+                        {
+                            seen_boundary = true;
                         }
                     }
                     Some(web_ui_fragment::Fragment::ForLoop(fl)) => {

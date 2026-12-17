@@ -2315,4 +2315,37 @@ console.log(JSON.stringify({{ done: r2.done }}));"#,
         "{}",
         String::from_utf8_lossy(&js12_out.stderr)
     );
+
+    // 12. Component-owned boundary before `<if condition="show"><a-card/></if><b-card/>`
+    //     must retain eager head cascade order `[a-card, b-card]` since streaming stops at
+    //     the component-owned suspension point.
+    let comp_b_files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Component Boundary Cascade</title></head>
+<body>
+  <shell-card></shell-card>
+  <if condition="show"><a-card></a-card></if>
+  <b-card></b-card>
+</body>
+</html>"#,
+        ),
+        (
+            "shell-card/shell-card.html",
+            "<section><boundary name=\"inner\"><span>Shell</span></boundary></section>",
+        ),
+        ("a-card/a-card.html", "<div class=\"ac\">A</div>"),
+        ("a-card/a-card.css", ".ac { color: #111; }\n"),
+        ("b-card/b-card.html", "<div class=\"bc\">B</div>"),
+        ("b-card/b-card.css", ".bc { color: #222; }\n"),
+    ];
+    let (_d13, res13, _proto13, _js13) =
+        build_fixture(&comp_b_files, CssStrategy::Link, DomStrategy::Light, false);
+    assert_eq!(
+        res13.protocol.style_closures["index.html"].component_tags,
+        vec!["a-card", "b-card"],
+        "entry <if> after boundary-bearing component before <b-card> must keep head cascade order"
+    );
 }
