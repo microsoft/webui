@@ -3862,6 +3862,17 @@ impl WebUIHandler {
             return Ok(());
         }
         context.route_chain = None;
+        if let Some(streaming) = context.streaming.as_deref_mut() {
+            if !streaming
+                .checkpoint_entry_if_styles
+                .iter()
+                .any(|existing| existing == fragment_id)
+            {
+                streaming
+                    .checkpoint_entry_if_styles
+                    .push(fragment_id.to_owned());
+            }
+        }
         if context
             .protocol
             .style_closures
@@ -3869,17 +3880,6 @@ impl WebUIHandler {
             .is_some_and(|c| !c.component_tags.is_empty() || !c.style_chunks.is_empty())
         {
             self.emit_component_style_closure(fragment_id, StyleClosureInstall::Static, context)?;
-            if let Some(streaming) = context.streaming.as_deref_mut() {
-                if !streaming
-                    .checkpoint_entry_if_styles
-                    .iter()
-                    .any(|existing| existing == fragment_id)
-                {
-                    streaming
-                        .checkpoint_entry_if_styles
-                        .push(fragment_id.to_owned());
-                }
-            }
         }
         Ok(())
     }
@@ -3910,7 +3910,17 @@ impl WebUIHandler {
         entry_id: &str,
         context: &mut WebUIProcessContext<'_, '_, '_>,
     ) -> Result<()> {
-        Self::ensure_active_ifs(context)?;
+        let entry_has_entry_if = context.lazy_index.is_some_and(|index| {
+            context
+                .render_fragments
+                .index(entry_id)
+                .is_some_and(|slot| {
+                    index.is_entry_doc(slot) && index.relevant_in_scope(slot, false, true)
+                })
+        });
+        if entry_has_entry_if {
+            Self::ensure_active_ifs(context)?;
+        }
         let plan = context.lazy_index.and_then(|index| {
             context
                 .render_fragments

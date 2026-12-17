@@ -858,6 +858,8 @@ impl SessionCore {
             Cow::Owned(deferred.route_children),
         );
         let saved_style_scope = self.streaming.style_source_scope();
+        let saved_in_entry_scope =
+            std::mem::replace(&mut self.render.in_entry_scope, deferred.in_entry_scope);
         self.streaming
             .restore_style_source_scope(deferred.style_source_scope);
         let target = deferred.target;
@@ -968,6 +970,7 @@ impl SessionCore {
         crate::recycle_scope_map(&mut self.render.scope_pool, used_locals);
         self.render.route_base = saved_route_base;
         self.render.route_children = saved_route_children;
+        self.render.in_entry_scope = saved_in_entry_scope;
         self.streaming.restore_style_source_scope(saved_style_scope);
 
         match commit_result {

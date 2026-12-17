@@ -189,9 +189,19 @@ fn select_entry_ifs_only<'protocol, 'state>(
     });
     let mut steps = 0usize;
     while let Some(frame) = state.frames.pop() {
-        steps += 1;
-        if steps > MAX_PLAN_STEPS || state.frames.len() > MAX_PLAN_DEPTH {
+        if state.frames.len() > MAX_PLAN_DEPTH {
             return Err(selection_limit());
+        }
+        steps += 1;
+        if steps > MAX_PLAN_STEPS {
+            // Entry-only pruning is an optimization: if an unusually large
+            // entry loop exceeds the selector work budget, fall back to
+            // conservative inclusion instead of failing a valid render.
+            return Ok(LazySelection {
+                lazy: HashSet::new(),
+                entry_ifs: Vec::new(),
+                has_entry_ifs: false,
+            });
         }
         step_entry_frame(input, frame, &mut state)?;
     }

@@ -1406,7 +1406,7 @@ fn emit_dynamic_route_and_reachability_helpers(
         out,
         "        let __best_route = __info.route_group.and_then(|__routes| aot::routes::select_best_static_route(__routes, &__base, &__segments));"
     );
-    let _ = writeln!(out, "        for &__edge in __info.edges {{");
+    let _ = writeln!(out, "        for &__edge in __info.edges.iter().rev() {{");
     let _ = writeln!(out, "            match __edge {{");
     let _ = writeln!(out, "                FragEdge::Comp(__cid, _) => {{");
     let _ = writeln!(

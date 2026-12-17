@@ -1686,7 +1686,7 @@ fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     const g = _FGRAPH[q.id];
     if (!g) continue;
     const best = g.r.length > 0 ? _bestRoute(g.r, reqPath, q.base) : null;
-    for (let i = 0; i < g.e.length; i++) {
+    for (let i = g.e.length - 1; i >= 0; i--) {
       const e = g.e[i];
       if (e.k === 0) stack.push({ id: e.id, base: q.base, doc: q.doc && !(_COMP[e.id] && _COMP[e.id].sh), inE: false });
       else if (e.k === 1) stack.push({ id: e.id, base: q.base, doc: q.doc, inE: q.inE });

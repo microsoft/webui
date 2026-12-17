@@ -239,6 +239,7 @@ pub(crate) struct DeferredBoundary {
     pub(crate) route_base: Option<Box<str>>,
     pub(crate) route_children: Vec<WebUiFragmentRoute>,
     pub(crate) style_source_scope: bool,
+    pub(crate) in_entry_scope: bool,
 }
 
 /// The suspended occurrence awaiting `resume` or `advance` (defer).
@@ -699,6 +700,7 @@ impl ContinuationVm {
             route_base,
             route_children,
             style_source_scope,
+            in_entry_scope: context.in_entry_scope,
         }));
         self.deferred_index[index] = entry_slot;
         self.deferred_count = self.deferred_count.saturating_add(1);

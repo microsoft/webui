@@ -866,8 +866,12 @@ fn emit_fragment_function<'a>(
                                 );
                                 push_js_string(em.out, &if_cond.fragment_id);
                                 em.out.push_str(
-                                    "); ctx.chainPlan = null; ctx.str.chainDirty = true;",
+                                    "); ctx.chainPlan = null; ctx.str.chainDirty = true; if (ctx.str.capEntryIfs.indexOf(",
                                 );
+                                push_js_string(em.out, &if_cond.fragment_id);
+                                em.out.push_str(") === -1) ctx.str.capEntryIfs.push(");
+                                push_js_string(em.out, &if_cond.fragment_id);
+                                em.out.push_str(");");
                                 if analyzed
                                     .protocol
                                     .style_closures
@@ -878,11 +882,7 @@ fn emit_fragment_function<'a>(
                                 {
                                     em.out.push_str(" out += _emitStyleClosure(ctx, ");
                                     push_js_string(em.out, &if_cond.fragment_id);
-                                    em.out.push_str(", 0); if (ctx.str.capEntryIfs.indexOf(");
-                                    push_js_string(em.out, &if_cond.fragment_id);
-                                    em.out.push_str(") === -1) ctx.str.capEntryIfs.push(");
-                                    push_js_string(em.out, &if_cond.fragment_id);
-                                    em.out.push_str(");");
+                                    em.out.push_str(", 0);");
                                 }
                                 em.out.push_str(" }\n");
                             }

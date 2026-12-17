@@ -75,6 +75,30 @@ impl TraversalScratch {
         index: &GraphIndex<'_>,
         root: &str,
     ) -> Result<CollectedClosure, WebUIError> {
+        self.collect_with_pruning(protocol, index, root, false)
+    }
+
+    /// Collect components guaranteed to be delivered by `root` on every request,
+    /// excluding prunable entry-document `<if>` branches so component asset
+    /// packs never externalize templates that can be omitted when an entry gate
+    /// is false.
+    pub fn collect_guaranteed_entry(
+        &mut self,
+        protocol: &WebUIProtocol,
+        index: &GraphIndex<'_>,
+        root: &str,
+    ) -> Result<CollectedClosure, WebUIError> {
+        let skip_prunable_entry_ifs = protocol.is_entry_document_fragment(root);
+        self.collect_with_pruning(protocol, index, root, skip_prunable_entry_ifs)
+    }
+
+    fn collect_with_pruning(
+        &mut self,
+        protocol: &WebUIProtocol,
+        index: &GraphIndex<'_>,
+        root: &str,
+        skip_prunable_entry_ifs: bool,
+    ) -> Result<CollectedClosure, WebUIError> {
         self.begin();
         let Some(&root_id) = index.fragment_ids.get(root) else {
             return Ok(CollectedClosure {
@@ -84,8 +108,10 @@ impl TraversalScratch {
             });
         };
         self.stack.push(root_id);
+        let mut entry_scope_stack = vec![skip_prunable_entry_ifs];
 
         while let Some(fragment_id) = self.stack.pop() {
+            let in_entry_scope = entry_scope_stack.pop().unwrap_or(false);
             if self.marks[fragment_id] == self.generation {
                 continue;
             }
@@ -93,20 +119,35 @@ impl TraversalScratch {
             self.fragments.push(fragment_id);
 
             let fragment_name = index.fragment_names[fragment_id];
-            if let Some(&component_id) = index.component_ids.get(fragment_name) {
+            let is_comp = index.component_ids.get(fragment_name).copied();
+            if let Some(component_id) = is_comp {
                 self.components.push(component_id);
             }
+            let child_entry_scope = in_entry_scope && is_comp.is_none();
 
             let Some(fragment_list) = protocol.fragments.get(fragment_name) else {
                 continue;
             };
             for fragment in fragment_list.fragments.iter().rev() {
+                if child_entry_scope {
+                    if let Some(Fragment::IfCond(if_cond)) = fragment.fragment.as_ref() {
+                        if !if_cond.lazy && protocol.is_prunable_entry_if(&if_cond.fragment_id) {
+                            continue;
+                        }
+                    }
+                }
+                let before = self.stack.len();
                 enqueue_dependency(
                     fragment.fragment.as_ref(),
                     fragment_name,
                     index,
                     &mut self.stack,
                 )?;
+                if self.stack.len() > before {
+                    let next_scope = child_entry_scope
+                        && !matches!(fragment.fragment.as_ref(), Some(Fragment::Component(_)));
+                    entry_scope_stack.push(next_scope);
+                }
             }
         }
 

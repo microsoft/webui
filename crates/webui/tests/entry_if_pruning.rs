@@ -824,9 +824,12 @@ fn streaming_ssr_entry_if_outside_and_inside_deferred_boundary() {
 #[test]
 fn component_asset_roots_and_required_capabilities_preserved() {
     let mut files = multi_cohort_files();
+    // asset-dialog uses `feed-badge`, which in index.html ONLY lives inside
+    // `<if condition="showFeed">`. Because that branch is prunable, the asset
+    // planner must NOT externalize `feed-badge` as a guaranteed entry template.
     files.push((
         "asset-dialog/asset-dialog.html",
-        "<dialog class=\"asset-dialog\">Modal</dialog>",
+        "<dialog class=\"asset-dialog\"><feed-badge category=\"Modal\"></feed-badge></dialog>",
     ));
     files.push((
         "asset-dialog/asset-dialog.css",
@@ -861,10 +864,22 @@ fn component_asset_roots_and_required_capabilities_preserved() {
         "RequiredCapabilities must still detect LightLink styles"
     );
 
-    // 2. Entry protocol retains content-feed (for showFeed=true) AND prunes asset-dialog!
+    // 2. Entry protocol retains content-feed (for showFeed=true) AND prunes asset-dialog,
+    //    while asset-dialog's generated asset bundles `feed-badge` instead of externalizing it!
     assert!(res.protocol.components.contains_key("content-feed"));
     assert!(!res.protocol.components.contains_key("asset-dialog"));
     assert!(!res.component_asset_files.is_empty());
+    let all_asset_js: String = res
+        .component_asset_files
+        .iter()
+        .map(|f| f.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        all_asset_js.contains("feed-badge")
+            && !all_asset_js.contains("Component asset requires entry template"),
+        "component asset must bundle feed-badge rather than externalizing a prunable entry-<if> component: {all_asset_js}"
+    );
 
     // 3. Rendering showFeed=false omits content-feed while still emitting component asset style link/manifest!
     let protocol = Protocol::from_protobuf(&res.protocol_bytes).expect("decode");
@@ -1869,5 +1884,96 @@ LateWidget.define('late-widget');"#,
     assert!(
         !head6_off.contains("a-card"),
         "false outer entry <if> must still prune nested boundary a-card CSS: {head6_off}"
+    );
+
+    // 6. Nested empty-closure outer <if> inside a streaming <boundary> must record outer
+    //    in checkpoint_entry_if_styles so Checkpoint 1's merged entry closure includes inner CSS.
+    let nested_empty_outer = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Nested Empty Outer</title></head>
+<body>
+  <boundary name="b">
+    <if condition="a">
+      <if condition="b"><a-card></a-card></if>
+    </if>
+  </boundary>
+</body>
+</html>"#,
+        ),
+        ("a-card/a-card.html", "<div class=\"ac\">A</div>"),
+        ("a-card/a-card.css", ".ac { color: #111; }\n"),
+    ];
+    let (_d7, _r7, proto7, _js7) = build_fixture(
+        &nested_empty_outer,
+        CssStrategy::Link,
+        DomStrategy::Light,
+        false,
+    );
+    let proto7 = Arc::new(proto7);
+    let mut sess7 = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&proto7),
+        SessionOptions::new("index.html", "/"),
+    )
+    .expect("session7");
+    let st7_0 = sess7.start(&json!({})).expect("start7");
+    let b7 = st7_0.boundary.expect("b").instance_id;
+    let st7_1 = sess7
+        .resume(b7, &json!({ "a": true, "b": true }), BoundaryMode::Final)
+        .expect("resume7");
+    let cp7 = String::from_utf8(st7_1.bytes).unwrap();
+    assert!(
+        cp7.contains("\"index.html\":[\"a-card\"]"),
+        "Checkpoint 1 must merge nested inner CSS through empty-closure outer <if>: {cp7}"
+    );
+
+    // 7. Hostless w-inline before nested <if outer><if inner><a-card/></if><b-card/></if>
+    //    must keep inline-pill before a-card before b-card.
+    let nested_hostless = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Nested Hostless</title></head>
+<body>
+  <inline-pill text="First"></inline-pill>
+  <if condition="outer">
+    <if condition="inner"><a-card></a-card></if>
+    <b-card></b-card>
+  </if>
+</body>
+</html>"#,
+        ),
+        (
+            "inline-pill/inline-pill.html",
+            "<template w-inline><span class=\"pill\">{{text}}</span></template>",
+        ),
+        ("inline-pill/inline-pill.css", ".pill { color: #111; }\n"),
+        ("a-card/a-card.html", "<div class=\"ac\">A</div>"),
+        ("a-card/a-card.css", ".ac { color: #222; }\n"),
+        ("b-card/b-card.html", "<div class=\"bc\">B</div>"),
+        ("b-card/b-card.css", ".bc { color: #333; }\n"),
+    ];
+    let (_d8, _r8, proto8, js8) = build_fixture(
+        &nested_hostless,
+        CssStrategy::Link,
+        DomStrategy::Light,
+        false,
+    );
+    let h8 = render_rust(&proto8, &json!({ "outer": true, "inner": true }), "/");
+    assert_eq!(
+        h8,
+        render_js(&js8, &json!({ "outer": true, "inner": true }), "/")
+    );
+    let head8 = h8.split("</head>").next().unwrap_or("");
+    let p_ip8 = head8.find("data-webui-resource=\"inline-pill\"").unwrap();
+    let p_ac8 = head8.find("data-webui-resource=\"a-card\"").unwrap();
+    let p_bc8 = head8.find("data-webui-resource=\"b-card\"").unwrap();
+    assert!(
+        p_ip8 < p_ac8 && p_ac8 < p_bc8,
+        "hostless ordering must carry through retained outer <if> into inner <if>: {head8}"
     );
 }

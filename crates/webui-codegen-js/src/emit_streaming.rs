@@ -1347,6 +1347,12 @@ fn emit_streaming_entry_if_entry(
     out.push_str(");\n");
     out.push_str(indent);
     out.push_str("  ctx.chainPlan = null; ctx.str.chainDirty = true;\n");
+    out.push_str(indent);
+    out.push_str("  if (ctx.str.capEntryIfs.indexOf(");
+    push_js_string(out, fragment_id);
+    out.push_str(") === -1) ctx.str.capEntryIfs.push(");
+    push_js_string(out, fragment_id);
+    out.push_str(");\n");
     if analyzed
         .protocol
         .style_closures
@@ -1357,12 +1363,6 @@ fn emit_streaming_entry_if_entry(
         out.push_str("  _strWrite(ctx, _emitStyleClosure(ctx, ");
         push_js_string(out, fragment_id);
         out.push_str(", 0));\n");
-        out.push_str(indent);
-        out.push_str("  if (ctx.str.capEntryIfs.indexOf(");
-        push_js_string(out, fragment_id);
-        out.push_str(") === -1) ctx.str.capEntryIfs.push(");
-        push_js_string(out, fragment_id);
-        out.push_str(");\n");
     }
     out.push_str(indent);
     out.push_str("}\n");
@@ -2489,6 +2489,7 @@ export function streamResponse(options) {{
             routeBase: ctx.routeBase,
             routeChildren: ctx.routeChildren.slice(),
             styleSrcScope: st.styleSrcScope,
+            inE: ctx.inE,
           }};
           st.deferredCount++;
         }} catch (err) {{
@@ -2867,11 +2868,12 @@ function _hoistPreloadLinks(html, respNonce) {
 }
 function _strCommitDeferred(ctx, def, mode) {
   const st = ctx.str;
-  const savedOut = ctx.out, savedBase = ctx.routeBase, savedCh = ctx.routeChildren, savedSs = st.styleSrcScope;
+  const savedOut = ctx.out, savedBase = ctx.routeBase, savedCh = ctx.routeChildren, savedSs = st.styleSrcScope, savedInE = ctx.inE;
   ctx.out = "";
   ctx.routeBase = def.routeBase;
   ctx.routeChildren = def.routeChildren;
   st.styleSrcScope = def.styleSrcScope;
+  ctx.inE = def.inE;
   st.activeBoundary = def.instanceId;
   st.activeDeclId = def.declarationId;
   st.activeMode = mode;
@@ -2889,6 +2891,7 @@ function _strCommitDeferred(ctx, def, mode) {
     ctx.routeBase = savedBase;
     ctx.routeChildren = savedCh;
     st.styleSrcScope = savedSs;
+    ctx.inE = savedInE;
   }
   const h = _hoistPreloadLinks(rawBody, ctx.nonce);
   const id = def.instanceId;

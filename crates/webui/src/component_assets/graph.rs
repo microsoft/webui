@@ -35,8 +35,9 @@ pub(super) fn plan_component_assets<'a>(
 
     let mut scratch = TraversalScratch::new(index.fragment_names.len());
     let entry_closure = scratch.collect(protocol, &index, entry)?;
+    let guaranteed_entry_closure = scratch.collect_guaranteed_entry(protocol, &index, entry)?;
     let mut entry_mask = vec![false; index.component_names.len()];
-    for component in &entry_closure.components {
+    for component in &guaranteed_entry_closure.components {
         entry_mask[*component] = true;
     }
 
