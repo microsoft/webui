@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.6.0
+
+- Synchronized with Microsoft WebUI release [v3.6.0](https://github.com/microsoft/webui/releases/tag/v3.6.0).
+
 ## 3.5.1
 
 - Add native Dart 3.14+ FFI server-side rendering binding (`WebUIRenderer`, `RenderState`, `RenderOptions`) for compiled WebUI `protocol.bin` bundles.
