@@ -56,6 +56,29 @@ impl LazyIndex {
         ids: &[Arc<str>],
         slots: &HashMap<Arc<str>, u32>,
     ) -> Option<Self> {
+        // Fast zero-allocation pre-check: skip entry-document graph discovery
+        // and scratch allocations completely when the protocol contains neither
+        // lazy `<if>` fragments nor any prunable non-lazy `<if>` candidates.
+        let mut has_any_lazy = false;
+        let mut has_potential_entry_if = false;
+        let style_closures_empty = protocol.style_closures.is_empty();
+        for list in protocol.fragments.values() {
+            for fragment in &list.fragments {
+                if let Some(Fragment::IfCond(condition)) = fragment.fragment.as_ref() {
+                    if condition.lazy {
+                        has_any_lazy = true;
+                    } else if style_closures_empty
+                        || protocol.style_closures.contains_key(&condition.fragment_id)
+                    {
+                        has_potential_entry_if = true;
+                    }
+                }
+            }
+        }
+        if !has_any_lazy && !has_potential_entry_if {
+            return None;
+        }
+
         let entry_docs = protocol.entry_document_fragments();
         let mut entry_doc_slots = vec![false; ids.len()];
         let mut in_entry_scope = vec![false; ids.len()];
@@ -68,47 +91,44 @@ impl LazyIndex {
             }
         }
         let mut has_any_entry_if = false;
-        while let Some(slot) = entry_work.pop() {
-            if in_entry_scope[slot] {
-                continue;
-            }
-            in_entry_scope[slot] = true;
-            let Some(list) = protocol.fragments.get(ids[slot].as_ref()) else {
-                continue;
-            };
-            for fragment in &list.fragments {
-                match fragment.fragment.as_ref() {
-                    Some(Fragment::IfCond(condition)) => {
-                        if let Some(&child) = slots.get(condition.fragment_id.as_str()) {
-                            if !condition.lazy
-                                && protocol.is_prunable_entry_if(&condition.fragment_id)
-                            {
-                                entry_if_targets[child as usize] = true;
-                                has_any_entry_if = true;
+        if has_potential_entry_if {
+            while let Some(slot) = entry_work.pop() {
+                if in_entry_scope[slot] {
+                    continue;
+                }
+                in_entry_scope[slot] = true;
+                let Some(list) = protocol.fragments.get(ids[slot].as_ref()) else {
+                    continue;
+                };
+                for fragment in &list.fragments {
+                    match fragment.fragment.as_ref() {
+                        Some(Fragment::IfCond(condition)) => {
+                            if let Some(&child) = slots.get(condition.fragment_id.as_str()) {
+                                if !condition.lazy
+                                    && protocol.is_prunable_entry_if(&condition.fragment_id)
+                                {
+                                    entry_if_targets[child as usize] = true;
+                                    has_any_entry_if = true;
+                                }
+                                entry_work.push(child as usize);
                             }
-                            entry_work.push(child as usize);
                         }
-                    }
-                    Some(Fragment::ForLoop(repeat)) => {
-                        if let Some(&child) = slots.get(repeat.fragment_id.as_str()) {
-                            entry_work.push(child as usize);
+                        Some(Fragment::ForLoop(repeat)) => {
+                            if let Some(&child) = slots.get(repeat.fragment_id.as_str()) {
+                                entry_work.push(child as usize);
+                            }
                         }
-                    }
-                    Some(Fragment::Attribute(attr)) if !attr.template.is_empty() => {
-                        if let Some(&child) = slots.get(attr.template.as_str()) {
-                            entry_work.push(child as usize);
+                        Some(Fragment::Attribute(attr)) if !attr.template.is_empty() => {
+                            if let Some(&child) = slots.get(attr.template.as_str()) {
+                                entry_work.push(child as usize);
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         }
 
-        let has_any_lazy = protocol.fragments.values().any(|list| {
-            list.fragments.iter().any(|fragment| {
-                matches!(fragment.fragment.as_ref(), Some(Fragment::IfCond(condition)) if condition.lazy)
-            })
-        });
         if !has_any_lazy && !has_any_entry_if {
             return None;
         }
