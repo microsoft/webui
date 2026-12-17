@@ -131,6 +131,16 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
 
 fn emit_select_lazy_for_entry(out: &mut String, analyzed: &AnalyzedProtocol) {
     let lazy_words = analyzed.lazy_bit_words;
+    let mut all_entry_bits = vec![0u64; lazy_words];
+    for id in &analyzed.entry_if_set {
+        if let Some(&bit) = analyzed.lazy_fragment_bits.get(id) {
+            let word = (bit / 64) as usize;
+            let mask = 1u64 << (bit % 64);
+            if let Some(slot) = all_entry_bits.get_mut(word) {
+                *slot |= mask;
+            }
+        }
+    }
     let _ = writeln!(out, "#[allow(dead_code, unused_mut)]");
     let _ = writeln!(
         out,
@@ -144,11 +154,22 @@ fn emit_select_lazy_for_entry(out: &mut String, analyzed: &AnalyzedProtocol) {
     for entry_id in &analyzed.entry_targets {
         if let Some(&slot) = analyzed.fragment_slots.get(entry_id) {
             let flags = analyzed.effective_lazy_flag(slot);
-            if flags & (LAZY_FLAG_HAS_LAZY | LAZY_FLAG_HAS_ENTRY_IF) != 0 {
+            if flags & LAZY_FLAG_HAS_LAZY != 0 {
                 let _ = writeln!(
                     out,
                     "        {} => select_lazy_entry_{slot}(&mut ctx)?,",
                     rust_str_lit(entry_id)
+                );
+            } else if flags & LAZY_FLAG_HAS_ENTRY_IF != 0 {
+                let bits_lit: Vec<String> = all_entry_bits
+                    .iter()
+                    .map(|w| format!("{w:#x}u64"))
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "        {} => {{ if let Err(__err) = select_lazy_entry_{slot}(&mut ctx) {{ if ctx.steps > aot::LAZY_MAX_STEPS && ctx.depth <= aot::LAZY_MAX_DEPTH {{ return Ok([{}]); }} return Err(__err); }} }}",
+                    rust_str_lit(entry_id),
+                    bits_lit.join(", ")
                 );
             } else {
                 let _ = writeln!(out, "        {} => {{}}", rust_str_lit(entry_id));

@@ -3544,7 +3544,7 @@ fn collect_inventory_and_chain<'protocol>(
             index.route_index,
         );
 
-        for frag in &frag_list.fragments {
+        for frag in frag_list.fragments.iter().rev() {
             match frag.fragment.as_ref() {
                 Some(Fragment::Component(component)) => {
                     // Inventory: components are inventoryable

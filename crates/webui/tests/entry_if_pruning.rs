@@ -1976,4 +1976,65 @@ LateWidget.define('late-widget');"#,
         p_ip8 < p_ac8 && p_ac8 < p_bc8,
         "hostless ordering must carry through retained outer <if> into inner <if>: {head8}"
     );
+
+    // 8. Two active entry gates each containing a matching route must publish the exact
+    //    same forward document-order chain `[route-a, route-b]` in SSR and render_partial
+    //    across both native Rust handler and AOT JS.
+    let dual_route_files = vec![
+        (
+            "index.html",
+            r#"<!doctype html>
+<html>
+<head><title>Dual Gated Routes</title></head>
+<body>
+  <if condition="showA">
+    <route path="/" component="route-a"></route>
+  </if>
+  <if condition="showB">
+    <route path="/" component="route-b"></route>
+  </if>
+</body>
+</html>"#,
+        ),
+        ("route-a/route-a.html", "<section>A</section>"),
+        ("route-a/route-a.css", "section { color: red; }\n"),
+        ("route-b/route-b.html", "<aside>B</aside>"),
+        ("route-b/route-b.css", "aside { color: blue; }\n"),
+    ];
+    let (_d9, _r9, proto9, js9) = build_fixture(
+        &dual_route_files,
+        CssStrategy::Link,
+        DomStrategy::Light,
+        false,
+    );
+    let s9 = json!({ "showA": true, "showB": true });
+    let h9 = render_rust(&proto9, &s9, "/");
+    let h9_js = render_js(&js9, &s9, "/");
+    let d9 = extract_webui_data(&h9);
+    assert_eq!(d9, extract_webui_data(&h9_js));
+    let ssr_chain: Vec<&str> = d9["chain"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["component"].as_str().unwrap())
+        .collect();
+    assert_eq!(ssr_chain, vec!["route-a", "route-b"]);
+    let p9_rust: Value = serde_json::from_str(
+        &proto9
+            .render_partial(s9.clone(), "index.html", "/", "")
+            .unwrap(),
+    )
+    .unwrap();
+    let p9_js: Value = serde_json::from_str(&render_partial_js(&js9, &s9, "/", "")).unwrap();
+    assert_eq!(p9_rust, p9_js);
+    let partial_chain: Vec<&str> = p9_rust["chain"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["component"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        partial_chain, ssr_chain,
+        "partial chain order must match SSR document order"
+    );
 }

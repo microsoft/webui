@@ -133,14 +133,61 @@ pub(crate) fn select<'protocol>(
     };
     selection.enter_record(slot, entry_is_doc)?;
     let mut steps = 0;
+    let mut entry_budget_exceeded = false;
     while let Some(frame) = selection.frames.pop() {
+        if selection.frames.len() > MAX_PLAN_DEPTH {
+            return Err(selection_limit());
+        }
         steps += 1;
-        if steps > MAX_PLAN_STEPS || selection.frames.len() > MAX_PLAN_DEPTH {
+        if steps > MAX_PLAN_STEPS {
+            if has_entry_ifs {
+                entry_budget_exceeded = true;
+                break;
+            }
+            return Err(selection_limit());
+        }
+        selection.advance(frame)?;
+    }
+    if !entry_budget_exceeded {
+        return Ok(selection.active);
+    }
+    // Optional entry-`<if>` pruning exhausted the step budget in a protocol
+    // that also has `<if lazy>` regions: re-run strictly for lazy regions
+    // (preserving the hard limit on actual lazy selection) and conservatively
+    // activate all prunable entry `<if>` branches so templates, state, and CSS
+    // remain consistent.
+    selection.frames.clear();
+    selection.scopes.truncate(1);
+    selection.loops.clear();
+    selection.base = Cow::Borrowed("/");
+    selection.children = &[];
+    selection.active = LazySelection {
+        lazy: HashSet::new(),
+        entry_ifs: conservative_all_entry_ifs(&selection.input),
+        has_entry_ifs: true,
+    };
+    selection.enter_record(slot, false)?;
+    let mut lazy_steps = 0;
+    while let Some(frame) = selection.frames.pop() {
+        lazy_steps += 1;
+        if lazy_steps > MAX_PLAN_STEPS || selection.frames.len() > MAX_PLAN_DEPTH {
             return Err(selection_limit());
         }
         selection.advance(frame)?;
     }
     Ok(selection.active)
+}
+
+fn conservative_all_entry_ifs<'protocol>(
+    input: &SelectionInput<'protocol, '_, '_>,
+) -> Vec<&'protocol str> {
+    let mut ids = Vec::with_capacity(input.index.entry_if_ids().len());
+    for id in input.index.entry_if_ids() {
+        if let Some((key, _)) = input.protocol.fragments.get_key_value(id.as_ref()) {
+            ids.push(key.as_str());
+        }
+    }
+    ids
 }
 
 enum EntryFrame<'protocol, 'state> {
@@ -196,11 +243,12 @@ fn select_entry_ifs_only<'protocol, 'state>(
         if steps > MAX_PLAN_STEPS {
             // Entry-only pruning is an optimization: if an unusually large
             // entry loop exceeds the selector work budget, fall back to
-            // conservative inclusion instead of failing a valid render.
+            // conservative inclusion (marking all prunable entry `<if>` IDs
+            // active so templates, state, and detached CSS remain consistent).
             return Ok(LazySelection {
                 lazy: HashSet::new(),
-                entry_ifs: Vec::new(),
-                has_entry_ifs: false,
+                entry_ifs: conservative_all_entry_ifs(input),
+                has_entry_ifs: true,
             });
         }
         step_entry_frame(input, frame, &mut state)?;

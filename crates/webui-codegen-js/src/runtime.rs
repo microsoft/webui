@@ -1731,7 +1731,7 @@ function _collectInvAndChain(entryId, reqPath, activeLazy, activeEntryIfs = null
     const g = _FGRAPH[q.id];
     if (!g) continue;
     const best = g.r.length > 0 ? _bestRoute(g.r, reqPath, q.base) : null;
-    for (let i = 0; i < g.e.length; i++) {
+    for (let i = g.e.length - 1; i >= 0; i--) {
       const e = g.e[i];
       if (e.k === 0) stack.push({ id: e.id, inv: true, base: q.base, inE: false });
       else if (e.k === 1 || e.k === 3) stack.push({ id: e.id, inv: false, base: q.base, inE: q.inE });

@@ -28,6 +28,7 @@ pub(crate) struct LazyIndex {
     pub(super) records: Box<[RecordPlan]>,
     entry_doc_slots: Box<[bool]>,
     entry_if_targets: Box<[bool]>,
+    entry_if_ids: Box<[Arc<str>]>,
     entry_style_plans: HashMap<usize, Box<[CompiledEntryStyleOp]>>,
 }
 
@@ -252,10 +253,17 @@ impl LazyIndex {
                 }
             })
             .collect();
+        let entry_if_ids: Vec<Arc<str>> = entry_if_targets
+            .iter()
+            .enumerate()
+            .filter(|&(_, &is_target)| is_target)
+            .map(|(slot, _)| Arc::clone(&ids[slot]))
+            .collect();
         Some(Self {
             records,
             entry_doc_slots: entry_doc_slots.into_boxed_slice(),
             entry_if_targets: entry_if_targets.into_boxed_slice(),
+            entry_if_ids: entry_if_ids.into_boxed_slice(),
             entry_style_plans,
         })
     }
@@ -281,6 +289,10 @@ impl LazyIndex {
     #[inline]
     pub(crate) fn is_entry_if(&self, slot: usize) -> bool {
         self.entry_if_targets.get(slot).copied().unwrap_or(false)
+    }
+
+    pub(crate) fn entry_if_ids(&self) -> &[Arc<str>] {
+        &self.entry_if_ids
     }
 
     #[inline]
