@@ -481,11 +481,120 @@ closes. Use [component assets](./interactivity#loading-static-component-assets)
 for UI that application code creates outside templates with `create()`.
 Component assets cannot contain lazy regions.
 
+## Designing lazy boundaries
+
+### 1. Use coarse-grained boundaries and consolidate siblings
+
+Place **one** `<if lazy>` around an entire secondary section, dialog host,
+drawer, or popover rather than micro-splitting small elements. Tiny fragments
+(`< 1-2 KiB` gzipped), individual `<svg>` icons, short error `<p>` tags, empty
+states, loading skeletons, or individual sibling notice bars cost more in pack
+metadata, manifest overhead, and async fetch round-trips than inlining them in
+the owning template.
+
+When a shell owns several sibling notice bars or modal hosts, consolidate them
+behind a single coarse `<if lazy>` wrapper with ordinary non-lazy inner `<if>`
+branches:
+
+```html
+<!-- DO: one lazy pack for the whole notice/modal host, ordinary <if> inside -->
+<if condition="showOfflineBanner || showUpdateBanner || showQuotaBanner" lazy>
+  <if condition="showOfflineBanner"><offline-notice></offline-notice></if>
+  <if condition="showUpdateBanner"><update-notice></update-notice></if>
+  <if condition="showQuotaBanner"><quota-notice></quota-notice></if>
+</if>
+```
+
+Keep consolidated compound conditions within WebUI's `<if>` limit of **at most
+5 logical operators** (at most 6 operands, using `||` only - never mixing `&&`
+and `||` or using parentheses). Exceeding 5 logical operators emits the
+`unsupported-condition-operators` warning and fails codegen/render. When
+consolidating more than 6 sibling branches, expose a single derived boolean
+(such as `hasNotice` or `hasActiveDialog`) on the state/component:
+
+```html
+<!-- DO: use a single derived boolean when consolidating more than 6 branches -->
+<if condition="hasActiveDialog" lazy>
+  <if condition="activeDialog == 'share'"><share-dialog></share-dialog></if>
+  <if condition="activeDialog == 'export'"><export-dialog></export-dialog></if>
+  <if condition="activeDialog == 'settings'"><settings-dialog></settings-dialog></if>
+  <!-- ...additional dialog branches stay non-lazy -->
+</if>
+```
+
+### 2. Keep lazy boundaries flat - do not nest `<if lazy>`
+
+Never nest `<if lazy>` inside another `<if lazy>` (intra-template nesting) or
+inside a child component that is itself only rendered behind an outer
+`<if lazy>` (cross-component nesting - for example inside drawers, docks,
+action cards, or utility dialogs). Multi-level nesting causes serial multi-hop
+fetch waterfalls on first interaction: the outer pack and its component scripts
+must arrive and render before the inner condition can even start fetching its
+own pack.
+
+Once a section or child component sits behind `<if lazy>`, keep its internal
+branches as ordinary non-lazy `<if>` blocks. Reserve nested `<if lazy>` only
+for genuinely large, independent sub-workspaces that most users of the outer
+region never open.
+
+### 3. Keep SSR-initial regions, skeletons, and error states inline
+
+Never mark SSR-initially-`true` regions, default-open tabs, sign-in or landing
+views, SSR-rendered notices, loading skeletons, or error/empty fallbacks `lazy`.
+An initially `true` body still renders on the server, but its lazy region
+metadata and deferred script wiring add startup overhead without saving initial
+HTML; marking loading skeletons or error/empty states `lazy` delays immediate
+feedback right when the user needs it most. Render them inline with ordinary
+`<if>`.
+
+### 4. Isolate mount-time hydration boot from intent-loaded modules
+
+Do not unconditionally `import()` a barrel module inside `hydratedCallback()`
+or `connectedCallback()` that re-exports dialogs, menus, search pickers, or
+rich-card renderers. That pattern creates a large cold-mount JavaScript
+waterfall on every route, even when the user never opens those features.
+
+Keep post-hydration boot in a tiny, isolated module with zero dialog, menu, or
+picker imports. Load dialogs, menus, pickers, and rich-card renderers strictly
+on user intent or when matching data actually renders:
+
+```typescript
+// DO: keep mount-time boot tiny and isolated; load heavy modules on intent
+protected override hydratedCallback(): void {
+  // Only minimal post-hydration wiring (e.g. listeners or lightweight state)
+  void import('./boot/shell-boot.js').then(({ initShellBoot }) => initShellBoot(this));
+}
+
+async openCommandPicker(): Promise<void> {
+  const { openPicker } = await import('./features/command-picker.js');
+  await openPicker(this);
+}
+```
+
+### 5. Do not pre-register `<if lazy>`-only components in eager route preload lists
+
+Let the generated `lazy.webui.js` loader (and co-imported
+`lazy.<owner>.webui.js` sidecars) load `<if lazy>`-only component definitions
+strictly on demand when their templates activate. Do not statically import
+`<if lazy>`-only components from eager modules (builds report this with the
+`lazy-static-import-defeat` warning) and do not list `<if lazy>`-only custom
+elements in eager startup registrations or eager route preload lists - both
+defeat JavaScript deferral on route navigation.
+
+Pair user-intent triggers (such as toolbar buttons or menu triggers) with
+`@pointerenter` / `@focus` `$prefetch(path)` or `prefetchLazy()` so packs and
+chunks warm right before click. Whenever you remove `lazy` from a branch during
+refactoring, remove its now-stale `$prefetch()` / `prefetchLazy()` calls as
+well so triggers do not warm unrelated regions or leave dead code behind.
+
 ## When not to use it
 
 The lazy runtime adds about 2.3 KB (brotli) to an application that imports it,
-and each pack costs a request. A small body that is cheap to deliver with the
-page, or UI that is used immediately, is usually better as an ordinary `<if>`.
-Lazy regions pay off when an application has many bodies that are not initially
-visible, or a few large ones. Their trade-offs are measured in the
+and each pack costs a request plus pack metadata and manifest bookkeeping.
+Small fragments (`< 1-2 KiB` gzipped), SSR-visible initial content, default-open
+tabs, loading skeletons, empty/error states, and UI that is used immediately
+are cheaper and faster as ordinary `<if>` blocks. Lazy regions pay off at
+coarse-grained boundaries when an application has large or numerous secondary
+sections, dialogs, drawers, or popovers that stay closed on initial load. Their
+trade-offs are measured in the
 [lazy UI benchmark](https://github.com/microsoft/webui/tree/main/examples/integration/lazy-ui-bench).

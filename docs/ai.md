@@ -391,8 +391,39 @@ this.settingsDialog.showModal();
   lifetimes rather than caching packs yourself.
 - `<if>` accepts only `condition` and `lazy`. `id` and other attributes fail
   the build. Rebuild protocol, packs, and client together.
-- Small or immediately used UI is cheaper as an ordinary `<if>`.
 - Do not combine this protocol-backed feature with `--emit-component-assets`.
+
+#### Lazy boundaries (Do's and Don'ts)
+
+- **Do** place **one** `<if lazy>` around a coarse-grained secondary section,
+  dialog host, drawer, or popover (consolidating sibling notice bars or modal
+  hosts under one wrapper with non-lazy inner `<if>` branches). **Don't**
+  micro-split tiny fragments (`< 1-2 KiB` gzipped), `<svg>` icons, short error
+  `<p>` tags, empty states, loading skeletons, or individual sibling notice
+  bars.
+- **Do** keep lazy boundaries flat - once a section or child component renders
+  inside `<if lazy>`, keep its internal branches non-lazy (reserve nested
+  `<if lazy>` only for genuinely large, independent sub-workspaces). **Don't**
+  nest `<if lazy>` inside another `<if lazy>` or inside an already-lazy child
+  component (drawers, docks, action cards, utility dialogs), which creates
+  serial multi-hop fetch waterfalls.
+- **Do** render SSR-initially-`true` regions, default-open tabs, sign-in/landing
+  views, SSR-rendered notices, loading skeletons, and error/empty fallbacks
+  inline. **Don't** mark them `lazy`.
+- **Do** keep post-hydration boot in `hydratedCallback()` /
+  `connectedCallback()` in a tiny, isolated module with zero dialog, menu, or
+  picker imports; dynamically `import()` dialogs, menus, pickers, and rich-card
+  renderers only on user intent or when matching data renders. **Don't**
+  unconditionally `import()` a barrel module on mount.
+- **Do** let `lazy.webui.js` (and `lazy.<owner>.webui.js` sidecars) load
+  `<if lazy>`-only component definitions on demand, and pair intent triggers
+  with `@pointerenter` / `@focus` `$prefetch(path)` or `prefetchLazy()` -
+  removing stale prefetch calls whenever `lazy` is removed from a branch.
+  **Don't** statically import `<if lazy>`-only components from eager modules or
+  pre-register them in eager route preload lists.
+- **Do** keep consolidated `<if condition="a || b || c" lazy>` wrappers within
+  the 5-logical-operator limit (and never mix `&&` and `||`), or expose a
+  single derived boolean when combining more than 6 branches.
 
 Before adding lazy UI, follow the [lazy UI guide](/learn/lazy) for build/runtime
 setup, module mapping, prefetch behavior, and error handling.
@@ -1852,7 +1883,15 @@ Before emitting WebUI code, confirm:
       (`<dialog>`, `popover`, `<details>`).
 - [ ] `::view-transition-*` rules are in the entry template, not component CSS.
 - [ ] `prefers-reduced-motion` is honored wherever motion is used.
-- [ ] No conditions mix `&&` with `||`, use parentheses, or use a ternary.
+- [ ] No conditions mix `&&` with `||`, use parentheses, exceed 5 logical
+      operators, or use a ternary.
+- [ ] Every `<if lazy>` wraps a coarse-grained, initially-false, non-nested
+      boundary (never tiny `< 1-2 KiB` fragments, icons, skeletons, error
+      states, SSR-visible regions, or nested lazy children), mount-time
+      `hydratedCallback()` boot imports no dialog/menu/picker barrels,
+      `<if lazy>`-only components are not pre-registered in eager route preload
+      lists, and stale `$prefetch()` / `prefetchLazy()` calls are removed when
+      `lazy` is removed.
 - [ ] Every runtime native `<slot>` resolves to Shadow DOM (`<template shadowrootmode="open">`
       in a `--dom light` build); Light DOM static `<slot>` projection uses
       `<template w-inline>` or `<template w-inline="host">`.
