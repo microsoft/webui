@@ -1283,61 +1283,76 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[allow(unsafe_code)]
     #[test]
     fn test_terminate_captured_group_kills_redirected_sigterm_ignoring_descendant(
     ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::net::TcpStream;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new()?;
+        let port_file = dir.path().join("port.txt");
+        let port_tmp = dir.path().join("port.tmp");
+        let node_script = "process.on('SIGTERM', () => {}); \
+            const fs = require('node:fs'); \
+            const net = require('node:net'); \
+            const s = net.createServer().listen(0, '127.0.0.1', () => { \
+                fs.writeFileSync(process.argv[1], String(s.address().port)); \
+                fs.renameSync(process.argv[1], process.argv[2]); \
+            }); \
+            setInterval(() => {}, 30000);";
+
         let mut command = Command::new("sh");
-        command.args([
-            "-c",
-            "trap '' TERM; (trap '' TERM; exec sleep 30) </dev/null >/dev/null 2>&1 & echo $!; exit 0",
-        ]);
+        command
+            .arg("-c")
+            .arg("trap '' TERM; (trap '' TERM; exec node -e \"$1\" \"$2\" \"$3\") </dev/null >/dev/null 2>&1 & echo ready; exit 0")
+            .arg("sh")
+            .arg(node_script)
+            .arg(&port_tmp)
+            .arg(&port_file);
         let mut captured = spawn_command_captured("unix-redirected-orphan", &mut command)
             .ok_or("failed to spawn sh fixture")?;
 
-        let exit_deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < exit_deadline {
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        let mut port = None;
+        while Instant::now() < ready_deadline {
             if captured.peek_exited()? && active_reader_count(&captured.reader_state) == 0 {
-                break;
+                if let Ok(text) = std::fs::read_to_string(&port_file) {
+                    if let Ok(parsed) = text.trim().parse::<u16>() {
+                        if TcpStream::connect((Ipv4Addr::LOCALHOST, parsed)).is_ok() {
+                            port = Some(parsed);
+                            break;
+                        }
+                    }
+                }
             }
             thread::sleep(Duration::from_millis(20));
         }
+        let Some(port) = port else {
+            terminate_captured_group(&mut [&mut captured]);
+            return Err("redirected descendant never started listening on its port".into());
+        };
         assert_eq!(
             active_reader_count(&captured.reader_state),
             0,
             "pipe readers must already have reached EOF before cleanup"
         );
 
-        let descendant_pid: i32 = captured
-            .snapshot_output()
-            .first()
-            .ok_or("missing descendant pid output")?
-            .trim()
-            .parse()?;
-        assert!(descendant_pid > 0);
-        // SAFETY: `libc::kill(pid, 0)` only probes process existence.
-        assert_eq!(
-            unsafe { libc::kill(descendant_pid, 0) },
-            0,
-            "descendant must still be alive before cleanup"
-        );
-
         terminate_captured_group(&mut [&mut captured]);
 
-        let dead_deadline = Instant::now() + Duration::from_secs(2);
-        let mut alive = true;
-        while Instant::now() < dead_deadline {
-            // SAFETY: `libc::kill(pid, 0)` only probes process existence.
-            let rc = unsafe { libc::kill(descendant_pid, 0) };
-            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                alive = false;
+        // Even if the SIGKILLed descendant remains an unreaped zombie under a
+        // container PID 1, the kernel closes all of its sockets on exit.
+        let closed_deadline = Instant::now() + Duration::from_secs(2);
+        let mut still_listening = true;
+        while Instant::now() < closed_deadline {
+            if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
+                still_listening = false;
                 break;
             }
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            !alive,
-            "redirected SIGTERM-ignoring descendant {descendant_pid} must not survive cleanup"
+            !still_listening,
+            "redirected SIGTERM-ignoring descendant kept port {port} open after cleanup"
         );
         Ok(())
     }
