@@ -152,7 +152,6 @@ function completeSpan(
   pendingDeferred?: number,
   state?: Record<string, unknown>,
   updates?: PendingBoundaryUpdates,
-  changed?: Record<string, unknown>,
 ): readonly [
   host: Element,
   state: Record<string, unknown> | undefined,
@@ -162,14 +161,17 @@ function completeSpan(
   if (!span) return;
   if (pendingDeferred === 0) {
     if (span[1]) return;
-    const patch = span[6]?.[4];
-    if (changed && patch) {
-      for (const k of Object.keys(patch)) {
-        const next = JSON.stringify(changed[k]);
-        if (next && next !== JSON.stringify(span[5]?.[k])) delete patch[k];
+    if (state) {
+      const patch = span[6]?.[4];
+      if (patch) {
+        for (const k of Object.keys(patch)) {
+          if (Object.hasOwn(state, k) && JSON.stringify(span[5]?.[k]) !== JSON.stringify(state[k])) {
+            delete patch[k];
+          }
+        }
       }
+      span[5] = { ...span[5], ...state };
     }
-    if (state) span[5] = { ...span[5], ...state };
     if (updates) updates[5] = span[6] ??= [[], true, -1, 1];
     if (--span[4]!) return;
   } else {

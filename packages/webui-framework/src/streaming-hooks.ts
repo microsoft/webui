@@ -14,7 +14,6 @@ export type StreamingSpansBridge = readonly [
     pendingDeferred?: number,
     state?: Record<string, unknown>,
     updates?: PendingBoundaryUpdates,
-    changed?: Record<string, unknown>,
   ) => readonly [
     host: Element,
     state: Record<string, unknown> | undefined,

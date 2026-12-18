@@ -414,15 +414,7 @@ function processSentinel(sentinel: Element): boolean {
       retainedUpdateRoots += boundary[2];
       updatableBoundaries.set(target, boundary);
     }
-    unparked = spans?.[2](
-      isSpan ? target : enclosing,
-      isSpan ? pendingDeferred : 0,
-      state,
-      boundary,
-      (payload as BoundaryBootstrap).stateRef != null
-        ? (payload as BoundaryBootstrap).stateDelta
-        : state,
-    );
+    unparked = spans?.[2](isSpan ? target : enclosing, isSpan ? pendingDeferred : 0, state, boundary);
     if (unparked) {
       removeBoundaryScaffolding(sentinel, scriptEl, rangeStart, rangeEnd);
       activateRootsBetween(unparked[0], null, unparked[1], unparked[2]);

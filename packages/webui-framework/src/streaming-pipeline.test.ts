@@ -3540,6 +3540,99 @@ describe('streaming coordinator pipeline', () => {
     assert.equal(__isHaltedForTests(), false);
   });
 
+  for (const encoding of ['stateRef', 'complete'] as const) {
+    test(`interleaved unrelated boundary X gives identical owner reconciliation for ${encoding} B payload`, async () => {
+      let hydratedState: Record<string, unknown> | undefined;
+      const ownerPatches: Array<Record<string, unknown>> = [];
+      const tag = `interleaved-x-${encoding.toLowerCase()}-page`;
+      const page = element(tag, {
+        hook(state) { hydratedState = state; },
+        setState(p) { ownerPatches.push({ ...p }); },
+      });
+      const span = buildSpanCompletion(0, 0, page, {
+        pendingDeferred: 2,
+        state: { heading: 'Home', count: 0, keep: 1 },
+      });
+      predefine(tag);
+      enqueue(span.sentinel);
+      await flush();
+
+      const pageChildren: FakeNode[] = [];
+      const appendOwnerSlot = (
+        seq: number,
+        kind: 0 | 1,
+        boundaryId: number,
+        extra: Record<string, unknown>,
+      ) => {
+        const start = comment(`wb:${boundaryId}`);
+        const end = comment(`/wb:${boundaryId}`);
+        const script = element('script', {
+          attrs: { 'data-webui-boundary': '' },
+          text: JSON.stringify([
+            seq,
+            kind,
+            boundaryId,
+            currentCheckpointPayload({ declarationId: boundaryId, enclosingSpanInstanceId: 0, ...extra }),
+          ]),
+        });
+        const sentinel = element('webui-hydrate');
+        pageChildren.push(start, element('p'), end, script, sentinel);
+        link(page, pageChildren);
+        return sentinel;
+      };
+
+      // 1. Slot A commits as updatable with count: 1:
+      enqueue(appendOwnerSlot(1, 1, 0, { stateRef: 0, stateDelta: { count: 1 } }));
+      await flush();
+      // 2. Host calls update(A, { count: 2, keep: 9 }) while owner is parked:
+      enqueue(buildStateUpdate(2, 0, { count: 2, keep: 9 }).sentinel);
+      await flush();
+      // 3. Unrelated deferred boundary X outside this owner commits with count: 5:
+      const xStart = comment('wb:2');
+      const xEnd = comment('/wb:2');
+      const xScript = element('script', {
+        attrs: { 'data-webui-boundary': '' },
+        text: JSON.stringify([
+          3,
+          1,
+          2,
+          currentCheckpointPayload({
+            declarationId: 2,
+            stateRef: 1,
+            stateDelta: { count: 5 },
+          }),
+        ]),
+      });
+      const xSentinel = element('webui-hydrate');
+      const xHost = element('main');
+      link(xHost, [xStart, element('div'), xEnd, xScript, xSentinel]);
+      enqueue(xSentinel);
+      await flush();
+
+      // 4. Slot B resolves with the same logical state `{ heading: 'Home', count: 5, keep: 1 }`,
+      //    either via empty-delta `stateRef: 3` (resume_current) or complete `state`:
+      enqueue(
+        appendOwnerSlot(
+          4,
+          0,
+          1,
+          encoding === 'stateRef'
+            ? { stateRef: 3 }
+            : { state: { heading: 'Home', count: 5, keep: 1 } },
+        ),
+      );
+      await flush();
+
+      // Both encodings must hydrate with count: 5 and drop stale count: 2, while preserving unchanged keep: 9!
+      assert.deepEqual(hydratedState, { heading: 'Home', count: 5, keep: 1 });
+      assert.deepEqual(ownerPatches, [{ keep: 9 }]);
+
+      enqueue(buildMarkerless(5, 1, {}).sentinel);
+      await flush();
+      assert.equal(__isHaltedForTests(), false);
+    });
+  }
+
   test('unparking a detached parked host abandons it and halts the stream fail-closed', async () => {
     performance.clearMarks();
     let ownerHydrated = false;

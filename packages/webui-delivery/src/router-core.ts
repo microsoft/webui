@@ -536,10 +536,7 @@ export class WebUIRouter {
 
   private hasPendingDocumentStream(): boolean {
     if (typeof document === 'undefined') return false;
-    const isStreaming = !!document.querySelector?.(
-      'meta[name="webui-streaming"][content="1"], [data-ws-span], [data-ws]',
-    );
-    if (!isStreaming) return false;
+    if (!document.querySelector?.('meta[name="webui-streaming"][content="1"]')) return false;
     return !(globalThis.performance?.getEntriesByName?.('webui:streaming:terminal').length);
   }
 

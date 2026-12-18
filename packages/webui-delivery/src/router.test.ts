@@ -3302,7 +3302,7 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
 
     Object.defineProperty(document, 'readyState', { configurable: true, value: 'loading' });
     document.querySelector = ((sel: string) =>
-      sel.includes('[data-ws-span]') ? ({} as Element) : null) as typeof document.querySelector;
+      sel === 'meta[name="webui-streaming"][content="1"]' ? ({} as Element) : null) as typeof document.querySelector;
     priv.isInitialNavigation = false;
     priv.navigateDocument = (p: string) => { docNavTarget = p; };
     priv.fetchPartial = async () => { partialFetched = true; return null; };
@@ -3312,6 +3312,42 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
       assert.equal(docNavTarget, '/about');
       assert.equal(partialFetched, false);
     } finally {
+      if (prevReady) Object.defineProperty(document, 'readyState', prevReady);
+      else delete (document as unknown as Record<string, unknown>).readyState;
+      document.querySelector = prevQs;
+      router.destroy();
+    }
+  });
+
+  test('ordinary non-streaming page with authored data-ws attribute still soft-navigates after load', async () => {
+    performance.clearMarks();
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      isInitialNavigation: boolean;
+      handleNavigation(target: { requestPath: string }): Promise<void>;
+      navigateDocument(path: string): void;
+      clearSsrPreloads(): void;
+      fetchPartial(path: string): Promise<null>;
+    };
+    const prevReady = Object.getOwnPropertyDescriptor(document, 'readyState');
+    const prevQs = document.querySelector;
+    let docNavTarget: string | null = null;
+    let partialFetched = false;
+
+    Object.defineProperty(document, 'readyState', { configurable: true, value: 'complete' });
+    document.querySelector = ((sel: string) =>
+      sel.includes('[data-ws]') ? ({} as Element) : null) as typeof document.querySelector;
+    priv.isInitialNavigation = false;
+    priv.clearSsrPreloads = () => {};
+    priv.navigateDocument = (p: string) => { docNavTarget = p; };
+    priv.fetchPartial = async () => { partialFetched = true; return null; };
+
+    try {
+      await priv.handleNavigation({ requestPath: '/about' });
+      assert.equal(docNavTarget, null);
+      assert.equal(partialFetched, true);
+    } finally {
+      performance.clearMarks();
       if (prevReady) Object.defineProperty(document, 'readyState', prevReady);
       else delete (document as unknown as Record<string, unknown>).readyState;
       document.querySelector = prevQs;
