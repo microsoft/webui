@@ -619,7 +619,7 @@ export class WebUIRouter {
       // fail terminal validation; perform a real document navigation instead so
       // the browser cancels the open stream immediately.
       if (this.hasPendingDocumentStream()) {
-        this.navigateDocument(requestPath);
+        if (!signal?.aborted) this.navigateDocument(requestPath);
         return;
       }
       // Streaming SSR delivers `window.__webui.chain` on the first checkpoint,

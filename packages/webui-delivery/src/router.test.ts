@@ -3291,7 +3291,7 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
     const router = new WebUIRouter();
     const priv = router as unknown as {
       isInitialNavigation: boolean;
-      handleNavigation(target: { requestPath: string }): Promise<void>;
+      handleNavigation(target: { requestPath: string }, signal?: AbortSignal): Promise<void>;
       navigateDocument(path: string): void;
       fetchPartial(path: string): Promise<null>;
     };
@@ -3308,6 +3308,12 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
     priv.fetchPartial = async () => { partialFetched = true; return null; };
 
     try {
+      const aborted = new AbortController();
+      aborted.abort();
+      await priv.handleNavigation({ requestPath: '/stale' }, aborted.signal);
+      assert.equal(docNavTarget, null);
+      assert.equal(partialFetched, false);
+
       await priv.handleNavigation({ requestPath: '/about' });
       assert.equal(docNavTarget, '/about');
       assert.equal(partialFetched, false);
