@@ -162,9 +162,11 @@ function completeSpan(
   if (!span) return;
   if (pendingDeferred === 0) {
     if (span[1]) return;
-    if (changed && span[6]?.[4]) {
-      for (const k of Object.keys(changed)) {
-        if (JSON.stringify(span[5]?.[k]) !== JSON.stringify(changed[k])) delete span[6][4][k];
+    const patch = span[6]?.[4];
+    if (changed && patch) {
+      for (const k of Object.keys(patch)) {
+        const next = JSON.stringify(changed[k]);
+        if (next && next !== JSON.stringify(span[5]?.[k])) delete patch[k];
       }
     }
     if (state) span[5] = { ...span[5], ...state };

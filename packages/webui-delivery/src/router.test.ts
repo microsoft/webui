@@ -3351,6 +3351,49 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
     }
   });
 
+  test('retains document navigation fallback after readyState interactive until webui:streaming:terminal is marked', async () => {
+    performance.clearMarks();
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      isInitialNavigation: boolean;
+      handleNavigation(target: { requestPath: string }): Promise<void>;
+      navigateDocument(path: string): void;
+      clearSsrPreloads(): void;
+      fetchPartial(path: string): Promise<null>;
+    };
+    const prevReady = Object.getOwnPropertyDescriptor(document, 'readyState');
+    const prevQs = document.querySelector;
+    let docNavTarget: string | null = null;
+    let partialFetched = false;
+
+    Object.defineProperty(document, 'readyState', { configurable: true, value: 'interactive' });
+    document.querySelector = ((sel: string) =>
+      sel.includes('meta[name="webui-streaming"]') ? ({} as Element) : null) as typeof document.querySelector;
+    priv.isInitialNavigation = false;
+    priv.clearSsrPreloads = () => {};
+    priv.navigateDocument = (p: string) => { docNavTarget = p; };
+    priv.fetchPartial = async () => { partialFetched = true; return null; };
+
+    try {
+      await priv.handleNavigation({ requestPath: '/about' });
+      assert.equal(docNavTarget, '/about');
+      assert.equal(partialFetched, false);
+
+      // Once the streaming coordinator marks terminal, soft navigation proceeds normally:
+      docNavTarget = null;
+      performance.mark('webui:streaming:terminal');
+      await priv.handleNavigation({ requestPath: '/about' });
+      assert.equal(docNavTarget, null);
+      assert.equal(partialFetched, true);
+    } finally {
+      performance.clearMarks();
+      if (prevReady) Object.defineProperty(document, 'readyState', prevReady);
+      else delete (document as unknown as Record<string, unknown>).readyState;
+      document.querySelector = prevQs;
+      router.destroy();
+    }
+  });
+
   test('rebinds missing descendant route elements parsed after the first streaming checkpoint', async () => {
     const router = new WebUIRouter();
     const priv = router as unknown as {

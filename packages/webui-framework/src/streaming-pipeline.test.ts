@@ -3493,16 +3493,46 @@ describe('streaming coordinator pipeline', () => {
       return sentinel;
     };
 
-    enqueue(appendSlot(1, 1, 0, { title: 'init-A', count: 1, meta: { rev: 1 }, tags: ['a', 'b'], changedObj: { x: 1 } }));
+    enqueue(appendSlot(1, 1, 0, { title: 'init-A', count: 1, meta: { rev: 1 }, tags: ['a', 'b'], changedObj: { x: 1 }, unrelated: { big: [1, 2, 3] } }));
     await flush();
     enqueue(buildStateUpdate(2, 0, { title: 'updated-A', count: 2, meta: { rev: 2 }, tags: ['a', 'b', 'c'], changedObj: { x: 2 } }).sentinel);
     await flush();
     // Complete `state` re-emits unchanged `count`, `meta`, and `tags` (fresh JSON-parsed object/array identities)
-    // alongside changed `title` and `changedObj`:
-    enqueue(appendSlot(3, 0, 1, { title: 'new-B', count: 1, meta: { rev: 1 }, tags: ['a', 'b'], changedObj: { x: 3 } }));
-    await flush();
+    // alongside changed `title`, `changedObj`, and an unrelated `unrelated` object that must NOT be stringified:
+    const seenStringify: unknown[] = [];
+    const origStringify = JSON.stringify;
+    const slotB = appendSlot(3, 0, 1, {
+      title: 'new-B',
+      count: 1,
+      meta: { rev: 1 },
+      tags: ['a', 'b'],
+      changedObj: { x: 3 },
+      unrelated: { big: [1, 2, 3, 4] },
+    });
+    JSON.stringify = ((value: unknown, ...rest: unknown[]) => {
+      seenStringify.push(value);
+      return origStringify(value, ...(rest as [never, never]));
+    }) as typeof JSON.stringify;
+    try {
+      enqueue(slotB);
+      await flush();
+    } finally {
+      JSON.stringify = origStringify;
+    }
 
-    assert.deepEqual(hydratedState, { title: 'new-B', count: 1, meta: { rev: 1 }, tags: ['a', 'b'], changedObj: { x: 3 } });
+    assert.equal(
+      seenStringify.some((v) => typeof v === 'object' && v !== null && 'big' in v),
+      false,
+      'unrelated checkpoint keys not in the queued mirror must not be stringified',
+    );
+    assert.deepEqual(hydratedState, {
+      title: 'new-B',
+      count: 1,
+      meta: { rev: 1 },
+      tags: ['a', 'b'],
+      changedObj: { x: 3 },
+      unrelated: { big: [1, 2, 3, 4] },
+    });
     assert.deepEqual(ownerPatches, [{ count: 2, meta: { rev: 2 }, tags: ['a', 'b', 'c'] }]);
 
     enqueue(buildMarkerless(4, 1, {}).sentinel);

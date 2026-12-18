@@ -166,7 +166,8 @@ function joinBoundaryUpdates(
   updates: PendingBoundaryUpdates,
 ): void {
   if (updates[1]) updates[0].push(el);
-  const err = updates[4] && Object.keys(updates[4]).length && applyStateUpdate(el, updates[4]);
+  const patch = updates[4];
+  const err = patch && Object.keys(patch).length && applyStateUpdate(el, patch);
   if (err) fail(err);
 }
 
