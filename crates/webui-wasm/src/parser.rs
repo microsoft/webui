@@ -147,29 +147,119 @@ fn register_components(
     files: &HashMap<String, String>,
     entry: &str,
 ) -> Result<(), WasmError> {
+    let mut templates: Vec<(&str, &str)> = Vec::new();
+    let mut template_stems: HashSet<&str> = HashSet::new();
+    let mut css_files: Vec<(&str, &str)> = Vec::new();
     for (filename, content) in files {
         if filename != entry && filename.ends_with(".html") {
             let tag_name = filename.trim_end_matches(".html");
             if tag_name.contains('-') {
-                let css_key = format!("{tag_name}.css");
-                let css = files.get(&css_key).map(String::as_str);
-                // A sibling module marks an authored client component. Rust
-                // never analyzes its source; optional projection manifests
-                // provide exact client state surfaces.
-                let script = component_script(files, tag_name);
-                parser.component_registry_mut().register_component(
-                    webui_parser::ComponentRegistration {
-                        tag_name,
-                        html_content: content,
-                        css_content: css,
-                        is_client_owned: script.is_some(),
-                        script_path: script.map(std::path::Path::new),
-                    },
-                )?;
+                template_stems.insert(tag_name);
+                templates.push((tag_name, content.as_str()));
             }
+        } else if filename.ends_with(".css") {
+            css_files.push((filename.as_str(), content.as_str()));
         }
     }
+    templates.sort_unstable_by_key(|(tag_name, _)| *tag_name);
+    css_files.sort_unstable_by_key(|(filename, _)| *filename);
+
+    let styles = resolve_virtual_styles(&template_stems, &css_files)?;
+    for (tag_name, content) in templates {
+        let (css, css_strategy) = match styles.get(tag_name) {
+            Some((_, css, strategy)) => (Some(*css), *strategy),
+            None => (None, None),
+        };
+        // A sibling module marks an authored client component. Rust
+        // never analyzes its source; optional projection manifests
+        // provide exact client state surfaces.
+        let script = component_script(files, tag_name);
+        parser
+            .component_registry_mut()
+            .register_component_with_css_strategy(
+                webui_parser::ComponentRegistration {
+                    tag_name,
+                    html_content: content,
+                    css_content: css,
+                    is_client_owned: script.is_some(),
+                    script_path: script.map(std::path::Path::new),
+                },
+                css_strategy,
+            )?;
+    }
     Ok(())
+}
+
+type MatchedVirtualStyles<'a> = HashMap<&'a str, (&'a str, &'a str, Option<CssStrategy>)>;
+
+/// Resolve companion stylesheets and optional per-component CSS strategy
+/// overrides (`<tag>.css`, `<tag>.style.css`, `<tag>.module.css`) from the
+/// virtual file map. Exact template stems take precedence over delivery
+/// suffixes, ambiguous dual-owner stylesheets fail fast, and `.link.css`
+/// overrides are rejected because WASM builds do not emit external CSS files.
+fn resolve_virtual_styles<'a>(
+    template_stems: &HashSet<&'a str>,
+    css_files: &[(&'a str, &'a str)],
+) -> Result<MatchedVirtualStyles<'a>, WasmError> {
+    let mut styles: MatchedVirtualStyles<'a> = HashMap::new();
+    for &(filename, css) in css_files {
+        let Some(raw_stem) = filename
+            .strip_suffix(".css")
+            .filter(|stem| !stem.is_empty())
+        else {
+            continue;
+        };
+        let exact_matches = template_stems.contains(raw_stem);
+        let override_match = webui_protocol::parse_component_style_filename(filename)
+            .and_then(|(stem, strategy)| strategy.map(|s| (stem, s)))
+            .filter(|(stem, _)| template_stems.contains(stem));
+        let (owner_stem, strategy) = match (exact_matches, override_match) {
+            (true, Some((override_stem, _))) => {
+                return Err(ambiguous_stylesheet(filename, raw_stem, override_stem));
+            }
+            (true, None) => (raw_stem, None),
+            (false, Some((stem, strategy))) => {
+                let parser_strategy = match strategy {
+                    webui_protocol::CssStrategy::Link => {
+                        return Err(unsupported_link_css_override(stem, filename));
+                    }
+                    webui_protocol::CssStrategy::Style => CssStrategy::Style,
+                    webui_protocol::CssStrategy::Module => CssStrategy::Module,
+                };
+                (stem, Some(parser_strategy))
+            }
+            (false, None) => continue,
+        };
+        if let Some((first_name, _, _)) = styles.get(owner_stem) {
+            return Err(conflicting_stylesheets(owner_stem, first_name, filename));
+        }
+        styles.insert(owner_stem, (filename, css, strategy));
+    }
+    Ok(styles)
+}
+
+#[cold]
+#[inline(never)]
+fn conflicting_stylesheets(tag_name: &str, first: &str, second: &str) -> WasmError {
+    WasmError::Parse(webui_parser::ParserError::Component(
+        webui_protocol::conflicting_component_stylesheets_message(tag_name, first, second),
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn ambiguous_stylesheet(css: &str, exact_stem: &str, override_stem: &str) -> WasmError {
+    WasmError::Parse(webui_parser::ParserError::Component(
+        webui_protocol::ambiguous_component_stylesheet_message(css, exact_stem, override_stem),
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn unsupported_link_css_override(tag_name: &str, css_file: &str) -> WasmError {
+    WasmError::Parse(webui_parser::ParserError::Css(format!(
+        "Component '{tag_name}' uses '{css_file}' (Link CSS strategy override), which requires emitting external CSS files. WASM builds do not emit external CSS files; use '{tag_name}.style.css', '{tag_name}.module.css', or '{tag_name}.css' instead, or build with `webui build`."
+    )))
 }
 
 /// Return the virtual file name of a component's authored module, preferring
@@ -183,7 +273,7 @@ fn component_script<'a>(files: &'a HashMap<String, String>, tag_name: &str) -> O
 }
 
 struct ComponentDeliverySnapshot {
-    css: Vec<(String, String)>,
+    css: Vec<(String, String, Option<CssStrategy>)>,
     shadow_dom: Vec<(String, bool)>,
     work_policies: Vec<(String, u8)>,
     inlined_style_deps: HashMap<String, Vec<(usize, String)>>,
@@ -191,7 +281,7 @@ struct ComponentDeliverySnapshot {
 }
 
 fn component_delivery_snapshot(parser: &HtmlParser) -> ComponentDeliverySnapshot {
-    let css: Vec<(String, String)> = parser
+    let css: Vec<(String, String, Option<CssStrategy>)> = parser
         .component_registry()
         .get_all()
         .filter(|component| {
@@ -199,17 +289,20 @@ fn component_delivery_snapshot(parser: &HtmlParser) -> ComponentDeliverySnapshot
                 || parser.is_inlined_style_component(&component.tag_name)
         })
         .filter_map(|component| {
+            let override_strategy = parser
+                .component_registry()
+                .css_strategy_override(&component.tag_name);
             component
                 .css_content
                 .as_ref()
-                .map(|css| (component.tag_name.clone(), css.clone()))
+                .map(|css| (component.tag_name.clone(), css.clone(), override_strategy))
         })
         .collect();
     let inlined_style_deps = parser.inlined_style_deps().clone();
     let inlined_style_tags: HashSet<String> = css
         .iter()
-        .filter(|(tag, _)| parser.is_inlined_style_component(tag))
-        .map(|(tag, _)| tag.clone())
+        .filter(|(tag, _, _)| parser.is_inlined_style_component(tag))
+        .map(|(tag, _, _)| tag.clone())
         .collect();
     let shadow_dom = parser
         .component_shadow_dom_usage()
@@ -233,7 +326,8 @@ fn apply_component_delivery(
     snapshot: ComponentDeliverySnapshot,
     entry: &str,
 ) {
-    protocol.set_css_strategy(webui_protocol::CssStrategy::Style);
+    let default_strategy = webui_protocol::CssStrategy::Style;
+    protocol.set_css_strategy(default_strategy);
     for (tag_name, uses_shadow_dom) in snapshot.shadow_dom {
         if !protocol.fragments.contains_key(&tag_name) {
             continue;
@@ -244,11 +338,15 @@ fn apply_component_delivery(
             .or_default()
             .uses_shadow_dom = uses_shadow_dom;
     }
-    for (tag_name, css) in snapshot.css {
+    for (tag_name, css, override_strategy) in snapshot.css {
         if protocol.fragments.contains_key(&tag_name)
             || snapshot.inlined_style_tags.contains(&tag_name)
         {
-            protocol.components.entry(tag_name).or_default().css = css;
+            let entry = protocol.components.entry(tag_name).or_default();
+            if override_strategy == Some(CssStrategy::Module) {
+                entry.css_strategy = Some(webui_protocol::CssStrategy::Module as i32);
+            }
+            entry.css = css;
         }
     }
     for (tag_name, work_policy) in snapshot.work_policies {

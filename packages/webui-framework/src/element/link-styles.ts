@@ -4,6 +4,7 @@
 import {
   adoptPreparedSheets,
   COMPONENT_LINKS_EAGER,
+  COMPONENT_LINKS_NO_SHARE,
   COMPONENT_ROOT_FRESH,
   listenLink,
   performanceNow,
@@ -32,6 +33,7 @@ import {
 import type { TemplateBlockMeta, TemplateMeta } from '../template-types.js';
 import type { ComponentStyles } from './styles.js';
 import {
+  appendLinkResource,
   awaitPreloadLink,
   collectRootLinkHrefs,
   collectStyleLinkHrefs,
@@ -262,8 +264,12 @@ export function preloadComponentAssetStyles(
   return pending ? Promise.all(pending).then(() => {}) : undefined;
 }
 
-/** Return an already-promoted or promotable shared sheet for one component link URL. */
-export function promotedComponentLinkSheet(owner: Document, href: string): CSSStyleSheet | undefined {
+/** Return an already-promoted or promotable shared sheet for one component link resource or URL. */
+export function promotedComponentLinkSheet(
+  owner: Document,
+  resource: string | { href: string; base?: string },
+): CSSStyleSheet | undefined {
+  const href = typeof resource === 'string' ? resource : resolveAsset(resource.href, owner, resource);
   const record = componentLinkRecords.get(owner)?.get(href);
   return record && (record.sh ?? promoteSource(record));
 }
@@ -291,15 +297,18 @@ export function adoptPromotedComponentLinks(
   return adoptPreparedSheets(root, sheets, flags);
 }
 
-/** Whether this document previously ruled out promotion for this URL. */
-export function isNativeOnlyComponentLink(owner: Document, href: string): boolean {
+/** Append a native-only component link when promotion was already ruled out. */
+export function tryAppendNativeComponentLink(
+  target: ShadowRoot,
+  id: string,
+  resource: { href: string; base?: string },
+): HTMLLinkElement | null | false {
+  const owner = target.ownerDocument;
+  const href = resolveAsset(resource.href, owner, resource);
   const record = componentLinkRecords.get(owner)?.get(href);
-  return record?.m === true && record.u;
-}
-
-/** Skip settling a ready native-only link if no speculative load needs release. */
-export function isSettledNativeComponentLink(link: HTMLLinkElement, href: string): boolean {
-  return link.href === href && link.sheet !== null && !speculativeStylesheetPreloads?.has(href);
+  if (!record?.m || !record.u) return false;
+  const link = appendLinkResource(owner, target, id, href, null);
+  return link.href === href && link.sheet !== null && !speculativeStylesheetPreloads?.has(href) ? null : link;
 }
 
 /**
@@ -336,7 +345,8 @@ export function installComponentLinkStyles(
     records[i].t = timingStartedAt;
     share = false;
   }
-  if ((flags & COMPONENT_LINKS_EAGER) !== 0) share = true;
+  if ((flags & COMPONENT_LINKS_NO_SHARE) !== 0) share = false;
+  else if ((flags & COMPONENT_LINKS_EAGER) !== 0) share = true;
 
   const releasePreloads = (): void => {
     for (const preload of preloads) releaseStylesheetPreload(preload.l);
@@ -345,12 +355,11 @@ export function installComponentLinkStyles(
   // Memory-cached links expose their native sheets on insertion. Settle them
   // before the template is wired: nothing paints in between, so no guard or
   // load wait is needed, and later mounts in this pass can share the result.
+  const prevAdopted = root.adoptedStyleSheets?.length;
   if (preloadsSettled && links.every(link => !requiresNativeLoad(link) || !!link.sheet)) {
     if (!preloadFailed) {
       authorizeLoadedLinks(links, records, timingStartedAt);
-      if (share) {
-        shareLoadedLinks(root, links, records, flags);
-      }
+      if (share) shareLoadedLinks(root, links, records, flags, prevAdopted);
     }
     releasePreloads();
     return;
@@ -389,7 +398,7 @@ export function installComponentLinkStyles(
     if (cancelled) return;
     if (!preloadErrored) {
       authorizeLoadedLinks(links, records, timingStartedAt);
-      if (share) shareLoadedLinks(root, links, records, flags & ~COMPONENT_ROOT_FRESH);
+      if (share) shareLoadedLinks(root, links, records, flags & ~COMPONENT_ROOT_FRESH, prevAdopted);
     }
     reveal();
   };
@@ -711,12 +720,7 @@ function getTemplateLinkStyleState(
   const cached = templateLinkStyles.get(meta);
   if (cached) return cached;
 
-  if (!templateHtmlMayContainLink(meta.h)) {
-    templateLinkStyles.set(meta, NO_LINK_STYLE_STATE);
-    return NO_LINK_STYLE_STATE;
-  }
-
-  const descriptors = getTemplateStylesheets(meta);
+  const descriptors = templateHtmlMayContainLink(meta.h) ? getTemplateStylesheets(meta) : undefined;
   if (!descriptors) {
     templateLinkStyles.set(meta, NO_LINK_STYLE_STATE);
     return NO_LINK_STYLE_STATE;
@@ -729,7 +733,10 @@ function getTemplateLinkStyleState(
   if (descriptors.length === 0) return state;
 
   if (!supportsConstructableStylesheets()) {
-    state.res = fallbackResults(descriptors, 'constructable stylesheets unavailable');
+    const r = typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? 'constructable stylesheets unavailable'
+      : 'native';
+    state.res = descriptors.map(d => ({ href: resolveHref(d.href), r }));
     return state;
   }
 
@@ -791,13 +798,9 @@ function createStylesheetPreload(
   preload.href = href;
   // Speculative preloads must not compete with the page's own requests.
   if (priority === 'low') preload.fetchPriority = priority;
-  if (descriptor?.co !== null && descriptor?.co !== undefined) {
-    preload.crossOrigin = descriptor.co;
-  }
+  if (descriptor?.co != null) preload.crossOrigin = descriptor.co;
   if (descriptor?.int) preload.integrity = descriptor.int;
-  if (descriptor?.rp) {
-    preload.referrerPolicy = descriptor.rp;
-  }
+  if (descriptor?.rp) preload.referrerPolicy = descriptor.rp;
   return preload;
 }
 
@@ -837,13 +840,6 @@ function hasDefaultPreloadAttributes(
   descriptor: TemplateStylesheetDescriptor,
 ): boolean {
   return descriptor.co === null && !descriptor.int && !descriptor.rp;
-}
-
-function fallbackResults(
-  descriptors: readonly TemplateStylesheetDescriptor[],
-  reason: string,
-): readonly LinkStyleFailure[] {
-  return descriptors.map(d => ({ href: resolveHref(d.href), r: reason }));
 }
 
 function unsupportedLinkReason(
@@ -934,23 +930,12 @@ function componentLinkRecordsFor(
   links: readonly HTMLLinkElement[],
 ): ComponentLinkRecord[] {
   let records = componentLinkRecords.get(owner);
-  if (!records) {
-    records = new Map();
-    componentLinkRecords.set(owner, records);
-  }
+  if (!records) componentLinkRecords.set(owner, records = new Map());
   const result = new Array<ComponentLinkRecord>(links.length);
   for (let i = 0; i < links.length; i++) {
     const href = links[i].href;
     let record = records.get(href);
-    if (!record) {
-      record = {
-        a: false,
-        t: Infinity,
-        u: false,
-        m: false,
-      };
-      records.set(href, record);
-    }
+    if (!record) records.set(href, record = { a: false, t: Infinity, u: false, m: false });
     result[i] = record;
   }
   return result;
@@ -989,9 +974,22 @@ function shareLoadedLinks(
   links: readonly HTMLLinkElement[],
   records: readonly ComponentLinkRecord[],
   flags: number,
+  prev: number | undefined,
 ): boolean {
+  if (root.adoptedStyleSheets?.length !== prev) return false;
+  for (let el = links[0].nextElementSibling; el; el = el.nextElementSibling) {
+    if (
+      el.getAttribute('data-webui-resource')
+        ? !links.includes(el as HTMLLinkElement)
+        : el.localName === 'webui-route' && el.querySelector?.('[data-webui-resource]')
+    ) {
+      return false;
+    }
+  }
   const sheets = new Array<CSSStyleSheet>(links.length);
   for (let i = 0; i < links.length; i++) {
+    const p = links[i].parentNode;
+    if (p !== undefined && p !== root) return false;
     const record = records[i];
     const sheet =
       record.sh ??

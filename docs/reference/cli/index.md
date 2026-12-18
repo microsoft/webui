@@ -401,7 +401,7 @@ webui build [APP] --out <OUT> [--entry <FILE>] [--css <MODE>] [--dom <MODE>] [--
 | `APP` | Path to the app folder | `.` (current directory) |
 | `--out <OUT>` | Output folder for protocol and assets, or a `.bin` file path to set the protocol filename (e.g. `./dist/app1.bin`) | *(required)* |
 | `--entry <FILE>` | Entry HTML file name | `index.html` |
-| `--css <STRATEGY>` | CSS delivery strategy: `link`, `style`, or `module` | `link` |
+| `--css <STRATEGY>` | Default CSS delivery strategy for `<name>.css` components: `link`, `style`, or `module` (individual components can override via `<name>.link.css`, `<name>.style.css`, or `<name>.module.css`) | `link` |
 | `--dom <MODE>` | Fallback for components without an authored Shadow root: `shadow` or `light` | `shadow` |
 | `--css-bundle` | Merge component stylesheets into shared chunks. Composes with `--css`; rejected with `--css module`. | *(off)* |
 | `--plugin <NAME>` | Load a parser plugin | *(none)* |
@@ -543,13 +543,13 @@ and `chunkGroups` lists route and lazy-pack component groups consumable by
 `path` is relative to the asset base, `trigger` is the region's `lazy` value,
 `bytes` is the raw pack size, `brotliBytes` is the brotli size at quality 11,
 `hash` is the content hash in the file name, and `scripts` are the module
-specifiers `lazy.webui.js` loads with the region. `stylesheets` are the
-stylesheets the region loads with its pack, in a `--css link` build: paths
+specifiers `lazy.webui.js` loads with the region. `stylesheets` are the effective Link stylesheets the region loads with its pack
+(either under `--css link` or via per-component `.link.css` overrides): paths
 relative to the asset base, such as the emitted file names or bundled chunk
 files, which WebUI also wrote to `--out`. The rendered page gives the lazy
 runtime the same paths, so it fetches them in parallel with the pack. The
-field is always present, like `scripts`, and empty with `--css style` or
-`--css module`, whose packs carry the CSS, and for regions without stylesheets.
+field is always present, like `scripts`, and empty when the region registers
+only `style` or `module` resources (whose packs carry the CSS) or no stylesheets.
 To precache a region, take its `path`, its `stylesheets`, and the output files
 your bundler produced for its `scripts`. The metafile path is collision-checked
 with the other outputs before any file is written.
@@ -1235,11 +1235,11 @@ The `--out` folder will contain:
 ```
 dist/
 ├── protocol.bin        # The WebUI protocol (protobuf binary)
-├── my-card.css         # Component CSS (--css link only)
-└── nav-bar.css         # Component CSS (--css link only)
+├── my-card.css         # Component CSS (Link strategy or .link.css override)
+└── nav-bar.css         # Component CSS (Link strategy or .link.css override)
 ```
 
-With `--css style`, only `protocol.bin` is written - CSS is embedded directly in the protocol's template fragments.
+With `--css style` or `--css module`, only `protocol.bin` is written unless individual components opt into external files with `<component>.link.css`.
 
 ### protocol.bin
 

@@ -118,8 +118,10 @@ Choose or omit each option to tree-shake unused bytes:
 
 If you are migrating from the removed side-effect `import '@microsoft/webui-framework'`
 and want all runtime features enabled before trimming unused imports, pass the
-**single** CSS strategy matching your build's `--css` flag (a WebUI build uses
-one CSS strategy, so do not bundle multiple style engines together):
+CSS strategy matching your build's `--css` flag (or an array of the matching
+installers when per-component `.link.css`, `.style.css`, or `.module.css`
+overrides mix strategies in one build - pass only the strategies listed in
+`requiredCapabilities.styleStrategies` so unused engines tree-shake):
 
 ```ts
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';

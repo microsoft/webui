@@ -273,6 +273,7 @@ export type RequiredStyleCapability = "link" | "light-link" | "style" | "module"
 /** Exact opt-in browser runtime capabilities required by a compiled protocol. */
 export interface RequiredCapabilities {
   styles: RequiredStyleCapability | null;
+  styleStrategies?: RequiredStyleCapability[];
   staticHosts: boolean;
   streaming: boolean;
   streamingSpans: boolean;
@@ -374,6 +375,7 @@ type NativeBuildOptions = Omit<BuildOptions, "projectionManifestObjects"> & {
 
 interface NativeRequiredCapabilities {
   styles?: string | null;
+  styleStrategies?: string[];
   staticHosts: boolean;
   streaming: boolean;
   streamingSpans: boolean;
@@ -409,8 +411,15 @@ interface NativeBuildAddon {
 }
 
 function normalizeRequiredCapabilities(raw: NativeRequiredCapabilities): RequiredCapabilities {
+  const styles = (raw.styles ?? null) as RequiredStyleCapability | null;
+  const styleStrategies = Array.isArray(raw.styleStrategies)
+    ? (raw.styleStrategies as RequiredStyleCapability[])
+    : styles
+      ? [styles]
+      : [];
   return {
-    styles: (raw.styles ?? null) as RequiredStyleCapability | null,
+    styles,
+    styleStrategies,
     staticHosts: Boolean(raw.staticHosts),
     streaming: Boolean(raw.streaming),
     streamingSpans: Boolean(raw.streamingSpans),
@@ -646,41 +655,49 @@ export function verifyRuntimeCapabilities(
   const missing: MissingCapability[] = [];
 
   if (checkRuntime) {
-    if (required.styles === "link" && !flags.hasLinkStyles) {
-      missing.push({
-        capability: "styles",
-        importName: "linkStyles",
-        importSpecifier: "@microsoft/webui-framework/styles/link.js",
-        message:
-          "Missing client stylesheet capability: import { linkStyles } from '@microsoft/webui-framework/styles/link.js' and pass startRuntime({ styles: linkStyles }).",
-      });
-    } else if (
-      required.styles === "light-link" &&
-      !(flags.hasLinkStyles || flags.hasLightLinkStyles)
-    ) {
-      missing.push({
-        capability: "styles",
-        importName: "lightLinkStyles",
-        importSpecifier: "@microsoft/webui-framework/styles/light-link.js",
-        message:
-          "Missing client stylesheet capability: import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js' (or { linkStyles } from '@microsoft/webui-framework/styles/link.js') and pass startRuntime({ styles: lightLinkStyles }).",
-      });
-    } else if (required.styles === "style" && !flags.hasInlineStyles) {
-      missing.push({
-        capability: "styles",
-        importName: "inlineStyles",
-        importSpecifier: "@microsoft/webui-framework/styles/style.js",
-        message:
-          "Missing client stylesheet capability: import { inlineStyles } from '@microsoft/webui-framework/styles/style.js' and pass startRuntime({ styles: inlineStyles }).",
-      });
-    } else if (required.styles === "module" && !flags.hasModuleStyles) {
-      missing.push({
-        capability: "styles",
-        importName: "moduleStyles",
-        importSpecifier: "@microsoft/webui-framework/styles/module.js",
-        message:
-          "Missing client stylesheet capability: import { moduleStyles } from '@microsoft/webui-framework/styles/module.js' and pass startRuntime({ styles: moduleStyles }).",
-      });
+    const requiredStyles: RequiredStyleCapability[] =
+      Array.isArray(required.styleStrategies) && required.styleStrategies.length > 0
+        ? required.styleStrategies
+        : required.styles
+          ? [required.styles]
+          : [];
+    const mixedHint =
+      requiredStyles.length > 1
+        ? " (pass an array such as startRuntime({ styles: [linkStyles, inlineStyles] }) when mixing per-component CSS strategy overrides)"
+        : "";
+    for (const styleCap of requiredStyles) {
+      if (styleCap === "link" && !flags.hasLinkStyles) {
+        missing.push({
+          capability: "styles",
+          importName: "linkStyles",
+          importSpecifier: "@microsoft/webui-framework/styles/link.js",
+          message: `Missing client stylesheet capability: import { linkStyles } from '@microsoft/webui-framework/styles/link.js' and pass startRuntime({ styles: linkStyles })${mixedHint}.`,
+        });
+      } else if (
+        styleCap === "light-link" &&
+        !(flags.hasLinkStyles || flags.hasLightLinkStyles)
+      ) {
+        missing.push({
+          capability: "styles",
+          importName: "lightLinkStyles",
+          importSpecifier: "@microsoft/webui-framework/styles/light-link.js",
+          message: `Missing client stylesheet capability: import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js' (or { linkStyles } from '@microsoft/webui-framework/styles/link.js') and pass startRuntime({ styles: lightLinkStyles })${mixedHint}.`,
+        });
+      } else if (styleCap === "style" && !flags.hasInlineStyles) {
+        missing.push({
+          capability: "styles",
+          importName: "inlineStyles",
+          importSpecifier: "@microsoft/webui-framework/styles/style.js",
+          message: `Missing client stylesheet capability: import { inlineStyles } from '@microsoft/webui-framework/styles/style.js' and pass startRuntime({ styles: inlineStyles })${mixedHint}.`,
+        });
+      } else if (styleCap === "module" && !flags.hasModuleStyles) {
+        missing.push({
+          capability: "styles",
+          importName: "moduleStyles",
+          importSpecifier: "@microsoft/webui-framework/styles/module.js",
+          message: `Missing client stylesheet capability: import { moduleStyles } from '@microsoft/webui-framework/styles/module.js' and pass startRuntime({ styles: moduleStyles })${mixedHint}.`,
+        });
+      }
     }
 
     if (required.staticHosts && !flags.hasStaticHosts) {

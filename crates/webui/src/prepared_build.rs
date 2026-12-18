@@ -488,21 +488,29 @@ impl PreparedBuild {
 fn capabilities_widened(prev: &RequiredCapabilities, next: &RequiredCapabilities) -> bool {
     let RequiredCapabilities {
         styles: next_styles,
+        style_strategies: next_style_strategies,
         static_hosts: next_static_hosts,
         streaming: next_streaming,
         streaming_spans: next_streaming_spans,
         streaming_styles: next_streaming_styles,
         streaming_static_hosts: next_streaming_static_hosts,
     } = next;
-    let styles_widened = match (prev.styles, *next_styles) {
-        (_, None) => false,
-        (None, Some(_)) => true,
-        (Some(p), Some(n)) => {
-            p != n
-                && !(p == crate::RequiredStyleCapability::Link
-                    && n == crate::RequiredStyleCapability::LightLink)
-        }
+    let prev_styles: &[crate::RequiredStyleCapability] = if !prev.style_strategies.is_empty() {
+        &prev.style_strategies
+    } else {
+        prev.styles.as_slice()
     };
+    let next_required_styles: &[crate::RequiredStyleCapability] =
+        if !next_style_strategies.is_empty() {
+            next_style_strategies
+        } else {
+            next_styles.as_slice()
+        };
+    let styles_widened = next_required_styles.iter().any(|needed| {
+        !prev_styles.contains(needed)
+            && !(*needed == crate::RequiredStyleCapability::LightLink
+                && prev_styles.contains(&crate::RequiredStyleCapability::Link))
+    });
     styles_widened
         || (*next_static_hosts && !prev.static_hosts)
         || (*next_streaming && !prev.streaming)

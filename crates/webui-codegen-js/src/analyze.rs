@@ -124,6 +124,7 @@ pub(crate) struct PreparedComponent<'a> {
     pub(crate) is_interaction: bool,
     pub(crate) inert_ssr_only: bool,
     pub(crate) style_only_inlined: bool,
+    pub(crate) css_strategy: CssStrategy,
     pub(crate) css_href: &'a str,
     pub(crate) escaped_css: String,
     pub(crate) css_needs_escape: bool,
@@ -144,6 +145,7 @@ pub(crate) struct PreparedComponent<'a> {
 /// Precomputed style chunk metadata.
 pub(crate) struct PreparedStyleChunk<'a> {
     pub(crate) name: &'a str,
+    pub(crate) css_strategy: CssStrategy,
     pub(crate) css_href: &'a str,
     pub(crate) escaped_css: String,
     pub(crate) css_needs_escape: bool,
@@ -157,6 +159,9 @@ pub(crate) struct AnalyzedProtocol<'a> {
     pub(crate) default_entry: String,
     pub(crate) hydration: bool,
     pub(crate) css_strategy: CssStrategy,
+    pub(crate) uses_link: bool,
+    pub(crate) uses_style: bool,
+    pub(crate) uses_module: bool,
     pub(crate) flags: FeatureFlags,
     /// Sorted fragment IDs; position is the numeric fragment slot `_f0`, `_f1`, ...
     pub(crate) fragment_ids: Vec<&'a str>,
@@ -205,6 +210,9 @@ impl<'a> AnalyzedProtocol<'a> {
 
         let hydration = matches!(options.plugin, JsSsrPlugin::WebUI);
         let css_strategy = protocol.css_strategy();
+        let uses_link = protocol.uses_css_strategy(CssStrategy::Link);
+        let uses_style = protocol.uses_css_strategy(CssStrategy::Style);
+        let uses_module = protocol.uses_css_strategy(CssStrategy::Module);
 
         let mut fragment_ids: Vec<&'a str> =
             protocol.fragments.keys().map(String::as_str).collect();
@@ -224,16 +232,12 @@ impl<'a> AnalyzedProtocol<'a> {
         let style_chunk_index = protocol.style_chunk_index();
 
         let mut flags = scan_features(protocol);
-        let components = build_prepared_components(protocol, css_strategy, &mut flags);
-        let style_chunks = build_prepared_style_chunks(protocol, css_strategy, &mut flags);
+        let components = build_prepared_components(protocol, &mut flags);
+        let style_chunks = build_prepared_style_chunks(protocol, &mut flags);
         let (shadow_asset_manifest, light_asset_hrefs, light_asset_links_html) =
-            build_component_asset_preloads(protocol, css_strategy)?;
-        let prepared_shadow_styles = build_prepared_shadow_styles(
-            protocol,
-            css_strategy,
-            &components,
-            &style_resource_index,
-        );
+            build_component_asset_preloads(protocol, uses_link)?;
+        let prepared_shadow_styles =
+            build_prepared_shadow_styles(protocol, &components, &style_resource_index);
         let boundary_declarations = collect_boundary_declarations(protocol);
         let inline_fragments = compute_inline_fragments(protocol, &options.default_entry);
         let template_attr_fragments =
@@ -249,6 +253,9 @@ impl<'a> AnalyzedProtocol<'a> {
             default_entry: options.default_entry.clone(),
             hydration,
             css_strategy,
+            uses_link,
+            uses_style,
+            uses_module,
             flags,
             fragment_ids,
             fragment_slots,
@@ -761,24 +768,24 @@ fn scan_features(protocol: &WebUIProtocol) -> FeatureFlags {
 
 fn build_prepared_components<'a>(
     protocol: &'a WebUIProtocol,
-    css_strategy: CssStrategy,
     flags: &mut FeatureFlags,
 ) -> BTreeMap<&'a str, PreparedComponent<'a>> {
     let mut map = BTreeMap::new();
     for (tag, comp) in &protocol.components {
+        let comp_strategy = protocol.component_data_css_strategy(comp);
         let css_needs_escape =
-            css_strategy != CssStrategy::Link && style_text_needs_escape(&comp.css);
+            comp_strategy != CssStrategy::Link && style_text_needs_escape(&comp.css);
         if css_needs_escape {
             flags.has_style_escaping = true;
         }
         let inline_source_ineligible =
             css_needs_escape || comp.css.as_bytes().iter().any(|&b| b == b'\r' || b == 0);
-        let escaped_css = if css_strategy != CssStrategy::Link {
+        let escaped_css = if comp_strategy != CssStrategy::Link {
             escape_style_text(&comp.css)
         } else {
             String::new()
         };
-        let module_data_uri = (css_strategy == CssStrategy::Module && !comp.css.is_empty())
+        let module_data_uri = (comp_strategy == CssStrategy::Module && !comp.css.is_empty())
             .then(|| build_css_module_data_uri(&comp.css));
         let bootstrap_template_json = if comp.template_json.is_empty() {
             String::new()
@@ -809,6 +816,7 @@ fn build_prepared_components<'a>(
                 is_interaction,
                 inert_ssr_only: comp.inert_ssr_only,
                 style_only_inlined: !protocol.fragments.contains_key(tag),
+                css_strategy: comp_strategy,
                 css_href: comp.css_href.as_str(),
                 escaped_css,
                 css_needs_escape,
@@ -829,27 +837,28 @@ fn build_prepared_components<'a>(
 
 fn build_prepared_style_chunks<'a>(
     protocol: &'a WebUIProtocol,
-    css_strategy: CssStrategy,
     flags: &mut FeatureFlags,
 ) -> Vec<PreparedStyleChunk<'a>> {
     protocol
         .style_chunks
         .iter()
         .map(|chunk| {
+            let chunk_strategy = protocol.style_chunk_css_strategy(chunk);
             let css_needs_escape =
-                css_strategy != CssStrategy::Link && style_text_needs_escape(&chunk.css);
+                chunk_strategy != CssStrategy::Link && style_text_needs_escape(&chunk.css);
             if css_needs_escape {
                 flags.has_style_escaping = true;
             }
             let inline_source_ineligible =
                 css_needs_escape || chunk.css.as_bytes().iter().any(|&b| b == b'\r' || b == 0);
-            let escaped_css = if css_strategy != CssStrategy::Link {
+            let escaped_css = if chunk_strategy != CssStrategy::Link {
                 escape_style_text(&chunk.css)
             } else {
                 String::new()
             };
             PreparedStyleChunk {
                 name: chunk.name.as_str(),
+                css_strategy: chunk_strategy,
                 css_href: chunk.css_href.as_str(),
                 escaped_css,
                 css_needs_escape,
@@ -862,9 +871,9 @@ fn build_prepared_style_chunks<'a>(
 
 fn build_component_asset_preloads(
     protocol: &WebUIProtocol,
-    css_strategy: CssStrategy,
+    uses_link: bool,
 ) -> Result<(String, Vec<String>, String), CodegenError> {
-    if css_strategy != CssStrategy::Link || protocol.component_asset_style_preloads.is_empty() {
+    if !uses_link || protocol.component_asset_style_preloads.is_empty() {
         return Ok((String::new(), Vec::new(), String::new()));
     }
 
@@ -923,14 +932,11 @@ fn build_component_asset_preloads(
 
 fn build_prepared_shadow_styles<'a>(
     protocol: &'a WebUIProtocol,
-    css_strategy: CssStrategy,
     components: &BTreeMap<&'a str, PreparedComponent<'a>>,
     style_resource_index: &BTreeMap<&'a str, u32>,
 ) -> HashMap<&'a str, (String, u32, bool)> {
     let mut prepared = HashMap::new();
-    if !matches!(css_strategy, CssStrategy::Link | CssStrategy::Style)
-        || !protocol.style_chunks.is_empty()
-    {
+    if !protocol.style_chunks.is_empty() {
         return prepared;
     }
     for (&tag, comp) in components {
@@ -949,7 +955,7 @@ fn build_prepared_shadow_styles<'a>(
         let Some(&resource_index) = style_resource_index.get(tag) else {
             continue;
         };
-        match css_strategy {
+        match comp.css_strategy {
             CssStrategy::Link if !comp.css_href.is_empty() => {
                 let mut html = String::with_capacity(80 + tag.len() + comp.css_href.len());
                 html.push_str("<link rel=\"stylesheet\" href=\"");

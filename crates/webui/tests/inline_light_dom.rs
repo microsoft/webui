@@ -1504,3 +1504,109 @@ fn direct_for_key_works_in_inlined_light_leaves_and_w_inline_fragments_and_rejec
         "unsupported <for> attribute in w-inline must fail: {attr_err}"
     );
 }
+
+#[test]
+fn inlined_light_dom_leaves_honor_per_component_css_strategy_overrides() {
+    // 1. Inlined Light-DOM leaf with `.link.css` inside a parent component under `--css style`
+    let style_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head><title>Inlined</title></head><body><leaf-host></leaf-host></body></html>",
+        ),
+        (
+            "leaf-host/leaf-host.html",
+            "<section><link-leaf></link-leaf></section>",
+        ),
+        ("leaf-host/leaf-host.ts", "export {};"),
+        ("leaf-host/leaf-host.css", "section { display: block; }"),
+        (
+            "link-leaf/link-leaf.html",
+            "<span class=\"ll\">Inline Link</span>",
+        ),
+        ("link-leaf/link-leaf.link.css", ".ll { color: teal; }"),
+    ]);
+    let mut style_opts = light_webui_options(style_app.path());
+    style_opts.css = CssStrategy::Style;
+    let style_build = build(style_opts).expect("build inlined light leaf with .link.css");
+    assert!(
+        !style_build.protocol.fragments.contains_key("link-leaf"),
+        "link-leaf fragment should be compile-time inlined into leaf-host"
+    );
+    assert!(
+        style_build
+            .css_files
+            .iter()
+            .any(|(name, css)| name.contains("link-leaf") && css.contains(".ll")),
+        "inlined .link.css leaf must emit a CSS file: {:?}",
+        style_build.css_files
+    );
+    let style_html = render_ssr(&style_build.protocol_bytes, &json!({})).expect("render style");
+    assert!(
+        style_html.contains("Inline Link"),
+        "inlined leaf markup must render: {style_html}"
+    );
+    assert!(
+        style_html.contains(r#"<link rel="stylesheet""#) && style_html.contains("link-leaf"),
+        "inlined .link.css leaf must emit a <link rel=\"stylesheet\"> in <head>: {style_html}"
+    );
+    assert!(
+        style_html.contains("section { display: block; }"),
+        "host default .css must still emit inline <style>: {style_html}"
+    );
+
+    // 2. Inlined Light-DOM leaves with `.style.css` and `.module.css` under `--css link`
+    let link_app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><head><title>Inlined</title></head><body><leaf-host></leaf-host></body></html>",
+        ),
+        (
+            "leaf-host/leaf-host.html",
+            "<section><style-leaf></style-leaf><mod-leaf></mod-leaf></section>",
+        ),
+        ("leaf-host/leaf-host.ts", "export {};"),
+        ("leaf-host/leaf-host.css", "section { display: block; }"),
+        (
+            "style-leaf/style-leaf.html",
+            "<em class=\"sl\">Inline Style</em>",
+        ),
+        (
+            "style-leaf/style-leaf.style.css",
+            ".sl { color: crimson; }",
+        ),
+        (
+            "mod-leaf/mod-leaf.html",
+            "<strong class=\"ml\">Inline Mod</strong>",
+        ),
+        (
+            "mod-leaf/mod-leaf.module.css",
+            ".ml { color: purple; }",
+        ),
+    ]);
+    let mut link_opts = light_webui_options(link_app.path());
+    link_opts.css = CssStrategy::Link;
+    let link_build =
+        build(link_opts).expect("build inlined light leaves with .style.css/.module.css");
+    assert!(
+        !link_build.protocol.fragments.contains_key("style-leaf")
+            && !link_build.protocol.fragments.contains_key("mod-leaf"),
+        "style-leaf and mod-leaf fragments should be compile-time inlined into leaf-host"
+    );
+    let link_html = render_ssr(&link_build.protocol_bytes, &json!({})).expect("render link");
+    assert!(
+        link_html.contains("Inline Style") && link_html.contains("Inline Mod"),
+        "inlined override leaves must render: {link_html}"
+    );
+    assert!(
+        link_html.contains(r#"<link rel="stylesheet""#) && link_html.contains("leaf-host"),
+        "host default .css must still emit <link rel=\"stylesheet\">: {link_html}"
+    );
+    assert!(
+        link_html.contains(".sl { color: crimson; }") || link_html.contains(".sl{color:crimson}"),
+        "inlined .style.css leaf must emit inline <style>: {link_html}"
+    );
+    assert!(
+        link_html.contains(".ml { color: purple; }") || link_html.contains(".ml{color:purple}"),
+        "inlined .module.css leaf must emit inline <style> SSR sheet: {link_html}"
+    );
+}

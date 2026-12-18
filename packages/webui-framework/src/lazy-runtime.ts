@@ -90,7 +90,6 @@ type Released = readonly [bit: number | undefined, template: WeakRef<TemplateMet
  */
 type Armed = readonly [region: string, url: string, trigger: number, styles?: readonly string[]];
 
-const LISTEN = { capture: true, passive: true };
 const noop = (): void => {};
 function mapEntry<K extends object, V>(map: WeakMap<K, V>, key: K, create: () => V): V;
 function mapEntry<K, V>(map: Map<K, V>, key: K, create: () => V): V;
@@ -208,11 +207,13 @@ export function load(
       throw error;
     }));
   }
-  const scripts = priority !== 'low' || !waitForLoad(() => { loadScripts(region)?.catch(noop); })
-    ? loadScripts(region)
-    : undefined;
   if (styles && (pack || priority !== 'low')) window.__webuiPreloadStyles?.(styles, priority);
-  return Promise.all([pack, scripts]);
+  return Promise.all([
+    pack,
+    priority !== 'low' || !waitForLoad(() => { loadScripts(region)?.catch(noop); })
+      ? loadScripts(region)
+      : undefined,
+  ]);
 }
 
 /** Whether a pack has not finished installing, so its region cannot mount yet. */
@@ -322,53 +323,50 @@ function track(
   start: () => Promise<unknown> | undefined,
   url?: string,
 ): Activation | undefined {
-  const existing = pending.get(host)?.get(key);
-  if (existing) {
-    queueRenderTask(existing);
-    return existing;
-  }
-  const work = start();
-  if (!work) return;
-  const entries = mapEntry(pending, host, () => new Map<ActivationKey, Activation>());
-  const entry: Activation = { element: host };
-  entries.set(key, entry);
-  queueRenderTask(entry);
-  const done = (error?: { readonly value: unknown }): void => {
-    if (entries.get(key) !== entry) return;
-    dropPending(host, entries, key, entry);
-    const before = enterRenderTask(entry);
-    try {
-      const handle = typeof key === 'string' ? undefined : key;
-      const region = handle ? handle[2] : key as string;
-      if (error) {
-        const value = error.value;
-        const box = loadScripts(region, error) as ScriptFailure | undefined;
-        const permanent = box ? !!box[1] : terminal.has(value as object);
-        if (handle) (permanent ? terminal : failed).add(handle);
-        const seen = mapEntry(
-          notified,
-          (Object(value) === value ? value as object : box) ?? error,
-          () => new WeakSet<object>(),
-        );
-        const once = (o: object): boolean => !(permanent && seen.has(o)) && !!seen.add(o);
-        if (
-          once(host)
-          && host.dispatchEvent(lazyEvent<LazyErrorDetail>('lazyerror', { region, url, error: value, transient: !permanent }, true))
-          && once(notified)
-        ) {
-          (globalThis.reportError ?? console.error)(value);
+  let entry = pending.get(host)?.get(key);
+  if (!entry) {
+    const work = start();
+    if (!work) return;
+    const entries = mapEntry(pending, host, () => new Map<ActivationKey, Activation>());
+    entries.set(key, entry = { element: host });
+    const done = (error?: { readonly value: unknown }): void => {
+      if (entries.get(key) !== entry) return;
+      dropPending(host, entries, key, entry!);
+      const before = enterRenderTask(entry!);
+      try {
+        const handle = typeof key === 'string' ? undefined : key;
+        const region = handle ? handle[2] : key as string;
+        if (error) {
+          const value = error.value;
+          const box = loadScripts(region, error) as ScriptFailure | undefined;
+          const permanent = box ? !!box[1] : terminal.has(value as object);
+          if (handle) (permanent ? terminal : failed).add(handle);
+          const seen = mapEntry(
+            notified,
+            (Object(value) === value ? value as object : box) ?? error,
+            () => new WeakSet<object>(),
+          );
+          const once = (o: object): boolean => !(permanent && seen.has(o)) && !!seen.add(o);
+          if (
+            once(host)
+            && host.dispatchEvent(lazyEvent<LazyErrorDetail>('lazyerror', { region, url, error: value, transient: !permanent }, true))
+            && once(notified)
+          ) {
+            (globalThis.reportError ?? console.error)(value);
+          }
+        } else if (handle && handle[0].conds[handle[1]] !== undefined) {
+          host.$toggleCond(handle[0], handle[1]);
         }
-      } else if (handle && handle[0].conds[handle[1]] !== undefined) {
-        host.$toggleCond(handle[0], handle[1]);
+      } catch (thrown) {
+        error ??= { value: thrown };
+      } finally {
+        leaveRenderTask(before);
+        finishRenderTask(entry!, error);
       }
-    } catch (thrown) {
-      error ??= { value: thrown };
-    } finally {
-      leaveRenderTask(before);
-      finishRenderTask(entry, error);
-    }
-  };
-  work.then(() => done(), (value: unknown) => done({ value }));
+    };
+    work.then(() => done(), (value: unknown) => done({ value }));
+  }
+  queueRenderTask(entry);
   return entry;
 }
 
@@ -499,7 +497,9 @@ export const watch = (host: Element): void => {
 };
 
 const listen = (target: EventTarget): void => {
-  'pointerover,focusin,touchstart,pointerdown'.split(',').map(t => target.addEventListener(t, onIntent, LISTEN));
+  'pointerover,focusin,touchstart,pointerdown'.split(',').map(
+    t => target.addEventListener(t, onIntent, { capture: true, passive: true }),
+  );
 };
 
 const onIntent = (event: Event): void => {

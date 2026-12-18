@@ -33,6 +33,8 @@ import {
 } from './style-common.js';
 import { enableInlineStyleEngine } from './styles.js';
 
+declare const __WEBUI_DEV__: boolean;
+
 export type InlineStyleResource = Extract<ComponentStyleResource, { kind: 'style' }>;
 
 /**
@@ -93,7 +95,11 @@ export function resolveStyleCss(
     harvestInlineStyles(owner, catalog, resource);
     if (resource.p !== undefined) resolveInlineStyle(catalog, id, resource.p);
   }
-  return resource.css ?? fail(`Missing component style resource "${id}".`);
+  return resource.css ?? fail(
+    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? `Missing component style resource "${id}".`
+      : 'Missing.',
+  );
 }
 
 /** Promote an inline style resource once into a per-Document shared CSSStyleSheet. */
@@ -137,7 +143,7 @@ export function appendStyleResource(
 export function installInlineStylesRuntime(): void {
   const runtime = enableInlineStyleEngine([appendStyleResource, promoteInlineStyle]);
   runtime.cb = captureInlineStylesBeforeRemove;
-  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  if (typeof window < 'u' && typeof window.addEventListener === 'function') {
     window.__webuiCaptureStyles = captureInlineStylesBeforeRemove;
   }
   setInlineStyleHarvester(harvestInlineStyles);

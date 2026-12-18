@@ -15,46 +15,7 @@ import type { HydrationRange } from './streaming-dom.js';
 import type { StreamedComponentStyles } from './streaming-protocol.js';
 import type { ComponentStyles } from './element/style-catalog.js';
 
-function resolveInlineStyles(
-  resources: Record<string, { kind: string; css?: string | null }>,
-  range?: HydrationRange,
-): void {
-  let pending = 0;
-  for (const id in resources) {
-    if (isPendingInline(resources[id])) pending++;
-  }
-  if (!pending) return;
-
-  const root = range?.[0].parentNode;
-  if (root) {
-    const end = range[1];
-    for (
-      let visited = 0, node: Node | null = range[0].nextSibling;
-      pending > 0 && node && node !== end;
-      node = nextWithinRoot(node, root)
-    ) {
-      if (node.nodeType !== 1) continue;
-      if (++visited > MAX_MARKER_SCAN_NODES) {
-        fail(`Inline component stylesheet scan exceeded ${MAX_MARKER_SCAN_NODES} nodes.`);
-      }
-      const el = node as Element;
-      if (el.tagName === 'STYLE' && el.hasAttribute('data-ws-style')) {
-        const r = resources[el.getAttribute('data-webui-resource') ?? ''];
-        if (isPendingInline(r)) {
-          (r as { css: string | null }).css = el.textContent ?? '';
-          el.removeAttribute('data-ws-style');
-          pending--;
-        }
-      }
-    }
-  }
-
-  if (pending > 0) {
-    const missing: string[] = [];
-    for (const id in resources) if (isPendingInline(resources[id])) missing.push(id);
-    fail(`Missing inline component stylesheet in streaming checkpoint: ${missing.join(', ')}`);
-  }
-}
+declare const __WEBUI_DEV__: boolean;
 
 /**
  * Opt-in installer for streaming inline `<style data-ws-style>` resolution and
@@ -69,11 +30,43 @@ export function streamingStyles(): void {
     styles: StreamedComponentStyles | ComponentStyles,
     range?: HydrationRange,
   ): void => {
-    if (styles?.strategy === 'style' && styles.resources) {
-      resolveInlineStyles(
-        styles.resources as Record<string, { kind: string; css?: string | null }>,
-        range,
-      );
+    const resources = styles?.resources as Record<string, { kind: string; css?: string | null }> | undefined;
+    if (!resources) return;
+    const keys = Object.keys(resources);
+    let pending = 0;
+    for (const id of keys) if (isPendingInline(resources[id])) pending++;
+    if (!pending) return;
+
+    const root = range?.[0].parentNode;
+    if (root) {
+      const end = range[1];
+      for (
+        let visited = 0, node: Node | null = range[0].nextSibling;
+        pending && node && node !== end;
+        node = nextWithinRoot(node, root)
+      ) {
+        if (node.nodeType !== 1) continue;
+        if (++visited > MAX_MARKER_SCAN_NODES) {
+          fail(
+            typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+              ? `Inline component stylesheet scan exceeded ${MAX_MARKER_SCAN_NODES} nodes.`
+              : 'limit',
+          );
+        }
+        const el = node as Element;
+        if (el.tagName === 'STYLE' && el.hasAttribute('data-ws-style')) {
+          const r = resources[el.getAttribute('data-webui-resource') ?? ''];
+          if (isPendingInline(r)) {
+            (r as { css: string | null }).css = el.textContent ?? '';
+            el.removeAttribute('data-ws-style');
+            pending--;
+          }
+        }
+      }
+    }
+
+    if (pending) {
+      fail(`Missing inline component stylesheet in streaming checkpoint: ${keys.filter(id => isPendingInline(resources[id])).join(', ')}`);
     }
   };
 }

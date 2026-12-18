@@ -207,8 +207,10 @@ fragment graph but different client payloads and marker conventions.
   outlets, plugin data, and boundaries.
 - Per-component client-template data, effective DOM/work policy, and
   hydration/navigation state surfaces.
-- Build-wide token inventory, CSS delivery policy, ordered style resources,
-  optional preload hints, and other precomputed render metadata.
+- Build-wide token inventory, default CSS delivery policy with optional
+  per-component and per-chunk overrides honored across SSR, generated renderers,
+  and the client, ordered style resources, optional preload hints, and other
+  precomputed render metadata.
 
 References connect records without copying component bodies into every use.
 Routes are nested in the fragment graph, not maintained in a parallel global

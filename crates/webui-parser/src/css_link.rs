@@ -18,6 +18,7 @@ pub const DEFAULT_CSS_FILE_NAME_TEMPLATE: &str = DEFAULT_ASSET_FILE_NAME_TEMPLAT
 #[derive(Debug, Clone)]
 pub struct CssLinkOptions {
     file_name_template: AssetFileNameTemplate,
+    validation_error: Option<String>,
     cache: Arc<Mutex<HashMap<String, CssLinkHref>>>,
 }
 
@@ -42,8 +43,35 @@ impl CssLinkOptions {
                 .map_err(|error| ParserError::Css(error.to_string()))?;
         Ok(Self {
             file_name_template,
+            validation_error: None,
             cache: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Create Link-mode CSS options whose validation is deferred until a
+    /// component or chunk actually uses [`crate::CssStrategy::Link`].
+    pub(crate) fn deferred(file_name_template: String) -> Self {
+        match Self::try_new(file_name_template.clone()) {
+            Ok(options) => options,
+            Err(error) => Self {
+                file_name_template: AssetFileNameTemplate::new_unchecked(file_name_template),
+                validation_error: Some(error.to_string()),
+                cache: Arc::new(Mutex::new(HashMap::new())),
+            },
+        }
+    }
+
+    /// Validate the Link-mode CSS filename template.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParserError::Css`] when a deferred template contains unknown
+    /// tokens or unsafe path bytes.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(error) = &self.validation_error {
+            return Err(ParserError::Css(error.clone()));
+        }
+        Ok(())
     }
 
     /// Resolve the emitted filename for a component stylesheet.
@@ -107,6 +135,7 @@ impl Default for CssLinkOptions {
             file_name_template: AssetFileNameTemplate::new_unchecked(
                 DEFAULT_CSS_FILE_NAME_TEMPLATE.to_string(),
             ),
+            validation_error: None,
             cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }

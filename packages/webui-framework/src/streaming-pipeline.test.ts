@@ -854,6 +854,40 @@ describe('streaming inline styles', () => {
       restore();
     }
   });
+
+  test('resolves a streamed .style.css override inside a link-default checkpoint', async () => {
+    __resetStreamingCoordinatorForTests();
+    const { messages, restore } = captureErrors();
+    try {
+      const styleEl = element('style', {
+        attrs: {
+          'data-webui-resource': 'inline-override',
+          'data-webui-strategy': 'style',
+          'data-ws-style': '',
+        },
+        text: 'inline-override { color: green; }',
+      });
+      const boundary = buildBoundary(0, 0, [element('div', { children: [styleEl] })], {
+        styleInventory: '01',
+        componentStyles: {
+          version: 1,
+          strategy: 'link',
+          resources: {
+            'link-card': { kind: 'link', href: '/link-card.css' },
+            'inline-override': { kind: 'style', css: null },
+          },
+          closures: { 'link-card': ['link-card', 'inline-override'] },
+        },
+      });
+      enqueue(boundary.sentinel);
+      await flush();
+      assert.deepEqual(messages, []);
+      assert.equal(styleEl.getAttribute('data-ws-style'), null);
+      assertScaffoldCleaned(boundary);
+    } finally {
+      restore();
+    }
+  });
 });
 
 // ── Tests ────────────────────────────────────────────────────────────
@@ -2015,6 +2049,7 @@ describe('streaming coordinator pipeline', () => {
           return v as never;
         },
         () => false,
+        () => undefined,
       ]);
       assert.equal(styleCatalogContract.pendingCatalogStyles, undefined);
       assert.deepEqual(registered, [nonEmptyCatalog]);

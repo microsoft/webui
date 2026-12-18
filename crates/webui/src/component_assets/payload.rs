@@ -91,10 +91,10 @@ pub(super) fn render_style_resource<'a>(
             "component asset style resource for <{tag}> is missing protocol metadata"
         )));
     }
-    let Some(resource) = protocol.component_style_resource(tag) else {
+    let Some((resource, strategy)) = protocol.component_style_resource_with_strategy(tag) else {
         return Ok(None);
     };
-    Ok(Some(match protocol.css_strategy() {
+    Ok(Some(match strategy {
         CssStrategy::Link => RenderedStyleResource::Link(resource),
         CssStrategy::Style => RenderedStyleResource::Style(resource),
         CssStrategy::Module => RenderedStyleResource::Module(resource),

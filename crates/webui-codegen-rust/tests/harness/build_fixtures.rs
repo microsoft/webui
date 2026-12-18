@@ -1340,6 +1340,61 @@ DepsHost.define('deps-host');"#,
                 ),
             ],
         },
+        // 27. Mixed per-component CSS strategy overrides (`.link.css`, `.style.css`, `.module.css`)
+        FixtureSpec {
+            name: "mixed_css_strategies",
+            css: CssStrategy::Style,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: false,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>Mixed CSS</title></head>
+<body>
+  <boundary name="nav"><link-nav></link-nav></boundary>
+  <boundary name="deferred" defer><style-card></style-card><mod-chip></mod-chip></boundary>
+  <boundary name="route">
+    <route path="/" component="home-panel" exact></route>
+    <route path="/detail" component="detail-panel" exact></route>
+  </boundary>
+</body>
+</html>"#,
+                ),
+                (
+                    "link-nav/link-nav.html",
+                    r#"<template shadowrootmode="open"><nav class="ln">{{navLabel}}</nav></template>"#,
+                ),
+                ("link-nav/link-nav.link.css", ".ln { color: teal; }"),
+                (
+                    "style-card/style-card.html",
+                    r#"<template shadowrootmode="open"><section class="sc">{{cardTitle}}</section></template>"#,
+                ),
+                ("style-card/style-card.style.css", ".sc { color: crimson; }"),
+                (
+                    "mod-chip/mod-chip.html",
+                    r#"<template shadowrootmode="open"><span class="mc">{{chipLabel}}</span></template>"#,
+                ),
+                ("mod-chip/mod-chip.module.css", ".mc { color: purple; }"),
+                (
+                    "home-panel/home-panel.html",
+                    r#"<template><div class="hp">Home Style</div></template>"#,
+                ),
+                ("home-panel/home-panel.css", ".hp { color: navy; }"),
+                (
+                    "detail-panel/detail-panel.html",
+                    r#"<template><article class="dp">Detail Link</article></template>"#,
+                ),
+                (
+                    "detail-panel/detail-panel.link.css",
+                    ".dp { color: forestgreen; }",
+                ),
+            ],
+        },
         // 28. Entry-document <if> pruning cohort with bundled Light CSS + reactive component <if>
         FixtureSpec {
             name: "entry_if_cohort",

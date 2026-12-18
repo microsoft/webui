@@ -30,6 +30,11 @@ pub mod attrs;
 pub use asset_base::{validate_asset_base, AssetBaseError, AssetBaseProblem};
 mod lazy;
 pub use lazy::{lazy_block_id, lazy_fragment_id};
+pub mod style_filename;
+pub use style_filename::{
+    ambiguous_component_stylesheet_message, conflicting_component_stylesheets_message,
+    css_strategy_for_template_paths, parse_component_style_filename, COMPONENT_STYLE_SUFFIXES,
+};
 
 #[cfg(any(feature = "content-identity", feature = "projection-manifest"))]
 mod build_hash;
@@ -624,6 +629,8 @@ pub struct StyleClosureUnit<'a> {
     pub resource: Option<&'a str>,
     /// Covering chunk index, or `None` for a standalone component stylesheet.
     pub chunk: Option<u32>,
+    /// Effective CSS delivery strategy for this unit.
+    pub strategy: CssStrategy,
 }
 
 impl CssStrategy {
@@ -685,19 +692,93 @@ impl WebUiProtocol {
             .is_some_and(|component| component.uses_shadow_dom)
     }
 
-    /// Return the stored style resource for a component.
-    ///
-    /// Link protocols identify a resource by `css_href`; Style and Module
-    /// protocols retain the compiled CSS bytes. An empty field means that the
-    /// component has no paired style resource.
+    /// Return the effective CSS delivery strategy for `component`, falling
+    /// back to the protocol default when no per-component override is set.
+    #[inline]
     #[must_use]
-    pub fn component_style_resource(&self, tag_name: &str) -> Option<&str> {
-        let component = self.components.get(tag_name)?;
-        let resource = match self.css_strategy() {
+    pub fn component_data_css_strategy(&self, component: &ComponentData) -> CssStrategy {
+        component
+            .css_strategy
+            .and_then(|value| CssStrategy::try_from(value).ok())
+            .unwrap_or_else(|| self.css_strategy())
+    }
+
+    /// Return the effective CSS delivery strategy for `tag_name`, falling back
+    /// to the protocol default when no per-component override is set.
+    #[inline]
+    #[must_use]
+    pub fn component_css_strategy(&self, tag_name: &str) -> CssStrategy {
+        self.components.get(tag_name).map_or_else(
+            || self.css_strategy(),
+            |c| self.component_data_css_strategy(c),
+        )
+    }
+
+    /// Return the effective CSS delivery strategy for a bundled `chunk`,
+    /// falling back to the protocol default when no override is set.
+    #[inline]
+    #[must_use]
+    pub fn style_chunk_css_strategy(&self, chunk: &StyleChunk) -> CssStrategy {
+        chunk
+            .css_strategy
+            .and_then(|value| CssStrategy::try_from(value).ok())
+            .unwrap_or_else(|| self.css_strategy())
+    }
+
+    /// Return whether the protocol default, any component/chunk, or any
+    /// component-asset style preload uses `strategy`.
+    #[must_use]
+    pub fn uses_css_strategy(&self, strategy: CssStrategy) -> bool {
+        self.css_strategy() == strategy
+            || (strategy == CssStrategy::Link && !self.component_asset_style_preloads.is_empty())
+            || self
+                .components
+                .values()
+                .any(|c| self.component_data_css_strategy(c) == strategy)
+            || self
+                .style_chunks
+                .iter()
+                .any(|c| self.style_chunk_css_strategy(c) == strategy)
+    }
+
+    /// Return the stored style resource and effective strategy for `component`.
+    #[inline]
+    #[must_use]
+    pub fn component_data_style_resource<'a>(
+        &self,
+        component: &'a ComponentData,
+    ) -> (Option<&'a str>, CssStrategy) {
+        let strategy = self.component_data_css_strategy(component);
+        let resource = match strategy {
             CssStrategy::Link => component.css_href.as_str(),
             CssStrategy::Style | CssStrategy::Module => component.css.as_str(),
         };
-        (!resource.is_empty()).then_some(resource)
+        ((!resource.is_empty()).then_some(resource), strategy)
+    }
+
+    /// Return the stored style resource and effective strategy for a component
+    /// in a single lookup.
+    #[inline]
+    #[must_use]
+    pub fn component_style_resource_with_strategy(
+        &self,
+        tag_name: &str,
+    ) -> Option<(&str, CssStrategy)> {
+        let component = self.components.get(tag_name)?;
+        let (resource, strategy) = self.component_data_style_resource(component);
+        resource.map(|res| (res, strategy))
+    }
+
+    /// Return the stored style resource for a component.
+    ///
+    /// Link components identify a resource by `css_href`; Style and Module
+    /// components retain the compiled CSS bytes. An empty field means that the
+    /// component has no paired style resource.
+    #[inline]
+    #[must_use]
+    pub fn component_style_resource(&self, tag_name: &str) -> Option<&str> {
+        let component = self.components.get(tag_name)?;
+        self.component_data_style_resource(component).0
     }
 
     /// Return a precomputed style closure for `root`.
@@ -1292,7 +1373,7 @@ impl WebUiProtocol {
         inlined_style_deps: &HashMap<String, Vec<(usize, String)>>,
     ) -> HashSet<String> {
         let mut retained = HashSet::new();
-        if self.css_strategy() != CssStrategy::Link {
+        if !self.uses_css_strategy(CssStrategy::Link) {
             return retained;
         }
         let has_routes = self.fragments.values().any(|list| {
@@ -2123,16 +2204,10 @@ impl WebUiProtocol {
         roots.sort_unstable();
         roots.dedup();
 
-        let has_style_resources = match self.css_strategy() {
-            CssStrategy::Link => self
-                .components
-                .values()
-                .any(|component| !component.css_href.is_empty()),
-            CssStrategy::Style | CssStrategy::Module => self
-                .components
-                .values()
-                .any(|component| !component.css.is_empty()),
-        };
+        let has_style_resources = self
+            .components
+            .values()
+            .any(|component| self.component_data_style_resource(component).0.is_some());
         if !has_style_resources {
             eager_css_ifs.clear();
             self.style_closures = roots
@@ -2322,7 +2397,7 @@ impl WebUiProtocol {
     #[must_use]
     pub fn style_chunk_resource(&self, chunk: u32) -> Option<(&str, &str)> {
         let chunk = self.style_chunks.get(chunk as usize)?;
-        let resource = match self.css_strategy() {
+        let resource = match self.style_chunk_css_strategy(chunk) {
             CssStrategy::Link => chunk.css_href.as_str(),
             CssStrategy::Style | CssStrategy::Module => chunk.css.as_str(),
         };
@@ -2410,10 +2485,15 @@ impl WebUiProtocol {
         let chunk = if closure.style_chunks.is_empty() {
             let tag = closure.component_tags.get(position)?.as_str();
             let fallback = || {
+                let (resource, strategy) = self.components.get(tag).map_or_else(
+                    || (None, self.css_strategy()),
+                    |component| self.component_data_style_resource(component),
+                );
                 Some(StyleClosureUnit {
                     name: tag,
-                    resource: self.component_style_resource(tag),
+                    resource,
                     chunk: None,
+                    strategy,
                 })
             };
             let Some(index) = chunk_index.get(tag).copied() else {
@@ -2439,12 +2519,16 @@ impl WebUiProtocol {
             *closure.style_chunks.get(position)?
         };
         let record = self.style_chunks.get(chunk as usize)?;
+        let strategy = self.style_chunk_css_strategy(record);
+        let raw_resource = match strategy {
+            CssStrategy::Link => record.css_href.as_str(),
+            CssStrategy::Style | CssStrategy::Module => record.css.as_str(),
+        };
         Some(StyleClosureUnit {
             name: record.name.as_str(),
-            resource: self
-                .style_chunk_resource(chunk)
-                .map(|(_, resource)| resource),
+            resource: (!raw_resource.is_empty()).then_some(raw_resource),
             chunk: Some(chunk),
+            strategy,
         })
     }
 
@@ -2498,6 +2582,25 @@ impl WebUiProtocol {
         CssStrategy::try_from(self.css_strategy).map_err(|_| {
             ProtocolError::Validation(format!("unknown CSS strategy value: {}", self.css_strategy))
         })?;
+        for (tag, component) in &self.components {
+            if let Some(value) = component.css_strategy {
+                CssStrategy::try_from(value).map_err(|_| {
+                    ProtocolError::Validation(format!(
+                        "unknown CSS strategy value for component `{tag}`: {value}"
+                    ))
+                })?;
+            }
+        }
+        for chunk in &self.style_chunks {
+            if let Some(value) = chunk.css_strategy {
+                CssStrategy::try_from(value).map_err(|_| {
+                    ProtocolError::Validation(format!(
+                        "unknown CSS strategy value for style chunk `{}`: {value}",
+                        chunk.name
+                    ))
+                })?;
+            }
+        }
         if !self.asset_base.is_empty() {
             validate_asset_base(&self.asset_base)
                 .map_err(|error| ProtocolError::Validation(error.to_string()))?;
@@ -3733,6 +3836,55 @@ mod tests {
     }
 
     #[test]
+    fn test_per_component_and_chunk_css_strategy_roundtrip_and_validation() {
+        let mut protocol = sample_protocol();
+        protocol.css_strategy = CssStrategy::Link as i32;
+        protocol.components.insert(
+            "inline-badge".to_string(),
+            ComponentData {
+                css: ".badge { color: red; }".to_string(),
+                css_strategy: Some(CssStrategy::Style as i32),
+                ..Default::default()
+            },
+        );
+        protocol.style_chunks.push(StyleChunk {
+            name: "chunk_style_0".to_string(),
+            css: ".badge { color: red; }".to_string(),
+            css_strategy: Some(CssStrategy::Style as i32),
+            ..Default::default()
+        });
+
+        let bytes = protocol.to_protobuf().expect("encode valid overrides");
+        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode valid overrides");
+        assert_eq!(
+            decoded.component_css_strategy("inline-badge"),
+            CssStrategy::Style
+        );
+        assert_eq!(
+            decoded.style_chunk_css_strategy(&decoded.style_chunks[0]),
+            CssStrategy::Style
+        );
+
+        let mut bad_comp = protocol.clone();
+        bad_comp
+            .components
+            .get_mut("inline-badge")
+            .expect("component exists")
+            .css_strategy = Some(99);
+        let bad_comp_bytes = bad_comp.to_protobuf().expect("encode bad component");
+        let comp_err = WebUIProtocol::from_protobuf(&bad_comp_bytes)
+            .expect_err("unknown component css_strategy must fail validation");
+        assert!(comp_err.to_string().contains("inline-badge"));
+
+        let mut bad_chunk = protocol;
+        bad_chunk.style_chunks[0].css_strategy = Some(77);
+        let bad_chunk_bytes = bad_chunk.to_protobuf().expect("encode bad chunk");
+        let chunk_err = WebUIProtocol::from_protobuf(&bad_chunk_bytes)
+            .expect_err("unknown style chunk css_strategy must fail validation");
+        assert!(chunk_err.to_string().contains("chunk_style_0"));
+    }
+
+    #[test]
     fn test_protobuf_all_fragment_types() {
         let mut fragments = HashMap::new();
         fragments.insert(
@@ -4384,5 +4536,26 @@ mod tests {
 
         let decoded = WebUIProtocol::from_protobuf(&bytes_first).expect("decode failed");
         assert_eq!(protocol, decoded);
+    }
+
+    #[test]
+    fn uses_css_strategy_recognizes_component_asset_style_preloads_as_link() {
+        let mut protocol = WebUIProtocol::new(HashMap::new());
+        protocol.set_css_strategy(CssStrategy::Style);
+        assert!(!protocol.uses_css_strategy(CssStrategy::Link));
+
+        protocol
+            .component_asset_style_preloads
+            .push(ComponentAssetStylePreload {
+                root: "remote-card".to_string(),
+                style_hrefs: vec!["remote-card.css".to_string()],
+            });
+
+        assert!(
+            protocol.uses_css_strategy(CssStrategy::Link),
+            "component_asset_style_preloads must count as Link strategy usage even under --css style"
+        );
+        assert!(protocol.uses_css_strategy(CssStrategy::Style));
+        assert!(!protocol.uses_css_strategy(CssStrategy::Module));
     }
 }

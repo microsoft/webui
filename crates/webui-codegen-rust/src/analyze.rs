@@ -32,6 +32,9 @@ pub(crate) struct AnalyzedProtocol {
     pub(crate) style_resources: Vec<AnalyzedStyleResource>,
     pub(crate) style_closures: BTreeMap<String, AnalyzedStyleClosure>,
     pub(crate) css_strategy: CssStrategy,
+    pub(crate) uses_link: bool,
+    pub(crate) uses_style: bool,
+    pub(crate) uses_module: bool,
     pub(crate) initial_state_strategy: InitialStateStrategy,
     pub(crate) component_asset_manifest: String,
     pub(crate) component_asset_links: String,
@@ -95,6 +98,7 @@ pub(crate) struct AnalyzedComponent {
     pub(crate) legacy_template: String,
     pub(crate) css_href: String,
     pub(crate) css: String,
+    pub(crate) css_strategy: CssStrategy,
     pub(crate) hydration_mode: StaticProjectionMode,
     pub(crate) hydration_keys: Vec<String>,
     pub(crate) navigation_mode: StaticNavigationMode,
@@ -110,6 +114,7 @@ pub(crate) struct AnalyzedStyleResource {
     pub(crate) name: String,
     pub(crate) style_bit: u32,
     pub(crate) component_bit: Option<u32>,
+    pub(crate) css_strategy: CssStrategy,
     pub(crate) resource: String,
     pub(crate) resource_json: String,
     pub(crate) members: Vec<String>,
@@ -326,6 +331,9 @@ pub(crate) fn analyze_protocol(
         style_resources,
         style_closures,
         css_strategy: protocol.css_strategy(),
+        uses_link: protocol.uses_css_strategy(CssStrategy::Link),
+        uses_style: protocol.uses_css_strategy(CssStrategy::Style),
+        uses_module: protocol.uses_css_strategy(CssStrategy::Module),
         initial_state_strategy: InitialStateStrategy::try_from(protocol.initial_state_strategy)
             .unwrap_or(InitialStateStrategy::Full),
         component_asset_manifest,
@@ -369,16 +377,16 @@ fn build_style_resources(
     style_ineligible: &[u8],
 ) -> (Vec<AnalyzedStyleResource>, HashMap<String, usize>) {
     let mut entries: BTreeMap<String, AnalyzedStyleResource> = BTreeMap::new();
-    let strategy = protocol.css_strategy();
 
     for tag in protocol.components.keys() {
         let Some(res) = protocol.component_style_resource(tag) else {
             continue;
         };
+        let res_strategy = protocol.component_css_strategy(tag);
         let style_bit = style_index.get(tag).copied().unwrap_or(0);
         let component_bit = component_index.get(tag).copied();
         let needs_style_escape = style_escape.contains(tag);
-        let inline_source_eligible = strategy == CssStrategy::Style
+        let inline_source_eligible = res_strategy == CssStrategy::Style
             && !needs_style_escape
             && !codegen::bit_set_in_bytes(style_ineligible, style_bit);
         let resource_json = script_safe_json_string(res);
@@ -388,6 +396,7 @@ fn build_style_resources(
                 name: tag.clone(),
                 style_bit,
                 component_bit,
+                css_strategy: res_strategy,
                 resource: res.to_owned(),
                 resource_json,
                 members: Vec::new(),
@@ -401,7 +410,8 @@ fn build_style_resources(
     }
 
     for chunk in &protocol.style_chunks {
-        let resource = match strategy {
+        let res_strategy = protocol.style_chunk_css_strategy(chunk);
+        let resource = match res_strategy {
             CssStrategy::Link => chunk.css_href.as_str(),
             CssStrategy::Style | CssStrategy::Module => chunk.css.as_str(),
         };
@@ -410,7 +420,7 @@ fn build_style_resources(
         }
         let style_bit = style_index.get(&chunk.name).copied().unwrap_or(0);
         let needs_style_escape = style_escape.contains(&chunk.name);
-        let inline_source_eligible = strategy == CssStrategy::Style
+        let inline_source_eligible = res_strategy == CssStrategy::Style
             && !needs_style_escape
             && !codegen::bit_set_in_bytes(style_ineligible, style_bit);
         let resource_json = script_safe_json_string(resource);
@@ -426,6 +436,7 @@ fn build_style_resources(
                 name: chunk.name.clone(),
                 style_bit,
                 component_bit: None,
+                css_strategy: res_strategy,
                 resource: resource.to_owned(),
                 resource_json,
                 members: chunk.component_tags.clone(),
@@ -456,7 +467,6 @@ fn build_style_closures(
     resources: &[AnalyzedStyleResource],
 ) -> BTreeMap<String, AnalyzedStyleClosure> {
     let mut out = BTreeMap::new();
-    let strategy = protocol.css_strategy();
 
     for (root, closure) in &protocol.style_closures {
         let count = WebUIProtocol::style_closure_unit_count(closure);
@@ -473,7 +483,7 @@ fn build_style_closures(
                 units.push(res_idx);
             }
         }
-        let static_html = prebake_closure_html(protocol, strategy, &units, resources);
+        let static_html = prebake_closure_html(protocol, &units, resources);
         out.insert(
             root.clone(),
             AnalyzedStyleClosure {
@@ -490,7 +500,6 @@ fn build_style_closures(
 
 fn prebake_closure_html(
     protocol: &WebUIProtocol,
-    strategy: CssStrategy,
     units: &[usize],
     resources: &[AnalyzedStyleResource],
 ) -> String {
@@ -500,7 +509,7 @@ fn prebake_closure_html(
         let Some(res) = resources.get(idx) else {
             continue;
         };
-        match strategy {
+        match res.css_strategy {
             CssStrategy::Link => {
                 let base = default_base.filter(|_| codegen::is_base_relative(&res.resource));
                 webui_handler::append_component_style_link_to_string(
@@ -513,7 +522,7 @@ fn prebake_closure_html(
             CssStrategy::Style | CssStrategy::Module => {
                 html.push_str("<style data-webui-resource=\"");
                 webui_handler::append_escaped_to_string(&mut html, &res.name);
-                html.push_str(if strategy == CssStrategy::Module {
+                html.push_str(if res.css_strategy == CssStrategy::Module {
                     "\" data-webui-strategy=\"module\">"
                 } else {
                     "\" data-webui-strategy=\"style\">"
@@ -679,6 +688,7 @@ fn build_components(
             legacy_template,
             css_href,
             css,
+            css_strategy: protocol.component_css_strategy(name),
             hydration_mode,
             hydration_keys,
             navigation_mode,
@@ -1190,13 +1200,17 @@ fn build_static_entry_bootstrap(
 
     // Shadow Link preloads at head_end.
     let mut reachable_shadow_preload_units = Vec::new();
-    if strategy == CssStrategy::Link {
+    if protocol.uses_css_strategy(CssStrategy::Link) {
         let mut seen = HashSet::new();
         for comp in &reachable {
             if protocol.component_uses_shadow_dom(comp) {
                 if let Some(closure) = style_closures.get(comp) {
                     for &unit_idx in &closure.unit_indices {
-                        if seen.insert(unit_idx) {
+                        if style_resources
+                            .get(unit_idx)
+                            .is_some_and(|r| r.css_strategy == CssStrategy::Link)
+                            && seen.insert(unit_idx)
+                        {
                             reachable_shadow_preload_units.push(unit_idx);
                         }
                     }
@@ -1279,13 +1293,14 @@ fn build_static_entry_bootstrap(
 
     // Pre-baked css hrefs and module style specs (completed after componentStyles
     // so style-only compile-time inlined Light-DOM leaf CSS resources are included).
-    let mut css_hrefs: Vec<&str> = if strategy == CssStrategy::Link {
+    let mut css_hrefs: Vec<&str> = if protocol.uses_css_strategy(CssStrategy::Link) {
         reachable
             .iter()
             .filter_map(|name| {
                 protocol
                     .components
                     .get(name)
+                    .filter(|c| protocol.component_data_css_strategy(c) == CssStrategy::Link)
                     .map(|c| c.css_href.as_str())
                     .filter(|h| !h.is_empty())
             })
@@ -1294,14 +1309,14 @@ fn build_static_entry_bootstrap(
         Vec::new()
     };
 
-    let mut style_specs: Vec<&str> = if strategy == CssStrategy::Module {
+    let mut style_specs: Vec<&str> = if protocol.uses_css_strategy(CssStrategy::Module) {
         reachable
             .iter()
             .filter(|name| {
-                protocol
-                    .components
-                    .get(name.as_str())
-                    .is_some_and(|c| !c.css.is_empty())
+                protocol.components.get(name.as_str()).is_some_and(|c| {
+                    protocol.component_data_css_strategy(c) == CssStrategy::Module
+                        && !c.css.is_empty()
+                })
             })
             .map(String::as_str)
             .collect()
@@ -1375,7 +1390,7 @@ fn build_static_entry_bootstrap(
             if !res.style_only_inlined || res.resource.is_empty() {
                 continue;
             }
-            match strategy {
+            match res.css_strategy {
                 CssStrategy::Link => {
                     if !css_hrefs.contains(&res.resource.as_str()) {
                         css_hrefs.push(res.resource.as_str());
@@ -1421,17 +1436,19 @@ fn build_static_entry_bootstrap(
         codegen::escape_script_safe_json(&serde_json::to_string(&style_specs).unwrap_or_default())
     };
 
-    let static_component_styles_json =
-        if strategy != CssStrategy::Style || style_resource_indices.is_empty() {
-            Some(prebake_static_component_styles_json(
-                strategy,
-                &style_roots,
-                &style_resource_indices,
-                style_resources,
-            ))
-        } else {
-            None
-        };
+    let has_style_resource = style_resource_indices
+        .iter()
+        .any(|&idx| style_resources[idx].css_strategy == CssStrategy::Style);
+    let static_component_styles_json = if !has_style_resource {
+        Some(prebake_static_component_styles_json(
+            strategy,
+            &style_roots,
+            &style_resource_indices,
+            style_resources,
+        ))
+    } else {
+        None
+    };
 
     StaticEntryBootstrap {
         reachable_components: reachable,
@@ -1478,7 +1495,7 @@ fn prebake_static_component_styles_json(
         }
         out.push_str(&script_safe_json_string(&res.name));
         out.push_str(":{");
-        match strategy {
+        match res.css_strategy {
             CssStrategy::Link => {
                 out.push_str("\"href\":");
                 out.push_str(&res.resource_json);

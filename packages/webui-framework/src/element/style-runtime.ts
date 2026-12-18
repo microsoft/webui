@@ -71,17 +71,15 @@ export function installComponentStyleRuntime(runtime: ComponentStyleRuntime): vo
 /** Whether one component has registered or pre-startup queued style work. */
 export function hasCatalogStyleWork(
   rootId: string,
-  document: Document = globalThis.document,
-  onlyModule = false,
+  doc: Document = globalThis.document,
+  onlyModule?: boolean,
 ): boolean {
-  if (styleCatalogBridge) return styleCatalogBridge[4](rootId, document, onlyModule);
-  const has = (styles: ComponentStyles | undefined): boolean =>
-    (!onlyModule || styles?.strategy === 'module') && (styles?.closures?.[rootId]?.length ?? 0) > 0;
-  if (has((document?.defaultView ?? globalThis.window)?.__webui?.componentStyles)) return true;
-  if (pendingCatalogStyles) {
-    for (const [s, d = globalThis.document] of pendingCatalogStyles) {
-      if (d === document && has(s as ComponentStyles | undefined)) return true;
-    }
+  if (styleCatalogBridge) return styleCatalogBridge[4](rootId, doc, onlyModule);
+  const bags = [(doc?.defaultView ?? globalThis.window)?.__webui?.componentStyles as ComponentStyles | undefined];
+  if (pendingCatalogStyles) for (const e of pendingCatalogStyles) if (!e[1] || e[1] === doc) bags.push(e[0] as ComponentStyles);
+  for (const s of bags) {
+    const c = s?.closures?.[rootId];
+    if (c) for (const id of c) if (!onlyModule || bags.some(x => x?.resources?.[id]?.kind === 'module')) return true;
   }
   return false;
 }
@@ -90,17 +88,24 @@ export function requireComponentStyleRuntime(
   tag: string,
   meta: TemplateMeta,
   ownerDocument: Document = globalThis.document,
-  ssrLight = false,
+  ssrLight?: boolean,
 ): ComponentStyleRuntime | undefined {
   if (componentStyleRuntime && (!meta.sd || installedStyleCaps !== 1)) return componentStyleRuntime;
   const links = containsTemplateLinks(meta);
-  if (links || hasCatalogStyleWork(tag, ownerDocument, ssrLight && !componentStyleRuntime)) {
+  if (links || (!componentStyleRuntime && hasCatalogStyleWork(tag, ownerDocument, ssrLight))) {
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-      const s = links ? 'link' : (ownerDocument?.defaultView ?? globalThis.window)?.__webui?.componentStyles?.strategy;
-      const h = s === 'module' ? " (import { moduleStyles } from '@microsoft/webui-framework/styles/module.js')"
-        : s === 'style' ? " (import { inlineStyles } from '@microsoft/webui-framework/styles/style.js')"
-        : s === 'link' ? (meta.sd || links ? " (import { linkStyles } from '@microsoft/webui-framework/styles/link.js')" : " (import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js')")
-        : '';
+      const s = (ownerDocument?.defaultView ?? globalThis.window)?.__webui?.componentStyles;
+      const k = links
+        ? 'l'
+        : ssrLight
+          ? 'm'
+          : s?.resources?.[s.closures?.[tag]?.[0] ?? '']?.kind || s?.strategy || '';
+      const i = k ? 'l_sm'.indexOf(k[0]) || (meta.sd || links ? 1 : 0) : -1;
+      let h = '';
+      if (i >= 0) {
+        const [fn, sub] = [['lightLinkStyles', 'light-link'], ['linkStyles', 'link'], ['inlineStyles', 'style'], ['moduleStyles', 'module']][i];
+        h = ` (import { ${fn} } from '@microsoft/webui-framework/styles/${sub}.js')`;
+      }
       fail(`Pass { styles } to startRuntime() before mounting styled <${tag}>${h}.`);
     }
     fail('Missing.');
@@ -115,8 +120,6 @@ export function styleTargetFor(host: HTMLElement): Document | ShadowRoot {
 }
 
 function containsTemplateLinks(meta: TemplateMeta): boolean {
-  if (templatesWithoutLinks.has(meta)) return false;
-  if (templateHasMarkup(meta, templateHtmlMayContainLink)) return true;
-  templatesWithoutLinks.add(meta);
-  return false;
+  return !templatesWithoutLinks.has(meta) &&
+    (templateHasMarkup(meta, templateHtmlMayContainLink) || (templatesWithoutLinks.add(meta), false));
 }

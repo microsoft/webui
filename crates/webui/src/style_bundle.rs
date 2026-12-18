@@ -79,19 +79,24 @@ pub(crate) fn bundle_style_chunks(
         }
     }
 
-    let emit_files = protocol.css_strategy() == CssStrategy::Link;
+    let default_strategy = protocol.css_strategy();
     let mut files = Vec::new();
     let mut chunks = Vec::with_capacity(plan.chunks.len());
     for chunk in &plan.chunks {
         let css = concatenate(&chunk.component_tags, css_by_tag)?;
         let name = chunk_name(&chunk.component_tags);
+        let chunk_strategy = chunk
+            .component_tags
+            .first()
+            .map_or(default_strategy, |tag| protocol.component_css_strategy(tag));
         let mut record = StyleChunk {
             name,
             css: String::new(),
             css_href: String::new(),
             component_tags: chunk.component_tags.clone(),
+            css_strategy: (chunk_strategy != default_strategy).then_some(chunk_strategy as i32),
         };
-        if emit_files {
+        if chunk_strategy == CssStrategy::Link {
             let resolved = css_link_options.resolve_chunk(&record.name, &css);
             record.css_href.clone_from(&resolved.filename);
             files.push((resolved.filename, css));
@@ -152,8 +157,19 @@ fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePla
     // to agree, which `split_interleaved_chunks` verifies.
     let isolated: Vec<bool> = components
         .iter()
-        .map(|tag| protocol.component_uses_shadow_dom(tag))
+        .map(|tag| {
+            protocol.component_uses_shadow_dom(tag)
+                || protocol.component_css_strategy(tag) == CssStrategy::Module
+        })
         .collect();
+    let strategies: Vec<CssStrategy> = components
+        .iter()
+        .map(|tag| protocol.component_css_strategy(tag))
+        .collect();
+    let traits = ComponentChunkTraits {
+        isolated: &isolated,
+        strategies: &strategies,
+    };
     let mut owner = vec![usize::MAX; components.len()];
     let mut chunks: Vec<Vec<usize>> = Vec::new();
     let entry_scope_roots: std::collections::HashSet<String> = {
@@ -180,7 +196,7 @@ fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePla
             &members,
             &splits,
             ChunkAssignRules {
-                isolated: &isolated,
+                traits: &traits,
                 consumers: &consumers,
             },
             &mut owner,
@@ -224,20 +240,26 @@ fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePla
     }))
 }
 
+/// Per-component traits governing chunk boundaries.
+struct ComponentChunkTraits<'a> {
+    isolated: &'a [bool],
+    strategies: &'a [CssStrategy],
+}
+
 /// Constraints governing how contiguous unowned components may be grouped.
 struct ChunkAssignRules<'a> {
-    isolated: &'a [bool],
+    traits: &'a ComponentChunkTraits<'a>,
     consumers: &'a ConsumerMatrix,
 }
 
 /// Assign every still-unowned component of one closure to a chunk.
 ///
-/// Already-owned components, `isolated` components, and `splits` (entry-`<if>`
-/// insertion points) act as boundaries; the contiguous unowned stretches
-/// between them are grouped by identical consumer sets. Splitting at these
-/// boundaries keeps every chunk contiguous in closure order so later
-/// compatibility checks do not shatter neighbors and active entry `<if>` styles
-/// can be interleaved in exact source order.
+/// Already-owned components, `isolated` components, strategy changes, and
+/// `splits` (entry-`<if>` insertion points) act as boundaries; the contiguous
+/// unowned stretches between them are grouped by identical consumer sets.
+/// Splitting at these boundaries keeps every chunk contiguous in closure order
+/// so later compatibility checks do not shatter neighbors and active entry
+/// `<if>` styles can be interleaved in exact source order.
 fn assign_chunks(
     members: &[usize],
     splits: &[usize],
@@ -245,10 +267,7 @@ fn assign_chunks(
     owner: &mut [usize],
     chunks: &mut Vec<Vec<usize>>,
 ) {
-    let ChunkAssignRules {
-        isolated,
-        consumers,
-    } = rules;
+    let ChunkAssignRules { traits, consumers } = rules;
     let mut start = 0;
     let mut split_idx = 0;
     while start < members.len() {
@@ -261,17 +280,19 @@ fn assign_chunks(
             start += 1;
             continue;
         }
-        if isolated[component] {
+        if traits.isolated[component] {
             owner[component] = chunks.len();
             chunks.push(vec![component]);
             start += 1;
             continue;
         }
+        let strategy = traits.strategies[component];
         let mut end = start;
         while end < next_split
             && end < members.len()
             && owner[members[end]] == usize::MAX
-            && !isolated[members[end]]
+            && !traits.isolated[members[end]]
+            && traits.strategies[members[end]] == strategy
         {
             end += 1;
         }
