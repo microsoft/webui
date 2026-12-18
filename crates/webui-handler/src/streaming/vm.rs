@@ -131,6 +131,12 @@ pub(crate) struct ContinuationVm {
     /// makes that an O(1) checked invariant rather than an assumption about a
     /// protocol the handler did not build.
     open_repeats: usize,
+    /// Active Shadow DOM component depth (tracks ShadowRoots even when no
+    /// style closures exist).
+    shadow_depth: u32,
+    /// Active `<outlet />` nesting depth so inline route content mounted in an
+    /// enclosing layout shell's outlet does not park the shell span.
+    outlet_depth: u32,
 }
 
 /// Immutable per-entry projection surface shared by every response.
@@ -239,6 +245,8 @@ pub(crate) struct DeferredBoundary {
     pub(crate) route_base: Option<Box<str>>,
     pub(crate) route_children: Vec<WebUiFragmentRoute>,
     pub(crate) style_source_scope: bool,
+    pub(crate) enclosing_span_instance_id: Option<u32>,
+    pub(crate) enclosing_span_tag: Option<Box<str>>,
 }
 
 /// The suspended occurrence awaiting `resume` or `advance` (defer).
@@ -264,6 +272,8 @@ struct OpenSpan {
     id: SpanInstanceId,
     tag: Box<str>,
     capture: RecordCapture,
+    deferred_boundaries: u32,
+    outlet_depth: u32,
 }
 
 enum Frame {
@@ -287,6 +297,7 @@ struct ComponentEndFrame {
     saved_local_vars: crate::ScopeMap,
     component_slot: u32,
     owns_css_tree: bool,
+    uses_shadow_dom: bool,
     saved_style_source_scope: bool,
 }
 
@@ -367,6 +378,8 @@ impl ContinuationVm {
             component_count: protocol.component_index().len(),
             pending_span_candidate: None,
             open_repeats: 0,
+            shadow_depth: 0,
+            outlet_depth: 0,
         })
     }
 
@@ -603,7 +616,7 @@ impl ContinuationVm {
         context: &mut WebUIProcessContext<'data, '_, '_>,
     ) -> Result<()> {
         self.validate_defer()?;
-        if !context.shadow_style_roots.is_empty() {
+        if self.shadow_depth > 0 || !context.shadow_style_roots.is_empty() {
             let declaration_id = self.pending.map_or(0, |p| p.declaration_id);
             return Err(boundary_not_deferrable_error(declaration_id));
         }
@@ -685,6 +698,14 @@ impl ContinuationVm {
         if self.deferred_index.len() <= index {
             self.deferred_index.resize(index + 1, u16::MAX);
         }
+        let (enclosing_span_instance_id, enclosing_span_tag) = self
+            .open_spans
+            .last_mut()
+            .filter(|span| span.outlet_depth == self.outlet_depth)
+            .map_or((None, None), |span| {
+                span.deferred_boundaries = span.deferred_boundaries.saturating_add(1);
+                (Some(span.id.raw()), Some(span.tag.clone()))
+            });
         self.deferred_entries.push(Some(DeferredBoundary {
             target: DeferredBodyTarget {
                 instance_id: pending.instance_id,
@@ -697,6 +718,8 @@ impl ContinuationVm {
             route_base,
             route_children,
             style_source_scope,
+            enclosing_span_instance_id,
+            enclosing_span_tag,
         }));
         self.deferred_index[index] = entry_slot;
         self.deferred_count = self.deferred_count.saturating_add(1);
@@ -1126,10 +1149,17 @@ impl ContinuationVm {
                 .insert(component.fragment_id.clone());
         }
         let slot = fragment_slot(protocol, &component.fragment_id)?;
-        let owns_css_tree =
-            WebUIHandler::component_owns_css_tree(&component.fragment_id, protocol.protocol());
+        let uses_shadow_dom = protocol
+            .protocol()
+            .components
+            .get(&component.fragment_id)
+            .is_some_and(|data| data.uses_shadow_dom);
+        let owns_css_tree = uses_shadow_dom && !protocol.protocol().style_closures.is_empty();
         if owns_css_tree {
             WebUIHandler::push_shadow_style_root(&component.fragment_id, context)?;
+        }
+        if uses_shadow_dom {
+            self.shadow_depth = self.shadow_depth.saturating_add(1);
         }
         let saved_local_vars = std::mem::take(&mut context.local_vars);
         let mut saved_component_attrs = std::mem::replace(
@@ -1150,6 +1180,7 @@ impl ContinuationVm {
             saved_local_vars,
             component_slot: slot,
             owns_css_tree,
+            uses_shadow_dom,
             saved_style_source_scope,
         })))?;
         self.push(Frame::EnterFragment(slot))?;
@@ -1171,6 +1202,9 @@ impl ContinuationVm {
         context.component_borrowed_attrs.clear();
         context.collecting_component_attrs = false;
         streaming_state(context)?.restore_style_source_scope(frame.saved_style_source_scope);
+        if frame.uses_shadow_dom {
+            self.shadow_depth = self.shadow_depth.saturating_sub(1);
+        }
         if frame.owns_css_tree {
             let component = protocol
                 .fragment_id(frame.component_slot)
@@ -1373,9 +1407,8 @@ impl ContinuationVm {
             })?;
         let owner = Arc::clone(&declaration.owner);
         let name = Arc::clone(&declaration.name);
-        let deferrable = boundary.deferrable
-            && context.shadow_style_roots.is_empty()
-            && self.open_spans.is_empty();
+        let deferrable =
+            boundary.deferrable && self.shadow_depth == 0 && context.shadow_style_roots.is_empty();
         let descriptor = BoundaryDescriptor {
             instance_id,
             declaration_id: boundary.declaration_id,
@@ -1494,6 +1527,7 @@ impl ContinuationVm {
                 instance_id: active.instance_id.raw(),
                 declaration_id: active.declaration_id,
                 enclosing_span_instance_id,
+                enclosing_span_tag: None,
                 updatable: active.mode == BoundaryMode::Updatable,
                 deferred: false,
             },
@@ -1546,6 +1580,8 @@ impl ContinuationVm {
             id,
             tag: tag.into(),
             capture,
+            deferred_boundaries: 0,
+            outlet_depth: self.outlet_depth,
         });
         Ok(id)
     }
@@ -1586,6 +1622,7 @@ impl ContinuationVm {
         let result = handler.emit_streaming_range_record(
             RangeRecord::Span {
                 instance_id: span.id.raw(),
+                pending_deferred: span.deferred_boundaries,
             },
             context,
         );
@@ -1755,6 +1792,7 @@ impl ContinuationVm {
                 }
             }
         }
+        self.outlet_depth = self.outlet_depth.saturating_add(1);
         self.push(Frame::Outlet(Box::new(OutletFrame {
             routes,
             index: 0,
@@ -1770,6 +1808,7 @@ impl ContinuationVm {
         context: &mut WebUIProcessContext<'_, '_, '_>,
     ) -> Result<()> {
         if frame.index >= frame.routes.len() {
+            self.outlet_depth = self.outlet_depth.saturating_sub(1);
             return Ok(());
         }
         let index = frame.index;

@@ -44,18 +44,28 @@ out-of-order Declarative Partial Updates (DPU) within one response:
   authored), parks only that occurrence's compact frame coordinates and lexical
   scope (no full-state clone and no DOM buffering), skips its body, and
   continues flushing the shell until the next boundary or `body_end`.
-- Out-of-order deferral requires an entry-document HTML parent outside
-  ShadowRoots and enclosing component spans (entry `<body>`, entry `<if>`, or
-  inline Document-scoped `<route>` content; components *inside* that boundary,
-  whether Shadow DOM or Light DOM, hydrate normally when patched).
+- Out-of-order deferral requires a Document TreeScope (Light DOM) HTML parent
+  outside ShadowRoots — entry `<body>`, entry `<if>`, inline Document-scoped
+  `<route>` content, or Light-DOM component templates and their routed
+  `<outlet />` descendants (components *inside* a deferred boundary, whether
+  Shadow DOM or Light DOM, hydrate normally when patched).
   Boundaries inside `<svg>` / `<math>` are rejected at compile time; boundaries
   authored with `<fallback>` or `defer` directly or transitively inside a
-  ShadowRoot or enclosing component template are rejected at compile time
-  (`boundary-not-deferrable`) so enclosing component spans never hydrate against
-  fallback DOM before `body_end`. Boundaries inside ShadowRoots or component
-  templates without `<fallback>` / `defer` remain valid for in-order `resume()`,
-  and attempting to defer them via `advance()` fails before writing a byte
-  without poisoning the session.
+  ShadowRoot are rejected at compile time (`boundary-not-deferrable`) because
+  `<template for>` patches appended to `<body>` cannot cross shadow boundaries.
+  Boundaries inside ShadowRoots without `<fallback>` / `defer` remain valid for
+  in-order `resume()`, and attempting to defer them via `advance()` fails before
+  writing a byte without poisoning the session.
+- When a deferred boundary sits directly inside a Light-DOM component template,
+  that direct owner's span completion record (`kind: 3`) carries
+  `pendingDeferred: N` and its deferred `<template for="wb{id}">` patches carry
+  `enclosingSpanInstanceId` (omitting scriptless mode so the owner can settle).
+  `streaming/spans.js` parks only that direct owner while decrementing enclosing
+  ancestors' `openChildren`, so enclosing Light-DOM layout shells (for example a
+  routed `<outlet />` shell) hydrate early as soon as shell + fallback markup
+  arrives. Each deferred boundary activates its inner roots immediately via
+  `enclosingSpanInstanceId` bypass and merges its resolved state into the parked
+  owner, which hydrates once its final deferred boundary commits before `</body>`.
 - If deferred occurrences remain when the shell reaches structural `body_end`,
   the handler flushes any `body_inject` / `$webui.bodyEnd` HTML and pauses
   before terminal (`boundary: None, done: false`). Deferred occurrences are
@@ -130,8 +140,9 @@ writes:
    scopes are treated as opaque.
 2. **Interactive patch**:
    `<template for="wb{id}"><!--wb:{id}-->...HTML...<!--/wb:{id}--><script type="application/json" data-webui-boundary>[seq, kind, id, payload]</script><webui-hydrate></webui-hydrate></template>`
-   (omitting `enclosingSpanInstanceId` because all shell spans closed before
-   `body_end`).
+   (omitting `enclosingSpanInstanceId` for entry/inline-outlet boundaries, or
+   carrying `enclosingSpanInstanceId` when resolving a deferred slot inside a
+   parked Light-DOM component span).
 3. **Scriptless pure-HTML patch** (`BoundaryMode::Final` with zero WebUI
    component hosts and no virtual SSR seeds):
    `<template for="wb{id}">...HTML...</template>\n`, omitting `<!--wb:{id}-->`,

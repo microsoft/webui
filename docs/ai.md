@@ -1455,11 +1455,12 @@ Follow these `ElementInternals` rules in WebUI components:
 Streaming is an opt-in host integration, not required for ordinary SSR.
 `<boundary>` declares a named checkpoint; boundaries cannot nest, occur inside
 repeats, or sit inside `<svg>` / `<math>`. Add an optional direct `<fallback>`
-child (or boolean `defer`) on entry-document HTML boundaries (outside
-ShadowRoots and enclosing component spans) to defer slow regions via
+child (or boolean `defer`) on Document TreeScope (Light DOM) HTML boundaries —
+in the entry document or inside Light-DOM component templates and routed
+`<outlet />` descendants, outside ShadowRoots — to defer slow regions via
 `advance()` and resolve them in any completion order via `resume()` /
 `resume_current()` (`resumeCurrent()`), while still allowing fast boundaries
-(and component-owned boundaries) to stream inline in order in the same
+(and ShadowRoot-enclosed boundaries) to stream inline in order in the same
 response. Out-of-order
 deferral uses native HTML `<template for>` on Chrome/Edge 150+ and an automatic
 lazy fallback (~1.4 KB brotli, O(1) observers) on Firefox/Safari. Start the
@@ -1468,7 +1469,8 @@ browser streaming coordinator with pure-ESM `startStreaming(options?)` from
 `startStreaming()` when `<boundary>` is only in the entry document with external
 `<link>` or no CSS and scripted/native elements; pass `spans: streamingSpans`
 (`streaming/spans.js`) when `<boundary>` lives inside reusable component
-templates; pass `styles: streamingStyles` (`streaming/styles.js`) when streaming
+templates (enabling early Light-DOM shell hydration while inner deferred
+boundaries resolve before `</body>`); pass `styles: streamingStyles` (`streaming/styles.js`) when streaming
 `--css style` inline stylesheets; and pass `staticHosts: streamingStaticHosts(...)`
 (`streaming/static-hosts.js`) when boundaries stream scriptless `th: 1`
 custom-element hosts (or use a conditional

@@ -824,14 +824,18 @@ impl SessionCore {
             writer: real_writer,
         } = call;
 
+        let enclosing_span_instance_id = deferred.enclosing_span_instance_id;
+        let enclosing_span_tag = deferred.enclosing_span_tag;
         let decl = protocol.boundary_declaration(declaration_id);
         let can_stream_direct = decl.is_some_and(|d| {
             !d.may_emit_link
                 && (mode == BoundaryMode::Updatable
+                    || enclosing_span_instance_id.is_some()
                     || d.hydration_class
                         != crate::route_handler::BoundaryHydrationClass::Conditional)
         });
-        let static_scriptless = can_stream_direct
+        let static_scriptless = enclosing_span_instance_id.is_none()
+            && can_stream_direct
             && mode == BoundaryMode::Final
             && decl.is_some_and(|d| {
                 d.hydration_class == crate::route_handler::BoundaryHydrationClass::StaticScriptless
@@ -850,6 +854,8 @@ impl SessionCore {
         let saved_style_scope = self.streaming.style_source_scope();
         self.streaming
             .restore_style_source_scope(deferred.style_source_scope);
+        let saved_current_span =
+            std::mem::replace(&mut self.streaming.current_span, enclosing_span_instance_id);
         let target = deferred.target;
 
         let commit_result = if can_stream_direct {
@@ -874,6 +880,8 @@ impl SessionCore {
                             target,
                             instance_id,
                             declaration_id,
+                            enclosing_span_instance_id,
+                            enclosing_span_tag: enclosing_span_tag.as_deref(),
                             mode,
                             static_scriptless,
                         },
@@ -918,6 +926,8 @@ impl SessionCore {
                             handler,
                             instance_id,
                             declaration_id,
+                            enclosing_span_instance_id,
+                            enclosing_span_tag: enclosing_span_tag.as_deref(),
                             mode,
                             body: &body,
                         },
@@ -959,6 +969,7 @@ impl SessionCore {
         self.render.route_base = saved_route_base;
         self.render.route_children = saved_route_children;
         self.streaming.restore_style_source_scope(saved_style_scope);
+        self.streaming.current_span = saved_current_span;
 
         match commit_result {
             Ok(()) => {
@@ -1257,6 +1268,8 @@ struct DirectDeferredArgs<'a> {
     target: super::vm::DeferredBodyTarget,
     instance_id: BoundaryInstanceId,
     declaration_id: u32,
+    enclosing_span_instance_id: Option<u32>,
+    enclosing_span_tag: Option<&'a str>,
     mode: BoundaryMode,
     static_scriptless: bool,
 }
@@ -1312,7 +1325,8 @@ fn emit_deferred_direct<'data>(
             super::checkpoint::RangeRecord::Boundary {
                 instance_id: raw_id,
                 declaration_id: args.declaration_id,
-                enclosing_span_instance_id: None,
+                enclosing_span_instance_id: args.enclosing_span_instance_id,
+                enclosing_span_tag: args.enclosing_span_tag,
                 updatable: args.mode == BoundaryMode::Updatable,
                 deferred: true,
             },
@@ -1328,6 +1342,8 @@ struct DeferredPatchArgs<'a> {
     handler: &'a WebUIHandler,
     instance_id: BoundaryInstanceId,
     declaration_id: u32,
+    enclosing_span_instance_id: Option<u32>,
+    enclosing_span_tag: Option<&'a str>,
     mode: BoundaryMode,
     body: &'a str,
 }
@@ -1348,7 +1364,8 @@ fn emit_deferred_patch(
     );
     let light_virtual_css = context.virtual_ssr.take_light_style_rules();
     let has_virtual_seeds = context.virtual_ssr.has_seeds();
-    let scriptless = args.mode == BoundaryMode::Final
+    let scriptless = args.enclosing_span_instance_id.is_none()
+        && args.mode == BoundaryMode::Final
         && super::streaming_state(context)?.checkpoint_tags.is_empty()
         && !has_virtual_seeds
         && light_virtual_css.is_empty();
@@ -1393,7 +1410,8 @@ fn emit_deferred_patch(
             super::checkpoint::RangeRecord::Boundary {
                 instance_id: args.instance_id.raw(),
                 declaration_id: args.declaration_id,
-                enclosing_span_instance_id: None,
+                enclosing_span_instance_id: args.enclosing_span_instance_id,
+                enclosing_span_tag: args.enclosing_span_tag,
                 updatable: args.mode == BoundaryMode::Updatable,
                 deferred: true,
             },

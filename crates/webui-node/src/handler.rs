@@ -1811,6 +1811,185 @@ mod tests {
     }
 
     #[test]
+    fn streaming_routed_light_dom_shell_matches_rust_handler_byte_for_byte() {
+        use webui_handler::{
+            BoundaryMode as HandlerBoundaryMode, Protocol as HandlerProtocol, SessionOptions,
+            StreamingSession as HandlerStreamingSession, WebUIHandler,
+        };
+        use webui_parser::{ComponentRegistration, DomStrategy, HtmlParser, ParserOptions};
+        use webui_protocol::{ComponentData, InitialStateStrategy, StateProjectionMode};
+
+        let mut parser = HtmlParser::with_options(ParserOptions {
+            dom_strategy: DomStrategy::Light,
+            ..Default::default()
+        });
+        for (tag, html) in [
+            (
+                "app-shell",
+                r#"<div class="shell"><header>{{appTitle}}</header><main><outlet /></main></div>"#,
+            ),
+            (
+                "home-page",
+                concat!(
+                    "<section>",
+                    r#"<boundary name="a" defer><fallback><p>Wait A</p></fallback><slot-card></slot-card></boundary>"#,
+                    r#"<boundary name="b" defer><fallback><p>Wait B</p></fallback><slot-card></slot-card></boundary>"#,
+                    r#"<boundary name="c" defer><fallback><p>Wait C</p></fallback><p>{{note}}</p></boundary>"#,
+                    "</section>",
+                ),
+            ),
+            ("slot-card", r#"<article>{{label}}</article>"#),
+        ] {
+            parser
+                .component_registry_mut()
+                .register_component(ComponentRegistration::new(tag, html, None, true))
+                .unwrap();
+        }
+        parser
+            .parse(
+                "index.html",
+                concat!(
+                    "<!doctype html><html><head></head><body>",
+                    r#"<route path="/" component="app-shell">"#,
+                    r#"<route path="/" component="home-page" exact></route>"#,
+                    "</route></body></html>",
+                ),
+            )
+            .unwrap();
+        let mut raw_proto = WebUIProtocol::new(parser.into_fragment_records());
+        raw_proto.initial_state_strategy = InitialStateStrategy::Components as i32;
+        for (tag, keys) in [
+            ("app-shell", vec!["appTitle".into()]),
+            ("home-page", vec!["note".into()]),
+            ("slot-card", vec!["label".into()]),
+        ] {
+            raw_proto.components.insert(
+                tag.into(),
+                ComponentData {
+                    template_json: r#"{"v":8,"h":"<div></div>"}"#.into(),
+                    uses_shadow_dom: false,
+                    hydration_mode: StateProjectionMode::Keys as i32,
+                    hydration_keys: keys,
+                    ..Default::default()
+                },
+            );
+        }
+        let bytes = raw_proto.to_protobuf().unwrap();
+
+        // Run Node binding session
+        let node_proto = Protocol::new(Buffer::from(bytes.clone()), None).unwrap();
+        let mut node_sess = node_proto
+            .stream_response("index.html".into(), "/".into(), None)
+            .unwrap();
+        let mut node_out = Vec::new();
+        let ns0 = node_sess
+            .start(Either::B(StateJsonInput::Owned(
+                r#"{"appTitle":"Shell"}"#.into(),
+            )))
+            .unwrap();
+        assert!(ns0.boundary.as_ref().unwrap().deferrable);
+        node_out.push(ns0.bytes.to_vec());
+        let ns1 = node_sess.advance().unwrap();
+        assert!(ns1.boundary.as_ref().unwrap().deferrable);
+        node_out.push(ns1.bytes.to_vec());
+        let ns2 = node_sess.advance().unwrap();
+        assert!(ns2.boundary.as_ref().unwrap().deferrable);
+        node_out.push(ns2.bytes.to_vec());
+        let ns3 = node_sess.advance().unwrap();
+        node_out.push(ns3.bytes.to_vec());
+        // Out-of-order: B (1) -> C (2) -> A (0)
+        node_out.push(
+            node_sess
+                .resume(
+                    1,
+                    Either::B(StateJsonInput::Owned(r#"{"label":"B"}"#.into())),
+                    None,
+                )
+                .unwrap()
+                .bytes
+                .to_vec(),
+        );
+        node_out.push(
+            node_sess
+                .resume(
+                    2,
+                    Either::B(StateJsonInput::Owned(r#"{"note":"C"}"#.into())),
+                    None,
+                )
+                .unwrap()
+                .bytes
+                .to_vec(),
+        );
+        node_out.push(
+            node_sess
+                .resume(
+                    0,
+                    Either::B(StateJsonInput::Owned(r#"{"label":"A"}"#.into())),
+                    None,
+                )
+                .unwrap()
+                .bytes
+                .to_vec(),
+        );
+        let ndone = node_sess.advance().unwrap();
+        assert!(ndone.done);
+        node_out.push(ndone.bytes.to_vec());
+
+        // Run direct Rust handler session and assert byte-for-byte parity on every step
+        let rust_proto = Arc::new(HandlerProtocol::from_protobuf(&bytes).unwrap());
+        let handler = Arc::new(WebUIHandler::new());
+        let mut rust_sess = HandlerStreamingSession::new(
+            handler,
+            rust_proto,
+            SessionOptions::new("index.html", "/"),
+        )
+        .unwrap();
+        let rs0 = rust_sess
+            .start(&serde_json::json!({"appTitle":"Shell"}))
+            .unwrap();
+        let rs1 = rust_sess.advance().unwrap();
+        let rs2 = rust_sess.advance().unwrap();
+        let rs3 = rust_sess.advance().unwrap();
+        let rsb = rust_sess
+            .resume(
+                webui_handler::BoundaryInstanceId::from_raw(1),
+                &serde_json::json!({"label":"B"}),
+                HandlerBoundaryMode::Final,
+            )
+            .unwrap();
+        let rsc = rust_sess
+            .resume(
+                webui_handler::BoundaryInstanceId::from_raw(2),
+                &serde_json::json!({"note":"C"}),
+                HandlerBoundaryMode::Final,
+            )
+            .unwrap();
+        let rsa = rust_sess
+            .resume(
+                webui_handler::BoundaryInstanceId::from_raw(0),
+                &serde_json::json!({"label":"A"}),
+                HandlerBoundaryMode::Final,
+            )
+            .unwrap();
+        let rdone = rust_sess.advance().unwrap();
+        let rust_out = vec![
+            rs0.bytes,
+            rs1.bytes,
+            rs2.bytes,
+            rs3.bytes,
+            rsb.bytes,
+            rsc.bytes,
+            rsa.bytes,
+            rdone.bytes,
+        ];
+
+        assert_eq!(
+            node_out, rust_out,
+            "Node binding must match Rust handler byte-for-byte"
+        );
+    }
+
+    #[test]
     fn streaming_start_returns_done_for_boundary_free_document() {
         let proto = build_protocol("<html><head></head><body><p>done</p></body></html>");
         let protocol = Protocol::new(Buffer::from(proto), None).expect("protocol should load");

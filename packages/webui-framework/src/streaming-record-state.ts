@@ -21,8 +21,8 @@ function cloneState(s: Record<string, unknown>): Record<string, unknown> {
 
 declare const __WEBUI_DEV__: boolean;
 
-function badState(message?: string): never {
-  bad(message ?? 'invalid streaming state');
+function badState(): never {
+  bad('invalid streaming state');
 }
 
 /**
@@ -36,37 +36,42 @@ export function resolveRangeState(
   const { stateRef: reference, stateDelta: delta, state: incoming } = payload;
   if (reference === undefined) {
     if (delta !== undefined) {
-      badState(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'streaming state delta is missing its stateRef' : undefined);
+      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) bad('streaming state delta is missing its stateRef');
+      badState();
     }
     if (incoming !== undefined && !isObj(incoming)) {
-      badState(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'streaming range state must be an object' : undefined);
+      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) bad('streaming range state must be an object');
+      badState();
     }
     lastRangeSequence = sequence;
     lastRangeState = incoming && cloneState(incoming);
     return incoming;
   }
 
-  if (!Number.isSafeInteger(reference) || reference < 0 || reference >= sequence) {
-    badState(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `invalid streaming state reference ${String(reference)}` : undefined);
+  if ((reference >>> 0) !== reference || reference >= sequence) {
+    if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) bad(`invalid streaming state reference ${String(reference)}`);
+    badState();
   }
   if (incoming !== undefined) {
-    badState(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'referenced streaming state must not include complete state' : undefined);
+    if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) bad('referenced streaming state must not include complete state');
+    badState();
   }
   if (reference !== lastRangeSequence) {
-    badState(
-      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-        ? `streaming state reference ${reference} does not match prior range record ${lastRangeSequence ?? 'none'}`
-        : undefined,
-    );
+    if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+      bad(`streaming state reference ${reference} does not match prior range record ${lastRangeSequence ?? 'none'}`);
+    }
+    badState();
   }
 
   if (delta !== undefined && !isObj(delta)) {
-    badState(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'streaming state delta must be an object' : undefined);
+    if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) bad('streaming state delta must be an object');
+    badState();
   }
   let state = lastRangeState;
   if (delta !== undefined && Object.keys(delta).length > 0) {
     if (state === undefined) {
-      badState(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'streaming state delta references missing base state' : undefined);
+      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) bad('streaming state delta references missing base state');
+      badState();
     }
     state = { ...state, ...delta };
   }

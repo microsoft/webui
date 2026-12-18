@@ -3141,4 +3141,518 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
       router.destroy();
     }
   });
+
+  test('adopts late-arriving streamed window.__webui.chain before the first soft navigation', async () => {
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      isInitialNavigation: boolean;
+      activeChain: Array<{ component: string; path: string; params: Record<string, string>; el?: unknown }>;
+      adoptInitialChain(): void;
+      clearSsrPreloads(): void;
+      handleNavigation(target: { requestPath: string }): Promise<void>;
+      fetchPartial(path: string): Promise<null>;
+    };
+    const prevWebui = window.__webui;
+    const prevQsa = document.querySelectorAll;
+    const routeEl = {
+      getAttribute: (name: string) => (name === 'data-ri' ? '0' : null),
+      setAttribute() {},
+      removeAttribute() {},
+      style: { display: '' },
+      firstElementChild: null,
+      children: [] as unknown[],
+      querySelector: () => null,
+    };
+    document.querySelectorAll = ((sel: string) =>
+      sel === '[data-ri]' ? [routeEl] : []) as unknown as typeof document.querySelectorAll;
+    window.__webui = {} as typeof window.__webui;
+    priv.clearSsrPreloads = () => {};
+    priv.fetchPartial = async () => null;
+
+    try {
+      // Simulate async app calling router.start() before streaming checkpoint delivers chain:
+      priv.adoptInitialChain();
+      assert.equal(priv.activeChain.length, 0);
+
+      // First streaming checkpoint populates window.__webui.chain:
+      window.__webui!.chain = [{ component: 'stream-shell', path: '/', params: {} }];
+      priv.isInitialNavigation = false;
+      await priv.handleNavigation({ requestPath: '/about' });
+
+      assert.equal(priv.activeChain.length, 1);
+      assert.equal(priv.activeChain[0].component, 'stream-shell');
+      assert.equal(priv.activeChain[0].el, routeEl);
+      assert.equal(window.__webui!.chain, undefined);
+    } finally {
+      document.querySelectorAll = prevQsa;
+      window.__webui = prevWebui;
+      router.destroy();
+    }
+  });
+
+  test('runs initial loaders and initializes RouteLinks once when streamed metadata arrives after start()', async () => {
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      started: boolean;
+      isInitialNavigation: boolean;
+      loaders: Record<string, () => Promise<unknown>>;
+      activeChain: Array<{ component: string; path: string; params: Record<string, string>; el?: unknown }>;
+      routeLinks?: unknown;
+      startInitialNavigation(meta: Record<string, unknown>): void;
+      currentTarget(): { requestPath: string };
+    };
+    const prevWebui = window.__webui;
+    const prevDocLinks = (window as unknown as { __webuiDocumentLinks?: unknown }).__webuiDocumentLinks;
+    const prevReady = Object.getOwnPropertyDescriptor(document, 'readyState');
+    const prevAdd = document.addEventListener;
+    const prevRemove = document.removeEventListener;
+    const prevQsa = document.querySelectorAll;
+    const routeEl = {
+      getAttribute: (name: string) => (name === 'data-ri' ? '0' : null),
+      setAttribute() {},
+      removeAttribute() {},
+      getRootNode: () => document,
+      style: { display: '' },
+      firstElementChild: null,
+      children: [] as unknown[],
+      querySelector: () => null,
+    };
+    const installed: string[][] = [];
+    const shellLinkObj = {
+      media: 'not all',
+      sheet: { disabled: true },
+      removeAttribute(attr: string) {
+        if (attr === 'media') shellLinkObj.media = '';
+      },
+    };
+    const shellLink = shellLinkObj as unknown as HTMLLinkElement;
+    let loaderCalls = 0;
+
+    Object.defineProperty(document, 'readyState', { configurable: true, value: 'loading' });
+    document.addEventListener = (() => {}) as typeof document.addEventListener;
+    document.removeEventListener = (() => {}) as typeof document.removeEventListener;
+    document.querySelectorAll = ((sel: string) =>
+      sel === '[data-ri]' ? [routeEl] : []) as unknown as typeof document.querySelectorAll;
+    (window as unknown as { __webuiDocumentLinks?: unknown }).__webuiDocumentLinks = () => ({
+      catalog: {
+        resources: new Map([['late-shell', { kind: 'link', href: '/shell.css' }]]),
+        closures: new Map([
+          ['index.html', []],
+          ['late-shell', ['late-shell']],
+        ]),
+      },
+      byId: new Map([['late-shell', shellLink]]),
+      uses: new WeakMap(),
+      install: (ids: readonly string[]) => installed.push([...ids]),
+      record: () => {},
+    });
+    const meta: Record<string, unknown> = {};
+    window.__webui = meta as typeof window.__webui;
+    priv.started = true;
+    priv.loaders = {
+      'late-shell': async () => {
+        loaderCalls++;
+      },
+    };
+    priv.currentTarget = () => ({ requestPath: '/' });
+
+    try {
+      priv.startInitialNavigation(meta);
+      assert.equal(priv.isInitialNavigation, true);
+      assert.equal(loaderCalls, 0);
+      assert.equal(priv.routeLinks, undefined);
+
+      // Simulate first streaming checkpoint setting documentLinkRoot then chain:
+      meta.documentLinkRoot = 'index.html';
+      meta.chain = [{ component: 'late-shell', path: '/', params: {} }];
+      await new Promise((r) => setTimeout(r, 0));
+
+      assert.equal(priv.isInitialNavigation, false);
+      assert.equal(loaderCalls, 1, 'initial route loader must run once when streamed chain arrives');
+      assert.ok(priv.routeLinks, 'RouteLinks must initialize from late documentLinkRoot');
+      assert.equal(shellLinkObj.media, '', 'route-specific stylesheet media guard must be cleared');
+      assert.equal(shellLinkObj.sheet.disabled, false, 'route-specific stylesheet must be enabled');
+      assert.equal(priv.activeChain.length, 1);
+      assert.equal(priv.activeChain[0].component, 'late-shell');
+      assert.equal(meta.chain, undefined);
+    } finally {
+      if (prevReady) Object.defineProperty(document, 'readyState', prevReady);
+      else delete (document as unknown as Record<string, unknown>).readyState;
+      document.addEventListener = prevAdd;
+      document.removeEventListener = prevRemove;
+      document.querySelectorAll = prevQsa;
+      (window as unknown as { __webuiDocumentLinks?: unknown }).__webuiDocumentLinks = prevDocLinks;
+      window.__webui = prevWebui;
+      router.destroy();
+    }
+  });
+
+  test('falls back to document navigation when navigating while a parked streaming span is still loading', async () => {
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      isInitialNavigation: boolean;
+      handleNavigation(target: { requestPath: string }, signal?: AbortSignal): Promise<void>;
+      navigateDocument(path: string): void;
+      fetchPartial(path: string): Promise<null>;
+    };
+    const prevReady = Object.getOwnPropertyDescriptor(document, 'readyState');
+    const prevQs = document.querySelector;
+    let docNavTarget: string | null = null;
+    let partialFetched = false;
+
+    Object.defineProperty(document, 'readyState', { configurable: true, value: 'loading' });
+    document.querySelector = ((sel: string) =>
+      sel === 'meta[name="webui-streaming"][content="1"]' ? ({} as Element) : null) as typeof document.querySelector;
+    priv.isInitialNavigation = false;
+    priv.navigateDocument = (p: string) => { docNavTarget = p; };
+    priv.fetchPartial = async () => { partialFetched = true; return null; };
+
+    try {
+      const aborted = new AbortController();
+      aborted.abort();
+      await priv.handleNavigation({ requestPath: '/stale' }, aborted.signal);
+      assert.equal(docNavTarget, null);
+      assert.equal(partialFetched, false);
+
+      await priv.handleNavigation({ requestPath: '/about' });
+      assert.equal(docNavTarget, '/about');
+      assert.equal(partialFetched, false);
+    } finally {
+      if (prevReady) Object.defineProperty(document, 'readyState', prevReady);
+      else delete (document as unknown as Record<string, unknown>).readyState;
+      document.querySelector = prevQs;
+      router.destroy();
+    }
+  });
+
+  test('ordinary non-streaming page with authored data-ws attribute still soft-navigates after load', async () => {
+    performance.clearMarks();
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      isInitialNavigation: boolean;
+      handleNavigation(target: { requestPath: string }): Promise<void>;
+      navigateDocument(path: string): void;
+      clearSsrPreloads(): void;
+      fetchPartial(path: string): Promise<null>;
+    };
+    const prevReady = Object.getOwnPropertyDescriptor(document, 'readyState');
+    const prevQs = document.querySelector;
+    let docNavTarget: string | null = null;
+    let partialFetched = false;
+
+    Object.defineProperty(document, 'readyState', { configurable: true, value: 'complete' });
+    document.querySelector = ((sel: string) =>
+      sel.includes('[data-ws]') ? ({} as Element) : null) as typeof document.querySelector;
+    priv.isInitialNavigation = false;
+    priv.clearSsrPreloads = () => {};
+    priv.navigateDocument = (p: string) => { docNavTarget = p; };
+    priv.fetchPartial = async () => { partialFetched = true; return null; };
+
+    try {
+      await priv.handleNavigation({ requestPath: '/about' });
+      assert.equal(docNavTarget, null);
+      assert.equal(partialFetched, true);
+    } finally {
+      performance.clearMarks();
+      if (prevReady) Object.defineProperty(document, 'readyState', prevReady);
+      else delete (document as unknown as Record<string, unknown>).readyState;
+      document.querySelector = prevQs;
+      router.destroy();
+    }
+  });
+
+  test('falls back to document navigation during an open streaming document even without data-ws attributes (component-less outlet defer)', async () => {
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      isInitialNavigation: boolean;
+      handleNavigation(target: { requestPath: string }): Promise<void>;
+      navigateDocument(path: string): void;
+      fetchPartial(path: string): Promise<null>;
+    };
+    const prevReady = Object.getOwnPropertyDescriptor(document, 'readyState');
+    const prevQs = document.querySelector;
+    let docNavTarget: string | null = null;
+    let partialFetched = false;
+
+    Object.defineProperty(document, 'readyState', { configurable: true, value: 'loading' });
+    document.querySelector = ((sel: string) =>
+      sel.includes('meta[name="webui-streaming"]') ? ({} as Element) : null) as typeof document.querySelector;
+    priv.isInitialNavigation = false;
+    priv.navigateDocument = (p: string) => { docNavTarget = p; };
+    priv.fetchPartial = async () => { partialFetched = true; return null; };
+
+    try {
+      await priv.handleNavigation({ requestPath: '/about' });
+      assert.equal(docNavTarget, '/about');
+      assert.equal(partialFetched, false);
+    } finally {
+      if (prevReady) Object.defineProperty(document, 'readyState', prevReady);
+      else delete (document as unknown as Record<string, unknown>).readyState;
+      document.querySelector = prevQs;
+      router.destroy();
+    }
+  });
+
+  test('retains document navigation fallback after readyState interactive until webui:streaming:terminal is marked', async () => {
+    performance.clearMarks();
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      isInitialNavigation: boolean;
+      handleNavigation(target: { requestPath: string }): Promise<void>;
+      navigateDocument(path: string): void;
+      clearSsrPreloads(): void;
+      fetchPartial(path: string): Promise<null>;
+    };
+    const prevReady = Object.getOwnPropertyDescriptor(document, 'readyState');
+    const prevQs = document.querySelector;
+    let docNavTarget: string | null = null;
+    let partialFetched = false;
+
+    Object.defineProperty(document, 'readyState', { configurable: true, value: 'interactive' });
+    document.querySelector = ((sel: string) =>
+      sel.includes('meta[name="webui-streaming"]') ? ({} as Element) : null) as typeof document.querySelector;
+    priv.isInitialNavigation = false;
+    priv.clearSsrPreloads = () => {};
+    priv.navigateDocument = (p: string) => { docNavTarget = p; };
+    priv.fetchPartial = async () => { partialFetched = true; return null; };
+
+    try {
+      await priv.handleNavigation({ requestPath: '/about' });
+      assert.equal(docNavTarget, '/about');
+      assert.equal(partialFetched, false);
+
+      // Once the streaming coordinator marks terminal, soft navigation proceeds normally:
+      docNavTarget = null;
+      performance.mark('webui:streaming:terminal');
+      await priv.handleNavigation({ requestPath: '/about' });
+      assert.equal(docNavTarget, null);
+      assert.equal(partialFetched, true);
+    } finally {
+      performance.clearMarks();
+      if (prevReady) Object.defineProperty(document, 'readyState', prevReady);
+      else delete (document as unknown as Record<string, unknown>).readyState;
+      document.querySelector = prevQs;
+      router.destroy();
+    }
+  });
+
+  test('rebinds missing descendant route elements parsed after the first streaming checkpoint', async () => {
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      isInitialNavigation: boolean;
+      activeChain: Array<{ component: string; path: string; params: Record<string, string>; el?: unknown }>;
+      handleNavigation(target: { requestPath: string }): Promise<void>;
+    };
+    const prevWebui = window.__webui;
+    const prevReady = Object.getOwnPropertyDescriptor(document, 'readyState');
+    const prevAdd = document.addEventListener;
+    const prevQsa = document.querySelectorAll;
+    const makeRouteEl = (ri: string) => ({
+      getAttribute: (name: string) => (name === 'data-ri' ? ri : null),
+      setAttribute() {},
+      removeAttribute() {},
+      style: { display: '' },
+      firstElementChild: null,
+      children: [] as unknown[],
+      querySelector: () => null,
+    });
+    const shellEl = makeRouteEl('0');
+    const childEl = makeRouteEl('1');
+    let parsedElements = [shellEl];
+    let readyCb: (() => void) | undefined;
+
+    Object.defineProperty(document, 'readyState', { configurable: true, value: 'loading' });
+    document.addEventListener = ((type: string, cb: EventListenerOrEventListenerObject) => {
+      if (type === 'DOMContentLoaded' && typeof cb === 'function') readyCb = () => cb(new Event(type));
+    }) as typeof document.addEventListener;
+    document.querySelectorAll = ((sel: string) =>
+      sel === '[data-ri]' ? parsedElements : []) as unknown as typeof document.querySelectorAll;
+    window.__webui = {
+      chain: [
+        { component: 'early-shell', path: '/', params: {} },
+        { component: 'late-child', path: '/', params: {} },
+      ],
+    } as typeof window.__webui;
+
+    try {
+      const pending = priv.handleNavigation({ requestPath: '/' });
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(priv.activeChain[0].el, shellEl);
+      assert.equal(priv.activeChain[1].el, undefined, 'child route not yet parsed on early checkpoint');
+
+      // Descendant route parses and DOMContentLoaded fires:
+      parsedElements = [shellEl, childEl];
+      readyCb?.();
+      await pending;
+
+      assert.equal(priv.activeChain[1].el, childEl, 'missing child route element must be rebound');
+    } finally {
+      if (prevReady) Object.defineProperty(document, 'readyState', prevReady);
+      else delete (document as unknown as Record<string, unknown>).readyState;
+      document.addEventListener = prevAdd;
+      document.querySelectorAll = prevQsa;
+      window.__webui = prevWebui;
+      router.destroy();
+    }
+  });
+
+  test('cancels deferred initial startup when a synchronous redirect fires during first-checkpoint hydration', async () => {
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      started: boolean;
+      isInitialNavigation: boolean;
+      activeChain: Array<{ component: string; path: string; params: Record<string, string>; el?: unknown }>;
+      cancelLateStartup: ((supersede?: boolean) => void) | null;
+      startInitialNavigation(meta: Record<string, unknown>): void;
+      handleNavigation(target: { requestPath: string }): Promise<void>;
+      clearSsrPreloads(): void;
+      fetchPartial(path: string): Promise<null>;
+    };
+    const prevWebui = window.__webui;
+    const prevReady = Object.getOwnPropertyDescriptor(document, 'readyState');
+    const prevAdd = document.addEventListener;
+    const prevRemove = document.removeEventListener;
+    const prevQsa = document.querySelectorAll;
+    const prevQs = document.querySelector;
+    const shellEl = {
+      getAttribute: (name: string) => (name === 'data-ri' ? '0' : null),
+      setAttribute() {},
+      removeAttribute() {},
+      style: { display: '' },
+      firstElementChild: null,
+      children: [] as unknown[],
+      querySelector: () => null,
+    };
+    const fetched: string[] = [];
+
+    Object.defineProperty(document, 'readyState', { configurable: true, value: 'loading' });
+    document.addEventListener = (() => {}) as typeof document.addEventListener;
+    document.removeEventListener = (() => {}) as typeof document.removeEventListener;
+    document.querySelectorAll = ((sel: string) =>
+      sel === '[data-ri]' ? [shellEl] : []) as unknown as typeof document.querySelectorAll;
+    document.querySelector = (() => null) as typeof document.querySelector;
+    const meta: Record<string, unknown> = {};
+    window.__webui = meta as typeof window.__webui;
+    priv.started = true;
+    priv.clearSsrPreloads = () => {};
+    priv.fetchPartial = async (p: string) => { fetched.push(p); return null; };
+
+    try {
+      priv.startInitialNavigation(meta);
+      // First checkpoint delivers chain (queuing startup microtask):
+      meta.chain = [{ component: 'orig-shell', path: '/', params: {} }];
+      // Synchronous redirect fires BEFORE the startup microtask runs (fallback path):
+      assert.ok(priv.cancelLateStartup, 'superseding cancellation must stay armed until startup begins');
+      priv.cancelLateStartup!(true);
+      await priv.handleNavigation({ requestPath: '/login' });
+      await new Promise((r) => setTimeout(r, 0));
+
+      assert.deepEqual(fetched, ['/login'], 'redirect must navigate to /login instead of adopting SSR as destination');
+      assert.equal(priv.activeChain.length, 1);
+      assert.equal(priv.activeChain[0].component, 'orig-shell');
+      assert.equal(priv.isInitialNavigation, false);
+    } finally {
+      if (prevReady) Object.defineProperty(document, 'readyState', prevReady);
+      else delete (document as unknown as Record<string, unknown>).readyState;
+      document.addEventListener = prevAdd;
+      document.removeEventListener = prevRemove;
+      document.querySelectorAll = prevQsa;
+      document.querySelector = prevQs;
+      window.__webui = prevWebui;
+      router.destroy();
+    }
+  });
+
+  for (const startAfterParse of [false, true] as const) {
+    test(`keeps initial startup waiting for late checkpoint metadata after DOMContentLoaded (startAfterParse=${startAfterParse})`, async () => {
+      performance.clearMarks();
+      const loaded: string[] = [];
+      const router = new WebUIRouter();
+      const priv = router as unknown as {
+        started: boolean;
+        isInitialNavigation: boolean;
+        loaders: Record<string, () => Promise<unknown>>;
+        activeChain: Array<{ component: string; path: string; params: Record<string, string>; el?: unknown }>;
+        startInitialNavigation(meta: Record<string, unknown>): void;
+      };
+      priv.loaders = {
+        'late-shell': async () => { loaded.push('late-shell'); },
+        'late-home': async () => { loaded.push('late-home'); },
+      };
+      const prevWebui = window.__webui;
+      const prevReady = Object.getOwnPropertyDescriptor(document, 'readyState');
+      const prevAdd = document.addEventListener;
+      const prevRemove = document.removeEventListener;
+      const prevQsa = document.querySelectorAll;
+      const prevQs = document.querySelector;
+      const prevWinAdd = window.addEventListener;
+      const prevWinRemove = window.removeEventListener;
+      const makeEl = (ri: string) => ({
+        getAttribute: (name: string) => (name === 'data-ri' ? ri : null),
+        setAttribute() {},
+        removeAttribute() {},
+        style: { display: '' },
+        firstElementChild: null,
+        children: [] as unknown[],
+        querySelector: () => null,
+      });
+      const shellEl = makeEl('0');
+      const homeEl = makeEl('1');
+      const readyCbs: Array<() => void> = [];
+
+      Object.defineProperty(document, 'readyState', {
+        configurable: true,
+        value: startAfterParse ? 'interactive' : 'loading',
+      });
+      document.addEventListener = ((type: string, cb: EventListenerOrEventListenerObject) => {
+        if (type === 'DOMContentLoaded' && typeof cb === 'function') readyCbs.push(() => cb(new Event(type)));
+      }) as typeof document.addEventListener;
+      document.removeEventListener = (() => {}) as typeof document.removeEventListener;
+      window.addEventListener = (() => {}) as typeof window.addEventListener;
+      window.removeEventListener = (() => {}) as typeof window.removeEventListener;
+      document.querySelector = ((sel: string) =>
+        sel === 'meta[name="webui-streaming"][content="1"]' ? ({} as Element) : null) as typeof document.querySelector;
+      document.querySelectorAll = ((sel: string) =>
+        sel === '[data-ri]' ? [shellEl, homeEl] : []) as unknown as typeof document.querySelectorAll;
+      const meta: Record<string, unknown> = {};
+      window.__webui = meta as typeof window.__webui;
+      priv.started = true;
+
+      try {
+        priv.startInitialNavigation(meta);
+        if (!startAfterParse) {
+          assert.equal(readyCbs.length, 1, 'DOMContentLoaded listener must be armed during parse');
+          Object.defineProperty(document, 'readyState', { configurable: true, value: 'interactive' });
+          readyCbs[0]();
+          await new Promise((r) => setTimeout(r, 0));
+        }
+        // Stream is still pending (no terminal mark yet), so startup must NOT have run over an empty chain:
+        assert.equal(priv.isInitialNavigation, true);
+        assert.deepEqual(loaded, []);
+
+        // Late first checkpoint finally arrives after DOMContentLoaded:
+        meta.chain = [
+          { component: 'late-shell', path: '/', params: {} },
+          { component: 'late-home', path: '/', params: {} },
+        ];
+        await new Promise((r) => setTimeout(r, 0));
+
+        assert.equal(priv.isInitialNavigation, false);
+        assert.deepEqual(loaded, ['late-shell', 'late-home']);
+        assert.deepEqual(priv.activeChain.map((e) => e.component), ['late-shell', 'late-home']);
+      } finally {
+        performance.clearMarks();
+        if (prevReady) Object.defineProperty(document, 'readyState', prevReady);
+        else delete (document as unknown as Record<string, unknown>).readyState;
+        document.addEventListener = prevAdd;
+        document.removeEventListener = prevRemove;
+        window.addEventListener = prevWinAdd;
+        window.removeEventListener = prevWinRemove;
+        document.querySelectorAll = prevQsa;
+        document.querySelector = prevQs;
+        window.__webui = prevWebui;
+        router.destroy();
+      }
+    });
+  }
 });

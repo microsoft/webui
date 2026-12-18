@@ -189,8 +189,8 @@ pub mod codes {
     /// contains disallowed directives or component hosts.
     pub const INVALID_BOUNDARY_FALLBACK: &str = "invalid-boundary-fallback";
     /// A `<boundary>` configured for out-of-order deferral (`<fallback>` or `defer`)
-    /// sits inside a ShadowRoot or enclosing component span where out-of-order
-    /// `<template for>` patching cannot run before owner hydration.
+    /// sits inside a ShadowRoot where document-scope `<template for>` patches in
+    /// `<body>` cannot target placeholders across a shadow boundary.
     pub const BOUNDARY_NOT_DEFERRABLE: &str = "boundary-not-deferrable";
     /// The protocol-wide boundary declaration identity space was exhausted.
     pub const TOO_MANY_BOUNDARIES: &str = "too-many-boundaries";
