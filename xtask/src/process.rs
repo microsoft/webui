@@ -88,6 +88,10 @@ impl ManagedChild {
 
     /// Check whether the child has exited without reaping a Unix process-group
     /// leader, keeping its PID/PGID pinned until group cleanup completes.
+    ///
+    /// On Windows, also reports an immediate exit when the direct child failed
+    /// (non-zero status) even if a job descendant is still alive, while
+    /// preserving the wrapper-handoff behavior for zero-status exits.
     pub fn peek_exited(&mut self) -> std::io::Result<bool> {
         if self.reaped.is_some() {
             return Ok(true);
@@ -100,7 +104,10 @@ impl ManagedChild {
 
         #[cfg(windows)]
         {
-            Ok(self.try_wait()?.is_some())
+            if self.try_wait()?.is_some() {
+                return Ok(true);
+            }
+            Ok(self.pending_exit.is_some_and(|status| !status.success()))
         }
     }
 
@@ -167,6 +174,10 @@ impl ManagedChild {
         if self.reaped.is_some() {
             return;
         }
+        #[cfg(windows)]
+        if self.pending_exit.is_some() {
+            return;
+        }
         sys::send_graceful_stop(&self.inner);
     }
 
@@ -179,6 +190,9 @@ impl ManagedChild {
         #[cfg(windows)]
         {
             self._job.terminate_all();
+            if self.pending_exit.is_some() {
+                return Ok(());
+            }
             match self.inner.kill() {
                 Ok(()) => Ok(()),
                 Err(error)
@@ -348,10 +362,14 @@ impl CapturedChild {
 }
 
 /// Gracefully stop all captured children in parallel, boundedly drain their
-/// pipe readers (escalating to a process-group force kill while Unix leaders
-/// remain unreaped), then reap every leader and join finished readers.
+/// pipe readers, force-kill any still-owned process group before reaping the
+/// leader, and join finished readers.
 pub fn terminate_captured_group(children: &mut [&mut CapturedChild]) {
-    let exited = stop_captured_leaders(children);
+    let exited = {
+        let mut leaders: Vec<&mut ManagedChild> =
+            children.iter_mut().map(|child| &mut child.child).collect();
+        signal_and_await_leaders(&mut leaders)
+    };
     for (child, &has_exited) in children.iter_mut().zip(&exited) {
         if !has_exited {
             let _ = child.child.kill();
@@ -362,6 +380,10 @@ pub fn terminate_captured_group(children: &mut [&mut CapturedChild]) {
 
     for child in children.iter_mut() {
         if !child.child.is_reaped() {
+            // Force-kill the still-owned process group / Job Object before
+            // reaping so descendants that ignored SIGTERM (even with
+            // redirected stdout/stderr) cannot survive wrapper exit.
+            let _ = child.child.kill();
             let _ = child.child.wait();
         }
         if active_reader_count(&child.reader_state) == 0 {
@@ -373,32 +395,6 @@ pub fn terminate_captured_group(children: &mut [&mut CapturedChild]) {
             child.readers.clear();
         }
     }
-}
-
-fn stop_captured_leaders(children: &mut [&mut CapturedChild]) -> Vec<bool> {
-    let mut exited: Vec<bool> = children
-        .iter()
-        .map(|child| child.child.is_reaped())
-        .collect();
-
-    for (child, &already_reaped) in children.iter().zip(&exited) {
-        if !already_reaped {
-            child.child.signal_graceful_stop();
-        }
-    }
-
-    let deadline = Instant::now() + GRACEFUL_TIMEOUT;
-    while Instant::now() < deadline && exited.iter().any(|&done| !done) {
-        for (i, child) in children.iter_mut().enumerate() {
-            if !exited[i] {
-                exited[i] = matches!(child.child.peek_exited(), Ok(true));
-            }
-        }
-        if exited.iter().any(|&done| !done) {
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
-    exited
 }
 
 fn drain_captured_group_readers(children: &mut [&mut CapturedChild]) {
@@ -690,26 +686,7 @@ fn is_local_port_available(port: u16) -> bool {
 // Graceful shutdown
 // ---------------------------------------------------------------------------
 pub fn terminate_gracefully(managed: &mut ManagedChild) {
-    if managed.is_reaped() {
-        return;
-    }
-
-    managed.signal_graceful_stop();
-
-    let deadline = Instant::now() + GRACEFUL_TIMEOUT;
-    let mut exited = false;
-    while Instant::now() < deadline {
-        if matches!(managed.peek_exited(), Ok(true)) {
-            exited = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-
-    if !exited {
-        let _ = managed.kill();
-    }
-    let _ = managed.wait();
+    terminate_group_gracefully(&mut [managed]);
 }
 
 /// Run a Ctrl+C–aware poll loop for a group of named child processes.
@@ -779,35 +756,41 @@ pub fn wait_for_group(children: &mut [(&str, ManagedChild)]) -> ExitCode {
     }
 }
 
-/// Signal all children gracefully in parallel, then force-kill any that don't
-/// exit within [`GRACEFUL_TIMEOUT`]. Already-reaped children are skipped so
-/// their numeric PIDs are never signaled again.
-pub fn terminate_group_gracefully(children: &mut [&mut ManagedChild]) {
-    let mut done: Vec<bool> = children.iter().map(|child| child.is_reaped()).collect();
+/// Signal every unreaped child gracefully in parallel and poll `peek_exited`
+/// up to [`GRACEFUL_TIMEOUT`], returning which leaders had exited by the
+/// deadline without reaping them.
+fn signal_and_await_leaders(children: &mut [&mut ManagedChild]) -> Vec<bool> {
+    let mut exited: Vec<bool> = children.iter().map(|child| child.is_reaped()).collect();
 
-    for (child, &already_reaped) in children.iter().zip(&done) {
+    for (child, &already_reaped) in children.iter().zip(&exited) {
         if !already_reaped {
             child.signal_graceful_stop();
         }
     }
 
     let deadline = Instant::now() + GRACEFUL_TIMEOUT;
-    while Instant::now() < deadline && done.iter().any(|d| !d) {
+    while Instant::now() < deadline && exited.iter().any(|&done| !done) {
         for (i, child) in children.iter_mut().enumerate() {
-            if !done[i] {
-                done[i] = matches!(child.peek_exited(), Ok(true));
+            if !exited[i] {
+                exited[i] = matches!(child.peek_exited(), Ok(true));
             }
         }
-        if done.iter().any(|d| !d) {
+        if exited.iter().any(|&done| !done) {
             thread::sleep(Duration::from_millis(50));
         }
     }
+    exited
+}
 
-    for (i, child) in children.iter_mut().enumerate() {
-        if !done[i] {
-            let _ = child.kill();
-        }
+/// Signal all children gracefully in parallel, then force-kill any still-owned
+/// process group before reaping. Already-reaped children are skipped so their
+/// numeric PIDs are never signaled again.
+pub fn terminate_group_gracefully(children: &mut [&mut ManagedChild]) {
+    let _ = signal_and_await_leaders(children);
+
+    for child in children.iter_mut() {
         if !child.is_reaped() {
+            let _ = child.kill();
             let _ = child.wait();
         }
     }
@@ -1295,6 +1278,116 @@ mod tests {
         assert!(
             lines.iter().any(|line| line.contains("wrapper-exiting")),
             "expected wrapper output, got: {lines:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    #[test]
+    fn test_terminate_captured_group_kills_redirected_sigterm_ignoring_descendant(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "trap '' TERM; (trap '' TERM; exec sleep 30) </dev/null >/dev/null 2>&1 & echo $!; exit 0",
+        ]);
+        let mut captured = spawn_command_captured("unix-redirected-orphan", &mut command)
+            .ok_or("failed to spawn sh fixture")?;
+
+        let exit_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < exit_deadline {
+            if captured.peek_exited()? && active_reader_count(&captured.reader_state) == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            active_reader_count(&captured.reader_state),
+            0,
+            "pipe readers must already have reached EOF before cleanup"
+        );
+
+        let descendant_pid: i32 = captured
+            .snapshot_output()
+            .first()
+            .ok_or("missing descendant pid output")?
+            .trim()
+            .parse()?;
+        assert!(descendant_pid > 0);
+        // SAFETY: `libc::kill(pid, 0)` only probes process existence.
+        assert_eq!(
+            unsafe { libc::kill(descendant_pid, 0) },
+            0,
+            "descendant must still be alive before cleanup"
+        );
+
+        terminate_captured_group(&mut [&mut captured]);
+
+        let dead_deadline = Instant::now() + Duration::from_secs(2);
+        let mut alive = true;
+        while Instant::now() < dead_deadline {
+            // SAFETY: `libc::kill(pid, 0)` only probes process existence.
+            let rc = unsafe { libc::kill(descendant_pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                alive = false;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !alive,
+            "redirected SIGTERM-ignoring descendant {descendant_pid} must not survive cleanup"
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_peek_exited_reports_failed_wrapper_while_job_descendant_is_alive(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new()?;
+        let script_path = dir.path().join("fail-with-child.cmd");
+        std::fs::write(
+            &script_path,
+            "@echo off\r\nstart \"\" /b powershell -NoProfile -WindowStyle Hidden -Command \"Start-Sleep -Seconds 30\"\r\necho wrapper-crashed\r\nexit /b 42\r\n",
+        )?;
+
+        let mut command = Command::new("cmd");
+        command.arg("/c").arg(&script_path);
+
+        let mut captured = spawn_command_captured("win-failed-wrapper", &mut command)
+            .ok_or("failed to spawn cmd fixture")?;
+
+        let started = Instant::now();
+        let mut detected = false;
+        while started.elapsed() < Duration::from_secs(5) {
+            if captured.peek_exited()? {
+                detected = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            detected,
+            "failed wrapper exit must be reported immediately even while a job descendant is alive"
+        );
+        assert!(
+            captured.reaped_status().is_none(),
+            "job descendant should keep the child unreaped until cleanup terminates the job"
+        );
+
+        let cleanup_start = Instant::now();
+        terminate_captured_group(&mut [&mut captured]);
+        assert!(
+            cleanup_start.elapsed() < Duration::from_secs(5),
+            "terminate_captured_group must terminate surviving job descendants promptly"
+        );
+        assert_eq!(
+            captured.reaped_status().and_then(|status| status.code()),
+            Some(42)
         );
         Ok(())
     }
