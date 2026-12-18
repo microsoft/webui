@@ -356,18 +356,22 @@ function activatePendingRoot(
   }
 }
 
-/** Activate marked roots in one allocation-free, parent-first range walk. */
+/** Activate marked roots in one allocation-free, parent-first range or host walk. */
 export function activateRootsBetween(
-  startMarker: Comment,
-  endMarker: Comment,
+  startMarker: Comment | Element,
+  endMarker: Node | null,
   state: Record<string, unknown> | undefined,
   updates?: PendingBoundaryUpdates,
   bypass?: SpanBypass,
 ): void {
+  const isHost = startMarker.nodeType === 1;
   const root = startMarker.parentNode;
-  if (!root) throwStreamingError('detached start');
+  if (!root) {
+    if (isHost) return abandonDeferredTree(startMarker as Element);
+    throwStreamingError('detached start');
+  }
   const failure = activateDeferredTree(
-    startMarker.nextSibling,
+    isHost ? startMarker : startMarker.nextSibling,
     root,
     endMarker,
     state,
@@ -375,7 +379,8 @@ export function activateRootsBetween(
     bypass,
   );
   if (!failure) return;
-  abandonDeferredRange(startMarker, endMarker);
+  if (isHost) abandonDeferredTree(startMarker as Element);
+  else abandonDeferredRange(startMarker as Comment, endMarker!);
   throwStreamingError(failure);
 }
 
@@ -416,18 +421,23 @@ function activateDeferredTree(
       if (elements++ >= MAX_ELEMENTS_PER_BOUNDARY) return `> ${MAX_ELEMENTS_PER_BOUNDARY} elements`;
       if (marked) {
         const el = node as Element;
-        try {
-          const outcome = activateMarkedElement(el, state, updates, bypass);
-          const err = outcomeFailure(tagOf(el), outcome);
-          if (err) return err;
-          if (outcome === ELEMENT_DEFERRED) {
-            resumeAfterDeferred = nextAfterSubtreeWithin(node, root);
-            skipping = true;
-          } else if (updates && retainsBoundaryUpdates(el, outcome)) {
-            joinBoundaryUpdates(el, updates);
+        if (streamingHooks.p?.[5](el)) {
+          resumeAfterDeferred = nextAfterSubtreeWithin(node, root);
+          skipping = true;
+        } else {
+          try {
+            const outcome = activateMarkedElement(el, state, updates, bypass);
+            const err = outcomeFailure(tagOf(el), outcome);
+            if (err) return err;
+            if (outcome === ELEMENT_DEFERRED) {
+              resumeAfterDeferred = nextAfterSubtreeWithin(node, root);
+              skipping = true;
+            } else if (updates && retainsBoundaryUpdates(el, outcome)) {
+              joinBoundaryUpdates(el, updates);
+            }
+          } catch (error) {
+            reportActivationFailure(tagOf(el), error);
           }
-        } catch (error) {
-          reportActivationFailure(tagOf(el), error);
         }
       }
     }

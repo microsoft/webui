@@ -868,6 +868,132 @@ mod tests {
         }
 
         #[test]
+        fn streaming_routed_light_dom_shell_matches_rust_handler_byte_for_byte() {
+            use webui_handler::{
+                BoundaryInstanceId, Protocol as HandlerProtocol, SessionOptions,
+                StreamingSession as HandlerStreamingSession, WebUIHandler,
+            };
+            use webui_parser::{ComponentRegistration, DomStrategy, HtmlParser, ParserOptions};
+            use webui_protocol::{
+                ComponentData, InitialStateStrategy, StateProjectionMode, WebUIProtocol,
+            };
+
+            let mut parser = HtmlParser::with_options(ParserOptions {
+                dom_strategy: DomStrategy::Light,
+                ..Default::default()
+            });
+            for (tag, html) in [
+                (
+                    "app-shell",
+                    r#"<div class="shell"><header>{{appTitle}}</header><main><outlet /></main></div>"#,
+                ),
+                (
+                    "home-page",
+                    concat!(
+                        "<section>",
+                        r#"<boundary name="a" defer><fallback><p>Wait A</p></fallback><slot-card></slot-card></boundary>"#,
+                        r#"<boundary name="b" defer><fallback><p>Wait B</p></fallback><slot-card></slot-card></boundary>"#,
+                        r#"<boundary name="c" defer><fallback><p>Wait C</p></fallback><p>{{note}}</p></boundary>"#,
+                        "</section>",
+                    ),
+                ),
+                ("slot-card", r#"<article>{{label}}</article>"#),
+            ] {
+                parser
+                    .component_registry_mut()
+                    .register_component(ComponentRegistration::new(tag, html, None, true))
+                    .unwrap();
+            }
+            parser
+                .parse(
+                    "index.html",
+                    concat!(
+                        "<!doctype html><html><head></head><body>",
+                        r#"<route path="/" component="app-shell">"#,
+                        r#"<route path="/" component="home-page" exact></route>"#,
+                        "</route></body></html>",
+                    ),
+                )
+                .unwrap();
+            let mut raw_proto = WebUIProtocol::new(parser.into_fragment_records());
+            raw_proto.initial_state_strategy = InitialStateStrategy::Components as i32;
+            for (tag, keys) in [
+                ("app-shell", vec!["appTitle".into()]),
+                ("home-page", vec!["note".into()]),
+                ("slot-card", vec!["label".into()]),
+            ] {
+                raw_proto.components.insert(
+                    tag.into(),
+                    ComponentData {
+                        template_json: r#"{"v":8,"h":"<div></div>"}"#.into(),
+                        uses_shadow_dom: false,
+                        hydration_mode: StateProjectionMode::Keys as i32,
+                        hydration_keys: keys,
+                        ..Default::default()
+                    },
+                );
+            }
+            let bytes = raw_proto.to_protobuf().unwrap();
+
+            let handler_proto = Arc::new(HandlerProtocol::from_protobuf(&bytes).unwrap());
+            let wasm_handler = Arc::new(WebUIHandler::new());
+            let mut wasm_sess = HandlerStreamingSession::new(
+                Arc::clone(&wasm_handler),
+                Arc::clone(&handler_proto),
+                SessionOptions::new("index.html", "/"),
+            )
+            .unwrap();
+            let ws0 = wasm_sess.start(&state(r#"{"appTitle":"Shell"}"#)).unwrap();
+            assert!(ws0.boundary.as_ref().unwrap().deferrable);
+            let ws1 = wasm_sess.advance().unwrap();
+            let ws2 = wasm_sess.advance().unwrap();
+            let ws3 = wasm_sess.advance().unwrap();
+            let wsb = wasm_sess
+                .resume(
+                    BoundaryInstanceId::from_raw(1),
+                    &state(r#"{"label":"B"}"#),
+                    BoundaryMode::Final,
+                )
+                .unwrap();
+            let wsc = wasm_sess
+                .resume(
+                    BoundaryInstanceId::from_raw(2),
+                    &state(r#"{"note":"C"}"#),
+                    BoundaryMode::Final,
+                )
+                .unwrap();
+            let wsa = wasm_sess
+                .resume(
+                    BoundaryInstanceId::from_raw(0),
+                    &state(r#"{"label":"A"}"#),
+                    BoundaryMode::Final,
+                )
+                .unwrap();
+            let wdone = wasm_sess.advance().unwrap();
+            assert!(wdone.done);
+
+            let combined = format!(
+                "{}{}{}{}{}{}{}{}",
+                std::str::from_utf8(&ws0.bytes).unwrap(),
+                std::str::from_utf8(&ws1.bytes).unwrap(),
+                std::str::from_utf8(&ws2.bytes).unwrap(),
+                std::str::from_utf8(&ws3.bytes).unwrap(),
+                std::str::from_utf8(&wsb.bytes).unwrap(),
+                std::str::from_utf8(&wsc.bytes).unwrap(),
+                std::str::from_utf8(&wsa.bytes).unwrap(),
+                std::str::from_utf8(&wdone.bytes).unwrap(),
+            );
+            assert!(combined.contains(r#""pendingDeferred":3"#), "{combined}");
+            assert!(combined.contains(r#"<template for="wb1">"#), "{combined}");
+            assert!(combined.contains(r#"<template for="wb2">"#), "{combined}");
+            assert!(combined.contains(r#"<template for="wb0">"#), "{combined}");
+            assert!(
+                combined.contains(r#""enclosingSpanInstanceId":1"#),
+                "{combined}"
+            );
+        }
+
+        #[test]
         fn streaming_start_returns_done_for_boundary_free_document() {
             let mut session = session("<html><head></head><body><p>done</p></body></html>");
 

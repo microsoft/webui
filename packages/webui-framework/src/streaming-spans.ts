@@ -20,9 +20,11 @@ const NOT_A_SPAN_HOST = -2;
 
 type OpenSpan = [
   host: Element,
-  start: Comment,
+  start: Comment | null,
   parentId: number | undefined,
   openChildren: number,
+  pending?: number,
+  state?: Record<string, unknown>,
 ];
 
 const openSpans = new Map<number, OpenSpan>();
@@ -45,6 +47,7 @@ function registerEnclosingSpans(
   try {
     let current: Node | null = renderRoot;
     let hops = 0;
+    let stoppedParked = false;
 
     while (current && hops++ < MAX_MARKER_SCAN_NODES) {
       const t: number = current.nodeType;
@@ -54,6 +57,13 @@ function registerEnclosingSpans(
           if (scratch.length >= MAX_SPAN_NESTING) return `span depth > ${MAX_SPAN_NESTING}`;
           if (id === INVALID_SPAN_ID) return `bad ${STREAMING_SPAN_HOST_ATTR}`;
           if (!scratch.length && id !== enclosingSpanInstanceId) return `span ${enclosingSpanInstanceId} != ${id}`;
+          const existing = openSpans.get(id);
+          if (existing && !existing[1]) {
+            if (existing[0] !== current) return `bad span ${id}`;
+            if (!scratch.length) return [String(enclosingSpanInstanceId), existing[0]];
+            stoppedParked = true;
+            break;
+          }
           scratch.push([current as Element, id]);
         }
       }
@@ -63,7 +73,7 @@ function registerEnclosingSpans(
     }
 
     if (!scratch.length) return `no span ${enclosingSpanInstanceId}`;
-    if (current) return `span walk > ${MAX_MARKER_SCAN_NODES}`;
+    if (current && !stoppedParked) return `span walk > ${MAX_MARKER_SCAN_NODES}`;
 
     for (let i = scratch.length - 1; i >= 0; i--) {
       const [host, id] = scratch[i];
@@ -101,7 +111,11 @@ function registerEnclosingSpans(
 function prepareSpanCompletion(
   id: number,
   range: HydrationRange,
+  pendingDeferred?: number,
 ): string | null {
+  if (pendingDeferred !== undefined && ((pendingDeferred >>> 0) !== pendingDeferred || !pendingDeferred || pendingDeferred > 512)) {
+    return `bad span ${id}`;
+  }
   const [start, end] = range;
 
   let host: Element | undefined;
@@ -131,14 +145,42 @@ function prepareSpanCompletion(
     : `bad span ${id}`;
 }
 
-/** Release one successfully completed span and its ancestry accounting. */
-function completeSpan(id: number): void {
+/** Release one completed span, parking it if direct deferred boundaries remain. */
+function completeSpan(
+  id: number,
+  pendingDeferred?: number,
+  state?: Record<string, unknown>,
+): void {
   const span = openSpans.get(id);
   if (!span) return;
-  openSpans.delete(id);
-  safeRemoveAttribute(span[0], STREAMING_SPAN_HOST_ATTR);
   const parent = openSpans.get(span[2]!);
   if (parent?.[3]) parent[3]--;
+  if (pendingDeferred) {
+    span[1] = null;
+    span[2] = undefined;
+    span[4] = pendingDeferred;
+    span[5] = state;
+  } else {
+    openSpans.delete(id);
+    safeRemoveAttribute(span[0], STREAMING_SPAN_HOST_ATTR);
+  }
+}
+
+function isParkedHost(el: Element): boolean {
+  return openSpans.get(spanIdOf(el))?.[1] === null;
+}
+
+function resolveDeferredSpan(
+  id: number,
+  state: Record<string, unknown> | undefined,
+): readonly [host: Element, state: Record<string, unknown> | undefined] | null {
+  const span = openSpans.get(id);
+  if (!span || span[1]) return null;
+  if (state) span[5] = span[5] ? { ...span[5], ...state } : state;
+  if (--span[4]! > 0) return null;
+  openSpans.delete(id);
+  safeRemoveAttribute(span[0], STREAMING_SPAN_HOST_ATTR);
+  return [span[0], span[5]];
 }
 
 function abandonOpenSpans(): void {
@@ -163,5 +205,7 @@ export function streamingSpans(): void {
     completeSpan,
     abandonOpenSpans,
     () => openSpans.size,
+    isParkedHost,
+    resolveDeferredSpan,
   ];
 }

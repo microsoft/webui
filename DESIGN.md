@@ -555,8 +555,10 @@ execute inside a repeat. A repeat *inside* one boundary is allowed. Multiple
 simultaneous occurrences of one declaration require stable keys. The compiler
 rejects placements the HTML parser would move, foreign namespaces (`<svg>`,
 `<math>`), boundaries crossing an incomplete hydration scope, and out-of-order
-deferral declarations (`<fallback>` or `defer`) placed inside a ShadowRoot or
-enclosing component template.
+deferral declarations (`<fallback>` or `defer`) placed directly or transitively
+inside a ShadowRoot. Out-of-order deferral is supported across Document
+TreeScope (Light DOM) HTML parents, including Light-DOM component templates and
+routed `<outlet />` descendants.
 
 The host drives one response session with hybrid in-order and out-of-order
 control using the same verbs: `start` writes up to the next occurrence;
@@ -581,7 +583,9 @@ the additive template, style, inventory, route, and state information needed to
 activate its range after earlier records; the response ends with exactly one
 terminal. Generated component spans let a completed child hydrate before an
 unfinished parent without opening an arbitrary descendant through the normal
-parent barrier. The browser coordinator tracks committed boundary IDs in a
+parent barrier, and let enclosing Light-DOM layout shells hydrate early while a
+direct-owner child span parks until its deferred boundaries resolve before
+`</body>`. The browser coordinator tracks committed boundary IDs in a
 fixed-size bitset so out-of-order boundaries commit safely with O(1) duplicate
 rejection, hydrates parent-first within each eligible range, and retains roots
 only when updates are allowed. Browsers with native `<template for>`

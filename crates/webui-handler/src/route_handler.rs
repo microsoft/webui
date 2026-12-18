@@ -4134,40 +4134,24 @@ impl RouteChainEntry {
     /// Serialize this entry to a JSON value ready for inclusion in a partial response.
     #[must_use]
     pub fn to_json(&self) -> Value {
+        // Insert keys in alphabetical order so output stays byte-identical
+        // whether or not `serde_json/preserve_order` is enabled in the workspace.
         let mut obj = serde_json::Map::with_capacity(9);
-        obj.insert("component".into(), Value::String(self.component.clone()));
-        obj.insert("path".into(), Value::String(self.path.clone()));
-        if !self.params.is_empty() {
-            let params_obj: serde_json::Map<String, Value> = self
-                .params
-                .iter()
-                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-                .collect();
-            obj.insert("params".into(), Value::Object(params_obj));
-        }
-        if self.exact {
-            obj.insert("exact".into(), Value::Bool(true));
-        }
         if !self.allowed_query.is_empty() {
             obj.insert(
                 "allowedQuery".into(),
                 Value::String(self.allowed_query.clone()),
             );
         }
-        if self.keep_alive {
-            obj.insert("keepAlive".into(), Value::Bool(true));
-        }
-        if !self.pending_component.is_empty() {
-            obj.insert(
-                "pendingComponent".into(),
-                Value::String(self.pending_component.clone()),
-            );
-        }
+        obj.insert("component".into(), Value::String(self.component.clone()));
         if !self.error_component.is_empty() {
             obj.insert(
                 "errorComponent".into(),
                 Value::String(self.error_component.clone()),
             );
+        }
+        if self.exact {
+            obj.insert("exact".into(), Value::Bool(true));
         }
         if !self.invalidates.is_empty() {
             obj.insert(
@@ -4178,6 +4162,24 @@ impl RouteChainEntry {
                         .map(|s| Value::String(s.clone()))
                         .collect(),
                 ),
+            );
+        }
+        if self.keep_alive {
+            obj.insert("keepAlive".into(), Value::Bool(true));
+        }
+        if !self.params.is_empty() {
+            let params_obj: serde_json::Map<String, Value> = self
+                .params
+                .iter()
+                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                .collect();
+            obj.insert("params".into(), Value::Object(params_obj));
+        }
+        obj.insert("path".into(), Value::String(self.path.clone()));
+        if !self.pending_component.is_empty() {
+            obj.insert(
+                "pendingComponent".into(),
+                Value::String(self.pending_component.clone()),
             );
         }
         Value::Object(obj)

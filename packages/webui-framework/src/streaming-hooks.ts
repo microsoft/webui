@@ -8,10 +8,19 @@ import type { StreamedComponentStyles } from './streaming-protocol.js';
 
 export type StreamingSpansBridge = readonly [
   resolveBypass: (renderRoot: Node, id: number) => SpanBypass | string | undefined,
-  prepareCompletion: (id: number, range: HydrationRange) => string | null,
-  complete: (id: number) => void,
+  prepareCompletion: (id: number, range: HydrationRange, pendingDeferred?: number) => string | null,
+  complete: (
+    id: number,
+    pendingDeferred?: number,
+    state?: Record<string, unknown>,
+  ) => void,
   abandon: () => void,
   openCount: () => number,
+  isParkedHost: (el: Element) => boolean,
+  resolveDeferred: (
+    id: number,
+    state: Record<string, unknown> | undefined,
+  ) => readonly [host: Element, state: Record<string, unknown> | undefined] | null,
 ];
 
 export type StreamingStyleResolver = (

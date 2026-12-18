@@ -122,6 +122,50 @@ export async function prepareStreamingFixture({
     }
     protocols.set(entry, new Protocol(compiled.protocol, { plugin: 'webui' }));
   }
+  const lightAppPath = resolve(fixturePath, 'light-routed-app.ts');
+  const lightOutDir = resolve(outDir, 'light-routed');
+  const lightProjectionPath = resolve(outDir, 'light-routed-projection.json');
+  const lightBuilt = await bundleFixtureClient({
+    project: workspaceRoot,
+    entries: { 'light-routed-app': lightAppPath },
+    outDir: lightOutDir,
+    publicPath: `${publicPath}light-routed/`,
+    entryNames: '[name]-[hash].js',
+    chunkNames: 'chunks/[name]-[hash].js',
+    format: 'esm',
+    target: 'es2022',
+    minify: true,
+    tsconfig,
+    defines: { __WEBUI_DEV__: 'false' },
+    manifestPath: lightProjectionPath,
+  });
+  let lightAppHref: string | undefined;
+  for (const [output, details] of Object.entries(lightBuilt.metafile.outputs)) {
+    if (details.entryPoint && resolve(workspaceRoot, details.entryPoint) === lightAppPath) {
+      lightAppHref =
+        `${publicPath}light-routed/` +
+        relative(lightOutDir, resolve(workspaceRoot, output)).split(sep).join('/');
+    }
+  }
+  if (!lightAppHref) {
+    throw new Error('Streaming fixture failed to bundle light-routed-app.');
+  }
+  const lightAppScript = `<script type="module" async src="${attribute(lightAppHref)}"></script>`;
+  const compiledLightRouted = buildProtocol({
+    appDir: resolve(fixturePath, 'src'),
+    entry: 'light-routed.html',
+    dom: 'light',
+    css: 'link',
+    plugin: 'webui',
+    projectionManifests: [lightProjectionPath],
+    keepClientTemplates: true,
+  });
+  if (!compiledLightRouted.protocol?.length) {
+    throw new Error('Streaming fixture compiled no protocol for light-routed.html.');
+  }
+  const lightRoutedProtocol = new Protocol(compiledLightRouted.protocol, { plugin: 'webui' });
+  const lightControllers = new Map<string, (action: string) => void>();
+
   const state = {
     count: 0,
     label: 'Ready',
@@ -155,6 +199,171 @@ export async function prepareStreamingFixture({
       const action = url.searchParams.get('action') ?? 'finish';
       dpuControllers.get(id)?.(action);
       send(204, '');
+      return true;
+    }
+    if (url.pathname === '/streaming-bootstrap/light-step' && req.method === 'POST') {
+      const id = url.searchParams.get('id') ?? '';
+      const action = url.searchParams.get('action') ?? 'finish';
+      lightControllers.get(id)?.(action);
+      send(204, '');
+      return true;
+    }
+    if (
+      url.pathname === '/streaming-bootstrap/light-routed' ||
+      url.pathname === '/streaming-bootstrap/light-routed/' ||
+      url.pathname === '/streaming-bootstrap/light-routed/about'
+    ) {
+      const isPartial =
+        req.headers['x-webui-partial'] === '1' ||
+        (req.headers.accept ?? '').includes('application/x-ndjson');
+      if (isPartial) {
+        const isAbout = url.pathname.endsWith('/about');
+        const routeState = isAbout
+          ? {
+              appTitle: 'Light Workspace',
+              footerText: 'Shell Footer',
+              shellClicks: 0,
+              aboutTitle: 'About via NDJSON',
+              clicks: 0,
+            }
+          : {
+              appTitle: 'Light Workspace',
+              footerText: 'Shell Footer',
+              shellClicks: 0,
+              heading: 'Home via NDJSON',
+              pageClicks: 0,
+              noteClicks: 0,
+              clicks: 0,
+              labelA: 'Soft A',
+              labelB: 'Soft B',
+              noteText: 'Soft Note C',
+              tailText: 'After slots',
+            };
+        const inv = typeof req.headers['x-webui-inventory'] === 'string' ? req.headers['x-webui-inventory'] : '';
+        const partialJson = lightRoutedProtocol.renderPartial(
+          routeState,
+          'light-routed.html',
+          url.pathname,
+          inv,
+        );
+        const parsed = JSON.parse(partialJson) as Record<string, unknown> & {
+          state?: Record<string, unknown>;
+          chain?: Array<{ state?: Record<string, unknown> }>;
+        };
+        const projected = parsed.state ?? null;
+        const states = (parsed.chain ?? []).map((entry, idx) =>
+          idx === 0 ? null : (entry.state ?? projected),
+        );
+        if (parsed.chain) {
+          for (const entry of parsed.chain) delete entry.state;
+        }
+        delete parsed.state;
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8' });
+        res.write(`${JSON.stringify(parsed)}\n`);
+        res.write(`${JSON.stringify({ states })}\n`);
+        res.end();
+        return true;
+      }
+
+      const id = url.searchParams.get('id') ?? '';
+      if (!id || id.length > 128 || lightControllers.has(id) || lightControllers.size >= 32) {
+        send(400, 'A unique streaming fixture id is required.');
+        return true;
+      }
+      const simulateNonDpu = url.searchParams.has('simulateNonDpu');
+      const writeChunk = (buf: Buffer): void => {
+        if (!simulateNonDpu) {
+          res.write(buf);
+          return;
+        }
+        const rewritten = buf
+          .toString('utf8')
+          .replaceAll('<?start ', '<!--?start ')
+          .replaceAll('<?marker ', '<!--?marker ')
+          .replaceAll('<?end>', '<!--?end-->')
+          .replaceAll(/<!--\?(start|marker) name="(wb\d+)">/g, '<!--?$1 name="$2"-->');
+        res.write(rewritten);
+      };
+      res.setHeader(
+        'Content-Security-Policy',
+        "script-src 'self' 'nonce-streaming-fixture'; style-src 'self' 'unsafe-inline'; object-src 'none'" +
+          (url.searchParams.has('trusted') ? "; require-trusted-types-for 'script'; trusted-types webui" : ''),
+      );
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      const session = lightRoutedProtocol.streamResponse({
+        entry: 'light-routed.html',
+        requestPath: url.pathname,
+        nonce: 'streaming-fixture',
+        headInject: head + lightAppScript,
+        bodyInject: '',
+      });
+      const shellState = {
+        appTitle: 'Light Workspace',
+        footerText: 'Shell Footer',
+        shellClicks: 0,
+        heading: 'Home Dashboard',
+        pageClicks: 0,
+        noteClicks: 0,
+        clicks: 0,
+        tailText: 'After slots',
+      };
+      const boundaries = new Map<string, number>();
+      let step: StreamStep = session.start(shellState);
+      writeChunk(step.bytes);
+      // Defer all 3 inner boundaries so <test-light-shell> closes and hydrates early!
+      while (!step.done && step.boundary) {
+        boundaries.set(step.boundary.name, step.boundary.instanceId);
+        step = session.advance();
+        writeChunk(step.bytes);
+      }
+      const cleanup = (): void => {
+        clearTimeout(timeout);
+        lightControllers.delete(id);
+        res.off('close', cleanup);
+      };
+      const handleAction = (action: string): void => {
+        if (action === 'slot-b') {
+          const bid = boundaries.get('slot-b');
+          if (bid !== undefined) {
+            boundaries.delete('slot-b');
+            writeChunk(session.resume(bid, { labelB: 'Widget B' }, 'final').bytes);
+          }
+          return;
+        }
+        if (action === 'slot-c') {
+          const bid = boundaries.get('slot-c');
+          if (bid !== undefined) {
+            boundaries.delete('slot-c');
+            writeChunk(session.resume(bid, { noteText: 'Loaded Note C' }, 'final').bytes);
+          }
+          return;
+        }
+        if (action === 'slot-a') {
+          const bid = boundaries.get('slot-a');
+          if (bid !== undefined) {
+            boundaries.delete('slot-a');
+            writeChunk(session.resume(bid, { labelA: 'Widget A' }, 'final').bytes);
+          }
+          return;
+        }
+        if (action === 'finish') {
+          for (const [name, bid] of [...boundaries]) {
+            boundaries.delete(name);
+            writeChunk(session.resumeCurrent(bid, 'final').bytes);
+          }
+          const done = session.advance();
+          writeChunk(done.bytes);
+          cleanup();
+          res.end();
+        }
+      };
+      const timeout = setTimeout(() => {
+        cleanup();
+        res.destroy();
+      }, 30_000);
+      timeout.unref();
+      lightControllers.set(id, handleAction);
+      res.once('close', cleanup);
       return true;
     }
     if (url.pathname === '/streaming-bootstrap/dpu.html') {

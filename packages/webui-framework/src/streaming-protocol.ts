@@ -67,6 +67,8 @@ export type BoundaryRecordKind =
 export interface SpanCompletionPayload {
   buildId?: string;
   styleInventory?: string;
+  /** Number of direct deferred `<boundary>` occurrences still awaiting `</body>` patches. */
+  pendingDeferred?: number;
   state?: Record<string, unknown>;
   /** Exact prior range-record sequence whose resolved state is the delta base. */
   stateRef?: number;

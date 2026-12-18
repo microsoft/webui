@@ -15,7 +15,7 @@ import {
 declare const __WEBUI_DEV__: boolean;
 
 const SKIP_BOOTSTRAP_KEYS = new Set(
-  'templates,state,stateRef,stateDelta,componentStyles,declarationId,enclosingSpanInstanceId'.split(','),
+  'templates,state,stateRef,stateDelta,componentStyles,declarationId,enclosingSpanInstanceId,pendingDeferred'.split(','),
 );
 
 const isEmptyObj = (v: unknown): boolean => isPlainObject(v) && !Object.keys(v).length;

@@ -31,8 +31,9 @@ import { createServer, get } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { once } from 'node:events';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { analyzeMetafile, build as bundle, type Metafile } from 'esbuild';
 
 let appDir: string;
@@ -776,6 +777,129 @@ describe('streamResponse', () => {
     const done = session.advance();
     assert.equal(done.done, true);
     assert.match(done.bytes.toString('utf8'), /<\/body><\/html>/);
+  });
+
+  test('routed Light-DOM shell + outlet + deferred boundaries stream B -> C -> A with Node/WASM byte-for-byte parity', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'webui-light-routed-dpu-'));
+    try {
+      writeFileSync(
+        join(dir, 'index.html'),
+        '<!doctype html><html><head><title>Routed</title></head><body>' +
+          '<route path="/" component="app-shell">' +
+          '<route path="/" component="home-page" exact></route>' +
+          '<route path="/about" component="about-page" exact></route>' +
+          '</route></body></html>',
+      );
+      writeFileSync(
+        join(dir, 'app-shell.html'),
+        '<div class="shell"><header>{{appTitle}}</header><main><outlet /></main><footer>{{footerText}}</footer></div>',
+      );
+      writeFileSync(join(dir, 'app-shell.ts'), 'export {};');
+      writeFileSync(
+        join(dir, 'home-page.html'),
+        '<section><h2>{{heading}}</h2>' +
+          '<boundary name="slot-a" defer><fallback><p>Wait A</p></fallback><slot-card></slot-card></boundary>' +
+          '<boundary name="slot-b" defer><fallback><p>Wait B</p></fallback><slot-card></slot-card></boundary>' +
+          '<boundary name="slot-c" defer><fallback><p>Wait C</p></fallback><p>{{noteText}}</p></boundary>' +
+          '</section>',
+      );
+      writeFileSync(join(dir, 'home-page.ts'), 'export {};');
+      writeFileSync(join(dir, 'about-page.html'), '<article>About</article>');
+      writeFileSync(join(dir, 'about-page.ts'), 'export {};');
+      writeFileSync(join(dir, 'slot-card.html'), '<article>{{cardLabel}}</article>');
+      writeFileSync(join(dir, 'slot-card.ts'), 'export {};');
+
+      const compiled = build({ appDir: dir, dom: 'light', css: 'link', plugin: 'webui' });
+      const nodeProto = new Protocol(compiled.protocol, { plugin: 'webui' });
+
+      const shellState = { appTitle: 'Workspace', footerText: 'Ready', heading: 'Home' };
+      const stateB = { cardLabel: 'Card B' };
+      const stateC = { noteText: 'Note C' };
+      const stateA = { cardLabel: 'Card A' };
+
+      const nodeSession = nodeProto.streamResponse({ entry: 'index.html', requestPath: '/', nonce: 'parity-n' });
+      const nodeSteps: Buffer[] = [];
+      const s0 = nodeSession.start(shellState);
+      assert.equal(boundaryOf(s0).deferrable, true);
+      nodeSteps.push(s0.bytes);
+      const s1 = nodeSession.advance();
+      assert.equal(boundaryOf(s1).deferrable, true);
+      nodeSteps.push(s1.bytes);
+      const s2 = nodeSession.advance();
+      assert.equal(boundaryOf(s2).deferrable, true);
+      nodeSteps.push(s2.bytes);
+      const s3 = nodeSession.advance();
+      assert.equal(s3.done, false);
+      assert.equal(s3.boundary, undefined);
+      assert.equal(nodeSession.deferredCount(), 3);
+      nodeSteps.push(s3.bytes);
+
+      // Out-of-order: B (1) -> C (2) -> A (0)
+      nodeSteps.push(nodeSession.resume(1, stateB, 'final').bytes);
+      nodeSteps.push(nodeSession.resume(2, stateC, 'final').bytes);
+      nodeSteps.push(nodeSession.resume(0, stateA, 'final').bytes);
+      const done = nodeSession.advance();
+      assert.equal(done.done, true);
+      nodeSteps.push(done.bytes);
+
+      const shellTail = nodeSteps[3].toString('utf8');
+      assert.match(shellTail, /"pendingDeferred":3/);
+      const appShellSpanPos = shellTail.indexOf('[1,3,0,');
+      assert.ok(appShellSpanPos >= 0, 'app-shell span completion must appear');
+      assert.ok(!shellTail.slice(appShellSpanPos).includes('pendingDeferred'));
+      assert.match(nodeSteps[4].toString('utf8'), /<template for="wb1">.*"enclosingSpanInstanceId":1/s);
+      assert.match(nodeSteps[5].toString('utf8'), /<template for="wb2">.*"enclosingSpanInstanceId":1/s);
+      assert.match(nodeSteps[6].toString('utf8'), /<template for="wb0">.*"enclosingSpanInstanceId":1/s);
+
+      // Non-boundary sibling route `/about` under app-shell's outlet streams without signal errors.
+      const aboutSession = nodeProto.streamResponse({ entry: 'index.html', requestPath: '/about' });
+      const aboutStep = aboutSession.start({ appTitle: 'About', footerText: 'Ready' });
+      assert.equal(aboutStep.done, true);
+      assert.match(aboutStep.bytes.toString('utf8'), /<about-page data-ws><article>About<\/article><\/about-page>/);
+
+      // Byte-for-byte parity with compiled WASM handler (`webui_wasm_handler_bg.wasm`).
+      const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
+      const wasmDir = join(repoRoot, 'docs', '.webui-press', 'public', 'wasm', 'handler');
+      const wasmFile = join(wasmDir, 'webui_wasm_handler_bg.wasm');
+      if (existsSync(wasmFile)) {
+        const wasmMod = await import(pathToFileURL(join(wasmDir, 'webui_wasm_handler.js')).href);
+        wasmMod.initSync({ module: readFileSync(wasmFile) });
+        const wasmProto = new wasmMod.Protocol(compiled.protocol, 'webui');
+        try {
+          const wasmSession = wasmProto.streamResponse('index.html', '/', { nonce: 'parity-n' });
+          try {
+            const wasmSteps: Buffer[] = [];
+            const ws0 = wasmSession.start(JSON.stringify(shellState));
+            assert.equal(ws0.boundary.deferrable, true);
+            wasmSteps.push(Buffer.from(ws0.bytes));
+            wasmSteps.push(Buffer.from(wasmSession.advance().bytes));
+            wasmSteps.push(Buffer.from(wasmSession.advance().bytes));
+            wasmSteps.push(Buffer.from(wasmSession.advance().bytes));
+            wasmSteps.push(Buffer.from(wasmSession.resume(1, JSON.stringify(stateB), 'final').bytes));
+            wasmSteps.push(Buffer.from(wasmSession.resume(2, JSON.stringify(stateC), 'final').bytes));
+            wasmSteps.push(Buffer.from(wasmSession.resume(0, JSON.stringify(stateA), 'final').bytes));
+            const wdone = wasmSession.advance();
+            assert.equal(wdone.done, true);
+            wasmSteps.push(Buffer.from(wdone.bytes));
+
+            assert.equal(wasmSteps.length, nodeSteps.length);
+            for (let i = 0; i < nodeSteps.length; i++) {
+              assert.equal(
+                Buffer.compare(wasmSteps[i], nodeSteps[i]),
+                0,
+                `WASM and Node streaming step ${i} must be byte-for-byte identical`,
+              );
+            }
+          } finally {
+            wasmSession.free();
+          }
+        } finally {
+          wasmProto.free();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('start completes a boundary-free document', () => {

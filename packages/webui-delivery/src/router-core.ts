@@ -514,6 +514,17 @@ export class WebUIRouter {
 
   // ── Core Navigation ─────────────────────────────────────────────
 
+  private adoptInitialChain(): void {
+    this.activeChain = buildChainFromSSR();
+    const links = this.routeLinks;
+    if (links && this.activeChain.length) {
+      links.activate(links.required(this.activeChain, false), this.activeChain);
+    }
+    if (window.__webui && this.activeChain.length) {
+      delete window.__webui.chain;
+    }
+  }
+
   private async handleNavigation(target: NavigationTarget, signal?: AbortSignal): Promise<void> {
     const { requestPath } = target;
     this.currentRequestPath = requestPath;
@@ -522,11 +533,7 @@ export class WebUIRouter {
     if (this.isInitialNavigation) {
       this.isInitialNavigation = false;
       const thisGen = ++this.navGeneration;
-      this.activeChain = buildChainFromSSR();
-      const links = this.routeLinks;
-      if (links) links.activate(links.required(this.activeChain, false), this.activeChain);
-      // Chain was one-shot SSR data — free it now that we've hydrated
-      delete window.__webui!.chain;
+      this.adoptInitialChain();
 
       try {
         const results = await Promise.allSettled(
@@ -566,6 +573,11 @@ export class WebUIRouter {
         }
       }
     } else {
+      // Streaming SSR delivers `window.__webui.chain` on the first checkpoint,
+      // which can arrive after an async application script called `router.start()`.
+      if (!this.activeChain.length && window.__webui?.chain?.length) {
+        this.adoptInitialChain();
+      }
       this.clearSsrPreloads();
       this.actionController?.abort();
       this.actionController = null;

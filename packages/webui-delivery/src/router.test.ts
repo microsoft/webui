@@ -3141,4 +3141,52 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
       router.destroy();
     }
   });
+
+  test('adopts late-arriving streamed window.__webui.chain before the first soft navigation', async () => {
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      isInitialNavigation: boolean;
+      activeChain: Array<{ component: string; path: string; params: Record<string, string>; el?: unknown }>;
+      adoptInitialChain(): void;
+      clearSsrPreloads(): void;
+      handleNavigation(target: { requestPath: string }): Promise<void>;
+      fetchPartial(path: string): Promise<null>;
+    };
+    const prevWebui = window.__webui;
+    const prevQsa = document.querySelectorAll;
+    const routeEl = {
+      getAttribute: (name: string) => (name === 'data-ri' ? '0' : null),
+      setAttribute() {},
+      removeAttribute() {},
+      style: { display: '' },
+      firstElementChild: null,
+      children: [] as unknown[],
+      querySelector: () => null,
+    };
+    document.querySelectorAll = ((sel: string) =>
+      sel === '[data-ri]' ? [routeEl] : []) as unknown as typeof document.querySelectorAll;
+    window.__webui = {} as typeof window.__webui;
+    priv.clearSsrPreloads = () => {};
+    priv.fetchPartial = async () => null;
+
+    try {
+      // Simulate async app calling router.start() before streaming checkpoint delivers chain:
+      priv.adoptInitialChain();
+      assert.equal(priv.activeChain.length, 0);
+
+      // First streaming checkpoint populates window.__webui.chain:
+      window.__webui!.chain = [{ component: 'stream-shell', path: '/', params: {} }];
+      priv.isInitialNavigation = false;
+      await priv.handleNavigation({ requestPath: '/about' });
+
+      assert.equal(priv.activeChain.length, 1);
+      assert.equal(priv.activeChain[0].component, 'stream-shell');
+      assert.equal(priv.activeChain[0].el, routeEl);
+      assert.equal(window.__webui!.chain, undefined);
+    } finally {
+      document.querySelectorAll = prevQsa;
+      window.__webui = prevWebui;
+      router.destroy();
+    }
+  });
 });

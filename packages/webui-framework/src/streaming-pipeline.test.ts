@@ -2896,6 +2896,178 @@ describe('streaming coordinator pipeline', () => {
     assert.equal(__getLifecycleStateForTests().completed, false);
   });
 
+  test('enclosing Light-DOM shell hydrates early while parked child span resolves B -> C -> A out of order', async () => {
+    const events: string[] = [];
+    let shellHydrated = false;
+    let pageHydrated = false;
+    let pageState: Record<string, unknown> | undefined;
+
+    const shell = element('light-app-shell', {
+      hook(state) {
+        shellHydrated = true;
+        events.push(`shell:${String(state?.appTitle ?? '')}`);
+      },
+    });
+    const page = element('light-home-page', {
+      hook(state) {
+        pageHydrated = true;
+        pageState = state;
+        events.push(`page:${String(state?.heading ?? '')}:${String(state?.note ?? '')}`);
+      },
+    });
+    const widgetA = element('slot-widget-a', {
+      hook(state, bypassAncestor) {
+        if (!shellHydrated) return ACTIVATION_ANCESTOR_BARRIER;
+        if (!pageHydrated && bypassAncestor !== page) return ACTIVATION_ANCESTOR_BARRIER;
+        events.push(`a:${String(state?.label ?? '')}`);
+        return ACTIVATION_ACTIVATED;
+      },
+    });
+    const widgetB = element('slot-widget-b', {
+      hook(state, bypassAncestor) {
+        if (!shellHydrated) return ACTIVATION_ANCESTOR_BARRIER;
+        if (!pageHydrated && bypassAncestor !== page) return ACTIVATION_ANCESTOR_BARRIER;
+        events.push(`b:${String(state?.label ?? '')}`);
+        return ACTIVATION_ACTIVATED;
+      },
+    });
+
+    shell.setAttribute('data-ws', '');
+    shell.setAttribute('data-ws-span', '0');
+    page.setAttribute('data-ws', '');
+    page.setAttribute('data-ws-span', '1');
+    widgetA.setAttribute('data-ws', '');
+    widgetA.setAttribute('data-ws-enclosing', '1');
+    widgetB.setAttribute('data-ws', '');
+    widgetB.setAttribute('data-ws-enclosing', '1');
+
+    const root = body();
+    const outlet = element('main');
+    const pageStart = comment('ws:1');
+    const pageEnd = comment('/ws:1');
+    const pageScript = element('script', {
+      attrs: { 'data-webui-boundary': '' },
+      text: JSON.stringify([
+        0,
+        3,
+        1,
+        currentCheckpointPayload({
+          pendingDeferred: 3,
+          state: { heading: 'Home' },
+        }),
+      ]),
+    });
+    const pageSentinel = element('webui-hydrate');
+    link(outlet, [pageStart, page, pageEnd, pageScript, pageSentinel]);
+    link(shell, [outlet]);
+
+    const shellStart = comment('ws:0');
+    const shellEnd = comment('/ws:0');
+    const shellScript = element('script', {
+      attrs: { 'data-webui-boundary': '' },
+      text: JSON.stringify([
+        1,
+        3,
+        0,
+        currentCheckpointPayload({
+          state: { appTitle: 'Workspace' },
+        }),
+      ]),
+    });
+    const shellSentinel = element('webui-hydrate');
+    link(root, [shellStart, shell, shellEnd, shellScript, shellSentinel]);
+
+    predefine('light-app-shell', 'light-home-page', 'slot-widget-a', 'slot-widget-b');
+
+    // Chunk 1: page span parks (pendingDeferred=3), then shell span hydrates EARLY!
+    enqueue(pageSentinel);
+    enqueue(shellSentinel);
+    await flush();
+
+    assert.equal(shellHydrated, true, 'enclosing shell must hydrate before deferred slots resolve');
+    assert.equal(pageHydrated, false, 'direct-owner page span stays parked while deferred slots remain');
+    assert.equal(__openSpanCountForTests(), 1, 'one parked span remains tracked');
+    assert.equal(hasStreamingAttrs(shell), false);
+    assert.equal(page.getAttribute('data-ws-span'), '1');
+    assert.deepEqual(events, ['shell:Workspace']);
+
+    const pageChildren: FakeNode[] = [];
+    // Helper to patch one deferred boundary inside `page` and enqueue its sentinel
+    const patchSlot = (
+      seq: number,
+      boundaryId: number,
+      nodes: FakeNode[],
+      state: Record<string, unknown>,
+    ): FakeElement => {
+      const start = comment(`wb:${boundaryId}`);
+      const end = comment(`/wb:${boundaryId}`);
+      const script = element('script', {
+        attrs: { 'data-webui-boundary': '' },
+        text: JSON.stringify([
+          seq,
+          0,
+          boundaryId,
+          currentCheckpointPayload({
+            declarationId: boundaryId,
+            enclosingSpanInstanceId: 1,
+            state,
+          }),
+        ]),
+      });
+      const sentinel = element('webui-hydrate');
+      pageChildren.push(start, ...nodes, end, script, sentinel);
+      link(page, pageChildren);
+      return sentinel;
+    };
+
+    // Resolve out-of-order: B (1) -> C (2, plain HTML) -> A (0)
+    enqueue(patchSlot(2, 1, [widgetB], { label: 'B' }));
+    await flush();
+    assert.deepEqual(events, ['shell:Workspace', 'b:B']);
+    assert.equal(pageHydrated, false);
+    assert.equal(__openSpanCountForTests(), 1);
+
+    const plainC = element('p');
+    enqueue(patchSlot(3, 2, [plainC], { note: 'C' }));
+    await flush();
+    assert.deepEqual(events, ['shell:Workspace', 'b:B']);
+    assert.equal(pageHydrated, false);
+    assert.equal(__openSpanCountForTests(), 1);
+
+    enqueue(patchSlot(4, 0, [widgetA], { label: 'A' }));
+    await flush();
+    assert.equal(pageHydrated, true, 'page must hydrate once its last deferred boundary resolves');
+    assert.equal(__openSpanCountForTests(), 0, 'parked span released with zero retained refs');
+    assert.equal(hasStreamingAttrs(page), false);
+    assert.equal(hasStreamingAttrs(widgetA), false);
+    assert.equal(hasStreamingAttrs(widgetB), false);
+    assert.deepEqual(events, ['shell:Workspace', 'b:B', 'a:A', 'page:Home:C']);
+    assert.deepEqual(pageState, { heading: 'Home', label: 'A', note: 'C' });
+
+    const terminal = buildMarkerless(5, 1, {});
+    enqueue(terminal.sentinel);
+    await flush();
+    assert.equal(__isHaltedForTests(), false);
+    assert.equal(__getLifecycleStateForTests().completed, true);
+  });
+
+  test('terminal rejects unresolved parked spans and cleans up span attributes', async () => {
+    const page = element('unresolved-parked-page', { hook() {} });
+    const span = buildSpanCompletion(0, 0, page, { pendingDeferred: 1, state: {} });
+    predefine('unresolved-parked-page');
+
+    enqueue(span.sentinel);
+    await flush();
+    assert.equal(__openSpanCountForTests(), 1);
+
+    const terminal = buildMarkerless(1, 1, {});
+    enqueue(terminal.sentinel);
+    await flush();
+    assert.equal(__isHaltedForTests(), true);
+    assert.equal(__openSpanCountForTests(), 0);
+    assert.equal(page.hasAttribute('data-ws-span'), false);
+  });
+
   test('a nested island is activated exactly once in a single walk', async () => {
     const activated: string[] = [];
     const inner = element('my-inner', { hook() { activated.push('my-inner'); } });

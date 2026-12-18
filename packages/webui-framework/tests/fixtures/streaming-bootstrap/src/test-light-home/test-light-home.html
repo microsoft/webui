@@ -1,0 +1,26 @@
+<section data-testid="light-home">
+  <h2 data-testid="light-home-heading">{{heading}}</h2>
+  <button type="button" data-testid="page-btn" @click="{bumpPage()}">Page: {{pageClicks}}</button>
+  <div data-testid="light-slot-a">
+    <boundary name="slot-a" defer>
+      <fallback><div data-testid="light-fb-a">Loading A...</div></fallback>
+      <test-light-widget slot-id="a" label="{{labelA}}"></test-light-widget>
+    </boundary>
+  </div>
+  <div data-testid="light-slot-b">
+    <boundary name="slot-b" defer>
+      <fallback><div data-testid="light-fb-b">Loading B...</div></fallback>
+      <test-light-widget slot-id="b" label="{{labelB}}"></test-light-widget>
+    </boundary>
+  </div>
+  <div data-testid="light-slot-c">
+    <boundary name="slot-c" defer>
+      <fallback><div data-testid="light-fb-c">Loading C...</div></fallback>
+      <div data-testid="light-note-c">
+        <span data-testid="light-note-text">{{noteText}}</span>
+        <button type="button" data-testid="note-btn" @click="{bumpNote()}">Note: {{noteClicks}}</button>
+      </div>
+    </boundary>
+  </div>
+  <p data-testid="light-home-tail">{{tailText}}</p>
+</section>

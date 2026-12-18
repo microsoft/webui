@@ -220,9 +220,9 @@ pub(super) fn boundary_not_deferrable_error(declaration_id: u32) -> HandlerError
         "advance",
         &format!(
             "boundary declaration {declaration_id} is not marked deferrable (it may sit inside a \
-             ShadowRoot or enclosing component span, or come from a protocol compiled without \
-             deferral metadata); call resume() in order, or rebuild with the boundary in an \
-             entry-document HTML parent"
+             ShadowRoot, or come from a protocol compiled without deferral metadata); call \
+             resume() in order, or move the boundary into a Document TreeScope (Light DOM) HTML \
+             parent"
         ),
     )
 }

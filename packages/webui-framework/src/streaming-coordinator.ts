@@ -382,16 +382,19 @@ function processSentinel(sentinel: Element): boolean {
   const updatable = kind === RECORD_KIND_UPDATABLE_CHECKPOINT;
   markBoundaryPending();
   let committed = false;
+  let parkedSpan = false;
+  let unparkedSpanId: number | undefined;
   try {
     const state = resolveRangeState(payload as BoundaryBootstrap | SpanCompletionPayload, sequence);
     const spans = streamingHooks.p;
     let bypass: SpanBypass | undefined;
     let boundary: UpdatableBoundary | undefined;
+    const enclosing = isSpan ? undefined : (payload as BoundaryBootstrap).enclosingSpanInstanceId;
+    const pendingDeferred = isSpan ? (payload as SpanCompletionPayload).pendingDeferred : undefined;
     if (isSpan) {
-      const invalid = spans ? spans[1](target, range as readonly [Comment, Comment]) : NO_SPANS;
+      const invalid = spans ? spans[1](target, range as readonly [Comment, Comment], pendingDeferred) : NO_SPANS;
       if (invalid) throwStreamingError(invalid);
     } else {
-      const enclosing = (payload as BoundaryBootstrap).enclosingSpanInstanceId;
       if (enclosing !== undefined && rangeStart.parentNode) {
         const res = spans ? spans[0](rangeStart.parentNode, enclosing) : NO_SPANS;
         if (typeof res === 'string') throwStreamingError(res);
@@ -400,18 +403,31 @@ function processSentinel(sentinel: Element): boolean {
       if (updatable) boundary = [[], true, 0, 0];
     }
     applyBoundaryBootstrap(payload as BoundaryBootstrap | SpanCompletionPayload, range as readonly [Comment, Comment]);
-    activateRootsBetween(rangeStart, rangeEnd, state, boundary, bypass);
-    if (isSpan) {
-      spans![2](target);
-    } else if (boundary) {
-      if (updatableBoundaries.size >= MAX_UPDATABLE_BOUNDARIES) {
-        throwStreamingError(`> ${MAX_UPDATABLE_BOUNDARIES} updatable`);
+    if (pendingDeferred) {
+      spans![2](target, pendingDeferred, state);
+      parkedSpan = true;
+    } else {
+      activateRootsBetween(rangeStart, rangeEnd, state, boundary, bypass);
+      if (isSpan) {
+        spans![2](target);
+      } else {
+        if (boundary) {
+          if (updatableBoundaries.size >= MAX_UPDATABLE_BOUNDARIES) {
+            throwStreamingError(`> ${MAX_UPDATABLE_BOUNDARIES} updatable`);
+          }
+          if (retainedUpdateRoots + boundary[2] > MAX_RETAINED_UPDATE_ROOTS) {
+            throwStreamingError(`> ${MAX_RETAINED_UPDATE_ROOTS} retained`);
+          }
+          retainedUpdateRoots += boundary[2];
+          updatableBoundaries.set(target, boundary);
+        }
+        const unparked = enclosing !== undefined && spans ? spans[6](enclosing, state) : null;
+        if (unparked) {
+          removeBoundaryScaffolding(sentinel, scriptEl, rangeStart, rangeEnd);
+          activateRootsBetween(unparked[0], unparked[0].nextSibling, unparked[1]);
+          unparkedSpanId = enclosing;
+        }
       }
-      if (retainedUpdateRoots + boundary[2] > MAX_RETAINED_UPDATE_ROOTS) {
-        throwStreamingError(`> ${MAX_RETAINED_UPDATE_ROOTS} retained`);
-      }
-      retainedUpdateRoots += boundary[2];
-      updatableBoundaries.set(target, boundary);
     }
     committed = true;
   } catch (error) {
@@ -420,12 +436,13 @@ function processSentinel(sentinel: Element): boolean {
     );
   } finally {
     removeBoundaryScaffolding(sentinel, scriptEl, rangeStart, rangeEnd);
-    if (committed) {
+    if (committed && !parkedSpan) {
       notifyCommit(
         `${isSpan ? SPAN_MARK_PREFIX : BOUNDARY_MARK_PREFIX}${target}`,
         sequence,
         isSpan ? 'span' : 'checkpoint',
       );
+      if (unparkedSpanId !== undefined) notifyCommit(`${SPAN_MARK_PREFIX}${unparkedSpanId}`, sequence, 'span');
     }
     markBoundaryCommitted(false);
   }
