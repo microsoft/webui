@@ -321,10 +321,7 @@ function adoptPromotedClosure(
     if (!sheet) return false;
     (sheets ??= []).push(sheet);
     (ids ??= []).push(id);
-    if (r.members) {
-      covered ??= new Set();
-      for (const m of r.members) covered.add(m);
-    }
+    r.members?.forEach(m => (covered ??= new Set()).add(m));
   }
   if (!ids || !adoptPreparedSheets(target, sheets!, flags)) return false;
   for (const id of ids) markResourceInstalled(state, id, catalog.resources.get(id));

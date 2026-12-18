@@ -7,7 +7,7 @@ import { fail } from '../fail.js';
 import type { ComponentStyles } from './style-catalog.js';
 import {
   installedStyleCaps,
-  styleBagsFor,
+  pendingCatalogStyles,
   styleCatalogBridge,
 } from './style-catalog-contract.js';
 
@@ -75,10 +75,11 @@ export function hasCatalogStyleWork(
   onlyModule?: boolean,
 ): boolean {
   if (styleCatalogBridge) return styleCatalogBridge[4](rootId, doc, onlyModule);
-  const bags = styleBagsFor(doc);
+  const bags = [(doc?.defaultView ?? globalThis.window)?.__webui?.componentStyles as ComponentStyles | undefined];
+  if (pendingCatalogStyles) for (const e of pendingCatalogStyles) if (!e[1] || e[1] === doc) bags.push(e[0] as ComponentStyles);
   for (const s of bags) {
-    const c = s.closures?.[rootId];
-    if (c) for (const id of c) if (!onlyModule || bags.some(b => b.resources?.[id]?.kind === 'module')) return true;
+    const c = s?.closures?.[rootId];
+    if (c) for (const id of c) if (!onlyModule || bags.some(x => x?.resources?.[id]?.kind === 'module')) return true;
   }
   return false;
 }

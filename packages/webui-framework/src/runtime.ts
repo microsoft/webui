@@ -18,9 +18,9 @@ import {
   installedStyleCaps,
   noteStaticHosts,
   pendingCatalogStyles,
-  styleBagsFor,
   styleCatalogBridge,
 } from './element/style-catalog-contract.js';
+import type { ComponentStyles } from './element/style-catalog.js';
 import { installHydrationLifecycle } from './lifecycle.js';
 import { runHydrationBatch } from './hydration-batch.js';
 
@@ -66,33 +66,35 @@ export interface RuntimeOptions {
 export function startRuntime(options?: RuntimeOptions): void {
   const pending = pendingCatalogStyles;
   const s = options?.styles;
-  if (typeof s === 'function') s();
-  else if (s) for (const f of s) f();
+  if (s) for (const f of typeof s === 'function' ? [s] : s) f();
   options?.renderCompletion?.();
   installTemplateRegistry();
   installHydrationLifecycle();
   if (templateRuntimeReady) return;
   const staticHosts = options?.staticHosts;
+  const hasWin = typeof window < 'u';
   if (staticHosts) {
     noteStaticHosts();
-    if (typeof window < 'u') ((window.__webui ??= {}) as { __th?: number }).__th = 1;
+    if (hasWin) ((window.__webui ??= {}) as { __th?: number }).__th = 1;
     setStaticBootstrapHold(true);
   }
   let ready = false;
   try {
-    if (typeof window < 'u') {
+    if (hasWin) {
       const t = getTemplateRegistry();
-      const bags = styleBagsFor(document, pending);
+      const bag = window.__webui;
+      const bags = [bag?.componentStyles as ComponentStyles | undefined];
+      if (pending) for (const e of pending) if (!e[1] || e[1] === document) bags.push(e[0] as ComponentStyles);
       for (const b of bags) {
-        const def = b.strategy;
-        const cls = b.closures;
+        const def = b?.strategy;
+        const cls = b?.closures;
         if (!def || !cls) continue;
         for (const tag of Object.keys(cls)) {
           const m = t?.[tag];
           const sd = m?.sd;
           for (const id of cls[tag]) {
             let k = styleCatalogBridge?.[5](id, document);
-            if (!k) for (const x of bags) if ((k = x.resources?.[id]?.kind)) break;
+            if (!k) for (const x of bags) if ((k = x?.resources?.[id]?.kind)) break;
             const i = 'l_sm'.indexOf((k || def)[0]) || (sd ? 1 : 0);
             if (i >= 0 && (i > 2 || sd || m?.h) && !(installedStyleCaps & (1 << i))) {
               if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
@@ -104,7 +106,7 @@ export function startRuntime(options?: RuntimeOptions): void {
           }
         }
       }
-      (window.__webui as { __sh?: () => void } | undefined)?.__sh?.();
+      (bag as { __sh?: () => void } | undefined)?.__sh?.();
     }
     ready = runHydrationBatch(activateTemplateDefinitions);
   } finally {

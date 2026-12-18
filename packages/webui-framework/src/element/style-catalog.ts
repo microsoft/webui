@@ -41,17 +41,9 @@ const catalogs = new WeakMap<Document, DocumentCatalog>();
 
 /** Share stylesheet definitions without loading the DOM installation runtime. */
 export function catalogFor(document: Document): DocumentCatalog {
-  let catalog = catalogs.get(document);
-  if (!catalog) {
-    catalog = {
-      resources: new Map(),
-      closures: new Map(),
-      p: 0,
-      k: 0,
-    };
-    catalogs.set(document, catalog);
-  }
-  return catalog;
+  let c = catalogs.get(document);
+  if (!c) catalogs.set(document, c = { resources: new Map(), closures: new Map(), p: 0, k: 0 });
+  return c;
 }
 
 /** Return an existing catalog without allocating one. */
@@ -283,17 +275,14 @@ export function registerComponentStyleCatalog(
 }
 
 /** Validate and publish definitions and ordered closures for one owning Document. */
-export function registerComponentStyles(value: unknown, document?: Document): void {
-  registerComponentStyleCatalog(value, document);
-}
+export const registerComponentStyles: (value: unknown, document?: Document) => void =
+  registerComponentStyleCatalog;
 
 /** Return whether one owning Document already knows an exact resource ID. */
-export function hasRegisteredComponentStyleResource(
+export const hasRegisteredComponentStyleResource = (
   id: string,
   document: Document = globalThis.document,
-): boolean {
-  return existingCatalogFor(document)?.resources.has(id) === true;
-}
+): boolean => existingCatalogFor(document)?.resources.has(id) === true;
 
 /** Whether one component has registered style resources to install. */
 export function hasComponentStyleWork(

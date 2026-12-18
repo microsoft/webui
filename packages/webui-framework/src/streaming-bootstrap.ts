@@ -48,18 +48,16 @@ export function applyBoundaryBootstrap(
   }
   if (streamingHooks.y) {
     streamingHooks.y(styles, range);
-  } else if (isPlainObject(styles) && isPlainObject(styles.resources)) {
-    const res = styles.resources as Record<string, { kind: string; css?: string | null }>;
-    const keys = Object.keys(res);
-    for (let i = 0; i < keys.length; i++) {
-      if (isPendingInline(res[keys[i]])) {
-        fail(
-          typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-            ? "Pass { styles: streamingStyles } from '@microsoft/webui-framework/streaming/styles.js' to startStreaming()."
-            : 'streamingStyles required.',
-        );
-      }
-    }
+  } else if (
+    isPlainObject(styles) &&
+    isPlainObject(styles.resources) &&
+    Object.values(styles.resources).some(r => isPendingInline(r as { kind: string; css?: string | null }))
+  ) {
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? "Pass { styles: streamingStyles } from '@microsoft/webui-framework/streaming/styles.js' to startStreaming()."
+        : 'styles',
+    );
   }
   registerTemplateData(
     bootstrap.templates ?? {},

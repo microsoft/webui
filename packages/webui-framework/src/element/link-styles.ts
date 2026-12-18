@@ -979,8 +979,9 @@ function shareLoadedLinks(
   if (root.adoptedStyleSheets?.length !== prev) return false;
   for (let el = links[0].nextElementSibling; el; el = el.nextElementSibling) {
     if (
-      (el.getAttribute('data-webui-resource') && !links.includes(el as HTMLLinkElement)) ||
-      (el.localName === 'webui-route' && el.querySelector?.('[data-webui-resource]'))
+      el.getAttribute('data-webui-resource')
+        ? !links.includes(el as HTMLLinkElement)
+        : el.localName === 'webui-route' && el.querySelector?.('[data-webui-resource]')
     ) {
       return false;
     }

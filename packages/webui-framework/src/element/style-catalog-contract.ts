@@ -56,13 +56,3 @@ export function queueCatalogStyles(
 ): void {
   if (value) (pendingCatalogStyles ??= []).push([value, document]);
 }
-
-export function styleBagsFor(
-  doc: Document,
-  q: typeof pendingCatalogStyles = pendingCatalogStyles,
-): ComponentStyles[] {
-  const b = (doc.defaultView || globalThis.window)?.__webui?.componentStyles as ComponentStyles | undefined;
-  const o: ComponentStyles[] = b ? [b] : [];
-  if (q) for (const e of q) if (!e[1] || e[1] === doc) o.push(e[0] as ComponentStyles);
-  return o;
-}
