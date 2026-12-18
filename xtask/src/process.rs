@@ -11,10 +11,11 @@
 //! process tree is terminated when the handle is dropped  even when the direct
 //! child is a `cmd.exe /c` wrapper.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,12 @@ use crate::util;
 /// Maximum time to wait for a child to exit after a graceful stop signal before
 /// escalating to a forced kill.
 const GRACEFUL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Maximum number of recent output lines retained per captured child process.
+const MAX_CAPTURED_LINES: usize = 80;
+
+/// Maximum byte length retained for a single captured output line.
+const MAX_CAPTURED_LINE_BYTES: usize = 1024;
 
 /// A port that must remain free before starting a managed process group.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -217,25 +224,72 @@ pub fn spawn_child_prefixed(
     }
 }
 
-/// Spawn a labelled child process with suppressed I/O.
-///
-/// All output goes to null — useful for servers whose shutdown noise
-/// (e.g. pnpm printing `STATUS_CONTROL_C_EXIT`) should not appear.
-pub fn spawn_child_quiet(
-    label: &str,
-    cmd: &str,
-    args: &[&str],
-    cwd: &Path,
-) -> Option<ManagedChild> {
-    let mut command = util::build_command(cmd, args);
-    command
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+/// A managed child process whose stdout and stderr are continuously drained
+/// into a bounded in-memory ring buffer so diagnostics can be surfaced if the
+/// process exits unexpectedly or fails a readiness check.
+pub struct CapturedChild {
+    child: ManagedChild,
+    output: Arc<Mutex<VecDeque<String>>>,
+    readers: Vec<thread::JoinHandle<()>>,
+}
 
-    match spawn_managed(&mut command) {
-        Ok(managed) => Some(managed),
+impl CapturedChild {
+    /// Check if the child has exited without blocking.
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    /// Borrow the underlying [`ManagedChild`] for group lifecycle management.
+    pub fn child_mut(&mut self) -> &mut ManagedChild {
+        &mut self.child
+    }
+
+    /// Snapshot the currently buffered output lines without stopping the child.
+    #[must_use]
+    pub fn snapshot_output(&self) -> Vec<String> {
+        let guard = match self.output.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.iter().cloned().collect()
+    }
+
+    /// Stop the child process group so its pipes reach EOF, join the reader
+    /// threads, and return the captured tail of its stdout/stderr.
+    #[must_use]
+    pub fn drain_and_snapshot_output(&mut self) -> Vec<String> {
+        terminate_gracefully(&mut self.child);
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
+        self.snapshot_output()
+    }
+}
+
+/// Spawn a preconfigured command as a managed child with stdout and stderr
+/// continuously drained into a bounded ring buffer.
+pub fn spawn_command_captured(label: &str, command: &mut Command) -> Option<CapturedChild> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    match spawn_managed(command) {
+        Ok(mut managed) => {
+            let output = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_CAPTURED_LINES)));
+            let mut readers = Vec::with_capacity(2);
+            if let Some(stdout) = managed.inner.stdout.take() {
+                readers.push(spawn_capture_reader(stdout, Arc::clone(&output)));
+            }
+            if let Some(stderr) = managed.inner.stderr.take() {
+                readers.push(spawn_capture_reader(stderr, Arc::clone(&output)));
+            }
+            Some(CapturedChild {
+                child: managed,
+                output,
+                readers,
+            })
+        }
         Err(e) => {
             eprintln!(
                 "  {} [{}] failed to start: {}",
@@ -246,6 +300,51 @@ pub fn spawn_child_quiet(
             None
         }
     }
+}
+
+fn spawn_capture_reader<R: std::io::Read + Send + 'static>(
+    pipe: R,
+    output: Arc<Mutex<VecDeque<String>>>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(pipe);
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            match reader.read_until(b'\n', &mut raw) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    while matches!(raw.last(), Some(b'\n' | b'\r')) {
+                        raw.pop();
+                    }
+                    let line = truncate_captured_line(&String::from_utf8_lossy(&raw));
+                    let mut guard = match output.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    if guard.len() == MAX_CAPTURED_LINES {
+                        guard.pop_front();
+                    }
+                    guard.push_back(line);
+                }
+            }
+        }
+    })
+}
+
+fn truncate_captured_line(line: &str) -> String {
+    if line.len() <= MAX_CAPTURED_LINE_BYTES {
+        return line.to_string();
+    }
+    let mut end = MAX_CAPTURED_LINE_BYTES;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = String::with_capacity(end + 3);
+    truncated.push_str(&line[..end]);
+    truncated.push_str("...");
+    truncated
 }
 
 // ---------------------------------------------------------------------------
@@ -369,9 +468,10 @@ pub fn wait_for_group(children: &mut [(&str, ManagedChild)]) -> ExitCode {
     }
 }
 
-/// Signal all children gracefully, then force-kill any that don't exit in time.
-fn shutdown_group(children: &mut [(&str, ManagedChild)]) {
-    for (_, child) in children.iter_mut() {
+/// Signal all children gracefully in parallel, then force-kill any that don't
+/// exit within [`GRACEFUL_TIMEOUT`].
+pub fn terminate_group_gracefully(children: &mut [&mut ManagedChild]) {
+    for child in children.iter_mut() {
         sys::send_graceful_stop(&child.inner);
     }
 
@@ -379,7 +479,7 @@ fn shutdown_group(children: &mut [(&str, ManagedChild)]) {
     let mut done = vec![false; children.len()];
 
     while Instant::now() < deadline && done.iter().any(|d| !d) {
-        for (i, (_, child)) in children.iter_mut().enumerate() {
+        for (i, child) in children.iter_mut().enumerate() {
             if !done[i] {
                 done[i] = matches!(child.try_wait(), Ok(Some(_)));
             }
@@ -389,12 +489,18 @@ fn shutdown_group(children: &mut [(&str, ManagedChild)]) {
         }
     }
 
-    for (i, (_, child)) in children.iter_mut().enumerate() {
+    for (i, child) in children.iter_mut().enumerate() {
         if !done[i] {
             let _ = child.kill();
             let _ = child.wait();
         }
     }
+}
+
+/// Signal all labelled children gracefully, then force-kill any that don't exit in time.
+fn shutdown_group(children: &mut [(&str, ManagedChild)]) {
+    let mut refs: Vec<&mut ManagedChild> = children.iter_mut().map(|(_, child)| child).collect();
+    terminate_group_gracefully(&mut refs);
 }
 
 // ---------------------------------------------------------------------------
@@ -740,5 +846,46 @@ mod tests {
 
         let status = managed.wait().unwrap();
         assert_eq!(status.code(), Some(0));
+    }
+
+    #[test]
+    fn test_truncate_captured_line_preserves_utf8_boundaries() {
+        let short = "hello world";
+        assert_eq!(truncate_captured_line(short), short);
+
+        // Repeat a 3-byte UTF-8 character so MAX_CAPTURED_LINE_BYTES lands inside a char.
+        let long = "雪".repeat(MAX_CAPTURED_LINE_BYTES);
+        let truncated = truncate_captured_line(&long);
+        assert!(truncated.ends_with("..."));
+        assert!(truncated.len() <= MAX_CAPTURED_LINE_BYTES + 3);
+    }
+
+    #[test]
+    fn test_captured_child_retains_bounded_output_tail() -> Result<(), Box<dyn std::error::Error>> {
+        let mut command = util::build_command(
+            "node",
+            &[
+                "-e",
+                "for (let i = 1; i <= 100; i++) console.error('line-' + i);",
+            ],
+        );
+        let mut captured = spawn_command_captured("tail-test", &mut command)
+            .ok_or("failed to spawn node fixture")?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if captured.try_wait()?.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let lines = captured.drain_and_snapshot_output();
+        assert_eq!(lines.len(), MAX_CAPTURED_LINES);
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some("line-21"),
+            "oldest lines beyond MAX_CAPTURED_LINES should be evicted"
+        );
+        assert_eq!(lines.last().map(String::as_str), Some("line-100"));
+        Ok(())
     }
 }
