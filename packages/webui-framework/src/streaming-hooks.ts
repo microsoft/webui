@@ -10,22 +10,18 @@ export type StreamingSpansBridge = readonly [
   resolveBypass: (renderRoot: Node, id: number) => SpanBypass | string | undefined,
   prepareCompletion: (id: number, range: HydrationRange, pendingDeferred?: number) => string | null,
   complete: (
-    id: number,
+    id: number | undefined,
     pendingDeferred?: number,
     state?: Record<string, unknown>,
-  ) => void,
-  abandon: () => void,
-  openCount: () => number,
-  isParkedHost: (el: Element) => boolean,
-  resolveDeferred: (
-    id: number | undefined,
-    state: Record<string, unknown> | undefined,
     updates?: PendingBoundaryUpdates,
   ) => readonly [
     host: Element,
     state: Record<string, unknown> | undefined,
     updates?: PendingBoundaryUpdates,
   ] | null,
+  abandon: () => void,
+  openCount: () => number,
+  isParkedHost: (el: Element) => boolean,
 ];
 
 export type StreamingStyleResolver = (

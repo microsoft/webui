@@ -406,24 +406,20 @@ function processSentinel(sentinel: Element): boolean {
     }
     applyBoundaryBootstrap(payload as BoundaryBootstrap | SpanCompletionPayload, range as readonly [Comment, Comment]);
     if (!pendingDeferred) activateRootsBetween(rangeStart, rangeEnd, state, boundary, bypass);
-    if (isSpan) {
-      spans![2](target, pendingDeferred, state);
-    } else {
-      if (boundary) {
-        if (updatableBoundaries.size >= MAX_UPDATABLE_BOUNDARIES) {
-          throwStreamingError(`> ${MAX_UPDATABLE_BOUNDARIES} updatable`);
-        }
-        if (retainedUpdateRoots + boundary[2] > MAX_RETAINED_UPDATE_ROOTS) {
-          throwStreamingError(`> ${MAX_RETAINED_UPDATE_ROOTS} retained`);
-        }
-        retainedUpdateRoots += boundary[2];
-        updatableBoundaries.set(target, boundary);
+    if (boundary) {
+      if (updatableBoundaries.size >= MAX_UPDATABLE_BOUNDARIES) {
+        throwStreamingError(`> ${MAX_UPDATABLE_BOUNDARIES} updatable`);
       }
-      unparked = spans?.[6](enclosing, state, boundary);
-      if (unparked) {
-        removeBoundaryScaffolding(sentinel, scriptEl, rangeStart, rangeEnd);
-        activateRootsBetween(unparked[0], unparked[0].nextSibling, unparked[1], unparked[2]);
+      if (retainedUpdateRoots + boundary[2] > MAX_RETAINED_UPDATE_ROOTS) {
+        throwStreamingError(`> ${MAX_RETAINED_UPDATE_ROOTS} retained`);
       }
+      retainedUpdateRoots += boundary[2];
+      updatableBoundaries.set(target, boundary);
+    }
+    unparked = spans?.[2](isSpan ? target : enclosing, isSpan ? pendingDeferred : 0, state, boundary);
+    if (unparked) {
+      removeBoundaryScaffolding(sentinel, scriptEl, rangeStart, rangeEnd);
+      activateRootsBetween(unparked[0], null, unparked[1], unparked[2]);
     }
     committed = true;
   } catch (error) {

@@ -58,13 +58,6 @@ function registerEnclosingSpans(
           if (scratch.length >= MAX_SPAN_NESTING) return `span depth > ${MAX_SPAN_NESTING}`;
           if (id === INVALID_SPAN_ID) return `bad ${STREAMING_SPAN_HOST_ATTR}`;
           if (!scratch.length && id !== enclosingSpanInstanceId) return `span ${enclosingSpanInstanceId} != ${id}`;
-          const existing = openSpans.get(id);
-          if (existing && !existing[1]) {
-            if (existing[0] !== current) return `bad span ${id}`;
-            if (!scratch.length) return [String(id), current as Element];
-            current = null;
-            break;
-          }
           scratch.push([current as Element, id]);
         }
       }
@@ -81,7 +74,7 @@ function registerEnclosingSpans(
       const parentId = scratch[i + 1]?.[1];
       const existing = openSpans.get(id);
       if (existing) {
-        if (existing[0] !== host || existing[2] !== parentId) return `bad span ${id}`;
+        if (existing[0] !== host || (existing[1] && existing[2] !== parentId)) return `bad span ${id}`;
         continue;
       }
       if (id !== nextExpectedSpanInstanceId) return `span ${id} != ${nextExpectedSpanInstanceId}`;
@@ -116,7 +109,7 @@ function prepareSpanCompletion(
 ): string | null {
   if (
     pendingDeferred !== undefined &&
-    (!Number.isSafeInteger(pendingDeferred) || pendingDeferred < 1 || pendingDeferred > MAX_BOUNDARY_OCCURRENCES)
+    ((pendingDeferred >>> 0) !== pendingDeferred || !pendingDeferred || pendingDeferred > MAX_BOUNDARY_OCCURRENCES)
   ) {
     return `bad span ${id}`;
   }
@@ -149,29 +142,15 @@ function prepareSpanCompletion(
     : `bad span ${id}`;
 }
 
-/** Release one completed span, parking it if direct deferred boundaries remain. */
+/**
+ * Release a completed span, park it if direct deferred boundaries remain,
+ * or resolve one deferred child boundary (`pendingDeferred === 0`) and return
+ * the unparked host tuple once the final deferred slot commits.
+ */
 function completeSpan(
-  id: number,
+  id: number | undefined,
   pendingDeferred?: number,
   state?: Record<string, unknown>,
-): void {
-  const span = openSpans.get(id);
-  if (!span) return;
-  const parent = openSpans.get(span[2]!);
-  if (parent?.[3]) parent[3]--;
-  if (pendingDeferred) {
-    span[1] = null;
-    span[4] = pendingDeferred;
-    span[5] = state;
-  } else {
-    openSpans.delete(id);
-    safeRemoveAttribute(span[0], STREAMING_SPAN_HOST_ATTR);
-  }
-}
-
-function resolveDeferredSpan(
-  id: number | undefined,
-  state: Record<string, unknown> | undefined,
   updates?: PendingBoundaryUpdates,
 ): readonly [
   host: Element,
@@ -179,13 +158,28 @@ function resolveDeferredSpan(
   updates?: PendingBoundaryUpdates,
 ] | null {
   const span = openSpans.get(id!);
-  if (!span || span[1]) return null;
-  if (state) span[5] = { ...span[5], ...state };
-  if (updates) updates[5] = span[6] ??= [[], true, -1, 1];
-  if (--span[4]!) return null;
+  if (!span) return null;
+  if (pendingDeferred === 0) {
+    if (span[1]) return null;
+    if (state) {
+      span[5] = { ...span[5], ...state };
+      if (span[6]?.[4]) for (const k in state) delete span[6][4][k];
+    }
+    if (updates) updates[5] = span[6] ??= [[], true, -1, 1];
+    if (--span[4]!) return null;
+  } else {
+    const parent = openSpans.get(span[2]!);
+    if (parent?.[3]) parent[3]--;
+    if (pendingDeferred) {
+      span[1] = null;
+      span[4] = pendingDeferred;
+      span[5] = state;
+      return null;
+    }
+  }
   openSpans.delete(id!);
   safeRemoveAttribute(span[0], STREAMING_SPAN_HOST_ATTR);
-  return [span[0], span[5], span[6]];
+  return span[1] ? null : [span[0], span[5], span[6]];
 }
 
 function abandonOpenSpans(): void {
@@ -211,6 +205,5 @@ export function streamingSpans(): void {
     abandonOpenSpans,
     () => openSpans.size,
     (el) => openSpans.get(spanIdOf(el))?.[1] === null,
-    resolveDeferredSpan,
   ];
 }

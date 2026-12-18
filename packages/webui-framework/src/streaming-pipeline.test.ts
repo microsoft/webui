@@ -3309,6 +3309,100 @@ describe('streaming coordinator pipeline', () => {
     assert.equal(__isHaltedForTests(), false);
   });
 
+  test('subsequent deferred checkpoint supersedes older queued owner-mirror update keys', async () => {
+    let hydratedState: Record<string, unknown> | undefined;
+    const ownerPatches: Array<Record<string, unknown>> = [];
+    const page = element('reconcile-owner-page', {
+      hook(state) { hydratedState = state; },
+      setState(p) { ownerPatches.push({ ...p }); },
+    });
+    const span = buildSpanCompletion(0, 0, page, { pendingDeferred: 2, state: { title: 'shell', count: 1 } });
+    predefine('reconcile-owner-page');
+    enqueue(span.sentinel);
+    await flush();
+
+    const pageChildren: FakeNode[] = [];
+    const appendSlot = (seq: number, kind: 0 | 1, boundaryId: number, state: Record<string, unknown>) => {
+      const start = comment(`wb:${boundaryId}`);
+      const end = comment(`/wb:${boundaryId}`);
+      const script = element('script', {
+        attrs: { 'data-webui-boundary': '' },
+        text: JSON.stringify([seq, kind, boundaryId, currentCheckpointPayload({ declarationId: boundaryId, enclosingSpanInstanceId: 0, state })]),
+      });
+      const sentinel = element('webui-hydrate');
+      pageChildren.push(start, element('p'), end, script, sentinel);
+      link(page, pageChildren);
+      return sentinel;
+    };
+
+    // 1. Slot A commits as updatable while slot B keeps owner parked:
+    enqueue(appendSlot(1, 1, 0, { title: 'init-A', count: 1 }));
+    await flush();
+    // 2. State update arrives for slot A updating both `title` and `count`:
+    enqueue(buildStateUpdate(2, 0, { title: 'updated-A', count: 2 }).sentinel);
+    await flush();
+    // 3. Slot B resolves later with newer `title: 'new-B'` and unparks owner:
+    enqueue(appendSlot(3, 0, 1, { title: 'new-B' }));
+    await flush();
+
+    assert.deepEqual(hydratedState, { title: 'new-B', count: 1 });
+    assert.deepEqual(ownerPatches, [{ count: 2 }]);
+
+    // 4. Subsequent live update after unpark still applies cleanly:
+    enqueue(buildStateUpdate(4, 0, { title: 'live-A' }).sentinel);
+    await flush();
+    assert.deepEqual(ownerPatches, [{ count: 2 }, { title: 'live-A' }]);
+
+    enqueue(buildMarkerless(5, 1, {}).sentinel);
+    await flush();
+    assert.equal(__isHaltedForTests(), false);
+  });
+
+  test('subsequent deferred checkpoint clears fully superseded owner-mirror patch without empty setState replay', async () => {
+    let hydratedState: Record<string, unknown> | undefined;
+    const ownerPatches: Array<Record<string, unknown>> = [];
+    const page = element('reconcile-empty-owner-page', {
+      hook(state) { hydratedState = state; },
+      setState(p) { ownerPatches.push({ ...p }); },
+    });
+    const span = buildSpanCompletion(0, 0, page, { pendingDeferred: 2, state: { title: 'shell' } });
+    predefine('reconcile-empty-owner-page');
+    enqueue(span.sentinel);
+    await flush();
+
+    const pageChildren: FakeNode[] = [];
+    const appendSlot = (seq: number, kind: 0 | 1, boundaryId: number, state: Record<string, unknown>) => {
+      const start = comment(`wb:${boundaryId}`);
+      const end = comment(`/wb:${boundaryId}`);
+      const script = element('script', {
+        attrs: { 'data-webui-boundary': '' },
+        text: JSON.stringify([seq, kind, boundaryId, currentCheckpointPayload({ declarationId: boundaryId, enclosingSpanInstanceId: 0, state })]),
+      });
+      const sentinel = element('webui-hydrate');
+      pageChildren.push(start, element('p'), end, script, sentinel);
+      link(page, pageChildren);
+      return sentinel;
+    };
+
+    enqueue(appendSlot(1, 1, 0, { title: 'init-A' }));
+    await flush();
+    enqueue(buildStateUpdate(2, 0, { title: 'updated-A' }).sentinel);
+    await flush();
+    enqueue(appendSlot(3, 0, 1, { title: 'new-B' }));
+    await flush();
+
+    assert.deepEqual(hydratedState, { title: 'new-B' });
+    assert.deepEqual(ownerPatches, []);
+
+    enqueue(buildStateUpdate(4, 0, { title: 'live-A' }).sentinel);
+    await flush();
+    assert.deepEqual(ownerPatches, [{ title: 'live-A' }]);
+
+    enqueue(buildMarkerless(5, 1, {}).sentinel);
+    await flush();
+    assert.equal(__isHaltedForTests(), false);
+  });
+
   test('late-defined unparked owner keeps deferred boundary updates owner-only without subscribing unrelated children', async () => {
     const ownerPatches: Array<Record<string, unknown>> = [];
     const childPatches: Array<Record<string, unknown>> = [];

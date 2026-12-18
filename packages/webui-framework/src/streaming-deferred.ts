@@ -166,8 +166,11 @@ function joinBoundaryUpdates(
   updates: PendingBoundaryUpdates,
 ): void {
   if (updates[1]) updates[0].push(el);
-  const err = updates[4] && applyStateUpdate(el, updates[4]);
-  if (err) fail(err);
+  for (const _ in updates[4]) {
+    const err = applyStateUpdate(el, updates[4]);
+    if (err) fail(err);
+    return;
+  }
 }
 
 function isMissingStaticHostTag(tag: string): boolean {
@@ -368,11 +371,12 @@ export function activateRootsBetween(
 ): void {
   const isHost = startMarker.nodeType === 1;
   const root = startMarker.parentNode;
+  const next = startMarker.nextSibling;
   const failure = root
     ? activateDeferredTree(
-        isHost ? startMarker : startMarker.nextSibling,
+        isHost ? startMarker : next,
         root,
-        endMarker,
+        isHost ? next : endMarker,
         state,
         updates,
         bypass,
