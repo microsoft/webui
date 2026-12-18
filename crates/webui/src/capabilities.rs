@@ -301,12 +301,13 @@ fn derive_style_capabilities(
     // runtime to be installed at all, and Shadow templates with authored links
     // cannot run with `lightLinkStyles` alone (`installedStyleCaps === 1`).
     let has_any = needs.shadow_link || needs.light_link || needs.style || needs.module;
-    if (!has_any && (has_non_link_light_authored_link || has_non_link_shadow_authored_link))
-        || (has_non_link_shadow_authored_link
-            && needs.light_link
-            && !needs.shadow_link
-            && !needs.style
-            && !needs.module)
+    if !has_any && (has_non_link_light_authored_link || has_non_link_shadow_authored_link) {
+        needs.record(protocol.css_strategy(), true);
+    } else if has_non_link_shadow_authored_link
+        && needs.light_link
+        && !needs.shadow_link
+        && !needs.style
+        && !needs.module
     {
         needs.shadow_link = true;
     }
@@ -1741,8 +1742,8 @@ mod tests {
             "Shadow .style.css override with authored <link> must not pull Link under Link default"
         );
 
-        // Case 2: Under Style default, a no-CSS component with an authored <link> must still require
-        // a style installer (Link) rather than reporting empty capabilities.
+        // Case 2: Under Style default, a no-CSS component with an authored <link> falls back to
+        // the default Style capability (inlineStyles already satisfies the runtime guard).
         let mut no_css_under_style = WebUIProtocol {
             css_strategy: CssStrategy::Style as i32,
             ..Default::default()
@@ -1760,8 +1761,8 @@ mod tests {
         );
         assert_eq!(
             derive_required_capabilities(&no_css_under_style, false).style_strategies,
-            vec![RequiredStyleCapability::Link],
-            "no-CSS component with authored <link> under Style default must still require a style installer"
+            vec![RequiredStyleCapability::Style],
+            "no-CSS component with authored <link> under Style default should fall back to Style capability"
         );
 
         // Case 3: Light .link.css + Shadow .style.css with authored <link> keeps [Style, LightLink]

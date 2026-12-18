@@ -57,6 +57,7 @@ import type {
 import type { installModuleClosure } from './module-styles.js';
 import {
   installComponentStyleRuntime,
+  lazyComponentStylesRequested,
   type ComponentStyleRuntime,
   type LazyLinkWaiter,
 } from './style-runtime.js';
@@ -443,8 +444,9 @@ function installStyles(
   // Monotonic mixed-tree invariant: keep mixed CSS trees in DOM element order
   // from the start so adoptedStyleSheets never overrides later <link>/<style> nodes.
   const domOnly = isShadow
-    ? multi(cMask) || (mixedEngines && ((flags & COMPONENT_LAZY_OWNER) !== 0 || !!waitLinks))
-    : multi(catalog.k) || (mixedEngines && !!styleGlobal(target)?.documentLinkRoot);
+    ? multi(cMask) || (mixedEngines && !!((flags & COMPONENT_LAZY_OWNER) || waitLinks))
+    : multi(catalog.k) || (mixedEngines && (lazyComponentStylesRequested || !!styleGlobal(target)?.componentStyles || !!styleGlobal(target)?.documentLinkRoot));
+  const noShare = domOnly ? COMPONENT_LINKS_NO_SHARE : 0;
 
   if (domOnly && state.me) {
     state.me.forEach((el, id) => markResourceInstalled(state, id, catalog.resources.get(id), el));
@@ -474,9 +476,7 @@ function installStyles(
         rootId,
         linkElements,
       );
-      if (isShadowMount) {
-        opShadow?.[2](host, target, linkElements, flags | (domOnly ? COMPONENT_LINKS_NO_SHARE : 0), linkStartedAt);
-      }
+      if (isShadowMount) opShadow?.[2](host, target, linkElements, flags | noShare, linkStartedAt);
     }
   }
 
@@ -487,8 +487,7 @@ function installStyles(
     : undefined;
   if (waitLinks) {
     return finalizeLazyStyles(
-      rootId, target, catalog, closure, state, host!, waitLinks, linkElements,
-      domOnly ? COMPONENT_LINKS_NO_SHARE : 0, ready,
+      rootId, target, catalog, closure, state, host!, waitLinks, linkElements, noShare, ready,
     );
   }
   if (!ready) markClosureComplete(state, rootId);

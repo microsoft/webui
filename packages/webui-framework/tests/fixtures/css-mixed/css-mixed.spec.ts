@@ -4,7 +4,7 @@
 import { expect, test } from '@playwright/test';
 
 test.describe('css mixed strategy fixture', () => {
-  test('preserves equal-specificity cascade before hydration, after hydration, and after lazy demotion', async ({ browser, page }) => {
+  test('preserves equal-specificity cascade before hydration, after hydration, and after lazy mount', async ({ browser, page }) => {
     // 1. Pre-hydration SSR (JavaScript disabled): mix-link-second follows mix-mod-first in <head>.
     const ssrContext = await browser.newContext({ javaScriptEnabled: false });
     const ssrPage = await ssrContext.newPage();
@@ -26,8 +26,8 @@ test.describe('css mixed strategy fixture', () => {
       await ssrContext.close();
     }
 
-    // 2. Post-hydration: mix-mod-first stays in <head> before mix-link-second (not promoted above it),
-    //    while trailing mix-mod-trail adopts into document.adoptedStyleSheets.
+    // 2. Post-hydration: mixed Light-DOM Documents keep all SSR module and link markers
+    //    monotonically in <head> DOM order without adopting sheets into document.adoptedStyleSheets.
     await page.goto('/css-mixed/fixture.html');
     await page.waitForSelector('mix-controller .mount-late');
 
@@ -50,12 +50,12 @@ test.describe('css mixed strategy fixture', () => {
       expect(hydrated.lightBg).toBe('rgb(245, 240, 230)');
       expect(hydrated.trailColor).toBe('rgb(15, 90, 210)');
       expect(hydrated.trailBg).toBe('rgb(235, 245, 255)');
-      expect(hydrated.adoptedCount).toBe(1);
-      expect(hydrated.headIds).toEqual(['mix-mod-first', 'mix-link-second']);
+      expect(hydrated.adoptedCount).toBe(0);
+      expect(hydrated.headIds).toEqual(['mix-mod-first', 'mix-link-second', 'mix-mod-trail']);
     }).toPass({ timeout: 5_000 });
 
-    // 3. Lazy mount demotion: mounting lazy mix-late-style (.style.css) must demote adopted
-    //    mix-mod-trail back into <head> before mix-late-style so equal-specificity .trail-probe flips to purple.
+    // 3. Lazy mount: mounting lazy mix-late-style (.style.css) appends after mix-mod-trail
+    //    in <head> so equal-specificity .trail-probe flips to purple while keeping adoptedCount at 0.
     await page.locator('mix-controller .mount-late').click();
     await page.waitForSelector('[data-testid="late-marker"]');
 

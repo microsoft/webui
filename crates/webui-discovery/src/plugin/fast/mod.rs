@@ -499,13 +499,17 @@ impl PackageCssDirCache {
         if let Some(entries) = self.dirs.get(parent) {
             return entries.contains(file_name);
         }
+        let Ok(read_dir) = fs::read_dir(parent) else {
+            return true;
+        };
         let mut entries = HashSet::new();
-        if let Ok(read_dir) = fs::read_dir(parent) {
-            for entry in read_dir.flatten() {
-                let name = entry.file_name();
-                if name.to_str().is_some_and(|s| s.ends_with(".css")) {
-                    entries.insert(name);
-                }
+        for entry in read_dir {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|s| s.ends_with(".css")) {
+                entries.insert(name);
             }
         }
         let found = entries.contains(file_name);
