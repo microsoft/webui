@@ -69,6 +69,7 @@ import { noteTemplateRead, templateCacheHooks } from './template-cache-contract.
 
 const WEBUI_DATA_ID = 'webui-data';
 const HYDRATION_COMPLETE_EVENT = 'webui:hydration-complete';
+const noopRelease = (): void => {};
 const normalizedTemplates = new WeakSet<TemplateMeta>();
 let webuiDataLoaded = false;
 let holdStaticBootstrap = false;
@@ -125,10 +126,6 @@ export function installTemplateDefinitionPreparation(
   if (prepareDefinitions !== null) prepareDefinitions = prepare;
 }
 
-function prepareStyles(value: unknown): ComponentStyles | undefined {
-  return styleCatalogBridge ? styleCatalogBridge[0](value) : value as ComponentStyles | undefined;
-}
-
 function registerStyles(value: unknown): void {
   if (styleCatalogBridge) styleCatalogBridge[3](value);
   else queueCatalogStyles(value);
@@ -146,10 +143,11 @@ function acceptTemplateData(
     else queueCatalogStyles(componentStyles);
   }
   const registry = (window.__webui ??= {}).templates ??= {};
-  for (const tag of names) registry[tag] = templates[tag];
-  if (templateRuntimeReady) {
-    for (const tag of names) completeTemplateDefinition(tag);
+  for (const tag of names) {
+    const next = templates[tag];
+    if (!next.se || !registry[tag] || registry[tag].se) registry[tag] = next;
   }
+  if (templateRuntimeReady) for (const tag of names) completeTemplateDefinition(tag);
   return names;
 }
 
@@ -157,11 +155,13 @@ let registryInstalled = false;
 
 /** Install this realm's renderer resource bridge once. Pure API imports do not install it. */
 export function installTemplateRegistry(): void {
-  if (typeof window > 'u' || typeof window.addEventListener !== 'function' || registryInstalled) return;
+  if (typeof window > 'u' || !window.addEventListener || registryInstalled) return;
   registryInstalled = true;
   if (window.__webui?.componentStyles) registerStyles(window.__webui.componentStyles);
   onTemplatesRegistered((detail) => {
-    const styles = prepareStyles(detail.componentStyles);
+    const styles = styleCatalogBridge
+      ? styleCatalogBridge[0](detail.componentStyles)
+      : detail.componentStyles as ComponentStyles | undefined;
     const templates = detail.templates;
     const names = acceptTemplateData(templates, styles);
     const definitions = detail.waitUntil
@@ -279,8 +279,16 @@ export function registerTemplateData(
   componentStylesValue?: ComponentStyles | unknown,
   removed?: never,
 ): void {
-  if (removed !== undefined) fail('Pass component styles as the second argument.');
-  const componentStyles = prepareStyles(componentStylesValue);
+  if (removed !== undefined) {
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? 'Pass component styles as the second argument.'
+        : 'Invalid.',
+    );
+  }
+  const componentStyles = styleCatalogBridge
+    ? styleCatalogBridge[0](componentStylesValue)
+    : componentStylesValue as ComponentStyles | undefined;
   if (acceptTemplateData(templates, componentStyles).length > 0) {
     // Styles were already accepted above; listeners only need the templates.
     dispatchTemplatesRegistered(templates);
@@ -291,10 +299,7 @@ function prepareTemplateData(
   templates: Record<string, TemplateMeta>,
 ): string[] {
   const names = Object.keys(templates);
-  for (let i = 0; i < names.length; i++) {
-    const name = names[i];
-    normalizeTemplate(name, templates[name]);
-  }
+  for (const name of names) normalizeTemplate(name, templates[name]);
   return names;
 }
 
@@ -322,10 +327,8 @@ export function deferTemplateDefinition(
   if (pending) {
     fail(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-        ? `<${tagName}> ${pending[0] === ctor
-          ? 'is already pending definition.'
-          : 'already has a pending authored definition.'}`
-        : `<${tagName}> duplicate.`,
+        ? `<${tagName}> ${pending[0] === ctor ? 'is already pending definition.' : 'already has a pending authored definition.'}`
+        : 'Pending.',
     );
   }
   pendingTemplateDefinitions.set(tagName, [ctor, define]);
@@ -339,8 +342,25 @@ export function hasPendingTemplateDefinition(tagName: string): boolean {
   return pendingTemplateDefinitions.has(tagName);
 }
 
+/** Merge a compiler-emitted hexadecimal inventory delta without clearing existing bits. */
+export function mergeInventoryBits(current = '', delta = ''): string {
+  let merged = '';
+  for (let i = 0; delta && (i < current.length || i < delta.length); i++) {
+    merged += (+('0x' + (current[i] || 0)) | +('0x' + (delta[i] || 0))).toString(16);
+  }
+  return delta ? merged : current;
+}
+
+function buildMismatch(): never {
+  fail(
+    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? 'Resources use different builds. Reload the document.'
+      : 'Invalid.',
+  );
+}
+
 function loadWebUIDataBlock(): void {
-  if (webuiDataLoaded || window.__webui?.state !== undefined || typeof document === 'undefined') return;
+  if (webuiDataLoaded || window.__webui?.state !== undefined || typeof document > 'u') return;
   const el = document.getElementById(WEBUI_DATA_ID);
   if (!el && document.readyState === 'loading') return;
   const text = el?.textContent;
@@ -348,17 +368,32 @@ function loadWebUIDataBlock(): void {
   if (text) {
     const prev = window.__webui;
     const parsed = JSON.parse(text) as NonNullable<Window['__webui']>;
-    if (prev?.buildId && parsed.buildId && prev.buildId !== parsed.buildId) {
-      fail('Resources use different builds. Reload the document.');
+    if (prev?.buildId && parsed.buildId && prev.buildId !== parsed.buildId) buildMismatch();
+    if (prev) {
+      const { templates: pt, inventory: pi, styleInventory: psi, componentStyles: ps } = prev;
+      const incoming = parsed.templates, ns = parsed.componentStyles;
+      if (ps && !styleCatalogBridge && !window.__webuiRegisterComponentStyles) {
+        if (ns) {
+          if (ps.strategy !== ns.strategy) buildMismatch();
+          const nr = ns.resources, pr = ps.resources;
+          for (const id in pr) {
+            if (!Object.hasOwn(nr, id) || ((nr[id] as { css?: unknown }).css === null && (pr[id] as { css?: unknown }).css != null)) nr[id] = pr[id];
+          }
+          Object.assign(ns.closures, ps.closures);
+        } else parsed.componentStyles = ps;
+      }
+      if (pt) {
+        for (const t in incoming) {
+          if (!Object.hasOwn(pt, t) || (pt[t].se && !incoming[t].se)) pt[t] = incoming[t];
+        }
+        parsed.templates = pt;
+      }
+      if (pi) parsed.inventory = mergeInventoryBits(pi, parsed.inventory);
+      if (psi) parsed.styleInventory = mergeInventoryBits(psi, parsed.styleInventory);
+      Object.assign(prev, parsed);
+    } else {
+      window.__webui = parsed;
     }
-    // Publish before registering styles. A malformed present `componentStyles` throws,
-    // and doing it the other way round loses the templates and state that
-    // parsed fine — then re-parses the whole block on the next lookup, because
-    // nothing recorded that the work was already done.
-    if (prev?.templates) {
-      parsed.templates = Object.assign(parsed.templates ?? {}, prev.templates);
-    }
-    window.__webui = prev ? Object.assign(prev, parsed) : parsed;
     componentStyles = parsed.componentStyles;
   }
   el?.remove();
@@ -367,12 +402,73 @@ function loadWebUIDataBlock(): void {
 }
 
 /**
- * Release the one-shot page state after every startup hydration consumer has
- * copied the roots it owns. Template metadata remains available for future
- * client-created blocks and route navigation.
- *
- * @internal
+ * Read initial server-projected state from `#webui-data` while the startup
+ * bootstrap window remains open, or `undefined` once released.
  */
+export function getSSRState<T = Record<string, unknown>>(): Readonly<T> | undefined;
+export function getSSRState<T = unknown>(key: string): T | undefined;
+export function getSSRState(key?: string): unknown {
+  if (typeof window > 'u') return undefined;
+  loadWebUIDataBlock();
+  const s = window.__webui?.state;
+  return !s || key === undefined ? s : Object.hasOwn(s, key) ? s[key] : undefined;
+}
+
+let activeLeases: Set<() => void> | undefined;
+
+/**
+ * Hold `window.__webui.state` open across an asynchronous component-definition
+ * import so late-upgrading SSR elements receive their server state.
+ *
+ * When `work` is given, the lease releases automatically once `work` settles.
+ * Every lease is always bounded by a finite safety timeout (`timeoutMs`,
+ * defaulting to `15_000` ms whenever omitted, non-positive, or non-finite, and
+ * clamped to the 32-bit timer limit). Returns an idempotent manual release
+ * function.
+ */
+export function retainSSRState(
+  work?: PromiseLike<unknown>,
+  timeoutMs = 15_000,
+): () => void {
+  if (typeof window > 'u') return noopRelease;
+  loadWebUIDataBlock();
+  const loading = typeof document < 'u' && document.readyState === 'loading' && !webuiDataLoaded;
+  const bag = (loading ? (window.__webui ??= {}) : window.__webui) as ({
+    state?: Record<string, unknown>;
+    chain?: unknown;
+    templateHostExclusions?: Set<string>;
+    _sl?: number;
+    _rb?: () => void;
+    _sc?: () => void;
+    _ic?: number;
+  } | undefined);
+  if (!bag || (bag.state === undefined && !loading)) return noopRelease;
+  const leases = activeLeases ??= new Set();
+  bag._sl = (bag._sl ?? 0) + 1;
+  bag._sc ??= () => leases.forEach(fn => fn());
+  const release = (timedOut?: unknown): void => {
+    if (!leases.delete(release)) return;
+    clearTimeout(timer);
+    if (bag._sl && !--bag._sl) {
+      delete bag._sl;
+      delete bag._sc;
+      if (bag._rb) bag._rb();
+      else if (timedOut === noopRelease && !templateRuntimeReady && bag.chain === undefined && !bag.templateHostExclusions && !bag._ic) {
+        delete bag.state;
+      }
+    }
+  };
+  leases.add(release);
+  const timer = setTimeout(
+    release,
+    Math.min(timeoutMs > 0 && Number.isFinite(timeoutMs) ? timeoutMs : 15_000, 2_147_483_647),
+    noopRelease,
+  );
+  (timer as { unref?: () => void }).unref?.();
+  work?.then(release, release);
+  return release;
+}
+
 /** Return live SSR bootstrap state, or the one-shot copy held for deferred static hosts. */
 export function staticBootstrapState(): Record<string, unknown> | undefined {
   return window.__webui?.state ?? heldStaticBootstrap;
@@ -386,12 +482,14 @@ export function setStaticBootstrapHold(hold: boolean): void {
 }
 
 export function releaseSSRBootstrapState(): void {
-  const runtime = window.__webui;
+  const runtime = window.__webui as (WebUIRuntimeGlobal & { _sc?: () => void }) | undefined;
   if (!runtime) return;
+  runtime._sc?.();
+  delete runtime._sc;
+  delete runtime._sl;
+  delete runtime._rb;
   if (holdStaticBootstrap) heldStaticBootstrap = runtime.state;
   delete runtime.state;
-  // The installed style bridge owns validated, detached definitions for later
-  // mounts and navigation. The one-shot wire catalog is not a second registry.
   if (window.__webuiRegisterComponentStyles) {
     delete runtime.componentStyles;
   }
@@ -401,34 +499,25 @@ export function releaseSSRBootstrapState(): void {
 export function releaseNonRoutedSSRBootstrapState(): void {
   const runtime = window.__webui;
   if (!runtime || runtime.chain !== undefined) return;
-  if (runtime.templateHostExclusions) runtime._rb = releaseNonRoutedSSRBootstrapState;
+  if (runtime._sl || runtime.templateHostExclusions) runtime._rb ||= releaseNonRoutedSSRBootstrapState;
   else { delete runtime._rb; releaseSSRBootstrapState(); }
 }
 
 declare const __WEBUI_DEV__: boolean;
 
-function invalidTemplate(message: string): never {
-  fail(
-    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-      ? `${message}. Rebuild matching artifacts.`
-      : `${message}.`,
-  );
-}
-
 function normalizeTemplate(name: string, meta: TemplateMeta): void {
   if (meta?.f && (meta.f !== name || typeof meta.o !== 'string' || meta.sd || meta.th)) {
-    invalidTemplate(`Invalid fragment "${name}"`);
+    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid fragment "${name}". Rebuild matching artifacts.` : 'Invalid.');
   }
   if (normalizedTemplates.has(meta)) return;
-  if (typeof meta !== 'object' || typeof meta?.h !== 'string') {
-    invalidTemplate(`Invalid compiled template <${name}>`);
-  }
-  if (meta.v !== TEMPLATE_META_VERSION) {
-    invalidTemplate(`Unsupported template metadata version for <${name}>`);
+  const badMeta = typeof meta !== 'object' || typeof meta?.h !== 'string';
+  if (badMeta || meta.v !== TEMPLATE_META_VERSION) {
+    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? `${badMeta ? `Invalid compiled template <${name}>` : `Unsupported template metadata version for <${name}>`}. Rebuild matching artifacts.`
+      : 'Invalid.');
   }
   if (meta.tr !== undefined && meta.ta === undefined) validateTemplateAttributeRoots(meta);
   registerTrustedTemplateBlock(meta);
-  const blocks = meta.b;
-  if (blocks) for (let i = 0; i < blocks.length; i++) registerTrustedTemplateBlock(blocks[i]);
+  if (meta.b) for (const b of meta.b) registerTrustedTemplateBlock(b);
   normalizedTemplates.add(meta);
 }

@@ -239,7 +239,20 @@ test.describe('WeakRef memory-leak gate (--expose-gc)', () => {
     ).toBe(0);
   });
 
-  test('7. 400 concurrent $whenRendered() and $whenHydrated() waits retain zero roots or closures after disconnect', async ({ page }) => {
+  test('7. window.__webui.state held by retainSSRState() is garbage-collected once leases settle', async ({ page }) => {
+    const result = await page.evaluate(() => window.__leakHarness.runSSRStateLeaseScenario());
+    expect(result.visibleWhileLeased).toBe(true);
+    expect(result.clearedAfterRelease).toBe(true);
+    expect(result.tracked).toBe(2);
+
+    const stateGc = await waitForCollection(page, cdp, 'ssr-state-lease');
+    expect(
+      stateGc.alive,
+      `SSR bootstrap state lease retained ${stateGc.alive}/${stateGc.total} WeakRefs`,
+    ).toBe(0);
+  });
+
+  test('8. 400 concurrent $whenRendered() and $whenHydrated() waits retain zero roots or closures after disconnect', async ({ page }) => {
     const res = await page.evaluate(() =>
       window.__leakHarness.runRenderAndHydrationWaitsScenario(400),
     );

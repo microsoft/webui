@@ -26,7 +26,9 @@
       "@microsoft/webui-framework/virtual/fixed.js": ["./src/virtual/fixed.ts"],
       "@microsoft/webui-framework/virtual/measured.js": ["./src/virtual/measured.ts"],
       "@microsoft/webui-framework/virtual/grid.js": ["./src/virtual/grid.ts"],
-      "@microsoft/webui-framework/virtual/rail.js": ["./src/virtual/rail.ts"]
+      "@microsoft/webui-framework/virtual/rail.js": ["./src/virtual/rail.ts"],
+      "@microsoft/webui-delivery/router.js": ["../webui-delivery/dist/router"],
+      "@microsoft/webui-delivery/resources.js": ["../webui-delivery/dist/resources-entry"]
     },
     "lib": ["ESNext", "DOM"],
     "strict": true,

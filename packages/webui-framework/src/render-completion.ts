@@ -82,7 +82,7 @@ function deleteByKey<K extends object, V>(
   value: V,
 ): void {
   const set = map?.get(key);
-  if (set?.delete(value) && !set.size) map!.delete(key);
+  if (set?.has(value)) set.size === 1 ? map!.delete(key) : set.delete(value);
 }
 
 export function nextScopeNode(node: Node): Node | null {
@@ -132,7 +132,7 @@ function invalidState(element: Element, reason: string): DOMException {
   return new DOMException(
     typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
       ? `[WebUI] Cannot complete rendering for <${element.localName}>: ${reason}. Wait for component readiness before requesting render completion.`
-      : `[WebUI] Cannot complete rendering for <${element.localName}>: ${reason}.`,
+      : `[WebUI] <${element.localName}>: ${reason}.`,
     'InvalidStateError',
   );
 }
@@ -222,11 +222,8 @@ export const hasRenderWork = (element: WorkElement, kind: number): boolean =>
   !!(gated?.get(element)! & kind);
 
 export function finishRenderWork(element: WorkElement, kind: number): void {
-  if (gated) {
-    const remaining = gated.get(element)! & ~kind;
-    if (remaining) gated.set(element, remaining);
-    else gated.delete(element);
-  }
+  const r = gated ? gated.get(element)! & ~kind : 0;
+  if (gated) r ? gated.set(element, r) : gated.delete(element);
   renderState?.f(element);
 }
 
@@ -290,7 +287,11 @@ export function whenRendered<T>(
   callback?: () => T,
 ): Promise<Awaited<T> | undefined | void> {
   if (callback !== undefined && typeof callback !== 'function') {
-    return Promise.reject(new TypeError('Expected a function callback.'));
+    return Promise.reject(new TypeError(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? 'Expected a function callback.'
+        : 'Callback.',
+    ));
   }
   // Each abandoned wait is independent so no shared promise retains callers.
   if (!element.isConnected) {
@@ -384,12 +385,6 @@ function createRenderObserver() {
     }
   }
 
-  function dropWorkObserver(work: Work, completion: Completion): void {
-    const waiters = observersByWork.get(work);
-    if (waiters?.size === 1) observersByWork.delete(work);
-    else waiters?.delete(completion);
-  }
-
   function closeOpening(completion: Completion, next: 0 | 1): void {
     if (completion.s === 2 && !--openingCount) snapshot = undefined;
     completion.s = next;
@@ -406,7 +401,7 @@ function createRenderObserver() {
       syncContract();
     }
     for (const work of completion.j) {
-      dropWorkObserver(work, completion);
+      deleteByKey(observersByWork, work, completion);
       deleteByKey(expectedRemovals, work, completion);
     }
     completion.j.clear();
@@ -574,7 +569,7 @@ function createRenderObserver() {
           if (!observers) continue;
           for (const completion of observers) {
             if (!active.has(completion)) continue;
-            dropWorkObserver(task, completion);
+            deleteByKey(observersByWork, task, completion);
             completion.j.delete(task);
             completion.t--;
             settle(completion);
@@ -621,13 +616,8 @@ function createRenderObserver() {
   ): readonly Node[] | undefined {
     const previous = removing;
     if (observingRender) {
-      const nodes = end ? [] : [node];
-      if (end) {
-        for (let current = node.nextSibling; current && current !== end; current = current.nextSibling) {
-          nodes.push(current);
-        }
-      }
-      removing = nodes;
+      removing = end ? [] : [node];
+      if (end) for (let c = node.nextSibling; c && c !== end; c = c.nextSibling) (removing as Node[]).push(c);
     }
     return previous;
   }
@@ -750,8 +740,8 @@ function createRenderObserver() {
 
   function observeBlocked(element: Element, state: BlockedTarget): void {
     // A write in a captured render or while enrollment is open can unblock synchronously.
-    if (active) for (const completion of active) addBlocked(completion, state);
-    forOpeningAt(element, completion => { addBlocked(completion, state); });
+    if (active) for (const c of active) addBlocked(c, state);
+    forOpeningAt(element, c => addBlocked(c, state));
   }
 
   return renderObserver;

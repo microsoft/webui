@@ -1,11 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { registerTemplateData } from './template-registry.js';
+import { mergeInventoryBits, registerTemplateData } from './template-registry.js';
 import { fail } from './fail.js';
 import { isPendingInline, styleCatalogBridge } from './element/style-catalog-contract.js';
 import { streamingHooks } from './streaming-hooks.js';
-import { mergeInventoryBits } from './inventory-bits.js';
 import type { HydrationRange } from './streaming-dom.js';
 import {
   isPlainObject,
@@ -16,7 +15,7 @@ import {
 declare const __WEBUI_DEV__: boolean;
 
 const SKIP_BOOTSTRAP_KEYS = new Set(
-  'templates,state,stateRef,stateDelta,componentStyles,declarationId,enclosingSpanInstanceId'.split(','),
+  'templates,state,stateRef,stateDelta,componentStyles,declarationId,enclosingSpanInstanceId,pendingDeferred'.split(','),
 );
 
 const isEmptyObj = (v: unknown): boolean => isPlainObject(v) && !Object.keys(v).length;
@@ -38,6 +37,7 @@ export function applyBoundaryBootstrap(
         : 'buildId',
     );
   }
+
   const styles = bootstrap.componentStyles;
   if (styles === undefined) {
     fail(

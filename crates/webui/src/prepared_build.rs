@@ -178,23 +178,50 @@ impl PreparedBuild {
         )
     }
 
-    /// Compile-time bundler defines (`__WEBUI_FEATURES__`) derived from the
-    /// compiled protocol.
+    /// Compile-time bundler defines (`__WEBUI_DEV__ = "false"` and
+    /// `__WEBUI_FEATURES__`) derived from the compiled protocol.
+    ///
+    /// Always emits the production `__WEBUI_DEV__ = "false"` default, which takes
+    /// precedence over `ClientBuildOptions.development` because bundlers only
+    /// supply `__WEBUI_DEV__` when absent. Development callers should use
+    /// [`Self::runtime_defines_with_mode`] or
+    /// [`Self::runtime_defines_for_source_with_mode`].
     #[must_use]
     pub fn runtime_defines(&self) -> BTreeMap<String, String> {
         runtime_features::runtime_defines(self.runtime_features)
     }
 
-    /// Compile-time bundler defines narrowed by bounded static inspection of
-    /// authored browser scripts under `source_dir`.
+    /// Compile-time bundler defines (`__WEBUI_DEV__` and `__WEBUI_FEATURES__`)
+    /// derived from the compiled protocol with explicit development mode.
+    #[must_use]
+    pub fn runtime_defines_with_mode(&self, development: bool) -> BTreeMap<String, String> {
+        runtime_features::runtime_defines_with_mode(self.runtime_features, development)
+    }
+
+    /// Production compile-time bundler defines (`__WEBUI_DEV__ = "false"` and
+    /// `__WEBUI_FEATURES__`) narrowed by bounded static inspection of authored
+    /// browser scripts under `source_dir`.
+    ///
+    /// Development callers should use
+    /// [`Self::runtime_defines_for_source_with_mode`].
     #[must_use]
     pub fn runtime_defines_for_source(&self, source_dir: &Path) -> BTreeMap<String, String> {
+        self.runtime_defines_for_source_with_mode(source_dir, false)
+    }
+
+    /// Compile-time bundler defines narrowed by `source_dir` with explicit dev mode.
+    #[must_use]
+    pub fn runtime_defines_for_source_with_mode(
+        &self,
+        source_dir: &Path,
+        development: bool,
+    ) -> BTreeMap<String, String> {
         let features = runtime_features::refine_runtime_features_for_source(
             &self.raw.protocol,
             self.runtime_features,
             source_dir,
         );
-        runtime_features::runtime_defines(features)
+        runtime_features::runtime_defines_with_mode(features, development)
     }
 
     /// Generated lazy behavior imports to write before bundling the client.
@@ -753,6 +780,65 @@ mod tests {
             .unwrap_err()
             .chain_message();
         assert!(err.contains(projection::codes::STALE_INPUT), "{err}");
+    }
+
+    #[test]
+    fn runtime_defines_methods_emit_expected_dev_flag_and_feature_mask() {
+        let app = create_shared_leaf_app();
+        let options = BuildOptions {
+            app_dir: app.path().to_path_buf(),
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            plugin: Some(Plugin::WebUI),
+            ..BuildOptions::default()
+        };
+        let prepared = prepare_build_for_build(options).unwrap();
+
+        let prod_default = prepared.runtime_defines();
+        assert_eq!(
+            prod_default.get("__WEBUI_DEV__").map(String::as_str),
+            Some("false")
+        );
+        assert!(prod_default.contains_key("__WEBUI_FEATURES__"));
+
+        let dev_explicit = prepared.runtime_defines_with_mode(true);
+        assert_eq!(
+            dev_explicit.get("__WEBUI_DEV__").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            dev_explicit.get("__WEBUI_FEATURES__"),
+            prod_default.get("__WEBUI_FEATURES__")
+        );
+
+        let prod_explicit = prepared.runtime_defines_with_mode(false);
+        assert_eq!(
+            prod_explicit.get("__WEBUI_DEV__").map(String::as_str),
+            Some("false")
+        );
+
+        let source_prod_default = prepared.runtime_defines_for_source(app.path());
+        assert_eq!(
+            source_prod_default.get("__WEBUI_DEV__").map(String::as_str),
+            Some("false")
+        );
+        assert!(source_prod_default.contains_key("__WEBUI_FEATURES__"));
+
+        let source_dev = prepared.runtime_defines_for_source_with_mode(app.path(), true);
+        assert_eq!(
+            source_dev.get("__WEBUI_DEV__").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            source_dev.get("__WEBUI_FEATURES__"),
+            source_prod_default.get("__WEBUI_FEATURES__")
+        );
+
+        let source_prod = prepared.runtime_defines_for_source_with_mode(app.path(), false);
+        assert_eq!(
+            source_prod.get("__WEBUI_DEV__").map(String::as_str),
+            Some("false")
+        );
     }
 
     #[test]

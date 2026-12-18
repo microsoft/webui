@@ -177,8 +177,9 @@ function waitLazyLinks(
         ));
       }
     };
-    link.addEventListener('load', settled, { once: true });
-    link.addEventListener('error', settled, { once: true });
+    const o = { once: true };
+    link.addEventListener('load', settled, o);
+    link.addEventListener('error', settled, o);
   }))).then(done);
 }
 

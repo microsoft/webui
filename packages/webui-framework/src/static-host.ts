@@ -46,10 +46,19 @@ function notifyStaticHost(host: Element): void {
 // Static hosts are defined in a later task, so parent `:` writes can arrive
 // first. The WeakMap keeps hosts with no queued writes field-free.
 function applyPendingNoopHostState(host: HTMLElement): void {
-  const values = consumePendingParentState(host)?.v;
-  if (values) {
-    for (const key of Object.keys(values)) {
-      if (!Object.hasOwn(host, key)) (host as unknown as Record<string, unknown>)[key] = values[key];
+  const pending = consumePendingParentState(host);
+  if (pending) {
+    const target = host as unknown as Record<string, unknown>;
+    const { d, s } = pending;
+    if (d) {
+      for (const key of Object.keys(d)) {
+        if (!Object.hasOwn(target, key)) target[key] = d[key];
+      }
+    }
+    if (s) {
+      for (const key of Object.keys(s)) {
+        if (!(d && Object.hasOwn(d, key)) && !Object.hasOwn(target, key)) target[key] = s[key];
+      }
     }
   }
   notifyStaticHost(host);
@@ -70,7 +79,7 @@ class NoopTemplateHost extends HTMLElement {
 }
 
 class StaticTemplateHost extends TemplateElement {
-  protected $afterExternalStateWrite(applied: boolean): void {
+  protected $ew(applied: boolean): void {
     if (applied) this.$activateDeferredSSR();
   }
 
@@ -78,11 +87,11 @@ class StaticTemplateHost extends TemplateElement {
     return true;
   }
 
-  protected $didDeferSSRHydration(): void {
+  protected $dd(): void {
     if (!isStreamingHydrationMode() || !this.hasAttribute(STREAMED_HOST_ATTR)) {
       this.$pb(staticBootstrapState());
     }
-    if (this.$hdw()) this.$activateDeferredSSR();
+    if (this.$hw()) this.$activateDeferredSSR();
     notifyStaticHost(this);
   }
 
@@ -95,7 +104,7 @@ class StaticTemplateHost extends TemplateElement {
     state: Record<string, unknown> | undefined,
   ): void {
     this.$pb(state, true);
-    if (this.$hdw()) this.$adb(state);
+    if (this.$hw()) this.$adb(state);
     notifyStaticHost(this);
   }
 
@@ -107,7 +116,7 @@ class StaticTemplateHost extends TemplateElement {
   // a committed boundary alone must not wake a compiler-owned host — it
   // stays dormant until an explicit client state write, same as today.
   protected $shouldActivateOnBoundaryCommit(): boolean {
-    return this.$hdw();
+    return this.$hw();
   }
 }
 

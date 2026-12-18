@@ -1,11 +1,12 @@
 name: microsoft_webui
-version: 3.5.1
+version: 3.6.0
 description: >-
   Official server-side Dart FFI binding for Microsoft WebUI compiled HTML, CSS,
   and streaming templates.
-homepage: https://github.com/microsoft/webui
+homepage: https://microsoft.github.io/webui
 repository: https://github.com/microsoft/webui/tree/main/dart
 issue_tracker: https://github.com/microsoft/webui/issues
+documentation: https://microsoft.github.io/webui/build/integrations/dart/
 topics:
   - webui
   - ssr

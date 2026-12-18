@@ -71,7 +71,13 @@ function prepareRecord(cache: TemplateCache, tag: string, meta: TemplateMeta): T
 }
 
 function commitRecord(cache: TemplateCache, record: TemplateRecord, meta: TemplateMeta): TemplateMeta {
-  if (record.meta) return record.meta;
+  if (record.meta) {
+    if (record.meta.se && !meta.se) {
+      record.meta = meta;
+      cache.ownership.set(meta, record);
+    }
+    return record.meta;
+  }
   record.meta = meta;
   const dependencies = meta.d;
   if (dependencies && dependencies.length > 0) {
@@ -249,6 +255,7 @@ function pinDocumentTemplates(cache: TemplateCache): void {
 }
 
 function sameTemplate(first: TemplateMeta, second: TemplateMeta): boolean {
+  const elisionPair = !!first.se !== !!second.se;
   const pending: unknown[] = [first, second];
   while (pending.length > 0) {
     const right = pending.pop();
@@ -265,13 +272,27 @@ function sameTemplate(first: TemplateMeta, second: TemplateMeta): boolean {
       continue;
     }
     if (Array.isArray(right)) return false;
+    const skipElision = elisionPair && left === first && right === second;
+    if (skipElision) {
+      const elided = first.se ? first : second;
+      if (elided.se !== 1 || elided.h !== '') return false;
+    }
     const keys = Object.keys(left);
-    if (keys.length !== Object.keys(right).length) return false;
+    const rightKeys = Object.keys(right);
+    let leftCount = 0;
+    let rightCount = 0;
+    for (let i = 0; i < rightKeys.length; i++) {
+      const rk = rightKeys[i];
+      if (!skipElision || (rk !== 'h' && rk !== 'se')) rightCount++;
+    }
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i];
+      if (skipElision && (key === 'h' || key === 'se')) continue;
+      leftCount++;
       if (!Object.hasOwn(right, key)) return false;
       pending.push(Reflect.get(left, key), Reflect.get(right, key));
     }
+    if (leftCount !== rightCount) return false;
   }
   return true;
 }

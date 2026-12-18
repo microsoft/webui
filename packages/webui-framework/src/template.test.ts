@@ -6,11 +6,13 @@ import { describe, test } from 'node:test';
 import { isConditionTruthy } from './template-conditions.js';
 
 import {
+  getSSRState,
   getTemplate,
   registerTemplateData,
   prepareAssetTemplateData,
   releaseNonRoutedSSRBootstrapState,
   releaseSSRBootstrapState,
+  retainSSRState,
   type TemplateMeta,
 } from './template.js';
 import { TEMPLATE_META_VERSION } from './template-types.js';
@@ -462,6 +464,155 @@ describe('template registry helpers', () => {
       } else {
         Reflect.deleteProperty(globalThis, 'window');
       }
+    }
+  });
+
+  test('getSSRState reads bootstrap state and retainSSRState holds it until leases settle or expire', async () => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    try {
+      Object.defineProperty(globalThis, 'window', {
+        value: {
+          __webui: {
+            state: { title: 'Hello', count: 42 },
+          },
+        },
+        configurable: true,
+        writable: true,
+      });
+
+      assert.deepEqual(getSSRState(), { title: 'Hello', count: 42 });
+      assert.equal(getSSRState<string>('title'), 'Hello');
+      assert.equal(getSSRState('toString'), undefined, 'prototype properties must not leak through getSSRState');
+
+      let finishChunk!: () => void;
+      const chunkWork = new Promise<void>((resolve) => { finishChunk = resolve; });
+      const releaseManual = retainSSRState(undefined, 0);
+      retainSSRState(chunkWork, 0);
+
+      releaseNonRoutedSSRBootstrapState();
+      assert.deepEqual(getSSRState(), { title: 'Hello', count: 42 }, 'active leases must defer bootstrap state release');
+
+      finishChunk();
+      await chunkWork;
+      await Promise.resolve();
+      assert.deepEqual(getSSRState(), { title: 'Hello', count: 42 }, 'remaining manual lease must still hold state');
+
+      releaseManual();
+      assert.equal(getSSRState(), undefined, 'state must release immediately when final lease settles');
+      assert.equal((window.__webui as Record<string, unknown>)._sl, undefined);
+      assert.equal((window.__webui as Record<string, unknown>)._rb, undefined);
+
+      // Timeout safety cap releases an abandoned lease automatically.
+      window.__webui!.state = { title: 'Timed' };
+      retainSSRState(undefined, 20);
+      releaseNonRoutedSSRBootstrapState();
+      assert.equal(getSSRState('title'), 'Timed');
+      await new Promise((resolve) => setTimeout(resolve, 45));
+      assert.equal(getSSRState(), undefined, 'abandoned lease must auto-release on timeout');
+
+      // Forced release cancels outstanding leases immediately.
+      window.__webui!.state = { title: 'Forced' };
+      retainSSRState(undefined, 60_000);
+      releaseSSRBootstrapState();
+      assert.equal(getSSRState(), undefined);
+      assert.equal((window.__webui as Record<string, unknown>)._sl, undefined);
+    } finally {
+      if (previousWindow) {
+        Object.defineProperty(globalThis, 'window', previousWindow);
+      } else {
+        Reflect.deleteProperty(globalThis, 'window');
+      }
+    }
+  });
+
+  test('retainSSRState falls back to the 15s safety cap for 0, negative, NaN, and Infinity timeouts', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    try {
+      for (const badTimeout of [0, -100, Number.NaN, Number.POSITIVE_INFINITY]) {
+        Object.defineProperty(globalThis, 'window', {
+          value: { __webui: { state: { badTimeout } } },
+          configurable: true,
+          writable: true,
+        });
+        retainSSRState(undefined, badTimeout);
+        releaseNonRoutedSSRBootstrapState();
+        t.mock.timers.tick(14_999);
+        assert.notEqual(getSSRState(), undefined, `lease must stay open until 15s cap (${String(badTimeout)})`);
+        t.mock.timers.tick(1);
+        assert.equal(getSSRState(), undefined, `invalid timeout ${String(badTimeout)} must fall back to 15s cap`);
+      }
+
+      // Clamping to signed 32-bit timer max prevents immediate overflow on Number.MAX_SAFE_INTEGER.
+      Object.defineProperty(globalThis, 'window', {
+        value: { __webui: { state: { clamped: true } } },
+        configurable: true,
+        writable: true,
+      });
+      const releaseClamped = retainSSRState(undefined, Number.MAX_SAFE_INTEGER);
+      releaseNonRoutedSSRBootstrapState();
+      t.mock.timers.tick(60_000);
+      assert.deepEqual(getSSRState(), { clamped: true }, 'clamped large timeout must not expire immediately');
+      releaseClamped();
+      assert.equal(getSSRState(), undefined);
+
+      // Pre-runtime timeout deletes state even when startRuntime() never installed _rb.
+      Object.defineProperty(globalThis, 'window', {
+        value: { __webui: { state: { preRuntime: true } } },
+        configurable: true,
+        writable: true,
+      });
+      retainSSRState(undefined, 15_000);
+      t.mock.timers.tick(15_000);
+      assert.equal(window.__webui!.state, undefined, 'pre-runtime safety timeout must free state when _rb was never installed');
+
+      // Routed startup that already deleted `chain` and installed its own `_rb` while retaining
+      // an empty `templateHostExclusions` Set must not have its `_rb` overwritten by `hydration-complete`.
+      const routerBag: Record<string, unknown> = {
+        state: { routed: true },
+        templateHostExclusions: new Set<string>(),
+      };
+      Object.defineProperty(globalThis, 'window', {
+        value: { __webui: routerBag },
+        configurable: true,
+        writable: true,
+      });
+      const releaseRouted = retainSSRState(undefined, 15_000);
+      let routerRbCalls = 0;
+      routerBag._rb = () => {
+        routerRbCalls++;
+        if (!routerBag._sl) delete routerBag.state;
+      };
+      releaseNonRoutedSSRBootstrapState();
+      releaseRouted();
+      assert.equal(routerRbCalls, 1, 'existing router _rb callback must be preserved');
+      assert.equal(routerBag.state, undefined, 'router _rb must release state once final lease settles');
+    } finally {
+      t.mock.timers.reset();
+      if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+      else Reflect.deleteProperty(globalThis, 'window');
+    }
+  });
+
+  test('registerTemplateData without template-cache preserves pre-registered full HTML over later se: 1 entries', () => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    try {
+      Object.defineProperty(globalThis, 'window', {
+        value: { __webui: {} },
+        configurable: true,
+        writable: true,
+      });
+      registerTemplateData({ 'full-first-el': { v: TEMPLATE_META_VERSION, h: '<p>Full</p>' } });
+      registerTemplateData({ 'full-first-el': { v: TEMPLATE_META_VERSION, h: '', se: 1 } });
+      assert.equal(window.__webui!.templates!['full-first-el'].h, '<p>Full</p>');
+      assert.equal(window.__webui!.templates!['full-first-el'].se, undefined);
+      // Conversely, a full template upgrades a prior se: 1 entry.
+      registerTemplateData({ 'elided-first-el': { v: TEMPLATE_META_VERSION, h: '', se: 1 } });
+      registerTemplateData({ 'elided-first-el': { v: TEMPLATE_META_VERSION, h: '<p>Upgraded</p>' } });
+      assert.equal(window.__webui!.templates!['elided-first-el'].h, '<p>Upgraded</p>');
+    } finally {
+      if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+      else Reflect.deleteProperty(globalThis, 'window');
     }
   });
 });

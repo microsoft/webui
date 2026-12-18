@@ -76,6 +76,7 @@ import {
   buildChainFromSSR,
   findChangeLevel,
   findOrCreateRouteElement,
+  rebindMissingChainElements,
   sameRouteDeclaration,
 } from './chain.js';
 
@@ -118,6 +119,7 @@ export class WebUIRouter {
   private preparedPreload: PreparedRoutePreload | null = null;
   private actionController: AbortController | null = null;
   private deferredReader: Promise<void> | null = null;
+  private cancelLateStartup: ((supersede?: boolean) => void) | null = null;
   private deferredGeneration = 0;
   private partialControllers = new Set<AbortController>();
   private partialCleanups = new WeakMap<AbortController, () => void>();
@@ -300,6 +302,7 @@ export class WebUIRouter {
         event.intercept({
           handler: async () => {
             try {
+              this.cancelLateStartup?.(true);
               await this.handleNavigation(buildNavigationTarget(url, this.basePath), event.signal);
             } catch (err) {
               if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -314,8 +317,10 @@ export class WebUIRouter {
       const self = this;
       this.cleanupFns.push(setupFallbackNavigation({
         get excludePaths() { return self.excludePaths; },
-        navigate: (url, signal) =>
-          this.handleNavigation(buildNavigationTarget(url, this.basePath), signal),
+        navigate: (url, signal) => {
+          this.cancelLateStartup?.(true);
+          return this.handleNavigation(buildNavigationTarget(url, this.basePath), signal);
+        },
       }));
     }
 
@@ -514,7 +519,32 @@ export class WebUIRouter {
 
   // ── Core Navigation ─────────────────────────────────────────────
 
-  private async handleNavigation(target: NavigationTarget, signal?: AbortSignal): Promise<void> {
+  private adoptInitialChain(): void {
+    const meta = window.__webui;
+    if (!this.routeLinks && meta?.documentLinkRoot && window.__webuiDocumentLinks) {
+      this.routeLinks = new RouteLinks(window.__webuiDocumentLinks(document), meta.documentLinkRoot, false);
+    }
+    this.activeChain = buildChainFromSSR();
+    const links = this.routeLinks;
+    if (links && this.activeChain.length) {
+      links.activate(links.required(this.activeChain, false), this.activeChain);
+    }
+    if (meta && this.activeChain.length) {
+      delete meta.chain;
+    }
+  }
+
+  private hasPendingDocumentStream(): boolean {
+    if (typeof document === 'undefined') return false;
+    if (!document.querySelector?.('meta[name="webui-streaming"][content="1"]')) return false;
+    return !(globalThis.performance?.getEntriesByName?.('webui:streaming:terminal').length);
+  }
+
+  private async handleNavigation(
+    target: NavigationTarget,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    this.cancelLateStartup?.();
     const { requestPath } = target;
     this.currentRequestPath = requestPath;
     const query = parseQuery(requestPath);
@@ -522,41 +552,81 @@ export class WebUIRouter {
     if (this.isInitialNavigation) {
       this.isInitialNavigation = false;
       const thisGen = ++this.navGeneration;
-      this.activeChain = buildChainFromSSR();
-      const links = this.routeLinks;
-      if (links) links.activate(links.required(this.activeChain, false), this.activeChain);
-      // Chain was one-shot SSR data — free it now that we've hydrated
-      delete window.__webui!.chain;
+      this.adoptInitialChain();
 
-      await Promise.all(
-        this.activeChain
-          .filter(entry => entry.component)
-          .map(entry => ensureComponentLoaded(entry.component, this.loaders, this.loaderPromises)),
-      );
-      if (thisGen !== this.navGeneration) return;
+      try {
+        const results = await Promise.allSettled(
+          this.activeChain
+            .filter(entry => entry.component)
+            .map(entry => ensureComponentLoaded(entry.component, this.loaders, this.loaderPromises)),
+        );
+        const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+        if (failed) throw failed.reason;
+        if (thisGen !== this.navGeneration) return;
 
-      const ssrFresh = this.config.ssrFresh !== false;
-      const loaderStates = await resolveLoaders(this.activeChain, query, undefined, ssrFresh);
-      if (thisGen !== this.navGeneration) return;
+        const ssrFresh = this.config.ssrFresh !== false;
+        const loaderStates = await resolveLoaders(this.activeChain, query, undefined, ssrFresh);
+        if (thisGen !== this.navGeneration) return;
 
-      for (const entry of this.activeChain) {
-        const state = loaderStates.get(entry);
-        if (state && state !== LOADER_FAILED && entry.el) {
-          const compEl = entry.compEl ?? mountedRouteComponent(entry.el, entry.component);
-          if (compEl) entry.compEl = compEl;
-          if (compEl && isStateful(compEl)) {
-            compEl.setState(state);
+        // If the first streaming checkpoint arrived before descendant
+        // `<webui-route>` elements parsed, rebind them once parsed before
+        // applying initial loader state.
+        if (
+          this.activeChain.some(entry => !entry.el) &&
+          typeof document !== 'undefined' &&
+          document.readyState === 'loading' &&
+          typeof document.addEventListener === 'function'
+        ) {
+          await new Promise<void>(resolve => {
+            document.addEventListener('DOMContentLoaded', () => resolve(), { once: true });
+          });
+          if (thisGen !== this.navGeneration) return;
+        }
+        if (rebindMissingChainElements(this.activeChain) && this.routeLinks) {
+          this.routeLinks.activate(
+            this.routeLinks.required(this.activeChain, false),
+            this.activeChain,
+          );
+        }
+
+        for (const entry of this.activeChain) {
+          const state = loaderStates.get(entry);
+          if (state && state !== LOADER_FAILED && entry.el) {
+            const compEl = entry.compEl ?? mountedRouteComponent(entry.el, entry.component);
+            if (compEl) entry.compEl = compEl;
+            if (compEl && isStateful(compEl)) {
+              compEl.setState(state);
+            }
           }
         }
+
+        this.config.diagnostics?.(this.activeChain);
+      } finally {
+        // SSR state was consumed by framework $applySSRState() during
+        // DOMContentLoaded — free it (or arm _rb) even if a soft navigation
+        // superseded startup before loaders settled.
+        const rt = window.__webui as (RouterRuntimeGlobal & { _sl?: number; _rb?: () => void }) | undefined;
+        if (rt) {
+          if (rt._sl) rt._rb = () => { if (!rt._sl) delete rt.state; };
+          else delete rt.state;
+          delete (rt as Record<string, unknown>).virtualSeeds;
+        }
       }
-
-      // SSR state was consumed by framework $applySSRState() during
-      // DOMContentLoaded — free it to reduce memory.
-      delete window.__webui!.state;
-      delete (window.__webui as Record<string, unknown>).virtualSeeds;
-
-      this.config.diagnostics?.(this.activeChain);
     } else {
+      this.isInitialNavigation = false;
+      // While the initial streaming HTML response still has unresolved/parked
+      // hosts, swapping an outlet would remove deferred-patch placeholders and
+      // fail terminal validation; perform a real document navigation instead so
+      // the browser cancels the open stream immediately.
+      if (this.hasPendingDocumentStream()) {
+        if (!signal?.aborted) this.navigateDocument(requestPath);
+        return;
+      }
+      // Streaming SSR delivers `window.__webui.chain` on the first checkpoint,
+      // which can arrive after an async application script called `router.start()`.
+      if (!this.activeChain.length && window.__webui?.chain?.length) {
+        this.adoptInitialChain();
+      }
       this.clearSsrPreloads();
       this.actionController?.abort();
       this.actionController = null;
@@ -940,6 +1010,67 @@ export class WebUIRouter {
     if (meta.documentLinkRoot && window.__webuiDocumentLinks) {
       this.routeLinks = new RouteLinks(window.__webuiDocumentLinks(document), meta.documentLinkRoot, !this.isInitialNavigation);
     }
+    const pendingStream = this.hasPendingDocumentStream();
+    if (
+      !meta.chain &&
+      typeof document !== 'undefined' &&
+      ((document.readyState === 'loading' && typeof document.addEventListener === 'function') || pendingStream)
+    ) {
+      let armed = true;
+      const finish = (): void => {
+        disarm(undefined, false);
+        if (this.started && this.isInitialNavigation) this.launchInitialNavigation();
+      };
+      const onReady = (): void => {
+        if (this.hasPendingDocumentStream()) return;
+        finish();
+      };
+      const disarm = (value: unknown, keepPendingCancel: boolean): void => {
+        if (!keepPendingCancel) this.cancelLateStartup = null;
+        if (!armed) return;
+        armed = false;
+        document.removeEventListener?.('DOMContentLoaded', onReady);
+        window.removeEventListener?.('webui:hydration-complete', finish);
+        if (value === undefined) {
+          delete meta.chain;
+        } else {
+          Object.defineProperty(meta, 'chain', {
+            value,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        }
+      };
+      Object.defineProperty(meta, 'chain', {
+        configurable: true,
+        enumerable: true,
+        get: () => undefined,
+        set: (value: unknown) => {
+          disarm(value, true);
+          queueMicrotask(() => {
+            if (this.started && this.isInitialNavigation) {
+              this.cancelLateStartup = null;
+              this.launchInitialNavigation();
+            }
+          });
+        },
+      });
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', onReady, { once: true });
+      }
+      window.addEventListener?.('webui:hydration-complete', finish, { once: true });
+      this.cancelLateStartup = (supersede?: boolean) => {
+        disarm(undefined, false);
+        if (supersede) this.isInitialNavigation = false;
+      };
+      this.cleanupFns.push(() => this.cancelLateStartup?.());
+      return;
+    }
+    this.launchInitialNavigation();
+  }
+
+  private launchInitialNavigation(): void {
     const startup = this.handleNavigation(this.currentTarget());
     const startupGeneration = this.navGeneration;
     this.startupNavigation = startup;
@@ -1022,6 +1153,7 @@ export class WebUIRouter {
       return false;
     }
 
+    rebindMissingChainElements(this.activeChain);
     const changeLevel = findChangeLevel(this.activeChain, newChain);
     const isQueryOnlyChange = changeLevel === newChain.length && newChain.length > 0;
 
@@ -1033,6 +1165,19 @@ export class WebUIRouter {
         this.invalidateBoundaryState(boundaryGeneration) === null
       ) {
         return;
+      }
+
+      // Release initial SSR bootstrap state and active leases once a route
+      // swap actually commits (true query-only updates keep the active chain intact).
+      if (!isQueryOnlyChange || this.activeChain.length !== newChain.length) {
+        const rt = window.__webui as (RouterRuntimeGlobal & { _sc?: () => void; _sl?: number; _rb?: () => void }) | undefined;
+        if (rt) {
+          rt._sc?.();
+          delete rt._sc;
+          delete rt._sl;
+          delete rt._rb;
+          delete rt.state;
+        }
       }
 
       // Deactivate old chain from leaf up. Preserve route-owned style markers,

@@ -1,0 +1,12 @@
+<div class="light-shell">
+  <header>
+    <h1 data-testid="light-shell-title">{{appTitle}}</h1>
+    <button type="button" data-testid="shell-btn" @click="{bumpShell()}">Shell: {{shellClicks}}</button>
+    <nav>
+      <a data-testid="nav-home" href="/streaming-bootstrap/light-routed/">Home</a>
+      <a data-testid="nav-about" href="/streaming-bootstrap/light-routed/about">About</a>
+    </nav>
+  </header>
+  <main><outlet /></main>
+  <footer data-testid="light-shell-footer">{{footerText}}</footer>
+</div>

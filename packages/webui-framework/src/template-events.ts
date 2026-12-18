@@ -31,9 +31,7 @@ export interface TemplateRegistrationDetail {
 export function dispatchTemplatesRegistered(
   templates: Record<string, TemplateMeta>,
 ): void {
-  if (typeof window > 'u' || typeof CustomEvent > 'u' || typeof window.dispatchEvent !== 'function') {
-    return;
-  }
+  if (typeof window > 'u' || typeof CustomEvent !== 'function' || !window.dispatchEvent) return;
 
   window.dispatchEvent(new CustomEvent(TEMPLATES_REGISTERED_EVENT, {
     detail: { templates },

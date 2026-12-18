@@ -1528,6 +1528,7 @@ function _writeBootstrapJson(b) {
   if (b.docLinkRoot !== null) f("documentLinkRoot", _jstr(b.docLinkRoot));
   if (b.declId !== null) f("declarationId", "" + b.declId);
   if (b.enclosingSpan !== null) f("enclosingSpanInstanceId", "" + b.enclosingSpan);
+  if (b.pendingDeferred) f("pendingDeferred", "" + b.pendingDeferred);
   if (b.chain.length > 0) f("chain", _jstr(b.chain));
   f("componentStyles", _sj(b.stylesJson));
   if (b.cssHrefs.length > 0) f("css", _jstr(b.cssHrefs));

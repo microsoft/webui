@@ -32,6 +32,58 @@ function installDataElement(json: unknown): { textContent: string; removed: bool
   return el;
 }
 
+test('loadRuntimeBootstrap losslessly merges pre-registered templates, inventory, and styles', () => {
+  window.__webui = {
+    buildId: 'b-1',
+    inventory: '01',
+    styleInventory: '04',
+    templates: {
+      'preloaded-card': { v: 8, h: '<article>Full</article>' },
+      'preloaded-elided': { v: 8, h: '', se: 1 },
+      'cached-only': { v: 8, h: '<aside></aside>' },
+    },
+    componentStyles: {
+      version: 1,
+      strategy: 'style',
+      resources: { 'cached-only': { kind: 'style', css: '.c{}' } },
+      closures: { 'cached-only': ['cached-only'] },
+    },
+  } as typeof window.__webui;
+
+  const el = installDataElement({
+    buildId: 'b-1',
+    inventory: '02',
+    styleInventory: '08',
+    state: { page: 'home' },
+    templates: {
+      'preloaded-card': { v: 8, h: '', se: 1 },
+      'preloaded-elided': { v: 8, h: '<main>Upgraded</main>' },
+      'ssr-card': { v: 8, h: '<p></p>' },
+    },
+    componentStyles: {
+      version: 1,
+      strategy: 'style',
+      resources: { 'ssr-card': { kind: 'style', css: '.s{}' } },
+      closures: { 'ssr-card': ['ssr-card'] },
+    },
+  });
+
+  loadRuntimeBootstrap();
+
+  assert.equal(el.removed, true);
+  assert.deepEqual(window.__webui?.state, { page: 'home' });
+  const templates = (window.__webui as { templates?: Record<string, { h?: string; se?: number }> })?.templates;
+  assert.equal(templates?.['cached-only']?.h, '<aside></aside>');
+  assert.equal(templates?.['ssr-card']?.h, '<p></p>');
+  assert.equal(templates?.['preloaded-card']?.h, '<article>Full</article>');
+  assert.equal(templates?.['preloaded-card']?.se, undefined);
+  assert.equal(templates?.['preloaded-elided']?.h, '<main>Upgraded</main>');
+  assert.equal(window.__webui?.inventory, '03');
+  assert.equal(window.__webui?.styleInventory, '0c');
+  assert.ok(window.__webui?.componentStyles?.resources['cached-only']);
+  assert.ok(window.__webui?.componentStyles?.resources['ssr-card']);
+});
+
 test('loadRuntimeBootstrap merges pre-registered shared-module templates and preserves buildId', () => {
   const preRegisteredHome = { v: 8 as const, h: '<main>Cached</main>' };
   window.__webui = {
@@ -46,7 +98,7 @@ test('loadRuntimeBootstrap merges pre-registered shared-module templates and pre
     chain: [{ component: 'route-home', path: '/', params: {} }],
     inventory: '03',
     templates: {
-      'route-home': { v: 8, h: '<main>Duplicate</main>' },
+      'route-home': { v: 8, h: '<main>Cached</main>' },
       'uncached-leaf': { v: 8, h: '<span>Fresh</span>' },
     },
   });

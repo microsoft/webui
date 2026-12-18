@@ -127,6 +127,8 @@ export type PendingBoundaryUpdates = [
   retained: number,
   pendingRoots: number,
   patch?: Record<string, unknown>,
+  /** Dedicated owner-span update mirror for deferred component boundaries. */
+  mirror?: PendingBoundaryUpdates,
 ];
 
 /** Install the coordinator's fatal-error callback once for this document. */
@@ -149,7 +151,9 @@ function outcomeFailure(tag: string, outcome: number): string | null {
         ? `scriptless <${tag}> requires { staticHosts: streamingStaticHosts(...) } from '@microsoft/webui-framework/streaming/static-hosts.js' in startStreaming()`
         : `streamingStaticHosts required: <${tag}>`)
       : outcome === ELEMENT_INVALID_OUTCOME
-        ? `<${tag}> returned unrecognized streaming activation outcome ${String(invalidActivationOutcome)}`
+        ? (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+          ? `<${tag}> returned unrecognized streaming activation outcome ${String(invalidActivationOutcome)}`
+          : `invalid outcome: <${tag}>`)
         : outcome === ELEMENT_LIMIT_FAILURE
           ? `> ${MAX_PENDING_UNDEFINED_ROOTS} pending`
           : outcome === ELEMENT_BARRIER_LIMIT_FAILURE
@@ -162,7 +166,8 @@ function joinBoundaryUpdates(
   updates: PendingBoundaryUpdates,
 ): void {
   if (updates[1]) updates[0].push(el);
-  const err = updates[4] && applyStateUpdate(el, updates[4]);
+  const patch = updates[4];
+  const err = patch && Object.keys(patch).length && applyStateUpdate(el, patch);
   if (err) fail(err);
 }
 
@@ -294,10 +299,18 @@ function onTagDefined(tag: string, generation: number): void {
       try {
         customElements.upgrade(el);
       } catch (error) {
-        return fail(`detached <${tag}> upgrade: ${streamingErrorMessage(error)}`);
+        return fail(
+          typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+            ? `detached <${tag}> upgrade: ${streamingErrorMessage(error)}`
+            : streamingErrorMessage(error),
+        );
       }
       if (el.hasAttribute(STREAMED_HOST_ATTR) && typeof (el as BoundaryActivatable)[STREAMING_BOUNDARY_ACTIVATE] !== 'function') {
-        return fail(`detached <${tag}> missing activation hook`);
+        return fail(
+          typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+            ? `detached <${tag}> missing activation hook`
+            : `missing hook: <${tag}>`,
+        );
       }
     }
     activatePendingRoot(tag, roots, el);
@@ -330,7 +343,7 @@ function activatePendingRoot(
       el,
       null,
       record?.[0],
-      updates,
+      updates?.[2]! < 0 ? undefined : updates,
       record?.[2],
     );
     if (failure) fail(failure);
@@ -346,26 +359,30 @@ function activatePendingRoot(
   }
 }
 
-/** Activate marked roots in one allocation-free, parent-first range walk. */
+/** Activate marked roots in one allocation-free, parent-first range or host walk. */
 export function activateRootsBetween(
-  startMarker: Comment,
-  endMarker: Comment,
+  startMarker: Comment | Element,
+  endMarker: Comment | null,
   state: Record<string, unknown> | undefined,
   updates?: PendingBoundaryUpdates,
   bypass?: SpanBypass,
 ): void {
   const root = startMarker.parentNode;
-  if (!root) throwStreamingError('detached start');
-  const failure = activateDeferredTree(
-    startMarker.nextSibling,
-    root,
-    endMarker,
-    state,
-    updates,
-    bypass,
-  );
+  const next = startMarker.nextSibling;
+  const failure = root
+    ? activateDeferredTree(
+        endMarker ? next : startMarker,
+        root,
+        endMarker ?? next,
+        state,
+        updates,
+        bypass,
+      )
+    : 'detached start';
+  if (!endMarker && updates && !--updates[3]) updates[4] = undefined;
   if (!failure) return;
-  abandonDeferredRange(startMarker, endMarker);
+  if (!endMarker) abandonDeferredTree(startMarker as Element);
+  else if (root) abandonDeferredRange(startMarker as Comment, endMarker);
   throwStreamingError(failure);
 }
 
@@ -383,7 +400,7 @@ function activateDeferredTree(
   updates?: PendingBoundaryUpdates,
   bypass?: SpanBypass,
 ): string | null {
-  const count = !!end && !!updates;
+  const count = !!end && updates?.[2]! >= 0;
   let node = first;
   let resumeAfterDeferred: Node | null = null;
   let skipping = false;
@@ -394,8 +411,8 @@ function activateDeferredTree(
     const isElement = node.nodeType === 1;
     const marked = isElement && (node as Element).hasAttribute(STREAMED_HOST_ATTR);
     if (count && marked) {
-      if (updates[2] >= MAX_ELEMENTS_PER_BOUNDARY) return `> ${MAX_ELEMENTS_PER_BOUNDARY} roots`;
-      updates[2]++;
+      if (updates![2] >= MAX_ELEMENTS_PER_BOUNDARY) return `> ${MAX_ELEMENTS_PER_BOUNDARY} roots`;
+      updates![2]++;
     }
     if (skipping && node !== resumeAfterDeferred) {
       node = nextWithinRoot(node, root);
@@ -407,7 +424,9 @@ function activateDeferredTree(
       if (marked) {
         const el = node as Element;
         try {
-          const outcome = activateMarkedElement(el, state, updates, bypass);
+          const outcome = streamingHooks.p?.[5](el)
+            ? ELEMENT_DEFERRED
+            : activateMarkedElement(el, state, updates, bypass);
           const err = outcomeFailure(tagOf(el), outcome);
           if (err) return err;
           if (outcome === ELEMENT_DEFERRED) {
@@ -421,6 +440,7 @@ function activateDeferredTree(
         }
       }
     }
+    if (updates?.[2]! < 0) updates = undefined;
     node = nextWithinRoot(node, root);
   }
   return end && node !== end ? 'end unreachable' : null;
@@ -474,9 +494,8 @@ function takePending(
   const record = pendingRootRecords.get(el);
   pendingRootRecords.delete(el);
   const updates = record?.[1];
-  if (!updates) return [record, undefined];
-  updates[3]--;
-  return [record, updates[1] || updates[4] !== undefined ? updates : undefined];
+  if (updates) updates[3]--;
+  return [record, updates];
 }
 
 function invokeActivationHook(

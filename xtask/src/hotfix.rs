@@ -316,7 +316,7 @@ fn populate_hotfix_worktree(
         git(worktree, &["cherry-pick", "-x", fix_commit])?;
     }
 
-    let updated = version::update_workspace(worktree, &plan.version)?;
+    let updated = version::update_hotfix_worktree(worktree, &plan.version)?;
     if updated.is_empty() {
         return Err(format!(
             "Version {} did not update any workspace files",
@@ -947,5 +947,40 @@ mod tests {
                 ".ado/portable-linux.Dockerfile missing portable Linux contract snippet: {snippet}"
             );
         }
+    }
+
+    #[test]
+    fn release_pipelines_use_verified_prebuilt_protoc_on_macos() {
+        let build = strip_yaml_comments(include_str!(
+            "../../.ado/pipelines/azure-pipelines-build.yml"
+        ));
+        let macos = job_block(&build, "BuildMacOSAssets", "BuildWindowsAssets");
+        let gh_action = include_str!("../../.github/actions/build/action.yml");
+        let expected_sha256 = "87f10476554cc93428df8cfc84cefb41205147bf2c3778e78fc1d6a600ccc978";
+
+        assert!(
+            !build.contains("brew install"),
+            "ADO release build must not run `brew install` (compiles from source on Intel macOS)"
+        );
+        for snippet in [
+            r#"protoc_version="29.5""#,
+            expected_sha256,
+            "protoc-${protoc_version}-osx-universal_binary.zip",
+            r#"protoc_zip="$AGENT_TEMPDIRECTORY/protoc.zip""#,
+            r#"protoc_dest="$AGENT_TEMPDIRECTORY/protoc""#,
+            r#"shasum -a 256 "$protoc_zip""#,
+            r#"export PATH="$protoc_dest/bin:$PATH""#,
+            r#"export PROTOC="$protoc_dest/bin/protoc""#,
+            "AGENT_TEMPDIRECTORY: $(Agent.TempDirectory)",
+        ] {
+            assert!(
+                macos.contains(snippet),
+                "BuildMacOSAssets missing verified prebuilt protoc snippet: {snippet}"
+            );
+        }
+        assert!(
+            gh_action.contains(expected_sha256),
+            "ADO macOS protoc SHA-256 must match .github/actions/build/action.yml"
+        );
     }
 }

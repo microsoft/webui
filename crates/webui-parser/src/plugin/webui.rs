@@ -327,6 +327,8 @@ impl WebUIParserPlugin {
         let mut output: Option<String> = None;
         let mut copied_until = 0usize;
         let mut index = 0usize;
+        let mut boundary_depth = 0usize;
+        let mut fallback_depth = 0usize;
         let mut namespaces = ForeignNamespaceStack::new(MarkupNamespace::Html);
         while index < template.len() {
             let Some(relative) = template[index..].find('<') else {
@@ -353,6 +355,23 @@ impl WebUIParserPlugin {
             };
             let tag_end = index + tag.close + 1;
 
+            if fallback_depth > 0 {
+                if tag.name.eq_ignore_ascii_case("fallback") {
+                    if tag.closing {
+                        fallback_depth -= 1;
+                        if fallback_depth == 0 {
+                            copied_until = tag_end;
+                        }
+                    } else if !tag.self_closing {
+                        fallback_depth += 1;
+                    }
+                    index = tag_end;
+                    continue;
+                }
+                index = Self::advance_stripped_tag(template, &tag, tag_end, &mut namespaces);
+                continue;
+            }
+
             let is_boundary = if tag.closing {
                 remaining.starts_with("</boundary")
             } else {
@@ -362,34 +381,59 @@ impl WebUIParserPlugin {
                 let output = output.get_or_insert_with(|| String::with_capacity(template.len()));
                 output.push_str(&template[copied_until..index]);
                 copied_until = tag_end;
+                if tag.closing {
+                    boundary_depth = boundary_depth.saturating_sub(1);
+                } else if !tag.self_closing {
+                    boundary_depth += 1;
+                }
                 index = tag_end;
                 continue;
             }
 
-            if tag.closing {
-                namespaces.exit_tag(tag.name);
+            if boundary_depth > 0
+                && !tag.closing
+                && remaining.starts_with("<fallback")
+                && tag.name == "fallback"
+            {
+                let output = output.get_or_insert_with(|| String::with_capacity(template.len()));
+                output.push_str(&template[copied_until..index]);
+                copied_until = tag_end;
+                if !tag.self_closing {
+                    fallback_depth = 1;
+                }
                 index = tag_end;
                 continue;
             }
 
-            let in_html = namespaces.is_html_context();
-            if in_html && webui_protocol::html_scan::is_raw_text_element(tag.name) {
-                index = webui_protocol::html_scan::find_raw_text_close(
-                    template.as_bytes(),
-                    tag_end,
-                    tag.name,
-                );
-            } else {
-                namespaces.enter_tag(&tag);
-                index = tag_end;
-            }
+            index = Self::advance_stripped_tag(template, &tag, tag_end, &mut namespaces);
         }
 
         let Some(mut output) = output else {
             return Cow::Borrowed(template);
         };
-        output.push_str(&template[copied_until..]);
+        if fallback_depth == 0 {
+            output.push_str(&template[copied_until..]);
+        }
         Cow::Owned(output)
+    }
+
+    fn advance_stripped_tag<'a>(
+        template: &str,
+        tag: &crate::html_parser::Tag<'a>,
+        tag_end: usize,
+        namespaces: &mut ForeignNamespaceStack<'a>,
+    ) -> usize {
+        if tag.closing {
+            namespaces.exit_tag(tag.name);
+            return tag_end;
+        }
+        if namespaces.is_html_context() && webui_protocol::html_scan::is_raw_text_element(tag.name)
+        {
+            webui_protocol::html_scan::find_raw_text_close(template.as_bytes(), tag_end, tag.name)
+        } else {
+            namespaces.enter_tag(tag);
+            tag_end
+        }
     }
 }
 
@@ -5631,6 +5675,43 @@ mod tests {
         assert_eq!(metadata.matches("<boundary>").count(), 3);
         assert_eq!(metadata.matches("</boundary>").count(), 3);
         assert!(!metadata.contains("ready"));
+    }
+
+    #[test]
+    fn component_metadata_strips_boundary_fallback_while_preserving_unrelated_fallback() {
+        let source = concat!(
+            "<section>",
+            r#"<boundary name="ready" defer>"#,
+            r#"<fallback><div class="skel">Loading {{placeholder}}</div></fallback>"#,
+            "<span>{{label}}</span>",
+            "</boundary>",
+            "<fallback>keep-outside</fallback>",
+            "</section>",
+        );
+        let stripped = WebUIParserPlugin::strip_boundary_directive_tags(source);
+        assert_eq!(
+            stripped.as_ref(),
+            "<section><span>{{label}}</span><fallback>keep-outside</fallback></section>"
+        );
+        let metadata = generate_compiled_template("test-fallback-strip", &stripped);
+        assert!(!metadata.contains("placeholder"));
+        assert!(metadata.contains("label"));
+
+        // Case-insensitive closing `</FALLBACK>` must also terminate skipping cleanly.
+        let mixed_case = concat!(
+            "<section>",
+            r#"<boundary name="ready" defer>"#,
+            "<fallback>Loading</FALLBACK>",
+            "<span>{{label}}</span>",
+            "</boundary>",
+            "<p>after</p>",
+            "</section>",
+        );
+        let stripped_mixed = WebUIParserPlugin::strip_boundary_directive_tags(mixed_case);
+        assert_eq!(
+            stripped_mixed.as_ref(),
+            "<section><span>{{label}}</span><p>after</p></section>"
+        );
     }
 
     #[test]

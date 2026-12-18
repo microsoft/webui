@@ -2,16 +2,26 @@
 // Licensed under the MIT license.
 
 import type { ComponentStyles } from './element/style-catalog.js';
-import type { SpanBypass } from './streaming-deferred.js';
+import type { PendingBoundaryUpdates, SpanBypass } from './streaming-deferred.js';
 import type { HydrationRange } from './streaming-dom.js';
 import type { StreamedComponentStyles } from './streaming-protocol.js';
 
 export type StreamingSpansBridge = readonly [
   resolveBypass: (renderRoot: Node, id: number) => SpanBypass | string | undefined,
-  prepareCompletion: (id: number, range: HydrationRange) => string | null,
-  complete: (id: number) => void,
+  prepareCompletion: (id: number, range: HydrationRange, pendingDeferred?: number) => string | undefined,
+  complete: (
+    id: number | undefined,
+    pendingDeferred?: number,
+    state?: Record<string, unknown>,
+    updates?: PendingBoundaryUpdates,
+  ) => readonly [
+    host: Element,
+    state: Record<string, unknown> | undefined,
+    updates?: PendingBoundaryUpdates,
+  ] | undefined,
   abandon: () => void,
   openCount: () => number,
+  isParkedHost: (el: Element) => boolean,
 ];
 
 export type StreamingStyleResolver = (

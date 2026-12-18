@@ -1223,7 +1223,7 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
   registerTemplateData({ 'hyd-reconcile-fail-parent': { v: 8, h: '' } });
   const reconcileBoom = new Error('initial observable callback failed');
   class HydReconcileFailParent extends TemplateElement {
-    protected override $reconcileAuthoredState(): boolean {
+    protected override $ra(): boolean {
       contract.invokeRenderCallback(this, () => { throw reconcileBoom; });
       return true;
     }

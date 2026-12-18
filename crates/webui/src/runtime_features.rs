@@ -154,10 +154,23 @@ pub fn refine_runtime_features_for_source(
     mask
 }
 
-/// Convert a derived feature bitmask into a Rolldown/esbuild define map.
+/// Convert a derived feature bitmask into a production Rolldown/esbuild define map.
+///
+/// Always inserts `"__WEBUI_DEV__": "false"`, which overrides
+/// `ClientBuildOptions.development` because bundlers only default `__WEBUI_DEV__`
+/// when absent. Use [`runtime_defines_with_mode`] for development builds.
 #[must_use]
 pub fn runtime_defines(features: u32) -> BTreeMap<String, String> {
-    BTreeMap::from([("__WEBUI_FEATURES__".to_string(), features.to_string())])
+    runtime_defines_with_mode(features, false)
+}
+
+/// Convert a derived feature bitmask and development flag into a bundler define map.
+#[must_use]
+pub fn runtime_defines_with_mode(features: u32, development: bool) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("__WEBUI_DEV__".to_string(), development.to_string()),
+        ("__WEBUI_FEATURES__".to_string(), features.to_string()),
+    ])
 }
 
 pub(crate) fn is_inert_static_scriptless_json(json: &str) -> bool {
@@ -425,5 +438,22 @@ mod tests {
         assert_eq!(refined, FEATURE_CLIENT_MOUNT);
         assert!(source_may_create_client_elements(dir.path()));
         Ok(())
+    }
+
+    #[test]
+    fn runtime_defines_emit_webui_dev_false_by_default_and_respect_dev_mode() {
+        let prod = runtime_defines(FEATURE_FOR | FEATURE_CONDITIONS);
+        assert_eq!(prod.get("__WEBUI_DEV__").map(String::as_str), Some("false"));
+        assert_eq!(
+            prod.get("__WEBUI_FEATURES__").map(String::as_str),
+            Some("17")
+        );
+
+        let dev = runtime_defines_with_mode(FEATURE_ALL, true);
+        assert_eq!(dev.get("__WEBUI_DEV__").map(String::as_str), Some("true"));
+        assert_eq!(
+            dev.get("__WEBUI_FEATURES__").map(String::as_str),
+            Some("63")
+        );
     }
 }

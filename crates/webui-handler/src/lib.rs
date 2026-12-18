@@ -1809,6 +1809,7 @@ pub(crate) struct WebUiBootstrap<'a, ComponentStyles: Serialize + ?Sized = Value
     pub(crate) asset_base: Option<&'a str>,
     pub(crate) declaration_id: Option<u32>,
     pub(crate) enclosing_span_instance_id: Option<u32>,
+    pub(crate) pending_deferred: Option<u32>,
     pub(crate) state: WebUiBootstrapState<'a>,
     pub(crate) chain: &'a [Value],
     pub(crate) inventory: &'a str,
@@ -2747,6 +2748,15 @@ pub(crate) fn write_webui_bootstrap<ComponentStyles: Serialize + ?Sized>(
             &mut wrote_field,
             "enclosingSpanInstanceId",
             &span_id,
+        )?;
+    }
+    if let Some(pending) = bootstrap.pending_deferred {
+        write_json_field(
+            writer,
+            scratch,
+            &mut wrote_field,
+            "pendingDeferred",
+            &pending,
         )?;
     }
     if !bootstrap.chain.is_empty() {
@@ -5275,6 +5285,7 @@ impl WebUIHandler {
                         asset_base: context.state_inject.effective_asset_base(context.protocol),
                         declaration_id: None,
                         enclosing_span_instance_id: None,
+                        pending_deferred: None,
                         state: WebUiBootstrapState::Complete {
                             value: context.state,
                             selection: state_selection,

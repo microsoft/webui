@@ -26,23 +26,25 @@ pub(super) const RECORD_KIND_SPAN_COMPLETION: usize = 3;
 pub(super) const RECORD_KIND_TERMINAL: usize = 4;
 
 /// The range-bearing record currently being committed.
-pub(super) enum RangeRecord {
+pub(super) enum RangeRecord<'a> {
     Boundary {
         instance_id: u32,
         declaration_id: u32,
         enclosing_span_instance_id: Option<u32>,
+        enclosing_span_tag: Option<&'a str>,
         updatable: bool,
         deferred: bool,
     },
     Span {
         instance_id: u32,
+        pending_deferred: u32,
     },
 }
 
-impl RangeRecord {
+impl RangeRecord<'_> {
     fn target(&self) -> u32 {
         match self {
-            Self::Boundary { instance_id, .. } | Self::Span { instance_id } => *instance_id,
+            Self::Boundary { instance_id, .. } | Self::Span { instance_id, .. } => *instance_id,
         }
     }
 
@@ -62,7 +64,7 @@ impl RangeRecord {
 impl WebUIHandler {
     pub(super) fn emit_streaming_range_record(
         &self,
-        record: RangeRecord,
+        record: RangeRecord<'_>,
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
         let first_checkpoint = context
@@ -95,7 +97,7 @@ impl WebUIHandler {
         // Names are derived from the tag indices on demand: materializing them
         // into a second buffer would allocate once per record for data that is
         // only ever streamed through twice.
-        let checkpoint_tags = {
+        let mut checkpoint_tags = {
             let streaming = streaming_state(context)?;
             let reachability = streaming.component_reachability;
             let tags = std::mem::take(&mut streaming.checkpoint_tags);
@@ -173,6 +175,18 @@ impl WebUIHandler {
                 streaming.component_reachability,
             )
         };
+        if let RangeRecord::Boundary {
+            deferred: true,
+            enclosing_span_tag: Some(tag),
+            ..
+        } = record
+        {
+            if let Some(owner_id) = component_index.get(tag).copied() {
+                if !checkpoint_tags.contains(&owner_id) {
+                    checkpoint_tags.push(owner_id);
+                }
+            }
+        }
         let requires_full_state = collect_hydration_key_ids_into(
             context.protocol,
             checkpoint_reachability,
@@ -358,13 +372,19 @@ impl WebUIHandler {
             mark_streaming_style_resource_sent(streaming_state(context)?, index)?;
         }
         write_record_open(context, record.kind(), record.target())?;
-        let (declaration_id, enclosing_span_instance_id) = match record {
+        let (declaration_id, enclosing_span_instance_id, pending_deferred) = match record {
             RangeRecord::Boundary {
                 declaration_id,
                 enclosing_span_instance_id,
                 ..
-            } => (Some(declaration_id), enclosing_span_instance_id),
-            RangeRecord::Span { .. } => (None, None),
+            } => (Some(declaration_id), enclosing_span_instance_id, None),
+            RangeRecord::Span {
+                pending_deferred, ..
+            } => (
+                None,
+                None,
+                (pending_deferred > 0).then_some(pending_deferred),
+            ),
         };
         if context.protocol.build_id.is_empty() {
             streaming_state(context)?.style_inventory_hex.clear();
@@ -459,6 +479,7 @@ impl WebUIHandler {
                     .flatten(),
                 declaration_id,
                 enclosing_span_instance_id,
+                pending_deferred,
                 state: bootstrap_state,
                 chain: &chain,
                 inventory,

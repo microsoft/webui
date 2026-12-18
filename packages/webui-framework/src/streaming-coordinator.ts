@@ -35,6 +35,7 @@ import {
   findBoundaryScript,
   findCommentBefore,
   findRangeEndMarkerByPrefix,
+  MAX_BOUNDARY_OCCURRENCES,
   removeBoundaryScaffolding,
   resolveMarkerRange,
   streamingErrorMessage,
@@ -61,7 +62,6 @@ import {
 import { streamingHooks } from './streaming-hooks.js';
 import { pendingCatalogStyles } from './element/style-catalog-contract.js';
 
-const MAX_BOUNDARY_OCCURRENCES = 512;
 const MAX_QUEUED_RECORDS = 512;
 const MAX_REPLAY_RECORDS = 4096;
 const MAX_UPDATABLE_BOUNDARIES = 128;
@@ -325,20 +325,22 @@ function processSentinel(sentinel: Element): boolean {
       scheduleTerminalValidation();
       return true;
     }
-    const boundary = updatableBoundaries.get(target);
+    let boundary = updatableBoundaries.get(target);
     if (!boundary) return failBoundary(sentinel, `not updatable: ${target}`);
     if (dpuPaused && !isPlainObject(payload)) return false;
     nextExpectedRecordSequence++;
     try {
-      if (boundary[3]) {
-        Object.assign(
-          boundary[4] ??= Object.create(null) as Record<string, unknown>,
-          payload as Record<string, unknown>,
-        );
-      }
-      for (const root of boundary[0]) {
-        const err = applyStateUpdate(root, payload as Record<string, unknown>);
-        if (err) throwStreamingError(err);
+      for (; boundary; boundary = boundary[5]) {
+        if (boundary[3]) {
+          Object.assign(
+            boundary[4] ??= Object.create(null) as Record<string, unknown>,
+            payload as Record<string, unknown>,
+          );
+        }
+        for (const root of boundary[0]) {
+          const err = applyStateUpdate(root, payload as Record<string, unknown>);
+          if (err) throwStreamingError(err);
+        }
       }
       notifyCommit(`${BOUNDARY_MARK_PREFIX}${target}${UPDATE_MARK_SUFFIX}`, sequence, 'update');
     } catch (error) {
@@ -379,31 +381,30 @@ function processSentinel(sentinel: Element): boolean {
   const [rangeStart, rangeEnd] = range as readonly [Comment, Comment];
   nextExpectedRecordSequence++;
   if (!isSpan) committedBoundaries[word] |= bit;
-  const updatable = kind === RECORD_KIND_UPDATABLE_CHECKPOINT;
   markBoundaryPending();
   let committed = false;
+  let unparked: readonly [Element, Record<string, unknown> | undefined, UpdatableBoundary?] | undefined;
+  let enclosing: number | undefined;
+  let pendingDeferred: number | undefined;
   try {
     const state = resolveRangeState(payload as BoundaryBootstrap | SpanCompletionPayload, sequence);
     const spans = streamingHooks.p;
-    let bypass: SpanBypass | undefined;
     let boundary: UpdatableBoundary | undefined;
+    let spanRes: SpanBypass | string | undefined;
     if (isSpan) {
-      const invalid = spans ? spans[1](target, range as readonly [Comment, Comment]) : NO_SPANS;
-      if (invalid) throwStreamingError(invalid);
+      pendingDeferred = (payload as SpanCompletionPayload).pendingDeferred;
+      spanRes = spans ? spans[1](target, range as readonly [Comment, Comment], pendingDeferred) : NO_SPANS;
     } else {
-      const enclosing = (payload as BoundaryBootstrap).enclosingSpanInstanceId;
+      enclosing = (payload as BoundaryBootstrap).enclosingSpanInstanceId;
       if (enclosing !== undefined && rangeStart.parentNode) {
-        const res = spans ? spans[0](rangeStart.parentNode, enclosing) : NO_SPANS;
-        if (typeof res === 'string') throwStreamingError(res);
-        bypass = res;
+        spanRes = spans ? spans[0](rangeStart.parentNode, enclosing) : NO_SPANS;
       }
-      if (updatable) boundary = [[], true, 0, 0];
+      if (kind === RECORD_KIND_UPDATABLE_CHECKPOINT) boundary = [[], true, 0, 0];
     }
+    if (typeof spanRes === 'string') throwStreamingError(spanRes);
     applyBoundaryBootstrap(payload as BoundaryBootstrap | SpanCompletionPayload, range as readonly [Comment, Comment]);
-    activateRootsBetween(rangeStart, rangeEnd, state, boundary, bypass);
-    if (isSpan) {
-      spans![2](target);
-    } else if (boundary) {
+    if (!pendingDeferred) activateRootsBetween(rangeStart, rangeEnd, state, boundary, spanRes);
+    if (boundary) {
       if (updatableBoundaries.size >= MAX_UPDATABLE_BOUNDARIES) {
         throwStreamingError(`> ${MAX_UPDATABLE_BOUNDARIES} updatable`);
       }
@@ -413,6 +414,11 @@ function processSentinel(sentinel: Element): boolean {
       retainedUpdateRoots += boundary[2];
       updatableBoundaries.set(target, boundary);
     }
+    unparked = spans?.[2](isSpan ? target : enclosing, isSpan ? pendingDeferred : 0, state, boundary);
+    if (unparked) {
+      removeBoundaryScaffolding(sentinel, scriptEl, rangeStart, rangeEnd);
+      activateRootsBetween(unparked[0], null, unparked[1], unparked[2]);
+    }
     committed = true;
   } catch (error) {
     fail(
@@ -420,12 +426,13 @@ function processSentinel(sentinel: Element): boolean {
     );
   } finally {
     removeBoundaryScaffolding(sentinel, scriptEl, rangeStart, rangeEnd);
-    if (committed) {
+    if (committed && !pendingDeferred) {
       notifyCommit(
         `${isSpan ? SPAN_MARK_PREFIX : BOUNDARY_MARK_PREFIX}${target}`,
         sequence,
         isSpan ? 'span' : 'checkpoint',
       );
+      if (unparked) notifyCommit(`${SPAN_MARK_PREFIX}${enclosing}`, sequence, 'span');
     }
     markBoundaryCommitted(false);
   }
@@ -433,11 +440,11 @@ function processSentinel(sentinel: Element): boolean {
 }
 
 function clearUpdatableBoundaries(preservePendingPatches = false): void {
-  for (const boundary of updatableBoundaries.values()) {
-    boundary[1] = false;
-    boundary[0].length = 0;
-    if (!preservePendingPatches || boundary[3] === 0) {
-      boundary[4] = undefined;
+  for (let b of updatableBoundaries.values() as Iterable<UpdatableBoundary | undefined>) {
+    for (; b; b = b[5]) {
+      b[1] = false;
+      b[0].length = 0;
+      if (!preservePendingPatches || !b[3]) b[4] = undefined;
     }
   }
   updatableBoundaries.clear();
