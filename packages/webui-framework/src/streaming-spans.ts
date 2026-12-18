@@ -26,7 +26,7 @@ type OpenSpan = [
   openChildren: number,
   pending?: number,
   state?: Record<string, unknown>,
-  updates?: PendingBoundaryUpdates[],
+  updates?: PendingBoundaryUpdates,
 ];
 
 const openSpans = new Map<number, OpenSpan>();
@@ -173,23 +173,19 @@ function resolveDeferredSpan(
   id: number | undefined,
   state: Record<string, unknown> | undefined,
   updates?: PendingBoundaryUpdates,
-): readonly [host: Element, state: Record<string, unknown> | undefined] | null {
+): readonly [
+  host: Element,
+  state: Record<string, unknown> | undefined,
+  updates?: PendingBoundaryUpdates,
+] | null {
   const span = openSpans.get(id!);
   if (!span || span[1]) return null;
   if (state) span[5] = { ...span[5], ...state };
-  if (updates) updates[3]++, (span[6] ??= []).push(updates);
+  if (updates) updates[3]++, updates[5] = span[6], span[6] = updates;
   if (--span[4]!) return null;
-  const host = span[0];
   openSpans.delete(id!);
-  safeRemoveAttribute(host, STREAMING_SPAN_HOST_ATTR);
-  if (span[6]) {
-    for (const b of span[6]) {
-      if (b[4]) span[5] = { ...span[5], ...b[4] };
-      if (!--b[3]) b[4] = undefined;
-      if (b[1] && 'setState' in host) b[0].push(host);
-    }
-  }
-  return [host, span[5]];
+  safeRemoveAttribute(span[0], STREAMING_SPAN_HOST_ATTR);
+  return [span[0], span[5], span[6]];
 }
 
 function abandonOpenSpans(): void {

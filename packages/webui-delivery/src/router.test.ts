@@ -3318,4 +3318,96 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
       router.destroy();
     }
   });
+
+  test('falls back to document navigation during an open streaming document even without data-ws attributes (component-less outlet defer)', async () => {
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      isInitialNavigation: boolean;
+      handleNavigation(target: { requestPath: string }): Promise<void>;
+      navigateDocument(path: string): void;
+      fetchPartial(path: string): Promise<null>;
+    };
+    const prevReady = Object.getOwnPropertyDescriptor(document, 'readyState');
+    const prevQs = document.querySelector;
+    let docNavTarget: string | null = null;
+    let partialFetched = false;
+
+    Object.defineProperty(document, 'readyState', { configurable: true, value: 'loading' });
+    document.querySelector = ((sel: string) =>
+      sel.includes('meta[name="webui-streaming"]') ? ({} as Element) : null) as typeof document.querySelector;
+    priv.isInitialNavigation = false;
+    priv.navigateDocument = (p: string) => { docNavTarget = p; };
+    priv.fetchPartial = async () => { partialFetched = true; return null; };
+
+    try {
+      await priv.handleNavigation({ requestPath: '/about' });
+      assert.equal(docNavTarget, '/about');
+      assert.equal(partialFetched, false);
+    } finally {
+      if (prevReady) Object.defineProperty(document, 'readyState', prevReady);
+      else delete (document as unknown as Record<string, unknown>).readyState;
+      document.querySelector = prevQs;
+      router.destroy();
+    }
+  });
+
+  test('rebinds missing descendant route elements parsed after the first streaming checkpoint', async () => {
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      isInitialNavigation: boolean;
+      activeChain: Array<{ component: string; path: string; params: Record<string, string>; el?: unknown }>;
+      handleNavigation(target: { requestPath: string }): Promise<void>;
+    };
+    const prevWebui = window.__webui;
+    const prevReady = Object.getOwnPropertyDescriptor(document, 'readyState');
+    const prevAdd = document.addEventListener;
+    const prevQsa = document.querySelectorAll;
+    const makeRouteEl = (ri: string) => ({
+      getAttribute: (name: string) => (name === 'data-ri' ? ri : null),
+      setAttribute() {},
+      removeAttribute() {},
+      style: { display: '' },
+      firstElementChild: null,
+      children: [] as unknown[],
+      querySelector: () => null,
+    });
+    const shellEl = makeRouteEl('0');
+    const childEl = makeRouteEl('1');
+    let parsedElements = [shellEl];
+    let readyCb: (() => void) | undefined;
+
+    Object.defineProperty(document, 'readyState', { configurable: true, value: 'loading' });
+    document.addEventListener = ((type: string, cb: EventListenerOrEventListenerObject) => {
+      if (type === 'DOMContentLoaded' && typeof cb === 'function') readyCb = () => cb(new Event(type));
+    }) as typeof document.addEventListener;
+    document.querySelectorAll = ((sel: string) =>
+      sel === '[data-ri]' ? parsedElements : []) as unknown as typeof document.querySelectorAll;
+    window.__webui = {
+      chain: [
+        { component: 'early-shell', path: '/', params: {} },
+        { component: 'late-child', path: '/', params: {} },
+      ],
+    } as typeof window.__webui;
+
+    try {
+      const pending = priv.handleNavigation({ requestPath: '/' });
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(priv.activeChain[0].el, shellEl);
+      assert.equal(priv.activeChain[1].el, undefined, 'child route not yet parsed on early checkpoint');
+
+      // Descendant route parses and DOMContentLoaded fires:
+      parsedElements = [shellEl, childEl];
+      readyCb?.();
+      await pending;
+
+      assert.equal(priv.activeChain[1].el, childEl, 'missing child route element must be rebound');
+    } finally {
+      if (prevReady) Object.defineProperty(document, 'readyState', prevReady);
+      else delete (document as unknown as Record<string, unknown>).readyState;
+      document.addEventListener = prevAdd;
+      document.querySelectorAll = prevQsa;
+      window.__webui = prevWebui;
+      router.destroy();
+    }
+  });
 });

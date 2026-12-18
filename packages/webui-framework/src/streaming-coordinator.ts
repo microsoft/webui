@@ -382,17 +382,20 @@ function processSentinel(sentinel: Element): boolean {
   const updatable = kind === RECORD_KIND_UPDATABLE_CHECKPOINT;
   markBoundaryPending();
   let committed = false;
-  const pendingDeferred = isSpan ? (payload as SpanCompletionPayload).pendingDeferred : undefined;
+  let unparked: readonly [Element, Record<string, unknown> | undefined, UpdatableBoundary?] | null | undefined;
+  let enclosing: number | undefined;
+  let pendingDeferred: number | undefined;
   try {
     const state = resolveRangeState(payload as BoundaryBootstrap | SpanCompletionPayload, sequence);
     const spans = streamingHooks.p;
     let bypass: SpanBypass | undefined;
     let boundary: UpdatableBoundary | undefined;
-    const enclosing = isSpan ? undefined : (payload as BoundaryBootstrap).enclosingSpanInstanceId;
     if (isSpan) {
+      pendingDeferred = (payload as SpanCompletionPayload).pendingDeferred;
       const invalid = spans ? spans[1](target, range as readonly [Comment, Comment], pendingDeferred) : NO_SPANS;
       if (invalid) throwStreamingError(invalid);
     } else {
+      enclosing = (payload as BoundaryBootstrap).enclosingSpanInstanceId;
       if (enclosing !== undefined && rangeStart.parentNode) {
         const res = spans ? spans[0](rangeStart.parentNode, enclosing) : NO_SPANS;
         if (typeof res === 'string') throwStreamingError(res);
@@ -415,11 +418,10 @@ function processSentinel(sentinel: Element): boolean {
         retainedUpdateRoots += boundary[2];
         updatableBoundaries.set(target, boundary);
       }
-      const unparked = spans?.[6](enclosing, state, boundary);
+      unparked = spans?.[6](enclosing, state, boundary);
       if (unparked) {
         removeBoundaryScaffolding(sentinel, scriptEl, rangeStart, rangeEnd);
-        activateRootsBetween(unparked[0], unparked[0].nextSibling, unparked[1]);
-        notifyCommit(`${SPAN_MARK_PREFIX}${enclosing}`, sequence, 'span');
+        activateRootsBetween(unparked[0], unparked[0].nextSibling, unparked[1], unparked[2]);
       }
     }
     committed = true;
@@ -435,6 +437,7 @@ function processSentinel(sentinel: Element): boolean {
         sequence,
         isSpan ? 'span' : 'checkpoint',
       );
+      if (unparked) notifyCommit(`${SPAN_MARK_PREFIX}${enclosing}`, sequence, 'span');
     }
     markBoundaryCommitted(false);
   }

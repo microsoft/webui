@@ -133,6 +133,10 @@ for (const mode of ['native', 'fallback', 'trusted', 'fallback-trusted'] as cons
 
       const timings = await page.evaluate(() => {
         const mark = (name: string): number => performance.getEntriesByName(name)[0]?.startTime ?? -1;
+        const order = performance
+          .getEntriesByType('mark')
+          .map((e) => e.name)
+          .filter((name) => name.startsWith('webui:'));
         return {
           shellSpan0Ms: mark('webui:span:0'),
           slotBMs: mark('webui:boundary:1'),
@@ -140,6 +144,7 @@ for (const mode of ['native', 'fallback', 'trusted', 'fallback-trusted'] as cons
           slotAMs: mark('webui:boundary:0'),
           homeSpan1Ms: mark('webui:span:1'),
           terminalMs: mark('webui:streaming:terminal'),
+          order,
           shellHydrateCount: (window as unknown as { __lightShellHydrateCount?: number }).__lightShellHydrateCount,
           homeHydrateCount: (window as unknown as { __lightHomeHydrateCount?: number }).__lightHomeHydrateCount,
         };
@@ -152,6 +157,9 @@ for (const mode of ['native', 'fallback', 'trusted', 'fallback-trusted'] as cons
       expect(timings.slotBMs).toBeLessThan(timings.slotCMs);
       expect(timings.slotCMs).toBeLessThan(timings.slotAMs);
       expect(timings.slotAMs).toBeLessThanOrEqual(timings.homeSpan1Ms);
+      expect(timings.order.indexOf('webui:boundary:0')).toBeLessThan(
+        timings.order.indexOf('webui:span:1'),
+      );
       expect(timings.homeSpan1Ms).toBeLessThan(timings.terminalMs);
 
       await expect(

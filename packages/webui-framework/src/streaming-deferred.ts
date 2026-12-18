@@ -127,7 +127,15 @@ export type PendingBoundaryUpdates = [
   retained: number,
   pendingRoots: number,
   patch?: Record<string, unknown>,
+  next?: PendingBoundaryUpdates,
 ];
+
+function releasePendingPatches(updates: PendingBoundaryUpdates | undefined, dec = 0): void {
+  for (let b = updates; b; b = b[5]) {
+    b[3] -= dec;
+    if (!b[3]) b[4] = undefined;
+  }
+}
 
 /** Install the coordinator's fatal-error callback once for this document. */
 export function configureStreamingFailureHandler(
@@ -163,9 +171,11 @@ function joinBoundaryUpdates(
   el: Element,
   updates: PendingBoundaryUpdates,
 ): void {
-  if (updates[1]) updates[0].push(el);
-  const err = updates[4] && applyStateUpdate(el, updates[4]);
-  if (err) fail(err);
+  for (let b: PendingBoundaryUpdates | undefined = updates; b; b = b[5]) {
+    if (b[1]) b[0].push(el);
+    const err = b[4] && applyStateUpdate(el, b[4]);
+    if (err) fail(err);
+  }
 }
 
 function isMissingStaticHostTag(tag: string): boolean {
@@ -267,7 +277,7 @@ function activatePendingBarrierRoot(el: Element): number {
         ? outcome
         : ELEMENT_ACTIVATED_FROM_PENDING;
   } finally {
-    if (updates?.[3] === 0) updates[4] = undefined;
+    releasePendingPatches(updates);
   }
 }
 
@@ -348,7 +358,7 @@ function activatePendingRoot(
     abandonDeferredDescendants(el);
     reportActivationFailure(tag, error);
   } finally {
-    if (updates?.[3] === 0) updates[4] = undefined;
+    releasePendingPatches(updates);
     if (roots.size === 0 && pendingTagWaiters.get(tag) === roots) {
       pendingTagWaiters.delete(tag);
       settleLateActivation();
@@ -367,8 +377,17 @@ export function activateRootsBetween(
   const isHost = startMarker.nodeType === 1;
   const root = startMarker.parentNode;
   const failure = root
-    ? activateDeferredTree(isHost ? startMarker : startMarker.nextSibling, root, endMarker, state, updates, bypass)
+    ? activateDeferredTree(
+        isHost ? startMarker : startMarker.nextSibling,
+        root,
+        endMarker,
+        state,
+        updates,
+        bypass,
+        isHost,
+      )
     : 'detached start';
+  if (isHost) releasePendingPatches(updates, 1);
   if (!failure) return;
   if (isHost) abandonDeferredTree(startMarker as Element);
   else if (root) abandonDeferredRange(startMarker as Comment, endMarker!);
@@ -388,8 +407,9 @@ function activateDeferredTree(
   state: Record<string, unknown> | undefined,
   updates?: PendingBoundaryUpdates,
   bypass?: SpanBypass,
+  hostOnly?: boolean,
 ): string | null {
-  const count = !!end && !!updates;
+  const count = !!end && !hostOnly && !!updates;
   let node = first;
   let resumeAfterDeferred: Node | null = null;
   let skipping = false;
@@ -412,17 +432,18 @@ function activateDeferredTree(
       if (elements++ >= MAX_ELEMENTS_PER_BOUNDARY) return `> ${MAX_ELEMENTS_PER_BOUNDARY} elements`;
       if (marked) {
         const el = node as Element;
+        const nodeUpdates = hostOnly && node !== first ? undefined : updates;
         try {
           const outcome = streamingHooks.p?.[5](el)
             ? ELEMENT_DEFERRED
-            : activateMarkedElement(el, state, updates, bypass);
+            : activateMarkedElement(el, state, nodeUpdates, bypass);
           const err = outcomeFailure(tagOf(el), outcome);
           if (err) return err;
           if (outcome === ELEMENT_DEFERRED) {
             resumeAfterDeferred = nextAfterSubtreeWithin(node, root);
             skipping = true;
-          } else if (updates && retainsBoundaryUpdates(el, outcome)) {
-            joinBoundaryUpdates(el, updates);
+          } else if (nodeUpdates && retainsBoundaryUpdates(el, outcome)) {
+            joinBoundaryUpdates(el, nodeUpdates);
           }
         } catch (error) {
           reportActivationFailure(tagOf(el), error);
@@ -473,7 +494,7 @@ function stashPendingRecord(
   bypass: SpanBypass | undefined,
 ): void {
   pendingRootRecords.set(el, [state, updates, bypass]);
-  if (updates) updates[3]++;
+  for (let b = updates; b; b = b[5]) b[3]++;
 }
 
 function takePending(
@@ -482,9 +503,8 @@ function takePending(
   const record = pendingRootRecords.get(el);
   pendingRootRecords.delete(el);
   const updates = record?.[1];
-  if (!updates) return [record, undefined];
-  updates[3]--;
-  return [record, updates[1] || updates[4] !== undefined ? updates : undefined];
+  for (let b = updates; b; b = b[5]) b[3]--;
+  return [record, updates];
 }
 
 function invokeActivationHook(

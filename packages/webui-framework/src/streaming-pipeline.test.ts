@@ -3089,7 +3089,7 @@ describe('streaming coordinator pipeline', () => {
         hydratedState = state;
       },
       setState(patch) {
-        updates.push(patch);
+        updates.push({ ...patch });
       },
     });
     const span = buildSpanCompletion(0, 0, page, {
@@ -3141,19 +3141,109 @@ describe('streaming coordinator pipeline', () => {
     assert.equal(hydratedState, undefined);
     assert.deepEqual(updates, []);
 
-    // 3. Final deferred boundary (id=0) commits -> owner unparks and hydrates WITH the parked update merged!
+    // 3. Final deferred boundary (id=0) commits -> owner unparks, hydrates, and replays the parked update via setState()!
     enqueue(appendSlot(3, 0, 0, { heading: 'Loaded' }));
     await flush();
-    assert.deepEqual(hydratedState, { heading: 'Loaded', noteText: 'PatchedWhileParked' });
+    assert.deepEqual(hydratedState, { heading: 'Loaded', noteText: 'First' });
+    assert.deepEqual(updates, [{ noteText: 'PatchedWhileParked' }]);
 
     // 4. Another state update arrives for boundary 1 AFTER owner hydrated -> live setState() receives it!
     const livePatch = buildStateUpdate(4, 1, { noteText: 'PatchedAfterHydrate' });
     enqueue(livePatch.sentinel);
     await flush();
-    assert.deepEqual(updates, [{ noteText: 'PatchedAfterHydrate' }]);
+    assert.deepEqual(updates, [
+      { noteText: 'PatchedWhileParked' },
+      { noteText: 'PatchedAfterHydrate' },
+    ]);
 
     const terminal = buildMarkerless(5, 1, {});
     enqueue(terminal.sentinel);
+    await flush();
+    assert.equal(__isHaltedForTests(), false);
+    assert.equal(__getLifecycleStateForTests().completed, true);
+  });
+
+  test('updatable owner-only deferred boundary replays updates when owner defines AFTER unparking', async () => {
+    let hydratedState: Record<string, unknown> | undefined;
+    const updates: Array<Record<string, unknown>> = [];
+    const page = element('late-defined-owner-page', {
+      hook(state) {
+        hydratedState = state;
+      },
+    });
+    const span = buildSpanCompletion(0, 0, page, {
+      pendingDeferred: 2,
+      state: { heading: 'Home', noteText: 'Initial' },
+    });
+    // Deliberately NOT pre-defined yet!
+    enqueue(span.sentinel);
+    await flush();
+
+    const pageChildren: FakeNode[] = [];
+    const appendSlot = (
+      seq: number,
+      kind: 0 | 1,
+      boundaryId: number,
+      state: Record<string, unknown>,
+    ): FakeElement => {
+      const start = comment(`wb:${boundaryId}`);
+      const end = comment(`/wb:${boundaryId}`);
+      const script = element('script', {
+        attrs: { 'data-webui-boundary': '' },
+        text: JSON.stringify([
+          seq,
+          kind,
+          boundaryId,
+          currentCheckpointPayload({
+            declarationId: boundaryId,
+            enclosingSpanInstanceId: 0,
+            state,
+          }),
+        ]),
+      });
+      const sentinel = element('webui-hydrate');
+      pageChildren.push(start, element('p'), end, script, sentinel);
+      link(page, pageChildren);
+      return sentinel;
+    };
+
+    // 1. Updatable owner-only boundary commits while owner is parked & undefined:
+    enqueue(appendSlot(1, 1, 1, { noteText: 'First' }));
+    await flush();
+    enqueue(buildStateUpdate(2, 1, { noteText: 'WhileParked' }).sentinel);
+    await flush();
+
+    // 2. Final deferred boundary unparks owner while STILL undefined:
+    enqueue(appendSlot(3, 0, 0, { heading: 'Loaded' }));
+    await flush();
+    assert.equal(hydratedState, undefined);
+
+    // 3. Another update arrives AFTER unparking, BEFORE customElements.define():
+    enqueue(buildStateUpdate(4, 1, { noteText: 'AfterUnparkBeforeDefine' }).sentinel);
+    await flush();
+    assert.deepEqual(updates, []);
+
+    // 4. Owner custom element now defines (gaining setState on upgrade):
+    const pageUpdates: Array<Record<string, unknown>> = updates;
+    (page as unknown as { setState: (p: Record<string, unknown>) => void }).setState = (p) => {
+      pageUpdates.push({ ...p });
+    };
+    defineTag('late-defined-owner-page');
+    await flush();
+    await flush();
+
+    assert.deepEqual(hydratedState, { heading: 'Loaded', noteText: 'First' });
+    assert.deepEqual(pageUpdates, [{ noteText: 'AfterUnparkBeforeDefine' }]);
+
+    // 5. Subsequent update BEFORE terminal hits live setState():
+    enqueue(buildStateUpdate(5, 1, { noteText: 'AfterDefine' }).sentinel);
+    await flush();
+    assert.deepEqual(pageUpdates, [
+      { noteText: 'AfterUnparkBeforeDefine' },
+      { noteText: 'AfterDefine' },
+    ]);
+
+    enqueue(buildMarkerless(6, 1, {}).sentinel);
     await flush();
     assert.equal(__isHaltedForTests(), false);
     assert.equal(__getLifecycleStateForTests().completed, true);

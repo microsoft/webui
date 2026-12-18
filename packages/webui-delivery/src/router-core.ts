@@ -76,6 +76,7 @@ import {
   buildChainFromSSR,
   findChangeLevel,
   findOrCreateRouteElement,
+  rebindMissingChainElements,
   sameRouteDeclaration,
 } from './chain.js';
 
@@ -534,11 +535,12 @@ export class WebUIRouter {
   }
 
   private hasPendingDocumentStream(): boolean {
-    return (
-      typeof document !== 'undefined' &&
-      document.readyState === 'loading' &&
-      !!document.querySelector?.('[data-ws-span], [data-ws]')
+    if (typeof document === 'undefined' || document.readyState !== 'loading') return false;
+    const isStreaming = !!document.querySelector?.(
+      'meta[name="webui-streaming"][content="1"], [data-ws-span], [data-ws]',
     );
+    if (!isStreaming) return false;
+    return !(globalThis.performance?.getEntriesByName?.('webui:streaming:terminal').length);
   }
 
   private async handleNavigation(
@@ -568,6 +570,27 @@ export class WebUIRouter {
         const ssrFresh = this.config.ssrFresh !== false;
         const loaderStates = await resolveLoaders(this.activeChain, query, undefined, ssrFresh);
         if (thisGen !== this.navGeneration) return;
+
+        // If the first streaming checkpoint arrived before descendant
+        // `<webui-route>` elements parsed, rebind them once parsed before
+        // applying initial loader state.
+        if (
+          this.activeChain.some(entry => !entry.el) &&
+          typeof document !== 'undefined' &&
+          document.readyState === 'loading' &&
+          typeof document.addEventListener === 'function'
+        ) {
+          await new Promise<void>(resolve => {
+            document.addEventListener('DOMContentLoaded', () => resolve(), { once: true });
+          });
+          if (thisGen !== this.navGeneration) return;
+        }
+        if (rebindMissingChainElements(this.activeChain) && this.routeLinks) {
+          this.routeLinks.activate(
+            this.routeLinks.required(this.activeChain, false),
+            this.activeChain,
+          );
+        }
 
         for (const entry of this.activeChain) {
           const state = loaderStates.get(entry);
@@ -1122,6 +1145,7 @@ export class WebUIRouter {
       return false;
     }
 
+    rebindMissingChainElements(this.activeChain);
     const changeLevel = findChangeLevel(this.activeChain, newChain);
     const isQueryOnlyChange = changeLevel === newChain.length && newChain.length > 0;
 

@@ -31,11 +31,7 @@ export function buildChainFromSSR(): RouteChainEntry[] {
   return [];
 }
 
-/**
- * Hydrate a chain parsed from the server-emitted JSON.
- * Uses `data-ri` attributes for O(1) element binding.
- */
-function hydrateChainFromJSON(entries: RouteChainEntry[]): RouteChainEntry[] {
+function collectRouteElementsByIndex(): Map<number, HTMLElement> {
   // Collect all indexed route elements, piercing shadow roots.
   // With Declarative Shadow DOM, route elements are nested inside shadow
   // boundaries so document.querySelectorAll alone can't find them.
@@ -50,7 +46,24 @@ function hydrateChainFromJSON(entries: RouteChainEntry[]): RouteChainEntry[] {
     }
   }
   collectRi(document);
+  return riMap;
+}
 
+function bindChainEntryElement(entry: RouteChainEntry, el: HTMLElement): void {
+  entry.el = el;
+  activateRoute(el, entry.params);
+  setRouteMeta(el, {
+    allowedQuery: entry.allowedQuery,
+    keepAlive: entry.keepAlive ?? false,
+  });
+}
+
+/**
+ * Hydrate a chain parsed from the server-emitted JSON.
+ * Uses `data-ri` attributes for O(1) element binding.
+ */
+function hydrateChainFromJSON(entries: RouteChainEntry[]): RouteChainEntry[] {
+  const riMap = collectRouteElementsByIndex();
   const chain: RouteChainEntry[] = [];
 
   for (let i = 0; i < entries.length; i++) {
@@ -60,17 +73,37 @@ function hydrateChainFromJSON(entries: RouteChainEntry[]): RouteChainEntry[] {
     entry.path = entry.path ?? '';
 
     const el = riMap.get(i);
-    if (el) {
-      entry.el = el;
-      activateRoute(el, entry.params);
-      setRouteMeta(el, {
-        allowedQuery: entry.allowedQuery,
-        keepAlive: entry.keepAlive ?? false,
-      });
-    }
+    if (el) bindChainEntryElement(entry, el);
     chain.push(entry);
   }
   return chain;
+}
+
+/**
+ * Bind any route chain entries whose `<webui-route data-ri="i">` elements had
+ * not yet been parsed when the first streaming checkpoint delivered `chain`.
+ */
+export function rebindMissingChainElements(chain: RouteChainEntry[]): boolean {
+  let missing = false;
+  for (let i = 0; i < chain.length; i++) {
+    if (!chain[i].el) {
+      missing = true;
+      break;
+    }
+  }
+  if (!missing) return false;
+  const riMap = collectRouteElementsByIndex();
+  let boundAny = false;
+  for (let i = 0; i < chain.length; i++) {
+    const entry = chain[i];
+    if (entry.el) continue;
+    const el = riMap.get(i);
+    if (el) {
+      bindChainEntryElement(entry, el);
+      boundAny = true;
+    }
+  }
+  return boundAny;
 }
 
 /**
