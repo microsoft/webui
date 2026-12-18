@@ -3249,6 +3249,116 @@ describe('streaming coordinator pipeline', () => {
     assert.equal(__getLifecycleStateForTests().completed, true);
   });
 
+  test('interleaved updates across updatable deferred siblings preserve wire-order LWW and isolate late-defined sibling widgets', async () => {
+    const ownerPatches: Array<Record<string, unknown>> = [];
+    const widgetBPatches: Array<Record<string, unknown>> = [];
+    const page = element('lww-owner-page', {
+      hook() {},
+      setState(p) { ownerPatches.push({ ...p }); },
+    });
+    const widgetB = element('late-sibling-widget-b', {
+      hook(_s, bypass) {
+        return bypass === page ? ACTIVATION_ACTIVATED : ACTIVATION_ANCESTOR_BARRIER;
+      },
+      setState(p) { widgetBPatches.push({ ...p }); },
+    });
+    widgetB.setAttribute('data-ws', '');
+    widgetB.setAttribute('data-ws-enclosing', '0');
+
+    const span = buildSpanCompletion(0, 0, page, { pendingDeferred: 3, state: { title: 'init' } });
+    predefine('lww-owner-page');
+    enqueue(span.sentinel);
+    await flush();
+
+    const pageChildren: FakeNode[] = [];
+    const appendSlot = (seq: number, kind: 0 | 1, boundaryId: number, nodes: FakeNode[], state: Record<string, unknown>) => {
+      const start = comment(`wb:${boundaryId}`);
+      const end = comment(`/wb:${boundaryId}`);
+      const script = element('script', {
+        attrs: { 'data-webui-boundary': '' },
+        text: JSON.stringify([seq, kind, boundaryId, currentCheckpointPayload({ declarationId: boundaryId, enclosingSpanInstanceId: 0, state })]),
+      });
+      const sentinel = element('webui-hydrate');
+      pageChildren.push(start, ...nodes, end, script, sentinel);
+      link(page, pageChildren);
+      return sentinel;
+    };
+
+    // Commit updatable A (id=0) and updatable B (id=1, with undefined widgetB) while C (id=2) keeps owner parked:
+    enqueue(appendSlot(1, 1, 0, [element('p')], { title: 'a0' }));
+    enqueue(appendSlot(2, 1, 1, [widgetB], { title: 'b0' }));
+    await flush();
+
+    // Interleaved wire updates: A='older', then B='newer'
+    enqueue(buildStateUpdate(3, 0, { title: 'older', onlyA: 1 }).sentinel);
+    enqueue(buildStateUpdate(4, 1, { title: 'newer', onlyB: 2 }).sentinel);
+    await flush();
+
+    // Define widgetB: it must receive ONLY B's patch, never A's `onlyA`!
+    defineTag('late-sibling-widget-b');
+    await flush();
+    assert.deepEqual(widgetBPatches, [{ title: 'newer', onlyB: 2 }]);
+
+    // Commit C (id=2) -> unparks owner with wire-order LWW (`title: 'newer'` wins over A's `'older'`!):
+    enqueue(appendSlot(5, 0, 2, [element('p')], {}));
+    await flush();
+    assert.deepEqual(ownerPatches, [{ title: 'newer', onlyA: 1, onlyB: 2 }]);
+
+    enqueue(buildMarkerless(6, 1, {}).sentinel);
+    await flush();
+    assert.equal(__isHaltedForTests(), false);
+  });
+
+  test('late-defined unparked owner keeps deferred boundary updates owner-only without subscribing unrelated children', async () => {
+    const ownerPatches: Array<Record<string, unknown>> = [];
+    const childPatches: Array<Record<string, unknown>> = [];
+    let childHydrated = false;
+    const outsideChild = element('outside-header-child', {
+      hook() { childHydrated = true; },
+      setState(p) { childPatches.push({ ...p }); },
+    });
+    outsideChild.setAttribute('data-ws', '');
+    const page = element('owner-only-late-page', { hook() {} });
+    const span = buildSpanCompletion(0, 0, page, { pendingDeferred: 1, state: { heading: 'Home' } });
+    link(page, [outsideChild]);
+    predefine('outside-header-child');
+    enqueue(span.sentinel);
+    await flush();
+
+    // Commit updatable deferred boundary (id=0) while owner is undefined:
+    const start = comment('wb:0');
+    const end = comment('/wb:0');
+    const script = element('script', {
+      attrs: { 'data-webui-boundary': '' },
+      text: JSON.stringify([1, 1, 0, currentCheckpointPayload({ declarationId: 0, enclosingSpanInstanceId: 0, state: { note: 'v1' } })]),
+    });
+    const sentinel = element('webui-hydrate');
+    link(page, [outsideChild, start, element('p'), end, script, sentinel]);
+    enqueue(sentinel);
+    await flush();
+
+    enqueue(buildStateUpdate(2, 0, { note: 'v2' }).sentinel);
+    await flush();
+
+    // Define owner: owner gets `note: 'v2'`, outsideChild hydrates cleanly but receives ZERO boundary updates!
+    (page as unknown as { setState: (p: Record<string, unknown>) => void }).setState = (p) => ownerPatches.push({ ...p });
+    defineTag('owner-only-late-page');
+    await flush();
+
+    assert.equal(childHydrated, true);
+    assert.deepEqual(ownerPatches, [{ note: 'v2' }]);
+    assert.deepEqual(childPatches, []);
+
+    enqueue(buildStateUpdate(3, 0, { note: 'v3' }).sentinel);
+    await flush();
+    assert.deepEqual(ownerPatches, [{ note: 'v2' }, { note: 'v3' }]);
+    assert.deepEqual(childPatches, []);
+
+    enqueue(buildMarkerless(4, 1, {}).sentinel);
+    await flush();
+    assert.equal(__isHaltedForTests(), false);
+  });
+
   test('a nested island is activated exactly once in a single walk', async () => {
     const activated: string[] = [];
     const inner = element('my-inner', { hook() { activated.push('my-inner'); } });

@@ -127,15 +127,9 @@ export type PendingBoundaryUpdates = [
   retained: number,
   pendingRoots: number,
   patch?: Record<string, unknown>,
-  next?: PendingBoundaryUpdates,
+  /** Dedicated owner-span update mirror for deferred component boundaries. */
+  mirror?: PendingBoundaryUpdates,
 ];
-
-function releasePendingPatches(updates: PendingBoundaryUpdates | undefined, dec = 0): void {
-  for (let b = updates; b; b = b[5]) {
-    b[3] -= dec;
-    if (!b[3]) b[4] = undefined;
-  }
-}
 
 /** Install the coordinator's fatal-error callback once for this document. */
 export function configureStreamingFailureHandler(
@@ -171,11 +165,9 @@ function joinBoundaryUpdates(
   el: Element,
   updates: PendingBoundaryUpdates,
 ): void {
-  for (let b: PendingBoundaryUpdates | undefined = updates; b; b = b[5]) {
-    if (b[1]) b[0].push(el);
-    const err = b[4] && applyStateUpdate(el, b[4]);
-    if (err) fail(err);
-  }
+  if (updates[1]) updates[0].push(el);
+  const err = updates[4] && applyStateUpdate(el, updates[4]);
+  if (err) fail(err);
 }
 
 function isMissingStaticHostTag(tag: string): boolean {
@@ -277,7 +269,7 @@ function activatePendingBarrierRoot(el: Element): number {
         ? outcome
         : ELEMENT_ACTIVATED_FROM_PENDING;
   } finally {
-    releasePendingPatches(updates);
+    if (updates?.[3] === 0) updates[4] = undefined;
   }
 }
 
@@ -350,7 +342,7 @@ function activatePendingRoot(
       el,
       null,
       record?.[0],
-      updates,
+      updates && updates[2] < 0 ? undefined : updates,
       record?.[2],
     );
     if (failure) fail(failure);
@@ -358,7 +350,7 @@ function activatePendingRoot(
     abandonDeferredDescendants(el);
     reportActivationFailure(tag, error);
   } finally {
-    releasePendingPatches(updates);
+    if (updates?.[3] === 0) updates[4] = undefined;
     if (roots.size === 0 && pendingTagWaiters.get(tag) === roots) {
       pendingTagWaiters.delete(tag);
       settleLateActivation();
@@ -384,10 +376,9 @@ export function activateRootsBetween(
         state,
         updates,
         bypass,
-        isHost,
       )
     : 'detached start';
-  if (isHost) releasePendingPatches(updates, 1);
+  if (isHost && updates && !--updates[3]) updates[4] = undefined;
   if (!failure) return;
   if (isHost) abandonDeferredTree(startMarker as Element);
   else if (root) abandonDeferredRange(startMarker as Comment, endMarker!);
@@ -407,9 +398,8 @@ function activateDeferredTree(
   state: Record<string, unknown> | undefined,
   updates?: PendingBoundaryUpdates,
   bypass?: SpanBypass,
-  hostOnly?: boolean,
 ): string | null {
-  const count = !!end && !hostOnly && !!updates;
+  const count = !!end && !!updates && updates[2] >= 0;
   let node = first;
   let resumeAfterDeferred: Node | null = null;
   let skipping = false;
@@ -420,8 +410,8 @@ function activateDeferredTree(
     const isElement = node.nodeType === 1;
     const marked = isElement && (node as Element).hasAttribute(STREAMED_HOST_ATTR);
     if (count && marked) {
-      if (updates[2] >= MAX_ELEMENTS_PER_BOUNDARY) return `> ${MAX_ELEMENTS_PER_BOUNDARY} roots`;
-      updates[2]++;
+      if (updates![2] >= MAX_ELEMENTS_PER_BOUNDARY) return `> ${MAX_ELEMENTS_PER_BOUNDARY} roots`;
+      updates![2]++;
     }
     if (skipping && node !== resumeAfterDeferred) {
       node = nextWithinRoot(node, root);
@@ -432,24 +422,24 @@ function activateDeferredTree(
       if (elements++ >= MAX_ELEMENTS_PER_BOUNDARY) return `> ${MAX_ELEMENTS_PER_BOUNDARY} elements`;
       if (marked) {
         const el = node as Element;
-        const nodeUpdates = hostOnly && node !== first ? undefined : updates;
         try {
           const outcome = streamingHooks.p?.[5](el)
             ? ELEMENT_DEFERRED
-            : activateMarkedElement(el, state, nodeUpdates, bypass);
+            : activateMarkedElement(el, state, updates, bypass);
           const err = outcomeFailure(tagOf(el), outcome);
           if (err) return err;
           if (outcome === ELEMENT_DEFERRED) {
             resumeAfterDeferred = nextAfterSubtreeWithin(node, root);
             skipping = true;
-          } else if (nodeUpdates && retainsBoundaryUpdates(el, outcome)) {
-            joinBoundaryUpdates(el, nodeUpdates);
+          } else if (updates && retainsBoundaryUpdates(el, outcome)) {
+            joinBoundaryUpdates(el, updates);
           }
         } catch (error) {
           reportActivationFailure(tagOf(el), error);
         }
       }
     }
+    if (updates && updates[2] < 0) updates = undefined;
     node = nextWithinRoot(node, root);
   }
   return end && node !== end ? 'end unreachable' : null;
@@ -494,7 +484,7 @@ function stashPendingRecord(
   bypass: SpanBypass | undefined,
 ): void {
   pendingRootRecords.set(el, [state, updates, bypass]);
-  for (let b = updates; b; b = b[5]) b[3]++;
+  if (updates) updates[3]++;
 }
 
 function takePending(
@@ -503,7 +493,7 @@ function takePending(
   const record = pendingRootRecords.get(el);
   pendingRootRecords.delete(el);
   const updates = record?.[1];
-  for (let b = updates; b; b = b[5]) b[3]--;
+  if (updates) updates[3]--;
   return [record, updates];
 }
 

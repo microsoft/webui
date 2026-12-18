@@ -181,7 +181,7 @@ function resolveDeferredSpan(
   const span = openSpans.get(id!);
   if (!span || span[1]) return null;
   if (state) span[5] = { ...span[5], ...state };
-  if (updates) updates[3]++, updates[5] = span[6], span[6] = updates;
+  if (updates) updates[5] = span[6] ??= [[], true, -1, 1];
   if (--span[4]!) return null;
   openSpans.delete(id!);
   safeRemoveAttribute(span[0], STREAMING_SPAN_HOST_ATTR);

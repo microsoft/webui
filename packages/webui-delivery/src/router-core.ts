@@ -1021,13 +1021,13 @@ export class WebUIRouter {
     ) {
       let armed = true;
       const onReady = (): void => {
-        disarm(undefined);
+        disarm(undefined, false);
         if (this.started && this.isInitialNavigation) this.launchInitialNavigation();
       };
-      const disarm = (value: unknown): void => {
+      const disarm = (value: unknown, keepPendingCancel: boolean): void => {
+        if (!keepPendingCancel) this.cancelLateStartup = null;
         if (!armed) return;
         armed = false;
-        this.cancelLateStartup = null;
         document.removeEventListener('DOMContentLoaded', onReady);
         if (value === undefined) {
           delete meta.chain;
@@ -1045,15 +1045,18 @@ export class WebUIRouter {
         enumerable: true,
         get: () => undefined,
         set: (value: unknown) => {
-          disarm(value);
+          disarm(value, true);
           queueMicrotask(() => {
-            if (this.started && this.isInitialNavigation) this.launchInitialNavigation();
+            if (this.started && this.isInitialNavigation) {
+              this.cancelLateStartup = null;
+              this.launchInitialNavigation();
+            }
           });
         },
       });
       document.addEventListener('DOMContentLoaded', onReady, { once: true });
       this.cancelLateStartup = (supersede?: boolean) => {
-        disarm(undefined);
+        disarm(undefined, false);
         if (supersede) this.isInitialNavigation = false;
       };
       this.cleanupFns.push(() => this.cancelLateStartup?.());

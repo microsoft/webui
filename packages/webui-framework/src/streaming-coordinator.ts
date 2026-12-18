@@ -325,20 +325,22 @@ function processSentinel(sentinel: Element): boolean {
       scheduleTerminalValidation();
       return true;
     }
-    const boundary = updatableBoundaries.get(target);
+    let boundary = updatableBoundaries.get(target);
     if (!boundary) return failBoundary(sentinel, `not updatable: ${target}`);
     if (dpuPaused && !isPlainObject(payload)) return false;
     nextExpectedRecordSequence++;
     try {
-      if (boundary[3]) {
-        Object.assign(
-          boundary[4] ??= Object.create(null) as Record<string, unknown>,
-          payload as Record<string, unknown>,
-        );
-      }
-      for (const root of boundary[0]) {
-        const err = applyStateUpdate(root, payload as Record<string, unknown>);
-        if (err) throwStreamingError(err);
+      for (; boundary; boundary = boundary[5]) {
+        if (boundary[3]) {
+          Object.assign(
+            boundary[4] ??= Object.create(null) as Record<string, unknown>,
+            payload as Record<string, unknown>,
+          );
+        }
+        for (const root of boundary[0]) {
+          const err = applyStateUpdate(root, payload as Record<string, unknown>);
+          if (err) throwStreamingError(err);
+        }
       }
       notifyCommit(`${BOUNDARY_MARK_PREFIX}${target}${UPDATE_MARK_SUFFIX}`, sequence, 'update');
     } catch (error) {
@@ -379,7 +381,6 @@ function processSentinel(sentinel: Element): boolean {
   const [rangeStart, rangeEnd] = range as readonly [Comment, Comment];
   nextExpectedRecordSequence++;
   if (!isSpan) committedBoundaries[word] |= bit;
-  const updatable = kind === RECORD_KIND_UPDATABLE_CHECKPOINT;
   markBoundaryPending();
   let committed = false;
   let unparked: readonly [Element, Record<string, unknown> | undefined, UpdatableBoundary?] | null | undefined;
@@ -401,7 +402,7 @@ function processSentinel(sentinel: Element): boolean {
         if (typeof res === 'string') throwStreamingError(res);
         bypass = res;
       }
-      if (updatable) boundary = [[], true, 0, 0];
+      if (kind === RECORD_KIND_UPDATABLE_CHECKPOINT) boundary = [[], true, 0, 0];
     }
     applyBoundaryBootstrap(payload as BoundaryBootstrap | SpanCompletionPayload, range as readonly [Comment, Comment]);
     if (!pendingDeferred) activateRootsBetween(rangeStart, rangeEnd, state, boundary, bypass);
@@ -445,11 +446,11 @@ function processSentinel(sentinel: Element): boolean {
 }
 
 function clearUpdatableBoundaries(preservePendingPatches = false): void {
-  for (const boundary of updatableBoundaries.values()) {
-    boundary[1] = false;
-    boundary[0].length = 0;
-    if (!preservePendingPatches || boundary[3] === 0) {
-      boundary[4] = undefined;
+  for (let b of updatableBoundaries.values() as Iterable<UpdatableBoundary | undefined>) {
+    for (; b; b = b[5]) {
+      b[1] = false;
+      b[0].length = 0;
+      if (!preservePendingPatches || !b[3]) b[4] = undefined;
     }
   }
   updatableBoundaries.clear();

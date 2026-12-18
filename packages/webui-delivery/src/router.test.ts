@@ -3410,4 +3410,71 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
       router.destroy();
     }
   });
+
+  test('cancels deferred initial startup when a synchronous redirect fires during first-checkpoint hydration', async () => {
+    const router = new WebUIRouter();
+    const priv = router as unknown as {
+      started: boolean;
+      isInitialNavigation: boolean;
+      activeChain: Array<{ component: string; path: string; params: Record<string, string>; el?: unknown }>;
+      cancelLateStartup: ((supersede?: boolean) => void) | null;
+      startInitialNavigation(meta: Record<string, unknown>): void;
+      handleNavigation(target: { requestPath: string }): Promise<void>;
+      clearSsrPreloads(): void;
+      fetchPartial(path: string): Promise<null>;
+    };
+    const prevWebui = window.__webui;
+    const prevReady = Object.getOwnPropertyDescriptor(document, 'readyState');
+    const prevAdd = document.addEventListener;
+    const prevRemove = document.removeEventListener;
+    const prevQsa = document.querySelectorAll;
+    const prevQs = document.querySelector;
+    const shellEl = {
+      getAttribute: (name: string) => (name === 'data-ri' ? '0' : null),
+      setAttribute() {},
+      removeAttribute() {},
+      style: { display: '' },
+      firstElementChild: null,
+      children: [] as unknown[],
+      querySelector: () => null,
+    };
+    const fetched: string[] = [];
+
+    Object.defineProperty(document, 'readyState', { configurable: true, value: 'loading' });
+    document.addEventListener = (() => {}) as typeof document.addEventListener;
+    document.removeEventListener = (() => {}) as typeof document.removeEventListener;
+    document.querySelectorAll = ((sel: string) =>
+      sel === '[data-ri]' ? [shellEl] : []) as unknown as typeof document.querySelectorAll;
+    document.querySelector = (() => null) as typeof document.querySelector;
+    const meta: Record<string, unknown> = {};
+    window.__webui = meta as typeof window.__webui;
+    priv.started = true;
+    priv.clearSsrPreloads = () => {};
+    priv.fetchPartial = async (p: string) => { fetched.push(p); return null; };
+
+    try {
+      priv.startInitialNavigation(meta);
+      // First checkpoint delivers chain (queuing startup microtask):
+      meta.chain = [{ component: 'orig-shell', path: '/', params: {} }];
+      // Synchronous redirect fires BEFORE the startup microtask runs (fallback path):
+      assert.ok(priv.cancelLateStartup, 'superseding cancellation must stay armed until startup begins');
+      priv.cancelLateStartup!(true);
+      await priv.handleNavigation({ requestPath: '/login' });
+      await new Promise((r) => setTimeout(r, 0));
+
+      assert.deepEqual(fetched, ['/login'], 'redirect must navigate to /login instead of adopting SSR as destination');
+      assert.equal(priv.activeChain.length, 1);
+      assert.equal(priv.activeChain[0].component, 'orig-shell');
+      assert.equal(priv.isInitialNavigation, false);
+    } finally {
+      if (prevReady) Object.defineProperty(document, 'readyState', prevReady);
+      else delete (document as unknown as Record<string, unknown>).readyState;
+      document.addEventListener = prevAdd;
+      document.removeEventListener = prevRemove;
+      document.querySelectorAll = prevQsa;
+      document.querySelector = prevQs;
+      window.__webui = prevWebui;
+      router.destroy();
+    }
+  });
 });
