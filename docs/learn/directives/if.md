@@ -46,10 +46,13 @@ condition on before you use refs inside the body.
 
 Use one `<if lazy>` at coarse-grained, initially-false boundaries (a secondary
 section, dialog host, drawer, or popover) rather than micro-splitting tiny
-fragments (`< 1-2 KiB` gzipped), icons, skeletons, or error states, and avoid
-nesting `<if lazy>` inside another `<if lazy>` or inside an already-lazy child
-component. See [lazy template bodies](../lazy) for setup, boundary design,
-triggers, prefetching from code, failures, styles, and hosting packs.
+fragments (`< 1-2 KiB` gzipped), icons, skeletons, or error states. Do not nest
+`<if lazy>` when the inner branch activates on the same render or click as the
+outer branch or for tiny sub-UI inside an already-lazy component; reserve nested
+`<if lazy>` for genuinely heavy sub-surfaces opened by a distinct secondary user
+interaction, paired with `@pointerenter` / `@focus` `$prefetch()` or
+`prefetchLazy()`. See [lazy template bodies](../lazy) for setup, boundary
+design, triggers, prefetching from code, failures, styles, and hosting packs.
 
 ## Condition Expressions
 

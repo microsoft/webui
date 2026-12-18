@@ -217,12 +217,15 @@ worth an async round-trip:
   gzipped fragments, individual `<svg>` icons, short error `<p>` tags, empty
   states, or loading skeletons - pack metadata, manifest overhead, and extra
   fetches cost more than inlining.
-- **Keep lazy boundaries flat:** never nest `<if lazy>` inside another
-  `<if lazy>` or inside a child component that is already rendered behind
-  `<if lazy>` (such as drawers, docks, action cards, or utility dialogs).
-  Multi-level nesting creates serial fetch waterfalls on first interaction;
-  reserve nested lazy boundaries only for genuinely large, independent
-  sub-workspaces.
+- **Avoid same-action `<if lazy>` waterfalls:** do not nest `<if lazy>` when
+  the inner branch activates on the **same render or click** as the outer branch
+  (creating a 2-3x serial round-trip waterfall for one user action), or for tiny
+  sub-UI (`< 1-2 KiB` gzipped, errors, spinners, small tabs) inside an
+  already-lazy drawer, dock, action card, or utility dialog. Allow nested
+  `<if lazy>` only when a **distinct secondary user interaction** inside an
+  already-lazy surface opens a genuinely heavy sub-surface (such as a code
+  editor/workspace or rich picker inside a lazy drawer or modal), paired with
+  `@pointerenter` / `@focus` `$prefetch(path)` or `prefetchLazy()`.
 - **Keep SSR-initial UI, skeletons, and error states inline:** never mark
   SSR-initially-`true` regions, default-open tabs, sign-in/landing views,
   SSR-rendered notices, loading skeletons, or error fallbacks `lazy`.

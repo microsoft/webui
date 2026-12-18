@@ -401,12 +401,14 @@ this.settingsDialog.showModal();
   micro-split tiny fragments (`< 1-2 KiB` gzipped), `<svg>` icons, short error
   `<p>` tags, empty states, loading skeletons, or individual sibling notice
   bars.
-- **Do** keep lazy boundaries flat - once a section or child component renders
-  inside `<if lazy>`, keep its internal branches non-lazy (reserve nested
-  `<if lazy>` only for genuinely large, independent sub-workspaces). **Don't**
-  nest `<if lazy>` inside another `<if lazy>` or inside an already-lazy child
-  component (drawers, docks, action cards, utility dialogs), which creates
-  serial multi-hop fetch waterfalls.
+- **Don't** nest `<if lazy>` when the inner branch activates on the **same
+  render or click** as the outer branch (creating a 2-3x serial round-trip
+  waterfall for a single user action) or for tiny sub-UI (`< 1-2 KiB` gzipped,
+  errors, spinners, small tabs) inside an already-lazy component. **Do** allow
+  nested `<if lazy>` when a **distinct secondary user interaction** inside an
+  already-lazy surface opens a genuinely heavy sub-surface (such as a code
+  editor/workspace or rich picker inside a lazy drawer or modal), paired with
+  `@pointerenter` / `@focus` `$prefetch(path)` or `prefetchLazy()`.
 - **Do** render SSR-initially-`true` regions, default-open tabs, sign-in/landing
   views, SSR-rendered notices, loading skeletons, and error/empty fallbacks
   inline. **Don't** mark them `lazy`.
@@ -1885,9 +1887,11 @@ Before emitting WebUI code, confirm:
 - [ ] `prefers-reduced-motion` is honored wherever motion is used.
 - [ ] No conditions mix `&&` with `||`, use parentheses, exceed 5 logical
       operators, or use a ternary.
-- [ ] Every `<if lazy>` wraps a coarse-grained, initially-false, non-nested
-      boundary (never tiny `< 1-2 KiB` fragments, icons, skeletons, error
-      states, SSR-visible regions, or nested lazy children), mount-time
+- [ ] Every `<if lazy>` wraps a coarse-grained, initially-false boundary (never
+      tiny `< 1-2 KiB` fragments, icons, skeletons, error states, or SSR-visible
+      regions), nested `<if lazy>` is reserved for genuinely heavy sub-surfaces
+      opened by a distinct secondary user interaction (never same-render/click
+      waterfalls or tiny sub-UI) and paired with prefetching, mount-time
       `hydratedCallback()` boot imports no dialog/menu/picker barrels,
       `<if lazy>`-only components are not pre-registered in eager route preload
       lists, and stale `$prefetch()` / `prefetchLazy()` calls are removed when

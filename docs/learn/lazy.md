@@ -522,20 +522,27 @@ consolidating more than 6 sibling branches, expose a single derived boolean
 </if>
 ```
 
-### 2. Keep lazy boundaries flat - do not nest `<if lazy>`
+### 2. Avoid same-action `<if lazy>` waterfalls; nest only for heavy secondary interactions
 
-Never nest `<if lazy>` inside another `<if lazy>` (intra-template nesting) or
-inside a child component that is itself only rendered behind an outer
-`<if lazy>` (cross-component nesting - for example inside drawers, docks,
-action cards, or utility dialogs). Multi-level nesting causes serial multi-hop
-fetch waterfalls on first interaction: the outer pack and its component scripts
-must arrive and render before the inner condition can even start fetching its
-own pack.
+Be deliberate about nesting `<if lazy>` inside another `<if lazy>` (either
+intra-template or across components whose parent only renders inside an outer
+`<if lazy>`):
 
-Once a section or child component sits behind `<if lazy>`, keep its internal
-branches as ordinary non-lazy `<if>` blocks. Reserve nested `<if lazy>` only
-for genuinely large, independent sub-workspaces that most users of the outer
-region never open.
+- **Don't** nest `<if lazy>` when the inner branch activates on the **same
+  render or click** as the outer branch - the outer pack and its component
+  scripts must arrive and render before the inner condition can start fetching
+  its own pack, turning a single user action into a 2-3x serial round-trip
+  waterfall. Likewise, do not nest `<if lazy>` for tiny sub-UI (`< 1-2 KiB`
+  gzipped, errors, spinners, or small tabs) inside an already-lazy drawer,
+  dock, action card, or utility dialog; keep those branches as ordinary
+  non-lazy `<if>` blocks.
+- **Do** allow nested `<if lazy>` when a **distinct secondary user
+  interaction** inside an already-lazy surface opens a genuinely heavy
+  sub-surface - for example, opening a heavy code editor/workspace or rich
+  picker from a button inside a lazy drawer or modal. Pair the secondary trigger
+  with `@pointerenter` / `@focus` `$prefetch(path)` or `prefetchLazy()` so the
+  inner pack and scripts warm before the user clicks (WebUI automatically splits
+  nested lazy owners into co-imported `lazy.<owner>.webui.js` sidecars).
 
 ### 3. Keep SSR-initial regions, skeletons, and error states inline
 
