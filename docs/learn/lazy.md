@@ -506,11 +506,12 @@ branches:
 ```
 
 Keep consolidated compound conditions within WebUI's `<if>` limit of **at most
-5 logical operators** (at most 6 operands, using `||` only - never mixing `&&`
-and `||` or using parentheses). Exceeding 5 logical operators emits the
-`unsupported-condition-operators` warning and fails codegen/render. When
-consolidating more than 6 sibling branches, expose a single derived boolean
-(such as `hasNotice` or `hasActiveDialog`) on the state/component:
+5 logical operators** (at most 6 operands, using one logical operator (`&&` or
+`||`) - never mixing `&&` and `||` or using parentheses). Exceeding 5 logical
+operators emits the `unsupported-condition-operators` warning and fails
+codegen/render. When consolidating more than 6 sibling branches, expose a single
+derived boolean (such as `hasNotice` or `hasActiveDialog`) on the
+state/component:
 
 ```html
 <!-- DO: use a single derived boolean when consolidating more than 6 branches -->

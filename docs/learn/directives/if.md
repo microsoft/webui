@@ -35,14 +35,17 @@ becomes true:
 </if>
 ```
 
-Bare `lazy` (or `lazy="demand"`) loads on demand when the condition becomes true
-or when code calls `$prefetch()` / `prefetchLazy()`. Use `lazy="intent"` to
-prefetch on interaction anywhere inside the owning component, `lazy="idle"`
-when the browser is idle, or `lazy="eager"` right after startup. An initially
-true condition still renders on the server. The body keeps its owning
-template's state, events, refs, and loop scope; it does not become a component,
-and DOM-mode rules are unchanged. Await `this.$whenRendered()` after turning the
-condition on before you use refs inside the body.
+Bare `lazy` (or `lazy="demand"`) loads on demand when the condition becomes true,
+or warms ahead of time when code calls `$prefetch()` (full template and script
+preparation) or `prefetchLazy()` (defaults to `'assets-only'` HTTP/disk cache
+warming; pass `mode: 'ready'` for full preparation - see
+[steerable low-memory prefetch](../lazy#steerable-low-memory-prefetch-prefetchlazy)).
+Use `lazy="intent"` to prefetch on interaction anywhere inside the owning
+component, `lazy="idle"` when the browser is idle, or `lazy="eager"` right after
+startup. An initially true condition still renders on the server. The body keeps
+its owning template's state, events, refs, and loop scope; it does not become a
+component, and DOM-mode rules are unchanged. Await `this.$whenRendered()` after
+turning the condition on before you use refs inside the body.
 
 Use one `<if lazy>` at coarse-grained, initially-false boundaries (a secondary
 section, dialog host, drawer, or popover) rather than micro-splitting tiny
