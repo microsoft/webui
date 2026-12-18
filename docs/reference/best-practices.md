@@ -217,8 +217,11 @@ separated from mount-time code. Avoid these common mistakes:
    component. Nested `<if lazy>` is appropriate when a **distinct secondary user
    interaction** inside an already-lazy surface opens a genuinely heavy
    sub-surface (such as a code editor/workspace or rich picker inside a lazy
-   drawer or modal), paired with `@pointerenter` / `@focus` `$prefetch(path)` or
-   `prefetchLazy()`.
+   drawer or modal), paired with `@pointerenter` / `@focus` prefetching: use
+   `prefetchLazy(this, { path, mode: 'ready' })` after the outer body loads for
+   same-template nesting (since `$prefetch(path)` only scans the owner's root
+   template), or the child component's own `$prefetch(path)` when a separate
+   component owns the inner region.
 3. **Marking SSR-initial or feedback states `lazy`:** Keep SSR-initially-`true`
    regions, default-open tabs, sign-in/landing views, SSR-rendered notices,
    loading skeletons, and error/empty fallbacks inline so FCP, hydration, and

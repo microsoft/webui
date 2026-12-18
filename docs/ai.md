@@ -408,7 +408,10 @@ this.settingsDialog.showModal();
   nested `<if lazy>` when a **distinct secondary user interaction** inside an
   already-lazy surface opens a genuinely heavy sub-surface (such as a code
   editor/workspace or rich picker inside a lazy drawer or modal), paired with
-  `@pointerenter` / `@focus` `$prefetch(path)` or `prefetchLazy()`.
+  hover/focus prefetching (`prefetchLazy(this, { path, mode: 'ready' })` after
+  the outer body loads for same-template nesting, since `$prefetch(path)` only
+  scans the owner's root template; a separate child component owning the inner
+  region can use its own `$prefetch(path)`).
 - **Do** render SSR-initially-`true` regions, default-open tabs, sign-in/landing
   views, SSR-rendered notices, loading skeletons, and error/empty fallbacks
   inline. **Don't** mark them `lazy`.

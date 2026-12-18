@@ -541,9 +541,13 @@ intra-template or across components whose parent only renders inside an outer
   interaction** inside an already-lazy surface opens a genuinely heavy
   sub-surface - for example, opening a heavy code editor/workspace or rich
   picker from a button inside a lazy drawer or modal. Pair the secondary trigger
-  with `@pointerenter` / `@focus` `$prefetch(path)` or `prefetchLazy()` so the
-  inner pack and scripts warm before the user clicks (WebUI automatically splits
-  nested lazy owners into co-imported `lazy.<owner>.webui.js` sidecars).
+  with hover/focus prefetching (`@pointerenter` / `@focus`): when a separate
+  child component owns the inner region, it can call its own `$prefetch(path)`
+  (WebUI automatically splits nested lazy owners into co-imported
+  `lazy.<owner>.webui.js` sidecars); for nested `<if lazy>` bodies in the **same
+  template**, `$prefetch(path)` only scans the owner's root template and misses
+  the inner condition, so call `prefetchLazy(this, { path, mode: 'ready' })`
+  (or `'assets-only'` / `'compile'`) after the outer body has loaded.
 
 ### 3. Keep SSR-initial regions, skeletons, and error states inline
 

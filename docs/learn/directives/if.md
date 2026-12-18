@@ -53,9 +53,12 @@ fragments (`< 1-2 KiB` gzipped), icons, skeletons, or error states. Do not nest
 `<if lazy>` when the inner branch activates on the same render or click as the
 outer branch or for tiny sub-UI inside an already-lazy component; reserve nested
 `<if lazy>` for genuinely heavy sub-surfaces opened by a distinct secondary user
-interaction, paired with `@pointerenter` / `@focus` `$prefetch()` or
-`prefetchLazy()`. See [lazy template bodies](../lazy) for setup, boundary
-design, triggers, prefetching from code, failures, styles, and hosting packs.
+interaction, paired with `@pointerenter` / `@focus` prefetching
+(`prefetchLazy(this, { path, mode: 'ready' })` after the outer body loads for
+same-template nesting, or the child component's own `$prefetch(path)` when a
+separate component owns the inner region). See [lazy template bodies](../lazy)
+for setup, boundary design, triggers, prefetching from code, failures, styles,
+and hosting packs.
 
 ## Condition Expressions
 
