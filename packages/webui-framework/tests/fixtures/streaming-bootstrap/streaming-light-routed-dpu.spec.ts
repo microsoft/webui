@@ -191,3 +191,48 @@ for (const mode of ['native', 'fallback', 'trusted', 'fallback-trusted'] as cons
     }
   });
 }
+
+test('host-produced resume(updatable) -> update() -> resumeCurrent() preserves parked Light-DOM owner update', async ({
+  page,
+  request,
+  browserName,
+}) => {
+  if (browserName === 'webkit') test.skip();
+
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+
+  const id = randomUUID();
+  try {
+    await page.goto(`/streaming-bootstrap/light-routed/?id=${id}`, { waitUntil: 'commit' });
+    await page.waitForFunction(() => performance.getEntriesByName('webui:span:0').length === 1);
+
+    // 1. Commit owner-bound slot-c as updatable while slot-a and slot-b keep <test-light-home> parked:
+    await request.post(`/streaming-bootstrap/light-step?id=${id}&action=slot-c-updatable`);
+    await page.waitForFunction(() => performance.getEntriesByName('webui:boundary:2').length === 1);
+    await expect(page.getByTestId('light-note-text')).toHaveText('Loaded Note C');
+
+    // 2. Push a state update for slot-c while <test-light-home> is still parked:
+    await request.post(`/streaming-bootstrap/light-step?id=${id}&action=update-c`);
+    await page.waitForFunction(() => performance.getEntriesByName('webui:boundary:2:update').length === 1);
+
+    // 3. Finish remaining slots via real host `session.resumeCurrent(..., 'final')` (emits `stateRef` without delta):
+    await request.post(`/streaming-bootstrap/light-step?id=${id}&action=finish`);
+    await page.waitForFunction(() => window.__streamingCompletions === 1);
+
+    // <test-light-home> must unpark with the queued update ('Updated Note C'), not revert to 'Loaded Note C'!
+    await expect(page.getByTestId('light-note-text')).toHaveText('Updated Note C');
+    await page.getByTestId('note-btn').click();
+    await expect(page.getByTestId('note-btn')).toHaveText('Note: 1');
+    await expect(page.getByTestId('light-note-text')).toHaveText('Updated Note C');
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  } finally {
+    await request.post(`/streaming-bootstrap/light-step?id=${id}&action=finish`).catch(() => {});
+  }
+});

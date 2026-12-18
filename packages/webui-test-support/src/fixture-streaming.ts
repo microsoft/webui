@@ -321,6 +321,7 @@ export async function prepareStreamingFixture({
         lightControllers.delete(id);
         res.off('close', cleanup);
       };
+      let updatableSlotCId: number | undefined;
       const handleAction = (action: string): void => {
         if (action === 'slot-b') {
           const bid = boundaries.get('slot-b');
@@ -330,11 +331,19 @@ export async function prepareStreamingFixture({
           }
           return;
         }
-        if (action === 'slot-c') {
+        if (action === 'slot-c' || action === 'slot-c-updatable') {
           const bid = boundaries.get('slot-c');
           if (bid !== undefined) {
             boundaries.delete('slot-c');
-            writeChunk(session.resume(bid, { noteText: 'Loaded Note C' }, 'final').bytes);
+            const mode = action === 'slot-c-updatable' ? 'updatable' : 'final';
+            if (mode === 'updatable') updatableSlotCId = bid;
+            writeChunk(session.resume(bid, { noteText: 'Loaded Note C' }, mode).bytes);
+          }
+          return;
+        }
+        if (action === 'update-c') {
+          if (updatableSlotCId !== undefined) {
+            writeChunk(session.update(updatableSlotCId, { noteText: 'Updated Note C' }));
           }
           return;
         }

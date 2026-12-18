@@ -345,7 +345,7 @@ function activatePendingRoot(
       el,
       null,
       record?.[0],
-      updates && updates[2] < 0 ? undefined : updates,
+      updates?.[2]! < 0 ? undefined : updates,
       record?.[2],
     );
     if (failure) fail(failure);
@@ -364,29 +364,28 @@ function activatePendingRoot(
 /** Activate marked roots in one allocation-free, parent-first range or host walk. */
 export function activateRootsBetween(
   startMarker: Comment | Element,
-  endMarker: Node | null,
+  endMarker: Comment | null,
   state: Record<string, unknown> | undefined,
   updates?: PendingBoundaryUpdates,
   bypass?: SpanBypass,
 ): void {
-  const isHost = startMarker.nodeType === 1;
   const root = startMarker.parentNode;
   const next = startMarker.nextSibling;
   const failure = root
     ? activateDeferredTree(
-        isHost ? startMarker : next,
+        endMarker ? next : startMarker,
         root,
-        isHost ? next : endMarker,
+        endMarker ?? next,
         state,
         updates,
         bypass,
       )
     : 'detached start';
-  if (isHost && updates && !--updates[3]) updates[4] = undefined;
+  if (!endMarker && updates && !--updates[3]) updates[4] = undefined;
   if (!failure) return;
-  if (isHost) abandonDeferredTree(startMarker as Element);
-  else if (root) abandonDeferredRange(startMarker as Comment, endMarker!);
-  if (root || !isHost) throwStreamingError(failure);
+  if (!endMarker) abandonDeferredTree(startMarker as Element);
+  else if (root) abandonDeferredRange(startMarker as Comment, endMarker);
+  if (root || endMarker) throwStreamingError(failure);
 }
 
 /**

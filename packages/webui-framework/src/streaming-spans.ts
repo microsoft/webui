@@ -106,7 +106,7 @@ function prepareSpanCompletion(
   id: number,
   range: HydrationRange,
   pendingDeferred?: number,
-): string | null {
+): string | undefined {
   if (
     pendingDeferred !== undefined &&
     ((pendingDeferred >>> 0) !== pendingDeferred || !pendingDeferred || pendingDeferred > MAX_BOUNDARY_OCCURRENCES)
@@ -137,9 +137,9 @@ function prepareSpanCompletion(
     span = openSpans.get(id)!;
   }
   if (span[3]) return `open child ${id}`;
-  return span[0] === host && span[1] === start && host.parentNode === start.parentNode
-    ? null
-    : `bad span ${id}`;
+  if (span[0] !== host || span[1] !== start || host.parentNode !== start.parentNode) {
+    return `bad span ${id}`;
+  }
 }
 
 /**
@@ -152,21 +152,22 @@ function completeSpan(
   pendingDeferred?: number,
   state?: Record<string, unknown>,
   updates?: PendingBoundaryUpdates,
+  changed?: Record<string, unknown>,
 ): readonly [
   host: Element,
   state: Record<string, unknown> | undefined,
   updates?: PendingBoundaryUpdates,
-] | null {
+] | undefined {
   const span = openSpans.get(id!);
-  if (!span) return null;
+  if (!span) return;
   if (pendingDeferred === 0) {
-    if (span[1]) return null;
-    if (state) {
-      span[5] = { ...span[5], ...state };
-      if (span[6]?.[4]) for (const k in state) delete span[6][4][k];
+    if (span[1]) return;
+    if (changed && span[6]?.[4]) {
+      for (const k in changed) if (span[5]?.[k] !== changed[k]) delete span[6][4][k];
     }
+    if (state) span[5] = { ...span[5], ...state };
     if (updates) updates[5] = span[6] ??= [[], true, -1, 1];
-    if (--span[4]!) return null;
+    if (--span[4]!) return;
   } else {
     const parent = openSpans.get(span[2]!);
     if (parent?.[3]) parent[3]--;
@@ -174,12 +175,12 @@ function completeSpan(
       span[1] = null;
       span[4] = pendingDeferred;
       span[5] = state;
-      return null;
+      return;
     }
   }
   openSpans.delete(id!);
   safeRemoveAttribute(span[0], STREAMING_SPAN_HOST_ATTR);
-  return span[1] ? null : [span[0], span[5], span[6]];
+  if (!span[1]) return [span[0], span[5], span[6]];
 }
 
 function abandonOpenSpans(): void {

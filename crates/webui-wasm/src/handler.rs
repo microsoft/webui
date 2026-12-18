@@ -867,8 +867,10 @@ mod tests {
             assert!(session.advance().expect("advance should complete").done);
         }
 
+        // Native smoke test for routed Light-DOM `<boundary defer>` streaming;
+        // per-step byte-for-byte WASM-vs-Node parity is covered by `packages/webui/test/wasm-lazy.mjs`.
         #[test]
-        fn streaming_routed_light_dom_shell_matches_rust_handler_byte_for_byte() {
+        fn streaming_routed_light_dom_shell_defers_and_resumes_out_of_order() {
             use webui_handler::{
                 BoundaryInstanceId, Protocol as HandlerProtocol, SessionOptions,
                 StreamingSession as HandlerStreamingSession, WebUIHandler,
@@ -936,52 +938,52 @@ mod tests {
             let bytes = raw_proto.to_protobuf().unwrap();
 
             let handler_proto = Arc::new(HandlerProtocol::from_protobuf(&bytes).unwrap());
-            let wasm_handler = Arc::new(WebUIHandler::new());
-            let mut wasm_sess = HandlerStreamingSession::new(
-                Arc::clone(&wasm_handler),
+            let handler = Arc::new(WebUIHandler::new());
+            let mut session = HandlerStreamingSession::new(
+                Arc::clone(&handler),
                 Arc::clone(&handler_proto),
                 SessionOptions::new("index.html", "/"),
             )
             .unwrap();
-            let ws0 = wasm_sess.start(&state(r#"{"appTitle":"Shell"}"#)).unwrap();
-            assert!(ws0.boundary.as_ref().unwrap().deferrable);
-            let ws1 = wasm_sess.advance().unwrap();
-            let ws2 = wasm_sess.advance().unwrap();
-            let ws3 = wasm_sess.advance().unwrap();
-            let wsb = wasm_sess
+            let s0 = session.start(&state(r#"{"appTitle":"Shell"}"#)).unwrap();
+            assert!(s0.boundary.as_ref().unwrap().deferrable);
+            let s1 = session.advance().unwrap();
+            let s2 = session.advance().unwrap();
+            let s3 = session.advance().unwrap();
+            let sb = session
                 .resume(
                     BoundaryInstanceId::from_raw(1),
                     &state(r#"{"label":"B"}"#),
                     BoundaryMode::Final,
                 )
                 .unwrap();
-            let wsc = wasm_sess
+            let sc = session
                 .resume(
                     BoundaryInstanceId::from_raw(2),
                     &state(r#"{"note":"C"}"#),
                     BoundaryMode::Final,
                 )
                 .unwrap();
-            let wsa = wasm_sess
+            let sa = session
                 .resume(
                     BoundaryInstanceId::from_raw(0),
                     &state(r#"{"label":"A"}"#),
                     BoundaryMode::Final,
                 )
                 .unwrap();
-            let wdone = wasm_sess.advance().unwrap();
-            assert!(wdone.done);
+            let done = session.advance().unwrap();
+            assert!(done.done);
 
             let combined = format!(
                 "{}{}{}{}{}{}{}{}",
-                std::str::from_utf8(&ws0.bytes).unwrap(),
-                std::str::from_utf8(&ws1.bytes).unwrap(),
-                std::str::from_utf8(&ws2.bytes).unwrap(),
-                std::str::from_utf8(&ws3.bytes).unwrap(),
-                std::str::from_utf8(&wsb.bytes).unwrap(),
-                std::str::from_utf8(&wsc.bytes).unwrap(),
-                std::str::from_utf8(&wsa.bytes).unwrap(),
-                std::str::from_utf8(&wdone.bytes).unwrap(),
+                std::str::from_utf8(&s0.bytes).unwrap(),
+                std::str::from_utf8(&s1.bytes).unwrap(),
+                std::str::from_utf8(&s2.bytes).unwrap(),
+                std::str::from_utf8(&s3.bytes).unwrap(),
+                std::str::from_utf8(&sb.bytes).unwrap(),
+                std::str::from_utf8(&sc.bytes).unwrap(),
+                std::str::from_utf8(&sa.bytes).unwrap(),
+                std::str::from_utf8(&done.bytes).unwrap(),
             );
             assert!(combined.contains(r#""pendingDeferred":3"#), "{combined}");
             assert!(combined.contains(r#"<template for="wb1">"#), "{combined}");
