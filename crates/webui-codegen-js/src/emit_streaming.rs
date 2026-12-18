@@ -513,7 +513,7 @@ function _strScriptOpen(ctx) {
   if (ctx.nonce !== null) s += ' nonce="' + _e(ctx.nonce) + '"';
   return s;
 }
-function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable) {
+function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable, pendingDeferred, deferredOwnerTag) {
   const st = ctx.str;
   const firstCheckpoint = !st.bootstrapSent;
   // Commit captured rendered tags into cumulative streaming inventory and encode only this checkpoint's delta.
@@ -534,6 +534,9 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
     } else {
       newTmplTags.push(tag);
     }
+  }
+  if (deferredOwnerTag && _CIDX[deferredOwnerTag] !== undefined && allTags.indexOf(deferredOwnerTag) === -1) {
+    allTags.push(deferredOwnerTag);
   }
   const surf = _collectStateSurface(allTags, true);
   const reqFull = surf.mode === 0;
@@ -628,6 +631,7 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
     docLinkRoot: (firstCheckpoint && _HAS_ROUTES && (_CSS_MASK & 1)) ? ctx.entryId : null,
     declId,
     enclosingSpan,
+    pendingDeferred: pendingDeferred || 0,
     chain: chainJson,
     stylesJson: styles.json,
     cssHrefs,
@@ -1256,6 +1260,11 @@ fn emit_streaming_component(
     let ssvar = format!("_sss{}", *temp_id);
     *temp_id += 1;
     let owns = analyzed.component_owns_css_tree(tag);
+    let uses_shadow = analyzed
+        .protocol
+        .components
+        .get(tag)
+        .is_some_and(|c| c.uses_shadow_dom);
     let bit_idx = analyzed.component_index.get(tag).copied();
     let _ = writeln!(
         out,
@@ -1281,6 +1290,9 @@ fn emit_streaming_component(
         push_js_string(out, tag);
         out.push_str(", routed: [] });\n");
     }
+    if uses_shadow {
+        out.push_str("  ctx.str.shadowDepth++;\n");
+    }
     let _ = writeln!(
         out,
         "  const {ssvar} = ctx.str.styleSrcScope; ctx.str.styleSrcScope = {ssvar} && {};",
@@ -1291,6 +1303,9 @@ fn emit_streaming_component(
         "  yield* _sf{target_slot}(ctx, {pvar}, null); s = ctx.s; _so = ctx._so;"
     );
     let _ = writeln!(out, "  ctx.str.styleSrcScope = {ssvar};");
+    if uses_shadow {
+        out.push_str("  ctx.str.shadowDepth--;\n");
+    }
     if owns {
         out.push_str("  ctx.ssr.pop();\n");
     }
@@ -1788,7 +1803,7 @@ fn emit_streaming_session_class(out: &mut String, analyzed: &AnalyzedProtocol<'_
     set.add(ktag);
     st.keyedCount++;
   }
-  const deferrable = !!(declDeferrable && ctx.ssr.length === 0 && st.openSpans.length === 0);
+  const deferrable = !!(declDeferrable && st.shadowDepth === 0 && ctx.ssr.length === 0);
   const desc = { instanceId, declarationId: declId, owner, name, deferrable };
   if (key !== undefined) desc.key = key;
   st.pending = { instanceId, declarationId: declId, deferrable, fallbackFn, runDeferred };
@@ -1802,7 +1817,7 @@ function _strFinishBoundary(ctx, declId) {
   const id = st.activeBoundary;
   const updatable = st.activeMode === "updatable";
   ctx.out += "<!--/wb:" + id + "-->";
-  _strEmitRangeRecord(ctx, updatable ? 1 : 0, id, declId, st.currentSpan, updatable);
+  _strEmitRangeRecord(ctx, updatable ? 1 : 0, id, declId, st.currentSpan, updatable, 0, null);
   st.activeBoundary = null;
   st.activeDeclId = null;
   if (updatable) st.updatableCount++;
@@ -1819,7 +1834,7 @@ function _strBeginComponent(ctx, tag) {
     const spanId = st.nextSpanId++;
     const activeB = st.activeBoundary !== null;
     const encSpan = st.currentSpan;
-    st.openSpans.push({ id: spanId, tag, capTags: [], capSeen: new Set(), inlineStyleSrcs: [] });
+    st.openSpans.push({ id: spanId, tag, capTags: [], capSeen: new Set(), inlineStyleSrcs: [], deferredCount: 0, outletDepth: st.outletDepth });
     let marker = ' data-ws data-ws-span="' + spanId + '"';
     if (activeB && encSpan !== null) marker += ' data-ws-enclosing="' + encSpan + '"';
     ctx.out += "<!--ws:" + spanId + "-->" + st.openBuf.slice(0, st.openRootOff) + marker + st.openBuf.slice(st.openRootOff);
@@ -1845,7 +1860,7 @@ function _strFinishSpan(ctx, tag) {
   const savedTags = st.capTags, savedSeen = st.capSeen, savedIss = st.inlineStyleSrcs;
   st.capTags = sp.capTags; st.capSeen = sp.capSeen; st.inlineStyleSrcs = sp.inlineStyleSrcs;
   try {
-    _strEmitRangeRecord(ctx, 3, sp.id, null, null, false);
+    _strEmitRangeRecord(ctx, 3, sp.id, null, null, false, sp.deferredCount, null);
   } finally {
     st.capTags = savedTags; st.capSeen = savedSeen; st.inlineStyleSrcs = savedIss;
   }
@@ -1865,7 +1880,7 @@ function _strFinishSpan(ctx, tag) {
     if (st.openSpans.length >= _MAX_SPANS) throw new Error("span nesting limit exceeded");
     const spanId = st.nextSpanId++;
     ctx.out += "<!--ws:" + spanId + "-->";
-    st.openSpans.push({ id: spanId, tag, capTags: [], capSeen: new Set(), inlineStyleSrcs: [] });
+    st.openSpans.push({ id: spanId, tag, capTags: [], capSeen: new Set(), inlineStyleSrcs: [], deferredCount: 0, outletDepth: st.outletDepth });
     st.pendingSpanHost = spanId;
   }
   const comp = _COMP[tag];
@@ -1879,8 +1894,10 @@ function _strFinishSpan(ctx, tag) {
   if (_CSS_MASK & 4) ctx.out += _emitCssModule(ctx, tag);
   const idx = _CIDX[tag];
   if (idx !== undefined) ctx.rc[idx >> 3] |= (1 << (idx & 7));
-  const owns = _HAS_CLOSURES && !!(comp && comp.sh);
+  const usesSh = !!(comp && comp.sh);
+  const owns = _HAS_CLOSURES && usesSh;
   if (owns) ctx.ssr.push({ tag, routed: [] });
+  if (usesSh) st.shadowDepth++;
   const savedSs = st.styleSrcScope;
   st.styleSrcScope = false;
   if (spanning) {
@@ -1893,6 +1910,7 @@ function _strFinishSpan(ctx, tag) {
     });
   }
   st.styleSrcScope = savedSs;
+  if (usesSh) st.shadowDepth--;
   if (owns) ctx.ssr.pop();
   ctx.out += "</" + tag + ">";
   if (spanning) _strFinishSpan(ctx, tag);
@@ -1928,32 +1946,41 @@ function* _strRenderOutlet(ctx) {
   const children = ctx.routeChildren;
   ctx.routeChildren = [];
   if (!children || children.length === 0) return;
-  const best = _bestRoute(children, ctx.reqPath, ctx.routeBase);
-  if (best === null) { ctx.out += _hiddenRoutes(children, 0, children.length); return; }
-  ctx.out += _hiddenRoutes(children, 0, best.idx);
-  const mc = best.r;
-  if (mc.f) {
-    const savedBase = ctx.routeBase;
-    if (best.m.consumed > 0) ctx.routeBase = _computeBase(ctx.reqPath, best.m.consumed);
-    ctx.routeChildren = mc.ch;
-    const ri = ctx.routeChainIdx++;
-    let h = '<webui-route path="' + mc.p + '" component="' + mc.f + '"';
-    if (mc.ex) h += " exact";
-    h += _routeNavAttrs(mc) + ' data-ri="' + ri + '" active>';
-    ctx.out += h;
-    const comp = _COMP[mc.f];
-    if (!(_HAS_CLOSURES && comp && comp.sh)) ctx.out += _emitStyleClosure(ctx, mc.f, 1);
-    if (mc.cf) {
-      const cfGen = _SFNS[mc.cf];
-      if (cfGen) yield* cfGen(ctx, null, null);
-      else { const cfFn = _FNS[mc.cf]; if (cfFn) ctx.out += cfFn(ctx, ctx.s, ctx._so, null, null); }
+  const st = ctx.str;
+  st.outletDepth++;
+  try {
+    const best = _bestRoute(children, ctx.reqPath, ctx.routeBase);
+    if (best === null) { ctx.out += _hiddenRoutes(children, 0, children.length); return; }
+    ctx.out += _hiddenRoutes(children, 0, best.idx);
+    const mc = best.r;
+    if (mc.f || mc.cf) {
+      const savedBase = ctx.routeBase;
+      if (best.m.consumed > 0) ctx.routeBase = _computeBase(ctx.reqPath, best.m.consumed);
+      ctx.routeChildren = mc.ch;
+      const ri = ctx.routeChainIdx++;
+      let h = '<webui-route path="' + mc.p + '"';
+      if (mc.f) h += ' component="' + mc.f + '"';
+      if (mc.ex) h += " exact";
+      h += _routeNavAttrs(mc) + ' data-ri="' + ri + '" active>';
+      ctx.out += h;
+      if (mc.f) {
+        const comp = _COMP[mc.f];
+        if (!(_HAS_CLOSURES && comp && comp.sh)) ctx.out += _emitStyleClosure(ctx, mc.f, 1);
+      }
+      if (mc.cf) {
+        const cfGen = _SFNS[mc.cf];
+        if (cfGen) yield* cfGen(ctx, null, null);
+        else { const cfFn = _FNS[mc.cf]; if (cfFn) ctx.out += cfFn(ctx, ctx.s, ctx._so, null, null); }
+      }
+      if (mc.f) yield* _strRenderGenComponent(ctx, mc.f);
+      ctx.out += "</webui-route>";
+      ctx.routeBase = savedBase;
+      ctx.routeChildren = [];
     }
-    yield* _strRenderGenComponent(ctx, mc.f);
-    ctx.out += "</webui-route>";
-    ctx.routeBase = savedBase;
-    ctx.routeChildren = [];
+    ctx.out += _hiddenRoutes(children, best.idx + 1, children.length);
+  } finally {
+    st.outletDepth--;
   }
-  ctx.out += _hiddenRoutes(children, best.idx + 1, children.length);
 }
 "#,
         );
@@ -2176,6 +2203,8 @@ export function streamResponse(options) {{
     openRootOff: -1,
     openSpans: [],
     openRepeats: 0,
+    shadowDepth: 0,
+    outletDepth: 0,
     pending: null,
     nextBoundaryId: 0,
     nextSpanId: 0,
@@ -2369,7 +2398,7 @@ export function streamResponse(options) {{
         return stepGen(false);
       }}
       if (st.pending !== null) {{
-        if (!st.pending.deferrable || ctx.ssr.length > 0 || st.openSpans.length > 0) {{
+        if (!st.pending.deferrable || st.shadowDepth > 0 || ctx.ssr.length > 0) {{
           throw new Error("boundary declaration " + st.pending.declarationId + " is not deferrable out of order");
         }}
         try {{
@@ -2382,6 +2411,14 @@ export function streamResponse(options) {{
             _strRunBoundaryFree(ctx, () => {{ ctx.out += p.fallbackFn(); }});
             ctx.out += "<?end>";
           }}
+          const topSpan = st.openSpans.length > 0 ? st.openSpans[st.openSpans.length - 1] : null;
+          const ownerSpan = topSpan && topSpan.outletDepth === st.outletDepth ? topSpan : null;
+          let enclosingSpan = null, enclosingSpanTag = null;
+          if (ownerSpan) {{
+            ownerSpan.deferredCount++;
+            enclosingSpan = ownerSpan.id;
+            enclosingSpanTag = ownerSpan.tag;
+          }}
           st.deferred[p.instanceId] = {{
             instanceId: p.instanceId,
             declarationId: p.declarationId,
@@ -2389,6 +2426,8 @@ export function streamResponse(options) {{
             routeBase: ctx.routeBase,
             routeChildren: ctx.routeChildren.slice(),
             styleSrcScope: st.styleSrcScope,
+            enclosingSpan,
+            enclosingSpanTag,
           }};
           st.deferredCount++;
         }} catch (err) {{
@@ -2767,11 +2806,12 @@ function _hoistPreloadLinks(html, respNonce) {
 }
 function _strCommitDeferred(ctx, def, mode) {
   const st = ctx.str;
-  const savedOut = ctx.out, savedBase = ctx.routeBase, savedCh = ctx.routeChildren, savedSs = st.styleSrcScope;
+  const savedOut = ctx.out, savedBase = ctx.routeBase, savedCh = ctx.routeChildren, savedSs = st.styleSrcScope, savedSpan = st.currentSpan;
   ctx.out = "";
   ctx.routeBase = def.routeBase;
   ctx.routeChildren = def.routeChildren;
   st.styleSrcScope = def.styleSrcScope;
+  st.currentSpan = def.enclosingSpan;
   st.activeBoundary = def.instanceId;
   st.activeDeclId = def.declarationId;
   st.activeMode = mode;
@@ -2789,11 +2829,12 @@ function _strCommitDeferred(ctx, def, mode) {
     ctx.routeBase = savedBase;
     ctx.routeChildren = savedCh;
     st.styleSrcScope = savedSs;
+    st.currentSpan = savedSpan;
   }
   const h = _hoistPreloadLinks(rawBody, ctx.nonce);
   const id = def.instanceId;
   const updatable = mode === "updatable";
-  const scriptless = !updatable && st.capTags.length === 0;
+  const scriptless = def.enclosingSpan === null && !updatable && st.capTags.length === 0;
   if (h.hoisted.length > 0) ctx.out += h.hoisted;
   ctx.out += '<template for="wb' + id + '">';
   if (scriptless) {
@@ -2803,7 +2844,7 @@ function _strCommitDeferred(ctx, def, mode) {
     st.activeDeclId = null;
   } else {
     ctx.out += "<!--wb:" + id + "-->" + h.body + "<!--/wb:" + id + "-->";
-    _strEmitRangeRecord(ctx, updatable ? 1 : 0, id, def.declarationId, null, updatable);
+    _strEmitRangeRecord(ctx, updatable ? 1 : 0, id, def.declarationId, def.enclosingSpan, updatable, 0, def.enclosingSpanTag);
     ctx.out += "</template>\n";
     if (updatable) st.updatableCount++;
     st.activeBoundary = null;

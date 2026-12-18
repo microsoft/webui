@@ -483,9 +483,9 @@ test('pure-ESM strategy subpaths and 6-bit __WEBUI_FEATURES__ tree-shake unused 
   // Tight gzip ceilings protecting the pure-ESM and 6-bit DCE reductions
   assert.ok(core.initialGzip <= 20_000, `bare buffered gzip ${core.initialGzip} > 20000`);
   assert.ok(lightLink.initialGzip <= 24_250, `lightLink gzip ${lightLink.initialGzip} > 24250`);
-  assert.ok(shadowLink.initialGzip <= 28_700, `shadowLink gzip ${shadowLink.initialGzip} > 28700`);
-  assert.ok(styleOnly.initialGzip <= 24_300, `styleOnly gzip ${styleOnly.initialGzip} > 24300`);
-  assert.ok(moduleOnly.initialGzip <= 24_500, `moduleOnly gzip ${moduleOnly.initialGzip} > 24500`);
+  assert.ok(shadowLink.initialGzip <= 28_650, `shadowLink gzip ${shadowLink.initialGzip} > 28650`);
+  assert.ok(styleOnly.initialGzip <= 24_250, `styleOnly gzip ${styleOnly.initialGzip} > 24250`);
+  assert.ok(moduleOnly.initialGzip <= 24_350, `moduleOnly gzip ${moduleOnly.initialGzip} > 24350`);
   assert.ok(islandLight.initialGzip <= 17_800, `islandLight gzip ${islandLight.initialGzip} > 17800`);
   assert.ok(islandNoCss.initialGzip <= 13_800, `islandNoCss gzip ${islandNoCss.initialGzip} > 13800`);
 

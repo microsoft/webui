@@ -1241,10 +1241,11 @@ describe('component style resources', () => {
     assert.deepEqual(parent.children, [modMarker, linkMarker]);
   });
 
-  test('demotes a previously adopted Module sheet to DOM order when a later closure places it before Link', async () => {
+  test('keeps all resources in DOM order for mixed [module, link, module] Shadow closures while single-strategy Shadow roots still adopt', async () => {
     const document = fakeDocument();
-    const root = fakeShadow(document);
-    const parent = root as unknown as FakeParent;
+    const mixedRoot = fakeShadow(document);
+    const pureRoot = fakeShadow(document);
+    const mixedParent = mixedRoot as unknown as FakeParent;
     const baseSheet = {} as CSSStyleSheet;
     const trailingSheet = {} as CSSStyleSheet;
     setCssModuleLoaderForTests((specifier) => Promise.resolve({
@@ -1259,26 +1260,22 @@ describe('component style resources', () => {
         'mod-tail': { kind: 'module', specifier: 'mod-tail', css: '.tail{}' },
       },
       closures: {
-        first: ['mod-base'],
-        second: ['mod-base', 'link-mid', 'mod-tail'],
+        pure: ['mod-base'],
+        mixed: ['mod-base', 'link-mid', 'mod-tail'],
       },
     }, document);
 
     try {
-      await installComponentStyles('first', root);
-      assert.deepEqual(root.adoptedStyleSheets, [baseSheet]);
+      await installComponentStyles('pure', pureRoot);
+      assert.deepEqual(pureRoot.adoptedStyleSheets, [baseSheet]);
 
-      await installComponentStyles('second', root);
+      await installComponentStyles('mixed', mixedRoot);
       assert.deepEqual(
-        parent.children.map(child => child.getAttribute('data-webui-resource')),
-        ['mod-base', 'link-mid'],
-        'mod-base must be demoted into DOM ahead of link-mid',
+        mixedParent.children.map(child => child.getAttribute('data-webui-resource')),
+        ['mod-base', 'link-mid', 'mod-tail'],
+        'mixed Shadow closures stay monotonically in DOM order',
       );
-      assert.deepEqual(
-        root.adoptedStyleSheets,
-        [trailingSheet],
-        'only modules after the last non-module resource remain adopted',
-      );
+      assert.deepEqual(mixedRoot.adoptedStyleSheets, []);
     } finally {
       setCssModuleLoaderForTests();
     }
@@ -2386,13 +2383,13 @@ describe('inline style CSSStyleSheet promotion', () => {
         .filter((id): id is string => id !== null);
       assert.deepEqual(
         headResources,
-        ['mod-a', 'link-b'],
-        'SSR module marker mod-a must remain in <head> before link-b instead of being promoted after it',
+        ['mod-a', 'link-b', 'mod-c'],
+        'mixed Light-DOM Document keeps all resources in exact <head> DOM cascade order',
       );
       assert.deepEqual(
         doc.adoptedStyleSheets,
-        [sheetC],
-        'only trailing module mod-c after link-b should be adopted into document.adoptedStyleSheets',
+        [],
+        'mixed Light-DOM Document does not adopt module sheets after DOM <link>/<style> nodes',
       );
     } finally {
       setCssModuleLoaderForTests(undefined);
@@ -2442,145 +2439,107 @@ describe('inline style CSSStyleSheet promotion', () => {
     }
   });
 
-  test('demotes previously adopted inline style sheet when a later non-promotable style mounts in the same shadow root', () => {
+  test('lazy-owner ShadowRoot in a mixed build stays in DOM order across initial and lazy closures including link retry', async () => {
     withInlineConstructableSheets(() => {
       const doc = fakeDocument();
-      const root = fakeShadow(doc);
-      Object.defineProperty(root, 'firstChild', { get: () => null });
-      const host = {} as HTMLElement;
-      registerComponentStyles({
-        version: 1,
-        strategy: 'style',
-        resources: {
-          'first-inline': { kind: 'style', css: '.a{color:red}' },
-          'later-import': { kind: 'style', css: '@import url("/later.css"); .b{color:blue}' },
-        },
-        closures: {
-          'first-comp': ['first-inline'],
-          'later-comp': ['later-import'],
-        },
-      }, doc);
+      withAuthorizedLinkTiming(doc, () => {
+        const host = fakeHost(doc);
+        registerComponentStyles({
+          version: 1,
+          strategy: 'link',
+          resources: {
+            'owner-link': { kind: 'link', href: '/owner.css' },
+            'lazy-style': { kind: 'style', css: '.ls{color:blue}' },
+            'lazy-link': { kind: 'link', href: '/lazy-retry.css' },
+          },
+          closures: {
+            'lazy-host': ['owner-link'],
+            'lazy-region-a': ['lazy-style'],
+            'lazy-region-b': ['lazy-link'],
+          },
+        }, doc);
 
-      installMountedComponentStyles('first-comp', root, host, COMPONENT_ROOT_FRESH);
-      assert.equal(root.adoptedStyleSheets.length, 1, 'initial inline sheet promotes to adoptedStyleSheets');
+        const root = fakeShadow(doc);
+        Object.defineProperty(root, 'firstChild', { get: () => null });
+        installMountedComponentStyles(
+          'lazy-host',
+          root,
+          host,
+          COMPONENT_ROOT_FRESH | COMPONENT_LINKS_EAGER | COMPONENT_LAZY_OWNER,
+        );
+        const ownerLink = (root as unknown as FakeParent).children.find((c) => c.localName === 'link')!;
+        ownerLink.sheet = {
+          cssRules: [{ cssText: '.owner{color:red}' }],
+          href: ownerLink.href,
+        } as unknown as CSSStyleSheet;
+        ownerLink.dispatchEvent(new Event('load'));
+        assert.equal(
+          root.adoptedStyleSheets.length,
+          0,
+          'lazy-owner ShadowRoot in mixed runtime keeps owner link in DOM order',
+        );
 
-      installComponentStyles('later-comp', root, host);
-      assert.equal(root.adoptedStyleSheets.length, 0, 'earlier inline sheet must demote before later DOM style');
-      const ids = (root as unknown as FakeParent).children.map((c) => c.getAttribute('data-webui-resource'));
-      assert.deepEqual(ids, ['first-inline', 'later-import']);
+        installLazyComponentStyles('lazy-region-a', root, host);
+        assert.deepEqual(
+          (root as unknown as FakeParent).children.map((c) => c.getAttribute('data-webui-resource')).filter(Boolean),
+          ['owner-link', 'lazy-style'],
+        );
+
+        // First attempt of lazy-region-b fails; retry recreates only lazy-link cleanly after lazy-style.
+        const failed = installLazyComponentStyles('lazy-region-b', root, host);
+        assert.ok(failed);
+        const firstTry = (root as unknown as FakeParent).children.find(
+          (c) => c.getAttribute('data-webui-resource') === 'lazy-link',
+        )!;
+        firstTry.dispatchEvent(new Event('error'));
+        void failed.catch(() => {});
+
+        const retry = installLazyComponentStyles('lazy-region-b', root, host);
+        assert.ok(retry);
+        const secondTry = (root as unknown as FakeParent).children.find(
+          (c) => c.getAttribute('data-webui-resource') === 'lazy-link',
+        )!;
+        secondTry.sheet = { cssRules: [{ cssText: '.ll{color:green}' }], href: secondTry.href } as unknown as CSSStyleSheet;
+        secondTry.dispatchEvent(new Event('load'));
+        assert.deepEqual(
+          (root as unknown as FakeParent).children.map((c) => c.getAttribute('data-webui-resource')).filter(Boolean),
+          ['owner-link', 'lazy-style', 'lazy-link'],
+        );
+        assert.equal(root.adoptedStyleSheets.length, 0);
+      });
     });
   });
 
-  test('demotes previously adopted module sheet before a later non-module mount in the same target', async () => {
+  test('lazy mixed [link, module] Shadow closure installs both in DOM order and waits for link load', async () => {
     const doc = fakeDocument();
     const root = fakeShadow(doc);
     const host = {} as HTMLElement;
-    const modSheet = { cssRules: [] } as unknown as CSSStyleSheet;
-    setCssModuleLoaderForTests(() => Promise.resolve({ default: modSheet }));
-    try {
-      registerComponentStyles({
-        version: 1,
-        strategy: 'module',
-        resources: {
-          'mod-first': { kind: 'module', specifier: '#webui-style/mod-first', css: '.m{color:red}' },
-          'style-second': { kind: 'style', css: '.s{color:blue}' },
-        },
-        closures: {
-          'comp-a': ['mod-first'],
-          'comp-b': ['style-second'],
-        },
-      }, doc);
+    registerComponentStyles({
+      version: 1,
+      strategy: 'link',
+      resources: {
+        'lazy-link': { kind: 'link', href: '/lazy-link.css' },
+        'lazy-mod': { kind: 'module', specifier: '#webui-style/lazy-mod', css: '.lm{color:green}' },
+      },
+      closures: {
+        'lazy-mix': ['lazy-link', 'lazy-mod'],
+      },
+    }, doc);
 
-      await installComponentStyles('comp-a', root, host);
-      assert.deepEqual(root.adoptedStyleSheets, [modSheet]);
-
-      await installComponentStyles('comp-b', root, host);
-      assert.deepEqual(root.adoptedStyleSheets, [], 'previously adopted module sheet must demote before later DOM style');
-      const ids = (root as unknown as FakeParent).children.map((c) => c.getAttribute('data-webui-resource'));
-      assert.deepEqual(ids, ['mod-first', 'style-second']);
-    } finally {
-      setCssModuleLoaderForTests(undefined);
-    }
-  });
-
-  test('lazy mixed link and trailing module closure waits for both before settling', async () => {
-    const doc = fakeDocument();
-    const root = fakeShadow(doc);
-    const host = {} as HTMLElement;
-    let resolveMod!: (value: { default: CSSStyleSheet }) => void;
-    const modSheet = { cssRules: [] } as unknown as CSSStyleSheet;
-    setCssModuleLoaderForTests(() => new Promise((r) => { resolveMod = r; }));
-    try {
-      registerComponentStyles({
-        version: 1,
-        strategy: 'link',
-        resources: {
-          'lazy-link': { kind: 'link', href: '/lazy-link.css' },
-          'lazy-mod': { kind: 'module', specifier: '#webui-style/lazy-mod', css: '.lm{color:green}' },
-        },
-        closures: {
-          'lazy-mix': ['lazy-link', 'lazy-mod'],
-        },
-      }, doc);
-
-      let settled = false;
-      const pending = installLazyComponentStyles('lazy-mix', root, host)?.then(() => { settled = true; });
-      assert.ok(pending, 'lazy mixed closure must return a pending promise');
-      const link = (root as unknown as FakeParent).children.find((c) => c.localName === 'link');
-      assert.ok(link, 'lazy link must be mounted in shadow root');
-
-      link.dispatchEvent(new Event('load'));
-      await Promise.resolve();
-      await Promise.resolve();
-      assert.equal(settled, false, 'must not settle before trailing module finishes loading');
-
-      resolveMod({ default: modSheet });
-      await pending;
-      assert.equal(settled, true);
-      assert.deepEqual(root.adoptedStyleSheets, [modSheet]);
-    } finally {
-      setCssModuleLoaderForTests(undefined);
-    }
-  });
-
-  test('demoting adopted module after existing DOM style preserves [A, B, C] cascade order', async () => {
-    const doc = fakeDocument();
-    const root = fakeShadow(doc);
-    const host = {} as HTMLElement;
-    const modSheet = { cssRules: [] } as unknown as CSSStyleSheet;
-    setCssModuleLoaderForTests(() => Promise.resolve({ default: modSheet }));
-    try {
-      registerComponentStyles({
-        version: 1,
-        strategy: 'style',
-        resources: {
-          'style-a': { kind: 'style', css: '.a{color:red}' },
-          'mod-b': { kind: 'module', specifier: '#webui-style/mod-b', css: '.b{color:green}' },
-          'style-c': { kind: 'style', css: '.c{color:blue}' },
-        },
-        closures: {
-          'comp-ab': ['style-a', 'mod-b'],
-          'comp-c': ['style-c'],
-        },
-      }, doc);
-
-      await installComponentStyles('comp-ab', root, host);
-      assert.deepEqual(root.adoptedStyleSheets, [modSheet]);
-      assert.deepEqual(
-        (root as unknown as FakeParent).children.map((c) => c.getAttribute('data-webui-resource')),
-        ['style-a'],
-      );
-
-      await installComponentStyles('comp-c', root, host);
-      assert.deepEqual(root.adoptedStyleSheets, []);
-      assert.deepEqual(
-        (root as unknown as FakeParent).children.map((c) => c.getAttribute('data-webui-resource')),
-        ['style-a', 'mod-b', 'style-c'],
-        'demoted mod-b must sit after style-a and before style-c',
-      );
-    } finally {
-      setCssModuleLoaderForTests(undefined);
-    }
+    let settled = false;
+    const pending = installLazyComponentStyles('lazy-mix', root, host)?.then(() => { settled = true; });
+    assert.ok(pending, 'lazy mixed closure must return a pending promise');
+    const children = (root as unknown as FakeParent).children;
+    assert.deepEqual(
+      children.map((c) => c.getAttribute('data-webui-resource')),
+      ['lazy-link', 'lazy-mod'],
+    );
+    const link = children[0];
+    assert.equal(settled, false);
+    link.dispatchEvent(new Event('load'));
+    await pending;
+    assert.equal(settled, true);
+    assert.deepEqual(root.adoptedStyleSheets, []);
   });
 
   function withAuthorizedLinkTiming(doc: Document, run: () => void): void {
@@ -2632,205 +2591,7 @@ describe('inline style CSSStyleSheet promotion', () => {
     }) as unknown as HTMLElement;
   }
 
-  test('demoting a promoted link re-enables disabled marker without detaching insertBefore anchor and keeps sheet until settled', () => {
-    withInlineConstructableSheets(() => {
-      const doc = fakeDocument();
-      withAuthorizedLinkTiming(doc, () => {
-      const host = fakeHost(doc);
-      registerComponentStyles({
-        version: 1,
-        strategy: 'link',
-        resources: {
-          'link-a': { kind: 'link', href: '/a.css' },
-          'style-b': { kind: 'style', css: '@import url("/b.css"); .b{color:blue}' },
-        },
-        closures: {
-          'comp-a': ['link-a'],
-          'comp-b': ['style-b'],
-        },
-      }, doc);
-
-      // First root mounts link-a, loads it, and promotes its sheet.
-      const sourceRoot = fakeShadow(doc);
-      Object.defineProperty(sourceRoot, 'firstChild', { get: () => null });
-      // Enforce real DOM insertBefore NotFoundError when anchor is detached.
-      const origInsert = (sourceRoot as unknown as FakeParent).insertBefore.bind(sourceRoot);
-      (sourceRoot as unknown as FakeParent).insertBefore = (child, before) => {
-        if (before && before.parentNode !== (sourceRoot as unknown as FakeParent)) {
-          throw new Error('NotFoundError: reference node is not a child of this node');
-        }
-        return origInsert(child, before);
-      };
-
-      installMountedComponentStyles('comp-a', sourceRoot, host, COMPONENT_ROOT_FRESH | COMPONENT_LINKS_EAGER);
-      const sourceLink = (sourceRoot as unknown as FakeParent).children.find((c) => c.localName === 'link')!;
-      assert.ok(sourceLink);
-      sourceLink.sheet = {
-        cssRules: [{ cssText: '.a{color:red}' }],
-        href: sourceLink.href,
-      } as unknown as CSSStyleSheet;
-      sourceLink.dispatchEvent(new Event('load'));
-      assert.equal(sourceRoot.adoptedStyleSheets.length, 1, 'link-a promoted to adoptedStyleSheets');
-      assert.equal((sourceLink as unknown as { disabled: boolean }).disabled, true);
-
-      // Simulate an unloaded state when re-enabling to verify sheet retention until load.
-      sourceLink.sheet = null;
-      const promotedSheet = sourceRoot.adoptedStyleSheets[0];
-
-      // Mounting comp-b demotes link-a on sourceRoot where disabled link-a is firstElementChild.
-      const guardEvents: number[] = [];
-      setLinkGuardHook((_h, state) => { guardEvents.push(state); });
-      try {
-        assert.doesNotThrow(() => {
-          installComponentStyles('comp-b', sourceRoot, host);
-        });
-        assert.equal(sourceLink.removed, false, 'existing disabled <link> marker should be reused in place');
-        assert.equal((sourceLink as unknown as { disabled: boolean }).disabled, false);
-        assert.deepEqual(
-          (sourceRoot as unknown as FakeParent).children
-            .map((c) => c.getAttribute('data-webui-resource'))
-            .filter(Boolean),
-          ['link-a', 'style-b'],
-        );
-        assert.deepEqual(
-          sourceRoot.adoptedStyleSheets,
-          [promotedSheet],
-          'adopted sheet stays active until the demoted link settles',
-        );
-        assert.equal(guardEvents[0], 0, 'eager demoted link installs Link load guard');
-
-        sourceLink.sheet = { cssRules: [] } as unknown as CSSStyleSheet;
-        sourceLink.dispatchEvent(new Event('load'));
-        assert.deepEqual(
-          sourceRoot.adoptedStyleSheets,
-          [],
-          'adopted sheet is removed once the demoted link settles without re-promoting',
-        );
-        assert.ok(guardEvents.includes(2), 'Link load guard settles when demoted link loads');
-      } finally {
-        setLinkGuardHook(undefined);
-      }
-      });
-    });
-  });
-
-  test('demoted async link outside incoming closure keeps sheet until load, stays guarded, and blocks lazy readiness', async () => {
-    let pending: Promise<void> | undefined;
-    let lazySettled = false;
-    withInlineConstructableSheets(() => {
-      const doc = fakeDocument();
-      withAuthorizedLinkTiming(doc, () => {
-      const host = fakeHost(doc);
-      registerComponentStyles({
-        version: 1,
-        strategy: 'link',
-        resources: {
-          'shared-link': { kind: 'link', href: '/shared.css' },
-          'later-style': { kind: 'style', css: '@import url("/later.css"); .l{color:blue}' },
-        },
-        closures: {
-          'comp-shared': ['shared-link'],
-          'comp-later': ['later-style'],
-        },
-      }, doc);
-
-      // Prime shared-link promotion via first root.
-      const r1 = fakeShadow(doc);
-      Object.defineProperty(r1, 'firstChild', { get: () => null });
-      installMountedComponentStyles('comp-shared', r1, host, COMPONENT_ROOT_FRESH | COMPONENT_LINKS_EAGER);
-      const l1 = (r1 as unknown as FakeParent).children.find((c) => c.localName === 'link')!;
-      assert.ok(l1);
-      l1.sheet = {
-        cssRules: [{ cssText: '.shared{color:teal}' }],
-        href: l1.href,
-      } as unknown as CSSStyleSheet;
-      l1.dispatchEvent(new Event('load'));
-      const sharedSheet = r1.adoptedStyleSheets[0];
-      assert.ok(sharedSheet, 'first root promotes shared-link');
-
-      // Second fresh root adopts shared-link with zero DOM markers.
-      const r2 = fakeShadow(doc);
-      Object.defineProperty(r2, 'firstChild', { get: () => null });
-      installMountedComponentStyles('comp-shared', r2, host, COMPONENT_ROOT_FRESH);
-      assert.equal((r2 as unknown as FakeParent).children.length, 0);
-      assert.deepEqual(r2.adoptedStyleSheets, [sharedSheet]);
-
-      // Track lazy readiness during demotion on r2.
-      pending = installLazyComponentStyles('comp-later', r2, host)?.then(() => {
-        lazySettled = true;
-      });
-      assert.ok(pending, 'lazy install must wait for demoted async link outside incoming closure');
-      const demotedLink = (r2 as unknown as FakeParent).children.find((c) => c.localName === 'link');
-      assert.ok(demotedLink, 'demoted link must be recreated in shadow root');
-      assert.equal(demotedLink.getAttribute('data-webui-resource'), 'shared-link');
-      assert.deepEqual(
-        (r2 as unknown as FakeParent).children
-          .map((c) => c.getAttribute('data-webui-resource'))
-          .filter(Boolean),
-        ['shared-link', 'later-style'],
-      );
-      assert.deepEqual(
-        r2.adoptedStyleSheets,
-        [sharedSheet],
-        'adopted sheet must remain active while replacement link is still loading',
-      );
-      assert.equal(lazySettled, false);
-
-      demotedLink.sheet = { cssRules: [] } as unknown as CSSStyleSheet;
-      demotedLink.dispatchEvent(new Event('load'));
-      assert.deepEqual(
-        r2.adoptedStyleSheets,
-        [],
-        'adopted sheet is dropped on load without being re-promoted over later-style',
-      );
-      });
-    });
-    await pending;
-    assert.equal(lazySettled, true);
-  });
-
-  test('demoteAdoptedSheets lookup does not promote an unpromoted link record when sharing is disabled', () => {
-    withInlineConstructableSheets((counts) => {
-      const doc = fakeDocument();
-      withAuthorizedLinkTiming(doc, () => {
-      const host = fakeHost(doc);
-      registerComponentStyles({
-        version: 1,
-        strategy: 'link',
-        resources: {
-          'no-share-link': { kind: 'link', href: '/noshare.css' },
-          'extra-style': { kind: 'style', css: '.e{color:purple}' },
-        },
-        closures: {
-          'comp-ns': ['no-share-link'],
-          'comp-e': ['extra-style'],
-        },
-      }, doc);
-
-      // Mount link on an eager/lazy-owner root so it loads & authorizes its record without promoting a CSSStyleSheet.
-      const root = fakeShadow(doc);
-      Object.defineProperty(root, 'firstChild', { get: () => null });
-      installMountedComponentStyles('comp-ns', root, host, COMPONENT_ROOT_FRESH | COMPONENT_LAZY_OWNER);
-      const link = (root as unknown as FakeParent).children[0];
-      link.sheet = {
-        cssRules: [{ cssText: '.ns{color:orange}' }],
-        href: link.href,
-      } as unknown as CSSStyleSheet;
-      link.dispatchEvent(new Event('load'));
-      assert.equal(counts.replaceSync, 0, 'lazy-owner root must not promote link sheet');
-
-      // Mounting an unrelated style when root has an adopted sheet must not trigger promoteSource on no-share-link.
-      root.adoptedStyleSheets = [{ cssRules: [] } as unknown as CSSStyleSheet];
-      installComponentStyles('comp-e', root, host);
-      assert.equal(counts.replaceSync, 0, 'demoteAdoptedSheets must inspect existing promoted sheets only');
-      });
-    });
-  });
-
-  test('demoteAdoptedSheets retains the working adopted sheet if the replacement link fails', async () => {
-    let pending: Promise<void> | undefined;
-    let sharedSheet: CSSStyleSheet | undefined;
-    let r2: ShadowRoot | undefined;
+  test('pending shadow link does not promote above a streamed sibling <webui-route> stylesheet marker', () => {
     withInlineConstructableSheets(() => {
       const doc = fakeDocument();
       withAuthorizedLinkTiming(doc, () => {
@@ -2838,55 +2599,30 @@ describe('inline style CSSStyleSheet promotion', () => {
         registerComponentStyles({
           version: 1,
           strategy: 'link',
-          resources: {
-            'shared-link': { kind: 'link', href: '/shared-fail.css' },
-            'later-style': { kind: 'style', css: '@import url("/later-fail.css"); .l{color:blue}' },
-          },
-          closures: {
-            'comp-shared': ['shared-link'],
-            'comp-later': ['later-style'],
-          },
+          resources: { 'early-link': { kind: 'link', href: '/route-early.css' } },
+          closures: { 'comp-link': ['early-link'] },
         }, doc);
+        const root = fakeShadow(doc);
+        Object.defineProperty(root, 'firstChild', { get: () => null });
+        installMountedComponentStyles('comp-link', root, host, COMPONENT_ROOT_FRESH | COMPONENT_LINKS_EAGER);
+        const link = (root as unknown as FakeParent).children.find((c) => c.localName === 'link')!;
+        const route = new FakeElement('webui-route');
+        const routeStyle = new FakeElement('style');
+        routeStyle.setAttribute('data-webui-resource', 'streamed-route-style');
+        routeStyle.setAttribute('data-webui-strategy', 'style');
+        Object.assign(route, { querySelector: (sel: string) => sel.includes('data-webui-resource') ? routeStyle : null });
+        (root as unknown as FakeParent).appendChild(route);
 
-        // Prime shared-link promotion via first root.
-        const r1 = fakeShadow(doc);
-        Object.defineProperty(r1, 'firstChild', { get: () => null });
-        installMountedComponentStyles('comp-shared', r1, host, COMPONENT_ROOT_FRESH | COMPONENT_LINKS_EAGER);
-        const l1 = (r1 as unknown as FakeParent).children.find((c) => c.localName === 'link')!;
-        l1.sheet = {
-          cssRules: [{ cssText: '.shared{color:teal}' }],
-          href: l1.href,
-        } as unknown as CSSStyleSheet;
-        l1.dispatchEvent(new Event('load'));
-        sharedSheet = r1.adoptedStyleSheets[0];
-        assert.ok(sharedSheet, 'first root promotes shared-link');
-
-        // Second fresh root adopts shared-link.
-        r2 = fakeShadow(doc);
-        Object.defineProperty(r2, 'firstChild', { get: () => null });
-        installMountedComponentStyles('comp-shared', r2, host, COMPONENT_ROOT_FRESH);
-        assert.deepEqual(r2.adoptedStyleSheets, [sharedSheet]);
-
-        // Lazy install demotes shared-link to a replacement <link>; simulate load failure.
-        pending = installLazyComponentStyles('comp-later', r2, host);
-        assert.ok(pending);
-        const demotedLink = (r2 as unknown as FakeParent).children.find((c) => c.localName === 'link')!;
-        assert.ok(demotedLink);
-        demotedLink.dispatchEvent(new Event('error'));
+        link.sheet = { cssRules: [{ cssText: '.early{color:red}' }], href: link.href } as unknown as CSSStyleSheet;
+        link.dispatchEvent(new Event('load'));
         assert.deepEqual(
-          r2.adoptedStyleSheets,
-          [sharedSheet],
-          'working adopted sheet must remain active when replacement link fails',
+          root.adoptedStyleSheets,
+          [],
+          'early link must not promote above a later stylesheet marker inside a sibling <webui-route>',
         );
-        assert.equal(
-          (r2 as unknown as FakeParent).children.find((c) => c.localName === 'link'),
-          undefined,
-          'failed replacement link is removed by lazy error handling',
-        );
+        assert.equal((link as unknown as { disabled: boolean }).disabled, false);
       });
     });
-    await assert.rejects(pending!, /Stylesheet failed to load/);
-    assert.deepEqual(r2!.adoptedStyleSheets, [sharedSheet]);
   });
 
   test('pending shadow link does not promote above a later DOM style or adopted module in the same root', async () => {
@@ -3088,44 +2824,52 @@ describe('inline style CSSStyleSheet promotion', () => {
     }
   });
 
-  test('demoteAdoptedSheets anchors before a route-preinstalled document link so cascade order stays [A, B, C]', async () => {
-    const doc = fakeDocument() as Document & { adoptedStyleSheets: CSSStyleSheet[] };
-    doc.adoptedStyleSheets = [];
+  test('routed Light-DOM Document keeps earlier Module in DOM order ahead of Link-only route navigation', async () => {
+    const doc = Object.assign(fakeDocument(), {
+      defaultView: { __webui: { documentLinkRoot: 'index.html' } },
+      adoptedStyleSheets: [] as CSSStyleSheet[],
+    }) as Document & { adoptedStyleSheets: CSSStyleSheet[] };
     const head = doc.head as unknown as FakeParent;
     const modSheet = { cssRules: [] } as unknown as CSSStyleSheet;
     setCssModuleLoaderForTests(() => Promise.resolve({ default: modSheet }));
     try {
+      // Initial route registers only module A (no link resources registered yet), but
+      // documentLinkRoot signals a routed Link+Module Document from startup.
       registerComponentStyles({
         version: 1,
         strategy: 'module',
         resources: {
           'mod-a': { kind: 'module', specifier: '#webui-style/mod-a', css: '.a{color:red}' },
-          'route-b': { kind: 'link', href: '/route-b.css' },
-          'style-c': { kind: 'style', css: '.c{color:blue}' },
         },
         closures: {
           'comp-a': ['mod-a'],
-          'comp-c': ['style-c'],
         },
       }, doc);
 
-      // 1. Mount module A (adopted into document.adoptedStyleSheets).
       const host = Object.assign(fakeHost(doc), { closest: () => null }) as unknown as HTMLElement;
       await installComponentStyles('comp-a', doc, host);
-      assert.deepEqual(doc.adoptedStyleSheets, [modSheet]);
+      assert.deepEqual(doc.adoptedStyleSheets, []);
 
-      // 2. Router preinstalls route link B via documentLinks(doc).install(['route-b']) without demoting A.
+      // Navigating to a Link-only route appends route-b right after mod-a in <head> with no extra mount work.
+      registerComponentStyles({
+        version: 1,
+        strategy: 'module',
+        resources: {
+          'route-b': { kind: 'link', href: '/route-b.css' },
+        },
+        closures: {
+          'comp-b': ['route-b'],
+        },
+      }, doc);
       documentLinks(doc).install(['route-b']);
-
-      // 3. Later mount of non-module style C demotes A; A must be inserted BEFORE route-b, not after.
-      await installComponentStyles('comp-c', doc, host);
+      await installComponentStyles('comp-b', doc, host);
       assert.deepEqual(doc.adoptedStyleSheets, []);
       assert.deepEqual(
         head.children
           .map((c) => c.getAttribute('data-webui-resource'))
           .filter(Boolean),
-        ['mod-a', 'route-b', 'style-c'],
-        'demoted mod-a must precede route-preinstalled link B and incoming style C',
+        ['mod-a', 'route-b'],
+        'routed Light-DOM Document preserves [mod-a, route-b] cascade order on Link-only route navigation',
       );
     } finally {
       setCssModuleLoaderForTests(undefined);

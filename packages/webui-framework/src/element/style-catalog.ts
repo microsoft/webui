@@ -33,8 +33,8 @@ export interface DocumentCatalog {
   readonly resources: Map<string, ComponentStyleResource>;
   readonly closures: Map<string, readonly string[]>;
   p: number;
-  /** Set once any Link or Style resource is registered in this document. */
-  n?: 1;
+  /** Bitmask of resource kinds seen in this document: 1=link, 2=style, 4=module. */
+  k: number;
 }
 
 const catalogs = new WeakMap<Document, DocumentCatalog>();
@@ -47,6 +47,7 @@ export function catalogFor(document: Document): DocumentCatalog {
       resources: new Map(),
       closures: new Map(),
       p: 0,
+      k: 0,
     };
     catalogs.set(document, catalog);
   }
@@ -255,7 +256,7 @@ export function registerPreparedComponentStyles(
     const current = catalog.resources.get(id);
     if (!current) {
       catalog.resources.set(id, incoming);
-      if (incoming.kind !== 'module') catalog.n = 1;
+      catalog.k |= 1 << 'lsm'.indexOf(incoming.kind[0]);
       if (isPendingInline(incoming)) catalog.p++;
     } else if (incoming.kind === 'style' && incoming.css !== null) {
       if (inlineStyleHarvester) resolveInlineStyle(catalog, id, incoming.css);

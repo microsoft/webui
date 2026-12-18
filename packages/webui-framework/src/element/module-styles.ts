@@ -22,8 +22,6 @@ import {
 } from './style-catalog.js';
 import {
   createNonced,
-  demoteAdoptedSheets,
-  directResourceMarkers,
   hasCompactId,
   insertMarker,
   markClosureComplete,
@@ -31,7 +29,6 @@ import {
   markerScope,
   owningDocument,
   styleGlobal,
-  type ResourceAppender,
   type StyleTarget,
   type TargetStyleState,
 } from './style-common.js';
@@ -163,7 +160,6 @@ export function installModuleClosure(
   target: StyleTarget,
   catalog: DocumentCatalog,
   closure: readonly string[],
-  end: number,
   rootId: string | undefined,
   state: TargetStyleState,
 ): Promise<void> | undefined {
@@ -179,80 +175,26 @@ export function installModuleClosure(
     }
   };
   state.me?.forEach((_, id) => add(id));
-  for (let i = end + 1; i < closure.length; i++) add(closure[i]);
+  for (let i = 0; i < closure.length; i++) add(closure[i]);
   return ids.length ? finishModuleLoads(target, rootId, ids, loads, state) : undefined;
 }
 
-/**
- * Keep SSR module markers in DOM order when a module resource precedes a
- * `<link>` or `<style>` resource in `closure` or in `target`.
- */
-function prepareOrderedModules(
+/** Insert a Module resource as an ordered DOM `<style>` node in mixed CSS trees. */
+function appendModuleElement(
   target: StyleTarget,
-  catalog: DocumentCatalog,
-  closure: readonly string[],
-  state: TargetStyleState,
-  fallback: ResourceAppender,
-  end: number,
-): readonly [readonly string[], ResourceAppender] | undefined {
-  if (!catalog.n) return undefined;
-  const res = catalog.resources;
-  const me = state.me;
-  const keep = (id: string, el: Element): void => {
-    const r = res.get(id);
-    if (r) { me!.delete(id); state.mo?.delete(id); markResourceInstalled(state, id, r, el); }
-  };
-  if (me?.size) {
-    const scope = markerScope(target);
-    let appendsToScope = false;
-    let insertAnchors: Set<Element> | undefined;
-    if (end >= 0) {
-      const markers = directResourceMarkers(target, state, catalog);
-      for (let i = 0; i <= end; i++) {
-        const id = closure[i];
-        if (hasCompactId(state.i, id) || res.get(id)?.kind === 'module') continue;
-        let anchor: Element | undefined;
-        if (markers) {
-          for (let j = i + 1; j < closure.length; j++) {
-            const m = markers.get(closure[j]);
-            if (m && m.parentNode === scope) { anchor = m; break; }
-          }
-        }
-        if (anchor) (insertAnchors ??= new Set()).add(anchor);
-        else appendsToScope = true;
-      }
-    }
-    const all = target.querySelectorAll('link[data-webui-resource],style[data-webui-resource]');
-    let nonMod = false;
-    for (let i = all.length; i--; ) {
-      const el = all[i];
-      const id = el.getAttribute('data-webui-resource');
-      if (id) {
-        if (me.get(id) !== el) nonMod = true;
-        else if (nonMod || (appendsToScope && el.parentNode === scope)) keep(id, el);
-      }
-      if (insertAnchors?.has(el)) nonMod = true;
-    }
-  }
-  if (end < 0) return undefined;
-  let mixed = !!state.mo?.size;
-  for (let i = 0; i < end; i++) {
-    const id = closure[i];
-    if (res.get(id)?.kind !== 'module') continue;
-    mixed = true;
-    const m = me?.get(id);
-    if (m) keep(id, m);
-  }
-  return mixed ? [closure.slice(0, end + 1), (t, c, id, r, b, s) => {
-    if (r.kind !== 'module') return fallback(t, c, id, r, b, s);
-    if (s) return undefined;
-    const el = createNonced(owningDocument(t), 'style');
-    el.textContent = r.css;
-    return insertMarker(markerScope(t), el, id, 'module', b);
-  }] : undefined;
+  _catalog: DocumentCatalog,
+  id: string,
+  resource: { css: string },
+  before: Element | null,
+  staged: boolean,
+): Element | undefined {
+  if (staged) return undefined;
+  const el = createNonced(owningDocument(target), 'style');
+  el.textContent = resource.css;
+  return insertMarker(markerScope(target), el, id, 'module', before);
 }
 
 /** Install only the CSS Modules (`--css module`) component stylesheet engine. */
 export function installModuleStylesRuntime(): void {
-  enableModuleStyleEngine([installModuleClosure, prepareOrderedModules, demoteAdoptedSheets]);
+  enableModuleStyleEngine([installModuleClosure, appendModuleElement]);
 }

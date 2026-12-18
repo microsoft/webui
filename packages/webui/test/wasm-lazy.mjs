@@ -118,6 +118,84 @@ try {
     () => combined.buildApp(files, 'index.html', { assetbase: '/static/' }),
     error => String(error).includes('invalid buildApp options'),
   );
+
+  // Unconditional byte-for-byte streaming parity between native Node addon and
+  // freshly built WASM handler for routed Light-DOM `<boundary defer>` (B -> C -> A).
+  const routedDir = mkdtempSync(join(tmpdir(), 'webui-wasm-light-routed-'));
+  try {
+    const routedFiles = {
+      'index.html':
+        '<!doctype html><html><head><title>Routed</title></head><body>' +
+        '<route path="/" component="app-shell">' +
+        '<route path="/" component="home-page" exact></route>' +
+        '</route></body></html>',
+      'app-shell.html':
+        '<div class="shell"><header>{{appTitle}}</header><main><outlet /></main></div>',
+      'app-shell.ts': 'export {};',
+      'home-page.html':
+        '<section><h2>{{heading}}</h2>' +
+        '<boundary name="slot-a" defer><fallback><p>Wait A</p></fallback><slot-card></slot-card></boundary>' +
+        '<boundary name="slot-b" defer><fallback><p>Wait B</p></fallback><slot-card></slot-card></boundary>' +
+        '<boundary name="slot-c" defer><fallback><p>Wait C</p></fallback><p>{{noteText}}</p></boundary>' +
+        '</section>',
+      'home-page.ts': 'export {};',
+      'slot-card.html': '<article>{{cardLabel}}</article>',
+      'slot-card.ts': 'export {};',
+    };
+    for (const [name, content] of Object.entries(routedFiles)) {
+      writeFileSync(join(routedDir, name), content);
+    }
+    const compiled = build({ appDir: routedDir, dom: 'light', css: 'link', plugin: 'webui' });
+    const shellState = { appTitle: 'Workspace', heading: 'Home' };
+    const stateB = { cardLabel: 'Card B' };
+    const stateC = { noteText: 'Note C' };
+    const stateA = { cardLabel: 'Card A' };
+
+    const nodeProto = new Protocol(compiled.protocol, { plugin: 'webui' });
+    const ns = nodeProto.streamResponse({ entry: 'index.html', requestPath: '/', nonce: 'parity-n' });
+    const nodeSteps = [
+      ns.start(shellState).bytes,
+      ns.advance().bytes,
+      ns.advance().bytes,
+      ns.advance().bytes,
+      ns.resume(1, stateB, 'final').bytes,
+      ns.resume(2, stateC, 'final').bytes,
+      ns.resume(0, stateA, 'final').bytes,
+      ns.advance().bytes,
+    ];
+
+    const wasmProto = new handler.Protocol(compiled.protocol, 'webui');
+    try {
+      const ws = wasmProto.streamResponse('index.html', '/', { nonce: 'parity-n' });
+      try {
+        const wasmSteps = [
+          Buffer.from(ws.start(JSON.stringify(shellState)).bytes),
+          Buffer.from(ws.advance().bytes),
+          Buffer.from(ws.advance().bytes),
+          Buffer.from(ws.advance().bytes),
+          Buffer.from(ws.resume(1, JSON.stringify(stateB), 'final').bytes),
+          Buffer.from(ws.resume(2, JSON.stringify(stateC), 'final').bytes),
+          Buffer.from(ws.resume(0, JSON.stringify(stateA), 'final').bytes),
+          Buffer.from(ws.advance().bytes),
+        ];
+        assert.equal(wasmSteps.length, nodeSteps.length);
+        for (let i = 0; i < nodeSteps.length; i++) {
+          assert.equal(
+            Buffer.compare(wasmSteps[i], nodeSteps[i]),
+            0,
+            `WASM and Node routed Light-DOM streaming step ${i} must match byte-for-byte`,
+          );
+        }
+      } finally {
+        ws.free();
+      }
+    } finally {
+      wasmProto.free();
+    }
+    console.log('WASM and Node match byte-for-byte on routed Light-DOM <boundary defer> B -> C -> A.');
+  } finally {
+    rmSync(routedDir, { recursive: true, force: true });
+  }
   // Verify nested owner sidecars and shared pack chunks match Node build() verbatim.
   const sharedBody = `<article>${'<span>Shared row</span>'.repeat(90)}</article>`;
   const splitFiles = {

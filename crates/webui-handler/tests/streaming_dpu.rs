@@ -413,13 +413,13 @@ fn shadow_dom_boundary_rejects_defer_at_runtime_without_poisoning() {
 }
 
 #[test]
-fn light_dom_component_boundary_stays_inline_so_owner_hydrates_after_body() {
+fn light_dom_component_boundary_supports_both_inline_and_deferred_out_of_order() {
     let protocol = build_protocol(
         &document(r#"<light-shell greeting="Hello"></light-shell>"#),
         &[
             (
                 "light-shell",
-                r#"<div class="shell"><boundary name="slot"><leaf-card></leaf-card><span>{{greeting}}</span></boundary></div>"#,
+                r#"<div class="shell"><boundary name="slot" defer><fallback><div class="skel">wait</div></fallback><leaf-card></leaf-card><span>{{greeting}}</span></boundary></div>"#,
                 None,
                 true,
             ),
@@ -431,45 +431,240 @@ fn light_dom_component_boundary_stays_inline_so_owner_hydrates_after_body() {
         },
     );
 
-    let mut session = new_session(protocol, None);
-    let s0 = session.start(&test_json!({})).unwrap();
-    let b0 = s0.boundary.unwrap();
-    assert!(
-        !b0.deferrable,
-        "boundary inside a Light DOM component span must stay on the inline-resume path"
+    // 1. Inline resume still works with zero `<template for>` overhead:
+    {
+        let mut session = new_session(Arc::clone(&protocol), None);
+        let s0 = session.start(&test_json!({})).unwrap();
+        let b0 = s0.boundary.unwrap();
+        assert!(b0.deferrable);
+        let r0 = session
+            .resume(
+                b0.instance_id,
+                &test_json!({ "title": "Leaf" }),
+                BoundaryMode::Final,
+            )
+            .unwrap();
+        let r0_html = utf8(&r0.bytes);
+        assert!(
+            r0_html.contains(
+                r#"<leaf-card data-ws data-ws-enclosing="0"><em>Leaf</em></leaf-card><span>Hello</span>"#
+            ),
+            "{r0_html}"
+        );
+        assert!(
+            r0_html.contains(r#""enclosingSpanInstanceId":0"#),
+            "{r0_html}"
+        );
+        assert!(!r0_html.contains("<!--/ws:0-->"), "{r0_html}");
+        let done = session.advance().unwrap();
+        assert!(done.done);
+        let done_html = utf8(&done.bytes);
+        assert!(done_html.contains("<!--/ws:0-->"), "{done_html}");
+        assert!(done_html.contains("[1,3,0,"), "{done_html}");
+        assert!(!done_html.contains("pendingDeferred"), "{done_html}");
+    }
+
+    // 2. Out-of-order defer emits fallback, marks pendingDeferred on owner span, and patches at body_end:
+    {
+        let mut session = new_session(protocol, None);
+        let s0 = session.start(&test_json!({})).unwrap();
+        let b0 = s0.boundary.unwrap();
+        assert!(b0.deferrable);
+
+        let s1 = session.advance().unwrap();
+        assert!(!s1.done);
+        assert!(s1.boundary.is_none());
+        let s1_html = utf8(&s1.bytes);
+        assert!(
+            s1_html.contains(r#"<?start name="wb0"><div class="skel">wait</div><?end>"#),
+            "{s1_html}"
+        );
+        assert!(s1_html.contains("<!--/ws:0-->"), "{s1_html}");
+        assert!(
+            s1_html.contains(r#""pendingDeferred":1"#),
+            "owner span must declare pendingDeferred=1: {s1_html}"
+        );
+
+        let p0 = session
+            .resume(
+                b0.instance_id,
+                &test_json!({ "title": "Deferred Leaf" }),
+                BoundaryMode::Final,
+            )
+            .unwrap();
+        let p0_html = utf8(&p0.bytes);
+        assert!(
+            p0_html.contains(
+                r#"<template for="wb0"><!--wb:0--><leaf-card data-ws data-ws-enclosing="0"><em>Deferred Leaf</em></leaf-card><span>Hello</span><!--/wb:0-->"#
+            ),
+            "{p0_html}"
+        );
+        assert!(
+            p0_html.contains(r#""enclosingSpanInstanceId":0"#),
+            "{p0_html}"
+        );
+        assert!(session.advance().unwrap().done);
+    }
+}
+
+#[test]
+fn routed_light_dom_shell_hydrates_early_while_outlet_child_defers_b_c_a() {
+    let protocol = build_protocol(
+        &document(concat!(
+            r#"<route path="/" component="app-shell">"#,
+            r#"<route path="/" component="home-page" exact></route>"#,
+            r#"<route path="/about" component="about-page" exact></route>"#,
+            "</route>",
+        )),
+        &[
+            (
+                "app-shell",
+                r#"<div class="shell"><header>{{title}}</header><main><outlet /></main></div>"#,
+                None,
+                true,
+            ),
+            (
+                "home-page",
+                concat!(
+                    "<section>",
+                    r#"<boundary name="slot-a" defer><fallback><p>Loading A</p></fallback><widget-a></widget-a></boundary>"#,
+                    r#"<boundary name="slot-b" defer><fallback><p>Loading B</p></fallback><widget-b></widget-b></boundary>"#,
+                    r#"<boundary name="slot-c" defer><fallback><p>Loading C</p></fallback><div class="plain">{{title}}</div></boundary>"#,
+                    "</section>",
+                ),
+                None,
+                true,
+            ),
+            ("about-page", "<article>About</article>", None, true),
+            ("widget-a", "<p>A:{{title}}</p>", None, true),
+            ("widget-b", "<p>B:{{count}}</p>", None, true),
+        ],
+        ParserOptions {
+            dom_strategy: DomStrategy::Light,
+            ..Default::default()
+        },
     );
 
-    // Attempting to defer rejects cleanly without poisoning the session.
-    let err = session
-        .advance()
-        .expect_err("deferring a boundary inside an open Light DOM component span must fail");
-    assert!(err.to_string().contains("component span"), "{err}");
+    // 1. `/` route: app-shell closes with NO pendingDeferred while home-page parks 3 deferred boundaries.
+    let mut session = new_session(Arc::clone(&protocol), None);
+    let s0 = session.start(&test_json!({ "title": "Shell" })).unwrap();
+    let b_a = s0.boundary.expect("slot-a");
+    assert_eq!(b_a.name.as_ref(), "slot-a");
+    assert!(b_a.deferrable);
+    let s0_html = utf8(&s0.bytes);
+    assert!(
+        s0_html.contains(r#"<!--ws:0--><app-shell data-ws data-ws-span="0">"#),
+        "{s0_html}"
+    );
+    assert!(
+        s0_html.contains(r#"<!--ws:1--><home-page data-ws data-ws-span="1">"#),
+        "{s0_html}"
+    );
 
-    // Resuming inline commits the boundary body BEFORE the enclosing owner span closes.
-    let r0 = session
+    let s1 = session.advance().unwrap();
+    let b_b = s1.boundary.expect("slot-b");
+    assert_eq!(b_b.name.as_ref(), "slot-b");
+    assert!(b_b.deferrable);
+
+    let s2 = session.advance().unwrap();
+    let b_c = s2.boundary.expect("slot-c");
+    assert_eq!(b_c.name.as_ref(), "slot-c");
+    assert!(b_c.deferrable);
+
+    let s3 = session.advance().unwrap();
+    assert!(!s3.done);
+    assert!(s3.boundary.is_none());
+    assert_eq!(session.deferred_count(), 3);
+    let s3_html = utf8(&s3.bytes);
+    // home-page (span 1) closes with pendingDeferred: 3
+    assert!(s3_html.contains("<!--/ws:1-->"), "{s3_html}");
+    assert!(s3_html.contains(r#"[0,3,1,"#), "{s3_html}");
+    assert!(s3_html.contains(r#""pendingDeferred":3"#), "{s3_html}");
+    // app-shell (span 0) closes IMMEDIATELY after with NO pendingDeferred so it hydrates early!
+    let shell_span_pos = s3_html.find("[1,3,0,").expect("app-shell span completion");
+    assert!(
+        !s3_html[shell_span_pos..].contains("pendingDeferred"),
+        "app-shell must not carry pendingDeferred: {}",
+        &s3_html[shell_span_pos..]
+    );
+
+    // Resolve out-of-order: B -> C -> A
+    let pb = session
         .resume(
-            b0.instance_id,
-            &test_json!({ "title": "Leaf" }),
+            b_b.instance_id,
+            &test_json!({ "count": 42 }),
             BoundaryMode::Final,
         )
         .unwrap();
-    let r0_html = utf8(&r0.bytes);
+    let pb_html = utf8(&pb.bytes);
+    assert!(pb_html.contains(r#"<template for="wb1"><!--wb:1--><widget-b data-ws data-ws-enclosing="1"><p>B:42</p></widget-b><!--/wb:1-->"#), "{pb_html}");
     assert!(
-        r0_html.contains(r#"<leaf-card data-ws data-ws-enclosing="0"><em>Leaf</em></leaf-card><span>Hello</span>"#),
-        "{r0_html}"
+        pb_html.contains(r#""enclosingSpanInstanceId":1"#),
+        "{pb_html}"
     );
-    assert!(
-        r0_html.contains(r#""enclosingSpanInstanceId":0"#),
-        "{r0_html}"
-    );
-    assert!(!r0_html.contains("<!--/ws:0-->"), "{r0_html}");
 
-    // Advancing now closes the owner span after its boundary DOM is in place.
+    // C has no inner custom elements, yet stays interactive because enclosingSpanInstanceId=1 parks home-page.
+    let pc = session
+        .resume(
+            b_c.instance_id,
+            &test_json!({ "title": "Loaded C" }),
+            BoundaryMode::Final,
+        )
+        .unwrap();
+    let pc_html = utf8(&pc.bytes);
+    assert!(
+        pc_html.contains(
+            r#"<template for="wb2"><!--wb:2--><div class="plain">Loaded C</div><!--/wb:2-->"#
+        ),
+        "{pc_html}"
+    );
+    assert!(
+        pc_html.contains(r#""enclosingSpanInstanceId":1"#),
+        "{pc_html}"
+    );
+    assert!(
+        pc_html.contains(r#""title":"Loaded C""#),
+        "owner state must project for component-owned plain HTML deferred slot: {pc_html}"
+    );
+
+    let pa = session
+        .resume(
+            b_a.instance_id,
+            &test_json!({ "title": "Loaded A" }),
+            BoundaryMode::Final,
+        )
+        .unwrap();
+    let pa_html = utf8(&pa.bytes);
+    assert!(pa_html.contains(r#"<template for="wb0"><!--wb:0--><widget-a data-ws data-ws-enclosing="1"><p>A:Loaded A</p></widget-a><!--/wb:0-->"#), "{pa_html}");
+    assert!(
+        pa_html.contains(r#""enclosingSpanInstanceId":1"#),
+        "{pa_html}"
+    );
+
     let done = session.advance().unwrap();
     assert!(done.done);
-    let done_html = utf8(&done.bytes);
-    assert!(done_html.contains("<!--/ws:0-->"), "{done_html}");
-    assert!(done_html.contains("[1,3,0,"), "{done_html}");
+
+    // 2. `/about` route (no boundaries under app-shell's outlet): streams cleanly with zero-occurrence span!
+    let handler = Arc::new(WebUIHandler::with_plugin(|| {
+        Box::new(WebUIHydrationPlugin::new())
+    }));
+    let mut about_session = StreamingSession::new(
+        handler,
+        protocol,
+        SessionOptions::new("index.html", "/about"),
+    )
+    .unwrap();
+    let about_step = about_session
+        .start(&test_json!({ "title": "About" }))
+        .unwrap();
+    assert!(about_step.done);
+    let about_html = utf8(&about_step.bytes);
+    assert!(
+        about_html.contains("<about-page data-ws><article>About</article></about-page>"),
+        "{about_html}"
+    );
+    assert!(about_html.contains("[0,3,0,"), "{about_html}");
+    assert!(about_html.contains("[1,4,0,{}]"), "{about_html}");
 }
 
 #[test]

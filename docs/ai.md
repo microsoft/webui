@@ -391,8 +391,44 @@ this.settingsDialog.showModal();
   lifetimes rather than caching packs yourself.
 - `<if>` accepts only `condition` and `lazy`. `id` and other attributes fail
   the build. Rebuild protocol, packs, and client together.
-- Small or immediately used UI is cheaper as an ordinary `<if>`.
 - Do not combine this protocol-backed feature with `--emit-component-assets`.
+
+#### Lazy boundaries (Do's and Don'ts)
+
+- **Do** place **one** `<if lazy>` around a coarse-grained secondary section,
+  dialog host, drawer, or popover (consolidating sibling notice bars or modal
+  hosts under one wrapper with non-lazy inner `<if>` branches). **Don't**
+  micro-split tiny fragments (`< 1-2 KiB` gzipped), `<svg>` icons, short error
+  `<p>` tags, empty states, loading skeletons, or individual sibling notice
+  bars.
+- **Don't** nest `<if lazy>` when the inner branch activates on the **same
+  render or click** as the outer branch (creating a 2-3x serial round-trip
+  waterfall for a single user action) or for tiny sub-UI (`< 1-2 KiB` gzipped,
+  errors, spinners, small tabs) inside an already-lazy component. **Do** allow
+  nested `<if lazy>` when a **distinct secondary user interaction** inside an
+  already-lazy surface opens a genuinely heavy sub-surface (such as a code
+  editor/workspace or rich picker inside a lazy drawer or modal), paired with
+  hover/focus prefetching (`prefetchLazy(this, { path, mode: 'ready' })` after
+  the outer body loads for same-template nesting, since `$prefetch(path)` only
+  scans the owner's root template; a separate child component owning the inner
+  region can use its own `$prefetch(path)`).
+- **Do** render SSR-initially-`true` regions, default-open tabs, sign-in/landing
+  views, SSR-rendered notices, loading skeletons, and error/empty fallbacks
+  inline. **Don't** mark them `lazy`.
+- **Do** keep post-hydration boot in `hydratedCallback()` /
+  `connectedCallback()` in a tiny, isolated module with zero dialog, menu, or
+  picker imports; dynamically `import()` dialogs, menus, pickers, and rich-card
+  renderers only on user intent or when matching data renders. **Don't**
+  unconditionally `import()` a barrel module on mount.
+- **Do** let `lazy.webui.js` (and `lazy.<owner>.webui.js` sidecars) load
+  `<if lazy>`-only component definitions on demand, and pair intent triggers
+  with `@pointerenter` / `@focus` `$prefetch(path)` or `prefetchLazy()` -
+  removing stale prefetch calls whenever `lazy` is removed from a branch.
+  **Don't** statically import `<if lazy>`-only components from eager modules or
+  pre-register them in eager route preload lists.
+- **Do** keep consolidated `<if condition="a || b || c" lazy>` wrappers within
+  the 5-logical-operator limit (and never mix `&&` and `||`), or expose a
+  single derived boolean when combining more than 6 branches.
 
 Before adding lazy UI, follow the [lazy UI guide](/learn/lazy) for build/runtime
 setup, module mapping, prefetch behavior, and error handling.
@@ -1430,11 +1466,12 @@ Follow these `ElementInternals` rules in WebUI components:
 Streaming is an opt-in host integration, not required for ordinary SSR.
 `<boundary>` declares a named checkpoint; boundaries cannot nest, occur inside
 repeats, or sit inside `<svg>` / `<math>`. Add an optional direct `<fallback>`
-child (or boolean `defer`) on entry-document HTML boundaries (outside
-ShadowRoots and enclosing component spans) to defer slow regions via
+child (or boolean `defer`) on Document TreeScope (Light DOM) HTML boundaries —
+in the entry document or inside Light-DOM component templates and routed
+`<outlet />` descendants, outside ShadowRoots — to defer slow regions via
 `advance()` and resolve them in any completion order via `resume()` /
 `resume_current()` (`resumeCurrent()`), while still allowing fast boundaries
-(and component-owned boundaries) to stream inline in order in the same
+(and ShadowRoot-enclosed boundaries) to stream inline in order in the same
 response. Out-of-order
 deferral uses native HTML `<template for>` on Chrome/Edge 150+ and an automatic
 lazy fallback (~1.4 KB brotli, O(1) observers) on Firefox/Safari. Start the
@@ -1443,8 +1480,10 @@ browser streaming coordinator with pure-ESM `startStreaming(options?)` from
 `startStreaming()` when `<boundary>` is only in the entry document with external
 `<link>` or no CSS and scripted/native elements; pass `spans: streamingSpans`
 (`streaming/spans.js`) when `<boundary>` lives inside reusable component
-templates; pass `styles: streamingStyles` (`streaming/styles.js`) when streaming
-`--css style` inline stylesheets or components with `.style.css` overrides; and pass `staticHosts: streamingStaticHosts(...)`
+templates (enabling early Light-DOM shell hydration while inner deferred
+boundaries resolve before `</body>`); pass `styles: streamingStyles`
+(`streaming/styles.js`) when streaming `--css style` inline stylesheets or
+components with `.style.css` overrides; and pass `staticHosts: streamingStaticHosts(...)`
 (`streaming/static-hosts.js`) when boundaries stream scriptless `th: 1`
 custom-element hosts (or use a conditional
 `@microsoft/webui-framework/dpu-fallback.js` import for zero-JS scriptless HTML
@@ -1863,7 +1902,17 @@ Before emitting WebUI code, confirm:
       (`<dialog>`, `popover`, `<details>`).
 - [ ] `::view-transition-*` rules are in the entry template, not component CSS.
 - [ ] `prefers-reduced-motion` is honored wherever motion is used.
-- [ ] No conditions mix `&&` with `||`, use parentheses, or use a ternary.
+- [ ] No conditions mix `&&` with `||`, use parentheses, exceed 5 logical
+      operators, or use a ternary.
+- [ ] Every `<if lazy>` wraps a coarse-grained, initially-false boundary (never
+      tiny `< 1-2 KiB` fragments, icons, skeletons, error states, or SSR-visible
+      regions), nested `<if lazy>` is reserved for genuinely heavy sub-surfaces
+      opened by a distinct secondary user interaction (never same-render/click
+      waterfalls or tiny sub-UI) and paired with prefetching, mount-time
+      `hydratedCallback()` boot imports no dialog/menu/picker barrels,
+      `<if lazy>`-only components are not pre-registered in eager route preload
+      lists, and stale `$prefetch()` / `prefetchLazy()` calls are removed when
+      `lazy` is removed.
 - [ ] Every runtime native `<slot>` resolves to Shadow DOM (`<template shadowrootmode="open">`
       in a `--dom light` build); Light DOM static `<slot>` projection uses
       `<template w-inline>` or `<template w-inline="host">`.

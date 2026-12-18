@@ -101,10 +101,11 @@ The host receives the next occurrence as:
 - `name` is unique only within that owner.
 - `key` distinguishes multiple static occurrences of one component-owned
   declaration when required.
-- `deferrable` is `true` when the boundary sits in an entry-document HTML
-  parent (outside ShadowRoots and enclosing component spans) and can be
-  deferred out of order via `advance()` and later resolved via
-  `resume()` / `resume_current()` (`resumeCurrent()`).
+- `deferrable` is `true` when the boundary sits in a Document TreeScope (Light
+  DOM) HTML parent — in the entry document or inside Light-DOM component
+  templates and routed `<outlet />` descendants, outside ShadowRoots — and can
+  be deferred out of order via `advance()` and later resolved via `resume()` /
+  `resume_current()` (`resumeCurrent()`).
 
 ## Fallback markup
 
@@ -134,7 +135,7 @@ render placeholder HTML when the host defers the boundary with `advance()`:
   or WebUI component hosts.
 - Add the boolean `defer` attribute (`<boundary name="hero" defer>`) when you
   want build-time verification that a fallback-free boundary is placed in a
-  deferrable Document HTML parent.
+  deferrable Document TreeScope (Light DOM) HTML parent.
 
 ### Keys for multiple static callsites
 
@@ -225,7 +226,7 @@ while (!step.done && step.boundary) {
     step = session.advance(); // emits placeholder, parks b, flushes onward
     res.write(step.bytes);
   } else {
-    // Component-owned and ShadowRoot boundaries stream inline in-order:
+    // ShadowRoot-enclosed boundaries stream inline in-order:
     const state = await loadBoundary(b);
     step = session.resume(b.instanceId, state, 'final');
     res.write(step.bytes);
@@ -297,16 +298,19 @@ overlays that frozen parent state. Resolution order remains:
   content, raw or inert elements, authored `<template>`, or table/select
   foster-parenting contexts.
 - Out-of-order deferral (`advance()` on a pending boundary, `<fallback>`, or
-  `defer`) requires an entry-document HTML parent outside ShadowRoots and
-  enclosing component spans (entry `<body>`, entry `<if>`, or inline
-  Document-scoped `<route>` content). Authoring `<fallback>` or `defer`
-  directly or transitively inside a ShadowRoot or enclosing component template
-  fails the build with `boundary-not-deferrable` so enclosing component spans
-  always hydrate only after their boundary DOM is present. Boundaries inside
-  ShadowRoots or component templates without `<fallback>` or `defer` remain
-  valid for in-order `resume()`. Shadow DOM and Light DOM components *inside*
-  an entry-document `<boundary>` are fully supported for out-of-order
-  streaming.
+  `defer`) requires a Document TreeScope (Light DOM) HTML parent outside
+  ShadowRoots — entry `<body>`, entry `<if>`, inline `<route>` content, or
+  Light-DOM component templates and routed `<outlet />` descendants. Pass
+  `{ spans: streamingSpans }` (`@microsoft/webui-framework/streaming/spans.js`)
+  to `startStreaming()` so enclosing Light-DOM layout shells hydrate early
+  while direct-owner component spans park until their deferred boundaries
+  resolve before `</body>`. Authoring `<fallback>` or `defer` directly or
+  transitively inside a ShadowRoot fails the build with
+  `boundary-not-deferrable` because `<template for>` patches in `<body>` cannot
+  cross shadow boundaries. Boundaries inside ShadowRoots without `<fallback>`
+  or `defer` remain valid for in-order `resume()`. Shadow DOM and Light DOM
+  components *inside* a deferrable `<boundary>` are fully supported for
+  out-of-order streaming.
 - `<fallback>` must be a single, attribute-free direct child of `<boundary>`
   (`invalid-boundary-fallback`) and cannot contain component hosts, routes,
   outlets, lazy `<if>`, or nested boundaries.

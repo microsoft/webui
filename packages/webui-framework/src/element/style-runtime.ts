@@ -89,16 +89,9 @@ export function requireComponentStyleRuntime(
   ownerDocument: Document = globalThis.document,
   ssrLight?: boolean,
 ): ComponentStyleRuntime | undefined {
-  const links = !componentStyleRuntime || (meta.sd && installedStyleCaps === 1)
-    ? containsTemplateLinks(meta)
-    : false;
-  if (componentStyleRuntime && !links) {
-    return componentStyleRuntime;
-  }
-  if (
-    links ||
-    hasCatalogStyleWork(tag, ownerDocument, ssrLight)
-  ) {
+  if (componentStyleRuntime && (!meta.sd || installedStyleCaps !== 1)) return componentStyleRuntime;
+  const links = containsTemplateLinks(meta);
+  if (links || (!componentStyleRuntime && hasCatalogStyleWork(tag, ownerDocument, ssrLight))) {
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
       const s = (ownerDocument?.defaultView ?? globalThis.window)?.__webui?.componentStyles;
       const k = links
@@ -116,7 +109,7 @@ export function requireComponentStyleRuntime(
     }
     fail('Missing.');
   }
-  return;
+  return componentStyleRuntime;
 }
 
 /** Resolve the Document or ShadowRoot that owns a host's styles. */

@@ -268,11 +268,10 @@ export function preloadComponentAssetStyles(
 export function promotedComponentLinkSheet(
   owner: Document,
   resource: string | { href: string; base?: string },
-  existingOnly?: boolean,
 ): CSSStyleSheet | undefined {
   const href = typeof resource === 'string' ? resource : resolveAsset(resource.href, owner, resource);
   const record = componentLinkRecords.get(owner)?.get(href);
-  return record && (record.sh ?? (existingOnly ? undefined : promoteSource(record)));
+  return record && (record.sh ?? promoteSource(record));
 }
 
 /**
@@ -979,7 +978,10 @@ function shareLoadedLinks(
 ): boolean {
   if (root.adoptedStyleSheets?.length !== prev) return false;
   for (let el = links[0].nextElementSibling; el; el = el.nextElementSibling) {
-    if (el.getAttribute('data-webui-resource') && !links.includes(el as HTMLLinkElement)) {
+    if (
+      (el.getAttribute('data-webui-resource') && !links.includes(el as HTMLLinkElement)) ||
+      (el.localName === 'webui-route' && el.querySelector?.('[data-webui-resource]'))
+    ) {
       return false;
     }
   }

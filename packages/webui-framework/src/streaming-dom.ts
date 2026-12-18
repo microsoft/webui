@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 export const BOUNDARY_SCRIPT_ATTR = 'data-webui-boundary';
+export const MAX_BOUNDARY_OCCURRENCES = 512;
 export const MAX_ELEMENTS_PER_BOUNDARY = 10_000;
 export const MAX_MARKER_SCAN_NODES = 50_000;
 export const MAX_BOUNDARY_SCRIPT_SCAN = 8;
@@ -26,6 +27,11 @@ export const STREAMING_SPAN_HOST_ATTR = 'data-ws-span';
  * ancestor element, so nothing outside this graph parses the value.
  */
 export const STREAMING_ENCLOSING_SPAN_ATTR = 'data-ws-enclosing';
+
+/** Narrow a parsed JSON value to a non-null, non-array object. */
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
 
 /** Throw a plain Error; shared cold helper across streaming modules. */
 export function throwStreamingError(message: string): never {

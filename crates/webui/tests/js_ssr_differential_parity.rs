@@ -3504,3 +3504,167 @@ fn parity_mixed_css_strategy_overrides_render_partial_and_stream() {
         );
     }
 }
+
+#[test]
+fn parity_routed_light_dom_shell_outlet_deferred_boundaries_b_c_a() {
+    let files = [
+        (
+            "index.html",
+            concat!(
+                "<!doctype html><html><head><title>Routed Light DOM</title></head><body>",
+                r#"<route path="/" component="app-shell">"#,
+                r#"<route path="/" component="home-page" exact></route>"#,
+                "</route>",
+                "</body></html>",
+            ),
+        ),
+        (
+            "app-shell.html",
+            r#"<div class="shell"><header>{{appTitle}}</header><main><outlet /></main><footer>{{footerText}}</footer></div>"#,
+        ),
+        (
+            "app-shell.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class AppShell extends WebUIElement {
+  @observable appTitle = "";
+  @observable footerText = "";
+}
+customElements.define("app-shell", AppShell);"#,
+        ),
+        (
+            "home-page.html",
+            concat!(
+                "<section>",
+                "<h2>{{heading}}</h2>",
+                r#"<boundary name="slot-a" defer><fallback><div class="skel">Loading A...</div></fallback><slot-card></slot-card></boundary>"#,
+                r#"<boundary name="slot-b" defer><fallback><div class="skel">Loading B...</div></fallback><slot-card></slot-card></boundary>"#,
+                r#"<boundary name="slot-c" defer><fallback><div class="skel">Loading C...</div></fallback><p class="note">{{noteText}}</p></boundary>"#,
+                "</section>",
+            ),
+        ),
+        (
+            "home-page.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class HomePage extends WebUIElement {
+  @observable heading = "";
+  @observable noteText = "";
+}
+customElements.define("home-page", HomePage);"#,
+        ),
+        ("slot-card.html", r#"<article>{{cardLabel}}</article>"#),
+        (
+            "slot-card.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class SlotCard extends WebUIElement {
+  @observable cardLabel = "";
+}
+customElements.define("slot-card", SlotCard);"#,
+        ),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Link,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let shell_state = json!({
+        "appTitle": "Workspace",
+        "footerText": "Ready",
+        "heading": "Home"
+    });
+    let state_b = json!({ "cardLabel": "Card B" });
+    let state_c = json!({ "noteText": "Note C" });
+    let state_a = json!({ "cardLabel": "Card A" });
+
+    let stream_nonce = test_nonce();
+    let mut sess_opts = SessionOptions::new("index.html", "/");
+    sess_opts.nonce = Some(stream_nonce.clone());
+
+    let protocol_arc =
+        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+    let handler_arc = std::sync::Arc::new(fx.handler());
+    let mut rust_sess =
+        StreamingSession::new(handler_arc, protocol_arc, sess_opts).expect("new session");
+
+    let s0 = rust_sess.start(&shell_state).expect("start");
+    let b_a = s0.boundary.as_ref().expect("slot-a");
+    assert!(b_a.deferrable);
+    let s1 = rust_sess.advance().expect("defer a");
+    let b_b = s1.boundary.as_ref().expect("slot-b");
+    assert!(b_b.deferrable);
+    let s2 = rust_sess.advance().expect("defer b");
+    let b_c = s2.boundary.as_ref().expect("slot-c");
+    assert!(b_c.deferrable);
+    let s3 = rust_sess.advance().expect("defer c to body_end");
+    assert!(s3.boundary.is_none() && !s3.done);
+
+    // Resolve out-of-order: B -> C -> A
+    let sb = rust_sess
+        .resume(b_b.instance_id, &state_b, BoundaryMode::Final)
+        .expect("resume b");
+    let sc = rust_sess
+        .resume(b_c.instance_id, &state_c, BoundaryMode::Final)
+        .expect("resume c");
+    let sa = rust_sess
+        .resume(b_a.instance_id, &state_a, BoundaryMode::Final)
+        .expect("resume a");
+    let done = rust_sess.advance().expect("terminal");
+    assert!(done.done);
+
+    let rust_steps: Vec<(String, usize)> = vec![
+        (String::from_utf8(s0.bytes).unwrap(), 0),
+        (String::from_utf8(s1.bytes).unwrap(), 1),
+        (String::from_utf8(s2.bytes).unwrap(), 2),
+        (String::from_utf8(s3.bytes).unwrap(), 3),
+        (String::from_utf8(sb.bytes).unwrap(), 2),
+        (String::from_utf8(sc.bytes).unwrap(), 1),
+        (String::from_utf8(sa.bytes).unwrap(), 0),
+        (String::from_utf8(done.bytes).unwrap(), 0),
+    ];
+
+    assert!(rust_steps[3].0.contains(r#""pendingDeferred":3"#));
+    assert!(rust_steps[4].0.contains(r#""enclosingSpanInstanceId":1"#));
+    assert!(rust_steps[5].0.contains(r#""enclosingSpanInstanceId":1"#));
+    assert!(rust_steps[6].0.contains(r#""enclosingSpanInstanceId":1"#));
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([{
+            "kind": "stream",
+            "name": "routed-light-dom-bca",
+            "options": { "nonce": stream_nonce },
+            "ops": [
+                { "op": "start", "state": shell_state },
+                { "op": "advance" },
+                { "op": "advance" },
+                { "op": "advance" },
+                { "op": "resume", "id": 1, "state": state_b, "mode": "final" },
+                { "op": "resume", "id": 2, "state": state_c, "mode": "final" },
+                { "op": "resume", "id": 0, "state": state_a, "mode": "final" },
+                { "op": "advance" }
+            ]
+        }]),
+    );
+
+    let js_steps = res[0]["steps"].as_array().unwrap();
+    assert_eq!(js_steps.len(), rust_steps.len());
+    for (i, (rust_chunk, expected_deferred)) in rust_steps.iter().enumerate() {
+        assert_html_eq(
+            &format!("routed Light DOM DPU step {i}"),
+            js_steps[i]["bytes"].as_str().unwrap(),
+            rust_chunk,
+        );
+        assert_eq!(
+            js_steps[i]["deferredCount"].as_u64(),
+            Some(*expected_deferred as u64),
+            "deferredCount mismatch at step {i}"
+        );
+    }
+    assert_eq!(js_steps[7]["done"].as_bool(), Some(true));
+}

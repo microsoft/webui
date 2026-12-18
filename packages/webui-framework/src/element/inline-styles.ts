@@ -25,12 +25,10 @@ import {
 } from './style-catalog.js';
 import {
   createNonced,
-  demoteAdoptedSheets,
   insertMarker,
   isDocument,
   markerScope,
   owningDocument,
-  shadowPromoteOps,
   type StyleTarget,
 } from './style-common.js';
 import { enableInlineStyleEngine } from './styles.js';
@@ -143,7 +141,7 @@ export function appendStyleResource(
 
 /** Install only the inline `<style>` component stylesheet engine. */
 export function installInlineStylesRuntime(): void {
-  const runtime = enableInlineStyleEngine([appendStyleResource, promoteInlineStyle, demoteAdoptedSheets, shadowPromoteOps]);
+  const runtime = enableInlineStyleEngine([appendStyleResource, promoteInlineStyle]);
   runtime.cb = captureInlineStylesBeforeRemove;
   if (typeof window < 'u' && typeof window.addEventListener === 'function') {
     window.__webuiCaptureStyles = captureInlineStylesBeforeRemove;
