@@ -437,7 +437,6 @@ pub fn run(args: &[String]) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         failure => {
-            kill_servers(&mut servers);
             report_wait_failure(failure, timeout);
             return ExitCode::FAILURE;
         }
@@ -865,36 +864,48 @@ fn wait_for_ports(
 }
 
 fn check_for_exited_server(servers: &mut [StartedServer]) -> Option<WaitOutcome> {
-    for server in servers.iter_mut() {
-        match server.child.try_wait() {
-            Ok(Some(status)) => {
-                let output = server.child.drain_and_snapshot_output();
-                return Some(WaitOutcome::ServerExited {
-                    label: format!("{}/{}", server.suite, server.script),
-                    status: format_exit_status(status),
-                    output,
-                });
-            }
-            Ok(None) => {}
-            Err(err) => {
-                let output = server.child.snapshot_output();
-                return Some(WaitOutcome::ServerExited {
-                    label: format!("{}/{}", server.suite, server.script),
-                    status: format!("wait error: {err}"),
-                    output,
-                });
-            }
+    let exited = find_exited_server(servers)?;
+    // Shut down and boundedly drain the entire server group while the exited
+    // Unix leader is still unreaped (avoiding PID-reuse signals), then read
+    // its reaped status and drained output.
+    kill_servers(servers);
+    let (idx, peek_err) = exited;
+    let server = &servers[idx];
+    let status = match peek_err {
+        Some(err) => format!("wait error: {err}"),
+        None => match server.child.reaped_status() {
+            Some(status) => format_exit_status(status),
+            None => "exited".to_string(),
+        },
+    };
+    Some(WaitOutcome::ServerExited {
+        label: format!("{}/{}", server.suite, server.script),
+        status,
+        output: server.child.snapshot_output(),
+    })
+}
+
+fn find_exited_server(servers: &mut [StartedServer]) -> Option<(usize, Option<std::io::Error>)> {
+    for (idx, server) in servers.iter_mut().enumerate() {
+        match server.child.peek_exited() {
+            Ok(true) => return Some((idx, None)),
+            Ok(false) => {}
+            Err(err) => return Some((idx, Some(err))),
         }
     }
     None
 }
 
-fn build_timeout_outcome(targets: &[PortTarget], servers: &[StartedServer]) -> WaitOutcome {
+fn build_timeout_outcome(targets: &[PortTarget], servers: &mut [StartedServer]) -> WaitOutcome {
     let unready: Vec<(u16, &'static str)> = targets
         .iter()
         .filter(|target| !target.ready)
         .map(|target| (target.port, target.suite))
         .collect();
+    // Shut down all servers together and boundedly drain their pipe readers
+    // first so partial unterminated lines reach EOF and are flushed before we
+    // collect timeout diagnostics.
+    kill_servers(servers);
     let diagnostics: Vec<(String, Vec<String>)> = servers
         .iter()
         .filter(|server| unready.iter().any(|&(_, suite)| suite == server.suite))
@@ -979,11 +990,9 @@ fn is_port_ready(port: u16) -> bool {
 }
 
 fn kill_servers(servers: &mut [StartedServer]) {
-    let mut children: Vec<&mut process::ManagedChild> = servers
-        .iter_mut()
-        .map(|server| server.child.child_mut())
-        .collect();
-    process::terminate_group_gracefully(&mut children);
+    let mut children: Vec<&mut CapturedChild> =
+        servers.iter_mut().map(|server| &mut server.child).collect();
+    process::terminate_captured_group(&mut children);
 }
 
 /// Set an environment variable on the current process. Wrapped here
@@ -1172,6 +1181,28 @@ mod tests {
         Ok(())
     }
 
+    fn wait_for_captured_line(
+        child: &CapturedChild,
+        expected: &str,
+        deadline: Duration,
+    ) -> Result<(), String> {
+        let start = Instant::now();
+        while start.elapsed() < deadline {
+            if child
+                .snapshot_output()
+                .iter()
+                .any(|line| line.contains(expected))
+            {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Err(format!(
+            "timed out waiting for captured line containing '{expected}'; captured: {:?}",
+            child.snapshot_output()
+        ))
+    }
+
     #[test]
     fn wait_for_ports_reports_captured_output_on_timeout() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -1183,11 +1214,16 @@ mod tests {
             "node",
             &[
                 "-e",
-                "console.error('still-initializing'); setTimeout(() => {}, 30000);",
+                "process.stderr.write('partial-startup-error'); console.log('still-initializing'); setTimeout(() => {}, 30000);",
             ],
         );
         let child = process::spawn_command_captured("slow-suite/start:server", &mut command)
             .ok_or("failed to spawn sleeping node fixture")?;
+
+        // Wait for Node to emit its startup output before exercising the short
+        // readiness timeout so slow CI scheduling cannot race the assertion.
+        wait_for_captured_line(&child, "still-initializing", Duration::from_secs(10))?;
+
         let mut servers = vec![StartedServer {
             suite: "slow-suite",
             script: "start:server",
@@ -1200,14 +1236,12 @@ mod tests {
         }];
         let ctrlc = AtomicBool::new(false);
 
-        // Give node a brief moment to emit its startup line before timeout expires.
         let outcome = wait_for_ports(
             &mut targets,
             &mut servers,
-            Duration::from_millis(800),
+            Duration::from_millis(150),
             &ctrlc,
         );
-        kill_servers(&mut servers);
 
         match outcome {
             WaitOutcome::TimedOut {
@@ -1222,7 +1256,15 @@ mod tests {
                         .1
                         .iter()
                         .any(|line| line.contains("still-initializing")),
-                    "expected captured output in timeout diagnostics, got: {:?}",
+                    "expected captured complete line in timeout diagnostics, got: {:?}",
+                    diagnostics[0].1
+                );
+                assert!(
+                    diagnostics[0]
+                        .1
+                        .iter()
+                        .any(|line| line.contains("partial-startup-error")),
+                    "expected drained partial line without newline in timeout diagnostics, got: {:?}",
                     diagnostics[0].1
                 );
             }

@@ -66,6 +66,7 @@ impl<'a> ReservedPort<'a> {
 /// wrapper processes and their descendants are cleaned up on drop.
 pub struct ManagedChild {
     inner: Child,
+    reaped: Option<std::process::ExitStatus>,
     #[cfg(windows)]
     _job: sys::JobHandle,
     #[cfg(windows)]
@@ -73,14 +74,50 @@ pub struct ManagedChild {
 }
 
 impl ManagedChild {
+    /// Return whether the direct child has already been reaped.
+    #[must_use]
+    pub fn is_reaped(&self) -> bool {
+        self.reaped.is_some()
+    }
+
+    /// Return the cached exit status once the child has been reaped.
+    #[must_use]
+    pub fn reaped_status(&self) -> Option<std::process::ExitStatus> {
+        self.reaped
+    }
+
+    /// Check whether the child has exited without reaping a Unix process-group
+    /// leader, keeping its PID/PGID pinned until group cleanup completes.
+    pub fn peek_exited(&mut self) -> std::io::Result<bool> {
+        if self.reaped.is_some() {
+            return Ok(true);
+        }
+
+        #[cfg(unix)]
+        {
+            sys::peek_exited(&self.inner)
+        }
+
+        #[cfg(windows)]
+        {
+            Ok(self.try_wait()?.is_some())
+        }
+    }
+
     /// Check if the child has exited without blocking.
     pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        if let Some(status) = self.reaped {
+            return Ok(Some(status));
+        }
+
         #[cfg(windows)]
         if self.pending_exit.is_some() {
             if self._job.has_active_processes() {
                 return Ok(None);
             }
-            return Ok(self.pending_exit.take());
+            let status = self.pending_exit.take();
+            self.reaped = status;
+            return Ok(status);
         }
 
         let status = self.inner.try_wait()?;
@@ -91,7 +128,13 @@ impl ManagedChild {
                 self.pending_exit = Some(status);
                 return Ok(None);
             }
+            self.reaped = Some(status);
             return Ok(Some(status));
+        }
+
+        #[cfg(not(windows))]
+        if let Some(status) = status {
+            self.reaped = Some(status);
         }
 
         Ok(status)
@@ -99,6 +142,10 @@ impl ManagedChild {
 
     /// Block until the child exits and return its status.
     pub fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        if let Some(status) = self.reaped {
+            return Ok(status);
+        }
+
         #[cfg(windows)]
         loop {
             if let Some(status) = self.try_wait()? {
@@ -108,11 +155,27 @@ impl ManagedChild {
         }
 
         #[cfg(not(windows))]
-        self.inner.wait()
+        {
+            let status = self.inner.wait()?;
+            self.reaped = Some(status);
+            Ok(status)
+        }
     }
 
-    /// Force-kill the child process.
+    /// Send a graceful stop signal to the child's process group if not reaped.
+    fn signal_graceful_stop(&self) {
+        if self.reaped.is_some() {
+            return;
+        }
+        sys::send_graceful_stop(&self.inner);
+    }
+
+    /// Force-kill the child process and its process group if not yet reaped.
     pub fn kill(&mut self) -> std::io::Result<()> {
+        if self.reaped.is_some() {
+            return Ok(());
+        }
+
         #[cfg(windows)]
         {
             self._job.terminate_all();
@@ -164,6 +227,7 @@ fn spawn_managed(command: &mut Command) -> Result<ManagedChild, std::io::Error> 
 
     Ok(ManagedChild {
         inner: child,
+        reaped: None,
         #[cfg(windows)]
         _job,
         #[cfg(windows)]
@@ -260,14 +324,16 @@ pub struct CapturedChild {
 }
 
 impl CapturedChild {
-    /// Check if the child has exited without blocking.
-    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        self.child.try_wait()
+    /// Check whether the child has exited without reaping a Unix process-group
+    /// leader, keeping its PID/PGID pinned until group cleanup completes.
+    pub fn peek_exited(&mut self) -> std::io::Result<bool> {
+        self.child.peek_exited()
     }
 
-    /// Borrow the underlying [`ManagedChild`] for group lifecycle management.
-    pub fn child_mut(&mut self) -> &mut ManagedChild {
-        &mut self.child
+    /// Return the cached exit status once the child has been reaped.
+    #[must_use]
+    pub fn reaped_status(&self) -> Option<std::process::ExitStatus> {
+        self.child.reaped_status()
     }
 
     /// Snapshot the currently buffered output lines without stopping the child.
@@ -279,33 +345,85 @@ impl CapturedChild {
         };
         guard.iter().cloned().collect()
     }
+}
 
-    /// Stop the child process group so its pipes reach EOF, wait boundedly for
-    /// reader threads to drain, and return the captured tail of stdout/stderr.
-    #[must_use]
-    pub fn drain_and_snapshot_output(&mut self) -> Vec<String> {
-        terminate_gracefully(&mut self.child);
-
-        if !wait_for_readers(&self.reader_state, READER_DRAIN_GRACE) {
-            // A descendant in the process group may still hold stdout/stderr
-            // open (for example, on Unix after a wrapper exits while a child
-            // ignores SIGTERM). Force-kill the process group before giving the
-            // readers one bounded final window to observe EOF.
-            let _ = self.child.kill();
-            let _ = self.child.try_wait();
-            let _ = wait_for_readers(&self.reader_state, READER_DRAIN_FORCE_TIMEOUT);
+/// Gracefully stop all captured children in parallel, boundedly drain their
+/// pipe readers (escalating to a process-group force kill while Unix leaders
+/// remain unreaped), then reap every leader and join finished readers.
+pub fn terminate_captured_group(children: &mut [&mut CapturedChild]) {
+    let exited = stop_captured_leaders(children);
+    for (child, &has_exited) in children.iter_mut().zip(&exited) {
+        if !has_exited {
+            let _ = child.child.kill();
         }
+    }
 
-        if active_reader_count(&self.reader_state) == 0 {
-            for reader in self.readers.drain(..) {
+    drain_captured_group_readers(children);
+
+    for child in children.iter_mut() {
+        if !child.child.is_reaped() {
+            let _ = child.child.wait();
+        }
+        if active_reader_count(&child.reader_state) == 0 {
+            for reader in child.readers.drain(..) {
                 let _ = reader.join();
             }
         } else {
             // Avoid blocking indefinitely if an escaped process still holds a pipe.
-            self.readers.clear();
+            child.readers.clear();
         }
+    }
+}
 
-        self.snapshot_output()
+fn stop_captured_leaders(children: &mut [&mut CapturedChild]) -> Vec<bool> {
+    let mut exited: Vec<bool> = children
+        .iter()
+        .map(|child| child.child.is_reaped())
+        .collect();
+
+    for (child, &already_reaped) in children.iter().zip(&exited) {
+        if !already_reaped {
+            child.child.signal_graceful_stop();
+        }
+    }
+
+    let deadline = Instant::now() + GRACEFUL_TIMEOUT;
+    while Instant::now() < deadline && exited.iter().any(|&done| !done) {
+        for (i, child) in children.iter_mut().enumerate() {
+            if !exited[i] {
+                exited[i] = matches!(child.child.peek_exited(), Ok(true));
+            }
+        }
+        if exited.iter().any(|&done| !done) {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    exited
+}
+
+fn drain_captured_group_readers(children: &mut [&mut CapturedChild]) {
+    let grace_deadline = Instant::now() + READER_DRAIN_GRACE;
+    let mut still_open = Vec::new();
+    for (i, child) in children.iter().enumerate() {
+        if !wait_for_readers_until(&child.reader_state, grace_deadline) {
+            still_open.push(i);
+        }
+    }
+
+    if still_open.is_empty() {
+        return;
+    }
+
+    // A descendant in the process group may still hold stdout/stderr open
+    // (for example, on Unix after a wrapper exits while a child ignores
+    // SIGTERM). Force-kill the group while the leader is still unreaped.
+    for &i in &still_open {
+        let _ = children[i].child.kill();
+    }
+
+    let force_deadline = Instant::now() + READER_DRAIN_FORCE_TIMEOUT;
+    for &i in &still_open {
+        let _ = wait_for_readers_until(&children[i].reader_state, force_deadline);
     }
 }
 
@@ -385,9 +503,8 @@ fn active_reader_count(state: &(Mutex<usize>, Condvar)) -> usize {
     *guard
 }
 
-fn wait_for_readers(state: &(Mutex<usize>, Condvar), timeout: Duration) -> bool {
+fn wait_for_readers_until(state: &(Mutex<usize>, Condvar), deadline: Instant) -> bool {
     let (lock, cvar) = state;
-    let deadline = Instant::now() + timeout;
     let mut remaining = match lock.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -573,17 +690,25 @@ fn is_local_port_available(port: u16) -> bool {
 // Graceful shutdown
 // ---------------------------------------------------------------------------
 pub fn terminate_gracefully(managed: &mut ManagedChild) {
-    sys::send_graceful_stop(&managed.inner);
+    if managed.is_reaped() {
+        return;
+    }
+
+    managed.signal_graceful_stop();
 
     let deadline = Instant::now() + GRACEFUL_TIMEOUT;
+    let mut exited = false;
     while Instant::now() < deadline {
-        if matches!(managed.try_wait(), Ok(Some(_))) {
-            return;
+        if matches!(managed.peek_exited(), Ok(true)) {
+            exited = true;
+            break;
         }
         thread::sleep(Duration::from_millis(50));
     }
 
-    let _ = managed.kill();
+    if !exited {
+        let _ = managed.kill();
+    }
     let _ = managed.wait();
 }
 
@@ -655,19 +780,22 @@ pub fn wait_for_group(children: &mut [(&str, ManagedChild)]) -> ExitCode {
 }
 
 /// Signal all children gracefully in parallel, then force-kill any that don't
-/// exit within [`GRACEFUL_TIMEOUT`].
+/// exit within [`GRACEFUL_TIMEOUT`]. Already-reaped children are skipped so
+/// their numeric PIDs are never signaled again.
 pub fn terminate_group_gracefully(children: &mut [&mut ManagedChild]) {
-    for child in children.iter_mut() {
-        sys::send_graceful_stop(&child.inner);
+    let mut done: Vec<bool> = children.iter().map(|child| child.is_reaped()).collect();
+
+    for (child, &already_reaped) in children.iter().zip(&done) {
+        if !already_reaped {
+            child.signal_graceful_stop();
+        }
     }
 
     let deadline = Instant::now() + GRACEFUL_TIMEOUT;
-    let mut done = vec![false; children.len()];
-
     while Instant::now() < deadline && done.iter().any(|d| !d) {
         for (i, child) in children.iter_mut().enumerate() {
             if !done[i] {
-                done[i] = matches!(child.try_wait(), Ok(Some(_)));
+                done[i] = matches!(child.peek_exited(), Ok(true));
             }
         }
         if done.iter().any(|d| !d) {
@@ -678,6 +806,8 @@ pub fn terminate_group_gracefully(children: &mut [&mut ManagedChild]) {
     for (i, child) in children.iter_mut().enumerate() {
         if !done[i] {
             let _ = child.kill();
+        }
+        if !child.is_reaped() {
             let _ = child.wait();
         }
     }
@@ -709,6 +839,35 @@ mod sys {
                 libc::setpgid(0, 0);
                 Ok(())
             });
+        }
+    }
+
+    /// Check whether `child` has exited without reaping it, keeping its PID
+    /// and process-group ID pinned in the kernel until cleanup finishes.
+    #[allow(unsafe_code)]
+    pub fn peek_exited(child: &Child) -> std::io::Result<bool> {
+        let id = libc::id_t::from(child.id());
+        loop {
+            // SAFETY: `siginfo_t` is a plain C struct; zero-initialization is
+            // required by POSIX `waitid` with `WNOHANG` so `si_signo == 0`
+            // reliably indicates no child state change.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    id,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                return Ok(info.si_signo == libc::SIGCHLD);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
         }
     }
 
@@ -1092,7 +1251,10 @@ mod tests {
     fn test_wait_for_readers_times_out_when_reader_stays_active() {
         let state = (Mutex::new(1usize), Condvar::new());
         let start = Instant::now();
-        assert!(!wait_for_readers(&state, Duration::from_millis(50)));
+        assert!(!wait_for_readers_until(
+            &state,
+            start + Duration::from_millis(50)
+        ));
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 
@@ -1110,17 +1272,25 @@ mod tests {
 
         let exit_deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < exit_deadline {
-            if captured.try_wait()?.is_some() {
+            if captured.peek_exited()? {
                 break;
             }
             thread::sleep(Duration::from_millis(20));
         }
 
+        // Leader must remain unreaped while peek_exited() observes its exit.
+        assert!(captured.reaped_status().is_none());
+
         let start = Instant::now();
-        let lines = captured.drain_and_snapshot_output();
+        terminate_captured_group(&mut [&mut captured]);
+        let lines = captured.snapshot_output();
         assert!(
             start.elapsed() < Duration::from_secs(5),
-            "drain_and_snapshot_output must not hang when a descendant ignores SIGTERM"
+            "terminate_captured_group must not hang when a descendant ignores SIGTERM"
+        );
+        assert!(
+            captured.reaped_status().is_some(),
+            "terminate_captured_group must reap the leader after group cleanup"
         );
         assert!(
             lines.iter().any(|line| line.contains("wrapper-exiting")),
@@ -1142,12 +1312,14 @@ mod tests {
             .ok_or("failed to spawn node fixture")?;
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if captured.try_wait()?.is_some() {
+            if captured.peek_exited()? {
                 break;
             }
             thread::sleep(Duration::from_millis(20));
         }
-        let lines = captured.drain_and_snapshot_output();
+        terminate_captured_group(&mut [&mut captured]);
+        let lines = captured.snapshot_output();
+        assert!(captured.reaped_status().is_some());
         assert_eq!(lines.len(), MAX_CAPTURED_LINES);
         assert_eq!(
             lines.first().map(String::as_str),
