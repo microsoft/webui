@@ -195,6 +195,50 @@ button[data-active] {
 Keep layout, transitions, and animations in CSS. Honor
 `prefers-reduced-motion` when adding motion.
 
+## Lazy Boundary Pitfalls
+
+`<if lazy>` works best when boundaries stay coarse, waterfall-free, and cleanly
+separated from mount-time code. Avoid these common mistakes:
+
+1. **Micro-splitting small fragments:** Wrapping `< 1-2 KiB` gzipped markup,
+   individual `<svg>` icons, short error `<p>` tags, empty states, loading
+   skeletons, or individual sibling notice bars in separate `<if lazy>` blocks
+   costs more in pack metadata, manifest overhead, and async fetches than
+   inlining. Place **one** `<if lazy>` around an entire secondary section,
+   dialog host, drawer, or popover with non-lazy inner `<if>` branches. When
+   consolidating sibling conditions into `a || b || c`, stay within the
+   5-logical-operator `<if>` limit (never mixing `&&` and `||`), or expose a
+   single derived boolean when combining more than 6 branches.
+2. **Same-action `<if lazy>` waterfalls and tiny nested packs:** Do not nest
+   `<if lazy>` (intra-template or across components) when the inner branch
+   activates on the **same render or click** as the outer branch (turning one
+   action into a 2-3x serial round-trip waterfall), or for tiny sub-UI
+   (`< 1-2 KiB` gzipped, errors, spinners, small tabs) inside an already-lazy
+   component. Nested `<if lazy>` is appropriate when a **distinct secondary user
+   interaction** inside an already-lazy surface opens a genuinely heavy
+   sub-surface (such as a code editor/workspace or rich picker inside a lazy
+   drawer or modal), paired with `@pointerenter` / `@focus` prefetching: use
+   `prefetchLazy(this, { path, mode: 'ready' })` after the outer body loads for
+   same-template nesting (since `$prefetch(path)` only scans the owner's root
+   template), or the child component's own `$prefetch(path)` when a separate
+   component owns the inner region.
+3. **Marking SSR-initial or feedback states `lazy`:** Keep SSR-initially-`true`
+   regions, default-open tabs, sign-in/landing views, SSR-rendered notices,
+   loading skeletons, and error/empty fallbacks inline so FCP, hydration, and
+   immediate feedback are never delayed.
+4. **Importing feature barrels on mount or eagerly pre-registering lazy-only
+   components:** Do not unconditionally `import()` a barrel module of dialogs,
+   menus, or pickers inside `hydratedCallback()` / `connectedCallback()`, and
+   do not list `<if lazy>`-only components in eager route preload lists or
+   static imports (`lazy-static-import-defeat`). Keep post-hydration boot in a
+   tiny isolated module, let `lazy.webui.js` load lazy-only components on
+   demand, pair intent triggers with `@pointerenter`/`@focus` `$prefetch()` or
+   `prefetchLazy()`, and remove stale prefetch calls whenever `lazy` is removed
+   from a branch.
+
+See [Designing lazy boundaries](/learn/lazy#designing-lazy-boundaries) for
+examples.
+
 ## Route-Scoped State
 
 Prepare the data the current page needs, not every application collection.
@@ -234,4 +278,8 @@ Before shipping a component:
 - Add browser behavior and observables only where used.
 - Notify observable setters when changing collections.
 - Use native controls, labeled inputs, template bindings, and stable keys.
+- Keep `<if lazy>` boundaries coarse-grained and initially-false, reserve nested
+  `<if lazy>` for heavy sub-surfaces opened by a distinct secondary interaction
+  with prefetching, and keep mount-time hydration boot separate from
+  intent-loaded modules.
 - Choose Light or Shadow DOM deliberately, and keep browser state public.

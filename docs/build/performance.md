@@ -204,6 +204,50 @@ overrides live in the
 [Hydration](/build/hydration) guide explains activation lifecycle and
 router prefetch handoff.
 
+### Size `<if lazy>` boundaries and avoid mount-time waterfalls
+
+Template packs reduce startup HTML and JavaScript only when each boundary is
+worth an async round-trip:
+
+- **Use coarse-grained boundaries only:** put **one** `<if lazy>` around an
+  entire secondary section, dialog host, drawer, or popover. Consolidate
+  sibling notice bars or modal hosts under a single `<if lazy>` wrapper with
+  non-lazy inner `<if>` branches (staying within the 5-logical-operator `<if>`
+  limit or exposing a single derived boolean). Do not micro-split `< 1-2 KiB`
+  gzipped fragments, individual `<svg>` icons, short error `<p>` tags, empty
+  states, or loading skeletons - pack metadata, manifest overhead, and extra
+  fetches cost more than inlining.
+- **Avoid same-action `<if lazy>` waterfalls:** do not nest `<if lazy>` when
+  the inner branch activates on the **same render or click** as the outer branch
+  (creating a 2-3x serial round-trip waterfall for one user action), or for tiny
+  sub-UI (`< 1-2 KiB` gzipped, errors, spinners, small tabs) inside an
+  already-lazy drawer, dock, action card, or utility dialog. Allow nested
+  `<if lazy>` only when a **distinct secondary user interaction** inside an
+  already-lazy surface opens a genuinely heavy sub-surface (such as a code
+  editor/workspace or rich picker inside a lazy drawer or modal), paired with
+  `@pointerenter` / `@focus` prefetching (`prefetchLazy(this, { path, mode: 'ready' })`
+  after the outer body loads for same-template nesting, since `$prefetch(path)`
+  only scans the owner's root template; a separate component owning the inner
+  region can use its own `$prefetch(path)`).
+- **Keep SSR-initial UI, skeletons, and error states inline:** never mark
+  SSR-initially-`true` regions, default-open tabs, sign-in/landing views,
+  SSR-rendered notices, loading skeletons, or error fallbacks `lazy`.
+- **Separate mount-time hydration boot from intent-loaded modules:** do not
+  unconditionally `import()` a barrel module from `hydratedCallback()` or
+  `connectedCallback()` that re-exports dialogs, menus, or search pickers.
+  Keep post-hydration boot in a tiny, isolated module and load dialogs, menus,
+  pickers, and rich-card renderers only on user intent or when matching data
+  renders.
+- **Avoid eager pre-registration and prune stale prefetches:** let
+  `lazy.webui.js` (and `lazy.<owner>.webui.js` sidecars) load `<if lazy>`-only
+  component definitions on demand instead of importing them statically
+  (`lazy-static-import-defeat`) or listing them in eager route preload lists.
+  Warm intent triggers with `@pointerenter`/`@focus` `$prefetch()` or
+  `prefetchLazy()`, and remove stale prefetch calls whenever `lazy` is removed
+  from a branch.
+
+See [Lazy template bodies](/learn/lazy) for concrete patterns and setup.
+
 ## Prefer view models over repeated template decisions
 
 Conditions are inexpensive, but hundreds of repeated branches still require

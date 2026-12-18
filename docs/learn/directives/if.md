@@ -35,15 +35,30 @@ becomes true:
 </if>
 ```
 
-`lazy` prefetches the pack when the user interacts with the owning component.
-Use `lazy="idle"`, `lazy="eager"`, or `lazy="demand"` to prefetch when the
-browser is idle, right after startup, or only when code calls `$prefetch()`. An
-initially true condition still renders on the server. The body keeps its owning
-template's state, events, refs, and loop scope; it does not become a component,
-and DOM-mode rules are unchanged. Await `this.$whenRendered()` after turning the
-condition on before you use refs inside the body. See
-[lazy template bodies](../lazy) for setup, triggers, prefetching from code,
-failures, styles, and hosting packs.
+Bare `lazy` (or `lazy="demand"`) loads on demand when the condition becomes true,
+or warms ahead of time when code calls `$prefetch()` (full template and script
+preparation) or `prefetchLazy()` (defaults to `'assets-only'` HTTP/disk cache
+warming; pass `mode: 'ready'` for full preparation - see
+[steerable low-memory prefetch](../lazy#steerable-low-memory-prefetch-prefetchlazy)).
+Use `lazy="intent"` to prefetch on interaction anywhere inside the owning
+component, `lazy="idle"` when the browser is idle, or `lazy="eager"` right after
+startup. An initially true condition still renders on the server. The body keeps
+its owning template's state, events, refs, and loop scope; it does not become a
+component, and DOM-mode rules are unchanged. Await `this.$whenRendered()` after
+turning the condition on before you use refs inside the body.
+
+Use one `<if lazy>` at coarse-grained, initially-false boundaries (a secondary
+section, dialog host, drawer, or popover) rather than micro-splitting tiny
+fragments (`< 1-2 KiB` gzipped), icons, skeletons, or error states. Do not nest
+`<if lazy>` when the inner branch activates on the same render or click as the
+outer branch or for tiny sub-UI inside an already-lazy component; reserve nested
+`<if lazy>` for genuinely heavy sub-surfaces opened by a distinct secondary user
+interaction, paired with `@pointerenter` / `@focus` prefetching
+(`prefetchLazy(this, { path, mode: 'ready' })` after the outer body loads for
+same-template nesting, or the child component's own `$prefetch(path)` when a
+separate component owns the inner region). See [lazy template bodies](../lazy)
+for setup, boundary design, triggers, prefetching from code, failures, styles,
+and hosting packs.
 
 ## Condition Expressions
 
@@ -96,6 +111,11 @@ Supported logical operators:
 ## Notes and Limitations
 
 - Conditions may nest; each expression supports at most 5 logical operators
+  (at most 6 operands). Exceeding 5 logical operators or mixing `&&` and `||`
+  emits the `unsupported-condition-operators` warning and fails codegen/render.
+  When consolidating sibling `<if>` or `<if lazy>` branches into one compound
+  `a || b || c` wrapper, keep it within 5 logical operators or expose a single
+  derived boolean so SSR and client evaluation stay compatible.
 - You cannot mix different types of logical operators (`&&` and `||`) in the same condition
 - Parentheses for grouping are not supported
 - The condition is evaluated against the current state object
