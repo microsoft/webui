@@ -1,8 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import type { SpanBypass } from './streaming-deferred.js';
+import type { PendingBoundaryUpdates, SpanBypass } from './streaming-deferred.js';
 import {
+  MAX_BOUNDARY_OCCURRENCES,
   MAX_MARKER_SCAN_NODES,
   safeRemove,
   safeRemoveAttribute,
@@ -25,6 +26,7 @@ type OpenSpan = [
   openChildren: number,
   pending?: number,
   state?: Record<string, unknown>,
+  updates?: PendingBoundaryUpdates[],
 ];
 
 const openSpans = new Map<number, OpenSpan>();
@@ -47,7 +49,6 @@ function registerEnclosingSpans(
   try {
     let current: Node | null = renderRoot;
     let hops = 0;
-    let stoppedParked = false;
 
     while (current && hops++ < MAX_MARKER_SCAN_NODES) {
       const t: number = current.nodeType;
@@ -60,8 +61,8 @@ function registerEnclosingSpans(
           const existing = openSpans.get(id);
           if (existing && !existing[1]) {
             if (existing[0] !== current) return `bad span ${id}`;
-            if (!scratch.length) return [String(enclosingSpanInstanceId), existing[0]];
-            stoppedParked = true;
+            if (!scratch.length) return [String(id), current as Element];
+            current = null;
             break;
           }
           scratch.push([current as Element, id]);
@@ -73,7 +74,7 @@ function registerEnclosingSpans(
     }
 
     if (!scratch.length) return `no span ${enclosingSpanInstanceId}`;
-    if (current && !stoppedParked) return `span walk > ${MAX_MARKER_SCAN_NODES}`;
+    if (current) return `span walk > ${MAX_MARKER_SCAN_NODES}`;
 
     for (let i = scratch.length - 1; i >= 0; i--) {
       const [host, id] = scratch[i];
@@ -113,7 +114,10 @@ function prepareSpanCompletion(
   range: HydrationRange,
   pendingDeferred?: number,
 ): string | null {
-  if (pendingDeferred !== undefined && ((pendingDeferred >>> 0) !== pendingDeferred || !pendingDeferred || pendingDeferred > 512)) {
+  if (
+    pendingDeferred !== undefined &&
+    (!Number.isSafeInteger(pendingDeferred) || pendingDeferred < 1 || pendingDeferred > MAX_BOUNDARY_OCCURRENCES)
+  ) {
     return `bad span ${id}`;
   }
   const [start, end] = range;
@@ -157,7 +161,6 @@ function completeSpan(
   if (parent?.[3]) parent[3]--;
   if (pendingDeferred) {
     span[1] = null;
-    span[2] = undefined;
     span[4] = pendingDeferred;
     span[5] = state;
   } else {
@@ -166,21 +169,27 @@ function completeSpan(
   }
 }
 
-function isParkedHost(el: Element): boolean {
-  return openSpans.get(spanIdOf(el))?.[1] === null;
-}
-
 function resolveDeferredSpan(
-  id: number,
+  id: number | undefined,
   state: Record<string, unknown> | undefined,
+  updates?: PendingBoundaryUpdates,
 ): readonly [host: Element, state: Record<string, unknown> | undefined] | null {
-  const span = openSpans.get(id);
+  const span = openSpans.get(id!);
   if (!span || span[1]) return null;
-  if (state) span[5] = span[5] ? { ...span[5], ...state } : state;
-  if (--span[4]! > 0) return null;
-  openSpans.delete(id);
-  safeRemoveAttribute(span[0], STREAMING_SPAN_HOST_ATTR);
-  return [span[0], span[5]];
+  if (state) span[5] = { ...span[5], ...state };
+  if (updates) updates[3]++, (span[6] ??= []).push(updates);
+  if (--span[4]!) return null;
+  const host = span[0];
+  openSpans.delete(id!);
+  safeRemoveAttribute(host, STREAMING_SPAN_HOST_ATTR);
+  if (span[6]) {
+    for (const b of span[6]) {
+      if (b[4]) span[5] = { ...span[5], ...b[4] };
+      if (!--b[3]) b[4] = undefined;
+      if (b[1] && 'setState' in host) b[0].push(host);
+    }
+  }
+  return [host, span[5]];
 }
 
 function abandonOpenSpans(): void {
@@ -205,7 +214,7 @@ export function streamingSpans(): void {
     completeSpan,
     abandonOpenSpans,
     () => openSpans.size,
-    isParkedHost,
+    (el) => openSpans.get(spanIdOf(el))?.[1] === null,
     resolveDeferredSpan,
   ];
 }

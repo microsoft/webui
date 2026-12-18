@@ -3426,8 +3426,9 @@ impl HtmlParser {
     /// Lexical nesting is already rejected while parsing, so this only has to
     /// look at the child records referenced between a start and end marker.
     fn find_transitively_nested_boundary(&self) -> Option<(String, String)> {
+        let mounts = self.route_mount_targets();
         let mut nested: Option<(u32, &str, &str)> = None;
-        for list in self.fragment_records.values() {
+        for (record_id, list) in &self.fragment_records {
             let mut active: Option<&WebUiFragmentBoundary> = None;
             for fragment in &list.fragments {
                 let Some(boundary) = active else {
@@ -3440,7 +3441,7 @@ impl HtmlParser {
                     active = None;
                     continue;
                 }
-                if !self.fragment_reaches_boundary(fragment) {
+                if !self.fragment_reaches_boundary(record_id.as_str(), fragment, &mounts) {
                     continue;
                 }
                 if nested
@@ -3459,8 +3460,13 @@ impl HtmlParser {
     }
 
     /// Whether a fragment inside a boundary body reaches a nested declaration
-    /// through one of its child records.
-    fn fragment_reaches_boundary(&self, fragment: &WebUIFragment) -> bool {
+    /// through one of its child records or mounted `<outlet />` route targets.
+    fn fragment_reaches_boundary(
+        &self,
+        owner_record_id: &str,
+        fragment: &WebUIFragment,
+        mounts: &HashMap<&str, Vec<&str>>,
+    ) -> bool {
         let reaches = |id: &str| {
             !id.is_empty()
                 && self
@@ -3472,6 +3478,9 @@ impl HtmlParser {
             Some(Fragment::Component(component)) => reaches(&component.fragment_id),
             Some(Fragment::ForLoop(for_loop)) => reaches(&for_loop.fragment_id),
             Some(Fragment::IfCond(if_cond)) => reaches(&if_cond.fragment_id),
+            Some(Fragment::Outlet(_)) => mounts
+                .get(owner_record_id)
+                .is_some_and(|targets| targets.iter().any(|target| reaches(target))),
             Some(Fragment::Route(route)) => {
                 let mut pending = vec![route];
                 while let Some(current) = pending.pop() {
@@ -13386,6 +13395,43 @@ mod tests {
         assert!(matches!(
             err,
             ParserError::Template(diag) if diag.error_code() == Some(codes::BOUNDARY_NOT_DEFERRABLE)
+        ));
+
+        // A shell `<boundary>` wrapping `<outlet />` when a mounted child route
+        // also declares a `<boundary>` must fail at compile time with `nested-boundary`:
+        let mut nested_outlet = HtmlParser::with_options(ParserOptions {
+            dom_strategy: DomStrategy::Light,
+            ..Default::default()
+        });
+        nested_outlet
+            .component_registry_mut()
+            .register_component(ComponentRegistration {
+                tag_name: "outer-shell",
+                html_content: r#"<boundary name="outer"><main><outlet /></main></boundary>"#,
+                css_content: None,
+                is_client_owned: true,
+                script_path: None,
+            })
+            .unwrap();
+        nested_outlet
+            .component_registry_mut()
+            .register_component(ComponentRegistration {
+                tag_name: "inner-route",
+                html_content: r#"<boundary name="inner" defer><p>done</p></boundary>"#,
+                css_content: None,
+                is_client_owned: true,
+                script_path: None,
+            })
+            .unwrap();
+        let err = nested_outlet
+            .parse(
+                "index.html",
+                r#"<body><route path="/" component="outer-shell"><route path="/" component="inner-route" exact></route></route></body>"#,
+            )
+            .expect_err("shell boundary wrapping an outlet whose child declares a boundary must fail");
+        assert!(matches!(
+            err,
+            ParserError::Template(diag) if diag.error_code() == Some(codes::NESTED_BOUNDARY)
         ));
     }
 

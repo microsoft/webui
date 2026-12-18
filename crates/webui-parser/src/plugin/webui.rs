@@ -356,12 +356,7 @@ impl WebUIParserPlugin {
             let tag_end = index + tag.close + 1;
 
             if fallback_depth > 0 {
-                let is_fallback = if tag.closing {
-                    remaining.starts_with("</fallback")
-                } else {
-                    remaining.starts_with("<fallback")
-                };
-                if is_fallback && tag.name == "fallback" {
+                if tag.name.eq_ignore_ascii_case("fallback") {
                     if tag.closing {
                         fallback_depth -= 1;
                         if fallback_depth == 0 {
@@ -5701,6 +5696,22 @@ mod tests {
         let metadata = generate_compiled_template("test-fallback-strip", &stripped);
         assert!(!metadata.contains("placeholder"));
         assert!(metadata.contains("label"));
+
+        // Case-insensitive closing `</FALLBACK>` must also terminate skipping cleanly.
+        let mixed_case = concat!(
+            "<section>",
+            r#"<boundary name="ready" defer>"#,
+            "<fallback>Loading</FALLBACK>",
+            "<span>{{label}}</span>",
+            "</boundary>",
+            "<p>after</p>",
+            "</section>",
+        );
+        let stripped_mixed = WebUIParserPlugin::strip_boundary_directive_tags(mixed_case);
+        assert_eq!(
+            stripped_mixed.as_ref(),
+            "<section><span>{{label}}</span><p>after</p></section>"
+        );
     }
 
     #[test]

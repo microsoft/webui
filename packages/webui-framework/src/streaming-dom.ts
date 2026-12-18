@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 export const BOUNDARY_SCRIPT_ATTR = 'data-webui-boundary';
+export const MAX_BOUNDARY_OCCURRENCES = 512;
 export const MAX_ELEMENTS_PER_BOUNDARY = 10_000;
 export const MAX_MARKER_SCAN_NODES = 50_000;
 export const MAX_BOUNDARY_SCRIPT_SCAN = 8;

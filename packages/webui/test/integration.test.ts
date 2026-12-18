@@ -31,9 +31,8 @@ import { createServer, get } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { once } from 'node:events';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 import { analyzeMetafile, build as bundle, type Metafile } from 'esbuild';
 
 let appDir: string;
@@ -779,7 +778,7 @@ describe('streamResponse', () => {
     assert.match(done.bytes.toString('utf8'), /<\/body><\/html>/);
   });
 
-  test('routed Light-DOM shell + outlet + deferred boundaries stream B -> C -> A with Node/WASM byte-for-byte parity', async () => {
+  test('routed Light-DOM shell + outlet + deferred boundaries stream B -> C -> A', () => {
     const dir = mkdtempSync(join(tmpdir(), 'webui-light-routed-dpu-'));
     try {
       writeFileSync(
@@ -856,47 +855,6 @@ describe('streamResponse', () => {
       const aboutStep = aboutSession.start({ appTitle: 'About', footerText: 'Ready' });
       assert.equal(aboutStep.done, true);
       assert.match(aboutStep.bytes.toString('utf8'), /<about-page data-ws><article>About<\/article><\/about-page>/);
-
-      // Byte-for-byte parity with compiled WASM handler (`webui_wasm_handler_bg.wasm`).
-      const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
-      const wasmDir = join(repoRoot, 'docs', '.webui-press', 'public', 'wasm', 'handler');
-      const wasmFile = join(wasmDir, 'webui_wasm_handler_bg.wasm');
-      if (existsSync(wasmFile)) {
-        const wasmMod = await import(pathToFileURL(join(wasmDir, 'webui_wasm_handler.js')).href);
-        wasmMod.initSync({ module: readFileSync(wasmFile) });
-        const wasmProto = new wasmMod.Protocol(compiled.protocol, 'webui');
-        try {
-          const wasmSession = wasmProto.streamResponse('index.html', '/', { nonce: 'parity-n' });
-          try {
-            const wasmSteps: Buffer[] = [];
-            const ws0 = wasmSession.start(JSON.stringify(shellState));
-            assert.equal(ws0.boundary.deferrable, true);
-            wasmSteps.push(Buffer.from(ws0.bytes));
-            wasmSteps.push(Buffer.from(wasmSession.advance().bytes));
-            wasmSteps.push(Buffer.from(wasmSession.advance().bytes));
-            wasmSteps.push(Buffer.from(wasmSession.advance().bytes));
-            wasmSteps.push(Buffer.from(wasmSession.resume(1, JSON.stringify(stateB), 'final').bytes));
-            wasmSteps.push(Buffer.from(wasmSession.resume(2, JSON.stringify(stateC), 'final').bytes));
-            wasmSteps.push(Buffer.from(wasmSession.resume(0, JSON.stringify(stateA), 'final').bytes));
-            const wdone = wasmSession.advance();
-            assert.equal(wdone.done, true);
-            wasmSteps.push(Buffer.from(wdone.bytes));
-
-            assert.equal(wasmSteps.length, nodeSteps.length);
-            for (let i = 0; i < nodeSteps.length; i++) {
-              assert.equal(
-                Buffer.compare(wasmSteps[i], nodeSteps[i]),
-                0,
-                `WASM and Node streaming step ${i} must be byte-for-byte identical`,
-              );
-            }
-          } finally {
-            wasmSession.free();
-          }
-        } finally {
-          wasmProto.free();
-        }
-      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

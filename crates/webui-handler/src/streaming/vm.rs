@@ -1149,13 +1149,12 @@ impl ContinuationVm {
                 .insert(component.fragment_id.clone());
         }
         let slot = fragment_slot(protocol, &component.fragment_id)?;
-        let owns_css_tree =
-            WebUIHandler::component_owns_css_tree(&component.fragment_id, protocol.protocol());
         let uses_shadow_dom = protocol
             .protocol()
             .components
             .get(&component.fragment_id)
             .is_some_and(|data| data.uses_shadow_dom);
+        let owns_css_tree = uses_shadow_dom && !protocol.protocol().style_closures.is_empty();
         if owns_css_tree {
             WebUIHandler::push_shadow_style_root(&component.fragment_id, context)?;
         }

@@ -384,9 +384,10 @@ pub struct WebUiFragmentBoundary {
     #[prost(string, tag = "8")]
     pub fallback_fragment_id: ::prost::alloc::string::String,
     /// True when compile-time placement analysis proved this declaration sits in
-    /// a Document TreeScope HTML parent outside any enclosing ComponentSpan and
-    /// may be deferred out of order via `<template for="wb{id}">`. False inside
-    /// ShadowRoots or component-owned spans.
+    /// a Document TreeScope (Light DOM) HTML parent — entry document, Light-DOM
+    /// component templates, or routed `<outlet />` descendants — outside any
+    /// ShadowRoot, and may be deferred out of order via `<template for="wb{id}">`.
+    /// False directly or transitively inside ShadowRoots.
     #[prost(bool, tag = "9")]
     pub deferrable: bool,
 }

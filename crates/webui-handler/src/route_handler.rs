@@ -4168,11 +4168,12 @@ impl RouteChainEntry {
             obj.insert("keepAlive".into(), Value::Bool(true));
         }
         if !self.params.is_empty() {
-            let params_obj: serde_json::Map<String, Value> = self
-                .params
-                .iter()
-                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-                .collect();
+            let mut pairs: Vec<(&String, &String)> = self.params.iter().collect();
+            pairs.sort_unstable_by_key(|(k, _)| k.as_str());
+            let mut params_obj = serde_json::Map::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                params_obj.insert(k.clone(), Value::String(v.clone()));
+            }
             obj.insert("params".into(), Value::Object(params_obj));
         }
         obj.insert("path".into(), Value::String(self.path.clone()));
