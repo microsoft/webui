@@ -9,8 +9,8 @@ use std::fmt::Write as _;
 use webui_handler::aot_runtime::codegen;
 use webui_protocol::web_ui_fragment::Fragment;
 use webui_protocol::{
-    ComponentWorkPolicy, CssStrategy, WebUIFragment, WebUIFragmentAttribute, WebUIFragmentFor,
-    WebUIFragmentIf, WebUIProtocol,
+    ComponentWorkPolicy, WebUIFragment, WebUIFragmentAttribute, WebUIFragmentFor, WebUIFragmentIf,
+    WebUIProtocol,
 };
 
 use crate::analyze::{rust_str_lit, structural_signal, AnalyzedProtocol, PropField};
@@ -280,7 +280,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                                     continue;
                                 };
                                 let needs_bss_guard = !comp.streaming_style_source
-                                    && self.analyzed.css_strategy == CssStrategy::Style
+                                    && self.analyzed.uses_style
                                     && self.plugin == CodegenPlugin::WebUI;
                                 if needs_bss_guard {
                                     let _ = writeln!(
@@ -933,7 +933,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
             self.out,
             "{inner}let __saved_children = std::mem::replace(&mut ctx.route_children, ROUTE_GROUP_{group_idx}[{node_idx}].children);"
         );
-        if self.analyzed.css_strategy == CssStrategy::Style && self.plugin == CodegenPlugin::WebUI {
+        if self.analyzed.uses_style && self.plugin == CodegenPlugin::WebUI {
             let _ = writeln!(
                 self.out,
                 "{inner}let __saved_bss = ctx.buffered_style_source_scope;"
@@ -981,7 +981,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
             let _ = writeln!(self.out, "{inner}out.write({})?;", rust_str_lit(&close_tag));
         }
 
-        if self.analyzed.css_strategy == CssStrategy::Style && self.plugin == CodegenPlugin::WebUI {
+        if self.analyzed.uses_style && self.plugin == CodegenPlugin::WebUI {
             let _ = writeln!(
                 self.out,
                 "{inner}ctx.buffered_style_source_scope = __saved_bss;"

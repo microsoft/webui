@@ -823,6 +823,12 @@ my-component[variant="primary"] {
   with CSS bundling. Active SSR bodies are styled without JavaScript; browser
   activation installs styles before showing the body. Shared eager styles stay
   eager. Light CSS remains global after the body closes. See [Lazy UI](/learn/lazy).
+- **Per-component CSS delivery override:** `<component-name>.css` inherits the
+  build-wide `--css` strategy. To override delivery for one component (local or
+  packaged), name its stylesheet `<component-name>.link.css`,
+  `<component-name>.style.css`, or `<component-name>.module.css` (at most one
+  stylesheet per component). With `--css-bundle`, chunks only merge components
+  that share the same effective strategy.
 - `:host`, `:host-context`, and `::slotted` fail with
   `unsupported-light-css` in effective Light components; use ordinary
   selectors or author an open Shadow root.
@@ -1245,11 +1251,15 @@ entry, opting into only the capabilities your app uses:
   (`@microsoft/webui-framework/styles/link.js` for Shadow + Light `--css link`),
   `lightLinkStyles` (`@microsoft/webui-framework/styles/light-link.js` for
   Light-only `--dom light --css link`), `inlineStyles`
-  (`@microsoft/webui-framework/styles/style.js` for `--css style`), or
-  `moduleStyles` (`@microsoft/webui-framework/styles/module.js` for
-  `--css module`). Pass only the single strategy matching your build's `--css`
-  flag; initial hydration, lazy packs, component assets, and router responses
-  all share that installed style engine and document-owned catalog.
+  (`@microsoft/webui-framework/styles/style.js` for `--css style` or
+  `.style.css` overrides), or `moduleStyles`
+  (`@microsoft/webui-framework/styles/module.js` for `--css module` or
+  `.module.css` overrides). Pass a single installer when all components share
+  one strategy, or pass an array (for example `[linkStyles, inlineStyles]`) when
+  per-component `.link.css` / `.style.css` / `.module.css` overrides mix
+  strategies in the same build. Initial hydration, lazy packs, component assets,
+  and router responses all share the installed style engines and document-owned
+  catalog.
 - **`staticHosts`** (`@microsoft/webui-framework/static-hosts.js`) - opt in
   only when scriptless components mount dynamically in routes, `<if>`, or `<for>`
   (or imperatively on the client).
@@ -1265,13 +1275,14 @@ throws an actionable error naming the exact missing import if a required style
 strategy is omitted.
 
 Full-featured replacement for the removed side-effect `import '@microsoft/webui-framework'`
-(always pass only the **single** CSS strategy matching your build's `--css` flag —
-never bundle multiple CSS strategies together — then drop `staticHosts` /
+(pass only the CSS strategy matching your build's `--css` flag, or an array of
+only the strategies used by per-component overrides, then drop `staticHosts` /
 `renderCompletion` if unused):
 
 ```typescript
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-// Pick the one strategy matching your build's --css flag:
+// Pick the strategy matching your build's --css flag (or pass an array when
+// mixing per-component .link.css / .style.css / .module.css overrides):
 // linkStyles (styles/link.js), lightLinkStyles (styles/light-link.js),
 // inlineStyles (styles/style.js), or moduleStyles (styles/module.js).
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
@@ -1470,8 +1481,9 @@ browser streaming coordinator with pure-ESM `startStreaming(options?)` from
 `<link>` or no CSS and scripted/native elements; pass `spans: streamingSpans`
 (`streaming/spans.js`) when `<boundary>` lives inside reusable component
 templates (enabling early Light-DOM shell hydration while inner deferred
-boundaries resolve before `</body>`); pass `styles: streamingStyles` (`streaming/styles.js`) when streaming
-`--css style` inline stylesheets; and pass `staticHosts: streamingStaticHosts(...)`
+boundaries resolve before `</body>`); pass `styles: streamingStyles`
+(`streaming/styles.js`) when streaming `--css style` inline stylesheets or
+components with `.style.css` overrides; and pass `staticHosts: streamingStaticHosts(...)`
 (`streaming/static-hosts.js`) when boundaries stream scriptless `th: 1`
 custom-element hosts (or use a conditional
 `@microsoft/webui-framework/dpu-fallback.js` import for zero-JS scriptless HTML
@@ -2017,7 +2029,7 @@ not the root:
   `protocol.bin`, or call `emitJsSsr(protocolBytes, { plugin, defaultEntry })`
   to emit `{ code, declaration }` from existing `protocol.bin` bytes.
 - **Build-time capability verification:** `built.requiredCapabilities` exposes
-  `{ styles: 'link' | 'light-link' | 'style' | 'module' | null, staticHosts: boolean, streaming: boolean, streamingSpans: boolean, streamingStyles: boolean, streamingStaticHosts: boolean }`.
+  `{ styles: 'link' | 'light-link' | 'style' | 'module' | null, styleStrategies: ('link' | 'light-link' | 'style' | 'module')[], staticHosts: boolean, streaming: boolean, streamingSpans: boolean, streamingStyles: boolean, streamingStaticHosts: boolean }`.
   Verify client bundles with `verifyRuntimeCapabilities(built, { metafile })` or
   `assertClientCapabilities(built, { metafile })` (accepting `{ metafile }`,
   `{ modules }`, or `{ sources }`, plus optional

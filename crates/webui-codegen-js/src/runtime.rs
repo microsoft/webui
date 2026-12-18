@@ -708,7 +708,7 @@ function _assetHref(base, href) {
 fn emit_style_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     out.push_str(
         r#"function _emitCssModule(ctx, tag) {
-  if (_CSS_STRAT !== 2) return "";
+  if (!(_CSS_MASK & 4)) return "";
   const c = _COMP[tag];
   if (!c || !c.muri) return "";
   const idx = _CIDX[tag];
@@ -738,15 +738,17 @@ function _closureUnits(closure) {
     for (let i = 0; i < closure.t.length; i++) {
       const tag = closure.t[i];
       const c = _COMP[tag];
-      const res = _CSS_STRAT === 0 ? (c ? c.href : "") : (c ? c.css : "");
-      out.push({ name: tag, res, rawCss: c ? c.rcss : "", chunk: -1, esc: c ? c.cesc : false, inelig: c ? c.inelig : false });
+      const st = c && c.cs !== undefined ? c.cs : _CSS_STRAT;
+      const res = st === 0 ? (c ? c.href : "") : (c ? c.css : "");
+      out.push({ name: tag, st, res, rawCss: c ? c.rcss : "", chunk: -1, esc: c ? c.cesc : false, inelig: c ? c.inelig : false });
     }
     return out;
   }
   if (closure.c.length > 0) {
     for (let i = 0; i < closure.c.length; i++) {
       const ci = closure.c[i], ch = _CHUNKS[ci];
-      out.push({ name: ch.n, res: _CSS_STRAT === 0 ? ch.href : ch.css, rawCss: ch.rcss, chunk: ci, esc: ch.cesc, inelig: ch.inelig });
+      const st = ch.cs !== undefined ? ch.cs : _CSS_STRAT;
+      out.push({ name: ch.n, st, res: st === 0 ? ch.href : ch.css, rawCss: ch.rcss, chunk: ci, esc: ch.cesc, inelig: ch.inelig });
     }
     return out;
   }
@@ -754,10 +756,12 @@ function _closureUnits(closure) {
     const tag = closure.t[i], ci = _CHUNK_IDX[tag];
     if (ci !== undefined) {
       const ch = _CHUNKS[ci];
-      out.push({ name: ch.n, res: _CSS_STRAT === 0 ? ch.href : ch.css, rawCss: ch.rcss, chunk: ci, esc: ch.cesc, inelig: ch.inelig });
+      const st = ch.cs !== undefined ? ch.cs : _CSS_STRAT;
+      out.push({ name: ch.n, st, res: st === 0 ? ch.href : ch.css, rawCss: ch.rcss, chunk: ci, esc: ch.cesc, inelig: ch.inelig });
     } else {
       const c = _COMP[tag];
-      out.push({ name: tag, res: _CSS_STRAT === 0 ? (c ? c.href : "") : (c ? c.css : ""), rawCss: c ? c.rcss : "", chunk: -1, esc: c ? c.cesc : false, inelig: c ? c.inelig : false });
+      const st = c && c.cs !== undefined ? c.cs : _CSS_STRAT;
+      out.push({ name: tag, st, res: st === 0 ? (c ? c.href : "") : (c ? c.css : ""), rawCss: c ? c.rcss : "", chunk: -1, esc: c ? c.cesc : false, inelig: c ? c.inelig : false });
     }
   }
   return out;
@@ -797,17 +801,17 @@ function _emitStyleClosure(ctx, root, install) {
         sr.routed.push(ci);
       }
     }
-    if (_CSS_STRAT === 0) {
+    if (u.st === 0) {
       let s = '<link rel="stylesheet" href="' + _assetHref(ab, u.res) + '" data-webui-resource="' + _e(u.name) + '" data-webui-strategy="link"';
       if (install === 2) s += " data-webui-lazy-style";
       res += s + ">";
     } else {
       let s = "<style";
       if (ctx.nonce !== null) s += ' nonce="' + _e(ctx.nonce) + '"';
-      s += ' data-webui-resource="' + _e(u.name) + '" data-webui-strategy="' + (_CSS_STRAT === 2 ? "module" : "style");
+      s += ' data-webui-resource="' + _e(u.name) + '" data-webui-strategy="' + (u.st === 2 ? "module" : "style");
       if (install === 2) s += '" data-webui-lazy-style="';
       let emitWs = false;
-      if (_CSS_STRAT === 1 && !u.esc) {
+      if (u.st === 1 && !u.esc) {
         if (ctx.str !== null) {
           if (install === 0 && !isDoc) {
             emitWs = _strRecordStyleSource(ctx.str, u.name, u.inelig);
@@ -827,14 +831,14 @@ function _emitStyleClosure(ctx, root, install) {
   return res;
 }
 function _emitStylePreloads(ctx, root, preloaded) {
-  if (_CSS_STRAT !== 0) return "";
+  if (!(_CSS_MASK & 1)) return "";
   const closure = _CLOSURES[root];
   if (!closure) return "";
   const units = _closureUnits(closure);
   let res = "";
   for (let i = 0; i < units.length; i++) {
     const u = units[i];
-    if (!u.res || ctx.dsr.has(u.name)) continue;
+    if (u.st !== 0 || !u.res || ctx.dsr.has(u.name)) continue;
     const si = _SIDX[u.name];
     if (si === undefined || preloaded.has(si)) continue;
     preloaded.add(si);
@@ -1387,13 +1391,13 @@ function _collectStyleDelta(roots, styleInvBits, inlineSourceBits, chunksIndexed
         }
       }
       if (!hasIt && !_h(resMap, u.name)) {
-        let val = _CSS_STRAT === 0 ? u.res : u.rawCss;
-        if (_CSS_STRAT === 1 && inlineSourceBits && inlineSourceBits.length > 0) {
+        let val = u.st === 0 ? u.res : u.rawCss;
+        if (u.st === 1 && inlineSourceBits && inlineSourceBits.length > 0) {
           const si = _SIDX[u.name];
           if (si !== undefined && _hasBit(inlineSourceBits, si)) val = null;
         }
         const members = u.chunk >= 0 && _CHUNKS[u.chunk].m.length > 1 ? _CHUNKS[u.chunk].m : null;
-        resMap[u.name] = { val, members };
+        resMap[u.name] = { st: u.st, val, members };
       }
       ord.push(u.name);
     }
@@ -1411,10 +1415,10 @@ function _collectStyleDelta(roots, styleInvBits, inlineSourceBits, chunksIndexed
     if (i > 0) json += ",";
     const name = resKeys[i], entry = resMap[name];
     json += JSON.stringify(name) + ":{";
-    if (_CSS_STRAT === 0) {
+    if (entry.st === 0) {
       json += '"href":' + JSON.stringify(entry.val) + ',"kind":"link"';
       if (entry.members !== null) json += ',"members":' + JSON.stringify(entry.members);
-    } else if (_CSS_STRAT === 1) {
+    } else if (entry.st === 1) {
       json += '"css":' + JSON.stringify(entry.val) + ',"kind":"style"';
       if (entry.members !== null) json += ',"members":' + JSON.stringify(entry.members);
     } else {

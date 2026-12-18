@@ -913,7 +913,13 @@ Three delivery modes are set by the compiler:
 
 Compiler-ordered closures install resources once per Document or ShadowRoot.
 Partial navigation, progressive streaming, and component assets share the same
-required `componentStyles` catalog. Module resources carry their CSS directly;
+required `componentStyles` catalog. Per-component CSS strategy overrides can mix
+Link, Style, and Module resources in one build; `startRuntime({ styles })`
+accepts either one style installer or an array of installers when strategies are
+mixed. Single-strategy Shadow roots share constructable `CSSStyleSheet`s across
+instances, while CSS trees that mix delivery strategies keep their resources in
+ordered DOM `<link>` and `<style>` nodes so `adoptedStyleSheets` never overrides
+later DOM rules. Module resources carry their CSS directly;
 the catalog installs each specifier's import map once per owning Document
 before importing it, then shares that load and parsed sheet across targets
 in the same Document. A failed load is not cached for later calls.

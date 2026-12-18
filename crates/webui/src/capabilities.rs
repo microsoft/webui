@@ -47,9 +47,15 @@ impl RequiredStyleCapability {
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequiredCapabilities {
-    /// Required stylesheet runtime strategy for `startRuntime({ styles })`, or
-    /// `None` when no client CSS runtime is needed.
+    /// Primary required stylesheet runtime strategy for `startRuntime({ styles })`,
+    /// or `None` when no client CSS runtime is needed. Mirrors
+    /// `style_strategies.first().copied()`.
     pub styles: Option<RequiredStyleCapability>,
+    /// All required stylesheet runtime strategies in deterministic order.
+    /// Contains multiple entries when per-component stylesheet overrides mix
+    /// delivery strategies (for example `.link.css` alongside `.style.css`).
+    #[serde(default)]
+    pub style_strategies: Vec<RequiredStyleCapability>,
     /// Whether `startRuntime({ staticHosts })` is needed for dynamically
     /// instantiated dormant scriptless custom-element hosts.
     pub static_hosts: bool,
@@ -97,12 +103,14 @@ pub fn derive_required_capabilities(
     protocol: &WebUIProtocol,
     keep_client_templates: bool,
 ) -> RequiredCapabilities {
-    let styles = derive_style_capability(protocol, keep_client_templates);
+    let style_strategies = derive_style_capabilities(protocol, keep_client_templates);
+    let styles = style_strategies.first().copied();
     let static_hosts = derive_static_hosts_inner(protocol, keep_client_templates, true);
     let streaming = derive_streaming_capabilities(protocol);
 
     RequiredCapabilities {
         styles,
+        style_strategies,
         static_hosts,
         streaming: streaming.streaming,
         streaming_spans: streaming.streaming_spans,
@@ -147,17 +155,6 @@ where
     missing
 }
 
-fn closure_has_styles(protocol: &WebUIProtocol, key: &str) -> bool {
-    protocol
-        .style_closures
-        .get(key)
-        .is_some_and(|c| !c.component_tags.is_empty() || !c.style_chunks.is_empty())
-}
-
-fn component_has_style_work(protocol: &WebUIProtocol, tag: &str, data: &ComponentData) -> bool {
-    closure_has_styles(protocol, tag) || !data.css.is_empty() || !data.css_href.is_empty()
-}
-
 fn is_dormant_static_host(component: &ComponentData) -> bool {
     !component.inert_ssr_only && component.template_json.contains(r#""th":1"#)
 }
@@ -186,69 +183,185 @@ fn contains_link_start_tag(input: &str) -> bool {
 }
 
 #[derive(Default)]
-struct ComponentStyleFlags {
-    any_component_styles: bool,
-    any_shadow_styled: bool,
-    any_client_light_styled: bool,
-    any_authored_link: bool,
+struct StyleStrategyNeeds {
+    shadow_link: bool,
+    light_link: bool,
+    style: bool,
+    module: bool,
 }
 
-fn collect_component_style_flags(
+impl StyleStrategyNeeds {
+    fn record(&mut self, strategy: CssStrategy, is_shadow_host: bool) {
+        match strategy {
+            CssStrategy::Link => {
+                if is_shadow_host {
+                    self.shadow_link = true;
+                } else {
+                    self.light_link = true;
+                }
+            }
+            CssStrategy::Style => self.style = true,
+            CssStrategy::Module => self.module = true,
+        }
+    }
+
+    fn record_module_only(&mut self, strategy: CssStrategy) {
+        if strategy == CssStrategy::Module {
+            self.module = true;
+        }
+    }
+}
+
+fn record_closure_strategies(
+    protocol: &WebUIProtocol,
+    key: &str,
+    is_shadow_host: bool,
+    module_only: bool,
+    needs: &mut StyleStrategyNeeds,
+) {
+    let Some(closure) = protocol.style_closures.get(key) else {
+        return;
+    };
+    for dep_tag in &closure.component_tags {
+        let strategy = protocol.component_css_strategy(dep_tag);
+        if module_only {
+            needs.record_module_only(strategy);
+        } else {
+            needs.record(strategy, is_shadow_host);
+        }
+    }
+    for &chunk_idx in &closure.style_chunks {
+        let strategy = protocol.style_chunks.get(chunk_idx as usize).map_or_else(
+            || protocol.css_strategy(),
+            |c| protocol.style_chunk_css_strategy(c),
+        );
+        if module_only {
+            needs.record_module_only(strategy);
+        } else {
+            needs.record(strategy, is_shadow_host);
+        }
+    }
+}
+
+fn derive_style_capabilities(
     protocol: &WebUIProtocol,
     keep_client_templates: bool,
-) -> ComponentStyleFlags {
-    let mut flags = ComponentStyleFlags::default();
+) -> Vec<RequiredStyleCapability> {
+    let mut needs = StyleStrategyNeeds::default();
+    let mut has_non_link_shadow_authored_link = false;
+    let mut has_non_link_light_authored_link = false;
+
     for (tag, comp) in &protocol.components {
         if contains_link_start_tag(&comp.template_json) {
-            flags.any_authored_link = true;
+            if protocol.component_css_strategy(tag) == CssStrategy::Link {
+                needs.shadow_link = true;
+            } else if comp.uses_shadow_dom {
+                has_non_link_shadow_authored_link = true;
+            } else {
+                has_non_link_light_authored_link = true;
+            }
         }
-        if component_has_style_work(protocol, tag, comp) {
-            flags.any_component_styles = true;
-            if comp.uses_shadow_dom {
-                flags.any_shadow_styled = true;
-            } else if !comp.ssr_only_html || keep_client_templates {
-                flags.any_client_light_styled = true;
+        let has_own_styles = !comp.css.is_empty() || !comp.css_href.is_empty();
+        if comp.uses_shadow_dom {
+            record_closure_strategies(protocol, tag, true, false, &mut needs);
+            if has_own_styles {
+                needs.record(protocol.component_css_strategy(tag), true);
+            }
+        } else {
+            let client_light = !comp.ssr_only_html || keep_client_templates;
+            let module_only = !client_light;
+            record_closure_strategies(protocol, tag, false, module_only, &mut needs);
+            if has_own_styles {
+                let strategy = protocol.component_css_strategy(tag);
+                if module_only {
+                    needs.record_module_only(strategy);
+                } else {
+                    needs.record(strategy, false);
+                }
             }
         }
     }
-    flags
+
+    if !protocol.client_fragments.is_empty() {
+        let shadow_owners = shadow_tree_components(protocol);
+        for (id, fragment) in &protocol.client_fragments {
+            let is_shadow = shadow_owners.contains(fragment.owner.as_str());
+            record_closure_strategies(protocol, id, is_shadow, false, &mut needs);
+        }
+    }
+    for preload in &protocol.component_asset_style_preloads {
+        let is_shadow = !protocol
+            .components
+            .get(&preload.root)
+            .is_some_and(|c| !c.uses_shadow_dom);
+        needs.record(CssStrategy::Link, is_shadow);
+    }
+
+    // Authored `<link rel="stylesheet">` elements require a component style
+    // runtime to be installed at all, and Shadow templates with authored links
+    // cannot run with `lightLinkStyles` alone (`installedStyleCaps === 1`).
+    let has_any = needs.shadow_link || needs.light_link || needs.style || needs.module;
+    if !has_any && (has_non_link_light_authored_link || has_non_link_shadow_authored_link) {
+        needs.record(protocol.css_strategy(), true);
+    } else if has_non_link_shadow_authored_link
+        && needs.light_link
+        && !needs.shadow_link
+        && !needs.style
+        && !needs.module
+    {
+        needs.shadow_link = true;
+    }
+
+    let mut strategies = Vec::with_capacity(3);
+    let link_cap = if needs.shadow_link {
+        Some(RequiredStyleCapability::Link)
+    } else if needs.light_link {
+        Some(RequiredStyleCapability::LightLink)
+    } else {
+        None
+    };
+    let ordered_default = match protocol.css_strategy() {
+        CssStrategy::Link => [
+            link_cap,
+            needs.style.then_some(RequiredStyleCapability::Style),
+            needs.module.then_some(RequiredStyleCapability::Module),
+        ],
+        CssStrategy::Style => [
+            needs.style.then_some(RequiredStyleCapability::Style),
+            link_cap,
+            needs.module.then_some(RequiredStyleCapability::Module),
+        ],
+        CssStrategy::Module => [
+            needs.module.then_some(RequiredStyleCapability::Module),
+            link_cap,
+            needs.style.then_some(RequiredStyleCapability::Style),
+        ],
+    };
+    for cap in ordered_default.into_iter().flatten() {
+        strategies.push(cap);
+    }
+    strategies
 }
 
-fn derive_style_capability(
-    protocol: &WebUIProtocol,
-    keep_client_templates: bool,
-) -> Option<RequiredStyleCapability> {
-    let flags = collect_component_style_flags(protocol, keep_client_templates);
-    let has_client_fragment_styles = protocol
-        .client_fragments
-        .keys()
-        .any(|id| closure_has_styles(protocol, id));
-    let has_asset_preloads = !protocol.component_asset_style_preloads.is_empty();
-    let has_extra_client_styles = has_client_fragment_styles || has_asset_preloads;
-
-    if !flags.any_component_styles && !has_extra_client_styles && !flags.any_authored_link {
-        return None;
+fn component_uses_style_strategy(protocol: &WebUIProtocol, tag: &str, target: CssStrategy) -> bool {
+    if protocol.components.get(tag).is_some_and(|c| {
+        (!c.css.is_empty() || !c.css_href.is_empty())
+            && protocol.component_css_strategy(tag) == target
+    }) {
+        return true;
     }
-
-    match protocol.css_strategy() {
-        CssStrategy::Module => Some(RequiredStyleCapability::Module),
-        CssStrategy::Link => {
-            if flags.any_shadow_styled || flags.any_authored_link {
-                Some(RequiredStyleCapability::Link)
-            } else if flags.any_client_light_styled || has_extra_client_styles {
-                Some(RequiredStyleCapability::LightLink)
-            } else {
-                None
-            }
-        }
-        CssStrategy::Style => {
-            if flags.any_shadow_styled || flags.any_client_light_styled || has_extra_client_styles {
-                Some(RequiredStyleCapability::Style)
-            } else {
-                None
-            }
-        }
-    }
+    protocol.style_closures.get(tag).is_some_and(|closure| {
+        closure
+            .component_tags
+            .iter()
+            .any(|dep| protocol.component_css_strategy(dep) == target)
+            || closure.style_chunks.iter().any(|&chunk_idx| {
+                protocol.style_chunks.get(chunk_idx as usize).map_or_else(
+                    || protocol.css_strategy(),
+                    |c| protocol.style_chunk_css_strategy(c),
+                ) == target
+            })
+    })
 }
 
 fn derive_static_hosts_inner(
@@ -418,14 +531,9 @@ fn derive_streaming_capabilities(protocol: &WebUIProtocol) -> StreamingCapabilit
             .get(*tag)
             .is_some_and(is_dormant_static_host)
     });
-    let streaming_styles = protocol.css_strategy() == CssStrategy::Style
-        && reached_components.iter().any(|tag| {
-            protocol
-                .components
-                .get(*tag)
-                .is_some_and(|c| !c.css.is_empty())
-                || closure_has_styles(protocol, tag)
-        });
+    let streaming_styles = reached_components
+        .iter()
+        .any(|tag| component_uses_style_strategy(protocol, tag, CssStrategy::Style));
 
     StreamingCapabilities {
         streaming,
@@ -508,6 +616,50 @@ fn collect_list_boundary_seeds<'a>(
             _ => {}
         }
     }
+}
+
+fn shadow_tree_components(protocol: &WebUIProtocol) -> HashSet<&str> {
+    let mut reachable: HashSet<&str> = HashSet::new();
+    let mut record_stack: Vec<&str> = Vec::new();
+    for (tag, comp) in &protocol.components {
+        if comp.uses_shadow_dom {
+            reachable.insert(tag.as_str());
+            record_stack.push(tag.as_str());
+        }
+    }
+    if reachable.is_empty() {
+        return reachable;
+    }
+
+    let mut visited_records: HashSet<&str> = HashSet::new();
+    let mut visited_lazy: HashSet<&str> = HashSet::new();
+    loop {
+        while let Some(record_id) = record_stack.pop() {
+            if !visited_records.insert(record_id) {
+                continue;
+            }
+            if let Some(list) = protocol.fragments.get(record_id) {
+                visit_boundary_fragment_list(list, &mut reachable, &mut record_stack);
+            }
+        }
+        let mut added = false;
+        for (cf_id, cf) in &protocol.client_fragments {
+            if !reachable.contains(cf.owner.as_str()) || !visited_lazy.insert(cf_id.as_str()) {
+                continue;
+            }
+            record_stack.push(cf_id.as_str());
+            for dep in &cf.dependencies {
+                if reachable.insert(dep.as_str()) {
+                    record_stack.push(dep.as_str());
+                }
+            }
+            added = true;
+        }
+        if !added {
+            break;
+        }
+    }
+    reachable
 }
 
 fn expand_boundary_records<'a>(
@@ -670,30 +822,43 @@ fn check_runtime_capabilities(
     flags: &RetainedCapabilityFlags,
     missing: &mut Vec<String>,
 ) {
-    match required.styles {
-        Some(RequiredStyleCapability::Link) if !flags.has_link_styles => {
-            missing.push(
-                "Missing client stylesheet capability: import { linkStyles } from '@microsoft/webui-framework/styles/link.js' and pass startRuntime({ styles: linkStyles }).".to_string(),
-            );
+    let required_styles: &[RequiredStyleCapability] = if !required.style_strategies.is_empty() {
+        &required.style_strategies
+    } else {
+        required.styles.as_slice()
+    };
+    let mixed_hint = if required_styles.len() > 1 {
+        " (pass an array such as startRuntime({ styles: [linkStyles, inlineStyles] }) when mixing per-component CSS strategy overrides)"
+    } else {
+        ""
+    };
+
+    for style_cap in required_styles {
+        match style_cap {
+            RequiredStyleCapability::Link if !flags.has_link_styles => {
+                missing.push(format!(
+                    "Missing client stylesheet capability: import {{ linkStyles }} from '@microsoft/webui-framework/styles/link.js' and pass startRuntime({{ styles: linkStyles }}){mixed_hint}."
+                ));
+            }
+            RequiredStyleCapability::LightLink
+                if !(flags.has_link_styles || flags.has_light_link_styles) =>
+            {
+                missing.push(format!(
+                    "Missing client stylesheet capability: import {{ lightLinkStyles }} from '@microsoft/webui-framework/styles/light-link.js' (or {{ linkStyles }} from '@microsoft/webui-framework/styles/link.js') and pass startRuntime({{ styles: lightLinkStyles }}){mixed_hint}."
+                ));
+            }
+            RequiredStyleCapability::Style if !flags.has_inline_styles => {
+                missing.push(format!(
+                    "Missing client stylesheet capability: import {{ inlineStyles }} from '@microsoft/webui-framework/styles/style.js' and pass startRuntime({{ styles: inlineStyles }}){mixed_hint}."
+                ));
+            }
+            RequiredStyleCapability::Module if !flags.has_module_styles => {
+                missing.push(format!(
+                    "Missing client stylesheet capability: import {{ moduleStyles }} from '@microsoft/webui-framework/styles/module.js' and pass startRuntime({{ styles: moduleStyles }}){mixed_hint}."
+                ));
+            }
+            _ => {}
         }
-        Some(RequiredStyleCapability::LightLink)
-            if !(flags.has_link_styles || flags.has_light_link_styles) =>
-        {
-            missing.push(
-                "Missing client stylesheet capability: import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js' (or { linkStyles } from '@microsoft/webui-framework/styles/link.js') and pass startRuntime({ styles: lightLinkStyles }).".to_string(),
-            );
-        }
-        Some(RequiredStyleCapability::Style) if !flags.has_inline_styles => {
-            missing.push(
-                "Missing client stylesheet capability: import { inlineStyles } from '@microsoft/webui-framework/styles/style.js' and pass startRuntime({ styles: inlineStyles }).".to_string(),
-            );
-        }
-        Some(RequiredStyleCapability::Module) if !flags.has_module_styles => {
-            missing.push(
-                "Missing client stylesheet capability: import { moduleStyles } from '@microsoft/webui-framework/styles/module.js' and pass startRuntime({ styles: moduleStyles }).".to_string(),
-            );
-        }
-        _ => {}
     }
 
     if required.static_hosts && !flags.has_static_hosts {
@@ -1200,6 +1365,7 @@ mod tests {
     fn verify_retained_client_modules_catches_missing_and_underpowered_capabilities() {
         let shadow_link_req = RequiredCapabilities {
             styles: Some(RequiredStyleCapability::Link),
+            style_strategies: vec![RequiredStyleCapability::Link],
             static_hosts: true,
             streaming: true,
             streaming_spans: true,
@@ -1276,5 +1442,401 @@ mod tests {
             ],
         )
         .is_empty());
+    }
+
+    #[test]
+    fn mixed_per_component_css_strategies_derive_and_verify_all_required_styles() {
+        let mut protocol = WebUIProtocol {
+            css_strategy: CssStrategy::Link as i32,
+            ..Default::default()
+        };
+        protocol.components.insert(
+            "shadow-link".to_string(),
+            ComponentData {
+                css_href: "/shadow-link.css".to_string(),
+                template_json: r#"{"v":8,"h":"<article></article>","sd":1}"#.to_string(),
+                uses_shadow_dom: true,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        protocol.components.insert(
+            "inline-badge".to_string(),
+            ComponentData {
+                css: ".badge { color: green; }".to_string(),
+                css_strategy: Some(CssStrategy::Style as i32),
+                template_json: r#"{"v":8,"h":"<span></span>","sd":1}"#.to_string(),
+                uses_shadow_dom: true,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        protocol.components.insert(
+            "mod-chip".to_string(),
+            ComponentData {
+                css: ":host { display: inline-block; }".to_string(),
+                css_strategy: Some(CssStrategy::Module as i32),
+                template_json: r#"{"v":8,"h":"<em></em>"}"#.to_string(),
+                uses_shadow_dom: false,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+
+        let caps = derive_required_capabilities(&protocol, false);
+        assert_eq!(caps.styles, Some(RequiredStyleCapability::Link));
+        assert_eq!(
+            caps.style_strategies,
+            vec![
+                RequiredStyleCapability::Link,
+                RequiredStyleCapability::Style,
+                RequiredStyleCapability::Module,
+            ]
+        );
+
+        // Retaining only linkStyles must report both inlineStyles and moduleStyles missing.
+        let missing = verify_retained_client_modules(
+            &caps,
+            [
+                "node_modules/@microsoft/webui-framework/dist/runtime.js",
+                "node_modules/@microsoft/webui-framework/dist/styles/link.js",
+            ],
+        );
+        assert_eq!(missing.len(), 2, "unexpected missing list: {missing:?}");
+        assert!(missing.iter().any(|m| m.contains("inlineStyles")));
+        assert!(missing.iter().any(|m| m.contains("moduleStyles")));
+
+        // Retaining all three installers satisfies verification cleanly.
+        let complete = verify_retained_client_modules(
+            &caps,
+            [
+                "node_modules/@microsoft/webui-framework/dist/runtime.js",
+                "node_modules/@microsoft/webui-framework/dist/styles/link.js",
+                "node_modules/@microsoft/webui-framework/dist/styles/style.js",
+                "node_modules/@microsoft/webui-framework/dist/styles/module.js",
+            ],
+        );
+        assert!(complete.is_empty(), "unexpected errors: {complete:?}");
+    }
+
+    #[test]
+    fn streamed_style_override_under_link_default_requires_streaming_styles() {
+        let mut protocol = WebUIProtocol {
+            css_strategy: CssStrategy::Link as i32,
+            ..Default::default()
+        };
+        protocol.fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                contains_boundary: true,
+                fragments: vec![
+                    boundary_start(0, "index.html", "details"),
+                    comp_frag("inline-detail"),
+                    boundary_end(0),
+                ],
+            },
+        );
+        protocol.components.insert(
+            "inline-detail".to_string(),
+            ComponentData {
+                css: ".detail { color: purple; }".to_string(),
+                css_strategy: Some(CssStrategy::Style as i32),
+                template_json: r#"{"v":8,"h":"<div class=\"detail\"></div>"}"#.to_string(),
+                ..Default::default()
+            },
+        );
+
+        let caps = derive_required_capabilities(&protocol, false);
+        assert!(caps.streaming);
+        assert!(
+            caps.streaming_styles,
+            "expected streaming_styles=true for .style.css override inside <boundary>"
+        );
+        assert_eq!(caps.styles, Some(RequiredStyleCapability::Style));
+        assert_eq!(caps.style_strategies, vec![RequiredStyleCapability::Style]);
+    }
+
+    #[test]
+    fn shadow_client_fragment_owner_requires_shadow_link_styles() {
+        let mut protocol = WebUIProtocol {
+            css_strategy: CssStrategy::Style as i32,
+            ..Default::default()
+        };
+        protocol.components.insert(
+            "shadow-host".to_string(),
+            ComponentData {
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+        protocol.components.insert(
+            "lazy-link-child".to_string(),
+            ComponentData {
+                css_href: "/lazy-link-child.css".to_string(),
+                css_strategy: Some(CssStrategy::Link as i32),
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+        protocol.client_fragments.insert(
+            "lazy-frag-0".to_string(),
+            webui_protocol::ClientFragmentData {
+                owner: "shadow-host".to_string(),
+                entry: true,
+                ..Default::default()
+            },
+        );
+        protocol.style_closures.insert(
+            "lazy-frag-0".to_string(),
+            ComponentStyleClosure {
+                component_tags: vec!["lazy-link-child".to_string()],
+                ..Default::default()
+            },
+        );
+
+        let caps = derive_required_capabilities(&protocol, false);
+        assert_eq!(
+            caps.style_strategies,
+            vec![RequiredStyleCapability::Link],
+            "Shadow owner of client_fragments must require Shadow Link, not LightLink"
+        );
+    }
+
+    #[test]
+    fn pruned_component_asset_style_preload_defaults_to_shadow_link() {
+        let mut protocol = WebUIProtocol {
+            css_strategy: CssStrategy::Style as i32,
+            ..Default::default()
+        };
+        // Root component was pruned by retain_entry_protocol, leaving only the preload entry.
+        protocol
+            .component_asset_style_preloads
+            .push(webui_protocol::ComponentAssetStylePreload {
+                root: "pruned-asset".to_string(),
+                style_hrefs: vec!["pruned-asset.css".to_string()],
+            });
+
+        let caps = derive_required_capabilities(&protocol, false);
+        assert_eq!(
+            caps.style_strategies,
+            vec![RequiredStyleCapability::Link],
+            "pruned component asset preload must conservatively default to Shadow Link"
+        );
+    }
+
+    #[test]
+    fn authored_link_in_style_build_without_link_overrides_does_not_require_link_styles() {
+        let mut protocol = WebUIProtocol {
+            css_strategy: CssStrategy::Style as i32,
+            ..Default::default()
+        };
+        protocol.components.insert(
+            "styled-card".to_string(),
+            ComponentData {
+                css: ".card { color: navy; }".to_string(),
+                template_json:
+                    r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/ext.css\"><div class=\"card\"></div>"}"#
+                        .to_string(),
+                uses_shadow_dom: false,
+                ssr_only_html: false,
+                ..Default::default()
+            },
+        );
+
+        let caps = derive_required_capabilities(&protocol, false);
+        assert_eq!(
+            caps.style_strategies,
+            vec![RequiredStyleCapability::Style],
+            "authored <link> must not require linkStyles when no component uses Link delivery"
+        );
+    }
+
+    #[test]
+    fn light_lazy_owner_nested_in_shadow_shell_requires_shadow_link_styles() {
+        let mut protocol = WebUIProtocol {
+            css_strategy: CssStrategy::Style as i32,
+            ..Default::default()
+        };
+        protocol.fragments.insert(
+            "shadow-shell".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![comp_frag("light-owner")],
+            },
+        );
+        protocol.components.insert(
+            "shadow-shell".to_string(),
+            ComponentData {
+                css: ":host { display: block; }".to_string(),
+                uses_shadow_dom: true,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        protocol.components.insert(
+            "light-owner".to_string(),
+            ComponentData {
+                uses_shadow_dom: false,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        protocol.components.insert(
+            "lazy-link-leaf".to_string(),
+            ComponentData {
+                css_href: "/lazy-link-leaf.css".to_string(),
+                css_strategy: Some(CssStrategy::Link as i32),
+                uses_shadow_dom: false,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        protocol.client_fragments.insert(
+            "lazy-frag-nested".to_string(),
+            webui_protocol::ClientFragmentData {
+                owner: "light-owner".to_string(),
+                entry: true,
+                ..Default::default()
+            },
+        );
+        protocol.style_closures.insert(
+            "lazy-frag-nested".to_string(),
+            ComponentStyleClosure {
+                component_tags: vec!["lazy-link-leaf".to_string()],
+                ..Default::default()
+            },
+        );
+
+        let caps = derive_required_capabilities(&protocol, false);
+        assert_eq!(
+            caps.style_strategies,
+            vec![RequiredStyleCapability::Style, RequiredStyleCapability::Link],
+            "Light lazy owner nested inside a Shadow shell must require Shadow Link (linkStyles), not LightLink"
+        );
+    }
+
+    #[test]
+    fn authored_link_respects_per_component_effective_strategy() {
+        // Case 1: Under Link default, a Shadow component overriding to .style.css with an authored <link>
+        // should NOT require Link capability when no component actually uses Link delivery.
+        let mut style_override = WebUIProtocol {
+            css_strategy: CssStrategy::Link as i32,
+            ..Default::default()
+        };
+        style_override.components.insert(
+            "shadow-styled".to_string(),
+            ComponentData {
+                css: ":host { display: block; }".to_string(),
+                css_strategy: Some(CssStrategy::Style as i32),
+                template_json:
+                    r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/theme.css\"><p></p>","sd":1}"#
+                        .to_string(),
+                uses_shadow_dom: true,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            derive_required_capabilities(&style_override, false).style_strategies,
+            vec![RequiredStyleCapability::Style],
+            "Shadow .style.css override with authored <link> must not pull Link under Link default"
+        );
+
+        // Case 2: Under Style default, a no-CSS component with an authored <link> falls back to
+        // the default Style capability (inlineStyles already satisfies the runtime guard).
+        let mut no_css_under_style = WebUIProtocol {
+            css_strategy: CssStrategy::Style as i32,
+            ..Default::default()
+        };
+        no_css_under_style.components.insert(
+            "authored-only".to_string(),
+            ComponentData {
+                template_json:
+                    r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/theme.css\"><p></p>","sd":1}"#
+                        .to_string(),
+                uses_shadow_dom: true,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            derive_required_capabilities(&no_css_under_style, false).style_strategies,
+            vec![RequiredStyleCapability::Style],
+            "no-CSS component with authored <link> under Style default should fall back to Style capability"
+        );
+
+        // Case 3: Light .link.css + Shadow .style.css with authored <link> keeps [Style, LightLink]
+        // (matching runtime guard where [lightLinkStyles, inlineStyles] has installedStyleCaps === 5).
+        let mut mixed_light_link_and_shadow_style = WebUIProtocol {
+            css_strategy: CssStrategy::Style as i32,
+            ..Default::default()
+        };
+        mixed_light_link_and_shadow_style.components.insert(
+            "light-link-leaf".to_string(),
+            ComponentData {
+                css_href: "/light-link-leaf.css".to_string(),
+                css_strategy: Some(CssStrategy::Link as i32),
+                template_json: r#"{"v":8,"h":"<span></span>"}"#.to_string(),
+                uses_shadow_dom: false,
+                ssr_only_html: false,
+                ..Default::default()
+            },
+        );
+        mixed_light_link_and_shadow_style.components.insert(
+            "shadow-authored".to_string(),
+            ComponentData {
+                css: ":host { display: block; }".to_string(),
+                template_json:
+                    r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/ext.css\"><p></p>","sd":1}"#
+                        .to_string(),
+                uses_shadow_dom: true,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            derive_required_capabilities(&mixed_light_link_and_shadow_style, false)
+                .style_strategies,
+            vec![
+                RequiredStyleCapability::Style,
+                RequiredStyleCapability::LightLink
+            ],
+            "Light .link.css plus Shadow .style.css with authored <link> stays [Style, LightLink]"
+        );
+
+        // Case 4: Light .link.css + no-CSS Shadow component with authored <link> under Style default
+        // upgrades LightLink to Link because lightLinkStyles alone (installedStyleCaps === 1) rejects it.
+        let mut light_link_only_and_shadow_authored = WebUIProtocol {
+            css_strategy: CssStrategy::Style as i32,
+            ..Default::default()
+        };
+        light_link_only_and_shadow_authored.components.insert(
+            "light-link-leaf".to_string(),
+            ComponentData {
+                css_href: "/light-link-leaf.css".to_string(),
+                css_strategy: Some(CssStrategy::Link as i32),
+                template_json: r#"{"v":8,"h":"<span></span>"}"#.to_string(),
+                uses_shadow_dom: false,
+                ssr_only_html: false,
+                ..Default::default()
+            },
+        );
+        light_link_only_and_shadow_authored.components.insert(
+            "shadow-authored".to_string(),
+            ComponentData {
+                template_json:
+                    r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/ext.css\"><p></p>","sd":1}"#
+                        .to_string(),
+                uses_shadow_dom: true,
+                ssr_only_html: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            derive_required_capabilities(&light_link_only_and_shadow_authored, false)
+                .style_strategies,
+            vec![RequiredStyleCapability::Link],
+            "LightLink-only plus Shadow authored <link> must upgrade LightLink to Link"
+        );
     }
 }

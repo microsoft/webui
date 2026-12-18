@@ -196,6 +196,7 @@ test('requiredCapabilities, verifyRuntimeCapabilities, and assertClientCapabilit
       });
       assert.deepEqual(ssrPrepared.requiredCapabilities(), {
         styles: null,
+        styleStrategies: [],
         staticHosts: false,
         streaming: false,
         streamingSpans: false,
@@ -404,6 +405,52 @@ test('requiredCapabilities, verifyRuntimeCapabilities, and assertClientCapabilit
     assert.throws(() => fastPrepared.finish({ emitJsSsr: true }), /plugin/i);
     const fastFinished = fastPrepared.finish();
     assert.ok(fastFinished.protocol.length > 0);
+
+    // 7. Per-component CSS strategy override reports all required styleStrategies and validates every one.
+    const mixedDir = mkdtempSync(join(tmpdir(), 'webui-caps-mixed-'));
+    try {
+      writeFileSync(
+        join(mixedDir, 'index.html'),
+        '<!doctype html><html><body><mixed-shell></mixed-shell></body></html>',
+      );
+      writeFileSync(
+        join(mixedDir, 'mixed-shell.html'),
+        '<template shadowrootmode="open"><inline-leaf></inline-leaf></template>',
+      );
+      writeFileSync(join(mixedDir, 'mixed-shell.css'), ':host { display: block; }');
+      writeFileSync(
+        join(mixedDir, 'inline-leaf.html'),
+        '<template><p>Leaf</p></template>',
+      );
+      writeFileSync(join(mixedDir, 'inline-leaf.style.css'), 'inline-leaf { color: teal; }');
+
+      const mixedBuilt = build({ appDir: mixedDir, plugin: 'webui', css: 'link' });
+      assert.equal(mixedBuilt.requiredCapabilities.styles, 'link');
+      assert.deepEqual(mixedBuilt.requiredCapabilities.styleStrategies, ['link', 'style']);
+
+      const linkOnlyCheck = verifyRuntimeCapabilities(mixedBuilt, {
+        modules: [
+          '@microsoft/webui-framework/dist/styles/link.js',
+          '@microsoft/webui-framework/dist/static-hosts.js',
+        ],
+      });
+      assert.equal(linkOnlyCheck.ok, false);
+      assert.deepEqual(
+        linkOnlyCheck.missing.map((m) => m.importSpecifier),
+        ['@microsoft/webui-framework/styles/style.js'],
+      );
+
+      const bothCheck = verifyRuntimeCapabilities(mixedBuilt, {
+        modules: [
+          '@microsoft/webui-framework/dist/styles/link.js',
+          '@microsoft/webui-framework/dist/styles/style.js',
+          '@microsoft/webui-framework/dist/static-hosts.js',
+        ],
+      });
+      assert.equal(bothCheck.ok, true);
+    } finally {
+      rmSync(mixedDir, { recursive: true, force: true });
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

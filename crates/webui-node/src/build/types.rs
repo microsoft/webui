@@ -28,10 +28,12 @@ pub struct JsBuildStats {
 /// Exact opt-in browser runtime capabilities required by a compiled protocol.
 #[napi(object)]
 pub struct JsRequiredCapabilities {
-    /// Required stylesheet runtime strategy (`"link"`, `"light-link"`,
+    /// Primary required stylesheet runtime strategy (`"link"`, `"light-link"`,
     /// `"style"`, or `"module"`), or `None` when no client CSS runtime is
     /// required.
     pub styles: Option<String>,
+    /// All required stylesheet runtime strategies in deterministic order.
+    pub style_strategies: Vec<String>,
     /// Whether `startRuntime({ staticHosts })` is required for dynamically
     /// instantiated dormant scriptless custom-element hosts.
     pub static_hosts: bool,

@@ -49,7 +49,7 @@ pub(crate) fn emit_shadow_styles_hook(
     let static_lit = rust_str_lit(&closure.static_html);
 
     // Record buffered inline style sources for CssStrategy::Style when plugin == WebUI.
-    if analyzed.css_strategy == CssStrategy::Style && plugin == CodegenPlugin::WebUI {
+    if analyzed.uses_style && plugin == CodegenPlugin::WebUI {
         let mut eligible_bits: Vec<u32> = Vec::new();
         for &u in &closure.unit_indices {
             if let Some(res) = analyzed.style_resources.get(u) {
@@ -78,40 +78,43 @@ pub(crate) fn emit_shadow_styles_hook(
         dedup_doc_tree: false,
         lazy_attr: false,
     };
-    match analyzed.css_strategy {
-        CssStrategy::Link => {
-            let _ = writeln!(out, "{indent}if ctx.state_inject.asset_base.is_none() {{");
-            let _ = writeln!(out, "{indent}    out.write({static_lit})?;");
-            let _ = writeln!(out, "{indent}}} else {{");
-            emit_closure_units_dynamic(
-                out,
-                &format!("{indent}    "),
-                &closure.unit_indices,
-                analyzed,
-                opts,
-            );
-            let _ = writeln!(out, "{indent}}}");
-        }
-        CssStrategy::Style | CssStrategy::Module => {
-            let _ = writeln!(out, "{indent}if ctx.nonce.is_none() {{");
-            let _ = writeln!(out, "{indent}    out.write({static_lit})?;");
-            let _ = writeln!(out, "{indent}}} else {{");
-            emit_closure_units_dynamic(
-                out,
-                &format!("{indent}    "),
-                &closure.unit_indices,
-                analyzed,
-                opts,
-            );
-            let _ = writeln!(out, "{indent}}}");
-        }
-    }
+    let fast_cond = closure_static_fast_cond(&closure.unit_indices, analyzed);
+    let _ = writeln!(out, "{indent}if {fast_cond} {{");
+    let _ = writeln!(out, "{indent}    out.write({static_lit})?;");
+    let _ = writeln!(out, "{indent}}} else {{");
+    emit_closure_units_dynamic(
+        out,
+        &format!("{indent}    "),
+        &closure.unit_indices,
+        analyzed,
+        opts,
+    );
+    let _ = writeln!(out, "{indent}}}");
 
     if analyzed.has_routes || analyzed.has_lazy {
         let _ = writeln!(
             out,
             "{indent}if let Some(__sr) = ctx.shadow_roots.last_mut() {{ let _ = {root_lit}; __sr.static_emitted = true; }}"
         );
+    }
+}
+
+fn closure_static_fast_cond(units: &[usize], analyzed: &AnalyzedProtocol) -> &'static str {
+    let mut has_link = false;
+    let mut has_non_link = false;
+    for &u in units {
+        if let Some(res) = analyzed.style_resources.get(u) {
+            if res.css_strategy == CssStrategy::Link {
+                has_link = true;
+            } else {
+                has_non_link = true;
+            }
+        }
+    }
+    match (has_link, has_non_link) {
+        (true, true) => "ctx.state_inject.asset_base.is_none() && ctx.nonce.is_none()",
+        (true, false) => "ctx.state_inject.asset_base.is_none()",
+        (false, _) => "ctx.nonce.is_none()",
     }
 }
 
@@ -123,7 +126,6 @@ pub(crate) fn emit_closure_units_dynamic(
     analyzed: &AnalyzedProtocol,
     opts: ClosureEmitOpts,
 ) {
-    let strategy = analyzed.css_strategy;
     let dedup_doc_tree = opts.dedup_doc_tree;
     let lazy_attr = opts.lazy_attr;
     for &idx in units {
@@ -148,7 +150,7 @@ pub(crate) fn emit_closure_units_dynamic(
 
         let name_lit = rust_str_lit(&res.name);
         let res_lit = rust_str_lit(&res.resource);
-        match strategy {
+        match res.css_strategy {
             CssStrategy::Link => {
                 let _ = writeln!(
                     out,
@@ -157,7 +159,7 @@ pub(crate) fn emit_closure_units_dynamic(
             }
             CssStrategy::Style | CssStrategy::Module => {
                 let escaped_name = webui_handler::encode_safe(&res.name);
-                let strat_str = if strategy == CssStrategy::Module {
+                let strat_str = if res.css_strategy == CssStrategy::Module {
                     "module"
                 } else {
                     "style"
@@ -248,7 +250,7 @@ pub(crate) fn emit_head_end_hook(
                 out,
                 "{inner}emit_active_route_and_shadow_styles(out, ctx, {entry_lit}, true)?;"
             );
-        } else if analyzed.css_strategy == CssStrategy::Link {
+        } else if analyzed.uses_link {
             if let Some(sb) = analyzed.static_entry_bootstraps.get(entry_id) {
                 emit_static_shadow_preloads(
                     out,
@@ -268,7 +270,12 @@ pub(crate) fn emit_head_end_hook(
                     if protocol.component_uses_shadow_dom(comp) {
                         if let Some(closure) = analyzed.style_closures.get(comp) {
                             for &u in &closure.unit_indices {
-                                if seen.insert(u) {
+                                if analyzed
+                                    .style_resources
+                                    .get(u)
+                                    .is_some_and(|r| r.css_strategy == CssStrategy::Link)
+                                    && seen.insert(u)
+                                {
                                     units.push(u);
                                 }
                             }
@@ -350,7 +357,7 @@ pub(crate) fn emit_document_static_closure(
     }
 
     // Record inline sources for CssStrategy::Style when plugin == WebUI.
-    if analyzed.css_strategy == CssStrategy::Style && plugin == CodegenPlugin::WebUI {
+    if analyzed.uses_style && plugin == CodegenPlugin::WebUI {
         for &u in &closure.unit_indices {
             if let Some(res) = analyzed.style_resources.get(u) {
                 if res.inline_source_eligible {
@@ -365,8 +372,7 @@ pub(crate) fn emit_document_static_closure(
         }
     }
 
-    let need_doc_bits =
-        analyzed.has_routes || analyzed.has_lazy || analyzed.css_strategy == CssStrategy::Link;
+    let need_doc_bits = analyzed.has_routes || analyzed.has_lazy || analyzed.uses_link;
     if need_doc_bits {
         for &u in &closure.unit_indices {
             if let Some(res) = analyzed.style_resources.get(u) {
@@ -382,34 +388,18 @@ pub(crate) fn emit_document_static_closure(
         dedup_doc_tree: false,
         lazy_attr: false,
     };
-    match analyzed.css_strategy {
-        CssStrategy::Link => {
-            let _ = writeln!(out, "{indent}if ctx.state_inject.asset_base.is_none() {{");
-            let _ = writeln!(out, "{indent}    out.write({static_lit})?;");
-            let _ = writeln!(out, "{indent}}} else {{");
-            emit_closure_units_dynamic(
-                out,
-                &format!("{indent}    "),
-                &closure.unit_indices,
-                analyzed,
-                opts,
-            );
-            let _ = writeln!(out, "{indent}}}");
-        }
-        CssStrategy::Style | CssStrategy::Module => {
-            let _ = writeln!(out, "{indent}if ctx.nonce.is_none() {{");
-            let _ = writeln!(out, "{indent}    out.write({static_lit})?;");
-            let _ = writeln!(out, "{indent}}} else {{");
-            emit_closure_units_dynamic(
-                out,
-                &format!("{indent}    "),
-                &closure.unit_indices,
-                analyzed,
-                opts,
-            );
-            let _ = writeln!(out, "{indent}}}");
-        }
-    }
+    let fast_cond = closure_static_fast_cond(&closure.unit_indices, analyzed);
+    let _ = writeln!(out, "{indent}if {fast_cond} {{");
+    let _ = writeln!(out, "{indent}    out.write({static_lit})?;");
+    let _ = writeln!(out, "{indent}}} else {{");
+    emit_closure_units_dynamic(
+        out,
+        &format!("{indent}    "),
+        &closure.unit_indices,
+        analyzed,
+        opts,
+    );
+    let _ = writeln!(out, "{indent}}}");
 }
 
 fn emit_static_shadow_preloads(
@@ -511,11 +501,11 @@ fn emit_static_body_end_bootstrap(
 ) {
     // Emit CSS module importmaps for reachable-but-unrendered components, followed by
     // any style-only compile-time inlined Light-DOM leaf CSS modules.
-    if analyzed.css_strategy == CssStrategy::Module {
+    if analyzed.uses_module {
         for name in &sb.reachable_components {
             if let Some(&idx) = analyzed.component_by_name.get(name) {
                 let comp = &analyzed.components[idx];
-                if !comp.css.is_empty() {
+                if comp.css_strategy == CssStrategy::Module && !comp.css.is_empty() {
                     let word = (comp.component_bit / 64) as usize;
                     let mask = 1u64 << (comp.component_bit % 64);
                     let _ = writeln!(
@@ -535,7 +525,7 @@ fn emit_static_body_end_bootstrap(
     );
     let _ = writeln!(out, "{indent}if __known_style_inv.is_empty() {{");
     let cold_indent = format!("{indent}    ");
-    if analyzed.css_strategy == CssStrategy::Module {
+    if analyzed.uses_module {
         for (tag, css) in &sb.inlined_module_importmaps {
             let _ = writeln!(
                 out,
@@ -820,7 +810,7 @@ fn emit_static_filtered_style_prefix(
         "{indent}    aot::routes::write_dynamic_component_styles_filtered(&mut __cs_sink, &PROTOCOL_META, __STATIC_STYLE_ROOTS, &ctx.inline_style_bits, &__known_style_inv)?"
     );
     let _ = writeln!(out, "{indent}}};");
-    if analyzed.css_strategy == CssStrategy::Module && analyzed.has_style_only_inlined {
+    if analyzed.uses_module && analyzed.has_style_only_inlined {
         let _ = writeln!(
             out,
             "{indent}for &__ridx in &__styles_out.inlined_style_resources {{"
@@ -831,7 +821,7 @@ fn emit_static_filtered_style_prefix(
         );
         let _ = writeln!(
             out,
-            "{indent}        if !__res.resource.is_empty() {{ aot::write_css_module_importmap(out, __res.name, __res.resource, ctx.nonce)?; }}"
+            "{indent}        if __res.css_strategy == aot::routes::StaticCssStrategy::Module && !__res.resource.is_empty() {{ aot::write_css_module_importmap(out, __res.name, __res.resource, ctx.nonce)?; }}"
         );
         let _ = writeln!(out, "{indent}    }}");
         let _ = writeln!(out, "{indent}}}");
@@ -911,30 +901,50 @@ fn emit_style_component_styles_with_inline_check(
         } else {
             format!(",\"members\":{}", res.members_json)
         };
-        let full_entry = format!(
-            "{comma}{key_json}:{{\"css\":{},\"kind\":\"style\"{members_tail}}}",
-            res.resource_json
-        );
-        if res.inline_source_eligible {
-            let null_entry =
-                format!("{comma}{key_json}:{{\"css\":null,\"kind\":\"style\"{members_tail}}}");
-            let word = (res.style_bit / 64) as usize;
-            let mask = 1u64 << (res.style_bit % 64);
-            let _ = writeln!(
-                out,
-                "{indent}if (ctx.inline_style_bits[{word}] & {mask:#x}u64) != 0 {{ out.write({})?; }} else {{ out.write({})?; }}",
-                rust_str_lit(&null_entry),
-                rust_str_lit(&full_entry)
-            );
-        } else {
-            let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&full_entry));
+        match res.css_strategy {
+            CssStrategy::Link => {
+                let full_entry = format!(
+                    "{comma}{key_json}:{{\"href\":{},\"kind\":\"link\"{members_tail}}}",
+                    res.resource_json
+                );
+                let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&full_entry));
+            }
+            CssStrategy::Style => {
+                let full_entry = format!(
+                    "{comma}{key_json}:{{\"css\":{},\"kind\":\"style\"{members_tail}}}",
+                    res.resource_json
+                );
+                if res.inline_source_eligible {
+                    let null_entry = format!(
+                        "{comma}{key_json}:{{\"css\":null,\"kind\":\"style\"{members_tail}}}"
+                    );
+                    let word = (res.style_bit / 64) as usize;
+                    let mask = 1u64 << (res.style_bit % 64);
+                    let _ = writeln!(
+                        out,
+                        "{indent}if (ctx.inline_style_bits[{word}] & {mask:#x}u64) != 0 {{ out.write({})?; }} else {{ out.write({})?; }}",
+                        rust_str_lit(&null_entry),
+                        rust_str_lit(&full_entry)
+                    );
+                } else {
+                    let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&full_entry));
+                }
+            }
+            CssStrategy::Module => {
+                let full_entry = format!(
+                    "{comma}{key_json}:{{\"css\":{},\"kind\":\"module\"{members_tail},\"specifier\":{key_json}}}",
+                    res.resource_json
+                );
+                let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&full_entry));
+            }
         }
     }
 
-    let _ = writeln!(
-        out,
-        "{indent}out.write(\"}},\\\"strategy\\\":\\\"style\\\",\\\"version\\\":1}}\")?;"
+    let tail = format!(
+        "}},\"strategy\":\"{}\",\"version\":1}}",
+        analyzed.css_strategy.wire_name()
     );
+    let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&tail));
 }
 
 /// Emit shared helper functions for dynamic route/lazy protocols (`emit_active_route_and_shadow_styles`,
@@ -1008,8 +1018,9 @@ fn emit_dynamic_style_helpers(
     analyzed: &AnalyzedProtocol,
     plugin: CodegenPlugin,
 ) {
-    let is_style = analyzed.css_strategy == CssStrategy::Style;
-    let is_link = analyzed.css_strategy == CssStrategy::Link;
+    let is_style = analyzed.uses_style;
+    let is_link = analyzed.uses_link;
+    let is_module = analyzed.uses_module;
 
     let _ = writeln!(
         out,
@@ -1050,27 +1061,24 @@ fn emit_dynamic_style_helpers(
     let _ = writeln!(out, "                __sr.routed.push(__res_idx);");
     let _ = writeln!(out, "            }}");
     let _ = writeln!(out, "        }}");
-    if is_link {
+    if is_link && !is_style && !is_module {
         let _ = writeln!(out, "        aot::write_component_style_link(out, ctx.effective_asset_base(), __res.resource, __res.name, is_lazy)?;");
-    } else {
+    } else if !is_link {
         if is_style && plugin == CodegenPlugin::WebUI {
             let _ = writeln!(out, "        if !is_lazy && __res.inline_source_eligible && ((__is_doc && is_static) || ctx.buffered_style_source_scope) {{");
             let _ = writeln!(out, "            ctx.inline_style_bits[__word] |= __mask;");
             let _ = writeln!(out, "        }}");
         }
-        let strat_str = if analyzed.css_strategy == CssStrategy::Module {
-            "module"
-        } else {
-            "style"
-        };
+        let _ = writeln!(out, "        let __strat_str = match __res.css_strategy {{ aot::routes::StaticCssStrategy::Module => \"module\", _ => \"style\" }};");
         let _ = writeln!(out, "        out.write(\"<style\")?;");
         let _ = writeln!(out, "        if let Some(__n) = ctx.nonce {{ out.write(\" nonce=\\\"\")?; out.write_escaped(__n)?; out.write(\"\\\"\")?; }}");
         let _ = writeln!(out, "        out.write(\" data-webui-resource=\\\"\")?;");
         let _ = writeln!(out, "        out.write_escaped(__res.name)?;");
         let _ = writeln!(
             out,
-            "        out.write(\"\\\" data-webui-strategy=\\\"{strat_str}\")?;"
+            "        out.write(\"\\\" data-webui-strategy=\\\"\")?;"
         );
+        let _ = writeln!(out, "        out.write(__strat_str)?;");
         let _ = writeln!(
             out,
             "        if is_lazy {{ out.write(\"\\\" data-webui-lazy-style=\\\"\")?; }}"
@@ -1078,6 +1086,45 @@ fn emit_dynamic_style_helpers(
         let _ = writeln!(out, "        out.write(\"\\\">\")?;");
         let _ = writeln!(out, "        if __res.needs_style_escape {{ aot::write_style_text(out, __res.resource)?; }} else {{ out.write(__res.resource)?; }}");
         let _ = writeln!(out, "        out.write(\"</style>\")?;");
+    } else {
+        let _ = writeln!(out, "        match __res.css_strategy {{");
+        let _ = writeln!(
+            out,
+            "            aot::routes::StaticCssStrategy::Link => {{"
+        );
+        let _ = writeln!(out, "                aot::write_component_style_link(out, ctx.effective_asset_base(), __res.resource, __res.name, is_lazy)?;");
+        let _ = writeln!(out, "            }}");
+        let _ = writeln!(out, "            aot::routes::StaticCssStrategy::Style | aot::routes::StaticCssStrategy::Module => {{");
+        if is_style && plugin == CodegenPlugin::WebUI {
+            let _ = writeln!(out, "                if !is_lazy && __res.inline_source_eligible && ((__is_doc && is_static) || ctx.buffered_style_source_scope) {{");
+            let _ = writeln!(
+                out,
+                "                    ctx.inline_style_bits[__word] |= __mask;"
+            );
+            let _ = writeln!(out, "                }}");
+        }
+        let _ = writeln!(out, "                let __strat_str = match __res.css_strategy {{ aot::routes::StaticCssStrategy::Module => \"module\", _ => \"style\" }};");
+        let _ = writeln!(out, "                out.write(\"<style\")?;");
+        let _ = writeln!(out, "                if let Some(__n) = ctx.nonce {{ out.write(\" nonce=\\\"\")?; out.write_escaped(__n)?; out.write(\"\\\"\")?; }}");
+        let _ = writeln!(
+            out,
+            "                out.write(\" data-webui-resource=\\\"\")?;"
+        );
+        let _ = writeln!(out, "                out.write_escaped(__res.name)?;");
+        let _ = writeln!(
+            out,
+            "                out.write(\"\\\" data-webui-strategy=\\\"\")?;"
+        );
+        let _ = writeln!(out, "                out.write(__strat_str)?;");
+        let _ = writeln!(
+            out,
+            "                if is_lazy {{ out.write(\"\\\" data-webui-lazy-style=\\\"\")?; }}"
+        );
+        let _ = writeln!(out, "                out.write(\"\\\">\")?;");
+        let _ = writeln!(out, "                if __res.needs_style_escape {{ aot::write_style_text(out, __res.resource)?; }} else {{ out.write(__res.resource)?; }}");
+        let _ = writeln!(out, "                out.write(\"</style>\")?;");
+        let _ = writeln!(out, "            }}");
+        let _ = writeln!(out, "        }}");
     }
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    Ok(())");
@@ -1156,6 +1203,10 @@ fn emit_dynamic_style_helpers(
         );
         let _ = writeln!(out, "    for &__res_idx in __units {{");
         let _ = writeln!(out, "        let Some(__res) = STYLE_RESOURCES.get(__res_idx as usize) else {{ continue; }};");
+        let _ = writeln!(
+            out,
+            "        if __res.css_strategy != aot::routes::StaticCssStrategy::Link {{ continue; }}"
+        );
         let _ = writeln!(out, "        let __word = (__res.style_bit / 64) as usize;");
         let _ = writeln!(out, "        let __mask = 1u64 << (__res.style_bit % 64);");
         let _ = writeln!(out, "        if (ctx.doc_style_bits[__word] & __mask) != 0 || preloaded.contains(&__res.style_bit) {{ continue; }}");
@@ -1601,8 +1652,8 @@ fn emit_dynamic_body_end_fn(
     protocol: &WebUIProtocol,
     analyzed: &AnalyzedProtocol,
 ) {
-    let is_link = analyzed.css_strategy == CssStrategy::Link;
-    let is_module = analyzed.css_strategy == CssStrategy::Module;
+    let is_link = analyzed.uses_link;
+    let is_module = analyzed.uses_module;
     let proj_components = analyzed.initial_state_strategy == InitialStateStrategy::Components;
     let has_build_id = !protocol.build_id.is_empty();
 
@@ -1625,7 +1676,7 @@ fn emit_dynamic_body_end_fn(
         );
         let _ = writeln!(
             out,
-            "            if !__comp.css.is_empty() && !ctx.is_rendered(__comp.component_bit) {{"
+            "            if __comp.css_strategy == aot::routes::StaticCssStrategy::Module && !__comp.css.is_empty() && !ctx.is_rendered(__comp.component_bit) {{"
         );
         let _ = writeln!(out, "                aot::write_css_module_importmap(out, __comp.name, __comp.css, ctx.nonce)?;");
         let _ = writeln!(out, "            }}");
@@ -1693,7 +1744,7 @@ fn emit_dynamic_body_end_fn(
         );
         let _ = writeln!(
             out,
-            "            if !__res.resource.is_empty() {{ aot::write_css_module_importmap(out, __res.name, __res.resource, ctx.nonce)?; }}"
+            "            if __res.css_strategy == aot::routes::StaticCssStrategy::Module && !__res.resource.is_empty() {{ aot::write_css_module_importmap(out, __res.name, __res.resource, ctx.nonce)?; }}"
         );
         let _ = writeln!(out, "        }}");
         let _ = writeln!(out, "    }}");
@@ -1740,7 +1791,7 @@ fn emit_dynamic_body_end_fn(
             out,
             "        if let Some(__comp) = COMPONENTS.get(__cidx as usize) {{"
         );
-        let _ = writeln!(out, "            if !__comp.css_href.is_empty() {{");
+        let _ = writeln!(out, "            if __comp.css_strategy == aot::routes::StaticCssStrategy::Link && !__comp.css_href.is_empty() {{");
         if analyzed.has_style_only_inlined {
             let _ = writeln!(out, "                __seen_hrefs.push(__comp.css_href);");
         }
@@ -1763,7 +1814,7 @@ fn emit_dynamic_body_end_fn(
             );
             let _ = writeln!(
                 out,
-                "            if !__res.resource.is_empty() && !__seen_hrefs.contains(&__res.resource) {{"
+                "            if __res.css_strategy == aot::routes::StaticCssStrategy::Link && !__res.resource.is_empty() && !__seen_hrefs.contains(&__res.resource) {{"
             );
             let _ = writeln!(out, "                __seen_hrefs.push(__res.resource);");
             let _ = writeln!(out, "                if !__wrote_css {{ out.write(\",\\\"css\\\":[\")?; __wrote_css = true; }} else {{ out.write(\",\")?; }}");
@@ -1855,7 +1906,7 @@ fn emit_dynamic_body_end_fn(
             out,
             "        if let Some(__comp) = COMPONENTS.get(__cidx as usize) {{"
         );
-        let _ = writeln!(out, "            if !__comp.css.is_empty() {{");
+        let _ = writeln!(out, "            if __comp.css_strategy == aot::routes::StaticCssStrategy::Module && !__comp.css.is_empty() {{");
         if analyzed.has_style_only_inlined {
             let _ = writeln!(out, "                __seen_specs.push(__comp.name);");
         }
@@ -1878,7 +1929,7 @@ fn emit_dynamic_body_end_fn(
             );
             let _ = writeln!(
                 out,
-                "            if !__res.resource.is_empty() && !__seen_specs.contains(&__res.name) {{"
+                "            if __res.css_strategy == aot::routes::StaticCssStrategy::Module && !__res.resource.is_empty() && !__seen_specs.contains(&__res.name) {{"
             );
             let _ = writeln!(out, "                __seen_specs.push(__res.name);");
             let _ = writeln!(out, "                if !__wrote_specs {{ out.write(\",\\\"styles\\\":[\")?; __wrote_specs = true; }} else {{ out.write(\",\")?; }}");

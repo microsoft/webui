@@ -433,7 +433,7 @@ mod tests {
             inline_style_source_ineligible: protocol.inline_style_source_ineligible(),
             prepared_shadow_styles: protocol.prepared_shadow_styles(),
             style_chunk_index: protocol.protocol().style_chunk_index(),
-            css_strategy: protocol.css_strategy(),
+            css_strategy_mask: protocol.css_strategy_mask(),
             head_inject: None,
             body_inject: None,
             mpa_navigation: None,

@@ -301,6 +301,39 @@ fn assert_route_html_parity(label: &str, js_html: &str, rust_html: &str) {
     }
 }
 
+/// Assert byte-for-byte parity for streamed chunks that may contain routed
+/// `data-webui-boundary` JSON records (splitting embedded record JSON comparison
+/// when workspace feature unification enables `serde_json/preserve_order`).
+fn assert_route_stream_chunk_parity(label: &str, js_chunk: &str, rust_chunk: &str) {
+    if !webui_handler::serde_json_preserves_order() {
+        assert_html_eq(label, js_chunk, rust_chunk);
+        return;
+    }
+    const OPEN: &str = "<script type=\"application/json\" data-webui-boundary";
+    const CLOSE: &str = "</script>";
+    let mut j_rem = js_chunk;
+    let mut r_rem = rust_chunk;
+    let mut rec = 0usize;
+    while let Some((j_pre, j_after_open)) = j_rem.split_once(OPEN) {
+        let (r_pre, r_after_open) = r_rem
+            .split_once(OPEN)
+            .unwrap_or_else(|| panic!("missing streaming boundary record {rec} in rust [{label}]"));
+        assert_html_eq(&format!("{label} pre-{rec}"), j_pre, r_pre);
+        let (j_attrs, j_after_gt) = j_after_open.split_once('>').expect("js script open close");
+        let (r_attrs, r_after_gt) = r_after_open
+            .split_once('>')
+            .expect("rust script open close");
+        assert_html_eq(&format!("{label} attrs-{rec}"), j_attrs, r_attrs);
+        let (j_json, j_rest) = j_after_gt.split_once(CLOSE).expect("js script close");
+        let (r_json, r_rest) = r_after_gt.split_once(CLOSE).expect("rust script close");
+        assert_json_parity(&format!("{label} record-{rec}"), j_json, r_json);
+        j_rem = j_rest;
+        r_rem = r_rest;
+        rec += 1;
+    }
+    assert_html_eq(&format!("{label} tail"), j_rem, r_rem);
+}
+
 #[test]
 fn parity_escaping_xss_and_raw_bindings() {
     let files = [(
@@ -3305,6 +3338,171 @@ customElements.define("hero-card", HeroCard);"#,
         );
     }
     assert_eq!(js_steps[8]["done"].as_bool(), Some(true));
+}
+
+#[test]
+fn parity_mixed_css_strategy_overrides_render_partial_and_stream() {
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>Mixed CSS</title></head><body>
+  <boundary name="nav"><link-nav></link-nav></boundary>
+  <boundary name="deferred" defer><style-card></style-card><mod-chip></mod-chip></boundary>
+  <boundary name="route">
+    <route path="/" component="home-panel" exact></route>
+    <route path="/detail" component="detail-panel" exact></route>
+  </boundary>
+</body></html>"#,
+        ),
+        (
+            "link-nav/link-nav.html",
+            r#"<template shadowrootmode="open"><nav class="ln">{{navLabel}}</nav></template>"#,
+        ),
+        ("link-nav/link-nav.link.css", ".ln { color: teal; }"),
+        (
+            "style-card/style-card.html",
+            r#"<template shadowrootmode="open"><section class="sc">{{cardTitle}}</section></template>"#,
+        ),
+        ("style-card/style-card.style.css", ".sc { color: crimson; }"),
+        (
+            "mod-chip/mod-chip.html",
+            r#"<template shadowrootmode="open"><span class="mc">{{chipLabel}}</span></template>"#,
+        ),
+        ("mod-chip/mod-chip.module.css", ".mc { color: purple; }"),
+        (
+            "home-panel/home-panel.html",
+            r#"<template><div class="hp">Home Style</div></template>"#,
+        ),
+        ("home-panel/home-panel.css", ".hp { color: navy; }"),
+        (
+            "detail-panel/detail-panel.html",
+            r#"<template><article class="dp">Detail Link</article></template>"#,
+        ),
+        (
+            "detail-panel/detail-panel.link.css",
+            ".dp { color: forestgreen; }",
+        ),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Shadow,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let state = json!({
+        "cardTitle": "Crimson Card",
+        "chipLabel": "Purple Chip",
+        "navLabel": "Top Link"
+    });
+
+    // 1. Buffered `render` parity on `/` and `/detail`.
+    let rust_home = fx.rust_render(&state, &RenderOptions::new("index.html", "/"));
+    let rust_detail = fx.rust_render(&state, &RenderOptions::new("index.html", "/detail"));
+
+    // 2. `renderPartial` parity on `/detail` (cold + warm inventory).
+    let state_str = serde_json::to_string(&state).unwrap();
+    let rust_partial_cold = fx
+        .protocol
+        .render_partial_json(&state_str, "index.html", "/detail", "")
+        .expect("rust partial cold");
+    let rust_partial_warm = fx
+        .protocol
+        .render_partial_json(&state_str, "index.html", "/detail", "01")
+        .expect("rust partial warm");
+
+    // 3. `streamResponse` parity with eager + deferred `<boundary defer>` mixed overrides.
+    let protocol_arc =
+        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+    let handler_arc = std::sync::Arc::new(fx.handler());
+    let mut rust_sess = StreamingSession::new(
+        handler_arc,
+        protocol_arc,
+        SessionOptions::new("index.html", "/detail"),
+    )
+    .expect("new session");
+    let s0 = rust_sess.start(&state).expect("start");
+    let b0 = s0.boundary.as_ref().expect("nav boundary").instance_id;
+    let s1 = rust_sess
+        .resume_current(b0, BoundaryMode::Final)
+        .expect("resume nav");
+    let s2 = rust_sess.advance().expect("advance to deferred");
+    let b1 = s2.boundary.as_ref().expect("deferred boundary").instance_id;
+    let s3 = rust_sess.advance().expect("advance to route");
+    let b2 = s3.boundary.as_ref().expect("route boundary").instance_id;
+    let s4 = rust_sess
+        .resume_current(b2, BoundaryMode::Final)
+        .expect("resume route");
+    let s5 = rust_sess.advance().expect("advance past route");
+    let s6 = rust_sess
+        .resume(b1, &state, BoundaryMode::Final)
+        .expect("resume deferred");
+    let s7 = rust_sess.advance().expect("finish");
+    assert!(s7.done);
+    let rust_steps: Vec<String> = [s0, s1, s2, s3, s4, s5, s6, s7]
+        .into_iter()
+        .map(|s| String::from_utf8(s.bytes).unwrap())
+        .collect();
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([
+            { "kind": "render", "name": "mixed-home", "state": state, "options": { "requestPath": "/" } },
+            { "kind": "render", "name": "mixed-detail", "state": state, "options": { "requestPath": "/detail" } },
+            { "kind": "partial", "name": "mixed-partial-cold", "state": state, "entry": "index.html", "requestPath": "/detail", "inventory": "" },
+            { "kind": "partial", "name": "mixed-partial-warm", "state": state, "entry": "index.html", "requestPath": "/detail", "inventory": "01" },
+            {
+                "kind": "stream",
+                "name": "mixed-stream",
+                "options": { "requestPath": "/detail" },
+                "ops": [
+                    { "op": "start", "state": state },
+                    { "op": "resumeCurrent", "id": 0, "mode": "final" },
+                    { "op": "advance" },
+                    { "op": "advance" },
+                    { "op": "resumeCurrent", "id": 2, "mode": "final" },
+                    { "op": "advance" },
+                    { "op": "resume", "id": 1, "state": state, "mode": "final" },
+                    { "op": "advance" }
+                ]
+            }
+        ]),
+    );
+
+    assert_route_html_parity(
+        "mixed CSS render /",
+        res[0]["html"].as_str().unwrap(),
+        &rust_home,
+    );
+    assert_route_html_parity(
+        "mixed CSS render /detail",
+        res[1]["html"].as_str().unwrap(),
+        &rust_detail,
+    );
+    assert_json_parity(
+        "mixed CSS partial cold",
+        res[2]["json"].as_str().unwrap(),
+        &rust_partial_cold,
+    );
+    assert_json_parity(
+        "mixed CSS partial warm",
+        res[3]["json"].as_str().unwrap(),
+        &rust_partial_warm,
+    );
+    let js_steps = res[4]["steps"].as_array().unwrap();
+    assert_eq!(js_steps.len(), rust_steps.len());
+    for (i, rust_chunk) in rust_steps.iter().enumerate() {
+        assert_route_stream_chunk_parity(
+            &format!("mixed CSS stream step {i}"),
+            js_steps[i]["bytes"].as_str().unwrap(),
+            rust_chunk,
+        );
+    }
 }
 
 #[test]

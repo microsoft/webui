@@ -247,26 +247,35 @@ impl WebUIHandler {
         css_hrefs.clear();
         style_specs.clear();
         let mut deferred_css_modules = Vec::new();
-        match context.css_strategy {
-            CssStrategy::Style => {}
-            CssStrategy::Link => css_hrefs.extend(new_template_tags.iter().filter_map(|&name| {
-                let href = context.protocol.components.get(name)?.css_href.as_str();
-                (!href.is_empty()).then_some(href)
-            })),
-            CssStrategy::Module => {
-                for &name in &new_template_tags {
-                    let Some(component) = context
-                        .protocol
-                        .components
-                        .get(name)
-                        .filter(|component| !component.css.is_empty())
-                    else {
-                        continue;
-                    };
-                    style_specs.push(name);
-                    // Rendered components already emitted their own import maps.
-                    if !context.rendered_components.contains(name) {
-                        deferred_css_modules.push((name, component.css.as_str()));
+        let has_link_strategy = crate::route_handler::css_strategy_mask_has(
+            context.css_strategy_mask,
+            CssStrategy::Link,
+        );
+        let has_module_strategy = crate::route_handler::css_strategy_mask_has(
+            context.css_strategy_mask,
+            CssStrategy::Module,
+        );
+        if has_link_strategy || has_module_strategy {
+            for &name in &new_template_tags {
+                let Some(component) = context.protocol.components.get(name) else {
+                    continue;
+                };
+                match context.protocol.component_data_css_strategy(component) {
+                    CssStrategy::Style => {}
+                    CssStrategy::Link => {
+                        let href = component.css_href.as_str();
+                        if !href.is_empty() {
+                            css_hrefs.push(href);
+                        }
+                    }
+                    CssStrategy::Module => {
+                        if !component.css.is_empty() {
+                            style_specs.push(name);
+                            // Rendered components already emitted their own import maps.
+                            if !context.rendered_components.contains(name) {
+                                deferred_css_modules.push((name, component.css.as_str()));
+                            }
+                        }
                     }
                 }
             }
@@ -298,10 +307,9 @@ impl WebUIHandler {
                 sources.clear();
             }
         }
-        if context.has_style_only_inlined && context.css_strategy != CssStrategy::Style {
+        if context.has_style_only_inlined && (has_link_strategy || has_module_strategy) {
             crate::collect_style_only_inlined_assets(
                 context.protocol,
-                context.css_strategy,
                 &context.rendered_components,
                 &component_styles,
                 (&mut css_hrefs, &mut style_specs, &mut deferred_css_modules),
@@ -411,7 +419,7 @@ impl WebUIHandler {
                 build_id: &context.protocol.build_id,
                 document_link_root: (first_checkpoint
                     && context.route_index.has_routes()
-                    && context.css_strategy == CssStrategy::Link)
+                    && has_link_strategy)
                     .then_some(context.entry_id),
                 style_inventory,
                 // Response-wide, like the route chain: the first record

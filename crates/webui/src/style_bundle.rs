@@ -79,19 +79,24 @@ pub(crate) fn bundle_style_chunks(
         }
     }
 
-    let emit_files = protocol.css_strategy() == CssStrategy::Link;
+    let default_strategy = protocol.css_strategy();
     let mut files = Vec::new();
     let mut chunks = Vec::with_capacity(plan.chunks.len());
     for chunk in &plan.chunks {
         let css = concatenate(&chunk.component_tags, css_by_tag)?;
         let name = chunk_name(&chunk.component_tags);
+        let chunk_strategy = chunk
+            .component_tags
+            .first()
+            .map_or(default_strategy, |tag| protocol.component_css_strategy(tag));
         let mut record = StyleChunk {
             name,
             css: String::new(),
             css_href: String::new(),
             component_tags: chunk.component_tags.clone(),
+            css_strategy: (chunk_strategy != default_strategy).then_some(chunk_strategy as i32),
         };
-        if emit_files {
+        if chunk_strategy == CssStrategy::Link {
             let resolved = css_link_options.resolve_chunk(&record.name, &css);
             record.css_href.clone_from(&resolved.filename);
             files.push((resolved.filename, css));
@@ -152,8 +157,19 @@ fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePla
     // to agree, which `split_interleaved_chunks` verifies.
     let isolated: Vec<bool> = components
         .iter()
-        .map(|tag| protocol.component_uses_shadow_dom(tag))
+        .map(|tag| {
+            protocol.component_uses_shadow_dom(tag)
+                || protocol.component_css_strategy(tag) == CssStrategy::Module
+        })
         .collect();
+    let strategies: Vec<CssStrategy> = components
+        .iter()
+        .map(|tag| protocol.component_css_strategy(tag))
+        .collect();
+    let traits = ComponentChunkTraits {
+        isolated: &isolated,
+        strategies: &strategies,
+    };
     let mut owner = vec![usize::MAX; components.len()];
     let mut chunks: Vec<Vec<usize>> = Vec::new();
     for root in &roots {
@@ -162,7 +178,7 @@ fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePla
             .filter_map(|tag| index.get(tag.as_str()).copied())
             .filter(|component| owner[*component] == usize::MAX)
             .collect();
-        assign_chunks(&unassigned, &isolated, &consumers, &mut owner, &mut chunks);
+        assign_chunks(&unassigned, &traits, &consumers, &mut owner, &mut chunks);
     }
 
     split_incompatible_chunks(protocol, &roots, &index, &mut owner, &mut chunks);
@@ -198,9 +214,14 @@ fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePla
 /// between them are grouped by identical consumer sets. Splitting on isolated
 /// members rather than filtering them out keeps the surviving members in closure
 /// order, so chunks stay contiguous and the cascade is preserved.
+struct ComponentChunkTraits<'a> {
+    isolated: &'a [bool],
+    strategies: &'a [CssStrategy],
+}
+
 fn assign_chunks(
     unassigned: &[usize],
-    isolated: &[bool],
+    traits: &ComponentChunkTraits<'_>,
     consumers: &ConsumerMatrix,
     owner: &mut [usize],
     chunks: &mut Vec<Vec<usize>>,
@@ -208,14 +229,18 @@ fn assign_chunks(
     let mut start = 0;
     while start < unassigned.len() {
         let component = unassigned[start];
-        if isolated[component] {
+        if traits.isolated[component] {
             owner[component] = chunks.len();
             chunks.push(vec![component]);
             start += 1;
             continue;
         }
+        let strategy = traits.strategies[component];
         let mut end = start;
-        while end < unassigned.len() && !isolated[unassigned[end]] {
+        while end < unassigned.len()
+            && !traits.isolated[unassigned[end]]
+            && traits.strategies[unassigned[end]] == strategy
+        {
             end += 1;
         }
         let segment = &unassigned[start..end];

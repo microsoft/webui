@@ -33,22 +33,17 @@ export interface DocumentCatalog {
   readonly resources: Map<string, ComponentStyleResource>;
   readonly closures: Map<string, readonly string[]>;
   p: number;
+  /** Bitmask of resource kinds seen in this document: 1=link, 2=style, 4=module. */
+  k: number;
 }
 
 const catalogs = new WeakMap<Document, DocumentCatalog>();
 
 /** Share stylesheet definitions without loading the DOM installation runtime. */
 export function catalogFor(document: Document): DocumentCatalog {
-  let catalog = catalogs.get(document);
-  if (!catalog) {
-    catalog = {
-      resources: new Map(),
-      closures: new Map(),
-      p: 0,
-    };
-    catalogs.set(document, catalog);
-  }
-  return catalog;
+  let c = catalogs.get(document);
+  if (!c) catalogs.set(document, c = { resources: new Map(), closures: new Map(), p: 0, k: 0 });
+  return c;
 }
 
 /** Return an existing catalog without allocating one. */
@@ -138,6 +133,7 @@ const styleCatalogBridge: StyleCatalogBridge = [
   registerPreparedComponentStyles,
   registerComponentStyleCatalog,
   hasComponentStyleWork,
+  (id, doc) => catalogs.get(doc)?.resources.get(id)?.kind,
 ];
 
 /** Connect the full catalog implementation into the dependency-free contract. */
@@ -165,16 +161,16 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
   for (const id of Object.keys(rawResources)) {
     const resource = rawResources[id];
     let prepared: ComponentStyleResource | undefined;
-    if (id && isObject(resource) && resource.kind === strategy) {
-      const { href, css, specifier } = resource;
+    if (id && isObject(resource)) {
+      const { kind, href, css, specifier } = resource;
       const hasCss = typeof css === 'string';
       prepared =
-        strategy === 'link'
-          ? isNonEmptyString(href) ? { kind: strategy, href } : undefined
-          : strategy === 'style'
-            ? hasCss || css === null ? { kind: strategy, css } : undefined
-            : hasCss && isNonEmptyString(specifier)
-              ? { kind: strategy, specifier, css }
+        kind === 'link'
+          ? isNonEmptyString(href) ? { kind, href } : undefined
+          : kind === 'style'
+            ? hasCss || css === null ? { kind, css } : undefined
+            : kind === 'module' && hasCss && isNonEmptyString(specifier)
+              ? { kind, specifier, css }
               : undefined;
     }
     if (!prepared) failStyle(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid component style resource "${id}".` : undefined);
@@ -252,6 +248,7 @@ export function registerPreparedComponentStyles(
     const current = catalog.resources.get(id);
     if (!current) {
       catalog.resources.set(id, incoming);
+      catalog.k |= 1 << 'lsm'.indexOf(incoming.kind[0]);
       if (isPendingInline(incoming)) catalog.p++;
     } else if (incoming.kind === 'style' && incoming.css !== null) {
       if (inlineStyleHarvester) resolveInlineStyle(catalog, id, incoming.css);
@@ -278,17 +275,14 @@ export function registerComponentStyleCatalog(
 }
 
 /** Validate and publish definitions and ordered closures for one owning Document. */
-export function registerComponentStyles(value: unknown, document?: Document): void {
-  registerComponentStyleCatalog(value, document);
-}
+export const registerComponentStyles: (value: unknown, document?: Document) => void =
+  registerComponentStyleCatalog;
 
 /** Return whether one owning Document already knows an exact resource ID. */
-export function hasRegisteredComponentStyleResource(
+export const hasRegisteredComponentStyleResource = (
   id: string,
   document: Document = globalThis.document,
-): boolean {
-  return existingCatalogFor(document)?.resources.has(id) === true;
-}
+): boolean => existingCatalogFor(document)?.resources.has(id) === true;
 
 /** Whether one component has registered style resources to install. */
 export function hasComponentStyleWork(
@@ -298,10 +292,5 @@ export function hasComponentStyleWork(
 ): boolean {
   const catalog = existingCatalogFor(document);
   const closure = catalog?.closures.get(rootId);
-  if (!closure || closure.length === 0) return false;
-  if (!onlyModule) return true;
-  for (let i = 0; i < closure.length; i++) {
-    if (catalog!.resources.get(closure[i])?.kind === 'module') return true;
-  }
-  return false;
+  return !!closure?.length && (!onlyModule || closure.some(id => catalog!.resources.get(id)?.kind === 'module'));
 }

@@ -12,8 +12,6 @@ import {
   cancelTemplateLinkStyleMount,
   installComponentLinkStyles,
   installTemplateLinkStyles,
-  isNativeOnlyComponentLink,
-  isSettledNativeComponentLink,
   preloadComponentAssetStyles,
   prepareComponentStyleLinks,
   prepareComponentStyleRoots,
@@ -23,16 +21,22 @@ import {
   setLinkGuardHook,
   templateMayContainAuthorStyles,
   templateMayContainLinkStyles,
+  tryAppendNativeComponentLink,
 } from './link-styles.js';
-import { documentLinks } from './style-common.js';
+import { documentLinks, enableLinkCommon } from './style-common.js';
 import { enableLinkStyleEngine } from './styles.js';
 import { installTemplateResourcePreparation } from '../template-registry.js';
 
 /** Install only the Link (Shadow + Light DOM) component stylesheet engine. */
 export function installLinkStylesRuntime(): void {
   const runtime = enableLinkStyleEngine(
+    enableLinkCommon(),
     prepareComponentStyleLinks,
-    [isNativeOnlyComponentLink, isSettledNativeComponentLink, promotedComponentLinkSheet, installComponentLinkStyles],
+    [
+      tryAppendNativeComponentLink,
+      promotedComponentLinkSheet,
+      installComponentLinkStyles,
+    ],
     templateMayContainAuthorStyles,
   );
   runtime.pt = prepareTemplateLinkStyles;

@@ -18,6 +18,7 @@ import {
   installedStyleCaps,
   noteStaticHosts,
   pendingCatalogStyles,
+  styleCatalogBridge,
 } from './element/style-catalog-contract.js';
 import type { ComponentStyles } from './element/style-catalog.js';
 import { installHydrationLifecycle } from './lifecycle.js';
@@ -25,49 +26,22 @@ import { runHydrationBatch } from './hydration-batch.js';
 
 declare const __WEBUI_DEV__: boolean;
 
-function checkStyleBag(styles: unknown, t?: Record<string, TemplateMeta>): void {
-  const cat = styles as ComponentStyles | undefined;
-  const c = cat?.strategy?.[0];
-  const closures = cat?.closures;
-  if (!c || !closures) return;
-  for (const tag in closures) {
-    if (!closures[tag]?.length) continue;
-    const m = t?.[tag];
-    const i = c === 'm' ? 3 : c === 'l' && m?.sd ? 1 : m?.sd || m?.h || installedStyleCaps ? (c === 's' ? 2 : c === 'l' ? 0 : -1) : -1;
-    if (i >= 0 && !(installedStyleCaps & (1 << i))) {
-      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-        const [fn, sub] = [['lightLinkStyles', 'light-link'], ['linkStyles', 'link'], ['inlineStyles', 'style'], ['moduleStyles', 'module']][i];
-        fail(`Pass { styles } to startRuntime() before mounting styled <${tag}> (import { ${fn} } from '@microsoft/webui-framework/styles/${sub}.js').`);
-      }
-      fail('Missing.');
-    }
-  }
-}
-
-function checkStartupCapabilities(): void {
-  if (typeof window > 'u') return;
-  const t = getTemplateRegistry();
-  const bag = window.__webui;
-  checkStyleBag(bag?.componentStyles, t);
-  if (pendingCatalogStyles) for (const e of pendingCatalogStyles) checkStyleBag(e[0], t);
-  (bag as { __sh?: () => void } | undefined)?.__sh?.();
-}
-
 /** A single CSS strategy installer (e.g. `linkStyles`, `lightLinkStyles`, `inlineStyles`, `moduleStyles`). */
 export type StyleInstaller = () => void;
 
 /** Composable opt-in capabilities for {@link startRuntime}. */
 export interface RuntimeOptions {
   /**
-   * Single component stylesheet strategy matching your build's `--css` / `--dom` flags:
+   * Component stylesheet strategy installer(s) matching your build's `--css` / `--dom` flags
+   * and any per-component CSS strategy override files (pass an array when mixing strategies):
    * - `linkStyles` (`@microsoft/webui-framework/styles/link.js`) — Shadow + Light `<link>`
    * - `lightLinkStyles` (`@microsoft/webui-framework/styles/light-link.js`) — Light-only `<link>`
-   * - `inlineStyles` (`@microsoft/webui-framework/styles/style.js`) — `--css style`
-   * - `moduleStyles` (`@microsoft/webui-framework/styles/module.js`) — `--css module`
+   * - `inlineStyles` (`@microsoft/webui-framework/styles/style.js`) — `--css style` / `.style.css`
+   * - `moduleStyles` (`@microsoft/webui-framework/styles/module.js`) — `--css module` / `.module.css`
    *
    * Omit for styleless apps or Light DOM SSR-only apps whose CSS is owned by `<head>`.
    */
-  styles?: StyleInstaller;
+  styles?: StyleInstaller | readonly StyleInstaller[];
   /**
    * Dormant scriptless custom-element host runtime (`staticHosts` from
    * `@microsoft/webui-framework/static-hosts.js`).
@@ -90,20 +64,50 @@ export interface RuntimeOptions {
  * tree-shaken by standard ES module bundlers with zero extra configuration.
  */
 export function startRuntime(options?: RuntimeOptions): void {
-  options?.styles?.();
+  const pending = pendingCatalogStyles;
+  const s = options?.styles;
+  if (s) for (const f of typeof s === 'function' ? [s] : s) f();
   options?.renderCompletion?.();
   installTemplateRegistry();
   installHydrationLifecycle();
   if (templateRuntimeReady) return;
   const staticHosts = options?.staticHosts;
+  const hasWin = typeof window < 'u';
   if (staticHosts) {
     noteStaticHosts();
-    if (typeof window < 'u') ((window.__webui ??= {}) as { __th?: number }).__th = 1;
+    if (hasWin) ((window.__webui ??= {}) as { __th?: number }).__th = 1;
     setStaticBootstrapHold(true);
   }
   let ready = false;
   try {
-    checkStartupCapabilities();
+    if (hasWin) {
+      const t = getTemplateRegistry();
+      const bag = window.__webui;
+      const bags = [bag?.componentStyles as ComponentStyles | undefined];
+      if (pending) for (const e of pending) if (!e[1] || e[1] === document) bags.push(e[0] as ComponentStyles);
+      for (const b of bags) {
+        const def = b?.strategy;
+        const cls = b?.closures;
+        if (!def || !cls) continue;
+        for (const tag of Object.keys(cls)) {
+          const m = t?.[tag];
+          const sd = m?.sd;
+          for (const id of cls[tag]) {
+            let k = styleCatalogBridge?.[5](id, document);
+            if (!k) for (const x of bags) if ((k = x?.resources?.[id]?.kind)) break;
+            const i = 'l_sm'.indexOf((k || def)[0]) || (sd ? 1 : 0);
+            if (i >= 0 && (i > 2 || sd || m?.h) && !(installedStyleCaps & (1 << i))) {
+              if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+                const [fn, sub] = [['lightLinkStyles', 'light-link'], ['linkStyles', 'link'], ['inlineStyles', 'style'], ['moduleStyles', 'module']][i];
+                fail(`Pass { styles } to startRuntime() before mounting styled <${tag}> (import { ${fn} } from '@microsoft/webui-framework/styles/${sub}.js').`);
+              }
+              fail('Missing.');
+            }
+          }
+        }
+      }
+      (bag as { __sh?: () => void } | undefined)?.__sh?.();
+    }
     ready = runHydrationBatch(activateTemplateDefinitions);
   } finally {
     if (staticHosts) {

@@ -381,16 +381,16 @@ function validateComponentStyles(value: unknown): ComponentStyles {
   }
   for (const id of Object.keys(styles.resources)) {
     const resource = styles.resources[id];
-    if (!id || !resource || resource.kind !== styles.strategy) {
-      throw new Error(`[Router] Invalid component style resource "${id}".`);
-    }
+    const k = resource?.kind;
     if (
-      (resource.kind === 'link' && (!resource.href || typeof resource.href !== 'string')) ||
-      (resource.kind === 'style' && typeof resource.css !== 'string' && resource.css !== null) ||
-      (resource.kind === 'module' && (
-        !resource.specifier || typeof resource.specifier !== 'string' ||
-        typeof resource.css !== 'string'
-      ))
+      !id ||
+      !(k === 'link'
+        ? resource.href && typeof resource.href === 'string'
+        : k === 'style'
+          ? typeof resource.css === 'string' || resource.css === null
+          : k === 'module' &&
+            resource.specifier && typeof resource.specifier === 'string' &&
+            typeof resource.css === 'string')
     ) {
       throw new Error(`[Router] Invalid component style resource "${id}".`);
     }

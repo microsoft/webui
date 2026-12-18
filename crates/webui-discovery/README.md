@@ -21,8 +21,11 @@ ordinary HTML discovery. Paths must be readable directories within the resolved
 package, including symlink targets. Invalid metadata or paths fail discovery.
 Overlapping roots do not suppress duplicate component errors.
 Nested directories are supported; their names do not determine component names.
-Matching `.css` files provide styles and matching `.ts`/`.js` siblings mark
-authored components. Explicit local sources are scanned as given and do not
+Matching `.css` files provide styles using the build-wide CSS strategy, while
+`<component-name>.link.css`, `<component-name>.style.css`, or
+`<component-name>.module.css` overrides the CSS delivery strategy for that
+component (at most one stylesheet per component). Matching `.ts`/`.js` siblings
+mark authored components. Explicit local sources are scanned as given and do not
 read this package metadata.
 
 Template/style exports and Custom Elements Manifest names are not interpreted

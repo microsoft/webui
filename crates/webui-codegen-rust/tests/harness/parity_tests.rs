@@ -1469,3 +1469,50 @@ fn parity_warm_inventory_and_style_inventory_static_and_routed() {
         assert_bytes_eq(&format!("routing_warm/{path}"), &aot, &rt);
     }
 }
+
+#[test]
+fn parity_mixed_css_strategies_render_partial_and_stream() {
+    let state = json!({
+        "cardTitle": "Crimson Card",
+        "chipLabel": "Purple Chip",
+        "navLabel": "Top Link"
+    });
+
+    // 1. Buffered `render` parity on `/` and `/detail`.
+    for path in ["/", "/detail"] {
+        let opts = RenderOptions::new("index.html", path);
+        let rt = render_runtime(fx::MIXED_CSS_STRATEGIES_PROTO, true, &state, &opts).unwrap();
+        let aot = fx::mixed_css_strategies::render_to_bytes(&state, &opts).unwrap();
+        assert_bytes_eq(&format!("mixed_css_strategies/render{path}"), &aot, &rt);
+    }
+
+    // 2. `render_partial` parity on `/detail` (cold + warm inventory).
+    let rt_proto = Protocol::from_protobuf(fx::MIXED_CSS_STRATEGIES_PROTO).unwrap();
+    for inv in ["", "01"] {
+        let rt_partial = rt_proto
+            .render_partial(state.clone(), "index.html", "/detail", inv)
+            .unwrap();
+        let aot_partial =
+            fx::mixed_css_strategies::render_partial(&state, "index.html", "/detail", inv).unwrap();
+        assert_bytes_eq(
+            &format!("mixed_css_strategies/partial/inv={inv}"),
+            aot_partial.as_bytes(),
+            rt_partial.as_bytes(),
+        );
+    }
+
+    // 3. `render_streaming` parity on `/detail`.
+    let opts = RenderOptions::new("index.html", "/detail");
+    let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+    let mut rt_stream = VecWriter::new();
+    handler
+        .render_streaming(&rt_proto, &state, &opts, &mut rt_stream)
+        .unwrap();
+    let mut aot_stream = VecWriter::new();
+    fx::mixed_css_strategies::render_streaming(&state, &opts, &mut aot_stream).unwrap();
+    assert_bytes_eq(
+        "mixed_css_strategies/streaming",
+        &aot_stream.buf,
+        &rt_stream.buf,
+    );
+}

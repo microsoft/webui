@@ -293,4 +293,158 @@ mod tests {
             "expected minified inline style, got: {rendered}"
         );
     }
+
+    #[test]
+    fn test_component_css_strategy_override_filenames_and_edge_cases() {
+        let mut files = HashMap::new();
+        files.insert(
+            "index.html".to_string(),
+            "<nav-link>A</nav-link><style-card>B</style-card><mod-card>C</mod-card><bare-card>D</bare-card>"
+                .to_string(),
+        );
+        // Tag ending in -link with plain .css must inherit default (Style), not Link
+        files.insert(
+            "nav-link.html".to_string(),
+            r#"<template shadowrootmode="open"><slot></slot></template>"#.to_string(),
+        );
+        files.insert("nav-link.css".to_string(), "a { color: blue; }".to_string());
+
+        // Explicit .style.css override
+        files.insert(
+            "style-card.html".to_string(),
+            r#"<template shadowrootmode="open"><slot></slot></template>"#.to_string(),
+        );
+        files.insert(
+            "style-card.style.css".to_string(),
+            "p { color: green; }".to_string(),
+        );
+
+        // Explicit .module.css override
+        files.insert(
+            "mod-card.html".to_string(),
+            r#"<template shadowrootmode="open"><slot></slot></template>"#.to_string(),
+        );
+        files.insert(
+            "mod-card.module.css".to_string(),
+            "p { color: purple; }".to_string(),
+        );
+
+        // Non-matching auxiliary / chained / uppercase-strategy suffixes must be ignored
+        files.insert(
+            "bare-card.html".to_string(),
+            r#"<template shadowrootmode="open"><slot></slot></template>"#.to_string(),
+        );
+        files.insert("bare-card.inline.css".to_string(), "p {}".to_string());
+        files.insert("bare-card.link.style.css".to_string(), "p {}".to_string());
+        files.insert("bare-card.Style.css".to_string(), "p {}".to_string());
+        files.insert(".link.css".to_string(), "p {}".to_string());
+
+        let protocol = parser::parse_to_protocol(&files, "index.html", &[]).unwrap();
+        assert_eq!(
+            protocol.component_css_strategy("nav-link"),
+            webui_protocol::CssStrategy::Style
+        );
+        assert_eq!(
+            protocol.component_css_strategy("style-card"),
+            webui_protocol::CssStrategy::Style
+        );
+        assert_eq!(
+            protocol.component_css_strategy("mod-card"),
+            webui_protocol::CssStrategy::Module
+        );
+        assert!(protocol.components["bare-card"].css.is_empty());
+        assert!(protocol.components["bare-card"].css_href.is_empty());
+
+        let html =
+            handler::render_protocol_to_string(&protocol, "{}", "index.html", "/", None).unwrap();
+        assert!(html.contains(r#"<style data-webui-resource="nav-link" data-webui-strategy="style">a { color: blue; }</style>"#));
+        assert!(html.contains(r#"<style data-webui-resource="style-card" data-webui-strategy="style">p { color: green; }</style>"#));
+        assert!(html.contains(r#"<style data-webui-resource="mod-card" data-webui-strategy="module">p { color: purple; }</style>"#));
+    }
+
+    #[test]
+    fn test_component_link_css_override_is_rejected_in_wasm() {
+        let mut files = HashMap::new();
+        files.insert(
+            "index.html".to_string(),
+            "<link-card>B</link-card>".to_string(),
+        );
+        files.insert(
+            "link-card.html".to_string(),
+            r#"<template shadowrootmode="open"><slot></slot></template>"#.to_string(),
+        );
+        files.insert(
+            "link-card.link.css".to_string(),
+            "p { color: green; }".to_string(),
+        );
+
+        let err = parser::parse_to_protocol(&files, "index.html", &[])
+            .expect_err("expected .link.css to be rejected in WASM builds");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("link-card.link.css") && msg.contains("external CSS files"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_component_conflicting_css_strategy_filenames_fail() {
+        for pair in [
+            ("my-card.css", "my-card.style.css"),
+            ("my-card.css", "my-card.module.css"),
+            ("my-card.style.css", "my-card.module.css"),
+        ] {
+            let mut files = HashMap::new();
+            files.insert(
+                "index.html".to_string(),
+                "<my-card>Hi</my-card>".to_string(),
+            );
+            files.insert(
+                "my-card.html".to_string(),
+                r#"<template shadowrootmode="open"><slot></slot></template>"#.to_string(),
+            );
+            files.insert(pair.0.to_string(), "p { color: red; }".to_string());
+            files.insert(pair.1.to_string(), "p { color: blue; }".to_string());
+
+            let err = parser::parse_to_protocol(&files, "index.html", &[])
+                .expect_err(&format!("expected conflict for {pair:?}"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("my-card")
+                    && msg.contains("multiple stylesheet files")
+                    && msg.contains(pair.0)
+                    && msg.contains(pair.1),
+                "unexpected error for {pair:?}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ambiguous_dual_owner_stylesheet_fails_in_wasm() {
+        let mut files = HashMap::new();
+        files.insert(
+            "index.html".to_string(),
+            "<my-card>Hi</my-card>".to_string(),
+        );
+        files.insert(
+            "my-card.html".to_string(),
+            r#"<template shadowrootmode="open"><slot></slot></template>"#.to_string(),
+        );
+        files.insert(
+            "my-card.style.html".to_string(),
+            r#"<template shadowrootmode="open"><slot></slot></template>"#.to_string(),
+        );
+        files.insert(
+            "my-card.style.css".to_string(),
+            "p { color: red; }".to_string(),
+        );
+
+        let err = parser::parse_to_protocol(&files, "index.html", &[])
+            .expect_err("expected dual-owner stylesheet to fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("my-card.style.css") && msg.contains("ambiguous"),
+            "unexpected error: {msg}"
+        );
+    }
 }

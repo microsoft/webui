@@ -22,14 +22,19 @@ import {
 } from './style-catalog.js';
 import {
   createNonced,
+  hasCompactId,
+  insertMarker,
   markClosureComplete,
   markResourceInstalled,
+  markerScope,
   owningDocument,
   styleGlobal,
   type StyleTarget,
   type TargetStyleState,
 } from './style-common.js';
 import { enableModuleStyleEngine } from './styles.js';
+
+declare const __WEBUI_DEV__: boolean;
 
 export type CssModule = { default: CSSStyleSheet };
 export type CssModuleLoader = (specifier: string) => Promise<CssModule>;
@@ -105,12 +110,17 @@ function commitModules(
     ordered.length &&
     !adoptPreparedSheets(target, ordered, COMPONENT_LINKS_APPEND | COMPONENT_LINKS_STRICT)
   ) {
-    fail('Failed to adopt component module stylesheets.');
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? 'Failed to adopt component module stylesheets.'
+        : 'Invalid styles.',
+    );
   }
   const catalog = catalogFor(owningDocument(target));
   const markers = styleState.me;
   for (let i = 0; i < sheets.length; i++) {
     const id = ids[i];
+    if (!state.has(id)) continue;
     state.set(id, sheets[i]);
     markResourceInstalled(styleState, id, catalog.resources.get(id));
     // Drop the element reference with the node so an adopted fallback does not
@@ -149,25 +159,42 @@ export async function finishModuleLoads(
 export function installModuleClosure(
   target: StyleTarget,
   catalog: DocumentCatalog,
-  modules: ReadonlySet<string>,
+  closure: readonly string[],
   rootId: string | undefined,
   state: TargetStyleState,
-): Promise<void> {
-  const order = state.mo ??= new Map();
+): Promise<void> | undefined {
   const ids: string[] = [];
   const loads: Promise<CSSStyleSheet>[] = [];
-  for (const id of modules) {
-    const resource = catalog.resources.get(id);
-    if (resource?.kind === 'module') {
-      if (!order.has(id)) order.set(id, undefined);
+  const add = (id: string): void => {
+    if (hasCompactId(state.i, id) || ids.includes(id)) return;
+    const r = catalog.resources.get(id);
+    if (r?.kind === 'module') {
+      (state.mo ??= new Map()).has(id) || state.mo.set(id, undefined);
       ids.push(id);
-      loads.push(loadModule(target, resource));
+      loads.push(loadModule(target, r));
     }
-  }
-  return finishModuleLoads(target, rootId, ids, loads, state);
+  };
+  state.me?.forEach((_, id) => add(id));
+  for (let i = 0; i < closure.length; i++) add(closure[i]);
+  return ids.length ? finishModuleLoads(target, rootId, ids, loads, state) : undefined;
+}
+
+/** Insert a Module resource as an ordered DOM `<style>` node in mixed CSS trees. */
+function appendModuleElement(
+  target: StyleTarget,
+  _catalog: DocumentCatalog,
+  id: string,
+  resource: { css: string },
+  before: Element | null,
+  staged: boolean,
+): Element | undefined {
+  if (staged) return undefined;
+  const el = createNonced(owningDocument(target), 'style');
+  el.textContent = resource.css;
+  return insertMarker(markerScope(target), el, id, 'module', before);
 }
 
 /** Install only the CSS Modules (`--css module`) component stylesheet engine. */
 export function installModuleStylesRuntime(): void {
-  enableModuleStyleEngine(installModuleClosure);
+  enableModuleStyleEngine([installModuleClosure, appendModuleElement]);
 }

@@ -639,6 +639,7 @@ pub(crate) struct PreparedComponentSource {
     pub(crate) source: String,
     pub(crate) html_content: String,
     pub(crate) css_content: Option<String>,
+    pub(crate) css_strategy: Option<webui_parser::CssStrategy>,
     pub(crate) is_client_owned: bool,
     pub(crate) script_path: Option<PathBuf>,
 }
@@ -862,13 +863,16 @@ fn build_protocol_inner_with_sources(
         for component in &snapshot.components {
             parser
                 .component_registry_mut()
-                .register_component(webui_parser::ComponentRegistration {
-                    tag_name: &component.tag_name,
-                    html_content: &component.html_content,
-                    css_content: component.css_content.as_deref(),
-                    is_client_owned: component.is_client_owned,
-                    script_path: component.script_path.as_deref(),
-                })
+                .register_component_with_css_strategy(
+                    webui_parser::ComponentRegistration {
+                        tag_name: &component.tag_name,
+                        html_content: &component.html_content,
+                        css_content: component.css_content.as_deref(),
+                        is_client_owned: component.is_client_owned,
+                        script_path: component.script_path.as_deref(),
+                    },
+                    component.css_strategy,
+                )
                 .map_err(|source| WebUIError::ComponentRegistration {
                     context: format!(
                         "Failed to register component '{}' from {}",
@@ -890,15 +894,19 @@ fn build_protocol_inner_with_sources(
                     ))
                 })?;
         for component in &app_components {
+            let css_strategy = component.css_strategy.map(from_discovery_css_strategy);
             parser
                 .component_registry_mut()
-                .register_component(webui_parser::ComponentRegistration {
-                    tag_name: &component.tag_name,
-                    html_content: &component.html_content,
-                    css_content: component.css_content.as_deref(),
-                    is_client_owned: component.is_client_owned,
-                    script_path: component.script_path.as_deref(),
-                })
+                .register_component_with_css_strategy(
+                    webui_parser::ComponentRegistration {
+                        tag_name: &component.tag_name,
+                        html_content: &component.html_content,
+                        css_content: component.css_content.as_deref(),
+                        is_client_owned: component.is_client_owned,
+                        script_path: component.script_path.as_deref(),
+                    },
+                    css_strategy,
+                )
                 .map_err(|source| WebUIError::ComponentRegistration {
                     context: format!(
                         "Failed to register component '{}' from {}",
@@ -912,6 +920,7 @@ fn build_protocol_inner_with_sources(
                     source: component.source.clone(),
                     html_content: component.html_content.clone(),
                     css_content: component.css_content.clone(),
+                    css_strategy,
                     is_client_owned: component.is_client_owned,
                     script_path: component.script_path.clone(),
                 });
@@ -931,15 +940,19 @@ fn build_protocol_inner_with_sources(
                 ))
             })?;
             for comp in &result.components {
+                let css_strategy = comp.css_strategy.map(from_discovery_css_strategy);
                 parser
                     .component_registry_mut()
-                    .register_component(webui_parser::ComponentRegistration {
-                        tag_name: &comp.tag_name,
-                        html_content: &comp.html_content,
-                        css_content: comp.css_content.as_deref(),
-                        is_client_owned: comp.is_client_owned,
-                        script_path: comp.script_path.as_deref(),
-                    })
+                    .register_component_with_css_strategy(
+                        webui_parser::ComponentRegistration {
+                            tag_name: &comp.tag_name,
+                            html_content: &comp.html_content,
+                            css_content: comp.css_content.as_deref(),
+                            is_client_owned: comp.is_client_owned,
+                            script_path: comp.script_path.as_deref(),
+                        },
+                        css_strategy,
+                    )
                     .map_err(|source| WebUIError::ComponentRegistration {
                         context: format!(
                             "Failed to register component '{}' from {}",
@@ -953,6 +966,7 @@ fn build_protocol_inner_with_sources(
                         source: comp.source.clone(),
                         html_content: comp.html_content.clone(),
                         css_content: comp.css_content.clone(),
+                        css_strategy,
                         is_client_owned: comp.is_client_owned,
                         script_path: comp.script_path.clone(),
                     });
@@ -975,6 +989,16 @@ fn build_protocol_inner_with_sources(
     };
 
     let component_count = parser.component_registry().len();
+
+    if options.css == CssStrategy::Link
+        || parser
+            .component_registry()
+            .has_css_strategy_override(CssStrategy::Link)
+    {
+        css_link_options
+            .validate()
+            .map_err(|e| WebUIError::InvalidBuildOptions(e.to_string()))?;
+    }
 
     parser
         .parse(&options.entry, &html_content)
@@ -1001,7 +1025,7 @@ fn build_protocol_inner_with_sources(
     if parser.has_virtual_repeat() {
         component_render_css.push_str(webui_parser::VIRTUAL_BASE_CSS);
     }
-    let css_snapshot: Vec<(String, String)> = parser
+    let css_snapshot: Vec<(String, String, Option<CssStrategy>)> = parser
         .component_registry()
         .get_all()
         .filter(|component| {
@@ -1009,17 +1033,20 @@ fn build_protocol_inner_with_sources(
                 || parser.is_inlined_style_component(&component.tag_name)
         })
         .filter_map(|component| {
+            let override_strategy = parser
+                .component_registry()
+                .css_strategy_override(&component.tag_name);
             component
                 .css_content
                 .as_ref()
-                .map(|css| (component.tag_name.clone(), css.clone()))
+                .map(|css| (component.tag_name.clone(), css.clone(), override_strategy))
         })
         .collect();
     let inlined_style_deps = parser.inlined_style_deps().clone();
     let inlined_style_tags: HashSet<String> = css_snapshot
         .iter()
-        .filter(|(tag, _)| parser.is_inlined_style_component(tag))
-        .map(|(tag, _)| tag.clone())
+        .filter(|(tag, _, _)| parser.is_inlined_style_component(tag))
+        .map(|(tag, _, _)| tag.clone())
         .collect();
     let component_shadow_dom_usage: Vec<(String, bool)> = parser
         .component_shadow_dom_usage()
@@ -1089,11 +1116,12 @@ fn build_protocol_inner_with_sources(
     protocol.initial_state_strategy = webui_protocol::InitialStateStrategy::Full as i32;
 
     // Record CSS delivery and per-component Shadow DOM ownership.
-    protocol.set_css_strategy(match options.css {
+    let to_proto_css_strategy = |strategy: CssStrategy| match strategy {
         CssStrategy::Link => webui_protocol::CssStrategy::Link,
         CssStrategy::Style => webui_protocol::CssStrategy::Style,
         CssStrategy::Module => webui_protocol::CssStrategy::Module,
-    });
+    };
+    protocol.set_css_strategy(to_proto_css_strategy(options.css));
     for (tag_name, uses_shadow_dom) in component_shadow_dom_usage {
         if !protocol.fragments.contains_key(&tag_name) {
             continue;
@@ -1113,19 +1141,25 @@ fn build_protocol_inner_with_sources(
 
     // Process component CSS in a single pass: retain compiled Style/Module CSS,
     // set Link-strategy css_href, and collect external CSS files.
-    let stores_css = options.css != CssStrategy::Link;
     let mut css_files: Vec<(String, String)> = Vec::new();
     let mut emitted_names: HashSet<String> = HashSet::new();
     let mut bundle_inputs: Vec<(String, String)> = Vec::new();
-    for (tag, css) in css_snapshot {
+    for (tag, css, override_strategy) in css_snapshot {
         if !protocol.fragments.contains_key(&tag) && !inlined_style_tags.contains(&tag) {
             continue;
         }
         if options.css_bundle {
             bundle_inputs.push((tag.clone(), css.clone()));
         }
-        if stores_css {
-            protocol.components.entry(tag).or_default().css = css;
+        let effective = override_strategy.unwrap_or(options.css);
+        let override_i32 =
+            (effective != options.css).then(|| to_proto_css_strategy(effective) as i32);
+        if effective != CssStrategy::Link {
+            let entry = protocol.components.entry(tag).or_default();
+            if override_i32.is_some() {
+                entry.css_strategy = override_i32;
+            }
+            entry.css = css;
         } else {
             let resolved = css_link_options.resolve(&tag, &css);
             if !emitted_names.insert(resolved.filename.clone()) {
@@ -1135,7 +1169,11 @@ fn build_protocol_inner_with_sources(
                 )));
             }
             // The file name is also the href: a path relative to the asset base.
-            protocol.components.entry(tag).or_default().css_href = resolved.filename.clone();
+            let entry = protocol.components.entry(tag).or_default();
+            if override_i32.is_some() {
+                entry.css_strategy = override_i32;
+            }
+            entry.css_href = resolved.filename.clone();
             css_files.push((resolved.filename, css));
         }
     }
@@ -1157,25 +1195,23 @@ fn build_protocol_inner_with_sources(
             &by_tag,
             &css_link_options,
         )?;
-        if !stores_css {
-            // Keep component files as compatibility and independently-loaded
-            // component fallbacks. Current handlers render chunk links, so these
-            // files add no requests to the normal bundled path.
-            for (filename, css) in chunk_files {
-                if emitted_names.insert(filename.clone()) {
-                    css_files.push((filename, css));
-                    continue;
-                }
-                // A single-component chunk resolves to that component's own
-                // filename and bytes, so the file is already written.
-                let identical = css_files
-                    .iter()
-                    .any(|(name, existing)| *name == filename && *existing == css);
-                if !identical {
-                    return Err(WebUIError::InvalidBuildOptions(format!(
-                        "CSS filename collision between bundled chunk '{filename}' and a component stylesheet of the same name. Adjust the asset filename template to include [hash] or another unique segment."
-                    )));
-                }
+        // Keep component files as compatibility and independently-loaded
+        // component fallbacks. Current handlers render chunk links, so these
+        // files add no requests to the normal bundled path.
+        for (filename, css) in chunk_files {
+            if emitted_names.insert(filename.clone()) {
+                css_files.push((filename, css));
+                continue;
+            }
+            // A single-component chunk resolves to that component's own
+            // filename and bytes, so the file is already written.
+            let identical = css_files
+                .iter()
+                .any(|(name, existing)| *name == filename && *existing == css);
+            if !identical {
+                return Err(WebUIError::InvalidBuildOptions(format!(
+                    "CSS filename collision between bundled chunk '{filename}' and a component stylesheet of the same name. Adjust the asset filename template to include [hash] or another unique segment."
+                )));
             }
         }
     }
@@ -1255,9 +1291,10 @@ fn build_protocol_inner_with_sources(
         derived_runtime_features |= runtime_features::FEATURE_CLIENT_MOUNT;
     }
 
-    component_asset_graph.retain_entry_protocol(&mut protocol)?;
     let required_capabilities =
         capabilities::derive_required_capabilities(&protocol, options.keep_client_templates);
+
+    component_asset_graph.retain_entry_protocol(&mut protocol)?;
     let fragment_count = protocol
         .fragments
         .values()
@@ -1387,6 +1424,14 @@ fn output_file_collision_error(name: &OsStr) -> WebUIError {
         "output filename collision for '{}'. Adjust the asset filename template to include [ext] or another unique asset-type segment.",
         name.to_string_lossy()
     ))
+}
+
+fn from_discovery_css_strategy(strategy: webui_discovery::CssStrategy) -> CssStrategy {
+    match strategy {
+        webui_discovery::CssStrategy::Link => CssStrategy::Link,
+        webui_discovery::CssStrategy::Style => CssStrategy::Style,
+        webui_discovery::CssStrategy::Module => CssStrategy::Module,
+    }
 }
 
 #[cold]
@@ -6814,5 +6859,531 @@ mod tests {
         assert!(stats.component_count > 0);
         assert!(stats.protocol_size_bytes > 0);
         assert!(!stats.duration.is_zero());
+    }
+
+    #[test]
+    fn test_build_css_strategy_override_filenames_and_emitted_names() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<nav-link></nav-link><nav-link-badge></nav-link-badge><my-card></my-card><app-module></app-module>",
+            ),
+            ("nav-link.html", "<a>Link</a>"),
+            ("nav-link.css", "a { color: blue; }"),
+            ("nav-link-badge.html", "<span>B</span>"),
+            ("nav-link-badge.link.css", "span { color: teal; }"),
+            ("my-card.html", "<div>Card</div>"),
+            ("my-card.style.css", ".card { color: red; }"),
+            ("my-card.tokens.css", ":root { --token: 1; }"),
+            ("app-module.html", "<p>M</p>"),
+            ("app-module.module.css", "p { color: purple; }"),
+        ]);
+
+        // Default Style: nav-link inherits Style, nav-link-badge overrides to Link (emits
+        // nav-link-badge.css, NOT nav-link-badge.link.css), my-card matches default Style
+        // (no per-component override stored), app-module overrides to Module.
+        let mut options = default_options(app.path());
+        options.css = CssStrategy::Style;
+        options.css_file_name_template = "[name]-[hash].[ext]".to_string();
+        let result = build(options).unwrap();
+
+        assert_eq!(
+            result.protocol.component_css_strategy("nav-link"),
+            webui_protocol::CssStrategy::Style
+        );
+        assert_eq!(result.protocol.components["nav-link"].css_strategy, None);
+        assert_eq!(
+            result.protocol.component_css_strategy("nav-link-badge"),
+            webui_protocol::CssStrategy::Link
+        );
+        assert_eq!(result.css_files.len(), 1);
+        let emitted_name = &result.css_files[0].0;
+        assert!(
+            emitted_name.starts_with("nav-link-badge-")
+                && !emitted_name.contains(".link")
+                && emitted_name.ends_with(".css"),
+            "emitted stylesheet should use component tag name, not `.link`: {emitted_name}"
+        );
+        assert_eq!(
+            result.protocol.components["nav-link-badge"].css_href,
+            *emitted_name
+        );
+        assert_eq!(
+            result.protocol.component_css_strategy("my-card"),
+            webui_protocol::CssStrategy::Style
+        );
+        assert_eq!(result.protocol.components["my-card"].css_strategy, None);
+        assert_eq!(
+            result.protocol.component_css_strategy("app-module"),
+            webui_protocol::CssStrategy::Module
+        );
+    }
+
+    #[test]
+    fn test_build_rejects_conflicting_component_stylesheet_filenames() {
+        let app = create_app_dir(&[
+            ("index.html", "<my-card></my-card>"),
+            ("my-card.html", "<div>Card</div>"),
+            ("my-card.css", ".a { color: red; }"),
+            ("my-card.link.css", ".b { color: blue; }"),
+        ]);
+
+        let err = build(default_options(app.path()))
+            .expect_err("conflicting component stylesheets must fail build");
+        let message = err.chain_message();
+        assert!(
+            message.contains("my-card")
+                && message.contains("my-card.css")
+                && message.contains("my-card.link.css"),
+            "unexpected error: {message}"
+        );
+    }
+
+    #[test]
+    fn test_build_defers_css_filename_template_validation_until_link_is_used() {
+        // Non-Link default without any `.link.css` override does not fail on unused filename template.
+        let style_only = create_app_dir(&[
+            ("index.html", "<my-card></my-card>"),
+            ("my-card.html", "<div>Card</div>"),
+            ("my-card.css", ".card { color: red; }"),
+        ]);
+        let mut opts = default_options(style_only.path());
+        opts.css = CssStrategy::Style;
+        opts.css_file_name_template = "[name]-[bogus].[ext]".to_string();
+        build(opts).expect("unused Link filename template should be ignored under --css style");
+
+        // Adding a `.link.css` override activates Link filename template validation as InvalidBuildOptions.
+        let with_link_override = create_app_dir(&[
+            ("index.html", "<my-card></my-card>"),
+            ("my-card.html", "<div>Card</div>"),
+            ("my-card.link.css", ".card { color: blue; }"),
+        ]);
+        let mut override_opts = default_options(with_link_override.path());
+        override_opts.css = CssStrategy::Style;
+        override_opts.css_file_name_template = "[name]-[bogus].[ext]".to_string();
+        let err = build(override_opts).expect_err(
+            "invalid Link filename template must fail when a .link.css override exists",
+        );
+        assert!(
+            matches!(err, WebUIError::InvalidBuildOptions(_)),
+            "expected InvalidBuildOptions, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_build_css_bundle_separates_mixed_per_component_strategies() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<link-a></link-a><link-b></link-b><style-a></style-a><style-b></style-b><mod-a></mod-a>",
+            ),
+            ("link-a.html", "<template><p>A</p></template>"),
+            ("link-a.css", ".la { color: red; }"),
+            ("link-b.html", "<template><p>B</p></template>"),
+            ("link-b.css", ".lb { color: orange; }"),
+            ("style-a.html", "<template><p>C</p></template>"),
+            ("style-a.style.css", ".sa { color: green; }"),
+            ("style-b.html", "<template><p>D</p></template>"),
+            ("style-b.style.css", ".sb { color: blue; }"),
+            ("mod-a.html", "<template><p>E</p></template>"),
+            ("mod-a.module.css", ".ma { color: purple; }"),
+        ]);
+        let mut opts = default_options(app.path());
+        opts.css = CssStrategy::Link;
+        opts.css_bundle = true;
+        opts.plugin = Some(Plugin::WebUI);
+
+        let result = build(opts).expect("mixed css_bundle build should succeed");
+        let protocol = &result.protocol;
+
+        let mut link_chunks = 0_usize;
+        let mut style_chunks = 0_usize;
+        let mut module_chunks = 0_usize;
+        for chunk in &protocol.style_chunks {
+            match protocol.style_chunk_css_strategy(chunk) {
+                webui_protocol::CssStrategy::Link => {
+                    link_chunks += 1;
+                    assert!(!chunk.css_href.is_empty());
+                    assert!(chunk.css.is_empty());
+                    assert_eq!(chunk.component_tags, vec!["link-a", "link-b"]);
+                }
+                webui_protocol::CssStrategy::Style => {
+                    style_chunks += 1;
+                    assert!(!chunk.css.is_empty());
+                    assert!(chunk.css_href.is_empty());
+                    assert_eq!(chunk.component_tags, vec!["style-a", "style-b"]);
+                }
+                webui_protocol::CssStrategy::Module => {
+                    module_chunks += 1;
+                    assert!(!chunk.css.is_empty());
+                    assert!(chunk.css_href.is_empty());
+                    assert_eq!(
+                        chunk.component_tags,
+                        vec!["mod-a"],
+                        "module-strategy overrides must remain isolated in single-component chunks"
+                    );
+                }
+            }
+        }
+        assert_eq!(link_chunks, 1, "expected one merged Link chunk");
+        assert_eq!(style_chunks, 1, "expected one merged Style chunk");
+        assert_eq!(module_chunks, 1, "expected one isolated Module chunk");
+        assert_eq!(
+            protocol.component_css_strategy("mod-a"),
+            webui_protocol::CssStrategy::Module
+        );
+        assert!(
+            !protocol.components["mod-a"].css.is_empty(),
+            "module override should stay as an unbundled component stylesheet"
+        );
+    }
+
+    #[test]
+    fn test_mixed_css_strategies_ssr_streaming_and_js_ssr_parity() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<!doctype html><html><head></head><body>\
+                 <nav-link></nav-link>\
+                 <boundary name=\"details\"><detail-card></detail-card></boundary>\
+                 <mod-chip></mod-chip>\
+                 </body></html>",
+            ),
+            ("nav-link.html", "<nav>Nav</nav>"),
+            ("nav-link.css", "nav { color: navy; }"),
+            ("detail-card.html", "<section>Detail</section>"),
+            ("detail-card.style.css", "section { color: crimson; }"),
+            ("mod-chip.html", "<span>Chip</span>"),
+            ("mod-chip.module.css", "span { color: purple; }"),
+        ]);
+        let mut opts = default_options(app.path());
+        opts.css = CssStrategy::Link;
+        opts.plugin = Some(Plugin::WebUI);
+
+        let result = build(opts).expect("mixed strategy build should succeed");
+        assert_eq!(
+            result.required_capabilities.style_strategies,
+            vec![
+                RequiredStyleCapability::Link,
+                RequiredStyleCapability::Style,
+                RequiredStyleCapability::Module,
+            ]
+        );
+        assert!(result.required_capabilities.streaming);
+        assert!(result.required_capabilities.streaming_styles);
+
+        // Buffered SSR emits <link> for nav-link and inline <style> for detail-card & mod-chip.
+        let protocol = Protocol::new(result.protocol.clone());
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let mut writer = StringWriter { buf: String::new() };
+        handler
+            .render(
+                &protocol,
+                &serde_json::json!({}),
+                &RenderOptions::new("index.html", "/"),
+                &mut writer,
+            )
+            .expect("buffered render");
+        let html = writer.buf;
+        assert!(
+            html.contains(&result.protocol.components["nav-link"].css_href),
+            "buffered SSR should emit <link> href for nav-link: {html}"
+        );
+        assert!(
+            html.contains("section { color: crimson; }"),
+            "buffered SSR should emit inline <style> for detail-card.style.css: {html}"
+        );
+        assert!(
+            html.contains("span { color: purple; }"),
+            "buffered SSR should emit inline <style> for mod-chip.module.css: {html}"
+        );
+        assert!(
+            html.contains(r#""kind":"style""#) && html.contains(r#""kind":"module""#),
+            "style catalog should record per-resource kind for overrides: {html}"
+        );
+
+        // AOT JS SSR codegen also embeds mixed per-component CSS delivery without failing.
+        let js_ssr = emit_js_ssr(
+            &result.protocol,
+            &JsSsrOptions {
+                default_entry: "index.html".to_string(),
+                plugin: JsSsrPlugin::WebUI,
+            },
+        )
+        .expect("AOT JS SSR emission should succeed for mixed strategies");
+        assert!(js_ssr.contains(&result.protocol.components["nav-link"].css_href));
+        assert!(js_ssr.contains("section { color: crimson; }"));
+        assert!(js_ssr.contains("span { color: purple; }"));
+    }
+
+    #[test]
+    fn mixed_strategy_lazy_packs_preserve_link_preloads_and_override_kinds() {
+        // 1. `.link.css` override inside `<if lazy>` under `--css style` must emit a
+        //    preload entry in the lazy pack's `Meta.lc` and mark Link capability.
+        let style_app = create_app_dir(&[
+            (
+                "index.html",
+                r#"<!doctype html><html><head><title>Lazy Link</title></head><body><lazy-host></lazy-host></body></html>"#,
+            ),
+            (
+                "lazy-host/lazy-host.html",
+                r#"<template shadowrootmode="open"><if condition="open" lazy><lazy-linked></lazy-linked></if></template>"#,
+            ),
+            ("lazy-host/lazy-host.css", ".host { display: block; }"),
+            (
+                "lazy-linked/lazy-linked.html",
+                r#"<template shadowrootmode="open"><p class="ll">Linked Lazy</p></template>"#,
+            ),
+            ("lazy-linked/lazy-linked.link.css", ".ll { color: teal; }"),
+        ]);
+        let mut style_opts = default_options(style_app.path());
+        style_opts.plugin = Some(Plugin::WebUI);
+        style_opts.css = CssStrategy::Style;
+        let style_result = build(style_opts).expect("build lazy .link.css under --css style");
+
+        assert!(
+            style_result
+                .css_files
+                .iter()
+                .any(|(name, _)| name.contains("lazy-linked") && name.ends_with(".css")),
+            "expected emitted CSS file for lazy-linked.link.css"
+        );
+        assert!(
+            style_result
+                .required_capabilities
+                .style_strategies
+                .contains(&RequiredStyleCapability::Link),
+            "lazy .link.css inside Shadow host must require Shadow Link capability: {:?}",
+            style_result.required_capabilities.style_strategies
+        );
+        let href = &style_result.protocol.components["lazy-linked"].css_href;
+        assert!(!href.is_empty(), "lazy-linked must have css_href");
+        let owner_template = &style_result.protocol.components["lazy-host"].template_json;
+        let all_style_packs: String = style_result
+            .lazy_pack_files
+            .iter()
+            .map(|p| p.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            owner_template.contains(r#""lc""#) && owner_template.contains(href),
+            "lazy owner metadata must embed Meta.lc preload for {href}, template: {owner_template}"
+        );
+        assert!(
+            all_style_packs.contains(href),
+            "lazy pack must include link resource {href}, packs: {all_style_packs}"
+        );
+
+        // 2. `.style.css` and `.module.css` overrides inside `<if lazy>` under `--css link`.
+        let link_app = create_app_dir(&[
+            (
+                "index.html",
+                r#"<!doctype html><html><head><title>Lazy Overrides</title></head><body><lazy-host></lazy-host></body></html>"#,
+            ),
+            (
+                "lazy-host/lazy-host.html",
+                r#"<template shadowrootmode="open"><if condition="open" lazy><lazy-styled></lazy-styled><lazy-mod></lazy-mod></if></template>"#,
+            ),
+            ("lazy-host/lazy-host.css", ".host { display: block; }"),
+            (
+                "lazy-styled/lazy-styled.html",
+                r#"<template shadowrootmode="open"><p class="ls">Styled</p></template>"#,
+            ),
+            (
+                "lazy-styled/lazy-styled.style.css",
+                ".ls { color: crimson; }",
+            ),
+            (
+                "lazy-mod/lazy-mod.html",
+                r#"<template shadowrootmode="open"><p class="lm">Mod</p></template>"#,
+            ),
+            ("lazy-mod/lazy-mod.module.css", ".lm { color: purple; }"),
+        ]);
+        let mut link_opts = default_options(link_app.path());
+        link_opts.plugin = Some(Plugin::WebUI);
+        link_opts.css = CssStrategy::Link;
+        let link_result =
+            build(link_opts).expect("build lazy .style.css/.module.css under --css link");
+
+        assert!(
+            link_result
+                .required_capabilities
+                .style_strategies
+                .contains(&RequiredStyleCapability::Style)
+                && link_result
+                    .required_capabilities
+                    .style_strategies
+                    .contains(&RequiredStyleCapability::Module)
+                && link_result
+                    .required_capabilities
+                    .style_strategies
+                    .contains(&RequiredStyleCapability::Link),
+            "expected Link + Style + Module capabilities, got {:?}",
+            link_result.required_capabilities.style_strategies
+        );
+        let all_packs_js: String = link_result
+            .lazy_pack_files
+            .iter()
+            .map(|p| p.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all_packs_js.contains(".ls { color: crimson; }")
+                || all_packs_js.contains(".ls{color:crimson}"),
+            "lazy pack must carry .style.css override CSS: {all_packs_js}"
+        );
+        assert!(
+            all_packs_js.contains(".lm { color: purple; }")
+                || all_packs_js.contains(".lm{color:purple}"),
+            "lazy pack must carry .module.css override CSS: {all_packs_js}"
+        );
+        assert!(
+            all_packs_js.contains(r#""kind":"style""#)
+                && all_packs_js.contains(r#""kind":"module""#),
+            "lazy pack style catalog must record per-resource override kinds: {all_packs_js}"
+        );
+    }
+
+    #[test]
+    fn mixed_strategy_standalone_component_assets_preserve_capabilities_and_preloads() {
+        // 1. Standalone `.webui.js` component asset with `.link.css` under `--css style`
+        //    (not referenced from entry HTML, so `retain_entry_protocol` prunes its ComponentData).
+        let style_app = create_app_dir(&[
+            (
+                "index.html",
+                r#"<!doctype html><html><head><title>Entry</title></head><body><entry-box></entry-box></body></html>"#,
+            ),
+            (
+                "entry-box/entry-box.html",
+                r#"<template shadowrootmode="open"><p>Entry</p></template>"#,
+            ),
+            ("entry-box/entry-box.css", "p { margin: 0; }"),
+            (
+                "remote-card/remote-card.html",
+                r#"<template shadowrootmode="open"><article>Remote</article></template>"#,
+            ),
+            (
+                "remote-card/remote-card.link.css",
+                "article { color: navy; }",
+            ),
+        ]);
+        let mut style_opts = default_options(style_app.path());
+        style_opts.plugin = Some(Plugin::WebUI);
+        style_opts.css = CssStrategy::Style;
+        style_opts.component_asset_roots = vec!["remote-card".to_string()];
+
+        let style_result = build(style_opts).expect("build standalone .link.css asset");
+        assert!(
+            !style_result
+                .protocol
+                .component_asset_style_preloads
+                .is_empty(),
+            "expected component_asset_style_preloads for remote-card.link.css"
+        );
+        assert!(
+            style_result
+                .protocol
+                .uses_css_strategy(webui_protocol::CssStrategy::Link),
+            "uses_css_strategy(Link) must be true for component_asset_style_preloads under --css style"
+        );
+        assert!(
+            style_result
+                .required_capabilities
+                .style_strategies
+                .contains(&RequiredStyleCapability::Link)
+                && style_result
+                    .required_capabilities
+                    .style_strategies
+                    .contains(&RequiredStyleCapability::Style),
+            "required_capabilities must retain Link + Style even after entry protocol pruning: {:?}",
+            style_result.required_capabilities.style_strategies
+        );
+
+        let rt_proto = Protocol::new(style_result.protocol.clone());
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let mut writer = StringWriter { buf: String::new() };
+        handler
+            .render(
+                &rt_proto,
+                &serde_json::json!({}),
+                &RenderOptions::new("index.html", "/"),
+                &mut writer,
+            )
+            .expect("render entry with component asset preload");
+        assert!(
+            writer.buf.contains(r#""remote-card":["remote-card.css"]"#),
+            "Protocol::new() must emit component asset style manifest for Shadow .link.css override: {}",
+            writer.buf
+        );
+        let remote_js = &style_result.component_asset_files[1].content;
+        assert!(
+            remote_js.contains(r#""remote-card":{"kind":"link","href":"remote-card.css""#),
+            "emitted .webui.js must declare link resource for remote-card: {remote_js}"
+        );
+
+        // 2. Standalone `.webui.js` component assets with `.style.css` and `.module.css`
+        //    under `--css link`: required_capabilities must include Style + Module even after
+        //    entry protocol pruning, and emitted `.webui.js` must carry the override kinds.
+        let link_app = create_app_dir(&[
+            (
+                "index.html",
+                r#"<!doctype html><html><head><title>Entry</title></head><body><entry-box></entry-box></body></html>"#,
+            ),
+            (
+                "entry-box/entry-box.html",
+                r#"<template shadowrootmode="open"><p>Entry</p></template>"#,
+            ),
+            ("entry-box/entry-box.css", "p { margin: 0; }"),
+            (
+                "remote-style/remote-style.html",
+                r#"<template shadowrootmode="open"><div>S</div></template>"#,
+            ),
+            (
+                "remote-style/remote-style.style.css",
+                "div { color: crimson; }",
+            ),
+            (
+                "remote-mod/remote-mod.html",
+                r#"<template shadowrootmode="open"><span>M</span></template>"#,
+            ),
+            (
+                "remote-mod/remote-mod.module.css",
+                "span { color: purple; }",
+            ),
+        ]);
+        let mut link_opts = default_options(link_app.path());
+        link_opts.plugin = Some(Plugin::WebUI);
+        link_opts.css = CssStrategy::Link;
+        link_opts.component_asset_roots =
+            vec!["remote-style".to_string(), "remote-mod".to_string()];
+
+        let link_result = build(link_opts).expect("build standalone .style.css/.module.css assets");
+        assert!(
+            link_result
+                .required_capabilities
+                .style_strategies
+                .contains(&RequiredStyleCapability::Style)
+                && link_result
+                    .required_capabilities
+                    .style_strategies
+                    .contains(&RequiredStyleCapability::Module)
+                && link_result
+                    .required_capabilities
+                    .style_strategies
+                    .contains(&RequiredStyleCapability::Link),
+            "required_capabilities must capture pruned asset .style.css/.module.css overrides: {:?}",
+            link_result.required_capabilities.style_strategies
+        );
+        let all_assets: String = link_result
+            .component_asset_files
+            .iter()
+            .map(|f| f.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all_assets.contains(r#""remote-style":{"kind":"style""#)
+                && all_assets.contains(r#""remote-mod":{"kind":"module""#),
+            "emitted .webui.js assets must record per-resource override kinds: {all_assets}"
+        );
     }
 }

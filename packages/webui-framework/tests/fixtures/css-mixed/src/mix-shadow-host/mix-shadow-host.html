@@ -1,0 +1,7 @@
+<template shadowrootmode="open">
+  <button class="mount-early" @click="{mountEarlyLink()}">Mount early link</button>
+  <button class="mount-later" @click="{mountLaterStyle()}">Mount later style</button>
+  <p class="shadow-probe">Shadow probe</p>
+  <if condition="showEarlyLink" lazy><mix-early-link></mix-early-link></if>
+  <if condition="showLaterStyle" lazy><mix-later-style></mix-later-style></if>
+</template>

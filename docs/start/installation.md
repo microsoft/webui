@@ -351,9 +351,11 @@ strategy is omitted.
 ### Migrating legacy side-effect imports
 
 If you are upgrading from the removed side-effect `import '@microsoft/webui-framework'`,
-pass the **single** CSS strategy matching your build's `--css` flag (never
-bundle multiple CSS engines together) and omit `staticHosts` or
-`renderCompletion` if your app does not need them:
+pass the CSS strategy matching your build's `--css` flag - or an array of the
+matching installers when per-component `.link.css`, `.style.css`, or
+`.module.css` overrides mix strategies (pass only the strategies reported in
+`requiredCapabilities.styleStrategies` so unused engines tree-shake) - and omit
+`staticHosts` or `renderCompletion` if your app does not need them:
 
 ```ts
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';

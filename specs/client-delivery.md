@@ -11,9 +11,11 @@ guides; `DESIGN.md` owns the high-level browser boundaries.
   template registry bridge and parser-readiness tracking (0 B of CSS strategy
   runtime, `static-host.ts`, or `render-completion.ts`, which is sufficient for
   styleless apps and Light DOM SSR-only Link/Style pages). Callers compose only
-  the capabilities they need: `{ styles }` (the single strategy matching the
-  build's `--css` flag: `lightLinkStyles`, `linkStyles`, `inlineStyles`, or
-  `moduleStyles`), `{ staticHosts }` for scriptless dormant custom elements, and
+  the capabilities they need: `{ styles }` (the single installer matching the
+  build's effective CSS strategy - `lightLinkStyles`, `linkStyles`,
+  `inlineStyles`, or `moduleStyles` - or an array of installers when
+  per-component style overrides mix strategies, matching
+  `requiredCapabilities.styleStrategies`), `{ staticHosts }` for scriptless dormant custom elements, and
   `{ renderCompletion }` for `$whenRendered()` (also installed automatically by
   `lazy.js` and `virtual/*`). Repeated startup calls reuse the same installed
   runtime and registration bridge.
