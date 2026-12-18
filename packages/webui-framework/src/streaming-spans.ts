@@ -146,7 +146,7 @@ function prepareSpanCompletion(
 const canon = (v: unknown): string =>
   JSON.stringify(v, (_, x) => {
     if (!isPlainObject(x)) return x;
-    const o: Record<string, unknown> = {};
+    const o = Object.create(null) as Record<string, unknown>;
     for (const k of Object.keys(x).sort()) o[k] = x[k];
     return o;
   });

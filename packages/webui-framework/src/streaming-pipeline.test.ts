@@ -3708,6 +3708,61 @@ describe('streaming coordinator pipeline', () => {
     assert.equal(__isHaltedForTests(), false);
   });
 
+  test('reconciles parked owner updates when a nested own __proto__ key changes in a later checkpoint', async () => {
+    let hydratedState: Record<string, unknown> | undefined;
+    const ownerPatches: Array<Record<string, unknown>> = [];
+    const page = element('proto-key-reconcile-page', {
+      hook(state) { hydratedState = state; },
+      setState(p) { ownerPatches.push({ ...p }); },
+    });
+    const span = buildSpanCompletion(0, 0, page, {
+      pendingDeferred: 2,
+      state: { meta: JSON.parse('{"__proto__":{"label":"old"}}') },
+    });
+    predefine('proto-key-reconcile-page');
+    enqueue(span.sentinel);
+    await flush();
+
+    const pageChildren: FakeNode[] = [];
+    const appendOwnerSlot = (
+      seq: number,
+      kind: 0 | 1,
+      boundaryId: number,
+      rawStateJson: string,
+    ) => {
+      const start = comment(`wb:${boundaryId}`);
+      const end = comment(`/wb:${boundaryId}`);
+      const script = element('script', {
+        attrs: { 'data-webui-boundary': '' },
+        text: `[${seq},${kind},${boundaryId},{"componentStyles":{"version":1,"strategy":"style","resources":{},"closures":{}},"declarationId":${boundaryId},"enclosingSpanInstanceId":0,"state":${rawStateJson}}]`,
+      });
+      const sentinel = element('webui-hydrate');
+      pageChildren.push(start, element('p'), end, script, sentinel);
+      link(page, pageChildren);
+      return sentinel;
+    };
+
+    // 1. Slot A commits as updatable with nested own `__proto__`:
+    enqueue(appendOwnerSlot(1, 1, 0, '{"meta":{"__proto__":{"label":"old"}}}'));
+    await flush();
+    // 2. Queued update arrives for `meta`:
+    enqueue(buildStateUpdate(2, 0, { meta: JSON.parse('{"__proto__":{"label":"queued"}}') }).sentinel);
+    await flush();
+    // 3. Slot B changes `meta` ONLY inside the nested own `__proto__` key:
+    enqueue(appendOwnerSlot(3, 0, 1, '{"meta":{"__proto__":{"label":"new"}}}'));
+    await flush();
+
+    assert.equal(
+      JSON.stringify(hydratedState),
+      '{"meta":{"__proto__":{"label":"new"}}}',
+    );
+    assert.deepEqual(ownerPatches, [], 'stale queued meta patch must not replay over changed nested __proto__ value');
+
+    enqueue(buildMarkerless(4, 1, {}).sentinel);
+    await flush();
+    assert.equal(__isHaltedForTests(), false);
+  });
+
   test('unparking a detached parked host abandons it and halts the stream fail-closed', async () => {
     performance.clearMarks();
     let ownerHydrated = false;
