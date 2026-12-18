@@ -28,6 +28,11 @@ export const STREAMING_SPAN_HOST_ATTR = 'data-ws-span';
  */
 export const STREAMING_ENCLOSING_SPAN_ATTR = 'data-ws-enclosing';
 
+/** Narrow a parsed JSON value to a non-null, non-array object. */
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
 /** Throw a plain Error; shared cold helper across streaming modules. */
 export function throwStreamingError(message: string): never {
   throw new Error(message);

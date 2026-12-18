@@ -101,9 +101,7 @@ export type ParseBoundaryEnvelopeResult =
   | { readonly ok: true; readonly envelope: BoundaryEnvelope }
   | { readonly ok: false; readonly reason: string };
 
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
+export { isPlainObject } from './streaming-dom.js';
 
 declare const __WEBUI_DEV__: boolean;
 

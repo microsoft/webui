@@ -1010,22 +1010,27 @@ export class WebUIRouter {
     if (meta.documentLinkRoot && window.__webuiDocumentLinks) {
       this.routeLinks = new RouteLinks(window.__webuiDocumentLinks(document), meta.documentLinkRoot, !this.isInitialNavigation);
     }
+    const pendingStream = this.hasPendingDocumentStream();
     if (
       !meta.chain &&
       typeof document !== 'undefined' &&
-      document.readyState === 'loading' &&
-      typeof document.addEventListener === 'function'
+      ((document.readyState === 'loading' && typeof document.addEventListener === 'function') || pendingStream)
     ) {
       let armed = true;
-      const onReady = (): void => {
+      const finish = (): void => {
         disarm(undefined, false);
         if (this.started && this.isInitialNavigation) this.launchInitialNavigation();
+      };
+      const onReady = (): void => {
+        if (this.hasPendingDocumentStream()) return;
+        finish();
       };
       const disarm = (value: unknown, keepPendingCancel: boolean): void => {
         if (!keepPendingCancel) this.cancelLateStartup = null;
         if (!armed) return;
         armed = false;
-        document.removeEventListener('DOMContentLoaded', onReady);
+        document.removeEventListener?.('DOMContentLoaded', onReady);
+        window.removeEventListener?.('webui:hydration-complete', finish);
         if (value === undefined) {
           delete meta.chain;
         } else {
@@ -1051,7 +1056,10 @@ export class WebUIRouter {
           });
         },
       });
-      document.addEventListener('DOMContentLoaded', onReady, { once: true });
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', onReady, { once: true });
+      }
+      window.addEventListener?.('webui:hydration-complete', finish, { once: true });
       this.cancelLateStartup = (supersede?: boolean) => {
         disarm(undefined, false);
         if (supersede) this.isInitialNavigation = false;

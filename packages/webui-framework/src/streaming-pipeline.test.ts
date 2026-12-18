@@ -3633,6 +3633,81 @@ describe('streaming coordinator pipeline', () => {
     });
   }
 
+  test('reconciles parked owner updates independently of object key order while preserving array order', async () => {
+    let hydratedState: Record<string, unknown> | undefined;
+    const ownerPatches: Array<Record<string, unknown>> = [];
+    const page = element('key-order-reconcile-page', {
+      hook(state) { hydratedState = state; },
+      setState(p) { ownerPatches.push({ ...p }); },
+    });
+    const span = buildSpanCompletion(0, 0, page, {
+      pendingDeferred: 2,
+      state: { meta: { a: 1, b: 2 }, list: [1, 2] },
+    });
+    predefine('key-order-reconcile-page');
+    enqueue(span.sentinel);
+    await flush();
+
+    const pageChildren: FakeNode[] = [];
+    const appendOwnerSlot = (
+      seq: number,
+      kind: 0 | 1,
+      boundaryId: number,
+      extra: Record<string, unknown>,
+    ) => {
+      const start = comment(`wb:${boundaryId}`);
+      const end = comment(`/wb:${boundaryId}`);
+      const script = element('script', {
+        attrs: { 'data-webui-boundary': '' },
+        text: JSON.stringify([
+          seq,
+          kind,
+          boundaryId,
+          currentCheckpointPayload({ declarationId: boundaryId, enclosingSpanInstanceId: 0, ...extra }),
+        ]),
+      });
+      const sentinel = element('webui-hydrate');
+      pageChildren.push(start, element('p'), end, script, sentinel);
+      link(page, pageChildren);
+      return sentinel;
+    };
+
+    // 1. Slot A commits as updatable with meta: { a: 1, b: 2 } and list: [1, 2]:
+    enqueue(appendOwnerSlot(1, 1, 0, { state: { meta: { a: 1, b: 2 }, list: [1, 2] } }));
+    await flush();
+    // 2. Queued updates arrive for both `meta` and `list`:
+    enqueue(buildStateUpdate(2, 0, { meta: { a: 9, b: 9 }, list: [9, 9] }).sentinel);
+    await flush();
+    // 3. Unrelated boundary X changes server state:
+    const xStart = comment('wb:2');
+    const xEnd = comment('/wb:2');
+    const xScript = element('script', {
+      attrs: { 'data-webui-boundary': '' },
+      text: JSON.stringify([
+        3,
+        0,
+        2,
+        currentCheckpointPayload({ declarationId: 2, state: { meta: { a: 5, b: 5 }, list: [5, 5] } }),
+      ]),
+    });
+    const xSentinel = element('webui-hydrate');
+    link(element('main'), [xStart, element('div'), xEnd, xScript, xSentinel]);
+    enqueue(xSentinel);
+    await flush();
+    // 4. Slot B restores logically identical `meta: { b: 2, a: 1 }` (different key order!)
+    //    and reorders `list: [2, 1]` (different array order!):
+    enqueue(appendOwnerSlot(4, 0, 1, { state: { meta: { b: 2, a: 1 }, list: [2, 1] } }));
+    await flush();
+
+    // `meta` keeps A's queued update (key order ignored); `list` drops A's queued update (array order preserved):
+    assert.deepEqual(hydratedState, { meta: { b: 2, a: 1 }, list: [2, 1] });
+    assert.deepEqual(ownerPatches, [{ meta: { a: 9, b: 9 } }]);
+
+    enqueue(buildMarkerless(5, 1, {}).sentinel);
+    await flush();
+    assert.equal(__isHaltedForTests(), false);
+  });
+
   test('unparking a detached parked host abandons it and halts the stream fail-closed', async () => {
     performance.clearMarks();
     let ownerHydrated = false;

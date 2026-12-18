@@ -3562,4 +3562,97 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
       router.destroy();
     }
   });
+
+  for (const startAfterParse of [false, true] as const) {
+    test(`keeps initial startup waiting for late checkpoint metadata after DOMContentLoaded (startAfterParse=${startAfterParse})`, async () => {
+      performance.clearMarks();
+      const loaded: string[] = [];
+      const router = new WebUIRouter();
+      const priv = router as unknown as {
+        started: boolean;
+        isInitialNavigation: boolean;
+        loaders: Record<string, () => Promise<unknown>>;
+        activeChain: Array<{ component: string; path: string; params: Record<string, string>; el?: unknown }>;
+        startInitialNavigation(meta: Record<string, unknown>): void;
+      };
+      priv.loaders = {
+        'late-shell': async () => { loaded.push('late-shell'); },
+        'late-home': async () => { loaded.push('late-home'); },
+      };
+      const prevWebui = window.__webui;
+      const prevReady = Object.getOwnPropertyDescriptor(document, 'readyState');
+      const prevAdd = document.addEventListener;
+      const prevRemove = document.removeEventListener;
+      const prevQsa = document.querySelectorAll;
+      const prevQs = document.querySelector;
+      const prevWinAdd = window.addEventListener;
+      const prevWinRemove = window.removeEventListener;
+      const makeEl = (ri: string) => ({
+        getAttribute: (name: string) => (name === 'data-ri' ? ri : null),
+        setAttribute() {},
+        removeAttribute() {},
+        style: { display: '' },
+        firstElementChild: null,
+        children: [] as unknown[],
+        querySelector: () => null,
+      });
+      const shellEl = makeEl('0');
+      const homeEl = makeEl('1');
+      const readyCbs: Array<() => void> = [];
+
+      Object.defineProperty(document, 'readyState', {
+        configurable: true,
+        value: startAfterParse ? 'interactive' : 'loading',
+      });
+      document.addEventListener = ((type: string, cb: EventListenerOrEventListenerObject) => {
+        if (type === 'DOMContentLoaded' && typeof cb === 'function') readyCbs.push(() => cb(new Event(type)));
+      }) as typeof document.addEventListener;
+      document.removeEventListener = (() => {}) as typeof document.removeEventListener;
+      window.addEventListener = (() => {}) as typeof window.addEventListener;
+      window.removeEventListener = (() => {}) as typeof window.removeEventListener;
+      document.querySelector = ((sel: string) =>
+        sel === 'meta[name="webui-streaming"][content="1"]' ? ({} as Element) : null) as typeof document.querySelector;
+      document.querySelectorAll = ((sel: string) =>
+        sel === '[data-ri]' ? [shellEl, homeEl] : []) as unknown as typeof document.querySelectorAll;
+      const meta: Record<string, unknown> = {};
+      window.__webui = meta as typeof window.__webui;
+      priv.started = true;
+
+      try {
+        priv.startInitialNavigation(meta);
+        if (!startAfterParse) {
+          assert.equal(readyCbs.length, 1, 'DOMContentLoaded listener must be armed during parse');
+          Object.defineProperty(document, 'readyState', { configurable: true, value: 'interactive' });
+          readyCbs[0]();
+          await new Promise((r) => setTimeout(r, 0));
+        }
+        // Stream is still pending (no terminal mark yet), so startup must NOT have run over an empty chain:
+        assert.equal(priv.isInitialNavigation, true);
+        assert.deepEqual(loaded, []);
+
+        // Late first checkpoint finally arrives after DOMContentLoaded:
+        meta.chain = [
+          { component: 'late-shell', path: '/', params: {} },
+          { component: 'late-home', path: '/', params: {} },
+        ];
+        await new Promise((r) => setTimeout(r, 0));
+
+        assert.equal(priv.isInitialNavigation, false);
+        assert.deepEqual(loaded, ['late-shell', 'late-home']);
+        assert.deepEqual(priv.activeChain.map((e) => e.component), ['late-shell', 'late-home']);
+      } finally {
+        performance.clearMarks();
+        if (prevReady) Object.defineProperty(document, 'readyState', prevReady);
+        else delete (document as unknown as Record<string, unknown>).readyState;
+        document.addEventListener = prevAdd;
+        document.removeEventListener = prevRemove;
+        window.addEventListener = prevWinAdd;
+        window.removeEventListener = prevWinRemove;
+        document.querySelectorAll = prevQsa;
+        document.querySelector = prevQs;
+        window.__webui = prevWebui;
+        router.destroy();
+      }
+    });
+  }
 });

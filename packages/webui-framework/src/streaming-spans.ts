@@ -3,6 +3,7 @@
 
 import type { PendingBoundaryUpdates, SpanBypass } from './streaming-deferred.js';
 import {
+  isPlainObject,
   MAX_BOUNDARY_OCCURRENCES,
   MAX_MARKER_SCAN_NODES,
   safeRemove,
@@ -37,7 +38,7 @@ function spanIdOf(element: Element): number {
   const raw = element.getAttribute?.(STREAMING_SPAN_HOST_ATTR);
   if (raw == null) return NOT_A_SPAN_HOST;
   const value = Number(raw);
-  return Number.isSafeInteger(value) && value >= 0 && String(value) === raw
+  return (value >>> 0) === value && String(value) === raw
     ? value
     : INVALID_SPAN_ID;
 }
@@ -142,6 +143,14 @@ function prepareSpanCompletion(
   }
 }
 
+const canon = (v: unknown): string =>
+  JSON.stringify(v, (_, x) => {
+    if (!isPlainObject(x)) return x;
+    const o: Record<string, unknown> = {};
+    for (const k of Object.keys(x).sort()) o[k] = x[k];
+    return o;
+  });
+
 /**
  * Release a completed span, park it if direct deferred boundaries remain,
  * or resolve one deferred child boundary (`pendingDeferred === 0`) and return
@@ -165,9 +174,8 @@ function completeSpan(
       const patch = span[6]?.[4];
       if (patch) {
         for (const k of Object.keys(patch)) {
-          if (Object.hasOwn(state, k) && JSON.stringify(span[5]?.[k]) !== JSON.stringify(state[k])) {
-            delete patch[k];
-          }
+          const next = canon(state[k]);
+          if (next && next !== canon(span[5]?.[k])) delete patch[k];
         }
       }
       span[5] = { ...span[5], ...state };

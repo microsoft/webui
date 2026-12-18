@@ -48,7 +48,7 @@ export function resolveRangeState(
     return incoming;
   }
 
-  if (!Number.isSafeInteger(reference) || reference < 0 || reference >= sequence) {
+  if ((reference >>> 0) !== reference || reference >= sequence) {
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) bad(`invalid streaming state reference ${String(reference)}`);
     badState();
   }
