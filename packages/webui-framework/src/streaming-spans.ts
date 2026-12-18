@@ -163,7 +163,9 @@ function completeSpan(
   if (pendingDeferred === 0) {
     if (span[1]) return;
     if (changed && span[6]?.[4]) {
-      for (const k in changed) if (span[5]?.[k] !== changed[k]) delete span[6][4][k];
+      for (const k of Object.keys(changed)) {
+        if (span[5]?.[k] !== changed[k]) delete span[6][4][k];
+      }
     }
     if (state) span[5] = { ...span[5], ...state };
     if (updates) updates[5] = span[6] ??= [[], true, -1, 1];

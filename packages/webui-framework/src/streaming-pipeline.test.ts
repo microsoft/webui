@@ -3506,6 +3506,58 @@ describe('streaming coordinator pipeline', () => {
     assert.equal(__isHaltedForTests(), false);
   });
 
+  test('unparking a detached parked host abandons it and halts the stream fail-closed', async () => {
+    performance.clearMarks();
+    let ownerHydrated = false;
+    let ownerAbandoned = false;
+    const page = element('detached-unpark-page', {
+      hook() { ownerHydrated = true; },
+      abandon() { ownerAbandoned = true; },
+    });
+    const span = buildSpanCompletion(0, 0, page, { pendingDeferred: 1, state: { heading: 'Home' } });
+    predefine('detached-unpark-page');
+    enqueue(span.sentinel);
+    await flush();
+
+    // Inner widget inside the final deferred slot detaches the parked host during activation:
+    const widget = element('detaching-slot-widget', {
+      hook(_s, bypass) {
+        if (bypass !== page) return ACTIVATION_ANCESTOR_BARRIER;
+        page.remove();
+        return ACTIVATION_ACTIVATED;
+      },
+    });
+    widget.setAttribute('data-ws', '');
+    widget.setAttribute('data-ws-enclosing', '0');
+    predefine('detaching-slot-widget');
+
+    const start = comment('wb:0');
+    const end = comment('/wb:0');
+    const script = element('script', {
+      attrs: { 'data-webui-boundary': '' },
+      text: JSON.stringify([
+        1,
+        0,
+        0,
+        currentCheckpointPayload({ declarationId: 0, enclosingSpanInstanceId: 0, state: { label: 'A' } }),
+      ]),
+    });
+    const sentinel = element('webui-hydrate');
+    link(page, [start, widget, end, script, sentinel]);
+
+    enqueue(sentinel);
+    await flush();
+
+    assert.equal(ownerHydrated, false);
+    assert.equal(ownerAbandoned, true);
+    assert.equal(__isHaltedForTests(), true);
+    assert.equal(performance.getEntriesByName('webui:span:0').length, 0);
+
+    enqueue(buildMarkerless(2, 1, {}).sentinel);
+    await flush();
+    assert.equal(__getLifecycleStateForTests().completed, false);
+  });
+
   test('late-defined unparked owner keeps deferred boundary updates owner-only without subscribing unrelated children', async () => {
     const ownerPatches: Array<Record<string, unknown>> = [];
     const childPatches: Array<Record<string, unknown>> = [];

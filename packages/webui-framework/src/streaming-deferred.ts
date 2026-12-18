@@ -166,11 +166,8 @@ function joinBoundaryUpdates(
   updates: PendingBoundaryUpdates,
 ): void {
   if (updates[1]) updates[0].push(el);
-  for (const _ in updates[4]) {
-    const err = applyStateUpdate(el, updates[4]);
-    if (err) fail(err);
-    return;
-  }
+  const err = updates[4] && Object.keys(updates[4]).length && applyStateUpdate(el, updates[4]);
+  if (err) fail(err);
 }
 
 function isMissingStaticHostTag(tag: string): boolean {
@@ -385,7 +382,7 @@ export function activateRootsBetween(
   if (!failure) return;
   if (!endMarker) abandonDeferredTree(startMarker as Element);
   else if (root) abandonDeferredRange(startMarker as Comment, endMarker);
-  if (root || endMarker) throwStreamingError(failure);
+  throwStreamingError(failure);
 }
 
 /**
