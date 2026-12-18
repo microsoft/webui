@@ -399,7 +399,7 @@ function activateDeferredTree(
   updates?: PendingBoundaryUpdates,
   bypass?: SpanBypass,
 ): string | null {
-  const count = !!end && !!updates && updates[2] >= 0;
+  const count = !!end && updates?.[2]! >= 0;
   let node = first;
   let resumeAfterDeferred: Node | null = null;
   let skipping = false;
@@ -439,7 +439,7 @@ function activateDeferredTree(
         }
       }
     }
-    if (updates && updates[2] < 0) updates = undefined;
+    if (updates?.[2]! < 0) updates = undefined;
     node = nextWithinRoot(node, root);
   }
   return end && node !== end ? 'end unreachable' : null;

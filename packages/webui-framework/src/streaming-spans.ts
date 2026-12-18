@@ -164,7 +164,7 @@ function completeSpan(
     if (span[1]) return;
     if (changed && span[6]?.[4]) {
       for (const k of Object.keys(changed)) {
-        if (span[5]?.[k] !== changed[k]) delete span[6][4][k];
+        if (JSON.stringify(span[5]?.[k]) !== JSON.stringify(changed[k])) delete span[6][4][k];
       }
     }
     if (state) span[5] = { ...span[5], ...state };

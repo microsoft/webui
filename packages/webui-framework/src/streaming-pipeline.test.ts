@@ -3464,14 +3464,17 @@ describe('streaming coordinator pipeline', () => {
     assert.equal(__isHaltedForTests(), false);
   });
 
-  test('complete deferred checkpoint state preserves queued owner updates for unchanged keys', async () => {
+  test('complete deferred checkpoint state preserves queued owner updates for unchanged primitive, object, and array keys', async () => {
     let hydratedState: Record<string, unknown> | undefined;
     const ownerPatches: Array<Record<string, unknown>> = [];
     const page = element('complete-unchanged-owner-page', {
       hook(state) { hydratedState = state; },
       setState(p) { ownerPatches.push({ ...p }); },
     });
-    const span = buildSpanCompletion(0, 0, page, { pendingDeferred: 2, state: { title: 'shell', count: 1 } });
+    const span = buildSpanCompletion(0, 0, page, {
+      pendingDeferred: 2,
+      state: { title: 'shell', count: 1, meta: { rev: 1 }, tags: ['a', 'b'], changedObj: { x: 1 } },
+    });
     predefine('complete-unchanged-owner-page');
     enqueue(span.sentinel);
     await flush();
@@ -3490,16 +3493,17 @@ describe('streaming coordinator pipeline', () => {
       return sentinel;
     };
 
-    enqueue(appendSlot(1, 1, 0, { title: 'init-A', count: 1 }));
+    enqueue(appendSlot(1, 1, 0, { title: 'init-A', count: 1, meta: { rev: 1 }, tags: ['a', 'b'], changedObj: { x: 1 } }));
     await flush();
-    enqueue(buildStateUpdate(2, 0, { title: 'updated-A', count: 2 }).sentinel);
+    enqueue(buildStateUpdate(2, 0, { title: 'updated-A', count: 2, meta: { rev: 2 }, tags: ['a', 'b', 'c'], changedObj: { x: 2 } }).sentinel);
     await flush();
-    // Complete `state` re-emits unchanged `count: 1` alongside changed `title: 'new-B'`:
-    enqueue(appendSlot(3, 0, 1, { title: 'new-B', count: 1 }));
+    // Complete `state` re-emits unchanged `count`, `meta`, and `tags` (fresh JSON-parsed object/array identities)
+    // alongside changed `title` and `changedObj`:
+    enqueue(appendSlot(3, 0, 1, { title: 'new-B', count: 1, meta: { rev: 1 }, tags: ['a', 'b'], changedObj: { x: 3 } }));
     await flush();
 
-    assert.deepEqual(hydratedState, { title: 'new-B', count: 1 });
-    assert.deepEqual(ownerPatches, [{ count: 2 }]);
+    assert.deepEqual(hydratedState, { title: 'new-B', count: 1, meta: { rev: 1 }, tags: ['a', 'b'], changedObj: { x: 3 } });
+    assert.deepEqual(ownerPatches, [{ count: 2, meta: { rev: 2 }, tags: ['a', 'b', 'c'] }]);
 
     enqueue(buildMarkerless(4, 1, {}).sentinel);
     await flush();
