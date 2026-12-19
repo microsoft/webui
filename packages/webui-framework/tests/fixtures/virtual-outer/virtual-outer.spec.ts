@@ -422,6 +422,42 @@ test('past a measured list, synchronous tail measurement crossing 8M px re-enter
   expect(result.scrollTop).toBeGreaterThan(3_000_000);
 });
 
+test('past a measured list, fractional row heights remain exact across tail edits', async ({ page }) => {
+  const result = await page.locator('test-outer-list').evaluate(async (host: TestOuterList) => {
+    const root = host.shadowRoot!.getElementById('measured')!;
+    const settle = async () => {
+      await host.$whenRendered();
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    };
+    root.classList.add('fractional');
+    root.style.overflowAnchor = 'none';
+    // 40 rows at 33.375px (1335px > 736px viewport) so tail rows collapse into the bottom spacer at scrollTop=0.
+    host.measured = Array.from({ length: 40 }, (_, i) => i + 300);
+    await settle();
+    // Scroll to cover the tail rows so ResizeObserver measures their exact 33.375px heights.
+    root.scrollTop = 800;
+    await settle();
+    // Now scroll past the 1335px list into the 2000px footer.
+    root.scrollTop = 1600;
+    await settle();
+    const beforeTop = root.scrollTop;
+    // Append a 132.375px fractional row while scrolled past the list.
+    host.measured = [...host.measured, 124];
+    await settle();
+    const afterAppendTop = root.scrollTop;
+    // Scroll back to 0 so the tail rows unmount into the bottom spacer, exposing any cached fractional loss.
+    root.scrollTop = 0;
+    await settle();
+    const listHeight = root.firstElementChild!.getBoundingClientRect().height;
+    return {
+      deltaTop: afterAppendTop - beforeTop,
+      listHeight,
+    };
+  });
+  expect(Math.abs(result.deltaTop - 132.375)).toBeLessThanOrEqual(1);
+  expect(Math.abs(result.listHeight - (40 * 33.375 + 132.375))).toBeLessThan(0.25);
+});
+
 test('recovers outer scrollport origin regardless of IntersectionObserver percentage margin basis', async ({ page }) => {
   // Simulate a spec-strict IntersectionObserver that resolves vertical % rootMargin against root width (200px -> 1136px).
   await page.route('**/*.css', async route => {

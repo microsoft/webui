@@ -1067,6 +1067,12 @@ function adoptSSR(
   if (s.pi) scrollToBottom(s);
 }
 
+function layoutHeight(el: Element, prev = -1): number {
+  const gh = el.getBoundingClientRect().height;
+  const oh = (el as HTMLElement).offsetHeight;
+  return typeof oh !== 'number' || abs(gh - oh) <= 0.5 ? gh : prev >= 0 && abs(oh - prev) <= 0.5 ? prev : oh;
+}
+
 function syncData(s: VState): void {
   if (s.di) return;
   if (!s.sr && s.h.isConnected) attach(s);
@@ -1076,9 +1082,9 @@ function syncData(s: VState): void {
   // A following sibling can be the browser's anchor even when the list opts
   // out. Capture the reading position before removing rows or resizing spacers.
   const outer = s.an === s.sr && s.an !== s.el && !s.gr && !s.sp && !s.pi ? s.an : null;
-  const visibleOuter = outer && outer.clientHeight > 0;
-  if (visibleOuter) refreshOrigin(s);
-  const beforeH = visibleOuter && s.me ? s.el.offsetHeight : 0;
+  const vis = !!outer?.clientHeight;
+  if (vis) refreshOrigin(s);
+  const beforeH = vis && s.me ? layoutHeight(s.el) : 0;
   const extent = outer ? totalPx(s) : 0;
   const top = outer && !activeRail(s, extent) ? outer.scrollTop - s.oy : -1;
   let prevAi = s.ai;
@@ -1151,33 +1157,24 @@ function syncData(s: VState): void {
   const past = top > 0 && top >= extent;
   let nextExtent = outer ? totalPx(s) : 0;
   if (outer && (kept || past) && top >= 0 && !activeRail(s, nextExtent)) {
-    let delta = past ? nextExtent - extent : shiftPx;
-    let target = top > 0 || s.p.an === ANCHOR_END ? max(0, top + delta) : 0;
+    let target = top > 0 || s.p.an === ANCHOR_END ? max(0, top + (past ? nextExtent - extent : shiftPx)) : 0;
     reconcileViewport(s, true, true, target);
-    if (past && s.me && visibleOuter) {
-      for (const row of s.rm.values()) {
-        if (row.element) {
-          const h = (row.element as HTMLElement).offsetHeight;
-          s.me.recordSize(row.index, typeof h === 'number' ? h : row.element.getBoundingClientRect().height);
-        }
-      }
+    if (past && s.me && vis) {
+      for (const r of s.rm.values()) if (r.element) s.me.recordSize(r.index, layoutHeight(r.element, s.me.sizeOf(r.index)));
       nextExtent = totalPx(s);
-      delta = s.el.offsetHeight - beforeH;
-      target = max(0, top + delta);
+      target = max(0, top + layoutHeight(s.el) - beforeH);
     }
-    if (activeRail(s, nextExtent)) {
-      if (outer.scrollTop !== s.oy + target) writeTop(s, target);
-      reconcileViewport(s, true, true, target);
-    } else {
-      // Commit once, after native anchoring has seen the final list extent.
-      const nearEnd = !past && (extent !== nextExtent || Boolean(s.me)) && top + s.vh >= min(extent, nextExtent);
-      if ((target !== top || nearEnd) && outer.scrollTop !== s.oy + target) writeTop(s, target);
-    }
+    const railNow = activeRail(s, nextExtent);
+    const nearEnd = !past && (extent !== nextExtent || !!s.me) && top + s.vh >= min(extent, nextExtent);
+    // Commit once, after native anchoring has seen the final list extent.
+    if ((railNow || target !== top || nearEnd) && outer.scrollTop !== s.oy + target) writeTop(s, target);
+    if (railNow) reconcileViewport(s, true, true, target);
   } else {
     if (!s.pi) shiftScroll(s, shiftPx);
     reconcileViewport(s, true, true);
   }
-  if (s.rh > s.vh && s.sr && !isWin(s.sr) && s.sr.scrollHeight > s.sr.clientHeight + 2) {
+  const sr = s.sr;
+  if (s.rh > s.vh && sr && !isWin(sr) && sr.scrollHeight > sr.clientHeight + 2) {
     refreshViewport(s);
     reconcileViewport(s, true);
   }
