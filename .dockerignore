@@ -14,8 +14,15 @@ target/
 # Release staging
 publish/
 
-# Documentation site (not needed for app builds)
-docs/
+# The CLI embeds Markdown guides, not the docs site or its build outputs.
+docs/**
+!docs/**/*.md
+docs/**/.*
+docs/**/.*/**
+docs/**/dist/**
+docs/**/dist-test/**
+docs/**/node_modules/**
+docs/**/test-results/**
 
 # .NET bindings (not needed for commerce build)
 dotnet/
