@@ -925,9 +925,10 @@ CSS px:
   far outside the scrollport and refreshes the list's logical origin from
   `entry.boundingClientRect` / `entry.rootBounds`. For an element root, the
   origin is relative to the scrollport, not its border box or the expanded
-  observation area: `rootMargin: '100% 0px'` triples `rootBounds.height`, so
-  adding `rootBounds.height / 3` recovers the scrollport top independently of
-  any viewport height cap. Programmatic
+  observation area: remove half of the measured excess height over the root's
+  cached `clientHeight` (`(rootBounds.height - clientHeight) / 2`) so origin
+  recovery is independent of the percentage margin basis and any viewport
+  height cap. Programmatic
   `$scrollToIndex`/`$scrollToKey` jumps bypass offscreen suspension so direct
   navigation always materializes immediately.
 - **Velocity-aware overscan (default):** 2 leading / 2 trailing rows at rest;

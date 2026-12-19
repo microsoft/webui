@@ -36,3 +36,11 @@
   </div>
   <footer>After shared lists</footer>
 </div>
+<div id="measured-rail">
+  <div>
+    <for each="row in measuredRail" key="{{row}}" virtual-estimate-size="100000" virtual-scroll-root="#measured-rail" virtual-overscan="0">
+      <div class="mrail-row" data-key="{{row}}">Rail {{row}}</div>
+    </for>
+  </div>
+  <footer>After rail list</footer>
+</div>

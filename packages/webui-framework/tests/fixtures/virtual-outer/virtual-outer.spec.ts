@@ -257,7 +257,8 @@ test('keeps hydration bounded while an outer scroll root stylesheet is delayed',
   await page.route('**/*.css', async route => {
     const response = await route.fetch();
     realCss = await response.text();
-    await route.fulfill({ status: 200, contentType: 'text/css', body: '' });
+    // Apply only overflow: auto without any height constraint to verify content-sized roots stay bounded.
+    await route.fulfill({ status: 200, contentType: 'text/css', body: '#outer { overflow: auto; }' });
   });
   try {
     await page.goto('/virtual-outer/fixture.html');
@@ -370,10 +371,119 @@ for (const anchor of ['auto', 'none']) {
       await settle();
       const afterGrow = { top: root.scrollTop, footerY: footerY() };
 
-      return { baseTop, baseFooterY, afterAppend, afterShrink, afterGrow };
+      // Replace with a transformed 132px row (scaleY(0.5), key 123) while keeping it unchanged across a later past-list append:
+      // ResizeObserver measures 132px, and the subsequent past-list append must not overwrite it with 66px.
+      host.measured = [...host.measured.slice(0, -1), 123, 202];
+      await settle();
+      host.measured = [...host.measured, 203];
+      await settle();
+      // Scroll back to row 0 (unmounting 123 into the bottom spacer) so bottom spacer reflects cached height of key 123.
+      root.scrollTop = 0;
+      await settle();
+      const afterTransform = {
+        scrollHeight: root.scrollHeight,
+      };
+
+      return { baseTop, baseFooterY, afterAppend, afterShrink, afterGrow, afterTransform };
     }, anchor);
     expect(result.afterAppend).toEqual({ top: result.baseTop + 132, footerY: result.baseFooterY });
     expect(result.afterShrink).toEqual({ top: result.baseTop + 33, footerY: result.baseFooterY });
     expect(result.afterGrow).toEqual({ top: result.baseTop + 132, footerY: result.baseFooterY });
+    expect(result.afterTransform.scrollHeight).toBe(122 * 33 + 132 + 2000);
   });
 }
+
+test('past a measured list, synchronous tail measurement crossing 8M px re-enters rail reconciliation', async ({ page }) => {
+  const result = await page.locator('test-outer-list').evaluate(async (host: TestOuterList) => {
+    const root = host.shadowRoot!.getElementById('measured-rail')!;
+    const settle = async () => {
+      await host.$whenRendered();
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    };
+    root.style.overflowAnchor = 'none';
+    host.measuredRail = Array.from({ length: 79 }, (_, i) => i);
+    await settle();
+    // Scroll past the 7,900,000px list into the footer.
+    root.scrollTop = 7_900_200;
+    await settle();
+    // Appending key 79 (estimated 100,000px -> 8,000,000px; actual 150,000px -> 8,050,000px) crosses the rail threshold during tail measurement.
+    host.measuredRail = [...host.measuredRail, 79];
+    await settle();
+    const spacers = Array.from(root.querySelectorAll<HTMLElement>('[data-wv-spacer]'))
+      .reduce((sum, el) => sum + parseFloat(el.style.blockSize || '0'), 0);
+    return {
+      listHeight: root.firstElementChild!.getBoundingClientRect().height,
+      spacers,
+      scrollTop: root.scrollTop,
+    };
+  });
+  expect(result.listHeight).toBeLessThanOrEqual(8_000_000);
+  expect(result.scrollTop).toBeLessThanOrEqual(8_000_000);
+  expect(result.scrollTop).toBeGreaterThan(3_000_000);
+});
+
+test('recovers outer scrollport origin regardless of IntersectionObserver percentage margin basis', async ({ page }) => {
+  // Simulate a spec-strict IntersectionObserver that resolves vertical % rootMargin against root width (200px -> 1136px).
+  await page.route('**/*.css', async route => {
+    const response = await route.fetch();
+    const css = (await response.text()).replace('width: 480px', 'width: 200px');
+    await route.fulfill({ status: 200, contentType: 'text/css', body: css });
+  });
+  await page.addInitScript(() => {
+    const NativeIO = window.IntersectionObserver;
+    window.IntersectionObserver = class extends NativeIO {
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        const root = options?.root instanceof Element ? options.root : null;
+        super((entries, observer) => {
+          if (!root || options?.rootMargin !== '100% 0px') {
+            callback(entries, observer);
+            return;
+          }
+          const rect = root.getBoundingClientRect();
+          const pad = root.clientWidth;
+          const top = rect.top + root.clientTop - pad;
+          const left = rect.left + root.clientLeft;
+          const width = root.clientWidth;
+          const height = root.clientHeight + pad * 2;
+          const widthBasedBounds = new DOMRectReadOnly(left, top, width, height);
+          const wrapped = entries.map(entry => ({
+            boundingClientRect: entry.boundingClientRect,
+            intersectionRatio: entry.intersectionRatio,
+            intersectionRect: entry.intersectionRect,
+            isIntersecting: entry.isIntersecting,
+            rootBounds: widthBasedBounds,
+            target: entry.target,
+            time: entry.time,
+          })) as IntersectionObserverEntry[];
+          callback(wrapped, observer);
+        }, options);
+      }
+    };
+  });
+  try {
+    await page.goto('/virtual-outer/fixture.html');
+    await page.waitForFunction(() => document.querySelector<TestOuterList>('test-outer-list')?.$hydratedFromSSR);
+    const labels = await page.locator('#outer').evaluate(async outer => {
+      const list = outer.querySelector('#list')!;
+      await new Promise<void>(resolve => {
+        new IntersectionObserver((_, observer) => {
+          observer.disconnect();
+          resolve();
+        }, { root: outer, rootMargin: '100% 0px' }).observe(list);
+      });
+      outer.scrollTop = 1600;
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const top = outer.getBoundingClientRect().top + outer.clientTop;
+      const bottom = top + outer.clientHeight;
+      return Array.from(list.querySelectorAll('.row'))
+        .filter(row => {
+          const rect = row.getBoundingClientRect();
+          return rect.bottom > top && rect.top < bottom;
+        })
+        .map(row => row.textContent);
+    });
+    expect(labels).toEqual(Array.from({ length: 23 }, (_, i) => `Row ${33 + i}`));
+  } finally {
+    await page.unroute('**/*.css');
+  }
+});

@@ -1,7 +1,9 @@
-#outer, #measured, #shared { width: 480px; height: 736px; overflow: auto; }
-#large { width: 480px; height: 1200px; overflow-y: scroll; }
-.large-row { height: 100000px; }
-#measured [data-key="119"], #measured [data-key="121"], #measured [data-key="122"] { height: 132px; }
+#outer, #measured, #shared, #measured-rail { width: 480px; height: 736px; overflow: auto; }
+#large { width: 480px; height: 1200px; overflow: hidden; }
+.large-row, .mrail-row { height: 100000px; }
+#measured-rail [data-key="79"] { height: 150000px; }
+#measured [data-key="119"], #measured [data-key="121"], #measured [data-key="122"], #measured [data-key="123"] { height: 132px; }
+#measured [data-key="123"] { transform: scaleY(0.5); }
 header { height: 507px; }
 .row { height: 33px; }
 footer { height: 2000px; }
