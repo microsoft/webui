@@ -810,6 +810,11 @@ raw blocks, zero `w-ref`, zero per-row event listeners):
   Appends below the viewport extend the bottom spacer without moving the
   viewport; prepends/height changes above the anchor apply anchor-preserving
   correction when scrolled past the top.
+  For resident lists in a shared element scrollport, a following sibling
+  can still be a native scroll anchor. When the viewport starts inside the
+  list, reconcile collection edits against the pre-edit reading position
+  and apply the target after updating rows and spacers. Leave the scroll
+  root's anchoring policy intact for content outside the list.
 - **`"end"` (chat transcripts / live logs):**
   - **Initial pin:** Opens pinned to the logical end (`scrollTop = maxScroll`).
   - **Auto-follow:** While pinned (distance from bottom `<= 2 CSS px`),
@@ -915,7 +920,10 @@ CSS px:
   `virtual-scroll-root` is `"#id"` or `"window"`, an `IntersectionObserver`
   (`rootMargin: '100% 0px'`) suspends scroll reconciliation while the list is
   far outside the scrollport and refreshes the list's logical origin from
-  `entry.boundingClientRect` / `entry.rootBounds`. Programmatic
+  `entry.boundingClientRect` / `entry.rootBounds`. For an element root, the
+  origin is relative to the scrollport, not its border box or the expanded
+  observation area. Remove half the excess height of the symmetric observer
+  bounds using the cached scrollport height. Programmatic
   `$scrollToIndex`/`$scrollToKey` jumps bypass offscreen suspension so direct
   navigation always materializes immediately.
 - **Velocity-aware overscan (default):** 2 leading / 2 trailing rows at rest;

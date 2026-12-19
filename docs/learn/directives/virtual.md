@@ -125,6 +125,12 @@ probe with zero per-scroll style readbacks.
 </div>
 ```
 
+In a shared `#id` scroll container, put the header and footer alongside the
+element containing `<for>`. Once you've scrolled into a fixed-size list,
+prepending or appending rows keeps the current keyed row in place, even when
+the footer is visible. You don't need to disable browser scroll anchoring on
+the shared container.
+
 For outer `#id` and `"window"` scroll roots, normal-flow resizes and
 insertions/removals of preceding content refresh the list origin automatically
 without scroll-time layout reads. Position-only moves that do not change box

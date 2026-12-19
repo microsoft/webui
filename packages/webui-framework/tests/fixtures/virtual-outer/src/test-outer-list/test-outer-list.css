@@ -1,0 +1,4 @@
+#outer { width: 480px; height: 736px; overflow: auto; }
+header { height: 507px; }
+.row { height: 33px; }
+footer { height: 2000px; }

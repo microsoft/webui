@@ -364,22 +364,24 @@ function refreshViewport(s: VState): void {
   s.vw = !cw || (cw > winW && r.scrollWidth <= cw + 2) ? winW : cw;
 }
 
-function updateOriginFromRects(s: VState, cr: DOMRectReadOnly, rr: DOMRectReadOnly | null): void {
+function refreshOrigin(s: VState, entry?: IntersectionObserverEntry): void {
   const r = s.sr;
   if (!r || r === s.el) { s.oy = s.ox = 0; return; }
-  const w = isWin(r);
-  if (!w && !rr) return;
+  let top = 0;
+  let left = 0;
+  if (!isWin(r)) {
+    const rr = entry ? entry.rootBounds : r.getBoundingClientRect();
+    if (!rr) return;
+    // IO expands the scrollport symmetrically; a direct rect includes borders.
+    top = rr.top + (entry ? (rr.height - s.vh) / 2 : r.clientTop);
+    left = rr.left + (entry ? 0 : r.clientLeft);
+  }
+  const cr = entry ? entry.boundingClientRect : s.el.getBoundingClientRect();
   const sx = scrollPos(r, true);
-  s.oy = max(0, cr.top - (w ? 0 : rr!.top) + scrollPos(r));
+  s.oy = max(0, cr.top - top + scrollPos(r));
   s.ox = s.rt
-    ? max(0, ((rr ? rr.right : s.vw) - cr.right) - sx)
-    : max(0, cr.left - (w ? 0 : rr!.left) + sx);
-}
-
-function refreshOrigin(s: VState): void {
-  const r = s.sr;
-  if (!r || r === s.el) { s.oy = s.ox = 0; return; }
-  updateOriginFromRects(s, s.el.getBoundingClientRect(), isWin(r) ? null : r.getBoundingClientRect());
+    ? max(0, left + s.vw - cr.right - sx)
+    : max(0, cr.left - left + sx);
 }
 
 function scrollPos(r: HTMLElement | Window, x?: boolean): number {
@@ -638,7 +640,7 @@ function attach(s: VState): void {
         const entry = entries[entries.length - 1];
         if (s.di || s.su || !entry) return;
         s.vi = entry.isIntersecting;
-        updateOriginFromRects(s, entry.boundingClientRect, entry.rootBounds);
+        refreshOrigin(s, entry);
         if (s.vi && s.pd) { s.pd = false; reconcileViewport(s, true); }
       }, { root: isWin(r) ? null : r, rootMargin: '100% 0px' });
       s.io.observe(s.el);
@@ -681,7 +683,7 @@ function scheduleScroll(s: VState): void {
     s.lt = cur;
     s.ts = now;
     if (s.p.an === ANCHOR_END) s.pi = (max(0, min(totalPx(s), SAFE_NATIVE_EXTENT_PX) - s.vh) - cur) <= 2;
-    reconcileViewport(s, false);
+    reconcileViewport(s, false, false, cur);
   });
 }
 
@@ -813,13 +815,12 @@ function applySpacers(s: VState, startPx: number, endPx: number, totPx: number, 
   if (rl && rf?.rebased) writeTop(s, rf.physicalScrollTop);
 }
 
-function reconcileViewport(s: VState, force: boolean, dataChanged = false): void {
+function reconcileViewport(s: VState, force: boolean, dataChanged = false, phys = relTop(s)): void {
   if (s.di || s.su) return;
   if (s.le.size) refreshLeases(s);
   const tot = s.tt;
   const vh = s.vh;
   const totPx = totalPx(s);
-  const phys = relTop(s);
   if (s.tb && tot > 0) setAttrIfDiff(s.tb, 'aria-rowcount', String(s.th + tot));
 
   if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && totPx > SAFE_NATIVE_EXTENT_PX && !s.rl) {
@@ -1071,6 +1072,11 @@ function syncData(s: VState): void {
   const prevAk = s.ak;
   const prevAi = s.ai;
   const prevAo = prevAi >= 0 ? offOf(s, prevAi) : s.ao;
+  // A following sibling can be the browser's anchor even when the list opts
+  // out. Capture the reading position before removing rows or resizing spacers.
+  const outer = s.an === s.sr && s.an !== s.el && !s.gr && !s.sp && !s.pi && !activeRail(s) ? s.an : null;
+  const top = outer ? outer.scrollTop - s.oy : -1;
+  const extent = outer ? totalPx(s) : 0;
 
   loadData(s);
   s.sb = 0; s.si = -1;
@@ -1125,8 +1131,16 @@ function syncData(s: VState): void {
     s.rm = remapped;
   }
 
-  if (!s.pi) shiftScroll(s, shiftPx);
-  reconcileViewport(s, true, true);
+  if (outer && top >= 0 && top < extent) {
+    const target = top > 0 || s.p.an === ANCHOR_END ? max(0, top + shiftPx) : 0;
+    reconcileViewport(s, true, true, target);
+    // Commit once, after native anchoring has seen the final list extent.
+    const nearEnd = tot !== prevTot && top + s.vh >= min(extent, totalPx(s));
+    if (target !== top || (nearEnd && outer.scrollTop !== s.oy + target)) writeTop(s, target);
+  } else {
+    if (!s.pi && !outer) shiftScroll(s, shiftPx);
+    reconcileViewport(s, true, true);
+  }
   if (s.pi) scrollToBottom(s);
 
   if (del) recoverFocus(s, del.key, del.idx);

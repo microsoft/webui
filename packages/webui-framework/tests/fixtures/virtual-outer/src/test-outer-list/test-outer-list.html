@@ -1,0 +1,9 @@
+<div id="outer">
+  <header>Before the list</header>
+  <div id="list">
+    <for each="row in rows" key="{{row}}" virtual-row-size="33" virtual-scroll-root="#outer">
+      <div class="row">Row {{row}}</div>
+    </for>
+  </div>
+  <footer>After the list</footer>
+</div>
