@@ -12,6 +12,7 @@ mod root;
 mod session;
 mod snapshot;
 mod state;
+mod state_plan;
 mod state_ref;
 mod vm;
 
@@ -37,7 +38,7 @@ pub use session::{
     MAX_CONTINUATION_DEPTH, MAX_KEYED_INSTANCES, MAX_SPAN_NESTING,
 };
 pub(crate) use state::StreamingRenderState;
-pub(crate) use vm::PreparedContinuationStatePlan;
+pub(crate) use state_plan::{ContinuationStatePlan, EntryContinuationPlan};
 
 use root::process_streaming_root_signal;
 use state::{increment_streaming_record_sequence, require_streaming_head_start};

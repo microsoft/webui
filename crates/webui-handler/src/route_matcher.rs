@@ -70,6 +70,13 @@ impl CompiledRouteIndex {
         Self { patterns }
     }
 
+    #[must_use]
+    pub(crate) fn empty() -> Self {
+        Self {
+            patterns: HashMap::new(),
+        }
+    }
+
     pub(crate) fn has_routes(&self) -> bool {
         !self.patterns.is_empty()
     }
@@ -77,6 +84,38 @@ impl CompiledRouteIndex {
     fn get(&self, template: &str) -> Option<&[SegmentPattern]> {
         self.patterns.get(template).map(Vec::as_slice)
     }
+}
+
+/// Lightweight match metadata for route selection paths that do not need
+/// extracted parameter values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RouteMatchShape {
+    /// How many literal (non-param) segments matched exactly.
+    pub(crate) specificity: usize,
+    /// How many request path segments were consumed by the match.
+    pub(crate) consumed_segments: usize,
+}
+
+/// Match a route template against pre-split request path segments without
+/// allocating parameter maps or route-base strings.
+pub(crate) fn match_route_shape_with_segments(
+    index: &CompiledRouteIndex,
+    template: &str,
+    base_segments: usize,
+    request_segments: &[&str],
+    exact: bool,
+) -> Option<RouteMatchShape> {
+    let patterns = index.get(template)?;
+    let effective_base = if template.is_empty() || is_relative_path(template) {
+        base_segments
+    } else {
+        0
+    };
+    let remaining = request_segments.get(effective_base..)?;
+    let mut shape = try_match_shape(patterns, remaining, exact)?;
+    shape.specificity += effective_base;
+    shape.consumed_segments += effective_base;
+    Some(shape)
 }
 
 /// Match a route template against pre-split request path segments.
@@ -199,6 +238,79 @@ pub(crate) fn validate_param(value: &str) -> Option<String> {
         return None;
     }
     Some(decoded)
+}
+
+#[inline]
+fn is_valid_param(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if !bytes.contains(&b'%') {
+        return value != ".." && !bytes.contains(&0);
+    }
+    validate_param(value).is_some()
+}
+
+fn try_match_shape(
+    patterns: &[SegmentPattern],
+    request_segments: &[&str],
+    exact: bool,
+) -> Option<RouteMatchShape> {
+    let mut specificity: usize = 0;
+    let mut req_idx = 0;
+    let mut pat_idx = 0;
+
+    while pat_idx < patterns.len() {
+        match &patterns[pat_idx] {
+            SegmentPattern::Literal(expected) => {
+                if req_idx >= request_segments.len()
+                    || request_segments[req_idx] != expected.as_str()
+                {
+                    return None;
+                }
+                specificity += 1;
+                req_idx += 1;
+            }
+            SegmentPattern::Param(_) => {
+                if req_idx >= request_segments.len() || !is_valid_param(request_segments[req_idx]) {
+                    return None;
+                }
+                req_idx += 1;
+            }
+            SegmentPattern::OptionalParam(_) => {
+                if req_idx < request_segments.len() {
+                    if !is_valid_param(request_segments[req_idx]) {
+                        return None;
+                    }
+                    req_idx += 1;
+                }
+            }
+            SegmentPattern::Splat(_) => {
+                for seg in &request_segments[req_idx..] {
+                    if !is_valid_param(seg) {
+                        return None;
+                    }
+                }
+                req_idx = request_segments.len();
+            }
+        }
+        pat_idx += 1;
+    }
+
+    if exact && req_idx < request_segments.len() {
+        return None;
+    }
+
+    while pat_idx < patterns.len() {
+        match &patterns[pat_idx] {
+            SegmentPattern::OptionalParam(_) | SegmentPattern::Splat(_) => {}
+            _ => return None,
+        }
+        pat_idx += 1;
+    }
+
+    Some(RouteMatchShape {
+        specificity,
+        consumed_segments: req_idx,
+    })
 }
 
 /// Try matching a request path against pre-parsed route template patterns.

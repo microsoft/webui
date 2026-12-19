@@ -1203,6 +1203,14 @@ impl RenderFragmentIndex {
             .ok()
     }
 
+    /// Whether fragment `slot` directly contains at least one `<route>` fragment.
+    #[inline]
+    pub(crate) fn has_routes(&self, slot: usize) -> bool {
+        self.route_presence
+            .get(slot / 64)
+            .is_some_and(|word| word & (1u64 << (slot % 64)) != 0)
+    }
+
     pub(crate) fn resolve<'protocol>(
         &'protocol self,
         protocol: &'protocol WebUIProtocol,

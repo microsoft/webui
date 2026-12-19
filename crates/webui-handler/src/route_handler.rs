@@ -48,7 +48,7 @@ fn partition_component_asset_style_preloads(
     }
     (shadow, light)
 }
-use crate::streaming::PreparedContinuationStatePlan;
+use crate::streaming::{ContinuationStatePlan, EntryContinuationPlan};
 
 // ── Protocol Index ──────────────────────────────────────────────────────
 
@@ -83,7 +83,7 @@ pub struct Protocol {
     fragment_slots: HashMap<Arc<str>, u32>,
     route_index: CompiledRouteIndex,
     boundary_declarations: OnceLock<BoundaryDeclarationIndex>,
-    continuation_state_plans: OnceLock<Box<[OnceLock<PreparedContinuationStatePlan>]>>,
+    continuation_state_plans: OnceLock<Box<[OnceLock<EntryContinuationPlan>]>>,
     mpa_route_patterns: OnceLock<Box<[OnceLock<crate::mpa::MpaRoutePatterns>]>>,
     // Validate static opening placement once, only when this artifact streams.
     // A suspect artifact still checks each opening at its original render step.
@@ -352,6 +352,11 @@ impl Protocol {
             .map(Arc::as_ref)
     }
 
+    /// Number of compiled fragment records in this protocol.
+    pub(crate) fn fragment_count(&self) -> usize {
+        self.fragment_ids.len()
+    }
+
     /// Borrow the interned identity of one build-time boundary declaration.
     ///
     /// The table is built on first streaming use and shared by every later
@@ -368,21 +373,18 @@ impl Protocol {
         index.get(declaration_id)
     }
 
-    /// Borrow the memoized continuation projection surface for one entry.
+    /// Resolve the memoized continuation projection surface for `(entry_id, request_path)`.
     ///
-    /// The graph walk that decides which top-level state keys a continuation
-    /// retains depends only on the compiled protocol, so it runs at most once
-    /// per entry for the lifetime of this [`Protocol`]. Memoization is a
-    /// slot-indexed table of [`OnceLock`] cells: after the first response for
-    /// an entry, every later response reads the plan through one acquire load
-    /// with no lock, no hash, and no reference-count traffic. The table itself
-    /// is allocated on first streaming use, so protocols that never stream pay
-    /// nothing. Failures are captured and replayed so the memo never re-walks a
-    /// graph that is known to be unusable.
+    /// Route-free entries use a lock-free `OnceLock` static plan with zero
+    /// route matching or locking per response. Routed entries scope the plan to
+    /// the matched route chain for `request_path` and cache plans by static
+    /// matched-route signature with bounded Clock eviction so parameterized
+    /// paths share one cached plan.
     pub(crate) fn continuation_state_plan(
         &self,
         entry_id: &str,
-    ) -> Result<&PreparedContinuationStatePlan, HandlerError> {
+        request_path: &str,
+    ) -> Result<Arc<ContinuationStatePlan>, HandlerError> {
         let slot = self
             .fragment_slot(entry_id)
             .ok_or_else(|| HandlerError::MissingFragment(entry_id.to_string()))?;
@@ -397,7 +399,8 @@ impl Protocol {
         let cell = plans
             .get(index)
             .ok_or_else(|| HandlerError::MissingFragment(entry_id.to_string()))?;
-        Ok(cell.get_or_init(|| PreparedContinuationStatePlan::new(&self.protocol, entry_id)))
+        let entry_plan = cell.get_or_init(|| EntryContinuationPlan::new(self, entry_id, slot));
+        entry_plan.resolve_for_request(self, entry_id, slot, request_path)
     }
 
     /// Borrow memoized MPA safe/excluded `<route>` patterns for `entry_id`.
@@ -4623,8 +4626,9 @@ mod tests {
 
     #[test]
     fn continuation_state_plans_memoize_per_entry_without_locking() {
-        // Every response for an entry must read the same prepared plan through
-        // the slot table: no lock, no hash, and no per-response rebuild.
+        // Every response for a route-free entry must share the same prepared
+        // plan through the slot table: no lock, no hash, and no per-response
+        // rebuild.
         let mut fragments = HashMap::new();
         fragments.insert(
             "index.html".to_string(),
@@ -4635,35 +4639,36 @@ mod tests {
         );
         let prepared = Protocol::new(WebUIProtocol::new(fragments));
 
-        let first = prepared.continuation_state_plan("index.html").unwrap();
-        let second = prepared.continuation_state_plan("index.html").unwrap();
+        let first = prepared.continuation_state_plan("index.html", "/").unwrap();
+        let second = prepared
+            .continuation_state_plan("index.html", "/any/path")
+            .unwrap();
         assert!(
-            std::ptr::eq(first, second),
-            "a memoized plan must be borrowed, not rebuilt or cloned"
+            Arc::ptr_eq(&first, &second),
+            "a memoized plan must be shared, not rebuilt"
         );
         // The table reserves one cell per compiled record, so the cell must stay
         // small enough that a large protocol's lazy table is a rounding error.
-        let cell = std::mem::size_of::<OnceLock<PreparedContinuationStatePlan>>();
+        let cell = std::mem::size_of::<OnceLock<EntryContinuationPlan>>();
         assert!(
             cell <= 40,
             "continuation plan memo cell grew to {cell} bytes"
         );
 
         let barrier = Arc::new(Barrier::new(4));
-        let address = std::ptr::from_ref(first).addr();
+        let address = Arc::as_ptr(&first).addr();
         thread::scope(|scope| {
             for _ in 0..4 {
                 let barrier = Arc::clone(&barrier);
                 let prepared = &prepared;
                 scope.spawn(move || {
                     barrier.wait();
-                    let plan = prepared.continuation_state_plan("index.html").unwrap();
+                    let plan = prepared.continuation_state_plan("index.html", "/").unwrap();
                     assert_eq!(
-                        std::ptr::from_ref(plan).addr(),
+                        Arc::as_ptr(&plan).addr(),
                         address,
                         "concurrent responses must share one initialization"
                     );
-                    assert!(plan.resolve().is_ok());
                 });
             }
         });
@@ -4684,16 +4689,12 @@ mod tests {
         let prepared = Protocol::new(WebUIProtocol::new(fragments));
 
         for _ in 0..2 {
-            match prepared
-                .continuation_state_plan("index.html")
-                .and_then(|plan| plan.resolve())
-                .err()
-            {
+            match prepared.continuation_state_plan("index.html", "/").err() {
                 Some(HandlerError::MissingFragment(id)) => assert_eq!(id, "missing-card"),
                 other => panic!("expected a replayable missing-record failure, got {other:?}"),
             }
         }
-        match prepared.continuation_state_plan("absent.html").err() {
+        match prepared.continuation_state_plan("absent.html", "/").err() {
             Some(HandlerError::MissingFragment(id)) => assert_eq!(id, "absent.html"),
             other => panic!("expected a missing-entry diagnostic, got {other:?}"),
         }

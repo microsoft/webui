@@ -137,3 +137,63 @@ pub(crate) fn find_best_route_match(
 
     best
 }
+
+/// Pre-scan sibling route fragments against pre-split request segments and
+/// return the borrowed best-matching route `fragment_id` and allocation-free
+/// match shape.
+pub(crate) fn find_best_route_shape_with_segments<'a>(
+    fragments: &'a [WebUIFragment],
+    request_segments: &[&str],
+    base_segments: usize,
+    route_index: &CompiledRouteIndex,
+) -> Option<(&'a str, route_matcher::RouteMatchShape)> {
+    let mut best: Option<(&'a str, route_matcher::RouteMatchShape)> = None;
+    for item in fragments {
+        if let Some(Fragment::Route(route_frag)) = item.fragment.as_ref() {
+            if let Some(m) = route_matcher::match_route_shape_with_segments(
+                route_index,
+                &route_frag.path,
+                base_segments,
+                request_segments,
+                route_frag.exact,
+            ) {
+                let is_better = best
+                    .as_ref()
+                    .is_none_or(|(_, prev)| m.specificity > prev.specificity);
+                if is_better {
+                    best = Some((route_frag.fragment_id.as_str(), m));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Select the best-matching child route among siblings using pre-split request
+/// segments without allocating parameter maps, preserving declaration order on
+/// specificity ties.
+pub(crate) fn select_best_child_route_shape_with_segments(
+    children: &[WebUiFragmentRoute],
+    request_segments: &[&str],
+    base_segments: usize,
+    route_index: &CompiledRouteIndex,
+) -> Option<(usize, route_matcher::RouteMatchShape)> {
+    let mut best: Option<(usize, route_matcher::RouteMatchShape)> = None;
+    for (idx, child) in children.iter().enumerate() {
+        if let Some(m) = route_matcher::match_route_shape_with_segments(
+            route_index,
+            &child.path,
+            base_segments,
+            request_segments,
+            child.exact,
+        ) {
+            let is_better = best
+                .as_ref()
+                .is_none_or(|(_, prev)| m.specificity > prev.specificity);
+            if is_better {
+                best = Some((idx, m));
+            }
+        }
+    }
+    best
+}

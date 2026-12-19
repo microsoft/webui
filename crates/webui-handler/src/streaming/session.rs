@@ -253,7 +253,7 @@ impl WebUIHandler {
             &protocol.protocol().build_id,
             options.style_inventory,
         )?;
-        let mut core = SessionCore::new(self, protocol, options.entry_id)?;
+        let mut core = SessionCore::new(self, protocol, options.entry_id, options.request_path)?;
         core.set_client_inventories(client_inventory_bits, client_style_inventory_bits);
         Ok(StreamingResponse {
             handler: self,
@@ -506,14 +506,19 @@ impl SessionCore {
         self.streaming.client_style_inventory_bits = style_inv;
     }
 
-    pub(crate) fn new(handler: &WebUIHandler, protocol: &Protocol, entry_id: &str) -> Result<Self> {
+    pub(crate) fn new(
+        handler: &WebUIHandler,
+        protocol: &Protocol,
+        entry_id: &str,
+        request_path: &str,
+    ) -> Result<Self> {
         if !protocol.protocol().fragments.contains_key(entry_id) {
             return Err(HandlerError::MissingFragment(entry_id.to_string()));
         }
-        let state_plan = protocol.continuation_state_plan(entry_id)?.resolve()?;
+        let state_plan = protocol.continuation_state_plan(entry_id, request_path)?;
         Ok(Self {
             vm: ContinuationVm::new(entry_id, protocol)?,
-            state_plan: Arc::clone(state_plan),
+            state_plan,
             route_callback: false,
             frozen_state: SessionState::empty(),
             started: false,
@@ -1964,6 +1969,91 @@ mod tests {
             "missing SSR text: {}",
             streamed.output
         );
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn unmatched_route_keys_are_not_retained_in_frozen_state() -> Result<()> {
+        let mut parser = HtmlParser::new();
+        for (tag, html) in [
+            (
+                "alpha-page",
+                r#"<boundary name="alpha"><p>{{alphaKey}}</p></boundary>"#,
+            ),
+            (
+                "beta-page",
+                r#"<boundary name="beta"><p>{{betaKey}}</p></boundary>"#,
+            ),
+        ] {
+            parser
+                .component_registry_mut()
+                .register_component(ComponentRegistration {
+                    tag_name: tag,
+                    html_content: html,
+                    css_content: None,
+                    is_client_owned: false,
+                    script_path: None,
+                })
+                .expect("component registration should succeed");
+        }
+        parser
+            .parse(
+                "index.html",
+                concat!(
+                    "<html><head></head><body>",
+                    r#"<route path="/alpha" component="alpha-page"></route>"#,
+                    r#"<route path="/beta" component="beta-page"></route>"#,
+                    "</body></html>",
+                ),
+            )
+            .expect("entry parse should succeed");
+        let mut document = WebUIProtocol::new(parser.into_fragment_records());
+        document.initial_state_strategy = InitialStateStrategy::Components as i32;
+        document.components.insert(
+            "alpha-page".to_string(),
+            ComponentData {
+                hydration_mode: StateProjectionMode::Keys as i32,
+                hydration_keys: vec!["alphaKey".to_string()],
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+        document.components.insert(
+            "beta-page".to_string(),
+            ComponentData {
+                hydration_mode: StateProjectionMode::Keys as i32,
+                hydration_keys: vec!["betaKey".to_string()],
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+        document.populate_style_closures(&["index.html"]);
+        let protocol = Protocol::new(document);
+        let handler = WebUIHandler::with_plugin(|| {
+            Box::new(crate::plugin::webui::WebUIHydrationPlugin::new())
+        });
+        let mut sink = SharedSink::default();
+        let mut stream = handler.stream_response(
+            &protocol,
+            &RenderOptions::new("index.html", "/alpha"),
+            &mut sink,
+        )?;
+        let boundary = stream
+            .start(test_json!({
+                "alphaKey": "kept",
+                "betaKey": "must-not-be-retained"
+            }))?
+            .boundary
+            .unwrap();
+        let frozen = stream.core.frozen_state.as_json();
+        assert_eq!(frozen.get("alphaKey"), Some(&test_json!("kept")));
+        assert!(
+            frozen.get("betaKey").is_none(),
+            "unmatched route state key must not be retained in frozen continuation state: {frozen}"
+        );
+        stream.resume_current(boundary.instance_id, BoundaryMode::Final)?;
+        assert!(stream.advance()?.done);
         Ok(())
     }
 

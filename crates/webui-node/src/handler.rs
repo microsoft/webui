@@ -2086,6 +2086,73 @@ mod tests {
     }
 
     #[test]
+    fn streaming_multi_route_exceeding_union_key_cap_works_via_node_binding() {
+        const ROUTE_COUNT: usize = 20;
+        const KEYS_PER_ROUTE: usize = 60;
+
+        let mut routes_html = String::new();
+        let mut parser = webui_parser::HtmlParser::new();
+        for route_idx in 0..ROUTE_COUNT {
+            routes_html.push_str(&format!(
+                r#"<route path="/route-{route_idx}" component="route-page-{route_idx}"></route>"#
+            ));
+            let mut body = String::from(r#"<boundary name="ready"><section>"#);
+            for key_idx in 0..KEYS_PER_ROUTE {
+                body.push_str(&format!("<span>{{{{r{route_idx}_k{key_idx}}}}}</span>"));
+            }
+            body.push_str("</section></boundary>");
+            parser
+                .component_registry_mut()
+                .register_component(webui_parser::ComponentRegistration::new(
+                    &format!("route-page-{route_idx}"),
+                    &body,
+                    None,
+                    true,
+                ))
+                .expect("component registration should succeed");
+        }
+        let entry = format!("<html><head></head><body>{routes_html}</body></html>");
+        parser
+            .parse("index.html", &entry)
+            .expect("entry parse should succeed");
+        let mut doc = webui_protocol::WebUIProtocol::new(parser.into_fragment_records());
+        doc.initial_state_strategy = webui_protocol::InitialStateStrategy::Components as i32;
+        for route_idx in 0..ROUTE_COUNT {
+            doc.components.insert(
+                format!("route-page-{route_idx}"),
+                webui_protocol::ComponentData {
+                    hydration_mode: webui_protocol::StateProjectionMode::Keys as i32,
+                    hydration_keys: vec![format!("r{route_idx}_k0")],
+                    uses_shadow_dom: true,
+                    ..Default::default()
+                },
+            );
+        }
+        doc.populate_style_closures(&["index.html"]);
+        let bytes = doc.to_protobuf().expect("protobuf encode");
+        let protocol = Protocol::new(Buffer::from(bytes), None).expect("node protocol load");
+
+        let mut session = protocol
+            .stream_response("index.html".to_string(), "/route-7".to_string(), None)
+            .expect("route-scoped node stream_response should open");
+        let step0 = session
+            .start(Either::B(StateJsonInput::Borrowed(
+                br#"{"r7_k0":"node-matched","r0_k0":"node-unmatched"}"#,
+            )))
+            .expect("start should succeed");
+        let b0 = step0.boundary.expect("matched route boundary");
+        let step1 = session
+            .resume_current(b0.instance_id, Some("final".to_string()))
+            .expect("resume should succeed");
+        let end = session.advance().expect("advance should finish");
+        assert!(end.done);
+        let html = String::from_utf8([step1.bytes.to_vec(), end.bytes.to_vec()].concat())
+            .expect("valid utf8");
+        assert!(html.contains("<span>node-matched</span>"));
+        assert!(!html.contains("node-unmatched"));
+    }
+
+    #[test]
     fn test_if_condition_false() {
         let proto = build_protocol("<if condition=\"show\"><p>Hidden</p></if>");
         let result = render_to_string(&proto, r#"{"show": false}"#);
