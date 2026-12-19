@@ -1594,7 +1594,7 @@ fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
         out.push_str(
             r#"      else if (e.k === 4) {
         const r = g.r[e.ri];
-        const sel = best !== null && best.r.f === r.f;
+        const sel = best !== null && best.r === r;
         if (sel && r.cf) stack.push({ id: r.cf, inv: false, base: q.base });
         if (sel && r.f) {
           const cb = reqPath !== null ? _computeBase(reqPath, best.m.consumed) : q.base;
@@ -1656,7 +1656,7 @@ fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
       else if (e.k === 1 || e.k === 2) stack.push({ id: e.id, base: q.base, doc: q.doc });
       else if (e.k === 4) {
         const r = g.r[e.ri];
-        if (best !== null && best.r.f === r.f && r.f) {
+        if (best !== null && best.r === r && r.f) {
           const td = q.doc && !(_COMP[r.f] && _COMP[r.f].sh);
           entries.push({ comp: r.f, p: r.p, params: best.m.params, ex: r.ex, aq: r.aq, ka: r.ka, ct: r.ct, inv: r.inv, pe: r.pe, er: r.er });
           docTargets.push(td);
@@ -1701,7 +1701,7 @@ function _collectInvAndChain(entryId, reqPath, activeLazy) {
         if (!e.lz || (activeLazy !== null && activeLazy.has(e.id))) stack.push({ id: e.id, inv: false, base: q.base });
       } else if (e.k === 4) {
         const r = g.r[e.ri];
-        const sel = best !== null && best.r.f === r.f;
+        const sel = best !== null && best.r === r;
         if (sel && r.cf) stack.push({ id: r.cf, inv: false, base: q.base });
         if (sel && r.f) {
           chain.push({ comp: r.f, p: r.p, params: best.m.params, ex: r.ex, aq: r.aq, ka: r.ka, ct: r.ct, inv: r.inv, pe: r.pe, er: r.er });

@@ -285,7 +285,7 @@ fn sticky_condition_collects_global_and_dotted_keys_while_excluding_bare_loop_it
 fn route_scoped_plan_cache_shares_parameterized_paths_and_evicts_with_clock() -> Result<()> {
     let mut fragments = HashMap::new();
     let mut route_frags = Vec::new();
-    for idx in 0..4 {
+    for idx in 0..5 {
         let tag = format!("route-{idx}-page");
         route_frags.push(WebUIFragment {
             fragment: Some(Fragment::Route(WebUiFragmentRoute {
@@ -311,7 +311,7 @@ fn route_scoped_plan_cache_shares_parameterized_paths_and_evicts_with_clock() ->
     );
     let mut doc = WebUIProtocol::new(fragments);
     doc.initial_state_strategy = InitialStateStrategy::Components as i32;
-    for idx in 0..4 {
+    for idx in 0..5 {
         doc.components.insert(
             format!("route-{idx}-page"),
             ComponentData {
@@ -322,7 +322,7 @@ fn route_scoped_plan_cache_shares_parameterized_paths_and_evicts_with_clock() ->
     }
     let protocol = Protocol::new(doc);
     let entry_slot = protocol.fragment_slot("index.html").unwrap_or(u32::MAX);
-    let cache = RouteScopedPlanCache::new(2);
+    let cache = RouteScopedPlanCache::new(3);
 
     // Distinct parameter values share one cached plan.
     let p0_a = cache.get_or_init(&protocol, "index.html", entry_slot, "/r0/1")?;
@@ -330,32 +330,50 @@ fn route_scoped_plan_cache_shares_parameterized_paths_and_evicts_with_clock() ->
     assert!(Arc::ptr_eq(&p0_a, &p0_b));
     assert_eq!(cache.cached_len(), 1);
 
-    // Fill capacity to 2, then touch r0 so r1 is evicted when r2 arrives.
+    // Fill capacity to 3: ring = [r0(1), r1(1), r2(1)], hand = 0.
     let p1 = cache.get_or_init(&protocol, "index.html", entry_slot, "/r1/1")?;
-    assert_eq!(cache.cached_len(), 2);
-    let _ = cache.get_or_init(&protocol, "index.html", entry_slot, "/r0/2")?;
-
     let p2 = cache.get_or_init(&protocol, "index.html", entry_slot, "/r2/1")?;
-    assert_eq!(cache.cached_len(), 2, "cache must stay strictly bounded");
+    assert_eq!(cache.cached_len(), 3);
+
+    // Insert r3: clears reference bits on [r0, r1, r2], evicts r0 ->
+    // ring = [r3(1), r1(0), r2(0)], hand = 1.
+    let p3 = cache.get_or_init(&protocol, "index.html", entry_slot, "/r3/1")?;
+    assert_eq!(cache.cached_len(), 3, "cache must stay strictly bounded");
+
+    // Touch r1 (at hand = 1) to grant it a second chance ->
+    // ring = [r3(1), r1(1), r2(0)], hand = 1.
+    let p1_hit = cache.get_or_init(&protocol, "index.html", entry_slot, "/r1/2")?;
+    assert!(Arc::ptr_eq(&p1, &p1_hit));
+
+    // Insert r4: hand skips touched r1 (clearing its bit) and evicts untouched r2 ->
+    // ring = [r3(1), r1(0), r4(1)], hand = 0.
+    let p4 = cache.get_or_init(&protocol, "index.html", entry_slot, "/r4/1")?;
+    assert_eq!(cache.cached_len(), 3);
+
+    // Touched r1 and newly inserted r4/r3 stay resident; untouched r2 was evicted.
+    let p1_survived = cache.get_or_init(&protocol, "index.html", entry_slot, "/r1/3")?;
     assert!(
-        cache
-            .get_or_init(&protocol, "index.html", entry_slot, "/r2/2")
-            .is_ok_and(|again| Arc::ptr_eq(&p2, &again)),
+        Arc::ptr_eq(&p1, &p1_survived),
+        "second-chance Clock eviction must keep touched r1 resident"
+    );
+    let p4_hit = cache.get_or_init(&protocol, "index.html", entry_slot, "/r4/2")?;
+    assert!(
+        Arc::ptr_eq(&p4, &p4_hit),
         "newly inserted route must remain cached (no cap-and-freeze)"
     );
-
-    // r3 also inserts and caches cleanly instead of being rejected by a frozen cap.
-    let p3_a = cache.get_or_init(&protocol, "index.html", entry_slot, "/r3/1")?;
-    let p3_b = cache.get_or_init(&protocol, "index.html", entry_slot, "/r3/2")?;
-    assert!(Arc::ptr_eq(&p3_a, &p3_b));
-    assert_eq!(cache.cached_len(), 2);
+    let p3_hit = cache.get_or_init(&protocol, "index.html", entry_slot, "/r3/2")?;
+    assert!(Arc::ptr_eq(&p3, &p3_hit));
+    let p2_rebuilt = cache.get_or_init(&protocol, "index.html", entry_slot, "/r2/2")?;
+    assert!(
+        !Arc::ptr_eq(&p2, &p2_rebuilt),
+        "untouched r2 must have been evicted to make room for r4"
+    );
 
     // Distinct unmatched / 404 paths share one cached empty-signature plan.
     let miss_a = cache.get_or_init(&protocol, "index.html", entry_slot, "/nope/1")?;
     let miss_b = cache.get_or_init(&protocol, "index.html", entry_slot, "/other/2")?;
     assert!(Arc::ptr_eq(&miss_a, &miss_b));
     assert!(!miss_a.has_route_host);
-    let _ = p1;
     Ok(())
 }
 
@@ -911,10 +929,23 @@ fn concurrent_routed_cache_misses_share_one_cached_plan() -> Result<()> {
 }
 
 #[test]
-fn self_referencing_relative_route_is_bounded_and_not_cached() {
+fn self_referencing_relative_route_falls_back_bounded_without_caching() -> Result<()> {
     let mut fragments = HashMap::from([
         (
             "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(Fragment::IfCond(WebUIFragmentIf {
+                        condition: Some(ConditionExpr::identifier("enterCycle")),
+                        fragment_id: "guarded-cycle".to_string(),
+                        lazy: false,
+                    })),
+                }],
+                contains_boundary: false,
+            },
+        ),
+        (
+            "guarded-cycle".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
                     fragment: Some(Fragment::Route(WebUiFragmentRoute {
@@ -954,19 +985,85 @@ fn self_referencing_relative_route_is_bounded_and_not_cached() {
     let cache = RouteScopedPlanCache::new(4);
     let deep_path = "/x".repeat(MAX_CONTINUATION_DEPTH + 16);
 
-    let err = cache
-        .get_or_init(&protocol, "index.html", entry_slot, &deep_path)
-        .err()
-        .expect("self-referencing relative route walk must be rejected");
-    assert!(
-        err.to_string().contains("nesting depth"),
-        "unexpected error: {err}"
-    );
+    // Planning stops at MAX_CONTINUATION_DEPTH with a conservative full-state
+    // fallback and bypasses the cache so a false `<if>` branch never fails
+    // session creation while an executed cycle is still rejected by the VM.
+    let plan = cache.get_or_init(&protocol, "index.html", entry_slot, &deep_path)?;
+    assert!(plan.requires_full_state);
     assert_eq!(
         cache.cached_len(),
         0,
-        "oversized cyclic route walk must fail before caching a signature"
+        "oversized deep route walk must not cache an unbounded signature"
     );
+    Ok(())
+}
+
+#[test]
+fn route_inside_pending_component_retains_child_hydration_keys() -> Result<()> {
+    let mut fragments = HashMap::from([
+        (
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                        path: "/a".to_string(),
+                        fragment_id: "page-a".to_string(),
+                        pending_component: "pending-shell".to_string(),
+                        ..Default::default()
+                    })),
+                }],
+                contains_boundary: false,
+            },
+        ),
+        ("page-a".to_string(), FragmentList::default()),
+        (
+            "pending-shell".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                        path: "/a".to_string(),
+                        fragment_id: "pending-child".to_string(),
+                        ..Default::default()
+                    })),
+                }],
+                contains_boundary: false,
+            },
+        ),
+        ("pending-child".to_string(), FragmentList::default()),
+    ]);
+    let mut doc = WebUIProtocol::new(std::mem::take(&mut fragments));
+    doc.initial_state_strategy = InitialStateStrategy::Components as i32;
+    doc.components.insert(
+        "page-a".to_string(),
+        ComponentData {
+            hydration_mode: StateProjectionMode::None as i32,
+            ..Default::default()
+        },
+    );
+    doc.components.insert(
+        "pending-shell".to_string(),
+        ComponentData {
+            hydration_mode: StateProjectionMode::None as i32,
+            ..Default::default()
+        },
+    );
+    doc.components.insert(
+        "pending-child".to_string(),
+        ComponentData {
+            hydration_mode: StateProjectionMode::Keys as i32,
+            hydration_keys: vec!["pendingChildKey".to_string()],
+            ..Default::default()
+        },
+    );
+    let protocol = Protocol::new(doc);
+
+    let plan = protocol.continuation_state_plan("index.html", "/a")?;
+    assert!(!plan.requires_full_state);
+    assert_eq!(
+        plan.keys.iter().map(Box::as_ref).collect::<Vec<_>>(),
+        ["$webui", "pendingChildKey"]
+    );
+    Ok(())
 }
 
 #[test]

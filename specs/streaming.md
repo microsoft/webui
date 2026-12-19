@@ -85,14 +85,17 @@ or repackaged as a successful response.
 The continuation retains only the parent-state projection reachable from the
 entry and the request's matched route chain (bounded per matched route to
 1,024 top-level keys under component-scoped state projection), plus lexical
-scope, not the entire original state or unmatched sibling routes. Roots
+scope, not the entire original state or unmatched sibling routes. Matched
+routes also retain the client hydration declarations of `pending` and `error`
+navigation boundary components for their navigable descendant subtree so
+navigation UI can mount before or without a successful partial fetch. Roots
 required by server rendering or by a whole-value hydration declaration stay
 intact. For roots needed only by template event arguments, the parked state
 keeps the selected fields, including paths a later resume can open in a
 deferred region. Passing a whole argument keeps its whole value. If a matched
 route can generate a host whose plugin reads route-component state, the
 continuation retains the full request state so the plugin's host-attribute
-hook sees every top-level value. An unmatched route never widens the
+hook sees every top-level value. An unmatched top-level route never widens the
 snapshot. The built-in WebUI plugin does not read route-host state.
 
 A resume replaces each supplied top-level root and keeps omitted roots. A

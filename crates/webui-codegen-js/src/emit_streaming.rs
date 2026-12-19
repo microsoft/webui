@@ -1916,7 +1916,7 @@ function _strFinishSpan(ctx, tag) {
   if (spanning) _strFinishSpan(ctx, tag);
 }
 function* _strRenderRoute(ctx, r, best) {
-  const isMatched = best !== null && best.r.f === r.f;
+  const isMatched = best !== null && best.r === r;
   let h = '<webui-route path="' + r.p + '"';
   if (r.f) h += ' component="' + r.f + '"';
   if (r.ex) h += " exact";

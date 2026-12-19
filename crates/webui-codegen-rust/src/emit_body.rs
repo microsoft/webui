@@ -914,10 +914,9 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
         }
         let _ = writeln!(self.out, "{indent}out.write({})?;", rust_str_lit(&open));
 
-        let comp_lit = rust_str_lit(&route.component);
         let _ = writeln!(
             self.out,
-            "{indent}if let Some((__midx, ref __rm)) = {best_var} {{ if ROUTE_GROUP_{group_idx}[__midx].component == {comp_lit} {{"
+            "{indent}if let Some((__midx, ref __rm)) = {best_var} {{ if __midx == {node_idx} {{"
         );
         let inner = format!("{indent}    ");
         let _ = writeln!(self.out, "{inner}let __ri = ctx.route_chain_index;");
@@ -954,6 +953,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
         if !route.component.is_empty() {
             let owns_css = codegen::component_owns_css_tree(&route.component, self.protocol);
             if !owns_css && self.analyzed.has_style_closures {
+                let comp_lit = rust_str_lit(&route.component);
                 let _ = writeln!(
                     self.out,
                     "{inner}emit_style_closure_by_name(out, ctx, {comp_lit}, false, false)?;"

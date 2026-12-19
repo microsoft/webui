@@ -184,7 +184,7 @@ fn emit_lazy_route_dispatchers(out: &mut String, analyzed: &AnalyzedProtocol) {
     let _ = writeln!(out, "        let __child = &__children[__idx];");
     let _ = writeln!(
         out,
-        "        let __saved_base = std::mem::replace(&mut ctx.route_base, std::borrow::Cow::Owned(aot::routes::next_route_base(ctx.request_path, __rm.consumed_segments)));"
+        "        let __saved_base = (__rm.consumed_segments > 0).then(|| std::mem::replace(&mut ctx.route_base, std::borrow::Cow::Owned(aot::routes::next_route_base(ctx.request_path, __rm.consumed_segments))));"
     );
     let _ = writeln!(out, "        ctx.route_children = __child.children;");
     let _ = writeln!(out, "        ctx.push_frame();");
@@ -206,7 +206,10 @@ fn emit_lazy_route_dispatchers(out: &mut String, analyzed: &AnalyzedProtocol) {
     );
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "        ctx.pop_frame()?;");
-    let _ = writeln!(out, "        ctx.route_base = __saved_base;");
+    let _ = writeln!(
+        out,
+        "        if let Some(__saved) = __saved_base {{ ctx.route_base = __saved; }}"
+    );
     let _ = writeln!(out, "        ctx.route_children = &[];");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    Ok(())");

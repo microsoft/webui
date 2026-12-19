@@ -306,9 +306,9 @@ impl RouteScopedPlanCache {
             request_path,
             can_reach_route,
             &mut signature,
-        )? {
-            // Wide, shallow route graph (valid depth, exceeds cached signature
-            // budget): compute the plan directly without pinning an oversized
+        ) {
+            // Wide or deep static route graph exceeding the cached signature
+            // budget: compute the plan directly without pinning an oversized
             // key in the cache.
             return PreparedContinuationStatePlan::new_for_request(
                 protocol,

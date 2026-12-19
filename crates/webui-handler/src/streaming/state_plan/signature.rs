@@ -9,12 +9,10 @@ use std::sync::Arc;
 
 use webui_protocol::{web_ui_fragment::Fragment, WebUiFragmentRoute};
 
-use super::collect::route_plan_depth_limit_error;
 use super::{bit_is_set, route_descends_into_routes, static_child_fragment_id};
 use crate::route_handler::Protocol;
 use crate::route_renderer;
 use crate::streaming::session::MAX_CONTINUATION_DEPTH;
-use crate::Result;
 
 /// Sentinel owner slot denoting a matched nested child route within its parent
 /// route's `children` slice.
@@ -227,18 +225,17 @@ impl SignatureStack {
 /// for `(entry_slot, request_path)` with zero heap allocations on typical
 /// paths, visiting only fragments that can reach a `<route>`.
 ///
-/// Active route nesting depth above `MAX_CONTINUATION_DEPTH` is rejected as an
-/// error (blocking cyclic self-referencing relative routes before plan
-/// preparation or caching). Wide, shallow graphs within the depth limit return
-/// `Ok(false)` so valid sessions proceed uncached without pinning oversized
-/// keys.
+/// Returns `false` when the static walk exceeds the cached signature selection,
+/// fragment-visit, or nesting-depth budget (`MAX_CONTINUATION_DEPTH`), so the
+/// caller computes a bounded plan uncached without pinning oversized keys or
+/// rejecting valid sessions whose deep routes sit behind false conditionals.
 pub(super) fn match_route_signature(
     protocol: &Protocol,
     entry_slot: u32,
     request_path: &str,
     can_reach_route: &[u8],
     signature: &mut RouteSignatureBuf,
-) -> Result<bool> {
+) -> bool {
     let segments_buf = PathSegmentsBuf::split(request_path);
     let request_segments = segments_buf.as_slice();
     let route_index = protocol.route_index();
@@ -253,7 +250,7 @@ pub(super) fn match_route_signature(
         }
         visits += 1;
         if visits > MAX_ROUTE_SIGNATURE_VISITS {
-            return Ok(false);
+            return false;
         }
         let Some(id) = protocol.fragment_id(slot) else {
             continue;
@@ -281,7 +278,7 @@ pub(super) fn match_route_signature(
                     if best_idx == frag_idx {
                         let next_depth = route_depth + 1;
                         if next_depth > MAX_CONTINUATION_DEPTH {
-                            return Err(route_plan_depth_limit_error(MAX_CONTINUATION_DEPTH));
+                            return false;
                         }
                         let descends = route_descends_into_routes(protocol, route, can_reach_route);
                         let child_base = if descends {
@@ -296,7 +293,7 @@ pub(super) fn match_route_signature(
                                 base_segments,
                                 next_base_segments: child_base,
                             }) {
-                                return Ok(false);
+                                return false;
                             }
                         }
                         if descends {
@@ -316,8 +313,8 @@ pub(super) fn match_route_signature(
                                 &route.children,
                                 (child_base, next_depth),
                                 (signature, &mut stack),
-                            )? {
-                                return Ok(false);
+                            ) {
+                                return false;
                             }
                         }
                     }
@@ -334,7 +331,7 @@ pub(super) fn match_route_signature(
         }
     }
 
-    Ok(true)
+    true
 }
 
 fn push_route_targets_for_signature(
@@ -371,7 +368,7 @@ fn match_nested_route_children_signature(
     mut current: &[WebUiFragmentRoute],
     pos: (usize, usize),
     state: (&mut RouteSignatureBuf, &mut SignatureStack),
-) -> Result<bool> {
+) -> bool {
     let (mut base_segments, mut route_depth) = pos;
     let (signature, stack) = state;
     while !current.is_empty() {
@@ -388,7 +385,7 @@ fn match_nested_route_children_signature(
         };
         route_depth += 1;
         if route_depth > MAX_CONTINUATION_DEPTH {
-            return Err(route_plan_depth_limit_error(MAX_CONTINUATION_DEPTH));
+            return false;
         }
         let descends = route_descends_into_routes(ctx.protocol, matched, ctx.can_reach_route);
         // Match `process_outlet` / `step_outlet`: an absolute `/` child that
@@ -407,7 +404,7 @@ fn match_nested_route_children_signature(
                 base_segments,
                 next_base_segments: next_base,
             }) {
-                return Ok(false);
+                return false;
             }
         }
         if !descends {
@@ -423,5 +420,5 @@ fn match_nested_route_children_signature(
         current = &matched.children;
         base_segments = next_base;
     }
-    Ok(true)
+    true
 }

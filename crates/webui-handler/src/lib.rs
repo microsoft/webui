@@ -4127,11 +4127,13 @@ impl WebUIHandler {
             write_usize(context.writer, ri)?;
             context.writer.write("\" active>")?;
 
-            let saved_route_base = {
-                let base =
-                    route_matcher::compute_route_base(context.request_path, rm.consumed_segments);
-                Some(std::mem::replace(&mut context.route_base, Cow::Owned(base)))
-            };
+            let saved_route_base = std::mem::replace(
+                &mut context.route_base,
+                Cow::Owned(route_matcher::compute_route_base(
+                    context.request_path,
+                    rm.consumed_segments,
+                )),
+            );
             let saved_route_children = std::mem::replace(
                 &mut context.route_children,
                 Cow::Borrowed(&route_frag.children),
@@ -4180,9 +4182,7 @@ impl WebUIHandler {
                 context.writer.write(">")?;
             }
             context.buffered_style_source_scope = saved_buffered_style_scope;
-            if let Some(saved) = saved_route_base {
-                context.route_base = saved;
-            }
+            context.route_base = saved_route_base;
             context.route_children = saved_route_children;
         } else {
             context.writer.write(" style=\"display:none\">")?;

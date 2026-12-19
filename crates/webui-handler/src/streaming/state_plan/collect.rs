@@ -292,7 +292,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                 (base_segments, route_depth),
                 effective_scope.as_ref(),
                 selected_route,
-            )?;
+            );
             self.check_limit()?;
         }
         Ok(())
@@ -304,7 +304,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         pos: (usize, usize),
         scope: Option<&LoopScope<'a>>,
         selected_route: Option<route_matcher::RouteMatchShape>,
-    ) -> Result<()> {
+    ) {
         let (base_segments, route_depth) = pos;
         match fragment.fragment.as_ref() {
             Some(Fragment::Signal(signal)) => {
@@ -388,11 +388,10 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                 }
             }
             Some(Fragment::Route(route)) => {
-                self.visit_route_fragment(route, route_depth, scope, selected_route)?;
+                self.visit_route_fragment(route, route_depth, scope, selected_route);
             }
             _ => {}
         }
-        Ok(())
     }
 
     fn visit_route_fragment(
@@ -401,25 +400,30 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         route_depth: usize,
         scope: Option<&LoopScope<'a>>,
         selected_route: Option<route_matcher::RouteMatchShape>,
-    ) -> Result<()> {
+    ) {
         if self.request_segments.is_none() {
             // Static (non-request-scoped) plan: validate all statically
             // declared route targets once at plan initialization so missing
             // fragments fail before any bytes are written.
             self.enqueue_static_route_targets(route);
-            return Ok(());
+            return;
         }
         let Some(route_match) = selected_route else {
-            return Ok(());
+            return;
         };
         let next_depth = route_depth + 1;
         if next_depth > MAX_CONTINUATION_DEPTH {
-            return Err(route_plan_depth_limit_error(MAX_CONTINUATION_DEPTH));
+            // Static planning cannot tell whether an unreachable `<if>` or
+            // outlet-less parent guards this deep chain; fall back to full
+            // state conservatively and let the VM enforce depth if executed.
+            self.requires_full_state = true;
+            self.keys.clear();
+            return;
         }
         let child_base = self.canonical_child_base(route, route_match.consumed_segments);
         self.enqueue_matched_route_targets(route, (child_base, next_depth), scope);
         self.enqueue_route_boundary_components(route);
-        self.walk_matched_route_children(&route.children, (child_base, next_depth))
+        self.walk_matched_route_children(&route.children, (child_base, next_depth));
     }
 
     fn enqueue_static_route_targets(&mut self, root: &'a WebUiFragmentRoute) {
@@ -501,7 +505,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         &mut self,
         mut current: &'a [WebUiFragmentRoute],
         pos: (usize, usize),
-    ) -> Result<()> {
+    ) {
         let (mut base_segments, mut route_depth) = pos;
         while !current.is_empty() {
             let matched_child = self.request_segments.as_ref().and_then(|segments| {
@@ -520,7 +524,9 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
             };
             route_depth += 1;
             if route_depth > MAX_CONTINUATION_DEPTH {
-                return Err(route_plan_depth_limit_error(MAX_CONTINUATION_DEPTH));
+                self.requires_full_state = true;
+                self.keys.clear();
+                return;
             }
             // Match `process_outlet` / `step_outlet`: an absolute `/` child
             // that consumes zero segments preserves its enclosing outlet's base.
@@ -534,7 +540,6 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
             current = &matched.children;
             base_segments = next_base;
         }
-        Ok(())
     }
 
     fn visit_client_only_component(&mut self, id: &'a str) -> Result<()> {
@@ -584,8 +589,36 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                     self.pending
                         .push(WalkItem::ClientOnlyFragment(&attribute.template));
                 }
+                Some(Fragment::Route(route)) => {
+                    self.enqueue_client_only_route(route);
+                }
                 _ => {}
             }
+        }
+    }
+
+    /// Conservatively follow `<route>` edges inside a client-only component
+    /// (`pending_component` / `error_component`) so checkpoint reachability
+    /// never includes a child component whose hydration keys or event reads
+    /// were discarded.
+    fn enqueue_client_only_route(&mut self, root: &'a WebUiFragmentRoute) {
+        let mut remaining = vec![root];
+        while let Some(current) = remaining.pop() {
+            if !current.content_fragment_id.is_empty() {
+                self.pending
+                    .push(WalkItem::ClientOnlyFragment(&current.content_fragment_id));
+            }
+            for component in [
+                &current.fragment_id,
+                &current.pending_component,
+                &current.error_component,
+            ] {
+                if !component.is_empty() {
+                    self.pending
+                        .push(WalkItem::ClientOnlyComponent(component.as_str()));
+                }
+            }
+            remaining.extend(current.children.iter());
         }
     }
 
@@ -690,17 +723,6 @@ fn state_key_limit_error(limit: usize) -> HandlerError {
         signal: "state snapshot".to_string(),
         reason: format!(
             "continuation state projection exceeds {limit} top-level keys; split the route or entry, or tighten component hydration projections"
-        ),
-    }))
-}
-
-#[cold]
-#[inline(never)]
-pub(super) fn route_plan_depth_limit_error(limit: usize) -> HandlerError {
-    HandlerError::StreamingBoundary(Box::new(crate::StreamingBoundaryError {
-        signal: "state snapshot".to_string(),
-        reason: format!(
-            "continuation route-plan traversal exceeds nesting depth {limit}; remove cyclic relative routes or reduce route nesting depth"
         ),
     }))
 }

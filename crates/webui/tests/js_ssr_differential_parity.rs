@@ -3575,6 +3575,68 @@ fn parity_outlet_absolute_root_child_preserves_parent_base() {
 }
 
 #[test]
+fn parity_shared_component_sibling_routes_activate_only_matched_sibling() {
+    let files = [
+        (
+            "index.html",
+            concat!(
+                "<!doctype html><html><head><title>Shared Siblings</title></head><body>",
+                r#"<route path="/first" component="shared-view"></route>"#,
+                r#"<route path="/second" component="shared-view"></route>"#,
+                "</body></html>",
+            ),
+        ),
+        ("shared-view.html", "<template><p>{{label}}</p></template>"),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+    let state = json!({ "label": "Only Once" });
+    let state_str = serde_json::to_string(&state).unwrap();
+    let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", "/second"));
+    let rust_partial = fx
+        .protocol
+        .render_partial_json(&state_str, "index.html", "/second", "")
+        .expect("rust partial");
+    assert_eq!(
+        rust_html.matches(" active>").count(),
+        1,
+        "only the matched sibling route must activate: {rust_html}"
+    );
+    assert_eq!(
+        rust_partial.matches(r#""component":"shared-view""#).count(),
+        1,
+        "route chain must contain exactly one entry: {rust_partial}"
+    );
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([
+            { "kind": "render", "name": "shared-sibling-render", "state": state, "options": { "requestPath": "/second" } },
+            { "kind": "partial", "name": "shared-sibling-partial", "state": state, "entry": "index.html", "requestPath": "/second", "inventory": "" }
+        ]),
+    );
+    assert_route_html_parity(
+        "shared sibling render /second",
+        res[0]["html"].as_str().unwrap(),
+        &rust_html,
+    );
+    assert_json_parity(
+        "shared sibling partial /second",
+        res[1]["json"].as_str().unwrap(),
+        &rust_partial,
+    );
+}
+
+#[test]
 fn parity_routed_light_dom_shell_outlet_deferred_boundaries_b_c_a() {
     let files = [
         (
