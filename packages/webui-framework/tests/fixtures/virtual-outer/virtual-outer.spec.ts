@@ -105,6 +105,70 @@ for (const anchor of ['auto', 'none']) {
   });
 }
 
+test('tail deletion keeps a surviving reading row and lets native anchoring keep the footer when deleted', async ({ page }) => {
+  const result = await page.locator('test-outer-list').evaluate(async (host: TestOuterList) => {
+    const outer = host.shadowRoot!.getElementById('outer')!;
+    const footer = outer.querySelector('footer')!;
+    const settle = async () => {
+      await host.$whenRendered();
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    };
+    const visibleLabels = () => {
+      const top = outer.getBoundingClientRect().top + outer.clientTop;
+      const bottom = top + outer.clientHeight;
+      return Array.from(outer.querySelectorAll('.row'))
+        .filter(row => {
+          const rect = row.getBoundingClientRect();
+          return rect.bottom > top && rect.top < bottom;
+        })
+        .map(row => row.textContent);
+    };
+    const footerY = () => footer.getBoundingClientRect().top - (outer.getBoundingClientRect().top + outer.clientTop);
+
+    await host.$scrollToIndex(80, { align: 'start' });
+    outer.scrollTop = 4203;
+    await settle();
+    const initialFooterY = footerY();
+
+    // Deleting only rows below the surviving reading row (Row 112) keeps Row 112 pinned.
+    host.rows = host.rows.slice(0, 115);
+    await settle();
+    const keptRow = Array.from(outer.querySelectorAll('.row')).find(row => row.textContent === 'Row 112');
+    const kept = {
+      top: outer.scrollTop,
+      y: keptRow ? keptRow.getBoundingClientRect().top - outer.getBoundingClientRect().top : NaN,
+      labels: visibleLabels(),
+    };
+
+    // Reset to 120 rows at scrollTop 4203, then delete the reading row itself.
+    host.rows = Array.from({ length: 120 }, (_, i) => i);
+    await settle();
+    outer.scrollTop = 4203;
+    await settle();
+    host.rows = host.rows.slice(0, 100);
+    await settle();
+    return {
+      initialFooterY,
+      kept,
+      deleted: {
+        top: outer.scrollTop,
+        footerY: footerY(),
+        labels: visibleLabels(),
+      },
+    };
+  });
+  expect(result.kept).toEqual({
+    top: 4203,
+    y: 0,
+    labels: ['Row 112', 'Row 113', 'Row 114'],
+  });
+  expect(result.deleted).toEqual({
+    top: 3543,
+    footerY: result.initialFooterY,
+    labels: Array.from({ length: 8 }, (_, i) => `Row ${92 + i}`),
+  });
+});
+
 test('an initially empty tall root covers its full height and preserves the row when the rail activates', async ({ page }) => {
   const result = await page.locator('test-outer-list').evaluate(async (host: TestOuterList) => {
     const root = host.shadowRoot!.getElementById('large')!;

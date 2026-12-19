@@ -1102,9 +1102,11 @@ function syncData(s: VState): void {
   }
 
   let shiftPx = 0;
+  let kept = false;
   if (!s.sp && !s.gr && prevAk !== undefined && prevAi >= 0 && items !== prevItems) {
     const ni = findKey(s, prevAk);
     if (ni >= 0) {
+      kept = true;
       shiftPx = offOf(s, ni) - prevAo;
       s.ai = ni;
     }
@@ -1133,7 +1135,7 @@ function syncData(s: VState): void {
   }
 
   const nextExtent = outer ? totalPx(s) : 0;
-  if (outer && top >= 0 && !activeRail(s, nextExtent)) {
+  if (outer && kept && top >= 0 && !activeRail(s, nextExtent)) {
     const target = top > 0 || s.p.an === ANCHOR_END ? max(0, top + shiftPx) : 0;
     reconcileViewport(s, true, true, target);
     // Commit once, after native anchoring has seen the final list extent.

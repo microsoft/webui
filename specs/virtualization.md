@@ -812,10 +812,12 @@ raw blocks, zero `w-ref`, zero per-row event listeners):
   correction when scrolled past the top.
   For resident lists in a shared element scrollport, a following sibling
   can still be a native scroll anchor. When the viewport starts inside the
-  list, reconcile collection edits against the pre-edit reading position
-  and apply the target after updating rows and spacers. Past the list, keep
-  prepend compensation without adding it twice if the browser already
-  anchored a sibling. Leave the scroll root's anchoring policy intact.
+  list and the pre-edit reading key survives, reconcile collection edits
+  against the pre-edit reading position and apply the target after updating
+  rows and spacers; if that key was deleted, keep the browser's adjusted
+  position and reconcile from the live offset. Past the list, keep prepend
+  compensation without adding it twice if the browser already anchored a
+  sibling. Leave the scroll root's anchoring policy intact.
 - **`"end"` (chat transcripts / live logs):**
   - **Initial pin:** Opens pinned to the logical end (`scrollTop = maxScroll`).
   - **Auto-follow:** While pinned (distance from bottom `<= 2 CSS px`),
