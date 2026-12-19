@@ -161,6 +161,7 @@ interface VState extends EventListenerObject {
   cs: number;
   vh: number;
   vw: number;
+  rh: number;
   cw: number;
   rt: boolean;
   vi: boolean;
@@ -318,7 +319,7 @@ function createState(
     h: host, d: doc, b: binding, p: plan, el, an, sp, gr,
     am: detectAuthoredAriaPosMask(host.$block(binding.blockIndex, binding.owner.fragment), true),
     ac, th: -1, kp: binding.keyState?.path,
-    rs: 1, cs: 1, vh: 600, vw: 800, cw: 0, rt: false, vi: true,
+    rs: 1, cs: 1, vh: 600, vw: 800, rh: 0, cw: 0, rt: false, vi: true,
     ss: createSpacerElement(doc, plan, gr ? 'grid-start' : 'start'),
     es: createSpacerElement(doc, plan, gr ? 'grid-end' : 'end'),
     gs: [], rm: new Map(), gw: new Map(), le: new Map(),
@@ -357,29 +358,34 @@ function refreshViewport(s: VState): void {
   s.rt = win?.getComputedStyle?.(s.el).direction === 'rtl';
   const winH = win?.innerHeight || de.clientHeight || 600;
   const winW = win?.innerWidth || de.clientWidth || 800;
-  if (!r || isWin(r)) { s.vh = winH; s.vw = winW; return; }
+  if (!r || isWin(r)) { s.rh = 0; s.vh = winH; s.vw = winW; return; }
   const ch = r.clientHeight;
   const cw = r.clientWidth;
+  s.rh = ch;
   s.vh = !ch || (ch > winH && r.scrollHeight <= ch + 2) ? winH : ch;
   s.vw = !cw || (cw > winW && r.scrollWidth <= cw + 2) ? winW : cw;
 }
 
-function updateOriginFromRects(s: VState, cr: DOMRectReadOnly, rr: DOMRectReadOnly | null): void {
+function refreshOrigin(s: VState, entry?: IntersectionObserverEntry): void {
   const r = s.sr;
   if (!r || r === s.el) { s.oy = s.ox = 0; return; }
-  const w = isWin(r);
-  if (!w && !rr) return;
+  let top = 0;
+  let left = 0;
+  let right = s.vw;
+  if (!isWin(r)) {
+    const rr = entry ? entry.rootBounds : r.getBoundingClientRect();
+    if (!rr) return;
+    // IO expands the scrollport symmetrically regardless of percentage basis; a direct rect includes borders.
+    top = rr.top + (entry ? max(0, rr.height - (s.rh || s.vh)) / 2 : r.clientTop);
+    left = rr.left + (entry ? 0 : r.clientLeft);
+    right = entry ? rr.right : left + r.clientWidth;
+  }
+  const cr = entry ? entry.boundingClientRect : s.el.getBoundingClientRect();
   const sx = scrollPos(r, true);
-  s.oy = max(0, cr.top - (w ? 0 : rr!.top) + scrollPos(r));
+  s.oy = max(0, cr.top - top + scrollPos(r));
   s.ox = s.rt
-    ? max(0, ((rr ? rr.right : s.vw) - cr.right) - sx)
-    : max(0, cr.left - (w ? 0 : rr!.left) + sx);
-}
-
-function refreshOrigin(s: VState): void {
-  const r = s.sr;
-  if (!r || r === s.el) { s.oy = s.ox = 0; return; }
-  updateOriginFromRects(s, s.el.getBoundingClientRect(), isWin(r) ? null : r.getBoundingClientRect());
+    ? max(0, right - cr.right - sx)
+    : max(0, cr.left - left + sx);
 }
 
 function scrollPos(r: HTMLElement | Window, x?: boolean): number {
@@ -638,7 +644,7 @@ function attach(s: VState): void {
         const entry = entries[entries.length - 1];
         if (s.di || s.su || !entry) return;
         s.vi = entry.isIntersecting;
-        updateOriginFromRects(s, entry.boundingClientRect, entry.rootBounds);
+        refreshOrigin(s, entry);
         if (s.vi && s.pd) { s.pd = false; reconcileViewport(s, true); }
       }, { root: isWin(r) ? null : r, rootMargin: '100% 0px' });
       s.io.observe(s.el);
@@ -681,7 +687,7 @@ function scheduleScroll(s: VState): void {
     s.lt = cur;
     s.ts = now;
     if (s.p.an === ANCHOR_END) s.pi = (max(0, min(totalPx(s), SAFE_NATIVE_EXTENT_PX) - s.vh) - cur) <= 2;
-    reconcileViewport(s, false);
+    reconcileViewport(s, false, false, cur);
   });
 }
 
@@ -813,13 +819,12 @@ function applySpacers(s: VState, startPx: number, endPx: number, totPx: number, 
   if (rl && rf?.rebased) writeTop(s, rf.physicalScrollTop);
 }
 
-function reconcileViewport(s: VState, force: boolean, dataChanged = false): void {
+function reconcileViewport(s: VState, force: boolean, dataChanged = false, phys = relTop(s)): void {
   if (s.di || s.su) return;
   if (s.le.size) refreshLeases(s);
   const tot = s.tt;
   const vh = s.vh;
   const totPx = totalPx(s);
-  const phys = relTop(s);
   if (s.tb && tot > 0) setAttrIfDiff(s.tb, 'aria-rowcount', String(s.th + tot));
 
   if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && totPx > SAFE_NATIVE_EXTENT_PX && !s.rl) {
@@ -1062,15 +1067,38 @@ function adoptSSR(
   if (s.pi) scrollToBottom(s);
 }
 
+function layoutHeight(el: Element, keep = -1): number {
+  const oh = (el as HTMLElement).offsetHeight;
+  if (keep >= 0 && abs(oh - keep) <= 0.5) return keep;
+  const gh = el.getBoundingClientRect().height;
+  return abs(gh - oh) <= 0.5 ? gh : oh ?? gh;
+}
+
 function syncData(s: VState): void {
   if (s.di) return;
   if (!s.sr && s.h.isConnected) attach(s);
 
   const prevItems = s.it;
   const prevTot = s.tt;
-  const prevAk = s.ak;
-  const prevAi = s.ai;
-  const prevAo = prevAi >= 0 ? offOf(s, prevAi) : s.ao;
+  // A following sibling can be the browser's anchor even when the list opts
+  // out. Capture the reading position before removing rows or resizing spacers.
+  const outer = s.an === s.sr && s.an !== s.el && !s.gr && !s.sp && !s.pi ? s.an : null;
+  const vis = !!outer?.clientHeight;
+  if (vis) refreshOrigin(s);
+  const beforeH = vis && s.me ? layoutHeight(s.el) : 0;
+  const extent = outer ? totalPx(s) : 0;
+  const top = outer && !activeRail(s, extent) ? outer.scrollTop - s.oy : -1;
+  let prevAi = s.ai;
+  let prevAk = s.ak;
+  let prevAo = prevAi >= 0 ? offOf(s, prevAi) : s.ao;
+  if (outer && top >= 0 && top < extent && prevTot > 0) {
+    const liveIdx = idxAt(s, top);
+    if (hasItem(s, liveIdx)) {
+      prevAi = liveIdx;
+      prevAk = extractItemKey(itemAt(s, liveIdx), s.kp, liveIdx);
+      prevAo = offOf(s, liveIdx);
+    }
+  }
 
   loadData(s);
   s.sb = 0; s.si = -1;
@@ -1095,9 +1123,11 @@ function syncData(s: VState): void {
   }
 
   let shiftPx = 0;
+  let kept = false;
   if (!s.sp && !s.gr && prevAk !== undefined && prevAi >= 0 && items !== prevItems) {
     const ni = findKey(s, prevAk);
     if (ni >= 0) {
+      kept = true;
       shiftPx = offOf(s, ni) - prevAo;
       s.ai = ni;
     }
@@ -1125,8 +1155,34 @@ function syncData(s: VState): void {
     s.rm = remapped;
   }
 
-  if (!s.pi) shiftScroll(s, shiftPx);
-  reconcileViewport(s, true, true);
+  const past = top > 0 && top >= extent;
+  let nextExtent = outer ? totalPx(s) : 0;
+  if (outer && (kept || past) && top >= 0 && !activeRail(s, nextExtent)) {
+    let target = top > 0 || s.p.an === ANCHOR_END ? max(0, top + (past ? nextExtent - extent : shiftPx)) : 0;
+    const prevRm = s.rm;
+    const me = s.me;
+    reconcileViewport(s, true, true, target);
+    if (past && me && vis) {
+      for (const r of s.rm.values()) {
+        if (r.element) me.recordSize(r.index, layoutHeight(r.element, prevRm.get(r.index) === r ? me.sizeOf(r.index) : -1));
+      }
+      nextExtent = totalPx(s);
+      target = max(0, top + layoutHeight(s.el) - beforeH);
+    }
+    const railNow = activeRail(s, nextExtent);
+    const nearEnd = !past && (extent !== nextExtent || !!me) && top + s.vh >= min(extent, nextExtent);
+    // Commit once, after native anchoring has seen the final list extent.
+    if ((railNow || target !== top || nearEnd) && outer.scrollTop !== s.oy + target) writeTop(s, target);
+    if (railNow) reconcileViewport(s, true, true, target);
+  } else {
+    if (!s.pi) shiftScroll(s, shiftPx);
+    reconcileViewport(s, true, true);
+  }
+  const sr = s.sr as HTMLElement | null;
+  if (s.rh > s.vh && sr && sr.scrollHeight > sr.clientHeight + 2) {
+    refreshViewport(s);
+    reconcileViewport(s, true);
+  }
   if (s.pi) scrollToBottom(s);
 
   if (del) recoverFocus(s, del.key, del.idx);
