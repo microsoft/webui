@@ -360,8 +360,9 @@ function refreshViewport(s: VState): void {
   if (!r || isWin(r)) { s.vh = winH; s.vw = winW; return; }
   const ch = r.clientHeight;
   const cw = r.clientWidth;
-  s.vh = !ch || (ch > winH && r.scrollHeight <= ch + 2) ? winH : ch;
-  s.vw = !cw || (cw > winW && r.scrollWidth <= cw + 2) ? winW : cw;
+  // An outer scrollport can start underfilled and become scrollable without resizing.
+  s.vh = !ch || (r === s.el && ch > winH && r.scrollHeight <= ch + 2) ? winH : ch;
+  s.vw = !cw || (r === s.el && cw > winW && r.scrollWidth <= cw + 2) ? winW : cw;
 }
 
 function refreshOrigin(s: VState, entry?: IntersectionObserverEntry): void {
@@ -1074,9 +1075,9 @@ function syncData(s: VState): void {
   const prevAo = prevAi >= 0 ? offOf(s, prevAi) : s.ao;
   // A following sibling can be the browser's anchor even when the list opts
   // out. Capture the reading position before removing rows or resizing spacers.
-  const outer = s.an === s.sr && s.an !== s.el && !s.gr && !s.sp && !s.pi && !activeRail(s) ? s.an : null;
-  const top = outer ? outer.scrollTop - s.oy : -1;
+  const outer = s.an === s.sr && s.an !== s.el && !s.gr && !s.sp && !s.pi ? s.an : null;
   const extent = outer ? totalPx(s) : 0;
+  const top = outer && !activeRail(s, extent) ? outer.scrollTop - s.oy : -1;
 
   loadData(s);
   s.sb = 0; s.si = -1;
@@ -1131,14 +1132,15 @@ function syncData(s: VState): void {
     s.rm = remapped;
   }
 
-  if (outer && top >= 0 && top < extent) {
+  const nextExtent = outer ? totalPx(s) : 0;
+  if (outer && top >= 0 && !activeRail(s, nextExtent)) {
     const target = top > 0 || s.p.an === ANCHOR_END ? max(0, top + shiftPx) : 0;
     reconcileViewport(s, true, true, target);
     // Commit once, after native anchoring has seen the final list extent.
-    const nearEnd = tot !== prevTot && top + s.vh >= min(extent, totalPx(s));
-    if (target !== top || (nearEnd && outer.scrollTop !== s.oy + target)) writeTop(s, target);
+    const nearEnd = top < extent && extent !== nextExtent && top + s.vh >= min(extent, nextExtent);
+    if ((target !== top || nearEnd) && outer.scrollTop !== s.oy + target) writeTop(s, target);
   } else {
-    if (!s.pi && !outer) shiftScroll(s, shiftPx);
+    if (!s.pi) shiftScroll(s, shiftPx);
     reconcileViewport(s, true, true);
   }
   if (s.pi) scrollToBottom(s);

@@ -813,8 +813,9 @@ raw blocks, zero `w-ref`, zero per-row event listeners):
   For resident lists in a shared element scrollport, a following sibling
   can still be a native scroll anchor. When the viewport starts inside the
   list, reconcile collection edits against the pre-edit reading position
-  and apply the target after updating rows and spacers. Leave the scroll
-  root's anchoring policy intact for content outside the list.
+  and apply the target after updating rows and spacers. Past the list, keep
+  prepend compensation without adding it twice if the browser already
+  anchored a sibling. Leave the scroll root's anchoring policy intact.
 - **`"end"` (chat transcripts / live logs):**
   - **Initial pin:** Opens pinned to the logical end (`scrollTop = maxScroll`).
   - **Auto-follow:** While pinned (distance from bottom `<= 2 CSS px`),

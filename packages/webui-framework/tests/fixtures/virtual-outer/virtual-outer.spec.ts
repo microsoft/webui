@@ -85,18 +85,74 @@ for (const anchor of ['auto', 'none']) {
       const prepend = await sample();
       host.rows = [...host.rows, 120];
       const append = await sample();
-      // Once the list is above the viewport, leave anchoring to the browser.
+      // Past the list, a prepend should preserve the footer exactly once.
       outer.scrollTop = 4600;
       await settle();
       host.rows = [-2, ...host.rows];
       await settle();
-      return { before, prepend, append, below: outer.scrollTop };
+      const below = outer.scrollTop;
+      host.rows = [...host.rows, 121];
+      await settle();
+      return { before, prepend, append, below, native: outer.scrollTop };
     }, anchor);
     expect(result).toEqual({
       before: { top: 4203, y: 0 },
       prepend: { top: 4236, y: 0 },
       append: { top: 4236, y: 0 },
-      below: anchor === 'auto' ? 4633 : 4600,
+      below: 4633,
+      native: anchor === 'auto' ? 4666 : 4633,
     });
   });
 }
+
+test('an initially empty tall root covers its full height and preserves the row when the rail activates', async ({ page }) => {
+  const result = await page.locator('test-outer-list').evaluate(async (host: TestOuterList) => {
+    const root = host.shadowRoot!.getElementById('large')!;
+    const settle = async () => {
+      await host.$whenRendered();
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    };
+    // 80 large rows reach the physical limit without a large fixture.
+    host.large = Array.from({ length: 80 }, (_, i) => i);
+    await settle();
+    root.scrollTop = 507 + 100000 - 1100;
+    await settle();
+    const labels = Array.from(root.querySelectorAll('.large-row'), row => row.textContent);
+    await host.$scrollToIndex(75, { target: root, align: 'start' });
+    await settle();
+    const first = () => {
+      const row = root.querySelector('.large-row')!;
+      return { label: row.textContent, y: row.getBoundingClientRect().top - root.getBoundingClientRect().top };
+    };
+    const before = first();
+    host.large = [-1, ...host.large];
+    await settle();
+    return { labels, before, after: first() };
+  });
+  expect.soft(result.labels).toEqual(['Row 0', 'Row 1']);
+  expect(result.before).toEqual({ label: 'Row 75', y: 0 });
+  expect(result.after).toEqual(result.before);
+});
+
+test('replacing a tall measured row below the reading row preserves its position', async ({ page }) => {
+  const result = await page.locator('test-outer-list').evaluate(async (host: TestOuterList) => {
+    const root = host.shadowRoot!.getElementById('measured')!;
+    const settle = async () => {
+      await host.$whenRendered();
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    };
+    host.measured = host.rows;
+    await settle();
+    // First materialize the tall last row so its measured height replaces the estimate.
+    await host.$scrollToIndex(119, { target: root, align: 'end' });
+    await settle();
+    root.scrollTop = 112 * 33;
+    await settle();
+    const before = root.scrollTop;
+    const height = root.scrollHeight;
+    host.measured = [...host.measured.slice(0, -1), 120];
+    await settle();
+    return { before, after: root.scrollTop, shrink: height - root.scrollHeight };
+  });
+  expect(result).toEqual({ before: 3696, after: 3696, shrink: 99 });
+});

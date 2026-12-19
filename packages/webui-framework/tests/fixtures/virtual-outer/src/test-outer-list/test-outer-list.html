@@ -7,3 +7,19 @@
   </div>
   <footer>After the list</footer>
 </div>
+<div id="large">
+  <header>Before the list</header>
+  <div>
+    <for each="row in large" key="{{row}}" virtual-row-size="100000" virtual-scroll-root="#large" virtual-overscan="0">
+      <div class="large-row">Row {{row}}</div>
+    </for>
+  </div>
+</div>
+<div id="measured">
+  <div>
+    <for each="row in measured" key="{{row}}" virtual-estimate-size="33" virtual-scroll-root="#measured">
+      <div class="row" data-key="{{row}}">Row {{row}}</div>
+    </for>
+  </div>
+  <footer>After measured rows</footer>
+</div>
