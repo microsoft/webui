@@ -3126,8 +3126,16 @@ fn outlet_absolute_root_child_preserves_parent_base_in_both_cache_warm_orders() 
             "leaf missing on /p/leaf (boundary_in_leaf={boundary_in_leaf}): {html_leaf}"
         );
         assert!(
+            html_leaf.contains(r#""component":"leaf-page""#),
+            "checkpoint route chain missing leaf-page on /p/leaf (boundary_in_leaf={boundary_in_leaf}): {html_leaf}"
+        );
+        assert!(
             html_other.contains("<p>OTHER_VAL</p>"),
             "other missing on /p/other after warming /p/leaf (boundary_in_leaf={boundary_in_leaf}): {html_other}"
+        );
+        assert!(
+            html_other.contains(r#""component":"other-page""#),
+            "checkpoint route chain missing other-page on /p/other (boundary_in_leaf={boundary_in_leaf}): {html_other}"
         );
 
         // Warm `/p/other` first, then `/p/leaf`.
@@ -3139,8 +3147,16 @@ fn outlet_absolute_root_child_preserves_parent_base_in_both_cache_warm_orders() 
             "other missing on /p/other (boundary_in_leaf={boundary_in_leaf}): {html_other_rev}"
         );
         assert!(
+            html_other_rev.contains(r#""component":"other-page""#),
+            "checkpoint route chain missing other-page on /p/other rev (boundary_in_leaf={boundary_in_leaf}): {html_other_rev}"
+        );
+        assert!(
             html_leaf_rev.contains("<p>LEAF_VAL</p>"),
             "leaf missing on /p/leaf after warming /p/other (boundary_in_leaf={boundary_in_leaf}): {html_leaf_rev}"
+        );
+        assert!(
+            html_leaf_rev.contains(r#""component":"leaf-page""#),
+            "checkpoint route chain missing leaf-page on /p/leaf rev (boundary_in_leaf={boundary_in_leaf}): {html_leaf_rev}"
         );
     }
 }

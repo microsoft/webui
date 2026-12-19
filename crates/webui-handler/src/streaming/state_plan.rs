@@ -24,7 +24,7 @@ use webui_protocol::{
     PredicateOperand, StateProjectionMode, WebUIFragment, WebUIProtocol, WebUiFragmentRoute,
 };
 
-use super::session::MAX_FROZEN_STATE_KEYS;
+use super::session::{MAX_CONTINUATION_DEPTH, MAX_FROZEN_STATE_KEYS};
 use crate::route_handler::Protocol;
 use crate::route_matcher::{self, CompiledRouteIndex};
 use crate::route_renderer;
@@ -36,6 +36,14 @@ use crate::{structural_signal_value, HandlerError, Result, STATE_INJECT_KEY};
 /// parameterized URLs share one slot; this ceiling bounds adversarial protocols
 /// with combinatorial parallel route groups using Clock eviction.
 pub(crate) const MAX_CACHED_ROUTE_STATE_PLANS: usize = 256;
+
+/// Maximum matched route selections permitted in one continuation state plan
+/// signature or key collection walk, bounding adversarial self-referencing
+/// relative routes before plan preparation or caching.
+const MAX_ROUTE_PLAN_SELECTIONS: usize = MAX_CONTINUATION_DEPTH;
+
+/// Maximum fragment visits permitted during route signature matching.
+const MAX_ROUTE_SIGNATURE_VISITS: usize = 4_096;
 
 /// Sentinel owner slot denoting a matched nested child route within its parent
 /// route's `children` slice.
@@ -94,17 +102,15 @@ impl PreparedContinuationStatePlan {
         ))
     }
 
-    pub(crate) fn new_for_request(
-        protocol: &WebUIProtocol,
-        entry_id: &str,
-        request_path: &str,
-        route_index: &CompiledRouteIndex,
-    ) -> Self {
-        Self::from_result(collect_state_keys_for_request(
-            protocol,
+    pub(crate) fn new_for_request(protocol: &Protocol, entry_id: &str, request_path: &str) -> Self {
+        Self::from_result(collect_state_keys_with_context(
+            protocol.protocol(),
             entry_id,
             Some(request_path),
-            route_index,
+            RouteWalkContext {
+                route_index: protocol.route_index(),
+                reachability: Some((protocol, protocol.route_reachability_bits())),
+            },
             MAX_FROZEN_STATE_KEYS,
         ))
     }
@@ -234,17 +240,21 @@ impl RouteSignatureBuf {
         }
     }
 
-    fn push(&mut self, key: RouteSelectionKey) {
+    fn push(&mut self, key: RouteSelectionKey) -> Result<()> {
+        if self.as_slice().len() >= MAX_ROUTE_PLAN_SELECTIONS {
+            return Err(route_plan_limit_error(MAX_ROUTE_PLAN_SELECTIONS));
+        }
         if self.overflow.is_empty() && self.len < self.inline.len() {
             self.inline[self.len] = key;
             self.len += 1;
-            return;
+            return Ok(());
         }
         if self.overflow.is_empty() {
             self.overflow.reserve(self.inline.len() * 2);
             self.overflow.extend_from_slice(&self.inline[..self.len]);
         }
         self.overflow.push(key);
+        Ok(())
     }
 
     fn as_slice(&self) -> &[RouteSelectionKey] {
@@ -359,19 +369,15 @@ impl RouteScopedPlanCache {
         request_path: &str,
     ) -> Result<Arc<ContinuationStatePlan>> {
         let can_reach_route = protocol.route_reachability_bits();
-        let signature = match_route_signature(protocol, entry_slot, request_path, can_reach_route);
+        let signature = match_route_signature(protocol, entry_slot, request_path, can_reach_route)?;
         if let Ok(guard) = self.cache.read() {
             if let Some(cached) = guard.entries.get(signature.as_slice()) {
                 mark_referenced(&cached.referenced);
                 return cached.plan.resolve().map(Arc::clone);
             }
         }
-        let prepared = PreparedContinuationStatePlan::new_for_request(
-            protocol.protocol(),
-            entry_id,
-            request_path,
-            protocol.route_index(),
-        );
+        let prepared =
+            PreparedContinuationStatePlan::new_for_request(protocol, entry_id, request_path);
         if let Ok(mut guard) = self.cache.write() {
             return guard.get_or_insert(signature.into_arc_slice(), prepared);
         }
@@ -601,6 +607,33 @@ impl SignatureStack {
     }
 }
 
+/// Whether a matched route can reach any descendant `<route>` through nested
+/// children or its server targets.
+///
+/// Leaf routes that cannot reach any descendant route have no sensitivity to
+/// `next_base_segments`, so canonicalizing their outgoing base to `0` lets
+/// depth-varying splat paths (`/files/a`, `/files/a/b/c`) share one cached plan.
+fn route_descends_into_routes(
+    protocol: &Protocol,
+    route: &WebUiFragmentRoute,
+    can_reach_route: &[u8],
+) -> bool {
+    if !route.children.is_empty() {
+        return true;
+    }
+    [
+        route.content_fragment_id.as_str(),
+        route.fragment_id.as_str(),
+    ]
+    .into_iter()
+    .filter(|id| !id.is_empty())
+    .any(|id| {
+        protocol
+            .fragment_slot(id)
+            .is_some_and(|slot| bit_is_set(can_reach_route, slot))
+    })
+}
+
 /// Compute the deterministic static matched-route signature for
 /// `(entry_slot, request_path)` with zero heap allocations on typical paths,
 /// visiting only fragments that can reach a `<route>`.
@@ -609,7 +642,7 @@ fn match_route_signature(
     entry_slot: u32,
     request_path: &str,
     can_reach_route: &[u8],
-) -> RouteSignatureBuf {
+) -> Result<RouteSignatureBuf> {
     let mut signature = RouteSignatureBuf::new();
     let segments_buf = PathSegmentsBuf::split(request_path);
     let request_segments = segments_buf.as_slice();
@@ -617,10 +650,15 @@ fn match_route_signature(
     let raw = protocol.protocol();
     let mut visited = SignatureVisited::new();
     let mut stack = SignatureStack::with_root(entry_slot);
+    let mut visits = 0usize;
 
     while let Some((slot, base_segments)) = stack.pop() {
         if !bit_is_set(can_reach_route, slot) || !visited.insert((slot, base_segments)) {
             continue;
+        }
+        visits += 1;
+        if visits > MAX_ROUTE_SIGNATURE_VISITS {
+            return Err(route_plan_limit_error(MAX_ROUTE_PLAN_SELECTIONS));
         }
         let Some(id) = protocol.fragment_id(slot) else {
             continue;
@@ -646,32 +684,39 @@ fn match_route_signature(
             if let Some(Fragment::Route(route)) = fragment.fragment.as_ref() {
                 if let Some((best_idx, route_match)) = best_route {
                     if best_idx == frag_idx {
-                        let child_base = route_match.consumed_segments;
+                        let descends = route_descends_into_routes(protocol, route, can_reach_route);
+                        let child_base = if descends {
+                            route_match.consumed_segments
+                        } else {
+                            0
+                        };
                         if let Ok(index) = u32::try_from(frag_idx) {
                             signature.push(RouteSelectionKey {
                                 owner_slot: slot,
                                 index,
                                 base_segments,
                                 next_base_segments: child_base,
-                            });
+                            })?;
                         }
-                        push_route_targets_for_signature(
-                            protocol,
-                            route,
-                            child_base,
-                            can_reach_route,
-                            &mut stack,
-                        );
-                        match_nested_route_children_signature(
-                            NestedSignatureCtx {
+                        if descends {
+                            push_route_targets_for_signature(
                                 protocol,
-                                request_segments,
+                                route,
+                                child_base,
                                 can_reach_route,
-                            },
-                            &route.children,
-                            child_base,
-                            (&mut signature, &mut stack),
-                        );
+                                &mut stack,
+                            );
+                            match_nested_route_children_signature(
+                                NestedSignatureCtx {
+                                    protocol,
+                                    request_segments,
+                                    can_reach_route,
+                                },
+                                &route.children,
+                                child_base,
+                                (&mut signature, &mut stack),
+                            )?;
+                        }
                     }
                 }
                 continue;
@@ -686,7 +731,7 @@ fn match_route_signature(
         }
     }
 
-    signature
+    Ok(signature)
 }
 
 fn push_route_targets_for_signature(
@@ -722,7 +767,7 @@ fn match_nested_route_children_signature(
     mut current: &[WebUiFragmentRoute],
     mut base_segments: usize,
     state: (&mut RouteSignatureBuf, &mut SignatureStack),
-) {
+) -> Result<()> {
     let (signature, stack) = state;
     while !current.is_empty() {
         let Some((idx, route_match)) = route_renderer::select_best_child_route_shape_with_segments(
@@ -736,9 +781,12 @@ fn match_nested_route_children_signature(
         let Some(matched) = current.get(idx) else {
             break;
         };
+        let descends = route_descends_into_routes(ctx.protocol, matched, ctx.can_reach_route);
         // Match `process_outlet` / `step_outlet`: an absolute `/` child that
         // consumes zero segments preserves its enclosing outlet's route base.
-        let next_base = if route_match.consumed_segments > 0 {
+        let next_base = if !descends {
+            0
+        } else if route_match.consumed_segments > 0 {
             route_match.consumed_segments
         } else {
             base_segments
@@ -749,7 +797,10 @@ fn match_nested_route_children_signature(
                 index,
                 base_segments,
                 next_base_segments: next_base,
-            });
+            })?;
+        }
+        if !descends {
+            break;
         }
         push_route_targets_for_signature(
             ctx.protocol,
@@ -761,6 +812,7 @@ fn match_nested_route_children_signature(
         current = &matched.children;
         base_segments = next_base;
     }
+    Ok(())
 }
 
 // ── Route-Scoped Continuation Key Collector ──────────────────────────────
@@ -831,11 +883,17 @@ enum WalkItem<'a> {
     ClientOnlyFragment(&'a str),
 }
 
+struct RouteWalkContext<'req> {
+    route_index: &'req CompiledRouteIndex,
+    reachability: Option<(&'req Protocol, &'req [u8])>,
+}
+
 struct KeyCollector<'a, 'req> {
     protocol: &'a WebUIProtocol,
     request_segments: Option<PathSegmentsBuf<'req>>,
-    route_index: &'req CompiledRouteIndex,
+    routes: RouteWalkContext<'req>,
     limit: usize,
+    selected_routes: usize,
     keys: HashSet<String>,
     pending: Vec<WalkItem<'a>>,
     visited_server: HashMap<(&'a str, usize), Option<LoopScope<'a>>>,
@@ -851,7 +909,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         protocol: &'a WebUIProtocol,
         entry_id: &'a str,
         request_path: Option<&'req str>,
-        route_index: &'req CompiledRouteIndex,
+        routes: RouteWalkContext<'req>,
         limit: usize,
     ) -> Self {
         let requires_full_state =
@@ -863,8 +921,9 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         Self {
             protocol,
             request_segments: request_path.map(PathSegmentsBuf::split),
-            route_index,
+            routes,
             limit,
+            selected_routes: 0,
             keys,
             pending: vec![WalkItem::ServerFragment {
                 id: entry_id,
@@ -878,6 +937,23 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
             has_route_host: false,
             requires_full_state,
         }
+    }
+
+    fn record_selected_route(&mut self) -> Result<()> {
+        self.selected_routes += 1;
+        if self.selected_routes > MAX_ROUTE_PLAN_SELECTIONS {
+            return Err(route_plan_limit_error(MAX_ROUTE_PLAN_SELECTIONS));
+        }
+        Ok(())
+    }
+
+    fn canonical_child_base(&self, route: &WebUiFragmentRoute, raw_base: usize) -> usize {
+        if let Some((prepared, bits)) = self.routes.reachability {
+            if !route_descends_into_routes(prepared, route, bits) {
+                return 0;
+            }
+        }
+        raw_base
     }
 
     fn insert_path_key(&mut self, path: &str, scope: Option<&LoopScope<'a>>) {
@@ -1006,7 +1082,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                     &list.fragments,
                     segments.as_slice(),
                     base_segments,
-                    self.route_index,
+                    self.routes.route_index,
                 )
             })
         } else {
@@ -1022,7 +1098,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                 base_segments,
                 effective_scope.as_ref(),
                 selected_route,
-            );
+            )?;
             self.check_limit()?;
         }
         Ok(())
@@ -1034,7 +1110,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         base_segments: usize,
         scope: Option<&LoopScope<'a>>,
         selected_route: Option<route_matcher::RouteMatchShape>,
-    ) {
+    ) -> Result<()> {
         match fragment.fragment.as_ref() {
             Some(Fragment::Signal(signal)) => {
                 if structural_signal_value(signal).is_none() {
@@ -1112,10 +1188,11 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                 }
             }
             Some(Fragment::Route(route)) => {
-                self.visit_route_fragment(route, scope, selected_route);
+                self.visit_route_fragment(route, scope, selected_route)?;
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn visit_route_fragment(
@@ -1123,14 +1200,46 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         route: &'a WebUiFragmentRoute,
         scope: Option<&LoopScope<'a>>,
         selected_route: Option<route_matcher::RouteMatchShape>,
-    ) {
+    ) -> Result<()> {
+        if self.request_segments.is_none() {
+            // Static (non-request-scoped) plan: validate all statically
+            // declared route targets once at plan initialization so missing
+            // fragments fail before any bytes are written.
+            self.enqueue_static_route_targets(route);
+            return Ok(());
+        }
         let Some(route_match) = selected_route else {
-            return;
+            return Ok(());
         };
-        let child_base = route_match.consumed_segments;
+        self.record_selected_route()?;
+        let child_base = self.canonical_child_base(route, route_match.consumed_segments);
         self.enqueue_matched_route_targets(route, child_base, scope);
         self.enqueue_route_boundary_components(route);
-        self.walk_matched_route_children(&route.children, child_base);
+        self.walk_matched_route_children(&route.children, child_base)
+    }
+
+    fn enqueue_static_route_targets(&mut self, root: &'a WebUiFragmentRoute) {
+        let mut remaining = vec![root];
+        while let Some(current) = remaining.pop() {
+            if !current.fragment_id.is_empty() {
+                self.has_route_host = true;
+            }
+            for target_id in [
+                current.content_fragment_id.as_str(),
+                current.fragment_id.as_str(),
+                current.pending_component.as_str(),
+                current.error_component.as_str(),
+            ] {
+                if !target_id.is_empty() {
+                    self.pending.push(WalkItem::ServerFragment {
+                        id: target_id,
+                        base_segments: 0,
+                        loop_scope: LoopScope::empty(),
+                    });
+                }
+            }
+            remaining.extend(current.children.iter());
+        }
     }
 
     fn enqueue_matched_route_targets(
@@ -1177,14 +1286,14 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         &mut self,
         mut current: &'a [WebUiFragmentRoute],
         mut base_segments: usize,
-    ) {
+    ) -> Result<()> {
         while !current.is_empty() {
             let matched_child = self.request_segments.as_ref().and_then(|segments| {
                 route_renderer::select_best_child_route_shape_with_segments(
                     current,
                     segments.as_slice(),
                     base_segments,
-                    self.route_index,
+                    self.routes.route_index,
                 )
             });
             let Some((idx, route_match)) = matched_child else {
@@ -1193,17 +1302,20 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
             let Some(matched) = current.get(idx) else {
                 break;
             };
+            self.record_selected_route()?;
             // Match `process_outlet` / `step_outlet`: an absolute `/` child
             // that consumes zero segments preserves its enclosing outlet's base.
-            let next_base = if route_match.consumed_segments > 0 {
+            let raw_next = if route_match.consumed_segments > 0 {
                 route_match.consumed_segments
             } else {
                 base_segments
             };
+            let next_base = self.canonical_child_base(matched, raw_next);
             self.enqueue_matched_route_targets(matched, next_base, None);
             current = &matched.children;
             base_segments = next_base;
         }
+        Ok(())
     }
 
     fn visit_client_only_component(&mut self, id: &'a str) -> Result<()> {
@@ -1314,7 +1426,26 @@ pub(crate) fn collect_state_keys_for_request(
     route_index: &CompiledRouteIndex,
     limit: usize,
 ) -> Result<ContinuationStatePlan> {
-    KeyCollector::new(protocol, entry_id, request_path, route_index, limit).finish()
+    collect_state_keys_with_context(
+        protocol,
+        entry_id,
+        request_path,
+        RouteWalkContext {
+            route_index,
+            reachability: None,
+        },
+        limit,
+    )
+}
+
+fn collect_state_keys_with_context(
+    protocol: &WebUIProtocol,
+    entry_id: &str,
+    request_path: Option<&str>,
+    routes: RouteWalkContext<'_>,
+    limit: usize,
+) -> Result<ContinuationStatePlan> {
+    KeyCollector::new(protocol, entry_id, request_path, routes, limit).finish()
 }
 
 #[inline]
@@ -1333,6 +1464,17 @@ fn state_key_limit_error(limit: usize) -> HandlerError {
         signal: "state snapshot".to_string(),
         reason: format!(
             "continuation state projection exceeds {limit} top-level keys; split the route or entry, or tighten component hydration projections"
+        ),
+    }))
+}
+
+#[cold]
+#[inline(never)]
+fn route_plan_limit_error(limit: usize) -> HandlerError {
+    HandlerError::StreamingBoundary(Box::new(crate::StreamingBoundaryError {
+        signal: "state snapshot".to_string(),
+        reason: format!(
+            "continuation route-plan traversal exceeds {limit} matched route selections; remove cyclic relative routes or reduce route nesting depth"
         ),
     }))
 }
@@ -2215,5 +2357,159 @@ mod tests {
             "concurrent misses for the same signature must all receive the single cached Arc"
         );
         Ok(())
+    }
+
+    #[test]
+    fn self_referencing_relative_route_is_bounded_and_not_cached() {
+        let mut fragments = HashMap::from([
+            (
+                "index.html".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment {
+                        fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                            path: "x".to_string(),
+                            fragment_id: "self-route".to_string(),
+                            ..Default::default()
+                        })),
+                    }],
+                    contains_boundary: false,
+                },
+            ),
+            (
+                "self-route".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment {
+                        fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                            path: "x".to_string(),
+                            fragment_id: "self-route".to_string(),
+                            ..Default::default()
+                        })),
+                    }],
+                    contains_boundary: false,
+                },
+            ),
+        ]);
+        let mut doc = WebUIProtocol::new(std::mem::take(&mut fragments));
+        doc.initial_state_strategy = InitialStateStrategy::Components as i32;
+        doc.components.insert(
+            "self-route".to_string(),
+            ComponentData {
+                hydration_mode: StateProjectionMode::None as i32,
+                ..Default::default()
+            },
+        );
+        let protocol = Protocol::new(doc);
+        let entry_slot = protocol.fragment_slot("index.html").unwrap_or(u32::MAX);
+        let cache = RouteScopedPlanCache::new(4);
+        let deep_path = "/x".repeat(MAX_ROUTE_PLAN_SELECTIONS + 16);
+
+        let err = cache
+            .get_or_init(&protocol, "index.html", entry_slot, &deep_path)
+            .err()
+            .expect("self-referencing relative route walk must be rejected");
+        assert!(
+            err.to_string().contains("matched route selections"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            cache.cached_len(),
+            0,
+            "oversized route walk must fail before caching a signature"
+        );
+    }
+
+    #[test]
+    fn leaf_splat_route_shares_one_cached_plan_across_url_depths() -> Result<()> {
+        let mut fragments = HashMap::from([
+            (
+                "index.html".to_string(),
+                FragmentList {
+                    fragments: vec![
+                        WebUIFragment {
+                            fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                                path: "/hot".to_string(),
+                                fragment_id: "hot-page".to_string(),
+                                ..Default::default()
+                            })),
+                        },
+                        WebUIFragment {
+                            fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                                path: "/files/*rest".to_string(),
+                                fragment_id: "files-page".to_string(),
+                                ..Default::default()
+                            })),
+                        },
+                    ],
+                    contains_boundary: false,
+                },
+            ),
+            (
+                "hot-page".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::signal("hotKey", false)],
+                    contains_boundary: false,
+                },
+            ),
+            (
+                "files-page".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::signal("filesKey", false)],
+                    contains_boundary: false,
+                },
+            ),
+        ]);
+        let mut doc = WebUIProtocol::new(std::mem::take(&mut fragments));
+        doc.initial_state_strategy = InitialStateStrategy::Components as i32;
+        for tag in ["hot-page", "files-page"] {
+            doc.components.insert(
+                tag.to_string(),
+                ComponentData {
+                    hydration_mode: StateProjectionMode::None as i32,
+                    ..Default::default()
+                },
+            );
+        }
+        let protocol = Protocol::new(doc);
+        let entry_slot = protocol.fragment_slot("index.html").unwrap_or(u32::MAX);
+        let cache = RouteScopedPlanCache::new(2);
+
+        let hot = cache.get_or_init(&protocol, "index.html", entry_slot, "/hot")?;
+        let d1 = cache.get_or_init(&protocol, "index.html", entry_slot, "/files/a")?;
+        let d2 = cache.get_or_init(&protocol, "index.html", entry_slot, "/files/a/b")?;
+        let d4 = cache.get_or_init(&protocol, "index.html", entry_slot, "/files/a/b/c/d")?;
+        assert!(Arc::ptr_eq(&d1, &d2));
+        assert!(Arc::ptr_eq(&d1, &d4));
+        assert_eq!(cache.cached_len(), 2);
+        let hot_again = cache.get_or_init(&protocol, "index.html", entry_slot, "/hot")?;
+        assert!(
+            Arc::ptr_eq(&hot, &hot_again),
+            "depth-varying leaf splat requests must not evict sibling hot routes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn full_state_static_plan_validates_missing_route_targets_up_front() {
+        let mut fragments = HashMap::from([(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                        path: "/broken".to_string(),
+                        fragment_id: "missing-route-page".to_string(),
+                        ..Default::default()
+                    })),
+                }],
+                contains_boundary: false,
+            },
+        )]);
+        let mut doc = WebUIProtocol::new(std::mem::take(&mut fragments));
+        doc.initial_state_strategy = InitialStateStrategy::Full as i32;
+        let protocol = Protocol::new(doc);
+
+        match protocol.continuation_state_plan("index.html", "/").err() {
+            Some(HandlerError::MissingFragment(id)) => assert_eq!(id, "missing-route-page"),
+            other => panic!("expected MissingFragment up front for Full strategy, got {other:?}"),
+        }
     }
 }

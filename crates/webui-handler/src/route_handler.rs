@@ -3171,10 +3171,14 @@ fn walk_route_children<'protocol>(
             break;
         }
 
-        let child_base = arena.intern_owned(route_matcher::compute_route_base(
-            ctx.request_path,
-            rm.consumed_segments,
-        ));
+        let child_base = if rm.consumed_segments > 0 {
+            arena.intern_owned(route_matcher::compute_route_base(
+                ctx.request_path,
+                rm.consumed_segments,
+            ))
+        } else {
+            base
+        };
 
         stack.push(QueuedFragment {
             id: &matched.fragment_id,
@@ -3371,9 +3375,10 @@ fn collect_params_from_children(
         if matched.children.is_empty() {
             break;
         }
-        let child_base = route_matcher::compute_route_base(request_path, rm.consumed_segments);
+        if rm.consumed_segments > 0 {
+            base = route_matcher::compute_route_base(request_path, rm.consumed_segments);
+        }
         current = &matched.children;
-        base = child_base;
     }
 }
 
@@ -3636,10 +3641,14 @@ fn walk_children_for_inventory_and_chain<'protocol>(
             break;
         }
 
-        let child_base = arena.intern_owned(route_matcher::compute_route_base(
-            ctx.request_path,
-            rm.consumed_segments,
-        ));
+        let child_base = if rm.consumed_segments > 0 {
+            arena.intern_owned(route_matcher::compute_route_base(
+                ctx.request_path,
+                rm.consumed_segments,
+            ))
+        } else {
+            base
+        };
 
         chain.push(RouteChainEntry {
             component: matched.fragment_id.clone(),
@@ -4508,8 +4517,11 @@ fn collect_chain_from_children(
             });
             output.document_style_targets.push(matched_targets_document);
             if !matched.children.is_empty() {
-                let child_base =
-                    route_matcher::compute_route_base(ctx.request_path, rm.consumed_segments);
+                let child_base = if rm.consumed_segments > 0 {
+                    route_matcher::compute_route_base(ctx.request_path, rm.consumed_segments)
+                } else {
+                    base
+                };
                 pending.push((&matched.children, child_base, matched_targets_document));
             }
         }
