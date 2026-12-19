@@ -573,4 +573,58 @@ mod tests {
         assert!(generated.contains("aot::write_signal_escaped(out, __v)"));
         Ok(())
     }
+
+    #[test]
+    fn inlines_single_callsite_component_and_hoists_loop_fallback() -> Result<()> {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::for_loop("item", "items", "for-1")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "for-1".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<x-row"),
+                    WebUIFragment {
+                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Attribute(
+                            webui_protocol::WebUIFragmentAttribute {
+                                name: "label".to_owned(),
+                                value: "item.label".to_owned(),
+                                attr_start: true,
+                                ..webui_protocol::WebUIFragmentAttribute::default()
+                            },
+                        )),
+                    },
+                    WebUIFragment::raw(">"),
+                    WebUIFragment::component("x-row"),
+                    WebUIFragment::raw("</x-row>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "x-row".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<span>"),
+                    WebUIFragment::signal("label", false),
+                    WebUIFragment::raw("</span>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        let generated = Codegen::from_protocol(WebUIProtocol::new(fragments))
+            .with_plugin(CodegenPlugin::None)
+            .generate_string()?;
+        // Single-callsite component is inlined directly in the entry loop without Props_N.
+        assert!(generated.contains("let __root_fb_"));
+        assert!(generated.contains("aot::obj_field_with_fallback("));
+        assert!(generated.contains("-> aot::AotResult<()>"));
+        assert!(!generated.contains("let mut __props_"));
+        Ok(())
+    }
 }

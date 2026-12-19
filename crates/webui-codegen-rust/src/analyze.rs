@@ -38,6 +38,8 @@ pub(crate) struct AnalyzedProtocol {
     pub(crate) component_asset_links: String,
     pub(crate) component_asset_hrefs: Vec<String>,
     pub(crate) component_props: HashMap<String, Vec<PropField>>,
+    pub(crate) component_dotted_props: HashMap<String, HashSet<String>>,
+    pub(crate) inline_components: HashSet<String>,
     pub(crate) component_targets: BTreeSet<String>,
     pub(crate) entry_targets: Vec<String>,
     pub(crate) shared_or_recursive_fragments: HashSet<String>,
@@ -45,6 +47,7 @@ pub(crate) struct AnalyzedProtocol {
     pub(crate) static_entry_bootstraps: HashMap<String, StaticEntryBootstrap>,
     pub(crate) entry_doctype_splits: HashMap<String, Option<usize>>,
     pub(crate) entry_has_head_end: HashSet<String>,
+    pub(crate) entry_has_body_end: HashSet<String>,
     pub(crate) entry_capacity_hints: HashMap<String, usize>,
     pub(crate) has_routes: bool,
     pub(crate) has_lazy: bool,
@@ -214,7 +217,9 @@ pub(crate) fn analyze_protocol(
         codegen::collect_component_asset_styles(protocol)?;
 
     let graph = analyze_fragment_graph(protocol, &fragment_ids)?;
-    let component_props = analyze_component_props(protocol, &fragment_ids, &graph);
+    let (component_props, component_dotted_props) =
+        analyze_component_props(protocol, &fragment_ids, &graph);
+    let inline_components = analyze_inline_components(protocol, &graph);
 
     let (route_groups, fragment_route_group) =
         build_route_groups(protocol, &fragment_ids, &component_by_name);
@@ -222,6 +227,7 @@ pub(crate) fn analyze_protocol(
     let mut mpa_patterns = HashMap::new();
     let mut entry_doctype_splits = HashMap::new();
     let mut entry_has_head_end = HashSet::new();
+    let mut entry_has_body_end = HashSet::new();
     let mut entry_capacity_hints = HashMap::new();
 
     for entry_id in &graph.entry_targets {
@@ -230,9 +236,12 @@ pub(crate) fn analyze_protocol(
             codegen::collect_mpa_patterns(protocol, entry_id),
         );
         let owns_css = codegen::component_owns_css_tree(entry_id, protocol);
-        let has_head_end = fragment_has_head_end(protocol, entry_id);
+        let has_head_end = fragment_has_structural_signal(protocol, entry_id, "}}}webui:head_end");
         if has_head_end {
             entry_has_head_end.insert(entry_id.clone());
+        }
+        if fragment_has_structural_signal(protocol, entry_id, "}}}webui:body_end") {
+            entry_has_body_end.insert(entry_id.clone());
         }
         let split = (!owns_css && !has_head_end && !protocol.style_closures.is_empty())
             .then(|| {
@@ -310,6 +319,8 @@ pub(crate) fn analyze_protocol(
         component_asset_links,
         component_asset_hrefs,
         component_props,
+        component_dotted_props,
+        inline_components,
         component_targets: graph.component_targets,
         entry_targets: graph.entry_targets,
         shared_or_recursive_fragments: graph.shared_or_recursive,
@@ -317,6 +328,7 @@ pub(crate) fn analyze_protocol(
         static_entry_bootstraps,
         entry_doctype_splits,
         entry_has_head_end,
+        entry_has_body_end,
         entry_capacity_hints,
         has_routes: graph.has_routes,
         has_lazy: graph.has_lazy,
@@ -688,6 +700,7 @@ fn clamp_nav_mode(raw: i32) -> StaticNavigationMode {
 
 struct FragmentGraph {
     component_targets: BTreeSet<String>,
+    component_callsite_counts: HashMap<String, usize>,
     entry_targets: Vec<String>,
     shared_or_recursive: HashSet<String>,
     lazy_fragment_bits: HashMap<String, u32>,
@@ -732,6 +745,7 @@ fn analyze_fragment_graph(
     fragment_ids: &[String],
 ) -> Result<FragmentGraph> {
     let mut component_targets: BTreeSet<String> = BTreeSet::new();
+    let mut component_callsite_counts: HashMap<String, usize> = HashMap::new();
     let mut subfragment_in_degree: HashMap<String, usize> = HashMap::new();
     let mut lazy_fragment_bits: HashMap<String, u32> = HashMap::new();
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -755,6 +769,9 @@ fn analyze_fragment_graph(
             match frag.fragment.as_ref() {
                 Some(Fragment::Component(comp)) => {
                     component_targets.insert(comp.fragment_id.clone());
+                    *component_callsite_counts
+                        .entry(comp.fragment_id.clone())
+                        .or_insert(0) += 1;
                 }
                 Some(Fragment::ForLoop(fl)) => {
                     if fl.virtual_config.is_some() {
@@ -852,6 +869,7 @@ fn analyze_fragment_graph(
 
     Ok(FragmentGraph {
         component_targets,
+        component_callsite_counts,
         entry_targets,
         shared_or_recursive,
         lazy_fragment_bits,
@@ -885,11 +903,156 @@ fn collect_route_targets_iterative<'a>(
     }
 }
 
+/// Select components safe and profitable to inline directly at their callsites
+/// (eliminating `Props_<slot>` stack structs and 3-way `PropValue` dispatches):
+/// single-callsite or small (`<= 16` non-raw ops) components with no routes,
+/// outlets, boundaries, or cyclic (direct or mutual) component references.
+fn analyze_inline_components(protocol: &WebUIProtocol, graph: &FragmentGraph) -> HashSet<String> {
+    const SMALL_COMP_MAX_OPS: usize = 16;
+    let comp_edges = build_component_call_edges(protocol, &graph.component_targets);
+    let cyclic_comps = find_cyclic_components(&graph.component_targets, &comp_edges);
+
+    let mut eligible = HashSet::new();
+    for comp_id in &graph.component_targets {
+        if graph.shared_or_recursive.contains(comp_id)
+            || cyclic_comps.contains(comp_id.as_str())
+            || !protocol.fragments.contains_key(comp_id)
+        {
+            continue;
+        }
+        let callsites = graph
+            .component_callsite_counts
+            .get(comp_id)
+            .copied()
+            .unwrap_or(0);
+        if callsites == 0 {
+            continue;
+        }
+        let Some(non_raw_ops) = measure_inlineable_comp_ops(protocol, comp_id) else {
+            continue;
+        };
+        if callsites == 1 || non_raw_ops <= SMALL_COMP_MAX_OPS {
+            eligible.insert(comp_id.clone());
+        }
+    }
+    eligible
+}
+
+fn build_component_call_edges<'a>(
+    protocol: &'a WebUIProtocol,
+    component_targets: &'a BTreeSet<String>,
+) -> HashMap<&'a str, Vec<&'a str>> {
+    let mut edges: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+    for comp_id in component_targets {
+        let mut callees = Vec::new();
+        let mut seen_frags = HashSet::new();
+        let mut seen_callees = HashSet::new();
+        let mut stack = vec![comp_id.as_str()];
+        while let Some(id) = stack.pop() {
+            if !seen_frags.insert(id) {
+                continue;
+            }
+            let Some(list) = protocol.fragments.get(id) else {
+                continue;
+            };
+            for frag in &list.fragments {
+                match frag.fragment.as_ref() {
+                    Some(Fragment::Component(c)) => {
+                        if seen_callees.insert(c.fragment_id.as_str()) {
+                            callees.push(c.fragment_id.as_str());
+                        }
+                    }
+                    Some(Fragment::IfCond(ic)) => stack.push(ic.fragment_id.as_str()),
+                    Some(Fragment::ForLoop(fl)) => stack.push(fl.fragment_id.as_str()),
+                    Some(Fragment::Route(r)) if !r.fragment_id.is_empty() => {
+                        stack.push(r.fragment_id.as_str());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        edges.insert(comp_id.as_str(), callees);
+    }
+    edges
+}
+
+fn find_cyclic_components<'a>(
+    component_targets: &'a BTreeSet<String>,
+    edges: &HashMap<&'a str, Vec<&'a str>>,
+) -> HashSet<&'a str> {
+    let mut cyclic = HashSet::new();
+    for start in component_targets {
+        let start = start.as_str();
+        let mut visited = HashSet::new();
+        let mut stack: Vec<&'a str> = edges.get(start).cloned().unwrap_or_default();
+        while let Some(node) = stack.pop() {
+            if node == start {
+                cyclic.insert(start);
+                break;
+            }
+            if !visited.insert(node) {
+                continue;
+            }
+            if let Some(next) = edges.get(node) {
+                stack.extend(next.iter().copied());
+            }
+        }
+    }
+    cyclic
+}
+
+/// Count non-raw operations across a component's own scope; returns `None` if it
+/// contains `<route>`, `<outlet>`, `<boundary>`, or self-recursion.
+fn measure_inlineable_comp_ops(protocol: &WebUIProtocol, comp_id: &str) -> Option<usize> {
+    let mut ops = 0usize;
+    let mut visited = HashSet::new();
+    let mut stack = vec![comp_id];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let list = protocol.fragments.get(id)?;
+        if list.contains_boundary {
+            return None;
+        }
+        for frag in &list.fragments {
+            match frag.fragment.as_ref() {
+                Some(Fragment::Raw(_)) | None => {}
+                Some(Fragment::Route(_))
+                | Some(Fragment::Outlet(_))
+                | Some(Fragment::Boundary(_))
+                | Some(Fragment::BoundaryEnd(_)) => return None,
+                Some(Fragment::Component(c)) => {
+                    if c.fragment_id == comp_id {
+                        return None;
+                    }
+                    ops += 1;
+                }
+                Some(Fragment::IfCond(ic)) => {
+                    ops += 1;
+                    stack.push(ic.fragment_id.as_str());
+                }
+                Some(Fragment::ForLoop(fl)) => {
+                    ops += 1;
+                    stack.push(fl.fragment_id.as_str());
+                }
+                _ => {
+                    ops += 1;
+                }
+            }
+        }
+    }
+    Some(ops)
+}
+
 fn analyze_component_props(
     protocol: &WebUIProtocol,
     fragment_ids: &[String],
     graph: &FragmentGraph,
-) -> HashMap<String, Vec<PropField>> {
+) -> (
+    HashMap<String, Vec<PropField>>,
+    HashMap<String, HashSet<String>>,
+) {
     // Pass 1: find all canonical prop names passed to each component at any callsite.
     let mut passed_props: HashMap<String, BTreeSet<String>> = HashMap::new();
     for id in fragment_ids {
@@ -921,19 +1084,26 @@ fn analyze_component_props(
         }
     }
 
-    // Pass 2: for each component, find root identifiers read inside its non-component scope.
+    // Pass 2: for each component, find root identifiers read inside its non-component scope
+    // and which of those are accessed with dotted subpaths (`prop.field`, e.g. `todo.*`, `meta.*`).
     let mut props_map = HashMap::new();
+    let mut dotted_map = HashMap::new();
     for comp_id in &graph.component_targets {
         let Some(passed) = passed_props.get(comp_id) else {
             props_map.insert(comp_id.clone(), Vec::new());
+            dotted_map.insert(comp_id.clone(), HashSet::new());
             continue;
         };
-        let referenced = collect_component_root_refs(protocol, comp_id);
+        let (referenced, dotted) = collect_component_root_refs(protocol, comp_id);
         let mut fields = Vec::new();
+        let mut dotted_props = HashSet::new();
         let mut used_idents = HashSet::new();
         for prop_name in passed {
             if !referenced.contains(prop_name) {
                 continue;
+            }
+            if dotted.contains(prop_name) {
+                dotted_props.insert(prop_name.clone());
             }
             let rust_ident = make_unique_rust_ident("p_", prop_name, &mut used_idents);
             fields.push(PropField {
@@ -942,12 +1112,30 @@ fn analyze_component_props(
             });
         }
         props_map.insert(comp_id.clone(), fields);
+        dotted_map.insert(comp_id.clone(), dotted_props);
     }
-    props_map
+    (props_map, dotted_map)
 }
 
-fn collect_component_root_refs(protocol: &WebUIProtocol, comp_id: &str) -> HashSet<String> {
+fn record_path_root(path: &str, roots: &mut HashSet<String>, dotted: &mut HashSet<String>) {
+    let mut parts = path.split('.');
+    let Some(first) = parts.next() else {
+        return;
+    };
+    roots.insert(first.to_owned());
+    if let Some(second) = parts.next() {
+        if second != "length" {
+            dotted.insert(first.to_owned());
+        }
+    }
+}
+
+fn collect_component_root_refs(
+    protocol: &WebUIProtocol,
+    comp_id: &str,
+) -> (HashSet<String>, HashSet<String>) {
     let mut roots = HashSet::new();
+    let mut dotted = HashSet::new();
     let mut visited = HashSet::new();
     let mut stack = vec![comp_id];
 
@@ -962,43 +1150,35 @@ fn collect_component_root_refs(protocol: &WebUIProtocol, comp_id: &str) -> HashS
             match frag.fragment.as_ref() {
                 Some(Fragment::Signal(sig)) => {
                     if !(sig.raw && sig.value.starts_with("}}}webui:")) {
-                        if let Some(root) = sig.value.split('.').next() {
-                            roots.insert(root.to_owned());
-                        }
+                        record_path_root(&sig.value, &mut roots, &mut dotted);
                     }
                 }
                 Some(Fragment::Attribute(attr)) => {
                     if let Some(cond) = &attr.condition_tree {
-                        collect_condition_roots(cond, &mut roots);
+                        collect_condition_roots(cond, &mut roots, &mut dotted);
                     }
                     if !attr.template.is_empty() {
                         stack.push(attr.template.as_str());
                     } else if !attr.raw_value && !attr.value.is_empty() {
-                        if let Some(root) = attr.value.split('.').next() {
-                            roots.insert(root.to_owned());
-                        }
+                        record_path_root(&attr.value, &mut roots, &mut dotted);
                     }
                 }
                 Some(Fragment::IfCond(ic)) => {
                     if let Some(cond) = &ic.condition {
-                        collect_condition_roots(cond, &mut roots);
+                        collect_condition_roots(cond, &mut roots, &mut dotted);
                     }
                     stack.push(ic.fragment_id.as_str());
                 }
                 Some(Fragment::ForLoop(fl)) => {
-                    if let Some(root) = fl.collection.split('.').next() {
-                        roots.insert(root.to_owned());
-                    }
+                    record_path_root(&fl.collection, &mut roots, &mut dotted);
                     if let Some(vc) = &fl.virtual_config {
                         for path in [&vc.columns_path, &vc.count_path, &vc.start_path] {
                             if !path.is_empty() {
-                                if let Some(root) = path.split('.').next() {
-                                    roots.insert(root.to_owned());
-                                }
+                                record_path_root(path, &mut roots, &mut dotted);
                             }
                         }
                         if let Some(cond) = &vc.sticky_condition {
-                            collect_condition_roots(cond, &mut roots);
+                            collect_condition_roots(cond, &mut roots, &mut dotted);
                         }
                     }
                     stack.push(fl.fragment_id.as_str());
@@ -1010,30 +1190,28 @@ fn collect_component_root_refs(protocol: &WebUIProtocol, comp_id: &str) -> HashS
             }
         }
     }
-    roots
+    (roots, dotted)
 }
 
-fn collect_condition_roots(root_cond: &ConditionExpr, out: &mut HashSet<String>) {
+fn collect_condition_roots(
+    root_cond: &ConditionExpr,
+    out: &mut HashSet<String>,
+    dotted: &mut HashSet<String>,
+) {
     let mut stack = vec![root_cond];
     while let Some(cond) = stack.pop() {
         match &cond.expr {
             Some(condition_expr::Expr::Identifier(id)) => {
                 if id.value != "true" && id.value != "false" {
-                    if let Some(first) = id.value.split('.').next() {
-                        out.insert(first.to_owned());
-                    }
+                    record_path_root(&id.value, out, dotted);
                 }
             }
             Some(condition_expr::Expr::Predicate(pred)) => {
-                if let Some(first) = pred.left.split('.').next() {
-                    out.insert(first.to_owned());
-                }
+                record_path_root(&pred.left, out, dotted);
                 if let webui_protocol::PredicateOperand::Path(path) =
                     webui_protocol::PredicateOperand::classify(&pred.right)
                 {
-                    if let Some(first) = path.split('.').next() {
-                        out.insert(first.to_owned());
-                    }
+                    record_path_root(path, out, dotted);
                 }
             }
             Some(condition_expr::Expr::Not(n)) => {
@@ -1589,12 +1767,12 @@ fn compute_lazy_flags(
     flags
 }
 
-fn fragment_has_head_end(protocol: &WebUIProtocol, entry_id: &str) -> bool {
+fn fragment_has_structural_signal(protocol: &WebUIProtocol, entry_id: &str, signal: &str) -> bool {
     protocol.fragments.get(entry_id).is_some_and(|list| {
         list.fragments.iter().any(|frag| {
             matches!(
                 frag.fragment.as_ref(),
-                Some(Fragment::Signal(sig)) if sig.raw && sig.value == "}}}webui:head_end"
+                Some(Fragment::Signal(sig)) if sig.raw && sig.value == signal
             )
         })
     })

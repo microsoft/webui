@@ -4,6 +4,8 @@
 //! Iterative compilation of WebUI dotted paths and `ConditionExpr` trees into
 //! native zero-allocation Rust expressions.
 
+use std::collections::HashMap;
+
 use webui_protocol::{
     condition_expr, ComparisonOperator, ConditionExpr, LogicalOperator, Predicate, PredicateOperand,
 };
@@ -18,6 +20,55 @@ pub(crate) struct LexicalLoopVar {
     pub(crate) ref_ident: String,
     /// Rust local variable holding `Option<StateObjectRef<'state>>`.
     pub(crate) obj_ident: String,
+    /// Pre-hoisted root fallback object `Option<StateObjectRef<'state>>` for `ctx.root_obj[item_name]`.
+    pub(crate) root_fb_ident: Option<String>,
+}
+
+/// Direct local binding for a prop passed into an inlined component callsite.
+///
+/// Avoids constructing a `Props_<slot>` struct and eliminates `PropValue::Unset`
+/// runtime branches since passed vs unpassed props are statically known at the callsite.
+#[derive(Clone, Debug)]
+pub(crate) enum InlinePropBinding {
+    /// Local `Option<aot::StateRef<'state>>` variable (`None` means `Absent`, shadowing global state).
+    OptIdent(String),
+    /// Local `bool` variable from a `?attr` boolean attribute.
+    BoolIdent(String),
+    /// Local `String` variable from a template attribute.
+    StrIdent(String),
+    /// Compile-time static string literal from a `raw_value` attribute.
+    StaticStr(String),
+}
+
+impl InlinePropBinding {
+    pub(crate) fn as_opt_state_ref_expr(&self) -> String {
+        match self {
+            Self::OptIdent(id) => id.clone(),
+            Self::BoolIdent(id) => format!("Some(aot::StateRef::bool({id}))"),
+            Self::StrIdent(id) => format!("Some(aot::StateRef::str(&{id}))"),
+            Self::StaticStr(s) => format!("Some(aot::StateRef::str({}))", rust_str_lit(s)),
+        }
+    }
+
+    pub(crate) fn as_prop_value_expr(&self) -> String {
+        match self {
+            Self::OptIdent(id) => format!(
+                "match {id} {{ Some(__v) => aot::PropValue::Value(__v), None => aot::PropValue::Absent }}"
+            ),
+            Self::BoolIdent(id) => format!("aot::PropValue::Value(aot::StateRef::bool({id}))"),
+            Self::StrIdent(id) => format!("aot::PropValue::Value(aot::StateRef::str(&{id}))"),
+            Self::StaticStr(s) => {
+                format!("aot::PropValue::Value(aot::StateRef::str({}))", rust_str_lit(s))
+            }
+        }
+    }
+}
+
+/// Pre-unpacked object handle + pre-hoisted root fallback for a dotted prop (`prop.field`).
+#[derive(Clone, Debug)]
+pub(crate) struct UnpackedPropObj {
+    pub(crate) obj_ident: String,
+    pub(crate) root_fb_ident: String,
 }
 
 /// Lexical scope active at a point inside a generated render function.
@@ -27,8 +78,16 @@ pub(crate) struct LexicalScope<'a> {
     pub(crate) owner_id: &'a str,
     /// Active loop variables (outermost -> innermost) in the current component/entry.
     pub(crate) loops: Vec<LexicalLoopVar>,
-    /// Props struct fields of the enclosing component (empty for entries/routes).
+    /// Props struct fields of the enclosing non-inlined component (empty for entries/routes/inlined).
     pub(crate) props: &'a [PropField],
+    /// Direct local bindings for props passed at an inlined component callsite.
+    pub(crate) inline_props: HashMap<String, InlinePropBinding>,
+    /// Pre-unpacked `(prop_obj, root_fb_obj)` locals for dotted component props (`todo.*`, `meta.*`).
+    pub(crate) prop_objs: HashMap<String, UnpackedPropObj>,
+    /// Intra-block CSE map: full dotted path -> local `Option<aot::StateRef<'state>>`.
+    pub(crate) cse_vals: HashMap<String, String>,
+    /// Intra-block CSE map: 1-segment root path -> local `Option<aot::StateObjectRef<'state>>`.
+    pub(crate) cse_objs: HashMap<String, String>,
     /// When rendering a shared/recursive sub-fragment function, dynamic loop vector
     /// parameter name (e.g. `Some("dyn_loops")`), otherwise `None`.
     pub(crate) dyn_loops_param: Option<&'a str>,
@@ -45,6 +104,13 @@ impl<'a> LexicalScope<'a> {
     fn find_prop(&self, name: &str) -> Option<&PropField> {
         self.props.iter().find(|p| p.prop_name == name)
     }
+
+    /// Remove any CSE entries whose root identifier is shadowed by `name`.
+    pub(crate) fn invalidate_cse_root(&mut self, name: &str) {
+        self.cse_objs.remove(name);
+        self.cse_vals
+            .retain(|path, _| path.split('.').next() != Some(name));
+    }
 }
 
 /// Compile a dotted path (e.g. `"item.author.name"` or `"items.length"`) into a
@@ -52,6 +118,11 @@ impl<'a> LexicalScope<'a> {
 ///
 /// Splits the path at codegen time so runtime rendering never scans for `.` bytes.
 pub(crate) fn emit_path_expr(path: &str, scope: &LexicalScope<'_>) -> String {
+    // 0. Exact intra-block CSE hit!
+    if let Some(ident) = scope.cse_vals.get(path) {
+        return ident.clone();
+    }
+
     let mut parts = path.split('.');
     let Some(first) = parts.next() else {
         return "None".to_owned();
@@ -64,9 +135,7 @@ pub(crate) fn emit_path_expr(path: &str, scope: &LexicalScope<'_>) -> String {
         if rest.is_empty() {
             return format!("Some({})", lv.ref_ident);
         }
-        let from_loop = emit_segment_chain_from_loop(lv, &rest);
-        let from_root = emit_root_path_chain(first, &rest);
-        return format!("({from_loop}).or_else(|| {from_root})");
+        return emit_loop_path_expr(lv, first, &rest);
     }
 
     // 2. Dynamic captured outer loop bindings for shared/recursive sub-fragment helpers.
@@ -74,15 +143,61 @@ pub(crate) fn emit_path_expr(path: &str, scope: &LexicalScope<'_>) -> String {
         return emit_dynamic_loop_path_expr(path, first, &rest, scope, dyn_param);
     }
 
-    // 3. Static component prop match (direct struct field access, zero HashMap/scan).
+    // 3a. Direct inline component prop binding (zero `Props_N` struct, zero `Unset` branch!).
+    if let Some(binding) = scope.inline_props.get(first) {
+        if rest.is_empty() {
+            return binding.as_opt_state_ref_expr();
+        }
+        if let (Some(unpacked), Some((&first_rest, tail))) =
+            (scope.prop_objs.get(first), rest.split_first())
+        {
+            if first_rest != "length" {
+                let mut expr = format!(
+                    "aot::obj_field_with_fallback({}, {}, {})",
+                    unpacked.obj_ident,
+                    unpacked.root_fb_ident,
+                    rust_str_lit(first_rest)
+                );
+                for &seg in tail {
+                    expr = append_segment_step(expr, seg);
+                }
+                return expr;
+            }
+        }
+        let from_root = emit_root_path_chain(first, &rest);
+        let base = binding.as_opt_state_ref_expr();
+        let from_prop = emit_segment_chain("__v", &rest);
+        return format!(
+            "match {base} {{ Some(__v) => ({from_prop}).or_else(|| {from_root}), None => None }}"
+        );
+    }
+
+    // 3b. Static non-inlined component prop match (direct struct field access, zero HashMap/scan).
     if let Some(prop) = scope.find_prop(first) {
         let field_access = format!("props.{}", prop.rust_ident);
-        let from_root = emit_root_path_chain(first, &rest);
         if rest.is_empty() {
+            let from_root = emit_root_path_chain(first, &rest);
             return format!(
                 "match {field_access} {{ aot::PropValue::Value(__v) => Some(__v), aot::PropValue::Absent => None, aot::PropValue::Unset => {from_root} }}"
             );
         }
+        if let (Some(unpacked), Some((&first_rest, tail))) =
+            (scope.prop_objs.get(first), rest.split_first())
+        {
+            if first_rest != "length" {
+                let mut expr = format!(
+                    "aot::obj_field_with_fallback({}, {}, {})",
+                    unpacked.obj_ident,
+                    unpacked.root_fb_ident,
+                    rust_str_lit(first_rest)
+                );
+                for &seg in tail {
+                    expr = append_segment_step(expr, seg);
+                }
+                return expr;
+            }
+        }
+        let from_root = emit_root_path_chain(first, &rest);
         let from_prop = emit_segment_chain("__v", &rest);
         return format!(
             "match {field_access} {{ aot::PropValue::Value(__v) => ({from_prop}).or_else(|| {from_root}), aot::PropValue::Absent => None, aot::PropValue::Unset => {from_root} }}"
@@ -94,8 +209,44 @@ pub(crate) fn emit_path_expr(path: &str, scope: &LexicalScope<'_>) -> String {
         return emit_dyn_prop_fallback(first, &rest, dyn_props);
     }
 
-    // 5. Direct root state lookup (zero loop/prop overhead).
+    // 5. Intra-block CSE unpacked root object hit (e.g. `activeUser.name`, `activeUser.role`).
+    if let (Some(obj_ident), Some((&first_rest, tail))) =
+        (scope.cse_objs.get(first), rest.split_first())
+    {
+        if first_rest != "length" {
+            let mut expr = format!("aot::obj_field({obj_ident}, {})", rust_str_lit(first_rest));
+            for &seg in tail {
+                expr = append_segment_step(expr, seg);
+            }
+            return expr;
+        }
+    }
+
+    // 6. Direct root state lookup (zero loop/prop overhead).
     emit_root_path_chain(first, &rest)
+}
+
+fn emit_loop_path_expr(lv: &LexicalLoopVar, first: &str, rest: &[&str]) -> String {
+    let Some((&first_rest, tail)) = rest.split_first() else {
+        return format!("Some({})", lv.ref_ident);
+    };
+    if first_rest != "length" {
+        if let Some(ref fb_ident) = lv.root_fb_ident {
+            let mut expr = format!(
+                "aot::obj_field_with_fallback({}, {}, {})",
+                lv.obj_ident,
+                fb_ident,
+                rust_str_lit(first_rest)
+            );
+            for &seg in tail {
+                expr = append_segment_step(expr, seg);
+            }
+            return expr;
+        }
+    }
+    let from_loop = emit_segment_chain_from_loop(lv, rest);
+    let from_root = emit_root_path_chain(first, rest);
+    format!("({from_loop}).or_else(|| {from_root})")
 }
 
 fn emit_dyn_prop_fallback(first: &str, rest: &[&str], dyn_props: &str) -> String {
@@ -702,9 +853,8 @@ fn emit_predicate_res_opt(pred: &Predicate, scope: &LexicalScope<'_>) -> String 
     let left_expr = emit_path_expr(&pred.left, scope);
     match PredicateOperand::classify(&pred.right) {
         PredicateOperand::Integer(n) => {
-            let rf = n as f64;
             format!(
-                "match ({left_expr}) {{ Some(__l) => aot::cmp_ordered_f64(__l, {rf:?}_f64, {op_token}).map(Some), None => Ok(None) }}"
+                "match ({left_expr}) {{ Some(__l) => aot::cmp_ordered_i64(__l, {n}_i64, {op_token}).map(Some), None => Ok(None) }}"
             )
         }
         PredicateOperand::Float(f) => {

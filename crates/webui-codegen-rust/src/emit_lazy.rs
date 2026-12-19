@@ -313,10 +313,9 @@ fn emit_lazy_subfragments(out: &mut String, protocol: &WebUIProtocol, analyzed: 
         );
         let scope = LexicalScope {
             owner_id: sub_id,
-            loops: Vec::new(),
-            props: &[],
             dyn_loops_param: Some("dyn_loops"),
             dyn_props_param: Some("dyn_props"),
+            ..LexicalScope::default()
         };
         let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed);
         emitter.emit_fragment_list(sub_id, 4, scope);
@@ -355,10 +354,8 @@ fn emit_lazy_components(out: &mut String, protocol: &WebUIProtocol, analyzed: &A
         }
         let scope = LexicalScope {
             owner_id: comp_id,
-            loops: Vec::new(),
             props,
-            dyn_loops_param: None,
-            dyn_props_param: None,
+            ..LexicalScope::default()
         };
         let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed);
         emitter.emit_fragment_list(comp_id, 4, scope);
@@ -475,7 +472,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                 fragments: &'p [WebUIFragment],
                 index: usize,
                 indent: usize,
-                scope: LexicalScope<'p>,
+                scope: Box<LexicalScope<'p>>,
                 attr_start: Option<usize>,
                 route_group_var: Option<String>,
                 route_emitted_idx: usize,
@@ -507,7 +504,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             fragments: &root_list.fragments,
             index: 0,
             indent: initial_indent,
-            scope: initial_scope,
+            scope: Box::new(initial_scope),
             attr_start: None,
             route_group_var: root_route_var,
             route_emitted_idx: 0,
@@ -625,7 +622,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                                 fragments: child.fragments,
                                 index: 0,
                                 indent: child.child_indent,
-                                scope: child.scope,
+                                scope: Box::new(child.scope),
                                 attr_start: None,
                                 route_group_var: child_route_var,
                                 route_emitted_idx: 0,
@@ -960,6 +957,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             item_name: for_loop.item.clone(),
             ref_ident,
             obj_ident,
+            root_fb_ident: None,
         });
 
         let mut close_blocks = Vec::with_capacity(4);

@@ -26,19 +26,35 @@ pub(crate) struct ClosureEmitOpts {
     pub(crate) lazy_attr: bool,
 }
 
-/// Emit code for a `}}}webui:shadow_styles:<root>` structural signal.
+/// Emit code for a `}}}webui:shadow_styles:<root>` structural signal, coalescing
+/// `prefix_lit` (pending HTML before the signal) and `suffix_lit` (immediately
+/// following raw HTML) into a single `out.write(...)` on the fast path.
 pub(crate) fn emit_shadow_styles_hook(
     out: &mut String,
     indent: &str,
     root: &str,
     bctx: BootstrapCtx<'_>,
+    surrounding: (&str, &str),
 ) {
+    let (prefix_lit, suffix_lit) = surrounding;
     let analyzed = bctx.analyzed;
     let plugin = bctx.plugin;
     let Some(closure) = analyzed.style_closures.get(root) else {
+        if !prefix_lit.is_empty() || !suffix_lit.is_empty() {
+            let mut combined = String::with_capacity(prefix_lit.len() + suffix_lit.len());
+            combined.push_str(prefix_lit);
+            combined.push_str(suffix_lit);
+            let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&combined));
+        }
         return;
     };
     if closure.unit_indices.is_empty() {
+        if !prefix_lit.is_empty() || !suffix_lit.is_empty() {
+            let mut combined = String::with_capacity(prefix_lit.len() + suffix_lit.len());
+            combined.push_str(prefix_lit);
+            combined.push_str(suffix_lit);
+            let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&combined));
+        }
         if analyzed.has_routes || analyzed.has_lazy {
             let _ = writeln!(out, "{indent}if let Some(__sr) = ctx.shadow_roots.last_mut() {{ __sr.static_emitted = true; }}");
         }
@@ -46,23 +62,27 @@ pub(crate) fn emit_shadow_styles_hook(
     }
 
     let root_lit = rust_str_lit(root);
-    let static_lit = rust_str_lit(&closure.static_html);
 
-    // Record buffered inline style sources for CssStrategy::Style when plugin == WebUI.
+    // Record buffered inline style sources for CssStrategy::Style when plugin == WebUI,
+    // folding all eligible bits within the same `u64` word into one `|=` write.
     if analyzed.uses_style && plugin == CodegenPlugin::WebUI {
-        let mut eligible_bits: Vec<u32> = Vec::new();
+        let mut word_masks: Vec<(usize, u64)> = Vec::new();
         for &u in &closure.unit_indices {
             if let Some(res) = analyzed.style_resources.get(u) {
                 if res.inline_source_eligible {
-                    eligible_bits.push(res.style_bit);
+                    let word = (res.style_bit / 64) as usize;
+                    let mask = 1u64 << (res.style_bit % 64);
+                    if let Some((_, existing)) = word_masks.iter_mut().find(|(w, _)| *w == word) {
+                        *existing |= mask;
+                    } else {
+                        word_masks.push((word, mask));
+                    }
                 }
             }
         }
-        if !eligible_bits.is_empty() {
+        if !word_masks.is_empty() {
             let _ = writeln!(out, "{indent}if ctx.buffered_style_source_scope {{");
-            for bit in eligible_bits {
-                let word = (bit / 64) as usize;
-                let mask = 1u64 << (bit % 64);
+            for (word, mask) in word_masks {
                 let _ = writeln!(
                     out,
                     "{indent}    ctx.inline_style_bits[{word}] |= {mask:#x}u64;"
@@ -73,15 +93,25 @@ pub(crate) fn emit_shadow_styles_hook(
     }
 
     // Fast path: when no nonce (for Style/Module) and no request assetBase override (for Link),
-    // emit the entire pre-baked static HTML in a single contiguous slice write!
+    // emit prefix + pre-baked static styles + suffix in ONE contiguous slice write!
+    let mut fast_html =
+        String::with_capacity(prefix_lit.len() + closure.static_html.len() + suffix_lit.len());
+    fast_html.push_str(prefix_lit);
+    fast_html.push_str(&closure.static_html);
+    fast_html.push_str(suffix_lit);
+    let fast_lit = rust_str_lit(&fast_html);
+
     let opts = ClosureEmitOpts {
         dedup_doc_tree: false,
         lazy_attr: false,
     };
     let fast_cond = closure_static_fast_cond(&closure.unit_indices, analyzed);
     let _ = writeln!(out, "{indent}if {fast_cond} {{");
-    let _ = writeln!(out, "{indent}    out.write({static_lit})?;");
+    let _ = writeln!(out, "{indent}    out.write({fast_lit})?;");
     let _ = writeln!(out, "{indent}}} else {{");
+    if !prefix_lit.is_empty() {
+        let _ = writeln!(out, "{indent}    out.write({})?;", rust_str_lit(prefix_lit));
+    }
     emit_closure_units_dynamic(
         out,
         &format!("{indent}    "),
@@ -89,6 +119,9 @@ pub(crate) fn emit_shadow_styles_hook(
         analyzed,
         opts,
     );
+    if !suffix_lit.is_empty() {
+        let _ = writeln!(out, "{indent}    out.write({})?;", rust_str_lit(suffix_lit));
+    }
     let _ = writeln!(out, "{indent}}}");
 
     if analyzed.has_routes || analyzed.has_lazy {
@@ -346,7 +379,7 @@ pub(crate) fn emit_document_static_closure(
             let msg = format!("component style closure metadata is missing root `{entry_id}`");
             let _ = writeln!(
                 out,
-                "{indent}return Err(aot::invariant_error({}));",
+                "{indent}return Err(aot::invariant_error({}).into());",
                 rust_str_lit(&msg)
             );
         }
@@ -965,7 +998,7 @@ pub(crate) fn emit_dynamic_protocol_helpers(
             .iter()
             .map(|h| rust_str_lit(h))
             .collect();
-        let _ = writeln!(out, "fn emit_component_asset_styles<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>) -> aot::Result<()> {{");
+        let _ = writeln!(out, "fn emit_component_asset_styles<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>) -> aot::AotResult<()> {{");
         let _ = writeln!(
             out,
             "    if ctx.component_asset_styles_emitted {{ return Ok(()); }}"
@@ -1024,7 +1057,7 @@ fn emit_dynamic_style_helpers(
 
     let _ = writeln!(
         out,
-        "fn emit_style_closure_by_name<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, root: &str, is_static: bool, is_lazy: bool) -> aot::Result<()> {{"
+        "fn emit_style_closure_by_name<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, root: &str, is_static: bool, is_lazy: bool) -> aot::AotResult<()> {{"
     );
     let _ = writeln!(
         out,
@@ -1133,7 +1166,7 @@ fn emit_dynamic_style_helpers(
     let _ = writeln!(out, "#[allow(dead_code, unused_variables)]");
     let _ = writeln!(
         out,
-        "fn emit_active_route_and_shadow_styles<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, entry_id: &str, include_reachable_shadow: bool) -> aot::Result<()> {{"
+        "fn emit_active_route_and_shadow_styles<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, entry_id: &str, include_reachable_shadow: bool) -> aot::AotResult<()> {{"
     );
     let _ = writeln!(
         out,
@@ -1195,7 +1228,7 @@ fn emit_dynamic_style_helpers(
     if is_link {
         let _ = writeln!(
             out,
-            "fn emit_shadow_preloads_for<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &RenderCtx<'_, '_>, root: &str, preloaded: &mut Vec<u32>) -> aot::Result<()> {{"
+            "fn emit_shadow_preloads_for<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &RenderCtx<'_, '_>, root: &str, preloaded: &mut Vec<u32>) -> aot::AotResult<()> {{"
         );
         let _ = writeln!(
             out,
@@ -1660,7 +1693,7 @@ fn emit_dynamic_body_end_fn(
     let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(
         out,
-        "fn emit_dynamic_body_end_bootstrap<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, entry_id: &str) -> aot::Result<()> {{"
+        "fn emit_dynamic_body_end_bootstrap<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, entry_id: &str) -> aot::AotResult<()> {{"
     );
     let _ = writeln!(out, "    let __reachable = collect_reachable_for(entry_id, ctx.request_path, &ctx.active_lazy_bits);");
     let _ = writeln!(

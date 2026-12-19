@@ -24,6 +24,13 @@ pub use crate::{
 };
 pub use webui_state::{format_i64_bytes, format_u64_bytes};
 
+/// Pointer-sized (`8`-byte on 64-bit) result alias used across internal
+/// generated AOT functions (`render_entry_*`, `render_comp_*`, `render_sub_*`)
+/// so non-inlined `?` boundaries pass a single register instead of 32 bytes.
+pub type AotResult<T> = std::result::Result<T, Box<HandlerError>>;
+
+const _: () = assert!(std::mem::size_of::<AotResult<()>>() == std::mem::size_of::<usize>());
+
 /// Monomorphic byte-buffer sink used by AOT `render_to_bytes` / `render_into_bytes`.
 pub struct BytesSink<'a>(pub &'a mut Vec<u8>);
 
@@ -340,6 +347,23 @@ pub fn field<'a>(value: StateRef<'a>, key: &str) -> Option<StateRef<'a>> {
 #[must_use]
 pub fn obj_field<'a>(obj: Option<StateObjectRef<'a>>, key: &str) -> Option<StateRef<'a>> {
     obj?.get(key)
+}
+
+/// Look up a field on `primary`, falling back to a pre-hoisted `fallback` root object
+/// only when `primary` does not contain `key`.
+#[inline]
+#[must_use]
+pub fn obj_field_with_fallback<'a>(
+    primary: Option<StateObjectRef<'a>>,
+    fallback: Option<StateObjectRef<'a>>,
+    key: &str,
+) -> Option<StateRef<'a>> {
+    if let Some(obj) = primary {
+        if let Some(val) = obj.get(key) {
+            return Some(val);
+        }
+    }
+    fallback?.get(key)
 }
 
 /// Look up `"length"` on a [`StateRef`]: object member `"length"` takes precedence
@@ -888,6 +912,37 @@ pub fn cmp_ordered(left: StateRef<'_>, right: StateRef<'_>, op: OrderedOp) -> Re
     Ok(apply_ordered_op(l, r, op))
 }
 
+/// Ordered numeric comparison between a `StateRef` and a compile-time `i64` literal.
+///
+/// Handles integer operands (`Uint`/`Int`, including `.length > 0`) without `f64`
+/// conversion while preserving exact `webui-expressions` error semantics for
+/// strings, booleans, floats, and non-numeric values.
+#[inline]
+pub fn cmp_ordered_i64(left: StateRef<'_>, right: i64, op: OrderedOp) -> Result<bool> {
+    match left.kind() {
+        StateKind::Uint(u) => Ok(apply_ordered_i128(i128::from(u), i128::from(right), op)),
+        StateKind::Int(i) => Ok(apply_ordered_i128(i128::from(i), i128::from(right), op)),
+        _ => cmp_ordered_i64_slow(left, right, op),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn cmp_ordered_i64_slow(left: StateRef<'_>, right: i64, op: OrderedOp) -> Result<bool> {
+    let l = extract_number(left)?;
+    Ok(apply_ordered_op(l, right as f64, op))
+}
+
+#[inline]
+fn apply_ordered_i128(l: i128, r: i128, op: OrderedOp) -> bool {
+    match op {
+        OrderedOp::Gt => l > r,
+        OrderedOp::Lt => l < r,
+        OrderedOp::Ge => l >= r,
+        OrderedOp::Le => l <= r,
+    }
+}
+
 /// Ordered numeric comparison between a `StateRef` and a compile-time `f64` literal.
 #[inline]
 pub fn cmp_ordered_f64(left: StateRef<'_>, right: f64, op: OrderedOp) -> Result<bool> {
@@ -942,6 +997,15 @@ pub fn lazy_selection_limit() -> HandlerError {
 #[inline(never)]
 pub fn invariant_error(message: &str) -> HandlerError {
     HandlerError::Invariant(message.to_owned())
+}
+
+/// Cold error builder for entries missing compiled style closure metadata.
+#[cold]
+#[inline(never)]
+pub fn missing_style_closure_root(entry_id: &str) -> HandlerError {
+    HandlerError::Invariant(format!(
+        "component style closure metadata is missing root `{entry_id}`"
+    ))
 }
 
 /// Look up an enclosing component prop in a dynamically forwarded prop slice
@@ -1011,5 +1075,30 @@ mod tests {
                 "trailing-zero words case={case:?}"
             );
         }
+    }
+
+    #[test]
+    fn cmp_ordered_i64_handles_int_uint_and_error_parity() {
+        assert_eq!(
+            cmp_ordered_i64(StateRef::uint(0), 0, OrderedOp::Gt).ok(),
+            Some(false)
+        );
+        assert_eq!(
+            cmp_ordered_i64(StateRef::uint(3), 0, OrderedOp::Gt).ok(),
+            Some(true)
+        );
+        assert_eq!(
+            cmp_ordered_i64(StateRef::int(-5), 0, OrderedOp::Lt).ok(),
+            Some(true)
+        );
+        assert_eq!(
+            cmp_ordered_i64(StateRef::uint(u64::MAX), i64::MAX, OrderedOp::Gt).ok(),
+            Some(true)
+        );
+        assert_eq!(
+            cmp_ordered_i64(StateRef::str("42"), 10, OrderedOp::Gt).ok(),
+            Some(true)
+        );
+        assert!(cmp_ordered_i64(StateRef::str("bad"), 0, OrderedOp::Gt).is_err());
     }
 }
