@@ -1022,6 +1022,20 @@ impl TypedLength for &&str {
     }
 }
 
+impl TypedLength for &&String {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        TypedMaybe::Present((*self).len() as u64)
+    }
+}
+
+impl TypedLength for &&Cow<'_, str> {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        TypedMaybe::Present((*self).len() as u64)
+    }
+}
+
 impl<T> TypedLength for &[T] {
     #[inline(always)]
     fn typed_length(self) -> TypedMaybe<u64> {
@@ -1040,6 +1054,13 @@ impl<T> TypedLength for &Vec<T> {
     #[inline(always)]
     fn typed_length(self) -> TypedMaybe<u64> {
         TypedMaybe::Present(self.len() as u64)
+    }
+}
+
+impl<T> TypedLength for &&Vec<T> {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        TypedMaybe::Present((*self).len() as u64)
     }
 }
 
@@ -1077,6 +1098,41 @@ impl<T, const N: usize> TypedLength for &[T; N] {
     #[inline(always)]
     fn typed_length(self) -> TypedMaybe<u64> {
         TypedMaybe::Present(N as u64)
+    }
+}
+
+impl<T, const N: usize> TypedLength for &&[T; N] {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        TypedMaybe::Present(N as u64)
+    }
+}
+
+impl TypedLength for u64 {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        TypedMaybe::Absent
+    }
+}
+
+impl TypedLength for i64 {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        TypedMaybe::Absent
+    }
+}
+
+impl TypedLength for f64 {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        TypedMaybe::Absent
+    }
+}
+
+impl TypedLength for bool {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        TypedMaybe::Absent
     }
 }
 
@@ -1272,12 +1328,34 @@ mod tests {
             TypedEither::Right(_) => panic!("expected Left(TypedDynRef)"),
         }
 
-        // Scalar `.length` resolves cleanly via LengthProbe fallback to Absent.
+        // Scalar `.length` resolves cleanly via LengthProbe fallback to Absent,
+        // and borrowed `&&Vec<T>` / `&&[T; N]` and JSON `{"length":"abc"}` -> `data.length.length` work.
         let num = 42u64;
         assert_eq!(LengthProbe(&num).webui_typed_length(), TypedMaybe::Absent);
         assert_eq!(
             LengthProbe(present).webui_typed_length(),
             TypedMaybe::Present(5)
+        );
+        let v = vec![1u32, 2, 3];
+        let vr: &Vec<u32> = &v;
+        assert_eq!(
+            LengthProbe(&vr).webui_typed_length(),
+            TypedMaybe::Present(3)
+        );
+        let arr = [10u32, 20];
+        let ar: &[u32; 2] = &arr;
+        assert_eq!(
+            LengthProbe(&ar).webui_typed_length(),
+            TypedMaybe::Present(2)
+        );
+
+        let json_len_str = serde_json::json!({ "length": "abc" });
+        let len_str =
+            PresentProbe((&FieldProbe::<_, H_LEN>(&json_len_str)).webui_typed_field("length"))
+                .webui_or_fallback(|| LengthProbe(&json_len_str).webui_typed_length());
+        assert_eq!(
+            LengthProbe(len_str).webui_typed_length(),
+            TypedMaybe::Present(3)
         );
     }
 }

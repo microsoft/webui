@@ -23,6 +23,47 @@ use crate::{
     StateWithoutReservedKey, STATE_INJECT_KEY,
 };
 
+/// Allocation-free string deduplicator for small catalogs (`<= 32` entries)
+/// that spills to a `HashSet` on larger catalogs to avoid quadratic scans.
+struct SmallStrSet<'a> {
+    inline: [&'a str; 32],
+    len: usize,
+    spilled: Option<HashSet<&'a str>>,
+}
+
+impl<'a> SmallStrSet<'a> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [""; 32],
+            len: 0,
+            spilled: None,
+        }
+    }
+
+    /// Returns `true` if `value` was not yet present and is now recorded.
+    #[inline]
+    fn insert(&mut self, value: &'a str) -> bool {
+        if let Some(set) = &mut self.spilled {
+            return set.insert(value);
+        }
+        if self.inline[..self.len].contains(&value) {
+            return false;
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = value;
+            self.len += 1;
+            true
+        } else {
+            let mut set: HashSet<&'a str> = HashSet::with_capacity(self.inline.len() * 2);
+            set.extend(self.inline.iter().copied());
+            set.insert(value);
+            self.spilled = Some(set);
+            true
+        }
+    }
+}
+
 /// One pre-parsed segment of a static route path template.
 #[derive(Clone, Copy, Debug)]
 pub enum StaticRouteSegment {
@@ -880,10 +921,11 @@ pub fn write_dynamic_component_styles_filtered<W: ResponseWriter + ?Sized>(
     }
 
     let mut unique_roots: Vec<StaticStyleRoot> = Vec::with_capacity(style_roots.len());
+    let mut seen_roots = SmallStrSet::new();
     let mut covered: HashSet<&str> = HashSet::new();
 
     for &entry in style_roots {
-        if unique_roots.iter().any(|r| r.root == entry.root) {
+        if !seen_roots.insert(entry.root) {
             continue;
         }
         if meta.has_style_chunks && entry.uses_chunks {
@@ -1580,6 +1622,7 @@ fn build_partial_component_styles_json(
     }
 
     let mut closures: Vec<(&'static str, Vec<&'static str>)> = Vec::with_capacity(needed.len());
+    let mut seen_closures = SmallStrSet::new();
     let mut resource_indices: Vec<u32> = Vec::new();
     let mut seen_res_bits = [0u64; 4];
     let mut style_inv_bits: Vec<u8> = Vec::new();
@@ -1590,7 +1633,7 @@ fn build_partial_component_styles_json(
         {
             continue;
         }
-        if !comp.has_style_closure || closures.iter().any(|(name, _)| *name == comp.name) {
+        if !comp.has_style_closure || !seen_closures.insert(comp.name) {
             continue;
         }
         if is_closure_covered(
