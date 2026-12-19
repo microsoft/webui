@@ -6,6 +6,7 @@
 #measured [data-key="123"] { transform: scaleY(0.5); }
 #measured.fractional .row { height: 33.375px; }
 #measured.fractional [data-key="124"] { height: 132.375px; }
+#measured.fractional [data-key="338"], #measured.fractional [data-key="339"] { height: 40px; transform: scaleY(0.99); }
 header { height: 507px; }
 .row { height: 33px; }
 footer { height: 2000px; }

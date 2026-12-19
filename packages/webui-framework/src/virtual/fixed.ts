@@ -1067,10 +1067,11 @@ function adoptSSR(
   if (s.pi) scrollToBottom(s);
 }
 
-function layoutHeight(el: Element, prev = -1): number {
-  const gh = el.getBoundingClientRect().height;
+function layoutHeight(el: Element, keep = -1): number {
   const oh = (el as HTMLElement).offsetHeight;
-  return typeof oh !== 'number' || abs(gh - oh) <= 0.5 ? gh : prev >= 0 && abs(oh - prev) <= 0.5 ? prev : oh;
+  if (keep >= 0 && abs(oh - keep) <= 0.5) return keep;
+  const gh = el.getBoundingClientRect().height;
+  return abs(gh - oh) <= 0.5 ? gh : oh ?? gh;
 }
 
 function syncData(s: VState): void {
@@ -1158,14 +1159,18 @@ function syncData(s: VState): void {
   let nextExtent = outer ? totalPx(s) : 0;
   if (outer && (kept || past) && top >= 0 && !activeRail(s, nextExtent)) {
     let target = top > 0 || s.p.an === ANCHOR_END ? max(0, top + (past ? nextExtent - extent : shiftPx)) : 0;
+    const prevRm = s.rm;
+    const me = s.me;
     reconcileViewport(s, true, true, target);
-    if (past && s.me && vis) {
-      for (const r of s.rm.values()) if (r.element) s.me.recordSize(r.index, layoutHeight(r.element, s.me.sizeOf(r.index)));
+    if (past && me && vis) {
+      for (const r of s.rm.values()) {
+        if (r.element) me.recordSize(r.index, layoutHeight(r.element, prevRm.get(r.index) === r ? me.sizeOf(r.index) : -1));
+      }
       nextExtent = totalPx(s);
       target = max(0, top + layoutHeight(s.el) - beforeH);
     }
     const railNow = activeRail(s, nextExtent);
-    const nearEnd = !past && (extent !== nextExtent || !!s.me) && top + s.vh >= min(extent, nextExtent);
+    const nearEnd = !past && (extent !== nextExtent || !!me) && top + s.vh >= min(extent, nextExtent);
     // Commit once, after native anchoring has seen the final list extent.
     if ((railNow || target !== top || nearEnd) && outer.scrollTop !== s.oy + target) writeTop(s, target);
     if (railNow) reconcileViewport(s, true, true, target);
@@ -1173,8 +1178,8 @@ function syncData(s: VState): void {
     if (!s.pi) shiftScroll(s, shiftPx);
     reconcileViewport(s, true, true);
   }
-  const sr = s.sr;
-  if (s.rh > s.vh && sr && !isWin(sr) && sr.scrollHeight > sr.clientHeight + 2) {
+  const sr = s.sr as HTMLElement | null;
+  if (s.rh > s.vh && sr && sr.scrollHeight > sr.clientHeight + 2) {
     refreshViewport(s);
     reconcileViewport(s, true);
   }
