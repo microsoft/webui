@@ -3668,3 +3668,221 @@ customElements.define("slot-card", SlotCard);"#,
     }
     assert_eq!(js_steps[7]["done"].as_bool(), Some(true));
 }
+
+#[test]
+fn parity_aot_optimizations_edge_cases() {
+    // 1. Route-content fragment and template-less route component root retention
+    //    under component projection, plus bounded cache eviction (>128 paths),
+    //    boxed primitives in start()/resume(), and lazy small-step buffer promotion.
+    let files_route = [
+        (
+            "index.html",
+            concat!(
+                "<!doctype html><html><head><title>RouteEdge</title></head><body>",
+                r#"<route path="/items/:id" component="item-page" exact><boundary name="rc"><p>{{routeContentMsg}}</p></boundary></route>"#,
+                "</body></html>",
+            ),
+        ),
+        (
+            "item-page.html",
+            r#"<section><boundary name="body"><p>{{templateLessMsg}}|{{num}}|{{str}}|{{flag}}|{{custom}}</p><tiny-list :items="{{items}}"></tiny-list></boundary></section>"#,
+        ),
+        (
+            "tiny-list.html",
+            r#"<ul><for each="row in items"><row-leaf :row="{{row}}"></row-leaf></for></ul>"#,
+        ),
+        ("row-leaf.html", r#"<li>{{row.label}}</li>"#),
+        (
+            "row-leaf.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class RowLeaf extends WebUIElement {
+  @observable row = { label: "" };
+}
+customElements.define("row-leaf", RowLeaf);"#,
+        ),
+    ];
+    let fx_route = CompiledFixture::build(
+        &files_route,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let route_probe = r#"
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+
+// (a) Route content fragment + template-less route component keys retained & boxed primitives unboxed.
+const sess = mod.streamResponse({ requestPath: "/items/1" });
+const s0 = sess.start({
+  routeContentMsg: "FromRouteContent",
+  templateLessMsg: "FromTemplateLess",
+  num: new Number(7),
+  str: new String("boxed-hi"),
+  flag: new Boolean(false),
+  custom: { toJSON() { return new Number(42); } },
+  items: [{ label: "a" }],
+});
+const s1 = sess.resumeCurrent(s0.boundary.instanceId, "final");
+const s2 = sess.advance();
+const s3 = sess.resume(s2.boundary.instanceId, { num: new Number(9), str: new String("patched") }, "final");
+const s4 = sess.advance();
+if (!s4.done) throw new Error("expected done");
+const allHtml = Buffer.concat([s0.bytes, s1.bytes, s2.bytes, s3.bytes, s4.bytes].map((u) => Buffer.from(u))).toString("utf8");
+if (!allHtml.includes("FromRouteContent")) throw new Error("lost route content key: " + allHtml);
+if (!allHtml.includes("FromTemplateLess|9|patched|false|42")) {
+  throw new Error("lost template-less key or failed boxed primitive unbox: " + allHtml);
+}
+// (b) Small flushing component (<4 KiB step) must stay on _enc(ctx.out) (Node slab pool),
+// not eagerly allocate a dedicated >=16 KiB _bwNew buffer!
+const slabSize = Buffer.from("x").buffer.byteLength;
+if (s3.bytes.byteLength < 4096 && s3.bytes.buffer.byteLength !== slabSize && s3.bytes.buffer.byteLength > s3.bytes.byteLength) {
+  throw new Error("small flushing step eagerly promoted to _bwNew: backing=" + s3.bytes.buffer.byteLength + " len=" + s3.bytes.byteLength);
+}
+
+// (c) >140 distinct parameterized paths continue working cleanly with bounded cache eviction.
+for (let i = 0; i < 140; i++) {
+  const html = mod.render({ routeContentMsg: "m" + i, templateLessMsg: "t" + i, items: [] }, { requestPath: "/items/" + i });
+  if (!html.includes("m" + i) || !html.includes("t" + i)) throw new Error("route render failed at " + i);
+}
+"#;
+    let out1 = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(route_probe)
+        .arg(&fx_route.js_path)
+        .output()
+        .expect("spawn node");
+    assert!(
+        out1.status.success(),
+        "route/boxed/small-step probe failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    // 2. Non-plain object props (class instances & cross-realm objects) for hoisted
+    //    1-hop, prototype-key 1-hop (`toString`), 2-hop (`item.nested.val`), and inline loop items.
+    let files_obj = [
+        (
+            "index.html",
+            r#"<!doctype html><html><head><title>ObjEdge</title></head><body><obj-view :item="{{localItem}}"></obj-view><for each="row in rows"><span>{{row.label}}|{{row.toString}}</span></for></body></html>"#,
+        ),
+        (
+            "obj-view.html",
+            r#"<div>{{item.name}}|{{item.nested.val}}|{{item.toString}}</div>"#,
+        ),
+    ];
+    let fx_obj = CompiledFixture::build(
+        &files_obj,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+    let obj_probe = r#"
+import { pathToFileURL } from "node:url";
+import vm from "node:vm";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+
+class ItemModel {
+  constructor(name, val, ts) {
+    this.name = name;
+    this.nested = { val };
+    this.toString = ts;
+  }
+}
+const crossRealm = vm.runInNewContext('({ name: "XR", nested: { val: "XR2" }, toString: "XRTS" })');
+const crossRow = vm.runInNewContext('({ label: "XRow", toString: "XRowTS" })');
+
+const globalTrap = { name: "GLOBAL", nested: { val: "GLOBAL2" }, toString: "GLOBALTS" };
+const htmlClass = mod.render({
+  item: globalTrap,
+  row: { label: "GLOBAL_ROW", toString: "GLOBAL_ROW_TS" },
+  localItem: new ItemModel("Cls", "Cls2", "ClsTS"),
+  rows: [Object.assign(new ItemModel("R", "R2", "RTS"), { label: "ClsRow" })],
+});
+if (!htmlClass.includes("<div>Cls|Cls2|ClsTS</div>") || !htmlClass.includes("<span>ClsRow|RTS</span>")) {
+  throw new Error("class instance local lookup regressed: " + htmlClass);
+}
+const htmlXr = mod.render({
+  item: globalTrap,
+  row: { label: "GLOBAL_ROW", toString: "GLOBAL_ROW_TS" },
+  localItem: crossRealm,
+  rows: [crossRow],
+});
+if (!htmlXr.includes("<div>XR|XR2|XRTS</div>") || !htmlXr.includes("<span>XRow|XRowTS</span>")) {
+  throw new Error("cross-realm object local lookup regressed: " + htmlXr);
+}
+"#;
+    let out2 = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(obj_probe)
+        .arg(&fx_obj.js_path)
+        .output()
+        .expect("spawn node");
+    assert!(
+        out2.status.success(),
+        "non-plain object lookup probe failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    // 3. Split surrogate pair across 1,024-char flush in unhydrated loop (`Plugin::None`),
+    //    plus mixed-size buffer compaction & hint shrinking after a large response.
+    let files_plain = [(
+        "index.html",
+        r#"<!doctype html><html><head><title>Surr</title></head><body><for each="chunk in chunks">{{chunk}}</for></body></html>"#,
+    )];
+    let fx_plain = CompiledFixture::build(
+        &files_plain,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: None,
+            asset_base: None,
+        },
+    );
+    let plain_probe = r#"
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+
+// Surrogate pair U+1F680 (\uD83D + \uDE80) split right across the 1,024-char loop flush!
+const sState = { chunks: ["a".repeat(1030) + "\uD83D", "\uDE80tail"] };
+const strHtml = mod.render(sState);
+const bytesHtml = Buffer.from(mod.renderToBytes(sState));
+const expectedBytes = Buffer.from(strHtml, "utf8");
+if (!bytesHtml.equals(expectedBytes)) {
+  throw new Error("split surrogate pair mismatch between render() and renderToBytes()");
+}
+if (!bytesHtml.toString("utf8").includes("\u{1F680}tail")) {
+  throw new Error("expected combined rocket emoji in output");
+}
+
+// Mixed-size workload: one ~256 KiB response followed by a tiny response must NOT retain 256 KiB.
+const big = mod.renderToBytes({ chunks: ["x".repeat(260000)] });
+if (big.byteLength < 260000) throw new Error("expected big output");
+const small = mod.renderToBytes({ chunks: ["hi"] });
+if (small.buffer.byteLength > 16384 && small.byteOffset === 0) {
+  throw new Error("small response retained oversized backing buffer: " + small.buffer.byteLength);
+}
+"#;
+    let out3 = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(plain_probe)
+        .arg(&fx_plain.js_path)
+        .output()
+        .expect("spawn node");
+    assert!(
+        out3.status.success(),
+        "surrogate/buffer-shrink probe failed: {}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+}

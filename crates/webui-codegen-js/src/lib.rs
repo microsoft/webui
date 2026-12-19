@@ -534,8 +534,49 @@ mod tests {
         );
         assert!(js.contains("const _K0 = [\"deep\",\"a\",\"b\",\"c\"];"));
         assert!(js.contains("_rlp(loc,s,\"very\",_K0)"));
-        assert!(js.contains("const _REACH_CACHE = Object.create(null);"));
+        assert!(js.contains("const _REACH_CACHE = new Map();"));
         assert!(js.contains("function _bwStr("));
+    }
+
+    #[test]
+    fn emit_terminates_on_self_referencing_attribute_template() {
+        let mut proto = WebUIProtocol::default();
+        proto
+            .components
+            .insert("self-attr".to_owned(), ComponentData::default());
+        proto.fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::component("self-attr")],
+                contains_boundary: false,
+            },
+        );
+        let self_ref_attr = WebUIFragment {
+            fragment: Some(webui_protocol::web_ui_fragment::Fragment::Attribute(
+                webui_protocol::WebUIFragmentAttribute {
+                    name: "title".to_owned(),
+                    template: "self-attr".to_owned(),
+                    ..Default::default()
+                },
+            )),
+        };
+        proto.fragments.insert(
+            "self-attr".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<div"),
+                    self_ref_attr,
+                    WebUIFragment::raw(">"),
+                    WebUIFragment::signal("item.a", false),
+                    WebUIFragment::signal("item.b", false),
+                    WebUIFragment::raw("</div>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+
+        let js = emit(&proto, &JsSsrOptions::default()).expect("emit must terminate");
+        assert!(js.contains("const _r0 = _lo ? loc.item : undefined;"));
     }
 
     #[test]

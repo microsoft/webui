@@ -274,12 +274,10 @@ pub(crate) fn emit_resolve_expr(
                     push_js_string(&mut out, first);
                     out.push_str("))");
                 } else {
-                    let _ = write!(out, "({is_obj_var}&&_h({val_var},");
+                    let _ = write!(out, "_gl1({val_var},");
                     push_js_string(&mut out, rest[0]);
-                    out.push_str(")?");
-                    push_prop_access(&mut out, val_var, rest[0]);
-                    out.push(':');
-                    out.push_str(&emit_root_read("s", "_so", first, &rest, keys));
+                    out.push_str(",s,");
+                    push_js_string(&mut out, first);
                     out.push(')');
                 }
                 return out;
@@ -409,21 +407,17 @@ fn emit_local_then_global(
                 push_js_string(&mut out, rest[0]);
                 out.push_str("))");
             } else {
-                let _ = write!(out, "({obj_var}&&_h({val_var},");
-                push_js_string(&mut out, rest[0]);
-                out.push_str(")?");
-                push_prop_access(&mut out, val_var, rest[0]);
-                let _ = write!(out, ":({val_var}===_ABS?undefined:_g2(s,");
+                out.push_str("_rl2(loc,s,");
                 push_js_string(&mut out, first);
                 out.push(',');
                 push_js_string(&mut out, rest[0]);
-                out.push_str(")))");
+                out.push(')');
             }
             return out;
         }
         if rest.len() == 2 && rest[0] != "length" && rest[1] != "length" {
             let mut out = String::with_capacity(120);
-            let _ = write!(out, "({obj_var}&&(_lv=_g2({val_var},");
+            let _ = write!(out, "((_lv=_g2({val_var},");
             push_js_string(&mut out, rest[0]);
             out.push(',');
             push_js_string(&mut out, rest[1]);

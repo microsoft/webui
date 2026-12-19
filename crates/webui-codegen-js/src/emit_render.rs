@@ -193,10 +193,14 @@ fn emit_shared_render_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>)
   }
   return s;
 }
+function _getCtxRoutePlan(ctx) {
+  if (ctx.routePlan === null) ctx.routePlan = _getRoutePlan(ctx.entryId, ctx.reqPath);
+  return ctx.routePlan;
+}
 function _ensureChain(ctx) {
   if (ctx.chainPlan === null) {
     ctx.chainPlan = (_HAS_ROUTES && _HYDRATION && !ctx.hasLazy)
-      ? _getRoutePlan(ctx.entryId, ctx.reqPath).chainPlan
+      ? _getCtxRoutePlan(ctx).chainPlan
       : _collectChainPlan(ctx.entryId, ctx.reqPath);
   }
   return ctx.chainPlan;
@@ -419,7 +423,7 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
         && !has_non_style_inlined
     {
         out.push_str(
-            r#"  const plan = _getRoutePlan(ctx.entryId, ctx.reqPath);
+            r#"  const plan = _getCtxRoutePlan(ctx);
   const reach = plan.reach;
   if (_CSS_MASK & 4) {
     for (let i = 0; i < reach.length; i++) res += _emitCssModule(ctx, reach[i]);
@@ -614,7 +618,30 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
     }
 }
 
-fn emit_route_render_helpers(out: &mut String, _analyzed: &AnalyzedProtocol<'_>) {
+fn emit_route_render_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
+    if analyzed.flags.has_boundaries {
+        out.push_str(
+            r#"function _routeFlush(ctx, s) {
+  if (s.length === 0) return;
+  if (ctx.bw !== null) _bwStr(ctx.bw, s);
+  else _strPut(ctx, s);
+}
+function _routeCanFlush(ctx) {
+  return ctx.bw !== null || (ctx.str !== null && !ctx.str.captureStr && !ctx.str.openActive);
+}
+"#,
+        );
+    } else {
+        out.push_str(
+            r#"function _routeFlush(ctx, s) {
+  if (s.length > 0) _bwStr(ctx.bw, s);
+}
+function _routeCanFlush(ctx) {
+  return ctx.bw !== null;
+}
+"#,
+        );
+    }
     out.push_str(
         r#"function _renderGeneratedComponent(ctx, s, _so, tag, allowBufferedStyleSource) {
   if (ctx.zstr) {
@@ -640,10 +667,10 @@ fn emit_route_render_helpers(out: &mut String, _analyzed: &AnalyzedProtocol<'_>)
   if (owns) ctx.ssr.push({ tag, routed: [] });
   const fn = _FNS[tag];
   if (!fn) throw new Error("Missing fragment: " + tag);
-  if (ctx.bw !== null) {
-    if (res.length > 0) { _bwStr(ctx.bw, res); res = ""; }
+  if (_routeCanFlush(ctx)) {
+    if (res.length > 0) { _routeFlush(ctx, res); res = ""; }
     const sub = fn(ctx, s, _so, null, null);
-    if (sub.length > 0) _bwStr(ctx.bw, sub);
+    if (sub.length > 0) _routeFlush(ctx, sub);
   } else {
     res += fn(ctx, s, _so, null, null);
   }
@@ -660,7 +687,7 @@ function _renderRoute(ctx, s, _so, r, best) {
   res += _routeNavAttrs(r);
   if (!isMatched) {
     res += ' style="display:none"></webui-route>';
-    if (ctx.bw !== null) { _bwStr(ctx.bw, res); return ""; }
+    if (_routeCanFlush(ctx)) { _routeFlush(ctx, res); return ""; }
     return res;
   }
   const ri = ctx.routeChainIdx++;
@@ -674,10 +701,10 @@ function _renderRoute(ctx, s, _so, r, best) {
   if (r.cf) {
     const cfFn = _FNS[r.cf];
     if (!cfFn) throw new Error("Missing fragment: " + r.cf);
-    if (ctx.bw !== null) {
-      if (res.length > 0) { _bwStr(ctx.bw, res); res = ""; }
+    if (_routeCanFlush(ctx)) {
+      if (res.length > 0) { _routeFlush(ctx, res); res = ""; }
       const sub = cfFn(ctx, s, _so, null, null);
-      if (sub.length > 0) _bwStr(ctx.bw, sub);
+      if (sub.length > 0) _routeFlush(ctx, sub);
     } else {
       res += cfFn(ctx, s, _so, null, null);
     }
@@ -689,8 +716,8 @@ function _renderRoute(ctx, s, _so, r, best) {
     if (comp && comp.inter) res += " data-webui-interaction";
     if (ctx.str !== null) res += _strPrepGenRootStr(ctx, r.f);
     res += ">";
-    if (ctx.bw !== null) {
-      if (res.length > 0) { _bwStr(ctx.bw, res); res = ""; }
+    if (_routeCanFlush(ctx)) {
+      if (res.length > 0) { _routeFlush(ctx, res); res = ""; }
       _renderGeneratedComponent(ctx, s, _so, r.f, r.ss);
     } else {
       res += _renderGeneratedComponent(ctx, s, _so, r.f, r.ss);
@@ -701,7 +728,7 @@ function _renderRoute(ctx, s, _so, r, best) {
   ctx.routeBase = savedBase;
   ctx.routeChildren = savedChildren;
   res += "</webui-route>";
-  if (ctx.bw !== null) { _bwStr(ctx.bw, res); return ""; }
+  if (_routeCanFlush(ctx)) { _routeFlush(ctx, res); return ""; }
   return res;
 }
 function _renderOutlet(ctx, s, _so, outletStyleSource) {
@@ -711,7 +738,7 @@ function _renderOutlet(ctx, s, _so, outletStyleSource) {
   const best = _bestRoute(children, ctx.reqPath, ctx.routeBase);
   if (best === null) {
     const h = _hiddenRoutes(children, 0, children.length);
-    if (ctx.bw !== null) { if (h.length > 0) _bwStr(ctx.bw, h); return ""; }
+    if (_routeCanFlush(ctx)) { if (h.length > 0) _routeFlush(ctx, h); return ""; }
     return h;
   }
   let res = _hiddenRoutes(children, 0, best.idx);
@@ -732,10 +759,10 @@ function _renderOutlet(ctx, s, _so, outletStyleSource) {
     if (mc.cf) {
       const cfFn = _FNS[mc.cf];
       if (!cfFn) throw new Error("Missing fragment: " + mc.cf);
-      if (ctx.bw !== null) {
-        if (res.length > 0) { _bwStr(ctx.bw, res); res = ""; }
+      if (_routeCanFlush(ctx)) {
+        if (res.length > 0) { _routeFlush(ctx, res); res = ""; }
         const sub = cfFn(ctx, s, _so, null, null);
-        if (sub.length > 0) _bwStr(ctx.bw, sub);
+        if (sub.length > 0) _routeFlush(ctx, sub);
       } else {
         res += cfFn(ctx, s, _so, null, null);
       }
@@ -744,8 +771,8 @@ function _renderOutlet(ctx, s, _so, outletStyleSource) {
     if (comp && comp.inter) res += " data-webui-interaction";
     if (ctx.str !== null) res += _strPrepGenRootStr(ctx, mc.f);
     res += ">";
-    if (ctx.bw !== null) {
-      if (res.length > 0) { _bwStr(ctx.bw, res); res = ""; }
+    if (_routeCanFlush(ctx)) {
+      if (res.length > 0) { _routeFlush(ctx, res); res = ""; }
       _renderGeneratedComponent(ctx, s, _so, mc.f, allowBss);
     } else {
       res += _renderGeneratedComponent(ctx, s, _so, mc.f, allowBss);
@@ -756,7 +783,7 @@ function _renderOutlet(ctx, s, _so, outletStyleSource) {
     ctx.routeChildren = [];
   }
   res += _hiddenRoutes(children, best.idx + 1, children.length);
-  if (ctx.bw !== null) { if (res.length > 0) _bwStr(ctx.bw, res); return ""; }
+  if (_routeCanFlush(ctx)) { if (res.length > 0) _routeFlush(ctx, res); return ""; }
   return res;
 }
 "#,
@@ -821,9 +848,28 @@ impl<'a, 'b> RenderEmitter<'a, 'b> {
         }
         self.chunks.flush(self.out);
         push_indent(self.out, self.chunks.indent);
-        self.out.push_str(
-            "if (ctx.bw !== null && out.length > 0) { _bwStr(ctx.bw, out); out = \"\"; }\n",
-        );
+        if self.analyzed.flags.has_boundaries {
+            self.out.push_str(
+                "if (out.length > 0) { if (ctx.bw !== null) { _bwStr(ctx.bw, out); out = \"\"; } else if (_st !== null && !_st.captureStr && !_st.openActive) { _strPut(ctx, out); out = \"\"; } }\n",
+            );
+        } else {
+            self.out.push_str(
+                "if (ctx.bw !== null && out.length > 0) { _bwStr(ctx.bw, out); out = \"\"; }\n",
+            );
+        }
+    }
+
+    fn emit_bw_loop_flush(&mut self) {
+        push_indent(self.out, self.chunks.indent);
+        if self.analyzed.flags.has_boundaries {
+            self.out.push_str(
+                "if (out.length >= 1024) { if (ctx.bw !== null) { _bwStr(ctx.bw, out); out = \"\"; } else if (_st !== null && !_st.captureStr && !_st.openActive) { _strPut(ctx, out); out = \"\"; } }\n",
+            );
+        } else {
+            self.out.push_str(
+                "if (ctx.bw !== null && out.length >= 1024) { _bwStr(ctx.bw, out); out = \"\"; }\n",
+            );
+        }
     }
 }
 
@@ -886,7 +932,11 @@ fn collect_hoisted_local_roots<'a>(
                         record_cond(cond, &mut counts);
                     } else if !attr.template.is_empty() {
                         if let Some(tlist) = analyzed.protocol.fragments.get(&attr.template) {
-                            stack.push((&tlist.fragments, depth));
+                            for tf in &tlist.fragments {
+                                if let Some(Fragment::Signal(sig)) = tf.fragment.as_ref() {
+                                    record_path(&sig.value, &mut counts);
+                                }
+                            }
                         }
                     } else if !attr.raw_value && !attr.value.is_empty() {
                         record_path(&attr.value, &mut counts);
@@ -1011,10 +1061,7 @@ fn emit_fragment_function<'a>(
             EmitFrame::EndFor { for_id } => {
                 em.chunks.flush(em.out);
                 if em.is_flushing && analyzed.bw_flush_loops.contains(for_id) {
-                    push_indent(em.out, em.chunks.indent);
-                    em.out.push_str(
-                        "if (ctx.bw !== null && out.length >= 1024) { _bwStr(ctx.bw, out); out = \"\"; }\n",
-                    );
+                    em.emit_bw_loop_flush();
                 }
                 em.chunks.indent -= 1;
                 push_indent(em.out, em.chunks.indent);
@@ -1296,10 +1343,7 @@ fn emit_fragment_function<'a>(
                                     .bw_flush_loops
                                     .contains(for_loop.fragment_id.as_str())
                             {
-                                push_indent(em.out, em.chunks.indent);
-                                em.out.push_str(
-                                    "if (ctx.bw !== null && out.length >= 1024) { _bwStr(ctx.bw, out); out = \"\"; }\n",
-                                );
+                                em.emit_bw_loop_flush();
                             }
                             em.chunks.indent -= 1;
                             push_indent(em.out, em.chunks.indent);
@@ -1343,9 +1387,15 @@ fn emit_fragment_function<'a>(
 
     em.chunks.flush(em.out);
     if em.is_flushing {
-        em.out.push_str(
-            "  if (ctx.bw !== null) { if (out.length > 0) _bwStr(ctx.bw, out); return \"\"; }\n",
-        );
+        if analyzed.flags.has_boundaries {
+            em.out.push_str(
+                "  if (ctx.bw !== null) { if (out.length > 0) _bwStr(ctx.bw, out); return \"\"; }\n  if (_st !== null && !_st.captureStr && !_st.openActive) { if (out.length > 0) _strPut(ctx, out); return \"\"; }\n",
+            );
+        } else {
+            em.out.push_str(
+                "  if (ctx.bw !== null) { if (out.length > 0) _bwStr(ctx.bw, out); return \"\"; }\n",
+            );
+        }
     }
     em.out.push_str("  return out;\n}\n");
     Ok(())
@@ -2177,7 +2227,7 @@ fn emit_public_render(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     out.push_str("  const bw = useBw ? _bwNew(_bwHint) : null;\n");
     let _ = writeln!(
         out,
-        "  const ctx = {{ out: \"\", bw, entryId, reqPath, routeBase: \"/\", routeChildren: [], routeChainIdx: 0, nonce, headInject, bodyInject, invOpt, sInvOpt, inj, ab, fastShadow: {fast_shadow_cond}, rc: new Uint8Array(_RC_BYTES), bis: new Uint8Array(_BIS_BYTES), bss: _HYDRATION && !zstr, ssr: [], dsr: new Set(), ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false, bodyEndEmitted: false, casEmitted: false, chainPlan: null, reach: null, hasLazy: {has_lazy}, activeLazy: null, str: null, zstr, zhead: false, zbody: false }};"
+        "  const ctx = {{ out: \"\", bw, entryId, reqPath, routeBase: \"/\", routeChildren: [], routeChainIdx: 0, nonce, headInject, bodyInject, invOpt, sInvOpt, inj, ab, fastShadow: {fast_shadow_cond}, rc: new Uint8Array(_RC_BYTES), bis: new Uint8Array(_BIS_BYTES), bss: _HYDRATION && !zstr, ssr: [], dsr: new Set(), ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false, bodyEndEmitted: false, casEmitted: false, chainPlan: null, routePlan: null, reach: null, hasLazy: {has_lazy}, activeLazy: null, str: null, zstr, zhead: false, zbody: false }};"
     );
     out.push_str(
         r#"  let html;

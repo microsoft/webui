@@ -1336,11 +1336,6 @@ fn emit_streaming_component(
             push_js_string(out, tag);
             out.push_str(", routed: [] });\n");
         }
-        if analyzed.bw_flushing_fragments.contains(tag) {
-            out.push_str(
-                "    if (ctx.bw === null && !ctx.str.captureStr && !ctx.str.openActive) _strPromoteBw(ctx, 4096);\n",
-            );
-        }
         let _ = writeln!(
             out,
             "    _strWrite(ctx, _f{target_slot}(ctx, s, _so, {pvar}, null));"
@@ -2113,12 +2108,31 @@ function* _strRenderOutlet(ctx) {
         emit_deferred_patch_helpers(out);
     }
     out.push_str(&format!(
-        r#"function _copyOwnObj(obj) {{
+        r#"const _toStr = Object.prototype.toString;
+function _unboxObj(v) {{
+  const tag = _toStr.call(v);
+  if (tag === "[object Number]") {{ const n = Number(v); return Number.isFinite(n) ? n : null; }}
+  if (tag === "[object String]") return String(v);
+  if (tag === "[object Boolean]") return Boolean.prototype.valueOf.call(v);
+  if (tag === "[object BigInt]") return BigInt.prototype.valueOf.call(v);
+  return v;
+}}
+function _unwrapClone(v, key) {{
+  if (v !== null && typeof v === "object") {{
+    if (typeof v.toJSON === "function") v = v.toJSON(key);
+    if (v !== null && typeof v === "object" && !Array.isArray(v)) {{
+      const p = Object.getPrototypeOf(v);
+      if (p !== Object.prototype && p !== null) v = _unboxObj(v);
+    }}
+  }}
+  return v;
+}}
+function _copyOwnObj(obj) {{
   const out = {{ ...obj }};
   return out;
 }}
-function _cloneJsonSlow(root) {{
-  root = _unwrapJson(root, "");
+function _cloneJsonSlow(root, unwrapped) {{
+  if (!unwrapped) root = _unwrapClone(root, "");
   if (root === null || typeof root !== "object") {{
     return typeof root === "number" && !Number.isFinite(root) ? null : root;
   }}
@@ -2134,7 +2148,7 @@ function _cloneJsonSlow(root) {{
     stack.push({{ src, dst: null, exit: true }});
     if (Array.isArray(src)) {{
       for (let i = 0; i < src.length; i++) {{
-        let v = _unwrapJson(src[i], "" + i);
+        let v = _unwrapClone(src[i], "" + i);
         if (v === null || typeof v !== "object") {{
           if (typeof v === "number") dst[i] = Number.isFinite(v) ? v : null;
           else if (v === undefined || typeof v === "function" || typeof v === "symbol") dst[i] = null;
@@ -2150,7 +2164,7 @@ function _cloneJsonSlow(root) {{
       const ks = Object.keys(src);
       for (let i = 0; i < ks.length; i++) {{
         const k = ks[i];
-        let v = _unwrapJson(src[k], k);
+        let v = _unwrapClone(src[k], k);
         if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
         if (v === null || typeof v !== "object") {{
           _setOwn(dst, k, typeof v === "number" && !Number.isFinite(v) ? null : v);
@@ -2165,36 +2179,25 @@ function _cloneJsonSlow(root) {{
   }}
   return out;
 }}
-function _cloneJsonFast(root) {{
-  if (root === null || typeof root !== "object") {{
-    return typeof root === "number" && !Number.isFinite(root) ? null : root;
-  }}
-  if (typeof root.toJSON === "function") {{
-    root = root.toJSON("");
-    if (root === null || typeof root !== "object") {{
-      return typeof root === "number" && !Number.isFinite(root) ? null : root;
-    }}
-  }}
+function _cloneUnwrappedFast(root) {{
   const out = Array.isArray(root) ? root.slice() : {{ ...root }};
   const stack = [out, 0];
   while (stack.length > 0) {{
     const depth = stack.pop();
     const cur = stack.pop();
-    if (depth > 64) return _cloneJsonSlow(root);
+    if (depth > 64) return _cloneJsonSlow(root, true);
     if (Array.isArray(cur)) {{
       for (let i = 0, n = cur.length; i < n; i++) {{
         let v = cur[i];
         const t = typeof v;
         if (t === "string" || t === "boolean" || v === null || t === "bigint") continue;
         if (t === "object") {{
-          if (typeof v.toJSON === "function") {{
-            v = v.toJSON("" + i);
-            if (v === null || typeof v !== "object") {{
-              cur[i] = (v === undefined || typeof v === "function" || typeof v === "symbol")
-                ? null
-                : (typeof v === "number" && !Number.isFinite(v) ? null : v);
-              continue;
-            }}
+          v = _unwrapClone(v, "" + i);
+          if (v === null || typeof v !== "object") {{
+            cur[i] = (v === undefined || typeof v === "function" || typeof v === "symbol")
+              ? null
+              : (typeof v === "number" && !Number.isFinite(v) ? null : v);
+            continue;
           }}
           const c = Array.isArray(v) ? v.slice() : {{ ...v }};
           cur[i] = c;
@@ -2211,13 +2214,11 @@ function _cloneJsonFast(root) {{
         const t = typeof v;
         if (t === "string" || t === "boolean" || v === null || t === "bigint") continue;
         if (t === "object") {{
-          if (typeof v.toJSON === "function") {{
-            v = v.toJSON(k);
-            if (v === null || typeof v !== "object") {{
-              if (v === undefined || typeof v === "function" || typeof v === "symbol") delete cur[k];
-              else _setOwn(cur, k, typeof v === "number" && !Number.isFinite(v) ? null : v);
-              continue;
-            }}
+          v = _unwrapClone(v, k);
+          if (v === null || typeof v !== "object") {{
+            if (v === undefined || typeof v === "function" || typeof v === "symbol") delete cur[k];
+            else _setOwn(cur, k, typeof v === "number" && !Number.isFinite(v) ? null : v);
+            continue;
           }}
           const c = Array.isArray(v) ? v.slice() : {{ ...v }};
           _setOwn(cur, k, c);
@@ -2232,23 +2233,33 @@ function _cloneJsonFast(root) {{
   }}
   return out;
 }}
+function _cloneJsonFast(root) {{
+  root = _unwrapClone(root, "");
+  if (root === null || typeof root !== "object") {{
+    return typeof root === "number" && !Number.isFinite(root) ? null : root;
+  }}
+  return _cloneUnwrappedFast(root);
+}}
 function _initStreamState(rawState, allow) {{
   if (typeof rawState === "string" || rawState instanceof Uint8Array) {{
     return {{ state: _parseState(rawState), keyJson: Object.create(null) }};
   }}
-  if (allow === null || !_isObj(rawState)) {{
-    return {{ state: _cloneJsonFast(rawState), keyJson: Object.create(null) }};
+  const unwrapped = _unwrapClone(rawState, "");
+  if (unwrapped === null || typeof unwrapped !== "object") {{
+    return {{ state: typeof unwrapped === "number" && !Number.isFinite(unwrapped) ? null : unwrapped, keyJson: Object.create(null) }};
+  }}
+  if (allow === null || Array.isArray(unwrapped)) {{
+    return {{ state: _cloneUnwrappedFast(unwrapped), keyJson: Object.create(null) }};
   }}
   const out = {{}};
-  for (const k in rawState) {{
-    if (!allow.has(k) || !_h(rawState, k)) continue;
-    let v = rawState[k];
+  for (const k in unwrapped) {{
+    if (!allow.has(k) || !_h(unwrapped, k)) continue;
+    const v = _unwrapClone(unwrapped[k], k);
     if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
     if (v === null || typeof v !== "object") {{
       _setOwn(out, k, typeof v === "number" && !Number.isFinite(v) ? null : v);
     }} else {{
-      const c = _cloneJsonFast(v);
-      if (c !== undefined) _setOwn(out, k, c);
+      _setOwn(out, k, _cloneUnwrappedFast(v));
     }}
   }}
   return {{ state: out, keyJson: Object.create(null) }};
@@ -2287,10 +2298,15 @@ function _jeq(a, b) {{
   return true;
 }}
 function _overlayState(cur, next, clone, curKeyJson) {{
-  if (!_isObj(next)) return {{ state: clone ? _cloneJsonFast(next) : next, keyJson: Object.create(null), changed: true, chgAll: true, chgKeys: [] }};
+  if (clone) next = _unwrapClone(next, "");
+  if (!_isObj(next)) {{
+    const val = (clone && next !== null && typeof next === "object")
+      ? _cloneUnwrappedFast(next)
+      : (typeof next === "number" && !Number.isFinite(next) ? null : next);
+    return {{ state: val, keyJson: Object.create(null), changed: true, chgAll: true, chgKeys: [] }};
+  }}
   if (!_isObj(cur)) {{
-    const init = clone ? _initStreamState(next, null) : {{ state: _copyOwnObj(next), keyJson: Object.create(null) }};
-    return {{ state: init.state, keyJson: init.keyJson, changed: true, chgAll: true, chgKeys: [] }};
+    return {{ state: clone ? _cloneUnwrappedFast(next) : _copyOwnObj(next), keyJson: Object.create(null), changed: true, chgAll: true, chgKeys: [] }};
   }}
   const keys = Object.keys(next);
   if (keys.length === 0) {{
@@ -2302,7 +2318,8 @@ function _overlayState(cur, next, clone, curKeyJson) {{
   const chgKeys = [];
   let chgAll = false;
   for (let i = 0; i < keys.length; i++) {{
-    const k = keys[i], nv = next[k];
+    const k = keys[i];
+    const nv = clone ? _unwrapClone(next[k], k) : next[k];
     if (nv === undefined || typeof nv === "function" || typeof nv === "symbol") continue;
     const had = _h(cur, k);
     const cv = had ? cur[k] : undefined;
@@ -2320,8 +2337,7 @@ function _overlayState(cur, next, clone, curKeyJson) {{
       continue;
     }}
     if (had && cv === nv && !clone) continue;
-    const ownedNv = clone ? _cloneJsonFast(nv) : nv;
-    if (ownedNv === undefined) continue;
+    const ownedNv = clone ? _cloneUnwrappedFast(nv) : nv;
     if (had && _jeq(cv, ownedNv)) continue;
     changed = true;
     delete nextKeyJson[k];
@@ -2399,7 +2415,7 @@ export function streamResponse(options) {{
     ab: _DEF_BASE || null, fastShadow: false, rc: new Uint8Array(_RC_BYTES),
     bis: new Uint8Array(_BIS_BYTES), bss: false, ssr: [], dsr: new Set(),
     ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false,
-    bodyEndEmitted: false, casEmitted: false, chainPlan: null, reach: null,
+    bodyEndEmitted: false, casEmitted: false, chainPlan: null, routePlan: null, reach: null,
     hasLazy: {has_lazy}, activeLazy: null, str: st,
   }};
   function takeBytes() {{
@@ -2655,7 +2671,7 @@ export function streamResponse(options) {{
             "null"
         },
         allow_expr = if analyzed.flags.has_routes && analyzed.hydration && !analyzed.flags.has_lazy_if {
-            "_getRoutePlan(entryId, reqPath).neededRoots"
+            "_getCtxRoutePlan(ctx).neededRoots"
         } else {
             "null"
         }

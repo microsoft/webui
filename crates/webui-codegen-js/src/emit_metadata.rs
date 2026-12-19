@@ -705,11 +705,11 @@ fn emit_static_bootstrap_cache(out: &mut String, analyzed: &AnalyzedProtocol<'_>
     );
 
     if analyzed.flags.has_routes {
-        out.push_str("const _ROUTE_CACHE = Object.create(null);\nlet _routeCacheCount = 0;\n");
+        out.push_str("const _ROUTE_CACHE = new Map();\n");
         out.push_str(
             r#"function _getRoutePlan(entryId, reqPath) {
   const ck = entryId + "\0" + reqPath;
-  let plan = _ROUTE_CACHE[ck];
+  let plan = _ROUTE_CACHE.get(ck);
   if (plan !== undefined) return plan;
   const reach = _collectReachable(entryId, reqPath, null, false);
   const chainPlan = _collectChainPlan(entryId, reqPath);
@@ -763,19 +763,72 @@ fn emit_static_bootstrap_cache(out: &mut String, analyzed: &AnalyzedProtocol<'_>
     const nr = new Set(["$webui"]);
     for (let i = 0; i < surf.keys.length; i++) nr.add(surf.keys[i]);
     if (reads !== null) for (let i = 0; i < reads.keys.length; i++) nr.add(reads.keys[i]);
-    const eg = _FGRAPH[entryId];
-    if (eg && eg.rk) for (let j = 0; j < eg.rk.length; j++) nr.add(eg.rk[j]);
-    for (let i = 0; i < reach.length; i++) {
-      const nm = reach[i], cf = _CFRAG[nm], c = _COMP[cf ? cf.o : nm];
-      if (!c) { allProjected = false; break; }
-      const nmode = cf ? cf.sm : c.nm;
-      const nkeys = cf ? cf.sk : c.nk;
-      if (nmode === 2) { allProjected = false; break; }
-      if (nmode === 1 || (nmode === null && nkeys.length > 0)) {
-        for (let j = 0; j < nkeys.length; j++) nr.add(nkeys[j]);
+    const srvVisited = new Set();
+    const srvStack = [{ id: entryId, base: "/" }];
+    while (srvStack.length > 0) {
+      const q = srvStack.pop();
+      if (!q.id) continue;
+      const vk = q.id + "\0" + q.base;
+      if (srvVisited.has(vk)) continue;
+      srvVisited.add(vk);
+      const cf = _CFRAG[q.id];
+      if (cf) {
+        if (cf.sm === 2) { allProjected = false; break; }
+        if (cf.sm === 1 || (cf.sm === null && cf.sk.length > 0)) {
+          for (let j = 0; j < cf.sk.length; j++) nr.add(cf.sk[j]);
+        }
+        for (let j = cf.d.length - 1; j >= 0; j--) srvStack.push({ id: cf.d[j], base: q.base });
       }
-      const g = _FGRAPH[nm];
-      if (g && g.rk) for (let j = 0; j < g.rk.length; j++) nr.add(g.rk[j]);
+      const c = _COMP[cf ? cf.o : q.id];
+      if (c) {
+        if (c.hm === 2 || c.nm === 2) { allProjected = false; break; }
+        if (c.hm === 1 || (c.hm === 0 && c.hk.length > 0)) {
+          for (let j = 0; j < c.hk.length; j++) nr.add(c.hk[j]);
+        }
+        if (c.nm === 1 || (c.nm === null && c.nk.length > 0)) {
+          for (let j = 0; j < c.nk.length; j++) nr.add(c.nk[j]);
+        }
+      }
+      const g = _FGRAPH[q.id];
+      if (!g) continue;
+      if (g.rk) for (let j = 0; j < g.rk.length; j++) nr.add(g.rk[j]);
+      const best = g.r.length > 0 ? _bestRoute(g.r, reqPath, q.base) : null;
+      for (let j = g.e.length - 1; j >= 0; j--) {
+        const e = g.e[j];
+        if (e.k === 0 || e.k === 1 || e.k === 3) srvStack.push({ id: e.id, base: q.base });
+        else if (e.k === 2 && !e.lz) srvStack.push({ id: e.id, base: q.base });
+        else if (e.k === 4) {
+          const r = g.r[e.ri];
+          if (best !== null && (best.idx === e.ri || best.r.f === r.f)) {
+            if (r.cf) srvStack.push({ id: r.cf, base: q.base });
+            const cb = _computeBase(reqPath, best.m.consumed);
+            if (r.f) srvStack.push({ id: r.f, base: cb });
+            let cur = r.ch, cbase = cb;
+            while (cur.length > 0) {
+              const cm = _bestRoute(cur, reqPath, cbase);
+              if (cm === null) break;
+              const nb = cm.m.consumed > 0 ? _computeBase(reqPath, cm.m.consumed) : cbase;
+              if (cm.r.cf) srvStack.push({ id: cm.r.cf, base: nb });
+              if (cm.r.f) srvStack.push({ id: cm.r.f, base: nb });
+              cur = cm.r.ch; cbase = nb;
+            }
+          }
+        }
+      }
+    }
+    if (allProjected) {
+      for (let i = 0; i < reach.length; i++) {
+        const nm = reach[i], cf = _CFRAG[nm], c = _COMP[cf ? cf.o : nm];
+        if (!c) { allProjected = false; break; }
+        const nmode = cf ? cf.sm : c.nm;
+        const nkeys = cf ? cf.sk : c.nk;
+        if (nmode === 2) { allProjected = false; break; }
+        if (nmode === 1 || (nmode === null && nkeys.length > 0)) {
+          for (let j = 0; j < nkeys.length; j++) nr.add(nkeys[j]);
+        }
+        const g = _FGRAPH[nm];
+        if (g && g.rk) for (let j = 0; j < g.rk.length; j++) nr.add(g.rk[j]);
+      }
     }
     if (allProjected) neededRoots = nr;
   }
@@ -786,10 +839,8 @@ fn emit_static_bootstrap_cache(out: &mut String, analyzed: &AnalyzedProtocol<'_>
   const styleSpecsStr = styleSpecs.length > 0 ? _jstr(styleSpecs) : null;
   const keyPrefixes = surf.keys.map((k) => JSON.stringify(k) + ":");
   plan = { reach, chainPlan, chainJson, chainStr, surf, keyPrefixes, reads, cssHrefs, cssHrefsStr, styleSpecs, styleSpecsStr, styleRoots, cfragInv, neededRoots, templatesJson, templatesSuffixBytes, stylesByBis: Object.create(null), stylesByBisCount: 0 };
-  if (_routeCacheCount < 128) {
-    _ROUTE_CACHE[ck] = plan;
-    _routeCacheCount++;
-  }
+  if (_ROUTE_CACHE.size >= 128) _ROUTE_CACHE.delete(_ROUTE_CACHE.keys().next().value);
+  _ROUTE_CACHE.set(ck, plan);
   return plan;
 }
 "#,

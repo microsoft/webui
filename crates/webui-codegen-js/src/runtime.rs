@@ -60,9 +60,9 @@ const _U64_MAX = 18446744073709551615n;
 const _EMPTY_U8 = _B ? _B.alloc(0) : new Uint8Array(0);
 function _enc(s) { return _B ? _B.from(s) : _te.encode(s); }
 let _bwHint = 16384;
-let _bwStreamHint = 32768;
+let _bwStreamHint = 16384;
 function _bwNew(cap) {
-  return { b: _B ? _B.allocUnsafe(cap) : new Uint8Array(cap), p: 0 };
+  return { b: _B ? _B.allocUnsafe(cap) : new Uint8Array(cap), p: 0, hs: 0 };
 }
 function _bwGrow(w, need) {
   let cap = w.b.length;
@@ -78,9 +78,41 @@ function _bwGrow(w, need) {
   else next.set(w.b.subarray(0, w.p));
   w.b = next;
 }
+function _bwFlushHs(w) {
+  if (w.hs === 0) return;
+  if (w.p + 3 > w.b.length) _bwGrow(w, 3);
+  w.b[w.p] = 0xef; w.b[w.p + 1] = 0xbf; w.b[w.p + 2] = 0xbd;
+  w.p += 3;
+  w.hs = 0;
+}
 function _bwStr(w, s) {
-  const n = s.length;
+  let n = s.length;
   if (n === 0) return;
+  if (w.hs !== 0) {
+    const c0 = s.charCodeAt(0);
+    if (c0 >= 0xdc00 && c0 <= 0xdfff) {
+      const cp = 0x10000 + ((w.hs - 0xd800) << 10) + (c0 - 0xdc00);
+      if (w.p + 4 > w.b.length) _bwGrow(w, 4);
+      w.b[w.p] = 0xf0 | (cp >> 18);
+      w.b[w.p + 1] = 0x80 | ((cp >> 12) & 0x3f);
+      w.b[w.p + 2] = 0x80 | ((cp >> 6) & 0x3f);
+      w.b[w.p + 3] = 0x80 | (cp & 0x3f);
+      w.p += 4;
+      w.hs = 0;
+      if (n === 1) return;
+      s = s.slice(1);
+      n--;
+    } else {
+      _bwFlushHs(w);
+    }
+  }
+  const last = s.charCodeAt(n - 1);
+  if (last >= 0xd800 && last <= 0xdbff) {
+    w.hs = last;
+    if (n === 1) return;
+    s = s.slice(0, n - 1);
+    n--;
+  }
   if (w.p + n * 3 > w.b.length) {
     const bl = _byteLen(s);
     if (w.p + bl > w.b.length) _bwGrow(w, bl);
@@ -94,20 +126,42 @@ function _bwStr(w, s) {
 function _bwBytes(w, src) {
   const n = src.byteLength;
   if (n === 0) return;
+  if (w.hs !== 0) _bwFlushHs(w);
   if (w.p + n > w.b.length) _bwGrow(w, n);
   if (_B) src.copy(w.b, w.p);
   else w.b.set(src, w.p);
   w.p += n;
 }
-function _bwFinish(w) {
+function _bwOut(w) {
+  if (w.hs !== 0) _bwFlushHs(w);
   const p = w.p;
-  if (p > _bwHint && p <= 2097152) _bwHint = (p + 8191) & ~4095;
+  if (p === 0) return _EMPTY_U8;
+  if (w.b.length > 16384 && p * 3 < w.b.length && (w.b.length - p) > 16384) {
+    const out = _B ? _B.allocUnsafe(p) : new Uint8Array(p);
+    if (_B) w.b.copy(out, 0, 0, p);
+    else out.set(w.b.subarray(0, p));
+    return out;
+  }
   return w.b.subarray(0, p);
 }
+function _bwAdjustHint(hint, p, minHint, maxHint) {
+  const target = p <= minHint ? minHint : (p <= maxHint ? ((p + 8191) & ~4095) : maxHint);
+  if (target > hint) return target;
+  if (target < hint) {
+    const next = (hint + target) >> 1;
+    return next <= minHint ? minHint : ((next + 4095) & ~4095);
+  }
+  return hint;
+}
+function _bwFinish(w) {
+  const out = _bwOut(w);
+  _bwHint = _bwAdjustHint(_bwHint, out.byteLength, 16384, 2097152);
+  return out;
+}
 function _bwTake(w) {
-  const p = w.p;
-  if (p > _bwStreamHint && p <= 524288) _bwStreamHint = (p + 8191) & ~4095;
-  return w.b.subarray(0, p);
+  const out = _bwOut(w);
+  _bwStreamHint = _bwAdjustHint(_bwStreamHint, out.byteLength, 16384, 524288);
+  return out;
 }
 function _setOwn(dst, k, v) {
   if (k === "__proto__") Object.defineProperty(dst, k, { value: v, writable: true, enumerable: true, configurable: true });
@@ -1625,15 +1679,14 @@ function _buildBootstrapTemplatesJson(tags, knownInv) {
 fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     let has_routes = analyzed.flags.has_routes;
     out.push_str(
-        r#"const _REACH_CACHE = Object.create(null);
-let _reachCacheCount = 0;
+        r#"const _REACH_CACHE = new Map();
 function _collectReachable(entryId, reqPath, activeLazy, rootInv) {
   let ck = null;
   if (activeLazy === null) {
     ck = reqPath === null
       ? (entryId + (rootInv ? "\x01" : "\x00"))
       : (entryId + "\0" + reqPath + (rootInv ? "\x01" : "\x00"));
-    const hit = _REACH_CACHE[ck];
+    const hit = _REACH_CACHE.get(ck);
     if (hit !== undefined) return hit;
   }
   const stack = [{ id: entryId, inv: rootInv, base: "/" }];
@@ -1723,9 +1776,9 @@ function _collectReachable(entryId, reqPath, activeLazy, rootInv) {
     out.push_str(
         r#"    }
   }
-  if (ck !== null && _reachCacheCount < 512) {
-    _REACH_CACHE[ck] = out;
-    _reachCacheCount++;
+  if (ck !== null) {
+    if (_REACH_CACHE.size >= 512) _REACH_CACHE.delete(_REACH_CACHE.keys().next().value);
+    _REACH_CACHE.set(ck, out);
   }
   return out;
 }
