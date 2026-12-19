@@ -354,35 +354,41 @@ function refreshViewport(s: VState): void {
   const de = s.d.documentElement;
   const win = s.d.defaultView;
   const r = s.sr;
-  s.rt = win?.getComputedStyle?.(s.el).direction === 'rtl';
+  const es = win?.getComputedStyle?.(s.el);
+  s.rt = es?.direction === 'rtl';
   const winH = win?.innerHeight || de.clientHeight || 600;
   const winW = win?.innerWidth || de.clientWidth || 800;
   if (!r || isWin(r)) { s.vh = winH; s.vw = winW; return; }
   const ch = r.clientHeight;
   const cw = r.clientWidth;
-  // An outer scrollport can start underfilled and become scrollable without resizing.
-  s.vh = !ch || (r === s.el && ch > winH && r.scrollHeight <= ch + 2) ? winH : ch;
-  s.vw = !cw || (r === s.el && cw > winW && r.scrollWidth <= cw + 2) ? winW : cw;
+  const overY = ch > winH && r.scrollHeight <= ch + 2;
+  const overX = cw > winW && r.scrollWidth <= cw + 2;
+  const rs = overY || overX ? (r === s.el ? es : win?.getComputedStyle?.(r)) : null;
+  s.vh = !ch || (overY && rs?.overflowY !== 'auto' && rs?.overflowY !== 'scroll') ? winH : ch;
+  s.vw = !cw || (overX && rs?.overflowX !== 'auto' && rs?.overflowX !== 'scroll') ? winW : cw;
 }
 
-function refreshOrigin(s: VState, entry?: IntersectionObserverEntry): void {
+function refreshOrigin(s: VState, entry?: IntersectionObserverEntry): number {
   const r = s.sr;
-  if (!r || r === s.el) { s.oy = s.ox = 0; return; }
+  if (!r || r === s.el) { s.oy = s.ox = 0; return 0; }
   let top = 0;
   let left = 0;
+  let right = s.vw;
   if (!isWin(r)) {
     const rr = entry ? entry.rootBounds : r.getBoundingClientRect();
-    if (!rr) return;
-    // IO expands the scrollport symmetrically; a direct rect includes borders.
-    top = rr.top + (entry ? (rr.height - s.vh) / 2 : r.clientTop);
+    if (!rr) return 0;
+    // rootMargin '100% 0px' triples rootBounds.height around the scrollport; a direct rect includes borders.
+    top = rr.top + (entry ? rr.height / 3 : r.clientTop);
     left = rr.left + (entry ? 0 : r.clientLeft);
+    right = entry ? rr.right : left + r.clientWidth;
   }
   const cr = entry ? entry.boundingClientRect : s.el.getBoundingClientRect();
   const sx = scrollPos(r, true);
   s.oy = max(0, cr.top - top + scrollPos(r));
   s.ox = s.rt
-    ? max(0, left + s.vw - cr.right - sx)
+    ? max(0, right - cr.right - sx)
     : max(0, cr.left - left + sx);
+  return cr.height;
 }
 
 function scrollPos(r: HTMLElement | Window, x?: boolean): number {
@@ -1070,14 +1076,23 @@ function syncData(s: VState): void {
 
   const prevItems = s.it;
   const prevTot = s.tt;
-  const prevAk = s.ak;
-  const prevAi = s.ai;
-  const prevAo = prevAi >= 0 ? offOf(s, prevAi) : s.ao;
   // A following sibling can be the browser's anchor even when the list opts
   // out. Capture the reading position before removing rows or resizing spacers.
   const outer = s.an === s.sr && s.an !== s.el && !s.gr && !s.sp && !s.pi ? s.an : null;
+  const beforeH = outer && outer.clientHeight > 0 ? refreshOrigin(s) : 0;
   const extent = outer ? totalPx(s) : 0;
   const top = outer && !activeRail(s, extent) ? outer.scrollTop - s.oy : -1;
+  let prevAi = s.ai;
+  let prevAk = s.ak;
+  let prevAo = prevAi >= 0 ? offOf(s, prevAi) : s.ao;
+  if (outer && top >= 0 && top < extent && prevTot > 0) {
+    const liveIdx = idxAt(s, top);
+    if (hasItem(s, liveIdx)) {
+      prevAi = liveIdx;
+      prevAk = extractItemKey(itemAt(s, liveIdx), s.kp, liveIdx);
+      prevAo = offOf(s, liveIdx);
+    }
+  }
 
   loadData(s);
   s.sb = 0; s.si = -1;
@@ -1135,14 +1150,22 @@ function syncData(s: VState): void {
   }
 
   const past = top > 0 && top >= extent;
-  const nextExtent = outer ? totalPx(s) : 0;
+  let nextExtent = outer ? totalPx(s) : 0;
   if (outer && (kept || past) && top >= 0 && !activeRail(s, nextExtent)) {
-    const delta = past ? nextExtent - extent : shiftPx;
-    const target = top > 0 || s.p.an === ANCHOR_END ? max(0, top + delta) : 0;
+    let delta = past ? nextExtent - extent : shiftPx;
+    let target = top > 0 || s.p.an === ANCHOR_END ? max(0, top + delta) : 0;
     reconcileViewport(s, true, true, target);
+    if (past && s.me && outer.clientHeight > 0) {
+      for (const row of s.rm.values()) {
+        if (row.element) s.me.recordSize(row.index, row.element.getBoundingClientRect().height);
+      }
+      nextExtent = totalPx(s);
+      delta = s.el.getBoundingClientRect().height - beforeH;
+      target = max(0, top + delta);
+    }
     // Commit once, after native anchoring has seen the final list extent.
     const nearEnd = !past && (extent !== nextExtent || Boolean(s.me)) && top + s.vh >= min(extent, nextExtent);
-    if ((target !== top || nearEnd) && outer.scrollTop !== s.oy + target) writeTop(s, target);
+    if (!activeRail(s, nextExtent) && (target !== top || nearEnd) && outer.scrollTop !== s.oy + target) writeTop(s, target);
   } else {
     if (!s.pi) shiftScroll(s, shiftPx);
     reconcileViewport(s, true, true);

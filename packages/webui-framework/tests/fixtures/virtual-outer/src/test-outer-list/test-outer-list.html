@@ -23,3 +23,16 @@
   </div>
   <footer>After measured rows</footer>
 </div>
+<div id="shared">
+  <div id="shared-first">
+    <for each="row in first" key="{{row}}" virtual-row-size="33" virtual-scroll-root="#shared">
+      <div class="row">First {{row}}</div>
+    </for>
+  </div>
+  <div id="shared-second">
+    <for each="row in second" key="{{row}}" virtual-row-size="33" virtual-scroll-root="#shared">
+      <div class="row">Second {{row}}</div>
+    </for>
+  </div>
+  <footer>After shared lists</footer>
+</div>

@@ -155,10 +155,25 @@ test('tail deletion keeps a surviving reading row and lets native anchoring keep
     await settle();
     host.rows = host.rows.slice(0, 100);
     await settle();
+    const deleted = {
+      top: outer.scrollTop,
+      footerY: footerY(),
+      labels: visibleLabels(),
+    };
+
+    // Settle at Row 99 (3774), then jump to Row 112 and delete it in the same task before rAF.
+    host.rows = Array.from({ length: 120 }, (_, i) => i);
+    await settle();
+    outer.scrollTop = 3774;
+    await settle();
+    outer.scrollTop = 4203;
+    host.rows = host.rows.slice(0, 100);
+    await settle();
     return {
       initialFooterY,
       kept,
-      deleted: {
+      deleted,
+      sameTaskDeleted: {
         top: outer.scrollTop,
         footerY: footerY(),
         labels: visibleLabels(),
@@ -170,11 +185,13 @@ test('tail deletion keeps a surviving reading row and lets native anchoring keep
     y: 0,
     labels: ['Row 112', 'Row 113', 'Row 114'],
   });
-  expect(result.deleted).toEqual({
+  const expectedDeleted = {
     top: 3543,
     footerY: result.initialFooterY,
     labels: Array.from({ length: 8 }, (_, i) => `Row ${92 + i}`),
-  });
+  };
+  expect(result.deleted).toEqual(expectedDeleted);
+  expect(result.sameTaskDeleted).toEqual(expectedDeleted);
 });
 
 test('an initially empty tall root covers its full height and preserves the row when the rail activates', async ({ page }) => {
@@ -234,3 +251,129 @@ test('replacing a tall measured row below the reading row preserves its position
   });
   expect(result).toEqual({ before: 3696, afterShrink: 3696, shrink: 99, afterGrow: 3696, grow: 99 });
 });
+
+test('keeps hydration bounded while an outer scroll root stylesheet is delayed', async ({ page }) => {
+  let realCss = '';
+  await page.route('**/*.css', async route => {
+    const response = await route.fetch();
+    realCss = await response.text();
+    await route.fulfill({ status: 200, contentType: 'text/css', body: '' });
+  });
+  try {
+    await page.goto('/virtual-outer/fixture.html');
+    await page.waitForFunction(() => document.querySelector<TestOuterList>('test-outer-list')?.$hydratedFromSSR);
+    const pending = await page.locator('#outer').evaluate(outer => ({
+      clientHeight: outer.clientHeight,
+      windowHeight: window.innerHeight,
+      mounted: outer.querySelectorAll('.row').length,
+    }));
+    expect(pending.clientHeight).toBeGreaterThan(pending.windowHeight);
+    expect(pending.mounted).toBeLessThan(40);
+
+    // Apply the delayed stylesheet rules after hydration and wait for ResizeObserver delivery.
+    const labels = await page.locator('test-outer-list').evaluate(async (host, css) => {
+      const outer = host.shadowRoot!.getElementById('outer')!;
+      await new Promise<void>(resolve => {
+        new ResizeObserver((_, observer) => {
+          if (outer.clientHeight === 736) {
+            observer.disconnect();
+            requestAnimationFrame(() => resolve());
+          }
+        }).observe(outer);
+        const style = document.createElement('style');
+        style.textContent = css;
+        host.shadowRoot!.appendChild(style);
+      });
+      outer.scrollTop = 1600;
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const top = outer.getBoundingClientRect().top + outer.clientTop;
+      const bottom = top + outer.clientHeight;
+      return Array.from(outer.querySelectorAll('.row'))
+        .filter(row => {
+          const rect = row.getBoundingClientRect();
+          return rect.bottom > top && rect.top < bottom;
+        })
+        .map(row => row.textContent);
+    }, realCss);
+    expect(labels).toEqual(Array.from({ length: 23 }, (_, i) => `Row ${33 + i}`));
+  } finally {
+    await page.unroute('**/*.css');
+  }
+});
+
+test('batched edits to sibling lists sharing an outer root refresh origin before compensating', async ({ page }) => {
+  const result = await page.locator('test-outer-list').evaluate(async (host: TestOuterList) => {
+    const shared = host.shadowRoot!.getElementById('shared')!;
+    const secondList = shared.querySelector('#shared-second')!;
+    const settle = async () => {
+      await host.$whenRendered();
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    };
+    shared.style.overflowAnchor = 'none';
+    host.first = Array.from({ length: 50 }, (_, i) => i);
+    host.second = Array.from({ length: 50 }, (_, i) => i);
+    await settle();
+
+    // Position 10px before the end of the second list (first=1650, second=1650 -> 3290).
+    shared.scrollTop = 50 * 33 + 50 * 33 - 10;
+    await settle();
+    const rowY = () => {
+      const row = Array.from(secondList.querySelectorAll('.row')).find(r => r.textContent === 'Second 49')!;
+      return row.getBoundingClientRect().top - (shared.getBoundingClientRect().top + shared.clientTop);
+    };
+    const beforeY = rowY();
+    const beforeTop = shared.scrollTop;
+
+    // Append 33px to both lists in one batched microtask: only the first list's 33px should shift scrollTop.
+    host.first = [...host.first, 50];
+    host.second = [...host.second, 50];
+    await settle();
+    return { beforeTop, afterTop: shared.scrollTop, beforeY, afterY: rowY() };
+  });
+  expect(result.afterTop).toBe(result.beforeTop + 33);
+  expect(result.afterY).toBe(result.beforeY);
+});
+
+for (const anchor of ['auto', 'none']) {
+  test(`past a measured list, unmeasured tall final rows preserve footer position with overflow-anchor: ${anchor}`, async ({ page }) => {
+    const result = await page.locator('test-outer-list').evaluate(async (host: TestOuterList, mode) => {
+      const root = host.shadowRoot!.getElementById('measured')!;
+      const footer = root.querySelector('footer')!;
+      const settle = async () => {
+        await host.$whenRendered();
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      };
+      const footerY = () => footer.getBoundingClientRect().top - (root.getBoundingClientRect().top + root.clientTop);
+      if (mode === 'none') root.style.overflowAnchor = 'none';
+      // Start with 120 short (33px) rows; key 119 is tall (132px), so use keys 0..118 + 200.
+      host.measured = [...Array.from({ length: 119 }, (_, i) => i), 200];
+      await settle();
+
+      // Scroll past the 3960px list into the footer.
+      root.scrollTop = 4300;
+      await settle();
+      const baseTop = root.scrollTop;
+      const baseFooterY = footerY();
+
+      // Append an unmeasured 132px final row (key 121): footer must stay motionless without double-shift.
+      host.measured = [...host.measured, 121];
+      await settle();
+      const afterAppend = { top: root.scrollTop, footerY: footerY() };
+
+      // Replace the 132px final row with a 33px row (key 201): shrinks by 99px.
+      host.measured = [...host.measured.slice(0, -1), 201];
+      await settle();
+      const afterShrink = { top: root.scrollTop, footerY: footerY() };
+
+      // Replace the 33px final row with another unmeasured 132px row (key 122): grows by 99px.
+      host.measured = [...host.measured.slice(0, -1), 122];
+      await settle();
+      const afterGrow = { top: root.scrollTop, footerY: footerY() };
+
+      return { baseTop, baseFooterY, afterAppend, afterShrink, afterGrow };
+    }, anchor);
+    expect(result.afterAppend).toEqual({ top: result.baseTop + 132, footerY: result.baseFooterY });
+    expect(result.afterShrink).toEqual({ top: result.baseTop + 33, footerY: result.baseFooterY });
+    expect(result.afterGrow).toEqual({ top: result.baseTop + 132, footerY: result.baseFooterY });
+  });
+}

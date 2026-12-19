@@ -12,6 +12,8 @@ export class TestOuterList extends WebUIElement {
   @observable rows: number[] = [];
   @observable large: number[] = [];
   @observable measured: number[] = [];
+  @observable first: number[] = [];
+  @observable second: number[] = [];
 }
 TestOuterList.define('test-outer-list');
 startRuntime({ styles: linkStyles });
