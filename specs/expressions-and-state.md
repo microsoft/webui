@@ -1,0 +1,114 @@
+# Expressions, state paths, and canonical JSON contract
+
+This reference defines the exact cross-language evaluation semantics shared by
+`webui-expressions`, `webui-state`, `webui-handler`, `webui-codegen-rust`,
+`webui-codegen-js`, and `@microsoft/webui-framework` (`evalCondition` /
+`dotWalk`). Any clean-room rewrite on either server or browser MUST match
+every rule below to prevent SSR/hydration divergence.
+
+## Dotted path resolution and `.length`
+
+1. Paths split on `.` (`a.b.c`). An empty path `""` resolves to missing (`None` / `undefined`).
+2. Scope resolution order inside components and loops:
+   - Closest enclosing `<for>` lexical item variable(s) (innermost first),
+   - Active component forwarded props (an unresolved forwarded prop shadows
+     outer state as explicitly absent rather than falling back to global state),
+   - Request/global state root.
+3. **Synthetic `.length` property:**
+   - On arrays: exact element count (integer `u64`).
+   - On strings: **UTF-8 byte length** (matching Rust `str::len()` and JS
+     `new TextEncoder().encode(str).byteLength`, NOT JS UTF-16 code units).
+     For example, `"A\u{1F642}".length === 5` (1 + 4 bytes) and lone UTF-16
+     surrogates count as 3 bytes (U+FFFD) each.
+   - Accessing `.length.extra` or numeric string indexing (`"abc".0`) resolves
+     to missing (`None` / `undefined`).
+   - When an object has an actual own property named `"length"`, normal member
+     lookup takes precedence.
+
+## Truthiness table (shared across Rust SSR and browser JS)
+
+| JSON / JS Value | Truthy? |
+|---|---|
+| `null`, missing (`undefined`) | `false` |
+| `false` / `true` | `false` / `true` |
+| `0`, `-0.0`, `NaN` | `false` |
+| Any other finite number | `true` |
+| `""` (empty string) | `false` |
+| Any non-empty string (including `"0"`, `"false"`) | `true` |
+| `[]` (empty array) | **`false`** (differs from JS!) |
+| Non-empty array | `true` |
+| `{}` (empty object) | **`false`** (differs from JS!) |
+| Object with >= 1 own key | `true` |
+
+## Condition expression grammar & operator limits
+
+- Allowed AST nodes (`ConditionExpr` in `webui.proto`):
+  - `Identifier(path)` — literal `"true"` => `true`, `"false"` => `false`; any
+    other path resolves via dotted lookup, where **missing paths evaluate to
+    `false`** (not an error).
+  - `Not(inner)` — logical negation `!inner`.
+  - `Compound(left, op, right)` — short-circuiting `&&` (`AND`) or `||` (`OR`).
+  - `Predicate(left_path, comp_op, right_operand)` — `==`, `!=`, `>`, `<`,
+    `>=`, `<=`.
+- **Hard limits (enforced iteratively without unbounded recursion):**
+  - At most **5 logical operators** (`&&` / `||`) per expression
+    (`ExpressionError::TooManyOperators(total_logical_ops)`).
+  - **Mixing `&&` and `||`** in the same expression is forbidden
+    (`ExpressionError::MixedOperators`).
+  - **Precedence:** When an expression has both `> 5` logical operators and
+    mixed `&&`/`||`, `TooManyOperators(total_logical_ops)` is checked **before**
+    `MixedOperators`.
+- **Malformed protobuf nodes:** Empty `ConditionExpr` (`expr: None`), missing
+  `Not`/`Compound` children, `LogicalOperator::Unspecified`, and
+  `ComparisonOperator::Unspecified` return `ExpressionError::Evaluation`.
+
+## Predicate equality vs. numeric ordering coercion
+
+- **Missing operands in predicates:** Unlike bare identifiers, a missing `left`
+  or missing `right` path in a comparison predicate returns
+  `ExpressionError::MissingValue` on the server (never silently `false`).
+- **Right operand classification (`PredicateOperand::classify`):**
+  - Quoted `'...'` / `"..."` -> string literal.
+  - `true` / `false` -> boolean literal (`"null"` is **not** a literal and is
+    classified as a state path).
+  - Integer / finite float token -> numeric literal (non-finite float literal
+    or `PredicateOperand::Invalid` returns `ExpressionError::TypeError`).
+  - Otherwise -> dotted state path.
+- **Equality (`==`, `!=`):** Uses exact JSON equality (`StateRef::json_equals`):
+  - No cross-type coercion (`"1" != 1`, `true != 1`, `null != false`).
+  - Numeric equality compares mathematically across `i64`/`u64`/`f64`
+    (`1 == 1.0`, exact 64-bit integer comparison without `f64` precision loss).
+  - Deep equality on arrays/objects compares elements/own entries structurally.
+- **Ordering (`>`, `<`, `>=`, `<=`):** Converts each operand to `f64` via:
+  - Number -> `f64`
+  - String -> Rust `str::parse::<f64>()` directly (including Rust's accepted
+    non-finite tokens `"inf"`, `"-inf"`, `"NaN"`, where IEEE-754 `NaN`
+    comparisons evaluate to `false`; unparseable strings return
+    `ExpressionError::TypeError`)
+  - Boolean -> `true => 1.0`, `false => 0.0`
+  - `null`, array, or object -> `ExpressionError::TypeError`.
+
+## Canonical JSON, key ordering, `__proto__`, and reserved keys
+
+- **Canonical key order:** Serialized state and `#webui-data` emit object keys
+  in **UTF-8 lexicographical byte order** — NOT JavaScript's `Object.keys()`
+  order (which hoists integer-index keys like `"0"`, `"2"`, `"10"` ahead of
+  non-integer keys). AOT JS SSR must explicitly sort keys in UTF-8 code-unit
+  order to maintain byte parity with Rust.
+- **Own `"__proto__"` keys:** Preserved as ordinary own JSON keys in both
+  `JsonTape`, Rust SSR, and AOT JS SSR without mutating JS prototypes.
+- **64-bit integers:** Large integers outside IEEE-754 safe range (`> 2^53 - 1`)
+  are preserved verbatim in JSON serialization (`JsonTape` raw slices / `u64`/`i64`).
+- **Reserved `$webui` host state key:**
+  - `$webui.headEnd`, `$webui.bodyEnd`: trusted host HTML injections.
+  - `$webui.assetBase`: per-request asset base override (validated for safe
+    URL/attribute characters).
+  - Reserved `$webui` keys are stripped from client-delivered `#webui-data` and
+    partial-navigation state payloads.
+
+## Defining sources
+
+- `crates/webui-expressions/src/lib.rs`
+- `crates/webui-state/src/source.rs` & `crates/webui-state/src/tape/`
+- `packages/webui-framework/src/template-conditions.ts` & `packages/webui-framework/src/element/diff.ts`
+- Parity tests: `crates/webui/tests/differential_oracle.rs`, `crates/webui/tests/js_ssr_differential_parity.rs`

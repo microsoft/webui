@@ -221,6 +221,24 @@ struct TestResult {
 
 pub fn run(args: &[String]) -> ExitCode {
     let update_snapshots = args.iter().any(|a| a == "--update-snapshots");
+    let level1 = args.iter().any(|a| a == "--level1");
+    let level2 = args.iter().any(|a| a == "--level2");
+    if level1 && level2 {
+        eprintln!("  xtask e2e: --level1 and --level2 are mutually exclusive");
+        return ExitCode::FAILURE;
+    }
+    if level1 {
+        set_env_var("WEBUI_CONFORMANCE_LEVEL", "level1");
+    } else if level2 {
+        set_env_var("WEBUI_CONFORMANCE_LEVEL", "level2");
+    }
+    if let Some(browsers) = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--browsers="))
+        .filter(|value| !value.is_empty())
+    {
+        set_env_var("WEBUI_BROWSERS", browsers);
+    }
 
     eprintln!("\n{} E2E tests", console::style("▸").cyan().bold());
 

@@ -1,14 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '../../../src/runtime.js';
-import { inlineStyles } from '../../../src/styles/style.js';
-import '../../../src/template-cache-entry.js';
-import { registerGeneratedLazyScripts } from '../../../src/lazy-entry.js';
-import { attr, getTemplate, observable, WebUIElement } from '../../../src/index.js';
-import { whenRendered } from '../../../src/render-completion.js';
-import { whenHydrated } from '../../../src/hydration-completion.js';
-import { collectTemplates } from '../../../src/template-cache.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
+import '@microsoft/webui-framework/template-cache.js';
+import { registerGeneratedLazyScripts } from '@microsoft/webui-framework/lazy.js';
+import { attr, getTemplate, observable, WebUIElement } from '@microsoft/webui-framework';
+import { whenRendered } from '@microsoft/webui-framework/render-completion.js';
+import { whenHydrated } from '@microsoft/webui-framework/hydration.js';
+import { collectTemplates } from '@microsoft/webui-framework/template-cache.js';
 
 /** The document readiness each time the search region's script loader ran. */
 const imports: DocumentReadyState[] = [];

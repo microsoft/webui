@@ -481,3 +481,40 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves that the 64-bit SWAR fast-path `word_has_escape(w)` is
+    /// mathematically equivalent to scanning all 8 bytes with `needs_escape`
+    /// across every possible 64-bit word (`2^64` inputs).
+    #[kani::proof]
+    fn verify_word_has_escape_matches_naive_across_all_u64() {
+        let word: u64 = kani::any();
+        let bytes = word.to_ne_bytes();
+        let naive = bytes.iter().any(|&b| needs_escape(b));
+        assert_eq!(word_has_escape(word), naive);
+    }
+
+    /// Proves that `find_first_escape` returns the exact same index as a naive
+    /// linear scan for all slices up to 24 bytes (covering multi-chunk SWAR
+    /// words and every possible 0..7 byte tail alignment).
+    #[kani::proof]
+    #[kani::unwind(26)]
+    fn verify_find_first_escape_matches_naive_up_to_24_bytes() {
+        let buf: [u8; 24] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let slice = &buf[..len];
+        let naive = slice.iter().position(|&b| needs_escape(b));
+        assert_eq!(find_first_escape(slice), naive);
+    }
+
+    /// Proves `escaped_replacement(b).is_some() == needs_escape(b)` for all 256 byte values.
+    #[kani::proof]
+    fn verify_needs_escape_matches_replacement_table() {
+        let byte: u8 = kani::any();
+        assert_eq!(needs_escape(byte), escaped_replacement(byte).is_some());
+    }
+}

@@ -1279,3 +1279,38 @@ mod lookup_tests {
         assert_eq!(as_i64(find_in_state_ref("k19", owned_root)), Some(19));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves that `NODE_RAW_END_MASK` and `NODE_NON_COMPACT` never overlap and
+    /// preserve every valid `raw_end <= NODE_RAW_END_MASK` across pack/unpack.
+    #[kani::proof]
+    fn verify_node_raw_end_flag_packing_bijection() {
+        let raw_end: u32 = kani::any();
+        let non_compact: bool = kani::any();
+        kani::assume(raw_end <= NODE_RAW_END_MASK);
+
+        let packed = raw_end | if non_compact { NODE_NON_COMPACT } else { 0 };
+        assert_eq!(packed & NODE_RAW_END_MASK, raw_end);
+        assert_eq!((packed & NODE_NON_COMPACT) != 0, non_compact);
+    }
+
+    /// Proves that `KEY_ESCAPED_FLAG` packing preserves key lengths without
+    /// overflow or flag corruption.
+    #[kani::proof]
+    fn verify_member_key_len_flag_packing() {
+        let key_len: u32 = kani::any();
+        let escaped: bool = kani::any();
+        kani::assume(key_len < KEY_ESCAPED_FLAG);
+
+        let member = TapeMember {
+            key_start: 0,
+            key_len_and_flag: key_len | if escaped { KEY_ESCAPED_FLAG } else { 0 },
+            value_node: 0,
+        };
+        assert_eq!(member.key_len(), key_len as usize);
+        assert_eq!((member.key_len_and_flag & KEY_ESCAPED_FLAG) != 0, escaped);
+    }
+}

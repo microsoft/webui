@@ -1,0 +1,1 @@
+:host([open]) .a\:b { color: var(--brand, #fff); margin: 0px 4px 0px 4px; content: "/* } */"; }

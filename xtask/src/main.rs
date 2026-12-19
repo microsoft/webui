@@ -198,7 +198,7 @@ fn usage() -> ExitCode {
                        Baselines: --save-baseline NAME records, --baseline NAME compares\n  \
                        'all' runs each Criterion target separately so baselines are recorded per target\n  \
            dev <app>  Run example app in dev mode (server + client watch concurrently)\n  \
-           e2e [--update-snapshots]  Run Playwright E2E tests for all example apps\n  \
+           e2e [--update-snapshots] [--level1|--level2] [--browsers=chromium,firefox,webkit]  Run Playwright E2E tests for all example apps\n  \
            e2e-approve [run-id]  Download CI screenshot baselines and apply locally\n  \
            version (<semver> | --check)  Update or verify versions across workspace manifests and bindings\n  \
            hotfix <commit> <oldest-tag> [--dry-run] [--support-commit <commit>]  Backport a commit and publish incremented hotfix branches\n  \

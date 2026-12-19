@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '../../../src/runtime.js';
-import { WebUIElement, getTemplate, observable } from '../../../src/index.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { WebUIElement, getTemplate, observable } from '@microsoft/webui-framework';
 import { cloneTemplateContent } from '../../../src/template-content.js';
 
 startRuntime();

@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '../../../src/runtime.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 /**
  * Fixtures for issue #379: hydration must surface (not silently swallow) an
  * observable whose value, set at or before `super.connectedCallback()`,
@@ -13,7 +13,7 @@ import { startRuntime } from '../../../src/runtime.js';
  * blank. The components differ only in WHEN they assign the observables.
  */
 
-import { WebUIElement, attr, observable } from '../../../src/index.js';
+import { WebUIElement, attr, observable } from '@microsoft/webui-framework';
 
 startRuntime();
 

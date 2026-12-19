@@ -2,10 +2,10 @@
 // Licensed under the MIT license.
 
 // Intentionally omits `@microsoft/webui-framework/virtual/*` to verify safe fallback.
-import { startRuntime } from '../../../src/runtime.js';
-import { linkStyles } from '../../../src/styles/link.js';
-import { renderCompletion } from '../../../src/render-completion-entry.js';
-import { WebUIElement, observable } from '../../../src/index.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
+import { WebUIElement, observable } from '@microsoft/webui-framework';
 
 startRuntime({ styles: linkStyles, renderCompletion });
 

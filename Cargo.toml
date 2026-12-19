@@ -7,7 +7,11 @@ members = [
     "examples/app/commerce/server",
     "examples/demo/server",
 ]
-exclude = ["examples/integration/tauri"]
+exclude = [
+    "examples/integration/tauri",
+    "fuzz",
+    "verification/verus",
+]
 resolver = "2"
 
 [workspace.package]
@@ -91,6 +95,8 @@ windows-sys = { version = "0.61.2", features = [
 
 # Test dependencies
 criterion = "0.8.2"
+proptest = { version = "1.6.0", default-features = false, features = ["std"] }
+stateright = "0.31.0"
 tempfile = "3.27.0"
 
 # Proc-macro dependencies
@@ -131,6 +137,7 @@ unnecessary_box_returns = "deny"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [profile.release]
 lto = "thin"

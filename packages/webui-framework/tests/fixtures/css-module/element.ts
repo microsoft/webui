@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '../../../src/runtime.js';
-import { moduleStyles } from '../../../src/styles/module.js';
-import { WebUIElement } from '../../../src/index.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { moduleStyles } from '@microsoft/webui-framework/styles/module.js';
+import { WebUIElement } from '@microsoft/webui-framework';
 
 startRuntime({ styles: moduleStyles });
 

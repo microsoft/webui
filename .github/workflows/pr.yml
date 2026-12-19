@@ -81,6 +81,13 @@ jobs:
       - name: Test AOT JS SSR strict byte parity
         run: cargo test --locked -p microsoft-webui --test js_ssr_differential_parity
 
+      - name: Run Miri C ABI UB check on webui-ffi
+        env:
+          MIRIFLAGS: '-Zmiri-strict-provenance'
+        run: |
+          rustup toolchain install nightly --profile minimal --component miri,rust-src
+          cargo +nightly miri test -p microsoft-webui-ffi --test ffi_test
+
   # ── Phase 2: Build (Linux + macOS + Windows) ────────────────────────
   build-linux:
     name: Build (Linux)
@@ -183,10 +190,16 @@ jobs:
           install-wasm-pack: 'true'
 
       - name: Install Playwright browsers
-        run: pnpm exec playwright install --with-deps chromium firefox
+        run: pnpm exec playwright install --with-deps chromium firefox webkit
 
       - name: Run E2E tests
         run: cargo xtask e2e
+
+      - name: Run Firefox & WebKit Level-1 behavioral smoke
+        env:
+          WEBUI_CONFORMANCE_LEVEL: level1
+          WEBUI_BROWSERS: firefox,webkit
+        run: pnpm --filter @microsoft/webui-framework exec playwright test tests/fixtures/fastcheck-oracle/ tests/fixtures/attr/ tests/fixtures/list/
 
       - name: Regenerate baselines (on failure)
         if: failure()

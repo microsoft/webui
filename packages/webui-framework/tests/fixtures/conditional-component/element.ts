@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '../../../src/runtime.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 /**
  * Regression fixture: custom elements inside a false <if> block must mount
  * correctly when the condition flips true client-side.
@@ -13,7 +13,7 @@ import { startRuntime } from '../../../src/runtime.js';
  *   Both mid and grandchild are initially hidden.
  */
 
-import { WebUIElement, observable } from '../../../src/index.js';
+import { WebUIElement, observable } from '@microsoft/webui-framework';
 
 startRuntime();
 

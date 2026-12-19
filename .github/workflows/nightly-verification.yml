@@ -1,0 +1,173 @@
+name: Nightly Formal & Deep Verification
+
+on:
+  schedule:
+    # Run daily at 06:00 UTC.
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  deep-oracles-and-stateright:
+    name: Deep Proptest, Differential Oracles & Stateright
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/build
+        with:
+          skip-build: 'true'
+          save-rust-cache: 'false'
+
+      - name: Build TypeScript packages for Rust<->TS parity
+        run: pnpm --filter @microsoft/webui-framework build
+
+      - name: Run deep proptest (10,000 cases/property)
+        env:
+          PROPTEST_CASES: '10000'
+        run: |
+          cargo test --locked -p microsoft-webui-state --test proptest_tape
+          cargo test --locked -p microsoft-webui-expressions --test proptest_expressions
+          cargo test --locked -p microsoft-webui-css --test proptest_css
+          cargo test --locked -p microsoft-webui-handler --test proptest_handler_kernels
+
+      - name: Run cross-engine differential & allocation-budget oracles
+        run: |
+          cargo test --locked -p microsoft-webui --test differential_oracle
+          cargo test --locked -p microsoft-webui --test fuzz_corpus_replay
+          cargo test --locked -p microsoft-webui --test ssr_allocation_budget
+
+      - name: Run Stateright exhaustive state-machine model checkers
+        run: |
+          cargo test --locked --release -p microsoft-webui-handler --test stateright_streaming_vm
+          cargo test --locked --release -p microsoft-webui-handler --test stateright_delivery_epochs
+
+  miri-ffi:
+    name: Miri C FFI & State UB Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install nightly with Miri
+        run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+
+      - name: Run Miri (strict provenance) on webui-ffi C ABI
+        env:
+          MIRIFLAGS: '-Zmiri-strict-provenance'
+        run: cargo +nightly miri test -p microsoft-webui-ffi --test ffi_test
+
+  cargo-fuzz:
+    name: Structure-Aware & Byte Fuzzing (cargo-fuzz)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_parser_html
+          - fuzz_css_minify
+          - fuzz_protocol_decode
+          - fuzz_json_tape
+          - fuzz_html_scan
+          - fuzz_preload_hoist
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install nightly & cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install --locked cargo-fuzz
+
+      - name: Run timed fuzz target (120s)
+        working-directory: fuzz
+        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=120
+
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+          retention-days: 14
+
+  kani-bounded-proofs:
+    name: Kani Bounded Model Checking
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+
+      - name: Verify SWAR html_encode and JsonTape bit-packing harnesses
+        run: |
+          cargo kani -p microsoft-webui-handler --harness verify_word_has_escape_matches_naive_across_all_u64
+          cargo kani -p microsoft-webui-handler --harness verify_find_first_escape_matches_naive_up_to_24_bytes
+          cargo kani -p microsoft-webui-handler --harness verify_needs_escape_matches_replacement_table
+          cargo kani -p microsoft-webui-state --harness verify_node_raw_end_flag_packing_bijection
+          cargo kani -p microsoft-webui-state --harness verify_member_key_len_flag_packing
+
+  verus-unbounded-proofs:
+    name: Verus Unbounded Z3 Deductive Proofs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download & run Verus release binary
+        run: |
+          set -euo pipefail
+          VERUS_URL="$(curl -fsSL https://api.github.com/repos/verus-lang/verus/releases/latest \
+            | python3 -c "import sys, json; assets = json.load(sys.stdin)['assets']; print(next(a['browser_download_url'] for a in assets if 'x86-linux' in a['name'] and a['name'].endswith('.zip')))")"
+          curl -fsSL "$VERUS_URL" -o "$RUNNER_TEMP/verus.zip"
+          unzip -q "$RUNNER_TEMP/verus.zip" -d "$RUNNER_TEMP/verus"
+          VERUS_BIN="$(find "$RUNNER_TEMP/verus" -name verus -type f | head -n 1)"
+          chmod +x "$VERUS_BIN"
+          "$VERUS_BIN" verification/verus/src/lib.rs
+
+  mutation-testing:
+    name: Mutation Testing (cargo-mutants)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/build
+        with:
+          skip-build: 'true'
+          save-rust-cache: 'false'
+
+      - name: Install cargo-mutants
+        run: cargo install --locked cargo-mutants
+
+      - name: Run mutation audit on high-risk kernels
+        run: |
+          cargo mutants -p microsoft-webui-expressions --timeout 60 --output target/mutants-expressions
+          cargo mutants -p microsoft-webui-handler --file crates/webui-handler/src/html_encode.rs --file crates/webui-handler/src/route_matcher.rs --timeout 60 --output target/mutants-handler
+
+      - name: Upload mutation reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-mutants-reports
+          path: target/mutants-*/
+          retention-days: 14
+
+  multi-browser-level1-conformance:
+    name: 3-Browser Level-1 Conformance (Chromium + Firefox + WebKit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/build
+        with:
+          skip-build: 'true'
+          save-rust-cache: 'false'
+
+      - name: Build packages & native Node addons
+        run: |
+          pnpm build
+          cargo xtask build-node-addons --release
+
+      - name: Install Chromium, Firefox, and WebKit
+        run: pnpm exec playwright install --with-deps chromium firefox webkit
+
+      - name: Run Level-1 behavioral conformance across all 3 browser engines
+        run: cargo xtask e2e --level1 --browsers=chromium,firefox,webkit

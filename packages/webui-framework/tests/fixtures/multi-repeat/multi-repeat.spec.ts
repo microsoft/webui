@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { FLUSH_UPDATES } from '../../../src/render-scheduler.js';
 import { expect, test } from '@playwright/test';
 
 test.describe('multi repeat fixture', () => {
@@ -38,13 +37,13 @@ test.describe('multi repeat fixture', () => {
     expect(initial.listBCurrents).toBe(1);
 
     // Update items — switch active from Alpha to Beta
-    const after = await page.evaluate(() => {
+    const after = await page.evaluate(async () => {
       const host = document.querySelector('test-multi-repeat') as any;
       host.items = [
         { title: 'Alpha', href: '/alpha', active: 'false' },
         { title: 'Beta', href: '/beta', active: 'true' },
       ];
-      host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+      await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
 
       const root = host?.shadowRoot ?? host;
       const listB = root?.querySelector('.list-b');

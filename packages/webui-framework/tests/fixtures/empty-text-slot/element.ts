@@ -1,10 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '../../../src/runtime.js';
-import { staticHosts } from '../../../src/static-hosts.js';
-import { renderCompletion } from '../../../src/render-completion-entry.js';
-import { observable, WebUIElement } from '../../../src/index.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
+import { observable, WebUIElement } from '@microsoft/webui-framework';
 
 startRuntime({ staticHosts, renderCompletion });
 

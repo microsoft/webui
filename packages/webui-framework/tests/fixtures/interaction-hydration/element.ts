@@ -1,14 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '../../../src/runtime.js';
-import { linkStyles } from '../../../src/styles/link.js';
-import { staticHosts } from '../../../src/static-hosts.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 import {
   installInteractionHydration,
   isInteractionReplay,
-} from '../../../src/interaction-hydration.js';
-import { WebUIElement } from '../../../src/index.js';
+} from '@microsoft/webui-framework/interaction-hydration.js';
+import { WebUIElement } from '@microsoft/webui-framework';
 
 startRuntime({ styles: linkStyles, staticHosts });
 

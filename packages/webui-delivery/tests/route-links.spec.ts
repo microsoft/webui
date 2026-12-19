@@ -3,7 +3,7 @@
 
 import { expect, test, type Page } from '@playwright/test';
 import { build } from 'esbuild';
-import type { ComponentStyles } from '../src/types.js';
+import type { ComponentStyles } from '@microsoft/webui-delivery/resources.js';
 
 const scripts: Partial<Record<ComponentStyles['strategy'], string>> = {};
 const styleImports: Record<ComponentStyles['strategy'], readonly [string, string]> = {

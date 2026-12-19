@@ -17,11 +17,11 @@
  * mark, floored by First Contentful Paint when available.
  */
 
-import { startRuntime } from '../../../src/runtime.js';
-import { linkStyles } from '../../../src/styles/link.js';
-import { inlineStyles } from '../../../src/styles/style.js';
-import { renderCompletion } from '../../../src/render-completion-entry.js';
-import { WebUIElement, attr, observable } from '../../../src/index.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
+import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
+import { WebUIElement, attr, observable } from '@microsoft/webui-framework';
 
 const MARK_PREFIX = 'dom-download-paint:';
 const CARD_COUNT = 40;

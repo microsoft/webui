@@ -3,7 +3,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { expect, test, type Page } from '@playwright/test';
-import type { PartialResponse } from '../src/cache.js';
+import type { PartialResponse } from '@microsoft/webui-delivery/resources.js';
 
 function conditionPlan(response: PartialResponse): unknown {
   const template = response.templates?.['page-keepalive'] as { c?: [[readonly unknown[]]] } | undefined;

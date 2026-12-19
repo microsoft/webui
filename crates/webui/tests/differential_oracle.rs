@@ -1,0 +1,525 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Property-based cross-engine differential & soundness oracles:
+//! 1. Rust `webui-handler` (Value & JsonTape) vs. `webui-codegen-js` AOT ESM
+//!    strict byte-for-byte parity across randomized states, escaping, loops,
+//!    conditions, CSS strategies, and DOM modes.
+//! 2. Compile-time Light-DOM leaf inlining soundness: inlined vs. non-inlined
+//!    renders preserve identical visible markup & CSS closures across states.
+//! 3. Rust↔TS condition-plan parity: verifies Rust SSR `<if>` evaluation and
+//!    `@microsoft/webui-framework`'s compiled condition plans agree 100% across
+//!    UTF-8 `.length`, numeric strings, booleans, empty collections, and missing paths.
+
+#![allow(clippy::disallowed_methods)]
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use proptest::prelude::*;
+use proptest::strategy::ValueTree;
+use serde_json::{json, Map, Value};
+use tempfile::TempDir;
+use webui::{
+    build, emit_js_ssr_from_protobuf, BuildOptions, CssStrategy, DomStrategy, JsSsrOptions,
+    JsSsrPlugin, Plugin,
+};
+use webui_handler::plugin::webui::WebUIHydrationPlugin;
+use webui_handler::{Protocol, RenderOptions, ResponseWriter, WebUIHandler};
+use webui_state::JsonTapeBuf;
+
+#[derive(Default)]
+struct StringWriter(String);
+
+impl ResponseWriter for StringWriter {
+    fn write(&mut self, content: &str) -> webui_handler::Result<()> {
+        self.0.push_str(content);
+        Ok(())
+    }
+    fn end(&mut self) -> webui_handler::Result<()> {
+        Ok(())
+    }
+}
+
+fn arb_tricky_text() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just(String::new()),
+        Just("hello".to_string()),
+        Just("<script>alert(\"x&y\")</script>".to_string()),
+        Just("A\u{1F642}\u{00E9}\u{20AC}".to_string()),
+        Just("a/b'c\"d<e>f&g".to_string()),
+        Just("line1\r\nline2".to_string()),
+        "[a-zA-Z0-9 _&<>\"'/]{0,24}",
+    ]
+}
+
+fn arb_item() -> impl Strategy<Value = Value> {
+    (
+        "[a-z0-9]{1,6}",
+        arb_tricky_text(),
+        any::<bool>(),
+        -10i64..=25i64,
+    )
+        .prop_map(|(id, label, active, score)| {
+            json!({
+                "id": id,
+                "label": label,
+                "active": active,
+                "score": score,
+            })
+        })
+}
+
+fn arb_app_state() -> impl Strategy<Value = Value> {
+    (
+        arb_tricky_text(),
+        any::<bool>(),
+        -5i64..=15i64,
+        prop_oneof![Just("42"), Just("-3.5"), Just("0"), Just("0.5")],
+        prop::collection::vec(arb_item(), 0..5),
+        any::<bool>(),
+    )
+        .prop_map(|(title, show, count, str_num, items, include_proto)| {
+            let mut map = Map::new();
+            map.insert("title".to_string(), json!(title));
+            map.insert("show".to_string(), json!(show));
+            map.insert("count".to_string(), json!(count));
+            map.insert("strNum".to_string(), json!(str_num));
+            map.insert("items".to_string(), Value::Array(items));
+            map.insert("emptyArr".to_string(), json!([]));
+            map.insert("emptyObj".to_string(), json!({}));
+            map.insert("0".to_string(), json!("zero-key"));
+            map.insert("10".to_string(), json!("ten-key"));
+            if include_proto {
+                map.insert("__proto__".to_string(), json!({ "tag": "own-proto" }));
+            }
+            Value::Object(map)
+        })
+}
+
+fn run_node_batch(js_module_path: &std::path::Path, states_json: &[String]) -> Vec<String> {
+    let dir = js_module_path.parent().expect("module parent");
+    let states_file = dir.join("states.json");
+    let runner_file = dir.join("runner.mjs");
+    fs::write(
+        &states_file,
+        serde_json::to_string(states_json).expect("serialize states"),
+    )
+    .expect("write states");
+
+    let mod_url = format!(
+        "file:///{}",
+        js_module_path.to_string_lossy().replace('\\', "/")
+    );
+    let states_path_json = serde_json::to_string(&states_file.to_string_lossy().to_string())
+        .expect("serialize states path");
+    let runner_src = format!(
+        r#"import {{ readFileSync }} from 'node:fs';
+import {{ render }} from {mod_url:?};
+const states = JSON.parse(readFileSync({states_path_json}, 'utf8'));
+const results = states.map(raw => render(raw, {{ entry: 'index.html', requestPath: '/', nonce: 'test-nonce-1' }}));
+process.stdout.write(JSON.stringify(results));
+"#
+    );
+    fs::write(&runner_file, runner_src).expect("write runner");
+
+    let out = Command::new("node")
+        .arg(&runner_file)
+        .output()
+        .expect("node must be available to run AOT JS parity oracle");
+    assert!(
+        out.status.success(),
+        "node runner failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    serde_json::from_slice(&out.stdout).expect("parse node batch results")
+}
+
+#[test]
+fn differential_oracle_rust_value_tape_and_aot_js_byte_parity() {
+    let dir = TempDir::new().expect("tempdir");
+    let app_dir = dir.path().join("app");
+    fs::create_dir_all(app_dir.join("item-card")).expect("mkdir");
+    fs::write(
+        app_dir.join("index.html"),
+        r#"<!doctype html><html><head><title>{{title}}</title></head><body>
+<main data-title="{{title}}">
+  <if condition="show && count >= 0">
+    <p class="banner">{{title}} ({{title.length}})</p>
+  </if>
+  <if condition="!emptyArr && !emptyObj">
+    <span class="empty-check">collections-falsy</span>
+  </if>
+  <if condition="strNum > 0">
+    <span class="num-check">positive-str</span>
+  </if>
+  <for each="item in items" key="{{item.id}}">
+    <item-card label="{{item.label}}" active="{{item.active}}" score="{{item.score}}"></item-card>
+  </for>
+</main>
+</body></html>"#,
+    )
+    .expect("write index");
+    fs::write(
+        app_dir.join("item-card/item-card.html"),
+        r#"<article data-score="{{score}}"><if condition="active"><strong>{{label}}</strong></if><if condition="!active"><em>{{label}}</em></if></article>"#,
+    )
+    .expect("write component");
+    fs::write(
+        app_dir.join("item-card/item-card.css"),
+        r#"article { color: var(--brand, #123456); padding: 4px 4px; }"#,
+    )
+    .expect("write css");
+
+    // Generate 32 deterministic states via proptest's TestRunner so PR CI stays fast
+    // while covering rich adversarial combinations across all CSS/DOM matrices.
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let strategy = arb_app_state();
+    let mut states = Vec::with_capacity(32);
+    let mut raw_states = Vec::with_capacity(32);
+    for _ in 0..32 {
+        let tree = strategy
+            .new_tree(&mut runner)
+            .expect("generate proptest state");
+        let val = tree.current();
+        let raw = serde_json::to_string(&val).expect("serialize state");
+        states.push(val);
+        raw_states.push(raw);
+    }
+
+    for (css, dom) in [
+        (CssStrategy::Style, DomStrategy::Shadow),
+        (CssStrategy::Link, DomStrategy::Light),
+        (CssStrategy::Module, DomStrategy::Shadow),
+    ] {
+        let built = build(BuildOptions {
+            app_dir: app_dir.clone(),
+            entry: "index.html".to_owned(),
+            plugin: Some(Plugin::WebUI),
+            css,
+            dom,
+            ..BuildOptions::default()
+        })
+        .expect("build protocol");
+
+        let proto_bytes = built.protocol.to_protobuf().expect("to_protobuf");
+        let protocol = Protocol::from_protobuf(&proto_bytes).expect("load protocol");
+        let js_src = emit_js_ssr_from_protobuf(
+            &proto_bytes,
+            &JsSsrOptions {
+                plugin: JsSsrPlugin::WebUI,
+                ..JsSsrOptions::default()
+            },
+        )
+        .expect("emit js ssr");
+        let js_dir = dir.path().join(format!("js_{css:?}_{dom:?}"));
+        fs::create_dir_all(&js_dir).expect("mkdir js_dir");
+        let js_path = js_dir.join("app.ssr.mjs");
+        fs::write(&js_path, &js_src).expect("write js module");
+
+        let node_outputs = run_node_batch(&js_path, &raw_states);
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let mut tape_buf = JsonTapeBuf::new();
+
+        for (idx, (state_val, raw_state)) in states.iter().zip(raw_states.iter()).enumerate() {
+            let opts = RenderOptions::new("index.html", "/").with_nonce("test-nonce-1");
+
+            let mut val_writer = StringWriter::default();
+            handler
+                .render(&protocol, state_val, &opts, &mut val_writer)
+                .expect("render from Value");
+
+            let tape = tape_buf.parse(raw_state).expect("parse JsonTape");
+            let mut tape_writer = StringWriter::default();
+            handler
+                .render(&protocol, &tape, &opts, &mut tape_writer)
+                .expect("render from JsonTape");
+
+            assert_eq!(
+                val_writer.0, tape_writer.0,
+                "Value vs JsonTape SSR mismatch at case {idx} ({css:?}/{dom:?})\nstate={raw_state}"
+            );
+            assert_eq!(
+                val_writer.0, node_outputs[idx],
+                "Rust handler vs AOT JS SSR mismatch at case {idx} ({css:?}/{dom:?})\nstate={raw_state}"
+            );
+        }
+    }
+}
+
+#[test]
+fn inline_light_dom_soundness_matches_non_inlined_visible_output() {
+    let dir = TempDir::new().expect("tempdir");
+    let app_dir = dir.path().join("app");
+    fs::create_dir_all(app_dir.join("outer-panel")).expect("mkdir outer");
+    fs::create_dir_all(app_dir.join("leaf-badge")).expect("mkdir leaf");
+
+    fs::write(
+        app_dir.join("index.html"),
+        r#"<!doctype html><html><head></head><body><outer-panel></outer-panel></body></html>"#,
+    )
+    .expect("write index");
+    fs::write(
+        app_dir.join("outer-panel/outer-panel.html"),
+        r#"<section><h1>{{title}}</h1><for each="item in items"><leaf-badge label="{{item.label}}" active="{{item.active}}"></leaf-badge></for></section>"#,
+    )
+    .expect("write outer");
+    fs::write(
+        app_dir.join("outer-panel/outer-panel.ts"),
+        r#"export class OuterPanel { static define() {} }"#,
+    )
+    .expect("write outer ts");
+    fs::write(
+        app_dir.join("leaf-badge/leaf-badge.html"),
+        r#"<span class="badge"><if condition="active">[ON] {{label}}</if><if condition="!active">[OFF] {{label}}</if></span>"#,
+    )
+    .expect("write leaf");
+    fs::write(
+        app_dir.join("leaf-badge/leaf-badge.css"),
+        r#".badge { font-weight: 700; }"#,
+    )
+    .expect("write leaf css");
+
+    let inlined = build(BuildOptions {
+        app_dir: app_dir.clone(),
+        entry: "index.html".to_owned(),
+        plugin: Some(Plugin::WebUI),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Light,
+        keep_client_templates: false,
+        ..BuildOptions::default()
+    })
+    .expect("build inlined");
+
+    let non_inlined = build(BuildOptions {
+        app_dir,
+        entry: "index.html".to_owned(),
+        plugin: Some(Plugin::WebUI),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Light,
+        keep_client_templates: true,
+        ..BuildOptions::default()
+    })
+    .expect("build non-inlined");
+
+    let proto_in = Protocol::new(inlined.protocol);
+    let proto_no = Protocol::new(non_inlined.protocol);
+    let handler = WebUIHandler::new();
+
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let strategy = arb_app_state();
+    for idx in 0..24 {
+        let state = strategy.new_tree(&mut runner).expect("gen state").current();
+        let opts = RenderOptions::new("index.html", "/");
+        let mut w_in = StringWriter::default();
+        let mut w_no = StringWriter::default();
+        handler
+            .render(&proto_in, &state, &opts, &mut w_in)
+            .expect("render inlined");
+        handler
+            .render(&proto_no, &state, &opts, &mut w_no)
+            .expect("render non-inlined");
+
+        assert_eq!(
+            w_in.0, w_no.0,
+            "Light-DOM leaf inlining changed plain SSR HTML at case {idx}\nstate={state}"
+        );
+    }
+}
+
+#[test]
+fn rust_ssr_and_ts_framework_condition_plans_agree_across_edge_cases() {
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf();
+    let fw_template_el = workspace_root.join("packages/webui-framework/dist/template-element.js");
+    if !fw_template_el.exists() {
+        // Framework dist is built in `xtask e2e` / `pnpm build`; skip cleanly if not built yet.
+        eprintln!(
+            "skipping Rust<->TS condition parity: {} not built",
+            fw_template_el.display()
+        );
+        return;
+    }
+
+    let conditions: &[(&str, &str)] = &[
+        ("c0", "show"),
+        ("c1", "!show"),
+        ("c2", "emptyArr"),
+        ("c3", "emptyObj"),
+        ("c4", "missingKey"),
+        ("c5", "!missingKey"),
+        ("c6", "title.length == 5"),
+        ("c7", "title.length > 3"),
+        ("c8", "items.length >= 2"),
+        ("c9", "count == 0"),
+        ("c10", "count != 0"),
+        ("c11", "strNum > 0"),
+        ("c12", "strNum == '42'"),
+        ("c13", "show && count > 0"),
+        ("c14", "show || items.length > 0"),
+        ("c15", "true"),
+        ("c16", "false"),
+    ];
+
+    let mut comp_body = String::from("<div>");
+    for (id, cond) in conditions {
+        comp_body.push_str(&format!(
+            "<if condition=\"{cond}\"><span data-c=\"{id}\">1</span></if>"
+        ));
+    }
+    comp_body.push_str("</div>");
+
+    let dir = TempDir::new().expect("tempdir");
+    let app_dir = dir.path().join("app");
+    fs::create_dir_all(app_dir.join("expr-probe")).expect("mkdir");
+    fs::write(
+        app_dir.join("index.html"),
+        r#"<!doctype html><html><head></head><body><expr-probe></expr-probe></body></html>"#,
+    )
+    .expect("write index");
+    fs::write(app_dir.join("expr-probe/expr-probe.html"), &comp_body).expect("write probe");
+
+    let built = build(BuildOptions {
+        app_dir,
+        entry: "index.html".to_owned(),
+        plugin: Some(Plugin::WebUI),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Light,
+        keep_client_templates: true,
+        ..BuildOptions::default()
+    })
+    .expect("build expr-probe");
+
+    let template_json = built
+        .protocol
+        .components
+        .get("expr-probe")
+        .expect("expr-probe component")
+        .template_json
+        .clone();
+    let protocol = Protocol::new(built.protocol);
+    let handler = WebUIHandler::new();
+
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let strategy = arb_app_state();
+    let mut states = vec![
+        json!({
+            "title": "A\u{1F642}",
+            "show": true,
+            "count": 0,
+            "strNum": "42",
+            "items": [{ "id": "1", "label": "x", "active": true, "score": 1 }, { "id": "2", "label": "y", "active": false, "score": 2 }],
+            "emptyArr": [],
+            "emptyObj": {},
+        }),
+        json!({
+            "title": "\u{00E9}\u{20AC}",
+            "show": false,
+            "count": -1,
+            "strNum": "-3.5",
+            "items": [],
+            "emptyArr": [],
+            "emptyObj": {},
+        }),
+    ];
+    for _ in 0..48 {
+        states.push(strategy.new_tree(&mut runner).expect("gen state").current());
+    }
+
+    let mut rust_results: Vec<Vec<bool>> = Vec::with_capacity(states.len());
+    for state in &states {
+        let mut w = StringWriter::default();
+        handler
+            .render(
+                &protocol,
+                state,
+                &RenderOptions::new("index.html", "/"),
+                &mut w,
+            )
+            .expect("render rust");
+        let row = conditions
+            .iter()
+            .map(|(id, _)| w.0.contains(&format!("data-c=\"{id}\"")))
+            .collect();
+        rust_results.push(row);
+    }
+
+    // Evaluate the exact compiled condition plans through @microsoft/webui-framework's
+    // `evalCondition` + `dotWalk` in Node.js and assert 100% agreement with Rust SSR.
+    let fw_url = format!(
+        "file:///{}",
+        fw_template_el.to_string_lossy().replace('\\', "/")
+    );
+    let diff_url = format!(
+        "file:///{}",
+        workspace_root
+            .join("packages/webui-framework/dist/element/diff.js")
+            .to_string_lossy()
+            .replace('\\', "/")
+    );
+    let payload_file = dir.path().join("expr_payload.json");
+    fs::write(
+        &payload_file,
+        serde_json::to_string(&json!({
+            "meta": serde_json::from_str::<Value>(&template_json).expect("parse template_json"),
+            "states": states,
+        }))
+        .expect("serialize payload"),
+    )
+    .expect("write payload");
+    let payload_path_json =
+        serde_json::to_string(&payload_file.to_string_lossy().to_string()).expect("path json");
+
+    let runner_file = dir.path().join("expr_parity.mjs");
+    let runner_src = format!(
+        r#"if (typeof globalThis.HTMLElement === 'undefined') {{ globalThis.HTMLElement = class {{}}; }}
+import {{ readFileSync }} from 'node:fs';
+const {{ evalCondition }} = await import({fw_url:?});
+const {{ dotWalk }} = await import({diff_url:?});
+const {{ meta, states }} = JSON.parse(readFileSync({payload_path_json}, 'utf8'));
+const paths = meta.p ?? [];
+const conds = meta.c ?? [];
+const out = states.map(state => {{
+  const host = {{
+    $resolveValue(pathSpec) {{
+      if (typeof pathSpec === 'string') return dotWalk(state, pathSpec, 0);
+      if (Array.isArray(pathSpec)) return dotWalk(state, pathSpec, 0);
+      return undefined;
+    }},
+  }};
+  return conds.map(entry => Boolean(evalCondition(host, entry[0], undefined, paths)));
+}});
+process.stdout.write(JSON.stringify(out));
+"#
+    );
+    fs::write(&runner_file, runner_src).expect("write expr_parity.mjs");
+
+    let out = Command::new("node")
+        .arg(&runner_file)
+        .output()
+        .expect("node must run TS evalCondition parity");
+    assert!(
+        out.status.success(),
+        "TS evalCondition runner failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let ts_results: Vec<Vec<bool>> =
+        serde_json::from_slice(&out.stdout).expect("parse TS parity output");
+
+    assert_eq!(rust_results.len(), ts_results.len());
+    for (i, (r_row, t_row)) in rust_results.iter().zip(ts_results.iter()).enumerate() {
+        for (j, (&r_val, &t_val)) in r_row.iter().zip(t_row.iter()).enumerate() {
+            assert_eq!(
+                r_val, t_val,
+                "Rust SSR vs TS evalCondition mismatch at state[{i}] cond {:?} ({:?})\nstate={}",
+                conditions[j].0, conditions[j].1, states[i]
+            );
+        }
+    }
+}

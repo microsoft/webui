@@ -1,17 +1,17 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import '../../../src/lazy-hydration-entry.js';
-import { WebUIElement, attr, observable } from '../../../src/index.js';
-import { startRuntime } from '../../../src/runtime.js';
-import { linkStyles } from '../../../src/styles/link.js';
-import { staticHosts } from '../../../src/static-hosts.js';
-import { renderCompletion } from '../../../src/render-completion-entry.js';
-import { whenHydrated } from '../../../src/hydration-completion.js';
+import '@microsoft/webui-framework/lazy-hydration.js';
+import { WebUIElement, attr, observable } from '@microsoft/webui-framework';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
+import { whenHydrated } from '@microsoft/webui-framework/hydration.js';
 import {
   installInteractionHydration,
   wakeInteractionHydration,
-} from '../../../src/interaction-hydration.js';
+} from '@microsoft/webui-framework/interaction-hydration.js';
 import {
   resetStreamingModeForTests,
   STREAMING_BOUNDARY_ACTIVATE,
