@@ -1,0 +1,1820 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Zero-erasure typed value emission and comparison helpers for opt-in
+//! `Codegen::with_typed_entry` AOT Rust SSR renderers.
+
+use std::borrow::Cow;
+
+use crate::{HandlerError, ResponseWriter, Result, StateRef, StateSource};
+
+pub use webui_state::{
+    field_key_hash, FieldProbe, FieldTag, LengthProbe, PresentProbe, TypedAbsent,
+    TypedAbsentFallback, TypedDynRef, TypedEither, TypedField, TypedFieldFallback,
+    TypedFieldLookup, TypedIterOutcome, TypedIterable, TypedLength, TypedLengthFallback,
+    TypedLengthLookup, TypedMaybe, TypedPresentKeep,
+};
+
+/// Monomorphic value rendering & expression trait for typed AOT state fields.
+///
+/// Eliminates the 24-byte `StateRef` enum and 12-variant tag dispatch on every
+/// signal, attribute, and condition evaluation.
+pub trait AotTypedValue: Copy {
+    /// Compile-time guarantee that this value is always present (non-null / non-absent),
+    /// enabling adjacent attribute delimiter coalescing (`"\" next=\""`).
+    const ALWAYS_PRESENT: bool = true;
+
+    /// Write HTML-escaped text for `{{expr}}`.
+    fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()>;
+
+    /// Write raw unescaped text for `{{{expr}}}`.
+    fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()>;
+
+    /// Write a dynamic attribute with pre-baked prefix `" name=\""` and closing `'"'`.
+    fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()>;
+
+    /// Write a dynamic `value` attribute preserving `\r` as `&#13;`.
+    fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()>;
+
+    /// Append raw unescaped string representation (for template attributes passed as props).
+    fn append_to_string(self, out: &mut String);
+
+    /// WebUI truthiness evaluation.
+    #[must_use]
+    fn is_truthy(self) -> bool;
+
+    /// Equality against a string literal (`Option::None` when absent).
+    #[inline]
+    #[must_use]
+    fn eq_str(self, _rhs: &str) -> Option<bool> {
+        Some(false)
+    }
+
+    /// Equality against a boolean literal.
+    #[inline]
+    #[must_use]
+    fn eq_bool(self, _rhs: bool) -> Option<bool> {
+        Some(false)
+    }
+
+    /// Equality against an `i64` literal.
+    #[inline]
+    #[must_use]
+    fn eq_i64(self, _rhs: i64) -> Option<bool> {
+        Some(false)
+    }
+
+    /// Equality against a finite `f64` literal.
+    #[inline]
+    #[must_use]
+    fn eq_f64(self, _rhs: f64) -> Option<bool> {
+        Some(false)
+    }
+
+    /// Ordered numeric comparison against a compile-time `i64` literal.
+    #[inline]
+    fn cmp_ordered_i64(self, _rhs: i64, _op: super::OrderedOp) -> Result<Option<bool>> {
+        Err(HandlerError::Evaluation(
+            "Type error: Cannot convert to number".to_owned(),
+        ))
+    }
+
+    /// Ordered numeric comparison against a compile-time `f64` literal.
+    #[inline]
+    fn cmp_ordered_f64(self, _rhs: f64, _op: super::OrderedOp) -> Result<Option<bool>> {
+        Err(HandlerError::Evaluation(
+            "Type error: Cannot convert to number".to_owned(),
+        ))
+    }
+
+    /// Convert to `Option<StateRef>` on cold fallback boundaries (e.g. path-vs-path predicates).
+    #[inline]
+    #[must_use]
+    fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+        None
+    }
+}
+
+#[inline]
+fn apply_ord_i128(l: i128, r: i128, op: super::OrderedOp) -> bool {
+    match op {
+        super::OrderedOp::Gt => l > r,
+        super::OrderedOp::Lt => l < r,
+        super::OrderedOp::Ge => l >= r,
+        super::OrderedOp::Le => l <= r,
+    }
+}
+
+#[inline]
+fn apply_ord_f64(l: f64, r: f64, op: super::OrderedOp) -> bool {
+    match op {
+        super::OrderedOp::Gt => l > r,
+        super::OrderedOp::Lt => l < r,
+        super::OrderedOp::Ge => l >= r,
+        super::OrderedOp::Le => l <= r,
+    }
+}
+
+impl AotTypedValue for TypedAbsent {
+    const ALWAYS_PRESENT: bool = false;
+
+    #[inline(always)]
+    fn write_escaped<W: ResponseWriter + ?Sized>(self, _out: &mut W) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn write_raw<W: ResponseWriter + ?Sized>(self, _out: &mut W) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        _out: &mut W,
+        _prefix: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn write_value_attr<W: ResponseWriter + ?Sized>(self, _out: &mut W) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn append_to_string(self, _out: &mut String) {}
+
+    #[inline(always)]
+    fn is_truthy(self) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn eq_str(self, _rhs: &str) -> Option<bool> {
+        None
+    }
+
+    #[inline(always)]
+    fn eq_bool(self, _rhs: bool) -> Option<bool> {
+        None
+    }
+
+    #[inline(always)]
+    fn eq_i64(self, _rhs: i64) -> Option<bool> {
+        None
+    }
+
+    #[inline(always)]
+    fn eq_f64(self, _rhs: f64) -> Option<bool> {
+        None
+    }
+
+    #[inline(always)]
+    fn cmp_ordered_i64(self, _rhs: i64, _op: super::OrderedOp) -> Result<Option<bool>> {
+        Ok(None)
+    }
+
+    #[inline(always)]
+    fn cmp_ordered_f64(self, _rhs: f64, _op: super::OrderedOp) -> Result<Option<bool>> {
+        Ok(None)
+    }
+}
+
+impl AotTypedValue for &str {
+    #[inline(always)]
+    fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        out.write_escaped(self)
+    }
+
+    #[inline(always)]
+    fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        out.write(self)
+    }
+
+    #[inline(always)]
+    fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()> {
+        out.write_prefixed_escaped_attribute(prefix, self)
+    }
+
+    #[inline(always)]
+    fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        super::write_dynamic_value_attr(out, StateRef::str(self))
+    }
+
+    #[inline(always)]
+    fn append_to_string(self, out: &mut String) {
+        out.push_str(self);
+    }
+
+    #[inline(always)]
+    fn is_truthy(self) -> bool {
+        !self.is_empty()
+    }
+
+    #[inline(always)]
+    fn eq_str(self, rhs: &str) -> Option<bool> {
+        Some(self == rhs)
+    }
+
+    #[inline]
+    fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+        super::cmp_ordered_i64(StateRef::str(self), rhs, op).map(Some)
+    }
+
+    #[inline]
+    fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+        super::cmp_ordered_f64(StateRef::str(self), rhs, op).map(Some)
+    }
+
+    #[inline(always)]
+    fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+        Some(StateRef::str(self))
+    }
+}
+
+impl AotTypedValue for &String {
+    #[inline(always)]
+    fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        out.write_escaped(self.as_str())
+    }
+
+    #[inline(always)]
+    fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        out.write(self.as_str())
+    }
+
+    #[inline(always)]
+    fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()> {
+        out.write_prefixed_escaped_attribute(prefix, self.as_str())
+    }
+
+    #[inline(always)]
+    fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        self.as_str().write_value_attr(out)
+    }
+
+    #[inline(always)]
+    fn append_to_string(self, out: &mut String) {
+        out.push_str(self.as_str());
+    }
+
+    #[inline(always)]
+    fn is_truthy(self) -> bool {
+        !self.is_empty()
+    }
+
+    #[inline(always)]
+    fn eq_str(self, rhs: &str) -> Option<bool> {
+        Some(self.as_str() == rhs)
+    }
+
+    #[inline]
+    fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+        self.as_str().cmp_ordered_i64(rhs, op)
+    }
+
+    #[inline]
+    fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+        self.as_str().cmp_ordered_f64(rhs, op)
+    }
+
+    #[inline(always)]
+    fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+        Some(StateRef::str(self.as_str()))
+    }
+}
+
+impl AotTypedValue for &Cow<'_, str> {
+    #[inline(always)]
+    fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        self.as_ref().write_escaped(out)
+    }
+
+    #[inline(always)]
+    fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        self.as_ref().write_raw(out)
+    }
+
+    #[inline(always)]
+    fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()> {
+        self.as_ref().write_prefixed_attr(out, prefix)
+    }
+
+    #[inline(always)]
+    fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        self.as_ref().write_value_attr(out)
+    }
+
+    #[inline(always)]
+    fn append_to_string(self, out: &mut String) {
+        out.push_str(self.as_ref());
+    }
+
+    #[inline(always)]
+    fn is_truthy(self) -> bool {
+        !self.is_empty()
+    }
+
+    #[inline(always)]
+    fn eq_str(self, rhs: &str) -> Option<bool> {
+        Some(self.as_ref() == rhs)
+    }
+
+    #[inline]
+    fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+        self.as_ref().cmp_ordered_i64(rhs, op)
+    }
+
+    #[inline]
+    fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+        self.as_ref().cmp_ordered_f64(rhs, op)
+    }
+
+    #[inline(always)]
+    fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+        Some(StateRef::str(self.as_ref()))
+    }
+}
+
+impl AotTypedValue for bool {
+    #[inline(always)]
+    fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        out.write(if self { "true" } else { "false" })
+    }
+
+    #[inline(always)]
+    fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        out.write(if self { "true" } else { "false" })
+    }
+
+    #[inline(always)]
+    fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()> {
+        out.write_prefixed_attribute(prefix, if self { "true" } else { "false" })
+    }
+
+    #[inline(always)]
+    fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        self.write_prefixed_attr(out, " value=\"")
+    }
+
+    #[inline(always)]
+    fn append_to_string(self, out: &mut String) {
+        out.push_str(if self { "true" } else { "false" });
+    }
+
+    #[inline(always)]
+    fn is_truthy(self) -> bool {
+        self
+    }
+
+    #[inline(always)]
+    fn eq_bool(self, rhs: bool) -> Option<bool> {
+        Some(self == rhs)
+    }
+
+    #[inline(always)]
+    fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+        Ok(Some(apply_ord_i128(
+            if self { 1 } else { 0 },
+            i128::from(rhs),
+            op,
+        )))
+    }
+
+    #[inline(always)]
+    fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+        Ok(Some(apply_ord_f64(if self { 1.0 } else { 0.0 }, rhs, op)))
+    }
+
+    #[inline(always)]
+    fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+        Some(StateRef::bool(*self))
+    }
+}
+
+impl AotTypedValue for &bool {
+    #[inline(always)]
+    fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        (*self).write_escaped(out)
+    }
+    #[inline(always)]
+    fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        (*self).write_raw(out)
+    }
+    #[inline(always)]
+    fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()> {
+        (*self).write_prefixed_attr(out, prefix)
+    }
+    #[inline(always)]
+    fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        (*self).write_value_attr(out)
+    }
+    #[inline(always)]
+    fn append_to_string(self, out: &mut String) {
+        (*self).append_to_string(out);
+    }
+    #[inline(always)]
+    fn is_truthy(self) -> bool {
+        *self
+    }
+    #[inline(always)]
+    fn eq_bool(self, rhs: bool) -> Option<bool> {
+        Some(*self == rhs)
+    }
+    #[inline(always)]
+    fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+        (*self).cmp_ordered_i64(rhs, op)
+    }
+    #[inline(always)]
+    fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+        (*self).cmp_ordered_f64(rhs, op)
+    }
+    #[inline(always)]
+    fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+        Some(StateRef::bool(**self))
+    }
+}
+
+macro_rules! impl_typed_unsigned {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl AotTypedValue for $ty {
+                #[inline(always)]
+                fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                    out.write_u64(self as u64)
+                }
+
+                #[inline(always)]
+                fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                    out.write_u64(self as u64)
+                }
+
+                #[inline(always)]
+                fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+                    self,
+                    out: &mut W,
+                    prefix: &str,
+                ) -> Result<()> {
+                    out.reserve(prefix.len() + 21);
+                    out.write(prefix)?;
+                    out.write_u64(self as u64)?;
+                    out.write("\"")
+                }
+
+                #[inline(always)]
+                fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                    self.write_prefixed_attr(out, " value=\"")
+                }
+
+                #[inline(always)]
+                fn append_to_string(self, out: &mut String) {
+                    let mut buf = [0u8; 20];
+                    if let Ok(s) = std::str::from_utf8(webui_state::format_u64_bytes(self as u64, &mut buf)) {
+                        out.push_str(s);
+                    }
+                }
+
+                #[inline(always)]
+                fn is_truthy(self) -> bool {
+                    self != 0
+                }
+
+                #[inline(always)]
+                fn eq_i64(self, rhs: i64) -> Option<bool> {
+                    Some(u64::try_from(rhs).is_ok_and(|r| (self as u64) == r))
+                }
+
+                #[inline(always)]
+                fn eq_f64(self, rhs: f64) -> Option<bool> {
+                    Some(webui_state::float_equals_u64(rhs, self as u64))
+                }
+
+                #[inline(always)]
+                fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+                    Ok(Some(apply_ord_i128(i128::from(self as u64), i128::from(rhs), op)))
+                }
+
+                #[inline(always)]
+                fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+                    Ok(Some(apply_ord_f64(self as f64, rhs, op)))
+                }
+
+                #[inline(always)]
+                fn as_opt_state_ref(&self) -> Option<StateRef<'_>>
+                {
+                    Some(StateRef::uint(*self as u64))
+                }
+            }
+
+            impl AotTypedValue for &$ty {
+                #[inline(always)]
+                fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                    (*self).write_escaped(out)
+                }
+                #[inline(always)]
+                fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                    (*self).write_raw(out)
+                }
+                #[inline(always)]
+                fn write_prefixed_attr<W: ResponseWriter + ?Sized>(self, out: &mut W, prefix: &str) -> Result<()> {
+                    (*self).write_prefixed_attr(out, prefix)
+                }
+                #[inline(always)]
+                fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                    (*self).write_value_attr(out)
+                }
+                #[inline(always)]
+                fn append_to_string(self, out: &mut String) {
+                    (*self).append_to_string(out);
+                }
+                #[inline(always)]
+                fn is_truthy(self) -> bool {
+                    (*self).is_truthy()
+                }
+                #[inline(always)]
+                fn eq_i64(self, rhs: i64) -> Option<bool> {
+                    (*self).eq_i64(rhs)
+                }
+                #[inline(always)]
+                fn eq_f64(self, rhs: f64) -> Option<bool> {
+                    (*self).eq_f64(rhs)
+                }
+                #[inline(always)]
+                fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+                    (*self).cmp_ordered_i64(rhs, op)
+                }
+                #[inline(always)]
+                fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+                    (*self).cmp_ordered_f64(rhs, op)
+                }
+                #[inline(always)]
+                fn as_opt_state_ref(&self) -> Option<StateRef<'_>>
+                {
+                    (**self).as_opt_state_ref()
+                }
+            }
+        )*
+    };
+}
+
+impl_typed_unsigned!(u8, u16, u32, u64, usize);
+
+macro_rules! impl_typed_signed {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl AotTypedValue for $ty {
+                #[inline(always)]
+                fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                    out.write_i64(self as i64)
+                }
+
+                #[inline(always)]
+                fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                    out.write_i64(self as i64)
+                }
+
+                #[inline(always)]
+                fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+                    self,
+                    out: &mut W,
+                    prefix: &str,
+                ) -> Result<()> {
+                    out.reserve(prefix.len() + 22);
+                    out.write(prefix)?;
+                    out.write_i64(self as i64)?;
+                    out.write("\"")
+                }
+
+                #[inline(always)]
+                fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                    self.write_prefixed_attr(out, " value=\"")
+                }
+
+                #[inline(always)]
+                fn append_to_string(self, out: &mut String) {
+                    let mut buf = [0u8; 21];
+                    if let Ok(s) = std::str::from_utf8(webui_state::format_i64_bytes(self as i64, &mut buf)) {
+                        out.push_str(s);
+                    }
+                }
+
+                #[inline(always)]
+                fn is_truthy(self) -> bool {
+                    self != 0
+                }
+
+                #[inline(always)]
+                fn eq_i64(self, rhs: i64) -> Option<bool> {
+                    Some((self as i64) == rhs)
+                }
+
+                #[inline(always)]
+                fn eq_f64(self, rhs: f64) -> Option<bool> {
+                    Some(webui_state::float_equals_i64(rhs, self as i64))
+                }
+
+                #[inline(always)]
+                fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+                    Ok(Some(apply_ord_i128(i128::from(self as i64), i128::from(rhs), op)))
+                }
+
+                #[inline(always)]
+                fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+                    Ok(Some(apply_ord_f64(self as f64, rhs, op)))
+                }
+
+                #[inline(always)]
+                fn as_opt_state_ref(&self) -> Option<StateRef<'_>>
+                {
+                    Some(StateRef::int(*self as i64))
+                }
+            }
+
+            impl AotTypedValue for &$ty {
+                #[inline(always)]
+                fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                    (*self).write_escaped(out)
+                }
+                #[inline(always)]
+                fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                    (*self).write_raw(out)
+                }
+                #[inline(always)]
+                fn write_prefixed_attr<W: ResponseWriter + ?Sized>(self, out: &mut W, prefix: &str) -> Result<()> {
+                    (*self).write_prefixed_attr(out, prefix)
+                }
+                #[inline(always)]
+                fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                    (*self).write_value_attr(out)
+                }
+                #[inline(always)]
+                fn append_to_string(self, out: &mut String) {
+                    (*self).append_to_string(out);
+                }
+                #[inline(always)]
+                fn is_truthy(self) -> bool {
+                    (*self).is_truthy()
+                }
+                #[inline(always)]
+                fn eq_i64(self, rhs: i64) -> Option<bool> {
+                    (*self).eq_i64(rhs)
+                }
+                #[inline(always)]
+                fn eq_f64(self, rhs: f64) -> Option<bool> {
+                    (*self).eq_f64(rhs)
+                }
+                #[inline(always)]
+                fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+                    (*self).cmp_ordered_i64(rhs, op)
+                }
+                #[inline(always)]
+                fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+                    (*self).cmp_ordered_f64(rhs, op)
+                }
+                #[inline(always)]
+                fn as_opt_state_ref(&self) -> Option<StateRef<'_>>
+                {
+                    (**self).as_opt_state_ref()
+                }
+            }
+        )*
+    };
+}
+
+impl_typed_signed!(i8, i16, i32, i64, isize);
+
+impl AotTypedValue for f64 {
+    #[inline]
+    fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        super::write_signal_escaped(out, StateRef::float(self))
+    }
+    #[inline]
+    fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        super::write_signal_raw(out, StateRef::float(self))
+    }
+    #[inline]
+    fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()> {
+        super::write_prefixed_dynamic_attr(out, prefix, StateRef::float(self))
+    }
+    #[inline]
+    fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        super::write_dynamic_value_attr(out, StateRef::float(self))
+    }
+    #[inline]
+    fn append_to_string(self, out: &mut String) {
+        super::append_signal_to_string(out, StateRef::float(self));
+    }
+    #[inline(always)]
+    fn is_truthy(self) -> bool {
+        self.is_finite() && self != 0.0
+    }
+    #[inline(always)]
+    fn eq_i64(self, rhs: i64) -> Option<bool> {
+        Some(webui_state::float_equals_i64(self, rhs))
+    }
+    #[inline(always)]
+    fn eq_f64(self, rhs: f64) -> Option<bool> {
+        Some(self.is_finite() && self == rhs)
+    }
+    #[inline(always)]
+    fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+        super::cmp_ordered_i64(StateRef::float(self), rhs, op).map(Some)
+    }
+    #[inline(always)]
+    fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+        super::cmp_ordered_f64(StateRef::float(self), rhs, op).map(Some)
+    }
+    #[inline(always)]
+    fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+        Some(StateRef::float(*self))
+    }
+}
+
+impl AotTypedValue for &f64 {
+    #[inline]
+    fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        (*self).write_escaped(out)
+    }
+    #[inline]
+    fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        (*self).write_raw(out)
+    }
+    #[inline]
+    fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()> {
+        (*self).write_prefixed_attr(out, prefix)
+    }
+    #[inline]
+    fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        (*self).write_value_attr(out)
+    }
+    #[inline]
+    fn append_to_string(self, out: &mut String) {
+        (*self).append_to_string(out);
+    }
+    #[inline(always)]
+    fn is_truthy(self) -> bool {
+        (*self).is_truthy()
+    }
+    #[inline(always)]
+    fn eq_i64(self, rhs: i64) -> Option<bool> {
+        (*self).eq_i64(rhs)
+    }
+    #[inline(always)]
+    fn eq_f64(self, rhs: f64) -> Option<bool> {
+        (*self).eq_f64(rhs)
+    }
+    #[inline(always)]
+    fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+        (*self).cmp_ordered_i64(rhs, op)
+    }
+    #[inline(always)]
+    fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+        (*self).cmp_ordered_f64(rhs, op)
+    }
+    #[inline(always)]
+    fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+        (**self).as_opt_state_ref()
+    }
+}
+
+impl AotTypedValue for &f32 {
+    #[inline]
+    fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        f64::from(*self).write_escaped(out)
+    }
+    #[inline]
+    fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        f64::from(*self).write_raw(out)
+    }
+    #[inline]
+    fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()> {
+        f64::from(*self).write_prefixed_attr(out, prefix)
+    }
+    #[inline]
+    fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        f64::from(*self).write_value_attr(out)
+    }
+    #[inline]
+    fn append_to_string(self, out: &mut String) {
+        f64::from(*self).append_to_string(out);
+    }
+    #[inline(always)]
+    fn is_truthy(self) -> bool {
+        f64::from(*self).is_truthy()
+    }
+    #[inline(always)]
+    fn eq_i64(self, rhs: i64) -> Option<bool> {
+        f64::from(*self).eq_i64(rhs)
+    }
+    #[inline(always)]
+    fn eq_f64(self, rhs: f64) -> Option<bool> {
+        f64::from(*self).eq_f64(rhs)
+    }
+    #[inline(always)]
+    fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+        f64::from(*self).cmp_ordered_i64(rhs, op)
+    }
+    #[inline(always)]
+    fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+        f64::from(*self).cmp_ordered_f64(rhs, op)
+    }
+    #[inline(always)]
+    fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+        Some(StateRef::float(f64::from(**self)))
+    }
+}
+
+impl<T: AotTypedValue> AotTypedValue for Option<T> {
+    const ALWAYS_PRESENT: bool = false;
+
+    #[inline(always)]
+    fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        match self {
+            Some(v) => v.write_escaped(out),
+            None => Ok(()),
+        }
+    }
+    #[inline(always)]
+    fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        match self {
+            Some(v) => v.write_raw(out),
+            None => Ok(()),
+        }
+    }
+    #[inline(always)]
+    fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()> {
+        match self {
+            Some(v) => v.write_prefixed_attr(out, prefix),
+            None => Ok(()),
+        }
+    }
+    #[inline(always)]
+    fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        match self {
+            Some(v) => v.write_value_attr(out),
+            None => Ok(()),
+        }
+    }
+    #[inline(always)]
+    fn append_to_string(self, out: &mut String) {
+        if let Some(v) = self {
+            v.append_to_string(out);
+        }
+    }
+    #[inline(always)]
+    fn is_truthy(self) -> bool {
+        self.is_some_and(AotTypedValue::is_truthy)
+    }
+    #[inline(always)]
+    fn eq_str(self, rhs: &str) -> Option<bool> {
+        self.and_then(|v| v.eq_str(rhs))
+    }
+    #[inline(always)]
+    fn eq_bool(self, rhs: bool) -> Option<bool> {
+        self.and_then(|v| v.eq_bool(rhs))
+    }
+    #[inline(always)]
+    fn eq_i64(self, rhs: i64) -> Option<bool> {
+        self.and_then(|v| v.eq_i64(rhs))
+    }
+    #[inline(always)]
+    fn eq_f64(self, rhs: f64) -> Option<bool> {
+        self.and_then(|v| v.eq_f64(rhs))
+    }
+    #[inline(always)]
+    fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+        match self {
+            Some(v) => v.cmp_ordered_i64(rhs, op),
+            None => Ok(None),
+        }
+    }
+    #[inline(always)]
+    fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+        match self {
+            Some(v) => v.cmp_ordered_f64(rhs, op),
+            None => Ok(None),
+        }
+    }
+    #[inline(always)]
+    fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+        self.as_ref().and_then(AotTypedValue::as_opt_state_ref)
+    }
+}
+
+impl<'b, T: StateSource> AotTypedValue for &'b Option<T>
+where
+    &'b T: AotTypedValue,
+{
+    const ALWAYS_PRESENT: bool = false;
+
+    #[inline(always)]
+    fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        match self {
+            Some(v) => v.write_escaped(out),
+            None => out.write("null"),
+        }
+    }
+    #[inline(always)]
+    fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        match self {
+            Some(v) => v.write_raw(out),
+            None => out.write("null"),
+        }
+    }
+    #[inline(always)]
+    fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()> {
+        match self {
+            Some(v) => v.write_prefixed_attr(out, prefix),
+            None => Ok(()),
+        }
+    }
+    #[inline(always)]
+    fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        match self {
+            Some(v) => v.write_value_attr(out),
+            None => Ok(()),
+        }
+    }
+    #[inline(always)]
+    fn append_to_string(self, out: &mut String) {
+        match self {
+            Some(v) => v.append_to_string(out),
+            None => out.push_str("null"),
+        }
+    }
+    #[inline(always)]
+    fn is_truthy(self) -> bool {
+        self.as_ref().is_some_and(AotTypedValue::is_truthy)
+    }
+    #[inline(always)]
+    fn eq_str(self, rhs: &str) -> Option<bool> {
+        Some(self.as_ref().and_then(|v| v.eq_str(rhs)) == Some(true))
+    }
+    #[inline(always)]
+    fn eq_bool(self, rhs: bool) -> Option<bool> {
+        Some(self.as_ref().and_then(|v| v.eq_bool(rhs)) == Some(true))
+    }
+    #[inline(always)]
+    fn eq_i64(self, rhs: i64) -> Option<bool> {
+        Some(self.as_ref().and_then(|v| v.eq_i64(rhs)) == Some(true))
+    }
+    #[inline(always)]
+    fn eq_f64(self, rhs: f64) -> Option<bool> {
+        Some(self.as_ref().and_then(|v| v.eq_f64(rhs)) == Some(true))
+    }
+    #[inline(always)]
+    fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+        match self {
+            Some(v) => v.cmp_ordered_i64(rhs, op),
+            None => super::cmp_ordered_i64(StateRef::null(), rhs, op).map(Some),
+        }
+    }
+    #[inline(always)]
+    fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+        match self {
+            Some(v) => v.cmp_ordered_f64(rhs, op),
+            None => super::cmp_ordered_f64(StateRef::null(), rhs, op).map(Some),
+        }
+    }
+    #[inline(always)]
+    fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+        match *self {
+            Some(v) => Some(v.as_state_ref()),
+            None => Some(StateRef::null()),
+        }
+    }
+}
+
+impl<T: StateSource> AotTypedValue for &Vec<T> {
+    #[inline]
+    fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        super::write_signal_escaped(out, self.as_state_ref())
+    }
+    #[inline]
+    fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        super::write_signal_raw(out, self.as_state_ref())
+    }
+    #[inline]
+    fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()> {
+        super::write_prefixed_dynamic_attr(out, prefix, self.as_state_ref())
+    }
+    #[inline]
+    fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        super::write_dynamic_value_attr(out, self.as_state_ref())
+    }
+    #[inline]
+    fn append_to_string(self, out: &mut String) {
+        super::append_signal_to_string(out, self.as_state_ref());
+    }
+    #[inline(always)]
+    fn is_truthy(self) -> bool {
+        !self.is_empty()
+    }
+    #[inline(always)]
+    fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+        Some(self.as_state_ref())
+    }
+}
+
+impl<T: StateSource> AotTypedValue for &[T] {
+    #[inline]
+    fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        super::write_signal_escaped(out, (&self).as_state_ref())
+    }
+    #[inline]
+    fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        super::write_signal_raw(out, (&self).as_state_ref())
+    }
+    #[inline]
+    fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()> {
+        super::write_prefixed_dynamic_attr(out, prefix, (&self).as_state_ref())
+    }
+    #[inline]
+    fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        super::write_dynamic_value_attr(out, (&self).as_state_ref())
+    }
+    #[inline]
+    fn append_to_string(self, out: &mut String) {
+        super::append_signal_to_string(out, (&self).as_state_ref());
+    }
+    #[inline(always)]
+    fn is_truthy(self) -> bool {
+        !self.is_empty()
+    }
+    #[inline(always)]
+    fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+        Some(self.as_state_ref())
+    }
+}
+
+impl<T: AotTypedValue> AotTypedValue for TypedMaybe<T> {
+    const ALWAYS_PRESENT: bool = false;
+
+    #[inline(always)]
+    fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        match self {
+            TypedMaybe::Present(v) => v.write_escaped(out),
+            TypedMaybe::Absent => Ok(()),
+        }
+    }
+    #[inline(always)]
+    fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        match self {
+            TypedMaybe::Present(v) => v.write_raw(out),
+            TypedMaybe::Absent => Ok(()),
+        }
+    }
+    #[inline(always)]
+    fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()> {
+        match self {
+            TypedMaybe::Present(v) => v.write_prefixed_attr(out, prefix),
+            TypedMaybe::Absent => Ok(()),
+        }
+    }
+    #[inline(always)]
+    fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        match self {
+            TypedMaybe::Present(v) => v.write_value_attr(out),
+            TypedMaybe::Absent => Ok(()),
+        }
+    }
+    #[inline(always)]
+    fn append_to_string(self, out: &mut String) {
+        if let TypedMaybe::Present(v) = self {
+            v.append_to_string(out);
+        }
+    }
+    #[inline(always)]
+    fn is_truthy(self) -> bool {
+        match self {
+            TypedMaybe::Present(v) => v.is_truthy(),
+            TypedMaybe::Absent => false,
+        }
+    }
+    #[inline(always)]
+    fn eq_str(self, rhs: &str) -> Option<bool> {
+        match self {
+            TypedMaybe::Present(v) => v.eq_str(rhs),
+            TypedMaybe::Absent => None,
+        }
+    }
+    #[inline(always)]
+    fn eq_bool(self, rhs: bool) -> Option<bool> {
+        match self {
+            TypedMaybe::Present(v) => v.eq_bool(rhs),
+            TypedMaybe::Absent => None,
+        }
+    }
+    #[inline(always)]
+    fn eq_i64(self, rhs: i64) -> Option<bool> {
+        match self {
+            TypedMaybe::Present(v) => v.eq_i64(rhs),
+            TypedMaybe::Absent => None,
+        }
+    }
+    #[inline(always)]
+    fn eq_f64(self, rhs: f64) -> Option<bool> {
+        match self {
+            TypedMaybe::Present(v) => v.eq_f64(rhs),
+            TypedMaybe::Absent => None,
+        }
+    }
+    #[inline(always)]
+    fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+        match self {
+            TypedMaybe::Present(v) => v.cmp_ordered_i64(rhs, op),
+            TypedMaybe::Absent => Ok(None),
+        }
+    }
+    #[inline(always)]
+    fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+        match self {
+            TypedMaybe::Present(v) => v.cmp_ordered_f64(rhs, op),
+            TypedMaybe::Absent => Ok(None),
+        }
+    }
+    #[inline(always)]
+    fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+        match self {
+            TypedMaybe::Present(v) => v.as_opt_state_ref(),
+            TypedMaybe::Absent => None,
+        }
+    }
+}
+
+impl<A: AotTypedValue, B: AotTypedValue> AotTypedValue for TypedEither<A, B> {
+    const ALWAYS_PRESENT: bool = A::ALWAYS_PRESENT && B::ALWAYS_PRESENT;
+
+    #[inline(always)]
+    fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        match self {
+            TypedEither::Left(a) => a.write_escaped(out),
+            TypedEither::Right(b) => b.write_escaped(out),
+        }
+    }
+    #[inline(always)]
+    fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        match self {
+            TypedEither::Left(a) => a.write_raw(out),
+            TypedEither::Right(b) => b.write_raw(out),
+        }
+    }
+    #[inline(always)]
+    fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()> {
+        match self {
+            TypedEither::Left(a) => a.write_prefixed_attr(out, prefix),
+            TypedEither::Right(b) => b.write_prefixed_attr(out, prefix),
+        }
+    }
+    #[inline(always)]
+    fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        match self {
+            TypedEither::Left(a) => a.write_value_attr(out),
+            TypedEither::Right(b) => b.write_value_attr(out),
+        }
+    }
+    #[inline(always)]
+    fn append_to_string(self, out: &mut String) {
+        match self {
+            TypedEither::Left(a) => a.append_to_string(out),
+            TypedEither::Right(b) => b.append_to_string(out),
+        }
+    }
+    #[inline(always)]
+    fn is_truthy(self) -> bool {
+        match self {
+            TypedEither::Left(a) => a.is_truthy(),
+            TypedEither::Right(b) => b.is_truthy(),
+        }
+    }
+    #[inline(always)]
+    fn eq_str(self, rhs: &str) -> Option<bool> {
+        match self {
+            TypedEither::Left(a) => a.eq_str(rhs),
+            TypedEither::Right(b) => b.eq_str(rhs),
+        }
+    }
+    #[inline(always)]
+    fn eq_bool(self, rhs: bool) -> Option<bool> {
+        match self {
+            TypedEither::Left(a) => a.eq_bool(rhs),
+            TypedEither::Right(b) => b.eq_bool(rhs),
+        }
+    }
+    #[inline(always)]
+    fn eq_i64(self, rhs: i64) -> Option<bool> {
+        match self {
+            TypedEither::Left(a) => a.eq_i64(rhs),
+            TypedEither::Right(b) => b.eq_i64(rhs),
+        }
+    }
+    #[inline(always)]
+    fn eq_f64(self, rhs: f64) -> Option<bool> {
+        match self {
+            TypedEither::Left(a) => a.eq_f64(rhs),
+            TypedEither::Right(b) => b.eq_f64(rhs),
+        }
+    }
+    #[inline(always)]
+    fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+        match self {
+            TypedEither::Left(a) => a.cmp_ordered_i64(rhs, op),
+            TypedEither::Right(b) => b.cmp_ordered_i64(rhs, op),
+        }
+    }
+    #[inline(always)]
+    fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+        match self {
+            TypedEither::Left(a) => a.cmp_ordered_f64(rhs, op),
+            TypedEither::Right(b) => b.cmp_ordered_f64(rhs, op),
+        }
+    }
+    #[inline(always)]
+    fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+        match self {
+            TypedEither::Left(a) => a.as_opt_state_ref(),
+            TypedEither::Right(b) => b.as_opt_state_ref(),
+        }
+    }
+}
+
+impl AotTypedValue for TypedDynRef<'_> {
+    const ALWAYS_PRESENT: bool = false;
+
+    #[inline]
+    fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        match self.0 {
+            Some(v) => super::write_signal_escaped(out, v),
+            None => Ok(()),
+        }
+    }
+    #[inline]
+    fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        match self.0 {
+            Some(v) => super::write_signal_raw(out, v),
+            None => Ok(()),
+        }
+    }
+    #[inline]
+    fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()> {
+        match self.0 {
+            Some(v) => super::write_prefixed_dynamic_attr(out, prefix, v),
+            None => Ok(()),
+        }
+    }
+    #[inline]
+    fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        match self.0 {
+            Some(v) => super::write_dynamic_value_attr(out, v),
+            None => Ok(()),
+        }
+    }
+    #[inline]
+    fn append_to_string(self, out: &mut String) {
+        if let Some(v) = self.0 {
+            super::append_signal_to_string(out, v);
+        }
+    }
+    #[inline]
+    fn is_truthy(self) -> bool {
+        self.0.is_some_and(StateRef::is_truthy)
+    }
+    #[inline]
+    fn eq_str(self, rhs: &str) -> Option<bool> {
+        self.0.map(|v| super::eq_str(v, rhs))
+    }
+    #[inline]
+    fn eq_bool(self, rhs: bool) -> Option<bool> {
+        self.0.map(|v| super::eq_bool(v, rhs))
+    }
+    #[inline]
+    fn eq_i64(self, rhs: i64) -> Option<bool> {
+        self.0.map(|v| super::eq_i64(v, rhs))
+    }
+    #[inline]
+    fn eq_f64(self, rhs: f64) -> Option<bool> {
+        self.0.map(|v| super::eq_f64(v, rhs))
+    }
+    #[inline]
+    fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+        match self.0 {
+            Some(v) => super::cmp_ordered_i64(v, rhs, op).map(Some),
+            None => Ok(None),
+        }
+    }
+    #[inline]
+    fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+        match self.0 {
+            Some(v) => super::cmp_ordered_f64(v, rhs, op).map(Some),
+            None => Ok(None),
+        }
+    }
+    #[inline(always)]
+    fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+        self.0
+    }
+}
+
+/// Zero-cost autoref wrapper preferring direct [`AotTypedValue`] fast paths
+/// (step 1) and falling back to [`StateSource`] (step 2) for nested
+/// `#[derive(WebUIState)]` structs, maps, and `serde_json::Value` fields.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct ValueProbe<T>(pub T);
+
+/// Step-1 direct monomorphic value operations for [`AotTypedValue`] types.
+pub trait TypedValueFast: Copy {
+    fn webui_write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()>;
+    fn webui_write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()>;
+    fn webui_write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()>;
+    fn webui_write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()>;
+    fn webui_append_to_string(self, out: &mut String);
+    #[must_use]
+    fn webui_is_truthy(self) -> bool;
+    #[must_use]
+    fn webui_eq_str(self, rhs: &str) -> Option<bool>;
+    #[must_use]
+    fn webui_eq_bool(self, rhs: bool) -> Option<bool>;
+    #[must_use]
+    fn webui_eq_i64(self, rhs: i64) -> Option<bool>;
+    #[must_use]
+    fn webui_eq_f64(self, rhs: f64) -> Option<bool>;
+    fn webui_cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>>;
+    fn webui_cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>>;
+    fn webui_with_state_ref<R>(self, f: impl FnOnce(Option<StateRef<'_>>) -> R) -> R;
+}
+
+impl<V: AotTypedValue> TypedValueFast for ValueProbe<V> {
+    #[inline(always)]
+    fn webui_write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        self.0.write_escaped(out)
+    }
+    #[inline(always)]
+    fn webui_write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        self.0.write_raw(out)
+    }
+    #[inline(always)]
+    fn webui_write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()> {
+        self.0.write_prefixed_attr(out, prefix)
+    }
+    #[inline(always)]
+    fn webui_write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        self.0.write_value_attr(out)
+    }
+    #[inline(always)]
+    fn webui_append_to_string(self, out: &mut String) {
+        self.0.append_to_string(out);
+    }
+    #[inline(always)]
+    fn webui_is_truthy(self) -> bool {
+        self.0.is_truthy()
+    }
+    #[inline(always)]
+    fn webui_eq_str(self, rhs: &str) -> Option<bool> {
+        self.0.eq_str(rhs)
+    }
+    #[inline(always)]
+    fn webui_eq_bool(self, rhs: bool) -> Option<bool> {
+        self.0.eq_bool(rhs)
+    }
+    #[inline(always)]
+    fn webui_eq_i64(self, rhs: i64) -> Option<bool> {
+        self.0.eq_i64(rhs)
+    }
+    #[inline(always)]
+    fn webui_eq_f64(self, rhs: f64) -> Option<bool> {
+        self.0.eq_f64(rhs)
+    }
+    #[inline(always)]
+    fn webui_cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+        self.0.cmp_ordered_i64(rhs, op)
+    }
+    #[inline(always)]
+    fn webui_cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+        self.0.cmp_ordered_f64(rhs, op)
+    }
+    #[inline(always)]
+    fn webui_with_state_ref<R>(self, f: impl FnOnce(Option<StateRef<'_>>) -> R) -> R {
+        f(self.0.as_opt_state_ref())
+    }
+}
+
+/// Step-2 fallback for nested `#[derive(WebUIState)]` structs, maps, and other
+/// [`StateSource`] types not covered by [`AotTypedValue`].
+pub trait TypedValueStateFallback {
+    fn webui_write_escaped<W: ResponseWriter + ?Sized>(&self, out: &mut W) -> Result<()>;
+    fn webui_write_raw<W: ResponseWriter + ?Sized>(&self, out: &mut W) -> Result<()>;
+    fn webui_write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        &self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()>;
+    fn webui_write_value_attr<W: ResponseWriter + ?Sized>(&self, out: &mut W) -> Result<()>;
+    fn webui_append_to_string(&self, out: &mut String);
+    #[must_use]
+    fn webui_is_truthy(&self) -> bool;
+    #[must_use]
+    fn webui_eq_str(&self, rhs: &str) -> Option<bool>;
+    #[must_use]
+    fn webui_eq_bool(&self, rhs: bool) -> Option<bool>;
+    #[must_use]
+    fn webui_eq_i64(&self, rhs: i64) -> Option<bool>;
+    #[must_use]
+    fn webui_eq_f64(&self, rhs: f64) -> Option<bool>;
+    fn webui_cmp_ordered_i64(&self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>>;
+    fn webui_cmp_ordered_f64(&self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>>;
+    fn webui_with_state_ref<R>(&self, f: impl FnOnce(Option<StateRef<'_>>) -> R) -> R;
+}
+
+impl<S: StateSource> TypedValueStateFallback for ValueProbe<S> {
+    #[inline]
+    fn webui_write_escaped<W: ResponseWriter + ?Sized>(&self, out: &mut W) -> Result<()> {
+        super::write_signal_escaped(out, self.0.as_state_ref())
+    }
+    #[inline]
+    fn webui_write_raw<W: ResponseWriter + ?Sized>(&self, out: &mut W) -> Result<()> {
+        super::write_signal_raw(out, self.0.as_state_ref())
+    }
+    #[inline]
+    fn webui_write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        &self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()> {
+        super::write_prefixed_dynamic_attr(out, prefix, self.0.as_state_ref())
+    }
+    #[inline]
+    fn webui_write_value_attr<W: ResponseWriter + ?Sized>(&self, out: &mut W) -> Result<()> {
+        super::write_dynamic_value_attr(out, self.0.as_state_ref())
+    }
+    #[inline]
+    fn webui_append_to_string(&self, out: &mut String) {
+        super::append_signal_to_string(out, self.0.as_state_ref());
+    }
+    #[inline]
+    fn webui_is_truthy(&self) -> bool {
+        self.0.as_state_ref().is_truthy()
+    }
+    #[inline]
+    fn webui_eq_str(&self, rhs: &str) -> Option<bool> {
+        Some(super::eq_str(self.0.as_state_ref(), rhs))
+    }
+    #[inline]
+    fn webui_eq_bool(&self, rhs: bool) -> Option<bool> {
+        Some(super::eq_bool(self.0.as_state_ref(), rhs))
+    }
+    #[inline]
+    fn webui_eq_i64(&self, rhs: i64) -> Option<bool> {
+        Some(super::eq_i64(self.0.as_state_ref(), rhs))
+    }
+    #[inline]
+    fn webui_eq_f64(&self, rhs: f64) -> Option<bool> {
+        Some(super::eq_f64(self.0.as_state_ref(), rhs))
+    }
+    #[inline]
+    fn webui_cmp_ordered_i64(&self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+        super::cmp_ordered_i64(self.0.as_state_ref(), rhs, op).map(Some)
+    }
+    #[inline]
+    fn webui_cmp_ordered_f64(&self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+        super::cmp_ordered_f64(self.0.as_state_ref(), rhs, op).map(Some)
+    }
+    #[inline]
+    fn webui_with_state_ref<R>(&self, f: impl FnOnce(Option<StateRef<'_>>) -> R) -> R {
+        f(Some(self.0.as_state_ref()))
+    }
+}
+
+/// Convert a typed expression into a borrowed [`super::PropValue`] when calling
+/// a non-inlined child component.
+pub trait TypedIntoPropValue<'a> {
+    /// Produce `PropValue::Absent` for [`TypedAbsent`] or `PropValue::Value`
+    /// borrowing the underlying state value.
+    #[must_use]
+    fn into_prop_value(self) -> super::PropValue<'a>;
+}
+
+impl<'a> TypedIntoPropValue<'a> for TypedAbsent {
+    #[inline(always)]
+    fn into_prop_value(self) -> super::PropValue<'a> {
+        super::PropValue::Absent
+    }
+}
+
+impl<'a, S: StateSource + ?Sized> TypedIntoPropValue<'a> for &'a S {
+    #[inline(always)]
+    fn into_prop_value(self) -> super::PropValue<'a> {
+        super::PropValue::Value(self.as_state_ref())
+    }
+}
+
+impl<'a, T: TypedIntoPropValue<'a>> TypedIntoPropValue<'a> for Option<T> {
+    #[inline(always)]
+    fn into_prop_value(self) -> super::PropValue<'a> {
+        match self {
+            Some(v) => v.into_prop_value(),
+            None => super::PropValue::Value(StateRef::null()),
+        }
+    }
+}
+
+impl<'a, T: TypedIntoPropValue<'a>> TypedIntoPropValue<'a> for TypedMaybe<T> {
+    #[inline(always)]
+    fn into_prop_value(self) -> super::PropValue<'a> {
+        match self {
+            TypedMaybe::Present(v) => v.into_prop_value(),
+            TypedMaybe::Absent => super::PropValue::Absent,
+        }
+    }
+}
+
+impl<'a, A: TypedIntoPropValue<'a>, B: TypedIntoPropValue<'a>> TypedIntoPropValue<'a>
+    for TypedEither<A, B>
+{
+    #[inline(always)]
+    fn into_prop_value(self) -> super::PropValue<'a> {
+        match self {
+            TypedEither::Left(a) => a.into_prop_value(),
+            TypedEither::Right(b) => b.into_prop_value(),
+        }
+    }
+}
+
+impl<'a> TypedIntoPropValue<'a> for TypedDynRef<'a> {
+    #[inline(always)]
+    fn into_prop_value(self) -> super::PropValue<'a> {
+        match self.0 {
+            Some(v) => super::PropValue::Value(v),
+            None => super::PropValue::Absent,
+        }
+    }
+}
+
+impl<'a> TypedIntoPropValue<'a> for u64 {
+    #[inline(always)]
+    fn into_prop_value(self) -> super::PropValue<'a> {
+        super::PropValue::Value(StateRef::uint(self))
+    }
+}
+
+/// Compare two optional `StateRef` values by equality (path-vs-path fallback).
+#[inline]
+#[must_use]
+pub fn eq_opt_state_refs(left: Option<StateRef<'_>>, right: Option<StateRef<'_>>) -> Option<bool> {
+    Some(super::eq_values(left?, right?))
+}
+
+/// Ordered comparison between two optional `StateRef` values (path-vs-path fallback).
+#[inline]
+pub fn cmp_opt_state_refs(
+    left: Option<StateRef<'_>>,
+    right: Option<StateRef<'_>>,
+    op: super::OrderedOp,
+) -> Result<Option<bool>> {
+    let Some(l) = left else {
+        return Ok(None);
+    };
+    let Some(r) = right else {
+        return Ok(None);
+    };
+    super::cmp_ordered(l, r, op).map(Some)
+}
+
+/// Iterate a typed `<for>` collection, returning `collection_not_array` on scalars.
+#[inline(always)]
+pub fn typed_iter<'a, C: TypedIterable<'a>>(collection: C, name: &str) -> Result<Option<C::Iter>> {
+    match collection.into_typed_iter() {
+        TypedIterOutcome::Array(iter) => Ok(Some(iter)),
+        TypedIterOutcome::Absent => Ok(None),
+        TypedIterOutcome::NotArray => Err(super::collection_not_array(name)),
+    }
+}
+
+/// Evaluate `.length` on any typed value (array/slice/string), returning [`TypedMaybe<u64>`].
+#[inline(always)]
+#[must_use]
+pub fn typed_len<T: TypedLength>(val: T) -> TypedMaybe<u64> {
+    val.typed_length()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aot_runtime::BytesSink;
+
+    struct CustomObj {
+        length: u64,
+        label: String,
+    }
+
+    impl crate::StateObject for CustomObj {
+        fn state_len(&self) -> usize {
+            2
+        }
+        fn state_get(&self, key: &str) -> Option<StateRef<'_>> {
+            match key {
+                "length" => Some(StateRef::uint(self.length)),
+                "label" => Some(StateRef::str(&self.label)),
+                _ => None,
+            }
+        }
+        fn state_entry_at(&self, index: usize) -> Option<(&str, StateRef<'_>)> {
+            match index {
+                0 => Some(("length", StateRef::uint(self.length))),
+                1 => Some(("label", StateRef::str(&self.label))),
+                _ => None,
+            }
+        }
+    }
+
+    impl StateSource for CustomObj {
+        fn as_state_ref(&self) -> StateRef<'_> {
+            StateRef::from_object(self)
+        }
+    }
+
+    const H_LENGTH: u64 = field_key_hash("length");
+    const H_LABEL: u64 = field_key_hash("label");
+    const H_MISSING: u64 = field_key_hash("missing");
+
+    impl<'a> TypedField<'a, H_LENGTH> for &'a CustomObj {
+        type Output = &'a u64;
+        fn webui_typed_field(self, _tag: FieldTag<H_LENGTH>, _key: &str) -> &'a u64 {
+            &self.length
+        }
+    }
+
+    impl<'a> TypedField<'a, H_LABEL> for &'a CustomObj {
+        type Output = &'a String;
+        fn webui_typed_field(self, _tag: FieldTag<H_LABEL>, _key: &str) -> &'a String {
+            &self.label
+        }
+    }
+
+    impl<'a> TypedIterable<'a> for &'a CustomObj {
+        type Item = TypedAbsent;
+        type Iter = std::iter::Empty<TypedAbsent>;
+        fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+            TypedIterOutcome::NotArray
+        }
+    }
+
+    impl TypedLength for &CustomObj {
+        fn typed_length(self) -> TypedMaybe<u64> {
+            TypedMaybe::Absent
+        }
+    }
+
+    #[test]
+    fn value_probe_handles_scalars_options_absent_and_nested_objects() {
+        let obj = CustomObj {
+            length: 42,
+            label: "a&b".to_owned(),
+        };
+        let obj_ref = &obj;
+
+        // Nested StateSource struct fallback: truthy, non-iterable error parity.
+        assert!(ValueProbe(obj_ref).webui_is_truthy());
+        assert!(typed_iter(obj_ref, "obj").is_err());
+
+        // Present JSON `null` (`&Option<Vec<u32>>` = None) returns NotArray error,
+        // while missing nested path (`TypedMaybe::Absent`) returns Ok(None) (0 iters).
+        let null_vec: Option<Vec<u32>> = None;
+        assert!(typed_iter(&null_vec, "items").is_err());
+        let absent_vec: TypedMaybe<&Vec<u32>> = TypedMaybe::Absent;
+        assert!(typed_iter(absent_vec, "items").unwrap().is_none());
+
+        // Struct `.length` field takes precedence over synthetic typed_len via PresentProbe.
+        let len_val = PresentProbe(FieldProbe::<_, H_LENGTH>(obj_ref).webui_typed_field("length"))
+            .webui_or_fallback(|| LengthProbe(obj_ref).webui_typed_length());
+        assert_eq!(*len_val, 42);
+
+        // Missing field falls back via PresentProbe to root value.
+        let fb = PresentProbe(FieldProbe::<_, H_MISSING>(obj_ref).webui_typed_field("missing"))
+            .webui_or_fallback(|| FieldProbe::<_, H_LABEL>(obj_ref).webui_typed_field("label"));
+        assert_eq!(fb, "a&b");
+
+        // Optional nested path through `None` produces `TypedMaybe::Absent` (renders "",
+        // falls back via PresentProbe, and converts to `PropValue::Absent`).
+        let none_obj: Option<CustomObj> = None;
+        let nested_absent = FieldProbe::<_, H_LABEL>(&none_obj).webui_typed_field("label");
+        assert!(matches!(nested_absent, TypedMaybe::Absent));
+        assert!(matches!(
+            TypedIntoPropValue::into_prop_value(nested_absent),
+            crate::aot_runtime::PropValue::Absent
+        ));
+        let nested_with_fb = PresentProbe(nested_absent)
+            .webui_or_fallback(|| FieldProbe::<_, H_LABEL>(obj_ref).webui_typed_field("label"));
+        let mut fb_buf = Vec::new();
+        {
+            let mut sink = BytesSink(&mut fb_buf);
+            ValueProbe(nested_with_fb)
+                .webui_write_escaped(&mut sink)
+                .unwrap();
+        }
+        assert_eq!(String::from_utf8(fb_buf).unwrap(), "a&amp;b");
+
+        // Option<T> & TypedAbsent & TypedMaybe::Absent escaping/attribute parity.
+        let none_s: Option<String> = None;
+        let some_s: Option<String> = Some("x<y".to_owned());
+        let mut buf = Vec::new();
+        {
+            let mut sink = BytesSink(&mut buf);
+            ValueProbe(&none_s).webui_write_escaped(&mut sink).unwrap();
+            ValueProbe(&none_s)
+                .webui_write_prefixed_attr(&mut sink, " data-a=\"")
+                .unwrap();
+            ValueProbe(&some_s)
+                .webui_write_prefixed_attr(&mut sink, " data-b=\"")
+                .unwrap();
+            ValueProbe(TypedAbsent)
+                .webui_write_escaped(&mut sink)
+                .unwrap();
+            ValueProbe(nested_absent)
+                .webui_write_escaped(&mut sink)
+                .unwrap();
+            ValueProbe(TypedAbsent)
+                .webui_write_prefixed_attr(&mut sink, " data-c=\"")
+                .unwrap();
+        }
+        assert_eq!(String::from_utf8(buf).unwrap(), "null data-b=\"x&lt;y\"");
+
+        // f64::NAN parity (never equal, not truthy).
+        let nan = f64::NAN;
+        assert!(!ValueProbe(&nan).webui_is_truthy());
+        assert_eq!(ValueProbe(&nan).webui_eq_f64(0.0), Some(false));
+    }
+}

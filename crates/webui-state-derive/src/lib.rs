@@ -487,6 +487,10 @@ fn expand_derive(input: DeriveInput, default_crate_path: Path) -> Result<TokenSt
         quote! { ::core::matches!(key, #(#key_literals)|*) }
     };
 
+    // Emit monomorphic `TypedField<KEY_HASH>` impls for opt-in AOT typed state
+    // rendering, failing loudly if two fields on the same struct ever collide.
+    let typed_field_impls = build_typed_field_impls(&input, &generics, crate_path, &fields)?;
+
     Ok(quote! {
         #[automatically_derived]
         impl #impl_generics #crate_path::StateSource for #struct_ident #ty_generics #where_clause {
@@ -532,5 +536,97 @@ fn expand_derive(input: DeriveInput, default_crate_path: Path) -> Result<TokenSt
                 #visit_body
             }
         }
+
+        #typed_field_impls
     })
+}
+
+fn fnv1a64(key: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in key.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn build_typed_field_impls(
+    input: &DeriveInput,
+    generics: &syn::Generics,
+    crate_path: &Path,
+    fields: &[ExposedField],
+) -> syn::Result<TokenStream2> {
+    let mut seen_hashes: std::collections::HashMap<u64, &str> =
+        std::collections::HashMap::with_capacity(fields.len());
+    for field in fields {
+        let hash = fnv1a64(&field.key);
+        if let Some(prev) = seen_hashes.insert(hash, &field.key) {
+            return Err(syn::Error::new(
+                field.ident.span(),
+                format!(
+                    "WebUIState field key `{}` collides on 64-bit FNV-1a hash with `{prev}`; rename one key with `#[webui(rename = \"...\")]`",
+                    field.key
+                ),
+            ));
+        }
+    }
+
+    let struct_ident = &input.ident;
+    let (_, ty_generics, where_clause) = generics.split_for_impl();
+    let mut typed_generics = input.generics.clone();
+    typed_generics
+        .params
+        .insert(0, parse_quote!('__webui_typed));
+    let (typed_impl_generics, _, _) = typed_generics.split_for_impl();
+
+    let impls = fields.iter().map(|field| {
+        let ident = &field.ident;
+        let field_ty = &field.ty;
+        let hash = fnv1a64(&field.key);
+        quote! {
+            #[automatically_derived]
+            impl #typed_impl_generics #crate_path::TypedField<'__webui_typed, #hash>
+                for &'__webui_typed #struct_ident #ty_generics #where_clause
+            {
+                type Output = &'__webui_typed #field_ty;
+
+                #[inline(always)]
+                fn webui_typed_field(
+                    self,
+                    _tag: #crate_path::FieldTag<#hash>,
+                    _key: &str,
+                ) -> &'__webui_typed #field_ty {
+                    &self.#ident
+                }
+            }
+        }
+    });
+    let struct_impls = quote! {
+        #[automatically_derived]
+        impl #typed_impl_generics #crate_path::TypedIterable<'__webui_typed>
+            for &'__webui_typed #struct_ident #ty_generics #where_clause
+        {
+            type Item = #crate_path::TypedAbsent;
+            type Iter = ::core::iter::Empty<#crate_path::TypedAbsent>;
+
+            #[inline(always)]
+            fn into_typed_iter(
+                self,
+            ) -> #crate_path::TypedIterOutcome<Self::Iter> {
+                #crate_path::TypedIterOutcome::NotArray
+            }
+        }
+
+        #[automatically_derived]
+        impl #typed_impl_generics #crate_path::TypedLength
+            for &'__webui_typed #struct_ident #ty_generics #where_clause
+        {
+            #[inline(always)]
+            fn typed_length(self) -> #crate_path::TypedMaybe<u64> {
+                #crate_path::TypedMaybe::Absent
+            }
+        }
+    };
+
+    Ok(quote! { #struct_impls #(#impls)* })
 }

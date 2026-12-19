@@ -486,19 +486,30 @@ fn parity_todo_100_all_state_sources() {
     let rt_native = render_runtime(fx::TODO_100_PROTO, true, &native_state, &opts).unwrap();
     let aot_val = fx::todo_100::render_to_bytes(&json_val, &opts).unwrap();
     let aot_tape = fx::todo_100::render_to_bytes(&tape, &opts).unwrap();
+    // Default `render_to_bytes(&native_state)` dispatches directly to the monomorphic typed path!
     let aot_native = fx::todo_100::render_to_bytes(&native_state, &opts).unwrap();
+    // Also verify the generic StateSource fallback path matches byte-for-byte.
+    let aot_native_dyn = fx::todo_100::render_state_source_to_bytes(&native_state, &opts).unwrap();
 
     assert_bytes_eq("todo_100/rt_tape_vs_val", &rt_tape, &rt_val);
     assert_bytes_eq("todo_100/rt_native_vs_val", &rt_native, &rt_val);
     assert_bytes_eq("todo_100/aot_val_vs_rt", &aot_val, &rt_val);
     assert_bytes_eq("todo_100/aot_tape_vs_rt", &aot_tape, &rt_val);
     assert_bytes_eq("todo_100/aot_native_vs_rt", &aot_native, &rt_val);
+    assert_bytes_eq("todo_100/aot_native_dyn_vs_rt", &aot_native_dyn, &rt_val);
 
-    // Plain SSR (no plugin) parity across all 3 StateSources!
+    // Plain SSR (no plugin) parity across all 3 StateSources + default typed path!
     let rt_plain = render_runtime(fx::TODO_100_PROTO, false, &json_val, &opts).unwrap();
     let aot_plain_val = fx::todo_100_plain::render_to_bytes(&json_val, &opts).unwrap();
     let aot_plain_tape = fx::todo_100_plain::render_to_bytes(&tape, &opts).unwrap();
     let aot_plain_native = fx::todo_100_plain::render_to_bytes(&native_state, &opts).unwrap();
+    let aot_plain_native_dyn =
+        fx::todo_100_plain::render_state_source_to_bytes(&native_state, &opts).unwrap();
+    assert_bytes_eq(
+        "todo_100_plain/aot_native_dyn_vs_rt",
+        &aot_plain_native_dyn,
+        &rt_plain,
+    );
 
     assert_bytes_eq("todo_100_plain/aot_val_vs_rt", &aot_plain_val, &rt_plain);
     assert_bytes_eq("todo_100_plain/aot_tape_vs_rt", &aot_plain_tape, &rt_plain);

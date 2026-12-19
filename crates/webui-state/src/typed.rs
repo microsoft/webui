@@ -1,0 +1,885 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Monomorphic compile-time typed field access for opt-in AOT Rust SSR.
+//!
+//! `#[derive(WebUIState)]` automatically implements [`TypedField`] for every
+//! exposed struct field using the deterministic 64-bit FNV-1a hash of the
+//! template key name ([`field_key_hash`]). Combined with [`TypedFieldFallback`]
+//! autoref dispatch, AOT generated renderers resolve present fields directly to
+//! typed Rust references (`&String`, `&u64`, `&Vec<T>`, `&Option<T>`) with zero
+//! `StateRef` boxing or `&dyn StateObject` vtable overhead, while absent fields
+//! resolve at compile time to [`TypedAbsent`] (zero-sized no-op).
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::BuildHasher;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use crate::{StateArrayRef, StateRef, StateSource};
+
+/// Compute the deterministic 64-bit FNV-1a hash of a WebUI template field key.
+#[doc(hidden)]
+#[inline]
+#[must_use]
+pub const fn field_key_hash(key: &str) -> u64 {
+    let bytes = key.as_bytes();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    hash
+}
+
+/// Zero-sized compile-time key tag passed to [`TypedField::webui_typed_field`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FieldTag<const KEY_HASH: u64>;
+
+/// Zero-sized marker returned at compile time when a typed struct does not
+/// declare a referenced template field.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TypedAbsent;
+
+/// Runtime presence wrapper distinguishing a **missing path** (`Absent`, e.g.
+/// traversing through `Option::None` or `.length` on a non-array) from a
+/// **present JSON `null`** (`&Option<T>` holding `None`).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TypedMaybe<T> {
+    /// Value resolved to a present typed value.
+    Present(T),
+    /// Path did not resolve (missing/absent, not JSON `null`).
+    Absent,
+}
+
+/// Runtime fallback union returned when a maybe-absent primary projection falls
+/// back to a root projection of a potentially different concrete Rust type.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TypedEither<A, B> {
+    /// Primary projection was present.
+    Left(A),
+    /// Primary projection was absent; fallback projection was evaluated.
+    Right(B),
+}
+
+/// Dynamic key-lookup result for map-like fields (`HashMap`, `BTreeMap`,
+/// `serde_json::Value`, `serde_json::Map`) embedded inside a typed struct.
+///
+/// `None` represents a missing key (absent), while `Some(StateRef::null())`
+/// represents a present JSON `null`.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct TypedDynRef<'a>(pub Option<StateRef<'a>>);
+
+/// Zero-cost wrapper baking `KEY_HASH` into the receiver type so Rust method
+/// resolution separates by-value [`TypedFieldLookup`] (step 1, present field)
+/// from by-ref [`TypedFieldFallback`] (step 2, absent field) in stable Rust.
+#[doc(hidden)]
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct FieldProbe<T, const KEY_HASH: u64>(pub T);
+
+/// Compile-time typed field projection implemented by `#[derive(WebUIState)]`
+/// for `&'a Struct`, and dynamically for map/`serde_json::Value` containers.
+#[doc(hidden)]
+pub trait TypedField<'a, const KEY_HASH: u64>: Copy {
+    /// Concrete borrowed field type returned directly without `StateRef` wrapping.
+    type Output: Copy;
+
+    /// Project the field directly by reference. Concrete structs ignore `key`;
+    /// dynamic maps use `key` for runtime lookup.
+    #[must_use]
+    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Self::Output;
+}
+
+/// Step-1 method-resolution adapter (`self` on [`FieldProbe`]) for present fields.
+#[doc(hidden)]
+pub trait TypedFieldLookup<'a>: Copy {
+    /// Concrete borrowed field type returned directly without `StateRef` wrapping.
+    type Output: Copy;
+
+    /// Project the field directly by reference.
+    #[must_use]
+    fn webui_typed_field(self, key: &str) -> Self::Output;
+}
+
+impl<'a, const KEY_HASH: u64, T: TypedField<'a, KEY_HASH>> TypedFieldLookup<'a>
+    for FieldProbe<T, KEY_HASH>
+{
+    type Output = T::Output;
+
+    #[inline(always)]
+    fn webui_typed_field(self, key: &str) -> Self::Output {
+        TypedField::webui_typed_field(self.0, FieldTag::<KEY_HASH>, key)
+    }
+}
+
+/// Step-2 autoref fallback (`&self` on [`FieldProbe`]) for template keys not
+/// declared on a typed struct.
+#[doc(hidden)]
+pub trait TypedFieldFallback {
+    /// Return [`TypedAbsent`] for an undeclared field.
+    #[inline(always)]
+    #[must_use]
+    fn webui_typed_field(&self, _key: &str) -> TypedAbsent {
+        TypedAbsent
+    }
+}
+
+impl<T, const KEY_HASH: u64> TypedFieldFallback for FieldProbe<T, KEY_HASH> {}
+
+/// Zero-cost wrapper separating absent/maybe-absent projections (step 1, invoke
+/// fallback when absent) from statically-present projections (step 2, keep primary).
+#[doc(hidden)]
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct PresentProbe<T>(pub T);
+
+/// Step-1 adapter for [`TypedAbsent`], [`TypedMaybe`], and [`TypedDynRef`].
+#[doc(hidden)]
+pub trait TypedAbsentFallback<F, R>: Copy {
+    /// Concrete output type after applying fallback semantics.
+    type Output: Copy;
+
+    /// Return primary value if present, otherwise evaluate `fallback()`.
+    #[must_use]
+    fn webui_or_fallback(self, fallback: F) -> Self::Output;
+}
+
+impl<F: FnOnce() -> R, R: Copy> TypedAbsentFallback<F, R> for PresentProbe<TypedAbsent> {
+    type Output = R;
+
+    #[inline(always)]
+    fn webui_or_fallback(self, fallback: F) -> R {
+        fallback()
+    }
+}
+
+impl<T: Copy, F: FnOnce() -> R, R: Copy> TypedAbsentFallback<F, R> for PresentProbe<TypedMaybe<T>> {
+    type Output = TypedEither<T, R>;
+
+    #[inline(always)]
+    fn webui_or_fallback(self, fallback: F) -> TypedEither<T, R> {
+        match self.0 {
+            TypedMaybe::Present(v) => TypedEither::Left(v),
+            TypedMaybe::Absent => TypedEither::Right(fallback()),
+        }
+    }
+}
+
+impl<'a, F: FnOnce() -> R, R: Copy> TypedAbsentFallback<F, R> for PresentProbe<TypedDynRef<'a>> {
+    type Output = TypedEither<TypedDynRef<'a>, R>;
+
+    #[inline(always)]
+    fn webui_or_fallback(self, fallback: F) -> TypedEither<TypedDynRef<'a>, R> {
+        if self.0 .0.is_some() {
+            TypedEither::Left(self.0)
+        } else {
+            TypedEither::Right(fallback())
+        }
+    }
+}
+
+/// Step-2 adapter: when the primary projection is statically present, keep it
+/// without evaluating `fallback`.
+#[doc(hidden)]
+pub trait TypedPresentKeep<F, R> {
+    /// Concrete present primary type.
+    type Output: Copy;
+
+    /// Return the primary value directly without calling `fallback`.
+    #[must_use]
+    fn webui_or_fallback(&self, fallback: F) -> Self::Output;
+}
+
+impl<T: Copy, F: FnOnce() -> R, R> TypedPresentKeep<F, R> for PresentProbe<T> {
+    type Output = T;
+
+    #[inline(always)]
+    fn webui_or_fallback(&self, _fallback: F) -> T {
+        self.0
+    }
+}
+
+/// Forward `TypedField` through `&'a Option<T>` -> [`TypedMaybe`]: when the
+/// outer `Option` is `None` (`null`), any nested field path is **absent** (not `null`).
+impl<'a, T, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for &'a Option<T>
+where
+    &'a T: TypedField<'a, KEY_HASH>,
+{
+    type Output = TypedMaybe<<&'a T as TypedField<'a, KEY_HASH>>::Output>;
+
+    #[inline(always)]
+    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Self::Output {
+        match self.as_ref() {
+            Some(inner) => TypedMaybe::Present(TypedField::webui_typed_field(inner, tag, key)),
+            None => TypedMaybe::Absent,
+        }
+    }
+}
+
+impl<'a, T, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for TypedMaybe<T>
+where
+    T: TypedField<'a, KEY_HASH>,
+{
+    type Output = TypedMaybe<T::Output>;
+
+    #[inline(always)]
+    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Self::Output {
+        match self {
+            TypedMaybe::Present(inner) => {
+                TypedMaybe::Present(TypedField::webui_typed_field(inner, tag, key))
+            }
+            TypedMaybe::Absent => TypedMaybe::Absent,
+        }
+    }
+}
+
+impl<'a, A, B, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for TypedEither<A, B>
+where
+    A: TypedField<'a, KEY_HASH>,
+    B: TypedField<'a, KEY_HASH>,
+{
+    type Output = TypedEither<A::Output, B::Output>;
+
+    #[inline(always)]
+    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Self::Output {
+        match self {
+            TypedEither::Left(a) => TypedEither::Left(TypedField::webui_typed_field(a, tag, key)),
+            TypedEither::Right(b) => TypedEither::Right(TypedField::webui_typed_field(b, tag, key)),
+        }
+    }
+}
+
+/// Forward `TypedField` through `Box`/`Arc`/`Rc` smart-pointer fields.
+impl<'a, T: ?Sized, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for &'a Box<T>
+where
+    &'a T: TypedField<'a, KEY_HASH>,
+{
+    type Output = <&'a T as TypedField<'a, KEY_HASH>>::Output;
+
+    #[inline(always)]
+    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Self::Output {
+        TypedField::webui_typed_field(&**self, tag, key)
+    }
+}
+
+impl<'a, T: ?Sized, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for &'a Arc<T>
+where
+    &'a T: TypedField<'a, KEY_HASH>,
+{
+    type Output = <&'a T as TypedField<'a, KEY_HASH>>::Output;
+
+    #[inline(always)]
+    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Self::Output {
+        TypedField::webui_typed_field(&**self, tag, key)
+    }
+}
+
+impl<'a, T: ?Sized, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for &'a Rc<T>
+where
+    &'a T: TypedField<'a, KEY_HASH>,
+{
+    type Output = <&'a T as TypedField<'a, KEY_HASH>>::Output;
+
+    #[inline(always)]
+    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Self::Output {
+        TypedField::webui_typed_field(&**self, tag, key)
+    }
+}
+
+/// Dynamic key lookups on map-like & JSON fields inside typed structs.
+impl<'a, V: StateSource, S: BuildHasher, const KEY_HASH: u64> TypedField<'a, KEY_HASH>
+    for &'a HashMap<String, V, S>
+{
+    type Output = TypedDynRef<'a>;
+
+    #[inline]
+    fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, key: &str) -> TypedDynRef<'a> {
+        TypedDynRef(self.get(key).map(StateSource::as_state_ref))
+    }
+}
+
+impl<'a, V: StateSource, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for &'a BTreeMap<String, V> {
+    type Output = TypedDynRef<'a>;
+
+    #[inline]
+    fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, key: &str) -> TypedDynRef<'a> {
+        TypedDynRef(self.get(key).map(StateSource::as_state_ref))
+    }
+}
+
+impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH>
+    for &'a serde_json::Map<String, serde_json::Value>
+{
+    type Output = TypedDynRef<'a>;
+
+    #[inline]
+    fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, key: &str) -> TypedDynRef<'a> {
+        TypedDynRef(self.get(key).map(StateSource::as_state_ref))
+    }
+}
+
+impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for &'a serde_json::Value {
+    type Output = TypedDynRef<'a>;
+
+    #[inline]
+    fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, key: &str) -> TypedDynRef<'a> {
+        TypedDynRef(
+            self.as_object()
+                .and_then(|m| m.get(key))
+                .map(StateSource::as_state_ref),
+        )
+    }
+}
+
+impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for TypedDynRef<'a> {
+    type Output = TypedDynRef<'a>;
+
+    #[inline]
+    fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, key: &str) -> TypedDynRef<'a> {
+        TypedDynRef(self.0.and_then(|v| v.as_object()).and_then(|o| o.get(key)))
+    }
+}
+
+/// Outcome of attempting to iterate a typed value in `<for>`.
+#[doc(hidden)]
+pub enum TypedIterOutcome<I> {
+    /// Value is an array/slice yielding items via `I`.
+    Array(I),
+    /// Path is absent/missing — render zero iterations.
+    Absent,
+    /// Value is present but not an array (scalar, object, or JSON `null`) —
+    /// return `collection_not_array`.
+    NotArray,
+}
+
+/// Monomorphic `<for>` collection adapter over typed Rust slices/vectors,
+/// `Option<Vec<T>>`, `TypedMaybe`, `TypedEither`, `TypedDynRef`, scalars,
+/// and [`TypedAbsent`].
+#[doc(hidden)]
+pub trait TypedIterable<'a>: Copy {
+    type Item: Copy;
+    type Iter: ExactSizeIterator<Item = Self::Item>;
+
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter>;
+}
+
+/// Iterator over a [`StateArrayRef`] yielding [`TypedDynRef`] items.
+#[doc(hidden)]
+pub struct TypedDynIter<'a> {
+    arr: StateArrayRef<'a>,
+    idx: usize,
+    len: usize,
+}
+
+impl<'a> Iterator for TypedDynIter<'a> {
+    type Item = TypedDynRef<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.idx >= self.len {
+            return None;
+        }
+        let i = self.idx;
+        self.idx += 1;
+        Some(TypedDynRef(self.arr.get(i)))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.len.saturating_sub(self.idx);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for TypedDynIter<'_> {}
+
+/// Iterator adapter over [`TypedEither`] collections.
+#[doc(hidden)]
+pub enum TypedEitherIter<A, B> {
+    Left(A),
+    Right(B),
+}
+
+impl<A, B> Iterator for TypedEitherIter<A, B>
+where
+    A: ExactSizeIterator,
+    B: ExactSizeIterator,
+{
+    type Item = TypedEither<A::Item, B::Item>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Left(a) => a.next().map(TypedEither::Left),
+            Self::Right(b) => b.next().map(TypedEither::Right),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Left(a) => a.size_hint(),
+            Self::Right(b) => b.size_hint(),
+        }
+    }
+}
+
+impl<A, B> ExactSizeIterator for TypedEitherIter<A, B>
+where
+    A: ExactSizeIterator,
+    B: ExactSizeIterator,
+{
+}
+
+impl<'a, T> TypedIterable<'a> for &'a [T] {
+    type Item = &'a T;
+    type Iter = std::slice::Iter<'a, T>;
+
+    #[inline(always)]
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        TypedIterOutcome::Array(self.iter())
+    }
+}
+
+impl<'a, T> TypedIterable<'a> for &'a Vec<T> {
+    type Item = &'a T;
+    type Iter = std::slice::Iter<'a, T>;
+
+    #[inline(always)]
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        TypedIterOutcome::Array(self.iter())
+    }
+}
+
+impl<'a, T> TypedIterable<'a> for &'a Box<[T]> {
+    type Item = &'a T;
+    type Iter = std::slice::Iter<'a, T>;
+
+    #[inline(always)]
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        TypedIterOutcome::Array(self.iter())
+    }
+}
+
+impl<'a, T, const N: usize> TypedIterable<'a> for &'a [T; N] {
+    type Item = &'a T;
+    type Iter = std::slice::Iter<'a, T>;
+
+    #[inline(always)]
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        TypedIterOutcome::Array(self.iter())
+    }
+}
+
+impl<'a, T> TypedIterable<'a> for &'a Option<T>
+where
+    &'a T: TypedIterable<'a>,
+{
+    type Item = <&'a T as TypedIterable<'a>>::Item;
+    type Iter = <&'a T as TypedIterable<'a>>::Iter;
+
+    /// A present struct field of type `Option<T>` holding `None` encodes JSON
+    /// `null`, which WebUI treats as a non-array error (distinct from a missing
+    /// path, which yields 0 iterations).
+    #[inline(always)]
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        match self {
+            Some(inner) => inner.into_typed_iter(),
+            None => TypedIterOutcome::NotArray,
+        }
+    }
+}
+
+impl<'a, T> TypedIterable<'a> for TypedMaybe<T>
+where
+    T: TypedIterable<'a>,
+{
+    type Item = T::Item;
+    type Iter = T::Iter;
+
+    #[inline(always)]
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        match self {
+            TypedMaybe::Present(inner) => inner.into_typed_iter(),
+            TypedMaybe::Absent => TypedIterOutcome::Absent,
+        }
+    }
+}
+
+impl<'a, A, B> TypedIterable<'a> for TypedEither<A, B>
+where
+    A: TypedIterable<'a>,
+    B: TypedIterable<'a>,
+{
+    type Item = TypedEither<A::Item, B::Item>;
+    type Iter = TypedEitherIter<A::Iter, B::Iter>;
+
+    #[inline(always)]
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        match self {
+            TypedEither::Left(a) => match a.into_typed_iter() {
+                TypedIterOutcome::Array(it) => TypedIterOutcome::Array(TypedEitherIter::Left(it)),
+                TypedIterOutcome::Absent => TypedIterOutcome::Absent,
+                TypedIterOutcome::NotArray => TypedIterOutcome::NotArray,
+            },
+            TypedEither::Right(b) => match b.into_typed_iter() {
+                TypedIterOutcome::Array(it) => TypedIterOutcome::Array(TypedEitherIter::Right(it)),
+                TypedIterOutcome::Absent => TypedIterOutcome::Absent,
+                TypedIterOutcome::NotArray => TypedIterOutcome::NotArray,
+            },
+        }
+    }
+}
+
+impl<'a> TypedIterable<'a> for &'a serde_json::Value {
+    type Item = &'a serde_json::Value;
+    type Iter = std::slice::Iter<'a, serde_json::Value>;
+
+    #[inline]
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        match self.as_array() {
+            Some(arr) => TypedIterOutcome::Array(arr.iter()),
+            None => TypedIterOutcome::NotArray,
+        }
+    }
+}
+
+impl<'a> TypedIterable<'a> for TypedDynRef<'a> {
+    type Item = TypedDynRef<'a>;
+    type Iter = TypedDynIter<'a>;
+
+    #[inline]
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        let Some(v) = self.0 else {
+            return TypedIterOutcome::Absent;
+        };
+        match v.as_array() {
+            Some(arr) => TypedIterOutcome::Array(TypedDynIter {
+                arr,
+                idx: 0,
+                len: arr.len(),
+            }),
+            None => TypedIterOutcome::NotArray,
+        }
+    }
+}
+
+impl<'a, V, S> TypedIterable<'a> for &'a HashMap<String, V, S> {
+    type Item = TypedAbsent;
+    type Iter = std::iter::Empty<TypedAbsent>;
+
+    #[inline(always)]
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        TypedIterOutcome::NotArray
+    }
+}
+
+impl<'a, V> TypedIterable<'a> for &'a BTreeMap<String, V> {
+    type Item = TypedAbsent;
+    type Iter = std::iter::Empty<TypedAbsent>;
+
+    #[inline(always)]
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        TypedIterOutcome::NotArray
+    }
+}
+
+impl<'a> TypedIterable<'a> for &'a serde_json::Map<String, serde_json::Value> {
+    type Item = TypedAbsent;
+    type Iter = std::iter::Empty<TypedAbsent>;
+
+    #[inline(always)]
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        TypedIterOutcome::NotArray
+    }
+}
+
+impl<'a> TypedIterable<'a> for TypedAbsent {
+    type Item = TypedAbsent;
+    type Iter = std::iter::Empty<TypedAbsent>;
+
+    #[inline(always)]
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        TypedIterOutcome::Absent
+    }
+}
+
+macro_rules! impl_non_iterable_scalar {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl<'a> TypedIterable<'a> for &'a $ty {
+                type Item = TypedAbsent;
+                type Iter = std::iter::Empty<TypedAbsent>;
+
+                #[inline(always)]
+                fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+                    TypedIterOutcome::NotArray
+                }
+            }
+        )*
+    };
+}
+
+impl_non_iterable_scalar!(
+    bool,
+    i8,
+    i16,
+    i32,
+    i64,
+    isize,
+    u8,
+    u16,
+    u32,
+    u64,
+    usize,
+    f32,
+    f64,
+    str,
+    String,
+    Cow<'a, str>,
+);
+
+impl<'a> TypedIterable<'a> for u64 {
+    type Item = TypedAbsent;
+    type Iter = std::iter::Empty<TypedAbsent>;
+
+    #[inline(always)]
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        TypedIterOutcome::NotArray
+    }
+}
+
+/// Zero-cost wrapper separating types implementing [`TypedLength`] (step 1)
+/// from scalars/other types without synthetic `.length` (step 2, [`TypedMaybe::Absent`]).
+#[doc(hidden)]
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct LengthProbe<T>(pub T);
+
+/// Synthesize `.length` for typed strings, slices, vectors, and JSON arrays/strings.
+#[doc(hidden)]
+pub trait TypedLength: Copy {
+    #[must_use]
+    fn typed_length(self) -> TypedMaybe<u64>;
+}
+
+/// Step-1 adapter (`self` on [`LengthProbe`]) for types implementing [`TypedLength`].
+#[doc(hidden)]
+pub trait TypedLengthLookup: Copy {
+    #[must_use]
+    fn webui_typed_length(self) -> TypedMaybe<u64>;
+}
+
+impl<T: TypedLength> TypedLengthLookup for LengthProbe<T> {
+    #[inline(always)]
+    fn webui_typed_length(self) -> TypedMaybe<u64> {
+        self.0.typed_length()
+    }
+}
+
+/// Step-2 fallback (`&self` on [`LengthProbe`]) returning [`TypedMaybe::Absent`]
+/// for scalars/objects without synthetic `.length`.
+#[doc(hidden)]
+pub trait TypedLengthFallback {
+    #[inline(always)]
+    #[must_use]
+    fn webui_typed_length(&self) -> TypedMaybe<u64> {
+        TypedMaybe::Absent
+    }
+}
+
+impl<T> TypedLengthFallback for LengthProbe<T> {}
+
+impl TypedLength for &str {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        TypedMaybe::Present(self.len() as u64)
+    }
+}
+
+impl TypedLength for &String {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        TypedMaybe::Present(self.len() as u64)
+    }
+}
+
+impl TypedLength for &Cow<'_, str> {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        TypedMaybe::Present(self.len() as u64)
+    }
+}
+
+impl<T> TypedLength for &[T] {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        TypedMaybe::Present(self.len() as u64)
+    }
+}
+
+impl<T> TypedLength for &Vec<T> {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        TypedMaybe::Present(self.len() as u64)
+    }
+}
+
+impl<T> TypedLength for &Box<[T]> {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        TypedMaybe::Present(self.len() as u64)
+    }
+}
+
+impl<T, const N: usize> TypedLength for &[T; N] {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        TypedMaybe::Present(N as u64)
+    }
+}
+
+impl<'a, T> TypedLength for &'a Option<T>
+where
+    &'a T: TypedLength,
+{
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        match self.as_ref() {
+            Some(v) => v.typed_length(),
+            None => TypedMaybe::Absent,
+        }
+    }
+}
+
+impl<T: TypedLength> TypedLength for TypedMaybe<T> {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        match self {
+            TypedMaybe::Present(v) => v.typed_length(),
+            TypedMaybe::Absent => TypedMaybe::Absent,
+        }
+    }
+}
+
+impl<A: TypedLength, B: TypedLength> TypedLength for TypedEither<A, B> {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        match self {
+            TypedEither::Left(a) => a.typed_length(),
+            TypedEither::Right(b) => b.typed_length(),
+        }
+    }
+}
+
+impl TypedLength for &serde_json::Value {
+    #[inline]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        if let Some(arr) = self.as_array() {
+            TypedMaybe::Present(arr.len() as u64)
+        } else if let Some(s) = self.as_str() {
+            TypedMaybe::Present(s.len() as u64)
+        } else {
+            TypedMaybe::Absent
+        }
+    }
+}
+
+impl TypedLength for TypedDynRef<'_> {
+    #[inline]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        let Some(v) = self.0 else {
+            return TypedMaybe::Absent;
+        };
+        if let Some(arr) = v.as_array() {
+            TypedMaybe::Present(arr.len() as u64)
+        } else if let Some(s) = v.as_str() {
+            TypedMaybe::Present(s.len() as u64)
+        } else {
+            TypedMaybe::Absent
+        }
+    }
+}
+
+impl TypedLength for TypedAbsent {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        TypedMaybe::Absent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_key_hash_is_deterministic_and_distinct() {
+        assert_eq!(field_key_hash("pageTitle"), field_key_hash("pageTitle"));
+        assert_ne!(field_key_hash("pageTitle"), field_key_hash("page_title"));
+        assert_ne!(field_key_hash("id"), field_key_hash("code"));
+    }
+
+    #[test]
+    fn autoref_dispatch_prefers_present_field_over_fallback() {
+        struct Sample {
+            title: String,
+            meta: HashMap<String, String>,
+        }
+        const H_TITLE: u64 = field_key_hash("title");
+        const H_META: u64 = field_key_hash("meta");
+        const H_NAME: u64 = field_key_hash("name");
+        const H_MISSING: u64 = field_key_hash("missing");
+
+        impl<'a> TypedField<'a, H_TITLE> for &'a Sample {
+            type Output = &'a String;
+            fn webui_typed_field(self, _tag: FieldTag<H_TITLE>, _key: &str) -> &'a String {
+                &self.title
+            }
+        }
+        impl<'a> TypedField<'a, H_META> for &'a Sample {
+            type Output = &'a HashMap<String, String>;
+            fn webui_typed_field(
+                self,
+                _tag: FieldTag<H_META>,
+                _key: &str,
+            ) -> &'a HashMap<String, String> {
+                &self.meta
+            }
+        }
+
+        let mut meta = HashMap::new();
+        meta.insert("name".to_owned(), "webui".to_owned());
+        let s = Sample {
+            title: "hello".to_owned(),
+            meta,
+        };
+        let r: &Sample = &s;
+        let present: &String = FieldProbe::<_, H_TITLE>(r).webui_typed_field("title");
+        assert_eq!(present, "hello");
+        let missing: TypedAbsent = FieldProbe::<_, H_MISSING>(r).webui_typed_field("missing");
+        assert_eq!(missing, TypedAbsent);
+
+        // Dynamic HashMap lookup through TypedField works at runtime.
+        let dyn_name: TypedDynRef<'_> =
+            FieldProbe::<_, H_NAME>(FieldProbe::<_, H_META>(r).webui_typed_field("meta"))
+                .webui_typed_field("name");
+        assert_eq!(dyn_name.0.and_then(|v| v.as_str()), Some("webui"));
+
+        // Scalar `.length` resolves cleanly via LengthProbe fallback to Absent.
+        let num = 42u64;
+        assert_eq!(LengthProbe(&num).webui_typed_length(), TypedMaybe::Absent);
+        assert_eq!(
+            LengthProbe(present).webui_typed_length(),
+            TypedMaybe::Present(5)
+        );
+    }
+}

@@ -4,6 +4,7 @@
 mod patched;
 mod source;
 mod tape;
+mod typed;
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -18,6 +19,13 @@ pub use source::{
 pub use tape::{
     with_thread_local_tape, JsonTape, JsonTapeBuf, OwnedJsonTape, TapeError,
     MAX_RETAINED_TAPE_BYTES,
+};
+#[doc(hidden)]
+pub use typed::{
+    field_key_hash, FieldProbe, FieldTag, LengthProbe, PresentProbe, TypedAbsent,
+    TypedAbsentFallback, TypedDynRef, TypedEither, TypedField, TypedFieldFallback,
+    TypedFieldLookup, TypedIterOutcome, TypedIterable, TypedLength, TypedLengthFallback,
+    TypedLengthLookup, TypedMaybe, TypedPresentKeep,
 };
 #[cfg(feature = "derive")]
 pub use webui_state_derive::WebUIState;

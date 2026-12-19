@@ -782,9 +782,10 @@ component.
 | `with_plugin(CodegenPlugin)` | Select `CodegenPlugin::WebUI` (default) or `CodegenPlugin::None` |
 | `with_runtime_crate(path)` | Set the runtime helper crate path (`"::webui_handler"` default, or `"::webui"`) |
 | `with_streaming(bool)` | Explicitly enable or disable generated `render_streaming` / `stream_response` |
+| `with_state_type(rust_type)` / `with_typed_entry(entry_id, rust_type)` | Bind entry point(s) to a concrete `#[derive(WebUIState)]` struct so the default `render*()` functions dispatch directly to zero-vtable monomorphic renderers (while still accepting `JsonTape` and `serde_json::Value`) |
 | `generate_to_out_dir(file_name)` / `generate_to_file(path)` / `generate_string()` | Emit the generated Rust source module (skips rewriting identical files) |
 | `compile_protocol_file(protocol_path, out_file_name)` | Convenience `build.rs` helper using default WebUI settings |
-| Generated `render` / `render_to_writer` / `render_to_bytes` / `render_into_bytes` / `render_to_string` / `render_into_string` | Monomorphic render entrypoints accepting any `StateSource` and `RenderOptions` |
+| Generated `render` / `render_to_writer` / `render_to_bytes` / `render_into_bytes` / `render_to_string` / `render_into_string` | Unified default render entrypoints: direct zero-vtable typed path for configured structs, plus `JsonTape` and `serde_json::Value` (or any `StateSource` when no struct is bound) |
 | Generated `render_partial` / `matches_route` / `tokens` / `build_id` | Partial-navigation JSON rendering, route matching, and build metadata accessors |
 
 ### Host-driven streaming

@@ -9,18 +9,22 @@
 
 pub mod codegen;
 pub mod routes;
+pub mod typed;
 
 use serde::Serialize;
+
+pub use serde_json::Value as JsonValue;
 
 pub use crate::{
     append_attribute_to_bytes, append_attribute_to_string, append_boolean_attribute_to_bytes,
     append_boolean_attribute_to_string, append_component_style_link_to_string,
     append_escaped_to_bytes, append_escaped_to_string, encode_safe,
     plugin::webui::WebUIHydrationPlugin, serde_json_preserves_order, BoundaryDescriptor,
-    BoundaryInstanceId, BoundaryKey, BoundaryMode, FlushWriter, HandlerError, MpaNavigationConfig,
-    Protocol, RenderOptions, ResponseWriter, Result, SessionOptions, StateArrayRef, StateKind,
-    StateObject, StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus, StreamStep,
-    StreamingResponse, StreamingState, WebUIHandler, STATE_INJECT_KEY,
+    BoundaryInstanceId, BoundaryKey, BoundaryMode, FlushWriter, HandlerError, JsonTape,
+    MpaNavigationConfig, OwnedJsonTape, Protocol, RenderOptions, ResponseWriter, Result,
+    SessionOptions, StateArrayRef, StateKind, StateObject, StateObjectRef, StateRef, StateSeq,
+    StateSource, StreamStatus, StreamStep, StreamingResponse, StreamingState, WebUIHandler,
+    STATE_INJECT_KEY,
 };
 pub use webui_state::{format_i64_bytes, format_u64_bytes};
 

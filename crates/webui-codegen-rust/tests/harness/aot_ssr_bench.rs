@@ -86,9 +86,11 @@ fn bench_todo_100_abba(c: &mut Criterion) {
                 "4_aot_json_tape",
                 "5_aot_derive_state",
                 "6_aot_serde_value",
+                "7_aot_derive_state_source",
             ]
         } else {
             &[
+                "7_aot_derive_state_source",
                 "6_aot_serde_value",
                 "5_aot_derive_state",
                 "4_aot_json_tape",
@@ -188,6 +190,21 @@ fn bench_todo_100_abba(c: &mut Criterion) {
                             out.clear();
                             fx::todo_100::render_into_bytes(
                                 black_box(&json_val),
+                                black_box(&opts),
+                                &mut out,
+                            )
+                            .unwrap_or_else(|e| panic!("bench failed: {e}"));
+                            black_box(out.len())
+                        });
+                    });
+                }
+                "7_aot_derive_state_source" => {
+                    group.bench_function(BenchmarkId::new(case, pass), |b| {
+                        let mut out = Vec::with_capacity(out_bytes + 1024);
+                        b.iter(|| {
+                            out.clear();
+                            fx::todo_100::render_state_source_into_bytes(
+                                black_box(&native_state),
                                 black_box(&opts),
                                 &mut out,
                             )

@@ -43,6 +43,7 @@ pub(crate) struct AnalyzedProtocol {
     pub(crate) streaming_aot_components: BTreeSet<String>,
     pub(crate) component_targets: BTreeSet<String>,
     pub(crate) entry_targets: Vec<String>,
+    pub(crate) root_entries: Vec<String>,
     pub(crate) shared_or_recursive_fragments: HashSet<String>,
     pub(crate) mpa_patterns: HashMap<String, (Vec<String>, Vec<String>)>,
     pub(crate) static_entry_bootstraps: HashMap<String, StaticEntryBootstrap>,
@@ -371,6 +372,7 @@ pub(crate) fn analyze_protocol(
         streaming_aot_components,
         component_targets: graph.component_targets,
         entry_targets: graph.entry_targets,
+        root_entries: graph.root_entries,
         shared_or_recursive_fragments: graph.shared_or_recursive,
         mpa_patterns,
         static_entry_bootstraps,
@@ -751,6 +753,7 @@ struct FragmentGraph {
     component_targets: BTreeSet<String>,
     component_callsite_counts: HashMap<String, usize>,
     entry_targets: Vec<String>,
+    root_entries: Vec<String>,
     shared_or_recursive: HashSet<String>,
     lazy_fragment_bits: HashMap<String, u32>,
     has_routes: bool,
@@ -915,11 +918,20 @@ fn analyze_fragment_graph(
     // Entry targets: every protocol fragment (matching runtime `WebUIHandler::render`,
     // which accepts any existing fragment ID including ordinary subfragments).
     let entry_targets = fragment_ids.to_vec();
+    let root_entries = fragment_ids
+        .iter()
+        .filter(|id| {
+            !component_targets.contains(*id)
+                && subfragment_in_degree.get(*id).copied().unwrap_or(0) == 0
+        })
+        .cloned()
+        .collect();
 
     Ok(FragmentGraph {
         component_targets,
         component_callsite_counts,
         entry_targets,
+        root_entries,
         shared_or_recursive,
         lazy_fragment_bits,
         has_routes,

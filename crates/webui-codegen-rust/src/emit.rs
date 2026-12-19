@@ -14,6 +14,7 @@ use crate::emit_body::{emit_props_struct, BodyEmitter};
 use crate::emit_bootstrap::{emit_document_static_closure, emit_dynamic_protocol_helpers};
 use crate::emit_expr::{LexicalScope, UnpackedPropObj};
 use crate::emit_lazy::emit_lazy_selection_helpers;
+use crate::emit_typed::{emit_typed_entries, TypedEntrySpec};
 use crate::CodegenPlugin;
 
 /// Configuration passed into top-level module emission.
@@ -21,6 +22,7 @@ pub(crate) struct EmitConfig<'a> {
     pub(crate) plugin: CodegenPlugin,
     pub(crate) runtime_crate: &'a str,
     pub(crate) streaming_protocol_bytes: Option<&'a [u8]>,
+    pub(crate) typed_entries: &'a [TypedEntrySpec],
 }
 
 /// Emit the complete generated Rust module source string.
@@ -42,6 +44,13 @@ pub(crate) fn emit_module(
     emit_shared_subfragments(&mut out, protocol, analyzed, config.plugin);
     emit_components(&mut out, protocol, analyzed, config.plugin);
     emit_entries(&mut out, protocol, analyzed, config.plugin);
+    emit_typed_entries(
+        &mut out,
+        protocol,
+        analyzed,
+        config.plugin,
+        config.typed_entries,
+    );
     if analyzed.has_lazy {
         emit_lazy_selection_helpers(&mut out, protocol, analyzed);
     }
@@ -673,10 +682,22 @@ fn emit_public_api(
         out,
         "/// Render into any [`aot::ResponseWriter`] with monomorphic specialization."
     );
+    let has_typed = !config.typed_entries.is_empty();
+    let state_bound = if has_typed {
+        "RenderState + ?Sized"
+    } else {
+        "aot::StateSource + ?Sized"
+    };
+    let generic_fn_name = if has_typed {
+        "render_state_source"
+    } else {
+        "render"
+    };
+
     let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(
         out,
-        "pub fn render<S: aot::StateSource + ?Sized, W: aot::ResponseWriter + ?Sized>("
+        "pub fn {generic_fn_name}<S: aot::StateSource + ?Sized, W: aot::ResponseWriter + ?Sized>("
     );
     let _ = writeln!(out, "    state: &S,");
     let _ = writeln!(out, "    options: &aot::RenderOptions<'_>,");
@@ -741,6 +762,57 @@ fn emit_public_api(
     let _ = writeln!(out, "    writer.end()");
     let _ = writeln!(out, "}}\n");
 
+    if has_typed {
+        let _ = writeln!(
+            out,
+            "/// Render any [`aot::StateSource`] via the generic fallback path into a caller-provided `Vec<u8>`."
+        );
+        let _ = writeln!(out, "#[allow(dead_code)]\n#[inline]");
+        let _ = writeln!(
+            out,
+            "pub fn render_state_source_into_bytes<S: aot::StateSource + ?Sized>(state: &S, options: &aot::RenderOptions<'_>, out: &mut Vec<u8>) -> aot::Result<()> {{"
+        );
+        let _ = writeln!(out, "    let mut sink = aot::BytesSink(out);");
+        let _ = writeln!(out, "    render_state_source(state, options, &mut sink)");
+        let _ = writeln!(out, "}}\n");
+
+        let _ = writeln!(
+            out,
+            "/// Render any [`aot::StateSource`] via the generic fallback path to a new `Vec<u8>`."
+        );
+        let _ = writeln!(out, "#[allow(dead_code)]\n#[inline]");
+        let _ = writeln!(
+            out,
+            "pub fn render_state_source_to_bytes<S: aot::StateSource + ?Sized>(state: &S, options: &aot::RenderOptions<'_>) -> aot::Result<Vec<u8>> {{"
+        );
+        let _ = writeln!(
+            out,
+            "    let mut out = Vec::with_capacity(entry_capacity_hint(options.entry_id));"
+        );
+        let _ = writeln!(
+            out,
+            "    render_state_source_into_bytes(state, options, &mut out)?;"
+        );
+        let _ = writeln!(out, "    Ok(out)");
+        let _ = writeln!(out, "}}\n");
+
+        let _ = writeln!(
+            out,
+            "/// Render `state` into `writer`, dispatching configured typed structs directly to their zero-vtable monomorphic renderers."
+        );
+        let _ = writeln!(out, "#[allow(dead_code)]\n#[inline]");
+        let _ = writeln!(
+            out,
+            "pub fn render<S: {state_bound}, W: aot::ResponseWriter + ?Sized>("
+        );
+        let _ = writeln!(out, "    state: &S,");
+        let _ = writeln!(out, "    options: &aot::RenderOptions<'_>,");
+        let _ = writeln!(out, "    writer: &mut W,");
+        let _ = writeln!(out, ") -> aot::Result<()> {{");
+        let _ = writeln!(out, "    state.render_into(options, writer)");
+        let _ = writeln!(out, "}}\n");
+    }
+
     let _ = writeln!(
         out,
         "/// Alias for [`render`], writing rendered HTML into `writer`."
@@ -749,7 +821,7 @@ fn emit_public_api(
     let _ = writeln!(out, "#[inline]");
     let _ = writeln!(
         out,
-        "pub fn render_to_writer<S: aot::StateSource + ?Sized, W: aot::ResponseWriter + ?Sized>("
+        "pub fn render_to_writer<S: {state_bound}, W: aot::ResponseWriter + ?Sized>("
     );
     let _ = writeln!(out, "    state: &S,");
     let _ = writeln!(out, "    options: &aot::RenderOptions<'_>,");
@@ -761,10 +833,7 @@ fn emit_public_api(
     let _ = writeln!(out, "/// Render directly into a caller-provided `String` buffer without clearing prior capacity.");
     let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(
-        out,
-        "pub fn render_into_string<S: aot::StateSource + ?Sized>("
-    );
+    let _ = writeln!(out, "pub fn render_into_string<S: {state_bound}>(");
     let _ = writeln!(out, "    state: &S,");
     let _ = writeln!(out, "    options: &aot::RenderOptions<'_>,");
     let _ = writeln!(out, "    out: &mut String,");
@@ -776,10 +845,7 @@ fn emit_public_api(
     let _ = writeln!(out, "/// Render directly into a caller-provided `Vec<u8>` buffer without clearing prior capacity.");
     let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(
-        out,
-        "pub fn render_into_bytes<S: aot::StateSource + ?Sized>("
-    );
+    let _ = writeln!(out, "pub fn render_into_bytes<S: {state_bound}>(");
     let _ = writeln!(out, "    state: &S,");
     let _ = writeln!(out, "    options: &aot::RenderOptions<'_>,");
     let _ = writeln!(out, "    out: &mut Vec<u8>,");
@@ -791,10 +857,7 @@ fn emit_public_api(
     let _ = writeln!(out, "/// Render to a newly allocated pre-sized `String`.");
     let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(
-        out,
-        "pub fn render_to_string<S: aot::StateSource + ?Sized>("
-    );
+    let _ = writeln!(out, "pub fn render_to_string<S: {state_bound}>(");
     let _ = writeln!(out, "    state: &S,");
     let _ = writeln!(out, "    options: &aot::RenderOptions<'_>,");
     let _ = writeln!(out, ") -> aot::Result<String> {{");
@@ -812,7 +875,7 @@ fn emit_public_api(
     );
     let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(out, "pub fn render_to_bytes<S: aot::StateSource + ?Sized>(");
+    let _ = writeln!(out, "pub fn render_to_bytes<S: {state_bound}>(");
     let _ = writeln!(out, "    state: &S,");
     let _ = writeln!(out, "    options: &aot::RenderOptions<'_>,");
     let _ = writeln!(out, ") -> aot::Result<Vec<u8>> {{");

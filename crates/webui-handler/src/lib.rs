@@ -55,6 +55,10 @@ pub use webui_state::{
     StateArrayRef, StateKind, StateObject, StateObjectRef, StateRef, StateSeq, StateSource,
     TapeError, MAX_RETAINED_TAPE_BYTES,
 };
+#[doc(hidden)]
+pub use webui_state::{
+    FieldTag, TypedAbsent, TypedField, TypedIterOutcome, TypedIterable, TypedLength, TypedMaybe,
+};
 
 /// Minimal HTML escaper for the 6 XSS-critical characters
 /// (`& < > " ' /`). Returns `Cow::Borrowed` when no escaping is
