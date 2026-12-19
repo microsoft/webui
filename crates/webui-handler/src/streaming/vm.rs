@@ -156,7 +156,7 @@ pub(crate) struct DeferredBodyTarget {
     pub(crate) declaration_id: u32,
     pub(crate) slot: u32,
     pub(crate) body_start_index: usize,
-    pub(crate) best_route: Option<Box<(String, RouteMatch)>>,
+    pub(crate) best_route: Option<Box<(usize, RouteMatch)>>,
 }
 
 /// Compact parked continuation for one deferred boundary occurrence.
@@ -225,7 +225,12 @@ struct ComponentEndFrame {
 struct FragmentFrame {
     slot: u32,
     index: usize,
-    best_route: Option<Box<(String, RouteMatch)>>,
+    best_route: Option<Box<(usize, RouteMatch)>>,
+}
+
+struct MatchedRoute {
+    route_match: RouteMatch,
+    preserve_base_on_zero: bool,
 }
 
 /// One in-flight `<for>` repeat.
@@ -914,8 +919,11 @@ impl ContinuationVm {
                     let route_match = frame
                         .best_route
                         .as_deref()
-                        .filter(|(key, _)| *key == route.fragment_id)
-                        .map(|(_, route_match)| route_match.clone());
+                        .filter(|(best_idx, _)| *best_idx == index)
+                        .map(|(_, route_match)| MatchedRoute {
+                            route_match: route_match.clone(),
+                            preserve_base_on_zero: false,
+                        });
                     self.push(Frame::Fragment(frame))?;
                     self.render_route(route, route_match, protocol, context)?;
                     return Ok(None);
@@ -1629,7 +1637,7 @@ impl ContinuationVm {
     fn render_route(
         &mut self,
         route: &WebUiFragmentRoute,
-        route_match: Option<RouteMatch>,
+        matched: Option<MatchedRoute>,
         protocol: &crate::Protocol,
         context: &mut WebUIProcessContext<'_, '_, '_>,
     ) -> Result<()> {
@@ -1645,7 +1653,7 @@ impl ContinuationVm {
             context.writer.write(" exact")?;
         }
         crate::route_renderer::write_route_navigation_attrs(context.writer, route)?;
-        let Some(route_match) = route_match else {
+        let Some(matched) = matched else {
             return context
                 .writer
                 .write(" style=\"display:none\"></webui-route>");
@@ -1660,15 +1668,18 @@ impl ContinuationVm {
         crate::write_usize(context.writer, route_index)?;
         context.writer.write("\" active>")?;
 
-        let saved_route_base = std::mem::replace(
-            &mut context.route_base,
-            Cow::Owned(crate::route_matcher::compute_route_base(
-                context.request_path,
-                route_match.consumed_segments,
-            )),
-        )
-        .into_owned()
-        .into_boxed_str();
+        let next_base =
+            if matched.preserve_base_on_zero && matched.route_match.consumed_segments == 0 {
+                context.route_base.clone().into_owned()
+            } else {
+                crate::route_matcher::compute_route_base(
+                    context.request_path,
+                    matched.route_match.consumed_segments,
+                )
+            };
+        let saved_route_base = std::mem::replace(&mut context.route_base, Cow::Owned(next_base))
+            .into_owned()
+            .into_boxed_str();
         let saved_route_children = std::mem::replace(
             &mut context.route_children,
             Cow::Owned(route.children.clone()),
@@ -1735,10 +1746,12 @@ impl ContinuationVm {
         let index = frame.index;
         frame.index += 1;
         let route = std::mem::take(&mut frame.routes[index]);
-        let route_match = frame
-            .best
-            .as_ref()
-            .and_then(|(selected, route_match)| (*selected == index).then(|| route_match.clone()));
+        let route_match = frame.best.as_ref().and_then(|(selected, route_match)| {
+            (*selected == index).then(|| MatchedRoute {
+                route_match: route_match.clone(),
+                preserve_base_on_zero: true,
+            })
+        });
         self.push(Frame::Outlet(frame))?;
         let _ = (handler, protocol);
         self.render_route(&route, route_match, protocol, context)

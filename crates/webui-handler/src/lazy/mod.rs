@@ -37,7 +37,7 @@ enum Frame<'protocol, 'state> {
     Record {
         slot: usize,
         next: usize,
-        matched: Option<(String, usize)>,
+        matched: Option<(usize, usize)>,
     },
     ComponentEnd,
     Component(&'protocol str),
@@ -138,7 +138,7 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                 &self.base,
                 self.input.routes,
             )
-            .map(|(name, matched)| (name, matched.consumed_segments))
+            .map(|(index, matched)| (index, matched.consumed_segments))
         } else {
             None
         };
@@ -160,14 +160,11 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                 let Some(step) = self.input.index.records[slot].steps.get(next).cloned() else {
                     return Ok(());
                 };
-                let consumed = match (&step, &matched) {
-                    (Step::Route(position), Some((name, consumed))) => {
-                        match self.record(slot)?.fragments[*position].fragment.as_ref() {
-                            Some(Fragment::Route(route)) if route.fragment_id == *name => {
-                                Some(*consumed)
-                            }
-                            _ => None,
-                        }
+                let consumed = match (&step, matched) {
+                    (Step::Route(position), Some((best_idx, consumed)))
+                        if *position == best_idx =>
+                    {
+                        Some(consumed)
                     }
                     _ => None,
                 };

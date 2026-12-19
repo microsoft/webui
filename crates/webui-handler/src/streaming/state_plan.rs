@@ -17,7 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use webui_protocol::{
     condition_expr, web_ui_fragment::Fragment, ConditionExpr, InitialStateStrategy,
@@ -48,6 +48,23 @@ pub(crate) struct ContinuationStatePlan {
     pub(super) events: Box<[crate::hydration_reads::FrozenEventRoot]>,
     pub(super) has_route_host: bool,
     pub(crate) requires_full_state: bool,
+}
+
+impl ContinuationStatePlan {
+    /// Shared full-state plan for sessions whose matched route chain renders a
+    /// generated host with a plugin whose `reads_route_component_state()` is
+    /// `true`.
+    pub(crate) fn full_state_for_route_plugin() -> Arc<Self> {
+        static PLAN: OnceLock<Arc<ContinuationStatePlan>> = OnceLock::new();
+        Arc::clone(PLAN.get_or_init(|| {
+            Arc::new(Self {
+                keys: Box::default(),
+                events: Box::default(),
+                has_route_host: true,
+                requires_full_state: true,
+            })
+        }))
+    }
 }
 
 /// A memoized [`ContinuationStatePlan`], including a replayable failure.
@@ -151,21 +168,21 @@ pub(crate) enum EntryContinuationPlan {
 
 impl EntryContinuationPlan {
     pub(crate) fn new(protocol: &Protocol, entry_id: &str, entry_slot: u32) -> Self {
-        if !protocol.route_index().has_routes() {
+        if protocol.protocol().initial_state_strategy != InitialStateStrategy::Components as i32
+            || !protocol.route_index().has_routes()
+        {
             return Self::Static(PreparedContinuationStatePlan::new_static(
                 protocol.protocol(),
                 entry_id,
             ));
         }
-        let can_reach_route = build_route_reachability_bits(protocol);
-        if !bit_is_set(&can_reach_route, entry_slot) {
+        if !bit_is_set(protocol.route_reachability_bits(), entry_slot) {
             return Self::Static(PreparedContinuationStatePlan::new_static(
                 protocol.protocol(),
                 entry_id,
             ));
         }
         Self::Routed(Box::new(RouteScopedPlanCache::new(
-            can_reach_route,
             MAX_CACHED_ROUTE_STATE_PLANS,
         )))
     }
@@ -184,11 +201,15 @@ impl EntryContinuationPlan {
     }
 }
 
-/// One static `<route>` selection recorded in deterministic walk order.
+/// One static `<route>` selection recorded in deterministic walk order,
+/// including its incoming and outgoing route-base segment counts so shared
+/// routed fragments visited under distinct bases never collide in cache.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct RouteSelectionKey {
     owner_slot: u32,
     index: u32,
+    base_segments: usize,
+    next_base_segments: usize,
 }
 
 /// Stack-inline signature buffer avoiding heap allocation on cache hits for
@@ -205,6 +226,8 @@ impl RouteSignatureBuf {
             inline: [RouteSelectionKey {
                 owner_slot: 0,
                 index: 0,
+                base_segments: 0,
+                next_base_segments: 0,
             }; 8],
             len: 0,
             overflow: Vec::new(),
@@ -263,13 +286,18 @@ impl RoutePlanCacheInner {
         }
     }
 
-    fn insert(&mut self, key: Arc<[RouteSelectionKey]>, plan: PreparedContinuationStatePlan) {
-        if self.capacity == 0 {
-            return;
-        }
+    fn get_or_insert(
+        &mut self,
+        key: Arc<[RouteSelectionKey]>,
+        plan: PreparedContinuationStatePlan,
+    ) -> Result<Arc<ContinuationStatePlan>> {
         if let Some(existing) = self.entries.get(key.as_ref()) {
-            existing.referenced.store(true, Ordering::Relaxed);
-            return;
+            mark_referenced(&existing.referenced);
+            return existing.plan.resolve().map(Arc::clone);
+        }
+        let result = plan.resolve().map(Arc::clone);
+        if self.capacity == 0 {
+            return result;
         }
         let cached = CachedRoutePlan {
             plan,
@@ -278,11 +306,11 @@ impl RoutePlanCacheInner {
         if self.entries.len() < self.capacity {
             self.ring.push(Arc::clone(&key));
             self.entries.insert(key, cached);
-            return;
+            return result;
         }
         let ring_len = self.ring.len();
         if ring_len == 0 {
-            return;
+            return result;
         }
         // Clock (second-chance) eviction: terminates in at most `ring_len + 1`
         // steps, keeps hot routes resident under cold scans, and never freezes.
@@ -297,23 +325,28 @@ impl RoutePlanCacheInner {
                 let evicted = std::mem::replace(&mut self.ring[slot], Arc::clone(&key));
                 self.entries.remove(&evicted);
                 self.entries.insert(key, cached);
-                return;
+                return result;
             }
         }
+    }
+}
+
+#[inline]
+fn mark_referenced(flag: &AtomicBool) {
+    if !flag.load(Ordering::Relaxed) {
+        flag.store(true, Ordering::Relaxed);
     }
 }
 
 /// Bounded per-entry cache mapping static matched-route signatures to
 /// continuation state plans.
 pub(crate) struct RouteScopedPlanCache {
-    can_reach_route: Box<[u8]>,
     cache: RwLock<RoutePlanCacheInner>,
 }
 
 impl RouteScopedPlanCache {
-    pub(crate) fn new(can_reach_route: Box<[u8]>, capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         Self {
-            can_reach_route,
             cache: RwLock::new(RoutePlanCacheInner::new(capacity)),
         }
     }
@@ -325,11 +358,11 @@ impl RouteScopedPlanCache {
         entry_slot: u32,
         request_path: &str,
     ) -> Result<Arc<ContinuationStatePlan>> {
-        let signature =
-            match_route_signature(protocol, entry_slot, request_path, &self.can_reach_route);
+        let can_reach_route = protocol.route_reachability_bits();
+        let signature = match_route_signature(protocol, entry_slot, request_path, can_reach_route);
         if let Ok(guard) = self.cache.read() {
             if let Some(cached) = guard.entries.get(signature.as_slice()) {
-                cached.referenced.store(true, Ordering::Relaxed);
+                mark_referenced(&cached.referenced);
                 return cached.plan.resolve().map(Arc::clone);
             }
         }
@@ -339,11 +372,10 @@ impl RouteScopedPlanCache {
             request_path,
             protocol.route_index(),
         );
-        let result = prepared.resolve().map(Arc::clone);
         if let Ok(mut guard) = self.cache.write() {
-            guard.insert(signature.into_arc_slice(), prepared);
+            return guard.get_or_insert(signature.into_arc_slice(), prepared);
         }
-        result
+        prepared.resolve().map(Arc::clone)
     }
 
     #[cfg(test)]
@@ -612,15 +644,17 @@ fn match_route_signature(
 
         for (frag_idx, fragment) in list.fragments.iter().enumerate() {
             if let Some(Fragment::Route(route)) = fragment.fragment.as_ref() {
-                if let Some((best_key, route_match)) = best_route {
-                    if best_key == route.fragment_id.as_str() {
+                if let Some((best_idx, route_match)) = best_route {
+                    if best_idx == frag_idx {
+                        let child_base = route_match.consumed_segments;
                         if let Ok(index) = u32::try_from(frag_idx) {
                             signature.push(RouteSelectionKey {
                                 owner_slot: slot,
                                 index,
+                                base_segments,
+                                next_base_segments: child_base,
                             });
                         }
-                        let child_base = route_match.consumed_segments;
                         push_route_targets_for_signature(
                             protocol,
                             route,
@@ -702,13 +736,21 @@ fn match_nested_route_children_signature(
         let Some(matched) = current.get(idx) else {
             break;
         };
+        // Match `process_outlet` / `step_outlet`: an absolute `/` child that
+        // consumes zero segments preserves its enclosing outlet's route base.
+        let next_base = if route_match.consumed_segments > 0 {
+            route_match.consumed_segments
+        } else {
+            base_segments
+        };
         if let Ok(index) = u32::try_from(idx) {
             signature.push(RouteSelectionKey {
                 owner_slot: NESTED_ROUTE_OWNER_SLOT,
                 index,
+                base_segments,
+                next_base_segments: next_base,
             });
         }
-        let next_base = route_match.consumed_segments;
         push_route_targets_for_signature(
             ctx.protocol,
             matched,
@@ -971,12 +1013,15 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
             None
         };
 
-        for fragment in &list.fragments {
+        for (frag_idx, fragment) in list.fragments.iter().enumerate() {
+            let selected_route = best_route
+                .filter(|(best_idx, _)| *best_idx == frag_idx)
+                .map(|(_, shape)| shape);
             self.visit_fragment(
                 fragment,
                 base_segments,
                 effective_scope.as_ref(),
-                best_route,
+                selected_route,
             );
             self.check_limit()?;
         }
@@ -988,7 +1033,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         fragment: &'a WebUIFragment,
         base_segments: usize,
         scope: Option<&LoopScope<'a>>,
-        best_route: Option<(&'a str, route_matcher::RouteMatchShape)>,
+        selected_route: Option<route_matcher::RouteMatchShape>,
     ) {
         match fragment.fragment.as_ref() {
             Some(Fragment::Signal(signal)) => {
@@ -1067,7 +1112,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                 }
             }
             Some(Fragment::Route(route)) => {
-                self.visit_route_fragment(route, scope, best_route);
+                self.visit_route_fragment(route, scope, selected_route);
             }
             _ => {}
         }
@@ -1077,14 +1122,11 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         &mut self,
         route: &'a WebUiFragmentRoute,
         scope: Option<&LoopScope<'a>>,
-        best_route: Option<(&'a str, route_matcher::RouteMatchShape)>,
+        selected_route: Option<route_matcher::RouteMatchShape>,
     ) {
-        let Some((best_key, route_match)) = best_route else {
+        let Some(route_match) = selected_route else {
             return;
         };
-        if best_key != route.fragment_id.as_str() {
-            return;
-        }
         let child_base = route_match.consumed_segments;
         self.enqueue_matched_route_targets(route, child_base, scope);
         self.enqueue_route_boundary_components(route);
@@ -1151,7 +1193,13 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
             let Some(matched) = current.get(idx) else {
                 break;
             };
-            let next_base = route_match.consumed_segments;
+            // Match `process_outlet` / `step_outlet`: an absolute `/` child
+            // that consumes zero segments preserves its enclosing outlet's base.
+            let next_base = if route_match.consumed_segments > 0 {
+                route_match.consumed_segments
+            } else {
+                base_segments
+            };
             self.enqueue_matched_route_targets(matched, next_base, None);
             current = &matched.children;
             base_segments = next_base;
@@ -1551,8 +1599,7 @@ mod tests {
         }
         let protocol = Protocol::new(doc);
         let entry_slot = protocol.fragment_slot("index.html").unwrap_or(u32::MAX);
-        let bits = build_route_reachability_bits(&protocol);
-        let cache = RouteScopedPlanCache::new(bits, 2);
+        let cache = RouteScopedPlanCache::new(2);
 
         // Distinct parameter values share one cached plan.
         let p0_a = cache.get_or_init(&protocol, "index.html", entry_slot, "/r0/1")?;
@@ -1819,5 +1866,354 @@ mod tests {
         assert_eq!(segs.as_slice().len(), 20);
         assert_eq!(segs.as_slice()[0], "seg0");
         assert_eq!(segs.as_slice()[19], "seg19");
+    }
+
+    #[test]
+    fn content_only_and_shared_component_siblings_select_only_matched_index() -> Result<()> {
+        // 20 content-only sibling routes (empty fragment_id) with 60 distinct keys each =
+        // 1,200 union keys (> MAX_FROZEN_STATE_KEYS = 1,024). Selecting by fragment index
+        // keeps only the single matched sibling's 60 keys.
+        const ROUTES: usize = 20;
+        const KEYS_PER_ROUTE: usize = 60;
+        let mut fragments = HashMap::new();
+        let mut entry_routes = Vec::with_capacity(ROUTES);
+        for r in 0..ROUTES {
+            let content_id = format!("inline-route-{r}");
+            entry_routes.push(WebUIFragment {
+                fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                    path: format!("/inline-{r}"),
+                    fragment_id: String::new(),
+                    content_fragment_id: content_id.clone(),
+                    ..Default::default()
+                })),
+            });
+            let mut body = Vec::with_capacity(KEYS_PER_ROUTE);
+            for k in 0..KEYS_PER_ROUTE {
+                body.push(WebUIFragment::signal(format!("ir{r}_k{k}"), false));
+            }
+            fragments.insert(
+                content_id,
+                FragmentList {
+                    fragments: body,
+                    contains_boundary: false,
+                },
+            );
+        }
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: entry_routes,
+                contains_boundary: false,
+            },
+        );
+        let mut doc = WebUIProtocol::new(fragments);
+        doc.initial_state_strategy = InitialStateStrategy::Components as i32;
+        let protocol = Protocol::new(doc);
+
+        let plan = protocol.continuation_state_plan("index.html", "/inline-7")?;
+        assert!(!plan.requires_full_state);
+        assert!(plan.keys.iter().any(|k| k.as_ref() == "ir7_k0"));
+        assert!(!plan.keys.iter().any(|k| k.as_ref() == "ir0_k0"));
+        assert_eq!(plan.keys.len(), KEYS_PER_ROUTE + 1);
+
+        // Two sibling routes sharing one component name with distinct inline content.
+        let mut shared_fragments = HashMap::from([
+            (
+                "index.html".to_string(),
+                FragmentList {
+                    fragments: vec![
+                        WebUIFragment {
+                            fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                                path: "/first".to_string(),
+                                fragment_id: "shared-view".to_string(),
+                                content_fragment_id: "first-content".to_string(),
+                                ..Default::default()
+                            })),
+                        },
+                        WebUIFragment {
+                            fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                                path: "/second".to_string(),
+                                fragment_id: "shared-view".to_string(),
+                                content_fragment_id: "second-content".to_string(),
+                                ..Default::default()
+                            })),
+                        },
+                    ],
+                    contains_boundary: false,
+                },
+            ),
+            (
+                "shared-view".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::signal("sharedKey", false)],
+                    contains_boundary: false,
+                },
+            ),
+            (
+                "first-content".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::signal("firstOnly", false)],
+                    contains_boundary: false,
+                },
+            ),
+            (
+                "second-content".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::signal("secondOnly", false)],
+                    contains_boundary: false,
+                },
+            ),
+        ]);
+        let mut shared_doc = WebUIProtocol::new(std::mem::take(&mut shared_fragments));
+        shared_doc.initial_state_strategy = InitialStateStrategy::Components as i32;
+        shared_doc.components.insert(
+            "shared-view".to_string(),
+            ComponentData {
+                hydration_mode: StateProjectionMode::None as i32,
+                ..Default::default()
+            },
+        );
+        let shared_protocol = Protocol::new(shared_doc);
+        let first_plan = shared_protocol.continuation_state_plan("index.html", "/first")?;
+        assert_eq!(
+            first_plan.keys.iter().map(Box::as_ref).collect::<Vec<_>>(),
+            ["$webui", "firstOnly", "sharedKey"]
+        );
+        let second_plan = shared_protocol.continuation_state_plan("index.html", "/second")?;
+        assert_eq!(
+            second_plan.keys.iter().map(Box::as_ref).collect::<Vec<_>>(),
+            ["$webui", "secondOnly", "sharedKey"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_routed_loop_body_with_different_visit_bases_does_not_collide_in_cache() -> Result<()>
+    {
+        // `/a` parent renders `<for item="alpha">` over `shared-body` (which
+        // contains relative `<route path="child">` whose content reads bare
+        // `alpha`). Nested optional child `:id?` renders `<for item="beta">`
+        // over the same `shared-body`.
+        // - `/a/child`: `:id?` consumes `child` (base=2) so only `/a` (base=1)
+        //   matches `child` under `alpha` scope -> `alpha` is shadowed.
+        // - `/a/x/child`: `:id?` consumes `x` (base=2) so `:id?` matches
+        //   `child` under `beta` scope -> bare `alpha` is NOT shadowed and must
+        //   be retained!
+        let make_protocol = || {
+            let opt_child = WebUiFragmentRoute {
+                path: ":id?".to_string(),
+                fragment_id: String::new(),
+                content_fragment_id: "opt-content".to_string(),
+                ..Default::default()
+            };
+            let parent = WebUiFragmentRoute {
+                path: "/a".to_string(),
+                fragment_id: String::new(),
+                content_fragment_id: "a-content".to_string(),
+                children: vec![opt_child],
+                ..Default::default()
+            };
+            let fragments = HashMap::from([
+                (
+                    "index.html".to_string(),
+                    FragmentList {
+                        fragments: vec![WebUIFragment {
+                            fragment: Some(Fragment::Route(parent)),
+                        }],
+                        contains_boundary: false,
+                    },
+                ),
+                (
+                    "a-content".to_string(),
+                    FragmentList {
+                        fragments: vec![WebUIFragment {
+                            fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                                item: "alpha".to_string(),
+                                collection: "alphas".to_string(),
+                                fragment_id: "shared-body".to_string(),
+                                virtual_config: None,
+                            })),
+                        }],
+                        contains_boundary: false,
+                    },
+                ),
+                (
+                    "opt-content".to_string(),
+                    FragmentList {
+                        fragments: vec![WebUIFragment {
+                            fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                                item: "beta".to_string(),
+                                collection: "betas".to_string(),
+                                fragment_id: "shared-body".to_string(),
+                                virtual_config: None,
+                            })),
+                        }],
+                        contains_boundary: false,
+                    },
+                ),
+                (
+                    "shared-body".to_string(),
+                    FragmentList {
+                        fragments: vec![WebUIFragment {
+                            fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                                path: "child".to_string(),
+                                fragment_id: String::new(),
+                                content_fragment_id: "child-content".to_string(),
+                                ..Default::default()
+                            })),
+                        }],
+                        contains_boundary: false,
+                    },
+                ),
+                (
+                    "child-content".to_string(),
+                    FragmentList {
+                        fragments: vec![WebUIFragment::signal("alpha", false)],
+                        contains_boundary: false,
+                    },
+                ),
+            ]);
+            let mut doc = WebUIProtocol::new(fragments);
+            doc.initial_state_strategy = InitialStateStrategy::Components as i32;
+            Protocol::new(doc)
+        };
+
+        // Warm `/a/child` first, then request `/a/x/child`.
+        let p1 = make_protocol();
+        let narrow = p1.continuation_state_plan("index.html", "/a/child")?;
+        let wide = p1.continuation_state_plan("index.html", "/a/x/child")?;
+        assert!(!Arc::ptr_eq(&narrow, &wide));
+        assert!(
+            !narrow.keys.iter().any(|k| k.as_ref() == "alpha"),
+            "bare alpha is shadowed on /a/child"
+        );
+        assert!(
+            wide.keys.iter().any(|k| k.as_ref() == "alpha"),
+            "bare alpha must be retained on /a/x/child even after warming /a/child"
+        );
+
+        // Warm in reverse order.
+        let p2 = make_protocol();
+        let wide_rev = p2.continuation_state_plan("index.html", "/a/x/child")?;
+        let narrow_rev = p2.continuation_state_plan("index.html", "/a/child")?;
+        assert!(!Arc::ptr_eq(&wide_rev, &narrow_rev));
+        assert!(wide_rev.keys.iter().any(|k| k.as_ref() == "alpha"));
+        assert!(!narrow_rev.keys.iter().any(|k| k.as_ref() == "alpha"));
+        Ok(())
+    }
+
+    #[test]
+    fn non_component_strategy_uses_lock_free_static_memo_for_routed_entries() -> Result<()> {
+        let mut fragments = HashMap::from([
+            (
+                "index.html".to_string(),
+                FragmentList {
+                    fragments: vec![
+                        WebUIFragment {
+                            fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                                path: "/a".to_string(),
+                                fragment_id: "page-a".to_string(),
+                                ..Default::default()
+                            })),
+                        },
+                        WebUIFragment {
+                            fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                                path: "/b".to_string(),
+                                fragment_id: "page-b".to_string(),
+                                ..Default::default()
+                            })),
+                        },
+                    ],
+                    contains_boundary: false,
+                },
+            ),
+            ("page-a".to_string(), FragmentList::default()),
+            ("page-b".to_string(), FragmentList::default()),
+        ]);
+        let mut doc = WebUIProtocol::new(std::mem::take(&mut fragments));
+        doc.initial_state_strategy = InitialStateStrategy::Full as i32;
+        let protocol = Protocol::new(doc);
+
+        let slot = protocol.fragment_slot("index.html").unwrap_or(u32::MAX);
+        assert!(matches!(
+            EntryContinuationPlan::new(&protocol, "index.html", slot),
+            EntryContinuationPlan::Static(_)
+        ));
+        let a = protocol.continuation_state_plan("index.html", "/a")?;
+        let b = protocol.continuation_state_plan("index.html", "/b")?;
+        assert!(a.requires_full_state);
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "non-Components strategies must share one static plan across routes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_routed_cache_misses_share_one_cached_plan() -> Result<()> {
+        let mut fragments = HashMap::from([
+            (
+                "index.html".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment {
+                        fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                            path: "/items/:id".to_string(),
+                            fragment_id: "item-page".to_string(),
+                            ..Default::default()
+                        })),
+                    }],
+                    contains_boundary: false,
+                },
+            ),
+            (
+                "item-page".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::signal("itemTitle", false)],
+                    contains_boundary: false,
+                },
+            ),
+        ]);
+        let mut doc = WebUIProtocol::new(std::mem::take(&mut fragments));
+        doc.initial_state_strategy = InitialStateStrategy::Components as i32;
+        doc.components.insert(
+            "item-page".to_string(),
+            ComponentData {
+                hydration_mode: StateProjectionMode::None as i32,
+                ..Default::default()
+            },
+        );
+        let protocol = Protocol::new(doc);
+        let entry_slot = protocol.fragment_slot("index.html").unwrap_or(u32::MAX);
+        let cache = RouteScopedPlanCache::new(4);
+        let barrier = std::sync::Barrier::new(8);
+
+        let addresses: Vec<usize> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|idx| {
+                    let protocol = &protocol;
+                    let cache = &cache;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let path = format!("/items/{idx}");
+                        cache
+                            .get_or_init(protocol, "index.html", entry_slot, &path)
+                            .map(|plan| Arc::as_ptr(&plan).addr())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect::<Result<Vec<_>>>()
+        })?;
+
+        assert_eq!(addresses.len(), 8);
+        assert_eq!(cache.cached_len(), 1);
+        assert!(
+            addresses.iter().all(|&addr| addr == addresses[0]),
+            "concurrent misses for the same signature must all receive the single cached Arc"
+        );
+        Ok(())
     }
 }

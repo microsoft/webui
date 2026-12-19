@@ -82,6 +82,7 @@ pub struct Protocol {
     fragment_ids: Vec<Arc<str>>,
     fragment_slots: HashMap<Arc<str>, u32>,
     route_index: CompiledRouteIndex,
+    route_reachability_bits: OnceLock<Box<[u8]>>,
     boundary_declarations: OnceLock<BoundaryDeclarationIndex>,
     continuation_state_plans: OnceLock<Box<[OnceLock<EntryContinuationPlan>]>>,
     mpa_route_patterns: OnceLock<Box<[OnceLock<crate::mpa::MpaRoutePatterns>]>>,
@@ -244,6 +245,7 @@ impl Protocol {
             fragment_ids,
             fragment_slots,
             route_index,
+            route_reachability_bits: OnceLock::new(),
             boundary_declarations: OnceLock::new(),
             continuation_state_plans: OnceLock::new(),
             mpa_route_patterns: OnceLock::new(),
@@ -334,6 +336,13 @@ impl Protocol {
 
     pub(crate) fn route_index(&self) -> &CompiledRouteIndex {
         &self.route_index
+    }
+
+    /// Borrow the memoized protocol-wide bitset of fragment slots that can
+    /// statically reach at least one `<route>` fragment.
+    pub(crate) fn route_reachability_bits(&self) -> &[u8] {
+        self.route_reachability_bits
+            .get_or_init(|| crate::streaming::build_route_reachability_bits(self))
     }
 
     /// Resolve a compiled fragment record ID to its dense slot.
@@ -2997,7 +3006,7 @@ fn collect_inventoryable_components_from_stack<'protocol>(
 
         // Reversed iteration so this LIFO stack pops children in document
         // order, giving deterministic, source-ordered component discovery.
-        for frag in frag_list.fragments.iter().rev() {
+        for (frag_idx, frag) in frag_list.fragments.iter().enumerate().rev() {
             match frag.fragment.as_ref() {
                 Some(Fragment::Component(component)) => {
                     stack.push(QueuedFragment {
@@ -3036,7 +3045,7 @@ fn collect_inventoryable_components_from_stack<'protocol>(
                 Some(Fragment::Route(route_frag)) => {
                     let is_selected = matched_route
                         .as_ref()
-                        .is_some_and(|(best_key, _)| best_key == route_frag.fragment_id.as_str());
+                        .is_some_and(|(best_idx, _)| *best_idx == frag_idx);
                     if is_selected && !route_frag.content_fragment_id.is_empty() {
                         stack.push(QueuedFragment {
                             id: &route_frag.content_fragment_id,
@@ -3277,7 +3286,7 @@ pub fn collect_nested_route_params(
             route_index,
         );
 
-        for frag in &frag_list.fragments {
+        for (frag_idx, frag) in frag_list.fragments.iter().enumerate() {
             match frag.fragment.as_ref() {
                 Some(Fragment::Component(component)) => {
                     stack.push(QueuedFragment {
@@ -3304,7 +3313,7 @@ pub fn collect_nested_route_params(
                 Some(Fragment::Route(route_frag)) => {
                     let is_selected = matched_route
                         .as_ref()
-                        .is_some_and(|(best_key, _)| best_key == route_frag.fragment_id.as_str());
+                        .is_some_and(|(best_idx, _)| *best_idx == frag_idx);
                     if is_selected && !route_frag.fragment_id.is_empty() {
                         if let Some((_, ref rm)) = matched_route {
                             // Collect params from this route level. Cloning
@@ -3471,7 +3480,7 @@ fn collect_inventory_and_chain<'protocol>(
             index.route_index,
         );
 
-        for frag in &frag_list.fragments {
+        for (frag_idx, frag) in frag_list.fragments.iter().enumerate() {
             match frag.fragment.as_ref() {
                 Some(Fragment::Component(component)) => {
                     // Inventory: components are inventoryable
@@ -3512,7 +3521,7 @@ fn collect_inventory_and_chain<'protocol>(
                 Some(Fragment::Route(route_frag)) => {
                     let is_selected = matched_route
                         .as_ref()
-                        .is_some_and(|(best_key, _)| best_key == route_frag.fragment_id.as_str());
+                        .is_some_and(|(best_idx, _)| *best_idx == frag_idx);
                     if is_selected && !route_frag.content_fragment_id.is_empty() {
                         stack.push(QueuedFragment {
                             id: &route_frag.content_fragment_id,
@@ -4371,7 +4380,7 @@ pub(crate) fn collect_route_chain_plan(
             route_index,
         );
 
-        for frag in &frag_list.fragments {
+        for (frag_idx, frag) in frag_list.fragments.iter().enumerate() {
             match frag.fragment.as_ref() {
                 Some(Fragment::Component(component)) => {
                     stack.push(RouteChainWork {
@@ -4399,7 +4408,7 @@ pub(crate) fn collect_route_chain_plan(
                 Some(Fragment::Route(route_frag)) => {
                     let is_selected = matched_route
                         .as_ref()
-                        .is_some_and(|(best_key, _)| best_key == route_frag.fragment_id.as_str());
+                        .is_some_and(|(best_idx, _)| *best_idx == frag_idx);
                     if is_selected && !route_frag.fragment_id.is_empty() {
                         if let Some((_, ref rm)) = matched_route {
                             let targets_document = queued.targets_document

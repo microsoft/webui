@@ -515,7 +515,15 @@ impl SessionCore {
         if !protocol.protocol().fragments.contains_key(entry_id) {
             return Err(HandlerError::MissingFragment(entry_id.to_string()));
         }
-        let state_plan = protocol.continuation_state_plan(entry_id, request_path)?;
+        let render = PersistentRenderState::new(handler.plugin_factory.map(|factory| factory()));
+        let reads_route_state = render
+            .plugin
+            .as_ref()
+            .is_some_and(|p| p.reads_route_component_state());
+        let mut state_plan = protocol.continuation_state_plan(entry_id, request_path)?;
+        if state_plan.has_route_host && reads_route_state && !state_plan.requires_full_state {
+            state_plan = ContinuationStatePlan::full_state_for_route_plugin();
+        }
         Ok(Self {
             vm: ContinuationVm::new(entry_id, protocol)?,
             state_plan,
@@ -525,7 +533,7 @@ impl SessionCore {
             done: false,
             failed: false,
             awaiting_advance: false,
-            render: PersistentRenderState::new(handler.plugin_factory.map(|factory| factory())),
+            render,
             streaming: StreamingProgress::new(
                 protocol.component_index().len(),
                 protocol.style_resource_index().len(),

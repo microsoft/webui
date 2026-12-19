@@ -2958,6 +2958,194 @@ fn single_matched_route_exceeding_key_cap_still_fails_with_limit_error() {
 }
 
 #[test]
+fn state_reading_route_plugin_preserves_unmatched_sibling_scalars_on_matched_host() {
+    let mut protocol = parsed_protocol_data(
+        &document(concat!(
+            r#"<boundary name="gate"><p>shell</p></boundary>"#,
+            r#"<route path="/alpha" component="alpha-page"></route>"#,
+            r#"<route path="/beta" component="beta-page"></route>"#,
+        )),
+        &[
+            (
+                "alpha-page",
+                r#"<boundary name="a"><p>{{alphaKey}}</p></boundary>"#,
+            ),
+            (
+                "beta-page",
+                r#"<boundary name="b"><p>{{theme}}</p></boundary>"#,
+            ),
+        ],
+    );
+    protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
+    protocol.components.insert(
+        "alpha-page".to_string(),
+        ComponentData {
+            hydration_mode: StateProjectionMode::Keys as i32,
+            hydration_keys: vec!["alphaKey".to_string()],
+            uses_shadow_dom: true,
+            ..Default::default()
+        },
+    );
+    protocol.components.insert(
+        "beta-page".to_string(),
+        ComponentData {
+            hydration_mode: StateProjectionMode::Keys as i32,
+            hydration_keys: vec!["theme".to_string()],
+            uses_shadow_dom: true,
+            ..Default::default()
+        },
+    );
+    let protocol = Arc::new(Protocol::new(protocol));
+    let handler = Arc::new(WebUIHandler::with_plugin(|| {
+        Box::new(webui_handler::plugin::fast_v2::FastV2HydrationPlugin::new())
+    }));
+    let mut session = StreamingSession::new(
+        handler,
+        protocol,
+        SessionOptions::new("index.html", "/alpha"),
+    )
+    .unwrap();
+    let start = session
+        .start(&test_json!({ "alphaKey": "v1", "theme": "dark" }))
+        .unwrap();
+    let gate = start.boundary.unwrap();
+    let c0 = session
+        .resume_current(gate.instance_id, BoundaryMode::Final)
+        .unwrap();
+    let adv0 = session.advance().unwrap();
+    let a = adv0.boundary.unwrap();
+    let c1 = session
+        .resume_current(a.instance_id, BoundaryMode::Final)
+        .unwrap();
+    let end = session.advance().unwrap();
+    assert!(end.done);
+    let html = String::from_utf8([start.bytes, c0.bytes, adv0.bytes, c1.bytes, end.bytes].concat())
+        .unwrap();
+    assert!(
+        html.contains(r#"theme="dark""#),
+        "state-reading route plugin must still receive scalar `theme` on matched host: {html}"
+    );
+    assert!(html.contains(r#"alpha-key="v1""#));
+}
+
+#[test]
+fn outlet_absolute_root_child_preserves_parent_base_in_both_cache_warm_orders() {
+    let build_protocol = |boundary_in_leaf: bool| {
+        let leaf_body = if boundary_in_leaf {
+            r#"<boundary name="leaf-b"><p>{{leafKey}}</p></boundary>"#
+        } else {
+            "<p>{{leafKey}}</p>"
+        };
+        let other_body = if boundary_in_leaf {
+            r#"<boundary name="other-b"><p>{{otherKey}}</p></boundary>"#
+        } else {
+            "<p>{{otherKey}}</p>"
+        };
+        let route_tree = concat!(
+            r#"<route path="/p" component="parent-shell">"#,
+            r#"<route path="/" component="root-shell">"#,
+            r#"<route path="leaf" component="leaf-page"></route>"#,
+            r#"<route path="other" component="other-page"></route>"#,
+            r#"</route></route>"#,
+        );
+        let entry = if boundary_in_leaf {
+            document(route_tree)
+        } else {
+            document(&format!(
+                r#"<boundary name="shell">{route_tree}</boundary>"#
+            ))
+        };
+        let parent_tpl = if boundary_in_leaf {
+            r#"<boundary name="parent-b"><p>p</p></boundary><section><outlet></outlet></section>"#
+        } else {
+            "<section><outlet></outlet></section>"
+        };
+        let root_tpl = if boundary_in_leaf {
+            r#"<boundary name="root-b"><p>r</p></boundary><main><outlet></outlet></main>"#
+        } else {
+            "<main><outlet></outlet></main>"
+        };
+        let mut protocol = parsed_protocol_data(
+            &entry,
+            &[
+                ("parent-shell", parent_tpl),
+                ("root-shell", root_tpl),
+                ("leaf-page", leaf_body),
+                ("other-page", other_body),
+            ],
+        );
+        protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
+        for (tag, keys) in [
+            ("parent-shell", vec![]),
+            ("root-shell", vec![]),
+            ("leaf-page", vec!["leafKey".to_string()]),
+            ("other-page", vec!["otherKey".to_string()]),
+        ] {
+            protocol.components.insert(
+                tag.to_string(),
+                ComponentData {
+                    hydration_mode: if keys.is_empty() {
+                        StateProjectionMode::None as i32
+                    } else {
+                        StateProjectionMode::Keys as i32
+                    },
+                    hydration_keys: keys,
+                    uses_shadow_dom: true,
+                    ..Default::default()
+                },
+            );
+        }
+        Arc::new(Protocol::new(protocol))
+    };
+
+    let run_path = |protocol: &Arc<Protocol>, path: &str| {
+        let mut session = new_session(Arc::clone(protocol), path);
+        let state = test_json!({ "leafKey": "LEAF_VAL", "otherKey": "OTHER_VAL" });
+        let mut out = Vec::new();
+        let mut step = session.start(&state).unwrap();
+        out.extend_from_slice(&step.bytes);
+        while !step.done {
+            let b = step.boundary.unwrap();
+            let resumed = session
+                .resume_current(b.instance_id, BoundaryMode::Final)
+                .unwrap();
+            out.extend_from_slice(&resumed.bytes);
+            step = session.advance().unwrap();
+            out.extend_from_slice(&step.bytes);
+        }
+        String::from_utf8(out).unwrap()
+    };
+
+    for boundary_in_leaf in [false, true] {
+        // Warm `/p/leaf` first, then `/p/other`.
+        let p_ab = build_protocol(boundary_in_leaf);
+        let html_leaf = run_path(&p_ab, "/p/leaf");
+        let html_other = run_path(&p_ab, "/p/other");
+        assert!(
+            html_leaf.contains("<p>LEAF_VAL</p>"),
+            "leaf missing on /p/leaf (boundary_in_leaf={boundary_in_leaf}): {html_leaf}"
+        );
+        assert!(
+            html_other.contains("<p>OTHER_VAL</p>"),
+            "other missing on /p/other after warming /p/leaf (boundary_in_leaf={boundary_in_leaf}): {html_other}"
+        );
+
+        // Warm `/p/other` first, then `/p/leaf`.
+        let p_ba = build_protocol(boundary_in_leaf);
+        let html_other_rev = run_path(&p_ba, "/p/other");
+        let html_leaf_rev = run_path(&p_ba, "/p/leaf");
+        assert!(
+            html_other_rev.contains("<p>OTHER_VAL</p>"),
+            "other missing on /p/other (boundary_in_leaf={boundary_in_leaf}): {html_other_rev}"
+        );
+        assert!(
+            html_leaf_rev.contains("<p>LEAF_VAL</p>"),
+            "leaf missing on /p/leaf after warming /p/other (boundary_in_leaf={boundary_in_leaf}): {html_leaf_rev}"
+        );
+    }
+}
+
+#[test]
 fn fixed_entry_plan_and_name_table_are_absent() {
     let route_handler = include_str!("../src/route_handler.rs");
     let streaming_module = include_str!("../src/streaming/mod.rs");
