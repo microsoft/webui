@@ -109,6 +109,9 @@ commerce/
 Build and run the commerce app as a container. All commands are from the **repository root**.
 
 ```bash
+# Check the CLI's offline reference inputs without building the image
+node --test examples/app/commerce/docker-context.test.mjs
+
 # Build the image
 docker build -t webui-commerce -f examples/app/commerce/Dockerfile .
 
