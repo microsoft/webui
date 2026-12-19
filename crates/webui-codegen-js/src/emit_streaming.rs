@@ -2118,7 +2118,7 @@ function _unboxObj(v) {{
   return v;
 }}
 function _unwrapClone(v, key) {{
-  if (v !== null && typeof v === "object") {{
+  if (v !== null && (typeof v === "object" || typeof v === "function")) {{
     if (typeof v.toJSON === "function") v = v.toJSON(key);
     if (v !== null && typeof v === "object" && !Array.isArray(v)) {{
       const p = Object.getPrototypeOf(v);
@@ -2131,114 +2131,84 @@ function _copyOwnObj(obj) {{
   const out = {{ ...obj }};
   return out;
 }}
-function _cloneJsonSlow(root, unwrapped) {{
-  if (!unwrapped) root = _unwrapClone(root, "");
-  if (root === null || typeof root !== "object") {{
-    return typeof root === "number" && !Number.isFinite(root) ? null : root;
-  }}
-  const out = Array.isArray(root) ? new Array(root.length) : {{}};
-  const anc = new Set();
-  const stack = [{{ src: root, dst: out, exit: false }}];
-  while (stack.length > 0) {{
-    const frame = stack.pop();
-    if (frame.exit) {{ anc.delete(frame.src); continue; }}
-    const src = frame.src, dst = frame.dst;
-    if (anc.has(src)) throw new TypeError("Converting circular structure to JSON");
-    anc.add(src);
-    stack.push({{ src, dst: null, exit: true }});
-    if (Array.isArray(src)) {{
-      for (let i = 0; i < src.length; i++) {{
-        let v = _unwrapClone(src[i], "" + i);
-        if (v === null || typeof v !== "object") {{
-          if (typeof v === "number") dst[i] = Number.isFinite(v) ? v : null;
-          else if (v === undefined || typeof v === "function" || typeof v === "symbol") dst[i] = null;
-          else dst[i] = v;
-        }} else {{
-          if (anc.has(v)) throw new TypeError("Converting circular structure to JSON");
-          const c = Array.isArray(v) ? new Array(v.length) : {{}};
-          dst[i] = c;
-          stack.push({{ src: v, dst: c, exit: false }});
-        }}
-      }}
+function _cloneUnwrapped(root, allow, outer) {{
+  const rootArr = Array.isArray(root);
+  const out = rootArr ? new Array(root.length) : {{}};
+  let rootKeys = null;
+  if (!rootArr) {{
+    const allKs = Object.keys(root);
+    if (allow === null) {{
+      rootKeys = allKs;
     }} else {{
-      const ks = Object.keys(src);
-      for (let i = 0; i < ks.length; i++) {{
-        const k = ks[i];
-        let v = _unwrapClone(src[k], k);
-        if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
-        if (v === null || typeof v !== "object") {{
-          _setOwn(dst, k, typeof v === "number" && !Number.isFinite(v) ? null : v);
-        }} else {{
-          if (anc.has(v)) throw new TypeError("Converting circular structure to JSON");
-          const c = Array.isArray(v) ? new Array(v.length) : {{}};
-          _setOwn(dst, k, c);
-          stack.push({{ src: v, dst: c, exit: false }});
-        }}
-      }}
+      rootKeys = [];
+      for (let i = 0; i < allKs.length; i++) if (allow.has(allKs[i])) rootKeys.push(allKs[i]);
     }}
   }}
-  return out;
-}}
-function _cloneUnwrappedFast(root) {{
-  const out = Array.isArray(root) ? root.slice() : {{ ...root }};
-  const stack = [out, 0];
+  const stack = [{{ s: root, d: out, a: rootArr, k: rootKeys, n: rootArr ? root.length : rootKeys.length, i: 0 }}];
   while (stack.length > 0) {{
-    const depth = stack.pop();
-    const cur = stack.pop();
-    if (depth > 64) return _cloneJsonSlow(root, true);
-    if (Array.isArray(cur)) {{
-      for (let i = 0, n = cur.length; i < n; i++) {{
-        let v = cur[i];
+    const f = stack[stack.length - 1];
+    const src = f.s, dst = f.d, n = f.n;
+    let pushed = false;
+    if (f.a) {{
+      while (f.i < n) {{
+        const idx = f.i++;
+        let v = src[idx];
         const t = typeof v;
-        if (t === "string" || t === "boolean" || v === null || t === "bigint") continue;
-        if (t === "object") {{
-          v = _unwrapClone(v, "" + i);
-          if (v === null || typeof v !== "object") {{
-            cur[i] = (v === undefined || typeof v === "function" || typeof v === "symbol")
-              ? null
-              : (typeof v === "number" && !Number.isFinite(v) ? null : v);
-            continue;
+        if (t === "string" || t === "boolean" || v === null || t === "bigint") {{ dst[idx] = v; continue; }}
+        if (t === "number") {{ dst[idx] = Number.isFinite(v) ? v : null; continue; }}
+        if (t === "object" || t === "function") {{
+          v = _unwrapClone(v, "" + idx);
+          if (v !== null && typeof v === "object") {{
+            if (v === outer) throw new TypeError("Converting circular structure to JSON");
+            for (let j = 0; j < stack.length; j++) {{
+              if (stack[j].s === v) throw new TypeError("Converting circular structure to JSON");
+            }}
+            const isA = Array.isArray(v);
+            const c = isA ? new Array(v.length) : {{}};
+            const ck = isA ? null : Object.keys(v);
+            dst[idx] = c;
+            stack.push({{ s: v, d: c, a: isA, k: ck, n: isA ? v.length : ck.length, i: 0 }});
+            pushed = true;
+            break;
           }}
-          const c = Array.isArray(v) ? v.slice() : {{ ...v }};
-          cur[i] = c;
-          stack.push(c, depth + 1);
-        }} else if (t === "number") {{
-          if (!Number.isFinite(v)) cur[i] = null;
+          if (typeof v === "number") dst[idx] = Number.isFinite(v) ? v : null;
+          else if (v === undefined || typeof v === "function" || typeof v === "symbol") dst[idx] = null;
+          else dst[idx] = v;
         }} else {{
-          cur[i] = null;
+          dst[idx] = null;
         }}
       }}
     }} else {{
-      for (const k in cur) {{
-        let v = cur[k];
+      const ks = f.k;
+      while (f.i < n) {{
+        const k = ks[f.i++];
+        let v = src[k];
         const t = typeof v;
-        if (t === "string" || t === "boolean" || v === null || t === "bigint") continue;
-        if (t === "object") {{
+        if (t === "string" || t === "boolean" || v === null || t === "bigint") {{ _setOwn(dst, k, v); continue; }}
+        if (t === "number") {{ _setOwn(dst, k, Number.isFinite(v) ? v : null); continue; }}
+        if (t === "object" || t === "function") {{
           v = _unwrapClone(v, k);
-          if (v === null || typeof v !== "object") {{
-            if (v === undefined || typeof v === "function" || typeof v === "symbol") delete cur[k];
-            else _setOwn(cur, k, typeof v === "number" && !Number.isFinite(v) ? null : v);
-            continue;
+          if (v !== null && typeof v === "object") {{
+            if (v === outer) throw new TypeError("Converting circular structure to JSON");
+            for (let j = 0; j < stack.length; j++) {{
+              if (stack[j].s === v) throw new TypeError("Converting circular structure to JSON");
+            }}
+            const isA = Array.isArray(v);
+            const c = isA ? new Array(v.length) : {{}};
+            const ck = isA ? null : Object.keys(v);
+            _setOwn(dst, k, c);
+            stack.push({{ s: v, d: c, a: isA, k: ck, n: isA ? v.length : ck.length, i: 0 }});
+            pushed = true;
+            break;
           }}
-          const c = Array.isArray(v) ? v.slice() : {{ ...v }};
-          _setOwn(cur, k, c);
-          stack.push(c, depth + 1);
-        }} else if (t === "number") {{
-          if (!Number.isFinite(v)) _setOwn(cur, k, null);
-        }} else if (t === "undefined" || t === "function" || t === "symbol") {{
-          delete cur[k];
+          if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
+          _setOwn(dst, k, typeof v === "number" && !Number.isFinite(v) ? null : v);
         }}
       }}
     }}
+    if (!pushed) stack.pop();
   }}
   return out;
-}}
-function _cloneJsonFast(root) {{
-  root = _unwrapClone(root, "");
-  if (root === null || typeof root !== "object") {{
-    return typeof root === "number" && !Number.isFinite(root) ? null : root;
-  }}
-  return _cloneUnwrappedFast(root);
 }}
 function _initStreamState(rawState, allow) {{
   if (typeof rawState === "string" || rawState instanceof Uint8Array) {{
@@ -2248,21 +2218,7 @@ function _initStreamState(rawState, allow) {{
   if (unwrapped === null || typeof unwrapped !== "object") {{
     return {{ state: typeof unwrapped === "number" && !Number.isFinite(unwrapped) ? null : unwrapped, keyJson: Object.create(null) }};
   }}
-  if (allow === null || Array.isArray(unwrapped)) {{
-    return {{ state: _cloneUnwrappedFast(unwrapped), keyJson: Object.create(null) }};
-  }}
-  const out = {{}};
-  for (const k in unwrapped) {{
-    if (!allow.has(k) || !_h(unwrapped, k)) continue;
-    const v = _unwrapClone(unwrapped[k], k);
-    if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
-    if (v === null || typeof v !== "object") {{
-      _setOwn(out, k, typeof v === "number" && !Number.isFinite(v) ? null : v);
-    }} else {{
-      _setOwn(out, k, _cloneUnwrappedFast(v));
-    }}
-  }}
-  return {{ state: out, keyJson: Object.create(null) }};
+  return {{ state: _cloneUnwrapped(unwrapped, allow, null), keyJson: Object.create(null) }};
 }}
 function _jeq(a, b) {{
   if (a === b) return true;
@@ -2301,12 +2257,12 @@ function _overlayState(cur, next, clone, curKeyJson) {{
   if (clone) next = _unwrapClone(next, "");
   if (!_isObj(next)) {{
     const val = (clone && next !== null && typeof next === "object")
-      ? _cloneUnwrappedFast(next)
+      ? _cloneUnwrapped(next, null, null)
       : (typeof next === "number" && !Number.isFinite(next) ? null : next);
     return {{ state: val, keyJson: Object.create(null), changed: true, chgAll: true, chgKeys: [] }};
   }}
   if (!_isObj(cur)) {{
-    return {{ state: clone ? _cloneUnwrappedFast(next) : _copyOwnObj(next), keyJson: Object.create(null), changed: true, chgAll: true, chgKeys: [] }};
+    return {{ state: clone ? _cloneUnwrapped(next, null, null) : _copyOwnObj(next), keyJson: Object.create(null), changed: true, chgAll: true, chgKeys: [] }};
   }}
   const keys = Object.keys(next);
   if (keys.length === 0) {{
@@ -2337,7 +2293,8 @@ function _overlayState(cur, next, clone, curKeyJson) {{
       continue;
     }}
     if (had && cv === nv && !clone) continue;
-    const ownedNv = clone ? _cloneUnwrappedFast(nv) : nv;
+    if (clone && nv === next) throw new TypeError("Converting circular structure to JSON");
+    const ownedNv = clone ? _cloneUnwrapped(nv, null, next) : nv;
     if (had && _jeq(cv, ownedNv)) continue;
     changed = true;
     delete nextKeyJson[k];

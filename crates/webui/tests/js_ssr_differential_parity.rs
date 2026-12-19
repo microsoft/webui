@@ -3885,4 +3885,86 @@ if (small.buffer.byteLength > 16384 && small.byteOffset === 0) {
         "surrogate/buffer-shrink probe failed: {}",
         String::from_utf8_lossy(&out3.stderr)
     );
+
+    // 4. Streaming snapshot cloning: array with own `slice: null`, strict DFS
+    //    getter/toJSON evaluation order, and callable values with `toJSON()`.
+    let files_clone = [(
+        "index.html",
+        r#"<!doctype html><html><head><title>CloneEdge</title></head><body>
+  <boundary name="b0"><p>{{pair.left.leaf}},{{pair.right.leaf}}|{{fnProp}}|<for each="x in arr">[{{x}}]</for></p></boundary>
+  <boundary name="b1"><p>{{pair.left.leaf}},{{pair.right.leaf}}|{{fnProp}}|<for each="x in arr">[{{x}}]</for></p></boundary>
+</body></html>"#,
+    )];
+    let fx_clone = CompiledFixture::build(
+        &files_clone,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+    let clone_probe = r#"
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+
+function makeOrderedPair() {
+  let counter = 0;
+  return {
+    left: { get leaf() { return ++counter; } },
+    right: { leaf: { toJSON() { return ++counter; } } },
+  };
+}
+function makeFn(val) {
+  const f = () => {};
+  f.toJSON = () => val;
+  return f;
+}
+function makeSliceNullArr(a, b) {
+  const arr = [a, b];
+  arr.slice = null;
+  return arr;
+}
+
+const sess = mod.streamResponse();
+const s0 = sess.start({
+  pair: makeOrderedPair(),
+  fnProp: makeFn("fn-start"),
+  arr: makeSliceNullArr("a0", makeFn("fn-arr0")),
+});
+const s1 = sess.resumeCurrent(s0.boundary.instanceId, "final");
+const s2 = sess.advance();
+const s3 = sess.resume(
+  s2.boundary.instanceId,
+  {
+    pair: makeOrderedPair(),
+    fnProp: makeFn("fn-resume"),
+    arr: makeSliceNullArr("b0", makeFn("fn-arr1")),
+  },
+  "final",
+);
+const s4 = sess.advance();
+if (!s4.done) throw new Error("expected done");
+const h1 = Buffer.from(s1.bytes).toString("utf8");
+const h3 = Buffer.from(s3.bytes).toString("utf8");
+if (!h1.includes("<p>1,2|fn-start|<!--wr--><!--wi-->[a0]<!--wi-->[fn-arr0]<!--/wr--></p>")) {
+  throw new Error("start() snapshot order/slice/fn.toJSON mismatch: " + h1);
+}
+if (!h3.includes("<p>1,2|fn-resume|<!--wr--><!--wi-->[b0]<!--wi-->[fn-arr1]<!--/wr--></p>")) {
+  throw new Error("resume() snapshot order/slice/fn.toJSON mismatch: " + h3);
+}
+"#;
+    let out4 = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(clone_probe)
+        .arg(&fx_clone.js_path)
+        .output()
+        .expect("spawn node");
+    assert!(
+        out4.status.success(),
+        "streaming snapshot clone edge-case probe failed: {}",
+        String::from_utf8_lossy(&out4.stderr)
+    );
 }

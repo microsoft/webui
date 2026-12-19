@@ -614,7 +614,7 @@ mod tests {
         );
 
         let js = emit(&proto, &JsSsrOptions::default()).expect("emit");
-        assert!(js.contains("function _cloneJsonFast("));
+        assert!(js.contains("function _cloneUnwrapped("));
         assert!(js.contains("function _initStreamState("));
         assert!(
             !js.contains("JSON.parse(JSON.stringify("),
