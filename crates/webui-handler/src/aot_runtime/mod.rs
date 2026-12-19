@@ -22,14 +22,34 @@ pub use crate::{
     StateObject, StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus, StreamStep,
     StreamingResponse, StreamingState, WebUIHandler, STATE_INJECT_KEY,
 };
+pub use webui_state::{format_i64_bytes, format_u64_bytes};
 
 /// Monomorphic byte-buffer sink used by AOT `render_to_bytes` / `render_into_bytes`.
 pub struct BytesSink<'a>(pub &'a mut Vec<u8>);
 
 impl ResponseWriter for BytesSink<'_> {
     #[inline]
+    fn reserve(&mut self, additional: usize) {
+        self.0.reserve(additional);
+    }
+
+    #[inline]
     fn write(&mut self, content: &str) -> Result<()> {
         self.0.extend_from_slice(content.as_bytes());
+        Ok(())
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) -> Result<()> {
+        let mut buf = [0u8; 20];
+        self.0.extend_from_slice(format_u64_bytes(value, &mut buf));
+        Ok(())
+    }
+
+    #[inline]
+    fn write_i64(&mut self, value: i64) -> Result<()> {
+        let mut buf = [0u8; 21];
+        self.0.extend_from_slice(format_i64_bytes(value, &mut buf));
         Ok(())
     }
 
@@ -41,6 +61,7 @@ impl ResponseWriter for BytesSink<'_> {
 
     #[inline]
     fn write_escaped_attribute(&mut self, name: &str, value: &str) -> Result<()> {
+        self.0.reserve(name.len() + value.len() + 4);
         self.0.push(b' ');
         self.0.extend_from_slice(name.as_bytes());
         self.0.extend_from_slice(b"=\"");
@@ -51,7 +72,26 @@ impl ResponseWriter for BytesSink<'_> {
 
     #[inline]
     fn write_attribute(&mut self, name: &str, value: &str) -> Result<()> {
+        self.0.reserve(name.len() + value.len() + 4);
         append_attribute_to_bytes(self.0, name, value);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_prefixed_escaped_attribute(&mut self, prefix: &str, value: &str) -> Result<()> {
+        self.0.reserve(prefix.len() + value.len() + 1);
+        self.0.extend_from_slice(prefix.as_bytes());
+        append_escaped_to_bytes(self.0, value);
+        self.0.push(b'"');
+        Ok(())
+    }
+
+    #[inline]
+    fn write_prefixed_attribute(&mut self, prefix: &str, value: &str) -> Result<()> {
+        self.0.reserve(prefix.len() + value.len() + 1);
+        self.0.extend_from_slice(prefix.as_bytes());
+        self.0.extend_from_slice(value.as_bytes());
+        self.0.push(b'"');
         Ok(())
     }
 
@@ -92,6 +132,11 @@ pub struct StringSink<'a>(pub &'a mut String);
 
 impl ResponseWriter for StringSink<'_> {
     #[inline]
+    fn reserve(&mut self, additional: usize) {
+        self.0.reserve(additional);
+    }
+
+    #[inline]
     fn write(&mut self, content: &str) -> Result<()> {
         self.0.push_str(content);
         Ok(())
@@ -105,6 +150,7 @@ impl ResponseWriter for StringSink<'_> {
 
     #[inline]
     fn write_escaped_attribute(&mut self, name: &str, value: &str) -> Result<()> {
+        self.0.reserve(name.len() + value.len() + 4);
         self.0.push(' ');
         self.0.push_str(name);
         self.0.push_str("=\"");
@@ -115,7 +161,26 @@ impl ResponseWriter for StringSink<'_> {
 
     #[inline]
     fn write_attribute(&mut self, name: &str, value: &str) -> Result<()> {
+        self.0.reserve(name.len() + value.len() + 4);
         append_attribute_to_string(self.0, name, value);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_prefixed_escaped_attribute(&mut self, prefix: &str, value: &str) -> Result<()> {
+        self.0.reserve(prefix.len() + value.len() + 1);
+        self.0.push_str(prefix);
+        append_escaped_to_string(self.0, value);
+        self.0.push('"');
+        Ok(())
+    }
+
+    #[inline]
+    fn write_prefixed_attribute(&mut self, prefix: &str, value: &str) -> Result<()> {
+        self.0.reserve(prefix.len() + value.len() + 1);
+        self.0.push_str(prefix);
+        self.0.push_str(value);
+        self.0.push('"');
         Ok(())
     }
 
@@ -148,8 +213,23 @@ pub(crate) struct DynWriterBridge<'a, W: ResponseWriter + ?Sized>(pub(crate) &'a
 
 impl<W: ResponseWriter + ?Sized> ResponseWriter for DynWriterBridge<'_, W> {
     #[inline]
+    fn reserve(&mut self, additional: usize) {
+        self.0.reserve(additional);
+    }
+
+    #[inline]
     fn write(&mut self, content: &str) -> Result<()> {
         self.0.write(content)
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) -> Result<()> {
+        self.0.write_u64(value)
+    }
+
+    #[inline]
+    fn write_i64(&mut self, value: i64) -> Result<()> {
+        self.0.write_i64(value)
     }
 
     #[inline]
@@ -165,6 +245,16 @@ impl<W: ResponseWriter + ?Sized> ResponseWriter for DynWriterBridge<'_, W> {
     #[inline]
     fn write_attribute(&mut self, name: &str, value: &str) -> Result<()> {
         self.0.write_attribute(name, value)
+    }
+
+    #[inline]
+    fn write_prefixed_escaped_attribute(&mut self, prefix: &str, value: &str) -> Result<()> {
+        self.0.write_prefixed_escaped_attribute(prefix, value)
+    }
+
+    #[inline]
+    fn write_prefixed_attribute(&mut self, prefix: &str, value: &str) -> Result<()> {
+        self.0.write_prefixed_attribute(prefix, value)
     }
 
     #[inline]
@@ -280,14 +370,21 @@ pub fn write_signal_escaped<W: ResponseWriter + ?Sized>(
     writer: &mut W,
     value: StateRef<'_>,
 ) -> Result<()> {
-    if let Some(s) = value.as_str() {
-        return writer.write_escaped(s);
+    match value.kind() {
+        StateKind::Str(s) => writer.write_escaped(s),
+        StateKind::Uint(u) => writer.write_u64(u),
+        StateKind::Int(i) => writer.write_i64(i),
+        StateKind::Bool(b) => writer.write(if b { "true" } else { "false" }),
+        StateKind::Null => writer.write("null"),
+        StateKind::Float(_) => {
+            let mut buf = [0u8; 48];
+            if let Some(rendered) = value.format_plain_scalar(&mut buf) {
+                return writer.write(rendered);
+            }
+            write_complex_signal(writer, value, false)
+        }
+        StateKind::Array(_) | StateKind::Object(_) => write_complex_signal(writer, value, false),
     }
-    let mut buf = [0u8; 48];
-    if let Some(rendered) = value.format_plain_scalar(&mut buf) {
-        return writer.write(rendered);
-    }
-    write_complex_signal(writer, value, false)
 }
 
 /// Write a resolved raw (unescaped) signal value directly to a monomorphic writer.
@@ -296,14 +393,21 @@ pub fn write_signal_raw<W: ResponseWriter + ?Sized>(
     writer: &mut W,
     value: StateRef<'_>,
 ) -> Result<()> {
-    if let Some(s) = value.as_str() {
-        return writer.write(s);
+    match value.kind() {
+        StateKind::Str(s) => writer.write(s),
+        StateKind::Uint(u) => writer.write_u64(u),
+        StateKind::Int(i) => writer.write_i64(i),
+        StateKind::Bool(b) => writer.write(if b { "true" } else { "false" }),
+        StateKind::Null => writer.write("null"),
+        StateKind::Float(_) => {
+            let mut buf = [0u8; 48];
+            if let Some(rendered) = value.format_plain_scalar(&mut buf) {
+                return writer.write(rendered);
+            }
+            write_complex_signal(writer, value, true)
+        }
+        StateKind::Array(_) | StateKind::Object(_) => write_complex_signal(writer, value, true),
     }
-    let mut buf = [0u8; 48];
-    if let Some(rendered) = value.format_plain_scalar(&mut buf) {
-        return writer.write(rendered);
-    }
-    write_complex_signal(writer, value, true)
 }
 
 #[cold]
@@ -341,26 +445,95 @@ pub fn write_dynamic_attr<W: ResponseWriter + ?Sized>(
     write_complex_attr(writer, name, value)
 }
 
+/// Write a resolved dynamic HTML attribute using a compile-time pre-baked prefix (`" name=\""`).
+#[inline]
+pub fn write_prefixed_dynamic_attr<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    prefix: &str,
+    value: StateRef<'_>,
+) -> Result<()> {
+    match value.kind() {
+        StateKind::Str(s) => writer.write_prefixed_escaped_attribute(prefix, s),
+        StateKind::Null => Ok(()),
+        StateKind::Uint(u) => {
+            writer.reserve(prefix.len() + 21);
+            writer.write(prefix)?;
+            writer.write_u64(u)?;
+            writer.write("\"")
+        }
+        StateKind::Int(i) => {
+            writer.reserve(prefix.len() + 22);
+            writer.write(prefix)?;
+            writer.write_i64(i)?;
+            writer.write("\"")
+        }
+        StateKind::Bool(b) => {
+            writer.write_prefixed_attribute(prefix, if b { "true" } else { "false" })
+        }
+        StateKind::Float(_) => {
+            let mut buf = [0u8; 48];
+            if let Some(rendered) = value.format_plain_scalar(&mut buf) {
+                return writer.write_prefixed_attribute(prefix, rendered);
+            }
+            write_complex_prefixed_attr(writer, prefix, value)
+        }
+        StateKind::Array(_) | StateKind::Object(_) => {
+            write_complex_prefixed_attr(writer, prefix, value)
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn write_complex_prefixed_attr<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    prefix: &str,
+    value: StateRef<'_>,
+) -> Result<()> {
+    let serialized = serde_json::to_string(&value).unwrap_or_default();
+    writer.write_prefixed_escaped_attribute(prefix, &serialized)
+}
+
 /// Write a resolved dynamic `value` attribute, preserving `\r` as `&#13;`.
 #[inline]
 pub fn write_dynamic_value_attr<W: ResponseWriter + ?Sized>(
     writer: &mut W,
     value: StateRef<'_>,
 ) -> Result<()> {
-    if let Some(s) = value.as_str() {
-        if memchr::memchr(b'\r', s.as_bytes()).is_none() {
-            return writer.write_escaped_attribute("value", s);
+    match value.kind() {
+        StateKind::Str(s) => {
+            if memchr::memchr(b'\r', s.as_bytes()).is_none() {
+                return writer.write_prefixed_escaped_attribute(" value=\"", s);
+            }
+            write_value_attr_with_cr(writer, s)
         }
-        return write_value_attr_with_cr(writer, s);
+        StateKind::Null => Ok(()),
+        StateKind::Uint(u) => {
+            writer.reserve(8 + 21);
+            writer.write(" value=\"")?;
+            writer.write_u64(u)?;
+            writer.write("\"")
+        }
+        StateKind::Int(i) => {
+            writer.reserve(8 + 22);
+            writer.write(" value=\"")?;
+            writer.write_i64(i)?;
+            writer.write("\"")
+        }
+        StateKind::Bool(b) => {
+            writer.write_prefixed_attribute(" value=\"", if b { "true" } else { "false" })
+        }
+        StateKind::Float(_) => {
+            let mut buf = [0u8; 48];
+            if let Some(rendered) = value.format_plain_scalar(&mut buf) {
+                return writer.write_prefixed_attribute(" value=\"", rendered);
+            }
+            write_complex_prefixed_attr(writer, " value=\"", value)
+        }
+        StateKind::Array(_) | StateKind::Object(_) => {
+            write_complex_prefixed_attr(writer, " value=\"", value)
+        }
     }
-    if value.is_null() {
-        return Ok(());
-    }
-    let mut buf = [0u8; 48];
-    if let Some(rendered) = value.format_plain_scalar(&mut buf) {
-        return writer.write_attribute("value", rendered);
-    }
-    write_complex_attr(writer, "value", value)
 }
 
 #[cold]
@@ -434,23 +607,8 @@ pub fn write_raw_marker<W: ResponseWriter + ?Sized>(
 
 /// Write a `usize` as ASCII decimal digits directly to `writer`.
 #[inline]
-pub fn write_usize<W: ResponseWriter + ?Sized>(writer: &mut W, mut n: usize) -> Result<()> {
-    if n == 0 {
-        return writer.write("0");
-    }
-    let mut buf = [0u8; 20];
-    let mut pos = buf.len();
-    while n > 0 {
-        pos -= 1;
-        #[allow(clippy::cast_possible_truncation)]
-        let digit = (n % 10) as u8;
-        buf[pos] = b'0' + digit;
-        n /= 10;
-    }
-    match std::str::from_utf8(&buf[pos..]) {
-        Ok(s) => writer.write(s),
-        Err(_) => writer.write("0"),
-    }
+pub fn write_usize<W: ResponseWriter + ?Sized>(writer: &mut W, n: usize) -> Result<()> {
+    writer.write_u64(n as u64)
 }
 
 /// Encode a bitset stored as little-endian `u64` words directly to `writer` as lowercase hex,

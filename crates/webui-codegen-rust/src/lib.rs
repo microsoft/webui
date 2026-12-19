@@ -528,6 +528,49 @@ mod tests {
         assert!(first.contains("static HYDRATION_READS_BYTES: &[u8] = b\""));
         // Interaction matcher tags must be emitted in sorted order.
         assert!(first.contains("\"x-alpha\" | \"x-mid\" | \"x-zeta\""));
+        // `<for>` loops emit runtime capacity reservation based on `__arr.len()`.
+        assert!(first.contains("out.reserve(__arr.len().saturating_mul("));
+        Ok(())
+    }
+
+    #[test]
+    fn streams_template_attributes_directly_without_attr_scratch() -> Result<()> {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<a"),
+                    WebUIFragment {
+                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Attribute(
+                            webui_protocol::WebUIFragmentAttribute {
+                                name: "href".to_owned(),
+                                template: "attr-1".to_owned(),
+                                ..webui_protocol::WebUIFragmentAttribute::default()
+                            },
+                        )),
+                    },
+                    WebUIFragment::raw(">link</a>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "attr-1".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("/tasks/"),
+                    WebUIFragment::signal("id", false),
+                ],
+                contains_boundary: false,
+            },
+        );
+        let generated = Codegen::from_protocol(WebUIProtocol::new(fragments))
+            .with_plugin(CodegenPlugin::None)
+            .generate_string()?;
+        assert!(!generated.contains("attr_scratch"));
+        assert!(generated.contains("href=\\\"&#x2F;tasks&#x2F;"));
+        assert!(generated.contains("aot::write_signal_escaped(out, __v)"));
         Ok(())
     }
 }

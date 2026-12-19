@@ -478,7 +478,6 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     if analyzed.has_routes || analyzed.has_lazy {
         let _ = writeln!(out, "    shadow_roots: Vec<ShadowRootFrame>,");
     }
-    let _ = writeln!(out, "    attr_scratch: String,");
     let _ = writeln!(out, "    scratch: Vec<u8>,");
     let _ = writeln!(out, "}}\n");
 
@@ -551,7 +550,6 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     if analyzed.has_routes || analyzed.has_lazy {
         let _ = writeln!(out, "            shadow_roots: Vec::new(),");
     }
-    let _ = writeln!(out, "            attr_scratch: String::new(),");
     let _ = writeln!(out, "            scratch: Vec::new(),");
     let _ = writeln!(out, "        }})");
     let _ = writeln!(out, "    }}\n");

@@ -249,7 +249,7 @@ pub(crate) fn analyze_protocol(
         entry_doctype_splits.insert(entry_id.clone(), split);
         entry_capacity_hints.insert(
             entry_id.clone(),
-            estimate_entry_capacity(protocol, entry_id),
+            estimate_entry_capacity(protocol, &style_closures, entry_id),
         );
     }
 
@@ -1600,10 +1600,71 @@ fn fragment_has_head_end(protocol: &WebUIProtocol, entry_id: &str) -> bool {
     })
 }
 
-fn estimate_entry_capacity(protocol: &WebUIProtocol, entry_id: &str) -> usize {
+fn estimate_entry_capacity(
+    protocol: &WebUIProtocol,
+    style_closures: &BTreeMap<String, AnalyzedStyleClosure>,
+    entry_id: &str,
+) -> usize {
+    // Estimate only the non-loop page shell (plus static CSS closures). `<for>`
+    // loops reserve exact runtime capacity using `__arr.len() * PER_ITER_BYTES`,
+    // avoiding both 5-10x over-allocation on small lists and geometric reallocs
+    // on large lists.
     let mut visited = HashSet::new();
-    let mut stack = vec![(entry_id, 1usize)];
+    let mut stack = vec![entry_id];
     let mut estimate = 256usize;
+    if let Some(doc_closure) = style_closures.get(entry_id) {
+        estimate = estimate.saturating_add(doc_closure.static_html.len());
+    }
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(list) = protocol.fragments.get(id) else {
+            continue;
+        };
+        for frag in &list.fragments {
+            match frag.fragment.as_ref() {
+                Some(Fragment::Raw(raw)) => {
+                    estimate = estimate.saturating_add(raw.value.len());
+                }
+                Some(Fragment::Signal(sig)) => {
+                    if let Some(root) = sig.value.strip_prefix("}}}webui:shadow_styles:") {
+                        if let Some(c) = style_closures.get(root) {
+                            estimate = estimate.saturating_add(c.static_html.len());
+                        }
+                    } else if sig.value != "}}}webui:head_end"
+                        && sig.value != "}}}webui:body_start"
+                        && sig.value != "}}}webui:body_end"
+                    {
+                        estimate = estimate.saturating_add(24);
+                    }
+                }
+                Some(Fragment::Attribute(attr)) => {
+                    estimate = estimate.saturating_add(attr.name.len() + 20);
+                }
+                Some(Fragment::Component(comp)) => {
+                    stack.push(comp.fragment_id.as_str());
+                }
+                Some(Fragment::IfCond(ic)) => {
+                    stack.push(ic.fragment_id.as_str());
+                }
+                _ => {}
+            }
+        }
+    }
+    estimate.clamp(1024, 64 * 1024)
+}
+
+/// Estimate the rendered byte size of one iteration of a `<for>` loop body
+/// (including static shadow CSS closures, attributes, signals, and nested loops).
+pub(crate) fn estimate_loop_iter_capacity(
+    protocol: &WebUIProtocol,
+    style_closures: &BTreeMap<String, AnalyzedStyleClosure>,
+    frag_id: &str,
+) -> usize {
+    let mut visited = HashSet::new();
+    let mut stack = vec![(frag_id, 1usize)];
+    let mut estimate = 16usize;
     while let Some((id, mult)) = stack.pop() {
         if !visited.insert(id) {
             continue;
@@ -1616,10 +1677,17 @@ fn estimate_entry_capacity(protocol: &WebUIProtocol, entry_id: &str) -> usize {
                 Some(Fragment::Raw(raw)) => {
                     estimate = estimate.saturating_add(raw.value.len().saturating_mul(mult));
                 }
-                Some(Fragment::Signal(_)) => {
-                    estimate = estimate.saturating_add(32usize.saturating_mul(mult));
+                Some(Fragment::Signal(sig)) => {
+                    if let Some(root) = sig.value.strip_prefix("}}}webui:shadow_styles:") {
+                        if let Some(c) = style_closures.get(root) {
+                            estimate =
+                                estimate.saturating_add(c.static_html.len().saturating_mul(mult));
+                        }
+                    } else if !sig.value.starts_with("}}}webui:") {
+                        estimate = estimate.saturating_add(28usize.saturating_mul(mult));
+                    }
                 }
-                Some(Fragment::Attribute(attr)) => {
+                Some(Fragment::Attribute(attr)) if !attr.complex => {
                     estimate = estimate.saturating_add((attr.name.len() + 24).saturating_mul(mult));
                 }
                 Some(Fragment::Component(comp)) => {
@@ -1629,13 +1697,13 @@ fn estimate_entry_capacity(protocol: &WebUIProtocol, entry_id: &str) -> usize {
                     stack.push((ic.fragment_id.as_str(), mult));
                 }
                 Some(Fragment::ForLoop(fl)) => {
-                    stack.push((fl.fragment_id.as_str(), mult.saturating_mul(16).min(128)));
+                    stack.push((fl.fragment_id.as_str(), mult.saturating_mul(2).min(8)));
                 }
                 _ => {}
             }
         }
     }
-    estimate.clamp(1024, 256 * 1024)
+    estimate.clamp(32, 64 * 1024)
 }
 
 pub(crate) fn script_safe_json_string(value: &str) -> String {

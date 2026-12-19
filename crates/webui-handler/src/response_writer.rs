@@ -63,12 +63,20 @@ pub fn append_component_style_link_to_string(
 #[macro_export]
 macro_rules! string_response_writer_methods {
     ($field:ident) => {
+        #[inline]
+        fn reserve(&mut self, additional: usize) {
+            self.$field.reserve(additional);
+        }
+
+        #[inline]
         fn write_escaped(&mut self, content: &str) -> $crate::Result<()> {
             $crate::append_escaped_to_string(&mut self.$field, content);
             Ok(())
         }
 
+        #[inline]
         fn write_escaped_attribute(&mut self, name: &str, value: &str) -> $crate::Result<()> {
+            self.$field.reserve(name.len() + value.len() + 4);
             self.$field.push(' ');
             self.$field.push_str(name);
             self.$field.push_str("=\"");
@@ -77,7 +85,9 @@ macro_rules! string_response_writer_methods {
             Ok(())
         }
 
+        #[inline]
         fn write_attribute(&mut self, name: &str, value: &str) -> $crate::Result<()> {
+            self.$field.reserve(name.len() + value.len() + 4);
             self.$field.push(' ');
             self.$field.push_str(name);
             self.$field.push_str("=\"");
@@ -86,12 +96,36 @@ macro_rules! string_response_writer_methods {
             Ok(())
         }
 
+        #[inline]
+        fn write_prefixed_escaped_attribute(
+            &mut self,
+            prefix: &str,
+            value: &str,
+        ) -> $crate::Result<()> {
+            self.$field.reserve(prefix.len() + value.len() + 1);
+            self.$field.push_str(prefix);
+            $crate::append_escaped_to_string(&mut self.$field, value);
+            self.$field.push('"');
+            Ok(())
+        }
+
+        #[inline]
+        fn write_prefixed_attribute(&mut self, prefix: &str, value: &str) -> $crate::Result<()> {
+            self.$field.reserve(prefix.len() + value.len() + 1);
+            self.$field.push_str(prefix);
+            self.$field.push_str(value);
+            self.$field.push('"');
+            Ok(())
+        }
+
+        #[inline]
         fn write_boolean_attribute(&mut self, name: &str) -> $crate::Result<()> {
             self.$field.push(' ');
             self.$field.push_str(name);
             Ok(())
         }
 
+        #[inline]
         fn write_component_style_link(
             &mut self,
             base: Option<&str>,
@@ -109,12 +143,36 @@ macro_rules! string_response_writer_methods {
 #[macro_export]
 macro_rules! bytes_response_writer_methods {
     ($field:ident) => {
+        #[inline]
+        fn reserve(&mut self, additional: usize) {
+            self.$field.reserve(additional);
+        }
+
+        #[inline]
+        fn write_u64(&mut self, value: u64) -> $crate::Result<()> {
+            let mut buf = [0u8; 20];
+            self.$field
+                .extend_from_slice($crate::aot_runtime::format_u64_bytes(value, &mut buf));
+            Ok(())
+        }
+
+        #[inline]
+        fn write_i64(&mut self, value: i64) -> $crate::Result<()> {
+            let mut buf = [0u8; 21];
+            self.$field
+                .extend_from_slice($crate::aot_runtime::format_i64_bytes(value, &mut buf));
+            Ok(())
+        }
+
+        #[inline]
         fn write_escaped(&mut self, content: &str) -> $crate::Result<()> {
             $crate::append_escaped_to_bytes(&mut self.$field, content);
             Ok(())
         }
 
+        #[inline]
         fn write_escaped_attribute(&mut self, name: &str, value: &str) -> $crate::Result<()> {
+            self.$field.reserve(name.len() + value.len() + 4);
             self.$field.push(b' ');
             self.$field.extend_from_slice(name.as_bytes());
             self.$field.extend_from_slice(b"=\"");
@@ -123,7 +181,9 @@ macro_rules! bytes_response_writer_methods {
             Ok(())
         }
 
+        #[inline]
         fn write_attribute(&mut self, name: &str, value: &str) -> $crate::Result<()> {
+            self.$field.reserve(name.len() + value.len() + 4);
             self.$field.push(b' ');
             self.$field.extend_from_slice(name.as_bytes());
             self.$field.extend_from_slice(b"=\"");
@@ -132,12 +192,36 @@ macro_rules! bytes_response_writer_methods {
             Ok(())
         }
 
+        #[inline]
+        fn write_prefixed_escaped_attribute(
+            &mut self,
+            prefix: &str,
+            value: &str,
+        ) -> $crate::Result<()> {
+            self.$field.reserve(prefix.len() + value.len() + 1);
+            self.$field.extend_from_slice(prefix.as_bytes());
+            $crate::append_escaped_to_bytes(&mut self.$field, value);
+            self.$field.push(b'"');
+            Ok(())
+        }
+
+        #[inline]
+        fn write_prefixed_attribute(&mut self, prefix: &str, value: &str) -> $crate::Result<()> {
+            self.$field.reserve(prefix.len() + value.len() + 1);
+            self.$field.extend_from_slice(prefix.as_bytes());
+            self.$field.extend_from_slice(value.as_bytes());
+            self.$field.push(b'"');
+            Ok(())
+        }
+
+        #[inline]
         fn write_boolean_attribute(&mut self, name: &str) -> $crate::Result<()> {
             self.$field.push(b' ');
             self.$field.extend_from_slice(name.as_bytes());
             Ok(())
         }
 
+        #[inline]
         fn write_component_style_link(
             &mut self,
             base: Option<&str>,
@@ -260,6 +344,44 @@ mod tests {
         }
         assert_eq!(text.output, default.0);
         assert_eq!(bytes.output, default.0.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn fast_writer_methods_match_default_impls() -> Result<()> {
+        let mut default = DefaultWriter(String::new());
+        let mut text = StringWriter::with_capacity(64);
+        let mut bytes = BytesWriter::with_capacity(64);
+        let mut sink_str = String::new();
+        let mut sink_bytes = Vec::new();
+        {
+            let mut str_sink = crate::aot_runtime::StringSink(&mut sink_str);
+            let mut byte_sink = crate::aot_runtime::BytesSink(&mut sink_bytes);
+            for writer in [
+                &mut default as &mut dyn ResponseWriter,
+                &mut text,
+                &mut bytes,
+                &mut str_sink,
+                &mut byte_sink,
+            ] {
+                writer.reserve(256);
+                for u in [0u64, 9, 10, 99, 100, u64::MAX] {
+                    writer.write_u64(u)?;
+                    writer.write(",")?;
+                }
+                for i in [i64::MIN, -100, -1, 0, 42, i64::MAX] {
+                    writer.write_i64(i)?;
+                    writer.write(",")?;
+                }
+                writer.write_prefixed_escaped_attribute(" href=\"", "/tasks/1&2\"<x>'")?;
+                writer.write_prefixed_attribute(" data-n=\"", "12345")?;
+            }
+        }
+        assert_eq!(text.output, default.0);
+        assert_eq!(bytes.output, default.0.as_bytes());
+        assert_eq!(sink_str, default.0);
+        assert_eq!(sink_bytes, default.0.as_bytes());
+        assert!(sink_bytes.capacity() >= 256);
         Ok(())
     }
 

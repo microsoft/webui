@@ -290,6 +290,55 @@ pub trait ResponseWriter {
         self.write("\" data-webui-strategy=\"link\">")
     }
 
+    /// Hint that at least `additional` more bytes are about to be written.
+    ///
+    /// Buffered writers may override this to pre-allocate space (for example
+    /// before rendering a `<for>` repeat whose length is known at runtime).
+    #[inline]
+    fn reserve(&mut self, _additional: usize) {}
+
+    /// Write an unsigned 64-bit integer as ASCII decimal digits.
+    #[doc(hidden)]
+    #[inline]
+    fn write_u64(&mut self, value: u64) -> Result<()> {
+        let mut buf = [0u8; 20];
+        let digits = webui_state::format_u64_bytes(value, &mut buf);
+        match std::str::from_utf8(digits) {
+            Ok(s) => self.write(s),
+            Err(_) => self.write("0"),
+        }
+    }
+
+    /// Write a signed 64-bit integer as ASCII decimal digits.
+    #[doc(hidden)]
+    #[inline]
+    fn write_i64(&mut self, value: i64) -> Result<()> {
+        let mut buf = [0u8; 21];
+        let digits = webui_state::format_i64_bytes(value, &mut buf);
+        match std::str::from_utf8(digits) {
+            Ok(s) => self.write(s),
+            Err(_) => self.write("0"),
+        }
+    }
+
+    /// Write a pre-formatted attribute prefix (`" name=\""`), an HTML-escaped value, and closing `'"'`.
+    #[doc(hidden)]
+    #[inline]
+    fn write_prefixed_escaped_attribute(&mut self, prefix: &str, value: &str) -> Result<()> {
+        self.write(prefix)?;
+        self.write_escaped(value)?;
+        self.write("\"")
+    }
+
+    /// Write a pre-formatted attribute prefix (`" name=\""`), an already-safe value, and closing `'"'`.
+    #[doc(hidden)]
+    #[inline]
+    fn write_prefixed_attribute(&mut self, prefix: &str, value: &str) -> Result<()> {
+        self.write(prefix)?;
+        self.write(value)?;
+        self.write("\"")
+    }
+
     /// Finalize the output
     fn end(&mut self) -> Result<()>;
 

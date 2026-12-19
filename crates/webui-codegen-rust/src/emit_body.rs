@@ -557,8 +557,8 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
 
         // 2. Template attribute (mixed static + dynamic).
         if !attr.template.is_empty() {
-            self.flush_lit(indent);
             let Some(tmpl_list) = self.protocol.fragments.get(&attr.template) else {
+                self.flush_lit(indent);
                 let _ = writeln!(
                     self.out,
                     "{indent}return Err(aot::missing_fragment({}));",
@@ -567,6 +567,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                 return;
             };
             if let Some((var_id, field_ident)) = target_prop {
+                self.flush_lit(indent);
                 let buf_var = format!("__tbuf_{}", self.fresh_id());
                 let cap = estimate_template_attr_cap(&tmpl_list.fragments);
                 let _ = writeln!(
@@ -574,29 +575,41 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                     "{indent}let mut {buf_var} = String::with_capacity({cap});"
                 );
                 emit_template_attr_fill(self.out, indent, &buf_var, &tmpl_list.fragments, scope);
+                let prefix = format!(" {}=\"", attr.name);
                 let _ = writeln!(
                     self.out,
-                    "{indent}out.write_escaped_attribute({}, &{buf_var})?;",
-                    rust_str_lit(&attr.name)
+                    "{indent}out.write_prefixed_escaped_attribute({}, &{buf_var})?;",
+                    rust_str_lit(&prefix)
                 );
                 let _ = writeln!(
                     self.out,
                     "{indent}__props_{var_id}.{field_ident} = aot::PropValue::Value(aot::StateRef::str(&{buf_var}));"
                 );
             } else {
-                let _ = writeln!(self.out, "{indent}ctx.attr_scratch.clear();");
-                emit_template_attr_fill(
-                    self.out,
-                    indent,
-                    "ctx.attr_scratch",
-                    &tmpl_list.fragments,
-                    scope,
-                );
-                let _ = writeln!(
-                    self.out,
-                    "{indent}out.write_escaped_attribute({}, &ctx.attr_scratch)?;",
-                    rust_str_lit(&attr.name)
-                );
+                // Direct pre-escaped streaming: pre-escape static parts into `LiteralBuffer`
+                // and stream dynamic signals via `write_signal_escaped`, eliminating `attr_scratch`
+                // heap allocations and avoiding cold escape slow-paths on static `/` prefixes.
+                self.lit.push(" ");
+                self.lit.push(&attr.name);
+                self.lit.push("=\"");
+                for frag in &tmpl_list.fragments {
+                    match frag.fragment.as_ref() {
+                        Some(Fragment::Raw(raw)) => {
+                            let escaped = webui_handler::encode_safe(&raw.value);
+                            self.lit.push(&escaped);
+                        }
+                        Some(Fragment::Signal(sig)) => {
+                            self.flush_lit(indent);
+                            let path_expr = emit_path_expr(&sig.value, scope);
+                            let _ = writeln!(
+                                self.out,
+                                "{indent}if let Some(__v) = {path_expr} {{ aot::write_signal_escaped(out, __v)?; }}"
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                self.lit.push("\"");
             }
             return;
         }
@@ -648,10 +661,11 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                 "{indent}if let Some(__v) = {val_var} {{ aot::write_dynamic_value_attr(out, __v)?; }}"
             );
         } else {
+            let prefix = format!(" {}=\"", attr.name);
             let _ = writeln!(
                 self.out,
-                "{indent}if let Some(__v) = {val_var} {{ aot::write_dynamic_attr(out, {}, __v)?; }}",
-                rust_str_lit(&attr.name)
+                "{indent}if let Some(__v) = {val_var} {{ aot::write_prefixed_dynamic_attr(out, {}, __v)?; }}",
+                rust_str_lit(&prefix)
             );
         }
         if let Some((var_id, field_ident)) = target_prop {
@@ -807,10 +821,19 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
         let trailing = (self.plugin == CodegenPlugin::WebUI).then_some("<!--/wr-->");
 
         let _ = writeln!(self.out, "{indent}if let Some(__arr) = {arr_var} {{");
+        let per_iter = crate::analyze::estimate_loop_iter_capacity(
+            self.protocol,
+            &self.analyzed.style_closures,
+            &for_loop.fragment_id,
+        );
         let item_id = self.fresh_id();
         let ref_ident = format!("__item_{item_id}");
         let obj_ident = format!("__item_obj_{item_id}");
         let inner = spaces(indent_n + 4);
+        let _ = writeln!(
+            self.out,
+            "{inner}out.reserve(__arr.len().saturating_mul({per_iter}).min(4 * 1024 * 1024));"
+        );
         let _ = writeln!(self.out, "{inner}for {ref_ident} in __arr.iter() {{");
         let body_ind = spaces(indent_n + 8);
         let _ = writeln!(

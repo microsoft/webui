@@ -12,8 +12,8 @@ use serde_json::Value;
 
 pub use patched::PatchedStateObject;
 pub use source::{
-    float_equals_i64, float_equals_u64, StateArrayIter, StateArrayRef, StateKind, StateObject,
-    StateObjectRef, StateRef, StateSeq, StateSource,
+    float_equals_i64, float_equals_u64, format_i64_bytes, format_u64_bytes, StateArrayIter,
+    StateArrayRef, StateKind, StateObject, StateObjectRef, StateRef, StateSeq, StateSource,
 };
 pub use tape::{
     with_thread_local_tape, JsonTape, JsonTapeBuf, OwnedJsonTape, TapeError,
@@ -347,6 +347,63 @@ mod tests {
             let data = test_json!({ "string_value": text });
             let value = find_value_by_dotted_path("string_value.length", &data);
             assert_eq!(value, Some(Value::Number(serde_json::Number::from(bytes))));
+        }
+    }
+
+    #[test]
+    fn test_digits2_integer_formatters_cover_boundaries() {
+        let mut u_buf = [0u8; 20];
+        let mut s_buf = [0u8; 48];
+        for n in [
+            0u64,
+            1,
+            9,
+            10,
+            11,
+            99,
+            100,
+            999,
+            1_000,
+            9_999,
+            10_000,
+            999_999_999,
+            u64::MAX / 2,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            let expected = n.to_string();
+            assert_eq!(format_u64_bytes(n, &mut u_buf), expected.as_bytes());
+            assert_eq!(
+                StateRef::uint(n).format_plain_scalar(&mut s_buf),
+                Some(expected.as_str())
+            );
+        }
+
+        let mut i_buf = [0u8; 21];
+        for n in [
+            i64::MIN,
+            i64::MIN + 1,
+            -1000,
+            -100,
+            -99,
+            -10,
+            -9,
+            -1,
+            0,
+            1,
+            9,
+            10,
+            99,
+            100,
+            i64::MAX - 1,
+            i64::MAX,
+        ] {
+            let expected = n.to_string();
+            assert_eq!(format_i64_bytes(n, &mut i_buf), expected.as_bytes());
+            assert_eq!(
+                StateRef::int(n).format_plain_scalar(&mut s_buf),
+                Some(expected.as_str())
+            );
         }
     }
 

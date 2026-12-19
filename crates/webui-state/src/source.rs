@@ -558,35 +558,85 @@ impl<'a> StateRef<'a> {
     }
 }
 
-#[inline]
-fn format_u64_stack(mut value: u64, buf: &mut [u8; 48]) -> &str {
-    if value == 0 {
-        buf[47] = b'0';
-        return std::str::from_utf8(&buf[47..]).unwrap_or("0");
-    }
+const DIGITS2: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
+#[inline(always)]
+fn write_u64_digits_tail(mut value: u64, buf: &mut [u8]) -> usize {
     let mut pos = buf.len();
-    while value > 0 {
-        pos -= 1;
-        buf[pos] = b'0' + (value % 10) as u8;
-        value /= 10;
+    while value >= 100 {
+        let rem = (value % 100) as usize * 2;
+        value /= 100;
+        pos -= 2;
+        buf[pos] = DIGITS2[rem];
+        buf[pos + 1] = DIGITS2[rem + 1];
     }
+    if value >= 10 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "value is strictly less than 100"
+        )]
+        let rem = (value as usize) * 2;
+        pos -= 2;
+        buf[pos] = DIGITS2[rem];
+        buf[pos + 1] = DIGITS2[rem + 1];
+    } else {
+        pos -= 1;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "value is strictly less than 10"
+        )]
+        {
+            buf[pos] = b'0' + (value as u8);
+        }
+    }
+    pos
+}
+
+/// Format an unsigned 64-bit integer into ASCII decimal bytes in a 20-byte stack buffer
+/// using a 2-digit lookup table (halving integer divisions, zero UTF-8 scan for byte sinks).
+#[doc(hidden)]
+#[inline]
+#[must_use]
+pub fn format_u64_bytes(value: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let pos = write_u64_digits_tail(value, buf);
+    &buf[pos..]
+}
+
+/// Format a signed 64-bit integer into ASCII decimal bytes in a 21-byte stack buffer.
+#[doc(hidden)]
+#[inline]
+#[must_use]
+pub fn format_i64_bytes(value: i64, buf: &mut [u8; 21]) -> &[u8] {
+    let mut pos = write_u64_digits_tail(value.unsigned_abs(), buf);
+    if value < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    &buf[pos..]
+}
+
+#[inline]
+fn format_u64_stack(value: u64, buf: &mut [u8; 48]) -> &str {
+    let pos = write_u64_digits_tail(value, buf);
     std::str::from_utf8(&buf[pos..]).unwrap_or("0")
 }
 
 #[inline]
 fn format_i64_stack(value: i64, buf: &mut [u8; 48]) -> &str {
-    if value >= 0 {
-        return format_u64_stack(value.cast_unsigned(), buf);
-    }
-    let mut mag = value.unsigned_abs();
-    let mut pos = buf.len();
-    while mag > 0 {
+    let mut pos = write_u64_digits_tail(value.unsigned_abs(), buf);
+    if value < 0 {
         pos -= 1;
-        buf[pos] = b'0' + (mag % 10) as u8;
-        mag /= 10;
+        buf[pos] = b'-';
     }
-    pos -= 1;
-    buf[pos] = b'-';
     std::str::from_utf8(&buf[pos..]).unwrap_or("0")
 }
 
