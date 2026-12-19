@@ -2836,6 +2836,128 @@ fn streaming_full_to_projected_reuses_state_ref_when_shared_dominates() {
 }
 
 #[test]
+fn multi_route_entry_exceeding_union_key_cap_streams_matched_route() {
+    // 20 routes * 60 distinct top-level keys = 1,200 keys across the entry's
+    // static route union (> MAX_FROZEN_STATE_KEYS = 1,024), while each
+    // individual matched route uses only 60 keys.
+    const ROUTE_COUNT: usize = 20;
+    const KEYS_PER_ROUTE: usize = 60;
+
+    let mut routes_html = String::new();
+    let mut component_sources: Vec<(String, String)> = Vec::with_capacity(ROUTE_COUNT);
+    for route_idx in 0..ROUTE_COUNT {
+        routes_html.push_str(&format!(
+            r#"<route path="/route-{route_idx}" component="route-page-{route_idx}"></route>"#
+        ));
+        let mut body = String::from(r#"<boundary name="ready"><section>"#);
+        for key_idx in 0..KEYS_PER_ROUTE {
+            body.push_str(&format!("<span>{{{{r{route_idx}_k{key_idx}}}}}</span>"));
+        }
+        body.push_str("</section></boundary>");
+        component_sources.push((format!("route-page-{route_idx}"), body));
+    }
+    let component_refs: Vec<(&str, &str)> = component_sources
+        .iter()
+        .map(|(tag, html)| (tag.as_str(), html.as_str()))
+        .collect();
+    let mut protocol = parsed_protocol_data(&document(&routes_html), &component_refs);
+    protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
+    for route_idx in 0..ROUTE_COUNT {
+        protocol.components.insert(
+            format!("route-page-{route_idx}"),
+            ComponentData {
+                hydration_mode: StateProjectionMode::Keys as i32,
+                hydration_keys: vec![format!("r{route_idx}_k0")],
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    let protocol = Arc::new(Protocol::new(protocol));
+    let mut session = new_session(protocol, "/route-7");
+    let state = test_json!({
+        "r7_k0": "matched-value",
+        "r0_k0": "unmatched-value"
+    });
+    let start = session.start(&state).unwrap();
+    let boundary = start
+        .boundary
+        .expect("matched route boundary should suspend");
+    let committed = session
+        .resume(boundary.instance_id, &test_json!({}), BoundaryMode::Final)
+        .unwrap();
+    let end = session.advance().unwrap();
+    assert!(end.done);
+    let html = String::from_utf8([committed.bytes, end.bytes].concat()).unwrap();
+    assert!(html.contains("<span>matched-value</span>"));
+    assert!(html.contains(r#""state":{"r7_k0":"matched-value"}"#));
+    assert!(!html.contains("unmatched-value"));
+}
+
+#[test]
+fn single_matched_route_exceeding_key_cap_still_fails_with_limit_error() {
+    const OVER_CAP_KEYS: usize = 1_050;
+    let mut body = String::from(r#"<boundary name="ready"><section>"#);
+    for key_idx in 0..OVER_CAP_KEYS {
+        body.push_str(&format!("<span>{{{{wide_k{key_idx}}}}}</span>"));
+    }
+    body.push_str("</section></boundary>");
+
+    let mut protocol = parsed_protocol_data(
+        &document(concat!(
+            r#"<route path="/wide" component="wide-page"></route>"#,
+            r#"<route path="/small" component="small-page"></route>"#,
+        )),
+        &[
+            ("wide-page", &body),
+            (
+                "small-page",
+                r#"<boundary name="small"><p>{{smallKey}}</p></boundary>"#,
+            ),
+        ],
+    );
+    protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
+    for tag in ["wide-page", "small-page"] {
+        protocol.components.insert(
+            tag.to_string(),
+            ComponentData {
+                hydration_mode: StateProjectionMode::None as i32,
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+    }
+    let protocol = Arc::new(Protocol::new(protocol));
+
+    // Matched `/small` succeeds despite sibling `/wide` exceeding the cap.
+    let mut small_session = new_session(Arc::clone(&protocol), "/small");
+    let b = small_session
+        .start(&test_json!({ "smallKey": "ok" }))
+        .unwrap()
+        .boundary
+        .unwrap();
+    let c = small_session
+        .resume_current(b.instance_id, BoundaryMode::Final)
+        .unwrap();
+    assert!(small_session.advance().unwrap().done);
+    assert!(String::from_utf8(c.bytes).unwrap().contains("<p>ok</p>"));
+
+    // Matched `/wide` still enforces MAX_FROZEN_STATE_KEYS.
+    let err = StreamingSession::new(
+        Arc::new(WebUIHandler::new()),
+        protocol,
+        SessionOptions::new("index.html", "/wide"),
+    )
+    .err()
+    .expect("a single route over 1,024 keys must still fail");
+    assert!(
+        err.to_string().contains("exceeds 1024 top-level keys"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
 fn fixed_entry_plan_and_name_table_are_absent() {
     let route_handler = include_str!("../src/route_handler.rs");
     let streaming_module = include_str!("../src/streaming/mod.rs");

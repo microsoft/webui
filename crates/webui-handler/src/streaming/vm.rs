@@ -9,9 +9,8 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use webui_protocol::{
-    condition_expr, web_ui_fragment::Fragment, ConditionExpr, InitialStateStrategy,
-    PredicateOperand, StateProjectionMode, WebUIFragment, WebUIFragmentBoundary,
-    WebUIFragmentComponent, WebUIFragmentFor, WebUIFragmentIf, WebUIProtocol, WebUiFragmentRoute,
+    web_ui_fragment::Fragment, WebUIFragmentBoundary, WebUIFragmentComponent, WebUIFragmentFor,
+    WebUIFragmentIf, WebUiFragmentRoute,
 };
 
 use super::checkpoint::RangeRecord;
@@ -29,6 +28,8 @@ use super::session::{
     MAX_SPAN_NESTING, MAX_UPDATABLE_OCCURRENCES,
 };
 use super::state::{increment_streaming_record_sequence, protocol_fragment, RecordCapture};
+use super::state_plan::boundary_key_path;
+pub(crate) use super::state_plan::ContinuationStatePlan;
 use super::{
     consume_streaming_component_root, prepare_generated_streaming_root, record_checkpoint_tag,
     streaming_state,
@@ -36,7 +37,7 @@ use super::{
 use crate::route_matcher::RouteMatch;
 use crate::{
     structural_signal_value, write_interaction_marker, HandlerError, Result, WebUIHandler,
-    WebUIProcessContext, STATE_INJECT_KEY,
+    WebUIProcessContext,
 };
 
 const SPAN_START_PREFIX: &str = "streaming_span_start:";
@@ -137,86 +138,6 @@ pub(crate) struct ContinuationVm {
     /// Active `<outlet />` nesting depth so inline route content mounted in an
     /// enclosing layout shell's outlet does not park the shell span.
     outlet_depth: u32,
-}
-
-/// Immutable per-entry projection surface shared by every response.
-///
-/// Built once per entry by [`crate::Protocol`] and handed to sessions as a
-/// cheap pointer clone, so no response walks the fragment graph merely to
-/// decide which top-level state keys its continuation retains.
-pub(crate) struct ContinuationStatePlan {
-    pub(crate) keys: Box<[Box<str>]>,
-    pub(super) events: Box<[crate::hydration_reads::FrozenEventRoot]>,
-    pub(super) has_route_host: bool,
-    pub(crate) requires_full_state: bool,
-}
-
-/// A memoized [`ContinuationStatePlan`], including a replayable failure.
-///
-/// Building the plan can fail on a malformed protocol. Capturing that failure
-/// keeps the memo authoritative: a bad entry is diagnosed identically on every
-/// response without re-walking a graph that is already known to be unusable.
-/// The failure is boxed so the memo table stores one small cell per compiled
-/// record instead of reserving the diagnostic's payload for every slot.
-pub(crate) struct PreparedContinuationStatePlan {
-    result: std::result::Result<Arc<ContinuationStatePlan>, Box<ContinuationStatePlanError>>,
-}
-
-enum ContinuationStatePlanError {
-    Boundary { signal: String, reason: String },
-    MissingFragment(String),
-    Invariant(String),
-}
-
-impl PreparedContinuationStatePlan {
-    pub(crate) fn new(protocol: &WebUIProtocol, entry_id: &str) -> Self {
-        Self {
-            result: ContinuationVm::collect_state_keys(
-                protocol,
-                entry_id,
-                super::session::MAX_FROZEN_STATE_KEYS,
-            )
-            .map(Arc::new)
-            .map_err(|error| Box::new(ContinuationStatePlanError::capture(error))),
-        }
-    }
-
-    pub(crate) fn resolve(&self) -> Result<&Arc<ContinuationStatePlan>> {
-        self.result
-            .as_ref()
-            .map_err(|error| error.to_handler_error())
-    }
-}
-
-impl ContinuationStatePlanError {
-    #[cold]
-    #[inline(never)]
-    fn capture(error: HandlerError) -> Self {
-        match error {
-            HandlerError::StreamingBoundary(error) => Self::Boundary {
-                signal: error.signal,
-                reason: error.reason,
-            },
-            HandlerError::MissingFragment(id) => Self::MissingFragment(id),
-            HandlerError::Invariant(message) => Self::Invariant(message),
-            error => Self::Invariant(error.to_string()),
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn to_handler_error(&self) -> HandlerError {
-        match self {
-            Self::Boundary { signal, reason } => {
-                HandlerError::StreamingBoundary(Box::new(crate::StreamingBoundaryError {
-                    signal: signal.clone(),
-                    reason: reason.clone(),
-                }))
-            }
-            Self::MissingFragment(id) => HandlerError::MissingFragment(id.clone()),
-            Self::Invariant(message) => HandlerError::Invariant(message.clone()),
-        }
-    }
 }
 
 /// How a validated `resume` call will emit its boundary occurrence.
@@ -1830,252 +1751,6 @@ impl ContinuationVm {
         self.frames.push(frame);
         Ok(())
     }
-
-    /// Build the bounded frozen continuation surface.
-    ///
-    /// Exact signal/condition/attribute roots and component hydration
-    /// projections are retained. A correctness-safe full projection is recorded
-    /// once for the response when the protocol or any reachable component
-    /// explicitly requires `ALL`.
-    pub(crate) fn collect_state_keys(
-        protocol: &WebUIProtocol,
-        entry_id: &str,
-        limit: usize,
-    ) -> Result<ContinuationStatePlan> {
-        let mut keys = HashSet::new();
-        keys.insert(STATE_INJECT_KEY.to_string());
-        let mut pending = vec![entry_id];
-        let mut visited = HashSet::new();
-        let mut has_route_host = false;
-        let mut requires_full_state =
-            protocol.initial_state_strategy != InitialStateStrategy::Components as i32;
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
-                continue;
-            }
-            let list = protocol
-                .fragments
-                .get(id)
-                .ok_or_else(|| HandlerError::MissingFragment(id.to_string()))?;
-            for fragment in &list.fragments {
-                has_route_host |= Self::collect_fragment_keys(
-                    fragment,
-                    protocol,
-                    &mut keys,
-                    &mut pending,
-                    &mut requires_full_state,
-                );
-                if keys.len() > limit {
-                    return Err(state_key_limit_error(limit));
-                }
-            }
-        }
-        let mut keys: Vec<Box<str>> = keys.into_iter().map(String::into_boxed_str).collect();
-        keys.sort_unstable();
-        let mut events = Box::default();
-        if !requires_full_state && !protocol.hydration_reads.is_empty() {
-            let whole = keys.iter().map(Box::as_ref).collect::<Vec<_>>();
-            if let Some(reads) = crate::hydration_reads::select_checked(
-                protocol,
-                visited.iter().copied(),
-                crate::KeyView::Borrowed(&whole),
-                true,
-                |count| {
-                    if count > limit.saturating_sub(keys.len()) {
-                        Err(state_key_limit_error(limit))
-                    } else {
-                        Ok(())
-                    }
-                },
-            )? {
-                events = reads.into_frozen()?;
-            }
-        }
-        Ok(ContinuationStatePlan {
-            keys: keys.into_boxed_slice(),
-            events,
-            has_route_host,
-            requires_full_state,
-        })
-    }
-
-    fn collect_fragment_keys<'a>(
-        fragment: &'a WebUIFragment,
-        protocol: &'a WebUIProtocol,
-        keys: &mut HashSet<String>,
-        pending: &mut Vec<&'a str>,
-        requires_full_state: &mut bool,
-    ) -> bool {
-        match fragment.fragment.as_ref() {
-            Some(Fragment::Signal(signal)) => {
-                if structural_signal_value(signal).is_none() {
-                    insert_top_level_key(keys, &signal.value);
-                }
-            }
-            Some(Fragment::Component(component)) => {
-                pending.push(&component.fragment_id);
-                collect_component_hydration_keys(
-                    &component.fragment_id,
-                    protocol,
-                    keys,
-                    requires_full_state,
-                );
-            }
-            Some(Fragment::ForLoop(for_loop)) => {
-                insert_top_level_key(keys, &for_loop.collection);
-                if let Some(vcfg) = for_loop.virtual_config.as_ref() {
-                    if !vcfg.count_path.is_empty() {
-                        insert_top_level_key(keys, &vcfg.count_path);
-                    }
-                    if !vcfg.start_path.is_empty() {
-                        insert_top_level_key(keys, &vcfg.start_path);
-                    }
-                    if !vcfg.columns_path.is_empty() {
-                        insert_top_level_key(keys, &vcfg.columns_path);
-                    }
-                }
-                pending.push(&for_loop.fragment_id);
-            }
-            Some(Fragment::IfCond(if_cond)) => {
-                if let Some(condition) = if_cond.condition.as_ref() {
-                    collect_condition_keys(condition, keys);
-                }
-                pending.push(&if_cond.fragment_id);
-            }
-            Some(Fragment::Attribute(attribute)) => {
-                if !attribute.raw_value && !attribute.value.is_empty() {
-                    insert_top_level_key(keys, &attribute.value);
-                }
-                if let Some(condition) = attribute.condition_tree.as_ref() {
-                    collect_condition_keys(condition, keys);
-                }
-                if !attribute.template.is_empty() {
-                    pending.push(&attribute.template);
-                }
-            }
-            Some(Fragment::Boundary(boundary)) => {
-                if let Some(key) = boundary.key.as_deref() {
-                    insert_top_level_key(keys, boundary_key_path(key));
-                }
-                if !boundary.fallback_fragment_id.is_empty() {
-                    pending.push(&boundary.fallback_fragment_id);
-                }
-            }
-            Some(Fragment::Route(route)) => {
-                return collect_route_keys(route, protocol, keys, pending, requires_full_state);
-            }
-            _ => {}
-        }
-        false
-    }
-}
-
-fn collect_route_keys<'a>(
-    route: &'a WebUiFragmentRoute,
-    protocol: &WebUIProtocol,
-    keys: &mut HashSet<String>,
-    pending: &mut Vec<&'a str>,
-    requires_full_state: &mut bool,
-) -> bool {
-    let mut routes = vec![route];
-    let mut has_route_host = false;
-    while let Some(current) = routes.pop() {
-        // Only the matched component is a server-generated host. Pending and
-        // error components are client resources; still collect their reads.
-        has_route_host |= !current.fragment_id.is_empty();
-        if !current.content_fragment_id.is_empty() {
-            pending.push(&current.content_fragment_id);
-        }
-        for component in [
-            &current.fragment_id,
-            &current.pending_component,
-            &current.error_component,
-        ] {
-            if component.is_empty() {
-                continue;
-            }
-            pending.push(component);
-            collect_component_hydration_keys(component, protocol, keys, requires_full_state);
-        }
-        routes.extend(current.children.iter());
-    }
-    has_route_host
-}
-
-fn collect_component_hydration_keys(
-    component: &str,
-    protocol: &WebUIProtocol,
-    keys: &mut HashSet<String>,
-    requires_full_state: &mut bool,
-) {
-    if *requires_full_state {
-        return;
-    }
-    let Some(data) = protocol.components.get(component) else {
-        *requires_full_state = true;
-        return;
-    };
-    let mode = data.hydration_mode;
-    if mode == StateProjectionMode::All as i32 {
-        *requires_full_state = true;
-    } else if mode == StateProjectionMode::Keys as i32
-        || (mode == StateProjectionMode::None as i32 && !data.hydration_keys.is_empty())
-    {
-        keys.extend(data.hydration_keys.iter().cloned());
-    } else if mode != StateProjectionMode::None as i32 {
-        *requires_full_state = true;
-    }
-}
-
-fn collect_condition_keys(condition: &ConditionExpr, keys: &mut HashSet<String>) {
-    let mut pending = vec![condition];
-    while let Some(current) = pending.pop() {
-        match current.expr.as_ref() {
-            Some(condition_expr::Expr::Identifier(identifier))
-                if !matches!(identifier.value.as_str(), "true" | "false") =>
-            {
-                insert_top_level_key(keys, &identifier.value);
-            }
-            Some(condition_expr::Expr::Predicate(predicate)) => {
-                insert_top_level_key(keys, &predicate.left);
-                if let PredicateOperand::Path(path) = PredicateOperand::classify(&predicate.right) {
-                    insert_top_level_key(keys, path);
-                }
-            }
-            Some(condition_expr::Expr::Not(not)) => {
-                if let Some(inner) = not.condition.as_deref() {
-                    pending.push(inner);
-                }
-            }
-            Some(condition_expr::Expr::Compound(compound)) => {
-                if let Some(left) = compound.left.as_deref() {
-                    pending.push(left);
-                }
-                if let Some(right) = compound.right.as_deref() {
-                    pending.push(right);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-#[inline]
-fn boundary_key_path(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    trimmed
-        .strip_prefix("{{")
-        .and_then(|value| value.strip_suffix("}}"))
-        .map_or(trimmed, str::trim)
-}
-
-fn insert_top_level_key(keys: &mut HashSet<String>, path: &str) {
-    let Some(first) = path.split('.').next() else {
-        return;
-    };
-    if !first.is_empty() {
-        keys.insert(first.to_owned());
-    }
 }
 
 /// Resolve a compiled record ID to its dense slot for a continuation frame.
@@ -2146,92 +1821,10 @@ fn route_chain_limit_error() -> HandlerError {
     HandlerError::Invariant("route chain index overflowed usize".to_string())
 }
 
-#[cold]
-#[inline(never)]
-fn state_key_limit_error(limit: usize) -> HandlerError {
-    HandlerError::StreamingBoundary(Box::new(crate::StreamingBoundaryError {
-        signal: "state snapshot".to_string(),
-        reason: format!(
-            "continuation state projection exceeds {limit} top-level keys; split the entry or tighten component hydration projections"
-        ),
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use webui_protocol::{ComponentData, FragmentList};
-
-    #[test]
-    fn route_key_collection_covers_generated_hosts_content_and_children() -> Result<()> {
-        let child = WebUiFragmentRoute {
-            path: "child".to_string(),
-            fragment_id: "child-page".to_string(),
-            ..Default::default()
-        };
-        let route = WebUiFragmentRoute {
-            path: "/".to_string(),
-            fragment_id: "route-page".to_string(),
-            content_fragment_id: "route-content".to_string(),
-            pending_component: "pending-card".to_string(),
-            error_component: "error-card".to_string(),
-            children: vec![child],
-            ..Default::default()
-        };
-        let mut fragments = HashMap::from([
-            (
-                "index.html".to_string(),
-                FragmentList {
-                    fragments: vec![WebUIFragment {
-                        fragment: Some(Fragment::Route(route)),
-                    }],
-                    contains_boundary: true,
-                },
-            ),
-            (
-                "route-content".to_string(),
-                FragmentList {
-                    fragments: vec![WebUIFragment::signal("contentState", false)],
-                    contains_boundary: true,
-                },
-            ),
-        ]);
-        for tag in ["route-page", "pending-card", "error-card", "child-page"] {
-            fragments.insert(tag.to_string(), FragmentList::default());
-        }
-        let mut protocol = WebUIProtocol::new(fragments);
-        protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
-        for (tag, key) in [
-            ("route-page", "routeHydration"),
-            ("pending-card", "pendingHydration"),
-            ("error-card", "errorHydration"),
-            ("child-page", "childHydration"),
-        ] {
-            protocol.components.insert(
-                tag.to_string(),
-                ComponentData {
-                    hydration_mode: StateProjectionMode::Keys as i32,
-                    hydration_keys: vec![key.to_string()],
-                    ..Default::default()
-                },
-            );
-        }
-
-        let plan = ContinuationVm::collect_state_keys(&protocol, "index.html", 16)?;
-        assert!(!plan.requires_full_state);
-        assert_eq!(
-            plan.keys.iter().map(Box::as_ref).collect::<Vec<_>>(),
-            [
-                "$webui",
-                "childHydration",
-                "contentState",
-                "errorHydration",
-                "pendingHydration",
-                "routeHydration",
-            ]
-        );
-        Ok(())
-    }
+    use webui_protocol::{FragmentList, WebUIFragment, WebUIProtocol};
 
     /// A hand-built protocol that puts a boundary in a repeat body is rejected
     /// by the VM rather than retained as resumable repeat state.
