@@ -28,7 +28,7 @@ Every behavioral contract that spans more than one layer (parser → protocol �
 | **Literal grammar completeness** | If the expression engine supports `true`, `false`, `"strings"`, and numbers as literals, it must also support `null`. Missing literals create dead-end conditions (e.g., `foo == null` fails). |
 | **Fallback contract validity** | If a function falls back to a CLI subprocess or alternative backend, the result shape must satisfy the same postconditions as the primary path. An empty buffer from a fallback is a contract violation. |
 | **Server vs. client reachability** | Never reuse a *client* template-inventory reachability set to prune *server*-rendered state roots; server-only route-content fragments and template-less route components still read state during SSR and streaming. |
-| **Chunked UTF-16 → UTF-8 parity** | When encoding JS strings across chunk or flush boundaries (`Buffer.from` / `TextEncoder`), carry a trailing lone high surrogate (`0xD800–0xDBFF`) into the next string write and flush it before any non-empty byte write or finalization so split surrogate pairs are never corrupted into `U+FFFD` and output stays byte-identical to whole-string rendering. |
+| **Chunked UTF-16 → UTF-8 parity** | When encoding JS strings across chunk or flush boundaries (`Buffer.from` / `TextEncoder`), carry a trailing lone high surrogate (`0xD800–0xDBFF`) into the next non-empty string write to combine with a leading low surrogate (`0xDC00–0xDFFF`) first; emit it as `U+FFFD` only when the next string chunk cannot complete the pair, before a non-empty raw byte write, or at finalization so output stays byte-identical to whole-string rendering. |
 
 ### How to check
 
@@ -118,7 +118,7 @@ Every unnecessary allocation is CPU time and GC pressure. Apply these review tri
 |-------------|-----|
 | `Array.filter().length` for counting | Use a `for` loop with a counter, or `reduce`. |
 | Repeated DOM queries (`querySelectorAll`) on unchanged DOM | Cache the result; invalidate on mutation. |
-| `JSON.parse(JSON.stringify(x))` for deep copy | Use `structuredClone()` or avoid the copy; when replacing with manual copying or object spreading, preserve JSON semantics for `toJSON()` and boxed primitives (`new Number`, `new String`, `new Boolean` — spreading corrupts them into `{}` or indexed char objects). |
+| `JSON.parse(JSON.stringify(x))` for deep copy | Avoid the copy when possible; use `structuredClone()` only when structured-clone semantics are intended (it does not call `toJSON()`, handles boxed primitives and non-finite numbers differently, and throws on functions). When JSON semantics are required and replacing with manual copying or object spreading, preserve `toJSON()` and boxed primitives (`new Number`, `new String`, `new Boolean` — spreading corrupts them into `{}` or indexed char objects). |
 | `delete obj.prop` or inconsistent property order on hot objects | Breaks V8 hidden classes (megamorphic deopts); initialize fields in a fixed order and assign `undefined` or use `Map`. |
 | Push-grown retained per-instance arrays (`[]` + `.push()`) in client runtime | Over-reserves V8 backing slots; pre-size with `new Array(n)` and assign by index. |
 | Accidental `O(n²)` string/buffer/DOM loops | Use single-pass writers, indexed maps, or pre-allocated buffers. |
