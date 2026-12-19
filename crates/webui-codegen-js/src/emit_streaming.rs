@@ -2145,6 +2145,7 @@ function _cloneUnwrapped(root, allow, outer) {{
     }}
   }}
   const stack = [{{ s: root, d: out, a: rootArr, k: rootKeys, n: rootArr ? root.length : rootKeys.length, i: 0 }}];
+  let anc = null;
   while (stack.length > 0) {{
     const f = stack[stack.length - 1];
     const src = f.s, dst = f.d, n = f.n;
@@ -2160,14 +2161,23 @@ function _cloneUnwrapped(root, allow, outer) {{
           v = _unwrapClone(v, "" + idx);
           if (v !== null && typeof v === "object") {{
             if (v === outer) throw new TypeError("Converting circular structure to JSON");
-            for (let j = 0; j < stack.length; j++) {{
-              if (stack[j].s === v) throw new TypeError("Converting circular structure to JSON");
+            if (anc !== null) {{
+              if (anc.has(v)) throw new TypeError("Converting circular structure to JSON");
+            }} else {{
+              for (let j = 0; j < stack.length; j++) {{
+                if (stack[j].s === v) throw new TypeError("Converting circular structure to JSON");
+              }}
             }}
             const isA = Array.isArray(v);
             const c = isA ? new Array(v.length) : {{}};
             const ck = isA ? null : Object.keys(v);
             dst[idx] = c;
             stack.push({{ s: v, d: c, a: isA, k: ck, n: isA ? v.length : ck.length, i: 0 }});
+            if (anc !== null) anc.add(v);
+            else if (stack.length >= 16) {{
+              anc = new Set();
+              for (let j = 0; j < stack.length; j++) anc.add(stack[j].s);
+            }}
             pushed = true;
             break;
           }}
@@ -2190,14 +2200,23 @@ function _cloneUnwrapped(root, allow, outer) {{
           v = _unwrapClone(v, k);
           if (v !== null && typeof v === "object") {{
             if (v === outer) throw new TypeError("Converting circular structure to JSON");
-            for (let j = 0; j < stack.length; j++) {{
-              if (stack[j].s === v) throw new TypeError("Converting circular structure to JSON");
+            if (anc !== null) {{
+              if (anc.has(v)) throw new TypeError("Converting circular structure to JSON");
+            }} else {{
+              for (let j = 0; j < stack.length; j++) {{
+                if (stack[j].s === v) throw new TypeError("Converting circular structure to JSON");
+              }}
             }}
             const isA = Array.isArray(v);
             const c = isA ? new Array(v.length) : {{}};
             const ck = isA ? null : Object.keys(v);
             _setOwn(dst, k, c);
             stack.push({{ s: v, d: c, a: isA, k: ck, n: isA ? v.length : ck.length, i: 0 }});
+            if (anc !== null) anc.add(v);
+            else if (stack.length >= 16) {{
+              anc = new Set();
+              for (let j = 0; j < stack.length; j++) anc.add(stack[j].s);
+            }}
             pushed = true;
             break;
           }}
@@ -2206,7 +2225,10 @@ function _cloneUnwrapped(root, allow, outer) {{
         }}
       }}
     }}
-    if (!pushed) stack.pop();
+    if (!pushed) {{
+      if (anc !== null) anc.delete(src);
+      stack.pop();
+    }}
   }}
   return out;
 }}

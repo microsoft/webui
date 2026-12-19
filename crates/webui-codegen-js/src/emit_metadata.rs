@@ -800,8 +800,8 @@ fn emit_static_bootstrap_cache(out: &mut String, analyzed: &AnalyzedProtocol<'_>
         else if (e.k === 4) {
           const r = g.r[e.ri];
           if (best !== null && (best.idx === e.ri || best.r.f === r.f)) {
-            if (r.cf) srvStack.push({ id: r.cf, base: q.base });
             const cb = _computeBase(reqPath, best.m.consumed);
+            if (r.cf) srvStack.push({ id: r.cf, base: cb });
             if (r.f) srvStack.push({ id: r.f, base: cb });
             let cur = r.ch, cbase = cb;
             while (cur.length > 0) {

@@ -3679,10 +3679,11 @@ fn parity_aot_optimizations_edge_cases() {
             "index.html",
             concat!(
                 "<!doctype html><html><head><title>RouteEdge</title></head><body>",
-                r#"<route path="/items/:id" component="item-page" exact><boundary name="rc"><p>{{routeContentMsg}}</p></boundary></route>"#,
+                r#"<route path="/items/:id" component="item-page"><boundary name="rc"><p>{{routeContentMsg}}</p><route path="child" component="child-panel" exact></route></boundary></route>"#,
                 "</body></html>",
             ),
         ),
+        ("child-panel.html", r#"<span>{{childMsg}}</span>"#),
         (
             "item-page.html",
             r#"<section><boundary name="body"><p>{{templateLessMsg}}|{{num}}|{{str}}|{{flag}}|{{custom}}</p><tiny-list :items="{{items}}"></tiny-list></boundary></section>"#,
@@ -3716,10 +3717,12 @@ customElements.define("row-leaf", RowLeaf);"#,
 import { pathToFileURL } from "node:url";
 const mod = await import(pathToFileURL(process.argv[1]).href);
 
-// (a) Route content fragment + template-less route component keys retained & boxed primitives unboxed.
-const sess = mod.streamResponse({ requestPath: "/items/1" });
+// (a) Route content fragment (including relative child route under updated base) +
+//     template-less route component keys retained & boxed primitives unboxed.
+const sess = mod.streamResponse({ requestPath: "/items/1/child" });
 const s0 = sess.start({
   routeContentMsg: "FromRouteContent",
+  childMsg: "FromRelativeChild",
   templateLessMsg: "FromTemplateLess",
   num: new Number(7),
   str: new String("boxed-hi"),
@@ -3734,6 +3737,7 @@ const s4 = sess.advance();
 if (!s4.done) throw new Error("expected done");
 const allHtml = Buffer.concat([s0.bytes, s1.bytes, s2.bytes, s3.bytes, s4.bytes].map((u) => Buffer.from(u))).toString("utf8");
 if (!allHtml.includes("FromRouteContent")) throw new Error("lost route content key: " + allHtml);
+if (!allHtml.includes("FromRelativeChild")) throw new Error("lost relative child route key inside route content: " + allHtml);
 if (!allHtml.includes("FromTemplateLess|9|patched|false|42")) {
   throw new Error("lost template-less key or failed boxed primitive unbox: " + allHtml);
 }
@@ -3954,6 +3958,23 @@ if (!h1.includes("<p>1,2|fn-start|<!--wr--><!--wi-->[a0]<!--wi-->[fn-arr0]<!--/w
 if (!h3.includes("<p>1,2|fn-resume|<!--wr--><!--wi-->[b0]<!--wi-->[fn-arr1]<!--/wr--></p>")) {
   throw new Error("resume() snapshot order/slice/fn.toJSON mismatch: " + h3);
 }
+
+// Deeply nested (5,000-level) object & cycle detection must stay O(N) without blowing up.
+let deep = { leaf: "ok" };
+for (let i = 0; i < 5000; i++) deep = { child: deep };
+const ds = mod.streamResponse();
+const ds0 = ds.start({ pair: makeOrderedPair(), fnProp: "d", arr: [], deep });
+ds.resumeCurrent(ds0.boundary.instanceId, "final");
+const ds2 = ds.advance();
+ds.resumeCurrent(ds2.boundary.instanceId, "final");
+if (!ds.advance().done) throw new Error("expected deep stream done");
+let deepCyc = { leaf: 1 };
+let tail = deepCyc;
+for (let i = 0; i < 500; i++) { tail.next = {}; tail = tail.next; }
+tail.next = deepCyc;
+let deepCycErr = null;
+try { mod.streamResponse().start({ deepCyc }); } catch (e) { deepCycErr = e; }
+if (!(deepCycErr instanceof TypeError)) throw new Error("expected TypeError on deep cycle");
 "#;
     let out4 = Command::new("node")
         .arg("--input-type=module")
