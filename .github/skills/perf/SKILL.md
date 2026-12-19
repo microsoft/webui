@@ -88,6 +88,22 @@ These apply to `packages/webui-delivery` (the client-side SPA router).
 2. **Inventory bitmask prevents duplicate downloads.** The server tracks which component templates the client already has via a bitmask. Re-navigation never re-sends templates.
 3. **Minimal state per navigation.** Route-scoped state means the JSON partial contains only what the active route needs, not the full app state.
 
+## Caches, pools, and reusable buffers
+
+These apply to both Rust and TypeScript/Node server caches, route planners, and byte writers.
+
+1. **Evict, never cap-and-freeze.** Every bounded cache (route plans, reachability maps, compiled fragments) must evict old entries (LRU or FIFO) once full — never `if (cache.size < MAX) cache.set(...)`, which permanently stops caching dynamic or parameterized keys after the first `MAX` entries.
+2. **No slab-pinning or unbounded high-water marks.** Never return a slice/subarray view backed by an oversized reusable or high-water-mark slab (e.g., `Uint8Array.subarray` / `Buffer.subarray`) without compacting disproportionately small results and allowing pool/module size hints to shrink or decay; otherwise one large response pins megabytes of backing memory on every subsequent small response.
+3. **Promote buffers by size, not capability.** Gate promotion from a small fast-path buffer to a large chunked/writer buffer on actual or reliably estimated output bytes, not merely because a callsite can flush.
+
+## TypeScript / Node - AOT-JS SSR & semantic-parity rules
+
+Fast paths in `@microsoft/webui` SSR codegen, state cloning, and byte writers must stay semantically identical to the reference path.
+
+1. **General object guards, never `v.constructor === Object`.** Checking `v.constructor === Object` silently rejects valid class instances and cross-realm objects (`vm`, iframes, workers). Use `typeof v === 'object' && v !== null && !Array.isArray(v)` together with `Object.hasOwn`.
+2. **Preserve JSON semantics when replacing `JSON.parse(JSON.stringify(x))`.** Manual copying or object spreading must honor custom `toJSON()` methods and handle boxed primitives (`new Number`, `new String`, `new Boolean` — spreading boxed primitives corrupts them into `{}` or indexed character objects).
+3. **Carry split UTF-16 surrogates across chunked UTF-8 writes.** When encoding JS strings across chunk or flush boundaries (e.g., `Buffer.from` / `TextEncoder`), carry a trailing lone high surrogate (`0xD800–0xDBFF`) into the next string write and flush it before any non-empty byte write or finalization so split surrogate pairs are never corrupted into `U+FFFD` and stay byte-identical to whole-string rendering.
+
 ## Measuring
 
 ### Server benchmarks

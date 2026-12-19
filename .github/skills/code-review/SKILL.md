@@ -27,6 +27,8 @@ Every behavioral contract that spans more than one layer (parser → protocol �
 | **Type coercion consistency** | If `==` uses strict equality but `>` coerces strings to numbers, document the coercion matrix. Operators on the same pair of operands should not produce contradictory outcomes. |
 | **Literal grammar completeness** | If the expression engine supports `true`, `false`, `"strings"`, and numbers as literals, it must also support `null`. Missing literals create dead-end conditions (e.g., `foo == null` fails). |
 | **Fallback contract validity** | If a function falls back to a CLI subprocess or alternative backend, the result shape must satisfy the same postconditions as the primary path. An empty buffer from a fallback is a contract violation. |
+| **Server vs. client reachability** | Never reuse a *client* template-inventory reachability set to prune *server*-rendered state roots; server-only route-content fragments and template-less route components still read state during SSR and streaming. |
+| **Chunked UTF-16 → UTF-8 parity** | When encoding JS strings across chunk or flush boundaries (`Buffer.from` / `TextEncoder`), carry a trailing lone high surrogate (`0xD800–0xDBFF`) into the next string write and flush it before any non-empty byte write or finalization so split surrogate pairs are never corrupted into `U+FFFD` and output stays byte-identical to whole-string rendering. |
 
 ### How to check
 
@@ -123,8 +125,16 @@ Every unnecessary allocation is CPU time and GC pressure. Apply these rules in h
 |-------------|-----|
 | `Array.filter().length` for counting | Use a `for` loop with a counter, or `reduce`. |
 | Repeated DOM queries (`querySelectorAll`) on unchanged DOM | Cache the result; invalidate on mutation. |
-| `JSON.parse(JSON.stringify(x))` for deep copy | Use `structuredClone()` or avoid the copy entirely. |
+| `JSON.parse(JSON.stringify(x))` for deep copy | Use `structuredClone()` or avoid the copy; when replacing with manual copying or object spreading, preserve JSON semantics for `toJSON()` and boxed primitives (`new Number`, `new String`, `new Boolean` — spreading corrupts them into `{}` or indexed char objects). |
 | Rebuilding derived data every call when inputs haven't changed | Memoize or cache with invalidation. |
+
+### Caches, pools, and buffer retention
+
+| Anti-pattern | Fix |
+|-------------|-----|
+| Cap-and-freeze bounded cache (`if (cache.size < MAX) cache.set(...)`) | Evict old entries (LRU or FIFO) once full so dynamic/parameterized keys remain cacheable. |
+| Returning subarray views (`Uint8Array.subarray` / `Buffer.subarray`) over oversized reusable or high-water-mark slabs | Compact disproportionately small results and let pool/module size hints shrink or decay so one large response cannot pin megabytes on subsequent small responses. |
+| Promoting a small fast-path buffer to a large chunked/writer buffer merely because a callsite can flush | Gate promotion on actual or reliably estimated output bytes. |
 
 ---
 
@@ -171,6 +181,7 @@ Choose the structure that matches the access pattern. A wrong choice is a design
 | `unwrap()` / `expect()` in library code | **Banned.** Use `?` with typed errors via `thiserror`. |
 | `unsafe` without `// SAFETY:` comment | **Banned.** Document the invariant upheld. |
 | Recursion in core algorithms | **Banned.** Use iterative loops with an explicit stack. Recursion blows the call stack on deep/adversarial inputs and defeats branch prediction. |
+| Iterative graph traversal without cycle protection | **Banned (Rust & TS).** Every stack/queue traversal over template, component, attribute, or route graphs must guard cycles with a `visited` set — or avoid traversing non-recursive edges — so self-referential inputs always terminate. |
 | `as any` casts (in FFI or interop) | Minimize. Use typed wrappers or trait objects. |
 | Raw pointer arithmetic | Prefer safe abstractions. Use `unsafe` only when necessary, with safety proof. |
 
@@ -228,6 +239,7 @@ See `skills/diagnostics/SKILL.md` for the full workflow. On review, check:
 | `== null` | Use `=== null \|\| === undefined` or optional chaining (`?.`). |
 | Callback-based async | Use `async/await`. |
 | `arguments` object | Use rest parameters (`...args`). |
+| `v.constructor === Object` object fast-path guard | Silently rejects valid class instances and cross-realm objects (`vm`, iframes, workers). Use `typeof v === 'object' && v !== null && !Array.isArray(v)` plus `Object.hasOwn`. |
 | Loose union types (`state: object \| string`) | Use precise types. If Rust accepts `serde_json::Value`, define a recursive `JsonValue` type on the TS side. If plugin accepts `"fast"` only, use a string literal union. |
 
 ---

@@ -28,6 +28,10 @@ cargo xtask check
 
 This executes, in order: `license-headers → fmt → clippy → deny → test → build`. Work is **not done** until this passes cleanly. If it fails, fix every reported issue before proceeding. No exceptions.
 
+### Mandatory pre-PR adversarial self-review
+
+Before opening **any** PR — especially `perf:` changes and core framework, runtime, or codegen diffs — review the full diff from `merge-base` in a fresh adversarial pass against `skills/code-review/SKILL.md` and `skills/perf/SKILL.md`. Explicitly verify cache eviction, buffer/slab retention, JS/UTF-8 edge-value parity, iterative traversal cycle termination, and server-vs-client reachability invariants, and fix all genuine findings *before* opening the PR (see `skills/pr/SKILL.md`).
+
 ---
 
 ## Performance is the top priority
@@ -38,11 +42,12 @@ Every decision - API design, data structure choice, algorithm, error path - must
 
 | Rule | Rationale |
 |------|-----------|
-| **No recursion** in core algorithms | Use iterative loops with an explicit stack. Recursion blows the call stack on deep templates and defeats branch prediction. |
+| **No recursion** in core algorithms | Use iterative loops with an explicit stack. Guard every stack/queue traversal over template, component, attribute, or route graphs with a `visited` set (or skip non-recursive edges) so cyclic/self-referential inputs always terminate. |
 | **No regular expressions** in core logic | Deterministic scanners are faster and more predictable. |
 | **Minimal runtime computation** | Move work to build time (the `webui build` CLI step) whenever possible. |
 | **Protobuf binary serialization** via `prost` | Zero-copy decoding; JSON is for `webui inspect` debugging only. |
 | **Buffer consolidation** | Reuse buffers, pre-allocate, avoid unnecessary allocations. |
+| **Server vs. client reachability** | Never prune server-rendered state roots using a client template-inventory reachability set; server-only route-content fragments and template-less route components still read state during SSR and streaming. |
 
 ### Allocation discipline
 
@@ -54,6 +59,8 @@ Every decision - API design, data structure choice, algorithm, error path - must
 - Never clone a `HashMap` to save/restore scope - save/restore only the overwritten key.
 - Never call `.to_string()` on a `Cow` - write it directly to avoid defeating zero-copy.
 - Iterate `split()` directly - never `collect::<Vec<_>>()` when sequential access suffices.
+- Bounded caches must evict old entries (LRU/FIFO), never cap-and-freeze; reusable slabs/pools must compact small returned views, decay high-water hints, and promote buffers by output size rather than flush capability.
+- Fast-path JS/AOT-JS optimizations must preserve semantic parity (class/cross-realm objects, `toJSON()` and boxed primitives, and split UTF-16 surrogates across chunked UTF-8 writes) — see `skills/perf/SKILL.md` and `skills/code-review/SKILL.md`.
 - For performance patterns (speed and memory), see: `skills/perf/SKILL.md`.
 
 ### Measurement
@@ -132,6 +139,7 @@ Every code change ships with tests. No exceptions.
 - Integration tests go in each crate's `tests/` directory.
 - Run the **targeted** crate first (`cargo test -p <crate>`), then the full workspace (`cargo test --workspace`).
 - Never remove, weaken, or `#[ignore]` an existing test unless the user explicitly asks.
+- Performance, caching, serialization, and codegen changes must include adversarial parity and edge-case tests — see the matrix in `skills/testing/SKILL.md`.
 
 ---
 
@@ -281,6 +289,7 @@ System-level tools (LLVM, wasi-sdk) cannot be auto-installed; show actionable pe
 Before finishing any task, confirm **all** of these:
 
 - [ ] `cargo xtask check` passes.
+- [ ] Pre-PR adversarial self-review from `merge-base` against `skills/code-review/SKILL.md` and `skills/perf/SKILL.md` is complete with all genuine findings fixed.
 - [ ] Changes include or update tests.
 - [ ] `DESIGN.md` is updated if the architecture changed.
 - [ ] `docs/` is updated if any user-facing behavior changed.
