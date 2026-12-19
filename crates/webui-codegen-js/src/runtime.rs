@@ -57,7 +57,58 @@ const _HAS_JSON_SRC = (() => {
 })();
 const _I64_MIN = -9223372036854775808n;
 const _U64_MAX = 18446744073709551615n;
+const _EMPTY_U8 = _B ? _B.alloc(0) : new Uint8Array(0);
 function _enc(s) { return _B ? _B.from(s) : _te.encode(s); }
+let _bwHint = 16384;
+let _bwStreamHint = 32768;
+function _bwNew(cap) {
+  return { b: _B ? _B.allocUnsafe(cap) : new Uint8Array(cap), p: 0 };
+}
+function _bwGrow(w, need) {
+  let cap = w.b.length;
+  const min = w.p + need;
+  if (cap < 65536) {
+    while (cap < min) cap <<= 1;
+  } else {
+    const grown = cap + (cap >> 1);
+    cap = grown >= min ? grown : ((min + 8191) & ~4095);
+  }
+  const next = _B ? _B.allocUnsafe(cap) : new Uint8Array(cap);
+  if (_B) w.b.copy(next, 0, 0, w.p);
+  else next.set(w.b.subarray(0, w.p));
+  w.b = next;
+}
+function _bwStr(w, s) {
+  const n = s.length;
+  if (n === 0) return;
+  if (w.p + n * 3 > w.b.length) {
+    const bl = _byteLen(s);
+    if (w.p + bl > w.b.length) _bwGrow(w, bl);
+  }
+  if (_B) {
+    w.p += w.b.utf8Write(s, w.p);
+  } else {
+    w.p += _te.encodeInto(s, w.b.subarray(w.p)).written;
+  }
+}
+function _bwBytes(w, src) {
+  const n = src.byteLength;
+  if (n === 0) return;
+  if (w.p + n > w.b.length) _bwGrow(w, n);
+  if (_B) src.copy(w.b, w.p);
+  else w.b.set(src, w.p);
+  w.p += n;
+}
+function _bwFinish(w) {
+  const p = w.p;
+  if (p > _bwHint && p <= 2097152) _bwHint = (p + 8191) & ~4095;
+  return w.b.subarray(0, p);
+}
+function _bwTake(w) {
+  const p = w.p;
+  if (p > _bwStreamHint && p <= 524288) _bwStreamHint = (p + 8191) & ~4095;
+  return w.b.subarray(0, p);
+}
 function _setOwn(dst, k, v) {
   if (k === "__proto__") Object.defineProperty(dst, k, { value: v, writable: true, enumerable: true, configurable: true });
   else dst[k] = v;
@@ -357,35 +408,32 @@ function _dav(v) {
 
     out.push_str(
         r#"function _et(v) {
+  if (typeof v === "string") return _e(v);
   if (v === undefined) return "";
   const t = typeof v;
-  if (t === "string") return _e(v);
   if (t === "number" || t === "boolean" || t === "bigint") return "" + v;
   if (v === null) return "null";
   return _e(_json(v));
 }
 function _rt(v) {
+  if (typeof v === "string") return v;
   if (v === undefined) return "";
   const t = typeof v;
-  if (t === "string") return v;
   if (t === "number" || t === "boolean" || t === "bigint") return "" + v;
   if (v === null) return "null";
   return _json(v);
 }
 function _a(pre, v) {
+  if (typeof v === "string") return pre + _e(v) + '"';
   if (v === undefined || v === null) return "";
   const t = typeof v;
-  if (t === "string") return pre + _e(v) + '"';
   if (t === "number" || t === "boolean" || t === "bigint") return pre + v + '"';
   return pre + _e(_json(v)) + '"';
 }
 function _tr(v) {
   if (!v) return false;
-  if (typeof v === "object") {
-    if (Array.isArray(v)) return v.length > 0;
-    return Object.keys(v).length > 0;
-  }
-  return true;
+  if (typeof v !== "object") return true;
+  return Array.isArray(v) ? v.length > 0 : Object.keys(v).length > 0;
 }
 function _sj(s) { return s.indexOf("</") === -1 ? s : s.replaceAll("</", "<\\/"); }
 function _jstr(v) { return _sj(_json(v)); }
@@ -409,6 +457,14 @@ function _jstr(v) { return _sj(_json(v)); }
   const c = root[k1];
   if (c === null || typeof c !== "object" || Array.isArray(c) || !_h(c, k2)) return undefined;
   return c[k2];
+}
+function _g3(root, k1, k2, k3) {
+  if (root === null || typeof root !== "object" || Array.isArray(root) || !_h(root, k1)) return undefined;
+  const c1 = root[k1];
+  if (c1 === null || typeof c1 !== "object" || Array.isArray(c1) || !_h(c1, k2)) return undefined;
+  const c2 = c1[k2];
+  if (c2 === null || typeof c2 !== "object" || Array.isArray(c2) || !_h(c2, k3)) return undefined;
+  return c2[k3];
 }
 "#,
     );
@@ -434,6 +490,13 @@ function _jstr(v) { return _sj(_json(v)); }
   if (v === undefined) return undefined;
   return rest === null ? v : _gp(v, rest);
 }
+function _gl1(val, k, s, first) {
+  if (val !== null && typeof val === "object" && !Array.isArray(val) && _h(val, k)) {
+    const r = val[k];
+    if (r !== undefined) return r;
+  }
+  return _g2(s, first, k);
+}
 function _gl(val, rest, s, first) {
   const v = _gp(val, rest);
   return v !== undefined ? v : _gp2(s, first, rest);
@@ -444,6 +507,26 @@ function _rl1(loc, s, k) {
     return v === _ABS ? undefined : v;
   }
   return _g1(s, k);
+}
+function _rl2(loc, s, k1, k2) {
+  if (loc !== null && _h(loc, k1)) {
+    const v = loc[k1];
+    if (v === _ABS) return undefined;
+    if (v !== null && typeof v === "object" && !Array.isArray(v) && _h(v, k2)) {
+      const r = v[k2];
+      if (r !== undefined) return r;
+    }
+  }
+  return _g2(s, k1, k2);
+}
+function _rl3(loc, s, k1, k2, k3) {
+  if (loc !== null && _h(loc, k1)) {
+    const v = loc[k1];
+    if (v === _ABS) return undefined;
+    const r = _g2(v, k2, k3);
+    if (r !== undefined) return r;
+  }
+  return _g3(s, k1, k2, k3);
 }
 function _rlp(loc, s, k, rest) {
   if (loc !== null && _h(loc, k)) {
@@ -1542,7 +1625,17 @@ function _buildBootstrapTemplatesJson(tags, knownInv) {
 fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     let has_routes = analyzed.flags.has_routes;
     out.push_str(
-        r#"function _collectReachable(entryId, reqPath, activeLazy, rootInv) {
+        r#"const _REACH_CACHE = Object.create(null);
+let _reachCacheCount = 0;
+function _collectReachable(entryId, reqPath, activeLazy, rootInv) {
+  let ck = null;
+  if (activeLazy === null) {
+    ck = reqPath === null
+      ? (entryId + (rootInv ? "\x01" : "\x00"))
+      : (entryId + "\0" + reqPath + (rootInv ? "\x01" : "\x00"));
+    const hit = _REACH_CACHE[ck];
+    if (hit !== undefined) return hit;
+  }
   const stack = [{ id: entryId, inv: rootInv, base: "/" }];
   const visited = new Set();
   const seen = new Set();
@@ -1629,6 +1722,10 @@ fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
 
     out.push_str(
         r#"    }
+  }
+  if (ck !== null && _reachCacheCount < 512) {
+    _REACH_CACHE[ck] = out;
+    _reachCacheCount++;
   }
   return out;
 }

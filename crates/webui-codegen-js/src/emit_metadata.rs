@@ -457,7 +457,20 @@ fn emit_fragment_graph(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
             }
             push_route_object(out, route);
         }
-        out.push_str("]}");
+        out.push(']');
+        if analyzed.flags.has_boundaries && analyzed.flags.has_routes {
+            if let Some(rks) = analyzed.fragment_read_roots.get(frag_id) {
+                out.push_str(",rk:[");
+                for (ri, rk) in rks.iter().enumerate() {
+                    if ri > 0 {
+                        out.push(',');
+                    }
+                    push_js_string(out, rk);
+                }
+                out.push(']');
+            }
+        }
+        out.push('}');
     }
     out.push_str("});\n");
 }
@@ -680,13 +693,108 @@ fn emit_static_bootstrap_cache(out: &mut String, analyzed: &AnalyzedProtocol<'_>
     if (_isStyleRoot(reach[i])) styleRoots.push(reach[i]);
   }
   const templatesJson = _buildBootstrapTemplatesJson(reach);
+  const templatesSuffixBytes = templatesJson !== null ? _enc(',"templates":' + templatesJson + "}</script>\n") : _enc("}</script>\n");
+  const cssHrefsStr = cssHrefs.length > 0 ? _jstr(cssHrefs) : null;
+  const styleSpecsStr = styleSpecs.length > 0 ? _jstr(styleSpecs) : null;
   const keyPrefixes = surf.keys.map((k) => JSON.stringify(k) + ":");
-  plan = { reach, surf, keyPrefixes, reads, cssHrefs, styleSpecs, styleRoots, templatesJson, stylesByBis: Object.create(null), stylesByBisCount: 0 };
+  plan = { reach, surf, keyPrefixes, reads, cssHrefs, cssHrefsStr, styleSpecs, styleSpecsStr, styleRoots, templatesJson, templatesSuffixBytes, stylesByBis: Object.create(null), stylesByBisCount: 0 };
   _STATIC_CACHE[entryId] = plan;
   return plan;
 }
 "#,
     );
+
+    if analyzed.flags.has_routes {
+        out.push_str("const _ROUTE_CACHE = Object.create(null);\nlet _routeCacheCount = 0;\n");
+        out.push_str(
+            r#"function _getRoutePlan(entryId, reqPath) {
+  const ck = entryId + "\0" + reqPath;
+  let plan = _ROUTE_CACHE[ck];
+  if (plan !== undefined) return plan;
+  const reach = _collectReachable(entryId, reqPath, null, false);
+  const chainPlan = _collectChainPlan(entryId, reqPath);
+  const chainEntries = chainPlan.entries;
+  const chainJson = new Array(chainEntries.length);
+  for (let i = 0; i < chainEntries.length; i++) chainJson[i] = _chainEntryJson(chainEntries[i]);
+  const surf = _collectStateSurface(reach, true);
+"#,
+        );
+        if analyzed.flags.has_hydration_reads {
+            out.push_str(
+                "  const reads = surf.mode === 1 ? _selectReadPlans(reach, surf.keys, false) : null;\n",
+            );
+        } else {
+            out.push_str("  const reads = null;\n");
+        }
+        out.push_str(
+            r#"  const cssHrefs = [];
+  const styleSpecs = [];
+  if (_CSS_MASK & 5) {
+    for (let i = 0; i < reach.length; i++) {
+      const c = _COMP[reach[i]];
+      if (!c) continue;
+      const st = c.cs !== undefined ? c.cs : _CSS_STRAT;
+      if (st === 0 && c.href) cssHrefs.push(c.href);
+      else if (st === 2 && c.rcss) styleSpecs.push(reach[i]);
+    }
+  }
+  const styleRoots = [entryId];
+  for (let i = 0; i < chainEntries.length; i++) {
+    const e = chainEntries[i];
+    styleRoots.push(e.comp);
+    if (e.pe) styleRoots.push(e.pe);
+    if (e.er) styleRoots.push(e.er);
+  }
+  for (let i = 0; i < reach.length; i++) {
+    if (_isStyleRoot(reach[i])) styleRoots.push(reach[i]);
+  }
+  const cfragInv = [];
+  if (Object.keys(_CFRAG).length > 0) {
+    for (let i = 0; i < reach.length; i++) {
+      if (_h(_CFRAG, reach[i])) {
+        const idx = _CIDX[reach[i]];
+        if (idx !== undefined) _setBit(cfragInv, idx);
+      }
+    }
+  }
+  let neededRoots = null;
+  if (_USE_COMP_PROJ && surf.mode === 1) {
+    let allProjected = true;
+    const nr = new Set(["$webui"]);
+    for (let i = 0; i < surf.keys.length; i++) nr.add(surf.keys[i]);
+    if (reads !== null) for (let i = 0; i < reads.keys.length; i++) nr.add(reads.keys[i]);
+    const eg = _FGRAPH[entryId];
+    if (eg && eg.rk) for (let j = 0; j < eg.rk.length; j++) nr.add(eg.rk[j]);
+    for (let i = 0; i < reach.length; i++) {
+      const nm = reach[i], cf = _CFRAG[nm], c = _COMP[cf ? cf.o : nm];
+      if (!c) { allProjected = false; break; }
+      const nmode = cf ? cf.sm : c.nm;
+      const nkeys = cf ? cf.sk : c.nk;
+      if (nmode === 2) { allProjected = false; break; }
+      if (nmode === 1 || (nmode === null && nkeys.length > 0)) {
+        for (let j = 0; j < nkeys.length; j++) nr.add(nkeys[j]);
+      }
+      const g = _FGRAPH[nm];
+      if (g && g.rk) for (let j = 0; j < g.rk.length; j++) nr.add(g.rk[j]);
+    }
+    if (allProjected) neededRoots = nr;
+  }
+  const templatesJson = _buildBootstrapTemplatesJson(reach, null);
+  const templatesSuffixBytes = templatesJson !== null ? _enc(',"templates":' + templatesJson + "}</script>\n") : _enc("}</script>\n");
+  const chainStr = chainJson.length > 0 ? _jstr(chainJson) : null;
+  const cssHrefsStr = cssHrefs.length > 0 ? _jstr(cssHrefs) : null;
+  const styleSpecsStr = styleSpecs.length > 0 ? _jstr(styleSpecs) : null;
+  const keyPrefixes = surf.keys.map((k) => JSON.stringify(k) + ":");
+  plan = { reach, chainPlan, chainJson, chainStr, surf, keyPrefixes, reads, cssHrefs, cssHrefsStr, styleSpecs, styleSpecsStr, styleRoots, cfragInv, neededRoots, templatesJson, templatesSuffixBytes, stylesByBis: Object.create(null), stylesByBisCount: 0 };
+  if (_routeCacheCount < 128) {
+    _ROUTE_CACHE[ck] = plan;
+    _routeCacheCount++;
+  }
+  return plan;
+}
+"#,
+        );
+    }
 }
 
 /// Emit `renderPartial`, `renderComponentTemplates`, `tokens`, and ESM exports.

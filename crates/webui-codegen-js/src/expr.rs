@@ -12,6 +12,7 @@
 //! - Lexical scope lookup order: visible loop vars (innermost to outermost) ->
 //!   component locals (respecting `_ABS` shadowing sentinel) -> global state.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use webui_protocol::{
@@ -22,6 +23,61 @@ use webui_protocol::{
 use crate::analyze::describe_fragment_owner;
 use crate::js_str::{push_js_string, push_prop_access};
 use crate::CodegenError;
+
+/// Module-level pool of deduplicated constant key-path arrays (`const _K0 = [...];`)
+/// so multi-segment or `"length"` property lookups never allocate throwaway arrays per request.
+#[derive(Default)]
+pub(crate) struct KeyPool {
+    map: HashMap<Vec<String>, usize>,
+    entries: Vec<Vec<String>>,
+}
+
+impl KeyPool {
+    #[must_use]
+    pub(crate) fn intern(&mut self, keys: &[&str]) -> String {
+        let owned: Vec<String> = keys.iter().map(|&k| k.to_owned()).collect();
+        let idx = if let Some(&existing) = self.map.get(&owned) {
+            existing
+        } else {
+            let idx = self.entries.len();
+            self.map.insert(owned.clone(), idx);
+            self.entries.push(owned);
+            idx
+        };
+        format!("_K{idx}")
+    }
+
+    #[must_use]
+    pub(crate) fn intern_full(&mut self, first: &str, rest: &[&str]) -> String {
+        let mut owned = Vec::with_capacity(1 + rest.len());
+        owned.push(first.to_owned());
+        for &k in rest {
+            owned.push(k.to_owned());
+        }
+        let idx = if let Some(&existing) = self.map.get(&owned) {
+            existing
+        } else {
+            let idx = self.entries.len();
+            self.map.insert(owned.clone(), idx);
+            self.entries.push(owned);
+            idx
+        };
+        format!("_K{idx}")
+    }
+
+    pub(crate) fn emit_declarations(&self, out: &mut String) {
+        for (idx, keys) in self.entries.iter().enumerate() {
+            let _ = write!(out, "const _K{idx} = [");
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_js_string(out, k);
+            }
+            out.push_str("];\n");
+        }
+    }
+}
 
 /// Authoring directive hosting a compiled `ConditionExpr`.
 #[derive(Clone, Copy, Debug)]
@@ -129,6 +185,8 @@ pub(crate) struct LexicalScope<'a> {
     pub(crate) dynamic_loop_var: Option<&'static str>,
     /// Statically inlined loop bindings from outermost to innermost: `(item_name, val_var, is_obj_var)`.
     pub(crate) inline_loops: Vec<(&'a str, String, String)>,
+    /// Hoisted component-local root variables at function entry: `(root_key, val_var, is_obj_var)`.
+    pub(crate) hoisted_locals: Vec<(&'a str, String, String)>,
 }
 
 impl<'a> LexicalScope<'a> {
@@ -138,6 +196,7 @@ impl<'a> LexicalScope<'a> {
             has_locals: false,
             dynamic_loop_var: None,
             inline_loops: Vec::new(),
+            hoisted_locals: Vec::new(),
         }
     }
 
@@ -147,6 +206,7 @@ impl<'a> LexicalScope<'a> {
             has_locals: true,
             dynamic_loop_var: None,
             inline_loops: Vec::new(),
+            hoisted_locals: Vec::new(),
         }
     }
 
@@ -156,6 +216,7 @@ impl<'a> LexicalScope<'a> {
             has_locals: true,
             dynamic_loop_var: Some("lp"),
             inline_loops: Vec::new(),
+            hoisted_locals: Vec::new(),
         }
     }
 
@@ -174,10 +235,15 @@ impl<'a> LexicalScope<'a> {
 /// the resolved value or `undefined` when missing.
 ///
 /// Specializes hot cases (direct top-level state reads, single-hop loop item
-/// property reads like `item.title`, component prop reads) so V8 TurboFan and
-/// Bun JSC execute monomorphic property loads with zero path splitting.
+/// property reads like `item.title`, hoisted component prop reads) so V8 TurboFan
+/// and Bun JSC execute monomorphic property loads with zero path splitting or
+/// per-call array allocation.
 #[must_use]
-pub(crate) fn emit_resolve_expr(path: &str, scope: &LexicalScope<'_>) -> String {
+pub(crate) fn emit_resolve_expr(
+    path: &str,
+    scope: &LexicalScope<'_>,
+    keys: &mut KeyPool,
+) -> String {
     let mut parts_iter = path.split('.');
     let Some(first) = parts_iter.next() else {
         return "undefined".to_owned();
@@ -186,7 +252,7 @@ pub(crate) fn emit_resolve_expr(path: &str, scope: &LexicalScope<'_>) -> String 
 
     // Fast path 1: Entry scope with no locals and no loops -> direct read from global `s`.
     if !scope.has_locals && scope.dynamic_loop_var.is_none() && scope.inline_loops.is_empty() {
-        return emit_root_read("s", "_so", first, &rest);
+        return emit_root_read("s", "_so", first, &rest, keys);
     }
 
     // Fast path 2: Innermost inlined loop matches `first`!
@@ -199,21 +265,28 @@ pub(crate) fn emit_resolve_expr(path: &str, scope: &LexicalScope<'_>) -> String 
             }
             if rest.len() == 1 && rest[0] != "length" {
                 let mut out = String::with_capacity(64);
-                let _ = write!(out, "({is_obj_var}&&_h({val_var},");
-                push_js_string(&mut out, rest[0]);
-                out.push_str(")?");
-                push_prop_access(&mut out, val_var, rest[0]);
-                out.push(':');
-                out.push_str(&emit_root_read("s", "_so", first, &rest));
-                out.push(')');
+                if !is_object_prototype_key(rest[0]) {
+                    let _ = write!(out, "({is_obj_var}&&(_lv=");
+                    push_prop_access(&mut out, val_var, rest[0]);
+                    let _ = write!(out, ")!==undefined?_lv:_gl1({val_var},");
+                    push_js_string(&mut out, rest[0]);
+                    out.push_str(",s,");
+                    push_js_string(&mut out, first);
+                    out.push_str("))");
+                } else {
+                    let _ = write!(out, "({is_obj_var}&&_h({val_var},");
+                    push_js_string(&mut out, rest[0]);
+                    out.push_str(")?");
+                    push_prop_access(&mut out, val_var, rest[0]);
+                    out.push(':');
+                    out.push_str(&emit_root_read("s", "_so", first, &rest, keys));
+                    out.push(')');
+                }
                 return out;
             }
+            let key_ref = keys.intern(&rest);
             let mut out = String::with_capacity(64);
-            out.push_str("_gl(");
-            out.push_str(val_var);
-            out.push(',');
-            push_key_array(&mut out, &rest);
-            out.push_str(",s,");
+            let _ = write!(out, "_gl({val_var},{key_ref},s,");
             push_js_string(&mut out, first);
             out.push(')');
             return out;
@@ -225,16 +298,22 @@ pub(crate) fn emit_resolve_expr(path: &str, scope: &LexicalScope<'_>) -> String 
     let matches_any_inline_loop = scope.inline_loops.iter().any(|(name, _, _)| *name == first);
     if scope.dynamic_loop_var.is_none() && !matches_any_inline_loop {
         if !scope.has_locals {
-            return emit_root_read("s", "_so", first, &rest);
+            return emit_root_read("s", "_so", first, &rest, keys);
         }
-        return emit_local_then_global(first, &rest);
+        return emit_local_then_global(first, &rest, scope, keys);
     }
 
     // General lexical lookup (outer inline loop or dynamic loop chain `lp`).
-    emit_general_lookup(first, &rest, scope)
+    emit_general_lookup(first, &rest, scope, keys)
 }
 
-fn emit_root_read(root: &str, is_obj: &str, first: &str, rest: &[&str]) -> String {
+fn emit_root_read(
+    root: &str,
+    is_obj: &str,
+    first: &str,
+    rest: &[&str],
+    keys: &mut KeyPool,
+) -> String {
     if rest.is_empty() {
         if first == "length" {
             let mut out = String::with_capacity(48);
@@ -258,17 +337,25 @@ fn emit_root_read(root: &str, is_obj: &str, first: &str, rest: &[&str]) -> Strin
         out.push(')');
         return out;
     }
-    let mut out = String::with_capacity(64);
-    let _ = write!(out, "_gp({root},");
-    push_full_key_array(&mut out, first, rest);
-    out.push(')');
-    out
+    if rest.len() == 2 && first != "length" && rest[0] != "length" && rest[1] != "length" {
+        let mut out = String::with_capacity(72);
+        let _ = write!(out, "_g3({root},");
+        push_js_string(&mut out, first);
+        out.push(',');
+        push_js_string(&mut out, rest[0]);
+        out.push(',');
+        push_js_string(&mut out, rest[1]);
+        out.push(')');
+        return out;
+    }
+    let key_ref = keys.intern_full(first, rest);
+    format!("_gp({root},{key_ref})")
 }
 
 /// Return whether `name` exists on `Object.prototype` and therefore requires an
 /// explicit own-property check even on compiler-constructed plain prop objects.
 #[must_use]
-fn is_object_prototype_key(name: &str) -> bool {
+pub(crate) fn is_object_prototype_key(name: &str) -> bool {
     matches!(
         name,
         "constructor"
@@ -286,7 +373,71 @@ fn is_object_prototype_key(name: &str) -> bool {
     )
 }
 
-fn emit_local_then_global(first: &str, rest: &[&str]) -> String {
+fn emit_local_then_global(
+    first: &str,
+    rest: &[&str],
+    scope: &LexicalScope<'_>,
+    keys: &mut KeyPool,
+) -> String {
+    // Hoisted component-local root (`const _rN = _lo ? loc.<first> : undefined;`):
+    // inline monomorphic property loads with zero array allocation and zero helper calls!
+    if let Some((_, val_var, obj_var)) = scope
+        .hoisted_locals
+        .iter()
+        .find(|(name, _, _)| *name == first)
+    {
+        if rest.is_empty() {
+            let mut out = String::with_capacity(88);
+            let _ = write!(
+                out,
+                "({val_var}!==undefined?({val_var}===_ABS?undefined:{val_var}):(_so&&_h(s,"
+            );
+            push_js_string(&mut out, first);
+            out.push_str(")?");
+            push_prop_access(&mut out, "s", first);
+            out.push_str(":undefined))");
+            return out;
+        }
+        if rest.len() == 1 && rest[0] != "length" {
+            let mut out = String::with_capacity(88);
+            if !is_object_prototype_key(rest[0]) {
+                let _ = write!(out, "({obj_var}&&(_lv=");
+                push_prop_access(&mut out, val_var, rest[0]);
+                out.push_str(")!==undefined?_lv:_rl2(loc,s,");
+                push_js_string(&mut out, first);
+                out.push(',');
+                push_js_string(&mut out, rest[0]);
+                out.push_str("))");
+            } else {
+                let _ = write!(out, "({obj_var}&&_h({val_var},");
+                push_js_string(&mut out, rest[0]);
+                out.push_str(")?");
+                push_prop_access(&mut out, val_var, rest[0]);
+                let _ = write!(out, ":({val_var}===_ABS?undefined:_g2(s,");
+                push_js_string(&mut out, first);
+                out.push(',');
+                push_js_string(&mut out, rest[0]);
+                out.push_str(")))");
+            }
+            return out;
+        }
+        if rest.len() == 2 && rest[0] != "length" && rest[1] != "length" {
+            let mut out = String::with_capacity(120);
+            let _ = write!(out, "({obj_var}&&(_lv=_g2({val_var},");
+            push_js_string(&mut out, rest[0]);
+            out.push(',');
+            push_js_string(&mut out, rest[1]);
+            let _ = write!(out, "))!==undefined?_lv:({val_var}===_ABS?undefined:_g3(s,");
+            push_js_string(&mut out, first);
+            out.push(',');
+            push_js_string(&mut out, rest[0]);
+            out.push(',');
+            push_js_string(&mut out, rest[1]);
+            out.push_str(")))");
+            return out;
+        }
+    }
+
     if rest.is_empty() && first != "length" && !is_object_prototype_key(first) {
         // `loc` is always null or a compiler-constructed plain object whose
         // missing props are set to `_ABS` (never `undefined`). Static property
@@ -308,16 +459,40 @@ fn emit_local_then_global(first: &str, rest: &[&str]) -> String {
         out.push(')');
         return out;
     }
-    let mut out = String::with_capacity(80);
+    if rest.len() == 1 && first != "length" && rest[0] != "length" {
+        let mut out = String::with_capacity(72);
+        out.push_str("_rl2(loc,s,");
+        push_js_string(&mut out, first);
+        out.push(',');
+        push_js_string(&mut out, rest[0]);
+        out.push(')');
+        return out;
+    }
+    if rest.len() == 2 && first != "length" && rest[0] != "length" && rest[1] != "length" {
+        let mut out = String::with_capacity(84);
+        out.push_str("_rl3(loc,s,");
+        push_js_string(&mut out, first);
+        out.push(',');
+        push_js_string(&mut out, rest[0]);
+        out.push(',');
+        push_js_string(&mut out, rest[1]);
+        out.push(')');
+        return out;
+    }
+    let key_ref = keys.intern(rest);
+    let mut out = String::with_capacity(64);
     out.push_str("_rlp(loc,s,");
     push_js_string(&mut out, first);
-    out.push(',');
-    push_key_array(&mut out, rest);
-    out.push(')');
+    let _ = write!(out, ",{key_ref})");
     out
 }
 
-fn emit_general_lookup(first: &str, rest: &[&str], scope: &LexicalScope<'_>) -> String {
+fn emit_general_lookup(
+    first: &str,
+    rest: &[&str],
+    scope: &LexicalScope<'_>,
+    keys: &mut KeyPool,
+) -> String {
     // Visible loop bindings always shadow component locals of the same name
     // (native loop entry removes the shadowed local for the loop's lifetime).
     if scope.dynamic_loop_var.is_none() {
@@ -330,12 +505,18 @@ fn emit_general_lookup(first: &str, rest: &[&str], scope: &LexicalScope<'_>) -> 
             if rest.is_empty() {
                 return val_var.clone();
             }
+            if rest.len() == 1 && rest[0] != "length" {
+                let mut out = String::with_capacity(64);
+                let _ = write!(out, "_gl1({val_var},");
+                push_js_string(&mut out, rest[0]);
+                out.push_str(",s,");
+                push_js_string(&mut out, first);
+                out.push(')');
+                return out;
+            }
+            let key_ref = keys.intern(rest);
             let mut out = String::with_capacity(64);
-            out.push_str("_gl(");
-            out.push_str(val_var);
-            out.push(',');
-            push_key_array(&mut out, rest);
-            out.push_str(",s,");
+            let _ = write!(out, "_gl({val_var},{key_ref},s,");
             push_js_string(&mut out, first);
             out.push(')');
             return out;
@@ -370,34 +551,13 @@ fn emit_general_lookup(first: &str, rest: &[&str], scope: &LexicalScope<'_>) -> 
     out.push_str(",s,");
     push_js_string(&mut out, first);
     out.push(',');
-    push_key_array(&mut out, rest);
+    if rest.is_empty() {
+        out.push_str("null");
+    } else {
+        out.push_str(&keys.intern(rest));
+    }
     out.push(')');
     out
-}
-
-fn push_key_array(out: &mut String, keys: &[&str]) {
-    if keys.is_empty() {
-        out.push_str("null");
-        return;
-    }
-    out.push('[');
-    for (i, k) in keys.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        push_js_string(out, k);
-    }
-    out.push(']');
-}
-
-fn push_full_key_array(out: &mut String, first: &str, rest: &[&str]) {
-    out.push('[');
-    push_js_string(out, first);
-    for k in rest {
-        out.push(',');
-        push_js_string(out, k);
-    }
-    out.push(']');
 }
 
 /// Validate a `ConditionExpr` against WebUI's logical-operator constraints
@@ -487,16 +647,17 @@ pub(crate) fn emit_condition_expr(
     condition: &ConditionExpr,
     scope: &LexicalScope<'_>,
     site: ConditionSite<'_>,
+    keys: &mut KeyPool,
 ) -> Result<String, CodegenError> {
     let has_predicate = validate_condition(condition, site)?;
 
     // Fast path: standalone Identifier or standalone Predicate needs no 3-state wrapper.
     match condition.expr.as_ref() {
         Some(condition_expr::Expr::Identifier(id)) => {
-            return Ok(emit_identifier_bool(&id.value, scope));
+            return Ok(emit_identifier_bool(&id.value, scope, keys));
         }
         Some(condition_expr::Expr::Predicate(pred)) => {
-            return emit_predicate_expr(pred, scope, false).map_err(|err| match err {
+            return emit_predicate_expr(pred, scope, false, keys).map_err(|err| match err {
                 CodegenError::InvalidProtocol(msg) => {
                     condition_site_error(site, condition, &msg, None)
                 }
@@ -509,7 +670,7 @@ pub(crate) fn emit_condition_expr(
     // If no predicates appear anywhere in the tree, missing identifiers simply
     // evaluate to `false` so standard JS `!`, `&&`, `||` are 100% exact!
     if !has_predicate {
-        return emit_boolean_tree(condition, scope).map_err(|err| match err {
+        return emit_boolean_tree(condition, scope, keys).map_err(|err| match err {
             CodegenError::InvalidProtocol(msg) => condition_site_error(site, condition, &msg, None),
             other => other,
         });
@@ -517,27 +678,28 @@ pub(crate) fn emit_condition_expr(
 
     // Tree contains predicates inside Not/Compound: evaluate in 3-state mode
     // (`0` = false, `1` = true, `-1` = missing operand), then compare `=== 1`.
-    let tri = emit_tristate_tree(condition, scope).map_err(|err| match err {
+    let tri = emit_tristate_tree(condition, scope, keys).map_err(|err| match err {
         CodegenError::InvalidProtocol(msg) => condition_site_error(site, condition, &msg, None),
         other => other,
     })?;
     Ok(format!("({tri}===1)"))
 }
 
-fn emit_identifier_bool(value: &str, scope: &LexicalScope<'_>) -> String {
+fn emit_identifier_bool(value: &str, scope: &LexicalScope<'_>, keys: &mut KeyPool) -> String {
     if value == "true" {
         return "true".to_owned();
     }
     if value == "false" {
         return "false".to_owned();
     }
-    let resolved = emit_resolve_expr(value, scope);
+    let resolved = emit_resolve_expr(value, scope, keys);
     format!("_tr({resolved})")
 }
 
 fn emit_boolean_tree(
     condition: &ConditionExpr,
     scope: &LexicalScope<'_>,
+    keys: &mut KeyPool,
 ) -> Result<String, CodegenError> {
     let mut work = vec![EmitStep::Visit(condition)];
     let mut values: Vec<String> = Vec::new();
@@ -546,7 +708,7 @@ fn emit_boolean_tree(
         match step {
             EmitStep::Visit(node) => match node.expr.as_ref() {
                 Some(condition_expr::Expr::Identifier(id)) => {
-                    values.push(emit_identifier_bool(&id.value, scope));
+                    values.push(emit_identifier_bool(&id.value, scope, keys));
                 }
                 Some(condition_expr::Expr::Not(not)) => {
                     let inner = not.condition.as_deref().ok_or_else(|| {
@@ -610,6 +772,7 @@ fn emit_boolean_tree(
 fn emit_tristate_tree(
     condition: &ConditionExpr,
     scope: &LexicalScope<'_>,
+    keys: &mut KeyPool,
 ) -> Result<String, CodegenError> {
     let mut work = vec![EmitStep::Visit(condition)];
     let mut values: Vec<String> = Vec::new();
@@ -618,11 +781,11 @@ fn emit_tristate_tree(
         match step {
             EmitStep::Visit(node) => match node.expr.as_ref() {
                 Some(condition_expr::Expr::Identifier(id)) => {
-                    let b = emit_identifier_bool(&id.value, scope);
+                    let b = emit_identifier_bool(&id.value, scope, keys);
                     values.push(format!("({b}?1:0)"));
                 }
                 Some(condition_expr::Expr::Predicate(pred)) => {
-                    values.push(emit_predicate_expr(pred, scope, true)?);
+                    values.push(emit_predicate_expr(pred, scope, true, keys)?);
                 }
                 Some(condition_expr::Expr::Not(not)) => {
                     let inner = not.condition.as_deref().ok_or_else(|| {
@@ -691,6 +854,7 @@ fn emit_predicate_expr(
     pred: &Predicate,
     scope: &LexicalScope<'_>,
     tristate: bool,
+    keys: &mut KeyPool,
 ) -> Result<String, CodegenError> {
     let op = ComparisonOperator::try_from(pred.operator).map_err(|_| {
         CodegenError::InvalidProtocol(format!("invalid comparison operator {}", pred.operator))
@@ -709,11 +873,11 @@ fn emit_predicate_expr(
         }
     };
 
-    let left_expr = emit_resolve_expr(&pred.left, scope);
+    let left_expr = emit_resolve_expr(&pred.left, scope, keys);
 
     match PredicateOperand::classify(&pred.right) {
         PredicateOperand::Path(right_path) => {
-            let right_expr = emit_resolve_expr(right_path, scope);
+            let right_expr = emit_resolve_expr(right_path, scope, keys);
             let helper = if tristate { "_cmp3" } else { "_cmp" };
             Ok(format!("{helper}({left_expr},{op_code},{right_expr})"))
         }
