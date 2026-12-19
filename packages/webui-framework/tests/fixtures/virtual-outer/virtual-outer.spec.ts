@@ -85,7 +85,7 @@ for (const anchor of ['auto', 'none']) {
       const prepend = await sample();
       host.rows = [...host.rows, 120];
       const append = await sample();
-      // Past the list, a prepend should preserve the footer exactly once.
+      // Past the list, edits above the footer should shift by the net extent change once.
       outer.scrollTop = 4600;
       await settle();
       host.rows = [-2, ...host.rows];
@@ -93,14 +93,22 @@ for (const anchor of ['auto', 'none']) {
       const below = outer.scrollTop;
       host.rows = [...host.rows, 121];
       await settle();
-      return { before, prepend, append, below, native: outer.scrollTop };
+      const appendBelow = outer.scrollTop;
+      host.rows = [...host.rows.slice(1), 122];
+      await settle();
+      const rolling = outer.scrollTop;
+      host.rows = [-3, ...host.rows, 123];
+      await settle();
+      return { before, prepend, append, below, appendBelow, rolling, both: outer.scrollTop };
     }, anchor);
     expect(result).toEqual({
       before: { top: 4203, y: 0 },
       prepend: { top: 4236, y: 0 },
       append: { top: 4236, y: 0 },
       below: 4633,
-      native: anchor === 'auto' ? 4666 : 4633,
+      appendBelow: 4666,
+      rolling: 4666,
+      both: 4732,
     });
   });
 }
@@ -216,7 +224,13 @@ test('replacing a tall measured row below the reading row preserves its position
     const height = root.scrollHeight;
     host.measured = [...host.measured.slice(0, -1), 120];
     await settle();
-    return { before, after: root.scrollTop, shrink: height - root.scrollHeight };
+    const afterShrink = root.scrollTop;
+    const shrink = height - root.scrollHeight;
+    // Replacing the short row with an unmeasured taller row keeps extent === nextExtent
+    // until ResizeObserver runs; the reading row must still stay pinned.
+    host.measured = [...host.measured.slice(0, -1), 121];
+    await settle();
+    return { before, afterShrink, shrink, afterGrow: root.scrollTop, grow: root.scrollHeight - (height - shrink) };
   });
-  expect(result).toEqual({ before: 3696, after: 3696, shrink: 99 });
+  expect(result).toEqual({ before: 3696, afterShrink: 3696, shrink: 99, afterGrow: 3696, grow: 99 });
 });

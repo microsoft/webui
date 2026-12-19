@@ -1134,12 +1134,14 @@ function syncData(s: VState): void {
     s.rm = remapped;
   }
 
+  const past = top > 0 && top >= extent;
   const nextExtent = outer ? totalPx(s) : 0;
-  if (outer && kept && top >= 0 && !activeRail(s, nextExtent)) {
-    const target = top > 0 || s.p.an === ANCHOR_END ? max(0, top + shiftPx) : 0;
+  if (outer && (kept || past) && top >= 0 && !activeRail(s, nextExtent)) {
+    const delta = past ? nextExtent - extent : shiftPx;
+    const target = top > 0 || s.p.an === ANCHOR_END ? max(0, top + delta) : 0;
     reconcileViewport(s, true, true, target);
     // Commit once, after native anchoring has seen the final list extent.
-    const nearEnd = top < extent && extent !== nextExtent && top + s.vh >= min(extent, nextExtent);
+    const nearEnd = !past && (extent !== nextExtent || Boolean(s.me)) && top + s.vh >= min(extent, nextExtent);
     if ((target !== top || nearEnd) && outer.scrollTop !== s.oy + target) writeTop(s, target);
   } else {
     if (!s.pi) shiftScroll(s, shiftPx);
