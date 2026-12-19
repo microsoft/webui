@@ -97,25 +97,18 @@ Non-deterministic behavior is a correctness bug, even if it "usually works."
 
 ## 4 - Allocation and clone discipline
 
-Every unnecessary allocation is CPU time and GC pressure. Apply these rules in hot paths (request handling, rendering, matching, serialization).
+Every unnecessary allocation is CPU time and GC pressure. Apply these review triggers in hot paths (request handling, rendering, matching, serialization); see `skills/perf/SKILL.md` for the full Rust and JS speed/memory checklists.
 
 ### Rust
 
 | Anti-pattern | Fix |
 |-------------|-----|
-| `format!()` in loops or hot paths | Use `write!(buf, ...)` into a pre-allocated buffer, or `push_str`. |
-| `String::from(ch)` for single characters | Use `buf.push(ch)` or `write!(buf, "{ch}")`. |
-| `.clone()` on a value used only for read access | Pass `&T` or `&str` instead. |
-| `.clone()` to insert into `HashSet` after a `.contains()` check | Reorder: do the lookup / get first, then `insert(owned_value)` by move. |
-| `.to_string()` on `Cow<str>` | Write the `Cow` directly; `.to_string()` defeats zero-copy. |
-| `collect::<Vec<_>>()` when sequential iteration suffices | Iterate the iterator directly. |
+| `format!()`, `String::from(ch)`, `Cow::to_string()`, or `split().collect::<Vec<_>>()` in hot paths | Write directly into pre-allocated buffers (`write!`/`push_str`/`encode_utf8`) and iterate directly (see `skills/perf/SKILL.md`). |
+| `.clone()` on a value used only for read access, or before `HashSet::insert` after `.contains()` | Pass `&T`/`&str`; reorder lookup before moving owned value into `insert`. |
 | `Vec<T>` when max size is small and known | Use `SmallVec<[T; N]>` or a stack array to avoid heap allocation. |
-| Deep-cloning large structures (protocol, state trees) per request | Use `Arc<T>` with clone-on-write or snapshot swapping. |
-| Re-parsing static data on every request | Cache the parsed form alongside the raw data. |
-| `to_vec()` before `join()` | Slice the original and join directly: `segments[idx..].join("/")`. |
+| Deep-cloning large structures (protocol, state trees) or re-parsing static data per request | Use `Arc<T>` / snapshot swapping and cache parsed forms at load time. |
+| `to_vec()` before `join()`, or `chars[i..].iter().collect::<String>()` for substring comparison | Slice directly (`segments[idx..].join("/")`) and compare via byte-level `starts_with` / slice equality. |
 | Recompiling parser queries per call | Cache compiled queries in `OnceLock<Query>` or extract all attributes once into a struct per element. |
-| `chars[i..].iter().collect::<String>()` for substring comparison | Compare without allocation: use byte-level `starts_with` or slice equality. |
-| Zero-capacity `String::new()` for output buffers | Pre-allocate with `String::with_capacity(estimated_size)`. For HTML output, 4096 is a reasonable starting point. |
 | Cloning JSON `Value` subtrees on lookup | Add a borrowed lookup API (`-> &Value`) for the hot path; keep owned API as a thin wrapper. |
 | Full-tree validation pre-pass on every evaluation | Validate once at AST construction time and cache the result, not on every evaluation call. |
 
@@ -126,6 +119,9 @@ Every unnecessary allocation is CPU time and GC pressure. Apply these rules in h
 | `Array.filter().length` for counting | Use a `for` loop with a counter, or `reduce`. |
 | Repeated DOM queries (`querySelectorAll`) on unchanged DOM | Cache the result; invalidate on mutation. |
 | `JSON.parse(JSON.stringify(x))` for deep copy | Use `structuredClone()` or avoid the copy; when replacing with manual copying or object spreading, preserve JSON semantics for `toJSON()` and boxed primitives (`new Number`, `new String`, `new Boolean` — spreading corrupts them into `{}` or indexed char objects). |
+| `delete obj.prop` or inconsistent property order on hot objects | Breaks V8 hidden classes (megamorphic deopts); initialize fields in a fixed order and assign `undefined` or use `Map`. |
+| Push-grown retained per-instance arrays (`[]` + `.push()`) in client runtime | Over-reserves V8 backing slots; pre-size with `new Array(n)` and assign by index. |
+| Accidental `O(n²)` string/buffer/DOM loops | Use single-pass writers, indexed maps, or pre-allocated buffers. |
 | Rebuilding derived data every call when inputs haven't changed | Memoize or cache with invalidation. |
 
 ### Caches, pools, and buffer retention

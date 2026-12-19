@@ -15,14 +15,9 @@ description: Guidance for branch naming, commit messages, PR titles, and PR desc
 Before opening **any** PR — especially `perf:` changes and core framework, runtime, or codegen diffs — complete an adversarial self-review gate:
 
 1. **Run the quality gate**: `cargo xtask check` must pass cleanly.
-2. **Review the full diff from `merge-base`** (`git diff $(git merge-base origin/main HEAD)...HEAD`) in a fresh adversarial review pass against `skills/code-review/SKILL.md` and `skills/perf/SKILL.md`.
-3. **Verify high-risk invariants explicitly**:
-   - Bounded caches evict (LRU/FIFO) instead of capping and freezing.
-   - Reusable buffers/slabs compact small returned views, decay high-water marks, and promote buffers by output size rather than flush capability.
-   - JS/AOT-JS fast paths preserve semantic parity for class/cross-realm objects, `toJSON()` and boxed primitives, and split UTF-16 surrogate pairs across chunked UTF-8 writes.
-   - Every iterative graph traversal guards against cycles and terminates on self-referential inputs.
-   - Server-rendered state reachability is never pruned using a client template-inventory reachability set.
-4. **Fix every genuine finding and add regression coverage** (see `skills/testing/SKILL.md`) *before* opening the PR.
+2. **Review the full diff from `merge-base`** (`git diff $(git merge-base origin/main HEAD)...HEAD`) in a fresh adversarial pass against `skills/code-review/SKILL.md` and `skills/perf/SKILL.md`.
+3. **Explicitly verify high-risk invariants**: cache eviction, buffer/slab retention & size-based promotion, JS/AOT-JS value/JSON/UTF-16 semantic parity, V8 monomorphism & `O(n)` hot paths, iterative graph cycle termination, and server-vs-client reachability boundaries.
+4. **Fix every genuine finding and add regression coverage** (see the adversarial matrix in `skills/testing/SKILL.md`) *before* opening the PR.
 
 ## PR title format
 

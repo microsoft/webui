@@ -30,7 +30,7 @@ This executes, in order: `license-headers → fmt → clippy → deny → test �
 
 ### Mandatory pre-PR adversarial self-review
 
-Before opening **any** PR — especially `perf:` changes and core framework, runtime, or codegen diffs — review the full diff from `merge-base` in a fresh adversarial pass against `skills/code-review/SKILL.md` and `skills/perf/SKILL.md`. Explicitly verify cache eviction, buffer/slab retention, JS/UTF-8 edge-value parity, iterative traversal cycle termination, and server-vs-client reachability invariants, and fix all genuine findings *before* opening the PR (see `skills/pr/SKILL.md`).
+Before opening **any** PR — especially `perf:` changes and core framework, runtime, or codegen diffs — review the full diff from `merge-base` in a fresh adversarial pass against `skills/code-review/SKILL.md` and `skills/perf/SKILL.md`, and fix all genuine findings *before* opening the PR (see `skills/pr/SKILL.md`).
 
 ---
 
@@ -49,26 +49,19 @@ Every decision - API design, data structure choice, algorithm, error path - must
 | **Buffer consolidation** | Reuse buffers, pre-allocate, avoid unnecessary allocations. |
 | **Server vs. client reachability** | Never prune server-rendered state roots using a client template-inventory reachability set; server-only route-content fragments and template-less route components still read state during SSR and streaming. |
 
-### Allocation discipline
+### Allocation & memory discipline
 
-- `Vec::with_capacity` / `String::with_capacity` when size is known or estimable.
-- `push_str` / `write!` into existing buffers - never `format!` in hot paths.
-- No unnecessary `.clone()` - pass `&str`, `&[T]`, or slices. Use `Cow<'_, str>` when a value is sometimes borrowed, sometimes owned.
-- Prefer explicit state machines and stack-based traversal over recursive AST walking.
-- Never clone large state trees for read-only lookups - use resolver closures or borrowed references.
-- Never clone a `HashMap` to save/restore scope - save/restore only the overwritten key.
-- Never call `.to_string()` on a `Cow` - write it directly to avoid defeating zero-copy.
-- Iterate `split()` directly - never `collect::<Vec<_>>()` when sequential access suffices.
-- Bounded caches must evict old entries (LRU/FIFO), never cap-and-freeze; reusable slabs/pools must compact small returned views, decay high-water hints, and promote buffers by output size rather than flush capability.
-- Fast-path JS/AOT-JS optimizations must preserve semantic parity (class/cross-realm objects, `toJSON()` and boxed primitives, and split UTF-16 surrogates across chunked UTF-8 writes) — see `skills/perf/SKILL.md` and `skills/code-review/SKILL.md`.
-- For performance patterns (speed and memory), see: `skills/perf/SKILL.md`.
+- **Client code optimizes memory first** — minimize shipped JS (parsed/compiled code consumes heap), size retained per-instance arrays exactly (`new Array(n)`), and keep hot JS objects monomorphic.
+- **Avoid hot-path allocations in Rust** — pre-allocate buffers, write directly (`push_str`/`write!`, never `format!`), borrow via `&str`/`&[T]`/`Cow<'_, str>`, iterate `split()` directly, and never clone large state trees or scope `HashMap`s.
+- **Caches, slabs, and JS/AOT-JS fast paths** — evict bounded caches (LRU/FIFO, never cap-and-freeze), compact small views off reusable slabs and decay high-water marks, promote buffers by output size, and preserve full JS/UTF-8 semantic parity.
+- For the full Rust, Node/AOT-JS, and client speed/memory checklists, see `skills/perf/SKILL.md` and `skills/code-review/SKILL.md`.
 
 ### Measurement
 
 - Identify hot paths first: parsing, expression evaluation, handler rendering, protocol serialization, state lookups.
-- Measure **before** changing anything: `cargo bench -p <crate>` in `--release` mode.
-- After the change, re-measure and report the delta (qualitatively if exact numbers aren't available).
-- The smallest safe change that improves CPU time, allocation count, or cache locality wins. Do not over-engineer.
+- Measure **before** changing anything: `cargo bench -p <crate>` in `--release` mode (workspace crate names are prefixed, e.g. `microsoft-webui-protocol`).
+- After the change, re-measure and report P50 latency, peak RSS / post-GC heap, and (for client changes) bundle size deltas.
+- The smallest safe change that improves memory, CPU time, or cache locality wins. Do not over-engineer.
 
 ---
 
@@ -190,8 +183,8 @@ The `docs/` directory is a VitePress site for external developers consuming WebU
 | License headers fix | `cargo xtask license-headers --fix` |
 | Tests (workspace) | `cargo xtask test` |
 | Build (workspace) | `cargo xtask build` |
-| Test a single crate | `cargo test -p webui-parser` (or any crate name) |
-| Benchmark a crate | `cargo bench -p webui-protocol` (or any crate name) |
+| Test a single crate | `cargo test -p microsoft-webui-parser` (packages under `crates/webui-*` use `microsoft-webui-*`) |
+| Benchmark a crate | `cargo bench -p microsoft-webui-protocol` (or `microsoft-webui`) |
 | Build in release mode | `cargo build --release` |
 | Docs site | `cd docs && pnpm build` |
 
@@ -252,35 +245,10 @@ The `webui-test-utils` crate provides common test helpers, builders, and fixture
 
 ---
 
-## Terminal output styling
+## CLI styling & xtask tooling
 
-All terminal output uses `console::style()` from the `console` crate. This is the **only** approved method for colored/styled CLI output.
-
-- Use `console::style(text).green()` for success indicators (`✔`).
-- Use `console::style(text).red().bold()` for errors (`✘`).
-- Use `console::style(text).cyan().bold()` for headers and highlights (`▸`).
-- Use `console::style(text).yellow()` for warnings and hints.
-- Use `console::style(text).dim()` for secondary/contextual info.
-- Use `console::style(text).bold()` for values (file names, counts, paths).
-- **Do not** create `Style` structs or `Printer` wrappers - use `console::style()` inline.
-- Semantic output helpers live as **free functions** in `webui-cli/src/utils/output.rs` (`header`, `field`, `success`, `finish`, `error`, `hint`).
-
----
-
-## Developer tooling auto-installation
-
-`cargo xtask check` automatically installs missing Rust ecosystem tools:
-
-- **Rustup components** (`clippy`, `rustfmt`) - via `rustup component add`.
-- **Rustup targets** (`wasm32-unknown-unknown`) - via `rustup target add`.
-- **Cargo tools** (`cargo-deny`, `wasm-pack`) - via `cargo install`.
-
-Use the helpers in `xtask/src/util.rs`:
-- `ensure_rustup_component(name)` - for rustup components.
-- `ensure_rustup_target(name)` - for compilation targets.
-- `ensure_cargo_install(crate_name, binary)` - for cargo-installed tools.
-
-System-level tools (LLVM, wasi-sdk) cannot be auto-installed; show actionable per-platform hints using `console::style()` formatting.
+- **Terminal output (`webui-cli`)**: Use `console::style()` inline (no `Style`/`Printer` wrappers) and reuse the free helpers in `crates/webui-cli/src/utils/output.rs`.
+- **Tool auto-install (`xtask`)**: Reuse `ensure_rustup_component`, `ensure_rustup_target`, and `ensure_cargo_install` in `xtask/src/util.rs`; show actionable per-platform hints for system tools (LLVM, wasi-sdk).
 
 ---
 
