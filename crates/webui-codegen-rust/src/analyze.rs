@@ -39,7 +39,7 @@ pub(crate) struct AnalyzedProtocol {
     pub(crate) component_asset_hrefs: Vec<String>,
     pub(crate) component_props: HashMap<String, Vec<PropField>>,
     pub(crate) component_dotted_props: HashMap<String, HashSet<String>>,
-    pub(crate) inline_components: HashSet<String>,
+    pub(crate) inline_component_costs: HashMap<String, (usize, usize)>,
     pub(crate) streaming_aot_components: BTreeSet<String>,
     pub(crate) component_targets: BTreeSet<String>,
     pub(crate) entry_targets: Vec<String>,
@@ -230,7 +230,7 @@ pub(crate) fn analyze_protocol(
     let graph = analyze_fragment_graph(protocol, &fragment_ids)?;
     let (component_props, component_dotted_props) =
         analyze_component_props(protocol, &fragment_ids, &graph);
-    let inline_components = analyze_inline_components(protocol, &graph);
+    let inline_component_costs = analyze_inline_components(protocol, &graph);
     let streaming_aot_components = if graph.has_boundaries {
         analyze_streaming_aot_components(protocol, &graph, &components, &component_by_name)
     } else {
@@ -368,7 +368,7 @@ pub(crate) fn analyze_protocol(
         component_asset_hrefs,
         component_props,
         component_dotted_props,
-        inline_components,
+        inline_component_costs,
         streaming_aot_components,
         component_targets: graph.component_targets,
         entry_targets: graph.entry_targets,
@@ -966,14 +966,20 @@ fn collect_route_targets_iterative<'a>(
 
 /// Select components safe and profitable to inline directly at their callsites
 /// (eliminating `Props_<slot>` stack structs and 3-way `PropValue` dispatches):
-/// single-callsite or small (`<= 16` non-raw ops) components with no routes,
-/// outlets, boundaries, or cyclic (direct or mutual) component references.
-fn analyze_inline_components(protocol: &WebUIProtocol, graph: &FragmentGraph) -> HashSet<String> {
+/// single-callsite or small (`<= 16` non-raw ops and `<= 4096` raw bytes)
+/// components with no routes, outlets, boundaries, or cyclic (direct or mutual)
+/// component references. Also returns per-component `(non_raw_ops, raw_bytes)`
+/// costs so emitters can enforce a cumulative per-function expansion budget.
+fn analyze_inline_components(
+    protocol: &WebUIProtocol,
+    graph: &FragmentGraph,
+) -> HashMap<String, (usize, usize)> {
     const SMALL_COMP_MAX_OPS: usize = 16;
+    const SMALL_COMP_MAX_RAW_BYTES: usize = 4096;
     let comp_edges = build_component_call_edges(protocol, &graph.component_targets);
     let cyclic_comps = find_cyclic_components(&graph.component_targets, &comp_edges);
 
-    let mut eligible = HashSet::new();
+    let mut costs = HashMap::new();
     for comp_id in &graph.component_targets {
         if graph.shared_or_recursive.contains(comp_id)
             || cyclic_comps.contains(comp_id.as_str())
@@ -989,14 +995,16 @@ fn analyze_inline_components(protocol: &WebUIProtocol, graph: &FragmentGraph) ->
         if callsites == 0 {
             continue;
         }
-        let Some(non_raw_ops) = measure_inlineable_comp_ops(protocol, comp_id) else {
+        let Some((non_raw_ops, raw_bytes)) = measure_inlineable_comp_cost(protocol, comp_id) else {
             continue;
         };
-        if callsites == 1 || non_raw_ops <= SMALL_COMP_MAX_OPS {
-            eligible.insert(comp_id.clone());
+        if callsites == 1
+            || (non_raw_ops <= SMALL_COMP_MAX_OPS && raw_bytes <= SMALL_COMP_MAX_RAW_BYTES)
+        {
+            costs.insert(comp_id.clone(), (non_raw_ops, raw_bytes));
         }
     }
-    eligible
+    costs
 }
 
 fn build_component_call_edges<'a>(
@@ -1062,10 +1070,11 @@ fn find_cyclic_components<'a>(
     cyclic
 }
 
-/// Count non-raw operations across a component's own scope; returns `None` if it
-/// contains `<route>`, `<outlet>`, `<boundary>`, or self-recursion.
-fn measure_inlineable_comp_ops(protocol: &WebUIProtocol, comp_id: &str) -> Option<usize> {
+/// Count `(non_raw_ops, raw_bytes)` across a component's own scope; returns `None`
+/// if it contains `<route>`, `<outlet>`, `<boundary>`, or self-recursion.
+fn measure_inlineable_comp_cost(protocol: &WebUIProtocol, comp_id: &str) -> Option<(usize, usize)> {
     let mut ops = 0usize;
+    let mut raw_bytes = 0usize;
     let mut visited = HashSet::new();
     let mut stack = vec![comp_id];
     while let Some(id) = stack.pop() {
@@ -1078,7 +1087,10 @@ fn measure_inlineable_comp_ops(protocol: &WebUIProtocol, comp_id: &str) -> Optio
         }
         for frag in &list.fragments {
             match frag.fragment.as_ref() {
-                Some(Fragment::Raw(_)) | None => {}
+                Some(Fragment::Raw(raw)) => {
+                    raw_bytes = raw_bytes.saturating_add(raw.value.len());
+                }
+                None => {}
                 Some(Fragment::Route(_))
                 | Some(Fragment::Outlet(_))
                 | Some(Fragment::Boundary(_))
@@ -1097,13 +1109,22 @@ fn measure_inlineable_comp_ops(protocol: &WebUIProtocol, comp_id: &str) -> Optio
                     ops += 1;
                     stack.push(fl.fragment_id.as_str());
                 }
+                Some(Fragment::Attribute(attr)) => {
+                    ops += 1;
+                    raw_bytes = raw_bytes
+                        .saturating_add(attr.name.len())
+                        .saturating_add(attr.value.len());
+                    if !attr.template.is_empty() {
+                        stack.push(attr.template.as_str());
+                    }
+                }
                 _ => {
                     ops += 1;
                 }
             }
         }
     }
-    Some(ops)
+    Some((ops, raw_bytes))
 }
 
 /// Select boundary-free, route-free, lazy-free components whose entire reachable

@@ -11,10 +11,10 @@ use std::sync::Arc;
 use crate::{HandlerError, ResponseWriter, Result, StateRef, StateSource};
 
 pub use webui_state::{
-    field_key_hash, FieldProbe, FieldTag, LengthProbe, PresentProbe, TypedAbsent,
-    TypedAbsentFallback, TypedDynRef, TypedEither, TypedField, TypedFieldFallback,
-    TypedFieldLookup, TypedIterOutcome, TypedIterable, TypedLength, TypedLengthFallback,
-    TypedLengthLookup, TypedMaybe, TypedPresence, TypedPresentKeep,
+    field_key_hash, FieldProbe, FieldTag, IntoFallbackStateRef, LengthProbe, PresentProbe,
+    TypedAbsent, TypedAbsentFallback, TypedDynRef, TypedEither, TypedEitherFieldFallback,
+    TypedField, TypedFieldFallback, TypedFieldLookup, TypedIterOutcome, TypedIterable, TypedLength,
+    TypedLengthFallback, TypedLengthLookup, TypedMaybe, TypedPresence, TypedPresentKeep,
 };
 
 /// Monomorphic value rendering & expression trait for typed AOT state fields.
@@ -2026,26 +2026,27 @@ mod tests {
         assert!(typed_iter(absent_vec, "items").unwrap().is_none());
 
         // Struct `.length` field takes precedence over synthetic typed_len via PresentProbe.
-        let len_val = PresentProbe(FieldProbe::<_, H_LENGTH>(obj_ref).webui_typed_field("length"))
-            .webui_or_fallback(|| LengthProbe(obj_ref).webui_typed_length());
+        let len_val =
+            PresentProbe((&FieldProbe::<_, H_LENGTH>(obj_ref)).webui_typed_field("length"))
+                .webui_or_fallback(|| LengthProbe(obj_ref).webui_typed_length());
         assert_eq!(*len_val, 42);
 
         // Missing field falls back via PresentProbe to root value.
-        let fb = PresentProbe(FieldProbe::<_, H_MISSING>(obj_ref).webui_typed_field("missing"))
-            .webui_or_fallback(|| FieldProbe::<_, H_LABEL>(obj_ref).webui_typed_field("label"));
+        let fb = PresentProbe((&FieldProbe::<_, H_MISSING>(obj_ref)).webui_typed_field("missing"))
+            .webui_or_fallback(|| (&FieldProbe::<_, H_LABEL>(obj_ref)).webui_typed_field("label"));
         assert_eq!(fb, "a&b");
 
         // Optional nested path through `None` produces `TypedMaybe::Absent` (renders "",
         // falls back via PresentProbe, and converts to `PropValue::Absent`).
         let none_obj: Option<CustomObj> = None;
-        let nested_absent = FieldProbe::<_, H_LABEL>(&none_obj).webui_typed_field("label");
+        let nested_absent = (&FieldProbe::<_, H_LABEL>(&none_obj)).webui_typed_field("label");
         assert!(matches!(nested_absent, TypedMaybe::Absent));
         assert!(matches!(
             TypedIntoPropValue::into_prop_value(nested_absent),
             crate::aot_runtime::PropValue::Absent
         ));
         let nested_with_fb = PresentProbe(nested_absent)
-            .webui_or_fallback(|| FieldProbe::<_, H_LABEL>(obj_ref).webui_typed_field("label"));
+            .webui_or_fallback(|| (&FieldProbe::<_, H_LABEL>(obj_ref)).webui_typed_field("label"));
         let mut fb_buf = Vec::new();
         {
             let mut sink = BytesSink(&mut fb_buf);
@@ -2094,7 +2095,7 @@ mod tests {
 
         let either_obj: TypedEither<&CustomObj, TypedAbsent> = TypedEither::Left(obj_ref);
         assert!(ValueProbe(either_obj).webui_is_truthy());
-        let projected_label = FieldProbe::<_, H_LABEL>(either_obj).webui_typed_field("label");
+        let projected_label = (&FieldProbe::<_, H_LABEL>(either_obj)).webui_typed_field("label");
         let mut either_buf = Vec::new();
         {
             let mut sink = BytesSink(&mut either_buf);
@@ -2109,9 +2110,10 @@ mod tests {
             std::collections::HashMap::new();
         borrowed_map.insert("label", "from-map".to_owned());
         let opt_map: Option<std::collections::HashMap<&str, String>> = Some(borrowed_map);
-        let missing_in_opt_map = FieldProbe::<_, H_MISSING>(&opt_map).webui_typed_field("missing");
+        let missing_in_opt_map =
+            (&FieldProbe::<_, H_MISSING>(&opt_map)).webui_typed_field("missing");
         let fell_back = PresentProbe(missing_in_opt_map)
-            .webui_or_fallback(|| FieldProbe::<_, H_LABEL>(&opt_map).webui_typed_field("label"));
+            .webui_or_fallback(|| (&FieldProbe::<_, H_LABEL>(&opt_map)).webui_typed_field("label"));
         let mut map_buf = Vec::new();
         {
             let mut sink = BytesSink(&mut map_buf);

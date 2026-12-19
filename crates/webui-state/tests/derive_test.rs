@@ -251,6 +251,6 @@ fn derive_typed_field_hashes_match_shared_field_key_hash() {
     };
     assert_eq!(project_plain(&s), "ok");
     assert_eq!(*project_renamed(&s), 7);
-    let absent: TypedAbsent = FieldProbe::<_, H_MISSING>(&s).webui_typed_field("missing");
+    let absent: TypedAbsent = (&FieldProbe::<_, H_MISSING>(&s)).webui_typed_field("missing");
     assert_eq!(absent, TypedAbsent);
 }

@@ -99,7 +99,88 @@ pub trait TypedField<'a, const KEY_HASH: u64>: Copy {
     fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Self::Output;
 }
 
-/// Step-1 method-resolution adapter (`self` on [`FieldProbe`]) for present fields.
+/// By-value fallback conversion to `Option<StateRef<'a>>` used by
+/// [`TypedEitherFieldFallback`] when only one branch of a heterogeneous
+/// [`TypedEither`] exposes a requested field.
+#[doc(hidden)]
+pub trait IntoFallbackStateRef<'a>: Copy {
+    #[must_use]
+    fn into_fallback_state_ref(self) -> Option<StateRef<'a>>;
+}
+
+impl<'a, S: StateSource + ?Sized> IntoFallbackStateRef<'a> for &'a S {
+    #[inline(always)]
+    fn into_fallback_state_ref(self) -> Option<StateRef<'a>> {
+        Some(self.as_state_ref())
+    }
+}
+
+impl<'a> IntoFallbackStateRef<'a> for TypedAbsent {
+    #[inline(always)]
+    fn into_fallback_state_ref(self) -> Option<StateRef<'a>> {
+        None
+    }
+}
+
+impl<'a> IntoFallbackStateRef<'a> for TypedDynRef<'a> {
+    #[inline(always)]
+    fn into_fallback_state_ref(self) -> Option<StateRef<'a>> {
+        self.0
+    }
+}
+
+impl<'a, T: IntoFallbackStateRef<'a>> IntoFallbackStateRef<'a> for TypedMaybe<T> {
+    #[inline(always)]
+    fn into_fallback_state_ref(self) -> Option<StateRef<'a>> {
+        match self {
+            TypedMaybe::Present(inner) => inner.into_fallback_state_ref(),
+            TypedMaybe::Absent => None,
+        }
+    }
+}
+
+impl<'a, A: IntoFallbackStateRef<'a>, B: IntoFallbackStateRef<'a>> IntoFallbackStateRef<'a>
+    for TypedEither<A, B>
+{
+    #[inline(always)]
+    fn into_fallback_state_ref(self) -> Option<StateRef<'a>> {
+        match self {
+            TypedEither::Left(a) => a.into_fallback_state_ref(),
+            TypedEither::Right(b) => b.into_fallback_state_ref(),
+        }
+    }
+}
+
+impl<'a> IntoFallbackStateRef<'a> for bool {
+    #[inline(always)]
+    fn into_fallback_state_ref(self) -> Option<StateRef<'a>> {
+        Some(StateRef::bool(self))
+    }
+}
+
+impl<'a> IntoFallbackStateRef<'a> for u64 {
+    #[inline(always)]
+    fn into_fallback_state_ref(self) -> Option<StateRef<'a>> {
+        Some(StateRef::uint(self))
+    }
+}
+
+impl<'a> IntoFallbackStateRef<'a> for i64 {
+    #[inline(always)]
+    fn into_fallback_state_ref(self) -> Option<StateRef<'a>> {
+        Some(StateRef::int(self))
+    }
+}
+
+impl<'a> IntoFallbackStateRef<'a> for f64 {
+    #[inline(always)]
+    fn into_fallback_state_ref(self) -> Option<StateRef<'a>> {
+        Some(StateRef::float(self))
+    }
+}
+
+/// Step-1 method-resolution adapter (`self` on `&FieldProbe`) for statically
+/// present typed fields.
 #[doc(hidden)]
 pub trait TypedFieldLookup<'a>: Copy {
     /// Concrete borrowed field type returned directly without `StateRef` wrapping.
@@ -111,7 +192,7 @@ pub trait TypedFieldLookup<'a>: Copy {
 }
 
 impl<'a, const KEY_HASH: u64, T: TypedField<'a, KEY_HASH>> TypedFieldLookup<'a>
-    for FieldProbe<T, KEY_HASH>
+    for &FieldProbe<T, KEY_HASH>
 {
     type Output = T::Output;
 
@@ -121,19 +202,51 @@ impl<'a, const KEY_HASH: u64, T: TypedField<'a, KEY_HASH>> TypedFieldLookup<'a>
     }
 }
 
-/// Step-2 autoref fallback (`&self` on [`FieldProbe`]) for template keys not
+/// Step-2 method-resolution adapter (`&self` on `&FieldProbe<TypedEither<...>>`)
+/// projecting each alternative of a heterogeneous [`TypedEither`] independently
+/// when only one arm implements [`TypedField`] for `KEY_HASH`.
+#[doc(hidden)]
+pub trait TypedEitherFieldFallback<'a> {
+    #[must_use]
+    fn webui_typed_field(&self, key: &str) -> TypedDynRef<'a>;
+}
+
+impl<'a, A: IntoFallbackStateRef<'a>, B: IntoFallbackStateRef<'a>, const KEY_HASH: u64>
+    TypedEitherFieldFallback<'a> for &FieldProbe<TypedEither<A, B>, KEY_HASH>
+{
+    #[inline]
+    fn webui_typed_field(&self, key: &str) -> TypedDynRef<'a> {
+        let val = match self.0 {
+            TypedEither::Left(a) => a.into_fallback_state_ref(),
+            TypedEither::Right(b) => b.into_fallback_state_ref(),
+        };
+        TypedDynRef(val.and_then(|v| v.as_object()).and_then(|o| o.get(key)))
+    }
+}
+
+impl<'a, A: IntoFallbackStateRef<'a>, B: IntoFallbackStateRef<'a>, const KEY_HASH: u64>
+    TypedEitherFieldFallback<'a> for &FieldProbe<TypedMaybe<TypedEither<A, B>>, KEY_HASH>
+{
+    #[inline]
+    fn webui_typed_field(&self, key: &str) -> TypedDynRef<'a> {
+        let val = self.0.into_fallback_state_ref();
+        TypedDynRef(val.and_then(|v| v.as_object()).and_then(|o| o.get(key)))
+    }
+}
+
+/// Step-3 autoref fallback (deref to `FieldProbe`) for template keys not
 /// declared on a typed struct.
 #[doc(hidden)]
-pub trait TypedFieldFallback {
+pub trait TypedFieldFallback: Copy {
     /// Return [`TypedAbsent`] for an undeclared field.
     #[inline(always)]
     #[must_use]
-    fn webui_typed_field(&self, _key: &str) -> TypedAbsent {
+    fn webui_typed_field(self, _key: &str) -> TypedAbsent {
         TypedAbsent
     }
 }
 
-impl<T, const KEY_HASH: u64> TypedFieldFallback for FieldProbe<T, KEY_HASH> {}
+impl<T: Copy, const KEY_HASH: u64> TypedFieldFallback for FieldProbe<T, KEY_HASH> {}
 
 /// Zero-cost wrapper separating absent/maybe-absent projections (step 1, invoke
 /// fallback when absent) from statically-present projections (step 2, keep primary).
@@ -334,6 +447,28 @@ impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for TypedAbsent {
     #[inline(always)]
     fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, _key: &str) -> TypedAbsent {
         TypedAbsent
+    }
+}
+
+impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for u64 {
+    type Output = TypedAbsent;
+
+    #[inline(always)]
+    fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, _key: &str) -> TypedAbsent {
+        TypedAbsent
+    }
+}
+
+/// Forward `TypedField` through borrowed struct references (`child: &Child` -> `&&Child`).
+impl<'b, T: ?Sized, const KEY_HASH: u64> TypedField<'b, KEY_HASH> for &&'b T
+where
+    &'b T: TypedField<'b, KEY_HASH>,
+{
+    type Output = <&'b T as TypedField<'b, KEY_HASH>>::Output;
+
+    #[inline(always)]
+    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Self::Output {
+        TypedField::webui_typed_field(*self, tag, key)
     }
 }
 
@@ -1060,16 +1195,82 @@ mod tests {
             meta,
         };
         let r: &Sample = &s;
-        let present: &String = FieldProbe::<_, H_TITLE>(r).webui_typed_field("title");
+        let present: &String = (&FieldProbe::<_, H_TITLE>(r)).webui_typed_field("title");
         assert_eq!(present, "hello");
-        let missing: TypedAbsent = FieldProbe::<_, H_MISSING>(r).webui_typed_field("missing");
+        let missing: TypedAbsent = (&FieldProbe::<_, H_MISSING>(r)).webui_typed_field("missing");
         assert_eq!(missing, TypedAbsent);
+
+        // Borrowed struct reference (`&&Sample`, e.g. `child: &Sample` field) forwards cleanly.
+        let rr: &&Sample = &r;
+        let via_ref: &String = (&FieldProbe::<_, H_TITLE>(rr)).webui_typed_field("title");
+        assert_eq!(via_ref, "hello");
 
         // Dynamic HashMap lookup through TypedField works at runtime.
         let dyn_name: TypedDynRef<'_> =
-            FieldProbe::<_, H_NAME>(FieldProbe::<_, H_META>(r).webui_typed_field("meta"))
+            (&FieldProbe::<_, H_NAME>((&FieldProbe::<_, H_META>(r)).webui_typed_field("meta")))
                 .webui_typed_field("name");
         assert_eq!(dyn_name.0.and_then(|v| v.as_str()), Some("webui"));
+
+        // TypedEither where only one branch declares the field projects independently!
+        struct OtherOnly;
+        impl crate::StateObject for OtherOnly {
+            fn state_len(&self) -> usize {
+                0
+            }
+            fn state_get(&self, _key: &str) -> Option<StateRef<'_>> {
+                None
+            }
+            fn state_entry_at(&self, _index: usize) -> Option<(&str, StateRef<'_>)> {
+                None
+            }
+        }
+        impl StateSource for OtherOnly {
+            fn as_state_ref(&self) -> StateRef<'_> {
+                StateRef::from_object(self)
+            }
+        }
+        impl crate::StateObject for Sample {
+            fn state_len(&self) -> usize {
+                1
+            }
+            fn state_get(&self, key: &str) -> Option<StateRef<'_>> {
+                (key == "title").then(|| StateRef::str(&self.title))
+            }
+            fn state_entry_at(&self, index: usize) -> Option<(&str, StateRef<'_>)> {
+                (index == 0).then(|| ("title", StateRef::str(&self.title)))
+            }
+        }
+        impl StateSource for Sample {
+            fn as_state_ref(&self) -> StateRef<'_> {
+                StateRef::from_object(self)
+            }
+        }
+        let other = OtherOnly;
+        let het_left: TypedEither<&Sample, &OtherOnly> = TypedEither::Left(r);
+        let het_right: TypedEither<&Sample, &OtherOnly> = TypedEither::Right(&other);
+        assert_eq!(
+            (&FieldProbe::<_, H_TITLE>(het_left))
+                .webui_typed_field("title")
+                .0
+                .and_then(|v| v.as_str()),
+            Some("hello")
+        );
+        assert!((&FieldProbe::<_, H_TITLE>(het_right))
+            .webui_typed_field("title")
+            .0
+            .is_none());
+
+        // JSON object with `"length": {"name": "ok"}` projects `data.length.name` cleanly.
+        let json_obj = serde_json::json!({ "length": { "name": "ok" } });
+        const H_LEN: u64 = field_key_hash("length");
+        let len_or_syn =
+            PresentProbe((&FieldProbe::<_, H_LEN>(&json_obj)).webui_typed_field("length"))
+                .webui_or_fallback(|| LengthProbe(&json_obj).webui_typed_length());
+        let len_name = (&FieldProbe::<_, H_NAME>(len_or_syn)).webui_typed_field("name");
+        match len_name {
+            TypedEither::Left(d) => assert_eq!(d.0.and_then(|v| v.as_str()), Some("ok")),
+            TypedEither::Right(_) => panic!("expected Left(TypedDynRef)"),
+        }
 
         // Scalar `.length` resolves cleanly via LengthProbe fallback to Absent.
         let num = 42u64;

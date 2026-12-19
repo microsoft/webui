@@ -109,6 +109,8 @@ pub(crate) struct BodyEmitter<'a, 'out> {
     pub(crate) plugin: CodegenPlugin,
     pub(crate) entry_id: &'a str,
     pub(crate) next_id: usize,
+    inline_ops_used: usize,
+    inline_bytes_used: usize,
 }
 
 impl<'a, 'out> BodyEmitter<'a, 'out> {
@@ -127,7 +129,28 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
             plugin,
             entry_id,
             next_id: 0,
+            inline_ops_used: 0,
+            inline_bytes_used: 0,
         }
+    }
+
+    fn try_reserve_inline_budget(&mut self, comp_id: &str, inline_depth: usize) -> bool {
+        const MAX_INLINE_OPS_PER_FN: usize = 256;
+        const MAX_INLINE_BYTES_PER_FN: usize = 64 * 1024;
+        if inline_depth >= MAX_INLINE_COMPONENT_DEPTH {
+            return false;
+        }
+        let Some(&(ops, bytes)) = self.analyzed.inline_component_costs.get(comp_id) else {
+            return false;
+        };
+        if self.inline_ops_used.saturating_add(ops) > MAX_INLINE_OPS_PER_FN
+            || self.inline_bytes_used.saturating_add(bytes) > MAX_INLINE_BYTES_PER_FN
+        {
+            return false;
+        }
+        self.inline_ops_used += ops;
+        self.inline_bytes_used += bytes;
+        true
     }
 
     fn fresh_id(&mut self) -> usize {
@@ -158,6 +181,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
             scope: LexicalScope<'p>,
             cse_candidates: HashSet<String>,
             attr_groups: HashMap<usize, CallsiteAttrGroup>,
+            inline_comps: HashSet<usize>,
             active_group: Option<ActiveAttrGroup>,
             route_group_var: Option<String>,
             route_emitted_idx: usize,
@@ -189,7 +213,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
             return;
         };
 
-        let (root_groups, root_route_var) =
+        let (root_groups, root_inline_comps, root_route_var) =
             self.prepare_list(root_id_ref, &root_list.fragments, initial_indent, 0);
         let root_cse = collect_cse_candidates(
             self.protocol,
@@ -207,6 +231,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
             scope: initial_scope,
             cse_candidates: root_cse,
             attr_groups: root_groups,
+            inline_comps: root_inline_comps,
             active_group: None,
             route_group_var: root_route_var,
             route_emitted_idx: 0,
@@ -251,6 +276,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                         mut scope,
                         cse_candidates,
                         attr_groups,
+                        inline_comps,
                         mut active_group,
                         route_group_var,
                         mut route_emitted_idx,
@@ -358,11 +384,12 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                             }
                             Some(Fragment::Component(comp)) => {
                                 let group_for_comp = active_group.take();
+                                let can_inline = inline_comps.contains(&cur_idx);
                                 if let Some(child) = self.emit_component_fragment(
                                     &ind,
                                     comp,
                                     group_for_comp,
-                                    inline_depth,
+                                    can_inline,
                                 ) {
                                     stack.push(Frame::List(Box::new(ListFrame {
                                         frag_id: cur_frag_id,
@@ -373,6 +400,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                                         scope,
                                         cse_candidates,
                                         attr_groups,
+                                        inline_comps,
                                         active_group: None,
                                         route_group_var,
                                         route_emitted_idx,
@@ -383,12 +411,13 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                                         pop_shadow: child.pop_shadow,
                                     });
                                     let child_depth = inline_depth + 1;
-                                    let (child_groups, child_route_var) = self.prepare_list(
-                                        child.child_id,
-                                        child.fragments,
-                                        indent,
-                                        child_depth,
-                                    );
+                                    let (child_groups, child_inline_comps, child_route_var) = self
+                                        .prepare_list(
+                                            child.child_id,
+                                            child.fragments,
+                                            indent,
+                                            child_depth,
+                                        );
                                     let child_cse = collect_cse_candidates(
                                         self.protocol,
                                         child.fragments,
@@ -404,6 +433,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                                         scope: child.scope,
                                         cse_candidates: child_cse,
                                         attr_groups: child_groups,
+                                        inline_comps: child_inline_comps,
                                         active_group: None,
                                         route_group_var: child_route_var,
                                         route_emitted_idx: 0,
@@ -434,6 +464,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                                         scope: parent_scope,
                                         cse_candidates: cse_candidates.clone(),
                                         attr_groups,
+                                        inline_comps,
                                         active_group,
                                         route_group_var,
                                         route_emitted_idx,
@@ -443,12 +474,13 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                                         trailing_marker: child.close_marker,
                                     });
                                     let child_indent = indent + 4;
-                                    let (child_groups, child_route_var) = self.prepare_list(
-                                        child.child_id,
-                                        child.fragments,
-                                        child_indent,
-                                        inline_depth,
-                                    );
+                                    let (child_groups, child_inline_comps, child_route_var) = self
+                                        .prepare_list(
+                                            child.child_id,
+                                            child.fragments,
+                                            child_indent,
+                                            inline_depth,
+                                        );
                                     let child_cse = collect_cse_candidates(
                                         self.protocol,
                                         child.fragments,
@@ -464,6 +496,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                                         scope,
                                         cse_candidates: child_cse,
                                         attr_groups: child_groups,
+                                        inline_comps: child_inline_comps,
                                         active_group: None,
                                         route_group_var: child_route_var,
                                         route_emitted_idx: 0,
@@ -491,6 +524,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                                         scope,
                                         cse_candidates,
                                         attr_groups,
+                                        inline_comps,
                                         active_group,
                                         route_group_var,
                                         route_emitted_idx,
@@ -504,12 +538,13 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                                         trailing_marker: None,
                                     });
                                     let child_indent = indent + 8;
-                                    let (child_groups, child_route_var) = self.prepare_list(
-                                        child.child_id,
-                                        child.fragments,
-                                        child_indent,
-                                        inline_depth,
-                                    );
+                                    let (child_groups, child_inline_comps, child_route_var) = self
+                                        .prepare_list(
+                                            child.child_id,
+                                            child.fragments,
+                                            child_indent,
+                                            inline_depth,
+                                        );
                                     let child_cse = collect_cse_candidates(
                                         self.protocol,
                                         child.fragments,
@@ -525,6 +560,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                                         scope: child.scope,
                                         cse_candidates: child_cse,
                                         attr_groups: child_groups,
+                                        inline_comps: child_inline_comps,
                                         active_group: None,
                                         route_group_var: child_route_var,
                                         route_emitted_idx: 0,
@@ -612,10 +648,8 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
         ind: &str,
         comp: &WebUIFragmentComponent,
         group_for_comp: Option<ActiveAttrGroup>,
-        inline_depth: usize,
+        can_inline: bool,
     ) -> Option<InlineCompChild<'a>> {
-        let can_inline = inline_depth < MAX_INLINE_COMPONENT_DEPTH
-            && self.analyzed.inline_components.contains(&comp.fragment_id);
         if can_inline {
             if let Some(child) = self.emit_inline_component_enter(ind, comp, group_for_comp) {
                 return Some(child);
@@ -817,8 +851,13 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
         fragments: &[WebUIFragment],
         indent: usize,
         inline_depth: usize,
-    ) -> (HashMap<usize, CallsiteAttrGroup>, Option<String>) {
+    ) -> (
+        HashMap<usize, CallsiteAttrGroup>,
+        HashSet<usize>,
+        Option<String>,
+    ) {
         let mut attr_groups = HashMap::new();
+        let mut inline_comps = HashSet::new();
         let mut current_start: Option<usize> = None;
         for (idx, frag) in fragments.iter().enumerate() {
             match frag.fragment.as_ref() {
@@ -826,14 +865,16 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                     current_start = Some(idx);
                 }
                 Some(Fragment::Component(comp)) => {
+                    let inline = self.try_reserve_inline_budget(&comp.fragment_id, inline_depth);
+                    if inline {
+                        inline_comps.insert(idx);
+                    }
                     if let Some(start_idx) = current_start.take() {
                         let has_props = self
                             .analyzed
                             .component_props
                             .get(&comp.fragment_id)
                             .is_some_and(|p| !p.is_empty());
-                        let inline = inline_depth < MAX_INLINE_COMPONENT_DEPTH
-                            && self.analyzed.inline_components.contains(&comp.fragment_id);
                         let var_id = self.fresh_id();
                         attr_groups.insert(
                             start_idx,
@@ -861,7 +902,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
             var_name
         });
 
-        (attr_groups, route_var)
+        (attr_groups, inline_comps, route_var)
     }
 
     fn materialize_cse_for_path(

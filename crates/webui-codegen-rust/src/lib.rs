@@ -779,15 +779,22 @@ mod tests {
         assert!(custom_value.contains("impl RenderState for crate::Value"));
         assert!(custom_value.contains("impl RenderState for aot::JsonValue"));
 
-        // Non-finite equality literal (e.g. `count == 1e309`) must emit a fallible error guard.
+        // Non-finite equality and ordered literals (e.g. `count == 1e309`, `count > 1e309`)
+        // must both emit presence-guarded fallible error diagnostics.
         let mut nf_frags = HashMap::new();
         nf_frags.insert(
             "index.html".to_owned(),
             FragmentList {
-                fragments: vec![WebUIFragment::if_cond(
-                    ConditionExpr::predicate("count", ComparisonOperator::Equal, "1e309"),
-                    "branch-1",
-                )],
+                fragments: vec![
+                    WebUIFragment::if_cond(
+                        ConditionExpr::predicate("count", ComparisonOperator::Equal, "1e309"),
+                        "branch-1",
+                    ),
+                    WebUIFragment::if_cond(
+                        ConditionExpr::predicate("count", ComparisonOperator::GreaterThan, "1e309"),
+                        "branch-2",
+                    ),
+                ],
                 contains_boundary: false,
             },
         );
@@ -798,11 +805,58 @@ mod tests {
                 contains_boundary: false,
             },
         );
+        nf_frags.insert(
+            "branch-2".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("gt")],
+                contains_boundary: false,
+            },
+        );
         let nf_gen = Codegen::from_protocol(WebUIProtocol::new(nf_frags))
             .with_plugin(CodegenPlugin::None)
             .with_state_type("crate::CountState")
             .generate_string()?;
-        assert!(nf_gen.contains("Type error: Cannot convert 1e309 to JSON number"));
+        let typed_fn_start = nf_gen
+            .find("fn render_typed_entry_")
+            .expect("missing render_typed_entry");
+        let typed_fn = &nf_gen[typed_fn_start..];
+        assert_eq!(
+            typed_fn
+                .matches("Type error: Cannot convert 1e309 to JSON number")
+                .count(),
+            2
+        );
+        assert_eq!(
+            typed_fn
+                .matches("aot::typed::TypedPresence::is_typed_present(&__tl)")
+                .count(),
+            2
+        );
+
+        // Multi-call large raw component and deep fan-out must respect per-function
+        // inline byte/op budgets rather than expanding exponentially.
+        let mut big_frags = HashMap::new();
+        big_frags.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: (0..32)
+                    .map(|_| WebUIFragment::component("x-leaf"))
+                    .collect(),
+                contains_boundary: false,
+            },
+        );
+        big_frags.insert(
+            "x-leaf".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw(&"a".repeat(3500))],
+                contains_boundary: false,
+            },
+        );
+        let big_gen = Codegen::from_protocol(WebUIProtocol::new(big_frags))
+            .with_plugin(CodegenPlugin::None)
+            .generate_string()?;
+        assert!(big_gen.contains("render_comp_"));
+        assert!(big_gen.len() < 128 * 1024);
 
         // Reject invalid syntax / generic parameters / unknown entry / duplicate entry.
         assert!(matches!(
@@ -859,8 +913,8 @@ mod tests {
         );
         let proto = WebUIProtocol::new(fragments);
         let analyzed = analyze::analyze_protocol(&proto, CodegenPlugin::WebUI)?;
-        assert!(!analyzed.inline_components.contains("x-a"));
-        assert!(!analyzed.inline_components.contains("x-b"));
+        assert!(!analyzed.inline_component_costs.contains_key("x-a"));
+        assert!(!analyzed.inline_component_costs.contains_key("x-b"));
         Ok(())
     }
 

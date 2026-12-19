@@ -22,10 +22,10 @@ pub use tape::{
 };
 #[doc(hidden)]
 pub use typed::{
-    field_key_hash, FieldProbe, FieldTag, LengthProbe, PresentProbe, TypedAbsent,
-    TypedAbsentFallback, TypedDynRef, TypedEither, TypedField, TypedFieldFallback,
-    TypedFieldLookup, TypedIterOutcome, TypedIterable, TypedLength, TypedLengthFallback,
-    TypedLengthLookup, TypedMaybe, TypedPresence, TypedPresentKeep,
+    field_key_hash, FieldProbe, FieldTag, IntoFallbackStateRef, LengthProbe, PresentProbe,
+    TypedAbsent, TypedAbsentFallback, TypedDynRef, TypedEither, TypedEitherFieldFallback,
+    TypedField, TypedFieldFallback, TypedFieldLookup, TypedIterOutcome, TypedIterable, TypedLength,
+    TypedLengthFallback, TypedLengthLookup, TypedMaybe, TypedPresence, TypedPresentKeep,
 };
 #[cfg(feature = "derive")]
 pub use webui_state_derive::WebUIState;

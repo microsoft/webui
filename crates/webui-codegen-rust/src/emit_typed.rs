@@ -9,7 +9,7 @@
 //! `&dyn StateObject` / `&dyn StateSeq` vtable calls, and compile-time dead-code
 //! elimination for undeclared fields (`TypedAbsent`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use webui_handler::aot_runtime::codegen;
@@ -77,7 +77,7 @@ pub(crate) fn emit_typed_entries(
         );
         let _ = writeln!(
             out,
-            "    use aot::typed::{{TypedAbsentFallback as _, TypedFieldFallback as _, TypedFieldLookup as _, TypedIntoPropValue as _, TypedLengthFallback as _, TypedLengthLookup as _, TypedPresentKeep as _, TypedValueFast as _, TypedValueStateFallback as _}};"
+            "    use aot::typed::{{TypedAbsentFallback as _, TypedEitherFieldFallback as _, TypedFieldFallback as _, TypedFieldLookup as _, TypedIntoPropValue as _, TypedLengthFallback as _, TypedLengthLookup as _, TypedPresentKeep as _, TypedValueFast as _, TypedValueStateFallback as _}};"
         );
 
         let owns_css = codegen::component_owns_css_tree(&spec.entry_id, protocol);
@@ -290,11 +290,11 @@ fn emit_typed_field_chain(base_expr: &str, segments: &[&str]) -> String {
         let h = field_key_hash(seg);
         if seg == "length" {
             expr = format!(
-                "{{ let __tlp = {expr}; aot::typed::PresentProbe(aot::typed::FieldProbe::<_, {h}_u64>(__tlp).webui_typed_field(\"length\")).webui_or_fallback(|| aot::typed::LengthProbe(__tlp).webui_typed_length()) }}"
+                "{{ let __tlp = {expr}; aot::typed::PresentProbe((&aot::typed::FieldProbe::<_, {h}_u64>(__tlp)).webui_typed_field(\"length\")).webui_or_fallback(|| aot::typed::LengthProbe(__tlp).webui_typed_length()) }}"
             );
         } else {
             expr = format!(
-                "aot::typed::FieldProbe::<_, {h}_u64>({expr}).webui_typed_field({seg_lit})"
+                "(&aot::typed::FieldProbe::<_, {h}_u64>({expr})).webui_typed_field({seg_lit})"
             );
         }
     }
@@ -315,7 +315,7 @@ fn emit_typed_path_expr(path: &str, scope: &TypedScope) -> String {
         let h_first = field_key_hash(first);
         let first_lit = rust_str_lit(first);
         let root_base = format!(
-            "aot::typed::FieldProbe::<_, {h_first}_u64>(__root).webui_typed_field({first_lit})"
+            "(&aot::typed::FieldProbe::<_, {h_first}_u64>(__root)).webui_typed_field({first_lit})"
         );
         let fallback = emit_typed_field_chain(&root_base, &rest);
         return format!("aot::typed::PresentProbe({primary}).webui_or_fallback(|| {fallback})");
@@ -328,7 +328,7 @@ fn emit_typed_path_expr(path: &str, scope: &TypedScope) -> String {
         let h_first = field_key_hash(first);
         let first_lit = rust_str_lit(first);
         let root_base = format!(
-            "aot::typed::FieldProbe::<_, {h_first}_u64>(__root).webui_typed_field({first_lit})"
+            "(&aot::typed::FieldProbe::<_, {h_first}_u64>(__root)).webui_typed_field({first_lit})"
         );
         let from_root = emit_typed_field_chain(&root_base, &rest);
         return format!(
@@ -339,10 +339,10 @@ fn emit_typed_path_expr(path: &str, scope: &TypedScope) -> String {
     let h = field_key_hash(first);
     let first_expr = if first == "length" {
         format!(
-            "aot::typed::PresentProbe(aot::typed::FieldProbe::<_, {h}_u64>(__root).webui_typed_field(\"length\")).webui_or_fallback(|| aot::typed::LengthProbe(__root).webui_typed_length())"
+            "aot::typed::PresentProbe((&aot::typed::FieldProbe::<_, {h}_u64>(__root)).webui_typed_field(\"length\")).webui_or_fallback(|| aot::typed::LengthProbe(__root).webui_typed_length())"
         )
     } else {
-        format!("aot::typed::FieldProbe::<_, {h}_u64>(__root).webui_typed_field({first_lit})")
+        format!("(&aot::typed::FieldProbe::<_, {h}_u64>(__root)).webui_typed_field({first_lit})")
     };
     emit_typed_field_chain(&first_expr, &rest)
 }
@@ -575,6 +575,13 @@ fn emit_typed_predicate(pred: &Predicate, scope: &TypedScope, as_result: bool) -
         PredicateOperand::Float(f) if f.is_finite() => {
             format!("aot::typed::ValueProbe({left}).webui_cmp_ordered_f64({f:?}_f64, {op_tok})")
         }
+        PredicateOperand::Float(_) => {
+            let msg = format!("Type error: Cannot convert {} to JSON number", pred.right);
+            format!(
+                "{{ let __tl = {left}; if aot::typed::TypedPresence::is_typed_present(&__tl) {{ Err::<Option<bool>, aot::HandlerError>(aot::eval_error({})) }} else {{ Ok(None) }} }}",
+                rust_str_lit(&msg)
+            )
+        }
         PredicateOperand::Bool(b) => {
             let n = i64::from(b);
             format!("aot::typed::ValueProbe({left}).webui_cmp_ordered_i64({n}_i64, {op_tok})")
@@ -587,9 +594,17 @@ fn emit_typed_predicate(pred: &Predicate, scope: &TypedScope, as_result: bool) -
             let right = emit_typed_path_expr(rp, scope);
             format!("aot::typed::ValueProbe({left}).webui_with_state_ref(|__l| aot::typed::ValueProbe({right}).webui_with_state_ref(|__r| aot::typed::cmp_opt_state_refs(__l, __r, {op_tok})))")
         }
-        _ => "Err::<Option<bool>, aot::HandlerError>(aot::eval_error(\"Invalid comparison literal\"))".to_owned(),
+        PredicateOperand::Invalid => {
+            let msg = format!("Type error: Invalid literal: {}", pred.right);
+            format!(
+                "{{ let __tl = {left}; if aot::typed::TypedPresence::is_typed_present(&__tl) {{ Err::<Option<bool>, aot::HandlerError>(aot::eval_error({})) }} else {{ Ok(None) }} }}",
+                rust_str_lit(&msg)
+            )
+        }
     }
 }
+
+type TypedAttrStartMap = HashMap<usize, (String, bool, usize, bool)>;
 
 struct TypedAttrGroup {
     comp_id: String,
@@ -615,6 +630,8 @@ struct TypedBodyEmitter<'a, 'out> {
     plugin: CodegenPlugin,
     entry_id: &'a str,
     next_id: usize,
+    inline_ops_used: usize,
+    inline_bytes_used: usize,
 }
 
 impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
@@ -633,7 +650,28 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
             plugin,
             entry_id,
             next_id: 0,
+            inline_ops_used: 0,
+            inline_bytes_used: 0,
         }
+    }
+
+    fn try_reserve_inline_budget(&mut self, comp_id: &str, inline_depth: usize) -> bool {
+        const MAX_INLINE_OPS_PER_FN: usize = 256;
+        const MAX_INLINE_BYTES_PER_FN: usize = 64 * 1024;
+        if inline_depth >= MAX_TYPED_INLINE_DEPTH {
+            return false;
+        }
+        let Some(&(ops, bytes)) = self.analyzed.inline_component_costs.get(comp_id) else {
+            return false;
+        };
+        if self.inline_ops_used.saturating_add(ops) > MAX_INLINE_OPS_PER_FN
+            || self.inline_bytes_used.saturating_add(bytes) > MAX_INLINE_BYTES_PER_FN
+        {
+            return false;
+        }
+        self.inline_ops_used += ops;
+        self.inline_bytes_used += bytes;
+        true
     }
 
     fn fresh_id(&mut self) -> usize {
@@ -661,6 +699,7 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
             inline_depth: usize,
             scope: TypedScope,
             attr_starts: HashMap<usize, (String, bool, usize, bool)>,
+            inline_comps: HashSet<usize>,
             active_group: Option<TypedAttrGroup>,
             route_group_var: Option<String>,
             route_emitted_idx: usize,
@@ -681,7 +720,7 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
         let Some(root_list) = self.protocol.fragments.get(frag_id) else {
             return;
         };
-        let root_attrs = self.scan_attr_groups(&root_list.fragments, 0);
+        let (root_attrs, root_inline_comps) = self.scan_attr_groups(&root_list.fragments, 0);
         let root_route_var = self.maybe_emit_route_group_prematch(frag_id, &spaces(initial_indent));
         let mut stack = vec![Frame::List(Box::new(ListFrame {
             frag_id,
@@ -691,6 +730,7 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
             inline_depth: 0,
             scope: initial_scope,
             attr_starts: root_attrs,
+            inline_comps: root_inline_comps,
             active_group: None,
             route_group_var: root_route_var,
             route_emitted_idx: 0,
@@ -728,6 +768,7 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
                         inline_depth,
                         scope,
                         attr_starts,
+                        inline_comps,
                         mut active_group,
                         route_group_var,
                         mut route_emitted_idx,
@@ -834,7 +875,8 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
                             }
                             Some(Fragment::Component(comp)) => {
                                 let grp = active_group.take();
-                                if let Some(child) = self.emit_comp(&ind, comp, grp, inline_depth) {
+                                let can_inline = inline_comps.contains(&cur_idx);
+                                if let Some(child) = self.emit_comp(&ind, comp, grp, can_inline) {
                                     stack.push(Frame::List(Box::new(ListFrame {
                                         frag_id: cur_frag_id,
                                         fragments,
@@ -843,6 +885,7 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
                                         inline_depth,
                                         scope,
                                         attr_starts,
+                                        inline_comps,
                                         active_group: None,
                                         route_group_var,
                                         route_emitted_idx,
@@ -853,7 +896,7 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
                                         pop_shadow: child.pop_shadow,
                                     });
                                     let next_d = inline_depth + 1;
-                                    let child_attrs =
+                                    let (child_attrs, child_inline_comps) =
                                         self.scan_attr_groups(child.fragments, next_d);
                                     let child_rv =
                                         self.maybe_emit_route_group_prematch(child.frag_id, &ind);
@@ -865,6 +908,7 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
                                         inline_depth: next_d,
                                         scope: child.scope,
                                         attr_starts: child_attrs,
+                                        inline_comps: child_inline_comps,
                                         active_group: None,
                                         route_group_var: child_rv,
                                         route_emitted_idx: 0,
@@ -886,6 +930,7 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
                                         inline_depth,
                                         scope: pscope,
                                         attr_starts,
+                                        inline_comps,
                                         active_group,
                                         route_group_var,
                                         route_emitted_idx,
@@ -893,7 +938,8 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
                                     stack.push(Frame::CloseBlock { indent, trailing });
                                     let ci = indent + 4;
                                     let cind = spaces(ci);
-                                    let child_attrs = self.scan_attr_groups(cfrags, inline_depth);
+                                    let (child_attrs, child_inline_comps) =
+                                        self.scan_attr_groups(cfrags, inline_depth);
                                     let child_rv = self
                                         .maybe_emit_route_group_prematch(&ic.fragment_id, &cind);
                                     stack.push(Frame::List(Box::new(ListFrame {
@@ -904,6 +950,7 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
                                         inline_depth,
                                         scope,
                                         attr_starts: child_attrs,
+                                        inline_comps: child_inline_comps,
                                         active_group: None,
                                         route_group_var: child_rv,
                                         route_emitted_idx: 0,
@@ -924,6 +971,7 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
                                         inline_depth,
                                         scope,
                                         attr_starts,
+                                        inline_comps,
                                         active_group,
                                         route_group_var,
                                         route_emitted_idx,
@@ -935,7 +983,8 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
                                     });
                                     let ci = indent + 8;
                                     let cind = spaces(ci);
-                                    let child_attrs = self.scan_attr_groups(cfrags, inline_depth);
+                                    let (child_attrs, child_inline_comps) =
+                                        self.scan_attr_groups(cfrags, inline_depth);
                                     let child_rv = self
                                         .maybe_emit_route_group_prematch(&fl.fragment_id, &cind);
                                     stack.push(Frame::List(Box::new(ListFrame {
@@ -946,6 +995,7 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
                                         inline_depth,
                                         scope: cscope,
                                         attr_starts: child_attrs,
+                                        inline_comps: child_inline_comps,
                                         active_group: None,
                                         route_group_var: child_rv,
                                         route_emitted_idx: 0,
@@ -994,21 +1044,24 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
         &mut self,
         fragments: &[WebUIFragment],
         inline_depth: usize,
-    ) -> HashMap<usize, (String, bool, usize, bool)> {
+    ) -> (TypedAttrStartMap, HashSet<usize>) {
         let mut map = HashMap::new();
+        let mut inline_comps = HashSet::new();
         let mut start = None;
         for (idx, frag) in fragments.iter().enumerate() {
             match frag.fragment.as_ref() {
                 Some(Fragment::Attribute(a)) if a.attr_start => start = Some(idx),
                 Some(Fragment::Component(c)) => {
+                    let inline = self.try_reserve_inline_budget(&c.fragment_id, inline_depth);
+                    if inline {
+                        inline_comps.insert(idx);
+                    }
                     if let Some(s) = start.take() {
                         let has_props = self
                             .analyzed
                             .component_props
                             .get(&c.fragment_id)
                             .is_some_and(|p| !p.is_empty());
-                        let inline = inline_depth < MAX_TYPED_INLINE_DEPTH
-                            && self.analyzed.inline_components.contains(&c.fragment_id);
                         let vid = self.fresh_id();
                         map.insert(s, (c.fragment_id.clone(), inline, vid, has_props));
                     }
@@ -1016,7 +1069,7 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
                 _ => {}
             }
         }
-        map
+        (map, inline_comps)
     }
 
     fn emit_structural(&mut self, ind: &str, structural: &str) {
@@ -1247,10 +1300,8 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
         ind: &str,
         comp: &'a WebUIFragmentComponent,
         grp: Option<TypedAttrGroup>,
-        inline_depth: usize,
+        can_inline: bool,
     ) -> Option<TypedInlineCompChild<'a>> {
-        let can_inline = inline_depth < MAX_TYPED_INLINE_DEPTH
-            && self.analyzed.inline_components.contains(&comp.fragment_id);
         if can_inline {
             let child_list = self.protocol.fragments.get(&comp.fragment_id)?;
             let needs_bss = !comp.streaming_style_source
