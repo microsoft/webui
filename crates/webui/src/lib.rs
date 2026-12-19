@@ -684,7 +684,7 @@ pub(crate) fn unverified_inline_fragment_ownership_error(tags: &HashSet<String>)
     let mut sorted: Vec<&str> = tags.iter().map(String::as_str).collect();
     sorted.sort_unstable();
     WebUIError::InvalidBuildOptions(format!(
-        "cannot verify scriptless ownership for `<template w-inline>` fragment(s) ({}) because local `.define(...)` scanning was incomplete (non-path package `--components` source, dynamic/computed `.define(...)`, symlink, or file limit); supply a projection manifest from your bundler or replace dynamic `.define(...)` registrations with static string literals",
+        "cannot verify scriptless ownership for `<template w-inline>` fragment(s) ({}) because local `.define(...)` scanning was incomplete (unresolved package `--components` source, dynamic/computed `.define(...)`, escaping symlink, or file limit); supply a projection manifest from your bundler or replace dynamic `.define(...)` registrations with static string literals",
         sorted.join(", ")
     ))
 }
