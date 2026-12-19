@@ -627,4 +627,38 @@ mod tests {
         assert!(!generated.contains("let mut __props_"));
         Ok(())
     }
+
+    #[test]
+    fn prebakes_pure_literal_static_routes_without_second_walk() -> Result<()> {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<html><head>"),
+                    WebUIFragment::signal("}}}webui:head_end", true),
+                    WebUIFragment::raw("</head><body>"),
+                    WebUIFragment::route("/", "x-home"),
+                    WebUIFragment::signal("}}}webui:body_end", true),
+                    WebUIFragment::raw("</body></html>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "x-home".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<main>home</main>")],
+                contains_boundary: false,
+            },
+        );
+        let generated = Codegen::from_protocol(WebUIProtocol::new(fragments))
+            .with_plugin(CodegenPlugin::WebUI)
+            .generate_string()?;
+        assert!(generated.contains("fn canonical_static_route_path"));
+        assert!(generated.contains("ctx.cached_chain"));
+        assert!(generated.contains("aot::routes::split_path_inline"));
+        assert!(!generated.contains("HashSet<(&str, String)>"));
+        Ok(())
+    }
 }

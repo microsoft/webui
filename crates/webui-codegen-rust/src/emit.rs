@@ -446,8 +446,8 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     let _ = writeln!(out, "    nonce: Option<&'opt str>,");
     let _ = writeln!(out, "    head_inject: Option<&'opt str>,");
     let _ = writeln!(out, "    body_inject: Option<&'opt str>,");
-    let _ = writeln!(out, "    client_inventory: Option<&'opt str>,");
-    let _ = writeln!(out, "    client_style_inventory: Option<&'opt str>,");
+    let _ = writeln!(out, "    known_inventory: Vec<u8>,");
+    let _ = writeln!(out, "    known_style_inventory: Vec<u8>,");
     let _ = writeln!(
         out,
         "    mpa_navigation: Option<&'opt aot::MpaNavigationConfig>,"
@@ -468,12 +468,17 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
         let _ = writeln!(out, "    raw_index: usize,");
     }
     if analyzed.has_routes {
-        let _ = writeln!(out, "    route_base: std::borrow::Cow<'static, str>,");
+        let _ = writeln!(out, "    route_base_segs: usize,");
         let _ = writeln!(
             out,
             "    route_children: &'static [aot::routes::StaticRouteNode],"
         );
         let _ = writeln!(out, "    route_chain_index: usize,");
+        let _ = writeln!(
+            out,
+            "    cached_chain: Option<Vec<aot::routes::StaticChainEntry>>,"
+        );
+        let _ = writeln!(out, "    cached_reachable: Option<Vec<u32>>,");
     }
     if analyzed.has_routes || analyzed.has_lazy {
         let _ = writeln!(out, "    shadow_roots: Vec<ShadowRootFrame>,");
@@ -493,11 +498,11 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     );
     let _ = writeln!(
         out,
-        "        let _ = aot::routes::resolve_client_inventory(BUILD_ID, options.inventory)?;"
+        "        let known_inventory = match options.inventory {{ Some(s) if !s.is_empty() => aot::routes::resolve_client_inventory(BUILD_ID, Some(s))?, _ => Vec::new() }};"
     );
     let _ = writeln!(
         out,
-        "        let _ = aot::routes::resolve_client_inventory(BUILD_ID, options.style_inventory)?;"
+        "        let known_style_inventory = match options.style_inventory {{ Some(s) if !s.is_empty() => aot::routes::resolve_client_inventory(BUILD_ID, Some(s))?, _ => Vec::new() }};"
     );
     let _ = writeln!(out, "        Ok(Self {{");
     let _ = writeln!(out, "            root,");
@@ -515,14 +520,8 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
         out,
         "            body_inject: options.body_inject.filter(|s| !s.is_empty()),"
     );
-    let _ = writeln!(
-        out,
-        "            client_inventory: options.inventory.filter(|s| !s.is_empty()),"
-    );
-    let _ = writeln!(
-        out,
-        "            client_style_inventory: options.style_inventory.filter(|s| !s.is_empty()),"
-    );
+    let _ = writeln!(out, "            known_inventory,");
+    let _ = writeln!(out, "            known_style_inventory,");
     let _ = writeln!(out, "            mpa_navigation: options.mpa_navigation,");
     let _ = writeln!(out, "            state_inject,");
     let _ = writeln!(out, "            rendered_bits: [0u64; {comp_words}],");
@@ -540,12 +539,11 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
         let _ = writeln!(out, "            raw_index: 0,");
     }
     if analyzed.has_routes {
-        let _ = writeln!(
-            out,
-            "            route_base: std::borrow::Cow::Borrowed(\"/\"),"
-        );
+        let _ = writeln!(out, "            route_base_segs: 0,");
         let _ = writeln!(out, "            route_children: &[],");
         let _ = writeln!(out, "            route_chain_index: 0,");
+        let _ = writeln!(out, "            cached_chain: None,");
+        let _ = writeln!(out, "            cached_reachable: None,");
     }
     if analyzed.has_routes || analyzed.has_lazy {
         let _ = writeln!(out, "            shadow_roots: Vec::new(),");
@@ -836,7 +834,7 @@ fn emit_public_api(
     );
     let _ = writeln!(
         out,
-        "    aot::routes::chain_matches_request(&__chain, request_path)"
+        "    aot::routes::chain_matches_request_static(&__chain, request_path)"
     );
     let _ = writeln!(out, "}}\n");
 
@@ -902,9 +900,9 @@ fn emit_outlet_helper(
     let _ = writeln!(out, "    if __children.is_empty() {{ return Ok(()); }}");
     let _ = writeln!(
         out,
-        "    let __segs = aot::routes::split_path(ctx.request_path);"
+        "    let __segs = aot::routes::split_path_inline(ctx.request_path);"
     );
-    let _ = writeln!(out, "    let __best = aot::routes::select_best_static_route(__children, &ctx.route_base, &__segs);");
+    let _ = writeln!(out, "    let __best = aot::routes::select_best_static_route_hit(__children, ctx.route_base_segs, __segs.as_slice());");
     let _ = writeln!(
         out,
         "    let __after = __best.as_ref().map_or(0, |(__i, _)| __i + 1);"
@@ -916,16 +914,11 @@ fn emit_outlet_helper(
     );
     let _ = writeln!(out, "        let __child = &__children[__idx];");
     let _ = writeln!(out, "        if !__child.component.is_empty() {{");
+    let _ = writeln!(out, "            let __saved_base = ctx.route_base_segs;");
     let _ = writeln!(
         out,
-        "            let __saved_base = (__rm.consumed_segments > 0).then(|| {{"
+        "            if __rm.consumed_segments > 0 {{ ctx.route_base_segs = __rm.consumed_segments; }}"
     );
-    let _ = writeln!(out, "                let __nb = aot::routes::next_route_base(ctx.request_path, __rm.consumed_segments);");
-    let _ = writeln!(
-        out,
-        "                std::mem::replace(&mut ctx.route_base, std::borrow::Cow::Owned(__nb))"
-    );
-    let _ = writeln!(out, "            }});");
     let _ = writeln!(out, "            ctx.route_children = __child.children;");
     let _ = writeln!(out, "            out.write(\"<webui-route path=\\\"\")?;");
     let _ = writeln!(out, "            out.write(__child.path)?;");
@@ -988,10 +981,7 @@ fn emit_outlet_helper(
     let _ = writeln!(out, "            out.write(\"</\")?;");
     let _ = writeln!(out, "            out.write(__child.component)?;");
     let _ = writeln!(out, "            out.write(\"></webui-route>\")?;");
-    let _ = writeln!(
-        out,
-        "            if let Some(__sb) = __saved_base {{ ctx.route_base = __sb; }}"
-    );
+    let _ = writeln!(out, "            ctx.route_base_segs = __saved_base;");
     let _ = writeln!(out, "            ctx.route_children = &[];");
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");

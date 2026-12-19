@@ -316,6 +316,8 @@ fn parity_routes_outlets_mpa_and_partials() {
         "/contacts",
         "/contacts/add",
         "/contacts/42",
+        "/contacts/42/extra",
+        "/contacts?tab=1",
         "/missing",
     ] {
         let opts = RenderOptions::new("index.html", path);

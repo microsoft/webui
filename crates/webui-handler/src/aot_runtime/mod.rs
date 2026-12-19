@@ -129,6 +129,12 @@ impl ResponseWriter for BytesSink<'_> {
     }
 
     #[inline]
+    fn write_raw_utf8_bytes(&mut self, bytes: &[u8]) -> Option<Result<()>> {
+        self.0.extend_from_slice(bytes);
+        Some(Ok(()))
+    }
+
+    #[inline]
     fn end(&mut self) -> Result<()> {
         Ok(())
     }
@@ -277,6 +283,11 @@ impl<W: ResponseWriter + ?Sized> ResponseWriter for DynWriterBridge<'_, W> {
         resource: &str,
     ) -> Result<()> {
         self.0.write_component_style_link(base, href, resource)
+    }
+
+    #[inline]
+    fn write_raw_utf8_bytes(&mut self, bytes: &[u8]) -> Option<Result<()>> {
+        self.0.write_raw_utf8_bytes(bytes)
     }
 
     #[inline]
@@ -806,7 +817,7 @@ pub fn write_projected_state<W: ResponseWriter + ?Sized>(
     keys: &[&str],
 ) -> Result<()> {
     let mut bridge = DynWriterBridge(writer);
-    let selection = crate::StateSelection::Keys(keys.to_vec());
+    let selection = crate::StateSelection::BorrowedKeys(keys);
     crate::write_selected_state(&mut bridge, scratch, state, &selection)
 }
 
@@ -907,9 +918,21 @@ fn non_numeric_error(val: StateRef<'_>) -> HandlerError {
 /// Ordered numeric comparison between two `StateRef` operands.
 #[inline]
 pub fn cmp_ordered(left: StateRef<'_>, right: StateRef<'_>, op: OrderedOp) -> Result<bool> {
+    if let (Some(li), Some(ri)) = (exact_int(left), exact_int(right)) {
+        return Ok(apply_ordered_i128(li, ri, op));
+    }
     let l = extract_number(left)?;
     let r = extract_number(right)?;
     Ok(apply_ordered_op(l, r, op))
+}
+
+#[inline]
+fn exact_int(val: StateRef<'_>) -> Option<i128> {
+    match val.kind() {
+        StateKind::Int(i) => Some(i128::from(i)),
+        StateKind::Uint(u) => Some(i128::from(u)),
+        _ => None,
+    }
 }
 
 /// Ordered numeric comparison between a `StateRef` and a compile-time `i64` literal.
@@ -1100,5 +1123,100 @@ mod tests {
             Some(true)
         );
         assert!(cmp_ordered_i64(StateRef::str("bad"), 0, OrderedOp::Gt).is_err());
+    }
+
+    #[test]
+    fn script_safe_io_writer_escapes_split_end_tag_across_chunks() {
+        use std::io::Write as _;
+
+        let mut bytes = Vec::new();
+        let mut sink = BytesSink(&mut bytes);
+        let mut bridge = DynWriterBridge(&mut sink);
+        let mut adapter = crate::ScriptSafeIoWriter::new(&mut bridge);
+        adapter.write_all(b"{\"a\":\"<").expect("chunk 1");
+        adapter.write_all(b"/script><").expect("chunk 2");
+        adapter.write_all(b"div></b").expect("chunk 3");
+        adapter.write_all(b"><").expect("chunk 4");
+        adapter.finish().expect("finish");
+        assert_eq!(
+            std::str::from_utf8(&bytes).expect("utf8"),
+            "{\"a\":\"<\\/script><div><\\/b><"
+        );
+    }
+
+    #[test]
+    fn static_path_segs_handles_inline_and_overflow() {
+        let short = routes::StaticPathSegs::split("/contacts/42");
+        assert_eq!(short.as_slice(), &["contacts", "42"]);
+        let with_query = routes::StaticPathSegs::split("/contacts/42?tab=1");
+        assert_eq!(with_query.as_slice(), &["contacts", "42?tab=1"]);
+
+        let deep_path = format!(
+            "/{}",
+            (0..20)
+                .map(|i| format!("s{i}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let deep = routes::StaticPathSegs::split(&deep_path);
+        assert_eq!(deep.as_slice().len(), 20);
+        assert_eq!(deep.as_slice()[0], "s0");
+        assert_eq!(deep.as_slice()[19], "s19");
+    }
+
+    #[test]
+    fn script_safe_io_writer_handles_adversarial_chunking_and_preserves_disconnect() {
+        use std::io::Write as _;
+
+        // Split `<` + `<` + `/`, `<` + empty + `/`, and trailing `<` flush.
+        let mut out = Vec::new();
+        {
+            let mut sink = BytesSink(&mut out);
+            let mut adapter = crate::ScriptSafeIoWriter::new(&mut sink);
+            adapter.write_all(b"<").unwrap();
+            adapter.write_all(b"<").unwrap();
+            adapter.write_all(b"/script>").unwrap();
+            adapter.write_all(b"<").unwrap();
+            adapter.write_all(b"").unwrap();
+            adapter.write_all(b"/b>").unwrap();
+            adapter.write_all(b"<").unwrap();
+            adapter.finish().unwrap();
+        }
+        assert_eq!(std::str::from_utf8(&out).unwrap(), "<<\\/script><\\/b><");
+
+        // Writer error (ClientDisconnected) is preserved verbatim.
+        struct DisconnectingWriter;
+        impl ResponseWriter for DisconnectingWriter {
+            fn write(&mut self, _chunk: &str) -> Result<()> {
+                Err(HandlerError::ClientDisconnected)
+            }
+            fn end(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn write_raw_utf8_bytes(&mut self, _bytes: &[u8]) -> Option<Result<()>> {
+                Some(Err(HandlerError::ClientDisconnected))
+            }
+        }
+        let mut w = DisconnectingWriter;
+        let err =
+            crate::write_script_safe_json(&mut w, &mut Vec::new(), &serde_json::json!({"a": 1}))
+                .unwrap_err();
+        assert!(matches!(err, HandlerError::ClientDisconnected));
+    }
+
+    #[test]
+    fn cmp_ordered_and_cmp_ordered_i64_agree_above_2_pow_53() {
+        let a = StateRef::int(9_007_199_254_740_993_i64);
+        let b = StateRef::int(9_007_199_254_740_992_i64);
+        assert_eq!(
+            cmp_ordered(a, b, OrderedOp::Gt).unwrap(),
+            cmp_ordered_i64(a, 9_007_199_254_740_992_i64, OrderedOp::Gt).unwrap()
+        );
+        assert!(cmp_ordered(a, b, OrderedOp::Gt).unwrap());
+
+        let u = StateRef::uint(1u64 << 63);
+        let imax = StateRef::int(i64::MAX);
+        assert!(cmp_ordered(u, imax, OrderedOp::Gt).unwrap());
+        assert!(cmp_ordered_i64(u, i64::MAX, OrderedOp::Gt).unwrap());
     }
 }

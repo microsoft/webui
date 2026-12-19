@@ -339,6 +339,16 @@ pub trait ResponseWriter {
         self.write("\"")
     }
 
+    /// Write already-validated UTF-8 JSON bytes directly if the writer is byte-backed.
+    ///
+    /// Returns `Some(result)` when handled directly without a UTF-8 scan; the default
+    /// `None` lets callers fall back to `std::str::from_utf8` + `self.write`.
+    #[doc(hidden)]
+    #[inline]
+    fn write_raw_utf8_bytes(&mut self, _bytes: &[u8]) -> Option<Result<()>> {
+        None
+    }
+
     /// Finalize the output
     fn end(&mut self) -> Result<()>;
 
@@ -2046,6 +2056,123 @@ pub(crate) fn write_usize(writer: &mut dyn ResponseWriter, mut n: usize) -> Resu
     }
 }
 
+/// Streaming `std::io::Write` adapter that forwards `serde_json::to_writer`
+/// output directly into a [`ResponseWriter`] while escaping every `</` pair to
+/// `<\/` — even when `<` and `/` are split across consecutive `write` calls.
+///
+/// Avoids serializing large `#webui-data` state trees into an intermediate
+/// `Vec<u8>` buffer, eliminating geometric reallocations and the second memcpy.
+pub(crate) struct ScriptSafeIoWriter<'a> {
+    writer: &'a mut dyn ResponseWriter,
+    pending_lt: bool,
+    err: Option<HandlerError>,
+}
+
+impl<'a> ScriptSafeIoWriter<'a> {
+    #[inline]
+    pub(crate) fn new(writer: &'a mut dyn ResponseWriter) -> Self {
+        Self {
+            writer,
+            pending_lt: false,
+            err: None,
+        }
+    }
+
+    #[inline]
+    fn emit_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if let Some(res) = self.writer.write_raw_utf8_bytes(bytes) {
+            return self.map_writer_res(res);
+        }
+        let s = std::str::from_utf8(bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let res = self.writer.write(s);
+        self.map_writer_res(res)
+    }
+
+    #[inline]
+    fn map_writer_res(&mut self, res: Result<()>) -> std::io::Result<()> {
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.err = Some(e);
+                Err(std::io::Error::other("response writer error"))
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn finish(mut self) -> Result<()> {
+        if let Some(err) = self.err.take() {
+            return Err(err);
+        }
+        if self.pending_lt {
+            self.pending_lt = false;
+            self.writer.write("<")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::io::Write for ScriptSafeIoWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut start = 0usize;
+        if self.pending_lt {
+            self.pending_lt = false;
+            if buf[0] == b'/' {
+                self.emit_bytes(b"<\\/")?;
+                start = 1;
+            } else {
+                self.emit_bytes(b"<")?;
+            }
+        }
+        let slice = &buf[start..];
+        if slice.is_empty() {
+            return Ok(buf.len());
+        }
+        // Fast path: most JSON chunks contain no `<` byte at all.
+        if let Some(first_lt) = memchr::memchr(b'<', slice) {
+            let mut pos = 0usize;
+            let mut scan = first_lt;
+            while scan < slice.len() {
+                if let Some(rel) = memchr::memchr(b'<', &slice[scan..]) {
+                    let lt = scan + rel;
+                    if lt + 1 == slice.len() {
+                        self.emit_bytes(&slice[pos..lt])?;
+                        self.pending_lt = true;
+                        return Ok(buf.len());
+                    }
+                    if slice[lt + 1] == b'/' {
+                        self.emit_bytes(&slice[pos..lt])?;
+                        self.emit_bytes(b"<\\/")?;
+                        pos = lt + 2;
+                        scan = pos;
+                    } else {
+                        scan = lt + 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if pos < slice.len() {
+                self.emit_bytes(&slice[pos..])?;
+            }
+        } else {
+            self.emit_bytes(slice)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) fn write_script_safe_json<T>(
     writer: &mut dyn ResponseWriter,
     scratch: &mut Vec<u8>,
@@ -2054,13 +2181,23 @@ pub(crate) fn write_script_safe_json<T>(
 where
     T: Serialize + ?Sized,
 {
-    // Serialize into the caller's request-local `scratch`. The streaming path
-    // emits one bootstrap envelope per committed boundary and the ordinary
-    // body_end bootstrap serializes several fields, so reusing one buffer across
-    // the render avoids a fresh allocation per value. The buffer grows lazily on
-    // first use (no allocation until serialization needs it) and is dropped with
-    // the render context — capacity is reused within a request but never
-    // retained across requests.
+    // Byte-backed writers (e.g. AOT `BytesSink`) accept raw UTF-8 JSON bytes
+    // directly with zero scratch buffer allocation, zero duplicate memcpy, and
+    // zero redundant UTF-8 scan. Non-byte / chunked writers (e.g. `ChannelWriter`)
+    // batch through the request-local `scratch` buffer to avoid per-token
+    // virtual `write()` calls.
+    if writer.write_raw_utf8_bytes(&[]).is_some() {
+        let mut adapter = ScriptSafeIoWriter::new(writer);
+        let ser_res = serde_json::to_writer(&mut adapter, value);
+        if let Some(writer_err) = adapter.err.take() {
+            return Err(writer_err);
+        }
+        ser_res.map_err(|error| {
+            HandlerError::Rendering(format!("failed to serialize JSON: {error}"))
+        })?;
+        return adapter.finish();
+    }
+
     scratch.clear();
     serde_json::to_writer(&mut *scratch, value)
         .map_err(|error| HandlerError::Rendering(format!("failed to serialize JSON: {error}")))?;
@@ -2425,6 +2562,7 @@ pub(crate) fn write_selected_state(
     let keys = match selection {
         StateSelection::Full => return write_full_state(writer, scratch, state),
         StateSelection::Keys(keys) => KeyView::Borrowed(keys.as_slice()),
+        StateSelection::BorrowedKeys(keys) => KeyView::Borrowed(keys),
         StateSelection::KeyBoxed(keys) => KeyView::Boxed(keys),
         StateSelection::KeyIds(selection) => KeyView::Ids(*selection),
         StateSelection::FullExceptKeyIds(selection) => {
@@ -2483,6 +2621,8 @@ pub(crate) enum StateSelection<'a> {
     Full,
     /// Project an object to a sorted, deduplicated key allowlist.
     Keys(Vec<&'a str>),
+    /// Project an object to a borrowed sorted, deduplicated key allowlist (zero allocation).
+    BorrowedKeys(&'a [&'a str]),
     /// Project an object to a sorted, deduplicated slice of owned key names.
     KeyBoxed(&'a [Box<str>]),
     /// Project using the streaming continuation's interned hydration key IDs.
@@ -2500,6 +2640,7 @@ impl StateSelection<'_> {
     fn key_view(&self) -> Option<KeyView<'_>> {
         match self {
             Self::Keys(keys) => Some(KeyView::Borrowed(keys)),
+            Self::BorrowedKeys(keys) => Some(KeyView::Borrowed(keys)),
             Self::KeyBoxed(keys) => Some(KeyView::Boxed(keys)),
             Self::KeyIds(selection) => Some(KeyView::Ids(*selection)),
             Self::Full | Self::FullExceptKeyIds(_) => None,
@@ -14768,6 +14909,7 @@ mod tests {
         match collect_navigation_state(&protocol, ["app-shell"]) {
             StateSelection::Keys(keys) => assert_eq!(keys, vec!["selected"]),
             StateSelection::Full
+            | StateSelection::BorrowedKeys(_)
             | StateSelection::KeyBoxed(_)
             | StateSelection::KeyIds(_)
             | StateSelection::FullExceptKeyIds(_) => {

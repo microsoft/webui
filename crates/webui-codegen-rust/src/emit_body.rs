@@ -848,7 +848,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
             let var_name = format!("__best_route_{}", self.fresh_id());
             let _ = writeln!(
                 self.out,
-                "{ind}let {var_name} = {{ let __segs = aot::routes::split_path(ctx.request_path); aot::routes::select_best_static_route(ROUTE_GROUP_{g}, &ctx.route_base, &__segs) }};"
+                "{ind}let {var_name} = {{ let __segs = aot::routes::split_path_inline(ctx.request_path); aot::routes::select_best_static_route_hit(ROUTE_GROUP_{g}, ctx.route_base_segs, __segs.as_slice()) }};"
             );
             var_name
         });
@@ -1488,7 +1488,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
         let _ = writeln!(self.out, "{inner}out.write(\"\\\" active>\")?;");
         let _ = writeln!(
             self.out,
-            "{inner}let __saved_base = std::mem::replace(&mut ctx.route_base, std::borrow::Cow::Owned(aot::routes::next_route_base(ctx.request_path, __rm.consumed_segments)));"
+            "{inner}let __saved_base = std::mem::replace(&mut ctx.route_base_segs, __rm.consumed_segments);"
         );
         let _ = writeln!(
             self.out,
@@ -1548,7 +1548,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                 "{inner}ctx.buffered_style_source_scope = __saved_bss;"
             );
         }
-        let _ = writeln!(self.out, "{inner}ctx.route_base = __saved_base;");
+        let _ = writeln!(self.out, "{inner}ctx.route_base_segs = __saved_base;");
         let _ = writeln!(self.out, "{inner}ctx.route_children = __saved_children;");
         let _ = writeln!(
             self.out,

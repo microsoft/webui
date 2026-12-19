@@ -45,6 +45,7 @@ pub(crate) struct AnalyzedProtocol {
     pub(crate) shared_or_recursive_fragments: HashSet<String>,
     pub(crate) mpa_patterns: HashMap<String, (Vec<String>, Vec<String>)>,
     pub(crate) static_entry_bootstraps: HashMap<String, StaticEntryBootstrap>,
+    pub(crate) static_route_bootstraps: BTreeMap<(String, String), StaticRouteBootstrap>,
     pub(crate) entry_doctype_splits: HashMap<String, Option<usize>>,
     pub(crate) entry_has_head_end: HashSet<String>,
     pub(crate) entry_has_body_end: HashSet<String>,
@@ -143,6 +144,14 @@ pub(crate) struct StaticEntryBootstrap {
     pub(crate) style_resource_indices: Vec<usize>,
     /// Deferred CSS module importmaps `(tag, css)` for style-only compile-time inlined leaves.
     pub(crate) inlined_module_importmaps: Vec<(String, String)>,
+}
+
+/// Pre-baked `#webui-data` + `head_end` metadata for a pure-literal static route
+/// (zero `:param`/`*splat`, lazy-free) so matching requests need 0 graph walks.
+pub(crate) struct StaticRouteBootstrap {
+    pub(crate) chain_json: String,
+    pub(crate) chain_components: Vec<(String, bool)>,
+    pub(crate) bootstrap: StaticEntryBootstrap,
 }
 
 /// Pre-compiled route tree node.
@@ -263,6 +272,7 @@ pub(crate) fn analyze_protocol(
     }
 
     let mut static_entry_bootstraps = HashMap::new();
+    let mut static_route_bootstraps = BTreeMap::new();
     let has_hydration_reads = !protocol.hydration_reads.is_empty();
     let hydration_reads_bytes = if has_hydration_reads {
         Some(encode_hydration_reads_subset(protocol)?)
@@ -271,14 +281,45 @@ pub(crate) fn analyze_protocol(
     };
     if !graph.has_routes && !graph.has_lazy && plugin == CodegenPlugin::WebUI {
         for entry_id in &graph.entry_targets {
-            let bootstrap = build_static_entry_bootstrap(
+            let reachable = codegen::collect_static_reachable_components(protocol, entry_id);
+            let bootstrap = build_static_entry_bootstrap_from_plan(
                 protocol,
                 entry_id,
-                &style_closures,
-                &style_resources,
-                &style_resource_by_name,
+                reachable,
+                &[],
+                (&style_closures, &style_resources),
             );
             static_entry_bootstraps.insert(entry_id.clone(), bootstrap);
+        }
+    } else if graph.has_routes && !graph.has_lazy && plugin == CodegenPlugin::WebUI {
+        for entry_id in &graph.entry_targets {
+            let paths = collect_pure_literal_route_paths(
+                protocol,
+                entry_id,
+                &route_groups,
+                &fragment_route_group,
+            );
+            for path in paths {
+                let plan = codegen::collect_static_route_plan(protocol, entry_id, &path);
+                if plan.chain_json.is_empty() {
+                    continue;
+                }
+                let bootstrap = build_static_entry_bootstrap_from_plan(
+                    protocol,
+                    entry_id,
+                    plan.reachable,
+                    &plan.chain_style_roots,
+                    (&style_closures, &style_resources),
+                );
+                static_route_bootstraps.insert(
+                    (entry_id.clone(), path),
+                    StaticRouteBootstrap {
+                        chain_json: plan.chain_json,
+                        chain_components: plan.chain_components,
+                        bootstrap,
+                    },
+                );
+            }
         }
     }
 
@@ -326,6 +367,7 @@ pub(crate) fn analyze_protocol(
         shared_or_recursive_fragments: graph.shared_or_recursive,
         mpa_patterns,
         static_entry_bootstraps,
+        static_route_bootstraps,
         entry_doctype_splits,
         entry_has_head_end,
         entry_has_body_end,
@@ -1333,14 +1375,85 @@ fn analyze_route_node_iterative(
     })
 }
 
-fn build_static_entry_bootstrap(
+/// Iteratively enumerate pure-literal static route paths reachable from `entry_id`
+/// (bounded to 64 paths and depth 8, cycle-guarded) for build-time bootstrap pre-baking.
+fn collect_pure_literal_route_paths(
     protocol: &WebUIProtocol,
     entry_id: &str,
-    style_closures: &BTreeMap<String, AnalyzedStyleClosure>,
-    style_resources: &[AnalyzedStyleResource],
-    _style_resource_by_name: &HashMap<String, usize>,
+    route_groups: &[AnalyzedRouteGroup],
+    fragment_route_group: &HashMap<String, usize>,
+) -> Vec<String> {
+    const MAX_STATIC_PATHS: usize = 64;
+    const MAX_DEPTH: usize = 8;
+
+    let Some(&group_idx) = fragment_route_group.get(entry_id) else {
+        return Vec::new();
+    };
+    let Some(group) = route_groups.get(group_idx) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack: Vec<(&AnalyzedRouteNode, Vec<String>, usize)> = Vec::new();
+    for node in group.nodes.iter().rev() {
+        stack.push((node, Vec::new(), 0));
+    }
+    while let Some((node, base_segs, depth)) = stack.pop() {
+        if out.len() >= MAX_STATIC_PATHS || depth > MAX_DEPTH {
+            continue;
+        }
+        let mut cur_segs = if node.is_relative {
+            base_segs
+        } else {
+            Vec::new()
+        };
+        let mut all_literal = true;
+        for seg in &node.segments {
+            match seg {
+                RouteSegment::Literal(lit) => cur_segs.push(lit.clone()),
+                _ => {
+                    all_literal = false;
+                    break;
+                }
+            }
+        }
+        if !all_literal {
+            continue;
+        }
+        let canonical = if cur_segs.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", cur_segs.join("/"))
+        };
+        // Only pre-bake when the route's own component doesn't introduce dynamic sub-routes.
+        let comp_has_subroutes = !node.component.is_empty()
+            && protocol.fragments.get(&node.component).is_some_and(|l| {
+                l.fragments
+                    .iter()
+                    .any(|f| matches!(f.fragment.as_ref(), Some(Fragment::Route(_))))
+            });
+        if !comp_has_subroutes && seen.insert(canonical.clone()) {
+            out.push(canonical);
+        }
+        for child in node.children.iter().rev() {
+            stack.push((child, cur_segs.clone(), depth + 1));
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+fn build_static_entry_bootstrap_from_plan(
+    protocol: &WebUIProtocol,
+    entry_id: &str,
+    reachable: Vec<String>,
+    extra_style_roots: &[String],
+    style_meta: (
+        &BTreeMap<String, AnalyzedStyleClosure>,
+        &[AnalyzedStyleResource],
+    ),
 ) -> StaticEntryBootstrap {
-    let reachable = codegen::collect_static_reachable_components(protocol, entry_id);
+    let (style_closures, style_resources) = style_meta;
     let strategy = protocol.css_strategy();
 
     // Shadow Link preloads at head_end.
@@ -1476,8 +1589,14 @@ fn build_static_entry_bootstrap(
     let mut style_inventory_hex = String::new();
 
     if !protocol.style_closures.is_empty() {
-        let mut candidate_roots: Vec<&str> = Vec::with_capacity(reachable.len() + 1);
+        let mut candidate_roots: Vec<&str> =
+            Vec::with_capacity(reachable.len() + extra_style_roots.len() + 1);
         candidate_roots.push(entry_id);
+        for name in extra_style_roots {
+            if codegen::is_style_root(protocol, name) {
+                candidate_roots.push(name.as_str());
+            }
+        }
         for name in &reachable {
             if codegen::is_style_root(protocol, name) {
                 candidate_roots.push(name.as_str());

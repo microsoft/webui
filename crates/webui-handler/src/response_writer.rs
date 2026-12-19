@@ -215,6 +215,12 @@ macro_rules! bytes_response_writer_methods {
         }
 
         #[inline]
+        fn write_raw_utf8_bytes(&mut self, bytes: &[u8]) -> Option<$crate::Result<()>> {
+            self.$field.extend_from_slice(bytes);
+            Some(Ok(()))
+        }
+
+        #[inline]
         fn write_boolean_attribute(&mut self, name: &str) -> $crate::Result<()> {
             self.$field.push(b' ');
             self.$field.extend_from_slice(name.as_bytes());
