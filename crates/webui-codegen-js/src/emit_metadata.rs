@@ -662,7 +662,18 @@ fn emit_static_bootstrap_cache(out: &mut String, analyzed: &AnalyzedProtocol<'_>
     }
     out.push_str("const _STATIC_CACHE = Object.create(null);\n");
     out.push_str(
-        r#"function _getStaticPlan(entryId) {
+        r#"function _getTemplatesJson(sh) {
+  if (sh.templatesJson === undefined) sh.templatesJson = _buildBootstrapTemplatesJson(sh.reach, null);
+  return sh.templatesJson;
+}
+function _getTemplatesSuffixBytes(sh) {
+  if (sh.templatesSuffixBytes === null) {
+    const tj = _getTemplatesJson(sh);
+    sh.templatesSuffixBytes = tj !== null ? _enc(',"templates":' + tj + "}</script>\n") : _enc("}</script>\n");
+  }
+  return sh.templatesSuffixBytes;
+}
+function _getStaticPlan(entryId) {
   let plan = _STATIC_CACHE[entryId];
   if (plan !== undefined) return plan;
   const reach = _collectReachable(entryId, null, null, false);
@@ -692,12 +703,10 @@ fn emit_static_bootstrap_cache(out: &mut String, analyzed: &AnalyzedProtocol<'_>
   for (let i = 0; i < reach.length; i++) {
     if (_isStyleRoot(reach[i])) styleRoots.push(reach[i]);
   }
-  const templatesJson = _buildBootstrapTemplatesJson(reach);
-  const templatesSuffixBytes = templatesJson !== null ? _enc(',"templates":' + templatesJson + "}</script>\n") : _enc("}</script>\n");
   const cssHrefsStr = cssHrefs.length > 0 ? _jstr(cssHrefs) : null;
   const styleSpecsStr = styleSpecs.length > 0 ? _jstr(styleSpecs) : null;
   const keyPrefixes = surf.keys.map((k) => JSON.stringify(k) + ":");
-  plan = { reach, surf, keyPrefixes, reads, cssHrefs, cssHrefsStr, styleSpecs, styleSpecsStr, styleRoots, templatesJson, templatesSuffixBytes, stylesByBis: Object.create(null), stylesByBisCount: 0 };
+  plan = { reach, surf, keyPrefixes, reads, cssHrefs, cssHrefsStr, styleSpecs, styleSpecsStr, styleRoots, templatesJson: undefined, templatesSuffixBytes: null, stylesByBis: Object.create(null), stylesByBisCount: 0 };
   _STATIC_CACHE[entryId] = plan;
   return plan;
 }
@@ -705,17 +714,16 @@ fn emit_static_bootstrap_cache(out: &mut String, analyzed: &AnalyzedProtocol<'_>
     );
 
     if analyzed.flags.has_routes {
-        out.push_str("const _ROUTE_CACHE = new Map();\n");
+        out.push_str("const _ROUTE_CACHE = new Map();\nconst _ROUTE_SHAPE_CACHE = new Map();\n");
         out.push_str(
-            r#"function _getRoutePlan(entryId, reqPath) {
-  const ck = entryId + "\0" + reqPath;
-  let plan = _ROUTE_CACHE.get(ck);
-  if (plan !== undefined) return plan;
-  const reach = _collectReachable(entryId, reqPath, null, false);
-  const chainPlan = _collectChainPlan(entryId, reqPath);
-  const chainEntries = chainPlan.entries;
-  const chainJson = new Array(chainEntries.length);
-  for (let i = 0; i < chainEntries.length; i++) chainJson[i] = _chainEntryJson(chainEntries[i]);
+            r#"function _getRouteShared(entryId, reach, chainEntries) {
+  let sk = entryId + "\0" + reach.join("\x01") + "\0";
+  for (let i = 0; i < chainEntries.length; i++) {
+    const e = chainEntries[i];
+    sk += e.comp + "\x02" + (e.pe || "") + "\x02" + (e.er || "") + "\x01";
+  }
+  let sh = _ROUTE_SHAPE_CACHE.get(sk);
+  if (sh !== undefined) return sh;
   const surf = _collectStateSurface(reach, true);
 "#,
         );
@@ -757,6 +765,18 @@ fn emit_static_bootstrap_cache(out: &mut String, analyzed: &AnalyzedProtocol<'_>
       }
     }
   }
+  const cssHrefsStr = cssHrefs.length > 0 ? _jstr(cssHrefs) : null;
+  const styleSpecsStr = styleSpecs.length > 0 ? _jstr(styleSpecs) : null;
+  const keyPrefixes = surf.keys.map((k) => JSON.stringify(k) + ":");
+  sh = { reach, surf, keyPrefixes, reads, cssHrefs, cssHrefsStr, styleSpecs, styleSpecsStr, styleRoots, cfragInv, templatesJson: undefined, templatesSuffixBytes: null, stylesByBis: Object.create(null), stylesByBisCount: 0 };
+  if (_ROUTE_SHAPE_CACHE.size >= 64) _ROUTE_SHAPE_CACHE.delete(_ROUTE_SHAPE_CACHE.keys().next().value);
+  _ROUTE_SHAPE_CACHE.set(sk, sh);
+  return sh;
+}
+function _getRouteNeededRoots(plan, entryId, reqPath) {
+  if (plan.neededRoots !== undefined) return plan.neededRoots;
+  const sh = plan.shared;
+  const surf = sh.surf, reads = sh.reads, reach = sh.reach;
   let neededRoots = null;
   if (_USE_COMP_PROJ && surf.mode === 1) {
     let allProjected = true;
@@ -832,13 +852,21 @@ fn emit_static_bootstrap_cache(out: &mut String, analyzed: &AnalyzedProtocol<'_>
     }
     if (allProjected) neededRoots = nr;
   }
-  const templatesJson = _buildBootstrapTemplatesJson(reach, null);
-  const templatesSuffixBytes = templatesJson !== null ? _enc(',"templates":' + templatesJson + "}</script>\n") : _enc("}</script>\n");
+  plan.neededRoots = neededRoots;
+  return neededRoots;
+}
+function _getRoutePlan(entryId, reqPath) {
+  const ck = entryId + "\0" + reqPath;
+  let plan = _ROUTE_CACHE.get(ck);
+  if (plan !== undefined) return plan;
+  const reach = _collectReachable(entryId, reqPath, null, false);
+  const chainPlan = _collectChainPlan(entryId, reqPath);
+  const chainEntries = chainPlan.entries;
+  const shared = _getRouteShared(entryId, reach, chainEntries);
+  const chainJson = new Array(chainEntries.length);
+  for (let i = 0; i < chainEntries.length; i++) chainJson[i] = _chainEntryJson(chainEntries[i]);
   const chainStr = chainJson.length > 0 ? _jstr(chainJson) : null;
-  const cssHrefsStr = cssHrefs.length > 0 ? _jstr(cssHrefs) : null;
-  const styleSpecsStr = styleSpecs.length > 0 ? _jstr(styleSpecs) : null;
-  const keyPrefixes = surf.keys.map((k) => JSON.stringify(k) + ":");
-  plan = { reach, chainPlan, chainJson, chainStr, surf, keyPrefixes, reads, cssHrefs, cssHrefsStr, styleSpecs, styleSpecsStr, styleRoots, cfragInv, neededRoots, templatesJson, templatesSuffixBytes, stylesByBis: Object.create(null), stylesByBisCount: 0 };
+  plan = { shared, chainPlan, chainJson, chainStr, neededRoots: undefined };
   if (_ROUTE_CACHE.size >= 128) _ROUTE_CACHE.delete(_ROUTE_CACHE.keys().next().value);
   _ROUTE_CACHE.set(ck, plan);
   return plan;

@@ -2650,7 +2650,7 @@ export function streamResponse(options) {{
             "null"
         },
         allow_expr = if analyzed.flags.has_routes && analyzed.hydration && !analyzed.flags.has_lazy_if {
-            "_getCtxRoutePlan(ctx).neededRoots"
+            "_getRouteNeededRoots(_getCtxRoutePlan(ctx), entryId, reqPath)"
         } else {
             "null"
         }

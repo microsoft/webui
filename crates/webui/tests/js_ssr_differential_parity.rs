@@ -3748,11 +3748,32 @@ if (s3.bytes.byteLength < 4096 && s3.bytes.buffer.byteLength !== slabSize && s3.
   throw new Error("small flushing step eagerly promoted to _bwNew: backing=" + s3.bytes.buffer.byteLength + " len=" + s3.bytes.byteLength);
 }
 
-// (c) >140 distinct parameterized paths continue working cleanly with bounded cache eviction.
+// (c) >140 distinct parameterized paths continue working cleanly with bounded cache eviction,
+//     share one _ROUTE_SHAPE_CACHE entry, and lazily encode templatesSuffixBytes only on renderToBytes().
+import { readFileSync } from "node:fs";
+const src = readFileSync(process.argv[1], "utf8") + "\nexport const __caches = () => ({ route: _ROUTE_CACHE, shape: _ROUTE_SHAPE_CACHE });\n";
+const inspMod = await import("data:text/javascript;base64," + Buffer.from(src, "utf8").toString("base64"));
 for (let i = 0; i < 140; i++) {
-  const html = mod.render({ routeContentMsg: "m" + i, templateLessMsg: "t" + i, items: [] }, { requestPath: "/items/" + i });
+  const st = { routeContentMsg: "m" + i, templateLessMsg: "t" + i, items: [] };
+  const html = inspMod.render(st, { requestPath: "/items/" + i });
   if (!html.includes("m" + i) || !html.includes("t" + i)) throw new Error("route render failed at " + i);
 }
+const cAfterStr = inspMod.__caches();
+if (cAfterStr.route.size !== 128) throw new Error("expected _ROUTE_CACHE size 128, got " + cAfterStr.route.size);
+if (cAfterStr.shape.size !== 1) throw new Error("expected 1 shared shape across 140 parameterized URLs, got " + cAfterStr.shape.size);
+const onlyShape = cAfterStr.shape.values().next().value;
+if (onlyShape.templatesSuffixBytes !== null) throw new Error("render() must not eagerly encode templatesSuffixBytes");
+for (const entry of cAfterStr.route.values()) {
+  if (entry.shared !== onlyShape) throw new Error("parameterized URL entries must share one shape object");
+}
+// Byte path lazily encodes templatesSuffixBytes once and matches render() byte-for-byte.
+for (let i = 0; i < 5; i++) {
+  const st = { routeContentMsg: "b" + i, templateLessMsg: "tb" + i, items: [{ label: "x" }] };
+  const strOut = inspMod.render(st, { requestPath: "/items/" + i });
+  const byteOut = Buffer.from(inspMod.renderToBytes(st, { requestPath: "/items/" + i }));
+  if (!byteOut.equals(Buffer.from(strOut, "utf8"))) throw new Error("renderToBytes mismatch at /items/" + i);
+}
+if (onlyShape.templatesSuffixBytes === null) throw new Error("renderToBytes() should populate templatesSuffixBytes lazily");
 "#;
     let out1 = Command::new("node")
         .arg("--input-type=module")
