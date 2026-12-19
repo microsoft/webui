@@ -1,5 +1,5 @@
 name: microsoft_webui
-version: 3.6.1
+version: 3.6.2
 description: >-
   Official server-side Dart FFI binding for Microsoft WebUI compiled HTML, CSS,
   and streaming templates.
