@@ -171,8 +171,8 @@ pub(crate) struct AnalyzedProtocol<'a> {
     pub(crate) template_attr_fragments: HashSet<&'a str>,
     /// `<fallback>` fragment trees rendered without hydration markers during `advance()` deferral.
     pub(crate) plain_ssr_fragments: HashSet<&'a str>,
-    /// Top-level state root keys read by server templates or narrow `hydration_reads` plans.
-    pub(crate) server_read_roots: BTreeMap<&'a str, ()>,
+    /// Per-fragment top-level state root keys read during SSR (for route-scoped streaming state pruning).
+    pub(crate) fragment_read_roots: HashMap<&'a str, Vec<&'a str>>,
     /// Component/client-fragment tag -> deterministic bit index (matches `build_component_index`).
     pub(crate) component_index: BTreeMap<&'a str, u32>,
     /// Style resource name -> deterministic bit index (matches `build_style_resource_index` fallback).
@@ -192,6 +192,12 @@ pub(crate) struct AnalyzedProtocol<'a> {
     pub(crate) prepared_shadow_styles: HashMap<&'a str, (String, u32, bool)>,
     /// Boundary declarations keyed by `declaration_id` -> `(owner, name)`.
     pub(crate) boundary_declarations: BTreeMap<u32, (&'a str, &'a str)>,
+    /// `<for>` loop fragment IDs whose iterations flush buffered HTML into `ctx.bw`.
+    pub(crate) bw_flush_loops: HashSet<&'a str>,
+    /// Fragment IDs that may write directly into `ctx.bw` when rendering to bytes.
+    pub(crate) bw_flushing_fragments: HashSet<&'a str>,
+    /// Component tags whose template fragment list is empty and has no CSS/module side effects.
+    pub(crate) empty_components: HashSet<&'a str>,
 }
 
 impl<'a> AnalyzedProtocol<'a> {
@@ -236,7 +242,10 @@ impl<'a> AnalyzedProtocol<'a> {
         let template_attr_fragments =
             collect_template_attr_only_fragments(protocol, &options.default_entry);
         let plain_ssr_fragments = collect_plain_ssr_fragments(protocol);
-        let server_read_roots = collect_server_read_roots(protocol);
+        let fragment_read_roots = collect_fragment_read_roots(protocol);
+        let (bw_flush_loops, bw_flushing_fragments) =
+            compute_bw_flushing(protocol, &options.default_entry);
+        let empty_components = compute_empty_components(protocol, &components);
 
         Ok(Self {
             protocol,
@@ -252,7 +261,7 @@ impl<'a> AnalyzedProtocol<'a> {
             inline_fragments,
             template_attr_fragments,
             plain_ssr_fragments,
-            server_read_roots,
+            fragment_read_roots,
             component_index,
             style_resource_index,
             style_chunk_index,
@@ -263,6 +272,9 @@ impl<'a> AnalyzedProtocol<'a> {
             light_asset_links_html,
             prepared_shadow_styles,
             boundary_declarations,
+            bw_flush_loops,
+            bw_flushing_fragments,
+            empty_components,
         })
     }
 
@@ -1040,6 +1052,117 @@ fn reaches_self(protocol: &WebUIProtocol, start: &str) -> bool {
     false
 }
 
+/// Identify `<for>` loops and fragments that flush buffered chunks into `ctx.bw`
+/// during byte-oriented rendering (`renderToBytes` and `streamResponse`) to avoid
+/// flattening huge V8 ConsStrings or promoting ASCII sections to TwoByte.
+fn compute_bw_flushing<'a>(
+    protocol: &'a WebUIProtocol,
+    default_entry: &str,
+) -> (HashSet<&'a str>, HashSet<&'a str>) {
+    let mut flush_loops: HashSet<&'a str> = HashSet::new();
+    let mut flushing: HashSet<&'a str> = HashSet::new();
+
+    // First pass: mark loops whose body contains a component call (or nested loop)
+    // or that belong to a non-component entry fragment, plus fragments with routes/outlets/body_end.
+    for (id, list) in &protocol.fragments {
+        let is_entry_like = id == default_entry || !protocol.components.contains_key(id);
+        for frag in &list.fragments {
+            match frag.fragment.as_ref() {
+                Some(Fragment::Route(_)) | Some(Fragment::Outlet(_)) => {
+                    flushing.insert(id.as_str());
+                }
+                Some(Fragment::Signal(sig))
+                    if matches!(structural_signal_value(sig), Some("head_end" | "body_end")) =>
+                {
+                    flushing.insert(id.as_str());
+                }
+                Some(Fragment::ForLoop(fl))
+                    if is_entry_like
+                        || fragment_subtree_has_component(protocol, &fl.fragment_id) =>
+                {
+                    flush_loops.insert(fl.fragment_id.as_str());
+                    flushing.insert(id.as_str());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Iterative fixed-point propagation: any fragment calling a flushing target is also flushing.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (id, list) in &protocol.fragments {
+            if flushing.contains(id.as_str()) {
+                continue;
+            }
+            let calls_flushing = list
+                .fragments
+                .iter()
+                .any(|frag| match frag.fragment.as_ref() {
+                    Some(Fragment::Component(c)) => flushing.contains(c.fragment_id.as_str()),
+                    Some(Fragment::IfCond(ic)) => flushing.contains(ic.fragment_id.as_str()),
+                    Some(Fragment::ForLoop(fl)) => flushing.contains(fl.fragment_id.as_str()),
+                    _ => false,
+                });
+            if calls_flushing {
+                flushing.insert(id.as_str());
+                changed = true;
+            }
+        }
+    }
+
+    (flush_loops, flushing)
+}
+
+fn fragment_subtree_has_component(protocol: &WebUIProtocol, start: &str) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack = vec![start];
+    while let Some(curr) = stack.pop() {
+        if !visited.insert(curr) {
+            continue;
+        }
+        let Some(list) = protocol.fragments.get(curr) else {
+            continue;
+        };
+        for frag in &list.fragments {
+            match frag.fragment.as_ref() {
+                Some(Fragment::Component(_)) => return true,
+                Some(Fragment::IfCond(ic)) => stack.push(ic.fragment_id.as_str()),
+                Some(Fragment::ForLoop(fl)) => stack.push(fl.fragment_id.as_str()),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Components whose fragment list is completely empty and that have no Shadow CSS
+/// tree or CSS Module side effects can have their callsite elided completely.
+fn compute_empty_components<'a>(
+    protocol: &'a WebUIProtocol,
+    components: &BTreeMap<&'a str, PreparedComponent<'a>>,
+) -> HashSet<&'a str> {
+    let has_closures = !protocol.style_closures.is_empty();
+    let mut empty = HashSet::new();
+    for (&tag, comp) in components {
+        if has_closures && comp.uses_shadow_dom {
+            continue;
+        }
+        if comp.css_strategy == CssStrategy::Module {
+            continue;
+        }
+        if protocol
+            .fragments
+            .get(tag)
+            .is_some_and(|list| list.fragments.is_empty())
+        {
+            empty.insert(tag);
+        }
+    }
+    empty
+}
+
 /// Identify fragments that are ONLY referenced as `Attribute.template` targets
 /// (and never as entry, component, `<if>`, `<for>`, or `<route>` targets).
 fn collect_template_attr_only_fragments<'a>(
@@ -1130,113 +1253,160 @@ fn collect_plain_ssr_fragments(protocol: &WebUIProtocol) -> HashSet<&str> {
     set
 }
 
+fn add_read_root_path<'a>(roots: &mut BTreeMap<&'a str, ()>, path: &'a str) {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "true" || trimmed == "false" {
+        return;
+    }
+    if let Some(first) = trimmed.split('.').next() {
+        if !first.is_empty() {
+            roots.insert(first, ());
+        }
+    }
+}
+
+fn collect_cond_read_roots<'a>(cond: &'a ConditionExpr, roots: &mut BTreeMap<&'a str, ()>) {
+    let mut stack = vec![cond];
+    while let Some(node) = stack.pop() {
+        match node.expr.as_ref() {
+            Some(condition_expr::Expr::Identifier(id)) => add_read_root_path(roots, &id.value),
+            Some(condition_expr::Expr::Predicate(pred)) => {
+                add_read_root_path(roots, &pred.left);
+                if let webui_protocol::PredicateOperand::Path(p) =
+                    webui_protocol::PredicateOperand::classify(&pred.right)
+                {
+                    add_read_root_path(roots, p);
+                }
+            }
+            Some(condition_expr::Expr::Not(n)) => {
+                if let Some(inner) = n.condition.as_deref() {
+                    stack.push(inner);
+                }
+            }
+            Some(condition_expr::Expr::Compound(c)) => {
+                if let Some(r) = c.right.as_deref() {
+                    stack.push(r);
+                }
+                if let Some(l) = c.left.as_deref() {
+                    stack.push(l);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+fn collect_fragment_list_roots<'a>(
+    fragments: &'a [WebUIFragment],
+    roots: &mut BTreeMap<&'a str, ()>,
+) {
+    for frag in fragments {
+        match frag.fragment.as_ref() {
+            Some(Fragment::Signal(sig)) if structural_signal_value(sig).is_none() => {
+                add_read_root_path(roots, &sig.value);
+            }
+            Some(Fragment::Attribute(attr)) => {
+                if let Some(cond) = attr.condition_tree.as_ref() {
+                    collect_cond_read_roots(cond, roots);
+                }
+                if !attr.raw_value && attr.template.is_empty() && !attr.value.is_empty() {
+                    add_read_root_path(roots, &attr.value);
+                }
+            }
+            Some(Fragment::IfCond(ic)) => {
+                if let Some(cond) = ic.condition.as_ref() {
+                    collect_cond_read_roots(cond, roots);
+                }
+            }
+            Some(Fragment::ForLoop(fl)) => {
+                add_read_root_path(roots, &fl.collection);
+                if let Some(vc) = fl.virtual_config.as_deref() {
+                    if !vc.columns_path.is_empty() {
+                        add_read_root_path(roots, &vc.columns_path);
+                    }
+                    if !vc.count_path.is_empty() {
+                        add_read_root_path(roots, &vc.count_path);
+                    }
+                    if !vc.start_path.is_empty() {
+                        add_read_root_path(roots, &vc.start_path);
+                    }
+                    if let Some(sc) = vc.sticky_condition.as_ref() {
+                        collect_cond_read_roots(sc, roots);
+                    }
+                }
+            }
+            Some(Fragment::Boundary(b)) => {
+                if let Some(raw_key) = b.key.as_deref() {
+                    let trimmed = raw_key
+                        .trim()
+                        .strip_prefix("{{")
+                        .and_then(|s| s.strip_suffix("}}"))
+                        .unwrap_or(raw_key)
+                        .trim();
+                    add_read_root_path(roots, trimmed);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Collect per-fragment top-level state root keys (including any local `<if>`,
+/// `<for>`, attribute-template, and `<boundary>` fallback sub-fragments).
+fn collect_fragment_read_roots<'a>(protocol: &'a WebUIProtocol) -> HashMap<&'a str, Vec<&'a str>> {
+    let mut result = HashMap::with_capacity(protocol.fragments.len());
+    for id in protocol.fragments.keys() {
+        let mut roots: BTreeMap<&'a str, ()> = BTreeMap::new();
+        let mut visited: HashSet<&'a str> = HashSet::new();
+        let mut stack: Vec<&'a str> = vec![id.as_str()];
+        while let Some(curr) = stack.pop() {
+            if !visited.insert(curr) {
+                continue;
+            }
+            let Some(cur_list) = protocol.fragments.get(curr) else {
+                continue;
+            };
+            collect_fragment_list_roots(&cur_list.fragments, &mut roots);
+            for frag in &cur_list.fragments {
+                match frag.fragment.as_ref() {
+                    Some(Fragment::IfCond(ic)) => stack.push(ic.fragment_id.as_str()),
+                    Some(Fragment::ForLoop(fl)) => stack.push(fl.fragment_id.as_str()),
+                    Some(Fragment::Attribute(a)) if !a.template.is_empty() => {
+                        stack.push(a.template.as_str());
+                    }
+                    Some(Fragment::Boundary(b)) if !b.fallback_fragment_id.is_empty() => {
+                        stack.push(b.fallback_fragment_id.as_str());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(plan) = protocol.hydration_reads.get(id) {
+            for r in &plan.roots {
+                roots.insert(r.key.as_str(), ());
+            }
+        }
+        if !roots.is_empty() {
+            result.insert(id.as_str(), roots.into_keys().collect());
+        }
+    }
+    result
+}
+
 /// Collect every top-level state key that server-side template evaluation or
 /// narrow `hydration_reads` shaping can inspect during a streaming session.
+#[cfg(test)]
 fn collect_server_read_roots<'a>(protocol: &'a WebUIProtocol) -> BTreeMap<&'a str, ()> {
-    fn add_path<'a>(roots: &mut BTreeMap<&'a str, ()>, path: &'a str) {
-        let trimmed = path.trim();
-        if trimmed.is_empty() || trimmed == "true" || trimmed == "false" {
-            return;
-        }
-        if let Some(first) = trimmed.split('.').next() {
-            if !first.is_empty() {
-                roots.insert(first, ());
-            }
-        }
-    }
-
-    fn collect_cond<'a>(cond: &'a ConditionExpr, roots: &mut BTreeMap<&'a str, ()>) {
-        let mut stack = vec![cond];
-        while let Some(node) = stack.pop() {
-            match node.expr.as_ref() {
-                Some(condition_expr::Expr::Identifier(id)) => add_path(roots, &id.value),
-                Some(condition_expr::Expr::Predicate(pred)) => {
-                    add_path(roots, &pred.left);
-                    if let webui_protocol::PredicateOperand::Path(p) =
-                        webui_protocol::PredicateOperand::classify(&pred.right)
-                    {
-                        add_path(roots, p);
-                    }
-                }
-                Some(condition_expr::Expr::Not(n)) => {
-                    if let Some(inner) = n.condition.as_deref() {
-                        stack.push(inner);
-                    }
-                }
-                Some(condition_expr::Expr::Compound(c)) => {
-                    if let Some(r) = c.right.as_deref() {
-                        stack.push(r);
-                    }
-                    if let Some(l) = c.left.as_deref() {
-                        stack.push(l);
-                    }
-                }
-                None => {}
-            }
-        }
-    }
-
     let mut roots: BTreeMap<&'a str, ()> = BTreeMap::new();
     roots.insert("$webui", ());
-
     for plan in protocol.hydration_reads.values() {
         for r in &plan.roots {
             roots.insert(r.key.as_str(), ());
         }
     }
-
     for list in protocol.fragments.values() {
-        for frag in &list.fragments {
-            match frag.fragment.as_ref() {
-                Some(Fragment::Signal(sig)) if structural_signal_value(sig).is_none() => {
-                    add_path(&mut roots, &sig.value);
-                }
-                Some(Fragment::Attribute(attr)) => {
-                    if let Some(cond) = attr.condition_tree.as_ref() {
-                        collect_cond(cond, &mut roots);
-                    }
-                    if !attr.raw_value && attr.template.is_empty() && !attr.value.is_empty() {
-                        add_path(&mut roots, &attr.value);
-                    }
-                }
-                Some(Fragment::IfCond(ic)) => {
-                    if let Some(cond) = ic.condition.as_ref() {
-                        collect_cond(cond, &mut roots);
-                    }
-                }
-                Some(Fragment::ForLoop(fl)) => {
-                    add_path(&mut roots, &fl.collection);
-                    if let Some(vc) = fl.virtual_config.as_deref() {
-                        if !vc.columns_path.is_empty() {
-                            add_path(&mut roots, &vc.columns_path);
-                        }
-                        if !vc.count_path.is_empty() {
-                            add_path(&mut roots, &vc.count_path);
-                        }
-                        if !vc.start_path.is_empty() {
-                            add_path(&mut roots, &vc.start_path);
-                        }
-                        if let Some(sc) = vc.sticky_condition.as_ref() {
-                            collect_cond(sc, &mut roots);
-                        }
-                    }
-                }
-                Some(Fragment::Boundary(b)) => {
-                    if let Some(raw_key) = b.key.as_deref() {
-                        let trimmed = raw_key
-                            .trim()
-                            .strip_prefix("{{")
-                            .and_then(|s| s.strip_suffix("}}"))
-                            .unwrap_or(raw_key)
-                            .trim();
-                        add_path(&mut roots, trimmed);
-                    }
-                }
-                _ => {}
-            }
-        }
+        collect_fragment_list_roots(&list.fragments, &mut roots);
     }
-
     roots
 }
 
@@ -1256,27 +1426,29 @@ mod tests {
 
     #[test]
     fn collect_server_read_roots_keeps_dotted_boolean_named_keys_and_skips_bare_literals() {
-        let mut protocol = WebUIProtocol::default();
-        protocol.fragments = HashMap::from([(
-            "index.html".to_string(),
-            FragmentList {
-                contains_boundary: false,
-                fragments: vec![
-                    WebUIFragment {
-                        fragment: Some(Fragment::Signal(WebUIFragmentSignal {
-                            value: "true.label".to_string(),
-                            ..Default::default()
-                        })),
-                    },
-                    WebUIFragment {
-                        fragment: Some(Fragment::Signal(WebUIFragmentSignal {
-                            value: "false".to_string(),
-                            ..Default::default()
-                        })),
-                    },
-                ],
-            },
-        )]);
+        let protocol = WebUIProtocol {
+            fragments: HashMap::from([(
+                "index.html".to_string(),
+                FragmentList {
+                    contains_boundary: false,
+                    fragments: vec![
+                        WebUIFragment {
+                            fragment: Some(Fragment::Signal(WebUIFragmentSignal {
+                                value: "true.label".to_string(),
+                                ..Default::default()
+                            })),
+                        },
+                        WebUIFragment {
+                            fragment: Some(Fragment::Signal(WebUIFragmentSignal {
+                                value: "false".to_string(),
+                                ..Default::default()
+                            })),
+                        },
+                    ],
+                },
+            )]),
+            ..Default::default()
+        };
 
         let roots = collect_server_read_roots(&protocol);
         assert!(roots.contains_key("true"));

@@ -457,7 +457,20 @@ fn emit_fragment_graph(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
             }
             push_route_object(out, route);
         }
-        out.push_str("]}");
+        out.push(']');
+        if analyzed.flags.has_boundaries && analyzed.flags.has_routes {
+            if let Some(rks) = analyzed.fragment_read_roots.get(frag_id) {
+                out.push_str(",rk:[");
+                for (ri, rk) in rks.iter().enumerate() {
+                    if ri > 0 {
+                        out.push(',');
+                    }
+                    push_js_string(out, rk);
+                }
+                out.push(']');
+            }
+        }
+        out.push('}');
     }
     out.push_str("});\n");
 }
@@ -649,7 +662,18 @@ fn emit_static_bootstrap_cache(out: &mut String, analyzed: &AnalyzedProtocol<'_>
     }
     out.push_str("const _STATIC_CACHE = Object.create(null);\n");
     out.push_str(
-        r#"function _getStaticPlan(entryId) {
+        r#"function _getTemplatesJson(sh) {
+  if (sh.templatesJson === undefined) sh.templatesJson = _buildBootstrapTemplatesJson(sh.reach, null);
+  return sh.templatesJson;
+}
+function _getTemplatesSuffixBytes(sh) {
+  if (sh.templatesSuffixBytes === null) {
+    const tj = _getTemplatesJson(sh);
+    sh.templatesSuffixBytes = tj !== null ? _enc(',"templates":' + tj + "}</script>\n") : _enc("}</script>\n");
+  }
+  return sh.templatesSuffixBytes;
+}
+function _getStaticPlan(entryId) {
   let plan = _STATIC_CACHE[entryId];
   if (plan !== undefined) return plan;
   const reach = _collectReachable(entryId, null, null, false);
@@ -679,14 +703,177 @@ fn emit_static_bootstrap_cache(out: &mut String, analyzed: &AnalyzedProtocol<'_>
   for (let i = 0; i < reach.length; i++) {
     if (_isStyleRoot(reach[i])) styleRoots.push(reach[i]);
   }
-  const templatesJson = _buildBootstrapTemplatesJson(reach);
+  const cssHrefsStr = cssHrefs.length > 0 ? _jstr(cssHrefs) : null;
+  const styleSpecsStr = styleSpecs.length > 0 ? _jstr(styleSpecs) : null;
   const keyPrefixes = surf.keys.map((k) => JSON.stringify(k) + ":");
-  plan = { reach, surf, keyPrefixes, reads, cssHrefs, styleSpecs, styleRoots, templatesJson, stylesByBis: Object.create(null), stylesByBisCount: 0 };
+  plan = { reach, surf, keyPrefixes, reads, cssHrefs, cssHrefsStr, styleSpecs, styleSpecsStr, styleRoots, templatesJson: undefined, templatesSuffixBytes: null, stylesByBis: Object.create(null), stylesByBisCount: 0 };
   _STATIC_CACHE[entryId] = plan;
   return plan;
 }
 "#,
     );
+
+    if analyzed.flags.has_routes {
+        out.push_str("const _ROUTE_CACHE = new Map();\nconst _ROUTE_SHAPE_CACHE = new Map();\n");
+        out.push_str(
+            r#"function _getRouteShared(entryId, reach, chainEntries) {
+  let sk = entryId + "\0" + reach.join("\x01") + "\0";
+  for (let i = 0; i < chainEntries.length; i++) {
+    const e = chainEntries[i];
+    sk += e.comp + "\x02" + (e.pe || "") + "\x02" + (e.er || "") + "\x01";
+  }
+  let sh = _ROUTE_SHAPE_CACHE.get(sk);
+  if (sh !== undefined) return sh;
+  const surf = _collectStateSurface(reach, true);
+"#,
+        );
+        if analyzed.flags.has_hydration_reads {
+            out.push_str(
+                "  const reads = surf.mode === 1 ? _selectReadPlans(reach, surf.keys, false) : null;\n",
+            );
+        } else {
+            out.push_str("  const reads = null;\n");
+        }
+        out.push_str(
+            r#"  const cssHrefs = [];
+  const styleSpecs = [];
+  if (_CSS_MASK & 5) {
+    for (let i = 0; i < reach.length; i++) {
+      const c = _COMP[reach[i]];
+      if (!c) continue;
+      const st = c.cs !== undefined ? c.cs : _CSS_STRAT;
+      if (st === 0 && c.href) cssHrefs.push(c.href);
+      else if (st === 2 && c.rcss) styleSpecs.push(reach[i]);
+    }
+  }
+  const styleRoots = [entryId];
+  for (let i = 0; i < chainEntries.length; i++) {
+    const e = chainEntries[i];
+    styleRoots.push(e.comp);
+    if (e.pe) styleRoots.push(e.pe);
+    if (e.er) styleRoots.push(e.er);
+  }
+  for (let i = 0; i < reach.length; i++) {
+    if (_isStyleRoot(reach[i])) styleRoots.push(reach[i]);
+  }
+  const cfragInv = [];
+  if (Object.keys(_CFRAG).length > 0) {
+    for (let i = 0; i < reach.length; i++) {
+      if (_h(_CFRAG, reach[i])) {
+        const idx = _CIDX[reach[i]];
+        if (idx !== undefined) _setBit(cfragInv, idx);
+      }
+    }
+  }
+  const cssHrefsStr = cssHrefs.length > 0 ? _jstr(cssHrefs) : null;
+  const styleSpecsStr = styleSpecs.length > 0 ? _jstr(styleSpecs) : null;
+  const keyPrefixes = surf.keys.map((k) => JSON.stringify(k) + ":");
+  sh = { reach, surf, keyPrefixes, reads, cssHrefs, cssHrefsStr, styleSpecs, styleSpecsStr, styleRoots, cfragInv, templatesJson: undefined, templatesSuffixBytes: null, stylesByBis: Object.create(null), stylesByBisCount: 0 };
+  if (_ROUTE_SHAPE_CACHE.size >= 64) _ROUTE_SHAPE_CACHE.delete(_ROUTE_SHAPE_CACHE.keys().next().value);
+  _ROUTE_SHAPE_CACHE.set(sk, sh);
+  return sh;
+}
+function _getRouteNeededRoots(plan, entryId, reqPath) {
+  if (plan.neededRoots !== undefined) return plan.neededRoots;
+  const sh = plan.shared;
+  const surf = sh.surf, reads = sh.reads, reach = sh.reach;
+  let neededRoots = null;
+  if (_USE_COMP_PROJ && surf.mode === 1) {
+    let allProjected = true;
+    const nr = new Set(["$webui"]);
+    for (let i = 0; i < surf.keys.length; i++) nr.add(surf.keys[i]);
+    if (reads !== null) for (let i = 0; i < reads.keys.length; i++) nr.add(reads.keys[i]);
+    const srvVisited = new Set();
+    const srvStack = [{ id: entryId, base: "/" }];
+    while (srvStack.length > 0) {
+      const q = srvStack.pop();
+      if (!q.id) continue;
+      const vk = q.id + "\0" + q.base;
+      if (srvVisited.has(vk)) continue;
+      srvVisited.add(vk);
+      const cf = _CFRAG[q.id];
+      if (cf) {
+        if (cf.sm === 2) { allProjected = false; break; }
+        if (cf.sm === 1 || (cf.sm === null && cf.sk.length > 0)) {
+          for (let j = 0; j < cf.sk.length; j++) nr.add(cf.sk[j]);
+        }
+        for (let j = cf.d.length - 1; j >= 0; j--) srvStack.push({ id: cf.d[j], base: q.base });
+      }
+      const c = _COMP[cf ? cf.o : q.id];
+      if (c) {
+        if (c.hm === 2 || c.nm === 2) { allProjected = false; break; }
+        if (c.hm === 1 || (c.hm === 0 && c.hk.length > 0)) {
+          for (let j = 0; j < c.hk.length; j++) nr.add(c.hk[j]);
+        }
+        if (c.nm === 1 || (c.nm === null && c.nk.length > 0)) {
+          for (let j = 0; j < c.nk.length; j++) nr.add(c.nk[j]);
+        }
+      }
+      const g = _FGRAPH[q.id];
+      if (!g) continue;
+      if (g.rk) for (let j = 0; j < g.rk.length; j++) nr.add(g.rk[j]);
+      const best = g.r.length > 0 ? _bestRoute(g.r, reqPath, q.base) : null;
+      for (let j = g.e.length - 1; j >= 0; j--) {
+        const e = g.e[j];
+        if (e.k === 0 || e.k === 1 || e.k === 3) srvStack.push({ id: e.id, base: q.base });
+        else if (e.k === 2 && !e.lz) srvStack.push({ id: e.id, base: q.base });
+        else if (e.k === 4) {
+          const r = g.r[e.ri];
+          if (best !== null && (best.idx === e.ri || best.r.f === r.f)) {
+            const cb = _computeBase(reqPath, best.m.consumed);
+            if (r.cf) srvStack.push({ id: r.cf, base: cb });
+            if (r.f) srvStack.push({ id: r.f, base: cb });
+            let cur = r.ch, cbase = cb;
+            while (cur.length > 0) {
+              const cm = _bestRoute(cur, reqPath, cbase);
+              if (cm === null) break;
+              const nb = cm.m.consumed > 0 ? _computeBase(reqPath, cm.m.consumed) : cbase;
+              if (cm.r.cf) srvStack.push({ id: cm.r.cf, base: nb });
+              if (cm.r.f) srvStack.push({ id: cm.r.f, base: nb });
+              cur = cm.r.ch; cbase = nb;
+            }
+          }
+        }
+      }
+    }
+    if (allProjected) {
+      for (let i = 0; i < reach.length; i++) {
+        const nm = reach[i], cf = _CFRAG[nm], c = _COMP[cf ? cf.o : nm];
+        if (!c) { allProjected = false; break; }
+        const nmode = cf ? cf.sm : c.nm;
+        const nkeys = cf ? cf.sk : c.nk;
+        if (nmode === 2) { allProjected = false; break; }
+        if (nmode === 1 || (nmode === null && nkeys.length > 0)) {
+          for (let j = 0; j < nkeys.length; j++) nr.add(nkeys[j]);
+        }
+        const g = _FGRAPH[nm];
+        if (g && g.rk) for (let j = 0; j < g.rk.length; j++) nr.add(g.rk[j]);
+      }
+    }
+    if (allProjected) neededRoots = nr;
+  }
+  plan.neededRoots = neededRoots;
+  return neededRoots;
+}
+function _getRoutePlan(entryId, reqPath) {
+  const ck = entryId + "\0" + reqPath;
+  let plan = _ROUTE_CACHE.get(ck);
+  if (plan !== undefined) return plan;
+  const reach = _collectReachable(entryId, reqPath, null, false);
+  const chainPlan = _collectChainPlan(entryId, reqPath);
+  const chainEntries = chainPlan.entries;
+  const shared = _getRouteShared(entryId, reach, chainEntries);
+  const chainJson = new Array(chainEntries.length);
+  for (let i = 0; i < chainEntries.length; i++) chainJson[i] = _chainEntryJson(chainEntries[i]);
+  const chainStr = chainJson.length > 0 ? _jstr(chainJson) : null;
+  plan = { shared, chainPlan, chainJson, chainStr, neededRoots: undefined };
+  if (_ROUTE_CACHE.size >= 128) _ROUTE_CACHE.delete(_ROUTE_CACHE.keys().next().value);
+  _ROUTE_CACHE.set(ck, plan);
+  return plan;
+}
+"#,
+        );
+    }
 }
 
 /// Emit `renderPartial`, `renderComponentTemplates`, `tokens`, and ESM exports.

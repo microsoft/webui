@@ -11,12 +11,13 @@
 //! - Monomorphic object-literal prop passing for component callsites
 //! - Dense `Uint8Array` bitsets for component inventory and inline style tracking
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 
 use webui_protocol::{
-    web_ui_fragment::Fragment, CssStrategy, WebUIFragment, WebUIFragmentAttribute,
-    WebUIFragmentComponent, WebUIFragmentIf, WebUIFragmentSignal,
+    condition_expr, web_ui_fragment::Fragment, ConditionExpr, CssStrategy, PredicateOperand,
+    WebUIFragment, WebUIFragmentAttribute, WebUIFragmentComponent, WebUIFragmentIf,
+    WebUIFragmentSignal,
 };
 
 use crate::analyze::{
@@ -24,9 +25,10 @@ use crate::analyze::{
     AnalyzedProtocol,
 };
 use crate::expr::{
-    emit_condition_expr, emit_resolve_expr, ConditionDirective, ConditionSite, LexicalScope,
+    emit_condition_expr, emit_resolve_expr, is_object_prototype_key, ConditionDirective,
+    ConditionSite, KeyPool, LexicalScope,
 };
-use crate::js_str::{html_escape, is_js_ident, push_js_string};
+use crate::js_str::{html_escape, is_js_ident, push_js_string, push_prop_access};
 use crate::CodegenError;
 
 /// Maximum inline depth for nested `<if>`/`<for>` sub-fragments.
@@ -104,6 +106,7 @@ fn push_indent(out: &mut String, level: usize) {
 pub(crate) fn emit_renderers<'a>(
     out: &mut String,
     analyzed: &AnalyzedProtocol<'a>,
+    keys: &mut KeyPool,
 ) -> Result<HashSet<&'a str>, CodegenError> {
     emit_shared_render_helpers(out, analyzed);
 
@@ -111,7 +114,7 @@ pub(crate) fn emit_renderers<'a>(
     let mut needed: BTreeSet<&'a str> = BTreeSet::new();
 
     // Emit one JS function per non-inlined, non-template-attr-only fragment list.
-    for (slot, &frag_id) in analyzed.fragment_ids.iter().enumerate() {
+    for &frag_id in &analyzed.fragment_ids {
         if analyzed.inline_fragments.contains(frag_id)
             || analyzed.template_attr_fragments.contains(frag_id)
         {
@@ -121,11 +124,11 @@ pub(crate) fn emit_renderers<'a>(
             continue;
         }
         emitted.insert(frag_id);
-        emit_fragment_function(out, analyzed, frag_id, slot, &mut needed)?;
+        emit_fragment_function(out, analyzed, frag_id, &mut needed, keys)?;
     }
 
     // Drain any single-use targets reached through a non-inlined depth-cap edge.
-    emit_extra_standalone_fragments(out, analyzed, &mut emitted, &mut needed)?;
+    emit_extra_standalone_fragments(out, analyzed, &mut emitted, &mut needed, keys)?;
 
     // Emit fragment dispatch map and entry metadata.
     out.push_str("const _FNS = Object.assign(Object.create(null), {");
@@ -156,20 +159,19 @@ pub(crate) fn emit_extra_standalone_fragments<'a>(
     analyzed: &AnalyzedProtocol<'a>,
     emitted: &mut HashSet<&'a str>,
     needed: &mut BTreeSet<&'a str>,
+    keys: &mut KeyPool,
 ) -> Result<(), CodegenError> {
     while let Some(frag_id) = needed.pop_first() {
         if emitted.contains(frag_id) {
             continue;
         }
-        let slot = analyzed
-            .fragment_slots
-            .get(frag_id)
-            .copied()
-            .ok_or_else(|| {
-                CodegenError::InvalidProtocol(format!("missing fragment `{frag_id}`"))
-            })?;
+        if !analyzed.fragment_slots.contains_key(frag_id) {
+            return Err(CodegenError::InvalidProtocol(format!(
+                "missing fragment `{frag_id}`"
+            )));
+        }
         emitted.insert(frag_id);
-        emit_fragment_function(out, analyzed, frag_id, slot, needed)?;
+        emit_fragment_function(out, analyzed, frag_id, needed, keys)?;
     }
     Ok(())
 }
@@ -191,8 +193,16 @@ fn emit_shared_render_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>)
   }
   return s;
 }
+function _getCtxRoutePlan(ctx) {
+  if (ctx.routePlan === null) ctx.routePlan = _getRoutePlan(ctx.entryId, ctx.reqPath);
+  return ctx.routePlan;
+}
 function _ensureChain(ctx) {
-  if (ctx.chainPlan === null) ctx.chainPlan = _collectChainPlan(ctx.entryId, ctx.reqPath);
+  if (ctx.chainPlan === null) {
+    ctx.chainPlan = (_HAS_ROUTES && _HYDRATION && !ctx.hasLazy)
+      ? _getCtxRoutePlan(ctx).chainPlan
+      : _collectChainPlan(ctx.entryId, ctx.reqPath);
+  }
   return ctx.chainPlan;
 }
 function _emitActiveRouteStyles(ctx, preloaded) {
@@ -351,15 +361,35 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
     cachedStyles = plan.stylesByBis[bisKey];
     if (cachedStyles === undefined) {
       const delta = _collectStyleDelta(plan.styleRoots, null, (_CSS_MASK & 2) ? ctx.bis : null, true);
-      cachedStyles = { json: delta.json, styleInv: _styleInvHex(delta.resNames) };
+      cachedStyles = { json: delta.json, stylesEsc: _sj(delta.json), styleInv: _styleInvHex(delta.resNames) };
       if (plan.stylesByBisCount < 64) {
         plan.stylesByBis[bisKey] = cachedStyles;
         plan.stylesByBisCount++;
       }
     }
   }
-  const templatesJson = knownInv.length > 0 ? _buildBootstrapTemplatesJson(reach, knownInv) : plan.templatesJson;
   const stateJson = _writeSelectedState(s, plan.surf.mode, plan.surf.keys, plan.reads, null, plan.keyPrefixes);
+  if (ctx.bw !== null && knownInv.length === 0 && knownStyleInv.length === 0 && plan.styleSpecsStr === null) {
+    if (res.length > 0) _bwStr(ctx.bw, res);
+    let pre = '<script type="application/json" id="webui-data"';
+    if (ctx.nonce !== null) pre += ' nonce="' + ctx.nonce + '"';
+    pre += ">{";
+    let w = false;
+    if (_BUILD_ID) { pre += '"buildId":' + _jstr(_BUILD_ID) + ',"styleInventory":' + _jstr(cachedStyles.styleInv); w = true; }
+    if (ctx.ab !== null) { pre += (w ? ',"assetBase":' : '"assetBase":') + _jstr(ctx.ab); w = true; }
+    pre += (w ? ',"componentStyles":' : '"componentStyles":') + cachedStyles.stylesEsc;
+    if (plan.cssHrefsStr !== null) pre += ',"css":' + plan.cssHrefsStr;
+    pre += ',"inventory":' + _jstr(inv);
+    if (ctx.nonce !== null) pre += ',"nonce":' + _jstr(ctx.nonce);
+    pre += ',"state":';
+    _bwStr(ctx.bw, pre);
+    _bwStr(ctx.bw, _sj(stateJson));
+    _bwBytes(ctx.bw, _getTemplatesSuffixBytes(plan));
+    if (ctx.bodyInject !== null) _bwStr(ctx.bw, ctx.bodyInject);
+    if (ctx.inj.be !== null) _bwStr(ctx.bw, ctx.inj.be);
+    return "";
+  }
+  const templatesJson = knownInv.length > 0 ? _buildBootstrapTemplatesJson(reach, knownInv) : _getTemplatesJson(plan);
   res += '<script type="application/json" id="webui-data"';
   if (ctx.nonce !== null) res += ' nonce="' + ctx.nonce + '"';
   res += ">" + _writeBootstrapJson({
@@ -382,6 +412,103 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
   }) + "</script>\n";
   if (ctx.bodyInject !== null) res += ctx.bodyInject;
   if (ctx.inj.be !== null) res += ctx.inj.be;
+  if (ctx.bw !== null) { _bwStr(ctx.bw, res); return ""; }
+  return res;
+}
+"#,
+        );
+    } else if analyzed.flags.has_routes
+        && !analyzed.flags.has_lazy_if
+        && !analyzed.flags.has_virtual
+        && !has_non_style_inlined
+    {
+        out.push_str(
+            r#"  const plan = _getCtxRoutePlan(ctx);
+  const sh = plan.shared;
+  const reach = sh.reach;
+  if (_CSS_MASK & 4) {
+    for (let i = 0; i < reach.length; i++) res += _emitCssModule(ctx, reach[i]);
+  }
+  const knownInv = _resolveClientInv(ctx.invOpt);
+  const knownStyleInv = _resolveClientInv(ctx.sInvOpt);
+  let inv;
+  if (knownInv.length > 0 || sh.cfragInv.length > 0) {
+    const invArr = Array.from(ctx.rc);
+    if (sh.cfragInv.length > 0) _mergeInvBytes(invArr, sh.cfragInv);
+    if (knownInv.length > 0) _mergeInvBytes(invArr, knownInv);
+    inv = _encTrimInv(invArr);
+  } else {
+    inv = _encTrimInv(ctx.rc);
+  }
+  const bisKey = (_CSS_MASK & 2) ? _encTrimInv(ctx.bis) : "";
+  let cachedStyles;
+  if (knownStyleInv.length > 0) {
+    const delta = _collectStyleDelta(sh.styleRoots, knownStyleInv, (_CSS_MASK & 2) ? ctx.bis : null, true);
+    let styleInv = "";
+    if (_BUILD_ID) {
+      const sb = _parseInv(_styleInvHex(delta.resNames));
+      _mergeInvBytes(sb, knownStyleInv);
+      styleInv = _encTrimInv(sb);
+    }
+    cachedStyles = { json: delta.json, styleInv };
+  } else {
+    cachedStyles = sh.stylesByBis[bisKey];
+    if (cachedStyles === undefined) {
+      const delta = _collectStyleDelta(sh.styleRoots, null, (_CSS_MASK & 2) ? ctx.bis : null, true);
+      cachedStyles = { json: delta.json, stylesEsc: _sj(delta.json), styleInv: _styleInvHex(delta.resNames) };
+      if (sh.stylesByBisCount < 64) {
+        sh.stylesByBis[bisKey] = cachedStyles;
+        sh.stylesByBisCount++;
+      }
+    }
+  }
+  const stateJson = _writeSelectedState(s, sh.surf.mode, sh.surf.keys, sh.reads, null, sh.keyPrefixes);
+  if (ctx.bw !== null && knownInv.length === 0 && knownStyleInv.length === 0 && sh.styleSpecsStr === null) {
+    if (res.length > 0) _bwStr(ctx.bw, res);
+    let pre = '<script type="application/json" id="webui-data"';
+    if (ctx.nonce !== null) pre += ' nonce="' + ctx.nonce + '"';
+    pre += ">{";
+    let w = false;
+    if (_BUILD_ID) { pre += '"buildId":' + _jstr(_BUILD_ID) + ',"styleInventory":' + _jstr(cachedStyles.styleInv); w = true; }
+    if (ctx.ab !== null) { pre += (w ? ',"assetBase":' : '"assetBase":') + _jstr(ctx.ab); w = true; }
+    if (_CSS_MASK & 1) { pre += (w ? ',"documentLinkRoot":' : '"documentLinkRoot":') + _jstr(ctx.entryId); w = true; }
+    if (plan.chainStr !== null) { pre += (w ? ',"chain":' : '"chain":') + plan.chainStr; w = true; }
+    pre += (w ? ',"componentStyles":' : '"componentStyles":') + cachedStyles.stylesEsc;
+    if (sh.cssHrefsStr !== null) pre += ',"css":' + sh.cssHrefsStr;
+    pre += ',"inventory":' + _jstr(inv);
+    if (ctx.nonce !== null) pre += ',"nonce":' + _jstr(ctx.nonce);
+    pre += ',"state":';
+    _bwStr(ctx.bw, pre);
+    _bwStr(ctx.bw, _sj(stateJson));
+    _bwBytes(ctx.bw, _getTemplatesSuffixBytes(sh));
+    if (ctx.bodyInject !== null) _bwStr(ctx.bw, ctx.bodyInject);
+    if (ctx.inj.be !== null) _bwStr(ctx.bw, ctx.inj.be);
+    return "";
+  }
+  const templatesJson = knownInv.length > 0 ? _buildBootstrapTemplatesJson(reach, knownInv) : _getTemplatesJson(sh);
+  res += '<script type="application/json" id="webui-data"';
+  if (ctx.nonce !== null) res += ' nonce="' + ctx.nonce + '"';
+  res += ">" + _writeBootstrapJson({
+    styleInv: cachedStyles.styleInv,
+    ab: ctx.ab,
+    docLinkRoot: (_CSS_MASK & 1) ? ctx.entryId : null,
+    declId: null,
+    enclosingSpan: null,
+    chain: plan.chainJson,
+    stylesJson: cachedStyles.json,
+    cssHrefs: sh.cssHrefs,
+    inv,
+    nonce: ctx.nonce,
+    stateRef: null,
+    stateDelta: null,
+    stateJson,
+    styleSpecs: sh.styleSpecs,
+    templatesJson,
+    virtualSeeds: null,
+  }) + "</script>\n";
+  if (ctx.bodyInject !== null) res += ctx.bodyInject;
+  if (ctx.inj.be !== null) res += ctx.inj.be;
+  if (ctx.bw !== null) { _bwStr(ctx.bw, res); return ""; }
   return res;
 }
 "#,
@@ -484,6 +611,7 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
   }) + "</script>\n";
   if (ctx.bodyInject !== null) res += ctx.bodyInject;
   if (ctx.inj.be !== null) res += ctx.inj.be;
+  if (ctx.bw !== null) { _bwStr(ctx.bw, res); return ""; }
   return res;
 }
 "#,
@@ -491,7 +619,30 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
     }
 }
 
-fn emit_route_render_helpers(out: &mut String, _analyzed: &AnalyzedProtocol<'_>) {
+fn emit_route_render_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
+    if analyzed.flags.has_boundaries {
+        out.push_str(
+            r#"function _routeFlush(ctx, s) {
+  if (s.length === 0) return;
+  if (ctx.bw !== null) _bwStr(ctx.bw, s);
+  else _strPut(ctx, s);
+}
+function _routeCanFlush(ctx) {
+  return ctx.bw !== null || (ctx.str !== null && !ctx.str.captureStr && !ctx.str.openActive);
+}
+"#,
+        );
+    } else {
+        out.push_str(
+            r#"function _routeFlush(ctx, s) {
+  if (s.length > 0) _bwStr(ctx.bw, s);
+}
+function _routeCanFlush(ctx) {
+  return ctx.bw !== null;
+}
+"#,
+        );
+    }
     out.push_str(
         r#"function _renderGeneratedComponent(ctx, s, _so, tag, allowBufferedStyleSource) {
   if (ctx.zstr) {
@@ -517,7 +668,13 @@ fn emit_route_render_helpers(out: &mut String, _analyzed: &AnalyzedProtocol<'_>)
   if (owns) ctx.ssr.push({ tag, routed: [] });
   const fn = _FNS[tag];
   if (!fn) throw new Error("Missing fragment: " + tag);
-  res += fn(ctx, s, _so, null, null);
+  if (_routeCanFlush(ctx)) {
+    if (res.length > 0) { _routeFlush(ctx, res); res = ""; }
+    const sub = fn(ctx, s, _so, null, null);
+    if (sub.length > 0) _routeFlush(ctx, sub);
+  } else {
+    res += fn(ctx, s, _so, null, null);
+  }
   if (owns) ctx.ssr.pop();
   if (savedStrBss) ctx.str.styleSrcScope = true;
   ctx.bss = savedBss;
@@ -529,7 +686,11 @@ function _renderRoute(ctx, s, _so, r, best) {
   if (r.f) res += ' component="' + r.f + '"';
   if (r.ex) res += " exact";
   res += _routeNavAttrs(r);
-  if (!isMatched) return res + ' style="display:none"></webui-route>';
+  if (!isMatched) {
+    res += ' style="display:none"></webui-route>';
+    if (_routeCanFlush(ctx)) { _routeFlush(ctx, res); return ""; }
+    return res;
+  }
   const ri = ctx.routeChainIdx++;
   res += ' data-ri="' + ri + '" active>';
   const savedBase = ctx.routeBase;
@@ -541,7 +702,13 @@ function _renderRoute(ctx, s, _so, r, best) {
   if (r.cf) {
     const cfFn = _FNS[r.cf];
     if (!cfFn) throw new Error("Missing fragment: " + r.cf);
-    res += cfFn(ctx, s, _so, null, null);
+    if (_routeCanFlush(ctx)) {
+      if (res.length > 0) { _routeFlush(ctx, res); res = ""; }
+      const sub = cfFn(ctx, s, _so, null, null);
+      if (sub.length > 0) _routeFlush(ctx, sub);
+    } else {
+      res += cfFn(ctx, s, _so, null, null);
+    }
   }
   if (r.f) {
     const comp = _COMP[r.f];
@@ -550,20 +717,31 @@ function _renderRoute(ctx, s, _so, r, best) {
     if (comp && comp.inter) res += " data-webui-interaction";
     if (ctx.str !== null) res += _strPrepGenRootStr(ctx, r.f);
     res += ">";
-    res += _renderGeneratedComponent(ctx, s, _so, r.f, r.ss);
+    if (_routeCanFlush(ctx)) {
+      if (res.length > 0) { _routeFlush(ctx, res); res = ""; }
+      _renderGeneratedComponent(ctx, s, _so, r.f, r.ss);
+    } else {
+      res += _renderGeneratedComponent(ctx, s, _so, r.f, r.ss);
+    }
     res += "</" + r.f + ">";
   }
   ctx.bss = savedBss;
   ctx.routeBase = savedBase;
   ctx.routeChildren = savedChildren;
-  return res + "</webui-route>";
+  res += "</webui-route>";
+  if (_routeCanFlush(ctx)) { _routeFlush(ctx, res); return ""; }
+  return res;
 }
 function _renderOutlet(ctx, s, _so, outletStyleSource) {
   const children = ctx.routeChildren;
   ctx.routeChildren = [];
   if (!children || children.length === 0) return "";
   const best = _bestRoute(children, ctx.reqPath, ctx.routeBase);
-  if (best === null) return _hiddenRoutes(children, 0, children.length);
+  if (best === null) {
+    const h = _hiddenRoutes(children, 0, children.length);
+    if (_routeCanFlush(ctx)) { if (h.length > 0) _routeFlush(ctx, h); return ""; }
+    return h;
+  }
   let res = _hiddenRoutes(children, 0, best.idx);
   const mc = best.r;
   if (mc.f) {
@@ -582,19 +760,32 @@ function _renderOutlet(ctx, s, _so, outletStyleSource) {
     if (mc.cf) {
       const cfFn = _FNS[mc.cf];
       if (!cfFn) throw new Error("Missing fragment: " + mc.cf);
-      res += cfFn(ctx, s, _so, null, null);
+      if (_routeCanFlush(ctx)) {
+        if (res.length > 0) { _routeFlush(ctx, res); res = ""; }
+        const sub = cfFn(ctx, s, _so, null, null);
+        if (sub.length > 0) _routeFlush(ctx, sub);
+      } else {
+        res += cfFn(ctx, s, _so, null, null);
+      }
     }
     res += "<" + mc.f;
     if (comp && comp.inter) res += " data-webui-interaction";
     if (ctx.str !== null) res += _strPrepGenRootStr(ctx, mc.f);
     res += ">";
-    res += _renderGeneratedComponent(ctx, s, _so, mc.f, allowBss);
+    if (_routeCanFlush(ctx)) {
+      if (res.length > 0) { _routeFlush(ctx, res); res = ""; }
+      _renderGeneratedComponent(ctx, s, _so, mc.f, allowBss);
+    } else {
+      res += _renderGeneratedComponent(ctx, s, _so, mc.f, allowBss);
+    }
     ctx.bss = savedBss;
     res += "</" + mc.f + "></webui-route>";
     ctx.routeBase = savedBase;
     ctx.routeChildren = [];
   }
-  return res + _hiddenRoutes(children, best.idx + 1, children.length);
+  res += _hiddenRoutes(children, best.idx + 1, children.length);
+  if (_routeCanFlush(ctx)) { if (res.length > 0) _routeFlush(ctx, res); return ""; }
+  return res;
 }
 "#,
     );
@@ -617,27 +808,32 @@ enum EmitFrame<'a> {
     },
 }
 
-struct RenderEmitter<'a> {
-    out: &'a mut String,
-    analyzed: &'a AnalyzedProtocol<'a>,
+struct RenderEmitter<'a, 'b> {
+    out: &'b mut String,
+    analyzed: &'b AnalyzedProtocol<'a>,
+    keys: &'b mut KeyPool,
     chunks: ChunkEmitter,
     temp_id: usize,
     hydration: bool,
+    is_flushing: bool,
 }
 
-impl<'a> RenderEmitter<'a> {
+impl<'a, 'b> RenderEmitter<'a, 'b> {
     fn new(
-        out: &'a mut String,
-        analyzed: &'a AnalyzedProtocol<'a>,
-        indent: usize,
+        out: &'b mut String,
+        analyzed: &'b AnalyzedProtocol<'a>,
+        keys: &'b mut KeyPool,
         hydration: bool,
+        is_flushing: bool,
     ) -> Self {
         Self {
             out,
             analyzed,
-            chunks: ChunkEmitter::new(indent),
+            keys,
+            chunks: ChunkEmitter::new(1),
             temp_id: 0,
             hydration,
+            is_flushing,
         }
     }
 
@@ -646,22 +842,161 @@ impl<'a> RenderEmitter<'a> {
         self.temp_id += 1;
         id
     }
+
+    fn emit_bw_flush(&mut self) {
+        if !self.is_flushing {
+            return;
+        }
+        self.chunks.flush(self.out);
+        push_indent(self.out, self.chunks.indent);
+        if self.analyzed.flags.has_boundaries {
+            self.out.push_str(
+                "if (out.length > 0) { if (ctx.bw !== null) { _bwStr(ctx.bw, out); out = \"\"; } else if (_st !== null && !_st.captureStr && !_st.openActive) { _strPut(ctx, out); out = \"\"; } }\n",
+            );
+        } else {
+            self.out.push_str(
+                "if (ctx.bw !== null && out.length > 0) { _bwStr(ctx.bw, out); out = \"\"; }\n",
+            );
+        }
+    }
+
+    fn emit_bw_loop_flush(&mut self) {
+        push_indent(self.out, self.chunks.indent);
+        if self.analyzed.flags.has_boundaries {
+            self.out.push_str(
+                "if (out.length >= 1024) { if (ctx.bw !== null) { _bwStr(ctx.bw, out); out = \"\"; } else if (_st !== null && !_st.captureStr && !_st.openActive) { _strPut(ctx, out); out = \"\"; } }\n",
+            );
+        } else {
+            self.out.push_str(
+                "if (ctx.bw !== null && out.length >= 1024) { _bwStr(ctx.bw, out); out = \"\"; }\n",
+            );
+        }
+    }
+}
+
+/// Collect component-local root names accessed via dotted paths (`root.prop`)
+/// at least twice in `fragments` (and its inlined sub-fragments) so `_fN` can
+/// hoist `const _r0 = _lo ? loc.<root> : undefined;` once at function entry.
+fn collect_hoisted_local_roots<'a>(
+    analyzed: &AnalyzedProtocol<'a>,
+    fragments: &'a [WebUIFragment],
+) -> Vec<&'a str> {
+    let mut counts: BTreeMap<&'a str, usize> = BTreeMap::new();
+    let mut loop_shadowed: HashSet<&'a str> = HashSet::new();
+    let mut stack: Vec<(&'a [WebUIFragment], usize)> = vec![(fragments, 0)];
+
+    let record_path = |path: &'a str, counts: &mut BTreeMap<&'a str, usize>| {
+        if let Some((first, _rest)) = path.split_once('.') {
+            if !first.is_empty() && first != "length" && !is_object_prototype_key(first) {
+                *counts.entry(first).or_insert(0) += 1;
+            }
+        }
+    };
+
+    let record_cond = |cond: &'a ConditionExpr, counts: &mut BTreeMap<&'a str, usize>| {
+        let mut cstack = vec![cond];
+        while let Some(node) = cstack.pop() {
+            match node.expr.as_ref() {
+                Some(condition_expr::Expr::Identifier(id)) => record_path(&id.value, counts),
+                Some(condition_expr::Expr::Predicate(pred)) => {
+                    record_path(&pred.left, counts);
+                    if let PredicateOperand::Path(p) = PredicateOperand::classify(&pred.right) {
+                        record_path(p, counts);
+                    }
+                }
+                Some(condition_expr::Expr::Not(n)) => {
+                    if let Some(inner) = n.condition.as_deref() {
+                        cstack.push(inner);
+                    }
+                }
+                Some(condition_expr::Expr::Compound(c)) => {
+                    if let Some(l) = c.left.as_deref() {
+                        cstack.push(l);
+                    }
+                    if let Some(r) = c.right.as_deref() {
+                        cstack.push(r);
+                    }
+                }
+                None => {}
+            }
+        }
+    };
+
+    while let Some((frags, depth)) = stack.pop() {
+        for item in frags {
+            match item.fragment.as_ref() {
+                Some(Fragment::Signal(sig)) if structural_signal_value(sig).is_none() => {
+                    record_path(&sig.value, &mut counts);
+                }
+                Some(Fragment::Attribute(attr)) => {
+                    if let Some(cond) = attr.condition_tree.as_ref() {
+                        record_cond(cond, &mut counts);
+                    } else if !attr.template.is_empty() {
+                        if let Some(tlist) = analyzed.protocol.fragments.get(&attr.template) {
+                            for tf in &tlist.fragments {
+                                if let Some(Fragment::Signal(sig)) = tf.fragment.as_ref() {
+                                    record_path(&sig.value, &mut counts);
+                                }
+                            }
+                        }
+                    } else if !attr.raw_value && !attr.value.is_empty() {
+                        record_path(&attr.value, &mut counts);
+                    }
+                }
+                Some(Fragment::IfCond(ic)) => {
+                    if let Some(cond) = ic.condition.as_ref() {
+                        record_cond(cond, &mut counts);
+                    }
+                    if depth < MAX_INLINE_DEPTH
+                        && analyzed.inline_fragments.contains(ic.fragment_id.as_str())
+                    {
+                        if let Some(body) = analyzed.protocol.fragments.get(&ic.fragment_id) {
+                            stack.push((&body.fragments, depth + 1));
+                        }
+                    }
+                }
+                Some(Fragment::ForLoop(fl)) => {
+                    record_path(&fl.collection, &mut counts);
+                    loop_shadowed.insert(fl.item.as_str());
+                    if depth < MAX_INLINE_DEPTH
+                        && fl.virtual_config.is_none()
+                        && analyzed.inline_fragments.contains(fl.fragment_id.as_str())
+                    {
+                        if let Some(body) = analyzed.protocol.fragments.get(&fl.fragment_id) {
+                            stack.push((&body.fragments, depth + 1));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    counts
+        .into_iter()
+        .filter(|&(k, c)| c >= 2 && !loop_shadowed.contains(k))
+        .map(|(k, _)| k)
+        .collect()
 }
 
 fn emit_fragment_function<'a>(
     out: &mut String,
     analyzed: &AnalyzedProtocol<'a>,
     frag_id: &'a str,
-    slot: usize,
     needed: &mut BTreeSet<&'a str>,
+    keys: &mut KeyPool,
 ) -> Result<(), CodegenError> {
     let Some(list) = analyzed.protocol.fragments.get(frag_id) else {
+        return Ok(());
+    };
+    let Some(&slot) = analyzed.fragment_slots.get(frag_id) else {
         return Ok(());
     };
     let fragments = list.fragments.as_slice();
     let is_component = analyzed.components.contains_key(frag_id);
     let is_entry = frag_id == analyzed.default_entry;
     let has_routes = fragment_list_has_routes(fragments);
+    let is_flushing = analyzed.bw_flushing_fragments.contains(frag_id);
 
     let mut scope = if is_entry && !is_component {
         LexicalScope::entry()
@@ -672,8 +1007,26 @@ fn emit_fragment_function<'a>(
     };
 
     let _ = writeln!(out, "function _f{slot}(ctx, s, _so, loc, lp) {{");
+    if analyzed.flags.has_boundaries {
+        out.push_str("  const _st = ctx.str;\n");
+    }
     if scope.has_locals {
         out.push_str("  const _lo = loc !== null;\n");
+    }
+    if is_component {
+        let roots = collect_hoisted_local_roots(analyzed, fragments);
+        for (ri, root) in roots.into_iter().enumerate() {
+            let val_var = format!("_r{ri}");
+            let obj_var = format!("_r{ri}o");
+            let _ = write!(out, "  const {val_var} = _lo ? ");
+            push_prop_access(out, "loc", root);
+            out.push_str(" : undefined;\n");
+            let _ = writeln!(
+                out,
+                "  const {obj_var} = {val_var} !== undefined && {val_var} !== _ABS && {val_var} !== null && typeof {val_var} === \"object\" && !Array.isArray({val_var}) && ((_lv = Object.getPrototypeOf({val_var})) === Object.prototype || _lv === null);"
+            );
+            scope.hoisted_locals.push((root, val_var, obj_var));
+        }
     }
     out.push_str("  let out = \"\";\n");
     if has_routes {
@@ -683,7 +1036,7 @@ fn emit_fragment_function<'a>(
     }
 
     let emit_hydration = analyzed.hydration && !analyzed.plain_ssr_fragments.contains(frag_id);
-    let mut em = RenderEmitter::new(out, analyzed, 1, emit_hydration);
+    let mut em = RenderEmitter::new(out, analyzed, keys, emit_hydration, is_flushing);
     let mut open_attr_start = false;
     let mut stack = vec![EmitFrame::Slice {
         frag_id,
@@ -708,12 +1061,14 @@ fn emit_fragment_function<'a>(
             }
             EmitFrame::EndFor { for_id } => {
                 em.chunks.flush(em.out);
+                if em.is_flushing && analyzed.bw_flush_loops.contains(for_id) {
+                    em.emit_bw_loop_flush();
+                }
                 em.chunks.indent -= 1;
                 push_indent(em.out, em.chunks.indent);
                 em.out.push_str("}\n");
                 scope.pop_loop();
                 if em.hydration {
-                    let _ = for_id;
                     em.chunks.push_static("<!--/wr-->");
                 }
             }
@@ -734,6 +1089,46 @@ fn emit_fragment_function<'a>(
                             i += 1;
                         }
                         Some(Fragment::Signal(sig)) => {
+                            if analyzed.flags.has_boundaries
+                                && !open_attr_start
+                                && i + 2 < frags.len()
+                            {
+                                if let (
+                                    Some(tag),
+                                    Some(Fragment::Raw(gt)),
+                                    Some(Fragment::Component(comp)),
+                                ) = (
+                                    structural_signal_value(sig)
+                                        .and_then(|v| v.strip_prefix("streaming_root:")),
+                                    frags[i + 1].fragment.as_ref(),
+                                    frags[i + 2].fragment.as_ref(),
+                                ) {
+                                    if gt.value == ">" && comp.fragment_id == tag {
+                                        let bit = analyzed.component_index.get(tag).copied();
+                                        let mut expr = String::with_capacity(64);
+                                        if let Some(idx) = bit {
+                                            expr.push_str("(_st!==null?_strFastRoot(_st,");
+                                            push_js_string(&mut expr, tag);
+                                            let _ = write!(
+                                                expr,
+                                                ",{},{})",
+                                                idx >> 3,
+                                                1u32 << (idx & 7)
+                                            );
+                                            expr.push_str(":\"\")");
+                                        } else {
+                                            expr.push_str("(_st!==null?_strFastRootAny(_st,");
+                                            push_js_string(&mut expr, tag);
+                                            expr.push_str("):\"\")");
+                                        }
+                                        em.chunks.push_expr(em.out, expr);
+                                        em.chunks.push_static(">");
+                                        em.emit_component(comp, None, true)?;
+                                        i += 3;
+                                        continue;
+                                    }
+                                }
+                            }
                             em.emit_signal(sig, &scope);
                             i += 1;
                         }
@@ -755,12 +1150,17 @@ fn emit_fragment_function<'a>(
                         }
                         Some(Fragment::Component(comp)) => {
                             open_attr_start = false;
-                            em.emit_component(comp, None)?;
+                            em.emit_component(comp, None, false)?;
                             i += 1;
                         }
                         Some(Fragment::IfCond(if_cond)) => {
-                            let cond_expr =
-                                emit_if_condition(analyzed.protocol, cur_id, if_cond, &scope)?;
+                            let cond_expr = emit_if_condition(
+                                analyzed.protocol,
+                                cur_id,
+                                if_cond,
+                                &scope,
+                                em.keys,
+                            )?;
                             if em.hydration {
                                 em.chunks.push_static("<!--wc-->");
                             }
@@ -822,6 +1222,12 @@ fn emit_fragment_function<'a>(
                                     ))
                                 })?;
                             needed.insert(if_cond.fragment_id.as_str());
+                            if analyzed
+                                .bw_flushing_fragments
+                                .contains(if_cond.fragment_id.as_str())
+                            {
+                                em.emit_bw_flush();
+                            }
                             let lp_arg = build_dynamic_loop_arg(&scope);
                             push_indent(em.out, em.chunks.indent);
                             let loc_arg = if scope.has_locals { "loc" } else { "null" };
@@ -838,7 +1244,8 @@ fn emit_fragment_function<'a>(
                             i += 1;
                         }
                         Some(Fragment::ForLoop(for_loop)) => {
-                            let collection_expr = emit_resolve_expr(&for_loop.collection, &scope);
+                            let collection_expr =
+                                emit_resolve_expr(&for_loop.collection, &scope, em.keys);
                             if em.hydration {
                                 em.chunks.push_static("<!--wr-->");
                             }
@@ -879,7 +1286,7 @@ fn emit_fragment_function<'a>(
                                 push_indent(em.out, em.chunks.indent);
                                 let _ = writeln!(
                                     em.out,
-                                    "const {obj_var} = {val_var} !== null && typeof {val_var} === \"object\" && !Array.isArray({val_var});"
+                                    "const {obj_var} = {val_var} !== null && typeof {val_var} === \"object\" && !Array.isArray({val_var}) && ((_lv = Object.getPrototypeOf({val_var})) === Object.prototype || _lv === null);"
                                 );
                                 scope.push_loop(&for_loop.item, val_var, obj_var);
                                 stack.push(EmitFrame::Slice {
@@ -917,7 +1324,14 @@ fn emit_fragment_function<'a>(
                             needed.insert(for_loop.fragment_id.as_str());
                             let outer_lp = build_dynamic_loop_arg(&scope);
                             let loc_arg = if scope.has_locals { "loc" } else { "null" };
-                            em.chunks.flush(em.out);
+                            if analyzed
+                                .bw_flushing_fragments
+                                .contains(for_loop.fragment_id.as_str())
+                            {
+                                em.emit_bw_flush();
+                            } else {
+                                em.chunks.flush(em.out);
+                            }
                             push_indent(em.out, em.chunks.indent);
                             let _ = write!(
                                 em.out,
@@ -925,6 +1339,13 @@ fn emit_fragment_function<'a>(
                             );
                             push_js_string(em.out, &for_loop.item);
                             let _ = writeln!(em.out, ",v:{val_var},p:{outer_lp}}});");
+                            if em.is_flushing
+                                && analyzed
+                                    .bw_flush_loops
+                                    .contains(for_loop.fragment_id.as_str())
+                            {
+                                em.emit_bw_loop_flush();
+                            }
                             em.chunks.indent -= 1;
                             push_indent(em.out, em.chunks.indent);
                             em.out.push_str("}\n");
@@ -936,7 +1357,7 @@ fn emit_fragment_function<'a>(
                         Some(Fragment::Route(_)) => {
                             let ri = route_counter;
                             route_counter += 1;
-                            em.chunks.flush(em.out);
+                            em.emit_bw_flush();
                             push_indent(em.out, em.chunks.indent);
                             em.out.push_str("out += _renderRoute(ctx, s, _so, _FGRAPH[");
                             push_js_string(em.out, cur_id);
@@ -944,7 +1365,7 @@ fn emit_fragment_function<'a>(
                             i += 1;
                         }
                         Some(Fragment::Outlet(outlet)) => {
-                            em.chunks.flush(em.out);
+                            em.emit_bw_flush();
                             push_indent(em.out, em.chunks.indent);
                             let _ = writeln!(
                                 em.out,
@@ -966,6 +1387,17 @@ fn emit_fragment_function<'a>(
     }
 
     em.chunks.flush(em.out);
+    if em.is_flushing {
+        if analyzed.flags.has_boundaries {
+            em.out.push_str(
+                "  if (ctx.bw !== null) { if (out.length > 0) _bwStr(ctx.bw, out); return \"\"; }\n  if (_st !== null && !_st.captureStr && !_st.openActive) { if (out.length > 0) _strPut(ctx, out); return \"\"; }\n",
+            );
+        } else {
+            em.out.push_str(
+                "  if (ctx.bw !== null) { if (out.length > 0) _bwStr(ctx.bw, out); return \"\"; }\n",
+            );
+        }
+    }
     em.out.push_str("  return out;\n}\n");
     Ok(())
 }
@@ -995,7 +1427,7 @@ fn find_straight_line_component(fragments: &[WebUIFragment], start: usize) -> Op
     None
 }
 
-impl RenderEmitter<'_> {
+impl RenderEmitter<'_, '_> {
     /// Emit a component callsite with batched variable evaluation, a single
     /// coalesced HTML attribute write, and a monomorphic JS object literal for
     /// its props.
@@ -1047,6 +1479,7 @@ impl RenderEmitter<'_> {
                                 frag_id,
                                 directive: ConditionDirective::BooleanAttr(&attr.name),
                             },
+                            self.keys,
                         )?;
                         let mut attr_lit = String::with_capacity(attr.name.len() + 4);
                         push_js_string(&mut attr_lit, &format!(" {}", attr.name));
@@ -1060,8 +1493,12 @@ impl RenderEmitter<'_> {
                                 .push(CallHtml::Expr(format!("(({cond_expr})?{attr_lit}:\"\")")));
                         }
                     } else if !attr.template.is_empty() {
-                        let raw_expr =
-                            emit_template_attr_expr(self.analyzed, &attr.template, scope)?;
+                        let raw_expr = emit_template_attr_expr(
+                            self.analyzed,
+                            &attr.template,
+                            scope,
+                            self.keys,
+                        )?;
                         if capture {
                             let tvar = format!("_t{}", self.next_id());
                             decls.push(format!("const {tvar} = {raw_expr};"));
@@ -1086,7 +1523,7 @@ impl RenderEmitter<'_> {
                             upsert_prop(&mut props, component_prop_name(attr), lit);
                         }
                     } else if !attr.value.is_empty() {
-                        let resolved = emit_resolve_expr(&attr.value, scope);
+                        let resolved = emit_resolve_expr(&attr.value, scope, self.keys);
                         if attr.complex {
                             if capture {
                                 let vvar = format!("_v{}", self.next_id());
@@ -1129,17 +1566,38 @@ impl RenderEmitter<'_> {
         }
 
         // Pass 2: emit all HTML opening-tag attributes in one coalesced run.
-        for item in html_items {
+        let mut root_fused = false;
+        let last_root_idx = html_items
+            .iter()
+            .rposition(|it| matches!(it, CallHtml::StreamingRoot(t) if t == &comp.fragment_id));
+        for (hi, item) in html_items.into_iter().enumerate() {
             match item {
                 CallHtml::Static(s) => self.chunks.push_static(&s),
                 CallHtml::Expr(e) => self.chunks.push_expr(self.out, e),
                 CallHtml::StreamingRoot(tag) => {
-                    self.chunks.flush(self.out);
-                    push_indent(self.out, self.chunks.indent);
-                    self.out
-                        .push_str("if (ctx.str !== null) out += _strRootSignalStr(ctx, ");
-                    push_js_string(self.out, &tag);
-                    self.out.push_str(");\n");
+                    if last_root_idx == Some(hi) {
+                        root_fused = true;
+                        let bit = self.analyzed.component_index.get(tag.as_str()).copied();
+                        let mut expr = String::with_capacity(64);
+                        if let Some(idx) = bit {
+                            expr.push_str("(_st!==null?_strFastRoot(_st,");
+                            push_js_string(&mut expr, &tag);
+                            let _ = write!(expr, ",{},{})", idx >> 3, 1u32 << (idx & 7));
+                            expr.push_str(":\"\")");
+                        } else {
+                            expr.push_str("(_st!==null?_strFastRootAny(_st,");
+                            push_js_string(&mut expr, &tag);
+                            expr.push_str("):\"\")");
+                        }
+                        self.chunks.push_expr(self.out, expr);
+                    } else {
+                        self.chunks.flush(self.out);
+                        push_indent(self.out, self.chunks.indent);
+                        self.out
+                            .push_str("if (_st !== null) out += _strRootSignalStr(ctx, ");
+                        push_js_string(self.out, &tag);
+                        self.out.push_str(");\n");
+                    }
                 }
             }
         }
@@ -1178,7 +1636,7 @@ impl RenderEmitter<'_> {
             Some(pvar)
         };
 
-        self.emit_component(comp, props_var.as_deref())
+        self.emit_component(comp, props_var.as_deref(), root_fused)
     }
 
     fn emit_attribute(
@@ -1205,6 +1663,7 @@ impl RenderEmitter<'_> {
                     frag_id,
                     directive: ConditionDirective::BooleanAttr(&attr.name),
                 },
+                self.keys,
             )?;
             let mut attr_lit = String::with_capacity(attr.name.len() + 4);
             push_js_string(&mut attr_lit, &format!(" {}", attr.name));
@@ -1227,7 +1686,8 @@ impl RenderEmitter<'_> {
         }
 
         if !attr.template.is_empty() {
-            let raw_expr = emit_template_attr_expr(self.analyzed, &attr.template, scope)?;
+            let raw_expr =
+                emit_template_attr_expr(self.analyzed, &attr.template, scope, self.keys)?;
             if maybe_collect {
                 self.chunks.flush(self.out);
                 let tvar = format!("_t{}", self.next_id());
@@ -1274,7 +1734,7 @@ impl RenderEmitter<'_> {
             return Ok(());
         }
 
-        let resolved = emit_resolve_expr(&attr.value, scope);
+        let resolved = emit_resolve_expr(&attr.value, scope, self.keys);
         if attr.complex {
             if maybe_collect {
                 self.chunks.flush(self.out);
@@ -1311,7 +1771,7 @@ impl RenderEmitter<'_> {
             return;
         }
 
-        let resolved = emit_resolve_expr(&sig.value, scope);
+        let resolved = emit_resolve_expr(&sig.value, scope, self.keys);
         if sig.raw {
             if self.hydration && !sig.raw_text_context {
                 self.chunks.flush(self.out);
@@ -1386,7 +1846,7 @@ impl RenderEmitter<'_> {
             return;
         }
         if structural == "body_end" {
-            self.chunks.flush(self.out);
+            self.emit_bw_flush();
             push_indent(self.out, self.chunks.indent);
             if !self.analyzed.flags.has_boundaries {
                 self.out.push_str("if (ctx.zstr) { if (!ctx.zhead) throw new Error(\"missing head_start before body_end\"); ctx.zbody = true; if (ctx.bodyInject !== null) out += ctx.bodyInject; if (ctx.inj.be !== null) out += ctx.inj.be; out += '<script type=\"application/json\" data-webui-boundary' + (ctx.nonce !== null ? ' nonce=\"' + _e(ctx.nonce) + '\"' : '') + '>[0,4,0,{}]</script><webui-hydrate></webui-hydrate>'; } else out += _emitBodyEnd(ctx, s);\n");
@@ -1411,6 +1871,7 @@ impl RenderEmitter<'_> {
         &mut self,
         comp: &WebUIFragmentComponent,
         inline_props_var: Option<&str>,
+        root_fused: bool,
     ) -> Result<(), CodegenError> {
         let tag = comp.fragment_id.as_str();
         let target_slot = self
@@ -1429,13 +1890,54 @@ impl RenderEmitter<'_> {
             .get(tag)
             .is_some_and(|c| c.css_strategy == CssStrategy::Module);
 
+        // Fast path: empty Light-DOM component with no CSS/module side effects!
+        if self.analyzed.empty_components.contains(tag) {
+            if self.analyzed.flags.has_boundaries && !root_fused {
+                self.chunks.flush(self.out);
+                push_indent(self.out, self.chunks.indent);
+                self.out
+                    .push_str("if (_st !== null) { _strConsumeParserRoot(_st, ");
+                push_js_string(self.out, tag);
+                if let Some(idx) = bit_index {
+                    self.out.push_str("); _strRecordTagBit(_st, ");
+                    push_js_string(self.out, tag);
+                    let _ = writeln!(self.out, ", {}, {}); }}", idx >> 3, 1u32 << (idx & 7));
+                } else {
+                    self.out.push_str("); _strRecordTag(_st, ");
+                    push_js_string(self.out, tag);
+                    self.out.push_str("); }\n");
+                }
+            }
+            if let Some(idx) = bit_index {
+                let byte_idx = idx >> 3;
+                let mask = 1u32 << (idx & 7);
+                if !root_fused {
+                    self.chunks.flush(self.out);
+                }
+                if self.chunks.terms.is_empty() && self.chunks.pending_static.is_empty() {
+                    push_indent(self.out, self.chunks.indent);
+                    let _ = writeln!(self.out, "ctx.rc[{byte_idx}] |= {mask};");
+                } else {
+                    // Emit bitset update inline as comma expression to preserve static chunk coalescing!
+                    self.chunks
+                        .push_expr(self.out, format!("(ctx.rc[{byte_idx}]|={mask},\"\")"));
+                }
+            }
+            if inline_props_var.is_none() && !root_fused {
+                self.chunks.flush(self.out);
+                push_indent(self.out, self.chunks.indent);
+                self.out.push_str("ctx.col = false;\n");
+            }
+            return Ok(());
+        }
+
         if emits_module {
             self.chunks.flush(self.out);
             push_indent(self.out, self.chunks.indent);
             self.out.push_str("out += _emitCssModule(ctx, ");
             push_js_string(self.out, tag);
             self.out.push_str(");\n");
-        } else if self.analyzed.flags.has_boundaries
+        } else if (self.analyzed.flags.has_boundaries && !root_fused)
             || inline_props_var.is_none()
             || owns_css_tree
             || suppress_bss
@@ -1443,14 +1945,22 @@ impl RenderEmitter<'_> {
             self.chunks.flush(self.out);
         }
 
-        if self.analyzed.flags.has_boundaries {
+        if self.analyzed.flags.has_boundaries && !root_fused {
             push_indent(self.out, self.chunks.indent);
             self.out
-                .push_str("if (ctx.str !== null) { _strConsumeParserRoot(ctx.str, ");
+                .push_str("if (_st !== null) { _strConsumeParserRoot(_st, ");
             push_js_string(self.out, tag);
-            self.out.push_str("); _strRecordTag(ctx.str, ");
-            push_js_string(self.out, tag);
-            self.out.push_str("); }\n");
+            if let Some(idx) = bit_index {
+                let byte_idx = idx >> 3;
+                let mask = 1u32 << (idx & 7);
+                self.out.push_str("); _strRecordTagBit(_st, ");
+                push_js_string(self.out, tag);
+                let _ = writeln!(self.out, ", {byte_idx}, {mask}); }}");
+            } else {
+                self.out.push_str("); _strRecordTag(_st, ");
+                push_js_string(self.out, tag);
+                self.out.push_str("); }\n");
+            }
         }
 
         if let Some(idx) = bit_index {
@@ -1459,6 +1969,11 @@ impl RenderEmitter<'_> {
             self.chunks.flush(self.out);
             push_indent(self.out, self.chunks.indent);
             let _ = writeln!(self.out, "ctx.rc[{byte_idx}] |= {mask};");
+        }
+
+        let target_flushes = self.analyzed.bw_flushing_fragments.contains(tag);
+        if target_flushes {
+            self.emit_bw_flush();
         }
 
         if owns_css_tree {
@@ -1485,7 +2000,7 @@ impl RenderEmitter<'_> {
 
         let props_expr = inline_props_var.unwrap_or("(ctx.col ? (ctx.col = false, ctx.ca) : null)");
 
-        if owns_css_tree || sbss_vars.is_some() {
+        if owns_css_tree || sbss_vars.is_some() || target_flushes {
             push_indent(self.out, self.chunks.indent);
             let _ = writeln!(
                 self.out,
@@ -1546,6 +2061,7 @@ fn emit_template_attr_expr(
     analyzed: &AnalyzedProtocol<'_>,
     template_id: &str,
     scope: &LexicalScope<'_>,
+    keys: &mut KeyPool,
 ) -> Result<String, CodegenError> {
     let list = analyzed
         .protocol
@@ -1566,7 +2082,7 @@ fn emit_template_attr_expr(
                 parts.push(lit);
             }
             Some(Fragment::Signal(s)) => {
-                let resolved = emit_resolve_expr(&s.value, scope);
+                let resolved = emit_resolve_expr(&s.value, scope, keys);
                 parts.push(format!("_rt({resolved})"));
             }
             _ => {}
@@ -1583,6 +2099,7 @@ fn emit_if_condition(
     frag_id: &str,
     if_cond: &WebUIFragmentIf,
     scope: &LexicalScope<'_>,
+    keys: &mut KeyPool,
 ) -> Result<String, CodegenError> {
     let cond = if_cond.condition.as_ref().ok_or_else(|| {
         let owner = crate::analyze::describe_fragment_owner(protocol, frag_id);
@@ -1599,6 +2116,7 @@ fn emit_if_condition(
             frag_id,
             directive: ConditionDirective::If,
         },
+        keys,
     )
 }
 
@@ -1685,7 +2203,7 @@ fn emit_public_render(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
         (false, false) => "false",
     };
 
-    out.push_str("function _renderInternal(state, options, zstr) {\n");
+    out.push_str("function _renderInternal(state, options, zstr, toBytes) {\n");
     out.push_str("  const s = _parseState(state);\n");
     out.push_str("  const entryId = (options && options.entry) || _DEF_ENTRY;\n");
     out.push_str("  const fn = _FNS[entryId];\n");
@@ -1705,13 +2223,15 @@ fn emit_public_render(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     out.push_str("  const inj = _resolveInject(s);\n");
     out.push_str("  const ab = _effBase(inj);\n");
     out.push_str("  const _so = _isObj(s);\n");
+    out.push_str("  const meta = _ENTRY_META[entryId];\n");
+    out.push_str("  const useBw = toBytes && !(meta && !meta.head && _HAS_CLOSURES && meta.dp !== undefined);\n");
+    out.push_str("  const bw = useBw ? _bwNew(_bwHint) : null;\n");
     let _ = writeln!(
         out,
-        "  const ctx = {{ out: \"\", entryId, reqPath, routeBase: \"/\", routeChildren: [], routeChainIdx: 0, nonce, headInject, bodyInject, invOpt, sInvOpt, inj, ab, fastShadow: {fast_shadow_cond}, rc: new Uint8Array(_RC_BYTES), bis: new Uint8Array(_BIS_BYTES), bss: _HYDRATION && !zstr, ssr: [], dsr: new Set(), ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false, bodyEndEmitted: false, casEmitted: false, chainPlan: null, reach: null, hasLazy: {has_lazy}, activeLazy: null, str: null, zstr, zhead: false, zbody: false }};"
+        "  const ctx = {{ out: \"\", bw, entryId, reqPath, routeBase: \"/\", routeChildren: [], routeChainIdx: 0, nonce, headInject, bodyInject, invOpt, sInvOpt, inj, ab, fastShadow: {fast_shadow_cond}, rc: new Uint8Array(_RC_BYTES), bis: new Uint8Array(_BIS_BYTES), bss: _HYDRATION && !zstr, ssr: [], dsr: new Set(), ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false, bodyEndEmitted: false, casEmitted: false, chainPlan: null, routePlan: null, reach: null, hasLazy: {has_lazy}, activeLazy: null, str: null, zstr, zhead: false, zbody: false }};"
     );
     out.push_str(
-        r#"  const meta = _ENTRY_META[entryId];
-  let html;
+        r#"  let html;
   if (meta && meta.owns) {
     ctx.ssr.push({ tag: entryId, routed: [] });
     html = fn(ctx, s, _so, null, null);
@@ -1722,7 +2242,12 @@ fn emit_public_render(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
       html = head + fn(ctx, s, _so, null, null).slice(meta.dl);
     } else {
       let head = _emitStyleClosure(ctx, entryId, 0) + _emitActiveRouteStyles(ctx, new Set());
-      html = head + fn(ctx, s, _so, null, null);
+      if (bw !== null) {
+        if (head.length > 0) _bwStr(bw, head);
+        html = fn(ctx, s, _so, null, null);
+      } else {
+        html = head + fn(ctx, s, _so, null, null);
+      }
     }
   } else {
     html = fn(ctx, s, _so, null, null);
@@ -1736,13 +2261,20 @@ fn emit_public_render(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     if (!ctx.zhead) throw new Error("streaming protocol is missing the required `head_start` signal before `terminal`");
     if (!ctx.zbody) throw new Error("streaming render ended before `body_end`; no terminal boundary record was emitted");
   }
+  if (toBytes) {
+    if (bw !== null) {
+      if (html.length > 0) _bwStr(bw, html);
+      return _bwFinish(bw);
+    }
+    return _enc(html);
+  }
   return html;
 }
 export function render(state, options) {
-  return _renderInternal(state, options, false);
+  return _renderInternal(state, options, false, false);
 }
 export function renderToBytes(state, options) {
-  return _enc(_renderInternal(state, options, false));
+  return _renderInternal(state, options, false, true);
 }
 "#,
     );
