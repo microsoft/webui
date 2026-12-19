@@ -4565,7 +4565,12 @@ impl WebUIHandler {
         context: &mut WebUIProcessContext<'_, '_, '_>,
     ) -> Option<Result<()>> {
         let streaming = context.streaming.as_deref()?;
-        if context.component_index.len() > 256 || context.style_resource_index.len() > 256 {
+        // Protocols with more than `AOT_STREAMING_INVENTORY_CAPACITY` components
+        // or style resources intentionally fall back to the runtime streaming
+        // renderer so stack-allocated inventory bitsets never truncate.
+        if context.component_index.len() > aot_runtime::AOT_STREAMING_INVENTORY_CAPACITY
+            || context.style_resource_index.len() > aot_runtime::AOT_STREAMING_INVENTORY_CAPACITY
+        {
             return None;
         }
         let mut ws_buf = [0u8; 48];
@@ -4577,8 +4582,8 @@ impl WebUIHandler {
         let style_source_allowed = (streaming.has_active_boundary()
             || streaming.current_span_id().is_some())
             && streaming.style_source_scope();
-        let mut rendered_bits = [0u64; 4];
-        let mut inline_style_bits = [0u64; 4];
+        let mut rendered_bits = [0u64; aot_runtime::AOT_STREAMING_INVENTORY_WORDS];
+        let mut inline_style_bits = [0u64; aot_runtime::AOT_STREAMING_INVENTORY_WORDS];
         let mut call = aot_runtime::AotStreamingCall {
             root: context.state,
             request_path: context.request_path,
@@ -4632,8 +4637,8 @@ impl WebUIHandler {
 
     fn sync_aot_streaming_bits(
         context: &mut WebUIProcessContext<'_, '_, '_>,
-        rendered_bits: &[u64; 4],
-        inline_style_bits: &[u64; 4],
+        rendered_bits: &[u64; aot_runtime::AOT_STREAMING_INVENTORY_WORDS],
+        inline_style_bits: &[u64; aot_runtime::AOT_STREAMING_INVENTORY_WORDS],
     ) {
         for (word_idx, &word) in rendered_bits.iter().enumerate() {
             let mut rem = word;

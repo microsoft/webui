@@ -1471,129 +1471,155 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
         best_var: &str,
         scope: &LexicalScope<'_>,
     ) {
-        let (group_idx, node_idx) = pos;
-        let Some(group) = self.analyzed.route_groups.get(group_idx) else {
-            return;
-        };
-        let Some(route) = group.nodes.get(node_idx) else {
-            return;
-        };
+        emit_route_fragment_with(
+            self.out,
+            RouteEmitCtx {
+                protocol: self.protocol,
+                analyzed: self.analyzed,
+                plugin: self.plugin,
+                indent,
+                pos,
+                best_var,
+            },
+            |out, inner, cslot| emit_shared_subfragment_call(out, inner, cslot, scope),
+        );
+    }
+}
 
-        let mut open = format!("<webui-route path=\"{}\"", route.path);
-        if !route.component.is_empty() {
-            let _ = write!(&mut open, " component=\"{}\"", route.component);
-        }
-        if route.exact {
-            open.push_str(" exact");
-        }
-        if !route.pending_component.is_empty() {
-            let _ = write!(&mut open, " pending=\"{}\"", route.pending_component);
-        }
-        if !route.error_component.is_empty() {
-            let _ = write!(&mut open, " error=\"{}\"", route.error_component);
-        }
-        if route.keep_alive {
-            open.push_str(" keep-alive");
-        }
-        let _ = writeln!(self.out, "{indent}out.write({})?;", rust_str_lit(&open));
+pub(crate) struct RouteEmitCtx<'a> {
+    pub(crate) protocol: &'a WebUIProtocol,
+    pub(crate) analyzed: &'a AnalyzedProtocol,
+    pub(crate) plugin: CodegenPlugin,
+    pub(crate) indent: &'a str,
+    pub(crate) pos: (usize, usize),
+    pub(crate) best_var: &'a str,
+}
 
-        let comp_lit = rust_str_lit(&route.component);
+pub(crate) fn component_interaction_attr(protocol: &WebUIProtocol, tag: &str) -> &'static str {
+    let wp = protocol
+        .components
+        .get(tag)
+        .and_then(|c| ComponentWorkPolicy::try_from(c.work_policy).ok());
+    if matches!(
+        wp,
+        Some(ComponentWorkPolicy::Interaction | ComponentWorkPolicy::LazyRenderInteraction)
+    ) {
+        " data-webui-interaction"
+    } else {
+        ""
+    }
+}
+
+pub(crate) fn emit_route_fragment_with(
+    out: &mut String,
+    rctx: RouteEmitCtx<'_>,
+    emit_content: impl FnOnce(&mut String, &str, usize),
+) {
+    let (group_idx, node_idx) = rctx.pos;
+    let Some(group) = rctx.analyzed.route_groups.get(group_idx) else {
+        return;
+    };
+    let Some(route) = group.nodes.get(node_idx) else {
+        return;
+    };
+    let indent = rctx.indent;
+
+    let mut open = format!("<webui-route path=\"{}\"", route.path);
+    if !route.component.is_empty() {
+        let _ = write!(&mut open, " component=\"{}\"", route.component);
+    }
+    if route.exact {
+        open.push_str(" exact");
+    }
+    if !route.pending_component.is_empty() {
+        let _ = write!(&mut open, " pending=\"{}\"", route.pending_component);
+    }
+    if !route.error_component.is_empty() {
+        let _ = write!(&mut open, " error=\"{}\"", route.error_component);
+    }
+    if route.keep_alive {
+        open.push_str(" keep-alive");
+    }
+    let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&open));
+
+    let comp_lit = rust_str_lit(&route.component);
+    let _ = writeln!(
+        out,
+        "{indent}if let Some((__midx, ref __rm)) = {} {{ if ROUTE_GROUP_{group_idx}[__midx].component == {comp_lit} {{",
+        rctx.best_var
+    );
+    let inner = format!("{indent}    ");
+    let _ = writeln!(out, "{inner}let __ri = ctx.route_chain_index;");
+    let _ = writeln!(out, "{inner}ctx.route_chain_index += 1;");
+    let _ = writeln!(out, "{inner}out.write(\" data-ri=\\\"\")?;");
+    let _ = writeln!(out, "{inner}aot::write_usize(out, __ri)?;");
+    let _ = writeln!(out, "{inner}out.write(\"\\\" active>\")?;");
+    let _ = writeln!(
+        out,
+        "{inner}let __saved_base = std::mem::replace(&mut ctx.route_base_segs, __rm.consumed_segments);"
+    );
+    let _ = writeln!(
+        out,
+        "{inner}let __saved_children = std::mem::replace(&mut ctx.route_children, ROUTE_GROUP_{group_idx}[{node_idx}].children);"
+    );
+    if rctx.analyzed.uses_style && rctx.plugin == CodegenPlugin::WebUI {
         let _ = writeln!(
-            self.out,
-            "{indent}if let Some((__midx, ref __rm)) = {best_var} {{ if ROUTE_GROUP_{group_idx}[__midx].component == {comp_lit} {{"
-        );
-        let inner = format!("{indent}    ");
-        let _ = writeln!(self.out, "{inner}let __ri = ctx.route_chain_index;");
-        let _ = writeln!(self.out, "{inner}ctx.route_chain_index += 1;");
-        let _ = writeln!(self.out, "{inner}out.write(\" data-ri=\\\"\")?;");
-        let _ = writeln!(self.out, "{inner}aot::write_usize(out, __ri)?;");
-        let _ = writeln!(self.out, "{inner}out.write(\"\\\" active>\")?;");
-        let _ = writeln!(
-            self.out,
-            "{inner}let __saved_base = std::mem::replace(&mut ctx.route_base_segs, __rm.consumed_segments);"
+            out,
+            "{inner}let __saved_bss = ctx.buffered_style_source_scope;"
         );
         let _ = writeln!(
-            self.out,
-            "{inner}let __saved_children = std::mem::replace(&mut ctx.route_children, ROUTE_GROUP_{group_idx}[{node_idx}].children);"
+            out,
+            "{inner}ctx.buffered_style_source_scope &= {};",
+            route.streaming_style_source
         );
-        if self.analyzed.uses_style && self.plugin == CodegenPlugin::WebUI {
+    }
+
+    if !route.content_fragment_id.is_empty() {
+        if let Some(&cslot) = rctx.analyzed.fragment_slots.get(&route.content_fragment_id) {
+            emit_content(out, &inner, cslot);
+        }
+    }
+
+    if !route.component.is_empty() {
+        let owns_css = codegen::component_owns_css_tree(&route.component, rctx.protocol);
+        if !owns_css && rctx.analyzed.has_style_closures {
             let _ = writeln!(
-                self.out,
-                "{inner}let __saved_bss = ctx.buffered_style_source_scope;"
-            );
-            let _ = writeln!(
-                self.out,
-                "{inner}ctx.buffered_style_source_scope &= {};",
-                route.streaming_style_source
+                out,
+                "{inner}emit_style_closure_by_name(out, ctx, {comp_lit}, false, false)?;"
             );
         }
-
-        if !route.content_fragment_id.is_empty() {
-            if let Some(&cslot) = self.analyzed.fragment_slots.get(&route.content_fragment_id) {
-                emit_shared_subfragment_call(self.out, &inner, cslot, scope);
-            }
-        }
-
-        if !route.component.is_empty() {
-            let owns_css = codegen::component_owns_css_tree(&route.component, self.protocol);
-            if !owns_css && self.analyzed.has_style_closures {
+        let interaction = component_interaction_attr(rctx.protocol, &route.component);
+        let open_tag = format!("<{}{interaction}>", route.component);
+        let _ = writeln!(out, "{inner}out.write({})?;", rust_str_lit(&open_tag));
+        if let Some(&slot) = rctx.analyzed.fragment_slots.get(&route.component) {
+            let target_has_props = rctx
+                .analyzed
+                .component_props
+                .get(&route.component)
+                .is_some_and(|p| !p.is_empty());
+            if target_has_props {
                 let _ = writeln!(
-                    self.out,
-                    "{inner}emit_style_closure_by_name(out, ctx, {comp_lit}, false, false)?;"
+                    out,
+                    "{inner}render_comp_{slot}(out, ctx, &Props_{slot}::default())?;"
                 );
+            } else {
+                let _ = writeln!(out, "{inner}render_comp_{slot}(out, ctx)?;");
             }
-            let interaction = self.component_interaction_attr(&route.component);
-            let open_tag = format!("<{}{interaction}>", route.component);
-            let _ = writeln!(self.out, "{inner}out.write({})?;", rust_str_lit(&open_tag));
-            if let Some(&slot) = self.analyzed.fragment_slots.get(&route.component) {
-                let target_has_props = self
-                    .analyzed
-                    .component_props
-                    .get(&route.component)
-                    .is_some_and(|p| !p.is_empty());
-                if target_has_props {
-                    let _ = writeln!(
-                        self.out,
-                        "{inner}render_comp_{slot}(out, ctx, &Props_{slot}::default())?;"
-                    );
-                } else {
-                    let _ = writeln!(self.out, "{inner}render_comp_{slot}(out, ctx)?;");
-                }
-            }
-            let close_tag = format!("</{}>", route.component);
-            let _ = writeln!(self.out, "{inner}out.write({})?;", rust_str_lit(&close_tag));
         }
-
-        if self.analyzed.uses_style && self.plugin == CodegenPlugin::WebUI {
-            let _ = writeln!(
-                self.out,
-                "{inner}ctx.buffered_style_source_scope = __saved_bss;"
-            );
-        }
-        let _ = writeln!(self.out, "{inner}ctx.route_base_segs = __saved_base;");
-        let _ = writeln!(self.out, "{inner}ctx.route_children = __saved_children;");
-        let _ = writeln!(
-            self.out,
-            "{indent}}} else {{ out.write(\" style=\\\"display:none\\\">\")?; }} }} else {{ out.write(\" style=\\\"display:none\\\">\")?; }}"
-        );
-        let _ = writeln!(self.out, "{indent}out.write(\"</webui-route>\")?;");
+        let close_tag = format!("</{}>", route.component);
+        let _ = writeln!(out, "{inner}out.write({})?;", rust_str_lit(&close_tag));
     }
 
-    fn component_interaction_attr(&self, tag: &str) -> &'static str {
-        let wp = self
-            .protocol
-            .components
-            .get(tag)
-            .and_then(|c| ComponentWorkPolicy::try_from(c.work_policy).ok());
-        if matches!(
-            wp,
-            Some(ComponentWorkPolicy::Interaction | ComponentWorkPolicy::LazyRenderInteraction)
-        ) {
-            " data-webui-interaction"
-        } else {
-            ""
-        }
+    if rctx.analyzed.uses_style && rctx.plugin == CodegenPlugin::WebUI {
+        let _ = writeln!(out, "{inner}ctx.buffered_style_source_scope = __saved_bss;");
     }
+    let _ = writeln!(out, "{inner}ctx.route_base_segs = __saved_base;");
+    let _ = writeln!(out, "{inner}ctx.route_children = __saved_children;");
+    let _ = writeln!(
+        out,
+        "{indent}}} else {{ out.write(\" style=\\\"display:none\\\">\")?; }} }} else {{ out.write(\" style=\\\"display:none\\\">\")?; }}"
+    );
+    let _ = writeln!(out, "{indent}out.write(\"</webui-route>\")?;");
 }
 
 enum TargetProp<'a> {

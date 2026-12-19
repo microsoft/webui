@@ -15,7 +15,9 @@ use crate::route_handler::{
     encode_inventory, has_component, parse_inventory, resolve_tag_templates, route_chain_matches,
     set_component,
 };
-use crate::route_matcher::{compute_route_base, split_request_path, validate_param};
+use crate::route_matcher::{
+    compute_route_base, is_valid_param, split_request_path, validate_param,
+};
 use crate::{
     HandlerError, KeyView, ResponseWriter, Result, StateObjectRef, StateRef,
     StateWithoutReservedKey, STATE_INJECT_KEY,
@@ -160,18 +162,24 @@ pub fn match_static_route_hit(
             }
             StaticRouteSegment::Param(_) => {
                 let raw = *remaining.get(req_idx)?;
-                let _ = validate_param(raw)?;
+                if !is_valid_param(raw) {
+                    return None;
+                }
                 req_idx += 1;
             }
             StaticRouteSegment::OptionalParam(_) => {
                 if let Some(&raw) = remaining.get(req_idx) {
-                    let _ = validate_param(raw)?;
+                    if !is_valid_param(raw) {
+                        return None;
+                    }
                     req_idx += 1;
                 }
             }
             StaticRouteSegment::Splat(_) => {
                 for seg in &remaining[req_idx..] {
-                    let _ = validate_param(seg)?;
+                    if !is_valid_param(seg) {
+                        return None;
+                    }
                 }
                 req_idx = remaining.len();
             }

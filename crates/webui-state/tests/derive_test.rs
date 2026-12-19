@@ -219,3 +219,38 @@ fn derive_webui_state_supports_recursive_generic_structs() {
     assert_eq!(as_json["next"]["label"], "second");
     assert_eq!(as_json["children"][0]["value"], 3);
 }
+
+#[test]
+fn derive_typed_field_hashes_match_shared_field_key_hash() {
+    use webui_state::{
+        field_key_hash, FieldProbe, FieldTag, TypedAbsent, TypedField, TypedFieldFallback,
+    };
+
+    #[derive(WebUIState)]
+    #[webui(crate = "webui_state", rename_all = "camelCase")]
+    struct HashCheck {
+        plain_title: String,
+        #[webui(rename = "custom-key")]
+        renamed: u64,
+    }
+
+    const H_PLAIN: u64 = field_key_hash("plainTitle");
+    const H_RENAMED: u64 = field_key_hash("custom-key");
+    const H_MISSING: u64 = field_key_hash("missing");
+
+    fn project_plain<'a, T: TypedField<'a, H_PLAIN, Output = &'a String>>(v: T) -> &'a String {
+        v.webui_typed_field(FieldTag::<H_PLAIN>, "plainTitle")
+    }
+    fn project_renamed<'a, T: TypedField<'a, H_RENAMED, Output = &'a u64>>(v: T) -> &'a u64 {
+        v.webui_typed_field(FieldTag::<H_RENAMED>, "custom-key")
+    }
+
+    let s = HashCheck {
+        plain_title: "ok".to_owned(),
+        renamed: 7,
+    };
+    assert_eq!(project_plain(&s), "ok");
+    assert_eq!(*project_renamed(&s), 7);
+    let absent: TypedAbsent = FieldProbe::<_, H_MISSING>(&s).webui_typed_field("missing");
+    assert_eq!(absent, TypedAbsent);
+}

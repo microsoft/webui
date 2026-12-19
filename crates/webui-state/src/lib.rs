@@ -25,7 +25,7 @@ pub use typed::{
     field_key_hash, FieldProbe, FieldTag, LengthProbe, PresentProbe, TypedAbsent,
     TypedAbsentFallback, TypedDynRef, TypedEither, TypedField, TypedFieldFallback,
     TypedFieldLookup, TypedIterOutcome, TypedIterable, TypedLength, TypedLengthFallback,
-    TypedLengthLookup, TypedMaybe, TypedPresentKeep,
+    TypedLengthLookup, TypedMaybe, TypedPresence, TypedPresentKeep,
 };
 #[cfg(feature = "derive")]
 pub use webui_state_derive::WebUIState;

@@ -630,3 +630,34 @@ fn build_typed_field_impls(
 
     Ok(quote! { #struct_impls #(#impls)* })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_typed_field_impls_rejects_hash_collisions() {
+        let input: DeriveInput = parse_quote! {
+            struct Dup {
+                a: String,
+                b: String,
+            }
+        };
+        let fields = vec![
+            ExposedField {
+                ident: parse_quote!(a),
+                key: "same".to_owned(),
+                ty: parse_quote!(String),
+            },
+            ExposedField {
+                ident: parse_quote!(b),
+                key: "same".to_owned(),
+                ty: parse_quote!(String),
+            },
+        ];
+        let crate_path: Path = parse_quote!(::webui_state);
+        let err = build_typed_field_impls(&input, &input.generics, &crate_path, &fields)
+            .expect_err("duplicate field hash must fail derive");
+        assert!(err.to_string().contains("collides on 64-bit FNV-1a hash"));
+    }
+}

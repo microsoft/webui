@@ -771,6 +771,39 @@ mod tests {
         assert!(generated.contains("aot::typed::FieldProbe::<_, "));
         assert!(generated.contains("webui_typed_field(\"title\")"));
 
+        // Domain struct named `crate::Value` must NOT suppress `impl RenderState for aot::JsonValue`.
+        let custom_value = Codegen::from_protocol(proto.clone())
+            .with_plugin(CodegenPlugin::None)
+            .with_state_type("crate::Value")
+            .generate_string()?;
+        assert!(custom_value.contains("impl RenderState for crate::Value"));
+        assert!(custom_value.contains("impl RenderState for aot::JsonValue"));
+
+        // Non-finite equality literal (e.g. `count == 1e309`) must emit a fallible error guard.
+        let mut nf_frags = HashMap::new();
+        nf_frags.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::if_cond(
+                    ConditionExpr::predicate("count", ComparisonOperator::Equal, "1e309"),
+                    "branch-1",
+                )],
+                contains_boundary: false,
+            },
+        );
+        nf_frags.insert(
+            "branch-1".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("ok")],
+                contains_boundary: false,
+            },
+        );
+        let nf_gen = Codegen::from_protocol(WebUIProtocol::new(nf_frags))
+            .with_plugin(CodegenPlugin::None)
+            .with_state_type("crate::CountState")
+            .generate_string()?;
+        assert!(nf_gen.contains("Type error: Cannot convert 1e309 to JSON number"));
+
         // Reject invalid syntax / generic parameters / unknown entry / duplicate entry.
         assert!(matches!(
             Codegen::from_protocol(proto.clone())
@@ -919,7 +952,8 @@ mod tests {
             .generate_string()?;
         assert!(generated.contains("ctx.active_lazy_bits["));
         assert!(generated.contains("ROUTE_GROUP_0"));
-        assert!(generated.contains("render_frag_"));
+        assert!(generated.contains("render_sub_"));
+        assert!(!generated.contains("render_frag_"));
         Ok(())
     }
 }

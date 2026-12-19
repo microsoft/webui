@@ -348,54 +348,25 @@ fn compare_values(
     match op {
         ComparisonOperator::Equal => Ok(left.json_equals(right)),
         ComparisonOperator::NotEqual => Ok(!left.json_equals(right)),
-        ComparisonOperator::GreaterThan => {
-            compare_ordered(left, right, std::cmp::Ordering::Greater, false)
-        }
-        ComparisonOperator::LessThan => {
-            compare_ordered(left, right, std::cmp::Ordering::Less, false)
-        }
-        ComparisonOperator::GreaterThanOrEqual => {
-            compare_ordered(left, right, std::cmp::Ordering::Greater, true)
-        }
-        ComparisonOperator::LessThanOrEqual => {
-            compare_ordered(left, right, std::cmp::Ordering::Less, true)
-        }
+        ComparisonOperator::GreaterThan => compare_ordered(left, right, |a, b| a > b),
+        ComparisonOperator::LessThan => compare_ordered(left, right, |a, b| a < b),
+        ComparisonOperator::GreaterThanOrEqual => compare_ordered(left, right, |a, b| a >= b),
+        ComparisonOperator::LessThanOrEqual => compare_ordered(left, right, |a, b| a <= b),
         ComparisonOperator::Unspecified => Err(ExpressionError::Evaluation(
             "Unspecified comparison operator".to_string(),
         )),
     }
 }
 
-// Helper for ordered comparisons; compares exact 64-bit integer pairs via i128
-// before falling back to f64 so integers > 2^53 preserve exact ordering.
-fn compare_ordered(
-    left: StateRef<'_>,
-    right: StateRef<'_>,
-    dir: std::cmp::Ordering,
-    or_equal: bool,
-) -> Result<bool> {
-    if let (Some(l), Some(r)) = (exact_int(left), exact_int(right)) {
-        let ord = l.cmp(&r);
-        return Ok(ord == dir || (or_equal && ord == std::cmp::Ordering::Equal));
-    }
+// Helper for ordered comparisons using IEEE 754 f64 to match browser/JS
+// hydration and `webui-codegen-js` numeric ordering semantics.
+fn compare_ordered<F>(left: StateRef<'_>, right: StateRef<'_>, compare_fn: F) -> Result<bool>
+where
+    F: Fn(&f64, &f64) -> bool,
+{
     let left_num = extract_number(left)?;
     let right_num = extract_number(right)?;
-    Ok(match (dir, or_equal) {
-        (std::cmp::Ordering::Greater, false) => left_num > right_num,
-        (std::cmp::Ordering::Greater, true) => left_num >= right_num,
-        (std::cmp::Ordering::Less, false) => left_num < right_num,
-        (std::cmp::Ordering::Less, true) => left_num <= right_num,
-        (std::cmp::Ordering::Equal, _) => left_num == right_num,
-    })
-}
-
-#[inline]
-fn exact_int(val: StateRef<'_>) -> Option<i128> {
-    match val.kind() {
-        webui_state::StateKind::Int(i) => Some(i128::from(i)),
-        webui_state::StateKind::Uint(u) => Some(i128::from(u)),
-        _ => None,
-    }
+    Ok(compare_fn(&left_num, &right_num))
 }
 
 // Extract a numeric value from a StateRef without widening through StateKind
@@ -948,19 +919,21 @@ mod tests {
     }
 
     #[test]
-    fn test_exact_i64_u64_ordered_comparison_above_2_pow_53() {
+    fn test_f64_ordered_comparison_matches_js_above_2_pow_53() {
         let cond_gt = ConditionExpr::predicate("big", ComparisonOperator::GreaterThan, "base");
+        // Both 2^53 + 1 and 2^53 round to the same IEEE 754 f64 (matching JS Number).
         let state = test_json!({
             "big": 9_007_199_254_740_993_i64,
             "base": 9_007_199_254_740_992_i64,
         });
-        assert!(matches!(evaluate(&cond_gt, &state), Ok(true)));
+        assert!(matches!(evaluate(&cond_gt, &state), Ok(false)));
 
-        let state_u64 = test_json!({
-            "big": 9_223_372_036_854_775_808_u64,
-            "base": i64::MAX,
+        // Strictly distinct f64 values still compare accurately.
+        let state_distinct = test_json!({
+            "big": 9_007_199_254_740_994_i64,
+            "base": 9_007_199_254_740_992_i64,
         });
-        assert!(matches!(evaluate(&cond_gt, &state_u64), Ok(true)));
+        assert!(matches!(evaluate(&cond_gt, &state_distinct), Ok(true)));
     }
 
     // === Short-Circuit Evaluation ===

@@ -620,13 +620,12 @@ For high-throughput worker loops that reuse per-request buffers, call
 `webui_aot::render_into_string(state, &options, &mut buf)`. To serve partial
 navigation from any `StateSource`, call
 `webui_aot::render_partial(state, "index.html", path, inventory_hex)` and
-`webui_aot::matches_route("index.html", path)`. When a protocol declares
-`<boundary>` regions (or `.with_streaming(true)` is configured), the generated
-module also exposes `render_streaming` and `stream_response`; note that these
-streaming entrypoints decode an embedded copy of the protocol and delegate to
-the runtime `WebUIHandler` (and `render_streaming` materializes non-JSON
-`StateSource` values into an owned `Value`), so streaming calls retain runtime
-handler costs rather than the monomorphic buffered AOT fast path.
+`webui_aot::matches_route("index.html", path)`. When a protocol declares `<boundary>` regions (or `.with_streaming(true)` is
+configured), the generated module also exposes `render_streaming` and
+`stream_response`. `render_streaming` borrows any `StateSource` directly without
+materializing an owned `Value`, and boundary-free eligible components dispatch
+through the compiled AOT component renderers while the streaming session manages
+progressive flushes and boundary checkpoints.
 
 ## API Reference
 
@@ -786,6 +785,7 @@ component.
 | `generate_to_out_dir(file_name)` / `generate_to_file(path)` / `generate_string()` | Emit the generated Rust source module (skips rewriting identical files) |
 | `compile_protocol_file(protocol_path, out_file_name)` | Convenience `build.rs` helper using default WebUI settings |
 | Generated `render` / `render_to_writer` / `render_to_bytes` / `render_into_bytes` / `render_to_string` / `render_into_string` | Unified default render entrypoints: direct zero-vtable typed path for configured structs, plus `JsonTape` and `serde_json::Value` (or any `StateSource` when no struct is bound) |
+| Generated `render_state_source` / `render_state_source_into_bytes` / `render_state_source_to_bytes` | Generic `StateSource` escape hatches emitted alongside `RenderState` when `with_state_type` or `with_typed_entry` is configured, for rendering additional unbound `StateSource` types |
 | Generated `render_partial` / `matches_route` / `tokens` / `build_id` | Partial-navigation JSON rendering, route matching, and build metadata accessors |
 
 ### Host-driven streaming

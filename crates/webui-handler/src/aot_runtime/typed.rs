@@ -5,6 +5,8 @@
 //! `Codegen::with_typed_entry` AOT Rust SSR renderers.
 
 use std::borrow::Cow;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::{HandlerError, ResponseWriter, Result, StateRef, StateSource};
 
@@ -12,7 +14,7 @@ pub use webui_state::{
     field_key_hash, FieldProbe, FieldTag, LengthProbe, PresentProbe, TypedAbsent,
     TypedAbsentFallback, TypedDynRef, TypedEither, TypedField, TypedFieldFallback,
     TypedFieldLookup, TypedIterOutcome, TypedIterable, TypedLength, TypedLengthFallback,
-    TypedLengthLookup, TypedMaybe, TypedPresentKeep,
+    TypedLengthLookup, TypedMaybe, TypedPresence, TypedPresentKeep,
 };
 
 /// Monomorphic value rendering & expression trait for typed AOT state fields.
@@ -96,26 +98,6 @@ pub trait AotTypedValue: Copy {
     #[must_use]
     fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
         None
-    }
-}
-
-#[inline]
-fn apply_ord_i128(l: i128, r: i128, op: super::OrderedOp) -> bool {
-    match op {
-        super::OrderedOp::Gt => l > r,
-        super::OrderedOp::Lt => l < r,
-        super::OrderedOp::Ge => l >= r,
-        super::OrderedOp::Le => l <= r,
-    }
-}
-
-#[inline]
-fn apply_ord_f64(l: f64, r: f64, op: super::OrderedOp) -> bool {
-    match op {
-        super::OrderedOp::Gt => l > r,
-        super::OrderedOp::Lt => l < r,
-        super::OrderedOp::Ge => l >= r,
-        super::OrderedOp::Le => l <= r,
     }
 }
 
@@ -395,16 +377,16 @@ impl AotTypedValue for bool {
 
     #[inline(always)]
     fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
-        Ok(Some(apply_ord_i128(
-            if self { 1 } else { 0 },
-            i128::from(rhs),
-            op,
-        )))
+        Ok(Some(super::cmp_int_against_i64(i64::from(self), rhs, op)))
     }
 
     #[inline(always)]
     fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
-        Ok(Some(apply_ord_f64(if self { 1.0 } else { 0.0 }, rhs, op)))
+        Ok(Some(super::apply_ordered_op(
+            if self { 1.0 } else { 0.0 },
+            rhs,
+            op,
+        )))
     }
 
     #[inline(always)]
@@ -516,12 +498,12 @@ macro_rules! impl_typed_unsigned {
 
                 #[inline(always)]
                 fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
-                    Ok(Some(apply_ord_i128(i128::from(self as u64), i128::from(rhs), op)))
+                    Ok(Some(super::cmp_uint_against_i64(self as u64, rhs, op)))
                 }
 
                 #[inline(always)]
                 fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
-                    Ok(Some(apply_ord_f64(self as f64, rhs, op)))
+                    Ok(Some(super::apply_ordered_op(self as f64, rhs, op)))
                 }
 
                 #[inline(always)]
@@ -640,12 +622,12 @@ macro_rules! impl_typed_signed {
 
                 #[inline(always)]
                 fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
-                    Ok(Some(apply_ord_i128(i128::from(self as i64), i128::from(rhs), op)))
+                    Ok(Some(super::cmp_int_against_i64(self as i64, rhs, op)))
                 }
 
                 #[inline(always)]
                 fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
-                    Ok(Some(apply_ord_f64(self as f64, rhs, op)))
+                    Ok(Some(super::apply_ordered_op(self as f64, rhs, op)))
                 }
 
                 #[inline(always)]
@@ -1380,6 +1362,241 @@ impl AotTypedValue for TypedDynRef<'_> {
     }
 }
 
+/// Fallback conversion to `Option<StateRef<'_>>` preserving absence (`None`)
+/// versus JSON `null` (`Some(StateRef::null())`) across `&S: StateSource`,
+/// `TypedMaybe`, `TypedEither`, `TypedDynRef`, and `TypedAbsent`.
+pub trait TypedStateFallback {
+    /// Borrow as `Some(StateRef)` when present, or `None` when absent.
+    #[must_use]
+    fn as_fallback_state_ref(&self) -> Option<StateRef<'_>>;
+}
+
+impl<S: StateSource + ?Sized> TypedStateFallback for &S {
+    #[inline(always)]
+    fn as_fallback_state_ref(&self) -> Option<StateRef<'_>> {
+        Some((*self).as_state_ref())
+    }
+}
+
+impl TypedStateFallback for bool {
+    #[inline(always)]
+    fn as_fallback_state_ref(&self) -> Option<StateRef<'_>> {
+        Some(StateRef::bool(*self))
+    }
+}
+
+impl TypedStateFallback for u64 {
+    #[inline(always)]
+    fn as_fallback_state_ref(&self) -> Option<StateRef<'_>> {
+        Some(StateRef::uint(*self))
+    }
+}
+
+impl TypedStateFallback for i64 {
+    #[inline(always)]
+    fn as_fallback_state_ref(&self) -> Option<StateRef<'_>> {
+        Some(StateRef::int(*self))
+    }
+}
+
+impl TypedStateFallback for f64 {
+    #[inline(always)]
+    fn as_fallback_state_ref(&self) -> Option<StateRef<'_>> {
+        Some(StateRef::float(*self))
+    }
+}
+
+impl TypedStateFallback for TypedAbsent {
+    #[inline(always)]
+    fn as_fallback_state_ref(&self) -> Option<StateRef<'_>> {
+        None
+    }
+}
+
+impl TypedStateFallback for TypedDynRef<'_> {
+    #[inline(always)]
+    fn as_fallback_state_ref(&self) -> Option<StateRef<'_>> {
+        self.0
+    }
+}
+
+impl<T: TypedStateFallback> TypedStateFallback for TypedMaybe<T> {
+    #[inline(always)]
+    fn as_fallback_state_ref(&self) -> Option<StateRef<'_>> {
+        match self {
+            TypedMaybe::Present(inner) => inner.as_fallback_state_ref(),
+            TypedMaybe::Absent => None,
+        }
+    }
+}
+
+impl<A: TypedStateFallback, B: TypedStateFallback> TypedStateFallback for TypedEither<A, B> {
+    #[inline(always)]
+    fn as_fallback_state_ref(&self) -> Option<StateRef<'_>> {
+        match self {
+            TypedEither::Left(a) => a.as_fallback_state_ref(),
+            TypedEither::Right(b) => b.as_fallback_state_ref(),
+        }
+    }
+}
+
+macro_rules! impl_typed_smart_ptr_value {
+    ($($ptr:ident),* $(,)?) => {
+        $(
+            impl<'a, T: StateSource + ?Sized> AotTypedValue for &'a $ptr<T>
+            where
+                &'a T: AotTypedValue,
+            {
+                const ALWAYS_PRESENT: bool = <&'a T as AotTypedValue>::ALWAYS_PRESENT;
+
+                #[inline(always)]
+                fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                    (&**self).write_escaped(out)
+                }
+                #[inline(always)]
+                fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                    (&**self).write_raw(out)
+                }
+                #[inline(always)]
+                fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+                    self,
+                    out: &mut W,
+                    prefix: &str,
+                ) -> Result<()> {
+                    (&**self).write_prefixed_attr(out, prefix)
+                }
+                #[inline(always)]
+                fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                    (&**self).write_value_attr(out)
+                }
+                #[inline(always)]
+                fn append_to_string(self, out: &mut String) {
+                    (&**self).append_to_string(out);
+                }
+                #[inline(always)]
+                fn is_truthy(self) -> bool {
+                    (&**self).is_truthy()
+                }
+                #[inline(always)]
+                fn eq_str(self, rhs: &str) -> Option<bool> {
+                    (&**self).eq_str(rhs)
+                }
+                #[inline(always)]
+                fn eq_bool(self, rhs: bool) -> Option<bool> {
+                    (&**self).eq_bool(rhs)
+                }
+                #[inline(always)]
+                fn eq_i64(self, rhs: i64) -> Option<bool> {
+                    (&**self).eq_i64(rhs)
+                }
+                #[inline(always)]
+                fn eq_f64(self, rhs: f64) -> Option<bool> {
+                    (&**self).eq_f64(rhs)
+                }
+                #[inline(always)]
+                fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+                    (&**self).cmp_ordered_i64(rhs, op)
+                }
+                #[inline(always)]
+                fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+                    (&**self).cmp_ordered_f64(rhs, op)
+                }
+                #[inline(always)]
+                fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+                    Some(StateSource::as_state_ref(&***self))
+                }
+            }
+        )*
+    };
+}
+
+impl_typed_smart_ptr_value!(Box, Arc, Rc);
+
+impl<'a, T> AotTypedValue for &&'a [T]
+where
+    &'a [T]: AotTypedValue,
+{
+    #[inline(always)]
+    fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        (*self).write_escaped(out)
+    }
+    #[inline(always)]
+    fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        (*self).write_raw(out)
+    }
+    #[inline(always)]
+    fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()> {
+        (*self).write_prefixed_attr(out, prefix)
+    }
+    #[inline(always)]
+    fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        (*self).write_value_attr(out)
+    }
+    #[inline(always)]
+    fn append_to_string(self, out: &mut String) {
+        (*self).append_to_string(out);
+    }
+    #[inline(always)]
+    fn is_truthy(self) -> bool {
+        (*self).is_truthy()
+    }
+    #[inline(always)]
+    fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+        (*self).as_opt_state_ref()
+    }
+}
+
+impl AotTypedValue for &&str {
+    #[inline(always)]
+    fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        (*self).write_escaped(out)
+    }
+    #[inline(always)]
+    fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        (*self).write_raw(out)
+    }
+    #[inline(always)]
+    fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+        self,
+        out: &mut W,
+        prefix: &str,
+    ) -> Result<()> {
+        (*self).write_prefixed_attr(out, prefix)
+    }
+    #[inline(always)]
+    fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+        (*self).write_value_attr(out)
+    }
+    #[inline(always)]
+    fn append_to_string(self, out: &mut String) {
+        (*self).append_to_string(out);
+    }
+    #[inline(always)]
+    fn is_truthy(self) -> bool {
+        (*self).is_truthy()
+    }
+    #[inline(always)]
+    fn eq_str(self, rhs: &str) -> Option<bool> {
+        (*self).eq_str(rhs)
+    }
+    #[inline(always)]
+    fn cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
+        (*self).cmp_ordered_i64(rhs, op)
+    }
+    #[inline(always)]
+    fn cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
+        (*self).cmp_ordered_f64(rhs, op)
+    }
+    #[inline(always)]
+    fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+        Some(StateRef::str(self))
+    }
+}
+
 /// Zero-cost autoref wrapper preferring direct [`AotTypedValue`] fast paths
 /// (step 1) and falling back to [`StateSource`] (step 2) for nested
 /// `#[derive(WebUIState)]` structs, maps, and `serde_json::Value` fields.
@@ -1499,14 +1716,20 @@ pub trait TypedValueStateFallback {
     fn webui_with_state_ref<R>(&self, f: impl FnOnce(Option<StateRef<'_>>) -> R) -> R;
 }
 
-impl<S: StateSource> TypedValueStateFallback for ValueProbe<S> {
+impl<S: TypedStateFallback> TypedValueStateFallback for ValueProbe<S> {
     #[inline]
     fn webui_write_escaped<W: ResponseWriter + ?Sized>(&self, out: &mut W) -> Result<()> {
-        super::write_signal_escaped(out, self.0.as_state_ref())
+        match self.0.as_fallback_state_ref() {
+            Some(v) => super::write_signal_escaped(out, v),
+            None => Ok(()),
+        }
     }
     #[inline]
     fn webui_write_raw<W: ResponseWriter + ?Sized>(&self, out: &mut W) -> Result<()> {
-        super::write_signal_raw(out, self.0.as_state_ref())
+        match self.0.as_fallback_state_ref() {
+            Some(v) => super::write_signal_raw(out, v),
+            None => Ok(()),
+        }
     }
     #[inline]
     fn webui_write_prefixed_attr<W: ResponseWriter + ?Sized>(
@@ -1514,47 +1737,71 @@ impl<S: StateSource> TypedValueStateFallback for ValueProbe<S> {
         out: &mut W,
         prefix: &str,
     ) -> Result<()> {
-        super::write_prefixed_dynamic_attr(out, prefix, self.0.as_state_ref())
+        match self.0.as_fallback_state_ref() {
+            Some(v) => super::write_prefixed_dynamic_attr(out, prefix, v),
+            None => Ok(()),
+        }
     }
     #[inline]
     fn webui_write_value_attr<W: ResponseWriter + ?Sized>(&self, out: &mut W) -> Result<()> {
-        super::write_dynamic_value_attr(out, self.0.as_state_ref())
+        match self.0.as_fallback_state_ref() {
+            Some(v) => super::write_dynamic_value_attr(out, v),
+            None => Ok(()),
+        }
     }
     #[inline]
     fn webui_append_to_string(&self, out: &mut String) {
-        super::append_signal_to_string(out, self.0.as_state_ref());
+        if let Some(v) = self.0.as_fallback_state_ref() {
+            super::append_signal_to_string(out, v);
+        }
     }
     #[inline]
     fn webui_is_truthy(&self) -> bool {
-        self.0.as_state_ref().is_truthy()
+        self.0
+            .as_fallback_state_ref()
+            .is_some_and(StateRef::is_truthy)
     }
     #[inline]
     fn webui_eq_str(&self, rhs: &str) -> Option<bool> {
-        Some(super::eq_str(self.0.as_state_ref(), rhs))
+        self.0
+            .as_fallback_state_ref()
+            .map(|v| super::eq_str(v, rhs))
     }
     #[inline]
     fn webui_eq_bool(&self, rhs: bool) -> Option<bool> {
-        Some(super::eq_bool(self.0.as_state_ref(), rhs))
+        self.0
+            .as_fallback_state_ref()
+            .map(|v| super::eq_bool(v, rhs))
     }
     #[inline]
     fn webui_eq_i64(&self, rhs: i64) -> Option<bool> {
-        Some(super::eq_i64(self.0.as_state_ref(), rhs))
+        self.0
+            .as_fallback_state_ref()
+            .map(|v| super::eq_i64(v, rhs))
     }
     #[inline]
     fn webui_eq_f64(&self, rhs: f64) -> Option<bool> {
-        Some(super::eq_f64(self.0.as_state_ref(), rhs))
+        self.0
+            .as_fallback_state_ref()
+            .map(|v| super::eq_f64(v, rhs))
     }
     #[inline]
     fn webui_cmp_ordered_i64(&self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>> {
-        super::cmp_ordered_i64(self.0.as_state_ref(), rhs, op).map(Some)
+        match self.0.as_fallback_state_ref() {
+            Some(v) => super::cmp_ordered_i64(v, rhs, op).map(Some),
+            None => Ok(None),
+        }
     }
     #[inline]
     fn webui_cmp_ordered_f64(&self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>> {
-        super::cmp_ordered_f64(self.0.as_state_ref(), rhs, op).map(Some)
+        match self.0.as_fallback_state_ref() {
+            Some(v) => super::cmp_ordered_f64(v, rhs, op).map(Some),
+            None => Ok(None),
+        }
     }
     #[inline]
     fn webui_with_state_ref<R>(&self, f: impl FnOnce(Option<StateRef<'_>>) -> R) -> R {
-        f(Some(self.0.as_state_ref()))
+        f(self.0.as_fallback_state_ref())
     }
 }
 
@@ -1620,6 +1867,27 @@ impl<'a> TypedIntoPropValue<'a> for TypedDynRef<'a> {
             Some(v) => super::PropValue::Value(v),
             None => super::PropValue::Absent,
         }
+    }
+}
+
+impl<'a> TypedIntoPropValue<'a> for bool {
+    #[inline(always)]
+    fn into_prop_value(self) -> super::PropValue<'a> {
+        super::PropValue::Value(StateRef::bool(self))
+    }
+}
+
+impl<'a> TypedIntoPropValue<'a> for i64 {
+    #[inline(always)]
+    fn into_prop_value(self) -> super::PropValue<'a> {
+        super::PropValue::Value(StateRef::int(self))
+    }
+}
+
+impl<'a> TypedIntoPropValue<'a> for f64 {
+    #[inline(always)]
+    fn into_prop_value(self) -> super::PropValue<'a> {
+        super::PropValue::Value(StateRef::float(self))
     }
 }
 
@@ -1816,5 +2084,50 @@ mod tests {
         let nan = f64::NAN;
         assert!(!ValueProbe(&nan).webui_is_truthy());
         assert_eq!(ValueProbe(&nan).webui_eq_f64(0.0), Some(false));
+
+        // Nested TypedMaybe<&StateSource>, TypedEither<&Obj, TypedAbsent>,
+        // borrowed-key maps, smart-pointer/borrowed slices, and nested absence fallback.
+        let maybe_obj: TypedMaybe<&CustomObj> = TypedMaybe::Present(obj_ref);
+        assert!(ValueProbe(maybe_obj).webui_is_truthy());
+        let maybe_absent_obj: TypedMaybe<&CustomObj> = TypedMaybe::Absent;
+        assert!(!ValueProbe(maybe_absent_obj).webui_is_truthy());
+
+        let either_obj: TypedEither<&CustomObj, TypedAbsent> = TypedEither::Left(obj_ref);
+        assert!(ValueProbe(either_obj).webui_is_truthy());
+        let projected_label = FieldProbe::<_, H_LABEL>(either_obj).webui_typed_field("label");
+        let mut either_buf = Vec::new();
+        {
+            let mut sink = BytesSink(&mut either_buf);
+            ValueProbe(projected_label)
+                .webui_write_escaped(&mut sink)
+                .unwrap();
+        }
+        assert_eq!(String::from_utf8(either_buf).unwrap(), "a&amp;b");
+
+        // Inner TypedDynRef(None) inside TypedMaybe::Present still falls back via PresentProbe.
+        let mut borrowed_map: std::collections::HashMap<&str, String> =
+            std::collections::HashMap::new();
+        borrowed_map.insert("label", "from-map".to_owned());
+        let opt_map: Option<std::collections::HashMap<&str, String>> = Some(borrowed_map);
+        let missing_in_opt_map = FieldProbe::<_, H_MISSING>(&opt_map).webui_typed_field("missing");
+        let fell_back = PresentProbe(missing_in_opt_map)
+            .webui_or_fallback(|| FieldProbe::<_, H_LABEL>(&opt_map).webui_typed_field("label"));
+        let mut map_buf = Vec::new();
+        {
+            let mut sink = BytesSink(&mut map_buf);
+            ValueProbe(fell_back)
+                .webui_write_escaped(&mut sink)
+                .unwrap();
+        }
+        assert_eq!(String::from_utf8(map_buf).unwrap(), "from-map");
+
+        // Borrowed slice &&[u32], Box<Vec<u32>>, and Arc<[u32]> iterate cleanly.
+        let slice: &[u32] = &[1, 2, 3];
+        let slice_ref: &&[u32] = &slice;
+        assert_eq!(typed_iter(slice_ref, "s").unwrap().unwrap().len(), 3);
+        let boxed_vec = Box::new(vec![10u32, 20]);
+        assert_eq!(typed_iter(&boxed_vec, "bv").unwrap().unwrap().len(), 2);
+        let arc_slice: Arc<[u32]> = Arc::from([4u32, 5, 6, 7]);
+        assert_eq!(typed_iter(&arc_slice, "as").unwrap().unwrap().len(), 4);
     }
 }

@@ -109,6 +109,8 @@ fn compile_fixture(
         .emit_rerun_if_changed(false);
     if spec.name == "todo_100" {
         codegen = codegen.with_state_type("crate::TodoPageState");
+    } else if spec.name == "shared_repeat_props" {
+        codegen = codegen.with_state_type("crate::SharedRepeatPageState");
     }
     codegen.generate_to_out_dir(&format!("{}_aot.rs", spec.name))?;
 

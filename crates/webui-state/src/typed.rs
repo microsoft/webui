@@ -142,7 +142,60 @@ impl<T, const KEY_HASH: u64> TypedFieldFallback for FieldProbe<T, KEY_HASH> {}
 #[derive(Clone, Copy)]
 pub struct PresentProbe<T>(pub T);
 
-/// Step-1 adapter for [`TypedAbsent`], [`TypedMaybe`], and [`TypedDynRef`].
+/// Runtime presence check used by [`PresentProbe`] to distinguish genuinely
+/// present values (including JSON `null` in `&Option<T>`) from nested missing
+/// paths (`TypedAbsent`, `TypedMaybe::Absent`, `TypedDynRef(None)`).
+#[doc(hidden)]
+pub trait TypedPresence {
+    /// Returns `true` if this value resolved to a present state value (including `null`),
+    /// or `false` if the path was absent/missing.
+    #[must_use]
+    fn is_typed_present(&self) -> bool {
+        true
+    }
+}
+
+impl TypedPresence for TypedAbsent {
+    #[inline(always)]
+    fn is_typed_present(&self) -> bool {
+        false
+    }
+}
+
+impl<T: TypedPresence> TypedPresence for TypedMaybe<T> {
+    #[inline(always)]
+    fn is_typed_present(&self) -> bool {
+        match self {
+            TypedMaybe::Present(inner) => inner.is_typed_present(),
+            TypedMaybe::Absent => false,
+        }
+    }
+}
+
+impl<A: TypedPresence, B: TypedPresence> TypedPresence for TypedEither<A, B> {
+    #[inline(always)]
+    fn is_typed_present(&self) -> bool {
+        match self {
+            TypedEither::Left(a) => a.is_typed_present(),
+            TypedEither::Right(b) => b.is_typed_present(),
+        }
+    }
+}
+
+impl TypedPresence for TypedDynRef<'_> {
+    #[inline(always)]
+    fn is_typed_present(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+impl<T: ?Sized> TypedPresence for &T {}
+impl TypedPresence for bool {}
+impl TypedPresence for u64 {}
+impl TypedPresence for i64 {}
+impl TypedPresence for f64 {}
+
+/// Step-1 adapter for [`TypedAbsent`], [`TypedMaybe`], [`TypedEither`], and [`TypedDynRef`].
 #[doc(hidden)]
 pub trait TypedAbsentFallback<F, R>: Copy {
     /// Concrete output type after applying fallback semantics.
@@ -162,14 +215,31 @@ impl<F: FnOnce() -> R, R: Copy> TypedAbsentFallback<F, R> for PresentProbe<Typed
     }
 }
 
-impl<T: Copy, F: FnOnce() -> R, R: Copy> TypedAbsentFallback<F, R> for PresentProbe<TypedMaybe<T>> {
+impl<T: Copy + TypedPresence, F: FnOnce() -> R, R: Copy> TypedAbsentFallback<F, R>
+    for PresentProbe<TypedMaybe<T>>
+{
     type Output = TypedEither<T, R>;
 
     #[inline(always)]
     fn webui_or_fallback(self, fallback: F) -> TypedEither<T, R> {
         match self.0 {
-            TypedMaybe::Present(v) => TypedEither::Left(v),
-            TypedMaybe::Absent => TypedEither::Right(fallback()),
+            TypedMaybe::Present(v) if v.is_typed_present() => TypedEither::Left(v),
+            _ => TypedEither::Right(fallback()),
+        }
+    }
+}
+
+impl<A: Copy + TypedPresence, B: Copy + TypedPresence, F: FnOnce() -> R, R: Copy>
+    TypedAbsentFallback<F, R> for PresentProbe<TypedEither<A, B>>
+{
+    type Output = TypedEither<TypedEither<A, B>, R>;
+
+    #[inline(always)]
+    fn webui_or_fallback(self, fallback: F) -> Self::Output {
+        if self.0.is_typed_present() {
+            TypedEither::Left(self.0)
+        } else {
+            TypedEither::Right(fallback())
         }
     }
 }
@@ -258,6 +328,15 @@ where
     }
 }
 
+impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for TypedAbsent {
+    type Output = TypedAbsent;
+
+    #[inline(always)]
+    fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, _key: &str) -> TypedAbsent {
+        TypedAbsent
+    }
+}
+
 /// Forward `TypedField` through `Box`/`Arc`/`Rc` smart-pointer fields.
 impl<'a, T: ?Sized, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for &'a Box<T>
 where
@@ -307,7 +386,29 @@ impl<'a, V: StateSource, S: BuildHasher, const KEY_HASH: u64> TypedField<'a, KEY
     }
 }
 
+impl<'a, V: StateSource, S: BuildHasher, const KEY_HASH: u64> TypedField<'a, KEY_HASH>
+    for &'a HashMap<&'a str, V, S>
+{
+    type Output = TypedDynRef<'a>;
+
+    #[inline]
+    fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, key: &str) -> TypedDynRef<'a> {
+        TypedDynRef(self.get(key).map(StateSource::as_state_ref))
+    }
+}
+
 impl<'a, V: StateSource, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for &'a BTreeMap<String, V> {
+    type Output = TypedDynRef<'a>;
+
+    #[inline]
+    fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, key: &str) -> TypedDynRef<'a> {
+        TypedDynRef(self.get(key).map(StateSource::as_state_ref))
+    }
+}
+
+impl<'a, V: StateSource, const KEY_HASH: u64> TypedField<'a, KEY_HASH>
+    for &'a BTreeMap<&'a str, V>
+{
     type Output = TypedDynRef<'a>;
 
     #[inline]
@@ -450,6 +551,16 @@ impl<'a, T> TypedIterable<'a> for &'a [T] {
     }
 }
 
+impl<'b, T> TypedIterable<'b> for &&'b [T] {
+    type Item = &'b T;
+    type Iter = std::slice::Iter<'b, T>;
+
+    #[inline(always)]
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        TypedIterOutcome::Array((*self).iter())
+    }
+}
+
 impl<'a, T> TypedIterable<'a> for &'a Vec<T> {
     type Item = &'a T;
     type Iter = std::slice::Iter<'a, T>;
@@ -460,13 +571,52 @@ impl<'a, T> TypedIterable<'a> for &'a Vec<T> {
     }
 }
 
-impl<'a, T> TypedIterable<'a> for &'a Box<[T]> {
-    type Item = &'a T;
-    type Iter = std::slice::Iter<'a, T>;
+impl<'b, T> TypedIterable<'b> for &&'b Vec<T> {
+    type Item = &'b T;
+    type Iter = std::slice::Iter<'b, T>;
 
     #[inline(always)]
     fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
-        TypedIterOutcome::Array(self.iter())
+        TypedIterOutcome::Array((*self).iter())
+    }
+}
+
+impl<'a, T: ?Sized> TypedIterable<'a> for &'a Box<T>
+where
+    &'a T: TypedIterable<'a>,
+{
+    type Item = <&'a T as TypedIterable<'a>>::Item;
+    type Iter = <&'a T as TypedIterable<'a>>::Iter;
+
+    #[inline(always)]
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        (&**self).into_typed_iter()
+    }
+}
+
+impl<'a, T: ?Sized> TypedIterable<'a> for &'a Arc<T>
+where
+    &'a T: TypedIterable<'a>,
+{
+    type Item = <&'a T as TypedIterable<'a>>::Item;
+    type Iter = <&'a T as TypedIterable<'a>>::Iter;
+
+    #[inline(always)]
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        (&**self).into_typed_iter()
+    }
+}
+
+impl<'a, T: ?Sized> TypedIterable<'a> for &'a Rc<T>
+where
+    &'a T: TypedIterable<'a>,
+{
+    type Item = <&'a T as TypedIterable<'a>>::Item;
+    type Iter = <&'a T as TypedIterable<'a>>::Iter;
+
+    #[inline(always)]
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        (&**self).into_typed_iter()
     }
 }
 
@@ -477,6 +627,16 @@ impl<'a, T, const N: usize> TypedIterable<'a> for &'a [T; N] {
     #[inline(always)]
     fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
         TypedIterOutcome::Array(self.iter())
+    }
+}
+
+impl<'b, T, const N: usize> TypedIterable<'b> for &&'b [T; N] {
+    type Item = &'b T;
+    type Iter = std::slice::Iter<'b, T>;
+
+    #[inline(always)]
+    fn into_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        TypedIterOutcome::Array((*self).iter())
     }
 }
 
@@ -573,7 +733,7 @@ impl<'a> TypedIterable<'a> for TypedDynRef<'a> {
     }
 }
 
-impl<'a, V, S> TypedIterable<'a> for &'a HashMap<String, V, S> {
+impl<'a, K, V, S> TypedIterable<'a> for &'a HashMap<K, V, S> {
     type Item = TypedAbsent;
     type Iter = std::iter::Empty<TypedAbsent>;
 
@@ -583,7 +743,7 @@ impl<'a, V, S> TypedIterable<'a> for &'a HashMap<String, V, S> {
     }
 }
 
-impl<'a, V> TypedIterable<'a> for &'a BTreeMap<String, V> {
+impl<'a, K, V> TypedIterable<'a> for &'a BTreeMap<K, V> {
     type Item = TypedAbsent;
     type Iter = std::iter::Empty<TypedAbsent>;
 
@@ -720,10 +880,24 @@ impl TypedLength for &Cow<'_, str> {
     }
 }
 
+impl TypedLength for &&str {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        TypedMaybe::Present((*self).len() as u64)
+    }
+}
+
 impl<T> TypedLength for &[T] {
     #[inline(always)]
     fn typed_length(self) -> TypedMaybe<u64> {
         TypedMaybe::Present(self.len() as u64)
+    }
+}
+
+impl<T> TypedLength for &&[T] {
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        TypedMaybe::Present((*self).len() as u64)
     }
 }
 
@@ -734,10 +908,33 @@ impl<T> TypedLength for &Vec<T> {
     }
 }
 
-impl<T> TypedLength for &Box<[T]> {
+impl<'a, T: ?Sized> TypedLength for &'a Box<T>
+where
+    &'a T: TypedLength,
+{
     #[inline(always)]
     fn typed_length(self) -> TypedMaybe<u64> {
-        TypedMaybe::Present(self.len() as u64)
+        (&**self).typed_length()
+    }
+}
+
+impl<'a, T: ?Sized> TypedLength for &'a Arc<T>
+where
+    &'a T: TypedLength,
+{
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        (&**self).typed_length()
+    }
+}
+
+impl<'a, T: ?Sized> TypedLength for &'a Rc<T>
+where
+    &'a T: TypedLength,
+{
+    #[inline(always)]
+    fn typed_length(self) -> TypedMaybe<u64> {
+        (&**self).typed_length()
     }
 }
 

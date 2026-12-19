@@ -1107,6 +1107,41 @@ fn parity_shared_recursive_repeat_over_prop_scope_and_lazy() {
             &aot,
             &rt,
         );
+
+        // Compiled typed-state regression test covering `render_sub_*` recursive
+        // named `<for>` + lazy branch + prop forwarding on `SharedRepeatPageState`.
+        let typed_state = fx::SharedRepeatPageState {
+            tree_data: vec![fx::SharedTreeNode {
+                name: "root-1".to_owned(),
+                children: Some(vec![
+                    fx::SharedTreeNode {
+                        name: "child-1a".to_owned(),
+                        children: Some(vec![fx::SharedTreeNode {
+                            name: "grandchild-1a".to_owned(),
+                            children: None,
+                        }]),
+                    },
+                    fx::SharedTreeNode {
+                        name: "child-1b".to_owned(),
+                        children: None,
+                    },
+                ]),
+            }],
+            host_label: "PrimaryLabel".to_owned(),
+            alt_label: "SecondaryLabel".to_owned(),
+            label: "GLOBAL-LABEL-MUST-BE-SHADOWED".to_owned(),
+            shadowed: "GLOBAL-SHADOW-MUST-BE-SHADOWED-BY-ABSENT-AND-VISIBLE-WHEN-UNSET".to_owned(),
+            show_extra,
+            lazy_note: "NestedLazyNote".to_owned(),
+        };
+        let rt_typed =
+            render_runtime(fx::SHARED_REPEAT_PROPS_PROTO, true, &typed_state, &opts).unwrap();
+        let aot_typed = fx::shared_repeat_props::render_to_bytes(&typed_state, &opts).unwrap();
+        assert_bytes_eq(
+            &format!("shared_repeat_props/typed/show={show_extra}"),
+            &aot_typed,
+            &rt_typed,
+        );
         let html = std::str::from_utf8(&aot).unwrap();
         assert!(html.contains("data-label=\"PrimaryLabel\""));
         assert!(html.contains("data-label=\"SecondaryLabel\""));

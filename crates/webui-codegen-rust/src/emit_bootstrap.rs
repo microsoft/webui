@@ -1477,6 +1477,10 @@ fn emit_dynamic_route_and_reachability_helpers(
     );
     let _ = writeln!(
         out,
+        "    let mut __visited_set: Option<std::collections::HashSet<(&str, usize)>> = None;"
+    );
+    let _ = writeln!(
+        out,
         "    let __root_shadow = frag_walk_info(entry_id).is_some_and(|i| i.uses_shadow_dom);"
     );
     let _ = writeln!(
@@ -1487,11 +1491,12 @@ fn emit_dynamic_route_and_reachability_helpers(
         out,
         "    while let Some((__id, __base, __targets_doc)) = __stack.pop() {{"
     );
+    let _ = writeln!(out, "        if __id.is_empty() {{ continue; }}");
+    let _ = writeln!(out, "        let __visit_key = (__id, __base);");
     let _ = writeln!(
         out,
-        "        if __id.is_empty() || __visited.contains(&(__id, __base)) {{ continue; }}"
+        "        if let Some(ref mut __set) = __visited_set {{ if !__set.insert(__visit_key) {{ continue; }} }} else if __visited.contains(&__visit_key) {{ continue; }} else if __visited.len() >= 32 {{ let mut __set: std::collections::HashSet<(&str, usize)> = __visited.drain(..).collect(); __set.insert(__visit_key); __visited_set = Some(__set); }} else {{ __visited.push(__visit_key); }}"
     );
-    let _ = writeln!(out, "        __visited.push((__id, __base));");
     let _ = writeln!(
         out,
         "        let Some(__info) = frag_walk_info(__id) else {{ continue; }};"
@@ -1608,6 +1613,10 @@ fn emit_dynamic_route_and_reachability_helpers(
         out,
         "    let mut __visited: Vec<(&str, usize)> = Vec::new();"
     );
+    let _ = writeln!(
+        out,
+        "    let mut __visited_set: Option<std::collections::HashSet<(&str, usize)>> = None;"
+    );
     let _ = writeln!(out, "    let mut __seen_comp = [0u64; {seen_words}];");
     let _ = writeln!(out, "    let mut __out: Vec<u32> = Vec::new();");
     let _ = writeln!(
@@ -1634,11 +1643,11 @@ fn emit_dynamic_route_and_reachability_helpers(
         "            if let Some(__slot) = __seen_comp.get_mut(__w) {{ if (*__slot & __m) == 0 {{ *__slot |= __m; __out.push(__ci); }} }}"
     );
     let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "        let __visit_key = (__id, __base);");
     let _ = writeln!(
         out,
-        "        if __visited.contains(&(__id, __base)) {{ continue; }}"
+        "        if let Some(ref mut __set) = __visited_set {{ if !__set.insert(__visit_key) {{ continue; }} }} else if __visited.contains(&__visit_key) {{ continue; }} else if __visited.len() >= 32 {{ let mut __set: std::collections::HashSet<(&str, usize)> = __visited.drain(..).collect(); __set.insert(__visit_key); __visited_set = Some(__set); }} else {{ __visited.push(__visit_key); }}"
     );
-    let _ = writeln!(out, "        __visited.push((__id, __base));");
     let _ = writeln!(out, "        if let Some(__c) = __cf {{");
     let _ = writeln!(
         out,

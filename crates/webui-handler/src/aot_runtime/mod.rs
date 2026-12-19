@@ -330,6 +330,16 @@ impl<'a, 'protocol, 'state: 'a> AotStreamingProps<'a, 'protocol, 'state> {
     }
 }
 
+/// Number of 64-bit bitset words used by the stack-allocated streaming AOT
+/// component/style inventory bridge. Protocols exceeding
+/// [`AOT_STREAMING_INVENTORY_CAPACITY`] intentionally fall back to the runtime
+/// streaming renderer so inventory tracking is never truncated.
+pub const AOT_STREAMING_INVENTORY_WORDS: usize = 4;
+
+/// Maximum number of components or style resources supported by the stack-allocated
+/// streaming AOT component hook before falling back to the runtime renderer.
+pub const AOT_STREAMING_INVENTORY_CAPACITY: usize = AOT_STREAMING_INVENTORY_WORDS * 64;
+
 /// Request context passed from `WebUIHandler::render_component_body` into an
 /// AOT-generated streaming component fast-path dispatcher.
 #[doc(hidden)]
@@ -991,38 +1001,54 @@ fn non_numeric_error(val: StateRef<'_>) -> HandlerError {
     HandlerError::Evaluation(format!("Type error: Cannot convert to number: {val:?}"))
 }
 
-/// Ordered numeric comparison between two `StateRef` operands.
+/// Maximum integer magnitude represented exactly in IEEE 754 `f64` (`2^53`).
+///
+/// Within `[-MAX_EXACT_F64_INT, MAX_EXACT_F64_INT]`, integer comparisons produce
+/// identical results to IEEE 754 `f64` comparisons (matching `webui-expressions`,
+/// `webui-codegen-js`, and browser hydration), avoiding float conversion on the
+/// fast path while preserving cross-layer parity for integers above `2^53`.
+const MAX_EXACT_F64_INT: i64 = 1i64 << 53;
+const MAX_EXACT_F64_UINT: u64 = 1u64 << 53;
+
+/// Ordered numeric comparison between two `StateRef` operands using IEEE 754
+/// `f64` semantics (matching `webui-expressions` and browser/JS hydration).
 #[inline]
 pub fn cmp_ordered(left: StateRef<'_>, right: StateRef<'_>, op: OrderedOp) -> Result<bool> {
-    if let (Some(li), Some(ri)) = (exact_int(left), exact_int(right)) {
-        return Ok(apply_ordered_i128(li, ri, op));
-    }
     let l = extract_number(left)?;
     let r = extract_number(right)?;
     Ok(apply_ordered_op(l, r, op))
 }
 
-#[inline]
-fn exact_int(val: StateRef<'_>) -> Option<i128> {
-    match val.kind() {
-        StateKind::Int(i) => Some(i128::from(i)),
-        StateKind::Uint(u) => Some(i128::from(u)),
-        _ => None,
-    }
-}
-
 /// Ordered numeric comparison between a `StateRef` and a compile-time `i64` literal.
 ///
-/// Handles integer operands (`Uint`/`Int`, including `.length > 0`) without `f64`
-/// conversion while preserving exact `webui-expressions` error semantics for
-/// strings, booleans, floats, and non-numeric values.
+/// Uses direct integer comparison when both operands are exact in IEEE 754 `f64`
+/// (`|n| <= 2^53`), and falls back to `f64` outside that range so server and
+/// JavaScript/browser ordering always agree.
 #[inline]
 pub fn cmp_ordered_i64(left: StateRef<'_>, right: i64, op: OrderedOp) -> Result<bool> {
     match left.kind() {
-        StateKind::Uint(u) => Ok(apply_ordered_i128(i128::from(u), i128::from(right), op)),
-        StateKind::Int(i) => Ok(apply_ordered_i128(i128::from(i), i128::from(right), op)),
+        StateKind::Uint(u) => Ok(cmp_uint_against_i64(u, right, op)),
+        StateKind::Int(i) => Ok(cmp_int_against_i64(i, right, op)),
         _ => cmp_ordered_i64_slow(left, right, op),
     }
+}
+
+#[inline]
+pub(super) fn cmp_int_against_i64(left: i64, right: i64, op: OrderedOp) -> bool {
+    if (-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(&left)
+        && (-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(&right)
+    {
+        return apply_ordered_i64(left, right, op);
+    }
+    apply_ordered_op(left as f64, right as f64, op)
+}
+
+#[inline]
+pub(super) fn cmp_uint_against_i64(left: u64, right: i64, op: OrderedOp) -> bool {
+    if left <= MAX_EXACT_F64_UINT && (-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(&right) {
+        return apply_ordered_i128(i128::from(left), i128::from(right), op);
+    }
+    apply_ordered_op(left as f64, right as f64, op)
 }
 
 #[cold]
@@ -1030,6 +1056,16 @@ pub fn cmp_ordered_i64(left: StateRef<'_>, right: i64, op: OrderedOp) -> Result<
 fn cmp_ordered_i64_slow(left: StateRef<'_>, right: i64, op: OrderedOp) -> Result<bool> {
     let l = extract_number(left)?;
     Ok(apply_ordered_op(l, right as f64, op))
+}
+
+#[inline]
+fn apply_ordered_i64(l: i64, r: i64, op: OrderedOp) -> bool {
+    match op {
+        OrderedOp::Gt => l > r,
+        OrderedOp::Lt => l < r,
+        OrderedOp::Ge => l >= r,
+        OrderedOp::Le => l <= r,
+    }
 }
 
 #[inline]
@@ -1050,7 +1086,7 @@ pub fn cmp_ordered_f64(left: StateRef<'_>, right: f64, op: OrderedOp) -> Result<
 }
 
 #[inline]
-fn apply_ordered_op(l: f64, r: f64, op: OrderedOp) -> bool {
+pub(super) fn apply_ordered_op(l: f64, r: f64, op: OrderedOp) -> bool {
     match op {
         OrderedOp::Gt => l > r,
         OrderedOp::Lt => l < r,
@@ -1281,18 +1317,28 @@ mod tests {
     }
 
     #[test]
-    fn cmp_ordered_and_cmp_ordered_i64_agree_above_2_pow_53() {
+    fn cmp_ordered_and_cmp_ordered_i64_match_js_f64_above_2_pow_53() {
         let a = StateRef::int(9_007_199_254_740_993_i64);
         let b = StateRef::int(9_007_199_254_740_992_i64);
+        // Both round to the same f64 (matching JS Number and webui-expressions).
         assert_eq!(
             cmp_ordered(a, b, OrderedOp::Gt).unwrap(),
             cmp_ordered_i64(a, 9_007_199_254_740_992_i64, OrderedOp::Gt).unwrap()
         );
-        assert!(cmp_ordered(a, b, OrderedOp::Gt).unwrap());
+        assert!(!cmp_ordered(a, b, OrderedOp::Gt).unwrap());
 
+        // Distinct f64 values still compare strictly greater.
+        let c = StateRef::int(9_007_199_254_740_994_i64);
+        assert!(cmp_ordered(c, b, OrderedOp::Gt).unwrap());
+        assert!(cmp_ordered_i64(c, 9_007_199_254_740_992_i64, OrderedOp::Gt).unwrap());
+
+        // 2^63 and i64::MAX both round to 2^63 as f64 -> Gt is false across layers.
         let u = StateRef::uint(1u64 << 63);
         let imax = StateRef::int(i64::MAX);
-        assert!(cmp_ordered(u, imax, OrderedOp::Gt).unwrap());
-        assert!(cmp_ordered_i64(u, i64::MAX, OrderedOp::Gt).unwrap());
+        assert_eq!(
+            cmp_ordered(u, imax, OrderedOp::Gt).unwrap(),
+            cmp_ordered_i64(u, i64::MAX, OrderedOp::Gt).unwrap()
+        );
+        assert!(!cmp_ordered_i64(u, i64::MAX, OrderedOp::Gt).unwrap());
     }
 }

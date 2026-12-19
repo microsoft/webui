@@ -16,15 +16,15 @@ use webui_handler::aot_runtime::codegen;
 use webui_handler::aot_runtime::typed::field_key_hash;
 use webui_protocol::web_ui_fragment::Fragment;
 use webui_protocol::{
-    condition_expr, ComparisonOperator, ComponentWorkPolicy, ConditionExpr, CssStrategy,
-    LogicalOperator, Predicate, PredicateOperand, WebUIFragment, WebUIFragmentAttribute,
-    WebUIFragmentComponent, WebUIFragmentFor, WebUIFragmentIf, WebUIProtocol,
+    condition_expr, ComparisonOperator, ConditionExpr, CssStrategy, LogicalOperator, Predicate,
+    PredicateOperand, WebUIFragment, WebUIFragmentAttribute, WebUIFragmentComponent,
+    WebUIFragmentFor, WebUIFragmentIf, WebUIProtocol,
 };
 
 use crate::analyze::{
     estimate_loop_iter_capacity, rust_str_lit, structural_signal, AnalyzedProtocol,
 };
-use crate::emit_body::{spaces, LiteralBuffer};
+use crate::emit_body::{emit_route_fragment_with, spaces, LiteralBuffer, RouteEmitCtx};
 use crate::emit_bootstrap::{
     emit_body_end_hook, emit_body_start_hook, emit_document_static_closure, emit_head_end_hook,
     emit_shadow_styles_hook, BootstrapCtx,
@@ -201,14 +201,34 @@ pub(crate) fn emit_typed_entries(
         let _ = writeln!(out, "}}\n");
     }
 
-    for (ty_expr, label) in [
-        ("aot::JsonValue", "Value"),
-        ("aot::JsonTape<'_>", "JsonTape"),
-        ("aot::OwnedJsonTape", "OwnedJsonTape"),
+    for (ty_expr, builtin_paths) in [
+        (
+            "aot::JsonValue",
+            &["serde_json::Value", "aot::JsonValue"] as &[&str],
+        ),
+        (
+            "aot::JsonTape<'_>",
+            &[
+                "webui_state::JsonTape",
+                "webui_handler::JsonTape",
+                "webui::JsonTape",
+                "aot::JsonTape",
+            ],
+        ),
+        (
+            "aot::OwnedJsonTape",
+            &[
+                "webui_state::OwnedJsonTape",
+                "webui_handler::OwnedJsonTape",
+                "webui::OwnedJsonTape",
+                "aot::OwnedJsonTape",
+            ],
+        ),
     ] {
-        let already_bound = by_type
-            .keys()
-            .any(|t| t == &label || t.ends_with(&format!("::{label}")));
+        let already_bound = by_type.keys().any(|t| {
+            let trimmed = t.strip_prefix("::").unwrap_or(t);
+            builtin_paths.contains(&trimmed)
+        });
         if already_bound {
             continue;
         }
@@ -301,7 +321,19 @@ fn emit_typed_path_expr(path: &str, scope: &TypedScope) -> String {
         return format!("aot::typed::PresentProbe({primary}).webui_or_fallback(|| {fallback})");
     }
     if let Some(prop_expr) = scope.inline_props.get(first) {
-        return emit_typed_field_chain(prop_expr, &rest);
+        if rest.is_empty() {
+            return prop_expr.clone();
+        }
+        let from_prop = emit_typed_field_chain("__tp_base", &rest);
+        let h_first = field_key_hash(first);
+        let first_lit = rust_str_lit(first);
+        let root_base = format!(
+            "aot::typed::FieldProbe::<_, {h_first}_u64>(__root).webui_typed_field({first_lit})"
+        );
+        let from_root = emit_typed_field_chain(&root_base, &rest);
+        return format!(
+            "{{ let __tp_base = {prop_expr}; if aot::typed::TypedPresence::is_typed_present(&__tp_base) {{ aot::typed::TypedMaybe::Present(aot::typed::PresentProbe({from_prop}).webui_or_fallback(|| {from_root})) }} else {{ aot::typed::TypedMaybe::Absent }} }}"
+        );
     }
     let first_lit = rust_str_lit(first);
     let h = field_key_hash(first);
@@ -335,11 +367,19 @@ fn emit_typed_condition(cond: &ConditionExpr, scope: &TypedScope) -> TypedCond {
     while let Some(node) = scan.pop() {
         match &node.expr {
             Some(condition_expr::Expr::Predicate(p)) => {
-                if !matches!(
-                    ComparisonOperator::try_from(p.operator),
-                    Ok(ComparisonOperator::Equal | ComparisonOperator::NotEqual)
-                ) {
-                    has_fallible = true;
+                match ComparisonOperator::try_from(p.operator) {
+                    Ok(ComparisonOperator::Equal | ComparisonOperator::NotEqual) => {
+                        if matches!(
+                            PredicateOperand::classify(&p.right),
+                            PredicateOperand::Invalid
+                        ) || matches!(PredicateOperand::classify(&p.right), PredicateOperand::Float(f) if !f.is_finite())
+                        {
+                            has_fallible = true;
+                        }
+                    }
+                    _ => {
+                        has_fallible = true;
+                    }
                 }
             }
             Some(condition_expr::Expr::Not(n)) => {
@@ -475,6 +515,23 @@ fn emit_typed_predicate(pred: &Predicate, scope: &TypedScope, as_result: bool) -
     ) {
         let is_ne = op == Some(ComparisonOperator::NotEqual);
         let neg = if is_ne { ".map(|__b| !__b)" } else { "" };
+        match PredicateOperand::classify(&pred.right) {
+            PredicateOperand::Float(f) if !f.is_finite() => {
+                let msg = format!("Type error: Cannot convert {} to JSON number", pred.right);
+                return format!(
+                    "{{ let __tl = {left}; if aot::typed::TypedPresence::is_typed_present(&__tl) {{ Err::<Option<bool>, aot::HandlerError>(aot::eval_error({})) }} else {{ Ok(None) }} }}",
+                    rust_str_lit(&msg)
+                );
+            }
+            PredicateOperand::Invalid => {
+                let msg = format!("Type error: Invalid literal: {}", pred.right);
+                return format!(
+                    "{{ let __tl = {left}; if aot::typed::TypedPresence::is_typed_present(&__tl) {{ Err::<Option<bool>, aot::HandlerError>(aot::eval_error({})) }} else {{ Ok(None) }} }}",
+                    rust_str_lit(&msg)
+                );
+            }
+            _ => {}
+        }
         let opt = match PredicateOperand::classify(&pred.right) {
             PredicateOperand::String(s) => format!(
                 "(aot::typed::ValueProbe({left}).webui_eq_str({})){neg}",
@@ -486,14 +543,14 @@ fn emit_typed_predicate(pred: &Predicate, scope: &TypedScope, as_result: bool) -
             PredicateOperand::Integer(n) => {
                 format!("(aot::typed::ValueProbe({left}).webui_eq_i64({n}_i64)){neg}")
             }
-            PredicateOperand::Float(f) if f.is_finite() => {
+            PredicateOperand::Float(f) => {
                 format!("(aot::typed::ValueProbe({left}).webui_eq_f64({f:?}_f64)){neg}")
             }
             PredicateOperand::Path(rp) => {
                 let right = emit_typed_path_expr(rp, scope);
                 format!("(aot::typed::ValueProbe({left}).webui_with_state_ref(|__l| aot::typed::ValueProbe({right}).webui_with_state_ref(|__r| aot::typed::eq_opt_state_refs(__l, __r)))){neg}")
             }
-            _ => "None".to_owned(),
+            PredicateOperand::Invalid => unreachable!("handled above"),
         };
         return if as_result {
             format!("Ok::<Option<bool>, aot::HandlerError>({opt})")
@@ -1014,7 +1071,7 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
             if let Some((pname, fident, inline, vid)) = prop_name {
                 if inline {
                     if let Some(g) = active_group {
-                        g.bindings.insert(pname, cv.clone());
+                        g.bindings.insert(pname, format!("(&{cv})"));
                     }
                 } else {
                     let _ = writeln!(
@@ -1272,23 +1329,36 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
             .component_props
             .get(&comp.fragment_id)
             .is_some_and(|p| !p.is_empty());
-        if has_props {
+        let needs_bss = !comp.streaming_style_source
+            && self.analyzed.uses_style
+            && self.plugin == CodegenPlugin::WebUI;
+        let saved_bss = if needs_bss {
+            let v = format!("__tbss_{}", self.fresh_id());
+            let _ = writeln!(self.out, "{ind}let {v} = ctx.buffered_style_source_scope;");
+            let _ = writeln!(self.out, "{ind}ctx.buffered_style_source_scope = false;");
+            Some(v)
+        } else {
+            None
+        };
+        let call_expr = if has_props {
             if let Some(g) = grp {
                 if !g.inline && g.has_props && g.comp_id == comp.fragment_id {
-                    let _ = writeln!(
-                        self.out,
-                        "{ind}render_comp_{slot}(out, ctx, &__props_{})?;",
-                        g.var_id
-                    );
-                    return None;
+                    format!("render_comp_{slot}(out, ctx, &__props_{})", g.var_id)
+                } else {
+                    format!("render_comp_{slot}(out, ctx, &Props_{slot}::default())")
                 }
+            } else {
+                format!("render_comp_{slot}(out, ctx, &Props_{slot}::default())")
             }
-            let _ = writeln!(
-                self.out,
-                "{ind}render_comp_{slot}(out, ctx, &Props_{slot}::default())?;"
-            );
         } else {
-            let _ = writeln!(self.out, "{ind}render_comp_{slot}(out, ctx)?;");
+            format!("render_comp_{slot}(out, ctx)")
+        };
+        if let Some(v) = saved_bss {
+            let _ = writeln!(self.out, "{ind}let __tc_res = {call_expr};");
+            let _ = writeln!(self.out, "{ind}ctx.buffered_style_source_scope = {v};");
+            let _ = writeln!(self.out, "{ind}__tc_res?;");
+        } else {
+            let _ = writeln!(self.out, "{ind}{call_expr}?;");
         }
         None
     }
@@ -1477,128 +1547,18 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
         best_var: &str,
         scope: &TypedScope,
     ) {
-        let (group_idx, node_idx) = pos;
-        let Some(group) = self.analyzed.route_groups.get(group_idx) else {
-            return;
-        };
-        let Some(route) = group.nodes.get(node_idx) else {
-            return;
-        };
-
-        let mut open = format!("<webui-route path=\"{}\"", route.path);
-        if !route.component.is_empty() {
-            let _ = write!(&mut open, " component=\"{}\"", route.component);
-        }
-        if route.exact {
-            open.push_str(" exact");
-        }
-        if !route.pending_component.is_empty() {
-            let _ = write!(&mut open, " pending=\"{}\"", route.pending_component);
-        }
-        if !route.error_component.is_empty() {
-            let _ = write!(&mut open, " error=\"{}\"", route.error_component);
-        }
-        if route.keep_alive {
-            open.push_str(" keep-alive");
-        }
-        let _ = writeln!(self.out, "{indent}out.write({})?;", rust_str_lit(&open));
-
-        let comp_lit = rust_str_lit(&route.component);
-        let _ = writeln!(
+        emit_route_fragment_with(
             self.out,
-            "{indent}if let Some((__midx, ref __rm)) = {best_var} {{ if ROUTE_GROUP_{group_idx}[__midx].component == {comp_lit} {{"
+            RouteEmitCtx {
+                protocol: self.protocol,
+                analyzed: self.analyzed,
+                plugin: self.plugin,
+                indent,
+                pos,
+                best_var,
+            },
+            |out, inner, cslot| emit_typed_shared_subfragment_call_into(out, inner, cslot, scope),
         );
-        let inner = format!("{indent}    ");
-        let _ = writeln!(self.out, "{inner}let __ri = ctx.route_chain_index;");
-        let _ = writeln!(self.out, "{inner}ctx.route_chain_index += 1;");
-        let _ = writeln!(self.out, "{inner}out.write(\" data-ri=\\\"\")?;");
-        let _ = writeln!(self.out, "{inner}aot::write_usize(out, __ri)?;");
-        let _ = writeln!(self.out, "{inner}out.write(\"\\\" active>\")?;");
-        let _ = writeln!(
-            self.out,
-            "{inner}let __saved_base = std::mem::replace(&mut ctx.route_base_segs, __rm.consumed_segments);"
-        );
-        let _ = writeln!(
-            self.out,
-            "{inner}let __saved_children = std::mem::replace(&mut ctx.route_children, ROUTE_GROUP_{group_idx}[{node_idx}].children);"
-        );
-        if self.analyzed.uses_style && self.plugin == CodegenPlugin::WebUI {
-            let _ = writeln!(
-                self.out,
-                "{inner}let __saved_bss = ctx.buffered_style_source_scope;"
-            );
-            let _ = writeln!(
-                self.out,
-                "{inner}ctx.buffered_style_source_scope &= {};",
-                route.streaming_style_source
-            );
-        }
-
-        if !route.content_fragment_id.is_empty() {
-            if let Some(&cslot) = self.analyzed.fragment_slots.get(&route.content_fragment_id) {
-                self.emit_typed_shared_subfragment_call(&inner, cslot, scope);
-            }
-        }
-
-        if !route.component.is_empty() {
-            let owns_css = codegen::component_owns_css_tree(&route.component, self.protocol);
-            if !owns_css && self.analyzed.has_style_closures {
-                let _ = writeln!(
-                    self.out,
-                    "{inner}emit_style_closure_by_name(out, ctx, {comp_lit}, false, false)?;"
-                );
-            }
-            let interaction = self.component_interaction_attr(&route.component);
-            let open_tag = format!("<{}{interaction}>", route.component);
-            let _ = writeln!(self.out, "{inner}out.write({})?;", rust_str_lit(&open_tag));
-            if let Some(&slot) = self.analyzed.fragment_slots.get(&route.component) {
-                let target_has_props = self
-                    .analyzed
-                    .component_props
-                    .get(&route.component)
-                    .is_some_and(|p| !p.is_empty());
-                if target_has_props {
-                    let _ = writeln!(
-                        self.out,
-                        "{inner}render_comp_{slot}(out, ctx, &Props_{slot}::default())?;"
-                    );
-                } else {
-                    let _ = writeln!(self.out, "{inner}render_comp_{slot}(out, ctx)?;");
-                }
-            }
-            let close_tag = format!("</{}>", route.component);
-            let _ = writeln!(self.out, "{inner}out.write({})?;", rust_str_lit(&close_tag));
-        }
-
-        if self.analyzed.uses_style && self.plugin == CodegenPlugin::WebUI {
-            let _ = writeln!(
-                self.out,
-                "{inner}ctx.buffered_style_source_scope = __saved_bss;"
-            );
-        }
-        let _ = writeln!(self.out, "{inner}ctx.route_base_segs = __saved_base;");
-        let _ = writeln!(self.out, "{inner}ctx.route_children = __saved_children;");
-        let _ = writeln!(
-            self.out,
-            "{indent}}} else {{ out.write(\" style=\\\"display:none\\\">\")?; }} }} else {{ out.write(\" style=\\\"display:none\\\">\")?; }}"
-        );
-        let _ = writeln!(self.out, "{indent}out.write(\"</webui-route>\")?;");
-    }
-
-    fn component_interaction_attr(&self, tag: &str) -> &'static str {
-        let wp = self
-            .protocol
-            .components
-            .get(tag)
-            .and_then(|c| ComponentWorkPolicy::try_from(c.work_policy).ok());
-        if matches!(
-            wp,
-            Some(ComponentWorkPolicy::Interaction | ComponentWorkPolicy::LazyRenderInteraction)
-        ) {
-            " data-webui-interaction"
-        } else {
-            ""
-        }
     }
 
     fn emit_typed_shared_subfragment_call(
@@ -1607,46 +1567,57 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
         slot: usize,
         scope: &TypedScope,
     ) {
-        let loops_expr = if scope.loops.is_empty() {
-            "&[]".to_owned()
-        } else {
-            let mut s = String::from("&[");
-            for (i, (name, var)) in scope.loops.iter().enumerate() {
-                if i > 0 {
-                    s.push_str(", ");
-                }
-                let _ = write!(
-                    &mut s,
-                    "({}, match aot::typed::TypedIntoPropValue::into_prop_value({var}) {{ aot::PropValue::Value(__v) => __v, _ => aot::StateRef::null() }})",
-                    rust_str_lit(name)
-                );
+        emit_typed_shared_subfragment_call_into(self.out, indent, slot, scope);
+    }
+}
+
+fn emit_typed_shared_subfragment_call_into(
+    out: &mut String,
+    indent: &str,
+    slot: usize,
+    scope: &TypedScope,
+) {
+    let props_expr = if scope.inline_props.is_empty() {
+        "&[]".to_owned()
+    } else {
+        let mut keys: Vec<&String> = scope.inline_props.keys().collect();
+        keys.sort();
+        let mut s = String::from("&[");
+        for (i, k) in keys.into_iter().enumerate() {
+            if i > 0 {
+                s.push_str(", ");
             }
-            s.push(']');
-            s
-        };
-        let props_expr = if scope.inline_props.is_empty() {
-            "&[]".to_owned()
-        } else {
-            let mut keys: Vec<&String> = scope.inline_props.keys().collect();
-            keys.sort();
-            let mut s = String::from("&[");
-            for (i, k) in keys.into_iter().enumerate() {
-                if i > 0 {
-                    s.push_str(", ");
-                }
-                let val_expr = &scope.inline_props[k];
-                let _ = write!(
-                    &mut s,
-                    "({}, aot::typed::TypedIntoPropValue::into_prop_value({val_expr}))",
-                    rust_str_lit(k)
-                );
-            }
-            s.push(']');
-            s
-        };
+            let val_expr = &scope.inline_props[k];
+            let _ = write!(
+                &mut s,
+                "({}, aot::typed::TypedIntoPropValue::into_prop_value({val_expr}))",
+                rust_str_lit(k)
+            );
+        }
+        s.push(']');
+        s
+    };
+    if scope.loops.is_empty() {
         let _ = writeln!(
-            self.out,
-            "{indent}render_frag_{slot}(out, ctx, {loops_expr}, {props_expr})?;"
+            out,
+            "{indent}render_sub_{slot}(out, ctx, {props_expr}, &mut Vec::new())?;"
+        );
+    } else {
+        let mut pairs = String::new();
+        for (i, (name, var)) in scope.loops.iter().enumerate() {
+            if i > 0 {
+                pairs.push_str(", ");
+            }
+            let _ = write!(
+                &mut pairs,
+                "({}, match aot::typed::TypedIntoPropValue::into_prop_value({var}) {{ aot::PropValue::Value(__v) => __v, _ => aot::StateRef::null() }})",
+                rust_str_lit(name)
+            );
+        }
+        let _ = writeln!(out, "{indent}let mut __tdl = vec![{pairs}];");
+        let _ = writeln!(
+            out,
+            "{indent}render_sub_{slot}(out, ctx, {props_expr}, &mut __tdl)?;"
         );
     }
 }

@@ -253,6 +253,26 @@ pub struct TodoItem {
 }
 
 #[derive(Clone, Debug, Serialize, WebUIState)]
+pub struct SharedTreeNode {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub children: Option<Vec<SharedTreeNode>>,
+}
+
+#[derive(Clone, Debug, Serialize, WebUIState)]
+#[webui(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
+pub struct SharedRepeatPageState {
+    pub tree_data: Vec<SharedTreeNode>,
+    pub host_label: String,
+    pub alt_label: String,
+    pub label: String,
+    pub shadowed: String,
+    pub show_extra: bool,
+    pub lazy_note: String,
+}
+
+#[derive(Clone, Debug, Serialize, WebUIState)]
 #[webui(rename_all = "camelCase")]
 #[serde(rename_all = "camelCase")]
 pub struct TodoPageState {
