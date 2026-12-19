@@ -40,6 +40,7 @@ pub(crate) struct AnalyzedProtocol {
     pub(crate) component_props: HashMap<String, Vec<PropField>>,
     pub(crate) component_dotted_props: HashMap<String, HashSet<String>>,
     pub(crate) inline_components: HashSet<String>,
+    pub(crate) streaming_aot_components: BTreeSet<String>,
     pub(crate) component_targets: BTreeSet<String>,
     pub(crate) entry_targets: Vec<String>,
     pub(crate) shared_or_recursive_fragments: HashSet<String>,
@@ -229,6 +230,11 @@ pub(crate) fn analyze_protocol(
     let (component_props, component_dotted_props) =
         analyze_component_props(protocol, &fragment_ids, &graph);
     let inline_components = analyze_inline_components(protocol, &graph);
+    let streaming_aot_components = if graph.has_boundaries {
+        analyze_streaming_aot_components(protocol, &graph, &components, &component_by_name)
+    } else {
+        BTreeSet::new()
+    };
 
     let (route_groups, fragment_route_group) =
         build_route_groups(protocol, &fragment_ids, &component_by_name);
@@ -362,6 +368,7 @@ pub(crate) fn analyze_protocol(
         component_props,
         component_dotted_props,
         inline_components,
+        streaming_aot_components,
         component_targets: graph.component_targets,
         entry_targets: graph.entry_targets,
         shared_or_recursive_fragments: graph.shared_or_recursive,
@@ -1085,6 +1092,102 @@ fn measure_inlineable_comp_ops(protocol: &WebUIProtocol, comp_id: &str) -> Optio
         }
     }
     Some(ops)
+}
+
+/// Select boundary-free, route-free, lazy-free components whose entire reachable
+/// subtree can safely execute via compiled AOT `render_comp_<slot>` during
+/// `render_streaming` / `stream_response`.
+fn analyze_streaming_aot_components(
+    protocol: &WebUIProtocol,
+    graph: &FragmentGraph,
+    components: &[AnalyzedComponent],
+    component_by_name: &HashMap<String, usize>,
+) -> BTreeSet<String> {
+    let mut eligible = BTreeSet::new();
+    for comp_id in &graph.component_targets {
+        if is_streaming_aot_eligible(protocol, comp_id, components, component_by_name) {
+            eligible.insert(comp_id.clone());
+        }
+    }
+    eligible
+}
+
+fn is_streaming_aot_eligible(
+    protocol: &WebUIProtocol,
+    root_comp: &str,
+    components: &[AnalyzedComponent],
+    component_by_name: &HashMap<String, usize>,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack = vec![root_comp];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(list) = protocol.fragments.get(id) else {
+            return false;
+        };
+        if list.contains_boundary {
+            return false;
+        }
+        if let Some(&cidx) = component_by_name.get(id) {
+            let cmeta = &components[cidx];
+            if cmeta.css_strategy == CssStrategy::Module && !cmeta.css.is_empty() {
+                return false;
+            }
+        }
+        let frags = &list.fragments;
+        for (idx, frag) in frags.iter().enumerate() {
+            match frag.fragment.as_ref() {
+                Some(Fragment::Route(_))
+                | Some(Fragment::Outlet(_))
+                | Some(Fragment::Boundary(_))
+                | Some(Fragment::BoundaryEnd(_)) => return false,
+                Some(Fragment::IfCond(ic)) => {
+                    if ic.lazy {
+                        return false;
+                    }
+                    stack.push(ic.fragment_id.as_str());
+                }
+                Some(Fragment::ForLoop(fl)) => {
+                    stack.push(fl.fragment_id.as_str());
+                }
+                Some(Fragment::Component(c)) => {
+                    stack.push(c.fragment_id.as_str());
+                }
+                Some(Fragment::Signal(sig)) => {
+                    if let Some(structural) = structural_signal(frag) {
+                        if let Some(root) = structural.strip_prefix("shadow_styles:") {
+                            // Streaming Shadow `CssStrategy::Style` tags emit `data-ws-style`
+                            // only on the first unharvested occurrence of each resource.
+                            if protocol.style_closures.contains_key(root)
+                                && protocol.uses_css_strategy(CssStrategy::Style)
+                            {
+                                return false;
+                            }
+                        } else if let Some(tag) = structural.strip_prefix("streaming_root:") {
+                            // Require compiler-valid sequence: `streaming_root:<tag>`, `Raw(">")`, `Component(<tag>)`.
+                            let valid_next = matches!(
+                                frags.get(idx + 1).and_then(|f| f.fragment.as_ref()),
+                                Some(Fragment::Raw(r)) if r.value == ">"
+                            ) && matches!(
+                                frags.get(idx + 2).and_then(|f| f.fragment.as_ref()),
+                                Some(Fragment::Component(c)) if c.fragment_id == tag
+                            );
+                            if !valid_next {
+                                return false;
+                            }
+                        }
+                    } else if sig.raw && !sig.raw_text_context {
+                        // Authored raw signals increment plugin `raw_index`.
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    true
 }
 
 fn analyze_component_props(

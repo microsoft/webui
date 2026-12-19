@@ -293,6 +293,14 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                                             bctx,
                                             (&prefix_lit, suffix_lit),
                                         );
+                                    } else if self.analyzed.has_boundaries
+                                        && structural.starts_with("streaming_root:")
+                                    {
+                                        self.flush_lit(&ind);
+                                        let _ = writeln!(
+                                            self.out,
+                                            "{ind}if let Some(__ws) = ctx.streaming_root_attr {{ out.write(__ws)?; }}"
+                                        );
                                     } else if is_emitted_structural_signal(structural) {
                                         self.flush_lit(&ind);
                                         self.emit_structural_signal(&ind, structural);
@@ -1354,21 +1362,34 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
             self.out,
             "{inner}out.reserve(__arr.len().saturating_mul({per_iter}).min(4 * 1024 * 1024));"
         );
-        let root_fb_ident = if !self
+        let (root_fb_ident, hint_array) = if !self
             .analyzed
             .shared_or_recursive_fragments
             .contains(&for_loop.fragment_id)
-            && loop_body_uses_dotted_item(self.protocol, &for_loop.fragment_id, &for_loop.item)
         {
-            let fb = format!("__root_fb_{item_id}");
-            let _ = writeln!(
-                self.out,
-                "{inner}let {fb} = aot::obj_field(ctx.root_obj, {}).and_then(aot::StateRef::as_object);",
-                rust_str_lit(&for_loop.item)
-            );
-            Some(fb)
+            let dotted_fields =
+                collect_loop_dotted_fields(self.protocol, &for_loop.fragment_id, &for_loop.item);
+            if dotted_fields.is_empty() {
+                (None, None)
+            } else {
+                let fb = format!("__root_fb_{item_id}");
+                let _ = writeln!(
+                    self.out,
+                    "{inner}let {fb} = aot::obj_field(ctx.root_obj, {}).and_then(aot::StateRef::as_object);",
+                    rust_str_lit(&for_loop.item)
+                );
+                let hints_ident = format!("__hints_{item_id}");
+                let count = dotted_fields.len();
+                let _ = writeln!(self.out, "{inner}let mut {hints_ident} = [0u32; {count}];");
+                let slot_map: HashMap<String, usize> = dotted_fields
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, field)| (field, idx))
+                    .collect();
+                (Some(fb), Some((hints_ident, slot_map)))
+            }
         } else {
-            None
+            (None, None)
         };
         let _ = writeln!(self.out, "{inner}for {ref_ident} in __arr.iter() {{");
         let body_ind = spaces(indent_n + 8);
@@ -1388,6 +1409,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
             ref_ident,
             obj_ident,
             root_fb_ident,
+            hint_array,
         });
 
         if self
@@ -1675,8 +1697,10 @@ fn bump_cse_cond(root: &ConditionExpr, counts: &mut HashMap<String, usize>) {
     }
 }
 
-fn loop_body_uses_dotted_item(protocol: &WebUIProtocol, frag_id: &str, item: &str) -> bool {
+fn collect_loop_dotted_fields(protocol: &WebUIProtocol, frag_id: &str, item: &str) -> Vec<String> {
+    const MAX_LOOP_HINT_SLOTS: usize = 64;
     let prefix = format!("{item}.");
+    let mut fields = std::collections::BTreeSet::new();
     let mut visited = HashSet::new();
     let mut stack = vec![frag_id];
     while let Some(id) = stack.pop() {
@@ -1688,38 +1712,27 @@ fn loop_body_uses_dotted_item(protocol: &WebUIProtocol, frag_id: &str, item: &st
         };
         for frag in &list.fragments {
             match frag.fragment.as_ref() {
-                Some(Fragment::Signal(sig))
-                    if !(sig.raw && sig.value.starts_with("}}}webui:"))
-                        && is_non_length_dotted(&sig.value, &prefix) =>
-                {
-                    return true;
+                Some(Fragment::Signal(sig)) if !(sig.raw && sig.value.starts_with("}}}webui:")) => {
+                    record_dotted_field(&sig.value, &prefix, &mut fields);
                 }
                 Some(Fragment::Attribute(attr)) => {
                     if let Some(cond) = &attr.condition_tree {
-                        if cond_uses_dotted(cond, &prefix) {
-                            return true;
-                        }
+                        collect_cond_dotted_fields(cond, &prefix, &mut fields);
                     }
                     if !attr.template.is_empty() {
                         stack.push(attr.template.as_str());
-                    } else if !attr.raw_value && is_non_length_dotted(&attr.value, &prefix) {
-                        return true;
+                    } else if !attr.raw_value {
+                        record_dotted_field(&attr.value, &prefix, &mut fields);
                     }
                 }
                 Some(Fragment::IfCond(ic)) => {
-                    if ic
-                        .condition
-                        .as_ref()
-                        .is_some_and(|c| cond_uses_dotted(c, &prefix))
-                    {
-                        return true;
+                    if let Some(c) = &ic.condition {
+                        collect_cond_dotted_fields(c, &prefix, &mut fields);
                     }
                     stack.push(ic.fragment_id.as_str());
                 }
                 Some(Fragment::ForLoop(fl)) => {
-                    if is_non_length_dotted(&fl.collection, &prefix) {
-                        return true;
-                    }
+                    record_dotted_field(&fl.collection, &prefix, &mut fields);
                     if fl.item != item {
                         stack.push(fl.fragment_id.as_str());
                     }
@@ -1728,33 +1741,36 @@ fn loop_body_uses_dotted_item(protocol: &WebUIProtocol, frag_id: &str, item: &st
             }
         }
     }
-    false
+    fields.into_iter().take(MAX_LOOP_HINT_SLOTS).collect()
 }
 
-fn is_non_length_dotted(path: &str, prefix: &str) -> bool {
-    path.strip_prefix(prefix)
-        .is_some_and(|rest| rest.split('.').next() != Some("length"))
+fn record_dotted_field(path: &str, prefix: &str, fields: &mut std::collections::BTreeSet<String>) {
+    if let Some(rest) = path.strip_prefix(prefix) {
+        if let Some(first_field) = rest.split('.').next() {
+            if !first_field.is_empty() && first_field != "length" {
+                fields.insert(first_field.to_owned());
+            }
+        }
+    }
 }
 
-fn cond_uses_dotted(root: &ConditionExpr, prefix: &str) -> bool {
+fn collect_cond_dotted_fields(
+    root: &ConditionExpr,
+    prefix: &str,
+    fields: &mut std::collections::BTreeSet<String>,
+) {
     let mut stack = vec![root];
     while let Some(cond) = stack.pop() {
         match &cond.expr {
             Some(condition_expr::Expr::Identifier(id)) => {
-                if is_non_length_dotted(&id.value, prefix) {
-                    return true;
-                }
+                record_dotted_field(&id.value, prefix, fields);
             }
             Some(condition_expr::Expr::Predicate(pred)) => {
-                if is_non_length_dotted(&pred.left, prefix) {
-                    return true;
-                }
+                record_dotted_field(&pred.left, prefix, fields);
                 if let webui_protocol::PredicateOperand::Path(right) =
                     webui_protocol::PredicateOperand::classify(&pred.right)
                 {
-                    if is_non_length_dotted(right, prefix) {
-                        return true;
-                    }
+                    record_dotted_field(right, prefix, fields);
                 }
             }
             Some(condition_expr::Expr::Not(n)) => {
@@ -1773,7 +1789,6 @@ fn cond_uses_dotted(root: &ConditionExpr, prefix: &str) -> bool {
             None => {}
         }
     }
-    false
 }
 
 pub(crate) fn dyn_props_arg_expr(scope: &LexicalScope<'_>) -> String {

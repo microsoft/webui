@@ -955,6 +955,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             ref_ident,
             obj_ident,
             root_fb_ident: None,
+            hint_array: None,
         });
 
         let mut close_blocks = Vec::with_capacity(4);

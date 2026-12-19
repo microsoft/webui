@@ -729,6 +729,7 @@ impl<'a> RenderOptions<'a> {
 /// the stored factory function, allowing concurrent renders with `&self`.
 pub struct WebUIHandler {
     plugin_factory: Option<fn() -> Box<dyn HandlerPlugin>>,
+    aot_streaming_hook: Option<aot_runtime::AotStreamingComponentHook>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -855,14 +856,14 @@ struct LocalValueSources<'ctx, 'protocol, 'state> {
 pub(crate) type RouteChildren<'protocol> = Cow<'protocol, [webui_protocol::WebUiFragmentRoute]>;
 
 #[derive(Default)]
-struct BorrowedScope<'protocol, 'state> {
+pub(crate) struct BorrowedScope<'protocol, 'state> {
     inline: [Option<(&'protocol str, BorrowedScopeValue<'state>)>; INLINE_SCOPE_SLOTS],
     inline_len: usize,
     overflow: Vec<(&'protocol str, BorrowedScopeValue<'state>)>,
 }
 
 impl<'protocol, 'state> BorrowedScope<'protocol, 'state> {
-    fn get(&self, name: &str) -> Option<BorrowedScopeValue<'state>> {
+    pub(crate) fn get(&self, name: &str) -> Option<BorrowedScopeValue<'state>> {
         if self.inline_len == 0 {
             return None;
         }
@@ -3481,6 +3482,7 @@ impl WebUIHandler {
     pub fn new() -> Self {
         Self {
             plugin_factory: None,
+            aot_streaming_hook: None,
         }
     }
 
@@ -3491,7 +3493,17 @@ impl WebUIHandler {
     pub fn with_plugin(factory: fn() -> Box<dyn HandlerPlugin>) -> Self {
         Self {
             plugin_factory: Some(factory),
+            aot_streaming_hook: None,
         }
+    }
+
+    /// Attach an AOT-generated streaming fast-path dispatcher for boundary-free
+    /// components (used internally by `microsoft-webui-codegen-rust`).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_aot_streaming_hook(mut self, hook: aot_runtime::AotStreamingComponentHook) -> Self {
+        self.aot_streaming_hook = Some(hook);
+        self
     }
 
     #[cfg(test)]
@@ -4505,7 +4517,16 @@ impl WebUIHandler {
             }
         }
 
-        let render_result = self.process_fragment_target(target.fragment(), fragment_id, context);
+        let render_result = if let Some(hook) = self.aot_streaming_hook {
+            if let Some(res) = Self::try_render_streaming_component_aot(hook, fragment_id, context)
+            {
+                res
+            } else {
+                self.process_fragment_target(target.fragment(), fragment_id, context)
+            }
+        } else {
+            self.process_fragment_target(target.fragment(), fragment_id, context)
+        };
         context.visible_loop_scope = saved_loop_scope;
 
         if owns_css_tree {
@@ -4532,6 +4553,125 @@ impl WebUIHandler {
         context.component_borrowed_attrs.clear();
 
         Ok(())
+    }
+
+    fn try_render_streaming_component_aot(
+        hook: aot_runtime::AotStreamingComponentHook,
+        fragment_id: &str,
+        context: &mut WebUIProcessContext<'_, '_, '_>,
+    ) -> Option<Result<()>> {
+        let streaming = context.streaming.as_deref()?;
+        if context.component_index.len() > 256 || context.style_resource_index.len() > 256 {
+            return None;
+        }
+        let mut ws_buf = [0u8; 48];
+        let streaming_root_attr = Self::format_streaming_root_attr(
+            streaming.has_active_boundary(),
+            streaming.current_span_id(),
+            &mut ws_buf,
+        );
+        let style_source_allowed = (streaming.has_active_boundary()
+            || streaming.current_span_id().is_some())
+            && streaming.style_source_scope();
+        let mut rendered_bits = [0u64; 4];
+        let mut inline_style_bits = [0u64; 4];
+        let mut call = aot_runtime::AotStreamingCall {
+            root: context.state,
+            request_path: context.request_path,
+            nonce: context.nonce,
+            state_inject: aot_runtime::AotStateInject {
+                head_end: context.state_inject.head_end,
+                body_start: context.state_inject.body_start,
+                body_end: context.state_inject.body_end,
+                asset_base: context.state_inject.asset_base,
+            },
+            buffered_style_source_scope: style_source_allowed,
+            streaming_root_attr,
+            props: aot_runtime::AotStreamingProps {
+                owned: &context.local_vars,
+                borrowed: &context.local_borrowed_vars,
+            },
+            rendered_bits: &mut rendered_bits,
+            inline_style_bits: &mut inline_style_bits,
+        };
+        let res = hook(fragment_id, &mut call, context.writer)?;
+        if res.is_ok() {
+            Self::sync_aot_streaming_bits(context, &rendered_bits, &inline_style_bits);
+        }
+        Some(res)
+    }
+
+    fn format_streaming_root_attr(
+        has_active_boundary: bool,
+        current_span: Option<u32>,
+        buf: &mut [u8; 48],
+    ) -> Option<&str> {
+        if !has_active_boundary && current_span.is_none() {
+            return None;
+        }
+        if has_active_boundary {
+            if let Some(span_id) = current_span {
+                let prefix = b" data-ws data-ws-enclosing=\"";
+                let mut digits_buf = [0u8; 20];
+                let digits = webui_state::format_u64_bytes(u64::from(span_id), &mut digits_buf);
+                let total = prefix.len() + digits.len() + 1;
+                if total <= buf.len() {
+                    buf[..prefix.len()].copy_from_slice(prefix);
+                    buf[prefix.len()..prefix.len() + digits.len()].copy_from_slice(digits);
+                    buf[prefix.len() + digits.len()] = b'"';
+                    return std::str::from_utf8(&buf[..total]).ok();
+                }
+            }
+        }
+        Some(" data-ws")
+    }
+
+    fn sync_aot_streaming_bits(
+        context: &mut WebUIProcessContext<'_, '_, '_>,
+        rendered_bits: &[u64; 4],
+        inline_style_bits: &[u64; 4],
+    ) {
+        for (word_idx, &word) in rendered_bits.iter().enumerate() {
+            let mut rem = word;
+            while rem != 0 {
+                let bit = rem.trailing_zeros();
+                rem &= rem - 1;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "word_idx < 4 so bit index < 256"
+                )]
+                let comp_idx = (word_idx as u32) * 64 + bit;
+                if word_idx < context.rendered_component_bits.len() {
+                    context.rendered_component_bits[word_idx] |= 1u64 << bit;
+                }
+                if let Some(name) = context
+                    .streaming
+                    .as_deref()
+                    .and_then(|s| s.component_name(comp_idx))
+                {
+                    if !context.rendered_components.contains(name) {
+                        context.rendered_components.insert(name.to_owned());
+                    }
+                }
+                streaming::record_checkpoint_tag_index(context, comp_idx);
+            }
+        }
+        let ineligible = context.inline_style_source_ineligible;
+        if let Some(streaming) = context.streaming.as_deref_mut() {
+            for (word_idx, &word) in inline_style_bits.iter().enumerate() {
+                let mut rem = word;
+                while rem != 0 {
+                    let bit = rem.trailing_zeros();
+                    rem &= rem - 1;
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "word_idx < 4 so bit index < 256"
+                    )]
+                    let style_idx = (word_idx as u32) * 64 + bit;
+                    streaming.record_inline_style_source_index(style_idx, ineligible);
+                }
+            }
+        }
     }
 
     #[inline]

@@ -217,6 +217,29 @@ impl StreamingProgress {
         let Some(&index) = resource_index.get(resource) else {
             return false;
         };
+        self.record_inline_style_source_index(index, ineligible)
+    }
+
+    #[inline]
+    pub(crate) fn has_active_boundary(&self) -> bool {
+        self.active_boundary.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn current_span_id(&self) -> Option<u32> {
+        self.current_span
+    }
+
+    pub(crate) fn record_inline_style_source_index(
+        &mut self,
+        index: u32,
+        ineligible: &[u8],
+    ) -> bool {
+        if (self.active_boundary.is_none() && self.current_span.is_none())
+            || !self.style_source_scope
+        {
+            return false;
+        }
         if route_handler::has_component(ineligible, index) {
             return false;
         }
@@ -248,6 +271,11 @@ impl<'data, 'progress> StreamingRenderState<'data, 'progress> {
             style_spec_scratch: Vec::new(),
             progress,
         }
+    }
+
+    #[inline]
+    pub(crate) fn component_name(&self, index: u32) -> Option<&'data str> {
+        self.component_reachability.name(index)
     }
 }
 

@@ -401,6 +401,39 @@ fn parity_streaming_boundaries_and_ordinary_render() {
         &rt_stream.buf,
     );
 
+    // 2b. render_streaming parity with JsonTape and #[derive(WebUIState)] (zero to_value clone!)
+    let state_str = serde_json::to_string(&state).unwrap();
+    let mut tape_buf = JsonTapeBuf::new();
+    let tape = tape_buf.parse(&state_str).unwrap();
+    let mut aot_stream_tape = VecWriter::new();
+    fx::streaming::render_streaming(&tape, &opts, &mut aot_stream_tape).unwrap();
+    assert_bytes_eq(
+        "streaming/render_streaming_tape",
+        &aot_stream_tape.buf,
+        &rt_stream.buf,
+    );
+
+    #[derive(webui_state::WebUIState)]
+    struct StreamState {
+        title: String,
+        header: String,
+        summary: String,
+        footer: String,
+    }
+    let native_stream_state = StreamState {
+        title: state["title"].as_str().unwrap_or("").to_owned(),
+        header: state["header"].as_str().unwrap_or("").to_owned(),
+        summary: state["summary"].as_str().unwrap_or("").to_owned(),
+        footer: state["footer"].as_str().unwrap_or("").to_owned(),
+    };
+    let mut aot_stream_native = VecWriter::new();
+    fx::streaming::render_streaming(&native_stream_state, &opts, &mut aot_stream_native).unwrap();
+    assert_bytes_eq(
+        "streaming/render_streaming_derive",
+        &aot_stream_native.buf,
+        &rt_stream.buf,
+    );
+
     // 3. Host-driven stream_response session parity
     let mut rt_sess_out = VecWriter::new();
     {

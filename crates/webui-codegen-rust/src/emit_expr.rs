@@ -22,6 +22,8 @@ pub(crate) struct LexicalLoopVar {
     pub(crate) obj_ident: String,
     /// Pre-hoisted root fallback object `Option<StateObjectRef<'state>>` for `ctx.root_obj[item_name]`.
     pub(crate) root_fb_ident: Option<String>,
+    /// Stack-allocated `[0u32; K]` member-index hint array + field-to-slot map for `JsonTape` loops.
+    pub(crate) hint_array: Option<(String, HashMap<String, usize>)>,
 }
 
 /// Direct local binding for a prop passed into an inlined component callsite.
@@ -152,16 +154,29 @@ pub(crate) fn emit_path_expr(path: &str, scope: &LexicalScope<'_>) -> String {
             (scope.prop_objs.get(first), rest.split_first())
         {
             if first_rest != "length" {
-                let mut expr = format!(
-                    "aot::obj_field_with_fallback({}, {}, {})",
+                if tail.is_empty() {
+                    return format!(
+                        "aot::obj_field_with_fallback({}, {}, {})",
+                        unpacked.obj_ident,
+                        unpacked.root_fb_ident,
+                        rust_str_lit(first_rest)
+                    );
+                }
+                let mut local = format!(
+                    "aot::obj_field({}, {})",
                     unpacked.obj_ident,
+                    rust_str_lit(first_rest)
+                );
+                let mut root = format!(
+                    "aot::obj_field({}, {})",
                     unpacked.root_fb_ident,
                     rust_str_lit(first_rest)
                 );
                 for &seg in tail {
-                    expr = append_segment_step(expr, seg);
+                    local = append_segment_step(local, seg);
+                    root = append_segment_step(root, seg);
                 }
-                return expr;
+                return format!("({local}).or_else(|| {root})");
             }
         }
         let from_root = emit_root_path_chain(first, &rest);
@@ -185,16 +200,29 @@ pub(crate) fn emit_path_expr(path: &str, scope: &LexicalScope<'_>) -> String {
             (scope.prop_objs.get(first), rest.split_first())
         {
             if first_rest != "length" {
-                let mut expr = format!(
-                    "aot::obj_field_with_fallback({}, {}, {})",
+                if tail.is_empty() {
+                    return format!(
+                        "aot::obj_field_with_fallback({}, {}, {})",
+                        unpacked.obj_ident,
+                        unpacked.root_fb_ident,
+                        rust_str_lit(first_rest)
+                    );
+                }
+                let mut local = format!(
+                    "aot::obj_field({}, {})",
                     unpacked.obj_ident,
+                    rust_str_lit(first_rest)
+                );
+                let mut root = format!(
+                    "aot::obj_field({}, {})",
                     unpacked.root_fb_ident,
                     rust_str_lit(first_rest)
                 );
                 for &seg in tail {
-                    expr = append_segment_step(expr, seg);
+                    local = append_segment_step(local, seg);
+                    root = append_segment_step(root, seg);
                 }
-                return expr;
+                return format!("({local}).or_else(|| {root})");
             }
         }
         let from_root = emit_root_path_chain(first, &rest);
@@ -232,16 +260,39 @@ fn emit_loop_path_expr(lv: &LexicalLoopVar, first: &str, rest: &[&str]) -> Strin
     };
     if first_rest != "length" {
         if let Some(ref fb_ident) = lv.root_fb_ident {
-            let mut expr = format!(
-                "aot::obj_field_with_fallback({}, {}, {})",
-                lv.obj_ident,
-                fb_ident,
-                rust_str_lit(first_rest)
-            );
-            for &seg in tail {
-                expr = append_segment_step(expr, seg);
+            let first_lit = rust_str_lit(first_rest);
+            if tail.is_empty() {
+                if let Some((ref hints_ident, ref slots)) = lv.hint_array {
+                    if let Some(&slot_idx) = slots.get(first_rest) {
+                        return format!(
+                            "aot::obj_field_hinted_with_fallback({}, {}, {}, &mut {hints_ident}[{slot_idx}])",
+                            lv.obj_ident, fb_ident, first_lit
+                        );
+                    }
+                }
+                return format!(
+                    "aot::obj_field_with_fallback({}, {}, {})",
+                    lv.obj_ident, fb_ident, first_lit
+                );
             }
-            return expr;
+            let mut local = if let Some((ref hints_ident, ref slots)) = lv.hint_array {
+                if let Some(&slot_idx) = slots.get(first_rest) {
+                    format!(
+                        "aot::obj_field_hinted_with_fallback({}, None, {}, &mut {hints_ident}[{slot_idx}])",
+                        lv.obj_ident, first_lit
+                    )
+                } else {
+                    format!("aot::obj_field({}, {})", lv.obj_ident, first_lit)
+                }
+            } else {
+                format!("aot::obj_field({}, {})", lv.obj_ident, first_lit)
+            };
+            let mut root = format!("aot::obj_field({}, {})", fb_ident, first_lit);
+            for &seg in tail {
+                local = append_segment_step(local, seg);
+                root = append_segment_step(root, seg);
+            }
+            return format!("({local}).or_else(|| {root})");
         }
     }
     let from_loop = emit_segment_chain_from_loop(lv, rest);

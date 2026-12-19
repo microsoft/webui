@@ -296,6 +296,60 @@ impl<W: ResponseWriter + ?Sized> ResponseWriter for DynWriterBridge<'_, W> {
     }
 }
 
+/// Read-only view over the current streaming component's forwarded attributes,
+/// bridging `WebUIProcessContext`'s borrowed + owned scope maps into typed AOT
+/// `PropValue`s with zero heap allocations.
+#[doc(hidden)]
+pub struct AotStreamingProps<'a, 'protocol, 'state> {
+    pub(crate) owned: &'a crate::ScopeMap,
+    pub(crate) borrowed: &'a crate::BorrowedScope<'protocol, 'state>,
+}
+
+impl<'a, 'protocol, 'state: 'a> AotStreamingProps<'a, 'protocol, 'state> {
+    /// Resolve a component prop by its canonical camelCase name.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, name: &str) -> PropValue<'a> {
+        if let Some(entry) = self.borrowed.get(name) {
+            return match entry {
+                crate::BorrowedScopeValue::Present(v) => PropValue::Value(v),
+                crate::BorrowedScopeValue::Absent => PropValue::Absent,
+            };
+        }
+        if let Some(entry) = self.owned.get(name) {
+            return match entry {
+                crate::ScopeEntry::Present(v) => PropValue::Value(StateRef::from_json_value(v)),
+                crate::ScopeEntry::Absent => PropValue::Absent,
+            };
+        }
+        PropValue::Unset
+    }
+}
+
+/// Request context passed from `WebUIHandler::render_component_body` into an
+/// AOT-generated streaming component fast-path dispatcher.
+#[doc(hidden)]
+pub struct AotStreamingCall<'a, 'protocol, 'state> {
+    pub root: StateRef<'state>,
+    pub request_path: &'a str,
+    pub nonce: Option<&'a str>,
+    pub state_inject: AotStateInject<'state>,
+    pub buffered_style_source_scope: bool,
+    pub streaming_root_attr: Option<&'a str>,
+    pub props: AotStreamingProps<'a, 'protocol, 'state>,
+    pub rendered_bits: &'a mut [u64],
+    pub inline_style_bits: &'a mut [u64],
+}
+
+/// Function pointer invoked by `WebUIHandler` during `render_streaming` /
+/// `stream_response` to accelerate boundary-free components with compiled AOT code.
+#[doc(hidden)]
+pub type AotStreamingComponentHook = fn(
+    fragment_id: &str,
+    call: &mut AotStreamingCall<'_, '_, '_>,
+    writer: &mut dyn ResponseWriter,
+) -> Option<Result<()>>;
+
 /// Three-state value for a statically-typed AOT component prop slot.
 ///
 /// - [`PropValue::Unset`]: attribute was not passed by the callsite (falls back to global state).
@@ -371,6 +425,24 @@ pub fn obj_field_with_fallback<'a>(
 ) -> Option<StateRef<'a>> {
     if let Some(obj) = primary {
         if let Some(val) = obj.get(key) {
+            return Some(val);
+        }
+    }
+    fallback?.get(key)
+}
+
+/// Look up a field on `primary` with a per-loop member-index `hint` (O(1) slot
+/// check on homogeneous `JsonTape` arrays), falling back to `fallback` on miss.
+#[inline]
+#[must_use]
+pub fn obj_field_hinted_with_fallback<'a>(
+    primary: Option<StateObjectRef<'a>>,
+    fallback: Option<StateObjectRef<'a>>,
+    key: &str,
+    hint: &mut u32,
+) -> Option<StateRef<'a>> {
+    if let Some(obj) = primary {
+        if let Some(val) = obj.get_hinted(key, hint) {
             return Some(val);
         }
     }

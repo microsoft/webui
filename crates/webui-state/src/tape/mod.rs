@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::BuildHasher;
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
 
@@ -860,6 +860,36 @@ impl<'a> TapeObj<'a> {
         Some(self.node_ref(node))
     }
 
+    /// Look up `key` using a caller-owned member-index `hint` (e.g. from a `<for>`
+    /// loop over homogeneous JSON objects). Verifies exact key equality in O(1);
+    /// on mismatch or out-of-bounds, falls back to normal lookup and updates `*hint`.
+    #[inline]
+    pub(crate) fn get_hinted(self, key: &str, hint: &mut u32) -> Option<StateRef<'a>> {
+        let (input, arena, header_index) = self.parts();
+        let header = arena.objects.get(header_index as usize).copied()?;
+        let start = header.members_start as usize;
+        let len = header.len as usize;
+        let members = arena.members.get(start..start + len)?;
+        let key_bytes = key.as_bytes();
+        let raw_len = u32::try_from(key_bytes.len()).ok()?;
+        let input_bytes = input.as_bytes();
+        let unescaped_bytes = arena.unescaped.as_bytes();
+        if let Some(member) = members.get(*hint as usize) {
+            if member.key_equals_len(input_bytes, unescaped_bytes, key_bytes, raw_len) {
+                return Some(self.node_ref(member.value_node));
+            }
+        }
+        let member_idx = find_member_index_in(input, arena, header, members, key)?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "member_idx is strictly bounded by header.len: u32"
+        )]
+        {
+            *hint = member_idx as u32;
+        }
+        Some(self.node_ref(members[member_idx].value_node))
+    }
+
     #[inline]
     pub(crate) fn get_with_raw(self, key: &str) -> Option<(StateRef<'a>, Option<&'a str>)> {
         let node = self.find_value_node(key)?;
@@ -917,38 +947,50 @@ impl<'a> TapeObj<'a> {
 const OBJ_INDEXED_FLAGS: u32 = OBJ_INDEX_MASK | OBJ_BINARY_SEARCH_MEMBERS | OBJ_BINARY_SEARCH_SLOTS;
 
 #[inline]
-fn find_value_node_in(input: &str, arena: &TapeArena, header_index: u32, key: &str) -> Option<u32> {
-    let header = arena.objects.get(header_index as usize).copied()?;
-    let start = header.members_start as usize;
-    let len = header.len as usize;
-    let members = arena.members.get(start..start + len)?;
+fn find_member_index_in(
+    input: &str,
+    arena: &TapeArena,
+    header: TapeObjectHeader,
+    members: &[TapeMember],
+    key: &str,
+) -> Option<usize> {
     let flags = header.index_mask_and_flags;
     if (flags & OBJ_INDEXED_FLAGS) == 0 {
         let key_bytes = key.as_bytes();
         let raw_len = u32::try_from(key_bytes.len()).ok()?;
         let input_bytes = input.as_bytes();
         let unescaped_bytes = arena.unescaped.as_bytes();
-        for member in members {
+        for (idx, member) in members.iter().enumerate() {
             if member.key_equals_len(input_bytes, unescaped_bytes, key_bytes, raw_len) {
-                return Some(member.value_node);
+                return Some(idx);
             }
         }
         return None;
     }
     if (flags & (OBJ_BINARY_SEARCH_MEMBERS | OBJ_BINARY_SEARCH_SLOTS)) != 0 {
-        return find_value_node_binary_search(input, arena, header, members, key);
+        return find_member_index_binary_search(input, arena, header, members, key);
     }
-    find_value_node_hashed(input, arena, header, members, key)
+    find_member_index_hashed(input, arena, header, members, key)
 }
 
-#[inline(never)]
-fn find_value_node_hashed(
+#[inline]
+fn find_value_node_in(input: &str, arena: &TapeArena, header_index: u32, key: &str) -> Option<u32> {
+    let header = arena.objects.get(header_index as usize).copied()?;
+    let start = header.members_start as usize;
+    let len = header.len as usize;
+    let members = arena.members.get(start..start + len)?;
+    let idx = find_member_index_in(input, arena, header, members, key)?;
+    Some(members[idx].value_node)
+}
+
+#[inline]
+fn find_member_index_hashed(
     input: &str,
     arena: &TapeArena,
     header: TapeObjectHeader,
     members: &[TapeMember],
     key: &str,
-) -> Option<u32> {
+) -> Option<usize> {
     let key_bytes = key.as_bytes();
     let raw_len = u32::try_from(key_bytes.len()).ok()?;
     let input_bytes = input.as_bytes();
@@ -962,9 +1004,10 @@ fn find_value_node_hashed(
         if entry == EMPTY_INDEX_SLOT {
             return None;
         }
-        if let Some(member) = members.get(entry as usize) {
+        let member_idx = entry as usize;
+        if let Some(member) = members.get(member_idx) {
             if member.key_equals_len(input_bytes, unescaped_bytes, key_bytes, raw_len) {
-                return Some(member.value_node);
+                return Some(member_idx);
             }
         }
         slot = (slot + 1) & mask;
@@ -974,20 +1017,19 @@ fn find_value_node_hashed(
 
 #[cold]
 #[inline(never)]
-fn find_value_node_binary_search(
+fn find_member_index_binary_search(
     input: &str,
     arena: &TapeArena,
     header: TapeObjectHeader,
     members: &[TapeMember],
     key: &str,
-) -> Option<u32> {
+) -> Option<usize> {
     let unescaped = arena.unescaped.as_str();
     let flags = header.index_mask_and_flags;
     if (flags & OBJ_BINARY_SEARCH_MEMBERS) != 0 {
-        let idx = members
+        return members
             .binary_search_by(|m| m.key_str(input, unescaped).cmp(key))
-            .ok()?;
-        return Some(members[idx].value_node);
+            .ok();
     }
     let index_start = header.index_start as usize;
     let slots = arena
@@ -1001,21 +1043,40 @@ fn find_value_node_binary_search(
                 .cmp(key)
         })
         .ok()?;
-    members.get(slots[pos] as usize).map(|m| m.value_node)
+    let idx = slots[pos] as usize;
+    (idx < members.len()).then_some(idx)
 }
 
 /// Per-process randomly-seeded secret for fast hash-table indexing of large JSON objects.
 ///
-/// Worst-case adversarial collision flooding is bounded to O(log N) by
-/// [`MAX_HASH_PROBES`] rolling back to sorted binary search during parse.
-static OBJECT_HASH_SEED: LazyLock<u64> =
-    LazyLock::new(|| RandomState::new().hash_one(0x517c_c1b7_2722_0a95u64) | 1);
+/// Stored in an `AtomicU64` (`0` = uninitialized; initialized seed always has bit 0 set)
+/// so hot lookups execute a single relaxed load instead of a `LazyLock` once check.
+static OBJECT_HASH_SEED: AtomicU64 = AtomicU64::new(0);
+
+#[inline(always)]
+fn object_hash_seed() -> u64 {
+    let seed = OBJECT_HASH_SEED.load(Ordering::Relaxed);
+    if seed != 0 {
+        return seed;
+    }
+    init_object_hash_seed()
+}
+
+#[cold]
+#[inline(never)]
+fn init_object_hash_seed() -> u64 {
+    let seed = RandomState::new().hash_one(0x517c_c1b7_2722_0a95u64) | 1;
+    match OBJECT_HASH_SEED.compare_exchange(0, seed, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => seed,
+        Err(existing) => existing,
+    }
+}
 
 /// Fast per-process seeded hash for JSON object keys exceeding [`LINEAR_OBJECT_MAX`].
 #[inline]
 pub(crate) fn hash_key_bytes(bytes: &[u8]) -> u32 {
     const K: u64 = 0x517c_c1b7_2722_0a95;
-    let mut h = *OBJECT_HASH_SEED ^ (bytes.len() as u64);
+    let mut h = object_hash_seed() ^ (bytes.len() as u64);
     let (chunks, tail) = bytes.as_chunks::<8>();
     for chunk in chunks {
         h = (h.rotate_left(5) ^ u64::from_le_bytes(*chunk)).wrapping_mul(K);
@@ -1277,5 +1338,56 @@ mod lookup_tests {
             Some("quoted")
         );
         assert_eq!(as_i64(find_in_state_ref("k19", owned_root)), Some(19));
+    }
+
+    #[test]
+    fn get_hinted_handles_homogeneous_reordered_and_missing_keys() {
+        let mut obj0 = String::from("{");
+        let mut obj2 = String::from("{");
+        for i in 0..20 {
+            if i > 0 {
+                obj0.push(',');
+            }
+            obj0.push_str(&format!("\"f{i}\":{i}"));
+        }
+        obj0.push('}');
+        for (pos, i) in (0..20).rev().enumerate() {
+            if i == 7 {
+                continue;
+            }
+            if pos > 0 {
+                obj2.push(',');
+            }
+            obj2.push_str(&format!("\"f{i}\":{}", i * 10));
+        }
+        obj2.push('}');
+        let raw = format!("[{obj0},{obj0},{obj2}]");
+
+        let mut buf = JsonTapeBuf::new();
+        let tape = buf.parse(&raw).expect("valid JSON array");
+        let arr = tape.root().as_array().expect("root array");
+        let mut hints = [0u32; 20];
+
+        let o0 = arr.get(0).and_then(StateRef::as_object).expect("o0");
+        for (i, hint) in hints.iter_mut().enumerate() {
+            let key = format!("f{i}");
+            assert_eq!(as_i64(o0.get_hinted(&key, hint)), Some(i as i64));
+        }
+        let primed = hints;
+        let o1 = arr.get(1).and_then(StateRef::as_object).expect("o1");
+        for (i, hint) in hints.iter_mut().enumerate() {
+            let key = format!("f{i}");
+            assert_eq!(as_i64(o1.get_hinted(&key, hint)), Some(i as i64));
+        }
+        assert_eq!(
+            hints, primed,
+            "homogeneous second object must hit every hint"
+        );
+        let o2 = arr.get(2).and_then(StateRef::as_object).expect("o2");
+        for (i, hint) in hints.iter_mut().enumerate() {
+            let key = format!("f{i}");
+            let expected = if i == 7 { None } else { Some((i * 10) as i64) };
+            assert_eq!(as_i64(o2.get_hinted(&key, hint)), expected);
+        }
     }
 }

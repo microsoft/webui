@@ -622,7 +622,8 @@ mod tests {
             .generate_string()?;
         // Single-callsite component is inlined directly in the entry loop without Props_N.
         assert!(generated.contains("let __root_fb_"));
-        assert!(generated.contains("aot::obj_field_with_fallback("));
+        assert!(generated.contains("let mut __hints_"));
+        assert!(generated.contains("aot::obj_field_hinted_with_fallback("));
         assert!(generated.contains("-> aot::AotResult<()>"));
         assert!(!generated.contains("let mut __props_"));
         Ok(())

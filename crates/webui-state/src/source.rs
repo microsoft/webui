@@ -1176,6 +1176,21 @@ impl<'a> StateObjectRef<'a> {
         }
     }
 
+    /// Look up a member by exact key name using a reusable member-index `hint`
+    /// (accelerates homogeneous [`crate::JsonTape`] arrays to O(1) slot checks
+    /// while falling back seamlessly on heterogeneous or reordered objects).
+    #[must_use]
+    #[inline]
+    pub fn get_hinted(self, key: &str, hint: &mut u32) -> Option<StateRef<'a>> {
+        match self.0 {
+            StateObjectRepr::Tape(obj) => obj.get_hinted(key, hint),
+            StateObjectRepr::Json(map) => {
+                json_object_member(map, key).map(StateRef::from_json_value)
+            }
+            StateObjectRepr::Dyn(obj) => obj.state_get(key),
+        }
+    }
+
     /// Look up a member along with its compact validated raw JSON value span when backed by a tape.
     #[must_use]
     #[inline]

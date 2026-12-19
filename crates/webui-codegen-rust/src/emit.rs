@@ -46,7 +46,7 @@ pub(crate) fn emit_module(
         emit_lazy_selection_helpers(&mut out, protocol, analyzed);
     }
     if let Some(bytes) = config.streaming_protocol_bytes {
-        emit_streaming_bridge(&mut out, bytes, config.plugin);
+        emit_streaming_bridge(&mut out, analyzed, bytes, config.plugin);
     }
     if let Some(reads_bytes) = analyzed.hydration_reads_bytes.as_deref() {
         emit_hydration_reads_cache(&mut out, reads_bytes);
@@ -483,6 +483,9 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     if analyzed.has_routes || analyzed.has_lazy {
         let _ = writeln!(out, "    shadow_roots: Vec<ShadowRootFrame>,");
     }
+    if analyzed.has_boundaries {
+        let _ = writeln!(out, "    streaming_root_attr: Option<&'opt str>,");
+    }
     let _ = writeln!(out, "    scratch: Vec<u8>,");
     let _ = writeln!(out, "}}\n");
 
@@ -547,6 +550,9 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     }
     if analyzed.has_routes || analyzed.has_lazy {
         let _ = writeln!(out, "            shadow_roots: Vec::new(),");
+    }
+    if analyzed.has_boundaries {
+        let _ = writeln!(out, "            streaming_root_attr: None,");
     }
     let _ = writeln!(out, "            scratch: Vec::new(),");
     let _ = writeln!(out, "        }})");
@@ -1383,7 +1389,12 @@ fn emit_entries(
     }
 }
 
-fn emit_streaming_bridge(out: &mut String, protocol_bytes: &[u8], plugin: CodegenPlugin) {
+fn emit_streaming_bridge(
+    out: &mut String,
+    analyzed: &AnalyzedProtocol,
+    protocol_bytes: &[u8],
+    plugin: CodegenPlugin,
+) {
     let bytes_lit = rust_byte_str_lit(protocol_bytes);
     let _ = writeln!(
         out,
@@ -1410,10 +1421,126 @@ fn emit_streaming_bridge(out: &mut String, protocol_bytes: &[u8], plugin: Codege
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}\n");
 
+    // Emit the AOT streaming component dispatcher so every validated boundary-free
+    // component subtree runs compiled monomorphic Rust code during `render_streaming`
+    // and `stream_response` while preserving 100% streaming wire-format parity.
+    let comp_words = analyzed.component_bit_words;
+    let style_words = analyzed.style_bit_words;
+    let lazy_words = analyzed.lazy_bit_words;
+    let has_streaming_aot = !analyzed.streaming_aot_components.is_empty();
+    if has_streaming_aot {
+        let _ = writeln!(out, "#[allow(dead_code, unused_mut, unused_variables)]");
+        let _ = writeln!(
+            out,
+            "fn aot_streaming_comp_hook(fragment_id: &str, call: &mut aot::AotStreamingCall<'_, '_, '_>, writer: &mut dyn aot::ResponseWriter) -> Option<aot::Result<()>> {{"
+        );
+        let _ = writeln!(out, "    let mut ctx = RenderCtx {{");
+        let _ = writeln!(out, "        root: call.root,");
+        let _ = writeln!(out, "        root_obj: call.root.as_object(),");
+        let _ = writeln!(out, "        request_path: call.request_path,");
+        let _ = writeln!(out, "        nonce: call.nonce,");
+        let _ = writeln!(out, "        head_inject: None,");
+        let _ = writeln!(out, "        body_inject: None,");
+        let _ = writeln!(out, "        known_inventory: Vec::new(),");
+        let _ = writeln!(out, "        known_style_inventory: Vec::new(),");
+        let _ = writeln!(out, "        mpa_navigation: None,");
+        let _ = writeln!(out, "        state_inject: call.state_inject,");
+        let _ = writeln!(out, "        rendered_bits: [0u64; {comp_words}],");
+        let _ = writeln!(out, "        doc_style_bits: [0u64; {style_words}],");
+        let _ = writeln!(out, "        inline_style_bits: [0u64; {style_words}],");
+        if analyzed.has_routes || analyzed.has_lazy {
+            let _ = writeln!(out, "        active_lazy_bits: [0u64; {lazy_words}],");
+        }
+        let _ = writeln!(
+            out,
+            "        buffered_style_source_scope: call.buffered_style_source_scope,"
+        );
+        let _ = writeln!(out, "        head_end_emitted: true,");
+        let _ = writeln!(out, "        body_start_emitted: true,");
+        let _ = writeln!(out, "        body_end_emitted: true,");
+        let _ = writeln!(out, "        component_asset_styles_emitted: true,");
+        if analyzed.has_authored_raw_signals {
+            let _ = writeln!(out, "        raw_index: 0,");
+        }
+        if analyzed.has_routes {
+            let _ = writeln!(out, "        route_base_segs: 0,");
+            let _ = writeln!(out, "        route_children: &[],");
+            let _ = writeln!(out, "        route_chain_index: 0,");
+            let _ = writeln!(out, "        cached_chain: None,");
+            let _ = writeln!(out, "        cached_reachable: None,");
+        }
+        if analyzed.has_routes || analyzed.has_lazy {
+            let _ = writeln!(out, "        shadow_roots: Vec::new(),");
+        }
+        if analyzed.has_boundaries {
+            let _ = writeln!(
+                out,
+                "        streaming_root_attr: call.streaming_root_attr,"
+            );
+        }
+        let _ = writeln!(out, "        scratch: Vec::new(),");
+        let _ = writeln!(out, "    }};");
+        let _ = writeln!(
+            out,
+            "    let __res: aot::AotResult<()> = match fragment_id {{"
+        );
+        for comp_id in &analyzed.streaming_aot_components {
+            let Some(&slot) = analyzed.fragment_slots.get(comp_id) else {
+                continue;
+            };
+            let props = analyzed
+                .component_props
+                .get(comp_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if props.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "        {} => render_comp_{slot}(writer, &mut ctx),",
+                    rust_str_lit(comp_id)
+                );
+            } else {
+                let inits: Vec<String> = props
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{}: call.props.get({})",
+                            p.rust_ident,
+                            rust_str_lit(&p.prop_name)
+                        )
+                    })
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "        {} => {{ let __p = Props_{slot} {{ {} }}; render_comp_{slot}(writer, &mut ctx, &__p) }}",
+                    rust_str_lit(comp_id),
+                    inits.join(", ")
+                );
+            }
+        }
+        let _ = writeln!(out, "        _ => return None,");
+        let _ = writeln!(out, "    }};");
+        let _ = writeln!(
+            out,
+            "    for (__dst, &__src) in call.rendered_bits.iter_mut().zip(ctx.rendered_bits.iter()) {{ *__dst |= __src; }}"
+        );
+        let _ = writeln!(
+            out,
+            "    for (__dst, &__src) in call.inline_style_bits.iter_mut().zip(ctx.inline_style_bits.iter()) {{ *__dst |= __src; }}"
+        );
+        let _ = writeln!(out, "    Some(__res.map_err(|e| *e))");
+        let _ = writeln!(out, "}}\n");
+    }
+
+    let hook_suffix = if has_streaming_aot {
+        ".with_aot_streaming_hook(aot_streaming_comp_hook)"
+    } else {
+        ""
+    };
     let handler_expr = match plugin {
-        CodegenPlugin::None => "aot::WebUIHandler::new()",
+        CodegenPlugin::None => format!("aot::WebUIHandler::new(){hook_suffix}"),
         CodegenPlugin::WebUI => {
-            "aot::WebUIHandler::with_plugin(|| Box::new(aot::WebUIHydrationPlugin::new()))"
+            format!("aot::WebUIHandler::with_plugin(|| Box::new(aot::WebUIHydrationPlugin::new())){hook_suffix}")
         }
     };
     let _ = writeln!(
@@ -1425,7 +1552,7 @@ fn emit_streaming_bridge(out: &mut String, protocol_bytes: &[u8], plugin: Codege
 
     let _ = writeln!(
         out,
-        "/// Render progressively, committing every `<boundary>` as final."
+        "/// Render progressively, committing every `<boundary>` as final with zero state cloning."
     );
     let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(
@@ -1438,16 +1565,9 @@ fn emit_streaming_bridge(out: &mut String, protocol_bytes: &[u8], plugin: Codege
     let _ = writeln!(out, ") -> aot::Result<()> {{");
     let _ = writeln!(out, "    let proto = streaming_protocol()?;");
     let _ = writeln!(out, "    let handler = streaming_handler();");
-    let _ = writeln!(out, "    if let Some(val) = state.as_json_value() {{");
     let _ = writeln!(
         out,
-        "        return handler.render_streaming(proto, val, options, writer);"
-    );
-    let _ = writeln!(out, "    }}");
-    let _ = writeln!(out, "    let owned = state.as_state_ref().to_value();");
-    let _ = writeln!(
-        out,
-        "    handler.render_streaming(proto, &owned, options, writer)"
+        "    handler.render_streaming(proto, state, options, writer)"
     );
     let _ = writeln!(out, "}}\n");
 
