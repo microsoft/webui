@@ -1613,7 +1613,7 @@ fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
             while (cur.length > 0) {
               const cm = _bestRoute(cur, reqPath, cbase);
               if (cm === null || !cm.r.f) break;
-              const nb = _computeBase(reqPath, cm.m.consumed);
+              const nb = cm.m.consumed > 0 ? _computeBase(reqPath, cm.m.consumed) : cbase;
               const c = _COMP[cm.r.f];
               stack.push({ id: cm.r.f, inv: !!(c && (c.tj || c.lt)), base: nb });
               if (cm.r.pe) { const pc = _COMP[cm.r.pe]; stack.push({ id: cm.r.pe, inv: !!(pc && (pc.tj || pc.lt)), base: nb }); }
@@ -1669,7 +1669,7 @@ fn emit_graph_walk_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
             const ntd = cdoc && !(_COMP[cm.r.f] && _COMP[cm.r.f].sh);
             entries.push({ comp: cm.r.f, p: cm.r.p, params: cm.m.params, ex: cm.r.ex, aq: cm.r.aq, ka: cm.r.ka, ct: cm.r.ct, inv: cm.r.inv, pe: cm.r.pe, er: cm.r.er });
             docTargets.push(ntd);
-            cbase = _computeBase(reqPath, cm.m.consumed);
+            if (cm.m.consumed > 0) cbase = _computeBase(reqPath, cm.m.consumed);
             cur = cm.r.ch; cdoc = ntd;
           }
         }
@@ -1719,7 +1719,7 @@ function _collectInvAndChain(entryId, reqPath, activeLazy) {
           while (cur.length > 0) {
             const cm = _bestRoute(cur, reqPath, cbase);
             if (cm === null || !cm.r.f) break;
-            const nb = _computeBase(reqPath, cm.m.consumed);
+            const nb = cm.m.consumed > 0 ? _computeBase(reqPath, cm.m.consumed) : cbase;
             chain.push({ comp: cm.r.f, p: cm.r.p, params: cm.m.params, ex: cm.r.ex, aq: cm.r.aq, ka: cm.r.ka, ct: cm.r.ct, inv: cm.r.inv, pe: cm.r.pe, er: cm.r.er });
             const c = _COMP[cm.r.f];
             stack.push({ id: cm.r.f, inv: !!(c && (c.tj || c.lt)), base: nb });

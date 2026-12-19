@@ -33,7 +33,6 @@ pub(super) fn classify_tape_projection(
     source: StateObjectRef<'_>,
     total_bytes: usize,
     plan: &ContinuationStatePlan,
-    route_callback: bool,
 ) -> TapeProjectionPlan {
     if serde_json_preserves_order() {
         return TapeProjectionPlan::Materialize;
@@ -54,7 +53,7 @@ pub(super) fn classify_tape_projection(
             return;
         }
         if let Some(root) = plan.events.iter().find(|r| r.key.as_ref() == key) {
-            if route_callback || root.is_whole() {
+            if root.is_whole() {
                 visible_len += 1;
                 projected_bytes = projected_bytes
                     .saturating_add(key.len() + 3 + source.get_raw_json(key).map_or(0, str::len));
@@ -89,7 +88,7 @@ pub(super) fn classify_tape_projection(
             || plan
                 .events
                 .iter()
-                .any(|root| root.key.as_ref() == key && (route_callback || root.is_whole()));
+                .any(|root| root.key.as_ref() == key && root.is_whole());
         if permitted {
             allowed.push(Box::from(key));
         }
@@ -113,7 +112,6 @@ enum ProjectedEntry<'a> {
 pub(super) fn project_tape_to_owned(
     source: StateObjectRef<'_>,
     plan: &ContinuationStatePlan,
-    route_callback: bool,
 ) -> Result<Option<Arc<OwnedJsonTape>>> {
     let mut entries: Vec<ProjectedEntry<'_>> =
         Vec::with_capacity(plan.keys.len().saturating_add(plan.events.len()));
@@ -141,7 +139,7 @@ pub(super) fn project_tape_to_owned(
         let Some(incoming) = source.get(root.key.as_ref()) else {
             continue;
         };
-        if route_callback || root.is_whole() {
+        if root.is_whole() {
             if let Some(raw) = source.get_raw_json(root.key.as_ref()) {
                 approx_bytes = approx_bytes.saturating_add(root.key.len() + raw.len() + 4);
                 entries.push(ProjectedEntry::Raw(root.key.as_ref(), raw));

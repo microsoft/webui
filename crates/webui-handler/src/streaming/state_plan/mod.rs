@@ -1,0 +1,458 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Route-scoped continuation state projection and bounded memoization.
+//!
+//! A streaming response's matched route chain is fixed for the lifetime of the
+//! response (`resume()` can open new conditionals on that route, never switch
+//! routes). Scoping the continuation state plan to the matched route chain:
+//!
+//! - prevents multi-route entries from hitting `MAX_FROZEN_STATE_KEYS` across
+//!   the static union of unrelated routes,
+//! - avoids retaining or diffing state for routes that cannot render in the
+//!   current response, and
+//! - caches plans by static matched-route signature so parameterized paths
+//!   (`/items/1`, `/items/2`, ...) share a single cached plan with bounded
+//!   Clock (second-chance) eviction.
+
+mod collect;
+mod signature;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+
+use webui_protocol::{
+    web_ui_fragment::Fragment, InitialStateStrategy, WebUIFragment, WebUIProtocol,
+    WebUiFragmentRoute,
+};
+
+use super::session::MAX_FROZEN_STATE_KEYS;
+use crate::route_handler::Protocol;
+use crate::route_matcher::CompiledRouteIndex;
+use crate::{HandlerError, Result};
+
+pub(super) use collect::boundary_key_path;
+use collect::{collect_state_keys_for_request, collect_state_keys_with_context, RouteWalkContext};
+use signature::{match_route_signature, RouteSelectionKey, RouteSignatureBuf};
+
+/// Maximum distinct matched-route continuation plans retained per routed entry.
+///
+/// Keyed by static matched-route node signature (not raw request path), so
+/// parameterized URLs share one slot; this ceiling bounds adversarial protocols
+/// with combinatorial parallel route groups using Clock eviction.
+pub(crate) const MAX_CACHED_ROUTE_STATE_PLANS: usize = 256;
+
+/// Immutable continuation state projection surface shared by responses with the
+/// same entry and matched route chain.
+pub(crate) struct ContinuationStatePlan {
+    pub(crate) keys: Box<[Box<str>]>,
+    pub(super) events: Box<[crate::hydration_reads::FrozenEventRoot]>,
+    pub(super) has_route_host: bool,
+    pub(crate) requires_full_state: bool,
+}
+
+impl ContinuationStatePlan {
+    /// Shared full-state plan for sessions whose matched route chain renders a
+    /// generated host with a plugin whose `reads_route_component_state()` is
+    /// `true`.
+    pub(crate) fn full_state_for_route_plugin() -> Arc<Self> {
+        static PLAN: OnceLock<Arc<ContinuationStatePlan>> = OnceLock::new();
+        Arc::clone(PLAN.get_or_init(|| {
+            Arc::new(Self {
+                keys: Box::default(),
+                events: Box::default(),
+                has_route_host: true,
+                requires_full_state: true,
+            })
+        }))
+    }
+}
+
+/// A memoized [`ContinuationStatePlan`], including a replayable failure.
+///
+/// Building the plan can fail on a malformed or over-budget protocol. Capturing
+/// that failure keeps the memo authoritative without re-walking the graph on
+/// every response, and boxing the failure keeps each memo cell compact.
+pub(crate) struct PreparedContinuationStatePlan {
+    result: std::result::Result<Arc<ContinuationStatePlan>, Box<ContinuationStatePlanError>>,
+}
+
+enum ContinuationStatePlanError {
+    Boundary { signal: String, reason: String },
+    MissingFragment(String),
+    Invariant(String),
+}
+
+impl PreparedContinuationStatePlan {
+    pub(crate) fn new_static(protocol: &WebUIProtocol, entry_id: &str) -> Self {
+        let empty_routes = CompiledRouteIndex::empty();
+        Self::from_result(collect_state_keys_for_request(
+            protocol,
+            entry_id,
+            None,
+            &empty_routes,
+            MAX_FROZEN_STATE_KEYS,
+        ))
+    }
+
+    pub(crate) fn new_for_request(protocol: &Protocol, entry_id: &str, request_path: &str) -> Self {
+        Self::from_result(collect_state_keys_with_context(
+            protocol.protocol(),
+            entry_id,
+            Some(request_path),
+            RouteWalkContext {
+                route_index: protocol.route_index(),
+                reachability: Some((protocol, protocol.route_reachability_bits())),
+            },
+            MAX_FROZEN_STATE_KEYS,
+        ))
+    }
+
+    fn from_result(result: Result<ContinuationStatePlan>) -> Self {
+        Self {
+            result: result
+                .map(Arc::new)
+                .map_err(|error| Box::new(ContinuationStatePlanError::capture(error))),
+        }
+    }
+
+    pub(crate) fn resolve(&self) -> Result<&Arc<ContinuationStatePlan>> {
+        self.result
+            .as_ref()
+            .map_err(|error| error.to_handler_error())
+    }
+}
+
+impl ContinuationStatePlanError {
+    #[cold]
+    #[inline(never)]
+    fn capture(error: HandlerError) -> Self {
+        match error {
+            HandlerError::StreamingBoundary(error) => Self::Boundary {
+                signal: error.signal,
+                reason: error.reason,
+            },
+            HandlerError::MissingFragment(id) => Self::MissingFragment(id),
+            HandlerError::Invariant(message) => Self::Invariant(message),
+            error => Self::Invariant(error.to_string()),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn to_handler_error(&self) -> HandlerError {
+        match self {
+            Self::Boundary { signal, reason } => {
+                HandlerError::StreamingBoundary(Box::new(crate::StreamingBoundaryError {
+                    signal: signal.clone(),
+                    reason: reason.clone(),
+                }))
+            }
+            Self::MissingFragment(id) => HandlerError::MissingFragment(id.clone()),
+            Self::Invariant(message) => HandlerError::Invariant(message.clone()),
+        }
+    }
+}
+
+/// Per-entry continuation state memo stored in `Protocol`'s lock-free slot table.
+///
+/// Route-free entries and non-`Components` strategies use [`Self::Static`] with
+/// zero locking and zero route matching per response. Entries under
+/// `InitialStateStrategy::Components` that can reach at least one `<route>` use
+/// [`Self::Routed`], boxing the bounded Clock cache so every unused slot cell
+/// stays compact (`size_of::<OnceLock<EntryContinuationPlan>>() <= 40`).
+pub(crate) enum EntryContinuationPlan {
+    Static(PreparedContinuationStatePlan),
+    Routed(Box<RouteScopedPlanCache>),
+}
+
+impl EntryContinuationPlan {
+    pub(crate) fn new(protocol: &Protocol, entry_id: &str, entry_slot: u32) -> Self {
+        if protocol.protocol().initial_state_strategy != InitialStateStrategy::Components as i32
+            || !protocol.route_index().has_routes()
+        {
+            return Self::Static(PreparedContinuationStatePlan::new_static(
+                protocol.protocol(),
+                entry_id,
+            ));
+        }
+        if !bit_is_set(protocol.route_reachability_bits(), entry_slot) {
+            return Self::Static(PreparedContinuationStatePlan::new_static(
+                protocol.protocol(),
+                entry_id,
+            ));
+        }
+        Self::Routed(Box::new(RouteScopedPlanCache::new(
+            MAX_CACHED_ROUTE_STATE_PLANS,
+        )))
+    }
+
+    pub(crate) fn resolve_for_request(
+        &self,
+        protocol: &Protocol,
+        entry_id: &str,
+        entry_slot: u32,
+        request_path: &str,
+    ) -> Result<Arc<ContinuationStatePlan>> {
+        match self {
+            Self::Static(plan) => plan.resolve().map(Arc::clone),
+            Self::Routed(cache) => cache.get_or_init(protocol, entry_id, entry_slot, request_path),
+        }
+    }
+}
+
+struct CachedRoutePlan {
+    plan: PreparedContinuationStatePlan,
+    referenced: AtomicBool,
+}
+
+struct RoutePlanCacheInner {
+    entries: HashMap<Arc<[RouteSelectionKey]>, CachedRoutePlan>,
+    ring: Vec<Arc<[RouteSelectionKey]>>,
+    clock_hand: usize,
+    capacity: usize,
+}
+
+impl RoutePlanCacheInner {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            ring: Vec::new(),
+            clock_hand: 0,
+            capacity,
+        }
+    }
+
+    fn get_or_insert(
+        &mut self,
+        key: Arc<[RouteSelectionKey]>,
+        plan: PreparedContinuationStatePlan,
+    ) -> Result<Arc<ContinuationStatePlan>> {
+        if let Some(existing) = self.entries.get(key.as_ref()) {
+            mark_referenced(&existing.referenced);
+            return existing.plan.resolve().map(Arc::clone);
+        }
+        let result = plan.resolve().map(Arc::clone);
+        if self.capacity == 0 {
+            return result;
+        }
+        let cached = CachedRoutePlan {
+            plan,
+            referenced: AtomicBool::new(true),
+        };
+        if self.entries.len() < self.capacity {
+            self.ring.push(Arc::clone(&key));
+            self.entries.insert(key, cached);
+            return result;
+        }
+        let ring_len = self.ring.len();
+        if ring_len == 0 {
+            return result;
+        }
+        // Clock (second-chance) eviction: terminates in at most `ring_len + 1`
+        // steps, keeps hot routes resident under cold scans, and never freezes.
+        loop {
+            let slot = self.clock_hand % ring_len;
+            self.clock_hand = (slot + 1) % ring_len;
+            let should_evict = self
+                .entries
+                .get(&self.ring[slot])
+                .is_none_or(|entry| !entry.referenced.swap(false, Ordering::Relaxed));
+            if should_evict {
+                let evicted = std::mem::replace(&mut self.ring[slot], Arc::clone(&key));
+                self.entries.remove(&evicted);
+                self.entries.insert(key, cached);
+                return result;
+            }
+        }
+    }
+}
+
+#[inline]
+fn mark_referenced(flag: &AtomicBool) {
+    if !flag.load(Ordering::Relaxed) {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Bounded per-entry cache mapping static matched-route signatures to
+/// continuation state plans.
+pub(crate) struct RouteScopedPlanCache {
+    cache: RwLock<RoutePlanCacheInner>,
+}
+
+impl RouteScopedPlanCache {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            cache: RwLock::new(RoutePlanCacheInner::new(capacity)),
+        }
+    }
+
+    pub(crate) fn get_or_init(
+        &self,
+        protocol: &Protocol,
+        entry_id: &str,
+        entry_slot: u32,
+        request_path: &str,
+    ) -> Result<Arc<ContinuationStatePlan>> {
+        let can_reach_route = protocol.route_reachability_bits();
+        let mut signature = RouteSignatureBuf::new();
+        if !match_route_signature(
+            protocol,
+            entry_slot,
+            request_path,
+            can_reach_route,
+            &mut signature,
+        )? {
+            // Wide, shallow route graph (valid depth, exceeds cached signature
+            // budget): compute the plan directly without pinning an oversized
+            // key in the cache.
+            return PreparedContinuationStatePlan::new_for_request(
+                protocol,
+                entry_id,
+                request_path,
+            )
+            .resolve()
+            .map(Arc::clone);
+        }
+        if let Ok(guard) = self.cache.read() {
+            if let Some(cached) = guard.entries.get(signature.as_slice()) {
+                mark_referenced(&cached.referenced);
+                return cached.plan.resolve().map(Arc::clone);
+            }
+        }
+        let prepared =
+            PreparedContinuationStatePlan::new_for_request(protocol, entry_id, request_path);
+        if let Ok(mut guard) = self.cache.write() {
+            return guard.get_or_insert(signature.into_arc_slice(), prepared);
+        }
+        prepared.resolve().map(Arc::clone)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_len(&self) -> usize {
+        self.cache.read().map_or(0, |guard| guard.entries.len())
+    }
+}
+
+// ── Shared Route Reachability Helpers ────────────────────────────────────
+
+#[inline]
+pub(super) fn bit_is_set(bits: &[u8], slot: u32) -> bool {
+    let Ok(slot) = usize::try_from(slot) else {
+        return false;
+    };
+    bits.get(slot / 8)
+        .is_some_and(|byte| byte & (1u8 << (slot % 8)) != 0)
+}
+
+#[inline]
+fn set_bit(bits: &mut [u8], slot: u32) -> bool {
+    let Ok(slot) = usize::try_from(slot) else {
+        return false;
+    };
+    let Some(byte) = bits.get_mut(slot / 8) else {
+        return false;
+    };
+    let mask = 1u8 << (slot % 8);
+    let newly_set = (*byte & mask) == 0;
+    *byte |= mask;
+    newly_set
+}
+
+/// Precompute which fragment slots contain a `<route>` or can reach one through
+/// static non-route edges (`Component`, `IfCond`, `ForLoop`, `Attribute.template`,
+/// `Boundary.fallback`).
+pub(crate) fn build_route_reachability_bits(protocol: &Protocol) -> Box<[u8]> {
+    let count = protocol.fragment_count();
+    let mut bits = vec![0u8; count.div_ceil(8)];
+    let mut reverse: Vec<Vec<u32>> = vec![Vec::new(); count];
+    let mut work = Vec::new();
+    let raw = protocol.protocol();
+
+    for slot_idx in 0..count {
+        let Ok(slot) = u32::try_from(slot_idx) else {
+            break;
+        };
+        if protocol.render_fragments().has_routes(slot_idx) && set_bit(&mut bits, slot) {
+            work.push(slot);
+        }
+        let Some(id) = protocol.fragment_id(slot) else {
+            continue;
+        };
+        let Some(list) = raw.fragments.get(id) else {
+            continue;
+        };
+        for fragment in &list.fragments {
+            if let Some(child_id) = static_child_fragment_id(fragment) {
+                if let Some(child_slot) = protocol.fragment_slot(child_id) {
+                    if let Ok(child_idx) = usize::try_from(child_slot) {
+                        if let Some(parents) = reverse.get_mut(child_idx) {
+                            parents.push(slot);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    while let Some(slot) = work.pop() {
+        let Ok(idx) = usize::try_from(slot) else {
+            continue;
+        };
+        if let Some(parents) = reverse.get(idx) {
+            for &parent in parents {
+                if set_bit(&mut bits, parent) {
+                    work.push(parent);
+                }
+            }
+        }
+    }
+
+    bits.into_boxed_slice()
+}
+
+pub(super) fn static_child_fragment_id(fragment: &WebUIFragment) -> Option<&str> {
+    match fragment.fragment.as_ref() {
+        Some(Fragment::Component(component)) => Some(&component.fragment_id),
+        Some(Fragment::ForLoop(for_loop)) => Some(&for_loop.fragment_id),
+        Some(Fragment::IfCond(if_cond)) => Some(&if_cond.fragment_id),
+        Some(Fragment::Attribute(attribute)) if !attribute.template.is_empty() => {
+            Some(&attribute.template)
+        }
+        Some(Fragment::Boundary(boundary)) if !boundary.fallback_fragment_id.is_empty() => {
+            Some(&boundary.fallback_fragment_id)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a matched route can reach any descendant `<route>` through nested
+/// children or its server targets.
+///
+/// Leaf routes that cannot reach any descendant route have no sensitivity to
+/// `next_base_segments`, so canonicalizing their outgoing base to `0` lets
+/// depth-varying splat paths (`/files/a`, `/files/a/b/c`) share one cached plan.
+pub(super) fn route_descends_into_routes(
+    protocol: &Protocol,
+    route: &WebUiFragmentRoute,
+    can_reach_route: &[u8],
+) -> bool {
+    if !route.children.is_empty() {
+        return true;
+    }
+    [
+        route.content_fragment_id.as_str(),
+        route.fragment_id.as_str(),
+    ]
+    .into_iter()
+    .filter(|id| !id.is_empty())
+    .any(|id| {
+        protocol
+            .fragment_slot(id)
+            .is_some_and(|slot| bit_is_set(can_reach_route, slot))
+    })
+}

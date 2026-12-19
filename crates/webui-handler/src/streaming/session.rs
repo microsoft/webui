@@ -473,7 +473,6 @@ impl PersistentRenderState {
 pub(crate) struct SessionCore {
     pub(crate) vm: ContinuationVm,
     state_plan: Arc<ContinuationStatePlan>,
-    route_callback: bool,
     frozen_state: SessionState,
     started: bool,
     pub(crate) done: bool,
@@ -527,7 +526,6 @@ impl SessionCore {
         Ok(Self {
             vm: ContinuationVm::new(entry_id, protocol)?,
             state_plan,
-            route_callback: false,
             frozen_state: SessionState::empty(),
             started: false,
             done: false,
@@ -555,28 +553,7 @@ impl SessionCore {
                 "the streaming response has already started",
             ));
         }
-        if self.state_plan.has_route_host
-            && !self.state_plan.events.is_empty()
-            && self
-                .render
-                .plugin
-                .as_ref()
-                .is_some_and(|p| p.reads_route_component_state())
-        {
-            // Resume can open a different condition, but cannot change the
-            // request's route. Reuse this matched plan at the first checkpoint.
-            let routes = crate::route_handler::collect_route_chain_plan(
-                call.protocol.protocol(),
-                call.options.entry_id,
-                call.options.request_path,
-                call.protocol.route_index(),
-            );
-            self.route_callback = !routes.entries.is_empty() || routes.matched_inline_content;
-            self.render.route_chain = Some(routes.entries);
-            self.render.route_document_style_targets = routes.document_style_targets;
-        }
-        self.frozen_state
-            .init(state, &self.state_plan, self.route_callback)?;
+        self.frozen_state.init(state, &self.state_plan)?;
         self.started = true;
         self.run_step(call, StepGoal::NextBoundary, None)
     }
@@ -619,7 +596,6 @@ impl SessionCore {
             let changed = self.frozen_state.overlay_tracking(
                 state,
                 &self.state_plan,
-                self.route_callback,
                 &mut self.streaming.range_state.changed_keys,
             )?;
             self.record_state_change(changed)?;

@@ -1467,7 +1467,7 @@ fn emit_dynamic_route_and_reachability_helpers(
         out,
         "                                    __doc_targets.push(__cur_td);"
     );
-    let _ = writeln!(out, "                                    __cbase = aot::routes::next_route_base(request_path, __cm.consumed_segments);");
+    let _ = writeln!(out, "                                    if __cm.consumed_segments > 0 {{ __cbase = aot::routes::next_route_base(request_path, __cm.consumed_segments); }}");
     let _ = writeln!(out, "                                    if traverse_child_components {{ __stack.push((__cr.component, __cbase.clone(), __cur_td)); }}");
     let _ = writeln!(
         out,
@@ -1614,7 +1614,7 @@ fn emit_dynamic_route_and_reachability_helpers(
         out,
         "                                    if __cr.component.is_empty() {{ break; }}"
     );
-    let _ = writeln!(out, "                                    __cbase = aot::routes::next_route_base(request_path, __cm.consumed_segments);");
+    let _ = writeln!(out, "                                    if __cm.consumed_segments > 0 {{ __cbase = aot::routes::next_route_base(request_path, __cm.consumed_segments); }}");
     let _ = writeln!(out, "                                    let __inv = __cr.component_idx.filter(|&i| COMPONENTS.get(i as usize).is_some_and(|c| c.has_template_payload));");
     let _ = writeln!(out, "                                    __stack.push((__cr.component, __inv, __cbase.clone()));");
     let _ = writeln!(

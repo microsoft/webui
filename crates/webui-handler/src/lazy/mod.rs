@@ -295,7 +295,7 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                     return Err(invalid_plan());
                 };
                 if let Some(consumed) = consumed {
-                    self.route(route, consumed)?;
+                    self.route(route, consumed, false)?;
                 }
                 Ok(())
             }
@@ -337,14 +337,21 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
         self.enter_record(self.target(&repeat.fragment_id)?)
     }
 
-    fn route(&mut self, route: &'protocol WebUiFragmentRoute, consumed: usize) -> Result<()> {
-        let base = std::mem::replace(
-            &mut self.base,
+    fn route(
+        &mut self,
+        route: &'protocol WebUiFragmentRoute,
+        consumed: usize,
+        preserve_base_on_zero: bool,
+    ) -> Result<()> {
+        let next_base = if preserve_base_on_zero && consumed == 0 {
+            self.base.clone()
+        } else {
             Cow::Owned(route_matcher::compute_route_base(
                 self.input.request_path,
                 consumed,
-            )),
-        );
+            ))
+        };
+        let base = std::mem::replace(&mut self.base, next_base);
         let children = std::mem::replace(&mut self.children, &route.children);
         self.frames.push(Frame::RouteEnd { base, children });
         if !route.fragment_id.is_empty() {
@@ -379,7 +386,7 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
             }
         }
         if let Some((route, matched)) = best {
-            self.route(route, matched.consumed_segments)?;
+            self.route(route, matched.consumed_segments, true)?;
         }
         Ok(())
     }

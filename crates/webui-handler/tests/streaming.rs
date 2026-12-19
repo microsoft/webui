@@ -3162,6 +3162,135 @@ fn outlet_absolute_root_child_preserves_parent_base_in_both_cache_warm_orders() 
 }
 
 #[test]
+fn streaming_resume_retains_virtual_sticky_condition_global_key() {
+    let mut protocol = parsed_protocol_data(
+        &document(concat!(
+            r#"<boundary name="list"><for each="row in rows">"#,
+            r#"<div class="row">{{row.label}}</div>"#,
+            r#"</for></boundary>"#,
+        )),
+        &[],
+    );
+    protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
+    let for_frag = protocol
+        .fragments
+        .get_mut("index.html")
+        .unwrap()
+        .fragments
+        .iter_mut()
+        .find_map(|f| match f.fragment.as_mut() {
+            Some(webui_protocol::web_ui_fragment::Fragment::ForLoop(fl)) => Some(fl),
+            _ => None,
+        })
+        .unwrap();
+    for_frag.virtual_config = Some(Box::new(webui_protocol::VirtualRepeatConfig {
+        mode: webui_protocol::VirtualMode::Measured as i32,
+        row_size: 40.0,
+        anchor: webui_protocol::VirtualAnchor::End as i32,
+        container_kind: webui_protocol::VirtualContainerKind::VirtualContainerList as i32,
+        sticky_condition: Some(webui_protocol::ConditionExpr::compound(
+            webui_protocol::ConditionExpr::identifier("pinHeaders"),
+            webui_protocol::LogicalOperator::And,
+            webui_protocol::ConditionExpr::identifier("row.isHeader"),
+        )),
+        ..Default::default()
+    }));
+    let protocol = Arc::new(Protocol::new(protocol));
+    let mut session = new_session(protocol, "/");
+    let rows: Vec<serde_json::Value> = (0..100)
+        .map(|i| {
+            test_json!({
+                "label": if i == 50 { "Header A".to_string() } else { format!("Item {i}") },
+                "isHeader": i == 50
+            })
+        })
+        .collect();
+    let state = test_json!({
+        "pinHeaders": true,
+        "rows": rows
+    });
+    let start = session.start(&state).unwrap();
+    let b = start.boundary.unwrap();
+    // Resume with empty patch: `pinHeaders` (only referenced by `sticky_condition`)
+    // must survive in frozen state so end-anchored virtual SSR renders the sticky header.
+    let committed = session
+        .resume(b.instance_id, &test_json!({}), BoundaryMode::Final)
+        .unwrap();
+    let end = session.advance().unwrap();
+    assert!(end.done);
+    let html = String::from_utf8([committed.bytes, end.bytes].concat()).unwrap();
+    assert!(
+        html.contains("Header A"),
+        "sticky header driven by global `pinHeaders` must survive frozen state across resume: {html}"
+    );
+}
+
+#[test]
+fn prepare_partial_preserves_outlet_base_for_active_lazy_region_under_absolute_root() {
+    let entry = document(concat!(
+        r#"<route path="/p" component="parent-shell">"#,
+        r#"<route path="/" component="root-shell">"#,
+        r#"<route path="leaf" component="leaf-page"></route>"#,
+        r#"</route></route>"#,
+    ));
+    let mut protocol = parsed_protocol_data(
+        &entry,
+        &[
+            ("parent-shell", "<section><outlet></outlet></section>"),
+            ("root-shell", "<main><outlet></outlet></main>"),
+            (
+                "leaf-page",
+                r#"<if condition="showLazy" lazy><lazy-card></lazy-card></if>"#,
+            ),
+            ("lazy-card", "<p>{{lazySecret}}</p>"),
+        ],
+    );
+    protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
+    for (tag, keys) in [
+        ("parent-shell", vec![]),
+        ("root-shell", vec![]),
+        ("leaf-page", vec!["showLazy".to_string()]),
+        ("lazy-card", vec!["lazySecret".to_string()]),
+    ] {
+        protocol.components.insert(
+            tag.to_string(),
+            ComponentData {
+                template_json: format!(r#"{{"h":"<{tag}></{tag}>","v":8}}"#),
+                hydration_mode: if keys.is_empty() {
+                    StateProjectionMode::None as i32
+                } else {
+                    StateProjectionMode::Keys as i32
+                },
+                hydration_keys: keys,
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+    }
+    let protocol = Protocol::new(protocol);
+    let json = protocol
+        .render_partial(
+            test_json!({ "showLazy": true, "lazySecret": "visible-secret" }),
+            "index.html",
+            "/p/leaf",
+            "",
+        )
+        .unwrap();
+    assert!(
+        json.contains(r#""component":"leaf-page""#),
+        "partial chain must include leaf-page: {json}"
+    );
+    assert!(
+        json.contains(r#""lazy-card""#),
+        "active lazy region under /p -> / -> leaf must include lazy-card template: {json}"
+    );
+    assert!(
+        json.contains("visible-secret"),
+        "active lazy region under /p -> / -> leaf must project lazySecret state: {json}"
+    );
+}
+
+#[test]
 fn fixed_entry_plan_and_name_table_are_absent() {
     let route_handler = include_str!("../src/route_handler.rs");
     let streaming_module = include_str!("../src/streaming/mod.rs");

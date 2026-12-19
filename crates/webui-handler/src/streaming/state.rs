@@ -309,7 +309,6 @@ pub(super) fn overlay_selected_state(
     target: &mut Map<String, Value>,
     mut input: SnapshotInput<'_>,
     plan: &super::vm::ContinuationStatePlan,
-    route_callback: bool,
     changed_keys: &mut ChangedStateKeys,
 ) -> bool {
     let mut changed = false;
@@ -325,7 +324,7 @@ pub(super) fn overlay_selected_state(
         let Some(value) = input.reborrow().child(root.key.as_ref()) else {
             continue;
         };
-        if route_callback || root.is_whole() {
+        if root.is_whole() {
             if value.overlay(target, &root.key) {
                 changed_keys.record(&root.key);
                 changed = true;

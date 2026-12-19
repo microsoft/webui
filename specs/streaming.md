@@ -82,14 +82,17 @@ occurrence fails before writing that step; updates require object-valued state.
 Once a transport write fails, previously committed bytes cannot be rolled back
 or repackaged as a successful response.
 
-The continuation retains only the reachable parent-state projection and
-lexical scope, not the entire original state on each resume. Roots required
-by server rendering or by a whole-value hydration declaration stay intact.
-For roots needed only by template event arguments, the parked state keeps
-the selected fields, including paths a later resume can open in a deferred
-region. Passing a whole argument keeps its whole value. If a matched route can
-generate a host whose plugin reads state, the continuation preserves that
-plugin's existing whole-root view. An unmatched route does not widen the
+The continuation retains only the parent-state projection reachable from the
+entry and the request's matched route chain (bounded per matched route to
+1,024 top-level keys under component-scoped state projection), plus lexical
+scope, not the entire original state or unmatched sibling routes. Roots
+required by server rendering or by a whole-value hydration declaration stay
+intact. For roots needed only by template event arguments, the parked state
+keeps the selected fields, including paths a later resume can open in a
+deferred region. Passing a whole argument keeps its whole value. If a matched
+route can generate a host whose plugin reads route-component state, the
+continuation retains the full request state so the plugin's host-attribute
+hook sees every top-level value. An unmatched route never widens the
 snapshot. The built-in WebUI plugin does not read route-host state.
 
 A resume replaces each supplied top-level root and keeps omitted roots. A

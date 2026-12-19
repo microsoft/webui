@@ -3506,6 +3506,75 @@ fn parity_mixed_css_strategy_overrides_render_partial_and_stream() {
 }
 
 #[test]
+fn parity_outlet_absolute_root_child_preserves_parent_base() {
+    let files = [
+        (
+            "index.html",
+            concat!(
+                "<!doctype html><html><head><title>Nested Outlet</title></head><body>",
+                r#"<route path="/p" component="parent-shell">"#,
+                r#"<route path="/" component="root-shell">"#,
+                r#"<route path="leaf" component="leaf-page"></route>"#,
+                r#"<route path="other" component="other-page"></route>"#,
+                "</route></route>",
+                "</body></html>",
+            ),
+        ),
+        (
+            "parent-shell.html",
+            "<template><section><outlet></outlet></section></template>",
+        ),
+        (
+            "root-shell.html",
+            "<template><main><outlet></outlet></main></template>",
+        ),
+        ("leaf-page.html", "<template><p>{{leafVal}}</p></template>"),
+        (
+            "other-page.html",
+            "<template><p>{{otherVal}}</p></template>",
+        ),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+    let state = json!({ "leafVal": "LEAF", "otherVal": "OTHER" });
+    let state_str = serde_json::to_string(&state).unwrap();
+    let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", "/p/leaf"));
+    let rust_partial = fx
+        .protocol
+        .render_partial_json(&state_str, "index.html", "/p/leaf", "")
+        .expect("rust partial");
+    assert!(rust_html.contains("<p>LEAF</p>"));
+    assert!(rust_partial.contains(r#""component":"leaf-page""#));
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([
+            { "kind": "render", "name": "outlet-abs-root", "state": state, "options": { "requestPath": "/p/leaf" } },
+            { "kind": "partial", "name": "outlet-abs-root-partial", "state": state, "entry": "index.html", "requestPath": "/p/leaf", "inventory": "" }
+        ]),
+    );
+    assert_route_html_parity(
+        "outlet abs-root render /p/leaf",
+        res[0]["html"].as_str().unwrap(),
+        &rust_html,
+    );
+    assert_json_parity(
+        "outlet abs-root partial /p/leaf",
+        res[1]["json"].as_str().unwrap(),
+        &rust_partial,
+    );
+}
+
+#[test]
 fn parity_routed_light_dom_shell_outlet_deferred_boundaries_b_c_a() {
     let files = [
         (

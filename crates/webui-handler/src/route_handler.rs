@@ -4273,9 +4273,6 @@ pub struct RouteChainEntry {
 pub(crate) struct RouteChainPlan {
     pub(crate) entries: Vec<RouteChainEntry>,
     pub(crate) document_style_targets: Vec<bool>,
-    // A componentless matched route has no chain entry, but its inline
-    // content can render a generated host in a hand-built protocol.
-    pub(crate) matched_inline_content: bool,
 }
 
 impl RouteChainEntry {
@@ -4363,7 +4360,6 @@ pub(crate) fn collect_route_chain_plan(
 ) -> RouteChainPlan {
     let mut chain = Vec::new();
     let mut document_style_targets = Vec::new();
-    let mut matched_inline_content = false;
     let mut visited_fragments = HashSet::new();
     let mut stack = vec![RouteChainWork {
         id: entry_id.to_string(),
@@ -4464,8 +4460,6 @@ pub(crate) fn collect_route_chain_plan(
                                 },
                             );
                         }
-                    } else if is_selected && !route_frag.content_fragment_id.is_empty() {
-                        matched_inline_content = true;
                     }
                 }
                 _ => {}
@@ -4476,7 +4470,6 @@ pub(crate) fn collect_route_chain_plan(
     RouteChainPlan {
         entries: chain,
         document_style_targets,
-        matched_inline_content,
     }
 }
 

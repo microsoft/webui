@@ -528,6 +528,11 @@ mod tests {
         assert!(first.contains("static HYDRATION_READS_BYTES: &[u8] = b\""));
         // Interaction matcher tags must be emitted in sorted order.
         assert!(first.contains("\"x-alpha\" | \"x-mid\" | \"x-zeta\""));
+        // Nested route metadata walkers preserve parent base on zero-consumption children (`/`).
+        assert!(
+            first.contains("if __cm.consumed_segments > 0 { __cbase = aot::routes::next_route_base(request_path, __cm.consumed_segments); }"),
+            "generated Rust metadata walkers must preserve __cbase when consumed_segments == 0"
+        );
         Ok(())
     }
 }
