@@ -257,7 +257,26 @@ pub fn resolve(
     plugin: &dyn DiscoveryPlugin,
     cache: &mut DiscoveryCache,
 ) -> Result<Vec<DiscoveredComponent>> {
-    let name = name.strip_suffix("/*").unwrap_or(name);
+    let mut all = Vec::new();
+    visit_source_packages(name, search_dir, |pkg_name, node_modules, scope_member| {
+        all.extend(resolve_single(
+            pkg_name,
+            node_modules,
+            plugin,
+            cache,
+            scope_member,
+        )?);
+        Ok(())
+    })?;
+    Ok(all)
+}
+
+fn visit_source_packages(
+    source: &str,
+    search_dir: &Path,
+    mut on_package: impl FnMut(&str, &Path, bool) -> Result<()>,
+) -> Result<()> {
+    let name = source.strip_suffix("/*").unwrap_or(source);
     validate_package_source(name)?;
     // Walk up from the build's app directory first, then fall back to the
     // process working directory. The fallback covers callers whose app
@@ -267,10 +286,30 @@ pub fn resolve(
     let fallback = std::env::current_dir().unwrap_or_else(|_| search_dir.to_path_buf());
     let node_modules = find_package_node_modules(name, search_dir, &fallback)?;
     if is_bare_scope(name) {
-        resolve_scoped(name, &node_modules, plugin, cache)
+        let scope_dir = node_modules.join(name);
+        if !scope_dir.is_dir() {
+            bail!(
+                "Scoped package directory not found: {}",
+                scope_dir.display()
+            );
+        }
+
+        let mut entries = fs::read_dir(&scope_dir)
+            .with_context(|| format!("Failed to read scope directory: {}", scope_dir.display()))?
+            .collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_cached_key(fs::DirEntry::file_name);
+        for entry in entries {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let sub_name = format!("{}/{}", name, entry.file_name().to_string_lossy());
+            on_package(&sub_name, &node_modules, true)
+                .with_context(|| format!("Failed to discover scope member '{sub_name}'"))?;
+        }
     } else {
-        resolve_single(name, &node_modules, plugin, cache, false)
+        on_package(name, &node_modules, false)?;
     }
+    Ok(())
 }
 
 fn find_package_node_modules(name: &str, primary: &Path, fallback: &Path) -> Result<PathBuf> {
@@ -303,41 +342,6 @@ fn find_package_node_modules_from(name: &str, start: &Path) -> Result<Option<Pat
         }
     }
     Ok(None)
-}
-
-/// Enumerate all sub-packages under a scoped directory (e.g., `@reactive-ui/*`).
-fn resolve_scoped(
-    scope: &str,
-    node_modules: &Path,
-    plugin: &dyn DiscoveryPlugin,
-    cache: &mut DiscoveryCache,
-) -> Result<Vec<DiscoveredComponent>> {
-    let scope_dir = node_modules.join(scope);
-    if !scope_dir.is_dir() {
-        bail!(
-            "Scoped package directory not found: {}",
-            scope_dir.display()
-        );
-    }
-
-    let mut entries = fs::read_dir(&scope_dir)
-        .with_context(|| format!("Failed to read scope directory: {}", scope_dir.display()))?
-        .collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_cached_key(fs::DirEntry::file_name);
-    let mut all = Vec::new();
-    for entry in entries {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let sub_name = format!("{}/{}", scope, entry.file_name().to_string_lossy());
-        all.extend(
-            resolve_single(&sub_name, node_modules, plugin, cache, true)
-                .with_context(|| format!("Failed to discover scope member '{sub_name}'"))?,
-        );
-    }
-
-    Ok(all)
 }
 
 /// Resolve a single npm package to discovered components.
@@ -411,70 +415,32 @@ pub(crate) fn resolve_package_roots(
     source: &str,
     search_dir: &Path,
 ) -> Result<Vec<ResolvedPackageRoots>> {
-    let name = source.strip_suffix("/*").unwrap_or(source);
-    validate_package_source(name)?;
-    let fallback = std::env::current_dir().unwrap_or_else(|_| search_dir.to_path_buf());
-    let node_modules = find_package_node_modules(name, search_dir, &fallback)?;
-    if is_bare_scope(name) {
-        resolve_scoped_package_roots(name, &node_modules)
-    } else {
-        Ok(resolve_single_package_roots(name, &node_modules, false)?
-            .into_iter()
-            .collect())
-    }
-}
-
-fn resolve_scoped_package_roots(
-    scope: &str,
-    node_modules: &Path,
-) -> Result<Vec<ResolvedPackageRoots>> {
-    let scope_dir = node_modules.join(scope);
-    if !scope_dir.is_dir() {
-        bail!(
-            "Scoped package directory not found: {}",
-            scope_dir.display()
-        );
-    }
-    let mut entries = fs::read_dir(&scope_dir)
-        .with_context(|| format!("Failed to read scope directory: {}", scope_dir.display()))?
-        .collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_cached_key(fs::DirEntry::file_name);
+    let plugin = crate::WebUIDiscoveryPlugin::new();
     let mut out = Vec::new();
-    for entry in entries {
-        if !entry.path().is_dir() {
-            continue;
-        }
-        let sub_name = format!("{}/{}", scope, entry.file_name().to_string_lossy());
-        if let Some(pkg) = resolve_single_package_roots(&sub_name, node_modules, true)
-            .with_context(|| format!("Failed to resolve scope member '{sub_name}'"))?
-        {
-            out.push(pkg);
-        }
-    }
+    visit_source_packages(
+        source,
+        search_dir,
+        |pkg_name, node_modules, scope_member| {
+            let (pkg_dir, _pkg_json_path, _content, pkg_json) =
+                load_package_manifest(pkg_name, node_modules)?;
+            let package = PackageContext {
+                name: pkg_name,
+                root: &pkg_dir,
+                manifest: &pkg_json,
+            };
+            if scope_member && !plugin.supports_package(package)? {
+                return Ok(());
+            }
+            let catalog_roots = crate::catalog::PackageCatalog::new(package)?.into_roots();
+            out.push(ResolvedPackageRoots {
+                package_root: pkg_dir,
+                catalog_roots,
+                manifest: pkg_json,
+            });
+            Ok(())
+        },
+    )?;
     Ok(out)
-}
-
-fn resolve_single_package_roots(
-    name: &str,
-    node_modules: &Path,
-    scope_member: bool,
-) -> Result<Option<ResolvedPackageRoots>> {
-    let (pkg_dir, _pkg_json_path, _content, pkg_json) = load_package_manifest(name, node_modules)?;
-    let package = PackageContext {
-        name,
-        root: &pkg_dir,
-        manifest: &pkg_json,
-    };
-    let catalog = crate::catalog::PackageCatalog::new(package)?;
-    if scope_member && !catalog.has_templates(|_| true)? {
-        return Ok(None);
-    }
-    let catalog_roots = catalog.into_roots();
-    Ok(Some(ResolvedPackageRoots {
-        package_root: pkg_dir,
-        catalog_roots,
-        manifest: pkg_json,
-    }))
 }
 
 pub(crate) fn package_component_declarations(
