@@ -93,6 +93,10 @@ pub use webui_handler::{
     StateKind, StateObject, StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus,
     StreamStep, StreamingResponse, StreamingSession, StreamingState, TapeError, WebUIHandler,
 };
+#[doc(hidden)]
+pub use webui_handler::{
+    FieldTag, TypedAbsent, TypedField, TypedIterOutcome, TypedIterable, TypedLength, TypedMaybe,
+};
 pub use webui_parser::plugin::{ComponentTemplateArtifact, StateSurface};
 pub use webui_parser::CssStrategy;
 pub use webui_parser::DomStrategy;

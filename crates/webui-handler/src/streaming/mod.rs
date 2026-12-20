@@ -16,8 +16,6 @@ mod state_plan;
 mod state_ref;
 mod vm;
 
-use serde_json::Value;
-
 use crate::route_handler::Protocol;
 use crate::{
     FlushWriter, HandlerError, RenderOptions, ResponseWriter, Result, WebUIHandler,
@@ -25,7 +23,9 @@ use crate::{
 };
 
 pub(crate) use error::streaming_boundary_error;
-pub(crate) use inventory::{record_checkpoint_tag, streaming_template_already_sent};
+pub(crate) use inventory::{
+    record_checkpoint_tag, record_checkpoint_tag_index, streaming_template_already_sent,
+};
 pub use owned::{BufferSink, SessionOptions, StreamStep, StreamingSession};
 pub(crate) use root::{
     consume_streaming_component_root, ensure_no_pending_streaming_root,
@@ -188,12 +188,47 @@ impl<'w, W: FlushWriter + ?Sized> StreamingSink<'w, W> {
 }
 
 impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
+    #[inline]
+    fn reserve(&mut self, additional: usize) {
+        if self.opening_active {
+            self.opening_buf.reserve(additional);
+        } else {
+            self.transport.reserve(additional);
+        }
+    }
+
     fn write(&mut self, content: &str) -> Result<()> {
         if self.opening_active {
             self.opening_buf.push_str(content);
             return Ok(());
         }
         self.write_direct(content)
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) -> Result<()> {
+        if self.opening_active {
+            let mut buf = [0u8; 20];
+            if let Ok(s) = std::str::from_utf8(webui_state::format_u64_bytes(value, &mut buf)) {
+                self.opening_buf.push_str(s);
+            }
+            return Ok(());
+        }
+        self.written |= 1;
+        self.transport.write_u64(value)
+    }
+
+    #[inline]
+    fn write_i64(&mut self, value: i64) -> Result<()> {
+        if self.opening_active {
+            let mut buf = [0u8; 21];
+            if let Ok(s) = std::str::from_utf8(webui_state::format_i64_bytes(value, &mut buf)) {
+                self.opening_buf.push_str(s);
+            }
+            return Ok(());
+        }
+        self.written |= 1;
+        self.transport.write_i64(value)
     }
 
     fn write_escaped(&mut self, content: &str) -> Result<()> {
@@ -225,6 +260,42 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
         }
         self.written |= 1;
         self.transport.write_attribute(name, value)
+    }
+
+    #[inline]
+    fn write_prefixed_escaped_attribute(&mut self, prefix: &str, value: &str) -> Result<()> {
+        if self.opening_active {
+            self.opening_buf.reserve(prefix.len() + value.len() + 1);
+            self.opening_buf.push_str(prefix);
+            crate::append_escaped_to_string(&mut self.opening_buf, value);
+            self.opening_buf.push('"');
+            return Ok(());
+        }
+        self.written |= 1;
+        self.transport
+            .write_prefixed_escaped_attribute(prefix, value)
+    }
+
+    #[inline]
+    fn write_prefixed_attribute(&mut self, prefix: &str, value: &str) -> Result<()> {
+        if self.opening_active {
+            self.opening_buf.reserve(prefix.len() + value.len() + 1);
+            self.opening_buf.push_str(prefix);
+            self.opening_buf.push_str(value);
+            self.opening_buf.push('"');
+            return Ok(());
+        }
+        self.written |= 1;
+        self.transport.write_prefixed_attribute(prefix, value)
+    }
+
+    #[inline]
+    fn write_raw_utf8_bytes(&mut self, bytes: &[u8]) -> Option<Result<()>> {
+        if self.opening_active {
+            return None;
+        }
+        self.written |= bytes.len();
+        self.transport.write_raw_utf8_bytes(bytes)
     }
 
     fn write_boolean_attribute(&mut self, name: &str) -> Result<()> {
@@ -479,10 +550,10 @@ impl WebUIHandler {
     /// or rebuild the continuation context at each boundary. Hosts that need
     /// asynchronous work between occurrences should use
     /// [`Self::stream_response`] or [`StreamingSession`].
-    pub fn render_streaming<'a, W: FlushWriter + ?Sized>(
+    pub fn render_streaming<'a, S: crate::StateSource + ?Sized, W: FlushWriter + ?Sized>(
         &self,
         protocol: &'a Protocol,
-        state: &Value,
+        state: &S,
         options: &RenderOptions<'a>,
         writer: &'a mut W,
     ) -> Result<()> {

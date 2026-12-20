@@ -18,6 +18,7 @@ mod emit_body;
 mod emit_bootstrap;
 mod emit_expr;
 mod emit_lazy;
+mod emit_typed;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -90,6 +91,8 @@ pub struct Codegen {
     runtime_crate: String,
     streaming: Option<bool>,
     rerun_if_changed: bool,
+    default_state_type: Option<String>,
+    typed_entries: Vec<emit_typed::TypedEntrySpec>,
 }
 
 impl Codegen {
@@ -117,6 +120,8 @@ impl Codegen {
             runtime_crate: "::webui_handler".to_owned(),
             streaming: None,
             rerun_if_changed: true,
+            default_state_type: None,
+            typed_entries: Vec::new(),
         })
     }
 
@@ -131,6 +136,8 @@ impl Codegen {
             runtime_crate: "::webui_handler".to_owned(),
             streaming: None,
             rerun_if_changed: true,
+            default_state_type: None,
+            typed_entries: Vec::new(),
         }
     }
 
@@ -169,10 +176,74 @@ impl Codegen {
         self
     }
 
+    /// Bind all top-level document entry points in this protocol to a concrete
+    /// `#[derive(WebUIState)]` Rust struct type so the default `render*()` API
+    /// compiles directly against concrete struct fields with zero `StateRef` /
+    /// vtable overhead (while continuing to accept `JsonTape` and `serde_json::Value`
+    /// through the same `render*()` functions).
+    #[must_use]
+    pub fn with_state_type(mut self, rust_type: impl Into<String>) -> Self {
+        self.default_state_type = Some(rust_type.into());
+        self
+    }
+
+    /// Bind a specific `entry_id` to a concrete `#[derive(WebUIState)]` Rust
+    /// struct type so the default `render*()` API dispatches directly to a
+    /// zero-vtable monomorphic renderer for that entry (useful when different
+    /// entries in a multi-page protocol use different state structs).
+    #[must_use]
+    pub fn with_typed_entry(
+        mut self,
+        entry_id: impl Into<String>,
+        rust_type: impl Into<String>,
+    ) -> Self {
+        self.typed_entries.push(emit_typed::TypedEntrySpec {
+            entry_id: entry_id.into(),
+            rust_type: rust_type.into(),
+        });
+        self
+    }
+
     /// Generate the complete Rust source module as a `String`.
     pub fn generate_string(&self) -> Result<String> {
         validate_runtime_crate(&self.runtime_crate)?;
         let analyzed = analyze::analyze_protocol(&self.protocol, self.plugin)?;
+        let mut resolved_typed_entries: Vec<emit_typed::TypedEntrySpec> =
+            Vec::with_capacity(self.typed_entries.len() + analyzed.root_entries.len());
+        let mut seen_typed_entries =
+            std::collections::HashSet::with_capacity(self.typed_entries.len());
+        for spec in &self.typed_entries {
+            validate_rust_type_path(&spec.rust_type)?;
+            if !seen_typed_entries.insert(spec.entry_id.clone()) {
+                return Err(CodegenError::InvalidConfig(format!(
+                    "duplicate typed entry `{}`; each entry_id may be configured at most once",
+                    spec.entry_id
+                )));
+            }
+            if !analyzed.fragment_slots.contains_key(&spec.entry_id) {
+                return Err(CodegenError::InvalidConfig(format!(
+                    "unknown typed entry `{}`; entry_id is not a fragment in this protocol",
+                    spec.entry_id
+                )));
+            }
+            resolved_typed_entries.push(spec.clone());
+        }
+        if let Some(default_ty) = &self.default_state_type {
+            validate_rust_type_path(default_ty)?;
+            if analyzed.root_entries.is_empty() && resolved_typed_entries.is_empty() {
+                return Err(CodegenError::InvalidConfig(
+                    "protocol has no top-level document entry fragments for `with_state_type`; bind specific fragments with `with_typed_entry(entry_id, rust_type)`".to_owned(),
+                ));
+            }
+            for entry_id in &analyzed.root_entries {
+                if seen_typed_entries.insert(entry_id.clone()) {
+                    resolved_typed_entries.push(emit_typed::TypedEntrySpec {
+                        entry_id: entry_id.clone(),
+                        rust_type: default_ty.clone(),
+                    });
+                }
+            }
+        }
         let include_streaming = self.streaming.unwrap_or(analyzed.has_boundaries);
         let embedded_bytes = if include_streaming {
             match &self.protocol_bytes {
@@ -189,6 +260,7 @@ impl Codegen {
                 plugin: self.plugin,
                 runtime_crate: &self.runtime_crate,
                 streaming_protocol_bytes: embedded_bytes.as_deref(),
+                typed_entries: &resolved_typed_entries,
             },
         ))
     }
@@ -255,6 +327,25 @@ fn validate_runtime_crate(path: &str) -> Result<()> {
     {
         return Err(CodegenError::InvalidConfig(format!(
             "invalid runtime crate path `{path}`; expected a Rust module path such as `::webui` or `::webui_handler`"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_rust_type_path(ty: &str) -> Result<()> {
+    let trimmed = ty.strip_prefix("::").unwrap_or(ty);
+    let valid = !trimmed.is_empty()
+        && trimmed.split("::").all(|seg| {
+            let mut bytes = seg.bytes();
+            let Some(first) = bytes.next() else {
+                return false;
+            };
+            (first.is_ascii_alphabetic() || first == b'_')
+                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        });
+    if !valid {
+        return Err(CodegenError::InvalidConfig(format!(
+            "invalid typed state Rust type `{ty}`; expected a concrete Rust type path without generic parameters such as `crate::PageState`"
         )));
     }
     Ok(())
@@ -528,9 +619,11 @@ mod tests {
         assert!(first.contains("static HYDRATION_READS_BYTES: &[u8] = b\""));
         // Interaction matcher tags must be emitted in sorted order.
         assert!(first.contains("\"x-alpha\" | \"x-mid\" | \"x-zeta\""));
+        // `<for>` loops emit runtime capacity reservation based on `__arr.len()`.
+        assert!(first.contains("out.reserve(__arr.len().saturating_mul("));
         // Nested route metadata walkers preserve parent base on zero-consumption children (`/`).
         assert!(
-            first.contains("if __cm.consumed_segments > 0 { __cbase = aot::routes::next_route_base(request_path, __cm.consumed_segments); }"),
+            first.contains("if __cm.consumed_segments > 0 { __cbase = __cm.consumed_segments; }"),
             "generated Rust metadata walkers must preserve __cbase when consumed_segments == 0"
         );
         // Sibling route selection compares node index rather than component ID.
@@ -542,6 +635,393 @@ mod tests {
             !first.contains("ROUTE_GROUP_0[__midx].component =="),
             "generated Rust route body must not compare component IDs"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn streams_template_attributes_directly_without_attr_scratch() -> Result<()> {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<a"),
+                    WebUIFragment {
+                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Attribute(
+                            webui_protocol::WebUIFragmentAttribute {
+                                name: "href".to_owned(),
+                                template: "attr-1".to_owned(),
+                                ..webui_protocol::WebUIFragmentAttribute::default()
+                            },
+                        )),
+                    },
+                    WebUIFragment::raw(">link</a>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "attr-1".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("/tasks/"),
+                    WebUIFragment::signal("id", false),
+                ],
+                contains_boundary: false,
+            },
+        );
+        let generated = Codegen::from_protocol(WebUIProtocol::new(fragments))
+            .with_plugin(CodegenPlugin::None)
+            .generate_string()?;
+        assert!(!generated.contains("attr_scratch"));
+        assert!(generated.contains("href=\\\"&#x2F;tasks&#x2F;"));
+        assert!(generated.contains("aot::write_signal_escaped(out, __v)"));
+        Ok(())
+    }
+
+    #[test]
+    fn inlines_single_callsite_component_and_hoists_loop_fallback() -> Result<()> {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::for_loop("item", "items", "for-1")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "for-1".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<x-row"),
+                    WebUIFragment {
+                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Attribute(
+                            webui_protocol::WebUIFragmentAttribute {
+                                name: "label".to_owned(),
+                                value: "item.label".to_owned(),
+                                attr_start: true,
+                                ..webui_protocol::WebUIFragmentAttribute::default()
+                            },
+                        )),
+                    },
+                    WebUIFragment::raw(">"),
+                    WebUIFragment::component("x-row"),
+                    WebUIFragment::raw("</x-row>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "x-row".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<span>"),
+                    WebUIFragment::signal("label", false),
+                    WebUIFragment::raw("</span>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        let generated = Codegen::from_protocol(WebUIProtocol::new(fragments))
+            .with_plugin(CodegenPlugin::None)
+            .generate_string()?;
+        // Single-callsite component is inlined directly in the entry loop without Props_N.
+        assert!(generated.contains("let __root_fb_"));
+        assert!(generated.contains("let mut __hints_"));
+        assert!(generated.contains("aot::obj_field_hinted_with_fallback("));
+        assert!(generated.contains("-> aot::AotResult<()>"));
+        assert!(!generated.contains("let mut __props_"));
+        Ok(())
+    }
+
+    #[test]
+    fn prebakes_pure_literal_static_routes_without_second_walk() -> Result<()> {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<html><head>"),
+                    WebUIFragment::signal("}}}webui:head_end", true),
+                    WebUIFragment::raw("</head><body>"),
+                    WebUIFragment::route("/", "x-home"),
+                    WebUIFragment::signal("}}}webui:body_end", true),
+                    WebUIFragment::raw("</body></html>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "x-home".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<main>home</main>")],
+                contains_boundary: false,
+            },
+        );
+        let generated = Codegen::from_protocol(WebUIProtocol::new(fragments))
+            .with_plugin(CodegenPlugin::WebUI)
+            .generate_string()?;
+        assert!(generated.contains("fn canonical_static_route_path"));
+        assert!(generated.contains("ctx.cached_chain"));
+        assert!(generated.contains("aot::routes::split_path_inline"));
+        assert!(!generated.contains("HashSet<(&str, String)>"));
+        Ok(())
+    }
+
+    #[test]
+    fn emits_default_typed_render_state_and_rejects_invalid_config() -> Result<()> {
+        let proto = minimal_protocol();
+        let generated = Codegen::from_protocol(proto.clone())
+            .with_plugin(CodegenPlugin::None)
+            .with_state_type("crate::PageState")
+            .generate_string()?;
+        assert!(generated.contains("pub trait RenderState"));
+        assert!(generated.contains("impl RenderState for crate::PageState"));
+        assert!(generated.contains("impl RenderState for aot::JsonValue"));
+        assert!(generated.contains("impl RenderState for aot::JsonTape<'_>"));
+        assert!(generated.contains("pub fn render<S: RenderState + ?Sized,"));
+        assert!(generated.contains("pub fn render_to_bytes<S: RenderState + ?Sized>"));
+        assert!(!generated.contains("pub fn render_typed"));
+        assert!(generated.contains("aot::typed::FieldProbe::<_, "));
+        assert!(generated.contains("webui_typed_field(\"title\")"));
+
+        // Domain struct named `crate::Value` must NOT suppress `impl RenderState for aot::JsonValue`.
+        let custom_value = Codegen::from_protocol(proto.clone())
+            .with_plugin(CodegenPlugin::None)
+            .with_state_type("crate::Value")
+            .generate_string()?;
+        assert!(custom_value.contains("impl RenderState for crate::Value"));
+        assert!(custom_value.contains("impl RenderState for aot::JsonValue"));
+
+        // Non-finite equality and ordered literals (e.g. `count == 1e309`, `count > 1e309`)
+        // must both emit presence-guarded fallible error diagnostics.
+        let mut nf_frags = HashMap::new();
+        nf_frags.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::if_cond(
+                        ConditionExpr::predicate("count", ComparisonOperator::Equal, "1e309"),
+                        "branch-1",
+                    ),
+                    WebUIFragment::if_cond(
+                        ConditionExpr::predicate("count", ComparisonOperator::GreaterThan, "1e309"),
+                        "branch-2",
+                    ),
+                ],
+                contains_boundary: false,
+            },
+        );
+        nf_frags.insert(
+            "branch-1".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("ok")],
+                contains_boundary: false,
+            },
+        );
+        nf_frags.insert(
+            "branch-2".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("gt")],
+                contains_boundary: false,
+            },
+        );
+        let nf_gen = Codegen::from_protocol(WebUIProtocol::new(nf_frags))
+            .with_plugin(CodegenPlugin::None)
+            .with_state_type("crate::CountState")
+            .generate_string()?;
+        let typed_fn_start = nf_gen
+            .find("fn render_typed_entry_")
+            .expect("missing render_typed_entry");
+        let typed_fn = &nf_gen[typed_fn_start..];
+        assert_eq!(
+            typed_fn
+                .matches("Type error: Cannot convert 1e309 to JSON number")
+                .count(),
+            2
+        );
+        assert_eq!(
+            typed_fn
+                .matches("aot::typed::TypedPresence::is_typed_present(&__tl)")
+                .count(),
+            2
+        );
+
+        // Multi-call large raw component and deep fan-out must respect per-function
+        // inline byte/op budgets rather than expanding exponentially.
+        let mut big_frags = HashMap::new();
+        big_frags.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: (0..32)
+                    .map(|_| WebUIFragment::component("x-leaf"))
+                    .collect(),
+                contains_boundary: false,
+            },
+        );
+        big_frags.insert(
+            "x-leaf".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw(&"a".repeat(3500))],
+                contains_boundary: false,
+            },
+        );
+        let big_gen = Codegen::from_protocol(WebUIProtocol::new(big_frags))
+            .with_plugin(CodegenPlugin::None)
+            .generate_string()?;
+        assert!(big_gen.contains("render_comp_"));
+        assert!(big_gen.len() < 128 * 1024);
+
+        // Reject invalid syntax / generic parameters / unknown entry / duplicate entry.
+        assert!(matches!(
+            Codegen::from_protocol(proto.clone())
+                .with_state_type("crate::Bad; drop()")
+                .generate_string(),
+            Err(CodegenError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            Codegen::from_protocol(proto.clone())
+                .with_typed_entry("index.html", "crate::Generic<'a, T>")
+                .generate_string(),
+            Err(CodegenError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            Codegen::from_protocol(proto.clone())
+                .with_typed_entry("missing.html", "crate::PageState")
+                .generate_string(),
+            Err(CodegenError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            Codegen::from_protocol(proto)
+                .with_typed_entry("index.html", "crate::PageState")
+                .with_typed_entry("index.html", "crate::OtherState")
+                .generate_string(),
+            Err(CodegenError::InvalidConfig(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn excludes_mutually_recursive_components_from_inlining() -> Result<()> {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::component("x-a")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "x-a".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<a>"), WebUIFragment::component("x-b")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "x-b".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<b>"), WebUIFragment::component("x-a")],
+                contains_boundary: false,
+            },
+        );
+        let proto = WebUIProtocol::new(fragments);
+        let analyzed = analyze::analyze_protocol(&proto, CodegenPlugin::WebUI)?;
+        assert!(!analyzed.inline_component_costs.contains_key("x-a"));
+        assert!(!analyzed.inline_component_costs.contains_key("x-b"));
+        Ok(())
+    }
+
+    #[test]
+    fn emits_3_segment_loop_fallback_with_or_else() -> Result<()> {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::for_loop("item", "items", "loop-1")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "loop-1".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::signal("item.user.last", false)],
+                contains_boundary: false,
+            },
+        );
+        let generated = Codegen::from_protocol(WebUIProtocol::new(fragments))
+            .with_plugin(CodegenPlugin::None)
+            .generate_string()?;
+        // 3-segment dotted path must chain `.or_else(|| ...)` on root fallback,
+        // NOT stop fallback at the 2nd segment (`obj_field_with_fallback`).
+        assert!(generated.contains(".or_else(|| "));
+        assert!(generated.contains("aot::field("));
+        Ok(())
+    }
+
+    #[test]
+    fn typed_entry_handles_routes_lazy_and_recursive_named_fragments_without_oom() -> Result<()> {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<html><head>"),
+                    WebUIFragment::signal("}}}webui:head_end", true),
+                    WebUIFragment::raw("</head><body>"),
+                    WebUIFragment::route("/", "x-home"),
+                    WebUIFragment {
+                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::IfCond(
+                            webui_protocol::WebUIFragmentIf {
+                                condition: Some(ConditionExpr::identifier("showLazy")),
+                                fragment_id: "lazy-1".to_owned(),
+                                lazy: true,
+                                ..webui_protocol::WebUIFragmentIf::default()
+                            },
+                        )),
+                    },
+                    WebUIFragment::for_loop("node", "nodes", "rec-loop"),
+                    WebUIFragment::signal("}}}webui:body_end", true),
+                    WebUIFragment::raw("</body></html>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "x-home".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<main>home</main>")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "lazy-1".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<section>lazy</section>")],
+                contains_boundary: false,
+            },
+        );
+        // Self-recursive named `<for>` fragment must delegate to `render_frag_*`
+        // rather than infinitely expanding during typed codegen.
+        fragments.insert(
+            "rec-loop".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::signal("node.name", false),
+                    WebUIFragment::for_loop("node", "node.children", "rec-loop"),
+                ],
+                contains_boundary: false,
+            },
+        );
+
+        let generated = Codegen::from_protocol(WebUIProtocol::new(fragments))
+            .with_plugin(CodegenPlugin::WebUI)
+            .with_typed_entry("index.html", "crate::TreePageState")
+            .generate_string()?;
+        assert!(generated.contains("ctx.active_lazy_bits["));
+        assert!(generated.contains("ROUTE_GROUP_0"));
+        assert!(generated.contains("render_sub_"));
+        assert!(!generated.contains("render_frag_"));
         Ok(())
     }
 
@@ -619,12 +1099,14 @@ mod tests {
         );
         let generated = Codegen::from_protocol(WebUIProtocol::new(fragments)).generate_string()?;
         assert!(
-            generated.contains("let __saved_base = (__rm.consumed_segments > 0).then("),
-            "select_lazy_outlet must preserve route_base on zero-consumption children"
+            generated.contains(
+                "if __rm.consumed_segments > 0 { ctx.route_base_segs = __rm.consumed_segments; }"
+            ),
+            "select_lazy_outlet must preserve route_base_segs on zero-consumption children"
         );
         assert!(
-            generated.contains("if let Some(__saved) = __saved_base { ctx.route_base = __saved; }"),
-            "select_lazy_outlet must restore route_base conditionally"
+            generated.contains("ctx.route_base_segs = __saved_base;"),
+            "select_lazy_outlet must restore route_base_segs"
         );
         Ok(())
     }

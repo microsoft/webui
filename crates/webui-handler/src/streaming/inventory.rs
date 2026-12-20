@@ -25,6 +25,13 @@ pub(crate) fn record_checkpoint_tag(
     let Some(&index) = context.component_index.get(fragment_id) else {
         return;
     };
+    record_checkpoint_tag_index(context, index);
+}
+
+pub(crate) fn record_checkpoint_tag_index(
+    context: &mut WebUIProcessContext<'_, '_, '_>,
+    index: u32,
+) {
     // Borrowed for the whole capture: the base is only ever compared against
     // what the checkpoint already holds, so the owned copy is created inside
     // the miss path rather than once per rendered tag.

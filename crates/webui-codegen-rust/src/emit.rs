@@ -12,8 +12,9 @@ use webui_protocol::{ComponentWorkPolicy, CssStrategy, InitialStateStrategy, Web
 use crate::analyze::{rust_byte_str_lit, rust_str_lit, AnalyzedProtocol, AnalyzedRouteNode};
 use crate::emit_body::{emit_props_struct, BodyEmitter};
 use crate::emit_bootstrap::{emit_document_static_closure, emit_dynamic_protocol_helpers};
-use crate::emit_expr::LexicalScope;
+use crate::emit_expr::{LexicalScope, UnpackedPropObj};
 use crate::emit_lazy::emit_lazy_selection_helpers;
+use crate::emit_typed::{emit_typed_entries, TypedEntrySpec};
 use crate::CodegenPlugin;
 
 /// Configuration passed into top-level module emission.
@@ -21,6 +22,7 @@ pub(crate) struct EmitConfig<'a> {
     pub(crate) plugin: CodegenPlugin,
     pub(crate) runtime_crate: &'a str,
     pub(crate) streaming_protocol_bytes: Option<&'a [u8]>,
+    pub(crate) typed_entries: &'a [TypedEntrySpec],
 }
 
 /// Emit the complete generated Rust module source string.
@@ -42,11 +44,18 @@ pub(crate) fn emit_module(
     emit_shared_subfragments(&mut out, protocol, analyzed, config.plugin);
     emit_components(&mut out, protocol, analyzed, config.plugin);
     emit_entries(&mut out, protocol, analyzed, config.plugin);
+    emit_typed_entries(
+        &mut out,
+        protocol,
+        analyzed,
+        config.plugin,
+        config.typed_entries,
+    );
     if analyzed.has_lazy {
         emit_lazy_selection_helpers(&mut out, protocol, analyzed);
     }
     if let Some(bytes) = config.streaming_protocol_bytes {
-        emit_streaming_bridge(&mut out, bytes, config.plugin);
+        emit_streaming_bridge(&mut out, analyzed, bytes, config.plugin);
     }
     if let Some(reads_bytes) = analyzed.hydration_reads_bytes.as_deref() {
         emit_hydration_reads_cache(&mut out, reads_bytes);
@@ -446,8 +455,8 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     let _ = writeln!(out, "    nonce: Option<&'opt str>,");
     let _ = writeln!(out, "    head_inject: Option<&'opt str>,");
     let _ = writeln!(out, "    body_inject: Option<&'opt str>,");
-    let _ = writeln!(out, "    client_inventory: Option<&'opt str>,");
-    let _ = writeln!(out, "    client_style_inventory: Option<&'opt str>,");
+    let _ = writeln!(out, "    known_inventory: Vec<u8>,");
+    let _ = writeln!(out, "    known_style_inventory: Vec<u8>,");
     let _ = writeln!(
         out,
         "    mpa_navigation: Option<&'opt aot::MpaNavigationConfig>,"
@@ -468,17 +477,24 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
         let _ = writeln!(out, "    raw_index: usize,");
     }
     if analyzed.has_routes {
-        let _ = writeln!(out, "    route_base: std::borrow::Cow<'static, str>,");
+        let _ = writeln!(out, "    route_base_segs: usize,");
         let _ = writeln!(
             out,
             "    route_children: &'static [aot::routes::StaticRouteNode],"
         );
         let _ = writeln!(out, "    route_chain_index: usize,");
+        let _ = writeln!(
+            out,
+            "    cached_chain: Option<Vec<aot::routes::StaticChainEntry>>,"
+        );
+        let _ = writeln!(out, "    cached_reachable: Option<Vec<u32>>,");
     }
     if analyzed.has_routes || analyzed.has_lazy {
         let _ = writeln!(out, "    shadow_roots: Vec<ShadowRootFrame>,");
     }
-    let _ = writeln!(out, "    attr_scratch: String,");
+    if analyzed.has_boundaries {
+        let _ = writeln!(out, "    streaming_root_attr: Option<&'opt str>,");
+    }
     let _ = writeln!(out, "    scratch: Vec<u8>,");
     let _ = writeln!(out, "}}\n");
 
@@ -494,11 +510,11 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     );
     let _ = writeln!(
         out,
-        "        let _ = aot::routes::resolve_client_inventory(BUILD_ID, options.inventory)?;"
+        "        let known_inventory = match options.inventory {{ Some(s) if !s.is_empty() => aot::routes::resolve_client_inventory(BUILD_ID, Some(s))?, _ => Vec::new() }};"
     );
     let _ = writeln!(
         out,
-        "        let _ = aot::routes::resolve_client_inventory(BUILD_ID, options.style_inventory)?;"
+        "        let known_style_inventory = match options.style_inventory {{ Some(s) if !s.is_empty() => aot::routes::resolve_client_inventory(BUILD_ID, Some(s))?, _ => Vec::new() }};"
     );
     let _ = writeln!(out, "        Ok(Self {{");
     let _ = writeln!(out, "            root,");
@@ -516,14 +532,8 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
         out,
         "            body_inject: options.body_inject.filter(|s| !s.is_empty()),"
     );
-    let _ = writeln!(
-        out,
-        "            client_inventory: options.inventory.filter(|s| !s.is_empty()),"
-    );
-    let _ = writeln!(
-        out,
-        "            client_style_inventory: options.style_inventory.filter(|s| !s.is_empty()),"
-    );
+    let _ = writeln!(out, "            known_inventory,");
+    let _ = writeln!(out, "            known_style_inventory,");
     let _ = writeln!(out, "            mpa_navigation: options.mpa_navigation,");
     let _ = writeln!(out, "            state_inject,");
     let _ = writeln!(out, "            rendered_bits: [0u64; {comp_words}],");
@@ -541,17 +551,18 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
         let _ = writeln!(out, "            raw_index: 0,");
     }
     if analyzed.has_routes {
-        let _ = writeln!(
-            out,
-            "            route_base: std::borrow::Cow::Borrowed(\"/\"),"
-        );
+        let _ = writeln!(out, "            route_base_segs: 0,");
         let _ = writeln!(out, "            route_children: &[],");
         let _ = writeln!(out, "            route_chain_index: 0,");
+        let _ = writeln!(out, "            cached_chain: None,");
+        let _ = writeln!(out, "            cached_reachable: None,");
     }
     if analyzed.has_routes || analyzed.has_lazy {
         let _ = writeln!(out, "            shadow_roots: Vec::new(),");
     }
-    let _ = writeln!(out, "            attr_scratch: String::new(),");
+    if analyzed.has_boundaries {
+        let _ = writeln!(out, "            streaming_root_attr: None,");
+    }
     let _ = writeln!(out, "            scratch: Vec::new(),");
     let _ = writeln!(out, "        }})");
     let _ = writeln!(out, "    }}\n");
@@ -585,9 +596,63 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     let _ = writeln!(out, "}}\n");
 }
 
+fn entry_is_missing_style_root(
+    protocol: &WebUIProtocol,
+    analyzed: &AnalyzedProtocol,
+    entry_id: &str,
+) -> bool {
+    let owns_css = codegen::component_owns_css_tree(entry_id, protocol);
+    let has_head_end = analyzed.entry_has_head_end.contains(entry_id);
+    let has_doctype_split = analyzed
+        .entry_doctype_splits
+        .get(entry_id)
+        .copied()
+        .flatten()
+        .is_some();
+    !has_doctype_split
+        && !owns_css
+        && !has_head_end
+        && analyzed.has_style_closures
+        && !analyzed.style_closures.contains_key(entry_id)
+}
+
+fn entry_can_delegate_to_comp(
+    protocol: &WebUIProtocol,
+    analyzed: &AnalyzedProtocol,
+    entry_id: &str,
+) -> bool {
+    if !analyzed.component_targets.contains(entry_id) {
+        return false;
+    }
+    if analyzed.entry_has_head_end.contains(entry_id)
+        || analyzed.entry_has_body_end.contains(entry_id)
+        || analyzed
+            .entry_doctype_splits
+            .get(entry_id)
+            .copied()
+            .flatten()
+            .is_some()
+    {
+        return false;
+    }
+    let owns_css = codegen::component_owns_css_tree(entry_id, protocol);
+    if !owns_css && analyzed.has_style_closures {
+        return false;
+    }
+    // CSS Module components emit an importmap inside `render_comp_*` on first render,
+    // whereas standalone `render(entry_id = comp_id)` does not.
+    if let Some(&cidx) = analyzed.component_by_name.get(entry_id) {
+        let comp = &analyzed.components[cidx];
+        if comp.css_strategy == CssStrategy::Module && !comp.css.is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
 fn emit_public_api(
     out: &mut String,
-    _protocol: &WebUIProtocol,
+    protocol: &WebUIProtocol,
     analyzed: &AnalyzedProtocol,
     config: &EmitConfig<'_>,
 ) {
@@ -597,6 +662,9 @@ fn emit_public_api(
     let _ = writeln!(out, "fn entry_capacity_hint(entry_id: &str) -> usize {{");
     let _ = writeln!(out, "    match entry_id {{");
     for entry_id in &analyzed.entry_targets {
+        if entry_is_missing_style_root(protocol, analyzed, entry_id) {
+            continue;
+        }
         let hint = analyzed
             .entry_capacity_hints
             .get(entry_id)
@@ -608,39 +676,142 @@ fn emit_public_api(
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}\n");
 
-    // `render` / `render_to_writer`
+    // `render` / `render_to_writer` (non-`#[inline]` so the entry dispatch `match`
+    // is not duplicated into every wrapper and external callsite).
     let _ = writeln!(
         out,
         "/// Render into any [`aot::ResponseWriter`] with monomorphic specialization."
     );
+    let has_typed = !config.typed_entries.is_empty();
+    let state_bound = if has_typed {
+        "RenderState + ?Sized"
+    } else {
+        "aot::StateSource + ?Sized"
+    };
+    let generic_fn_name = if has_typed {
+        "render_state_source"
+    } else {
+        "render"
+    };
+
     let _ = writeln!(out, "#[allow(dead_code)]");
-    let _ = writeln!(out, "#[inline]");
     let _ = writeln!(
         out,
-        "pub fn render<S: aot::StateSource + ?Sized, W: aot::ResponseWriter + ?Sized>("
+        "pub fn {generic_fn_name}<S: aot::StateSource + ?Sized, W: aot::ResponseWriter + ?Sized>("
     );
     let _ = writeln!(out, "    state: &S,");
     let _ = writeln!(out, "    options: &aot::RenderOptions<'_>,");
     let _ = writeln!(out, "    writer: &mut W,");
     let _ = writeln!(out, ") -> aot::Result<()> {{");
     let _ = writeln!(out, "    let mut ctx = RenderCtx::new(state.as_state_ref(), options, {buffered_style_default})?;");
-    let _ = writeln!(out, "    match options.entry_id {{");
+    let _ = writeln!(
+        out,
+        "    let __res: aot::AotResult<()> = match options.entry_id {{"
+    );
+    let mut missing_style_roots: Vec<&str> = Vec::new();
     for entry_id in &analyzed.entry_targets {
-        if let Some(&slot) = analyzed.fragment_slots.get(entry_id) {
-            let _ = writeln!(
-                out,
-                "        {} => render_entry_{slot}(writer, &mut ctx)?,",
-                rust_str_lit(entry_id)
-            );
+        if entry_is_missing_style_root(protocol, analyzed, entry_id) {
+            missing_style_roots.push(entry_id.as_str());
+            continue;
         }
+        if let Some(&slot) = analyzed.fragment_slots.get(entry_id) {
+            if entry_can_delegate_to_comp(protocol, analyzed, entry_id) {
+                let has_props = analyzed
+                    .component_props
+                    .get(entry_id)
+                    .is_some_and(|p| !p.is_empty());
+                if has_props {
+                    let _ = writeln!(
+                        out,
+                        "        {} => render_comp_{slot}(writer, &mut ctx, &Props_{slot}::default()),",
+                        rust_str_lit(entry_id)
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "        {} => render_comp_{slot}(writer, &mut ctx),",
+                        rust_str_lit(entry_id)
+                    );
+                }
+            } else {
+                let _ = writeln!(
+                    out,
+                    "        {} => render_entry_{slot}(writer, &mut ctx),",
+                    rust_str_lit(entry_id)
+                );
+            }
+        }
+    }
+    if !missing_style_roots.is_empty() {
+        let pats: Vec<String> = missing_style_roots
+            .iter()
+            .map(|id| rust_str_lit(id))
+            .collect();
+        let _ = writeln!(
+            out,
+            "        {} => Err(aot::missing_style_closure_root(options.entry_id).into()),",
+            pats.join(" | ")
+        );
     }
     let _ = writeln!(
         out,
         "        other => return Err(aot::missing_fragment(other)),"
     );
-    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    }};");
+    let _ = writeln!(out, "    if let Err(err) = __res {{ return Err(*err); }}");
     let _ = writeln!(out, "    writer.end()");
     let _ = writeln!(out, "}}\n");
+
+    if has_typed {
+        let _ = writeln!(
+            out,
+            "/// Render any [`aot::StateSource`] via the generic fallback path into a caller-provided `Vec<u8>`."
+        );
+        let _ = writeln!(out, "#[allow(dead_code)]\n#[inline]");
+        let _ = writeln!(
+            out,
+            "pub fn render_state_source_into_bytes<S: aot::StateSource + ?Sized>(state: &S, options: &aot::RenderOptions<'_>, out: &mut Vec<u8>) -> aot::Result<()> {{"
+        );
+        let _ = writeln!(out, "    let mut sink = aot::BytesSink(out);");
+        let _ = writeln!(out, "    render_state_source(state, options, &mut sink)");
+        let _ = writeln!(out, "}}\n");
+
+        let _ = writeln!(
+            out,
+            "/// Render any [`aot::StateSource`] via the generic fallback path to a new `Vec<u8>`."
+        );
+        let _ = writeln!(out, "#[allow(dead_code)]\n#[inline]");
+        let _ = writeln!(
+            out,
+            "pub fn render_state_source_to_bytes<S: aot::StateSource + ?Sized>(state: &S, options: &aot::RenderOptions<'_>) -> aot::Result<Vec<u8>> {{"
+        );
+        let _ = writeln!(
+            out,
+            "    let mut out = Vec::with_capacity(entry_capacity_hint(options.entry_id));"
+        );
+        let _ = writeln!(
+            out,
+            "    render_state_source_into_bytes(state, options, &mut out)?;"
+        );
+        let _ = writeln!(out, "    Ok(out)");
+        let _ = writeln!(out, "}}\n");
+
+        let _ = writeln!(
+            out,
+            "/// Render `state` into `writer`, dispatching configured typed structs directly to their zero-vtable monomorphic renderers."
+        );
+        let _ = writeln!(out, "#[allow(dead_code)]\n#[inline]");
+        let _ = writeln!(
+            out,
+            "pub fn render<S: {state_bound}, W: aot::ResponseWriter + ?Sized>("
+        );
+        let _ = writeln!(out, "    state: &S,");
+        let _ = writeln!(out, "    options: &aot::RenderOptions<'_>,");
+        let _ = writeln!(out, "    writer: &mut W,");
+        let _ = writeln!(out, ") -> aot::Result<()> {{");
+        let _ = writeln!(out, "    state.render_into(options, writer)");
+        let _ = writeln!(out, "}}\n");
+    }
 
     let _ = writeln!(
         out,
@@ -650,7 +821,7 @@ fn emit_public_api(
     let _ = writeln!(out, "#[inline]");
     let _ = writeln!(
         out,
-        "pub fn render_to_writer<S: aot::StateSource + ?Sized, W: aot::ResponseWriter + ?Sized>("
+        "pub fn render_to_writer<S: {state_bound}, W: aot::ResponseWriter + ?Sized>("
     );
     let _ = writeln!(out, "    state: &S,");
     let _ = writeln!(out, "    options: &aot::RenderOptions<'_>,");
@@ -662,10 +833,7 @@ fn emit_public_api(
     let _ = writeln!(out, "/// Render directly into a caller-provided `String` buffer without clearing prior capacity.");
     let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(
-        out,
-        "pub fn render_into_string<S: aot::StateSource + ?Sized>("
-    );
+    let _ = writeln!(out, "pub fn render_into_string<S: {state_bound}>(");
     let _ = writeln!(out, "    state: &S,");
     let _ = writeln!(out, "    options: &aot::RenderOptions<'_>,");
     let _ = writeln!(out, "    out: &mut String,");
@@ -677,10 +845,7 @@ fn emit_public_api(
     let _ = writeln!(out, "/// Render directly into a caller-provided `Vec<u8>` buffer without clearing prior capacity.");
     let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(
-        out,
-        "pub fn render_into_bytes<S: aot::StateSource + ?Sized>("
-    );
+    let _ = writeln!(out, "pub fn render_into_bytes<S: {state_bound}>(");
     let _ = writeln!(out, "    state: &S,");
     let _ = writeln!(out, "    options: &aot::RenderOptions<'_>,");
     let _ = writeln!(out, "    out: &mut Vec<u8>,");
@@ -692,10 +857,7 @@ fn emit_public_api(
     let _ = writeln!(out, "/// Render to a newly allocated pre-sized `String`.");
     let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(
-        out,
-        "pub fn render_to_string<S: aot::StateSource + ?Sized>("
-    );
+    let _ = writeln!(out, "pub fn render_to_string<S: {state_bound}>(");
     let _ = writeln!(out, "    state: &S,");
     let _ = writeln!(out, "    options: &aot::RenderOptions<'_>,");
     let _ = writeln!(out, ") -> aot::Result<String> {{");
@@ -713,7 +875,7 @@ fn emit_public_api(
     );
     let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(out, "pub fn render_to_bytes<S: aot::StateSource + ?Sized>(");
+    let _ = writeln!(out, "pub fn render_to_bytes<S: {state_bound}>(");
     let _ = writeln!(out, "    state: &S,");
     let _ = writeln!(out, "    options: &aot::RenderOptions<'_>,");
     let _ = writeln!(out, ") -> aot::Result<Vec<u8>> {{");
@@ -741,7 +903,7 @@ fn emit_public_api(
     );
     let _ = writeln!(
         out,
-        "    aot::routes::chain_matches_request(&__chain, request_path)"
+        "    aot::routes::chain_matches_request_static(&__chain, request_path)"
     );
     let _ = writeln!(out, "}}\n");
 
@@ -798,7 +960,7 @@ fn emit_outlet_helper(
     let _ = writeln!(out, "#[allow(dead_code, unused_variables)]");
     let _ = writeln!(
         out,
-        "fn render_outlet<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, outlet_style_source: bool) -> aot::Result<()> {{"
+        "fn render_outlet<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, outlet_style_source: bool) -> aot::AotResult<()> {{"
     );
     let _ = writeln!(
         out,
@@ -807,9 +969,9 @@ fn emit_outlet_helper(
     let _ = writeln!(out, "    if __children.is_empty() {{ return Ok(()); }}");
     let _ = writeln!(
         out,
-        "    let __segs = aot::routes::split_path(ctx.request_path);"
+        "    let __segs = aot::routes::split_path_inline(ctx.request_path);"
     );
-    let _ = writeln!(out, "    let __best = aot::routes::select_best_static_route(__children, &ctx.route_base, &__segs);");
+    let _ = writeln!(out, "    let __best = aot::routes::select_best_static_route_hit(__children, ctx.route_base_segs, __segs.as_slice());");
     let _ = writeln!(
         out,
         "    let __after = __best.as_ref().map_or(0, |(__i, _)| __i + 1);"
@@ -821,16 +983,11 @@ fn emit_outlet_helper(
     );
     let _ = writeln!(out, "        let __child = &__children[__idx];");
     let _ = writeln!(out, "        if !__child.component.is_empty() {{");
+    let _ = writeln!(out, "            let __saved_base = ctx.route_base_segs;");
     let _ = writeln!(
         out,
-        "            let __saved_base = (__rm.consumed_segments > 0).then(|| {{"
+        "            if __rm.consumed_segments > 0 {{ ctx.route_base_segs = __rm.consumed_segments; }}"
     );
-    let _ = writeln!(out, "                let __nb = aot::routes::next_route_base(ctx.request_path, __rm.consumed_segments);");
-    let _ = writeln!(
-        out,
-        "                std::mem::replace(&mut ctx.route_base, std::borrow::Cow::Owned(__nb))"
-    );
-    let _ = writeln!(out, "            }});");
     let _ = writeln!(out, "            ctx.route_children = __child.children;");
     let _ = writeln!(out, "            out.write(\"<webui-route path=\\\"\")?;");
     let _ = writeln!(out, "            out.write(__child.path)?;");
@@ -893,17 +1050,15 @@ fn emit_outlet_helper(
     let _ = writeln!(out, "            out.write(\"</\")?;");
     let _ = writeln!(out, "            out.write(__child.component)?;");
     let _ = writeln!(out, "            out.write(\"></webui-route>\")?;");
-    let _ = writeln!(
-        out,
-        "            if let Some(__sb) = __saved_base {{ ctx.route_base = __sb; }}"
-    );
+    let _ = writeln!(out, "            ctx.route_base_segs = __saved_base;");
     let _ = writeln!(out, "            ctx.route_children = &[];");
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(
         out,
-        "    aot::routes::write_hidden_static_routes(out, &__children[__after..])"
+        "    aot::routes::write_hidden_static_routes(out, &__children[__after..])?;"
     );
+    let _ = writeln!(out, "    Ok(())");
     let _ = writeln!(out, "}}\n");
 
     let _ = writeln!(out, "#[allow(dead_code)]");
@@ -930,7 +1085,7 @@ fn emit_outlet_helper(
     let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(
         out,
-        "fn dispatch_comp_by_name<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, name: &str) -> aot::Result<()> {{"
+        "fn dispatch_comp_by_name<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, name: &str) -> aot::AotResult<()> {{"
     );
     let _ = writeln!(out, "    match name {{");
     for comp_id in &analyzed.component_targets {
@@ -954,7 +1109,10 @@ fn emit_outlet_helper(
             }
         }
     }
-    let _ = writeln!(out, "        other => Err(aot::missing_fragment(other)),");
+    let _ = writeln!(
+        out,
+        "        other => Err(aot::missing_fragment(other).into()),"
+    );
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}\n");
 
@@ -964,7 +1122,7 @@ fn emit_outlet_helper(
     );
     let _ = writeln!(
         out,
-        "fn dispatch_sub_by_slot<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, slot: u32) -> aot::Result<()> {{"
+        "fn dispatch_sub_by_slot<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, slot: u32) -> aot::AotResult<()> {{"
     );
     let _ = writeln!(out, "    match slot {{");
     let mut sorted_shared: Vec<(usize, &str)> = analyzed
@@ -1056,14 +1214,13 @@ fn emit_shared_subfragments(
         );
         let _ = writeln!(
             out,
-            "fn render_sub_{slot}<'scope, 'state: 'scope, W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, 'state>, dyn_props: &[(&'static str, aot::PropValue<'scope>)], dyn_loops: &mut Vec<(&'static str, aot::StateRef<'scope>)>) -> aot::Result<()> {{"
+            "fn render_sub_{slot}<'scope, 'state: 'scope, W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, 'state>, dyn_props: &[(&'static str, aot::PropValue<'scope>)], dyn_loops: &mut Vec<(&'static str, aot::StateRef<'scope>)>) -> aot::AotResult<()> {{"
         );
         let scope = LexicalScope {
             owner_id: sub_id,
-            loops: Vec::new(),
-            props: &[],
             dyn_loops_param: Some("dyn_loops"),
             dyn_props_param: Some("dyn_props"),
+            ..LexicalScope::default()
         };
         let mut emitter = BodyEmitter::new(out, protocol, analyzed, plugin, sub_id);
         emitter.emit_fragment_slice(sub_id, 0, 4, scope);
@@ -1091,17 +1248,17 @@ fn emit_components(
 
         let _ = writeln!(
             out,
-            "#[allow(unused_variables, unused_mut, unused_parens, clippy::field_reassign_with_default)]"
+            "#[allow(dead_code, unused_variables, unused_mut, unused_parens, clippy::field_reassign_with_default)]"
         );
         if props.is_empty() {
             let _ = writeln!(
                 out,
-                "fn render_comp_{slot}<'state, W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, 'state>) -> aot::Result<()> {{"
+                "fn render_comp_{slot}<'state, W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, 'state>) -> aot::AotResult<()> {{"
             );
         } else {
             let _ = writeln!(
                 out,
-                "fn render_comp_{slot}<'props, 'state: 'props, W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, 'state>, props: &Props_{slot}<'props>) -> aot::Result<()> {{"
+                "fn render_comp_{slot}<'props, 'state: 'props, W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, 'state>, props: &Props_{slot}<'props>) -> aot::AotResult<()> {{"
             );
         }
 
@@ -1133,12 +1290,36 @@ fn emit_components(
             );
         }
 
+        // Unpack `.as_object()` and pre-hoist root fallback ONCE at component entry
+        // for any prop accessed via dotted subpaths (e.g. `todo.*`, `meta.*`).
+        let mut prop_objs = std::collections::HashMap::new();
+        if let Some(dotted) = analyzed.component_dotted_props.get(comp_id) {
+            for prop in props {
+                if dotted.contains(&prop.prop_name) {
+                    let obj_ident = format!("__pobj_{}", prop.rust_ident);
+                    let fb_ident = format!("__proot_{}", prop.rust_ident);
+                    let name_lit = rust_str_lit(&prop.prop_name);
+                    let _ = writeln!(
+                        out,
+                        "    let ({obj_ident}, {fb_ident}) = match props.{} {{ aot::PropValue::Value(__v) => (__v.as_object(), aot::obj_field(ctx.root_obj, {name_lit}).and_then(aot::StateRef::as_object)), aot::PropValue::Absent => (None, None), aot::PropValue::Unset => (aot::obj_field(ctx.root_obj, {name_lit}).and_then(aot::StateRef::as_object), None) }};",
+                        prop.rust_ident
+                    );
+                    prop_objs.insert(
+                        prop.prop_name.clone(),
+                        UnpackedPropObj {
+                            obj_ident,
+                            root_fb_ident: fb_ident,
+                        },
+                    );
+                }
+            }
+        }
+
         let scope = LexicalScope {
             owner_id: comp_id,
-            loops: Vec::new(),
             props,
-            dyn_loops_param: None,
-            dyn_props_param: None,
+            prop_objs,
+            ..LexicalScope::default()
         };
         let mut emitter = BodyEmitter::new(out, protocol, analyzed, plugin, comp_id);
         emitter.emit_fragment_slice(comp_id, 0, 4, scope);
@@ -1158,6 +1339,11 @@ fn emit_entries(
     plugin: CodegenPlugin,
 ) {
     for entry_id in &analyzed.entry_targets {
+        if entry_is_missing_style_root(protocol, analyzed, entry_id)
+            || entry_can_delegate_to_comp(protocol, analyzed, entry_id)
+        {
+            continue;
+        }
         let Some(&slot) = analyzed.fragment_slots.get(entry_id) else {
             continue;
         };
@@ -1167,7 +1353,7 @@ fn emit_entries(
         );
         let _ = writeln!(
             out,
-            "fn render_entry_{slot}<'state, W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, 'state>) -> aot::Result<()> {{"
+            "fn render_entry_{slot}<'state, W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, 'state>) -> aot::AotResult<()> {{"
         );
 
         let owns_css = codegen::component_owns_css_tree(entry_id, protocol);
@@ -1221,7 +1407,11 @@ fn emit_entries(
                 if !analyzed.style_closures.contains_key(entry_id) {
                     let msg =
                         format!("component style closure metadata is missing root `{entry_id}`");
-                    let _ = writeln!(out, "    Err(aot::invariant_error({}))", rust_str_lit(&msg));
+                    let _ = writeln!(
+                        out,
+                        "    Err(aot::invariant_error({}).into())",
+                        rust_str_lit(&msg)
+                    );
                     let _ = writeln!(out, "}}\n");
                     continue;
                 }
@@ -1262,7 +1452,12 @@ fn emit_entries(
     }
 }
 
-fn emit_streaming_bridge(out: &mut String, protocol_bytes: &[u8], plugin: CodegenPlugin) {
+fn emit_streaming_bridge(
+    out: &mut String,
+    analyzed: &AnalyzedProtocol,
+    protocol_bytes: &[u8],
+    plugin: CodegenPlugin,
+) {
     let bytes_lit = rust_byte_str_lit(protocol_bytes);
     let _ = writeln!(
         out,
@@ -1289,10 +1484,126 @@ fn emit_streaming_bridge(out: &mut String, protocol_bytes: &[u8], plugin: Codege
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}\n");
 
+    // Emit the AOT streaming component dispatcher so every validated boundary-free
+    // component subtree runs compiled monomorphic Rust code during `render_streaming`
+    // and `stream_response` while preserving 100% streaming wire-format parity.
+    let comp_words = analyzed.component_bit_words;
+    let style_words = analyzed.style_bit_words;
+    let lazy_words = analyzed.lazy_bit_words;
+    let has_streaming_aot = !analyzed.streaming_aot_components.is_empty();
+    if has_streaming_aot {
+        let _ = writeln!(out, "#[allow(dead_code, unused_mut, unused_variables)]");
+        let _ = writeln!(
+            out,
+            "fn aot_streaming_comp_hook(fragment_id: &str, call: &mut aot::AotStreamingCall<'_, '_, '_>, writer: &mut dyn aot::ResponseWriter) -> Option<aot::Result<()>> {{"
+        );
+        let _ = writeln!(out, "    let mut ctx = RenderCtx {{");
+        let _ = writeln!(out, "        root: call.root,");
+        let _ = writeln!(out, "        root_obj: call.root.as_object(),");
+        let _ = writeln!(out, "        request_path: call.request_path,");
+        let _ = writeln!(out, "        nonce: call.nonce,");
+        let _ = writeln!(out, "        head_inject: None,");
+        let _ = writeln!(out, "        body_inject: None,");
+        let _ = writeln!(out, "        known_inventory: Vec::new(),");
+        let _ = writeln!(out, "        known_style_inventory: Vec::new(),");
+        let _ = writeln!(out, "        mpa_navigation: None,");
+        let _ = writeln!(out, "        state_inject: call.state_inject,");
+        let _ = writeln!(out, "        rendered_bits: [0u64; {comp_words}],");
+        let _ = writeln!(out, "        doc_style_bits: [0u64; {style_words}],");
+        let _ = writeln!(out, "        inline_style_bits: [0u64; {style_words}],");
+        if analyzed.has_routes || analyzed.has_lazy {
+            let _ = writeln!(out, "        active_lazy_bits: [0u64; {lazy_words}],");
+        }
+        let _ = writeln!(
+            out,
+            "        buffered_style_source_scope: call.buffered_style_source_scope,"
+        );
+        let _ = writeln!(out, "        head_end_emitted: true,");
+        let _ = writeln!(out, "        body_start_emitted: true,");
+        let _ = writeln!(out, "        body_end_emitted: true,");
+        let _ = writeln!(out, "        component_asset_styles_emitted: true,");
+        if analyzed.has_authored_raw_signals {
+            let _ = writeln!(out, "        raw_index: 0,");
+        }
+        if analyzed.has_routes {
+            let _ = writeln!(out, "        route_base_segs: 0,");
+            let _ = writeln!(out, "        route_children: &[],");
+            let _ = writeln!(out, "        route_chain_index: 0,");
+            let _ = writeln!(out, "        cached_chain: None,");
+            let _ = writeln!(out, "        cached_reachable: None,");
+        }
+        if analyzed.has_routes || analyzed.has_lazy {
+            let _ = writeln!(out, "        shadow_roots: Vec::new(),");
+        }
+        if analyzed.has_boundaries {
+            let _ = writeln!(
+                out,
+                "        streaming_root_attr: call.streaming_root_attr,"
+            );
+        }
+        let _ = writeln!(out, "        scratch: Vec::new(),");
+        let _ = writeln!(out, "    }};");
+        let _ = writeln!(
+            out,
+            "    let __res: aot::AotResult<()> = match fragment_id {{"
+        );
+        for comp_id in &analyzed.streaming_aot_components {
+            let Some(&slot) = analyzed.fragment_slots.get(comp_id) else {
+                continue;
+            };
+            let props = analyzed
+                .component_props
+                .get(comp_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if props.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "        {} => render_comp_{slot}(writer, &mut ctx),",
+                    rust_str_lit(comp_id)
+                );
+            } else {
+                let inits: Vec<String> = props
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{}: call.props.get({})",
+                            p.rust_ident,
+                            rust_str_lit(&p.prop_name)
+                        )
+                    })
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "        {} => {{ let __p = Props_{slot} {{ {} }}; render_comp_{slot}(writer, &mut ctx, &__p) }}",
+                    rust_str_lit(comp_id),
+                    inits.join(", ")
+                );
+            }
+        }
+        let _ = writeln!(out, "        _ => return None,");
+        let _ = writeln!(out, "    }};");
+        let _ = writeln!(
+            out,
+            "    for (__dst, &__src) in call.rendered_bits.iter_mut().zip(ctx.rendered_bits.iter()) {{ *__dst |= __src; }}"
+        );
+        let _ = writeln!(
+            out,
+            "    for (__dst, &__src) in call.inline_style_bits.iter_mut().zip(ctx.inline_style_bits.iter()) {{ *__dst |= __src; }}"
+        );
+        let _ = writeln!(out, "    Some(__res.map_err(|e| *e))");
+        let _ = writeln!(out, "}}\n");
+    }
+
+    let hook_suffix = if has_streaming_aot {
+        ".with_aot_streaming_hook(aot_streaming_comp_hook)"
+    } else {
+        ""
+    };
     let handler_expr = match plugin {
-        CodegenPlugin::None => "aot::WebUIHandler::new()",
+        CodegenPlugin::None => format!("aot::WebUIHandler::new(){hook_suffix}"),
         CodegenPlugin::WebUI => {
-            "aot::WebUIHandler::with_plugin(|| Box::new(aot::WebUIHydrationPlugin::new()))"
+            format!("aot::WebUIHandler::with_plugin(|| Box::new(aot::WebUIHydrationPlugin::new())){hook_suffix}")
         }
     };
     let _ = writeln!(
@@ -1304,7 +1615,7 @@ fn emit_streaming_bridge(out: &mut String, protocol_bytes: &[u8], plugin: Codege
 
     let _ = writeln!(
         out,
-        "/// Render progressively, committing every `<boundary>` as final."
+        "/// Render progressively, committing every `<boundary>` as final with zero state cloning."
     );
     let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(
@@ -1317,16 +1628,9 @@ fn emit_streaming_bridge(out: &mut String, protocol_bytes: &[u8], plugin: Codege
     let _ = writeln!(out, ") -> aot::Result<()> {{");
     let _ = writeln!(out, "    let proto = streaming_protocol()?;");
     let _ = writeln!(out, "    let handler = streaming_handler();");
-    let _ = writeln!(out, "    if let Some(val) = state.as_json_value() {{");
     let _ = writeln!(
         out,
-        "        return handler.render_streaming(proto, val, options, writer);"
-    );
-    let _ = writeln!(out, "    }}");
-    let _ = writeln!(out, "    let owned = state.as_state_ref().to_value();");
-    let _ = writeln!(
-        out,
-        "    handler.render_streaming(proto, &owned, options, writer)"
+        "    handler.render_streaming(proto, state, options, writer)"
     );
     let _ = writeln!(out, "}}\n");
 

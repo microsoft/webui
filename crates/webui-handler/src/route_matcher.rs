@@ -253,9 +253,10 @@ fn decode_next_param_byte(bytes: &[u8], i: &mut usize) -> Option<u8> {
     Some((hi << 4) | lo)
 }
 
-/// Validate a route parameter segment (encoding, UTF-8, NUL, and `..` path
-/// traversal) without allocating a decoded `String`.
-fn is_valid_param(value: &str) -> bool {
+/// Allocation-free validation counterpart to [`validate_param`] used during
+/// route hit selection and state-plan signature matching before materializing
+/// parameter values for the winning route.
+pub(crate) fn is_valid_param(value: &str) -> bool {
     let bytes = value.as_bytes();
     if !bytes.contains(&b'%') {
         return value != ".." && !bytes.contains(&0);

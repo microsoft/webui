@@ -381,9 +381,9 @@ impl<W: FlushWriter + ?Sized> StreamingResponse<'_, W> {
         core.update(call, instance_id, patch)
     }
 
-    pub(crate) fn render_all(&mut self, state: &Value) -> Result<()> {
+    pub(crate) fn render_all<S: crate::StateSource + ?Sized>(&mut self, state: &S) -> Result<()> {
         let (core, call) = self.parts();
-        core.render_all(call, state)
+        core.render_all(call, state.as_state_ref(), state.as_json_value())
     }
 
     /// Whether the response has emitted its terminal and ended its writer.
@@ -651,7 +651,12 @@ impl SessionCore {
     /// The synchronous helper has no async host handoff, so retaining the
     /// caller's state borrow for the complete traversal avoids both a state clone
     /// and per-boundary context teardown while preserving every transport flush.
-    pub(crate) fn render_all(&mut self, call: SessionCall<'_, '_>, state: &Value) -> Result<()> {
+    pub(crate) fn render_all(
+        &mut self,
+        call: SessionCall<'_, '_>,
+        state: StateRef<'_>,
+        json_value: Option<&Value>,
+    ) -> Result<()> {
         self.require_usable("render_streaming")?;
         if self.started {
             return Err(boundary_order_error(
@@ -662,27 +667,22 @@ impl SessionCore {
         self.started = true;
         let handler = call.handler;
         let protocol = call.protocol;
-        let result = self.with_context(
-            call,
-            StateRef::from_json_value(state),
-            Some(state),
-            |vm, context| {
-                let mut status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
-                while !status.done {
-                    context.writer.stream_flush()?;
-                    let Some(boundary) = status.boundary.as_ref() else {
-                        return Err(HandlerError::Invariant(
-                            "unfinished streaming step has no pending boundary".to_string(),
-                        ));
-                    };
-                    vm.validate_resume(boundary.instance_id)?;
-                    vm.validate_resume_mode(BoundaryMode::Final)?;
-                    vm.begin_resume(boundary.instance_id, BoundaryMode::Final, context)?;
-                    status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
-                }
-                Ok(())
-            },
-        );
+        let result = self.with_context(call, state, json_value, |vm, context| {
+            let mut status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
+            while !status.done {
+                context.writer.stream_flush()?;
+                let Some(boundary) = status.boundary.as_ref() else {
+                    return Err(HandlerError::Invariant(
+                        "unfinished streaming step has no pending boundary".to_string(),
+                    ));
+                };
+                vm.validate_resume(boundary.instance_id)?;
+                vm.validate_resume_mode(BoundaryMode::Final)?;
+                vm.begin_resume(boundary.instance_id, BoundaryMode::Final, context)?;
+                status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
+            }
+            Ok(())
+        });
         match result {
             Ok(()) if !self.render.shadow_style_roots.is_empty() => {
                 self.failed = true;

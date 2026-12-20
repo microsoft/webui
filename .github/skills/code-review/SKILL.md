@@ -27,6 +27,8 @@ Every behavioral contract that spans more than one layer (parser → protocol �
 | **Type coercion consistency** | If `==` uses strict equality but `>` coerces strings to numbers, document the coercion matrix. Operators on the same pair of operands should not produce contradictory outcomes. |
 | **Literal grammar completeness** | If the expression engine supports `true`, `false`, `"strings"`, and numbers as literals, it must also support `null`. Missing literals create dead-end conditions (e.g., `foo == null` fails). |
 | **Fallback contract validity** | If a function falls back to a CLI subprocess or alternative backend, the result shape must satisfy the same postconditions as the primary path. An empty buffer from a fallback is a contract violation. |
+| **Server vs. client reachability** | Never reuse a *client* template-inventory reachability set to prune *server*-rendered state roots; server-only route-content fragments and template-less route components still read state during SSR and streaming. |
+| **Chunked UTF-16 → UTF-8 parity** | When encoding JS strings across chunk or flush boundaries (`Buffer.from` / `TextEncoder`), carry a trailing lone high surrogate (`0xD800–0xDBFF`) into the next non-empty string write to combine with a leading low surrogate (`0xDC00–0xDFFF`) first; emit it as `U+FFFD` only when the next string chunk cannot complete the pair, before a non-empty raw byte write, or at finalization so output stays byte-identical to whole-string rendering. |
 
 ### How to check
 
@@ -95,25 +97,18 @@ Non-deterministic behavior is a correctness bug, even if it "usually works."
 
 ## 4 - Allocation and clone discipline
 
-Every unnecessary allocation is CPU time and GC pressure. Apply these rules in hot paths (request handling, rendering, matching, serialization).
+Every unnecessary allocation is CPU time and GC pressure. Apply these review triggers in hot paths (request handling, rendering, matching, serialization); see `skills/perf/SKILL.md` for the full Rust and JS speed/memory checklists.
 
 ### Rust
 
 | Anti-pattern | Fix |
 |-------------|-----|
-| `format!()` in loops or hot paths | Use `write!(buf, ...)` into a pre-allocated buffer, or `push_str`. |
-| `String::from(ch)` for single characters | Use `buf.push(ch)` or `write!(buf, "{ch}")`. |
-| `.clone()` on a value used only for read access | Pass `&T` or `&str` instead. |
-| `.clone()` to insert into `HashSet` after a `.contains()` check | Reorder: do the lookup / get first, then `insert(owned_value)` by move. |
-| `.to_string()` on `Cow<str>` | Write the `Cow` directly; `.to_string()` defeats zero-copy. |
-| `collect::<Vec<_>>()` when sequential iteration suffices | Iterate the iterator directly. |
+| `format!()`, `String::from(ch)`, `Cow::to_string()`, or `split().collect::<Vec<_>>()` in hot paths | Write directly into pre-allocated buffers (`write!`/`push_str`/`encode_utf8`) and iterate directly (see `skills/perf/SKILL.md`). |
+| `.clone()` on a value used only for read access, or before `HashSet::insert` after `.contains()` | Pass `&T`/`&str`; reorder lookup before moving owned value into `insert`. |
 | `Vec<T>` when max size is small and known | Use `SmallVec<[T; N]>` or a stack array to avoid heap allocation. |
-| Deep-cloning large structures (protocol, state trees) per request | Use `Arc<T>` with clone-on-write or snapshot swapping. |
-| Re-parsing static data on every request | Cache the parsed form alongside the raw data. |
-| `to_vec()` before `join()` | Slice the original and join directly: `segments[idx..].join("/")`. |
+| Deep-cloning large structures (protocol, state trees) or re-parsing static data per request | Use `Arc<T>` / snapshot swapping and cache parsed forms at load time. |
+| `to_vec()` before `join()`, or `chars[i..].iter().collect::<String>()` for substring comparison | Slice directly (`segments[idx..].join("/")`) and compare via byte-level `starts_with` / slice equality. |
 | Recompiling parser queries per call | Cache compiled queries in `OnceLock<Query>` or extract all attributes once into a struct per element. |
-| `chars[i..].iter().collect::<String>()` for substring comparison | Compare without allocation: use byte-level `starts_with` or slice equality. |
-| Zero-capacity `String::new()` for output buffers | Pre-allocate with `String::with_capacity(estimated_size)`. For HTML output, 4096 is a reasonable starting point. |
 | Cloning JSON `Value` subtrees on lookup | Add a borrowed lookup API (`-> &Value`) for the hot path; keep owned API as a thin wrapper. |
 | Full-tree validation pre-pass on every evaluation | Validate once at AST construction time and cache the result, not on every evaluation call. |
 
@@ -123,8 +118,19 @@ Every unnecessary allocation is CPU time and GC pressure. Apply these rules in h
 |-------------|-----|
 | `Array.filter().length` for counting | Use a `for` loop with a counter, or `reduce`. |
 | Repeated DOM queries (`querySelectorAll`) on unchanged DOM | Cache the result; invalidate on mutation. |
-| `JSON.parse(JSON.stringify(x))` for deep copy | Use `structuredClone()` or avoid the copy entirely. |
+| `JSON.parse(JSON.stringify(x))` for deep copy | Avoid the copy when possible; use `structuredClone()` only when structured-clone semantics are intended (it does not call `toJSON()`, handles boxed primitives and non-finite numbers differently, and throws on functions). When JSON semantics are required and replacing with manual copying or object spreading, preserve `toJSON()` and boxed primitives (`new Number`, `new String`, `new Boolean` — spreading corrupts them into `{}` or indexed char objects). |
+| `delete obj.prop` or inconsistent property order on hot objects | Breaks V8 hidden classes (megamorphic deopts); initialize fields in a fixed order and assign `undefined` or use `Map`. |
+| Push-grown retained per-instance arrays (`[]` + `.push()`) in client runtime | Over-reserves V8 backing slots; pre-size with `new Array(n)` and assign by index. |
+| Accidental `O(n²)` string/buffer/DOM loops | Use single-pass writers, indexed maps, or pre-allocated buffers. |
 | Rebuilding derived data every call when inputs haven't changed | Memoize or cache with invalidation. |
+
+### Caches, pools, and buffer retention
+
+| Anti-pattern | Fix |
+|-------------|-----|
+| Cap-and-freeze bounded cache (`if (cache.size < MAX) cache.set(...)`) | Evict old entries (LRU or FIFO) once full so dynamic/parameterized keys remain cacheable. |
+| Returning subarray views (`Uint8Array.subarray` / `Buffer.subarray`) over oversized reusable or high-water-mark slabs | Compact disproportionately small results and let pool/module size hints shrink or decay so one large response cannot pin megabytes on subsequent small responses. |
+| Promoting a small fast-path buffer to a large chunked/writer buffer merely because a callsite can flush | Gate promotion on actual or reliably estimated output bytes. |
 
 ---
 
@@ -171,6 +177,7 @@ Choose the structure that matches the access pattern. A wrong choice is a design
 | `unwrap()` / `expect()` in library code | **Banned.** Use `?` with typed errors via `thiserror`. |
 | `unsafe` without `// SAFETY:` comment | **Banned.** Document the invariant upheld. |
 | Recursion in core algorithms | **Banned.** Use iterative loops with an explicit stack. Recursion blows the call stack on deep/adversarial inputs and defeats branch prediction. |
+| Iterative graph traversal without cycle protection | **Banned (Rust & TS).** Every stack/queue traversal over template, component, attribute, or route graphs must guard cycles with a `visited` set — or avoid traversing non-recursive edges — so self-referential inputs always terminate. |
 | `as any` casts (in FFI or interop) | Minimize. Use typed wrappers or trait objects. |
 | Raw pointer arithmetic | Prefer safe abstractions. Use `unsafe` only when necessary, with safety proof. |
 
@@ -228,6 +235,7 @@ See `skills/diagnostics/SKILL.md` for the full workflow. On review, check:
 | `== null` | Use `=== null \|\| === undefined` or optional chaining (`?.`). |
 | Callback-based async | Use `async/await`. |
 | `arguments` object | Use rest parameters (`...args`). |
+| `v.constructor === Object` object fast-path guard | Silently rejects valid class instances and cross-realm objects (`vm`, iframes, workers). Use `typeof v === 'object' && v !== null && !Array.isArray(v)` plus `Object.hasOwn`. |
 | Loose union types (`state: object \| string`) | Use precise types. If Rust accepts `serde_json::Value`, define a recursive `JsonValue` type on the TS side. If plugin accepts `"fast"` only, use a string literal union. |
 
 ---

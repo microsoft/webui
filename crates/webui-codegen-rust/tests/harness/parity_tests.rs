@@ -157,6 +157,13 @@ fn parity_control_flow_and_nested_loops() {
     let aot_webui = fx::control_flow::render_to_bytes(&state, &opts).unwrap();
     assert_bytes_eq("control_flow/webui", &aot_webui, &rt_webui);
 
+    // Typed root holding OwnedJsonTape fields, private nested structs on a pub struct,
+    // and Self-referencing fields must match runtime byte-for-byte.
+    let typed_state = fx::ControlFlowTypedState::sample();
+    let rt_typed = render_runtime(fx::CONTROL_FLOW_PROTO, true, &typed_state, &opts).unwrap();
+    let aot_typed = fx::control_flow::render_to_bytes(&typed_state, &opts).unwrap();
+    assert_bytes_eq("control_flow/typed_tape_and_private", &aot_typed, &rt_typed);
+
     let rt_plain = render_runtime(fx::CONTROL_FLOW_PROTO, false, &state, &opts).unwrap();
     let aot_plain = fx::control_flow_plain::render_to_bytes(&state, &opts).unwrap();
     assert_bytes_eq("control_flow/plain", &aot_plain, &rt_plain);
@@ -316,6 +323,8 @@ fn parity_routes_outlets_mpa_and_partials() {
         "/contacts",
         "/contacts/add",
         "/contacts/42",
+        "/contacts/42/extra",
+        "/contacts?tab=1",
         "/missing",
     ] {
         let opts = RenderOptions::new("index.html", path);
@@ -399,6 +408,39 @@ fn parity_streaming_boundaries_and_ordinary_render() {
         &rt_stream.buf,
     );
 
+    // 2b. render_streaming parity with JsonTape and #[derive(WebUIState)] (zero to_value clone!)
+    let state_str = serde_json::to_string(&state).unwrap();
+    let mut tape_buf = JsonTapeBuf::new();
+    let tape = tape_buf.parse(&state_str).unwrap();
+    let mut aot_stream_tape = VecWriter::new();
+    fx::streaming::render_streaming(&tape, &opts, &mut aot_stream_tape).unwrap();
+    assert_bytes_eq(
+        "streaming/render_streaming_tape",
+        &aot_stream_tape.buf,
+        &rt_stream.buf,
+    );
+
+    #[derive(webui_state::WebUIState)]
+    struct StreamState {
+        title: String,
+        header: String,
+        summary: String,
+        footer: String,
+    }
+    let native_stream_state = StreamState {
+        title: state["title"].as_str().unwrap_or("").to_owned(),
+        header: state["header"].as_str().unwrap_or("").to_owned(),
+        summary: state["summary"].as_str().unwrap_or("").to_owned(),
+        footer: state["footer"].as_str().unwrap_or("").to_owned(),
+    };
+    let mut aot_stream_native = VecWriter::new();
+    fx::streaming::render_streaming(&native_stream_state, &opts, &mut aot_stream_native).unwrap();
+    assert_bytes_eq(
+        "streaming/render_streaming_derive",
+        &aot_stream_native.buf,
+        &rt_stream.buf,
+    );
+
     // 3. Host-driven stream_response session parity
     let mut rt_sess_out = VecWriter::new();
     {
@@ -451,19 +493,30 @@ fn parity_todo_100_all_state_sources() {
     let rt_native = render_runtime(fx::TODO_100_PROTO, true, &native_state, &opts).unwrap();
     let aot_val = fx::todo_100::render_to_bytes(&json_val, &opts).unwrap();
     let aot_tape = fx::todo_100::render_to_bytes(&tape, &opts).unwrap();
+    // Default `render_to_bytes(&native_state)` dispatches directly to the monomorphic typed path!
     let aot_native = fx::todo_100::render_to_bytes(&native_state, &opts).unwrap();
+    // Also verify the generic StateSource fallback path matches byte-for-byte.
+    let aot_native_dyn = fx::todo_100::render_state_source_to_bytes(&native_state, &opts).unwrap();
 
     assert_bytes_eq("todo_100/rt_tape_vs_val", &rt_tape, &rt_val);
     assert_bytes_eq("todo_100/rt_native_vs_val", &rt_native, &rt_val);
     assert_bytes_eq("todo_100/aot_val_vs_rt", &aot_val, &rt_val);
     assert_bytes_eq("todo_100/aot_tape_vs_rt", &aot_tape, &rt_val);
     assert_bytes_eq("todo_100/aot_native_vs_rt", &aot_native, &rt_val);
+    assert_bytes_eq("todo_100/aot_native_dyn_vs_rt", &aot_native_dyn, &rt_val);
 
-    // Plain SSR (no plugin) parity across all 3 StateSources!
+    // Plain SSR (no plugin) parity across all 3 StateSources + default typed path!
     let rt_plain = render_runtime(fx::TODO_100_PROTO, false, &json_val, &opts).unwrap();
     let aot_plain_val = fx::todo_100_plain::render_to_bytes(&json_val, &opts).unwrap();
     let aot_plain_tape = fx::todo_100_plain::render_to_bytes(&tape, &opts).unwrap();
     let aot_plain_native = fx::todo_100_plain::render_to_bytes(&native_state, &opts).unwrap();
+    let aot_plain_native_dyn =
+        fx::todo_100_plain::render_state_source_to_bytes(&native_state, &opts).unwrap();
+    assert_bytes_eq(
+        "todo_100_plain/aot_native_dyn_vs_rt",
+        &aot_plain_native_dyn,
+        &rt_plain,
+    );
 
     assert_bytes_eq("todo_100_plain/aot_val_vs_rt", &aot_plain_val, &rt_plain);
     assert_bytes_eq("todo_100_plain/aot_tape_vs_rt", &aot_plain_tape, &rt_plain);
@@ -1060,6 +1113,41 @@ fn parity_shared_recursive_repeat_over_prop_scope_and_lazy() {
             &format!("shared_repeat_props/html/show={show_extra}"),
             &aot,
             &rt,
+        );
+
+        // Compiled typed-state regression test covering `render_sub_*` recursive
+        // named `<for>` + lazy branch + prop forwarding on `SharedRepeatPageState`.
+        let typed_state = fx::SharedRepeatPageState {
+            tree_data: vec![fx::SharedTreeNode {
+                name: "root-1".to_owned(),
+                children: Some(vec![
+                    fx::SharedTreeNode {
+                        name: "child-1a".to_owned(),
+                        children: Some(vec![fx::SharedTreeNode {
+                            name: "grandchild-1a".to_owned(),
+                            children: None,
+                        }]),
+                    },
+                    fx::SharedTreeNode {
+                        name: "child-1b".to_owned(),
+                        children: None,
+                    },
+                ]),
+            }],
+            host_label: "PrimaryLabel".to_owned(),
+            alt_label: "SecondaryLabel".to_owned(),
+            label: "GLOBAL-LABEL-MUST-BE-SHADOWED".to_owned(),
+            shadowed: "GLOBAL-SHADOW-MUST-BE-SHADOWED-BY-ABSENT-AND-VISIBLE-WHEN-UNSET".to_owned(),
+            show_extra,
+            lazy_note: "NestedLazyNote".to_owned(),
+        };
+        let rt_typed =
+            render_runtime(fx::SHARED_REPEAT_PROPS_PROTO, true, &typed_state, &opts).unwrap();
+        let aot_typed = fx::shared_repeat_props::render_to_bytes(&typed_state, &opts).unwrap();
+        assert_bytes_eq(
+            &format!("shared_repeat_props/typed/show={show_extra}"),
+            &aot_typed,
+            &rt_typed,
         );
         let html = std::str::from_utf8(&aot).unwrap();
         assert!(html.contains("data-label=\"PrimaryLabel\""));

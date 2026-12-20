@@ -103,15 +103,20 @@ pub fn emit(protocol: &WebUIProtocol, options: &JsSsrOptions) -> Result<String, 
 
     runtime::emit_runtime(&mut out, &analyzed);
     emit_metadata::emit_metadata(&mut out, &analyzed)?;
-    let mut emitted_frags = emit_render::emit_renderers(&mut out, &analyzed)?;
+    let mut keys = expr::KeyPool::default();
+    let mut render_buf = String::with_capacity(estimated_cap);
+    let mut emitted_frags = emit_render::emit_renderers(&mut render_buf, &analyzed, &mut keys)?;
     let mut extra_needed = std::collections::BTreeSet::new();
-    emit_streaming::emit_streaming(&mut out, &analyzed, &mut extra_needed)?;
+    emit_streaming::emit_streaming(&mut render_buf, &analyzed, &mut extra_needed, &mut keys)?;
     emit_render::emit_extra_standalone_fragments(
-        &mut out,
+        &mut render_buf,
         &analyzed,
         &mut emitted_frags,
         &mut extra_needed,
+        &mut keys,
     )?;
+    keys.emit_declarations(&mut out);
+    out.push_str(&render_buf);
     emit_metadata::emit_exports(&mut out, &analyzed);
 
     Ok(out)
@@ -484,5 +489,136 @@ mod tests {
             "msg2: {msg2}"
         );
         assert!(msg2.contains("found 6, maximum 5"), "msg2: {msg2}");
+    }
+
+    #[test]
+    fn emit_specializes_component_local_lookups_without_throwaway_arrays() {
+        let mut proto = WebUIProtocol::default();
+        proto
+            .components
+            .insert("todo-row".to_owned(), ComponentData::default());
+        proto.fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::component("todo-row")],
+                contains_boundary: false,
+            },
+        );
+        proto.fragments.insert(
+            "todo-row".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::signal("todo.title", false),
+                    WebUIFragment::signal("todo.description", false),
+                    WebUIFragment::signal("single.label", false),
+                    WebUIFragment::signal("deep.a.b", false),
+                    WebUIFragment::signal("very.deep.a.b.c", false),
+                    WebUIFragment::signal("very.deep.a.b.c", false),
+                ],
+                contains_boundary: false,
+            },
+        );
+
+        let js = emit(&proto, &JsSsrOptions::default()).expect("emit");
+        // Repeated component root `todo` is hoisted once; zero inline array allocations in `_rlp`.
+        assert!(js.contains("const _r0 = _lo ? loc.todo : undefined;"));
+        assert!(js.contains("_rl2(loc,s,\"single\",\"label\")"));
+        assert!(js.contains("_rl3(loc,s,\"deep\",\"a\",\"b\")"));
+        assert!(
+            !js.contains("_rlp(loc,s,\"todo\",["),
+            "must not emit throwaway array literals for 1-hop lookups"
+        );
+        assert!(
+            !js.contains("_rlp(loc,s,\"very\",["),
+            "multi-segment paths must use hoisted _K constant pool"
+        );
+        assert!(js.contains("const _K0 = [\"deep\",\"a\",\"b\",\"c\"];"));
+        assert!(js.contains("_rlp(loc,s,\"very\",_K0)"));
+        assert!(js.contains("const _REACH_CACHE = new Map();"));
+        assert!(js.contains("function _bwStr("));
+    }
+
+    #[test]
+    fn emit_terminates_on_self_referencing_attribute_template() {
+        let mut proto = WebUIProtocol::default();
+        proto
+            .components
+            .insert("self-attr".to_owned(), ComponentData::default());
+        proto.fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::component("self-attr")],
+                contains_boundary: false,
+            },
+        );
+        let self_ref_attr = WebUIFragment {
+            fragment: Some(webui_protocol::web_ui_fragment::Fragment::Attribute(
+                webui_protocol::WebUIFragmentAttribute {
+                    name: "title".to_owned(),
+                    template: "self-attr".to_owned(),
+                    ..Default::default()
+                },
+            )),
+        };
+        proto.fragments.insert(
+            "self-attr".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<div"),
+                    self_ref_attr,
+                    WebUIFragment::raw(">"),
+                    WebUIFragment::signal("item.a", false),
+                    WebUIFragment::signal("item.b", false),
+                    WebUIFragment::raw("</div>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+
+        let js = emit(&proto, &JsSsrOptions::default()).expect("emit must terminate");
+        assert!(js.contains("const _r0 = _lo ? loc.item : undefined;"));
+    }
+
+    #[test]
+    fn emit_streaming_avoids_eager_json_roundtrip_on_start() {
+        let mut proto = WebUIProtocol::default();
+        proto.fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<!doctype html><html><head>"),
+                    WebUIFragment::signal("}}}webui:head_start", true),
+                    WebUIFragment::raw("</head><body>"),
+                    WebUIFragment {
+                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Boundary(
+                            Box::new(webui_protocol::WebUIFragmentBoundary {
+                                declaration_id: 0,
+                                owner_fragment_id: "index.html".to_owned(),
+                                name: "main".to_owned(),
+                                key: None,
+                                may_repeat: false,
+                                deferrable: false,
+                                fallback_fragment_id: String::new(),
+                            }),
+                        )),
+                    },
+                    WebUIFragment::signal("title", false),
+                    WebUIFragment {
+                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::BoundaryEnd(0)),
+                    },
+                    WebUIFragment::signal("}}}webui:body_end", true),
+                    WebUIFragment::raw("</body></html>"),
+                ],
+                contains_boundary: true,
+            },
+        );
+
+        let js = emit(&proto, &JsSsrOptions::default()).expect("emit");
+        assert!(js.contains("function _cloneUnwrapped("));
+        assert!(js.contains("function _initStreamState("));
+        assert!(
+            !js.contains("JSON.parse(JSON.stringify("),
+            "streaming state init must not eagerly JSON-roundtrip objects"
+        );
     }
 }

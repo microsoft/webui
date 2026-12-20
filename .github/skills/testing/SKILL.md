@@ -43,6 +43,19 @@ class-factory, parser, and native build/render regressions in both the local
 `cargo xtask check` gate and the PR Test job. Browser suites run separately via
 `cargo xtask e2e`.
 
+## Adversarial parity & edge-case test matrix
+
+For performance, caching, serialization, and codegen changes, add focused regression tests covering every applicable row below:
+
+| Area | Required edge cases |
+|------|---------------------|
+| **Buffer & slab retention** | Mixed large → small responses (e.g., multi-megabyte then small) verifying small outputs do not pin an oversized backing slab and reusable size hints shrink/decay. |
+| **Bounded cache eviction** | Exceeding cache capacity with distinct parameterized keys to verify LRU/FIFO eviction keeps caching new keys rather than capping and freezing. |
+| **JS value & JSON parity** | Class instances, cross-realm objects (`vm`, iframes, workers), boxed primitives (`new Number`, `new String`, `new Boolean`), and custom `toJSON()` methods. |
+| **Chunked UTF-8 encoding** | Multi-byte UTF-8 characters and split UTF-16 surrogate pairs (`0xD800–0xDBFF` + low surrogate) straddling chunk/flush boundaries, asserting byte-identical output to whole-string rendering with no spurious `U+FFFD`. |
+| **Graph cycle termination** | Self-referential and cyclic template, component, attribute, or route references confirming iterative traversals always terminate cleanly. |
+| **SSR / projection reachability** | Projection with template-less route components and server-only route-content fragments verifying server-rendered state roots are never pruned by client template inventory. |
+
 ## Shared test utilities (`webui-test-utils`)
 
 The `webui-test-utils` crate provides common Rust test helpers, builders, and fixtures. Check it before writing new helpers - avoid duplicating across crates.

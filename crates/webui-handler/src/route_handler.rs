@@ -2497,6 +2497,7 @@ fn select_raw_state<'de>(
             None
         }
         StateSelection::Keys(keys) => Some(keys.as_slice()),
+        StateSelection::BorrowedKeys(keys) => Some(*keys),
         // Key-ID projections are produced only by the streaming continuation,
         // which serializes through `write_selected_state` and never reaches
         // partial navigation's raw-JSON projection.
@@ -3992,6 +3993,7 @@ fn select_owned_state(
             return Ok(state);
         }
         StateSelection::Keys(keys) => keys.as_slice(),
+        StateSelection::BorrowedKeys(keys) => *keys,
         // Streaming's key-ID projection never reaches partial navigation.
         StateSelection::KeyBoxed(_)
         | StateSelection::KeyIds(_)
