@@ -9,7 +9,7 @@ test.describe('composed root event — custom event pierces shadow DOM', () => {
     await page.waitForSelector('test-grandparent');
     await page.waitForFunction(() => {
       const el = document.querySelector('test-grandparent');
-      return el && (el as any).$ready === true;
+      return el && el.matches(':defined');
     });
   });
 

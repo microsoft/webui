@@ -138,7 +138,7 @@ describe('Fixture outside-harness import boundaries', () => {
     assert.deepEqual(missing, [], `Stale LEVEL2_WIRE_AND_INTERNAL_SPECS entries: ${missing.join(', ')}`);
 
     const wirePattern = /__webui|webui-data|data-webui-|data-ws-style|<!--\/?w[rcio0-9]|<!--\?marker|<!--\?start|<webui-hydrate/;
-    const privateInternalPattern = /(?:\.|\[['"`])\$(?:root|block|updateInstance)\b/;
+    const privateInternalPattern = /(?:\.|\[['"`]|['"`])\$(?:root|block|updateInstance|ready)\b/;
     const privImportPattern = /(?:from|import)\s+['"](?:\.\.\/)+(?:src|dist)\//;
     const violations: string[] = [];
     let l1Count = 0;
@@ -152,7 +152,7 @@ describe('Fixture outside-harness import boundaries', () => {
         violations.push(`${rel}: Level-1 behavioral spec references internal wire/marker contract (classify in LEVEL2_WIRE_AND_INTERNAL_SPECS or remove wire assertion)`);
       }
       if (privateInternalPattern.test(specText)) {
-        violations.push(`${rel}: Level-1 behavioral spec accesses private renderer internals ($root/$block/$updateInstance)`);
+        violations.push(`${rel}: Level-1 behavioral spec accesses private renderer internals ($root/$block/$updateInstance/$ready)`);
       }
       if (privImportPattern.test(specText)) {
         violations.push(`${rel}: Level-1 behavioral spec imports private ../src or ../dist module`);
@@ -169,7 +169,7 @@ describe('Fixture outside-harness import boundaries', () => {
           violations.push(`${rel}: sibling ${entry.name} references internal wire/marker contract (classify in LEVEL2_WIRE_AND_INTERNAL_SPECS or remove wire usage)`);
         }
         if (privateInternalPattern.test(siblingText)) {
-          violations.push(`${rel}: sibling ${entry.name} accesses private renderer internals ($root/$block/$updateInstance)`);
+          violations.push(`${rel}: sibling ${entry.name} accesses private renderer internals ($root/$block/$updateInstance/$ready)`);
         }
       }
     }

@@ -38,7 +38,9 @@ test('renders SSR defaults, preserves leading newlines and pre-hydration edits, 
     release.resolve();
   }
   await page.waitForLoadState('load');
-  await expect(page.locator('test-native-property-bindings')).toHaveJSProperty('$ready', true);
+  await expect.poll(() =>
+    page.locator('test-native-property-bindings').evaluate(el => el.matches(':defined')),
+  ).toBe(true);
 
   // Hydration preserves pre-hydration user edits on SSR-emitted properties.
   await expect(text).toHaveValue('Pre-hydration text');

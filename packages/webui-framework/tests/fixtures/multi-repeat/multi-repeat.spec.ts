@@ -9,7 +9,7 @@ test.describe('multi repeat fixture', () => {
     await page.waitForSelector('test-multi-repeat');
     await page.waitForFunction(() => {
       const el = document.querySelector('test-multi-repeat');
-      return el && (el as any).$ready === true;
+      return el && el.matches(':defined');
     });
   });
 

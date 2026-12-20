@@ -9,7 +9,7 @@ test.describe('raw HTML inside conditional', () => {
     await page.waitForSelector('test-raw-html');
     await page.waitForFunction(() => {
       const el = document.querySelector('test-raw-html');
-      return el && (el as any).$ready === true;
+      return el && el.matches(':defined');
     });
   });
 
@@ -253,7 +253,7 @@ test.describe('raw HTML inside conditional', () => {
   }) => {
     await page.waitForFunction(() => {
       const element = document.querySelector('test-raw-html-keyed-repeat');
-      return element && (element as unknown as { $ready?: boolean }).$ready === true;
+      return element && element.matches(':defined');
     });
 
     const host = page.locator('test-raw-html-keyed-repeat');

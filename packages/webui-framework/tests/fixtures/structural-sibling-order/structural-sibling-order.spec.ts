@@ -14,7 +14,7 @@ test.describe('client-created structural sibling order', () => {
     await page.goto('/structural-sibling-order/fixture.html');
     await page.waitForFunction(() => {
       const element = document.querySelector('test-structural-sibling-order');
-      return element && (element as unknown as { $ready?: boolean }).$ready === true;
+      return element && element.matches(':defined');
     });
   });
 

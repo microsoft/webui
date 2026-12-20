@@ -205,7 +205,7 @@ const SUITES: &[PlaywrightSuite] = &[
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
         supported_browsers: &["chromium", "firefox"],
-        reads_browsers_env: false,
+        reads_browsers_env: true,
     },
     PlaywrightSuite {
         name: "webui-framework",
@@ -687,13 +687,10 @@ pub fn run(args: &[String]) -> ExitCode {
 }
 
 fn run_test(name: &str, dir: &Path, script: &str, extra_args: &[String]) -> (bool, String) {
-    let mut args: Vec<&str> = Vec::with_capacity(extra_args.len() + 2);
+    let mut args: Vec<&str> = Vec::with_capacity(extra_args.len() + 1);
     args.push(script);
-    if !extra_args.is_empty() {
-        args.push("--");
-        for arg in extra_args {
-            args.push(arg.as_str());
-        }
+    for arg in extra_args {
+        args.push(arg.as_str());
     }
     let mut cmd = util::build_command("pnpm", &args);
     cmd.current_dir(dir)

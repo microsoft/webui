@@ -184,7 +184,7 @@ test.describe('attr fixture', () => {
     await page.waitForSelector('test-attr');
     await page.waitForFunction(() => {
       const el = document.querySelector('test-attr');
-      return el && (el as any).$ready === true;
+      return el && el.matches(':defined');
     });
   });
 
@@ -239,7 +239,7 @@ test.describe('attr fixture', () => {
       document.body.appendChild(host);
     });
     await page.waitForFunction(() => {
-      return (document.querySelector('#dynamic-attr') as any)?.$ready === true;
+      return (document.querySelector('#dynamic-attr'))?.matches(':defined') === true;
     });
 
     await expect(page.locator('#dynamic-attr')).toHaveAttribute('label', 'Preconnect');

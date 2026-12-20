@@ -9,7 +9,7 @@ test.describe('repeat conditional fixture', () => {
     await page.waitForSelector('test-repeat-conditional');
     await page.waitForFunction(() => {
       const el = document.querySelector('test-repeat-conditional');
-      return el && (el as any).$ready === true;
+      return el && el.matches(':defined');
     });
   });
 
@@ -40,7 +40,7 @@ test.describe('repeat conditional fixture', () => {
     });
     await page.waitForFunction(() => {
       const client = document.querySelector('#client-created-missing-paths');
-      return client && (client as any).$ready === true;
+      return client && client.matches(':defined');
     });
 
     const client = page.locator('#client-created-missing-paths');

@@ -20,7 +20,7 @@ test.describe('list fixture', () => {
       const host = document.querySelector('test-list');
       const root = host?.shadowRoot ?? host;
       const item = root?.querySelector('test-list-item');
-      return host && (host as any).$ready === true && item && (item as any).$ready === true;
+      return host && host.matches(':defined') && item && item.matches(':defined');
     });
   });
 
@@ -175,7 +175,7 @@ test.describe('list fixture', () => {
       const host = document.querySelector('test-list');
       const root = host?.shadowRoot ?? host;
       const item = root?.querySelector('test-list-item');
-      return item && (item as any).$ready === true;
+      return item && item.matches(':defined');
     });
 
     // Click toggle on first item via Playwright (pierces shadow DOM)
