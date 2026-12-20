@@ -320,6 +320,42 @@ impl SnapshotInput<'_> {
     }
 }
 
+#[inline]
+fn overlay_selected_entry(
+    target: &mut Map<String, Value>,
+    key: &str,
+    value: SnapshotInput<'_>,
+    plan: &super::vm::ContinuationStatePlan,
+    changed_keys: &mut ChangedStateKeys,
+) -> bool {
+    if plan.contains_key(key) {
+        if value.overlay(target, key) {
+            changed_keys.record(key);
+            return true;
+        }
+        return false;
+    }
+    let Some(root) = plan.find_event(key) else {
+        return false;
+    };
+    if root.is_whole() {
+        if value.overlay(target, key) {
+            changed_keys.record(key);
+            return true;
+        }
+        return false;
+    }
+    if !target
+        .get(key)
+        .is_some_and(|frozen| root.unchanged(value.value(), frozen))
+    {
+        target.insert(key.to_owned(), root.snapshot(value));
+        changed_keys.record(key);
+        return true;
+    }
+    false
+}
+
 /// Merge the caller's state for this step into the retained continuation
 /// snapshot.
 ///
@@ -339,6 +375,45 @@ pub(super) fn overlay_selected_state(
     plan: &super::vm::ContinuationStatePlan,
     changed_keys: &mut ChangedStateKeys,
 ) -> bool {
+    let Some(source_len) = input.value().as_object().map(Map::len) else {
+        return false;
+    };
+    if source_len == 0 || plan.total_key_count() == 0 {
+        return false;
+    }
+    if !crate::serde_json_preserves_order() && plan.prefer_incoming_scan_for_json(source_len) {
+        let mut changed = false;
+        match input {
+            SnapshotInput::Borrowed(Value::Object(source)) => {
+                for (key, value) in source {
+                    if overlay_selected_entry(
+                        target,
+                        key,
+                        SnapshotInput::Borrowed(value),
+                        plan,
+                        changed_keys,
+                    ) {
+                        changed = true;
+                    }
+                }
+            }
+            SnapshotInput::Owned(Value::Object(source)) => {
+                for (key, value) in source {
+                    if overlay_selected_entry(
+                        target,
+                        key,
+                        SnapshotInput::Owned(value),
+                        plan,
+                        changed_keys,
+                    ) {
+                        changed = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        return changed;
+    }
     let mut changed = false;
     for key in &plan.keys {
         if let Some(value) = input.reborrow().child(key.as_ref()) {

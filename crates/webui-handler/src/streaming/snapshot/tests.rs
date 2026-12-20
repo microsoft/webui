@@ -1170,3 +1170,158 @@ fn streaming_session_releases_frozen_state_on_done_and_error() -> Result<()> {
     drop(fail_stream);
     Ok(())
 }
+
+#[test]
+fn dense_plan_small_patch_parity_across_json_and_tape_paths() -> Result<()> {
+    // Build a dense route plan (>2,000 whole keys + narrow event read root)
+    // so every incoming-first fast path triggers for small patches while
+    // remaining byte-for-byte identical to the reference plan-ordered path.
+    let mut protocol = build_event_protocol(
+        concat!(
+            "<html><head></head><body>",
+            r#"<boundary name="a"><state-island></state-island></boundary>"#,
+            "</body></html>",
+        ),
+        r#"<p>{{shown}}</p><button @click="{open(selection.id)}">Go</button>"#,
+    );
+    let mut raw = protocol.protocol().clone();
+    if let Some(comp) = raw.components.get_mut("state-island") {
+        comp.hydration_mode = webui_protocol::StateProjectionMode::Keys as i32;
+        comp.hydration_keys = (0..2_048)
+            .map(|i| format!("k{i:04}"))
+            .chain(std::iter::once("shown".to_string()))
+            .collect();
+    }
+    protocol = Protocol::new(raw);
+    let plan = protocol.continuation_state_plan("index.html", "/")?;
+    assert!(plan.keys.len() > 2_000);
+    assert_eq!(plan.events.len(), 1);
+    assert_eq!(plan.events[0].key.as_ref(), "selection");
+
+    let initial = json!({
+        "shown": "init",
+        "k0042": "forty-two",
+        "selection": { "id": 1, "secret": "drop-me" },
+        "unprojected": "never-kept",
+    });
+    let steps = [
+        (json!({}), false, vec![]),
+        (json!({ "unprojected": "ignored" }), false, vec![]),
+        (
+            json!({ "shown": "init", "selection": { "id": 1, "secret": "changed-ignored" } }),
+            false,
+            vec![],
+        ),
+        (
+            json!({ "shown": "updated", "k1999": 7, "unprojected": 99 }),
+            true,
+            vec!["k1999", "shown"],
+        ),
+        (
+            json!({ "selection": { "id": 2, "secret": "still-dropped" } }),
+            true,
+            vec!["selection"],
+        ),
+        (json!("non-object"), false, vec![]),
+    ];
+
+    let expected_final = json!({
+        "k0042": "forty-two",
+        "k1999": 7,
+        "selection": { "id": 2 },
+        "shown": "updated",
+    });
+
+    // 1. Json(Borrowed) + 2. Json(Owned) + 3. Json + Tape/BorrowedTape overlay
+    // 4. Tape + Tape + 5. Tape + BorrowedTape + 6. Tape + Json(Borrowed/Owned)
+    for mode in 0..6u8 {
+        let mut state = SessionState::empty();
+        let initial_tape = Arc::new(OwnedJsonTape::from_string(initial.to_string()).unwrap());
+        match mode {
+            0 | 2 => state.init(SessionStateInput::Borrowed(&initial), &plan)?,
+            1 => state.init(SessionStateInput::Owned(initial.clone()), &plan)?,
+            3 | 5 => state.init(SessionStateInput::Tape(Arc::clone(&initial_tape)), &plan)?,
+            4 => state.init(
+                SessionStateInput::BorrowedTape(initial_tape.as_tape()),
+                &plan,
+            )?,
+            _ => unreachable!(),
+        }
+
+        for (step_idx, (patch, expected_changed, expected_keys)) in steps.iter().enumerate() {
+            let mut changed_keys = crate::streaming::state_ref::ChangedStateKeys::default();
+            let patch_tape = Arc::new(OwnedJsonTape::from_string(patch.to_string()).unwrap());
+            let changed = match mode {
+                0 => state.overlay_tracking(
+                    SessionStateInput::Borrowed(patch),
+                    &plan,
+                    &mut changed_keys,
+                )?,
+                1 => state.overlay_tracking(
+                    SessionStateInput::Owned(patch.clone()),
+                    &plan,
+                    &mut changed_keys,
+                )?,
+                2 => {
+                    if step_idx % 2 == 0 {
+                        state.overlay_tracking(
+                            SessionStateInput::Tape(Arc::clone(&patch_tape)),
+                            &plan,
+                            &mut changed_keys,
+                        )?
+                    } else {
+                        state.overlay_tracking(
+                            SessionStateInput::BorrowedTape(patch_tape.as_tape()),
+                            &plan,
+                            &mut changed_keys,
+                        )?
+                    }
+                }
+                3 => state.overlay_tracking(
+                    SessionStateInput::Tape(Arc::clone(&patch_tape)),
+                    &plan,
+                    &mut changed_keys,
+                )?,
+                4 => state.overlay_tracking(
+                    SessionStateInput::BorrowedTape(patch_tape.as_tape()),
+                    &plan,
+                    &mut changed_keys,
+                )?,
+                5 => {
+                    if step_idx % 2 == 0 {
+                        state.overlay_tracking(
+                            SessionStateInput::Borrowed(patch),
+                            &plan,
+                            &mut changed_keys,
+                        )?
+                    } else {
+                        state.overlay_tracking(
+                            SessionStateInput::Owned(patch.clone()),
+                            &plan,
+                            &mut changed_keys,
+                        )?
+                    }
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                changed, *expected_changed,
+                "mode={mode} step={step_idx} changed mismatch"
+            );
+            changed_keys.sort_keys();
+            let got_keys: Vec<&str> = changed_keys.keys().iter().map(Box::as_ref).collect();
+            assert_eq!(
+                got_keys, *expected_keys,
+                "mode={mode} step={step_idx} changed_keys mismatch"
+            );
+        }
+
+        let view = state.view();
+        assert_eq!(
+            view.as_state_ref().to_value(),
+            expected_final,
+            "mode={mode} final snapshot mismatch"
+        );
+    }
+    Ok(())
+}
