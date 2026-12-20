@@ -15,8 +15,9 @@ Harness.
 | **TypeScript Property Oracles** | `fast-check` | `packages/webui-framework/src/fastcheck-oracle.test.ts`, `packages/webui-framework/tests/fixtures/fastcheck-oracle/` | Yes | PR & Nightly |
 | **Coverage-Guided Fuzzing** | `cargo-fuzz` (`libFuzzer`) | `fuzz/fuzz_targets/fuzz_*.rs`, `fuzz/corpus/`, `crates/webui/tests/fuzz_corpus_replay.rs` | Yes | PR (seed replay) & Nightly (timed fuzzing) |
 | **Undefined-Behavior VM (C ABI)** | Miri (`-Zmiri-strict-provenance`) | `crates/webui-ffi/tests/ffi_test.rs` | Yes (`webui-ffi`) | Nightly |
-| **Exhaustive State-Machine Checking** | Stateright | `crates/webui-handler/tests/stateright_streaming_vm.rs`, `crates/webui/tests/stateright_delivery_epochs.rs` | Yes (`StreamingSession`) + delivery epoch model | PR & Nightly |
-| **Unbounded Deductive Proofs** | Verus (Z3) | `verification/verus/` | Standalone reference models (isolated from workspace) | Nightly |
+| **Exhaustive State-Machine Checking (Rust)** | Stateright | `crates/webui-handler/tests/stateright_streaming_vm.rs`, `crates/webui/tests/stateright_delivery_epochs.rs` | Yes (`StreamingSession`) + delivery epoch model | PR & Nightly |
+| **Exhaustive State-Machine Checking (TypeScript)** | TLA-ts (TLC2) | `verification/tla/` (10 `.tla` + `.cfg` models) | Models `webui-delivery` & `webui-framework` async/lifecycle transitions | Nightly |
+| **Unbounded Deductive Proofs (Rust)** | Verus (Z3) | `verification/verus/` | Standalone reference models (isolated from workspace) | Nightly |
 | **Mutation Testing** | `cargo-mutants` | Configured in `.github/workflows/nightly-verification.yml` | Yes | Nightly |
 | **Non-Functional Gates (Memory, Heap, Bundle, Allocs)** | WeakRef + CDP + esbuild + counting `GlobalAlloc` | `packages/webui-framework/tests/fixtures/memory-leak/`, `packages/webui-delivery/tests/router-memory-leak.spec.ts`, `packages/webui-delivery/src/bundle-boundaries.test.ts`, `crates/webui/tests/ssr_allocation_budget.rs` | Yes | PR & Nightly |
 
