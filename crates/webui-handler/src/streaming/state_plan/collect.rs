@@ -56,10 +56,6 @@ impl<'a> LoopScope<'a> {
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
-    }
-
     fn is_subset_of(&self, other: &Self) -> bool {
         self.as_slice().iter().all(|name| other.contains(name))
     }
@@ -116,10 +112,14 @@ pub(super) struct RouteWalkContext<'req> {
     pub(super) reachability: Option<(&'req Protocol, &'req [u8])>,
 }
 
-enum VisitedLoopScope<'a> {
-    Exact(LoopScope<'a>),
-    Intersected(LoopScope<'a>),
-    Empty,
+/// Maximum strict-intersection refinements per `(fragment, base_segments)`
+/// before widening to an empty scope, preserving exact common bindings across
+/// multi-caller shared loop bodies while keeping total visits O(V).
+const MAX_SCOPE_REFINEMENTS: u8 = 8;
+
+struct VisitedLoopScope<'a> {
+    scope: LoopScope<'a>,
+    refinements: u8,
 }
 
 struct KeyCollector<'a, 'req> {
@@ -275,41 +275,32 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         loop_scope: LoopScope<'a>,
     ) -> Result<()> {
         let (base_segments, route_depth) = pos;
-        // O(V) bounded visit check (at most 3 visits per node) for shared
-        // fragments: preserve outer loop bindings guaranteed across visits,
-        // while inner `<for>` directives always add their own item binding.
+        // O(V) bounded visit check for shared fragments: refine by strict
+        // intersection up to `MAX_SCOPE_REFINEMENTS` times to preserve outer
+        // bindings guaranteed across all callers, widening to empty only if an
+        // adversarial deeply-nested shared body exceeds the refinement cap.
         let effective_scope = match self.visited_server.get_mut(&(id, base_segments)) {
             None => {
                 self.visited_server.insert(
                     (id, base_segments),
-                    VisitedLoopScope::Exact(loop_scope.clone()),
+                    VisitedLoopScope {
+                        scope: loop_scope.clone(),
+                        refinements: 0,
+                    },
                 );
                 loop_scope
             }
-            Some(VisitedLoopScope::Exact(prev)) if prev.is_subset_of(&loop_scope) => {
-                return Ok(());
-            }
-            Some(slot @ VisitedLoopScope::Exact(_)) => {
-                let intersected = match slot {
-                    VisitedLoopScope::Exact(prev) => prev.intersect(&loop_scope),
-                    _ => LoopScope::empty(),
-                };
-                if intersected.is_empty() {
-                    *slot = VisitedLoopScope::Empty;
-                    LoopScope::empty()
+            Some(entry) if entry.scope.is_subset_of(&loop_scope) => return Ok(()),
+            Some(entry) => {
+                let next_scope = if entry.refinements < MAX_SCOPE_REFINEMENTS {
+                    entry.refinements += 1;
+                    entry.scope.intersect(&loop_scope)
                 } else {
-                    *slot = VisitedLoopScope::Intersected(intersected.clone());
-                    intersected
-                }
+                    LoopScope::empty()
+                };
+                entry.scope = next_scope.clone();
+                next_scope
             }
-            Some(VisitedLoopScope::Intersected(prev)) if prev.is_subset_of(&loop_scope) => {
-                return Ok(());
-            }
-            Some(slot @ VisitedLoopScope::Intersected(_)) => {
-                *slot = VisitedLoopScope::Empty;
-                LoopScope::empty()
-            }
-            Some(VisitedLoopScope::Empty) => return Ok(()),
         };
         self.visited_hydration_roots.insert(id);
         let list = self

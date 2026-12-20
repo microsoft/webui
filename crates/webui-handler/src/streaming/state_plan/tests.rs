@@ -480,6 +480,125 @@ fn nested_loops_preserve_inherited_shadowed_spilled_and_shared_inner_items() -> 
 }
 
 #[test]
+fn shared_loop_body_across_three_callsites_preserves_common_intersection() -> Result<()> {
+    // Callsites enter `shared-leaf` with scopes `{row, a, b}`, `{row, a, c}`,
+    // and `{row, b, c}`. Only `row` is bound by every caller: bare `row` must
+    // remain excluded while `a`, `b`, and `c` are retained as global keys.
+    let mut fragments = HashMap::from([
+        (
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        item: "row".to_string(),
+                        collection: "rows".to_string(),
+                        fragment_id: "under-row".to_string(),
+                        virtual_config: None,
+                    })),
+                }],
+                contains_boundary: false,
+            },
+        ),
+        (
+            "under-row".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment {
+                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                            item: "a".to_string(),
+                            collection: "cA1".to_string(),
+                            fragment_id: "row-a-then-b".to_string(),
+                            virtual_config: None,
+                        })),
+                    },
+                    WebUIFragment {
+                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                            item: "a".to_string(),
+                            collection: "cA2".to_string(),
+                            fragment_id: "row-a-then-c".to_string(),
+                            virtual_config: None,
+                        })),
+                    },
+                    WebUIFragment {
+                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                            item: "b".to_string(),
+                            collection: "cB3".to_string(),
+                            fragment_id: "row-b-then-c".to_string(),
+                            virtual_config: None,
+                        })),
+                    },
+                ],
+                contains_boundary: false,
+            },
+        ),
+        (
+            "row-a-then-b".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        item: "b".to_string(),
+                        collection: "cB1".to_string(),
+                        fragment_id: "shared-leaf".to_string(),
+                        virtual_config: None,
+                    })),
+                }],
+                contains_boundary: false,
+            },
+        ),
+        (
+            "row-a-then-c".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        item: "c".to_string(),
+                        collection: "cC2".to_string(),
+                        fragment_id: "shared-leaf".to_string(),
+                        virtual_config: None,
+                    })),
+                }],
+                contains_boundary: false,
+            },
+        ),
+        (
+            "row-b-then-c".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        item: "c".to_string(),
+                        collection: "cC3".to_string(),
+                        fragment_id: "shared-leaf".to_string(),
+                        virtual_config: None,
+                    })),
+                }],
+                contains_boundary: false,
+            },
+        ),
+        (
+            "shared-leaf".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::signal("row", false),
+                    WebUIFragment::signal("a", false),
+                    WebUIFragment::signal("b", false),
+                    WebUIFragment::signal("c", false),
+                ],
+                contains_boundary: false,
+            },
+        ),
+    ]);
+    let mut protocol = WebUIProtocol::new(std::mem::take(&mut fragments));
+    protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
+    let route_index = CompiledRouteIndex::empty();
+
+    let plan = collect_state_keys_for_request(&protocol, "index.html", None, &route_index, 32)?;
+    assert_eq!(
+        plan.keys.iter().map(Box::as_ref).collect::<Vec<_>>(),
+        ["$webui", "a", "b", "c", "cA1", "cA2", "cB1", "cB3", "cC2", "cC3", "rows",]
+    );
+    Ok(())
+}
+
+#[test]
 fn route_scoped_plan_cache_shares_parameterized_paths_and_evicts_with_clock() -> Result<()> {
     let mut fragments = HashMap::new();
     let mut route_frags = Vec::new();
