@@ -16,9 +16,11 @@ pub use source::{
     float_equals_i64, float_equals_u64, format_i64_bytes, format_u64_bytes, StateArrayIter,
     StateArrayRef, StateKind, StateObject, StateObjectRef, StateRef, StateSeq, StateSource,
 };
+#[doc(hidden)]
+pub use tape::LINEAR_OBJECT_MAX as TAPE_LINEAR_OBJECT_MAX;
 pub use tape::{
     with_thread_local_tape, JsonTape, JsonTapeBuf, OwnedJsonTape, TapeError,
-    LINEAR_OBJECT_MAX as TAPE_LINEAR_OBJECT_MAX, MAX_RETAINED_TAPE_BYTES,
+    MAX_RETAINED_TAPE_BYTES,
 };
 #[doc(hidden)]
 pub use typed::{

@@ -1262,12 +1262,35 @@ fn dense_plan_small_patch_parity_across_json_and_tape_paths() -> Result<()> {
         (json!("non-object"), false, vec![]),
     ];
 
-    // Plan-ordered reference: force plan-ordered traversal by running on a
-    // trimmed plan or comparing against mode 0 (`Json(Borrowed)`), plus verify
-    // serialized order and compact-vs-formatted tape parity across all 6 modes.
+    let mut expected_map = serde_json::Map::new();
+    expected_map.insert("a_first".to_string(), json!("alpha"));
+    for i in 0..14 {
+        expected_map.insert(format!("k{i:04}"), json!(format!("batch-{i}")));
+    }
+    expected_map.insert("k0042".to_string(), json!("forty-two"));
+    expected_map.insert("k1999".to_string(), json!(7));
+    expected_map.insert("selection".to_string(), json!({ "id": 2 }));
+    expected_map.insert("shown".to_string(), json!("updated"));
+    expected_map.insert(
+        "z_tail".to_string(),
+        json!({
+            "nested": { "title": "formatted payload", "items": [1, 2, 3] },
+            "pad": "p".repeat(512),
+        }),
+    );
+    let expected_final = Value::Object(expected_map);
+    let expected_sorted_keys: Vec<String> = expected_final
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+
+    // Assert every mode against the independent `expected_final` oracle and
+    // verify identical key insertion order and serialized JSON across all 6
+    // modes and both compact and whitespace-formatted tapes.
     let mut reference_serialized: Option<String> = None;
     let mut reference_key_order: Option<Vec<String>> = None;
-    let mut reference_value: Option<Value> = None;
 
     for formatted in [false, true] {
         let encode = |v: &Value| -> String {
@@ -1373,19 +1396,19 @@ fn dense_plan_small_patch_parity_across_json_and_tape_paths() -> Result<()> {
             assert!(obj.get("unprojected").is_none());
             assert!(obj.get("unproj_00").is_none());
             assert_eq!(
-                obj.get("z_tail").unwrap().to_value()["nested"]["title"],
-                json!("formatted payload")
+                value, expected_final,
+                "formatted={formatted} mode={mode} final snapshot value mismatch"
             );
-            assert_eq!(obj.get("selection").unwrap().to_value(), json!({ "id": 2 }));
-
-            if let Some(ref ref_value) = reference_value {
+            if !webui_state::serde_json_preserves_order() {
                 assert_eq!(
-                    &value, ref_value,
-                    "formatted={formatted} mode={mode} final snapshot value mismatch"
+                    key_order, expected_sorted_keys,
+                    "formatted={formatted} mode={mode} sorted key order mismatch"
                 );
+            }
+
+            if let Some(ref ref_order) = reference_key_order {
                 assert_eq!(
-                    &key_order,
-                    reference_key_order.as_ref().unwrap(),
+                    &key_order, ref_order,
                     "formatted={formatted} mode={mode} key insertion order mismatch"
                 );
                 assert_eq!(
@@ -1394,7 +1417,6 @@ fn dense_plan_small_patch_parity_across_json_and_tape_paths() -> Result<()> {
                     "formatted={formatted} mode={mode} serialized JSON order mismatch"
                 );
             } else {
-                reference_value = Some(value);
                 reference_key_order = Some(key_order);
                 reference_serialized = Some(serialized);
             }
@@ -1402,32 +1424,52 @@ fn dense_plan_small_patch_parity_across_json_and_tape_paths() -> Result<()> {
     }
 
     // Verify raw-byte accounting on a large whitespace-formatted nested value
-    // under a whole projected key in an indexed (~96-key) patch triggers the
-    // exact same rebase decision as compact JSON (proving `compact_raw: None`
-    // falls back to `get_raw_json`).
-    let small_base = Arc::new(OwnedJsonTape::parse_str(r#"{"shown":"a","k0042":"b"}"#).unwrap());
+    // under a whole projected key in an indexed (~96-key) BorrowedTape patch:
+    // the base exceeds the 2,048-byte rebase threshold and every visible base
+    // key is present in the patch, so `should_rebase_borrowed` replaces the
+    // retained base tape ONLY when `compact_raw: None` falls back to
+    // `get_raw_json`.
+    let large_base_val = json!({
+        "shown": "a",
+        "k0042": "b",
+        "z_tail": { "nested": { "blob": "a".repeat(3_000) } },
+    });
+    let large_base = Arc::new(OwnedJsonTape::from_string(large_base_val.to_string()).unwrap());
+    assert!(large_base.raw_json().len() > 2_048);
+
     let mut big_patch = serde_json::Map::new();
-    for i in 0..95 {
-        big_patch.insert(format!("unproj_{i:02}"), json!(i));
-    }
+    big_patch.insert("k0042".to_string(), json!("b"));
+    big_patch.insert("shown".to_string(), json!("a"));
     big_patch.insert(
         "z_tail".to_string(),
-        json!({ "nested": { "blob": "x".repeat(2048) } }),
+        json!({ "nested": { "blob": "x".repeat(3_000) } }),
     );
+    for i in 0..93 {
+        big_patch.insert(format!("unproj_{i:02}"), json!(i));
+    }
+    assert_eq!(big_patch.len(), 96);
+    assert!(plan.prefer_incoming_scan_for_tape(big_patch.len()));
     let big_patch_val = Value::Object(big_patch);
+
     for formatted in [false, true] {
         let mut tape_state = SessionState::empty();
-        tape_state.init(SessionStateInput::Tape(Arc::clone(&small_base)), &plan)?;
+        tape_state.init(SessionStateInput::Tape(Arc::clone(&large_base)), &plan)?;
+        let base_before = Arc::clone(tape_state.retained_base_tape().unwrap());
         let encoded = if formatted {
             serde_json::to_string_pretty(&big_patch_val).unwrap()
         } else {
             big_patch_val.to_string()
         };
-        let patch_tape = Arc::new(OwnedJsonTape::from_string(encoded).unwrap());
-        assert!(tape_state.overlay(SessionStateInput::Tape(patch_tape), &plan)?);
+        let patch_tape = OwnedJsonTape::from_string(encoded).unwrap();
+        assert!(tape_state.overlay(SessionStateInput::BorrowedTape(patch_tape.as_tape()), &plan)?);
+        let base_after = tape_state.retained_base_tape().unwrap();
+        assert!(
+            !Arc::ptr_eq(&base_before, base_after),
+            "formatted={formatted}: changed_raw_bytes accounting must trigger BorrowedTape rebase"
+        );
         assert_eq!(
             tape_state.view().as_state_ref().to_value()["z_tail"]["nested"]["blob"],
-            json!("x".repeat(2048))
+            json!("x".repeat(3_000))
         );
     }
     Ok(())
