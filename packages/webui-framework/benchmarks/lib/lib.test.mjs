@@ -109,6 +109,11 @@ test("startStaticServer serves COOP/COEP headers, rejects bad encoding, and bloc
 
       const badEncoding = await fetch(`${server.url}/%E0%A4%A`);
       assert.equal(badEncoding.status, 400);
+
+      await mkdir(resolve(tmp, "subdir"), { recursive: true });
+      const dirErr = await fetch(`${server.url}/subdir`);
+      assert.equal(dirErr.status, 500);
+      assert.equal(await dirErr.text(), "Internal Server Error");
     } finally {
       await server.stop();
     }

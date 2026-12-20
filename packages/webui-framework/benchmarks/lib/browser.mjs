@@ -89,7 +89,7 @@ export async function startStaticServer(distRoot) {
         return;
       }
       res.writeHead(500, SECURITY_HEADERS);
-      res.end(error instanceof Error ? error.message : String(error));
+      res.end("Internal Server Error");
     }
   });
 
