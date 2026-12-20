@@ -621,6 +621,20 @@ mod tests {
         assert!(first.contains("\"x-alpha\" | \"x-mid\" | \"x-zeta\""));
         // `<for>` loops emit runtime capacity reservation based on `__arr.len()`.
         assert!(first.contains("out.reserve(__arr.len().saturating_mul("));
+        // Nested route metadata walkers preserve parent base on zero-consumption children (`/`).
+        assert!(
+            first.contains("if __cm.consumed_segments > 0 { __cbase = __cm.consumed_segments; }"),
+            "generated Rust metadata walkers must preserve __cbase when consumed_segments == 0"
+        );
+        // Sibling route selection compares node index rather than component ID.
+        assert!(
+            first.contains("if __midx == 0 {"),
+            "generated Rust route body must select sibling by index"
+        );
+        assert!(
+            !first.contains("ROUTE_GROUP_0[__midx].component =="),
+            "generated Rust route body must not compare component IDs"
+        );
         Ok(())
     }
 
@@ -1008,6 +1022,92 @@ mod tests {
         assert!(generated.contains("ROUTE_GROUP_0"));
         assert!(generated.contains("render_sub_"));
         assert!(!generated.contains("render_frag_"));
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_outlet_codegen_preserves_base_on_zero_consumption() -> Result<()> {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::Route(
+                        webui_protocol::WebUiFragmentRoute {
+                            path: "/p".to_owned(),
+                            fragment_id: "parent-shell".to_owned(),
+                            children: vec![webui_protocol::WebUiFragmentRoute {
+                                path: "/".to_owned(),
+                                fragment_id: "root-shell".to_owned(),
+                                children: vec![webui_protocol::WebUiFragmentRoute {
+                                    path: "leaf".to_owned(),
+                                    fragment_id: "leaf-page".to_owned(),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        },
+                    )),
+                }],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "parent-shell".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::Outlet(
+                        webui_protocol::WebUiFragmentOutlet::default(),
+                    )),
+                }],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "root-shell".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::Outlet(
+                        webui_protocol::WebUiFragmentOutlet::default(),
+                    )),
+                }],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "leaf-page".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::IfCond(
+                        webui_protocol::WebUIFragmentIf {
+                            condition: Some(ConditionExpr::identifier("showLazy")),
+                            fragment_id: "leaf-page::lazy:@0".to_owned(),
+                            lazy: true,
+                        },
+                    )),
+                }],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "leaf-page::lazy:@0".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<p>lazy</p>")],
+                contains_boundary: false,
+            },
+        );
+        let generated = Codegen::from_protocol(WebUIProtocol::new(fragments)).generate_string()?;
+        assert!(
+            generated.contains(
+                "if __rm.consumed_segments > 0 { ctx.route_base_segs = __rm.consumed_segments; }"
+            ),
+            "select_lazy_outlet must preserve route_base_segs on zero-consumption children"
+        );
+        assert!(
+            generated.contains("ctx.route_base_segs = __saved_base;"),
+            "select_lazy_outlet must restore route_base_segs"
+        );
         Ok(())
     }
 }

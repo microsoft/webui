@@ -70,6 +70,13 @@ impl CompiledRouteIndex {
         Self { patterns }
     }
 
+    #[must_use]
+    pub(crate) fn empty() -> Self {
+        Self {
+            patterns: HashMap::new(),
+        }
+    }
+
     pub(crate) fn has_routes(&self) -> bool {
         !self.patterns.is_empty()
     }
@@ -77,6 +84,38 @@ impl CompiledRouteIndex {
     fn get(&self, template: &str) -> Option<&[SegmentPattern]> {
         self.patterns.get(template).map(Vec::as_slice)
     }
+}
+
+/// Lightweight match metadata for route selection paths that do not need
+/// extracted parameter values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RouteMatchShape {
+    /// How many literal (non-param) segments matched exactly.
+    pub(crate) specificity: usize,
+    /// How many request path segments were consumed by the match.
+    pub(crate) consumed_segments: usize,
+}
+
+/// Match a route template against pre-split request path segments without
+/// allocating parameter maps or route-base strings.
+pub(crate) fn match_route_shape_with_segments(
+    index: &CompiledRouteIndex,
+    template: &str,
+    base_segments: usize,
+    request_segments: &[&str],
+    exact: bool,
+) -> Option<RouteMatchShape> {
+    let patterns = index.get(template)?;
+    let effective_base = if template.is_empty() || is_relative_path(template) {
+        base_segments
+    } else {
+        0
+    };
+    let remaining = request_segments.get(effective_base..)?;
+    let mut shape = try_match_shape(patterns, remaining, exact)?;
+    shape.specificity += effective_base;
+    shape.consumed_segments += effective_base;
+    Some(shape)
 }
 
 /// Match a route template against pre-split request path segments.
@@ -201,43 +240,130 @@ pub(crate) fn validate_param(value: &str) -> Option<String> {
     Some(decoded)
 }
 
+#[inline]
+fn decode_next_param_byte(bytes: &[u8], i: &mut usize) -> Option<u8> {
+    let &byte = bytes.get(*i)?;
+    if byte != b'%' {
+        *i += 1;
+        return Some(byte);
+    }
+    let hi = hex_val(*bytes.get(*i + 1)?)?;
+    let lo = hex_val(*bytes.get(*i + 2)?)?;
+    *i += 3;
+    Some((hi << 4) | lo)
+}
+
 /// Allocation-free validation counterpart to [`validate_param`] used during
-/// route hit selection before materializing parameter values for the winning route.
+/// route hit selection and state-plan signature matching before materializing
+/// parameter values for the winning route.
 pub(crate) fn is_valid_param(value: &str) -> bool {
     let bytes = value.as_bytes();
     if !bytes.contains(&b'%') {
         return value != ".." && !bytes.contains(&0);
     }
-    let mut stack_buf = [0u8; 256];
-    if bytes.len() <= stack_buf.len() {
-        let mut out_len = 0usize;
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let b = if bytes[i] == b'%' {
-                if i + 2 >= bytes.len() {
-                    return false;
-                }
-                let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) else {
-                    return false;
-                };
-                i += 3;
-                (hi << 4) | lo
-            } else {
-                let raw = bytes[i];
-                i += 1;
-                raw
-            };
-            if b == 0 {
-                return false;
-            }
-            stack_buf[out_len] = b;
-            out_len += 1;
+    let mut i = 0;
+    let mut decoded_len = 0usize;
+    let mut dot_count = 0usize;
+    while i < bytes.len() {
+        let Some(first) = decode_next_param_byte(bytes, &mut i) else {
+            return false;
+        };
+        if first == 0 {
+            return false;
         }
-        let decoded = &stack_buf[..out_len];
-        decoded != b".." && std::str::from_utf8(decoded).is_ok()
-    } else {
-        validate_param(value).is_some()
+        if first < 0x80 {
+            decoded_len += 1;
+            if first == b'.' && decoded_len <= 2 {
+                dot_count += 1;
+            }
+            continue;
+        }
+        let width = if (first & 0b1110_0000) == 0b1100_0000 {
+            2
+        } else if (first & 0b1111_0000) == 0b1110_0000 {
+            3
+        } else if (first & 0b1111_1000) == 0b1111_0000 {
+            4
+        } else {
+            return false;
+        };
+        let mut buf = [first, 0, 0, 0];
+        for slot in &mut buf[1..width] {
+            let Some(next) = decode_next_param_byte(bytes, &mut i) else {
+                return false;
+            };
+            *slot = next;
+        }
+        if std::str::from_utf8(&buf[..width]).is_err() {
+            return false;
+        }
+        decoded_len += width;
     }
+    !(decoded_len == 2 && dot_count == 2)
+}
+
+fn try_match_shape(
+    patterns: &[SegmentPattern],
+    request_segments: &[&str],
+    exact: bool,
+) -> Option<RouteMatchShape> {
+    let mut specificity: usize = 0;
+    let mut req_idx = 0;
+    let mut pat_idx = 0;
+
+    while pat_idx < patterns.len() {
+        match &patterns[pat_idx] {
+            SegmentPattern::Literal(expected) => {
+                if req_idx >= request_segments.len()
+                    || request_segments[req_idx] != expected.as_str()
+                {
+                    return None;
+                }
+                specificity += 1;
+                req_idx += 1;
+            }
+            SegmentPattern::Param(_) => {
+                if req_idx >= request_segments.len() || !is_valid_param(request_segments[req_idx]) {
+                    return None;
+                }
+                req_idx += 1;
+            }
+            SegmentPattern::OptionalParam(_) => {
+                if req_idx < request_segments.len() {
+                    if !is_valid_param(request_segments[req_idx]) {
+                        return None;
+                    }
+                    req_idx += 1;
+                }
+            }
+            SegmentPattern::Splat(_) => {
+                for seg in &request_segments[req_idx..] {
+                    if !is_valid_param(seg) {
+                        return None;
+                    }
+                }
+                req_idx = request_segments.len();
+            }
+        }
+        pat_idx += 1;
+    }
+
+    if exact && req_idx < request_segments.len() {
+        return None;
+    }
+
+    while pat_idx < patterns.len() {
+        match &patterns[pat_idx] {
+            SegmentPattern::OptionalParam(_) | SegmentPattern::Splat(_) => {}
+            _ => return None,
+        }
+        pat_idx += 1;
+    }
+
+    Some(RouteMatchShape {
+        specificity,
+        consumed_segments: req_idx,
+    })
 }
 
 /// Try matching a request path against pre-parsed route template patterns.
@@ -698,6 +824,111 @@ mod tests {
         assert_eq!(route_match.consumed_segments, 4);
         assert_eq!(route_match.specificity, 3);
         assert_eq!(index.patterns.len(), 2);
+    }
+
+    #[test]
+    fn shape_matcher_agrees_with_indexed_matcher_across_patterns_bases_and_encoding() {
+        let templates = [
+            "/",
+            "/items/:id",
+            "/items/:id?",
+            "/files/*rest",
+            "/a/:b/c/:d?",
+            "topics/:topicId",
+            "./topics/:topicId?",
+            "./*tail",
+            "",
+            "/abs/:x",
+        ];
+        let fragments = templates
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                WebUIFragment::route_from(WebUiFragmentRoute {
+                    path: (*path).to_string(),
+                    fragment_id: format!("page-{i}"),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let protocol = WebUIProtocol::new(HashMap::from([(
+            "index.html".to_string(),
+            FragmentList {
+                fragments,
+                contains_boundary: false,
+            },
+        )]));
+        let index = CompiledRouteIndex::new(&protocol);
+
+        let bases = ["/", "/sections", "/sections/1", "/a/b/c"];
+        let paths = [
+            "/",
+            "/items",
+            "/items/42",
+            "/items/42/extra",
+            "/items/caf%C3%A9",
+            "/items/%F0%9F%A6%80",
+            "/items/a%2Fb",
+            "/items/.",
+            "/items/...",
+            "/items/..",
+            "/items/%2e%2e",
+            "/items/%2E.",
+            "/items/.%2e",
+            "/items/a%00b",
+            "/items/%00",
+            "/items/%",
+            "/items/%2",
+            "/items/%ZZ",
+            "/items/%C0%AF",
+            "/items/%ED%A0%80",
+            "/items/%F4%90%80%80",
+            "/items/%80",
+            "/items/%C3",
+            "/files",
+            "/files/a",
+            "/files/a/caf%C3%A9/c",
+            "/files/a/%2e%2e/c",
+            "/files/a/%ZZ/c",
+            "/a/1/c",
+            "/a/1/c/2",
+            "/a/1/c/%C3%A9",
+            "/sections/1/topics/react",
+            "/sections/1/topics",
+            "/sections/1/topics/%2e%2e",
+            "/sections/1/topics/caf%C3%A9",
+            "/sections/1/x/y",
+            "/abs/hello",
+        ];
+
+        for template in templates {
+            for base in bases {
+                let base_segments = base.split('/').filter(|s| !s.is_empty()).count();
+                for path in paths {
+                    let segments = split_request_path(path);
+                    for exact in [false, true] {
+                        let expected = match_route_indexed_with_segments(
+                            &index, template, base, &segments, exact,
+                        )
+                        .map(|m| RouteMatchShape {
+                            specificity: m.specificity,
+                            consumed_segments: m.consumed_segments,
+                        });
+                        let actual = match_route_shape_with_segments(
+                            &index,
+                            template,
+                            base_segments,
+                            &segments,
+                            exact,
+                        );
+                        assert_eq!(
+                            actual, expected,
+                            "mismatch for template={template:?} base={base:?} path={path:?} exact={exact}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -1267,6 +1267,14 @@ impl RenderFragmentIndex {
             .ok()
     }
 
+    /// Whether fragment `slot` directly contains at least one `<route>` fragment.
+    #[inline]
+    pub(crate) fn has_routes(&self, slot: usize) -> bool {
+        self.route_presence
+            .get(slot / 64)
+            .is_some_and(|word| word & (1u64 << (slot % 64)) != 0)
+    }
+
     pub(crate) fn resolve<'protocol>(
         &'protocol self,
         protocol: &'protocol WebUIProtocol,
@@ -3583,7 +3591,7 @@ impl WebUIHandler {
         &self,
         fragment_list: RenderFragmentList<'data>,
         range: std::ops::Range<usize>,
-        best_route: &Option<(String, route_matcher::RouteMatch)>,
+        best_route: &Option<(usize, route_matcher::RouteMatch)>,
         context: &mut WebUIProcessContext<'data, '_, '_>,
     ) -> Result<()> {
         let fragments = fragment_list.fragments;
@@ -3645,7 +3653,11 @@ impl WebUIHandler {
                     }
                 }
                 Some(Fragment::Route(route_frag)) => {
-                    self.process_route(route_frag, best_route, context)?;
+                    let matched = best_route
+                        .as_ref()
+                        .filter(|(best_idx, _)| *best_idx == index)
+                        .map(|(_, rm)| rm);
+                    self.process_route(route_frag, matched, context)?;
                 }
                 Some(Fragment::Outlet(outlet)) => {
                     self.process_outlet(outlet, context)?;
@@ -4296,13 +4308,9 @@ impl WebUIHandler {
     fn process_route<'protocol>(
         &self,
         route_frag: &'protocol webui_protocol::WebUiFragmentRoute,
-        best_route: &Option<(String, route_matcher::RouteMatch)>,
+        matched: Option<&route_matcher::RouteMatch>,
         context: &mut WebUIProcessContext<'protocol, '_, '_>,
     ) -> Result<()> {
-        let is_matched = best_route
-            .as_ref()
-            .is_some_and(|(best_key, _)| *best_key == route_frag.fragment_id);
-
         context.writer.write("<webui-route")?;
         context.writer.write(" path=\"")?;
         context.writer.write(&route_frag.path)?;
@@ -4317,7 +4325,7 @@ impl WebUIHandler {
         }
         route_renderer::write_route_navigation_attrs(context.writer, route_frag)?;
 
-        if is_matched {
+        if let Some(rm) = matched {
             // Emit data-ri for O(1) client-side element binding
             let ri = context.route_chain_index;
             context.route_chain_index += 1;
@@ -4325,11 +4333,13 @@ impl WebUIHandler {
             write_usize(context.writer, ri)?;
             context.writer.write("\" active>")?;
 
-            let saved_route_base = best_route.as_ref().map(|(_, rm)| {
-                let base =
-                    route_matcher::compute_route_base(context.request_path, rm.consumed_segments);
-                std::mem::replace(&mut context.route_base, Cow::Owned(base))
-            });
+            let saved_route_base = std::mem::replace(
+                &mut context.route_base,
+                Cow::Owned(route_matcher::compute_route_base(
+                    context.request_path,
+                    rm.consumed_segments,
+                )),
+            );
             let saved_route_children = std::mem::replace(
                 &mut context.route_children,
                 Cow::Borrowed(&route_frag.children),
@@ -4378,9 +4388,7 @@ impl WebUIHandler {
                 context.writer.write(">")?;
             }
             context.buffered_style_source_scope = saved_buffered_style_scope;
-            if let Some(saved) = saved_route_base {
-                context.route_base = saved;
-            }
+            context.route_base = saved_route_base;
             context.route_children = saved_route_children;
         } else {
             context.writer.write(" style=\"display:none\">")?;

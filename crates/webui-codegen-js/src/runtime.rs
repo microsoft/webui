@@ -1740,7 +1740,7 @@ function _collectReachable(entryId, reqPath, activeLazy, rootInv) {
         out.push_str(
             r#"      else if (e.k === 4) {
         const r = g.r[e.ri];
-        const sel = best !== null && best.r.f === r.f;
+        const sel = best !== null && best.r === r;
         if (sel && r.cf) stack.push({ id: r.cf, inv: false, base: q.base });
         if (sel && r.f) {
           const cb = reqPath !== null ? _computeBase(reqPath, best.m.consumed) : q.base;
@@ -1759,7 +1759,7 @@ function _collectReachable(entryId, reqPath, activeLazy, rootInv) {
             while (cur.length > 0) {
               const cm = _bestRoute(cur, reqPath, cbase);
               if (cm === null || !cm.r.f) break;
-              const nb = _computeBase(reqPath, cm.m.consumed);
+              const nb = cm.m.consumed > 0 ? _computeBase(reqPath, cm.m.consumed) : cbase;
               const c = _COMP[cm.r.f];
               stack.push({ id: cm.r.f, inv: !!(c && (c.tj || c.lt)), base: nb });
               if (cm.r.pe) { const pc = _COMP[cm.r.pe]; stack.push({ id: cm.r.pe, inv: !!(pc && (pc.tj || pc.lt)), base: nb }); }
@@ -1806,7 +1806,7 @@ function _collectReachable(entryId, reqPath, activeLazy, rootInv) {
       else if (e.k === 1 || e.k === 2) stack.push({ id: e.id, base: q.base, doc: q.doc });
       else if (e.k === 4) {
         const r = g.r[e.ri];
-        if (best !== null && best.r.f === r.f && r.f) {
+        if (best !== null && best.r === r && r.f) {
           const td = q.doc && !(_COMP[r.f] && _COMP[r.f].sh);
           entries.push({ comp: r.f, p: r.p, params: best.m.params, ex: r.ex, aq: r.aq, ka: r.ka, ct: r.ct, inv: r.inv, pe: r.pe, er: r.er });
           docTargets.push(td);
@@ -1819,7 +1819,7 @@ function _collectReachable(entryId, reqPath, activeLazy, rootInv) {
             const ntd = cdoc && !(_COMP[cm.r.f] && _COMP[cm.r.f].sh);
             entries.push({ comp: cm.r.f, p: cm.r.p, params: cm.m.params, ex: cm.r.ex, aq: cm.r.aq, ka: cm.r.ka, ct: cm.r.ct, inv: cm.r.inv, pe: cm.r.pe, er: cm.r.er });
             docTargets.push(ntd);
-            cbase = _computeBase(reqPath, cm.m.consumed);
+            if (cm.m.consumed > 0) cbase = _computeBase(reqPath, cm.m.consumed);
             cur = cm.r.ch; cdoc = ntd;
           }
         }
@@ -1851,7 +1851,7 @@ function _collectInvAndChain(entryId, reqPath, activeLazy) {
         if (!e.lz || (activeLazy !== null && activeLazy.has(e.id))) stack.push({ id: e.id, inv: false, base: q.base });
       } else if (e.k === 4) {
         const r = g.r[e.ri];
-        const sel = best !== null && best.r.f === r.f;
+        const sel = best !== null && best.r === r;
         if (sel && r.cf) stack.push({ id: r.cf, inv: false, base: q.base });
         if (sel && r.f) {
           chain.push({ comp: r.f, p: r.p, params: best.m.params, ex: r.ex, aq: r.aq, ka: r.ka, ct: r.ct, inv: r.inv, pe: r.pe, er: r.er });
@@ -1869,7 +1869,7 @@ function _collectInvAndChain(entryId, reqPath, activeLazy) {
           while (cur.length > 0) {
             const cm = _bestRoute(cur, reqPath, cbase);
             if (cm === null || !cm.r.f) break;
-            const nb = _computeBase(reqPath, cm.m.consumed);
+            const nb = cm.m.consumed > 0 ? _computeBase(reqPath, cm.m.consumed) : cbase;
             chain.push({ comp: cm.r.f, p: cm.r.p, params: cm.m.params, ex: cm.r.ex, aq: cm.r.aq, ka: cm.r.ka, ct: cm.r.ct, inv: cm.r.inv, pe: cm.r.pe, er: cm.r.er });
             const c = _COMP[cm.r.f];
             stack.push({ id: cm.r.f, inv: !!(c && (c.tj || c.lt)), base: nb });

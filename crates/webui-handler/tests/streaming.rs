@@ -2836,6 +2836,461 @@ fn streaming_full_to_projected_reuses_state_ref_when_shared_dominates() {
 }
 
 #[test]
+fn multi_route_entry_exceeding_union_key_cap_streams_matched_route() {
+    // 20 routes * 60 distinct top-level keys = 1,200 keys across the entry's
+    // static route union (> MAX_FROZEN_STATE_KEYS = 1,024), while each
+    // individual matched route uses only 60 keys.
+    const ROUTE_COUNT: usize = 20;
+    const KEYS_PER_ROUTE: usize = 60;
+
+    let mut routes_html = String::new();
+    let mut component_sources: Vec<(String, String)> = Vec::with_capacity(ROUTE_COUNT);
+    for route_idx in 0..ROUTE_COUNT {
+        routes_html.push_str(&format!(
+            r#"<route path="/route-{route_idx}" component="route-page-{route_idx}"></route>"#
+        ));
+        let mut body = String::from(r#"<boundary name="ready"><section>"#);
+        for key_idx in 0..KEYS_PER_ROUTE {
+            body.push_str(&format!("<span>{{{{r{route_idx}_k{key_idx}}}}}</span>"));
+        }
+        body.push_str("</section></boundary>");
+        component_sources.push((format!("route-page-{route_idx}"), body));
+    }
+    let component_refs: Vec<(&str, &str)> = component_sources
+        .iter()
+        .map(|(tag, html)| (tag.as_str(), html.as_str()))
+        .collect();
+    let mut protocol = parsed_protocol_data(&document(&routes_html), &component_refs);
+    protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
+    for route_idx in 0..ROUTE_COUNT {
+        protocol.components.insert(
+            format!("route-page-{route_idx}"),
+            ComponentData {
+                hydration_mode: StateProjectionMode::Keys as i32,
+                hydration_keys: vec![format!("r{route_idx}_k0")],
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    let protocol = Arc::new(Protocol::new(protocol));
+    let mut session = new_session(protocol, "/route-7");
+    let state = test_json!({
+        "r7_k0": "matched-value",
+        "r0_k0": "unmatched-value"
+    });
+    let start = session.start(&state).unwrap();
+    let boundary = start
+        .boundary
+        .expect("matched route boundary should suspend");
+    let committed = session
+        .resume(boundary.instance_id, &test_json!({}), BoundaryMode::Final)
+        .unwrap();
+    let end = session.advance().unwrap();
+    assert!(end.done);
+    let html = String::from_utf8([committed.bytes, end.bytes].concat()).unwrap();
+    assert!(html.contains("<span>matched-value</span>"));
+    assert!(html.contains(r#""state":{"r7_k0":"matched-value"}"#));
+    assert!(!html.contains("unmatched-value"));
+}
+
+#[test]
+fn single_matched_route_exceeding_key_cap_still_fails_with_limit_error() {
+    const OVER_CAP_KEYS: usize = 1_050;
+    let mut body = String::from(r#"<boundary name="ready"><section>"#);
+    for key_idx in 0..OVER_CAP_KEYS {
+        body.push_str(&format!("<span>{{{{wide_k{key_idx}}}}}</span>"));
+    }
+    body.push_str("</section></boundary>");
+
+    let mut protocol = parsed_protocol_data(
+        &document(concat!(
+            r#"<route path="/wide" component="wide-page"></route>"#,
+            r#"<route path="/small" component="small-page"></route>"#,
+        )),
+        &[
+            ("wide-page", &body),
+            (
+                "small-page",
+                r#"<boundary name="small"><p>{{smallKey}}</p></boundary>"#,
+            ),
+        ],
+    );
+    protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
+    for tag in ["wide-page", "small-page"] {
+        protocol.components.insert(
+            tag.to_string(),
+            ComponentData {
+                hydration_mode: StateProjectionMode::None as i32,
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+    }
+    let protocol = Arc::new(Protocol::new(protocol));
+
+    // Matched `/small` succeeds despite sibling `/wide` exceeding the cap.
+    let mut small_session = new_session(Arc::clone(&protocol), "/small");
+    let b = small_session
+        .start(&test_json!({ "smallKey": "ok" }))
+        .unwrap()
+        .boundary
+        .unwrap();
+    let c = small_session
+        .resume_current(b.instance_id, BoundaryMode::Final)
+        .unwrap();
+    assert!(small_session.advance().unwrap().done);
+    assert!(String::from_utf8(c.bytes).unwrap().contains("<p>ok</p>"));
+
+    // Matched `/wide` still enforces MAX_FROZEN_STATE_KEYS.
+    let err = StreamingSession::new(
+        Arc::new(WebUIHandler::new()),
+        protocol,
+        SessionOptions::new("index.html", "/wide"),
+    )
+    .err()
+    .expect("a single route over 1,024 keys must still fail");
+    assert!(
+        err.to_string().contains("exceeds 1024 top-level keys"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn state_reading_route_plugin_preserves_unmatched_sibling_scalars_on_matched_host() {
+    let mut protocol = parsed_protocol_data(
+        &document(concat!(
+            r#"<boundary name="gate"><p>shell</p></boundary>"#,
+            r#"<route path="/alpha" component="alpha-page"></route>"#,
+            r#"<route path="/beta" component="beta-page"></route>"#,
+        )),
+        &[
+            (
+                "alpha-page",
+                r#"<boundary name="a"><p>{{alphaKey}}</p></boundary>"#,
+            ),
+            (
+                "beta-page",
+                r#"<boundary name="b"><p>{{theme}}</p></boundary>"#,
+            ),
+        ],
+    );
+    protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
+    protocol.components.insert(
+        "alpha-page".to_string(),
+        ComponentData {
+            hydration_mode: StateProjectionMode::Keys as i32,
+            hydration_keys: vec!["alphaKey".to_string()],
+            uses_shadow_dom: true,
+            ..Default::default()
+        },
+    );
+    protocol.components.insert(
+        "beta-page".to_string(),
+        ComponentData {
+            hydration_mode: StateProjectionMode::Keys as i32,
+            hydration_keys: vec!["theme".to_string()],
+            uses_shadow_dom: true,
+            ..Default::default()
+        },
+    );
+    let protocol = Arc::new(Protocol::new(protocol));
+    let handler = Arc::new(WebUIHandler::with_plugin(|| {
+        Box::new(webui_handler::plugin::fast_v2::FastV2HydrationPlugin::new())
+    }));
+    let mut session = StreamingSession::new(
+        handler,
+        protocol,
+        SessionOptions::new("index.html", "/alpha"),
+    )
+    .unwrap();
+    let start = session
+        .start(&test_json!({ "alphaKey": "v1", "theme": "dark" }))
+        .unwrap();
+    let gate = start.boundary.unwrap();
+    let c0 = session
+        .resume_current(gate.instance_id, BoundaryMode::Final)
+        .unwrap();
+    let adv0 = session.advance().unwrap();
+    let a = adv0.boundary.unwrap();
+    let c1 = session
+        .resume_current(a.instance_id, BoundaryMode::Final)
+        .unwrap();
+    let end = session.advance().unwrap();
+    assert!(end.done);
+    let html = String::from_utf8([start.bytes, c0.bytes, adv0.bytes, c1.bytes, end.bytes].concat())
+        .unwrap();
+    assert!(
+        html.contains(r#"theme="dark""#),
+        "state-reading route plugin must still receive scalar `theme` on matched host: {html}"
+    );
+    assert!(html.contains(r#"alpha-key="v1""#));
+}
+
+#[test]
+fn outlet_absolute_root_child_preserves_parent_base_in_both_cache_warm_orders() {
+    let build_protocol = |boundary_in_leaf: bool| {
+        let leaf_body = if boundary_in_leaf {
+            r#"<boundary name="leaf-b"><p>{{leafKey}}</p></boundary>"#
+        } else {
+            "<p>{{leafKey}}</p>"
+        };
+        let other_body = if boundary_in_leaf {
+            r#"<boundary name="other-b"><p>{{otherKey}}</p></boundary>"#
+        } else {
+            "<p>{{otherKey}}</p>"
+        };
+        let route_tree = concat!(
+            r#"<route path="/p" component="parent-shell">"#,
+            r#"<route path="/" component="root-shell">"#,
+            r#"<route path="leaf" component="leaf-page"></route>"#,
+            r#"<route path="other" component="other-page"></route>"#,
+            r#"</route></route>"#,
+        );
+        let entry = if boundary_in_leaf {
+            document(route_tree)
+        } else {
+            document(&format!(
+                r#"<boundary name="shell">{route_tree}</boundary>"#
+            ))
+        };
+        let parent_tpl = if boundary_in_leaf {
+            r#"<boundary name="parent-b"><p>p</p></boundary><section><outlet></outlet></section>"#
+        } else {
+            "<section><outlet></outlet></section>"
+        };
+        let root_tpl = if boundary_in_leaf {
+            r#"<boundary name="root-b"><p>r</p></boundary><main><outlet></outlet></main>"#
+        } else {
+            "<main><outlet></outlet></main>"
+        };
+        let mut protocol = parsed_protocol_data(
+            &entry,
+            &[
+                ("parent-shell", parent_tpl),
+                ("root-shell", root_tpl),
+                ("leaf-page", leaf_body),
+                ("other-page", other_body),
+            ],
+        );
+        protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
+        for (tag, keys) in [
+            ("parent-shell", vec![]),
+            ("root-shell", vec![]),
+            ("leaf-page", vec!["leafKey".to_string()]),
+            ("other-page", vec!["otherKey".to_string()]),
+        ] {
+            protocol.components.insert(
+                tag.to_string(),
+                ComponentData {
+                    hydration_mode: if keys.is_empty() {
+                        StateProjectionMode::None as i32
+                    } else {
+                        StateProjectionMode::Keys as i32
+                    },
+                    hydration_keys: keys,
+                    uses_shadow_dom: true,
+                    ..Default::default()
+                },
+            );
+        }
+        Arc::new(Protocol::new(protocol))
+    };
+
+    let run_path = |protocol: &Arc<Protocol>, path: &str| {
+        let mut session = new_session(Arc::clone(protocol), path);
+        let state = test_json!({ "leafKey": "LEAF_VAL", "otherKey": "OTHER_VAL" });
+        let mut out = Vec::new();
+        let mut step = session.start(&state).unwrap();
+        out.extend_from_slice(&step.bytes);
+        while !step.done {
+            let b = step.boundary.unwrap();
+            let resumed = session
+                .resume_current(b.instance_id, BoundaryMode::Final)
+                .unwrap();
+            out.extend_from_slice(&resumed.bytes);
+            step = session.advance().unwrap();
+            out.extend_from_slice(&step.bytes);
+        }
+        String::from_utf8(out).unwrap()
+    };
+
+    for boundary_in_leaf in [false, true] {
+        // Warm `/p/leaf` first, then `/p/other`.
+        let p_ab = build_protocol(boundary_in_leaf);
+        let html_leaf = run_path(&p_ab, "/p/leaf");
+        let html_other = run_path(&p_ab, "/p/other");
+        assert!(
+            html_leaf.contains("<p>LEAF_VAL</p>"),
+            "leaf missing on /p/leaf (boundary_in_leaf={boundary_in_leaf}): {html_leaf}"
+        );
+        assert!(
+            html_leaf.contains(r#""component":"leaf-page""#),
+            "checkpoint route chain missing leaf-page on /p/leaf (boundary_in_leaf={boundary_in_leaf}): {html_leaf}"
+        );
+        assert!(
+            html_other.contains("<p>OTHER_VAL</p>"),
+            "other missing on /p/other after warming /p/leaf (boundary_in_leaf={boundary_in_leaf}): {html_other}"
+        );
+        assert!(
+            html_other.contains(r#""component":"other-page""#),
+            "checkpoint route chain missing other-page on /p/other (boundary_in_leaf={boundary_in_leaf}): {html_other}"
+        );
+
+        // Warm `/p/other` first, then `/p/leaf`.
+        let p_ba = build_protocol(boundary_in_leaf);
+        let html_other_rev = run_path(&p_ba, "/p/other");
+        let html_leaf_rev = run_path(&p_ba, "/p/leaf");
+        assert!(
+            html_other_rev.contains("<p>OTHER_VAL</p>"),
+            "other missing on /p/other (boundary_in_leaf={boundary_in_leaf}): {html_other_rev}"
+        );
+        assert!(
+            html_other_rev.contains(r#""component":"other-page""#),
+            "checkpoint route chain missing other-page on /p/other rev (boundary_in_leaf={boundary_in_leaf}): {html_other_rev}"
+        );
+        assert!(
+            html_leaf_rev.contains("<p>LEAF_VAL</p>"),
+            "leaf missing on /p/leaf after warming /p/other (boundary_in_leaf={boundary_in_leaf}): {html_leaf_rev}"
+        );
+        assert!(
+            html_leaf_rev.contains(r#""component":"leaf-page""#),
+            "checkpoint route chain missing leaf-page on /p/leaf rev (boundary_in_leaf={boundary_in_leaf}): {html_leaf_rev}"
+        );
+    }
+}
+
+#[test]
+fn streaming_resume_retains_virtual_sticky_condition_global_key() {
+    let mut protocol = parsed_protocol_data(
+        &document(concat!(
+            r#"<boundary name="list"><for each="row in rows">"#,
+            r#"<div class="row">{{row.label}}</div>"#,
+            r#"</for></boundary>"#,
+        )),
+        &[],
+    );
+    protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
+    let for_frag = protocol
+        .fragments
+        .get_mut("index.html")
+        .unwrap()
+        .fragments
+        .iter_mut()
+        .find_map(|f| match f.fragment.as_mut() {
+            Some(webui_protocol::web_ui_fragment::Fragment::ForLoop(fl)) => Some(fl),
+            _ => None,
+        })
+        .unwrap();
+    for_frag.virtual_config = Some(Box::new(webui_protocol::VirtualRepeatConfig {
+        mode: webui_protocol::VirtualMode::Measured as i32,
+        row_size: 40.0,
+        anchor: webui_protocol::VirtualAnchor::End as i32,
+        container_kind: webui_protocol::VirtualContainerKind::VirtualContainerList as i32,
+        sticky_condition: Some(webui_protocol::ConditionExpr::compound(
+            webui_protocol::ConditionExpr::identifier("pinHeaders"),
+            webui_protocol::LogicalOperator::And,
+            webui_protocol::ConditionExpr::identifier("row.isHeader"),
+        )),
+        ..Default::default()
+    }));
+    let protocol = Arc::new(Protocol::new(protocol));
+    let mut session = new_session(protocol, "/");
+    let rows: Vec<serde_json::Value> = (0..100)
+        .map(|i| {
+            test_json!({
+                "label": if i == 50 { "Header A".to_string() } else { format!("Item {i}") },
+                "isHeader": i == 50
+            })
+        })
+        .collect();
+    let state = test_json!({
+        "pinHeaders": true,
+        "rows": rows
+    });
+    let start = session.start(&state).unwrap();
+    let b = start.boundary.unwrap();
+    // Resume with empty patch: `pinHeaders` (only referenced by `sticky_condition`)
+    // must survive in frozen state so end-anchored virtual SSR renders the sticky header.
+    let committed = session
+        .resume(b.instance_id, &test_json!({}), BoundaryMode::Final)
+        .unwrap();
+    let end = session.advance().unwrap();
+    assert!(end.done);
+    let html = String::from_utf8([committed.bytes, end.bytes].concat()).unwrap();
+    assert!(
+        html.contains("Header A"),
+        "sticky header driven by global `pinHeaders` must survive frozen state across resume: {html}"
+    );
+}
+
+#[test]
+fn prepare_partial_preserves_outlet_base_for_active_lazy_region_under_absolute_root() {
+    let entry = document(concat!(
+        r#"<route path="/p" component="parent-shell">"#,
+        r#"<route path="/" component="root-shell">"#,
+        r#"<route path="leaf" component="leaf-page"></route>"#,
+        r#"</route></route>"#,
+    ));
+    let mut protocol = parsed_protocol_data(
+        &entry,
+        &[
+            ("parent-shell", "<section><outlet></outlet></section>"),
+            ("root-shell", "<main><outlet></outlet></main>"),
+            (
+                "leaf-page",
+                r#"<if condition="showLazy" lazy><lazy-card></lazy-card></if>"#,
+            ),
+            ("lazy-card", "<p>{{lazySecret}}</p>"),
+        ],
+    );
+    protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
+    for (tag, keys) in [
+        ("parent-shell", vec![]),
+        ("root-shell", vec![]),
+        ("leaf-page", vec!["showLazy".to_string()]),
+        ("lazy-card", vec!["lazySecret".to_string()]),
+    ] {
+        protocol.components.insert(
+            tag.to_string(),
+            ComponentData {
+                template_json: format!(r#"{{"h":"<{tag}></{tag}>","v":8}}"#),
+                hydration_mode: if keys.is_empty() {
+                    StateProjectionMode::None as i32
+                } else {
+                    StateProjectionMode::Keys as i32
+                },
+                hydration_keys: keys,
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+    }
+    let protocol = Protocol::new(protocol);
+    let json = protocol
+        .render_partial(
+            test_json!({ "showLazy": true, "lazySecret": "visible-secret" }),
+            "index.html",
+            "/p/leaf",
+            "",
+        )
+        .unwrap();
+    assert!(
+        json.contains(r#""component":"leaf-page""#),
+        "partial chain must include leaf-page: {json}"
+    );
+    assert!(
+        json.contains(r#""lazy-card""#),
+        "active lazy region under /p -> / -> leaf must include lazy-card template: {json}"
+    );
+    assert!(
+        json.contains("visible-secret"),
+        "active lazy region under /p -> / -> leaf must project lazySecret state: {json}"
+    );
+}
+
+#[test]
 fn fixed_entry_plan_and_name_table_are_absent() {
     let route_handler = include_str!("../src/route_handler.rs");
     let streaming_module = include_str!("../src/streaming/mod.rs");

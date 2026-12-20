@@ -472,10 +472,13 @@ coordinator with `startStreaming(options?)` from
 `@microsoft/webui-framework/streaming-runtime.js` before component registration
 modules. The default framework entry does not include the streaming coordinator.
 
-At `start`, WebUI freezes only projected top-level keys required to continue,
-plus lexical locals and route/component scope. Resume state overlays that frozen
-parent surface. Resolution order is lexical locals, resume state, then frozen
-parent state.
+At `start`, WebUI freezes only the projected top-level keys reachable from the
+entry and matched route chain, plus lexical locals and route/component scope.
+When a matched route generates a host for a plugin that reads route-component
+state (such as FAST), the session retains the full request state instead so the
+plugin's host-attribute hook sees every top-level value. Resume state overlays
+that frozen parent surface. Resolution order is lexical locals, resume state,
+then frozen parent state.
 
 The browser can hydrate a completed child boundary before its parent's tail
 arrives, in Light or open Shadow DOM. Use `hydratedCallback()` for setup that

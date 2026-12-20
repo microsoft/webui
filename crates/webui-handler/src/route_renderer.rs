@@ -92,10 +92,12 @@ pub(crate) fn write_escaped_state_attr(writer: &mut dyn ResponseWriter, value: &
     Ok(())
 }
 
-/// Pre-scan sibling route fragments and return the best match info.
+/// Pre-scan sibling route fragments and return the best match index and metadata.
 ///
 /// Picks the route with the highest specificity (most literal segments).
 /// This ensures `/contacts/add` (2 literals) beats `/contacts/:id` (1 literal + 1 param).
+/// Returning the sibling's fragment index distinguishes content-only routes
+/// (empty `fragment_id`) and siblings reusing the same component.
 ///
 /// `route_base` is used to resolve relative paths (starting with `./`).
 ///
@@ -108,11 +110,11 @@ pub(crate) fn find_best_route_match(
     request_path: &str,
     route_base: &str,
     route_index: &CompiledRouteIndex,
-) -> Option<(String, route_matcher::RouteMatch)> {
-    let mut best: Option<(String, route_matcher::RouteMatch)> = None;
+) -> Option<(usize, route_matcher::RouteMatch)> {
+    let mut best: Option<(usize, route_matcher::RouteMatch)> = None;
     let mut request_segments: Option<Vec<&str>> = None;
 
-    for item in fragments {
+    for (index, item) in fragments.iter().enumerate() {
         if let Some(Fragment::Route(route_frag)) = item.fragment.as_ref() {
             let segments = request_segments
                 .get_or_insert_with(|| route_matcher::split_request_path(request_path));
@@ -128,12 +130,70 @@ pub(crate) fn find_best_route_match(
                     .is_none_or(|(_, prev)| m.specificity > prev.specificity);
 
                 if is_better {
-                    let key = route_frag.fragment_id.clone();
-                    best = Some((key, m));
+                    best = Some((index, m));
                 }
             }
         }
     }
 
+    best
+}
+
+/// Pre-scan sibling route fragments against pre-split request segments and
+/// return the selected sibling's fragment index and allocation-free match shape.
+pub(crate) fn find_best_route_shape_with_segments(
+    fragments: &[WebUIFragment],
+    request_segments: &[&str],
+    base_segments: usize,
+    route_index: &CompiledRouteIndex,
+) -> Option<(usize, route_matcher::RouteMatchShape)> {
+    let mut best: Option<(usize, route_matcher::RouteMatchShape)> = None;
+    for (index, item) in fragments.iter().enumerate() {
+        if let Some(Fragment::Route(route_frag)) = item.fragment.as_ref() {
+            if let Some(m) = route_matcher::match_route_shape_with_segments(
+                route_index,
+                &route_frag.path,
+                base_segments,
+                request_segments,
+                route_frag.exact,
+            ) {
+                let is_better = best
+                    .as_ref()
+                    .is_none_or(|(_, prev)| m.specificity > prev.specificity);
+                if is_better {
+                    best = Some((index, m));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Select the best-matching child route among siblings using pre-split request
+/// segments without allocating parameter maps, preserving declaration order on
+/// specificity ties.
+pub(crate) fn select_best_child_route_shape_with_segments(
+    children: &[WebUiFragmentRoute],
+    request_segments: &[&str],
+    base_segments: usize,
+    route_index: &CompiledRouteIndex,
+) -> Option<(usize, route_matcher::RouteMatchShape)> {
+    let mut best: Option<(usize, route_matcher::RouteMatchShape)> = None;
+    for (idx, child) in children.iter().enumerate() {
+        if let Some(m) = route_matcher::match_route_shape_with_segments(
+            route_index,
+            &child.path,
+            base_segments,
+            request_segments,
+            child.exact,
+        ) {
+            let is_better = best
+                .as_ref()
+                .is_none_or(|(_, prev)| m.specificity > prev.specificity);
+            if is_better {
+                best = Some((idx, m));
+            }
+        }
+    }
     best
 }

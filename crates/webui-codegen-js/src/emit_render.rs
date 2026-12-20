@@ -681,7 +681,7 @@ function _routeCanFlush(ctx) {
   return res;
 }
 function _renderRoute(ctx, s, _so, r, best) {
-  const isMatched = best !== null && best.r.f === r.f;
+  const isMatched = best !== null && best.r === r;
   let res = '<webui-route path="' + r.p + '"';
   if (r.f) res += ' component="' + r.f + '"';
   if (r.ex) res += " exact";

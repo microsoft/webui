@@ -161,7 +161,12 @@ impl StreamingSession {
             &protocol.protocol().build_id,
             options.style_inventory.as_deref(),
         )?;
-        let mut core = SessionCore::new(&handler, &protocol, &options.entry_id)?;
+        let mut core = SessionCore::new(
+            &handler,
+            &protocol,
+            &options.entry_id,
+            &options.request_path,
+        )?;
         core.set_client_inventories(client_inventory_bits, client_style_inventory_bits);
         Ok(Self {
             handler,

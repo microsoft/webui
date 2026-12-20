@@ -48,7 +48,7 @@ fn partition_component_asset_style_preloads(
     }
     (shadow, light)
 }
-use crate::streaming::PreparedContinuationStatePlan;
+use crate::streaming::{ContinuationStatePlan, EntryContinuationPlan};
 
 // ── Protocol Index ──────────────────────────────────────────────────────
 
@@ -82,8 +82,9 @@ pub struct Protocol {
     fragment_ids: Vec<Arc<str>>,
     fragment_slots: HashMap<Arc<str>, u32>,
     route_index: CompiledRouteIndex,
+    route_reachability_bits: OnceLock<Box<[u8]>>,
     boundary_declarations: OnceLock<BoundaryDeclarationIndex>,
-    continuation_state_plans: OnceLock<Box<[OnceLock<PreparedContinuationStatePlan>]>>,
+    continuation_state_plans: OnceLock<Box<[OnceLock<EntryContinuationPlan>]>>,
     mpa_route_patterns: OnceLock<Box<[OnceLock<crate::mpa::MpaRoutePatterns>]>>,
     // Validate static opening placement once, only when this artifact streams.
     // A suspect artifact still checks each opening at its original render step.
@@ -244,6 +245,7 @@ impl Protocol {
             fragment_ids,
             fragment_slots,
             route_index,
+            route_reachability_bits: OnceLock::new(),
             boundary_declarations: OnceLock::new(),
             continuation_state_plans: OnceLock::new(),
             mpa_route_patterns: OnceLock::new(),
@@ -336,6 +338,13 @@ impl Protocol {
         &self.route_index
     }
 
+    /// Borrow the memoized protocol-wide bitset of fragment slots that can
+    /// statically reach at least one `<route>` fragment.
+    pub(crate) fn route_reachability_bits(&self) -> &[u8] {
+        self.route_reachability_bits
+            .get_or_init(|| crate::streaming::build_route_reachability_bits(self))
+    }
+
     /// Resolve a compiled fragment record ID to its dense slot.
     ///
     /// Continuation frames carry slots instead of owned IDs, so descending into
@@ -350,6 +359,11 @@ impl Protocol {
             .ok()
             .and_then(|slot| self.fragment_ids.get(slot))
             .map(Arc::as_ref)
+    }
+
+    /// Number of compiled fragment records in this protocol.
+    pub(crate) fn fragment_count(&self) -> usize {
+        self.fragment_ids.len()
     }
 
     /// Borrow the interned identity of one build-time boundary declaration.
@@ -368,21 +382,18 @@ impl Protocol {
         index.get(declaration_id)
     }
 
-    /// Borrow the memoized continuation projection surface for one entry.
+    /// Resolve the memoized continuation projection surface for `(entry_id, request_path)`.
     ///
-    /// The graph walk that decides which top-level state keys a continuation
-    /// retains depends only on the compiled protocol, so it runs at most once
-    /// per entry for the lifetime of this [`Protocol`]. Memoization is a
-    /// slot-indexed table of [`OnceLock`] cells: after the first response for
-    /// an entry, every later response reads the plan through one acquire load
-    /// with no lock, no hash, and no reference-count traffic. The table itself
-    /// is allocated on first streaming use, so protocols that never stream pay
-    /// nothing. Failures are captured and replayed so the memo never re-walks a
-    /// graph that is known to be unusable.
+    /// Route-free entries use a lock-free `OnceLock` static plan with zero
+    /// route matching or locking per response. Routed entries scope the plan to
+    /// the matched route chain for `request_path` and cache plans by static
+    /// matched-route signature with bounded Clock eviction so parameterized
+    /// paths share one cached plan.
     pub(crate) fn continuation_state_plan(
         &self,
         entry_id: &str,
-    ) -> Result<&PreparedContinuationStatePlan, HandlerError> {
+        request_path: &str,
+    ) -> Result<Arc<ContinuationStatePlan>, HandlerError> {
         let slot = self
             .fragment_slot(entry_id)
             .ok_or_else(|| HandlerError::MissingFragment(entry_id.to_string()))?;
@@ -397,7 +408,8 @@ impl Protocol {
         let cell = plans
             .get(index)
             .ok_or_else(|| HandlerError::MissingFragment(entry_id.to_string()))?;
-        Ok(cell.get_or_init(|| PreparedContinuationStatePlan::new(&self.protocol, entry_id)))
+        let entry_plan = cell.get_or_init(|| EntryContinuationPlan::new(self, entry_id, slot));
+        entry_plan.resolve_for_request(self, entry_id, slot, request_path)
     }
 
     /// Borrow memoized MPA safe/excluded `<route>` patterns for `entry_id`.
@@ -2995,7 +3007,7 @@ fn collect_inventoryable_components_from_stack<'protocol>(
 
         // Reversed iteration so this LIFO stack pops children in document
         // order, giving deterministic, source-ordered component discovery.
-        for frag in frag_list.fragments.iter().rev() {
+        for (frag_idx, frag) in frag_list.fragments.iter().enumerate().rev() {
             match frag.fragment.as_ref() {
                 Some(Fragment::Component(component)) => {
                     stack.push(QueuedFragment {
@@ -3034,7 +3046,7 @@ fn collect_inventoryable_components_from_stack<'protocol>(
                 Some(Fragment::Route(route_frag)) => {
                     let is_selected = matched_route
                         .as_ref()
-                        .is_some_and(|(best_key, _)| best_key == route_frag.fragment_id.as_str());
+                        .is_some_and(|(best_idx, _)| *best_idx == frag_idx);
                     if is_selected && !route_frag.content_fragment_id.is_empty() {
                         stack.push(QueuedFragment {
                             id: &route_frag.content_fragment_id,
@@ -3160,10 +3172,14 @@ fn walk_route_children<'protocol>(
             break;
         }
 
-        let child_base = arena.intern_owned(route_matcher::compute_route_base(
-            ctx.request_path,
-            rm.consumed_segments,
-        ));
+        let child_base = if rm.consumed_segments > 0 {
+            arena.intern_owned(route_matcher::compute_route_base(
+                ctx.request_path,
+                rm.consumed_segments,
+            ))
+        } else {
+            base
+        };
 
         stack.push(QueuedFragment {
             id: &matched.fragment_id,
@@ -3275,7 +3291,7 @@ pub fn collect_nested_route_params(
             route_index,
         );
 
-        for frag in &frag_list.fragments {
+        for (frag_idx, frag) in frag_list.fragments.iter().enumerate() {
             match frag.fragment.as_ref() {
                 Some(Fragment::Component(component)) => {
                     stack.push(QueuedFragment {
@@ -3302,7 +3318,7 @@ pub fn collect_nested_route_params(
                 Some(Fragment::Route(route_frag)) => {
                     let is_selected = matched_route
                         .as_ref()
-                        .is_some_and(|(best_key, _)| best_key == route_frag.fragment_id.as_str());
+                        .is_some_and(|(best_idx, _)| *best_idx == frag_idx);
                     if is_selected && !route_frag.fragment_id.is_empty() {
                         if let Some((_, ref rm)) = matched_route {
                             // Collect params from this route level. Cloning
@@ -3360,9 +3376,10 @@ fn collect_params_from_children(
         if matched.children.is_empty() {
             break;
         }
-        let child_base = route_matcher::compute_route_base(request_path, rm.consumed_segments);
+        if rm.consumed_segments > 0 {
+            base = route_matcher::compute_route_base(request_path, rm.consumed_segments);
+        }
         current = &matched.children;
-        base = child_base;
     }
 }
 
@@ -3469,7 +3486,7 @@ fn collect_inventory_and_chain<'protocol>(
             index.route_index,
         );
 
-        for frag in &frag_list.fragments {
+        for (frag_idx, frag) in frag_list.fragments.iter().enumerate() {
             match frag.fragment.as_ref() {
                 Some(Fragment::Component(component)) => {
                     // Inventory: components are inventoryable
@@ -3510,7 +3527,7 @@ fn collect_inventory_and_chain<'protocol>(
                 Some(Fragment::Route(route_frag)) => {
                     let is_selected = matched_route
                         .as_ref()
-                        .is_some_and(|(best_key, _)| best_key == route_frag.fragment_id.as_str());
+                        .is_some_and(|(best_idx, _)| *best_idx == frag_idx);
                     if is_selected && !route_frag.content_fragment_id.is_empty() {
                         stack.push(QueuedFragment {
                             id: &route_frag.content_fragment_id,
@@ -3625,10 +3642,14 @@ fn walk_children_for_inventory_and_chain<'protocol>(
             break;
         }
 
-        let child_base = arena.intern_owned(route_matcher::compute_route_base(
-            ctx.request_path,
-            rm.consumed_segments,
-        ));
+        let child_base = if rm.consumed_segments > 0 {
+            arena.intern_owned(route_matcher::compute_route_base(
+                ctx.request_path,
+                rm.consumed_segments,
+            ))
+        } else {
+            base
+        };
 
         chain.push(RouteChainEntry {
             component: matched.fragment_id.clone(),
@@ -4254,9 +4275,6 @@ pub struct RouteChainEntry {
 pub(crate) struct RouteChainPlan {
     pub(crate) entries: Vec<RouteChainEntry>,
     pub(crate) document_style_targets: Vec<bool>,
-    // A componentless matched route has no chain entry, but its inline
-    // content can render a generated host in a hand-built protocol.
-    pub(crate) matched_inline_content: bool,
 }
 
 impl RouteChainEntry {
@@ -4344,7 +4362,6 @@ pub(crate) fn collect_route_chain_plan(
 ) -> RouteChainPlan {
     let mut chain = Vec::new();
     let mut document_style_targets = Vec::new();
-    let mut matched_inline_content = false;
     let mut visited_fragments = HashSet::new();
     let mut stack = vec![RouteChainWork {
         id: entry_id.to_string(),
@@ -4370,7 +4387,7 @@ pub(crate) fn collect_route_chain_plan(
             route_index,
         );
 
-        for frag in &frag_list.fragments {
+        for (frag_idx, frag) in frag_list.fragments.iter().enumerate() {
             match frag.fragment.as_ref() {
                 Some(Fragment::Component(component)) => {
                     stack.push(RouteChainWork {
@@ -4398,7 +4415,7 @@ pub(crate) fn collect_route_chain_plan(
                 Some(Fragment::Route(route_frag)) => {
                     let is_selected = matched_route
                         .as_ref()
-                        .is_some_and(|(best_key, _)| best_key == route_frag.fragment_id.as_str());
+                        .is_some_and(|(best_idx, _)| *best_idx == frag_idx);
                     if is_selected && !route_frag.fragment_id.is_empty() {
                         if let Some((_, ref rm)) = matched_route {
                             let targets_document = queued.targets_document
@@ -4445,8 +4462,6 @@ pub(crate) fn collect_route_chain_plan(
                                 },
                             );
                         }
-                    } else if is_selected && !route_frag.content_fragment_id.is_empty() {
-                        matched_inline_content = true;
                     }
                 }
                 _ => {}
@@ -4457,7 +4472,6 @@ pub(crate) fn collect_route_chain_plan(
     RouteChainPlan {
         entries: chain,
         document_style_targets,
-        matched_inline_content,
     }
 }
 
@@ -4498,8 +4512,11 @@ fn collect_chain_from_children(
             });
             output.document_style_targets.push(matched_targets_document);
             if !matched.children.is_empty() {
-                let child_base =
-                    route_matcher::compute_route_base(ctx.request_path, rm.consumed_segments);
+                let child_base = if rm.consumed_segments > 0 {
+                    route_matcher::compute_route_base(ctx.request_path, rm.consumed_segments)
+                } else {
+                    base
+                };
                 pending.push((&matched.children, child_base, matched_targets_document));
             }
         }
@@ -4625,8 +4642,9 @@ mod tests {
 
     #[test]
     fn continuation_state_plans_memoize_per_entry_without_locking() {
-        // Every response for an entry must read the same prepared plan through
-        // the slot table: no lock, no hash, and no per-response rebuild.
+        // Every response for a route-free entry must share the same prepared
+        // plan through the slot table: no lock, no hash, and no per-response
+        // rebuild.
         let mut fragments = HashMap::new();
         fragments.insert(
             "index.html".to_string(),
@@ -4637,35 +4655,36 @@ mod tests {
         );
         let prepared = Protocol::new(WebUIProtocol::new(fragments));
 
-        let first = prepared.continuation_state_plan("index.html").unwrap();
-        let second = prepared.continuation_state_plan("index.html").unwrap();
+        let first = prepared.continuation_state_plan("index.html", "/").unwrap();
+        let second = prepared
+            .continuation_state_plan("index.html", "/any/path")
+            .unwrap();
         assert!(
-            std::ptr::eq(first, second),
-            "a memoized plan must be borrowed, not rebuilt or cloned"
+            Arc::ptr_eq(&first, &second),
+            "a memoized plan must be shared, not rebuilt"
         );
         // The table reserves one cell per compiled record, so the cell must stay
         // small enough that a large protocol's lazy table is a rounding error.
-        let cell = std::mem::size_of::<OnceLock<PreparedContinuationStatePlan>>();
+        let cell = std::mem::size_of::<OnceLock<EntryContinuationPlan>>();
         assert!(
             cell <= 40,
             "continuation plan memo cell grew to {cell} bytes"
         );
 
         let barrier = Arc::new(Barrier::new(4));
-        let address = std::ptr::from_ref(first).addr();
+        let address = Arc::as_ptr(&first).addr();
         thread::scope(|scope| {
             for _ in 0..4 {
                 let barrier = Arc::clone(&barrier);
                 let prepared = &prepared;
                 scope.spawn(move || {
                     barrier.wait();
-                    let plan = prepared.continuation_state_plan("index.html").unwrap();
+                    let plan = prepared.continuation_state_plan("index.html", "/").unwrap();
                     assert_eq!(
-                        std::ptr::from_ref(plan).addr(),
+                        Arc::as_ptr(&plan).addr(),
                         address,
                         "concurrent responses must share one initialization"
                     );
-                    assert!(plan.resolve().is_ok());
                 });
             }
         });
@@ -4686,16 +4705,12 @@ mod tests {
         let prepared = Protocol::new(WebUIProtocol::new(fragments));
 
         for _ in 0..2 {
-            match prepared
-                .continuation_state_plan("index.html")
-                .and_then(|plan| plan.resolve())
-                .err()
-            {
+            match prepared.continuation_state_plan("index.html", "/").err() {
                 Some(HandlerError::MissingFragment(id)) => assert_eq!(id, "missing-card"),
                 other => panic!("expected a replayable missing-record failure, got {other:?}"),
             }
         }
-        match prepared.continuation_state_plan("absent.html").err() {
+        match prepared.continuation_state_plan("absent.html", "/").err() {
             Some(HandlerError::MissingFragment(id)) => assert_eq!(id, "absent.html"),
             other => panic!("expected a missing-entry diagnostic, got {other:?}"),
         }

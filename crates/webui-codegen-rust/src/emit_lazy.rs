@@ -179,9 +179,10 @@ fn emit_lazy_route_dispatchers(out: &mut String, analyzed: &AnalyzedProtocol) {
         "    if let Some((__idx, __rm)) = aot::routes::select_best_static_route_hit(__children, ctx.route_base_segs, __segs.as_slice()) {{"
     );
     let _ = writeln!(out, "        let __child = &__children[__idx];");
+    let _ = writeln!(out, "        let __saved_base = ctx.route_base_segs;");
     let _ = writeln!(
         out,
-        "        let __saved_base = std::mem::replace(&mut ctx.route_base_segs, __rm.consumed_segments);"
+        "        if __rm.consumed_segments > 0 {{ ctx.route_base_segs = __rm.consumed_segments; }}"
     );
     let _ = writeln!(out, "        ctx.route_children = __child.children;");
     let _ = writeln!(out, "        ctx.push_frame();");

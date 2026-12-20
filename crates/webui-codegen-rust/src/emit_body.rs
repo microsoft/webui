@@ -1583,10 +1583,9 @@ pub(crate) fn emit_route_fragment_with(
     }
     let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&open));
 
-    let comp_lit = rust_str_lit(&route.component);
     let _ = writeln!(
         out,
-        "{indent}if let Some((__midx, ref __rm)) = {} {{ if ROUTE_GROUP_{group_idx}[__midx].component == {comp_lit} {{",
+        "{indent}if let Some((__midx, ref __rm)) = {} {{ if __midx == {node_idx} {{",
         rctx.best_var
     );
     let inner = format!("{indent}    ");
@@ -1624,6 +1623,7 @@ pub(crate) fn emit_route_fragment_with(
     if !route.component.is_empty() {
         let owns_css = codegen::component_owns_css_tree(&route.component, rctx.protocol);
         if !owns_css && rctx.analyzed.has_style_closures {
+            let comp_lit = rust_str_lit(&route.component);
             let _ = writeln!(
                 out,
                 "{inner}emit_style_closure_by_name(out, ctx, {comp_lit}, false, false)?;"

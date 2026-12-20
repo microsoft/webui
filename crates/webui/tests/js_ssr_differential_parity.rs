@@ -3506,6 +3506,186 @@ fn parity_mixed_css_strategy_overrides_render_partial_and_stream() {
 }
 
 #[test]
+fn parity_outlet_absolute_root_child_preserves_parent_base() {
+    let files = [
+        (
+            "index.html",
+            concat!(
+                "<!doctype html><html><head><title>Nested Outlet</title></head><body>",
+                r#"<route path="/p" component="parent-shell">"#,
+                r#"<route path="/" component="root-shell">"#,
+                r#"<route path="leaf" component="leaf-page"></route>"#,
+                r#"<route path="other" component="other-page"></route>"#,
+                "</route></route>",
+                "</body></html>",
+            ),
+        ),
+        (
+            "parent-shell.html",
+            "<template><section><outlet></outlet></section></template>",
+        ),
+        (
+            "root-shell.html",
+            "<template><main><outlet></outlet></main></template>",
+        ),
+        ("leaf-page.html", "<template><p>{{leafVal}}</p></template>"),
+        (
+            "other-page.html",
+            "<template><p>{{otherVal}}</p></template>",
+        ),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+    let state = json!({ "leafVal": "LEAF", "otherVal": "OTHER" });
+    let state_str = serde_json::to_string(&state).unwrap();
+    let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", "/p/leaf"));
+    let rust_partial = fx
+        .protocol
+        .render_partial_json(&state_str, "index.html", "/p/leaf", "")
+        .expect("rust partial");
+    assert!(rust_html.contains("<p>LEAF</p>"));
+    assert!(rust_partial.contains(r#""component":"leaf-page""#));
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([
+            { "kind": "render", "name": "outlet-abs-root", "state": state, "options": { "requestPath": "/p/leaf" } },
+            { "kind": "partial", "name": "outlet-abs-root-partial", "state": state, "entry": "index.html", "requestPath": "/p/leaf", "inventory": "" }
+        ]),
+    );
+    assert_route_html_parity(
+        "outlet abs-root render /p/leaf",
+        res[0]["html"].as_str().unwrap(),
+        &rust_html,
+    );
+    assert_json_parity(
+        "outlet abs-root partial /p/leaf",
+        res[1]["json"].as_str().unwrap(),
+        &rust_partial,
+    );
+}
+
+#[test]
+fn parity_shared_component_sibling_routes_activate_only_matched_sibling() {
+    let files = [
+        (
+            "index.html",
+            concat!(
+                "<!doctype html><html><head><title>Shared Siblings</title></head><body>",
+                r#"<route path="/first" component="shared-view">"#,
+                r#"<route path="child" component="first-child"></route>"#,
+                "</route>",
+                r#"<route path="/second" component="shared-view">"#,
+                r#"<route path="child" component="second-child"></route>"#,
+                "</route>",
+                "</body></html>",
+            ),
+        ),
+        (
+            "shared-view.html",
+            "<template><section><p>{{label}}</p><outlet></outlet></section></template>",
+        ),
+        (
+            "shared-view.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class SharedView extends WebUIElement { @observable label = ""; }
+customElements.define("shared-view", SharedView);"#,
+        ),
+        (
+            "first-child.html",
+            "<template><span>{{firstOnly}}</span></template>",
+        ),
+        (
+            "first-child.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class FirstChild extends WebUIElement { @observable firstOnly = ""; }
+customElements.define("first-child", FirstChild);"#,
+        ),
+        (
+            "second-child.html",
+            "<template><span>{{secondOnly}}</span></template>",
+        ),
+        (
+            "second-child.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class SecondChild extends WebUIElement { @observable secondOnly = ""; }
+customElements.define("second-child", SecondChild);"#,
+        ),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+    let state = json!({
+        "label": "Only Once",
+        "firstOnly": "UNMATCHED_FIRST_SECRET",
+        "secondOnly": "MATCHED_SECOND_VALUE",
+        "unrelated": "NEVER_EMITTED"
+    });
+    let state_str = serde_json::to_string(&state).unwrap();
+    let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", "/second/child"));
+    let rust_partial = fx
+        .protocol
+        .render_partial_json(&state_str, "index.html", "/second/child", "")
+        .expect("rust partial");
+    assert_eq!(
+        rust_html.matches(" active>").count(),
+        2,
+        "only the matched parent + child routes must activate: {rust_html}"
+    );
+    assert_eq!(
+        rust_partial.matches(r#""component":"shared-view""#).count(),
+        1,
+        "route chain must contain exactly one shared-view entry: {rust_partial}"
+    );
+    assert!(
+        !rust_html.contains("UNMATCHED_FIRST_SECRET")
+            && !rust_partial.contains("UNMATCHED_FIRST_SECRET"),
+        "unmatched sibling route state must not leak into emitted state"
+    );
+    assert!(
+        rust_html.contains("MATCHED_SECOND_VALUE") && rust_partial.contains("MATCHED_SECOND_VALUE")
+    );
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([
+            { "kind": "render", "name": "shared-sibling-render", "state": state, "options": { "requestPath": "/second/child" } },
+            { "kind": "partial", "name": "shared-sibling-partial", "state": state, "entry": "index.html", "requestPath": "/second/child", "inventory": "" }
+        ]),
+    );
+    let js_html = res[0]["html"].as_str().unwrap();
+    let js_partial = res[1]["json"].as_str().unwrap();
+    assert!(
+        !js_html.contains("UNMATCHED_FIRST_SECRET")
+            && !js_partial.contains("UNMATCHED_FIRST_SECRET"),
+        "AOT JS must not retain unmatched sibling state: {js_html} / {js_partial}"
+    );
+    assert_route_html_parity("shared sibling render /second/child", js_html, &rust_html);
+    assert_json_parity(
+        "shared sibling partial /second/child",
+        js_partial,
+        &rust_partial,
+    );
+}
+
+#[test]
 fn parity_routed_light_dom_shell_outlet_deferred_boundaries_b_c_a() {
     let files = [
         (

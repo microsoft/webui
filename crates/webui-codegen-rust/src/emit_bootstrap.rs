@@ -1582,7 +1582,7 @@ fn emit_dynamic_route_and_reachability_helpers(
     );
     let _ = writeln!(
         out,
-        "                                    __cbase = __cm.consumed_segments;"
+        "                                    if __cm.consumed_segments > 0 {{ __cbase = __cm.consumed_segments; }}"
     );
     let _ = writeln!(out, "                                    if traverse_child_components {{ __stack.push((__cr.component, __cbase, __cur_td)); }}");
     let _ = writeln!(
@@ -1749,7 +1749,7 @@ fn emit_dynamic_route_and_reachability_helpers(
     );
     let _ = writeln!(
         out,
-        "                                    __cbase = __cm.consumed_segments;"
+        "                                    if __cm.consumed_segments > 0 {{ __cbase = __cm.consumed_segments; }}"
     );
     let _ = writeln!(out, "                                    let __inv = __cr.component_idx.filter(|&i| COMPONENTS.get(i as usize).is_some_and(|c| c.has_template_payload));");
     let _ = writeln!(
