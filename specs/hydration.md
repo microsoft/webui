@@ -355,10 +355,17 @@ definitions, no `w-render`/`w-hydrate` work policy, no
 `<slot>`/`<script>`/`<style>`/`<boundary>`/`<route>`/`<outlet>`/`<if lazy>`/
 named `<for id>`/virtual repeat/`@event`/`w-ref`). Direct low-level
 `HtmlParser` callers keep inlining disabled by default so consumers that do not
-forward style-only resources never lose leaf CSS. When no up-front projection
-manifest is pinned, a bounded Oxc local script scan discovers non-sibling
-`.define('tag')` registrations before compilation (failing closed when scanning
-is incomplete due to dynamic/computed `.define(...)`, symlinks, or file limits).
+forward style-only resources never lose leaf CSS. When no up-front projection manifest is pinned, a bounded Oxc script scan
+discovers non-sibling `.define('tag')` registrations across `app_dir`, local
+and resolved npm `--components` sources (following in-boundary symlinks,
+relative imports, `#subpath` package `imports`, static-literal `require(...)`
+and dynamic `import(...)`, explicit HTML `<script src>`, and declared package
+entries/exports, while skipping non-runtime `*.test.*`/`*.spec.*`/`*.stories.*`/
+`*.d.{ts,mts,cts}` and `__tests__`/`__mocks__`/`__snapshots__` entries during
+implicit directory walks) before compilation, failing closed when scanning is
+incomplete due to unresolved or missing package runtime targets, unmapped
+root-relative HTML scripts, escaping/broken code symlinks, dynamic/computed
+`.define(...)`/`require(...)`/`import(...)`, or file/directory limits.
 In split `prepare_build` workflows, `finish()` checks late projection manifests
 against inlined leaves and dematerializes any colliding tag from retained
 in-memory preparation sources (failing closed if dematerialization would widen

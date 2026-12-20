@@ -12,7 +12,9 @@
 use std::path::Path;
 
 use oxc::allocator::Allocator;
-use oxc::ast::ast::{Argument, CallExpression, Expression, ImportDeclarationSpecifier, Statement};
+use oxc::ast::ast::{
+    Argument, CallExpression, Expression, ImportDeclarationSpecifier, Statement, TSModuleReference,
+};
 use oxc::ast::AstKind;
 use oxc::parser::Parser;
 use oxc::semantic::SemanticBuilder;
@@ -64,62 +66,8 @@ impl StaticImportScanner {
 
         let mut raw_edges: Vec<(String, usize)> = Vec::new();
         for statement in &parsed.program.body {
-            match statement {
-                Statement::ImportDeclaration(decl) => {
-                    if decl.import_kind.is_type() {
-                        continue;
-                    }
-                    if let Some(specifiers) = &decl.specifiers {
-                        if !specifiers.is_empty()
-                            && specifiers.iter().all(|spec| match spec {
-                                ImportDeclarationSpecifier::ImportSpecifier(named) => {
-                                    named.import_kind.is_type()
-                                }
-                                ImportDeclarationSpecifier::ImportDefaultSpecifier(_)
-                                | ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => false,
-                            })
-                        {
-                            continue;
-                        }
-                    }
-                    if let Some(specifier) = decl.source.value.as_str() {
-                        raw_edges.push((
-                            specifier.to_owned(),
-                            usize::try_from(decl.span.start).unwrap_or(0),
-                        ));
-                    }
-                }
-                Statement::ExportFromDeclaration(decl) => {
-                    if decl.export_kind.is_type() {
-                        continue;
-                    }
-                    if !decl.specifiers.is_empty()
-                        && decl
-                            .specifiers
-                            .iter()
-                            .all(|spec| spec.export_kind.is_type())
-                    {
-                        continue;
-                    }
-                    if let Some(specifier) = decl.source.value.as_str() {
-                        raw_edges.push((
-                            specifier.to_owned(),
-                            usize::try_from(decl.span.start).unwrap_or(0),
-                        ));
-                    }
-                }
-                Statement::ExportAllDeclaration(decl) => {
-                    if decl.export_kind.is_type() {
-                        continue;
-                    }
-                    if let Some(specifier) = decl.source.value.as_str() {
-                        raw_edges.push((
-                            specifier.to_owned(),
-                            usize::try_from(decl.span.start).unwrap_or(0),
-                        ));
-                    }
-                }
-                _ => {}
+            if let Some((specifier, offset)) = extract_static_esm_edge(statement) {
+                raw_edges.push((specifier.to_owned(), offset));
             }
         }
 
@@ -181,6 +129,179 @@ impl StaticImportScanner {
         }
         complete
     }
+
+    /// Single-pass ownership scan extracting both literal `.define('tag')`
+    /// registrations and all runtime module dependency specifiers (static ESM
+    /// `import`/`export ... from`, TypeScript `import x = require(...)`,
+    /// static-literal `require(...)` / `module.require(...)`, and static-literal
+    /// dynamic `import(...)`).
+    ///
+    /// Returns `None` if parsing reports diagnostics or any dynamic/computed
+    /// `.define(...)`, `require(...)`, or `import(...)` is encountered so
+    /// callers can fail closed.
+    #[must_use]
+    pub fn scan_ownership(
+        &mut self,
+        path: &Path,
+        source: &str,
+        tags_out: &mut Vec<String>,
+    ) -> Option<Vec<String>> {
+        let has_define_word = source.contains("define");
+        let has_custom_elements = source.contains("customElements");
+        let has_import = source.contains("import");
+        let has_export = source.contains("export");
+        let has_require = source.contains("require");
+        let has_module = source.contains("module");
+        if !has_define_word
+            && !has_custom_elements
+            && !has_import
+            && !has_export
+            && !has_require
+            && !has_module
+        {
+            return Some(Vec::new());
+        }
+
+        self.allocator.reset();
+        let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
+        let parsed = Parser::new(&self.allocator, source, source_type).parse();
+        if !parsed.diagnostics.is_empty() {
+            return None;
+        }
+
+        let mut specifiers = Vec::new();
+        for statement in &parsed.program.body {
+            if let Some((spec, _)) = extract_static_esm_edge(statement) {
+                specifiers.push(spec.to_owned());
+            } else if let Statement::TSImportEqualsDeclaration(decl) = statement {
+                if !decl.import_kind.is_type() {
+                    if let TSModuleReference::ExternalModuleReference(ext) = &decl.module_reference
+                    {
+                        if let Some(spec) = ext.expression.value.as_str() {
+                            specifiers.push(spec.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+
+        let needs_node_scan = has_define_word
+            || has_custom_elements
+            || has_require
+            || has_module
+            || (has_import && source.contains('('));
+        if !needs_node_scan {
+            return Some(specifiers);
+        }
+
+        let built = SemanticBuilder::new()
+            .with_build_nodes(true)
+            .build(&parsed.program);
+
+        let mut complete = true;
+        for node in built.semantic.nodes().iter() {
+            match node.kind() {
+                AstKind::CallExpression(call) => {
+                    if !extract_define_call_tag(call, has_define_word, tags_out)
+                        || !extract_require_call_specifier(call, &mut specifiers)
+                    {
+                        complete = false;
+                    }
+                }
+                AstKind::ImportExpression(imp) => {
+                    if let Some(spec) = static_string_expr(&imp.source) {
+                        specifiers.push(spec.to_owned());
+                    } else {
+                        complete = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        complete.then_some(specifiers)
+    }
+}
+
+fn extract_static_esm_edge<'a>(statement: &'a Statement<'a>) -> Option<(&'a str, usize)> {
+    match statement {
+        Statement::ImportDeclaration(decl) => {
+            if decl.import_kind.is_type() {
+                return None;
+            }
+            if let Some(specifiers) = &decl.specifiers {
+                if !specifiers.is_empty()
+                    && specifiers.iter().all(|spec| match spec {
+                        ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                            named.import_kind.is_type()
+                        }
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(_)
+                        | ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => false,
+                    })
+                {
+                    return None;
+                }
+            }
+            decl.source
+                .value
+                .as_str()
+                .map(|s| (s, usize::try_from(decl.span.start).unwrap_or(0)))
+        }
+        Statement::ExportFromDeclaration(decl) => {
+            if decl.export_kind.is_type() {
+                return None;
+            }
+            if !decl.specifiers.is_empty()
+                && decl
+                    .specifiers
+                    .iter()
+                    .all(|spec| spec.export_kind.is_type())
+            {
+                return None;
+            }
+            decl.source
+                .value
+                .as_str()
+                .map(|s| (s, usize::try_from(decl.span.start).unwrap_or(0)))
+        }
+        Statement::ExportAllDeclaration(decl) => {
+            if decl.export_kind.is_type() {
+                return None;
+            }
+            decl.source
+                .value
+                .as_str()
+                .map(|s| (s, usize::try_from(decl.span.start).unwrap_or(0)))
+        }
+        _ => None,
+    }
+}
+
+fn extract_require_call_specifier(call: &CallExpression<'_>, out: &mut Vec<String>) -> bool {
+    let is_require = match &call.callee {
+        Expression::Identifier(id) => id.name == "require",
+        Expression::StaticMemberExpression(member) => {
+            member.property.name == "require"
+                && matches!(&member.object, Expression::Identifier(obj) if obj.name == "module")
+        }
+        Expression::ComputedMemberExpression(member) if matches!(&member.object, Expression::Identifier(obj) if obj.name == "module") => {
+            match static_string_expr(&member.expression) {
+                Some(prop) => prop == "require",
+                None => return false,
+            }
+        }
+        _ => false,
+    };
+    if !is_require {
+        return true;
+    }
+    let Some(first) = call.arguments.first() else {
+        return false;
+    };
+    let Some(spec) = static_string_arg(first) else {
+        return false;
+    };
+    out.push(spec.to_owned());
+    true
 }
 
 fn static_string_arg<'a>(arg: &'a Argument<'a>) -> Option<&'a str> {
@@ -491,5 +612,74 @@ const arrow = () => ArrowLeaf.define('arrow-leaf');
             "const m = 'define'; SharedLeaf[m]('shared-leaf');",
             &mut dynamic_tags,
         ));
+    }
+
+    #[test]
+    fn scan_ownership_extracts_tags_static_require_and_dynamic_import_edges() {
+        let source = r#"
+import type { Ignored } from './types-only';
+import './static-esm.js';
+const cjs = require('./cjs-dep.cjs');
+const mod = module.require('./mod-dep.cjs');
+async function load() {
+  return import('./dyn-dep.test.js');
+}
+Widget.define('owned-widget');
+void cjs; void mod; void load;
+"#;
+        let mut scanner = StaticImportScanner::new();
+        let mut tags = Vec::new();
+        let edges = scanner
+            .scan_ownership(Path::new("entry.ts"), source, &mut tags)
+            .unwrap();
+        assert_eq!(tags, ["owned-widget"]);
+        assert_eq!(
+            edges,
+            [
+                "./static-esm.js",
+                "./cjs-dep.cjs",
+                "./mod-dep.cjs",
+                "./dyn-dep.test.js"
+            ]
+        );
+
+        let mut fail_tags = Vec::new();
+        assert!(scanner
+            .scan_ownership(
+                Path::new("dyn-req.cjs"),
+                "const p = './a'; require(p);",
+                &mut fail_tags,
+            )
+            .is_none());
+        assert!(scanner
+            .scan_ownership(
+                Path::new("dyn-imp.js"),
+                "const p = './a'; import(p);",
+                &mut fail_tags,
+            )
+            .is_none());
+        let mut comp_tags = Vec::new();
+        let comp_edges = scanner
+            .scan_ownership(
+                Path::new("comp-req.cjs"),
+                "module['require']('./comp.test.cjs');",
+                &mut comp_tags,
+            )
+            .unwrap();
+        assert_eq!(comp_edges, ["./comp.test.cjs"]);
+        assert!(scanner
+            .scan_ownership(
+                Path::new("dyn-mod.cjs"),
+                "const m = 'require'; module[m]('./a.cjs');",
+                &mut fail_tags,
+            )
+            .is_none());
+        assert!(scanner
+            .scan_ownership(
+                Path::new("split-mod.cjs"),
+                "module['re' + 'quire']('./a.test.cjs');",
+                &mut fail_tags,
+            )
+            .is_none());
     }
 }

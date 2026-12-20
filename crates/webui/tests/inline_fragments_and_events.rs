@@ -2077,3 +2077,160 @@ fn round4_regressions_mixed_braces_inline_style_missing_preds_events_and_split_d
         with_col_built.protocol.components["known-comp"].hydration_keys
     );
 }
+
+#[test]
+fn w_inline_ignores_colocated_test_spec_and_declaration_files() {
+    let root = TempDir::new().unwrap();
+    let app_dir = root.path().join("src");
+    fs::create_dir_all(app_dir.join("ui-badge")).unwrap();
+    fs::create_dir_all(app_dir.join("__tests__")).unwrap();
+
+    fs::write(
+        app_dir.join("index.html"),
+        "<!doctype html><html><body><ui-badge label=\"New\">Hi</ui-badge></body></html>",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("ui-badge/ui-badge.html"),
+        "<template w-inline=\"host\"><span class=\"badge\">{{label}}<slot></slot></span></template>",
+    )
+    .unwrap();
+    // Co-located unit test importing a relative helper outside `app_dir` that
+    // does not resolve on disk, plus a spec file, declaration file, and `__tests__`
+    // dynamic mock registration. None of these are browser runtime modules.
+    fs::write(
+        app_dir.join("ui-badge/ui-badge.test.ts"),
+        "import { renderFixture } from '../../../test-helpers/missing-alias';\nconst mockTag = 'mock-badge';\ncustomElements.define(mockTag, class extends HTMLElement {});\nvoid renderFixture;\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("ui-badge/ui-badge.spec.ts"),
+        "import '../../../test-helpers/spec-setup';\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("ui-badge/ui-badge.d.ts"),
+        "export declare const badgeVersion: string;\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("__tests__/harness.ts"),
+        "import '../../test-helpers/env';\nconst dyn = 'test-el';\ncustomElements.define(dyn, class extends HTMLElement {});\n",
+    )
+    .unwrap();
+
+    let built = build(light_options(&app_dir)).unwrap();
+    assert!(!built.protocol.fragments.contains_key("ui-badge"));
+    let html = render_rust_ssr(&built.protocol_bytes, &json!({}));
+    assert!(html.contains("<ui-badge"), "{html}");
+    assert!(html.contains("New"), "{html}");
+
+    let split_built = prepare_build(light_options(&app_dir))
+        .unwrap()
+        .finish(Vec::new())
+        .unwrap();
+    assert!(!split_built.protocol.fragments.contains_key("ui-badge"));
+}
+
+#[test]
+fn w_inline_scans_resolved_npm_package_components_and_preserves_soundness() {
+    let root = TempDir::new().unwrap();
+    let app_dir = root.path().join("app");
+    let pkg_dir = root.path().join("node_modules/@scope/ui-kit");
+    fs::create_dir_all(app_dir.join("app-badge")).unwrap();
+    fs::create_dir_all(pkg_dir.join("components/kit-button")).unwrap();
+    fs::create_dir_all(pkg_dir.join("components/kit-pill")).unwrap();
+    fs::create_dir_all(pkg_dir.join("dist")).unwrap();
+
+    fs::write(
+        pkg_dir.join("package.json"),
+        r#"{
+  "name": "@scope/ui-kit",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "webui": { "components": ["./components"] }
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("components/kit-button/kit-button.html"),
+        "<button class=\"kit-btn\">{{label}}</button>",
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("components/kit-button/kit-button.ts"),
+        "export class KitButton extends HTMLElement { static define(_t: string) {} }\nKitButton.define('kit-button');\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("components/kit-button/kit-button.test.ts"),
+        "import '../../../nonexistent-test-setup';\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("components/kit-pill/kit-pill.html"),
+        "<template w-inline=\"host\"><em><slot></slot></em></template>",
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("dist/index.js"),
+        "export class KitButton extends HTMLElement { static define(_t) {} }\nKitButton.define('kit-button');\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("dist/index.d.ts"),
+        "export declare class KitButton extends HTMLElement {}\n",
+    )
+    .unwrap();
+
+    fs::write(
+        app_dir.join("index.html"),
+        "<!doctype html><html><body><app-badge>Local</app-badge><kit-pill>Pkg</kit-pill><kit-button label=\"Go\"></kit-button></body></html>",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("app-badge/app-badge.html"),
+        "<template w-inline=\"host\"><b><slot></slot></b></template>",
+    )
+    .unwrap();
+
+    let mut opts = light_options(&app_dir);
+    opts.components = vec!["@scope/ui-kit".to_string()];
+
+    let built = build(opts.clone()).unwrap();
+    assert!(!built.protocol.fragments.contains_key("app-badge"));
+    assert!(!built.protocol.fragments.contains_key("kit-pill"));
+    assert!(built.protocol.fragments.contains_key("kit-button"));
+
+    let split_built = prepare_build(opts.clone())
+        .unwrap()
+        .finish(Vec::new())
+        .unwrap();
+    assert!(!split_built.protocol.fragments.contains_key("app-badge"));
+    assert!(!split_built.protocol.fragments.contains_key("kit-pill"));
+
+    // Negative soundness check: if the package's exported dist/index.js actually
+    // registers `<kit-pill>` via `.define('kit-pill')`, build MUST reject it
+    // with `INLINE_FRAGMENT_WITH_SCRIPT`.
+    fs::write(
+        pkg_dir.join("dist/index.js"),
+        "export class KitButton extends HTMLElement { static define(_t) {} }\nKitButton.define('kit-button');\nKitButton.define('kit-pill');\n",
+    )
+    .unwrap();
+    let err = build(opts).unwrap_err();
+    let webui::WebUIError::Parse {
+        source: webui_parser::ParserError::Template(diag),
+        ..
+    } = err
+    else {
+        panic!("expected INLINE_FRAGMENT_WITH_SCRIPT diagnostic, got: {err}");
+    };
+    assert_eq!(
+        diag.error_code(),
+        Some(webui_parser::codes::INLINE_FRAGMENT_WITH_SCRIPT)
+    );
+}
