@@ -68,6 +68,10 @@ struct PlaywrightSuite {
     pre_script: Option<&'static str>,
     test_script: &'static str,
     update_snapshots_script: &'static str,
+    /// Browsers declared in this suite's `playwright.config.ts`.
+    supported_browsers: &'static [&'static str],
+    /// Whether this suite's `playwright.config.ts` filters projects via `WEBUI_BROWSERS`.
+    reads_browsers_env: bool,
 }
 
 const SUITES: &[PlaywrightSuite] = &[
@@ -80,6 +84,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: None,
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "calculator",
@@ -90,6 +96,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: None,
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "contact-book-manager",
@@ -100,6 +108,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: None,
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "commerce",
@@ -110,6 +120,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: None,
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "routes",
@@ -120,6 +132,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: None,
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "todo-fast",
@@ -130,6 +144,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: None,
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "component-assets",
@@ -140,6 +156,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: Some("build"),
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "lazy-ui",
@@ -150,6 +168,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: Some("build"),
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "todo-webui",
@@ -160,6 +180,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: None,
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "streaming",
@@ -170,6 +192,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: None,
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "streaming-out-of-order",
@@ -180,6 +204,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: Some("build"),
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium", "firefox"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "webui-framework",
@@ -190,6 +216,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: None,
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium", "firefox", "webkit"],
+        reads_browsers_env: true,
     },
     PlaywrightSuite {
         name: "webui-delivery",
@@ -200,6 +228,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: Some("build:e2e"),
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium", "firefox", "webkit"],
+        reads_browsers_env: true,
     },
     PlaywrightSuite {
         name: "webui-press",
@@ -210,6 +240,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: Some("build:e2e"),
         test_script: "test:e2e",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
 ];
 
@@ -277,8 +309,9 @@ pub fn run(args: &[String]) -> ExitCode {
     set_env_var("CARGO_INCREMENTAL", "0");
 
     // Filter to apps that exist on disk (and honor --level1 / --level2 suite classification
-    // and --browsers overlap so Chromium-only example suites are not launched for Firefox/WebKit).
+    // and per-suite --browsers overlap so unsupported suites are skipped cleanly).
     let mut suites: Vec<&PlaywrightSuite> = Vec::new();
+    let mut suite_project_args: HashMap<&'static str, Vec<String>> = HashMap::new();
     for suite in SUITES.iter() {
         if !Path::new(suite.dir).join("package.json").exists() {
             continue;
@@ -305,16 +338,28 @@ pub fn run(args: &[String]) -> ExitCode {
             continue;
         }
         if let Some(ref browsers) = requested_browsers {
-            let supports_multi_browser = matches!(suite.name, "webui-framework" | "webui-delivery");
-            let has_overlap = supports_multi_browser || browsers.iter().any(|b| b == "chromium");
-            if !has_overlap {
+            let overlap: Vec<&str> = suite
+                .supported_browsers
+                .iter()
+                .copied()
+                .filter(|b| browsers.iter().any(|req| req == b))
+                .collect();
+            if overlap.is_empty() {
                 eprintln!(
-                    "  {} skipping suite '{}' (only supports chromium; requested --browsers={})",
+                    "  {} skipping suite '{}' (supports {}; requested --browsers={})",
                     console::style("–").dim(),
                     suite.name,
+                    suite.supported_browsers.join(","),
                     browsers.join(","),
                 );
                 continue;
+            }
+            if !suite.reads_browsers_env && overlap.len() < suite.supported_browsers.len() {
+                let mut extra = Vec::with_capacity(overlap.len());
+                for b in overlap {
+                    extra.push(format!("--project={b}"));
+                }
+                suite_project_args.insert(suite.name, extra);
             }
         }
         suites.push(suite);
@@ -556,9 +601,13 @@ pub fn run(args: &[String]) -> ExitCode {
                 suite.test_script
             };
             let done = completed.clone();
+            let extra_args = suite_project_args
+                .get(suite.name)
+                .cloned()
+                .unwrap_or_default();
             Some(thread::spawn(move || {
                 let start = Instant::now();
-                let (success, output) = run_test(&name, &dir, test_script);
+                let (success, output) = run_test(&name, &dir, test_script, &extra_args);
                 let elapsed = start.elapsed().as_secs_f64();
                 let n = done.fetch_add(1, Ordering::SeqCst) + 1;
                 let icon = if success {
@@ -637,8 +686,16 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
-fn run_test(name: &str, dir: &Path, script: &str) -> (bool, String) {
-    let mut cmd = util::build_command("pnpm", &[script]);
+fn run_test(name: &str, dir: &Path, script: &str, extra_args: &[String]) -> (bool, String) {
+    let mut args: Vec<&str> = Vec::with_capacity(extra_args.len() + 2);
+    args.push(script);
+    if !extra_args.is_empty() {
+        args.push("--");
+        for arg in extra_args {
+            args.push(arg.as_str());
+        }
+    }
+    let mut cmd = util::build_command("pnpm", &args);
     cmd.current_dir(dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

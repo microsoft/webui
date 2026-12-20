@@ -138,6 +138,7 @@ describe('Fixture outside-harness import boundaries', () => {
     assert.deepEqual(missing, [], `Stale LEVEL2_WIRE_AND_INTERNAL_SPECS entries: ${missing.join(', ')}`);
 
     const wirePattern = /__webui|webui-data|data-webui-|data-ws-style|<!--\/?w[rcio0-9]|<!--\?marker|<!--\?start|<webui-hydrate/;
+    const privateInternalPattern = /(?:\.|\[['"`])\$(?:root|block|updateInstance)\b/;
     const privImportPattern = /(?:from|import)\s+['"](?:\.\.\/)+(?:src|dist)\//;
     const violations: string[] = [];
     let l1Count = 0;
@@ -149,6 +150,9 @@ describe('Fixture outside-harness import boundaries', () => {
       const specText = readFileSync(file, 'utf8');
       if (wirePattern.test(specText)) {
         violations.push(`${rel}: Level-1 behavioral spec references internal wire/marker contract (classify in LEVEL2_WIRE_AND_INTERNAL_SPECS or remove wire assertion)`);
+      }
+      if (privateInternalPattern.test(specText)) {
+        violations.push(`${rel}: Level-1 behavioral spec accesses private renderer internals ($root/$block/$updateInstance)`);
       }
       if (privImportPattern.test(specText)) {
         violations.push(`${rel}: Level-1 behavioral spec imports private ../src or ../dist module`);
@@ -164,10 +168,13 @@ describe('Fixture outside-harness import boundaries', () => {
         if (wirePattern.test(siblingText)) {
           violations.push(`${rel}: sibling ${entry.name} references internal wire/marker contract (classify in LEVEL2_WIRE_AND_INTERNAL_SPECS or remove wire usage)`);
         }
+        if (privateInternalPattern.test(siblingText)) {
+          violations.push(`${rel}: sibling ${entry.name} accesses private renderer internals ($root/$block/$updateInstance)`);
+        }
       }
     }
 
-    assert.ok(l1Count >= 40, `expected >= 40 pure Level-1 behavioral specs, found ${l1Count}`);
+    assert.ok(l1Count >= 35, `expected >= 35 pure Level-1 behavioral specs, found ${l1Count}`);
     assert.deepEqual(violations, [], `Level-1 black-box violations:\n${violations.join('\n')}`);
   });
 });

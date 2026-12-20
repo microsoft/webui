@@ -85,7 +85,10 @@ every rule below to prevent SSR/hydration divergence.
 
 - **Missing operands in predicates (server):** Unlike bare identifiers, a missing `left`
   or missing `right` path in a comparison predicate returns
-  `ExpressionError::MissingValue` on the server (never silently `false`).
+  `ExpressionError::MissingValue` at the `webui-expressions` API boundary (never
+  silently `false`). At the SSR render boundary, `webui-handler::evaluate_condition`
+  maps `MissingValue` to `false` for the **whole condition** (including negated
+  conditions).
 - **Right operand classification (`PredicateOperand::classify`):**
   - Quoted `'...'` / `"..."` -> string literal.
   - `true` / `false` -> boolean literal (`"null"` is **not** a literal and is
@@ -98,10 +101,14 @@ every rule below to prevent SSR/hydration divergence.
   - Numeric equality compares mathematically across `i64`/`u64`/`f64` for
     **top-level** operands (`1 == 1.0`, exact 64-bit integer comparison without
     `f64` precision loss).
-  - Deep equality on nested array/object entries uses `strict_shallow_equals`
-    (`crates/webui-state/src/source.rs`), which does **not** coerce integer vs.
-    floating-point representations inside containers (`[1] != [1.0]` and
-    `{"a":1} != {"a":1.0}`).
+  - Deep equality on nested array/object entries in **interpreted and AOT Rust SSR**
+    uses `strict_shallow_equals` (`crates/webui-state/src/source.rs`), which does
+    **not** coerce integer vs. floating-point representations inside containers
+    (`[1] != [1.0]` and `{"a":1} != {"a":1.0}`). **AOT JS SSR exception
+    (`webui-codegen-js`):** JSON decoding turns both `1` and `1.0` into the same
+    JavaScript `Number`, and `_eq` in `crates/webui-codegen-js/src/runtime.rs`
+    compares nested scalars with `===`, so `[1] == [1.0]` evaluates to `true` in
+    AOT JS SSR.
 - **Ordering (`>`, `<`, `>=`, `<=`):** Converts each operand to `f64` via:
   - Number -> `f64`
   - String -> Rust `str::parse::<f64>()` directly (including Rust's accepted
