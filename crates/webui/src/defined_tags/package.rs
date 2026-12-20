@@ -149,7 +149,7 @@ pub(super) fn resolve_subpath_import(
     let mut saw_missing = false;
     let policy = TargetPolicy {
         require_existing: false,
-        allow_declaration_only: true,
+        allow_declaration_only: false,
     };
 
     while let Some(node) = stack.pop() {
@@ -503,8 +503,14 @@ fn queue_concrete_package_script(
         return queue_extensionless_package_target(scope, clean_target, policy, pending_scripts);
     }
 
-    if is_html_path(&candidate) {
-        return Ok(TargetOutcome::NonScript);
+    // Legacy CJS entries such as `"main": "./dist/register.test"` have a
+    // non-script dot suffix that still resolves to `register.test.js`.
+    if !is_html_path(&candidate) {
+        let probed = resolve_relative_script_candidates(pkg_root, clean_target);
+        if !probed.is_empty() {
+            queue_validated_candidates(containment_root, origin_package, probed, pending_scripts)?;
+            return Ok(TargetOutcome::Collected);
+        }
     }
     Ok(TargetOutcome::NonScript)
 }

@@ -12,7 +12,7 @@
 
 mod package;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -41,6 +41,7 @@ pub(crate) struct ScanContext<'a> {
     pub(crate) component_sources: &'a [String],
     pub(crate) modules_out: Option<&'a Path>,
     pub(crate) component_asset_roots: &'a [String],
+    pub(crate) component_modules: &'a BTreeMap<String, String>,
     pub(crate) asset_base: Option<&'a str>,
 }
 
@@ -200,6 +201,18 @@ pub(crate) fn scan_local_defined_tags(ctx: &ScanContext<'_>) -> Result<Vec<Strin
     for root in &scan_roots {
         state.scan_dir(root)?;
     }
+    // Follow explicitly configured local `component_modules` targets relative to
+    // `generated_modules_dir` so dev-named or `__tests__` mappings are scanned.
+    let modules_dir = state.generated_modules_dir.clone();
+    for specifier in ctx.component_modules.values() {
+        if specifier.starts_with("./") || specifier.starts_with("../") {
+            state.queue_relative_specifier(&modules_dir, specifier, None)?;
+        } else if specifier.starts_with('/') {
+            state.queue_html_script_src(&modules_dir, specifier, None)?;
+        } else if specifier.starts_with('#') {
+            state.queue_subpath_import(&modules_dir, specifier, None)?;
+        }
+    }
     while let Some(pending) = state.pending_scripts.pop() {
         state.scan_script_file(&pending)?;
     }
@@ -218,7 +231,7 @@ fn scan_root_priority(root: &ScanRoot) -> u8 {
     }
 }
 
-type ImportsCacheEntry = Option<(PathBuf, Map<String, Value>)>;
+type ImportsCacheEntry = Result<Option<(PathBuf, Map<String, Value>)>, String>;
 
 struct LocalTagScan {
     scanner: StaticImportScanner,
@@ -261,6 +274,14 @@ impl LocalTagScan {
         ancestors: &[PathBuf],
         walk: &mut DirWalkState<'_>,
     ) -> Result<(), String> {
+        // Skip resolved npm/workspace package roots during implicit local app
+        // walks so package containment and export scoping are always enforced
+        // by the package's own scan roots.
+        if walk.root.origin_package.is_none()
+            && self.packages.iter().any(|pkg| pkg.root == canonical_dir)
+        {
+            return Ok(());
+        }
         let is_wildcard = matches!(walk.root.filter, ScanFilter::Wildcard(_));
         if is_wildcard {
             if ancestors.iter().any(|a| a == &canonical_dir) {
@@ -359,6 +380,12 @@ impl LocalTagScan {
     ) -> Result<(), String> {
         match &root.filter {
             ScanFilter::Discoverable => {
+                // Apply dev-file/declaration exclusions to the entry's own name
+                // before inspecting a symlink's target so e.g. `badge.test.ts ->
+                // __tests__/mock.ts` stays excluded during implicit walks.
+                if is_dev_only_script(alias_path) || is_declaration_script(alias_path) {
+                    return Ok(());
+                }
                 if is_discoverable_script_path(alias_path)
                     || is_discoverable_script_path(target_path)
                 {
@@ -371,7 +398,10 @@ impl LocalTagScan {
                 }
             }
             ScanFilter::AllExecutable => {
-                if is_executable_script_path(alias_path) || is_executable_script_path(target_path) {
+                if is_executable_script_path(alias_path)
+                    || is_executable_script_path(target_path)
+                    || alias_path.extension().is_none()
+                {
                     self.scan_script_file(&PendingScript::new(
                         alias_path.to_path_buf(),
                         root.origin_package,
@@ -512,6 +542,8 @@ impl LocalTagScan {
         for specifier in specifiers {
             if specifier.starts_with("./") || specifier.starts_with("../") {
                 self.queue_relative_specifier(parent, specifier, origin_package)?;
+            } else if specifier.starts_with('/') {
+                self.queue_html_script_src(parent, specifier, origin_package)?;
             } else if specifier.starts_with('#') {
                 self.queue_subpath_import(parent, specifier, origin_package)?;
             }
@@ -531,7 +563,11 @@ impl LocalTagScan {
             .package_imports_cache
             .entry(cache_key)
             .or_insert_with(|| load_nearest_package_imports(parent, stop_at.as_deref()));
-        let Some((imports_pkg_root, imports_map)) = nearest.as_ref() else {
+        let nearest_opt = match nearest {
+            Ok(opt) => opt,
+            Err(err) => return Err(err.clone()),
+        };
+        let Some((imports_pkg_root, imports_map)) = nearest_opt.as_ref() else {
             return Err(fail_scan(format!(
                 "unresolved `#subpath` import `{specifier}` from '{}' (no enclosing package.json `imports` map)",
                 parent.display()
@@ -583,6 +619,20 @@ impl LocalTagScan {
         }
         let candidates = resolve_relative_script_candidates(parent, clean);
         if candidates.is_empty() {
+            // Reject broken or cyclic symlinks at explicitly imported code paths
+            // (including inside excluded directories such as `__tests__`).
+            if fs::symlink_metadata(&probe)
+                .ok()
+                .is_some_and(|meta| meta.file_type().is_symlink())
+                && (probe.extension().is_none()
+                    || is_executable_script_path(&probe)
+                    || is_html_path(&probe))
+            {
+                return Err(fail_scan(format!(
+                    "broken or cyclic symlink at import `{specifier}` from '{}'",
+                    parent.display()
+                )));
+            }
             // Exclude existing non-code asset imports (e.g. `../package.json`,
             // `../theme.css`, `../types.d.ts`) and declaration-only TS modules.
             if (probe.is_file() && !is_executable_script_path(&probe) && !is_html_path(&probe))
@@ -598,6 +648,10 @@ impl LocalTagScan {
                         self.packages[pkg_idx].root.display()
                     )));
                 }
+                return Err(fail_scan(format!(
+                    "unresolved package runtime import `{specifier}` from '{}'",
+                    parent.display()
+                )));
             } else if clean.starts_with("../") && !self.is_inside_roots(&probe) {
                 return Err(fail_scan(format!(
                     "unresolved relative import `{specifier}` from '{}' outside scan roots",
@@ -885,13 +939,18 @@ fn collect_asset_url_prefixes(asset_base: Option<&str>) -> Vec<String> {
 fn symlink_file_is_relevant(alias_path: &Path, target_path: &Path, root: &ScanRoot) -> bool {
     match &root.filter {
         ScanFilter::Discoverable => {
+            if is_dev_only_script(alias_path) || is_declaration_script(alias_path) {
+                return false;
+            }
             is_discoverable_script_path(alias_path)
                 || is_discoverable_script_path(target_path)
                 || is_html_path(alias_path)
                 || is_html_path(target_path)
         }
         ScanFilter::AllExecutable => {
-            is_executable_script_path(alias_path) || is_executable_script_path(target_path)
+            is_executable_script_path(alias_path)
+                || is_executable_script_path(target_path)
+                || alias_path.extension().is_none()
         }
         ScanFilter::Wildcard(pattern) => {
             path_matches_wildcard(alias_path, &root.boundary, pattern)
@@ -948,10 +1007,7 @@ fn has_uri_scheme(src: &str) -> bool {
     false
 }
 
-fn load_nearest_package_imports(
-    start: &Path,
-    stop_at: Option<&Path>,
-) -> Option<(PathBuf, Map<String, Value>)> {
+fn load_nearest_package_imports(start: &Path, stop_at: Option<&Path>) -> ImportsCacheEntry {
     for dir in start.ancestors() {
         if let Some(boundary) = stop_at {
             if !dir.starts_with(boundary) {
@@ -959,24 +1015,65 @@ fn load_nearest_package_imports(
             }
         }
         let pkg_json = dir.join("package.json");
-        let Ok(meta) = fs::metadata(&pkg_json) else {
-            if stop_at.is_some_and(|b| dir == b) {
-                break;
+        let meta = match fs::metadata(&pkg_json) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if stop_at.is_some_and(|b| dir == b) {
+                    break;
+                }
+                continue;
             }
-            continue;
+            Err(_) => {
+                return Err(fail_scan(format!(
+                    "cannot inspect package manifest '{}'",
+                    pkg_json.display()
+                )));
+            }
         };
-        if !meta.is_file() || meta.len() > MAX_SCAN_FILE_BYTES {
-            return None;
+        if !meta.is_file() {
+            return Err(fail_scan(format!(
+                "package manifest '{}' is not a regular file",
+                pkg_json.display()
+            )));
         }
-        let text = fs::read_to_string(&pkg_json).ok()?;
-        let parsed: Value = serde_json::from_str(&text).ok()?;
+        if meta.len() > MAX_SCAN_FILE_BYTES {
+            return Err(fail_scan(format!(
+                "package manifest '{}' exceeds {MAX_SCAN_FILE_BYTES}-byte scan size limit",
+                pkg_json.display()
+            )));
+        }
+        let text = fs::read_to_string(&pkg_json).map_err(|_| {
+            fail_scan(format!(
+                "cannot read package manifest '{}'",
+                pkg_json.display()
+            ))
+        })?;
+        let parsed: Value = serde_json::from_str(&text).map_err(|_| {
+            fail_scan(format!(
+                "invalid JSON in package manifest '{}'",
+                pkg_json.display()
+            ))
+        })?;
         // Stop at the nearest enclosing `package.json` per Node's
         // `LOOKUP_PACKAGE_SCOPE`, even when it has no `imports` field.
-        let imports = parsed.get("imports")?.as_object()?.clone();
-        let canonical_dir = fs::canonicalize(dir).ok()?;
-        return Some((canonical_dir, imports));
+        let Some(imports_val) = parsed.get("imports").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let imports = imports_val.as_object().ok_or_else(|| {
+            fail_scan(format!(
+                "invalid `imports` field in package manifest '{}'",
+                pkg_json.display()
+            ))
+        })?;
+        let canonical_dir = fs::canonicalize(dir).map_err(|_| {
+            fail_scan(format!(
+                "cannot resolve package directory '{}'",
+                dir.display()
+            ))
+        })?;
+        return Ok(Some((canonical_dir, imports.clone())));
     }
-    None
+    Ok(None)
 }
 
 fn script_extension(path: &Path) -> Option<&str> {
@@ -1288,11 +1385,13 @@ mod tests {
     use tempfile::TempDir;
 
     fn scan_tags(app_dir: &Path, component_sources: &[String]) -> Result<Vec<String>, String> {
+        let empty_modules = BTreeMap::new();
         scan_local_defined_tags(&ScanContext {
             app_dir,
             component_sources,
             modules_out: None,
             component_asset_roots: &[],
+            component_modules: &empty_modules,
             asset_base: None,
         })
     }
@@ -2057,11 +2156,13 @@ mod tests {
         let symlinks_ok = link_dir(&pkg.join("src_export"), &pkg.join("dist/link")).is_ok()
             && link_dir(&pkg.join("dist/other"), &pkg.join("dist/alias")).is_ok();
 
+        let empty_modules = BTreeMap::new();
         let tags = scan_local_defined_tags(&ScanContext {
             app_dir: &app_dir,
             component_sources: &["@scope/r2-kit".to_string()],
             modules_out: Some(&generated_dir),
             component_asset_roots: &["settings-dialog".to_string()],
+            component_modules: &empty_modules,
             asset_base: None,
         })
         .unwrap();
@@ -2093,5 +2194,94 @@ mod tests {
                 "missing `alias-wildcard-tag` in {tags:?}"
             );
         }
+    }
+
+    #[test]
+    fn round3_rooted_imports_component_modules_folder_extensionless_and_error_reporting() {
+        let root = TempDir::new().unwrap();
+        let app_dir = root.path().join("src");
+        fs::create_dir_all(app_dir.join("__tests__")).unwrap();
+
+        // Rooted runtime `import '/root-imp.test.js'` + `component_modules` local target
+        // + package with folder-export extensionless script + legacy `"main": "./dist/reg.test"`.
+        fs::write(app_dir.join("entry.ts"), "import '/root-imp.test.js';\n").unwrap();
+        fs::write(
+            app_dir.join("root-imp.test.js"),
+            "RootImp.define('rooted-import-tag');\n",
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("__tests__/mapped.test.js"),
+            "MappedEl.define('mapped-mod-tag');\n",
+        )
+        .unwrap();
+
+        let pkg = root.path().join("node_modules/@scope/r3-kit");
+        fs::create_dir_all(pkg.join("dist")).unwrap();
+        fs::create_dir_all(pkg.join("folder")).unwrap();
+        fs::write(
+            pkg.join("package.json"),
+            r#"{
+  "name": "@scope/r3-kit",
+  "main": "./dist/reg.test",
+  "exports": { "./folder/": "./folder/" }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("dist/reg.test.js"),
+            "LegacyDotTest.define('legacy-dot-test-tag');\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("folder/bare-mod"),
+            "FolderBare.define('folder-bare-tag');\n",
+        )
+        .unwrap();
+
+        let component_modules = BTreeMap::from([(
+            "mapped-owner".to_string(),
+            "./__tests__/mapped.test.js".to_string(),
+        )]);
+        let tags = scan_local_defined_tags(&ScanContext {
+            app_dir: &app_dir,
+            component_sources: &["@scope/r3-kit".to_string()],
+            modules_out: None,
+            component_asset_roots: &[],
+            component_modules: &component_modules,
+            asset_base: None,
+        })
+        .unwrap();
+        assert_eq!(
+            tags,
+            [
+                "folder-bare-tag",
+                "legacy-dot-test-tag",
+                "mapped-mod-tag",
+                "rooted-import-tag",
+            ]
+        );
+
+        // `#subpath` pointing to missing runtime file with sibling `.d.ts` must fail closed.
+        let decl_root = TempDir::new().unwrap();
+        let decl_app = decl_root.path().join("src");
+        fs::create_dir_all(&decl_app).unwrap();
+        fs::write(
+            decl_root.path().join("package.json"),
+            r##"{"name":"d","imports":{"#reg":"./src/reg.js"}}"##,
+        )
+        .unwrap();
+        fs::write(decl_app.join("reg.d.ts"), "export declare const x: 1;\n").unwrap();
+        fs::write(decl_app.join("index.ts"), "import '#reg';\n").unwrap();
+        assert!(scan_tags(&decl_app, &[]).is_err());
+
+        // Malformed `package.json` reports JSON error instead of missing-imports-map.
+        let bad_root = TempDir::new().unwrap();
+        let bad_app = bad_root.path().join("src");
+        fs::create_dir_all(&bad_app).unwrap();
+        fs::write(bad_root.path().join("package.json"), "{invalid json").unwrap();
+        fs::write(bad_app.join("index.ts"), "import '#reg';\n").unwrap();
+        let bad_err = scan_tags(&bad_app, &[]).unwrap_err();
+        assert!(bad_err.contains("invalid JSON"), "{bad_err}");
     }
 }

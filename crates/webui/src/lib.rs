@@ -684,15 +684,12 @@ struct InliningSetup {
 #[inline(never)]
 pub(crate) fn unverified_inline_fragment_ownership_error(
     tags: &HashSet<String>,
-    reason: Option<&str>,
+    reason: &str,
 ) -> WebUIError {
     let mut sorted: Vec<&str> = tags.iter().map(String::as_str).collect();
     sorted.sort_unstable();
-    let detail = reason.unwrap_or(
-        "unresolved package `--components` source, missing runtime export/entry, unresolved `#subpath` import, unmapped root-relative HTML script, parse error, dynamic `.define(...)`/`require(...)`/`import(...)`, escaping symlink, or scan limit",
-    );
     WebUIError::InvalidBuildOptions(format!(
-        "cannot verify scriptless ownership for `<template w-inline>` fragment(s) ({}) because ownership scanning was incomplete ({detail}); supply a projection manifest from your bundler, or resolve the reported dynamic registration/loader, missing package entry, or unmapped script URL",
+        "cannot verify scriptless ownership for `<template w-inline>` fragment(s) ({}) because ownership scanning was incomplete ({reason}); supply a projection manifest from your bundler, or resolve the reported dynamic registration/loader, missing package entry, or unmapped script URL",
         sorted.join(", ")
     ))
 }
@@ -750,6 +747,7 @@ fn configure_inlining_and_preload_projection(
                 component_sources: &options.components,
                 modules_out: options.modules_out.as_deref(),
                 component_asset_roots: &options.component_asset_roots,
+                component_modules: &options.component_modules,
                 asset_base: options.asset_base.as_deref(),
             };
             match defined_tags::scan_local_defined_tags(&scan_ctx) {
@@ -1122,12 +1120,13 @@ fn build_protocol_inner_with_sources(
         parser.committed_inlined_leaves().into_iter().collect();
     let inlined_fragment_tags: HashSet<String> =
         parser.inline_fragment_tags().into_iter().collect();
-    if !allow_late_manifests && ownership_scan_error.is_some() && !inlined_fragment_tags.is_empty()
-    {
-        return Err(unverified_inline_fragment_ownership_error(
-            &inlined_fragment_tags,
-            ownership_scan_error.as_deref(),
-        ));
+    if !allow_late_manifests && !inlined_fragment_tags.is_empty() {
+        if let Some(reason) = ownership_scan_error.as_deref() {
+            return Err(unverified_inline_fragment_ownership_error(
+                &inlined_fragment_tags,
+                reason,
+            ));
+        }
     }
     // Build protocol (consumes parser)
     let mut fragment_records = parser.into_fragment_records();

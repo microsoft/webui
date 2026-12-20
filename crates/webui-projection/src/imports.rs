@@ -151,7 +151,14 @@ impl StaticImportScanner {
         let has_import = source.contains("import");
         let has_export = source.contains("export");
         let has_require = source.contains("require");
-        if !has_define_word && !has_custom_elements && !has_import && !has_export && !has_require {
+        let has_module = source.contains("module");
+        if !has_define_word
+            && !has_custom_elements
+            && !has_import
+            && !has_export
+            && !has_require
+            && !has_module
+        {
             return Some(Vec::new());
         }
 
@@ -181,6 +188,7 @@ impl StaticImportScanner {
         let needs_node_scan = has_define_word
             || has_custom_elements
             || has_require
+            || has_module
             || (has_import && source.contains('('));
         if !needs_node_scan {
             return Some(specifiers);
@@ -663,6 +671,13 @@ void cjs; void mod; void load;
             .scan_ownership(
                 Path::new("dyn-mod.cjs"),
                 "const m = 'require'; module[m]('./a.cjs');",
+                &mut fail_tags,
+            )
+            .is_none());
+        assert!(scanner
+            .scan_ownership(
+                Path::new("split-mod.cjs"),
+                "module['re' + 'quire']('./a.test.cjs');",
                 &mut fail_tags,
             )
             .is_none());
