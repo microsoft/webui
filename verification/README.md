@@ -9,12 +9,12 @@ Harness.
 
 | Layer | Tool | Location | Verifies live code directly? | CI Cadence |
 |---|---|---|---|---|
-| **Outside Harness (L1 Behavioral + L2 Wire)** | Playwright + static boundary guard | `packages/webui-framework/tests/conformance-manifest.ts`, `packages/webui-framework/src/fixture-conformance-boundaries.test.ts` | Yes (Chromium, Firefox, WebKit) | PR (Chromium + Firefox/WebKit smoke) & Nightly (full 3-browser) |
+| **Outside Harness (L1 Behavioral + L2 Wire)** | Playwright + static boundary guard | `packages/webui-framework/tests/conformance-manifest.ts`, `packages/webui-framework/src/fixture-conformance-boundaries.test.ts` | Yes (Chromium, Firefox, WebKit) | PR (Chromium) & Nightly (full 3-browser) |
 | **Rust Property Testing** | `proptest` | `crates/webui-{state,expressions,css,handler}/tests/proptest_*.rs` | Yes | PR (`cargo xtask test`) & Nightly (`PROPTEST_CASES=10000`) |
 | **Cross-Engine & Rust↔TS Differential Oracles** | `proptest` + Node | `crates/webui/tests/differential_oracle.rs`, `crates/webui/tests/js_ssr_differential_parity.rs`, `crates/webui-codegen-rust/tests/` | Yes | PR & Nightly |
 | **TypeScript Property Oracles** | `fast-check` | `packages/webui-framework/src/fastcheck-oracle.test.ts`, `packages/webui-framework/tests/fixtures/fastcheck-oracle/` | Yes | PR & Nightly |
 | **Coverage-Guided Fuzzing** | `cargo-fuzz` (`libFuzzer`) | `fuzz/fuzz_targets/fuzz_*.rs`, `fuzz/corpus/`, `crates/webui/tests/fuzz_corpus_replay.rs` | Yes | PR (seed replay) & Nightly (timed fuzzing) |
-| **Undefined-Behavior VM (C ABI)** | Miri (`-Zmiri-strict-provenance`) | `crates/webui-ffi/tests/ffi_test.rs` | Yes (`webui-ffi`) | PR & Nightly |
+| **Undefined-Behavior VM (C ABI)** | Miri (`-Zmiri-strict-provenance`) | `crates/webui-ffi/tests/ffi_test.rs` | Yes (`webui-ffi`) | Nightly |
 | **Exhaustive State-Machine Checking** | Stateright | `crates/webui-handler/tests/stateright_streaming_vm.rs`, `crates/webui/tests/stateright_delivery_epochs.rs` | Yes (`StreamingSession`) + delivery epoch model | PR & Nightly |
 | **Bounded Formal Proofs (2^64 bit-level)** | Kani (`#[cfg(kani)]`) | `crates/webui-handler/src/html_encode.rs`, `crates/webui-state/src/tape/mod.rs` | Yes (in-module) | Nightly |
 | **Unbounded Deductive Proofs** | Verus (Z3) | `verification/verus/` | Standalone reference models (isolated from workspace) | Nightly |
