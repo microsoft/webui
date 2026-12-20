@@ -21,7 +21,8 @@ use crate::analyze::{
 };
 use crate::emit_render::{build_dynamic_loop_arg, MAX_INLINE_DEPTH};
 use crate::expr::{
-    emit_condition_expr, emit_resolve_expr, ConditionDirective, ConditionSite, LexicalScope,
+    emit_condition_expr, emit_resolve_expr, ConditionDirective, ConditionSite, KeyPool,
+    LexicalScope,
 };
 use crate::js_str::{html_escape, push_js_string};
 use crate::CodegenError;
@@ -32,6 +33,7 @@ struct StreamGen<'a, 'b> {
     deferred_helpers: &'b mut String,
     analyzed: &'b AnalyzedProtocol<'a>,
     needed: &'b mut BTreeSet<&'a str>,
+    keys: &'b mut KeyPool,
     temp_id: &'b mut usize,
     has_routes: bool,
     route_counter: &'b mut usize,
@@ -46,6 +48,7 @@ pub(crate) fn emit_streaming<'a>(
     out: &mut String,
     analyzed: &AnalyzedProtocol<'a>,
     needed: &mut BTreeSet<&'a str>,
+    keys: &mut KeyPool,
 ) -> Result<(), CodegenError> {
     if !analyzed.flags.has_boundaries {
         emit_zero_boundary_streaming(out);
@@ -71,7 +74,7 @@ pub(crate) fn emit_streaming<'a>(
             || fragment_list_has_routes(&list.fragments)
             || has_outlet(&list.fragments);
         if needs_gen {
-            emit_streaming_generator(out, analyzed, frag_id, slot, needed)?;
+            emit_streaming_generator(out, analyzed, frag_id, needed, keys)?;
             streamed_slots.push((frag_id, slot));
         }
     }
@@ -106,9 +109,9 @@ export function streamResponse(options) {
       if (started) throw new Error("the streaming response has already started");
       started = true;
       try {
-        const html = _renderInternal(state, options, true);
+        const bytes = _renderInternal(state, options, true, true);
         done = true;
-        return { bytes: _enc(html), done: true };
+        return { bytes, done: true };
       } catch (err) {
         failed = true;
         throw err;
@@ -165,9 +168,37 @@ fn emit_streaming_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
 const _MAX_UPDATABLE = 128;
 const _MAX_SPANS = 32;
 const _MAX_KEYED = 512;
+function _strPromoteBw(ctx, extraLen) {
+  const est = ctx.out.length + extraLen;
+  const cap = est > _bwStreamHint ? ((est + 8191) & ~4095) : _bwStreamHint;
+  const w = _bwNew(cap);
+  if (ctx.out.length > 0) {
+    _bwStr(w, ctx.out);
+    ctx.out = "";
+  }
+  ctx.bw = w;
+  return w;
+}
+function _strPut(ctx, chunk) {
+  const n = chunk.length;
+  if (n === 0) return;
+  if (ctx.bw !== null) {
+    _bwStr(ctx.bw, chunk);
+  } else if (ctx.str !== null && !ctx.str.captureStr && (ctx.out.length + n >= 4096)) {
+    _bwStr(_strPromoteBw(ctx, n), chunk);
+  } else {
+    ctx.out += chunk;
+  }
+}
 function _strWrite(ctx, chunk) {
+  const n = chunk.length;
+  if (n === 0) return;
   if (ctx.str !== null && ctx.str.openActive) {
     ctx.str.openBuf += chunk;
+  } else if (ctx.bw !== null) {
+    _bwStr(ctx.bw, chunk);
+  } else if (ctx.str !== null && !ctx.str.captureStr && (ctx.out.length + n >= 4096)) {
+    _bwStr(_strPromoteBw(ctx, n), chunk);
   } else {
     ctx.out += chunk;
   }
@@ -181,8 +212,29 @@ function _strRecordStyleSource(st, name, inelig) {
   _setBit(st.inlineStyleSrcs, si);
   return true;
 }
-function _strRecordTag(st, tag) {
+function _strRecordTagBit(st, tag, b, m) {
   if (st.activeBoundary !== null) {
+    if ((st.capBits[b] & m) === 0) {
+      st.capBits[b] |= m;
+      st.capTags.push(tag);
+    }
+    return;
+  }
+  if (st.openSpans.length > 0) {
+    const sp = st.openSpans[st.openSpans.length - 1];
+    if ((sp.capBits[b] & m) === 0) {
+      sp.capBits[b] |= m;
+      sp.capTags.push(tag);
+    }
+    return;
+  }
+  throw new Error("streaming root outside boundary: " + tag);
+}
+function _strRecordTag(st, tag) {
+  const idx = _CIDX[tag];
+  if (idx !== undefined) { _strRecordTagBit(st, tag, idx >> 3, 1 << (idx & 7)); return; }
+  if (st.activeBoundary !== null) {
+    if (st.capSeen === null) st.capSeen = new Set();
     if (!st.capSeen.has(tag)) {
       st.capSeen.add(tag);
       st.capTags.push(tag);
@@ -191,6 +243,7 @@ function _strRecordTag(st, tag) {
   }
   if (st.openSpans.length > 0) {
     const sp = st.openSpans[st.openSpans.length - 1];
+    if (sp.capSeen === null) sp.capSeen = new Set();
     if (!sp.capSeen.has(tag)) {
       sp.capSeen.add(tag);
       sp.capTags.push(tag);
@@ -229,6 +282,36 @@ function _strConsumeParserRoot(st, tag) {
   if (st.pendingRoot !== tag) throw new Error("mismatched streaming root for " + tag);
   st.pendingRoot = null;
 }
+function _strFastRoot(st, tag, b, m) {
+  if (st.pendingSpanTag !== null) throw new Error("mismatched streaming root for " + tag);
+  if (!st.headMarker) throw new Error("streaming protocol is missing the required `head_start` signal before `component host`");
+  if (st.activeBoundary !== null) {
+    if ((st.capBits[b] & m) === 0) { st.capBits[b] |= m; st.capTags.push(tag); }
+    let r = " data-ws";
+    if (st.pendingSpanHost !== null) r += ' data-ws-span="' + st.pendingSpanHost + '"';
+    if (st.currentSpan !== null) r += ' data-ws-enclosing="' + st.currentSpan + '"';
+    return r;
+  }
+  if (st.currentSpan === null && st.pendingSpanHost === null) {
+    throw new Error("streaming root outside boundary: " + tag);
+  }
+  if (st.openSpans.length === 0) throw new Error("streaming root outside boundary: " + tag);
+  const sp = st.openSpans[st.openSpans.length - 1];
+  if ((sp.capBits[b] & m) === 0) { sp.capBits[b] |= m; sp.capTags.push(tag); }
+  return st.pendingSpanHost !== null ? ' data-ws data-ws-span="' + st.pendingSpanHost + '"' : " data-ws";
+}
+function _strFastRootAny(st, tag) {
+  if (st.pendingSpanTag !== null) throw new Error("mismatched streaming root for " + tag);
+  if (!st.headMarker) throw new Error("streaming protocol is missing the required `head_start` signal before `component host`");
+  if (st.activeBoundary === null && st.currentSpan === null && st.pendingSpanHost === null) {
+    throw new Error("streaming root outside boundary: " + tag);
+  }
+  let r = " data-ws";
+  if (st.pendingSpanHost !== null) r += ' data-ws-span="' + st.pendingSpanHost + '"';
+  if (st.activeBoundary !== null && st.currentSpan !== null) r += ' data-ws-enclosing="' + st.currentSpan + '"';
+  _strRecordTag(st, tag);
+  return r;
+}
 function _strPrepGenRootStr(ctx, tag) {
   const st = ctx.str;
   _strRequireHead(st, "route component host");
@@ -242,7 +325,7 @@ function _strPrepGenRootStr(ctx, tag) {
   return m;
 }
 function _strPrepGenRoot(ctx, tag) {
-  ctx.out += _strPrepGenRootStr(ctx, tag);
+  _strPut(ctx, _strPrepGenRootStr(ctx, tag));
 }
 function _strConsumeGenRoot(st, tag) {
   if (!st.genRootReady) throw new Error("generated streaming root missing for " + tag);
@@ -251,19 +334,19 @@ function _strConsumeGenRoot(st, tag) {
 function _strRunBoundaryFree(ctx, fn) {
   const st = ctx.str;
   const swapSpan = st.activeBoundary === null && st.openSpans.length > 0;
-  let savedTags, savedSeen, savedIss;
+  let savedTags, savedBits, savedSeen, savedIss;
   if (swapSpan) {
     const sp = st.openSpans[st.openSpans.length - 1];
-    savedTags = st.capTags; savedSeen = st.capSeen; savedIss = st.inlineStyleSrcs;
-    st.capTags = sp.capTags; st.capSeen = sp.capSeen; st.inlineStyleSrcs = sp.inlineStyleSrcs;
+    savedTags = st.capTags; savedBits = st.capBits; savedSeen = st.capSeen; savedIss = st.inlineStyleSrcs;
+    st.capTags = sp.capTags; st.capBits = sp.capBits; st.capSeen = sp.capSeen; st.inlineStyleSrcs = sp.inlineStyleSrcs;
   }
   try {
     return fn();
   } finally {
     if (swapSpan) {
       const sp = st.openSpans[st.openSpans.length - 1];
-      sp.capTags = st.capTags; sp.capSeen = st.capSeen; sp.inlineStyleSrcs = st.inlineStyleSrcs;
-      st.capTags = savedTags; st.capSeen = savedSeen; st.inlineStyleSrcs = savedIss;
+      sp.capTags = st.capTags; sp.capBits = st.capBits; sp.capSeen = st.capSeen; sp.inlineStyleSrcs = st.inlineStyleSrcs;
+      st.capTags = savedTags; st.capBits = savedBits; st.capSeen = savedSeen; st.inlineStyleSrcs = savedIss;
     }
   }
 }
@@ -625,7 +708,7 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
   }
   const templatesJson = _HYDRATION ? _buildBootstrapTemplatesJson(newTmplTags, knownInv) : null;
   const invHex = _encTrimInv(invDelta);
-  ctx.out += _strScriptOpen(ctx) + ">[" + seq + "," + kind + "," + target + "," + _writeBootstrapJson({
+  _strPut(ctx, _strScriptOpen(ctx) + ">[" + seq + "," + kind + "," + target + "," + _writeBootstrapJson({
     styleInv,
     ab: firstCheckpoint ? ctx.ab : null,
     docLinkRoot: (firstCheckpoint && _HAS_ROUTES && (_CSS_MASK & 1)) ? ctx.entryId : null,
@@ -643,9 +726,9 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
     styleSpecs,
     templatesJson,
     virtualSeeds: null,
-  }) + "]</script>";
-  if (deferredMods.length > 0) ctx.out += _emitBatchImportmap(deferredMods, ctx.nonce);
-  ctx.out += "<webui-hydrate></webui-hydrate>";
+  }) + "]</script>");
+  if (deferredMods.length > 0) _strPut(ctx, _emitBatchImportmap(deferredMods, ctx.nonce));
+  _strPut(ctx, "<webui-hydrate></webui-hydrate>");
 
   if (updatable) {
     // Update plan = authored hydration keys + navigation/template keys.
@@ -695,13 +778,14 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
     rs.narrowTags = (!reqFull && hasNarrow) ? curNarrowTags : [];
   }
   st.capTags = [];
-  st.capSeen = new Set();
+  st.capBits.fill(0);
+  st.capSeen = null;
   st.bootstrapSent = true;
   st.nextSeq++;
 }
 function _strEmitTerminal(ctx) {
   const st = ctx.str;
-  ctx.out += _strScriptOpen(ctx) + ">[" + st.nextSeq + ",4,0,{}]</script><webui-hydrate></webui-hydrate>";
+  _strPut(ctx, _strScriptOpen(ctx) + ">[" + st.nextSeq + ",4,0,{}]</script><webui-hydrate></webui-hydrate>");
   st.nextSeq++;
   st.bodyEnded = true;
 }
@@ -713,10 +797,13 @@ fn emit_streaming_generator<'a>(
     out: &mut String,
     analyzed: &AnalyzedProtocol<'a>,
     frag_id: &'a str,
-    slot: usize,
     needed: &mut BTreeSet<&'a str>,
+    keys: &mut KeyPool,
 ) -> Result<(), CodegenError> {
     let Some(list) = analyzed.protocol.fragments.get(frag_id) else {
+        return Ok(());
+    };
+    let Some(&slot) = analyzed.fragment_slots.get(frag_id) else {
         return Ok(());
     };
     let fragments = list.fragments.as_slice();
@@ -753,6 +840,7 @@ fn emit_streaming_generator<'a>(
             deferred_helpers: &mut deferred_helpers,
             analyzed,
             needed,
+            keys,
             temp_id: &mut temp_id,
             has_routes,
             route_counter: &mut route_counter,
@@ -787,7 +875,7 @@ fn emit_streaming_slice<'a>(
                 idx += 1;
             }
             Some(Fragment::Signal(sig)) => {
-                emit_streaming_signal(g.out, g.analyzed, sig, scope, g.temp_id);
+                emit_streaming_signal(g, sig, scope);
                 idx += 1;
             }
             Some(Fragment::Attribute(attr)) => {
@@ -832,7 +920,7 @@ fn emit_streaming_slice<'a>(
                 idx = end_idx + 1;
             }
             Some(Fragment::Boundary(boundary)) => {
-                emit_streaming_boundary(g.out, boundary, scope, g.temp_id)?;
+                emit_streaming_boundary(g.out, boundary, scope, g.keys, g.temp_id)?;
                 idx += 1;
             }
             Some(Fragment::BoundaryEnd(declaration_id)) => {
@@ -889,6 +977,7 @@ fn emit_deferrable_streaming_boundary<'a>(
             deferred_helpers: &mut nested_helpers,
             analyzed: g.analyzed,
             needed: g.needed,
+            keys: g.keys,
             temp_id: g.temp_id,
             has_routes,
             route_counter: g.route_counter,
@@ -932,7 +1021,7 @@ fn emit_deferrable_streaming_boundary<'a>(
                 .and_then(|s| s.strip_suffix("}}"))
                 .unwrap_or(raw)
                 .trim();
-            emit_resolve_expr(trimmed, scope)
+            emit_resolve_expr(trimmed, scope, g.keys)
         }
         None => "undefined".to_owned(),
     };
@@ -968,16 +1057,18 @@ fn emit_deferrable_streaming_boundary<'a>(
 }
 
 fn emit_streaming_signal(
-    out: &mut String,
-    analyzed: &AnalyzedProtocol<'_>,
+    g: &mut StreamGen<'_, '_>,
     sig: &WebUIFragmentSignal,
     scope: &LexicalScope<'_>,
-    temp_id: &mut usize,
 ) {
+    let out = &mut *g.out;
+    let analyzed = g.analyzed;
+    let keys = &mut *g.keys;
+    let temp_id = &mut *g.temp_id;
     if let Some(structural) = structural_signal_value(sig) {
         if structural == "head_start" {
             out.push_str("  if (ctx.str.headMarker) throw new Error(\"duplicate head_start\");\n");
-            out.push_str("  ctx.out += '<meta name=\"webui-streaming\" content=\"1\">';\n");
+            out.push_str("  _strPut(ctx, '<meta name=\"webui-streaming\" content=\"1\">');\n");
             out.push_str("  ctx.str.headMarker = true;\n");
             return;
         }
@@ -996,8 +1087,8 @@ fn emit_streaming_signal(
             out.push_str("  if (ctx.str.activeBoundary !== null) throw new Error(\"body_end while boundary active\");\n");
             out.push_str("  if (ctx.str.openSpans.length > 0) throw new Error(\"body ended before every component span closed\");\n");
             out.push_str("  if (!ctx.str.bodyInjectEmitted) {\n");
-            out.push_str("    if (ctx.bodyInject !== null) ctx.out += ctx.bodyInject;\n");
-            out.push_str("    if (ctx.inj.be !== null) ctx.out += ctx.inj.be;\n");
+            out.push_str("    if (ctx.bodyInject !== null) _strPut(ctx, ctx.bodyInject);\n");
+            out.push_str("    if (ctx.inj.be !== null) _strPut(ctx, ctx.inj.be);\n");
             out.push_str("    ctx.str.bodyInjectEmitted = true;\n");
             out.push_str("  }\n");
             if analyzed.flags.has_deferrable_boundaries {
@@ -1041,7 +1132,7 @@ fn emit_streaming_signal(
         return;
     }
 
-    let resolved = emit_resolve_expr(&sig.value, scope);
+    let resolved = emit_resolve_expr(&sig.value, scope, keys);
     if sig.raw {
         if analyzed.hydration && !sig.raw_text_context {
             let rvar = format!("_sri{}", *temp_id);
@@ -1081,6 +1172,7 @@ fn emit_streaming_attribute(
                 frag_id,
                 directive: ConditionDirective::BooleanAttr(&attr.name),
             },
+            g.keys,
         )?;
         let bvar = format!("_sb{}", *temp_id);
         *temp_id += 1;
@@ -1116,7 +1208,10 @@ fn emit_streaming_attribute(
                     parts.push(lit);
                 }
                 Some(Fragment::Signal(s)) => {
-                    parts.push(format!("_rt({})", emit_resolve_expr(&s.value, scope)));
+                    parts.push(format!(
+                        "_rt({})",
+                        emit_resolve_expr(&s.value, scope, g.keys)
+                    ));
                 }
                 _ => {}
             }
@@ -1161,7 +1256,7 @@ fn emit_streaming_attribute(
         return Ok(());
     }
 
-    let resolved = emit_resolve_expr(&attr.value, scope);
+    let resolved = emit_resolve_expr(&attr.value, scope, g.keys);
     let vvar = format!("_sv{}", *temp_id);
     *temp_id += 1;
     let _ = writeln!(out, "  const {vvar} = {resolved};");
@@ -1334,6 +1429,7 @@ fn emit_streaming_if<'a>(
             frag_id,
             directive: ConditionDirective::If,
         },
+        g.keys,
     )?;
     let target_list = analyzed
         .protocol
@@ -1375,11 +1471,10 @@ fn emit_streaming_if<'a>(
     {
         // Inline non-boundary sub-fragment inside streaming generator.
         let inner_slot_body = emit_inline_streaming_non_boundary(
-            analyzed,
+            g,
             &if_cond.fragment_id,
             &target_list.fragments,
             scope,
-            g.needed,
         )?;
         g.out.push_str("    _strRunBoundaryFree(ctx, () => {\n");
         g.out.push_str(&inner_slot_body);
@@ -1414,7 +1509,7 @@ fn emit_streaming_for<'a>(
     scope: &LexicalScope<'a>,
 ) -> Result<(), CodegenError> {
     let analyzed = g.analyzed;
-    let collection_expr = emit_resolve_expr(&for_loop.collection, scope);
+    let collection_expr = emit_resolve_expr(&for_loop.collection, scope, g.keys);
     let target_list = analyzed
         .protocol
         .fragments
@@ -1465,11 +1560,10 @@ fn emit_streaming_for<'a>(
         );
         inner_scope.push_loop(&for_loop.item, val_var, obj_var);
         let body = emit_inline_streaming_non_boundary(
-            analyzed,
+            g,
             &for_loop.fragment_id,
             &target_list.fragments,
             &inner_scope,
-            g.needed,
         )?;
         g.out.push_str("    _strRunBoundaryFree(ctx, () => {\n");
         g.out.push_str(&body);
@@ -1501,12 +1595,14 @@ fn emit_streaming_for<'a>(
 /// iteratively (handles arbitrary nested inlined `<if>`/`<for>` without recursion,
 /// stopping inlining at cyclic, shared, or depth-capped edges).
 fn emit_inline_streaming_non_boundary<'a>(
-    analyzed: &AnalyzedProtocol<'a>,
+    g: &mut StreamGen<'a, '_>,
     root_id: &'a str,
     fragments: &'a [WebUIFragment],
     scope: &LexicalScope<'a>,
-    needed: &mut BTreeSet<&'a str>,
 ) -> Result<String, CodegenError> {
+    let analyzed = g.analyzed;
+    let needed = &mut *g.needed;
+    let keys = &mut *g.keys;
     let mut buf = String::new();
     let mut temp_id = 1000usize;
     enum Step<'a> {
@@ -1540,7 +1636,22 @@ fn emit_inline_streaming_non_boundary<'a>(
                             i += 1;
                         }
                         Some(Fragment::Signal(s)) => {
-                            emit_streaming_signal(&mut buf, analyzed, s, &cur_scope, &mut temp_id);
+                            let mut unused_helpers = String::new();
+                            let mut unused_routes = 0usize;
+                            emit_streaming_signal(
+                                &mut StreamGen {
+                                    out: &mut buf,
+                                    deferred_helpers: &mut unused_helpers,
+                                    analyzed,
+                                    needed,
+                                    keys,
+                                    temp_id: &mut temp_id,
+                                    has_routes: false,
+                                    route_counter: &mut unused_routes,
+                                },
+                                s,
+                                &cur_scope,
+                            );
                             i += 1;
                         }
                         Some(Fragment::Attribute(a)) => {
@@ -1552,6 +1663,7 @@ fn emit_inline_streaming_non_boundary<'a>(
                                     deferred_helpers: &mut unused_helpers,
                                     analyzed,
                                     needed,
+                                    keys,
                                     temp_id: &mut temp_id,
                                     has_routes: false,
                                     route_counter: &mut unused_routes,
@@ -1585,6 +1697,7 @@ fn emit_inline_streaming_non_boundary<'a>(
                                     frag_id: cur_id,
                                     directive: ConditionDirective::If,
                                 },
+                                keys,
                             )?;
                             if analyzed.hydration {
                                 buf.push_str("      _strWrite(ctx, \"<!--wc-->\");\n");
@@ -1639,7 +1752,7 @@ fn emit_inline_streaming_non_boundary<'a>(
                             i += 1;
                         }
                         Some(Fragment::ForLoop(fl)) => {
-                            let col = emit_resolve_expr(&fl.collection, &cur_scope);
+                            let col = emit_resolve_expr(&fl.collection, &cur_scope, keys);
                             let av = format!("_ia{temp_id}");
                             let iv = format!("_ii{temp_id}");
                             let vv = format!("_il{temp_id}");
@@ -1729,6 +1842,7 @@ fn emit_streaming_boundary(
     out: &mut String,
     boundary: &WebUIFragmentBoundary,
     scope: &LexicalScope<'_>,
+    keys: &mut KeyPool,
     temp_id: &mut usize,
 ) -> Result<(), CodegenError> {
     let key_expr = match boundary.key.as_deref() {
@@ -1739,7 +1853,7 @@ fn emit_streaming_boundary(
                 .and_then(|s| s.strip_suffix("}}"))
                 .unwrap_or(raw)
                 .trim();
-            emit_resolve_expr(trimmed, scope)
+            emit_resolve_expr(trimmed, scope, keys)
         }
         None => "undefined".to_owned(),
     };
@@ -1816,7 +1930,7 @@ function _strFinishBoundary(ctx, declId) {
   }
   const id = st.activeBoundary;
   const updatable = st.activeMode === "updatable";
-  ctx.out += "<!--/wb:" + id + "-->";
+  _strPut(ctx, "<!--/wb:" + id + "-->");
   _strEmitRangeRecord(ctx, updatable ? 1 : 0, id, declId, st.currentSpan, updatable, 0, null);
   st.activeBoundary = null;
   st.activeDeclId = null;
@@ -1834,10 +1948,10 @@ function _strBeginComponent(ctx, tag) {
     const spanId = st.nextSpanId++;
     const activeB = st.activeBoundary !== null;
     const encSpan = st.currentSpan;
-    st.openSpans.push({ id: spanId, tag, capTags: [], capSeen: new Set(), inlineStyleSrcs: [], deferredCount: 0, outletDepth: st.outletDepth });
+    st.openSpans.push({ id: spanId, tag, capTags: [], capBits: new Uint8Array(_RC_BYTES), capSeen: null, inlineStyleSrcs: [], deferredCount: 0, outletDepth: st.outletDepth });
     let marker = ' data-ws data-ws-span="' + spanId + '"';
     if (activeB && encSpan !== null) marker += ' data-ws-enclosing="' + encSpan + '"';
-    ctx.out += "<!--ws:" + spanId + "-->" + st.openBuf.slice(0, st.openRootOff) + marker + st.openBuf.slice(st.openRootOff);
+    _strPut(ctx, "<!--ws:" + spanId + "-->" + st.openBuf.slice(0, st.openRootOff) + marker + st.openBuf.slice(st.openRootOff));
     st.openBuf = ""; st.openRootOff = -1;
     st.currentSpan = spanId;
     _strRecordTag(st, tag);
@@ -1856,13 +1970,13 @@ function _strFinishSpan(ctx, tag) {
   const sp = st.openSpans.pop();
   if (sp.tag !== tag) throw new Error("component span end mismatch: " + tag);
   if (st.activeBoundary !== null) throw new Error("component host closed before boundary committed");
-  ctx.out += "<!--/ws:" + sp.id + "-->";
-  const savedTags = st.capTags, savedSeen = st.capSeen, savedIss = st.inlineStyleSrcs;
-  st.capTags = sp.capTags; st.capSeen = sp.capSeen; st.inlineStyleSrcs = sp.inlineStyleSrcs;
+  _strPut(ctx, "<!--/ws:" + sp.id + "-->");
+  const savedTags = st.capTags, savedBits = st.capBits, savedSeen = st.capSeen, savedIss = st.inlineStyleSrcs;
+  st.capTags = sp.capTags; st.capBits = sp.capBits; st.capSeen = sp.capSeen; st.inlineStyleSrcs = sp.inlineStyleSrcs;
   try {
     _strEmitRangeRecord(ctx, 3, sp.id, null, null, false, sp.deferredCount, null);
   } finally {
-    st.capTags = savedTags; st.capSeen = savedSeen; st.inlineStyleSrcs = savedIss;
+    st.capTags = savedTags; st.capBits = savedBits; st.capSeen = savedSeen; st.inlineStyleSrcs = savedIss;
   }
   st.currentSpan = st.openSpans.length > 0 ? st.openSpans[st.openSpans.length - 1].id : null;
   st.pendingSpanHost = null;
@@ -1879,19 +1993,18 @@ function _strFinishSpan(ctx, tag) {
   if (spanning) {
     if (st.openSpans.length >= _MAX_SPANS) throw new Error("span nesting limit exceeded");
     const spanId = st.nextSpanId++;
-    ctx.out += "<!--ws:" + spanId + "-->";
-    st.openSpans.push({ id: spanId, tag, capTags: [], capSeen: new Set(), inlineStyleSrcs: [], deferredCount: 0, outletDepth: st.outletDepth });
+    _strPut(ctx, "<!--ws:" + spanId + "-->");
+    st.openSpans.push({ id: spanId, tag, capTags: [], capBits: new Uint8Array(_RC_BYTES), capSeen: null, inlineStyleSrcs: [], deferredCount: 0, outletDepth: st.outletDepth });
     st.pendingSpanHost = spanId;
   }
   const comp = _COMP[tag];
-  ctx.out += "<" + tag;
-  if (comp && comp.inter) ctx.out += " data-webui-interaction";
+  _strPut(ctx, "<" + tag + (comp && comp.inter ? " data-webui-interaction" : ""));
   _strPrepGenRoot(ctx, tag);
-  ctx.out += ">";
+  _strPut(ctx, ">");
   _strConsumeGenRoot(st, tag);
   if (st.pendingSpanHost !== null) { st.currentSpan = st.pendingSpanHost; st.pendingSpanHost = null; }
   _strRecordTag(st, tag);
-  if (_CSS_MASK & 4) ctx.out += _emitCssModule(ctx, tag);
+  if (_CSS_MASK & 4) _strPut(ctx, _emitCssModule(ctx, tag));
   const idx = _CIDX[tag];
   if (idx !== undefined) ctx.rc[idx >> 3] |= (1 << (idx & 7));
   const usesSh = !!(comp && comp.sh);
@@ -1906,24 +2019,24 @@ function _strFinishSpan(ctx, tag) {
     _strRunBoundaryFree(ctx, () => {
       const fn = _FNS[tag];
       if (!fn) throw new Error("Missing fragment: " + tag);
-      ctx.out += fn(ctx, ctx.s, ctx._so, null, null);
+      _strPut(ctx, fn(ctx, ctx.s, ctx._so, null, null));
     });
   }
   st.styleSrcScope = savedSs;
   if (usesSh) st.shadowDepth--;
   if (owns) ctx.ssr.pop();
-  ctx.out += "</" + tag + ">";
+  _strPut(ctx, "</" + tag + ">");
   if (spanning) _strFinishSpan(ctx, tag);
 }
 function* _strRenderRoute(ctx, r, best) {
-  const isMatched = best !== null && best.r.f === r.f;
+  const isMatched = best !== null && best.r === r;
   let h = '<webui-route path="' + r.p + '"';
   if (r.f) h += ' component="' + r.f + '"';
   if (r.ex) h += " exact";
   h += _routeNavAttrs(r);
-  if (!isMatched) { ctx.out += h + ' style="display:none"></webui-route>'; return; }
+  if (!isMatched) { _strPut(ctx, h + ' style="display:none"></webui-route>'); return; }
   const ri = ctx.routeChainIdx++;
-  ctx.out += h + ' data-ri="' + ri + '" active>';
+  _strPut(ctx, h + ' data-ri="' + ri + '" active>');
   const savedBase = ctx.routeBase;
   ctx.routeBase = _computeBase(ctx.reqPath, best.m.consumed);
   const savedCh = ctx.routeChildren;
@@ -1931,16 +2044,16 @@ function* _strRenderRoute(ctx, r, best) {
   if (r.cf) {
     const cfGen = _SFNS[r.cf];
     if (cfGen) yield* cfGen(ctx, null, null);
-    else { const cfFn = _FNS[r.cf]; if (cfFn) ctx.out += cfFn(ctx, ctx.s, ctx._so, null, null); }
+    else { const cfFn = _FNS[r.cf]; if (cfFn) _strPut(ctx, cfFn(ctx, ctx.s, ctx._so, null, null)); }
   }
   if (r.f) {
     const comp = _COMP[r.f];
-    if (!(_HAS_CLOSURES && comp && comp.sh)) ctx.out += _emitStyleClosure(ctx, r.f, 1);
+    if (!(_HAS_CLOSURES && comp && comp.sh)) _strPut(ctx, _emitStyleClosure(ctx, r.f, 1));
     yield* _strRenderGenComponent(ctx, r.f);
   }
   ctx.routeBase = savedBase;
   ctx.routeChildren = savedCh;
-  ctx.out += "</webui-route>";
+  _strPut(ctx, "</webui-route>");
 }
 function* _strRenderOutlet(ctx) {
   const children = ctx.routeChildren;
@@ -1950,8 +2063,8 @@ function* _strRenderOutlet(ctx) {
   st.outletDepth++;
   try {
     const best = _bestRoute(children, ctx.reqPath, ctx.routeBase);
-    if (best === null) { ctx.out += _hiddenRoutes(children, 0, children.length); return; }
-    ctx.out += _hiddenRoutes(children, 0, best.idx);
+    if (best === null) { _strPut(ctx, _hiddenRoutes(children, 0, children.length)); return; }
+    _strPut(ctx, _hiddenRoutes(children, 0, best.idx));
     const mc = best.r;
     if (mc.f || mc.cf) {
       const savedBase = ctx.routeBase;
@@ -1962,22 +2075,22 @@ function* _strRenderOutlet(ctx) {
       if (mc.f) h += ' component="' + mc.f + '"';
       if (mc.ex) h += " exact";
       h += _routeNavAttrs(mc) + ' data-ri="' + ri + '" active>';
-      ctx.out += h;
+      _strPut(ctx, h);
       if (mc.f) {
         const comp = _COMP[mc.f];
-        if (!(_HAS_CLOSURES && comp && comp.sh)) ctx.out += _emitStyleClosure(ctx, mc.f, 1);
+        if (!(_HAS_CLOSURES && comp && comp.sh)) _strPut(ctx, _emitStyleClosure(ctx, mc.f, 1));
       }
       if (mc.cf) {
         const cfGen = _SFNS[mc.cf];
         if (cfGen) yield* cfGen(ctx, null, null);
-        else { const cfFn = _FNS[mc.cf]; if (cfFn) ctx.out += cfFn(ctx, ctx.s, ctx._so, null, null); }
+        else { const cfFn = _FNS[mc.cf]; if (cfFn) _strPut(ctx, cfFn(ctx, ctx.s, ctx._so, null, null)); }
       }
       if (mc.f) yield* _strRenderGenComponent(ctx, mc.f);
-      ctx.out += "</webui-route>";
+      _strPut(ctx, "</webui-route>");
       ctx.routeBase = savedBase;
       ctx.routeChildren = [];
     }
-    ctx.out += _hiddenRoutes(children, best.idx + 1, children.length);
+    _strPut(ctx, _hiddenRoutes(children, best.idx + 1, children.length));
   } finally {
     st.outletDepth--;
   }
@@ -1994,94 +2107,140 @@ function* _strRenderOutlet(ctx) {
     if analyzed.flags.has_deferrable_boundaries {
         emit_deferred_patch_helpers(out);
     }
-    out.push_str("const _SNAP = Symbol();\nconst _SROOTS = new Set([");
-    for (i, &root) in analyzed.server_read_roots.keys().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        push_js_string(out, root);
-    }
-    out.push_str("]);\n");
     out.push_str(&format!(
-        r#"function _copyOwnObj(obj) {{
-  const out = {{}}, ks = Object.keys(obj);
-  for (let i = 0; i < ks.length; i++) _setOwn(out, ks[i], obj[ks[i]]);
+        r#"const _toStr = Object.prototype.toString;
+function _unboxObj(v) {{
+  const tag = _toStr.call(v);
+  if (tag === "[object Number]") {{ const n = Number(v); return Number.isFinite(n) ? n : null; }}
+  if (tag === "[object String]") return String(v);
+  if (tag === "[object Boolean]") return Boolean.prototype.valueOf.call(v);
+  if (tag === "[object BigInt]") return BigInt.prototype.valueOf.call(v);
+  return v;
+}}
+function _unwrapClone(v, key) {{
+  if (v !== null && (typeof v === "object" || typeof v === "function")) {{
+    if (typeof v.toJSON === "function") v = v.toJSON(key);
+    if (v !== null && typeof v === "object" && !Array.isArray(v)) {{
+      const p = Object.getPrototypeOf(v);
+      if (p !== Object.prototype && p !== null) v = _unboxObj(v);
+    }}
+  }}
+  return v;
+}}
+function _copyOwnObj(obj) {{
+  const out = {{ ...obj }};
   return out;
 }}
-function _cloneJsonSlow(root) {{
-  if (root === null || typeof root !== "object") return root;
-  const out = Array.isArray(root) ? new Array(root.length) : {{}};
-  const anc = new Set();
-  const stack = [{{ src: root, dst: out, exit: false }}];
+function _cloneUnwrapped(root, allow, outer) {{
+  const rootArr = Array.isArray(root);
+  const out = rootArr ? new Array(root.length) : {{}};
+  let rootKeys = null;
+  if (!rootArr) {{
+    const allKs = Object.keys(root);
+    if (allow === null) {{
+      rootKeys = allKs;
+    }} else {{
+      rootKeys = [];
+      for (let i = 0; i < allKs.length; i++) if (allow.has(allKs[i])) rootKeys.push(allKs[i]);
+    }}
+  }}
+  const stack = [{{ s: root, d: out, a: rootArr, k: rootKeys, n: rootArr ? root.length : rootKeys.length, i: 0 }}];
+  let anc = null;
   while (stack.length > 0) {{
-    const frame = stack.pop();
-    if (frame.exit) {{ anc.delete(frame.src); continue; }}
-    const src = frame.src, dst = frame.dst;
-    if (anc.has(src)) throw new TypeError("Converting circular structure to JSON");
-    anc.add(src);
-    stack.push({{ src, dst: null, exit: true }});
-    if (Array.isArray(src)) {{
-      for (let i = 0; i < src.length; i++) {{
-        const v = src[i];
-        if (v === null || typeof v !== "object") {{
-          dst[i] = v === undefined ? null : v;
+    const f = stack[stack.length - 1];
+    const src = f.s, dst = f.d, n = f.n;
+    let pushed = false;
+    if (f.a) {{
+      while (f.i < n) {{
+        const idx = f.i++;
+        let v = src[idx];
+        const t = typeof v;
+        if (t === "string" || t === "boolean" || v === null || t === "bigint") {{ dst[idx] = v; continue; }}
+        if (t === "number") {{ dst[idx] = Number.isFinite(v) ? v : null; continue; }}
+        if (t === "object" || t === "function") {{
+          v = _unwrapClone(v, "" + idx);
+          if (v !== null && typeof v === "object") {{
+            if (v === outer) throw new TypeError("Converting circular structure to JSON");
+            if (anc !== null) {{
+              if (anc.has(v)) throw new TypeError("Converting circular structure to JSON");
+            }} else {{
+              for (let j = 0; j < stack.length; j++) {{
+                if (stack[j].s === v) throw new TypeError("Converting circular structure to JSON");
+              }}
+            }}
+            const isA = Array.isArray(v);
+            const c = isA ? new Array(v.length) : {{}};
+            const ck = isA ? null : Object.keys(v);
+            dst[idx] = c;
+            stack.push({{ s: v, d: c, a: isA, k: ck, n: isA ? v.length : ck.length, i: 0 }});
+            if (anc !== null) anc.add(v);
+            else if (stack.length >= 16) {{
+              anc = new Set();
+              for (let j = 0; j < stack.length; j++) anc.add(stack[j].s);
+            }}
+            pushed = true;
+            break;
+          }}
+          if (typeof v === "number") dst[idx] = Number.isFinite(v) ? v : null;
+          else if (v === undefined || typeof v === "function" || typeof v === "symbol") dst[idx] = null;
+          else dst[idx] = v;
         }} else {{
-          if (anc.has(v)) throw new TypeError("Converting circular structure to JSON");
-          const c = Array.isArray(v) ? new Array(v.length) : {{}};
-          dst[i] = c;
-          stack.push({{ src: v, dst: c, exit: false }});
+          dst[idx] = null;
         }}
       }}
     }} else {{
-      const ks = Object.keys(src);
-      for (let i = 0; i < ks.length; i++) {{
-        const k = ks[i], v = src[k];
-        if (v === undefined) continue;
-        if (v === null || typeof v !== "object") {{
-          _setOwn(dst, k, v);
-        }} else {{
-          if (anc.has(v)) throw new TypeError("Converting circular structure to JSON");
-          const c = Array.isArray(v) ? new Array(v.length) : {{}};
-          _setOwn(dst, k, c);
-          stack.push({{ src: v, dst: c, exit: false }});
+      const ks = f.k;
+      while (f.i < n) {{
+        const k = ks[f.i++];
+        let v = src[k];
+        const t = typeof v;
+        if (t === "string" || t === "boolean" || v === null || t === "bigint") {{ _setOwn(dst, k, v); continue; }}
+        if (t === "number") {{ _setOwn(dst, k, Number.isFinite(v) ? v : null); continue; }}
+        if (t === "object" || t === "function") {{
+          v = _unwrapClone(v, k);
+          if (v !== null && typeof v === "object") {{
+            if (v === outer) throw new TypeError("Converting circular structure to JSON");
+            if (anc !== null) {{
+              if (anc.has(v)) throw new TypeError("Converting circular structure to JSON");
+            }} else {{
+              for (let j = 0; j < stack.length; j++) {{
+                if (stack[j].s === v) throw new TypeError("Converting circular structure to JSON");
+              }}
+            }}
+            const isA = Array.isArray(v);
+            const c = isA ? new Array(v.length) : {{}};
+            const ck = isA ? null : Object.keys(v);
+            _setOwn(dst, k, c);
+            stack.push({{ s: v, d: c, a: isA, k: ck, n: isA ? v.length : ck.length, i: 0 }});
+            if (anc !== null) anc.add(v);
+            else if (stack.length >= 16) {{
+              anc = new Set();
+              for (let j = 0; j < stack.length; j++) anc.add(stack[j].s);
+            }}
+            pushed = true;
+            break;
+          }}
+          if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
+          _setOwn(dst, k, typeof v === "number" && !Number.isFinite(v) ? null : v);
         }}
       }}
+    }}
+    if (!pushed) {{
+      if (anc !== null) anc.delete(src);
+      stack.pop();
     }}
   }}
   return out;
 }}
-function _cloneJson(root) {{
-  if (root === null || typeof root !== "object") return root;
-  try {{ return JSON.parse(JSON.stringify(root)); }}
-  catch {{ return _cloneJsonSlow(root); }}
-}}
-function _initStreamState(rawState) {{
+function _initStreamState(rawState, allow) {{
   if (typeof rawState === "string" || rawState instanceof Uint8Array) {{
-    return {{ state: _parseState(rawState), keyJson: Object.create(null), keyBig: null }};
+    return {{ state: _parseState(rawState), keyJson: Object.create(null) }};
   }}
-  if (!_isObj(rawState)) {{
-    return {{ state: _cloneJson(rawState), keyJson: Object.create(null), keyBig: null }};
+  const unwrapped = _unwrapClone(rawState, "");
+  if (unwrapped === null || typeof unwrapped !== "object") {{
+    return {{ state: typeof unwrapped === "number" && !Number.isFinite(unwrapped) ? null : unwrapped, keyJson: Object.create(null) }};
   }}
-  const owned = {{}}, keyJson = Object.create(null), ks = Object.keys(rawState);
-  let keyBig = null;
-  for (let i = 0; i < ks.length; i++) {{
-    const k = ks[i], v = rawState[k];
-    if (v === undefined) continue;
-    if (v === null || typeof v !== "object") {{
-      _setOwn(owned, k, v);
-    }} else {{
-      const j = _json(v);
-      const jBig = _jsonHadBigInt;
-      if (j === undefined) continue;
-      keyJson[k] = j;
-      if (jBig) {{
-        if (keyBig === null) keyBig = Object.create(null);
-        keyBig[k] = true;
-      }}
-      _setOwn(owned, k, _SROOTS.has(k) ? (jBig ? _parseJsonStr(j) : JSON.parse(j)) : _SNAP);
-    }}
-  }}
-  return {{ state: owned, keyJson, keyBig }};
+  return {{ state: _cloneUnwrapped(unwrapped, allow, null), keyJson: Object.create(null) }};
 }}
 function _jeq(a, b) {{
   if (a === b) return true;
@@ -2116,30 +2275,38 @@ function _jeq(a, b) {{
   }}
   return true;
 }}
-function _overlayState(cur, next, clone, curKeyJson, curKeyBig) {{
-  if (!_isObj(next)) return {{ state: clone ? _cloneJson(next) : next, keyJson: Object.create(null), keyBig: null, changed: true, chgAll: true, chgKeys: [] }};
+function _overlayState(cur, next, clone, curKeyJson) {{
+  if (clone) next = _unwrapClone(next, "");
+  if (!_isObj(next)) {{
+    const val = (clone && next !== null && typeof next === "object")
+      ? _cloneUnwrapped(next, null, null)
+      : (typeof next === "number" && !Number.isFinite(next) ? null : next);
+    return {{ state: val, keyJson: Object.create(null), changed: true, chgAll: true, chgKeys: [] }};
+  }}
   if (!_isObj(cur)) {{
-    const init = clone ? _initStreamState(next) : {{ state: _copyOwnObj(next), keyJson: Object.create(null), keyBig: null }};
-    return {{ state: init.state, keyJson: init.keyJson, keyBig: init.keyBig, changed: true, chgAll: true, chgKeys: [] }};
+    return {{ state: clone ? _cloneUnwrapped(next, null, null) : _copyOwnObj(next), keyJson: Object.create(null), changed: true, chgAll: true, chgKeys: [] }};
   }}
   const keys = Object.keys(next);
+  if (keys.length === 0) {{
+    return {{ state: cur, keyJson: curKeyJson, changed: false, chgAll: false, chgKeys: [] }};
+  }}
   let changed = false;
   const merged = _copyOwnObj(cur);
   const nextKeyJson = Object.assign(Object.create(null), curKeyJson);
-  let nextKeyBig = curKeyBig === null ? null : Object.assign(Object.create(null), curKeyBig);
   const chgKeys = [];
   let chgAll = false;
   for (let i = 0; i < keys.length; i++) {{
-    const k = keys[i], nv = next[k];
-    if (nv === undefined) continue;
+    const k = keys[i];
+    const nv = clone ? _unwrapClone(next[k], k) : next[k];
+    if (nv === undefined || typeof nv === "function" || typeof nv === "symbol") continue;
     const had = _h(cur, k);
     const cv = had ? cur[k] : undefined;
     if (nv === null || typeof nv !== "object") {{
-      if (!had || cv !== nv) {{
+      const norm = typeof nv === "number" && !Number.isFinite(nv) ? null : nv;
+      if (!had || cv !== norm) {{
         changed = true;
-        _setOwn(merged, k, nv);
+        _setOwn(merged, k, norm);
         delete nextKeyJson[k];
-        if (nextKeyBig !== null) delete nextKeyBig[k];
         if (!chgAll) {{
           if (chgKeys.length >= 32) {{ chgAll = true; chgKeys.length = 0; }}
           else chgKeys.push(k);
@@ -2148,33 +2315,18 @@ function _overlayState(cur, next, clone, curKeyJson, curKeyBig) {{
       continue;
     }}
     if (had && cv === nv && !clone) continue;
-    const nj = _json(nv);
-    const njBig = _jsonHadBigInt;
-    if (nj === undefined) continue;
-    const cj = nextKeyJson[k];
-    const cjBig = nextKeyBig !== null && nextKeyBig[k] === true;
-    if (had && (
-      (cj !== undefined && !njBig && !cjBig && cj === nj) ||
-      (cj === undefined && cv !== _SNAP && _jeq(cv, nv)) ||
-      (cj !== undefined && cj.length === nj.length && _jeq(cv === _SNAP ? _parseJsonStr(cj) : cv, nv))
-    )) {{
-      if (cj === undefined) {{
-        nextKeyJson[k] = nj;
-        if (njBig) {{ if (nextKeyBig === null) nextKeyBig = Object.create(null); nextKeyBig[k] = true; }}
-      }}
-      continue;
-    }}
+    if (clone && nv === next) throw new TypeError("Converting circular structure to JSON");
+    const ownedNv = clone ? _cloneUnwrapped(nv, null, next) : nv;
+    if (had && _jeq(cv, ownedNv)) continue;
     changed = true;
-    nextKeyJson[k] = nj;
-    if (njBig) {{ if (nextKeyBig === null) nextKeyBig = Object.create(null); nextKeyBig[k] = true; }}
-    else if (nextKeyBig !== null) delete nextKeyBig[k];
-    _setOwn(merged, k, clone ? (_SROOTS.has(k) ? (njBig ? _parseJsonStr(nj) : JSON.parse(nj)) : _SNAP) : nv);
+    delete nextKeyJson[k];
+    _setOwn(merged, k, ownedNv);
     if (!chgAll) {{
       if (chgKeys.length >= 32) {{ chgAll = true; chgKeys.length = 0; }}
       else chgKeys.push(k);
     }}
   }}
-  return {{ state: merged, keyJson: nextKeyJson, keyBig: nextKeyBig, changed, chgAll, chgKeys }};
+  return {{ state: merged, keyJson: nextKeyJson, changed, chgAll, chgKeys }};
 }}
 export function streamResponse(options) {{
   const entryId = (options && options.entry) || _DEF_ENTRY;
@@ -2200,6 +2352,7 @@ export function streamResponse(options) {{
     genRootReady: false,
     openBuf: "",
     openActive: false,
+    captureStr: false,
     openRootOff: -1,
     openSpans: [],
     openRepeats: 0,
@@ -2211,7 +2364,6 @@ export function streamResponse(options) {{
     nextSeq: 0,
     stateRev: 0,
     keyJson: Object.create(null),
-    keyBig: null,
     rs: {{ seq: null, full: false, whole: [], narrow: [], narrowTags: [], chgAll: false, chgKeys: [] }},
     bootstrapSent: false,
     bodyInjectEmitted: false,
@@ -2228,7 +2380,8 @@ export function streamResponse(options) {{
     emittedStyleSrcs: [],
     inlineStyleSrcs: [],
     capTags: [],
-    capSeen: new Set(),
+    capBits: new Uint8Array(_RC_BYTES),
+    capSeen: null,
     keyed: Object.create(null),
     keyedCount: 0,
     committedModes: [],
@@ -2236,19 +2389,27 @@ export function streamResponse(options) {{
     updatePlans: [],
   }};
   const ctx = {{
-    out: "", s: null, _so: false, entryId, reqPath, routeBase: "/", routeChildren: [],
+    out: "", bw: null, s: null, _so: false, entryId, reqPath, routeBase: "/", routeChildren: [],
     routeChainIdx: 0, nonce, headInject, bodyInject, invOpt, sInvOpt, inj: {{ he: null, bs: null, be: null, ab: null }},
     ab: _DEF_BASE || null, fastShadow: false, rc: new Uint8Array(_RC_BYTES),
     bis: new Uint8Array(_BIS_BYTES), bss: false, ssr: [], dsr: new Set(),
     ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false,
-    bodyEndEmitted: false, casEmitted: false, chainPlan: null, reach: null,
+    bodyEndEmitted: false, casEmitted: false, chainPlan: null, routePlan: null, reach: null,
     hasLazy: {has_lazy}, activeLazy: null, str: st,
   }};
+  function takeBytes() {{
+    if (ctx.bw !== null) {{
+      const b = _bwTake(ctx.bw);
+      ctx.bw = null;
+      return b;
+    }}
+    if (ctx.out.length > 0) {{ const b = _enc(ctx.out); ctx.out = ""; return b; }}
+    return _EMPTY_U8;
+  }}
   function stepGen(arg) {{
     try {{
       const res = gen.next(arg);
-      const bytes = _enc(ctx.out);
-      ctx.out = "";
+      const bytes = takeBytes();
       if (res.done) {{
         if (st.deferredCount !== 0) throw new Error("pending boundary lost its continuation");
         if (st.openSpans.length !== 0 || st.pendingSpanTag !== null) throw new Error("traversal completed before every component span closed");
@@ -2258,8 +2419,8 @@ export function streamResponse(options) {{
         gen = null;
         ctx.s = null;
         ctx._so = false;
+        ctx.bw = null;
         st.keyJson = Object.create(null);
-        st.keyBig = null;
         return {{ bytes, done: true }};
       }}
       if (res.value.type === "boundary") {{
@@ -2276,8 +2437,8 @@ export function streamResponse(options) {{
       ctx.s = null;
       ctx._so = false;
       ctx.out = "";
+      if (ctx.bw !== null) {{ ctx.bw.b = null; ctx.bw.p = 0; }}
       st.keyJson = Object.create(null);
-      st.keyBig = null;
       throw err;
     }}
   }}
@@ -2299,18 +2460,18 @@ export function streamResponse(options) {{
     start(state) {{
       if (failed) throw new Error("the session is poisoned by a previous failure");
       if (started) throw new Error("the streaming response has already started");
-      const init = _initStreamState(state);
+      const allow = ({allow_expr});
+      const init = _initStreamState(state, allow);
       const inj = _resolveInject(init.state);
       const ab = _effBase(inj);
       ctx.s = init.state;
       ctx._so = _isObj(ctx.s);
       st.keyJson = init.keyJson;
-      st.keyBig = init.keyBig;
       ctx.inj = inj;
       ctx.ab = ab;
       started = true;
       const entryGen = _SFNS[entryId];
-      gen = entryGen ? entryGen(ctx, null, null) : (function*() {{ ctx.out += _FNS[entryId](ctx, ctx.s, ctx._so, null, null); }})();
+      gen = entryGen ? entryGen(ctx, null, null) : (function*() {{ _strPut(ctx, _FNS[entryId](ctx, ctx.s, ctx._so, null, null)); }})();
       return stepGen(false);
     }},
     resume(instanceId, state, mode) {{
@@ -2320,16 +2481,15 @@ export function streamResponse(options) {{
       const m = parseMode(mode);
       if (m === "updatable" && st.updatableCount >= _MAX_UPDATABLE) throw new Error("updatable boundary limit exceeded (" + _MAX_UPDATABLE + ")");
       const parsed = _parseState(state);
-      const ov = _overlayState(ctx.s, parsed, typeof state !== "string" && !(state instanceof Uint8Array), st.keyJson, st.keyBig);
-      const inj = _resolveInject(ov.state);
-      const ab = _effBase(inj);
-      ctx.s = ov.state;
-      ctx._so = _isObj(ctx.s);
-      st.keyJson = ov.keyJson;
-      st.keyBig = ov.keyBig;
-      ctx.inj = inj;
-      ctx.ab = ab;
+      const ov = _overlayState(ctx.s, parsed, typeof state !== "string" && !(state instanceof Uint8Array), st.keyJson);
       if (ov.changed) {{
+        const inj = _resolveInject(ov.state);
+        const ab = _effBase(inj);
+        ctx.s = ov.state;
+        ctx._so = _isObj(ctx.s);
+        st.keyJson = ov.keyJson;
+        ctx.inj = inj;
+        ctx.ab = ab;
         st.stateRev++;
         if (ov.chgAll) {{ st.rs.chgAll = true; st.rs.chgKeys = []; }}
         else for (let i = 0; i < ov.chgKeys.length; i++) _rsRecord(st.rs, ov.chgKeys[i]);
@@ -2346,6 +2506,7 @@ export function streamResponse(options) {{
           ctx.s = null;
           ctx._so = false;
           ctx.out = "";
+          if (ctx.bw !== null) {{ ctx.bw.b = null; ctx.bw.p = 0; }}
           throw err;
         }}
       }}
@@ -2355,8 +2516,9 @@ export function streamResponse(options) {{
       st.activeDeclId = p.declarationId;
       st.activeMode = m;
       st.capTags = [];
-      st.capSeen = new Set();
-      ctx.out += "<!--wb:" + p.instanceId + "-->";
+      st.capBits.fill(0);
+      st.capSeen = null;
+      _strPut(ctx, "<!--wb:" + p.instanceId + "-->");
       return stepGen(false);
     }},
     resumeCurrent(instanceId, mode) {{
@@ -2377,6 +2539,7 @@ export function streamResponse(options) {{
           ctx.s = null;
           ctx._so = false;
           ctx.out = "";
+          if (ctx.bw !== null) {{ ctx.bw.b = null; ctx.bw.p = 0; }}
           throw err;
         }}
       }}
@@ -2386,8 +2549,9 @@ export function streamResponse(options) {{
       st.activeDeclId = p.declarationId;
       st.activeMode = m;
       st.capTags = [];
-      st.capSeen = new Set();
-      ctx.out += "<!--wb:" + p.instanceId + "-->";
+      st.capBits.fill(0);
+      st.capSeen = null;
+      _strPut(ctx, "<!--wb:" + p.instanceId + "-->");
       return stepGen(false);
     }},
     advance() {{
@@ -2405,11 +2569,11 @@ export function streamResponse(options) {{
           const p = st.pending;
           st.pending = null;
           if (p.fallbackFn === null) {{
-            ctx.out += '<?marker name="wb' + p.instanceId + '">';
+            _strPut(ctx, '<?marker name="wb' + p.instanceId + '">');
           }} else {{
-            ctx.out += '<?start name="wb' + p.instanceId + '">';
-            _strRunBoundaryFree(ctx, () => {{ ctx.out += p.fallbackFn(); }});
-            ctx.out += "<?end>";
+            _strPut(ctx, '<?start name="wb' + p.instanceId + '">');
+            _strRunBoundaryFree(ctx, () => {{ _strPut(ctx, p.fallbackFn()); }});
+            _strPut(ctx, "<?end>");
           }}
           const topSpan = st.openSpans.length > 0 ? st.openSpans[st.openSpans.length - 1] : null;
           const ownerSpan = topSpan && topSpan.outletDepth === st.outletDepth ? topSpan : null;
@@ -2436,6 +2600,7 @@ export function streamResponse(options) {{
           ctx.s = null;
           ctx._so = false;
           ctx.out = "";
+          if (ctx.bw !== null) {{ ctx.bw.b = null; ctx.bw.p = 0; }}
           throw err;
         }}
         return stepGen(true);
@@ -2481,6 +2646,11 @@ export function streamResponse(options) {{
         },
         _update_reads = if analyzed.flags.has_hydration_reads {
             "_selectReadPlans(plan.tags, plan.keys, true)"
+        } else {
+            "null"
+        },
+        allow_expr = if analyzed.flags.has_routes && analyzed.hydration && !analyzed.flags.has_lazy_if {
+            "_getRouteNeededRoots(_getCtxRoutePlan(ctx), entryId, reqPath)"
         } else {
             "null"
         }
@@ -2806,8 +2976,10 @@ function _hoistPreloadLinks(html, respNonce) {
 }
 function _strCommitDeferred(ctx, def, mode) {
   const st = ctx.str;
-  const savedOut = ctx.out, savedBase = ctx.routeBase, savedCh = ctx.routeChildren, savedSs = st.styleSrcScope, savedSpan = st.currentSpan;
+  const savedOut = ctx.out, savedBw = ctx.bw, savedCap = st.captureStr, savedBase = ctx.routeBase, savedCh = ctx.routeChildren, savedSs = st.styleSrcScope, savedSpan = st.currentSpan;
   ctx.out = "";
+  ctx.bw = null;
+  st.captureStr = true;
   ctx.routeBase = def.routeBase;
   ctx.routeChildren = def.routeChildren;
   st.styleSrcScope = def.styleSrcScope;
@@ -2816,7 +2988,8 @@ function _strCommitDeferred(ctx, def, mode) {
   st.activeDeclId = def.declarationId;
   st.activeMode = mode;
   st.capTags = [];
-  st.capSeen = new Set();
+  st.capBits.fill(0);
+  st.capSeen = null;
   st.inlineStyleSrcs = [];
   let rawBody;
   try {
@@ -2826,6 +2999,8 @@ function _strCommitDeferred(ctx, def, mode) {
     rawBody = ctx.out;
   } finally {
     ctx.out = savedOut;
+    ctx.bw = savedBw;
+    st.captureStr = savedCap;
     ctx.routeBase = savedBase;
     ctx.routeChildren = savedCh;
     st.styleSrcScope = savedSs;
@@ -2835,24 +3010,26 @@ function _strCommitDeferred(ctx, def, mode) {
   const id = def.instanceId;
   const updatable = mode === "updatable";
   const scriptless = def.enclosingSpan === null && !updatable && st.capTags.length === 0;
-  if (h.hoisted.length > 0) ctx.out += h.hoisted;
-  ctx.out += '<template for="wb' + id + '">';
+  if (h.hoisted.length > 0) _strPut(ctx, h.hoisted);
+  _strPut(ctx, '<template for="wb' + id + '">');
   if (scriptless) {
-    ctx.out += h.body + "</template>\n";
+    _strPut(ctx, h.body + "</template>\n");
     st.inlineStyleSrcs = [];
     st.activeBoundary = null;
     st.activeDeclId = null;
   } else {
-    ctx.out += "<!--wb:" + id + "-->" + h.body + "<!--/wb:" + id + "-->";
+    _strPut(ctx, "<!--wb:" + id + "-->" + h.body + "<!--/wb:" + id + "-->");
     _strEmitRangeRecord(ctx, updatable ? 1 : 0, id, def.declarationId, def.enclosingSpan, updatable, 0, def.enclosingSpanTag);
-    ctx.out += "</template>\n";
+    _strPut(ctx, "</template>\n");
     if (updatable) st.updatableCount++;
     st.activeBoundary = null;
     st.activeDeclId = null;
   }
   st.committedModes[id] = mode;
-  const bytes = _enc(ctx.out);
-  ctx.out = "";
+  let bytes;
+  if (ctx.bw !== null) { bytes = _bwTake(ctx.bw); ctx.bw = null; }
+  else if (ctx.out.length > 0) { bytes = _enc(ctx.out); ctx.out = ""; }
+  else bytes = _EMPTY_U8;
   return { bytes, done: false };
 }
 "#,

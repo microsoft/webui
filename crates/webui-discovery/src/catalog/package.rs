@@ -35,6 +35,10 @@ impl<'a> PackageCatalog<'a> {
         self.explicitly_disabled
     }
 
+    pub(crate) fn into_roots(self) -> Vec<PathBuf> {
+        self.roots
+    }
+
     pub(crate) fn has_templates(&self, include: impl Fn(&Path) -> bool) -> Result<bool> {
         for root in &self.roots {
             if super::has_templates_matching(root, &include, self.package.root)

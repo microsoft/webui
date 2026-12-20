@@ -252,6 +252,107 @@ pub struct TodoItem {
     pub meta: TodoMeta,
 }
 
+#[derive(Clone, Debug, WebUIState)]
+struct PrivateControlFlowItem {
+    label: String,
+    priority: i64,
+}
+
+#[derive(Clone, Debug, WebUIState)]
+struct PrivateControlFlowGroup {
+    name: String,
+    items: Vec<PrivateControlFlowItem>,
+}
+
+/// Typed state fixture exercising:
+/// 1. `pub struct` with private field of private nested struct (`groups: Vec<PrivateControlFlowGroup>`),
+/// 2. non-derived `OwnedJsonTape` fields (`item`, `title`), and
+/// 3. `Self`-referencing fields (`next: Option<Box<Self>>`, `children: Vec<Self>`).
+#[derive(Debug, WebUIState)]
+#[webui(rename_all = "camelCase")]
+pub struct ControlFlowTypedState {
+    pub is_admin: bool,
+    pub is_active: bool,
+    pub is_guest: bool,
+    pub is_viewer: bool,
+    pub is_locked: bool,
+    pub count: i64,
+    pub status: String,
+    pub score: f64,
+    pub target_score: i64,
+    pub title: webui_handler::OwnedJsonTape,
+    pub item: webui_handler::OwnedJsonTape,
+    groups: Vec<PrivateControlFlowGroup>,
+    #[allow(private_interfaces)]
+    pub featured: Option<PrivateControlFlowItem>,
+    pub next: Option<Box<Self>>,
+    pub children: Vec<Self>,
+}
+
+impl ControlFlowTypedState {
+    #[must_use]
+    pub fn sample() -> Self {
+        Self {
+            is_admin: true,
+            is_active: true,
+            is_guest: false,
+            is_viewer: true,
+            is_locked: false,
+            count: 10,
+            status: "active".to_owned(),
+            score: 10.0,
+            target_score: 10,
+            title: webui_handler::OwnedJsonTape::parse_str("\"Hello\"").expect("title tape"),
+            item: webui_handler::OwnedJsonTape::parse_str(
+                r#"{"missingOnItem":"global-fallback"}"#,
+            )
+            .expect("item tape"),
+            groups: vec![
+                PrivateControlFlowGroup {
+                    name: "Alpha".to_owned(),
+                    items: vec![
+                        PrivateControlFlowItem {
+                            label: "One".to_owned(),
+                            priority: 3,
+                        },
+                        PrivateControlFlowItem {
+                            label: "Two".to_owned(),
+                            priority: 1,
+                        },
+                    ],
+                },
+                PrivateControlFlowGroup {
+                    name: "Empty".to_owned(),
+                    items: Vec::new(),
+                },
+            ],
+            featured: None,
+            next: None,
+            children: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, WebUIState)]
+pub struct SharedTreeNode {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub children: Option<Vec<SharedTreeNode>>,
+}
+
+#[derive(Clone, Debug, Serialize, WebUIState)]
+#[webui(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
+pub struct SharedRepeatPageState {
+    pub tree_data: Vec<SharedTreeNode>,
+    pub host_label: String,
+    pub alt_label: String,
+    pub label: String,
+    pub shadowed: String,
+    pub show_extra: bool,
+    pub lazy_note: String,
+}
+
 #[derive(Clone, Debug, Serialize, WebUIState)]
 #[webui(rename_all = "camelCase")]
 #[serde(rename_all = "camelCase")]

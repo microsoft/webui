@@ -198,38 +198,28 @@ impl TapeSessionState {
         &mut self,
         state: SessionStateInput<'_>,
         plan: &ContinuationStatePlan,
-        route_callback: bool,
     ) -> Result<bool> {
         let mut changed_keys = ChangedStateKeys::default();
-        self.overlay_tracking(state, plan, route_callback, &mut changed_keys)
+        self.overlay_tracking(state, plan, &mut changed_keys)
     }
 
     pub(super) fn overlay_tracking(
         &mut self,
         state: SessionStateInput<'_>,
         plan: &ContinuationStatePlan,
-        route_callback: bool,
         changed_keys: &mut ChangedStateKeys,
     ) -> Result<bool> {
         match state {
-            SessionStateInput::Tape(tape) => {
-                self.overlay_tape(tape, plan, route_callback, changed_keys)
-            }
+            SessionStateInput::Tape(tape) => self.overlay_tape(tape, plan, changed_keys),
             SessionStateInput::BorrowedTape(tape) => {
-                self.overlay_borrowed_tape(tape, plan, route_callback, changed_keys)
+                self.overlay_borrowed_tape(tape, plan, changed_keys)
             }
-            SessionStateInput::Borrowed(value) => Ok(self.overlay_json(
-                SnapshotInput::Borrowed(value),
-                plan,
-                route_callback,
-                changed_keys,
-            )),
-            SessionStateInput::Owned(mut value) => Ok(self.overlay_json(
-                SnapshotInput::Owned(&mut value),
-                plan,
-                route_callback,
-                changed_keys,
-            )),
+            SessionStateInput::Borrowed(value) => {
+                Ok(self.overlay_json(SnapshotInput::Borrowed(value), plan, changed_keys))
+            }
+            SessionStateInput::Owned(mut value) => {
+                Ok(self.overlay_json(SnapshotInput::Owned(&mut value), plan, changed_keys))
+            }
         }
     }
 
@@ -260,43 +250,32 @@ impl TapeSessionState {
         &self,
         root: &FrozenEventRoot,
         incoming: StateRef<'_>,
-        route_callback: bool,
     ) -> (Option<usize>, bool) {
         let key = root.key.as_ref();
         if let Some(pos) = self.find_override_pos(key) {
             let entry = &self.overrides[pos];
             if entry.value.is_some() {
-                return (
-                    Some(pos),
-                    override_event_unchanged(entry, root, incoming, route_callback),
-                );
+                return (Some(pos), override_event_unchanged(entry, root, incoming));
             }
-            let unchanged = self.base_get(key).is_some_and(|current| {
-                event_root_unchanged(root, incoming, current, route_callback)
-            });
+            let unchanged = self
+                .base_get(key)
+                .is_some_and(|current| event_root_unchanged(root, incoming, current));
             return (Some(pos), unchanged);
         }
         let unchanged = self
             .base_get(key)
-            .is_some_and(|current| event_root_unchanged(root, incoming, current, route_callback));
+            .is_some_and(|current| event_root_unchanged(root, incoming, current));
         (None, unchanged)
     }
 
-    fn current_event_unchanged(
-        &self,
-        root: &FrozenEventRoot,
-        incoming: StateRef<'_>,
-        route_callback: bool,
-    ) -> bool {
-        self.probe_current_event_unchanged(root, incoming, route_callback)
-            .1
+    fn current_event_unchanged(&self, root: &FrozenEventRoot, incoming: StateRef<'_>) -> bool {
+        self.probe_current_event_unchanged(root, incoming).1
     }
 
     fn overlay_tape(
         &mut self,
         incoming: Arc<OwnedJsonTape>,
         plan: &ContinuationStatePlan,
-        route_callback: bool,
         changed_keys: &mut ChangedStateKeys,
     ) -> Result<bool> {
         if incoming.root().as_object().is_none() {
@@ -306,38 +285,36 @@ impl TapeSessionState {
             || self.matches_source_arc(&incoming)
             || self.base.raw_json() == incoming.raw_json()
         {
-            return Ok(self.revert_overrides_to_base(plan, route_callback, changed_keys));
+            return Ok(self.revert_overrides_to_base(plan, changed_keys));
         }
         if plan.requires_full_state {
             return Ok(self.overlay_full_tape_arc(&incoming, changed_keys));
         }
-        self.overlay_selected_tape_arc(&incoming, plan, route_callback, changed_keys)
+        self.overlay_selected_tape_arc(&incoming, plan, changed_keys)
     }
 
     fn overlay_borrowed_tape(
         &mut self,
         incoming: JsonTape<'_>,
         plan: &ContinuationStatePlan,
-        route_callback: bool,
         changed_keys: &mut ChangedStateKeys,
     ) -> Result<bool> {
         let Some(incoming_obj) = incoming.root().as_object() else {
             return Ok(false);
         };
         if self.base.raw_json() == incoming.raw_json() {
-            return Ok(self.revert_overrides_to_base(plan, route_callback, changed_keys));
+            return Ok(self.revert_overrides_to_base(plan, changed_keys));
         }
         if plan.requires_full_state {
             return self.overlay_full_borrowed_tape(incoming, incoming_obj, changed_keys);
         }
-        self.overlay_selected_borrowed_tape(incoming_obj, plan, route_callback, changed_keys)
+        self.overlay_selected_borrowed_tape(incoming_obj, plan, changed_keys)
     }
 
     /// O(|overrides| * log(|plan|)) single-pass compaction when resuming with the exact base tape.
     fn revert_overrides_to_base(
         &mut self,
         plan: &ContinuationStatePlan,
-        route_callback: bool,
         changed_keys: &mut ChangedStateKeys,
     ) -> bool {
         if self.overrides.is_empty() {
@@ -347,8 +324,8 @@ impl TapeSessionState {
         let mut removed = false;
         let base_obj = self.base.root().as_object();
         let allowed = self.base_allowed_keys.as_deref();
-        self.overrides.retain(|entry| {
-            match base_revert_action(base_obj, allowed, entry, plan, route_callback) {
+        self.overrides.retain(
+            |entry| match base_revert_action(base_obj, allowed, entry, plan) {
                 RevertAction::Keep => true,
                 RevertAction::RemoveUnchanged => {
                     removed = true;
@@ -360,8 +337,8 @@ impl TapeSessionState {
                     changed = true;
                     false
                 }
-            }
-        });
+            },
+        );
         if removed {
             self.rebuild_override_index();
             self.rebuild_extra_keys();
@@ -545,7 +522,6 @@ impl TapeSessionState {
         &mut self,
         incoming: &Arc<OwnedJsonTape>,
         plan: &ContinuationStatePlan,
-        route_callback: bool,
         changed_keys: &mut ChangedStateKeys,
     ) -> Result<bool> {
         let incoming_tape = incoming.as_tape();
@@ -553,13 +529,8 @@ impl TapeSessionState {
             return Ok(false);
         };
         let (changed, changed_raw_bytes) =
-            self.selected_tape_diff_bytes(incoming_obj, plan, route_callback, changed_keys);
-        let projection = classify_tape_projection(
-            incoming_obj,
-            incoming.raw_json().len(),
-            plan,
-            route_callback,
-        );
+            self.selected_tape_diff_bytes(incoming_obj, plan, changed_keys);
+        let projection = classify_tape_projection(incoming_obj, incoming.raw_json().len(), plan);
         if self.can_rebase_onto(incoming_obj) {
             match projection {
                 TapeProjectionPlan::Exact => {
@@ -583,7 +554,7 @@ impl TapeSessionState {
         if should_rebase_borrowed(self.base.raw_json().len(), changed_raw_bytes)
             && self.can_rebase_onto(incoming_obj)
         {
-            if let Some(projected) = project_tape_to_owned(incoming_obj, plan, route_callback)? {
+            if let Some(projected) = project_tape_to_owned(incoming_obj, plan)? {
                 let projected_tape = projected.as_tape();
                 if let Some(projected_obj) = projected_tape.root().as_object() {
                     if self.can_rebase_onto(projected_obj) {
@@ -594,25 +565,24 @@ impl TapeSessionState {
                 }
             }
         }
-        Ok(self.apply_selected_tape_changes(incoming_obj, Some(incoming), plan, route_callback))
+        Ok(self.apply_selected_tape_changes(incoming_obj, Some(incoming), plan))
     }
 
     fn overlay_selected_borrowed_tape(
         &mut self,
         incoming_obj: StateObjectRef<'_>,
         plan: &ContinuationStatePlan,
-        route_callback: bool,
         changed_keys: &mut ChangedStateKeys,
     ) -> Result<bool> {
         let (changed, changed_raw_bytes) =
-            self.selected_tape_diff_bytes(incoming_obj, plan, route_callback, changed_keys);
+            self.selected_tape_diff_bytes(incoming_obj, plan, changed_keys);
         if !changed {
             return Ok(false);
         }
         if should_rebase_borrowed(self.base.raw_json().len(), changed_raw_bytes)
             && self.can_rebase_onto(incoming_obj)
         {
-            if let Some(projected) = project_tape_to_owned(incoming_obj, plan, route_callback)? {
+            if let Some(projected) = project_tape_to_owned(incoming_obj, plan)? {
                 let projected_tape = projected.as_tape();
                 if let Some(projected_obj) = projected_tape.root().as_object() {
                     if self.can_rebase_onto(projected_obj) {
@@ -622,14 +592,13 @@ impl TapeSessionState {
                 }
             }
         }
-        Ok(self.apply_selected_tape_changes(incoming_obj, None, plan, route_callback))
+        Ok(self.apply_selected_tape_changes(incoming_obj, None, plan))
     }
 
     fn selected_tape_diff_bytes(
         &self,
         incoming_obj: StateObjectRef<'_>,
         plan: &ContinuationStatePlan,
-        route_callback: bool,
         changed_keys: &mut ChangedStateKeys,
     ) -> (bool, usize) {
         let mut changed = false;
@@ -649,10 +618,10 @@ impl TapeSessionState {
             let Some(incoming_val) = incoming_obj.get(root.key.as_ref()) else {
                 continue;
             };
-            if !self.current_event_unchanged(root, incoming_val, route_callback) {
+            if !self.current_event_unchanged(root, incoming_val) {
                 changed = true;
                 changed_keys.record(&root.key);
-                if route_callback || root.is_whole() {
+                if root.is_whole() {
                     changed_raw_bytes = changed_raw_bytes.saturating_add(
                         incoming_obj
                             .get_raw_json(root.key.as_ref())
@@ -669,7 +638,6 @@ impl TapeSessionState {
         incoming_obj: StateObjectRef<'_>,
         incoming_arc: Option<&Arc<OwnedJsonTape>>,
         plan: &ContinuationStatePlan,
-        route_callback: bool,
     ) -> bool {
         let mut changed = false;
         let mut batch = OverrideBatch::default();
@@ -697,13 +665,12 @@ impl TapeSessionState {
             let Some(incoming_val) = incoming_obj.get(root.key.as_ref()) else {
                 continue;
             };
-            let (existing_pos, unchanged) =
-                self.probe_current_event_unchanged(root, incoming_val, route_callback);
+            let (existing_pos, unchanged) = self.probe_current_event_unchanged(root, incoming_val);
             if unchanged {
                 continue;
             }
             changed = true;
-            if route_callback || root.is_whole() {
+            if root.is_whole() {
                 self.apply_tape_key(
                     root.key.as_ref(),
                     existing_pos,
@@ -755,7 +722,6 @@ impl TapeSessionState {
         &mut self,
         mut input: SnapshotInput<'_>,
         plan: &ContinuationStatePlan,
-        route_callback: bool,
         changed_keys: &mut ChangedStateKeys,
     ) -> bool {
         if !input.value().is_object() {
@@ -784,14 +750,13 @@ impl TapeSessionState {
                 continue;
             };
             let incoming_ref = StateRef::from_json_value(child.value());
-            let (existing_pos, unchanged) =
-                self.probe_current_event_unchanged(root, incoming_ref, route_callback);
+            let (existing_pos, unchanged) = self.probe_current_event_unchanged(root, incoming_ref);
             if unchanged {
                 continue;
             }
             changed = true;
             changed_keys.record(&root.key);
-            let value = if route_callback || root.is_whole() {
+            let value = if root.is_whole() {
                 child.into_owned()
             } else {
                 root.snapshot(child)
@@ -930,7 +895,6 @@ fn base_revert_action(
     base_allowed_keys: Option<&[Box<str>]>,
     entry: &TapeOverride,
     plan: &ContinuationStatePlan,
-    route_callback: bool,
 ) -> RevertAction {
     if !base_allows_key(base_allowed_keys, &entry.key) {
         return RevertAction::Keep;
@@ -955,7 +919,7 @@ fn base_revert_action(
         .binary_search_by(|r| r.key.as_ref().cmp(entry.key.as_ref()))
     {
         let root = &plan.events[event_idx];
-        return if override_event_unchanged(entry, root, base_val, route_callback) {
+        return if override_event_unchanged(entry, root, base_val) {
             RevertAction::RemoveUnchanged
         } else {
             RevertAction::RemoveChanged
@@ -1015,11 +979,10 @@ fn override_event_unchanged(
     entry: &TapeOverride,
     root: &FrozenEventRoot,
     incoming: StateRef<'_>,
-    route_callback: bool,
 ) -> bool {
     entry
         .as_state_ref()
-        .is_some_and(|current| event_root_unchanged(root, incoming, current, route_callback))
+        .is_some_and(|current| event_root_unchanged(root, incoming, current))
 }
 
 #[inline]
@@ -1027,9 +990,8 @@ pub(super) fn event_root_unchanged(
     root: &FrozenEventRoot,
     incoming: StateRef<'_>,
     current: StateRef<'_>,
-    route_callback: bool,
 ) -> bool {
-    if route_callback || root.is_whole() {
+    if root.is_whole() {
         incoming.value_equals(current)
     } else {
         root.unchanged_state_ref(incoming, current)

@@ -54,7 +54,7 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
     let _ = writeln!(out, "    steps: usize,");
     let _ = writeln!(out, "    depth: usize,");
     if analyzed.has_routes {
-        let _ = writeln!(out, "    route_base: std::borrow::Cow<'opt, str>,");
+        let _ = writeln!(out, "    route_base_segs: usize,");
         let _ = writeln!(
             out,
             "    route_children: &'static [aot::routes::StaticRouteNode],"
@@ -79,10 +79,7 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
     let _ = writeln!(out, "            steps: 0,");
     let _ = writeln!(out, "            depth: 0,");
     if analyzed.has_routes {
-        let _ = writeln!(
-            out,
-            "            route_base: std::borrow::Cow::Borrowed(\"/\"),"
-        );
+        let _ = writeln!(out, "            route_base_segs: 0,");
         let _ = writeln!(out, "            route_children: &[],");
     }
     let _ = writeln!(out, "        }}");
@@ -175,16 +172,17 @@ fn emit_lazy_route_dispatchers(out: &mut String, analyzed: &AnalyzedProtocol) {
     let _ = writeln!(out, "    if __children.is_empty() {{ return Ok(()); }}");
     let _ = writeln!(
         out,
-        "    let __segs = aot::routes::split_path(ctx.request_path);"
+        "    let __segs = aot::routes::split_path_inline(ctx.request_path);"
     );
     let _ = writeln!(
         out,
-        "    if let Some((__idx, __rm)) = aot::routes::select_best_static_route(__children, &ctx.route_base, &__segs) {{"
+        "    if let Some((__idx, __rm)) = aot::routes::select_best_static_route_hit(__children, ctx.route_base_segs, __segs.as_slice()) {{"
     );
     let _ = writeln!(out, "        let __child = &__children[__idx];");
+    let _ = writeln!(out, "        let __saved_base = ctx.route_base_segs;");
     let _ = writeln!(
         out,
-        "        let __saved_base = std::mem::replace(&mut ctx.route_base, std::borrow::Cow::Owned(aot::routes::next_route_base(ctx.request_path, __rm.consumed_segments)));"
+        "        if __rm.consumed_segments > 0 {{ ctx.route_base_segs = __rm.consumed_segments; }}"
     );
     let _ = writeln!(out, "        ctx.route_children = __child.children;");
     let _ = writeln!(out, "        ctx.push_frame();");
@@ -206,7 +204,7 @@ fn emit_lazy_route_dispatchers(out: &mut String, analyzed: &AnalyzedProtocol) {
     );
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "        ctx.pop_frame()?;");
-    let _ = writeln!(out, "        ctx.route_base = __saved_base;");
+    let _ = writeln!(out, "        ctx.route_base_segs = __saved_base;");
     let _ = writeln!(out, "        ctx.route_children = &[];");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    Ok(())");
@@ -313,10 +311,9 @@ fn emit_lazy_subfragments(out: &mut String, protocol: &WebUIProtocol, analyzed: 
         );
         let scope = LexicalScope {
             owner_id: sub_id,
-            loops: Vec::new(),
-            props: &[],
             dyn_loops_param: Some("dyn_loops"),
             dyn_props_param: Some("dyn_props"),
+            ..LexicalScope::default()
         };
         let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed);
         emitter.emit_fragment_list(sub_id, 4, scope);
@@ -355,10 +352,8 @@ fn emit_lazy_components(out: &mut String, protocol: &WebUIProtocol, analyzed: &A
         }
         let scope = LexicalScope {
             owner_id: comp_id,
-            loops: Vec::new(),
             props,
-            dyn_loops_param: None,
-            dyn_props_param: None,
+            ..LexicalScope::default()
         };
         let mut emitter = LazyBodyEmitter::new(out, protocol, analyzed);
         emitter.emit_fragment_list(comp_id, 4, scope);
@@ -475,7 +470,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                 fragments: &'p [WebUIFragment],
                 index: usize,
                 indent: usize,
-                scope: LexicalScope<'p>,
+                scope: Box<LexicalScope<'p>>,
                 attr_start: Option<usize>,
                 route_group_var: Option<String>,
                 route_emitted_idx: usize,
@@ -507,7 +502,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             fragments: &root_list.fragments,
             index: 0,
             indent: initial_indent,
-            scope: initial_scope,
+            scope: Box::new(initial_scope),
             attr_start: None,
             route_group_var: root_route_var,
             route_emitted_idx: 0,
@@ -625,7 +620,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                                 fragments: child.fragments,
                                 index: 0,
                                 indent: child.child_indent,
-                                scope: child.scope,
+                                scope: Box::new(child.scope),
                                 attr_start: None,
                                 route_group_var: child_route_var,
                                 route_emitted_idx: 0,
@@ -674,7 +669,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
         let var_name = format!("__lroute_{}", self.fresh_id());
         let _ = writeln!(
             self.out,
-            "{ind}let {var_name} = {{ let __segs = aot::routes::split_path(ctx.request_path); aot::routes::select_best_static_route(ROUTE_GROUP_{g}, &ctx.route_base, &__segs) }};"
+            "{ind}let {var_name} = {{ let __segs = aot::routes::split_path_inline(ctx.request_path); aot::routes::select_best_static_route_hit(ROUTE_GROUP_{g}, ctx.route_base_segs, __segs.as_slice()) }};"
         );
         Some(var_name)
     }
@@ -960,6 +955,8 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
             item_name: for_loop.item.clone(),
             ref_ident,
             obj_ident,
+            root_fb_ident: None,
+            hint_array: None,
         });
 
         let mut close_blocks = Vec::with_capacity(4);
@@ -1065,7 +1062,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
         let inner = format!("{indent}    ");
         let _ = writeln!(
             self.out,
-            "{inner}let __saved_base = std::mem::replace(&mut ctx.route_base, std::borrow::Cow::Owned(aot::routes::next_route_base(ctx.request_path, __rm.consumed_segments)));"
+            "{inner}let __saved_base = std::mem::replace(&mut ctx.route_base_segs, __rm.consumed_segments);"
         );
         let _ = writeln!(
             self.out,
@@ -1110,7 +1107,7 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
         }
 
         let _ = writeln!(self.out, "{inner}ctx.pop_frame()?;");
-        let _ = writeln!(self.out, "{inner}ctx.route_base = __saved_base;");
+        let _ = writeln!(self.out, "{inner}ctx.route_base_segs = __saved_base;");
         let _ = writeln!(self.out, "{inner}ctx.route_children = __saved_children;");
         let _ = writeln!(self.out, "{indent}}} }}");
     }

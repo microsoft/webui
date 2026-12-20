@@ -3506,6 +3506,186 @@ fn parity_mixed_css_strategy_overrides_render_partial_and_stream() {
 }
 
 #[test]
+fn parity_outlet_absolute_root_child_preserves_parent_base() {
+    let files = [
+        (
+            "index.html",
+            concat!(
+                "<!doctype html><html><head><title>Nested Outlet</title></head><body>",
+                r#"<route path="/p" component="parent-shell">"#,
+                r#"<route path="/" component="root-shell">"#,
+                r#"<route path="leaf" component="leaf-page"></route>"#,
+                r#"<route path="other" component="other-page"></route>"#,
+                "</route></route>",
+                "</body></html>",
+            ),
+        ),
+        (
+            "parent-shell.html",
+            "<template><section><outlet></outlet></section></template>",
+        ),
+        (
+            "root-shell.html",
+            "<template><main><outlet></outlet></main></template>",
+        ),
+        ("leaf-page.html", "<template><p>{{leafVal}}</p></template>"),
+        (
+            "other-page.html",
+            "<template><p>{{otherVal}}</p></template>",
+        ),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+    let state = json!({ "leafVal": "LEAF", "otherVal": "OTHER" });
+    let state_str = serde_json::to_string(&state).unwrap();
+    let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", "/p/leaf"));
+    let rust_partial = fx
+        .protocol
+        .render_partial_json(&state_str, "index.html", "/p/leaf", "")
+        .expect("rust partial");
+    assert!(rust_html.contains("<p>LEAF</p>"));
+    assert!(rust_partial.contains(r#""component":"leaf-page""#));
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([
+            { "kind": "render", "name": "outlet-abs-root", "state": state, "options": { "requestPath": "/p/leaf" } },
+            { "kind": "partial", "name": "outlet-abs-root-partial", "state": state, "entry": "index.html", "requestPath": "/p/leaf", "inventory": "" }
+        ]),
+    );
+    assert_route_html_parity(
+        "outlet abs-root render /p/leaf",
+        res[0]["html"].as_str().unwrap(),
+        &rust_html,
+    );
+    assert_json_parity(
+        "outlet abs-root partial /p/leaf",
+        res[1]["json"].as_str().unwrap(),
+        &rust_partial,
+    );
+}
+
+#[test]
+fn parity_shared_component_sibling_routes_activate_only_matched_sibling() {
+    let files = [
+        (
+            "index.html",
+            concat!(
+                "<!doctype html><html><head><title>Shared Siblings</title></head><body>",
+                r#"<route path="/first" component="shared-view">"#,
+                r#"<route path="child" component="first-child"></route>"#,
+                "</route>",
+                r#"<route path="/second" component="shared-view">"#,
+                r#"<route path="child" component="second-child"></route>"#,
+                "</route>",
+                "</body></html>",
+            ),
+        ),
+        (
+            "shared-view.html",
+            "<template><section><p>{{label}}</p><outlet></outlet></section></template>",
+        ),
+        (
+            "shared-view.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class SharedView extends WebUIElement { @observable label = ""; }
+customElements.define("shared-view", SharedView);"#,
+        ),
+        (
+            "first-child.html",
+            "<template><span>{{firstOnly}}</span></template>",
+        ),
+        (
+            "first-child.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class FirstChild extends WebUIElement { @observable firstOnly = ""; }
+customElements.define("first-child", FirstChild);"#,
+        ),
+        (
+            "second-child.html",
+            "<template><span>{{secondOnly}}</span></template>",
+        ),
+        (
+            "second-child.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class SecondChild extends WebUIElement { @observable secondOnly = ""; }
+customElements.define("second-child", SecondChild);"#,
+        ),
+    ];
+
+    let fx = CompiledFixture::build(
+        &files,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+    let state = json!({
+        "label": "Only Once",
+        "firstOnly": "UNMATCHED_FIRST_SECRET",
+        "secondOnly": "MATCHED_SECOND_VALUE",
+        "unrelated": "NEVER_EMITTED"
+    });
+    let state_str = serde_json::to_string(&state).unwrap();
+    let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", "/second/child"));
+    let rust_partial = fx
+        .protocol
+        .render_partial_json(&state_str, "index.html", "/second/child", "")
+        .expect("rust partial");
+    assert_eq!(
+        rust_html.matches(" active>").count(),
+        2,
+        "only the matched parent + child routes must activate: {rust_html}"
+    );
+    assert_eq!(
+        rust_partial.matches(r#""component":"shared-view""#).count(),
+        1,
+        "route chain must contain exactly one shared-view entry: {rust_partial}"
+    );
+    assert!(
+        !rust_html.contains("UNMATCHED_FIRST_SECRET")
+            && !rust_partial.contains("UNMATCHED_FIRST_SECRET"),
+        "unmatched sibling route state must not leak into emitted state"
+    );
+    assert!(
+        rust_html.contains("MATCHED_SECOND_VALUE") && rust_partial.contains("MATCHED_SECOND_VALUE")
+    );
+
+    let res = run_node_cases(
+        &fx.js_path,
+        &json!([
+            { "kind": "render", "name": "shared-sibling-render", "state": state, "options": { "requestPath": "/second/child" } },
+            { "kind": "partial", "name": "shared-sibling-partial", "state": state, "entry": "index.html", "requestPath": "/second/child", "inventory": "" }
+        ]),
+    );
+    let js_html = res[0]["html"].as_str().unwrap();
+    let js_partial = res[1]["json"].as_str().unwrap();
+    assert!(
+        !js_html.contains("UNMATCHED_FIRST_SECRET")
+            && !js_partial.contains("UNMATCHED_FIRST_SECRET"),
+        "AOT JS must not retain unmatched sibling state: {js_html} / {js_partial}"
+    );
+    assert_route_html_parity("shared sibling render /second/child", js_html, &rust_html);
+    assert_json_parity(
+        "shared sibling partial /second/child",
+        js_partial,
+        &rust_partial,
+    );
+}
+
+#[test]
 fn parity_routed_light_dom_shell_outlet_deferred_boundaries_b_c_a() {
     let files = [
         (
@@ -3667,4 +3847,346 @@ customElements.define("slot-card", SlotCard);"#,
         );
     }
     assert_eq!(js_steps[7]["done"].as_bool(), Some(true));
+}
+
+#[test]
+fn parity_aot_optimizations_edge_cases() {
+    // 1. Route-content fragment and template-less route component root retention
+    //    under component projection, plus bounded cache eviction (>128 paths),
+    //    boxed primitives in start()/resume(), and lazy small-step buffer promotion.
+    let files_route = [
+        (
+            "index.html",
+            concat!(
+                "<!doctype html><html><head><title>RouteEdge</title></head><body>",
+                r#"<route path="/items/:id" component="item-page"><boundary name="rc"><p>{{routeContentMsg}}</p><route path="child" component="child-panel" exact></route></boundary></route>"#,
+                "</body></html>",
+            ),
+        ),
+        ("child-panel.html", r#"<span>{{childMsg}}</span>"#),
+        (
+            "item-page.html",
+            r#"<section><boundary name="body"><p>{{templateLessMsg}}|{{num}}|{{str}}|{{flag}}|{{custom}}</p><tiny-list :items="{{items}}"></tiny-list></boundary></section>"#,
+        ),
+        (
+            "tiny-list.html",
+            r#"<ul><for each="row in items"><row-leaf :row="{{row}}"></row-leaf></for></ul>"#,
+        ),
+        ("row-leaf.html", r#"<li>{{row.label}}</li>"#),
+        (
+            "row-leaf.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class RowLeaf extends WebUIElement {
+  @observable row = { label: "" };
+}
+customElements.define("row-leaf", RowLeaf);"#,
+        ),
+    ];
+    let fx_route = CompiledFixture::build(
+        &files_route,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+
+    let route_probe = r#"
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+
+// (a) Route content fragment (including relative child route under updated base) +
+//     template-less route component keys retained & boxed primitives unboxed.
+const sess = mod.streamResponse({ requestPath: "/items/1/child" });
+const s0 = sess.start({
+  routeContentMsg: "FromRouteContent",
+  childMsg: "FromRelativeChild",
+  templateLessMsg: "FromTemplateLess",
+  num: new Number(7),
+  str: new String("boxed-hi"),
+  flag: new Boolean(false),
+  custom: { toJSON() { return new Number(42); } },
+  items: [{ label: "a" }],
+});
+const s1 = sess.resumeCurrent(s0.boundary.instanceId, "final");
+const s2 = sess.advance();
+const s3 = sess.resume(s2.boundary.instanceId, { num: new Number(9), str: new String("patched") }, "final");
+const s4 = sess.advance();
+if (!s4.done) throw new Error("expected done");
+const allHtml = Buffer.concat([s0.bytes, s1.bytes, s2.bytes, s3.bytes, s4.bytes].map((u) => Buffer.from(u))).toString("utf8");
+if (!allHtml.includes("FromRouteContent")) throw new Error("lost route content key: " + allHtml);
+if (!allHtml.includes("FromRelativeChild")) throw new Error("lost relative child route key inside route content: " + allHtml);
+if (!allHtml.includes("FromTemplateLess|9|patched|false|42")) {
+  throw new Error("lost template-less key or failed boxed primitive unbox: " + allHtml);
+}
+// (b) Small flushing component (<4 KiB step) must stay on _enc(ctx.out) (Node slab pool),
+// not eagerly allocate a dedicated >=16 KiB _bwNew buffer!
+const slabSize = Buffer.from("x").buffer.byteLength;
+if (s3.bytes.byteLength < 4096 && s3.bytes.buffer.byteLength !== slabSize && s3.bytes.buffer.byteLength > s3.bytes.byteLength) {
+  throw new Error("small flushing step eagerly promoted to _bwNew: backing=" + s3.bytes.buffer.byteLength + " len=" + s3.bytes.byteLength);
+}
+
+// (c) >140 distinct parameterized paths continue working cleanly with bounded cache eviction,
+//     share one _ROUTE_SHAPE_CACHE entry, and lazily encode templatesSuffixBytes only on renderToBytes().
+import { readFileSync } from "node:fs";
+const src = readFileSync(process.argv[1], "utf8") + "\nexport const __caches = () => ({ route: _ROUTE_CACHE, shape: _ROUTE_SHAPE_CACHE });\n";
+const inspMod = await import("data:text/javascript;base64," + Buffer.from(src, "utf8").toString("base64"));
+for (let i = 0; i < 140; i++) {
+  const st = { routeContentMsg: "m" + i, templateLessMsg: "t" + i, items: [] };
+  const html = inspMod.render(st, { requestPath: "/items/" + i });
+  if (!html.includes("m" + i) || !html.includes("t" + i)) throw new Error("route render failed at " + i);
+}
+const cAfterStr = inspMod.__caches();
+if (cAfterStr.route.size !== 128) throw new Error("expected _ROUTE_CACHE size 128, got " + cAfterStr.route.size);
+if (cAfterStr.shape.size !== 1) throw new Error("expected 1 shared shape across 140 parameterized URLs, got " + cAfterStr.shape.size);
+const onlyShape = cAfterStr.shape.values().next().value;
+if (onlyShape.templatesSuffixBytes !== null) throw new Error("render() must not eagerly encode templatesSuffixBytes");
+for (const entry of cAfterStr.route.values()) {
+  if (entry.shared !== onlyShape) throw new Error("parameterized URL entries must share one shape object");
+}
+// Byte path lazily encodes templatesSuffixBytes once and matches render() byte-for-byte.
+for (let i = 0; i < 5; i++) {
+  const st = { routeContentMsg: "b" + i, templateLessMsg: "tb" + i, items: [{ label: "x" }] };
+  const strOut = inspMod.render(st, { requestPath: "/items/" + i });
+  const byteOut = Buffer.from(inspMod.renderToBytes(st, { requestPath: "/items/" + i }));
+  if (!byteOut.equals(Buffer.from(strOut, "utf8"))) throw new Error("renderToBytes mismatch at /items/" + i);
+}
+if (onlyShape.templatesSuffixBytes === null) throw new Error("renderToBytes() should populate templatesSuffixBytes lazily");
+"#;
+    let out1 = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(route_probe)
+        .arg(&fx_route.js_path)
+        .output()
+        .expect("spawn node");
+    assert!(
+        out1.status.success(),
+        "route/boxed/small-step probe failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    // 2. Non-plain object props (class instances & cross-realm objects) for hoisted
+    //    1-hop, prototype-key 1-hop (`toString`), 2-hop (`item.nested.val`), and inline loop items.
+    let files_obj = [
+        (
+            "index.html",
+            r#"<!doctype html><html><head><title>ObjEdge</title></head><body><obj-view :item="{{localItem}}"></obj-view><for each="row in rows"><span>{{row.label}}|{{row.toString}}</span></for></body></html>"#,
+        ),
+        (
+            "obj-view.html",
+            r#"<div>{{item.name}}|{{item.nested.val}}|{{item.toString}}</div>"#,
+        ),
+    ];
+    let fx_obj = CompiledFixture::build(
+        &files_obj,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+    let obj_probe = r#"
+import { pathToFileURL } from "node:url";
+import vm from "node:vm";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+
+class ItemModel {
+  constructor(name, val, ts) {
+    this.name = name;
+    this.nested = { val };
+    this.toString = ts;
+  }
+}
+const crossRealm = vm.runInNewContext('({ name: "XR", nested: { val: "XR2" }, toString: "XRTS" })');
+const crossRow = vm.runInNewContext('({ label: "XRow", toString: "XRowTS" })');
+
+const globalTrap = { name: "GLOBAL", nested: { val: "GLOBAL2" }, toString: "GLOBALTS" };
+const htmlClass = mod.render({
+  item: globalTrap,
+  row: { label: "GLOBAL_ROW", toString: "GLOBAL_ROW_TS" },
+  localItem: new ItemModel("Cls", "Cls2", "ClsTS"),
+  rows: [Object.assign(new ItemModel("R", "R2", "RTS"), { label: "ClsRow" })],
+});
+if (!htmlClass.includes("<div>Cls|Cls2|ClsTS</div>") || !htmlClass.includes("<span>ClsRow|RTS</span>")) {
+  throw new Error("class instance local lookup regressed: " + htmlClass);
+}
+const htmlXr = mod.render({
+  item: globalTrap,
+  row: { label: "GLOBAL_ROW", toString: "GLOBAL_ROW_TS" },
+  localItem: crossRealm,
+  rows: [crossRow],
+});
+if (!htmlXr.includes("<div>XR|XR2|XRTS</div>") || !htmlXr.includes("<span>XRow|XRowTS</span>")) {
+  throw new Error("cross-realm object local lookup regressed: " + htmlXr);
+}
+"#;
+    let out2 = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(obj_probe)
+        .arg(&fx_obj.js_path)
+        .output()
+        .expect("spawn node");
+    assert!(
+        out2.status.success(),
+        "non-plain object lookup probe failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    // 3. Split surrogate pair across 1,024-char flush in unhydrated loop (`Plugin::None`),
+    //    plus mixed-size buffer compaction & hint shrinking after a large response.
+    let files_plain = [(
+        "index.html",
+        r#"<!doctype html><html><head><title>Surr</title></head><body><for each="chunk in chunks">{{chunk}}</for></body></html>"#,
+    )];
+    let fx_plain = CompiledFixture::build(
+        &files_plain,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: None,
+            asset_base: None,
+        },
+    );
+    let plain_probe = r#"
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+
+// Surrogate pair U+1F680 (\uD83D + \uDE80) split right across the 1,024-char loop flush!
+const sState = { chunks: ["a".repeat(1030) + "\uD83D", "\uDE80tail"] };
+const strHtml = mod.render(sState);
+const bytesHtml = Buffer.from(mod.renderToBytes(sState));
+const expectedBytes = Buffer.from(strHtml, "utf8");
+if (!bytesHtml.equals(expectedBytes)) {
+  throw new Error("split surrogate pair mismatch between render() and renderToBytes()");
+}
+if (!bytesHtml.toString("utf8").includes("\u{1F680}tail")) {
+  throw new Error("expected combined rocket emoji in output");
+}
+
+// Mixed-size workload: one ~256 KiB response followed by a tiny response must NOT retain 256 KiB.
+const big = mod.renderToBytes({ chunks: ["x".repeat(260000)] });
+if (big.byteLength < 260000) throw new Error("expected big output");
+const small = mod.renderToBytes({ chunks: ["hi"] });
+if (small.buffer.byteLength > 16384 && small.byteOffset === 0) {
+  throw new Error("small response retained oversized backing buffer: " + small.buffer.byteLength);
+}
+"#;
+    let out3 = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(plain_probe)
+        .arg(&fx_plain.js_path)
+        .output()
+        .expect("spawn node");
+    assert!(
+        out3.status.success(),
+        "surrogate/buffer-shrink probe failed: {}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+
+    // 4. Streaming snapshot cloning: array with own `slice: null`, strict DFS
+    //    getter/toJSON evaluation order, and callable values with `toJSON()`.
+    let files_clone = [(
+        "index.html",
+        r#"<!doctype html><html><head><title>CloneEdge</title></head><body>
+  <boundary name="b0"><p>{{pair.left.leaf}},{{pair.right.leaf}}|{{fnProp}}|<for each="x in arr">[{{x}}]</for></p></boundary>
+  <boundary name="b1"><p>{{pair.left.leaf}},{{pair.right.leaf}}|{{fnProp}}|<for each="x in arr">[{{x}}]</for></p></boundary>
+</body></html>"#,
+    )];
+    let fx_clone = CompiledFixture::build(
+        &files_clone,
+        FixtureConfig {
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            plugin: Some(Plugin::WebUI),
+            asset_base: None,
+        },
+    );
+    let clone_probe = r#"
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+
+function makeOrderedPair() {
+  let counter = 0;
+  return {
+    left: { get leaf() { return ++counter; } },
+    right: { leaf: { toJSON() { return ++counter; } } },
+  };
+}
+function makeFn(val) {
+  const f = () => {};
+  f.toJSON = () => val;
+  return f;
+}
+function makeSliceNullArr(a, b) {
+  const arr = [a, b];
+  arr.slice = null;
+  return arr;
+}
+
+const sess = mod.streamResponse();
+const s0 = sess.start({
+  pair: makeOrderedPair(),
+  fnProp: makeFn("fn-start"),
+  arr: makeSliceNullArr("a0", makeFn("fn-arr0")),
+});
+const s1 = sess.resumeCurrent(s0.boundary.instanceId, "final");
+const s2 = sess.advance();
+const s3 = sess.resume(
+  s2.boundary.instanceId,
+  {
+    pair: makeOrderedPair(),
+    fnProp: makeFn("fn-resume"),
+    arr: makeSliceNullArr("b0", makeFn("fn-arr1")),
+  },
+  "final",
+);
+const s4 = sess.advance();
+if (!s4.done) throw new Error("expected done");
+const h1 = Buffer.from(s1.bytes).toString("utf8");
+const h3 = Buffer.from(s3.bytes).toString("utf8");
+if (!h1.includes("<p>1,2|fn-start|<!--wr--><!--wi-->[a0]<!--wi-->[fn-arr0]<!--/wr--></p>")) {
+  throw new Error("start() snapshot order/slice/fn.toJSON mismatch: " + h1);
+}
+if (!h3.includes("<p>1,2|fn-resume|<!--wr--><!--wi-->[b0]<!--wi-->[fn-arr1]<!--/wr--></p>")) {
+  throw new Error("resume() snapshot order/slice/fn.toJSON mismatch: " + h3);
+}
+
+// Deeply nested (5,000-level) object & cycle detection must stay O(N) without blowing up.
+let deep = { leaf: "ok" };
+for (let i = 0; i < 5000; i++) deep = { child: deep };
+const ds = mod.streamResponse();
+const ds0 = ds.start({ pair: makeOrderedPair(), fnProp: "d", arr: [], deep });
+ds.resumeCurrent(ds0.boundary.instanceId, "final");
+const ds2 = ds.advance();
+ds.resumeCurrent(ds2.boundary.instanceId, "final");
+if (!ds.advance().done) throw new Error("expected deep stream done");
+let deepCyc = { leaf: 1 };
+let tail = deepCyc;
+for (let i = 0; i < 500; i++) { tail.next = {}; tail = tail.next; }
+tail.next = deepCyc;
+let deepCycErr = null;
+try { mod.streamResponse().start({ deepCyc }); } catch (e) { deepCycErr = e; }
+if (!(deepCycErr instanceof TypeError)) throw new Error("expected TypeError on deep cycle");
+"#;
+    let out4 = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(clone_probe)
+        .arg(&fx_clone.js_path)
+        .output()
+        .expect("spawn node");
+    assert!(
+        out4.status.success(),
+        "streaming snapshot clone edge-case probe failed: {}",
+        String::from_utf8_lossy(&out4.stderr)
+    );
 }

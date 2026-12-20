@@ -219,3 +219,148 @@ fn derive_webui_state_supports_recursive_generic_structs() {
     assert_eq!(as_json["next"]["label"], "second");
     assert_eq!(as_json["children"][0]["value"], 3);
 }
+
+#[test]
+fn derive_typed_field_hashes_match_shared_field_key_hash() {
+    use webui_state::{
+        field_key_hash, FieldProbe, FieldTag, TypedDynRef, TypedField, TypedStateFieldFallback,
+    };
+
+    #[derive(WebUIState)]
+    #[webui(crate = "webui_state", rename_all = "camelCase")]
+    struct HashCheck {
+        plain_title: String,
+        #[webui(rename = "custom-key")]
+        renamed: u64,
+    }
+
+    const H_PLAIN: u64 = field_key_hash("plainTitle");
+    const H_RENAMED: u64 = field_key_hash("custom-key");
+    const H_MISSING: u64 = field_key_hash("missing");
+
+    fn project_plain<'a, T: TypedField<'a, H_PLAIN, &'a String>>(v: T) -> &'a String {
+        v.webui_typed_field(FieldTag::<H_PLAIN>, "plainTitle")
+    }
+    fn project_renamed<'a, T: TypedField<'a, H_RENAMED, &'a u64>>(v: T) -> &'a u64 {
+        v.webui_typed_field(FieldTag::<H_RENAMED>, "custom-key")
+    }
+
+    let s = HashCheck {
+        plain_title: "ok".to_owned(),
+        renamed: 7,
+    };
+    assert_eq!(project_plain(&s), "ok");
+    assert_eq!(*project_renamed(&s), 7);
+    let absent: TypedDynRef<'_> = (&FieldProbe::<_, H_MISSING>(&s)).webui_typed_field("missing");
+    assert!(absent.0.is_none());
+}
+
+#[test]
+fn derive_handles_self_in_fields_bounds_and_where_clauses() {
+    use webui_state::{field_key_hash, FieldProbe, TypedFieldLookup};
+
+    #[derive(WebUIState)]
+    #[webui(crate = "webui_state")]
+    struct SelfTree {
+        label: String,
+        next: Option<Box<Self>>,
+        children: Vec<Self>,
+    }
+
+    #[derive(WebUIState)]
+    #[webui(crate = "webui_state")]
+    struct GenericSelfTree<T>
+    where
+        Self: Sized,
+    {
+        value: T,
+        children: Vec<Self>,
+    }
+
+    let leaf = SelfTree {
+        label: "leaf".to_owned(),
+        next: None,
+        children: Vec::new(),
+    };
+    let root = SelfTree {
+        label: "root".to_owned(),
+        next: Some(Box::new(SelfTree {
+            label: "next".to_owned(),
+            next: None,
+            children: Vec::new(),
+        })),
+        children: vec![leaf],
+    };
+    const H_CHILDREN: u64 = field_key_hash("children");
+    const H_NEXT: u64 = field_key_hash("next");
+    const H_LABEL: u64 = field_key_hash("label");
+
+    let children: &Vec<SelfTree> =
+        (&FieldProbe::<_, H_CHILDREN>(&root)).webui_typed_field("children");
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].label, "leaf");
+    let next_label =
+        (&FieldProbe::<_, H_LABEL>((&FieldProbe::<_, H_NEXT>(&root)).webui_typed_field("next")))
+            .webui_typed_field("label");
+    assert_eq!(
+        next_label,
+        webui_state::TypedMaybe::Present(&"next".to_owned())
+    );
+
+    let g = GenericSelfTree {
+        value: 42u64,
+        children: Vec::new(),
+    };
+    let g_children: &Vec<GenericSelfTree<u64>> =
+        (&FieldProbe::<_, H_CHILDREN>(&g)).webui_typed_field("children");
+    assert!(g_children.is_empty());
+}
+
+mod pub_struct_with_private_nested_item {
+    use webui_state::{field_key_hash, FieldProbe, StateSource, TypedFieldLookup, WebUIState};
+
+    #[derive(WebUIState)]
+    #[webui(crate = "webui_state")]
+    struct PrivateItem {
+        name: String,
+    }
+
+    #[derive(WebUIState)]
+    #[webui(crate = "webui_state")]
+    pub struct PublicPage {
+        items: Vec<PrivateItem>,
+        #[allow(private_interfaces)]
+        pub featured: PrivateItem,
+        pub title: String,
+    }
+
+    impl PublicPage {
+        pub fn sample() -> Self {
+            Self {
+                items: vec![PrivateItem {
+                    name: "secret-item".to_owned(),
+                }],
+                featured: PrivateItem {
+                    name: "featured-secret".to_owned(),
+                },
+                title: "Public Title".to_owned(),
+            }
+        }
+    }
+
+    #[test]
+    fn public_struct_with_private_and_public_fields_of_private_type_compiles() {
+        let page = PublicPage::sample();
+        const H_ITEMS: u64 = field_key_hash("items");
+        const H_FEATURED: u64 = field_key_hash("featured");
+        const H_NAME: u64 = field_key_hash("name");
+        let items: &Vec<PrivateItem> =
+            (&FieldProbe::<_, H_ITEMS>(&page)).webui_typed_field("items");
+        assert_eq!(items[0].name, "secret-item");
+        let featured: &PrivateItem =
+            (&FieldProbe::<_, H_FEATURED>(&page)).webui_typed_field("featured");
+        let featured_name: &String = (&FieldProbe::<_, H_NAME>(featured)).webui_typed_field("name");
+        assert_eq!(featured_name, "featured-secret");
+        assert_eq!(page.as_state_ref().to_value()["title"], "Public Title");
+    }
+}

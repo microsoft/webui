@@ -27,6 +27,17 @@ pub struct PackageContext<'a> {
     pub manifest: &'a serde_json::Value,
 }
 
+/// Resolved filesystem boundaries and manifest for a WebUI npm component package.
+#[derive(Debug, Clone)]
+pub struct ResolvedPackageRoots {
+    /// Canonical package root directory (with workspace/pnpm symlinks resolved).
+    pub package_root: PathBuf,
+    /// Validated component catalog directories (`webui.components` or default `components/`).
+    pub catalog_roots: Vec<PathBuf>,
+    /// Parsed `package.json` manifest.
+    pub manifest: serde_json::Value,
+}
+
 pub(crate) struct ComponentDeclaration {
     pub(crate) tag_name: String,
     pub(crate) name: Option<String>,
@@ -246,7 +257,26 @@ pub fn resolve(
     plugin: &dyn DiscoveryPlugin,
     cache: &mut DiscoveryCache,
 ) -> Result<Vec<DiscoveredComponent>> {
-    let name = name.strip_suffix("/*").unwrap_or(name);
+    let mut all = Vec::new();
+    visit_source_packages(name, search_dir, |pkg_name, node_modules, scope_member| {
+        all.extend(resolve_single(
+            pkg_name,
+            node_modules,
+            plugin,
+            cache,
+            scope_member,
+        )?);
+        Ok(())
+    })?;
+    Ok(all)
+}
+
+fn visit_source_packages(
+    source: &str,
+    search_dir: &Path,
+    mut on_package: impl FnMut(&str, &Path, bool) -> Result<()>,
+) -> Result<()> {
+    let name = source.strip_suffix("/*").unwrap_or(source);
     validate_package_source(name)?;
     // Walk up from the build's app directory first, then fall back to the
     // process working directory. The fallback covers callers whose app
@@ -256,10 +286,30 @@ pub fn resolve(
     let fallback = std::env::current_dir().unwrap_or_else(|_| search_dir.to_path_buf());
     let node_modules = find_package_node_modules(name, search_dir, &fallback)?;
     if is_bare_scope(name) {
-        resolve_scoped(name, &node_modules, plugin, cache)
+        let scope_dir = node_modules.join(name);
+        if !scope_dir.is_dir() {
+            bail!(
+                "Scoped package directory not found: {}",
+                scope_dir.display()
+            );
+        }
+
+        let mut entries = fs::read_dir(&scope_dir)
+            .with_context(|| format!("Failed to read scope directory: {}", scope_dir.display()))?
+            .collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_cached_key(fs::DirEntry::file_name);
+        for entry in entries {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let sub_name = format!("{}/{}", name, entry.file_name().to_string_lossy());
+            on_package(&sub_name, &node_modules, true)
+                .with_context(|| format!("Failed to discover scope member '{sub_name}'"))?;
+        }
     } else {
-        resolve_single(name, &node_modules, plugin, cache, false)
+        on_package(name, &node_modules, false)?;
     }
+    Ok(())
 }
 
 fn find_package_node_modules(name: &str, primary: &Path, fallback: &Path) -> Result<PathBuf> {
@@ -294,41 +344,6 @@ fn find_package_node_modules_from(name: &str, start: &Path) -> Result<Option<Pat
     Ok(None)
 }
 
-/// Enumerate all sub-packages under a scoped directory (e.g., `@reactive-ui/*`).
-fn resolve_scoped(
-    scope: &str,
-    node_modules: &Path,
-    plugin: &dyn DiscoveryPlugin,
-    cache: &mut DiscoveryCache,
-) -> Result<Vec<DiscoveredComponent>> {
-    let scope_dir = node_modules.join(scope);
-    if !scope_dir.is_dir() {
-        bail!(
-            "Scoped package directory not found: {}",
-            scope_dir.display()
-        );
-    }
-
-    let mut entries = fs::read_dir(&scope_dir)
-        .with_context(|| format!("Failed to read scope directory: {}", scope_dir.display()))?
-        .collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_cached_key(fs::DirEntry::file_name);
-    let mut all = Vec::new();
-    for entry in entries {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let sub_name = format!("{}/{}", scope, entry.file_name().to_string_lossy());
-        all.extend(
-            resolve_single(&sub_name, node_modules, plugin, cache, true)
-                .with_context(|| format!("Failed to discover scope member '{sub_name}'"))?,
-        );
-    }
-
-    Ok(all)
-}
-
 /// Resolve a single npm package to discovered components.
 fn resolve_single(
     name: &str,
@@ -337,29 +352,7 @@ fn resolve_single(
     cache: &mut DiscoveryCache,
     scope_member: bool,
 ) -> Result<Vec<DiscoveredComponent>> {
-    let pkg_dir = node_modules.join(name);
-
-    // Resolve symlinks (pnpm, npm workspaces, yarn)
-    let pkg_dir = fs::canonicalize(&pkg_dir).with_context(|| {
-        format!(
-            "Package not found or broken symlink: {} (looked in {})",
-            name,
-            node_modules.display()
-        )
-    })?;
-
-    if !pkg_dir.is_dir() {
-        bail!("Package path is not a directory: {}", pkg_dir.display());
-    }
-
-    let pkg_json_path = pkg_dir.join("package.json");
-    if !pkg_json_path.exists() {
-        bail!("No package.json found at {}", pkg_json_path.display());
-    }
-
-    let content = read_to_string_limited(&pkg_json_path, MAX_MANIFEST_SIZE)?;
-    let pkg_json = serde_json::from_str(&content)
-        .with_context(|| format!("Failed to parse {}", pkg_json_path.display()))?;
+    let (pkg_dir, pkg_json_path, content, pkg_json) = load_package_manifest(name, node_modules)?;
     let package = PackageContext {
         name,
         root: &pkg_dir,
@@ -384,6 +377,70 @@ fn resolve_single(
     let loaded = prepared::load(name, &content, inputs)?;
     cache.put(&cache_key, &loaded)?;
     Ok(loaded.into_components())
+}
+
+fn load_package_manifest(
+    name: &str,
+    node_modules: &Path,
+) -> Result<(PathBuf, PathBuf, String, serde_json::Value)> {
+    let pkg_dir = node_modules.join(name);
+
+    // Resolve symlinks (pnpm, npm workspaces, yarn)
+    let pkg_dir = fs::canonicalize(&pkg_dir).with_context(|| {
+        format!(
+            "Package not found or broken symlink: {} (looked in {})",
+            name,
+            node_modules.display()
+        )
+    })?;
+
+    if !pkg_dir.is_dir() {
+        bail!("Package path is not a directory: {}", pkg_dir.display());
+    }
+
+    let pkg_json_path = pkg_dir.join("package.json");
+    if !pkg_json_path.exists() {
+        bail!("No package.json found at {}", pkg_json_path.display());
+    }
+
+    let content = read_to_string_limited(&pkg_json_path, MAX_MANIFEST_SIZE)?;
+    let pkg_json: serde_json::Value = serde_json::from_str(&content)
+        .with_context(|| format!("Failed to parse {}", pkg_json_path.display()))?;
+    Ok((pkg_dir, pkg_json_path, content, pkg_json))
+}
+
+/// Resolve an npm package or scope source to its canonical package roots and
+/// validated WebUI component catalog directories.
+pub(crate) fn resolve_package_roots(
+    source: &str,
+    search_dir: &Path,
+) -> Result<Vec<ResolvedPackageRoots>> {
+    let plugin = crate::WebUIDiscoveryPlugin::new();
+    let mut out = Vec::new();
+    visit_source_packages(
+        source,
+        search_dir,
+        |pkg_name, node_modules, scope_member| {
+            let (pkg_dir, _pkg_json_path, _content, pkg_json) =
+                load_package_manifest(pkg_name, node_modules)?;
+            let package = PackageContext {
+                name: pkg_name,
+                root: &pkg_dir,
+                manifest: &pkg_json,
+            };
+            if scope_member && !plugin.supports_package(package)? {
+                return Ok(());
+            }
+            let catalog_roots = crate::catalog::PackageCatalog::new(package)?.into_roots();
+            out.push(ResolvedPackageRoots {
+                package_root: pkg_dir,
+                catalog_roots,
+                manifest: pkg_json,
+            });
+            Ok(())
+        },
+    )?;
+    Ok(out)
 }
 
 pub(crate) fn package_component_declarations(

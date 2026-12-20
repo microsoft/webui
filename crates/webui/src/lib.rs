@@ -93,6 +93,10 @@ pub use webui_handler::{
     StateKind, StateObject, StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus,
     StreamStep, StreamingResponse, StreamingSession, StreamingState, TapeError, WebUIHandler,
 };
+#[doc(hidden)]
+pub use webui_handler::{
+    FieldTag, TypedAbsent, TypedField, TypedIterOutcome, TypedIterable, TypedLength, TypedMaybe,
+};
 pub use webui_parser::plugin::{ComponentTemplateArtifact, StateSurface};
 pub use webui_parser::CssStrategy;
 pub use webui_parser::DomStrategy;
@@ -630,7 +634,7 @@ pub(crate) struct PreparedSources {
     pub(crate) entry_html: String,
     pub(crate) components: Vec<PreparedComponentSource>,
     pub(crate) scanned_local_owned: Vec<String>,
-    pub(crate) local_scan_ok: bool,
+    pub(crate) local_scan_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -664,7 +668,7 @@ struct RawBuildOutput {
     all_module_entry_srcs: Vec<String>,
     inlined_leaf_tags: HashSet<String>,
     inlined_fragment_tags: HashSet<String>,
-    ownership_scan_complete: bool,
+    ownership_scan_error: Option<String>,
     retained_sources: Option<PreparedSources>,
     /// Validated projection snapshot and physical artifact inventory loaded
     /// before template parsing so compile-time inlining and finalization
@@ -676,15 +680,20 @@ struct RawBuildOutput {
 struct InliningSetup {
     preloaded: Option<projection::PreloadedProjection>,
     scanned_local_owned: Vec<String>,
-    local_scan_ok: bool,
-    ownership_scan_complete: bool,
+    local_scan_error: Option<String>,
+    ownership_scan_error: Option<String>,
 }
 
-pub(crate) fn unverified_inline_fragment_ownership_error(tags: &HashSet<String>) -> WebUIError {
+#[cold]
+#[inline(never)]
+pub(crate) fn unverified_inline_fragment_ownership_error(
+    tags: &HashSet<String>,
+    reason: &str,
+) -> WebUIError {
     let mut sorted: Vec<&str> = tags.iter().map(String::as_str).collect();
     sorted.sort_unstable();
     WebUIError::InvalidBuildOptions(format!(
-        "cannot verify scriptless ownership for `<template w-inline>` fragment(s) ({}) because local `.define(...)` scanning was incomplete (non-path package `--components` source, dynamic/computed `.define(...)`, symlink, or file limit); supply a projection manifest from your bundler or replace dynamic `.define(...)` registrations with static string literals",
+        "cannot verify scriptless ownership for `<template w-inline>` fragment(s) ({}) because ownership scanning was incomplete ({reason}); supply a projection manifest from your bundler, or resolve the reported dynamic registration/loader, missing package entry, or unmapped script URL",
         sorted.join(", ")
     ))
 }
@@ -694,7 +703,7 @@ fn configure_inlining_and_preload_projection(
     options: &BuildOptions,
     allow_late_manifests: bool,
     extra_client_owned: &[String],
-    retained_scan: Option<(&[String], bool)>,
+    retained_scan: Option<(&[String], Option<&str>)>,
 ) -> Result<InliningSetup, WebUIError> {
     // Pending barriers only block preparation-time inlining; during `finish()`
     // replanning (`retained_scan.is_some()`), all manifests have already been
@@ -732,26 +741,40 @@ fn configure_inlining_and_preload_projection(
     // script-ownership checks see shared-module classes. When replanning from
     // retained sources after a late-manifest collision, union the originally
     // scanned local tags with `extra_client_owned` rather than dropping them.
-    let (scanned_local_owned, local_scan_ok) = if let Some((saved_tags, saved_ok)) = retained_scan {
-        external_client_owned.extend(saved_tags.iter().cloned());
-        (saved_tags.to_vec(), saved_ok)
-    } else if options.plugin == Some(Plugin::WebUI) && preloaded.is_none() {
-        match defined_tags::scan_local_defined_tags(&options.app_dir, &options.components) {
-            Some(local_defined) => {
-                external_client_owned.extend(local_defined.iter().cloned());
-                (local_defined, true)
+    let (scanned_local_owned, local_scan_error) =
+        if let Some((saved_tags, saved_err)) = retained_scan {
+            external_client_owned.extend(saved_tags.iter().cloned());
+            (saved_tags.to_vec(), saved_err.map(str::to_owned))
+        } else if options.plugin == Some(Plugin::WebUI) && preloaded.is_none() {
+            let scan_ctx = defined_tags::ScanContext {
+                app_dir: &options.app_dir,
+                entry: &options.entry,
+                component_sources: &options.components,
+                modules_out: options.modules_out.as_deref(),
+                component_asset_roots: &options.component_asset_roots,
+                component_modules: &options.component_modules,
+                asset_base: options.asset_base.as_deref(),
+            };
+            match defined_tags::scan_local_defined_tags(&scan_ctx) {
+                Ok(local_defined) => {
+                    external_client_owned.extend(local_defined.iter().cloned());
+                    (local_defined, None)
+                }
+                Err(reason) => (Vec::new(), Some(reason)),
             }
-            None => (Vec::new(), false),
-        }
-    } else {
-        (Vec::new(), true)
-    };
+        } else {
+            (Vec::new(), None)
+        };
 
-    let ownership_scan_complete = preloaded.is_some() || local_scan_ok;
+    let ownership_scan_error = if preloaded.is_some() {
+        None
+    } else {
+        local_scan_error.clone()
+    };
     let can_inline_leaves = options.plugin == Some(Plugin::WebUI)
         && !options.keep_client_templates
         && !has_pending_barrier
-        && ownership_scan_complete;
+        && ownership_scan_error.is_none();
 
     if !external_client_owned.is_empty() {
         external_client_owned.sort_unstable();
@@ -763,8 +786,8 @@ fn configure_inlining_and_preload_projection(
     Ok(InliningSetup {
         preloaded,
         scanned_local_owned,
-        local_scan_ok,
-        ownership_scan_complete,
+        local_scan_error,
+        ownership_scan_error,
     })
 }
 
@@ -837,14 +860,14 @@ fn build_protocol_inner_with_sources(
     let retained_scan = retained_input.as_ref().map(|snapshot| {
         (
             snapshot.scanned_local_owned.as_slice(),
-            snapshot.local_scan_ok,
+            snapshot.local_scan_error.as_deref(),
         )
     });
     let InliningSetup {
         preloaded: preloaded_projection,
         scanned_local_owned,
-        local_scan_ok,
-        ownership_scan_complete,
+        local_scan_error,
+        ownership_scan_error,
     } = configure_inlining_and_preload_projection(
         &mut parser,
         options,
@@ -983,7 +1006,7 @@ fn build_protocol_inner_with_sources(
             entry_html: entry_html.clone(),
             components: captured_components,
             scanned_local_owned,
-            local_scan_ok,
+            local_scan_error,
         });
         (entry_html, retained)
     };
@@ -1102,10 +1125,13 @@ fn build_protocol_inner_with_sources(
         parser.committed_inlined_leaves().into_iter().collect();
     let inlined_fragment_tags: HashSet<String> =
         parser.inline_fragment_tags().into_iter().collect();
-    if !allow_late_manifests && !ownership_scan_complete && !inlined_fragment_tags.is_empty() {
-        return Err(unverified_inline_fragment_ownership_error(
-            &inlined_fragment_tags,
-        ));
+    if !allow_late_manifests && !inlined_fragment_tags.is_empty() {
+        if let Some(reason) = ownership_scan_error.as_deref() {
+            return Err(unverified_inline_fragment_ownership_error(
+                &inlined_fragment_tags,
+                reason,
+            ));
+        }
     }
     // Build protocol (consumes parser)
     let mut fragment_records = parser.into_fragment_records();
@@ -1320,7 +1346,7 @@ fn build_protocol_inner_with_sources(
         all_module_entry_srcs,
         inlined_leaf_tags,
         inlined_fragment_tags,
-        ownership_scan_complete,
+        ownership_scan_error,
         retained_sources,
         preloaded_projection,
     })

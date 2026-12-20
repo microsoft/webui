@@ -19,7 +19,7 @@ mod prepared;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-pub use npm::PackageContext;
+pub use npm::{PackageContext, ResolvedPackageRoots};
 pub use plugin::{DiscoveryPlugin, FastDiscoveryPlugin, WebUIDiscoveryPlugin};
 pub use prepared::{ComponentFile, ComponentFileSource, PreparedPackage};
 
@@ -253,6 +253,24 @@ pub fn collect_watch_paths(sources: &[String], search_dir: &Path) -> Vec<PathBuf
         .collect()
 }
 
+/// Resolve an npm `--components` source (`pkg`, `@scope/pkg`, `@scope`, or
+/// `@scope/*`) to its canonical package roots, validated WebUI catalog
+/// directories, and parsed `package.json` manifests.
+///
+/// Scope sources include only member packages that declare WebUI templates,
+/// matching [`WebUIDiscoveryPlugin`].
+///
+/// # Errors
+///
+/// Returns an error when the source is invalid, cannot be found in
+/// `node_modules`, or has invalid package metadata.
+pub fn resolve_npm_package_roots(
+    source: &str,
+    search_dir: &Path,
+) -> Result<Vec<ResolvedPackageRoots>> {
+    npm::resolve_package_roots(source, search_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +282,35 @@ mod tests {
             classify_source("C:\\components"),
             ComponentSource::Path(_)
         ));
+    }
+
+    #[test]
+    fn test_resolve_npm_package_roots_filters_scope_members_to_webui_packages() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let ui_pkg = root.path().join("node_modules/@fixture/ui");
+        let util_pkg = root.path().join("node_modules/@fixture/util");
+        std::fs::create_dir_all(ui_pkg.join("components/ui-card")).expect("create ui dir");
+        std::fs::create_dir_all(&util_pkg).expect("create util dir");
+        std::fs::write(ui_pkg.join("package.json"), r#"{"name":"@fixture/ui"}"#).expect("write");
+        std::fs::write(
+            ui_pkg.join("components/ui-card/ui-card.html"),
+            "<div>card</div>",
+        )
+        .expect("write");
+        std::fs::write(util_pkg.join("package.json"), r#"{"name":"@fixture/util"}"#)
+            .expect("write");
+
+        let single = resolve_npm_package_roots("@fixture/ui", root.path()).expect("resolve single");
+        assert_eq!(single.len(), 1);
+        assert_eq!(
+            single[0].package_root,
+            ui_pkg.canonicalize().expect("canonical ui")
+        );
+        assert_eq!(single[0].catalog_roots.len(), 1);
+
+        let scoped = resolve_npm_package_roots("@fixture/*", root.path()).expect("resolve scope");
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].package_root, single[0].package_root);
     }
 
     #[test]

@@ -10,6 +10,15 @@ description: Guidance for branch naming, commit messages, PR titles, and PR desc
 - **Never commit to `main` directly.** Create a branch: `<user>/<short-description>` (e.g. `mmansour/optimize-handler-allocs`).
 - One logical change per commit. Write imperative messages: *"Add …"* not *"Added …"*.
 
+## Mandatory pre-PR self-review
+
+Before opening **any** PR — especially `perf:` changes and core framework, runtime, or codegen diffs — complete an adversarial self-review gate:
+
+1. **Run the quality gate**: `cargo xtask check` must pass cleanly.
+2. **Review the full diff from `merge-base`** (`git diff $(git merge-base origin/main HEAD)...HEAD`) in a fresh adversarial pass against `skills/code-review/SKILL.md` and `skills/perf/SKILL.md`.
+3. **Explicitly verify high-risk invariants**: cache eviction, buffer/slab retention & size-based promotion, JS/AOT-JS value/JSON/UTF-16 semantic parity, V8 monomorphism & `O(n)` hot paths, iterative graph cycle termination, and server-vs-client reachability boundaries.
+4. **Fix every genuine finding and add regression coverage** (see the adversarial matrix in `skills/testing/SKILL.md`) *before* opening the PR.
+
 ## PR title format
 
 PR titles must use a [Conventional Commits](https://www.conventionalcommits.org/) prefix:
@@ -69,7 +78,3 @@ Put deep implementation details, full multi-profile bundle tables, secondary ben
 - Do not repeat the same numbers in prose and multiple tables.
 - Do not dump 10+ rows of `0 B` bundle profiles above the fold—summarize as `0 B across all N profiles` unless specific profiles changed.
 - Do not include `Co-authored-by` trailers in the PR body—if you want to credit a co-author, add them as a reviewer instead.
-
-## Framework change PRs
-
-For PRs touching core framework code (handler, parser, protocol, router, CLI runtime, FFI), apply the **code-review** skill checklist before opening the PR. It covers correctness, concurrency, performance, design, and style checks that complement the automated quality gate.

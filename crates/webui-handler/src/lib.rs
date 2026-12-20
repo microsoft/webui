@@ -55,6 +55,10 @@ pub use webui_state::{
     StateArrayRef, StateKind, StateObject, StateObjectRef, StateRef, StateSeq, StateSource,
     TapeError, MAX_RETAINED_TAPE_BYTES,
 };
+#[doc(hidden)]
+pub use webui_state::{
+    FieldTag, TypedAbsent, TypedField, TypedIterOutcome, TypedIterable, TypedLength, TypedMaybe,
+};
 
 /// Minimal HTML escaper for the 6 XSS-critical characters
 /// (`& < > " ' /`). Returns `Cow::Borrowed` when no escaping is
@@ -288,6 +292,65 @@ pub trait ResponseWriter {
         self.write("\" data-webui-resource=\"")?;
         self.write(&encode_safe(resource))?;
         self.write("\" data-webui-strategy=\"link\">")
+    }
+
+    /// Hint that at least `additional` more bytes are about to be written.
+    ///
+    /// Buffered writers may override this to pre-allocate space (for example
+    /// before rendering a `<for>` repeat whose length is known at runtime).
+    #[inline]
+    fn reserve(&mut self, _additional: usize) {}
+
+    /// Write an unsigned 64-bit integer as ASCII decimal digits.
+    #[doc(hidden)]
+    #[inline]
+    fn write_u64(&mut self, value: u64) -> Result<()> {
+        let mut buf = [0u8; 20];
+        let digits = webui_state::format_u64_bytes(value, &mut buf);
+        match std::str::from_utf8(digits) {
+            Ok(s) => self.write(s),
+            Err(_) => self.write("0"),
+        }
+    }
+
+    /// Write a signed 64-bit integer as ASCII decimal digits.
+    #[doc(hidden)]
+    #[inline]
+    fn write_i64(&mut self, value: i64) -> Result<()> {
+        let mut buf = [0u8; 21];
+        let digits = webui_state::format_i64_bytes(value, &mut buf);
+        match std::str::from_utf8(digits) {
+            Ok(s) => self.write(s),
+            Err(_) => self.write("0"),
+        }
+    }
+
+    /// Write a pre-formatted attribute prefix (`" name=\""`), an HTML-escaped value, and closing `'"'`.
+    #[doc(hidden)]
+    #[inline]
+    fn write_prefixed_escaped_attribute(&mut self, prefix: &str, value: &str) -> Result<()> {
+        self.write(prefix)?;
+        self.write_escaped(value)?;
+        self.write("\"")
+    }
+
+    /// Write a pre-formatted attribute prefix (`" name=\""`), an already-safe value, and closing `'"'`.
+    #[doc(hidden)]
+    #[inline]
+    fn write_prefixed_attribute(&mut self, prefix: &str, value: &str) -> Result<()> {
+        self.write(prefix)?;
+        self.write(value)?;
+        self.write("\"")
+    }
+
+    /// Write already-validated UTF-8 JSON bytes directly if the writer is byte-backed.
+    ///
+    /// Returns `Some(result)` when handled directly without a UTF-8 scan; the default
+    /// `None` lets callers fall back to `std::str::from_utf8` + `self.write`.
+    #[doc(hidden)]
+    #[inline]
+    fn write_raw_utf8_bytes(&mut self, _bytes: &[u8]) -> Option<Result<()>> {
+        None
     }
 
     /// Finalize the output
@@ -670,6 +733,7 @@ impl<'a> RenderOptions<'a> {
 /// the stored factory function, allowing concurrent renders with `&self`.
 pub struct WebUIHandler {
     plugin_factory: Option<fn() -> Box<dyn HandlerPlugin>>,
+    aot_streaming_hook: Option<aot_runtime::AotStreamingComponentHook>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -796,14 +860,14 @@ struct LocalValueSources<'ctx, 'protocol, 'state> {
 pub(crate) type RouteChildren<'protocol> = Cow<'protocol, [webui_protocol::WebUiFragmentRoute]>;
 
 #[derive(Default)]
-struct BorrowedScope<'protocol, 'state> {
+pub(crate) struct BorrowedScope<'protocol, 'state> {
     inline: [Option<(&'protocol str, BorrowedScopeValue<'state>)>; INLINE_SCOPE_SLOTS],
     inline_len: usize,
     overflow: Vec<(&'protocol str, BorrowedScopeValue<'state>)>,
 }
 
 impl<'protocol, 'state> BorrowedScope<'protocol, 'state> {
-    fn get(&self, name: &str) -> Option<BorrowedScopeValue<'state>> {
+    pub(crate) fn get(&self, name: &str) -> Option<BorrowedScopeValue<'state>> {
         if self.inline_len == 0 {
             return None;
         }
@@ -1201,6 +1265,14 @@ impl RenderFragmentIndex {
         self.ids
             .binary_search_by(|candidate| candidate.as_ref().cmp(id))
             .ok()
+    }
+
+    /// Whether fragment `slot` directly contains at least one `<route>` fragment.
+    #[inline]
+    pub(crate) fn has_routes(&self, slot: usize) -> bool {
+        self.route_presence
+            .get(slot / 64)
+            .is_some_and(|word| word & (1u64 << (slot % 64)) != 0)
     }
 
     pub(crate) fn resolve<'protocol>(
@@ -1997,6 +2069,123 @@ pub(crate) fn write_usize(writer: &mut dyn ResponseWriter, mut n: usize) -> Resu
     }
 }
 
+/// Streaming `std::io::Write` adapter that forwards `serde_json::to_writer`
+/// output directly into a [`ResponseWriter`] while escaping every `</` pair to
+/// `<\/` — even when `<` and `/` are split across consecutive `write` calls.
+///
+/// Avoids serializing large `#webui-data` state trees into an intermediate
+/// `Vec<u8>` buffer, eliminating geometric reallocations and the second memcpy.
+pub(crate) struct ScriptSafeIoWriter<'a> {
+    writer: &'a mut dyn ResponseWriter,
+    pending_lt: bool,
+    err: Option<HandlerError>,
+}
+
+impl<'a> ScriptSafeIoWriter<'a> {
+    #[inline]
+    pub(crate) fn new(writer: &'a mut dyn ResponseWriter) -> Self {
+        Self {
+            writer,
+            pending_lt: false,
+            err: None,
+        }
+    }
+
+    #[inline]
+    fn emit_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if let Some(res) = self.writer.write_raw_utf8_bytes(bytes) {
+            return self.map_writer_res(res);
+        }
+        let s = std::str::from_utf8(bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let res = self.writer.write(s);
+        self.map_writer_res(res)
+    }
+
+    #[inline]
+    fn map_writer_res(&mut self, res: Result<()>) -> std::io::Result<()> {
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.err = Some(e);
+                Err(std::io::Error::other("response writer error"))
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn finish(mut self) -> Result<()> {
+        if let Some(err) = self.err.take() {
+            return Err(err);
+        }
+        if self.pending_lt {
+            self.pending_lt = false;
+            self.writer.write("<")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::io::Write for ScriptSafeIoWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut start = 0usize;
+        if self.pending_lt {
+            self.pending_lt = false;
+            if buf[0] == b'/' {
+                self.emit_bytes(b"<\\/")?;
+                start = 1;
+            } else {
+                self.emit_bytes(b"<")?;
+            }
+        }
+        let slice = &buf[start..];
+        if slice.is_empty() {
+            return Ok(buf.len());
+        }
+        // Fast path: most JSON chunks contain no `<` byte at all.
+        if let Some(first_lt) = memchr::memchr(b'<', slice) {
+            let mut pos = 0usize;
+            let mut scan = first_lt;
+            while scan < slice.len() {
+                if let Some(rel) = memchr::memchr(b'<', &slice[scan..]) {
+                    let lt = scan + rel;
+                    if lt + 1 == slice.len() {
+                        self.emit_bytes(&slice[pos..lt])?;
+                        self.pending_lt = true;
+                        return Ok(buf.len());
+                    }
+                    if slice[lt + 1] == b'/' {
+                        self.emit_bytes(&slice[pos..lt])?;
+                        self.emit_bytes(b"<\\/")?;
+                        pos = lt + 2;
+                        scan = pos;
+                    } else {
+                        scan = lt + 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if pos < slice.len() {
+                self.emit_bytes(&slice[pos..])?;
+            }
+        } else {
+            self.emit_bytes(slice)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) fn write_script_safe_json<T>(
     writer: &mut dyn ResponseWriter,
     scratch: &mut Vec<u8>,
@@ -2005,13 +2194,23 @@ pub(crate) fn write_script_safe_json<T>(
 where
     T: Serialize + ?Sized,
 {
-    // Serialize into the caller's request-local `scratch`. The streaming path
-    // emits one bootstrap envelope per committed boundary and the ordinary
-    // body_end bootstrap serializes several fields, so reusing one buffer across
-    // the render avoids a fresh allocation per value. The buffer grows lazily on
-    // first use (no allocation until serialization needs it) and is dropped with
-    // the render context — capacity is reused within a request but never
-    // retained across requests.
+    // Byte-backed writers (e.g. AOT `BytesSink`) accept raw UTF-8 JSON bytes
+    // directly with zero scratch buffer allocation, zero duplicate memcpy, and
+    // zero redundant UTF-8 scan. Non-byte / chunked writers (e.g. `ChannelWriter`)
+    // batch through the request-local `scratch` buffer to avoid per-token
+    // virtual `write()` calls.
+    if writer.write_raw_utf8_bytes(&[]).is_some() {
+        let mut adapter = ScriptSafeIoWriter::new(writer);
+        let ser_res = serde_json::to_writer(&mut adapter, value);
+        if let Some(writer_err) = adapter.err.take() {
+            return Err(writer_err);
+        }
+        ser_res.map_err(|error| {
+            HandlerError::Rendering(format!("failed to serialize JSON: {error}"))
+        })?;
+        return adapter.finish();
+    }
+
     scratch.clear();
     serde_json::to_writer(&mut *scratch, value)
         .map_err(|error| HandlerError::Rendering(format!("failed to serialize JSON: {error}")))?;
@@ -2376,6 +2575,7 @@ pub(crate) fn write_selected_state(
     let keys = match selection {
         StateSelection::Full => return write_full_state(writer, scratch, state),
         StateSelection::Keys(keys) => KeyView::Borrowed(keys.as_slice()),
+        StateSelection::BorrowedKeys(keys) => KeyView::Borrowed(keys),
         StateSelection::KeyBoxed(keys) => KeyView::Boxed(keys),
         StateSelection::KeyIds(selection) => KeyView::Ids(*selection),
         StateSelection::FullExceptKeyIds(selection) => {
@@ -2434,6 +2634,8 @@ pub(crate) enum StateSelection<'a> {
     Full,
     /// Project an object to a sorted, deduplicated key allowlist.
     Keys(Vec<&'a str>),
+    /// Project an object to a borrowed sorted, deduplicated key allowlist (zero allocation).
+    BorrowedKeys(&'a [&'a str]),
     /// Project an object to a sorted, deduplicated slice of owned key names.
     KeyBoxed(&'a [Box<str>]),
     /// Project using the streaming continuation's interned hydration key IDs.
@@ -2451,6 +2653,7 @@ impl StateSelection<'_> {
     fn key_view(&self) -> Option<KeyView<'_>> {
         match self {
             Self::Keys(keys) => Some(KeyView::Borrowed(keys)),
+            Self::BorrowedKeys(keys) => Some(KeyView::Borrowed(keys)),
             Self::KeyBoxed(keys) => Some(KeyView::Boxed(keys)),
             Self::KeyIds(selection) => Some(KeyView::Ids(*selection)),
             Self::Full | Self::FullExceptKeyIds(_) => None,
@@ -3291,6 +3494,7 @@ impl WebUIHandler {
     pub fn new() -> Self {
         Self {
             plugin_factory: None,
+            aot_streaming_hook: None,
         }
     }
 
@@ -3301,7 +3505,17 @@ impl WebUIHandler {
     pub fn with_plugin(factory: fn() -> Box<dyn HandlerPlugin>) -> Self {
         Self {
             plugin_factory: Some(factory),
+            aot_streaming_hook: None,
         }
+    }
+
+    /// Attach an AOT-generated streaming fast-path dispatcher for boundary-free
+    /// components (used internally by `microsoft-webui-codegen-rust`).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_aot_streaming_hook(mut self, hook: aot_runtime::AotStreamingComponentHook) -> Self {
+        self.aot_streaming_hook = Some(hook);
+        self
     }
 
     #[cfg(test)]
@@ -3377,7 +3591,7 @@ impl WebUIHandler {
         &self,
         fragment_list: RenderFragmentList<'data>,
         range: std::ops::Range<usize>,
-        best_route: &Option<(String, route_matcher::RouteMatch)>,
+        best_route: &Option<(usize, route_matcher::RouteMatch)>,
         context: &mut WebUIProcessContext<'data, '_, '_>,
     ) -> Result<()> {
         let fragments = fragment_list.fragments;
@@ -3439,7 +3653,11 @@ impl WebUIHandler {
                     }
                 }
                 Some(Fragment::Route(route_frag)) => {
-                    self.process_route(route_frag, best_route, context)?;
+                    let matched = best_route
+                        .as_ref()
+                        .filter(|(best_idx, _)| *best_idx == index)
+                        .map(|(_, rm)| rm);
+                    self.process_route(route_frag, matched, context)?;
                 }
                 Some(Fragment::Outlet(outlet)) => {
                     self.process_outlet(outlet, context)?;
@@ -4090,13 +4308,9 @@ impl WebUIHandler {
     fn process_route<'protocol>(
         &self,
         route_frag: &'protocol webui_protocol::WebUiFragmentRoute,
-        best_route: &Option<(String, route_matcher::RouteMatch)>,
+        matched: Option<&route_matcher::RouteMatch>,
         context: &mut WebUIProcessContext<'protocol, '_, '_>,
     ) -> Result<()> {
-        let is_matched = best_route
-            .as_ref()
-            .is_some_and(|(best_key, _)| *best_key == route_frag.fragment_id);
-
         context.writer.write("<webui-route")?;
         context.writer.write(" path=\"")?;
         context.writer.write(&route_frag.path)?;
@@ -4111,7 +4325,7 @@ impl WebUIHandler {
         }
         route_renderer::write_route_navigation_attrs(context.writer, route_frag)?;
 
-        if is_matched {
+        if let Some(rm) = matched {
             // Emit data-ri for O(1) client-side element binding
             let ri = context.route_chain_index;
             context.route_chain_index += 1;
@@ -4119,11 +4333,13 @@ impl WebUIHandler {
             write_usize(context.writer, ri)?;
             context.writer.write("\" active>")?;
 
-            let saved_route_base = best_route.as_ref().map(|(_, rm)| {
-                let base =
-                    route_matcher::compute_route_base(context.request_path, rm.consumed_segments);
-                std::mem::replace(&mut context.route_base, Cow::Owned(base))
-            });
+            let saved_route_base = std::mem::replace(
+                &mut context.route_base,
+                Cow::Owned(route_matcher::compute_route_base(
+                    context.request_path,
+                    rm.consumed_segments,
+                )),
+            );
             let saved_route_children = std::mem::replace(
                 &mut context.route_children,
                 Cow::Borrowed(&route_frag.children),
@@ -4172,9 +4388,7 @@ impl WebUIHandler {
                 context.writer.write(">")?;
             }
             context.buffered_style_source_scope = saved_buffered_style_scope;
-            if let Some(saved) = saved_route_base {
-                context.route_base = saved;
-            }
+            context.route_base = saved_route_base;
             context.route_children = saved_route_children;
         } else {
             context.writer.write(" style=\"display:none\">")?;
@@ -4315,7 +4529,16 @@ impl WebUIHandler {
             }
         }
 
-        let render_result = self.process_fragment_target(target.fragment(), fragment_id, context);
+        let render_result = if let Some(hook) = self.aot_streaming_hook {
+            if let Some(res) = Self::try_render_streaming_component_aot(hook, fragment_id, context)
+            {
+                res
+            } else {
+                self.process_fragment_target(target.fragment(), fragment_id, context)
+            }
+        } else {
+            self.process_fragment_target(target.fragment(), fragment_id, context)
+        };
         context.visible_loop_scope = saved_loop_scope;
 
         if owns_css_tree {
@@ -4342,6 +4565,130 @@ impl WebUIHandler {
         context.component_borrowed_attrs.clear();
 
         Ok(())
+    }
+
+    fn try_render_streaming_component_aot(
+        hook: aot_runtime::AotStreamingComponentHook,
+        fragment_id: &str,
+        context: &mut WebUIProcessContext<'_, '_, '_>,
+    ) -> Option<Result<()>> {
+        let streaming = context.streaming.as_deref()?;
+        // Protocols with more than `AOT_STREAMING_INVENTORY_CAPACITY` components
+        // or style resources intentionally fall back to the runtime streaming
+        // renderer so stack-allocated inventory bitsets never truncate.
+        if context.component_index.len() > aot_runtime::AOT_STREAMING_INVENTORY_CAPACITY
+            || context.style_resource_index.len() > aot_runtime::AOT_STREAMING_INVENTORY_CAPACITY
+        {
+            return None;
+        }
+        let mut ws_buf = [0u8; 48];
+        let streaming_root_attr = Self::format_streaming_root_attr(
+            streaming.has_active_boundary(),
+            streaming.current_span_id(),
+            &mut ws_buf,
+        );
+        let style_source_allowed = (streaming.has_active_boundary()
+            || streaming.current_span_id().is_some())
+            && streaming.style_source_scope();
+        let mut rendered_bits = [0u64; aot_runtime::AOT_STREAMING_INVENTORY_WORDS];
+        let mut inline_style_bits = [0u64; aot_runtime::AOT_STREAMING_INVENTORY_WORDS];
+        let mut call = aot_runtime::AotStreamingCall {
+            root: context.state,
+            request_path: context.request_path,
+            nonce: context.nonce,
+            state_inject: aot_runtime::AotStateInject {
+                head_end: context.state_inject.head_end,
+                body_start: context.state_inject.body_start,
+                body_end: context.state_inject.body_end,
+                asset_base: context.state_inject.asset_base,
+            },
+            buffered_style_source_scope: style_source_allowed,
+            streaming_root_attr,
+            props: aot_runtime::AotStreamingProps {
+                owned: &context.local_vars,
+                borrowed: &context.local_borrowed_vars,
+            },
+            rendered_bits: &mut rendered_bits,
+            inline_style_bits: &mut inline_style_bits,
+        };
+        let res = hook(fragment_id, &mut call, context.writer)?;
+        if res.is_ok() {
+            Self::sync_aot_streaming_bits(context, &rendered_bits, &inline_style_bits);
+        }
+        Some(res)
+    }
+
+    fn format_streaming_root_attr(
+        has_active_boundary: bool,
+        current_span: Option<u32>,
+        buf: &mut [u8; 48],
+    ) -> Option<&str> {
+        if !has_active_boundary && current_span.is_none() {
+            return None;
+        }
+        if has_active_boundary {
+            if let Some(span_id) = current_span {
+                let prefix = b" data-ws data-ws-enclosing=\"";
+                let mut digits_buf = [0u8; 20];
+                let digits = webui_state::format_u64_bytes(u64::from(span_id), &mut digits_buf);
+                let total = prefix.len() + digits.len() + 1;
+                if total <= buf.len() {
+                    buf[..prefix.len()].copy_from_slice(prefix);
+                    buf[prefix.len()..prefix.len() + digits.len()].copy_from_slice(digits);
+                    buf[prefix.len() + digits.len()] = b'"';
+                    return std::str::from_utf8(&buf[..total]).ok();
+                }
+            }
+        }
+        Some(" data-ws")
+    }
+
+    fn sync_aot_streaming_bits(
+        context: &mut WebUIProcessContext<'_, '_, '_>,
+        rendered_bits: &[u64; aot_runtime::AOT_STREAMING_INVENTORY_WORDS],
+        inline_style_bits: &[u64; aot_runtime::AOT_STREAMING_INVENTORY_WORDS],
+    ) {
+        for (word_idx, &word) in rendered_bits.iter().enumerate() {
+            let mut rem = word;
+            while rem != 0 {
+                let bit = rem.trailing_zeros();
+                rem &= rem - 1;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "word_idx < 4 so bit index < 256"
+                )]
+                let comp_idx = (word_idx as u32) * 64 + bit;
+                if word_idx < context.rendered_component_bits.len() {
+                    context.rendered_component_bits[word_idx] |= 1u64 << bit;
+                }
+                if let Some(name) = context
+                    .streaming
+                    .as_deref()
+                    .and_then(|s| s.component_name(comp_idx))
+                {
+                    if !context.rendered_components.contains(name) {
+                        context.rendered_components.insert(name.to_owned());
+                    }
+                }
+                streaming::record_checkpoint_tag_index(context, comp_idx);
+            }
+        }
+        let ineligible = context.inline_style_source_ineligible;
+        if let Some(streaming) = context.streaming.as_deref_mut() {
+            for (word_idx, &word) in inline_style_bits.iter().enumerate() {
+                let mut rem = word;
+                while rem != 0 {
+                    let bit = rem.trailing_zeros();
+                    rem &= rem - 1;
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "word_idx < 4 so bit index < 256"
+                    )]
+                    let style_idx = (word_idx as u32) * 64 + bit;
+                    streaming.record_inline_style_source_index(style_idx, ineligible);
+                }
+            }
+        }
     }
 
     #[inline]
@@ -14719,6 +15066,7 @@ mod tests {
         match collect_navigation_state(&protocol, ["app-shell"]) {
             StateSelection::Keys(keys) => assert_eq!(keys, vec!["selected"]),
             StateSelection::Full
+            | StateSelection::BorrowedKeys(_)
             | StateSelection::KeyBoxed(_)
             | StateSelection::KeyIds(_)
             | StateSelection::FullExceptKeyIds(_) => {

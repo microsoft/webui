@@ -101,6 +101,72 @@ pub fn collect_static_reachable_components(
     collect_reachable_component_order_for_request(protocol, entry_id, "/", &route_index)
 }
 
+/// Precomputed canonical plan for a single pure-literal static route path.
+pub struct PrebakedRoutePlan {
+    pub reachable: Vec<String>,
+    pub chain_json: String,
+    pub chain_components: Vec<(String, bool)>,
+    pub chain_style_roots: Vec<String>,
+}
+
+/// Compute the canonical route chain and reachable components for a concrete
+/// literal `request_path` using the runtime handler's own route planner.
+#[must_use]
+pub fn collect_static_route_plan(
+    protocol: &WebUIProtocol,
+    entry_id: &str,
+    request_path: &str,
+) -> PrebakedRoutePlan {
+    let route_index = CompiledRouteIndex::new(protocol);
+    let reachable = collect_reachable_component_order_for_request(
+        protocol,
+        entry_id,
+        request_path,
+        &route_index,
+    );
+    let plan = crate::route_handler::collect_route_chain_plan(
+        protocol,
+        entry_id,
+        request_path,
+        &route_index,
+    );
+    let chain_components: Vec<(String, bool)> = plan
+        .entries
+        .iter()
+        .zip(plan.document_style_targets.iter())
+        .map(|(e, &doc)| (e.component.clone(), doc))
+        .collect();
+    let mut chain_style_roots = Vec::new();
+    for entry in &plan.entries {
+        if !entry.component.is_empty() {
+            chain_style_roots.push(entry.component.clone());
+        }
+        if !entry.pending_component.is_empty() {
+            chain_style_roots.push(entry.pending_component.clone());
+        }
+        if !entry.error_component.is_empty() {
+            chain_style_roots.push(entry.error_component.clone());
+        }
+    }
+    let chain_json = if plan.entries.is_empty() {
+        String::new()
+    } else {
+        let vals: Vec<serde_json::Value> = plan
+            .entries
+            .iter()
+            .map(crate::route_handler::RouteChainEntry::to_json)
+            .collect();
+        let raw = serde_json::to_string(&vals).unwrap_or_default();
+        escape_script_safe_json(&raw)
+    };
+    PrebakedRoutePlan {
+        reachable,
+        chain_json,
+        chain_components,
+        chain_style_roots,
+    }
+}
+
 /// Collect MPA safe/excluded route patterns for `entry_id`.
 #[must_use]
 pub fn collect_mpa_patterns(

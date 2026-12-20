@@ -80,15 +80,12 @@ impl SessionState {
         &mut self,
         state: SessionStateInput<'_>,
         plan: &ContinuationStatePlan,
-        route_callback: bool,
     ) -> Result<()> {
         match state {
             #[cfg(feature = "streaming-tape")]
-            SessionStateInput::Tape(tape) => self.init_tape(tape, plan, route_callback),
+            SessionStateInput::Tape(tape) => self.init_tape(tape, plan),
             #[cfg(feature = "streaming-tape")]
-            SessionStateInput::BorrowedTape(tape) => {
-                self.init_borrowed_tape(tape, plan, route_callback)
-            }
+            SessionStateInput::BorrowedTape(tape) => self.init_borrowed_tape(tape, plan),
             SessionStateInput::Borrowed(value) => {
                 if plan.requires_full_state {
                     *self = Self::Json(value.clone());
@@ -100,7 +97,6 @@ impl SessionState {
                         &mut frozen,
                         SnapshotInput::Borrowed(value),
                         plan,
-                        route_callback,
                         &mut ignored,
                     )?;
                     *self = Self::Json(frozen);
@@ -118,7 +114,6 @@ impl SessionState {
                         &mut frozen,
                         SnapshotInput::Owned(&mut value),
                         plan,
-                        route_callback,
                         &mut ignored,
                     )?;
                     *self = Self::Json(frozen);
@@ -129,12 +124,7 @@ impl SessionState {
     }
 
     #[cfg(feature = "streaming-tape")]
-    fn init_tape(
-        &mut self,
-        tape: Arc<OwnedJsonTape>,
-        plan: &ContinuationStatePlan,
-        route_callback: bool,
-    ) -> Result<()> {
+    fn init_tape(&mut self, tape: Arc<OwnedJsonTape>, plan: &ContinuationStatePlan) -> Result<()> {
         if plan.requires_full_state {
             *self = Self::Tape(Box::new(TapeSessionState::new(tape)));
             return Ok(());
@@ -144,7 +134,7 @@ impl SessionState {
             *self = Self::empty();
             return Ok(());
         };
-        match classify_tape_projection(source, tape.raw_json().len(), plan, route_callback) {
+        match classify_tape_projection(source, tape.raw_json().len(), plan) {
             TapeProjectionPlan::Exact => {
                 *self = Self::Tape(Box::new(TapeSessionState::new(tape)));
             }
@@ -155,7 +145,7 @@ impl SessionState {
                 )));
             }
             TapeProjectionPlan::Materialize => {
-                *self = match project_tape_to_owned(source, plan, route_callback)? {
+                *self = match project_tape_to_owned(source, plan)? {
                     Some(projected) => Self::Tape(Box::new(TapeSessionState::with_source(
                         projected,
                         Arc::downgrade(&tape),
@@ -172,7 +162,6 @@ impl SessionState {
         &mut self,
         tape: JsonTape<'_>,
         plan: &ContinuationStatePlan,
-        route_callback: bool,
     ) -> Result<()> {
         if plan.requires_full_state {
             let owned =
@@ -184,7 +173,7 @@ impl SessionState {
             *self = Self::empty();
             return Ok(());
         };
-        *self = match project_tape_to_owned(source, plan, route_callback)? {
+        *self = match project_tape_to_owned(source, plan)? {
             Some(projected) => Self::Tape(Box::new(TapeSessionState::new(projected))),
             None => Self::empty(),
         };
@@ -196,17 +185,15 @@ impl SessionState {
         &mut self,
         state: SessionStateInput<'_>,
         plan: &ContinuationStatePlan,
-        route_callback: bool,
     ) -> Result<bool> {
         let mut changed_keys = ChangedStateKeys::default();
-        self.overlay_tracking(state, plan, route_callback, &mut changed_keys)
+        self.overlay_tracking(state, plan, &mut changed_keys)
     }
 
     pub(crate) fn overlay_tracking(
         &mut self,
         state: SessionStateInput<'_>,
         plan: &ContinuationStatePlan,
-        route_callback: bool,
         changed_keys: &mut ChangedStateKeys,
     ) -> Result<bool> {
         match self {
@@ -219,11 +206,9 @@ impl SessionState {
                     }
                     return Ok(changed);
                 }
-                tape_state.overlay_tracking(state, plan, route_callback, changed_keys)
+                tape_state.overlay_tracking(state, plan, changed_keys)
             }
-            Self::Json(frozen) => {
-                overlay_into_json(frozen, state, plan, route_callback, changed_keys)
-            }
+            Self::Json(frozen) => overlay_into_json(frozen, state, plan, changed_keys),
         }
     }
 
@@ -275,7 +260,6 @@ fn overlay_into_json(
     frozen: &mut Value,
     state: SessionStateInput<'_>,
     plan: &ContinuationStatePlan,
-    route_callback: bool,
     changed_keys: &mut ChangedStateKeys,
 ) -> Result<bool> {
     match state {
@@ -283,35 +267,23 @@ fn overlay_into_json(
             if plan.requires_full_state {
                 Ok(overlay_full_state(frozen, value, changed_keys))
             } else {
-                overlay_selected_json(
-                    frozen,
-                    SnapshotInput::Borrowed(value),
-                    plan,
-                    route_callback,
-                    changed_keys,
-                )
+                overlay_selected_json(frozen, SnapshotInput::Borrowed(value), plan, changed_keys)
             }
         }
         SessionStateInput::Owned(mut value) => {
             if plan.requires_full_state {
                 Ok(overlay_full_state_owned(frozen, value, changed_keys))
             } else {
-                overlay_selected_json(
-                    frozen,
-                    SnapshotInput::Owned(&mut value),
-                    plan,
-                    route_callback,
-                    changed_keys,
-                )
+                overlay_selected_json(frozen, SnapshotInput::Owned(&mut value), plan, changed_keys)
             }
         }
         #[cfg(feature = "streaming-tape")]
         SessionStateInput::Tape(tape) => {
-            overlay_tape_into_json(frozen, tape.as_tape(), plan, route_callback, changed_keys)
+            overlay_tape_into_json(frozen, tape.as_tape(), plan, changed_keys)
         }
         #[cfg(feature = "streaming-tape")]
         SessionStateInput::BorrowedTape(tape) => {
-            overlay_tape_into_json(frozen, tape, plan, route_callback, changed_keys)
+            overlay_tape_into_json(frozen, tape, plan, changed_keys)
         }
     }
 }
@@ -320,19 +292,12 @@ fn overlay_selected_json(
     frozen: &mut Value,
     source: SnapshotInput<'_>,
     plan: &ContinuationStatePlan,
-    route_callback: bool,
     changed_keys: &mut ChangedStateKeys,
 ) -> Result<bool> {
     let target = frozen
         .as_object_mut()
         .ok_or_else(non_object_snapshot_error)?;
-    Ok(overlay_selected_state(
-        target,
-        source,
-        plan,
-        route_callback,
-        changed_keys,
-    ))
+    Ok(overlay_selected_state(target, source, plan, changed_keys))
 }
 
 /// Zero-allocation borrowed view of [`SessionState`] for a single streaming step.
@@ -371,7 +336,6 @@ fn overlay_tape_into_json(
     frozen: &mut Value,
     tape_view: JsonTape<'_>,
     plan: &ContinuationStatePlan,
-    route_callback: bool,
     changed_keys: &mut ChangedStateKeys,
 ) -> Result<bool> {
     let Some(source) = tape_view.root().as_object() else {
@@ -402,15 +366,10 @@ fn overlay_tape_into_json(
             continue;
         };
         let same = target.get(root.key.as_ref()).is_some_and(|slot| {
-            event_root_unchanged(
-                root,
-                incoming,
-                StateRef::from_json_value(slot),
-                route_callback,
-            )
+            event_root_unchanged(root, incoming, StateRef::from_json_value(slot))
         });
         if !same {
-            let projected = if route_callback || root.is_whole() {
+            let projected = if root.is_whole() {
                 incoming.to_value()
             } else {
                 root.snapshot_state_ref(incoming)

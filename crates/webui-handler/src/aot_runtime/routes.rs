@@ -8,18 +8,61 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use serde::ser::SerializeMap;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 pub use crate::route_handler::RouteChainEntry;
 use crate::route_handler::{
     encode_inventory, has_component, parse_inventory, resolve_tag_templates, route_chain_matches,
     set_component,
 };
-use crate::route_matcher::{compute_route_base, split_request_path, validate_param};
+use crate::route_matcher::{
+    compute_route_base, is_valid_param, split_request_path, validate_param,
+};
 use crate::{
     HandlerError, KeyView, ResponseWriter, Result, StateObjectRef, StateRef,
     StateWithoutReservedKey, STATE_INJECT_KEY,
 };
+
+/// Allocation-free string deduplicator for small catalogs (`<= 32` entries)
+/// that spills to a `HashSet` on larger catalogs to avoid quadratic scans.
+struct SmallStrSet<'a> {
+    inline: [&'a str; 32],
+    len: usize,
+    spilled: Option<HashSet<&'a str>>,
+}
+
+impl<'a> SmallStrSet<'a> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [""; 32],
+            len: 0,
+            spilled: None,
+        }
+    }
+
+    /// Returns `true` if `value` was not yet present and is now recorded.
+    #[inline]
+    fn insert(&mut self, value: &'a str) -> bool {
+        if let Some(set) = &mut self.spilled {
+            return set.insert(value);
+        }
+        if self.inline[..self.len].contains(&value) {
+            return false;
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = value;
+            self.len += 1;
+            true
+        } else {
+            let mut set: HashSet<&'a str> = HashSet::with_capacity(self.inline.len() * 2);
+            set.extend(self.inline.iter().copied());
+            set.insert(value);
+            self.spilled = Some(set);
+            true
+        }
+    }
+}
 
 /// One pre-parsed segment of a static route path template.
 #[derive(Clone, Copy, Debug)]
@@ -59,12 +102,215 @@ pub struct StaticRouteNode {
     pub children: &'static [StaticRouteNode],
 }
 
+/// Inline stack-backed path segments for zero-allocation URL splitting on
+/// typical paths (`<= 16` segments), spilling to `Vec` only on deep paths.
+pub struct StaticPathSegs<'a> {
+    inline: [&'a str; 16],
+    len: usize,
+    overflow: Vec<&'a str>,
+}
+
+impl<'a> StaticPathSegs<'a> {
+    /// Split `path` on `'/'` (filtering empty segments, matching
+    /// `route_matcher::split_path` exactly) without heap allocation when
+    /// `path` has at most 16 segments.
+    #[inline]
+    #[must_use]
+    pub fn split(path: &'a str) -> Self {
+        let mut inline = [""; 16];
+        let mut len = 0usize;
+        let mut overflow = Vec::new();
+        for seg in path.split('/') {
+            if seg.is_empty() {
+                continue;
+            }
+            if overflow.is_empty() && len < inline.len() {
+                inline[len] = seg;
+                len += 1;
+            } else {
+                if overflow.is_empty() {
+                    overflow.reserve(24);
+                    overflow.extend_from_slice(&inline[..len]);
+                }
+                overflow.push(seg);
+            }
+        }
+        Self {
+            inline,
+            len,
+            overflow,
+        }
+    }
+
+    /// Borrow the split segments as a contiguous slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[&'a str] {
+        if self.overflow.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.overflow
+        }
+    }
+}
+
+/// Zero-allocation route match metadata (used whenever route params are unneeded).
+#[derive(Clone, Copy, Debug)]
+pub struct StaticRouteHit {
+    pub specificity: usize,
+    pub consumed_segments: usize,
+}
+
+/// Lightweight matched route chain entry referencing its `'static` node directly
+/// (zero `String`/`Vec<String>` clones for static metadata).
+#[derive(Clone, Debug)]
+pub struct StaticChainEntry {
+    pub node: &'static StaticRouteNode,
+    pub params: Vec<(&'static str, String)>,
+}
+
 /// Result of matching a [`StaticRoutePattern`] against pre-split request segments.
 #[derive(Clone, Debug)]
 pub struct StaticRouteMatch {
     pub params: HashMap<String, String>,
     pub specificity: usize,
     pub consumed_segments: usize,
+}
+
+/// Match one pre-compiled route pattern without allocating a params map.
+#[must_use]
+pub fn match_static_route_hit(
+    pattern: &StaticRoutePattern,
+    base_segments: usize,
+    request_segments: &[&str],
+) -> Option<StaticRouteHit> {
+    let base = if pattern.is_relative {
+        base_segments
+    } else {
+        0
+    };
+    let remaining = request_segments.get(base..)?;
+    let mut specificity = 0usize;
+    let mut req_idx = 0usize;
+    for segment in pattern.segments {
+        match *segment {
+            StaticRouteSegment::Literal(expected) => {
+                if remaining.get(req_idx).copied() != Some(expected) {
+                    return None;
+                }
+                specificity += 1;
+                req_idx += 1;
+            }
+            StaticRouteSegment::Param(_) => {
+                let raw = *remaining.get(req_idx)?;
+                if !is_valid_param(raw) {
+                    return None;
+                }
+                req_idx += 1;
+            }
+            StaticRouteSegment::OptionalParam(_) => {
+                if let Some(&raw) = remaining.get(req_idx) {
+                    if !is_valid_param(raw) {
+                        return None;
+                    }
+                    req_idx += 1;
+                }
+            }
+            StaticRouteSegment::Splat(_) => {
+                for seg in &remaining[req_idx..] {
+                    if !is_valid_param(seg) {
+                        return None;
+                    }
+                }
+                req_idx = remaining.len();
+            }
+        }
+    }
+    if pattern.exact && req_idx < remaining.len() {
+        return None;
+    }
+    Some(StaticRouteHit {
+        specificity: specificity + base,
+        consumed_segments: req_idx + base,
+    })
+}
+
+/// Select the best-matching child route in `siblings` without allocating params.
+#[must_use]
+pub fn select_best_static_route_hit(
+    siblings: &'static [StaticRouteNode],
+    base_segments: usize,
+    request_segments: &[&str],
+) -> Option<(usize, StaticRouteHit)> {
+    let mut best: Option<(usize, StaticRouteHit)> = None;
+    for (idx, node) in siblings.iter().enumerate() {
+        if let Some(hit) = match_static_route_hit(&node.pattern, base_segments, request_segments) {
+            if best.is_none_or(|(_, prev)| hit.specificity > prev.specificity) {
+                best = Some((idx, hit));
+            }
+        }
+    }
+    best
+}
+
+/// Extract validated route params for an already-selected winning `pattern`.
+/// Zero heap allocations when `pattern` contains no param/splat segments.
+#[must_use]
+pub fn extract_static_route_params(
+    pattern: &StaticRoutePattern,
+    base_segments: usize,
+    request_segments: &[&str],
+) -> Vec<(&'static str, String)> {
+    let has_params = pattern
+        .segments
+        .iter()
+        .any(|s| !matches!(s, StaticRouteSegment::Literal(_)));
+    if !has_params {
+        return Vec::new();
+    }
+    let base = if pattern.is_relative {
+        base_segments
+    } else {
+        0
+    };
+    let Some(remaining) = request_segments.get(base..) else {
+        return Vec::new();
+    };
+    let mut params = Vec::new();
+    let mut req_idx = 0usize;
+    for segment in pattern.segments {
+        match *segment {
+            StaticRouteSegment::Literal(_) => req_idx += 1,
+            StaticRouteSegment::Param(name) => {
+                if let Some(&raw) = remaining.get(req_idx) {
+                    if let Some(val) = validate_param(raw) {
+                        params.push((name, val));
+                    }
+                    req_idx += 1;
+                }
+            }
+            StaticRouteSegment::OptionalParam(name) => {
+                if let Some(&raw) = remaining.get(req_idx) {
+                    if let Some(val) = validate_param(raw) {
+                        params.push((name, val));
+                    }
+                    req_idx += 1;
+                }
+            }
+            StaticRouteSegment::Splat(name) => {
+                let tail = &remaining[req_idx..];
+                let mut decoded = Vec::with_capacity(tail.len());
+                for seg in tail {
+                    if let Some(val) = validate_param(seg) {
+                        decoded.push(val);
+                    }
+                }
+                params.push((name, decoded.join("/")));
+                req_idx = remaining.len();
+            }
+        }
+    }
+    params
 }
 
 /// Match one pre-compiled route pattern against pre-split request segments.
@@ -82,62 +328,16 @@ pub fn match_static_route(
     } else {
         0
     };
-    let remaining = request_segments.get(base_segments..)?;
-    let mut matched = try_match_static(pattern.segments, remaining, pattern.exact)?;
-    matched.specificity += base_segments;
-    matched.consumed_segments += base_segments;
-    Some(matched)
-}
-
-fn try_match_static(
-    patterns: &[StaticRouteSegment],
-    request_segments: &[&str],
-    exact: bool,
-) -> Option<StaticRouteMatch> {
-    let mut params = HashMap::new();
-    let mut specificity = 0usize;
-    let mut req_idx = 0usize;
-
-    for segment in patterns {
-        match *segment {
-            StaticRouteSegment::Literal(expected) => {
-                if request_segments.get(req_idx).copied() != Some(expected) {
-                    return None;
-                }
-                specificity += 1;
-                req_idx += 1;
-            }
-            StaticRouteSegment::Param(name) => {
-                let raw = *request_segments.get(req_idx)?;
-                params.insert(name.to_owned(), validate_param(raw)?);
-                req_idx += 1;
-            }
-            StaticRouteSegment::OptionalParam(name) => {
-                if let Some(&raw) = request_segments.get(req_idx) {
-                    params.insert(name.to_owned(), validate_param(raw)?);
-                    req_idx += 1;
-                }
-            }
-            StaticRouteSegment::Splat(name) => {
-                let remaining = &request_segments[req_idx..];
-                let mut decoded = Vec::with_capacity(remaining.len());
-                for seg in remaining {
-                    decoded.push(validate_param(seg)?);
-                }
-                params.insert(name.to_owned(), decoded.join("/"));
-                req_idx = request_segments.len();
-            }
-        }
+    let hit = match_static_route_hit(pattern, base_segments, request_segments)?;
+    let params_vec = extract_static_route_params(pattern, base_segments, request_segments);
+    let mut params = HashMap::with_capacity(params_vec.len());
+    for (k, v) in params_vec {
+        params.insert(k.to_owned(), v);
     }
-
-    if exact && req_idx < request_segments.len() {
-        return None;
-    }
-
     Some(StaticRouteMatch {
         params,
-        specificity,
-        consumed_segments: req_idx,
+        specificity: hit.specificity,
+        consumed_segments: hit.consumed_segments,
     })
 }
 
@@ -148,18 +348,25 @@ pub fn select_best_static_route(
     route_base: &str,
     request_segments: &[&str],
 ) -> Option<(usize, StaticRouteMatch)> {
-    let mut best: Option<(usize, StaticRouteMatch)> = None;
-    for (idx, node) in siblings.iter().enumerate() {
-        if let Some(m) = match_static_route(&node.pattern, route_base, request_segments) {
-            let is_better = best
-                .as_ref()
-                .is_none_or(|(_, prev)| m.specificity > prev.specificity);
-            if is_better {
-                best = Some((idx, m));
-            }
-        }
+    let base_segments = route_base
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .count();
+    let (idx, hit) = select_best_static_route_hit(siblings, base_segments, request_segments)?;
+    let params_vec =
+        extract_static_route_params(&siblings[idx].pattern, base_segments, request_segments);
+    let mut params = HashMap::with_capacity(params_vec.len());
+    for (k, v) in params_vec {
+        params.insert(k.to_owned(), v);
     }
-    best
+    Some((
+        idx,
+        StaticRouteMatch {
+            params,
+            specificity: hit.specificity,
+            consumed_segments: hit.consumed_segments,
+        },
+    ))
 }
 
 /// Re-export path helpers for generated route matching.
@@ -167,6 +374,12 @@ pub fn select_best_static_route(
 #[must_use]
 pub fn split_path(path: &str) -> Vec<&str> {
     split_request_path(path)
+}
+
+#[inline]
+#[must_use]
+pub fn split_path_inline(path: &str) -> StaticPathSegs<'_> {
+    StaticPathSegs::split(path)
 }
 
 #[inline]
@@ -243,6 +456,197 @@ pub fn make_chain_entry(
 #[must_use]
 pub fn chain_matches_request(chain: &[RouteChainEntry], request_path: &str) -> bool {
     route_chain_matches(chain, request_path)
+}
+
+/// Check whether a collected static route chain matches `request_path`
+/// without allocating owned [`RouteChainEntry`] values.
+///
+/// Mirrors `route_handler::route_chain_matches` exactly.
+#[must_use]
+pub fn chain_matches_request_static(chain: &[StaticChainEntry], request_path: &str) -> bool {
+    if request_path
+        .split_once('?')
+        .map_or(request_path, |(path, _)| path)
+        == "/"
+    {
+        return !chain.is_empty();
+    }
+    match chain {
+        [] => false,
+        [only] => only.node.path != "/",
+        _ => true,
+    }
+}
+
+/// Stream a slice of [`StaticChainEntry`] values directly as script-safe JSON
+/// (alphabetical key order matching [`RouteChainEntry::to_json`] byte-for-byte,
+/// zero `Value`/`BTreeMap` allocations).
+pub fn write_static_chain_json<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    scratch: &mut Vec<u8>,
+    chain: &[StaticChainEntry],
+) -> Result<()> {
+    write_static_chain_json_impl(writer, scratch, chain, None, true)
+}
+
+fn write_static_chain_json_impl<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    scratch: &mut Vec<u8>,
+    chain: &[StaticChainEntry],
+    resolved_invalidates: Option<&[Vec<String>]>,
+    script_safe: bool,
+) -> Result<()> {
+    writer.write("[")?;
+    for (idx, entry) in chain.iter().enumerate() {
+        if idx > 0 {
+            writer.write(",")?;
+        }
+        let node = entry.node;
+        writer.write("{")?;
+        let mut wrote = false;
+        if !node.allowed_query.is_empty() {
+            write_chain_str_kv(
+                writer,
+                scratch,
+                &mut wrote,
+                ("allowedQuery", node.allowed_query),
+                script_safe,
+            )?;
+        }
+        write_chain_str_kv(
+            writer,
+            scratch,
+            &mut wrote,
+            ("component", node.component),
+            script_safe,
+        )?;
+        if !node.error_component.is_empty() {
+            write_chain_str_kv(
+                writer,
+                scratch,
+                &mut wrote,
+                ("errorComponent", node.error_component),
+                script_safe,
+            )?;
+        }
+        if node.pattern.exact {
+            writer.write(",\"exact\":true")?;
+        }
+        if let Some(inv_slice) = resolved_invalidates.and_then(|s| s.get(idx)) {
+            if !inv_slice.is_empty() {
+                writer.write(",\"invalidates\":[")?;
+                for (i, tag) in inv_slice.iter().enumerate() {
+                    if i > 0 {
+                        writer.write(",")?;
+                    }
+                    write_chain_str_val(writer, scratch, tag, script_safe)?;
+                }
+                writer.write("]")?;
+            }
+        } else if !node.invalidates.is_empty() {
+            writer.write(",\"invalidates\":[")?;
+            for (i, tag) in node.invalidates.iter().enumerate() {
+                if i > 0 {
+                    writer.write(",")?;
+                }
+                write_chain_str_val(writer, scratch, tag, script_safe)?;
+            }
+            writer.write("]")?;
+        }
+        if node.keep_alive {
+            writer.write(",\"keepAlive\":true")?;
+        }
+        if !entry.params.is_empty() {
+            writer.write(",\"params\":{")?;
+            if entry.params.len() == 1 {
+                let (k, ref v) = entry.params[0];
+                write_chain_str_val(writer, scratch, k, script_safe)?;
+                writer.write(":")?;
+                write_chain_str_val(writer, scratch, v, script_safe)?;
+            } else {
+                let mut pairs: Vec<(&str, &str)> =
+                    entry.params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                pairs.sort_unstable_by_key(|(k, _)| *k);
+                for (i, (k, v)) in pairs.iter().enumerate() {
+                    if i > 0 {
+                        writer.write(",")?;
+                    }
+                    write_chain_str_val(writer, scratch, k, script_safe)?;
+                    writer.write(":")?;
+                    write_chain_str_val(writer, scratch, v, script_safe)?;
+                }
+            }
+            writer.write("}")?;
+        }
+        write_chain_str_kv(
+            writer,
+            scratch,
+            &mut wrote,
+            ("path", node.path),
+            script_safe,
+        )?;
+        if !node.pending_component.is_empty() {
+            write_chain_str_kv(
+                writer,
+                scratch,
+                &mut wrote,
+                ("pendingComponent", node.pending_component),
+                script_safe,
+            )?;
+        }
+        writer.write("}")?;
+    }
+    writer.write("]")
+}
+
+#[inline]
+fn write_chain_str_kv<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    scratch: &mut Vec<u8>,
+    wrote: &mut bool,
+    kv: (&str, &str),
+    script_safe: bool,
+) -> Result<()> {
+    let (key, val) = kv;
+    if *wrote {
+        writer.write(",")?;
+    }
+    *wrote = true;
+    writer.write("\"")?;
+    writer.write(key)?;
+    writer.write("\":")?;
+    write_chain_str_val(writer, scratch, val, script_safe)
+}
+
+#[inline]
+fn write_chain_str_val<W: ResponseWriter + ?Sized>(
+    writer: &mut W,
+    scratch: &mut Vec<u8>,
+    val: &str,
+    script_safe: bool,
+) -> Result<()> {
+    let safe_fast = if script_safe {
+        val.bytes()
+            .all(|b| b >= 0x20 && b != b'"' && b != b'\\' && b != b'<')
+    } else {
+        val.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\')
+    };
+    if safe_fast {
+        writer.write("\"")?;
+        writer.write(val)?;
+        writer.write("\"")
+    } else if script_safe {
+        super::write_script_safe_json(writer, scratch, val)
+    } else {
+        scratch.clear();
+        serde_json::to_writer(&mut *scratch, val)
+            .map_err(|e| HandlerError::Rendering(e.to_string()))?;
+        let text =
+            std::str::from_utf8(scratch).map_err(|e| HandlerError::Rendering(e.to_string()))?;
+        writer.write(text)?;
+        scratch.clear();
+        Ok(())
+    }
 }
 
 /// Serialize a slice of [`RouteChainEntry`] values as a JSON array into `writer`.
@@ -516,8 +920,8 @@ pub fn write_dynamic_component_styles_filtered<W: ResponseWriter + ?Sized>(
         });
     }
 
-    let mut seen_roots: HashSet<&str> = HashSet::with_capacity(style_roots.len());
     let mut unique_roots: Vec<StaticStyleRoot> = Vec::with_capacity(style_roots.len());
+    let mut seen_roots = SmallStrSet::new();
     let mut covered: HashSet<&str> = HashSet::new();
 
     for &entry in style_roots {
@@ -546,7 +950,7 @@ pub fn write_dynamic_component_styles_filtered<W: ResponseWriter + ?Sized>(
 
     let mut closures: Vec<(&str, &[u32])> = Vec::with_capacity(unique_roots.len());
     let mut resource_indices: Vec<u32> = Vec::new();
-    let mut seen_resources: HashSet<u32> = HashSet::new();
+    let mut seen_res_bits = [0u64; 4];
 
     for entry in unique_roots {
         if is_closure_covered(entry.uses_chunks, entry.component_tags, &covered) {
@@ -559,7 +963,16 @@ pub fn write_dynamic_component_styles_filtered<W: ResponseWriter + ?Sized>(
                     continue;
                 }
             }
-            if seen_resources.insert(res_idx) {
+            let already_seen = if (res_idx as usize) < 256 {
+                let word = (res_idx / 64) as usize;
+                let mask = 1u64 << (res_idx % 64);
+                let had = (seen_res_bits[word] & mask) != 0;
+                seen_res_bits[word] |= mask;
+                had
+            } else {
+                resource_indices.contains(&res_idx)
+            };
+            if !already_seen {
                 resource_indices.push(res_idx);
             }
         }
@@ -734,7 +1147,7 @@ pub struct StaticPartialRequest<'a> {
     pub request_path: &'a str,
     pub inventory_hex: &'a str,
     pub component_bits: &'a [u32],
-    pub chain: Vec<RouteChainEntry>,
+    pub chain: Vec<StaticChainEntry>,
     pub hydration_reads: Option<&'a super::AotHydrationReads>,
     pub template_cache: &'a StaticTemplateCache,
 }
@@ -750,7 +1163,7 @@ pub fn render_static_partial(
         request_path,
         inventory_hex,
         component_bits,
-        mut chain,
+        chain,
         hydration_reads,
         template_cache,
     } = request;
@@ -800,30 +1213,41 @@ pub fn render_static_partial(
         None
     };
 
-    // Resolve cache tags and invalidation templates across the chain.
+    // Resolve cache tags and invalidation templates across the chain without
+    // allocating a HashMap unless a tag actually contains `{param}` syntax.
     let mut accumulated_params: HashMap<String, String> = HashMap::new();
-    let mut all_resolved_tags: Vec<String> = Vec::new();
-    for entry in &mut chain {
-        for (k, v) in &entry.params {
-            accumulated_params.insert(k.clone(), v.clone());
+    let mut resolved_invalidates: Vec<Vec<String>> = Vec::with_capacity(chain.len());
+    let mut deduped_tags: Vec<String> = Vec::new();
+    let has_any_templates = chain.iter().any(|e| {
+        e.node.cache_tags.iter().any(|t| t.contains('{'))
+            || e.node.invalidates.iter().any(|t| t.contains('{'))
+    });
+    for entry in &chain {
+        if has_any_templates {
+            for (k, v) in &entry.params {
+                accumulated_params.insert((*k).to_owned(), v.clone());
+            }
         }
-        entry.cache_tags = resolve_tag_templates(&entry.cache_tags, &accumulated_params);
-        entry.invalidates = resolve_tag_templates(&entry.invalidates, &accumulated_params);
-        all_resolved_tags.extend(entry.cache_tags.iter().cloned());
+        let resolve_slice = |raw: &[&'static str], params: &HashMap<String, String>| {
+            if raw.is_empty() {
+                return Vec::new();
+            }
+            if !has_any_templates {
+                return raw.iter().map(|s| (*s).to_owned()).collect();
+            }
+            let owned: Vec<String> = raw.iter().map(|s| (*s).to_owned()).collect();
+            resolve_tag_templates(&owned, params)
+        };
+        for tag in resolve_slice(entry.node.cache_tags, &accumulated_params) {
+            if !deduped_tags.contains(&tag) {
+                deduped_tags.push(tag);
+            }
+        }
+        resolved_invalidates.push(resolve_slice(entry.node.invalidates, &accumulated_params));
     }
 
-    let deduped_tags: Vec<String> = if all_resolved_tags.is_empty() {
-        Vec::new()
-    } else {
-        let mut seen = HashSet::with_capacity(all_resolved_tags.len());
-        all_resolved_tags
-            .into_iter()
-            .filter(|t| seen.insert(t.clone()))
-            .collect()
-    };
-
-    let (component_styles, style_inv_hex) =
-        build_partial_component_styles(meta, &needed, &client_inv)?;
+    let (component_styles_json, style_inv_hex) =
+        build_partial_component_styles_json(meta, &needed, &client_inv)?;
 
     needed.sort_unstable_by_key(|(_, c)| c.name);
     let cached_templates = if needed.is_empty() {
@@ -832,7 +1256,6 @@ pub fn render_static_partial(
         template_cache.get_or_init(meta.components)?
     };
     let updated_inv_hex = encode_inventory(&updated_inv);
-    let chain_array = Value::Array(chain.iter().map(RouteChainEntry::to_json).collect());
 
     let mut out = String::with_capacity(1024);
     let mut sink = super::StringSink(&mut out);
@@ -840,12 +1263,13 @@ pub fn render_static_partial(
     let ctx = PartialEmitFields {
         build_id: meta.build_id,
         style_inv_hex: &style_inv_hex,
-        component_styles: &component_styles,
+        component_styles_json: &component_styles_json,
         needed: &needed,
         cached_templates,
         updated_inv_hex: &updated_inv_hex,
         request_path,
-        chain_array: &chain_array,
+        chain: &chain,
+        resolved_invalidates: &resolved_invalidates,
         cache_tags: &deduped_tags,
     };
 
@@ -877,13 +1301,45 @@ pub fn render_static_partial(
 struct PartialEmitFields<'a> {
     build_id: &'a str,
     style_inv_hex: &'a str,
-    component_styles: &'a Value,
+    component_styles_json: &'a str,
     needed: &'a [(usize, &'static StaticComponentMeta)],
     cached_templates: &'a [Box<str>],
     updated_inv_hex: &'a str,
     request_path: &'a str,
-    chain_array: &'a Value,
+    chain: &'a [StaticChainEntry],
+    resolved_invalidates: &'a [Vec<String>],
     cache_tags: &'a [String],
+}
+
+fn emit_partial_raw_field(
+    sink: &mut super::StringSink<'_>,
+    first: &mut bool,
+    key: &str,
+    raw_json: &str,
+) -> Result<()> {
+    if !*first {
+        sink.write(",")?;
+    }
+    *first = false;
+    sink.write("\"")?;
+    sink.write(key)?;
+    sink.write("\":")?;
+    sink.write(raw_json)
+}
+
+fn emit_partial_chain_field(
+    sink: &mut super::StringSink<'_>,
+    scratch: &mut Vec<u8>,
+    first: &mut bool,
+    chain: &[StaticChainEntry],
+    resolved_invalidates: &[Vec<String>],
+) -> Result<()> {
+    if !*first {
+        sink.write(",")?;
+    }
+    *first = false;
+    sink.write("\"chain\":")?;
+    write_static_chain_json_impl(sink, scratch, chain, Some(resolved_invalidates), false)
 }
 
 fn emit_partial_fields_sorted_order(
@@ -898,8 +1354,8 @@ fn emit_partial_fields_sorted_order(
     if !f.cache_tags.is_empty() {
         emit_partial_json_field(sink, scratch, first, "cacheTags", f.cache_tags)?;
     }
-    emit_partial_json_field(sink, scratch, first, "chain", f.chain_array)?;
-    emit_partial_json_field(sink, scratch, first, "componentStyles", f.component_styles)?;
+    emit_partial_chain_field(sink, scratch, first, f.chain, f.resolved_invalidates)?;
+    emit_partial_raw_field(sink, first, "componentStyles", f.component_styles_json)?;
     emit_partial_str_field(sink, scratch, first, "inventory", f.updated_inv_hex)?;
     emit_partial_str_field(sink, scratch, first, "path", f.request_path)?;
     if !f.build_id.is_empty() {
@@ -918,11 +1374,11 @@ fn emit_partial_fields_insertion_order(
         emit_partial_str_field(sink, scratch, first, "buildId", f.build_id)?;
         emit_partial_str_field(sink, scratch, first, "styleInventory", f.style_inv_hex)?;
     }
-    emit_partial_json_field(sink, scratch, first, "componentStyles", f.component_styles)?;
+    emit_partial_raw_field(sink, first, "componentStyles", f.component_styles_json)?;
     emit_partial_templates_field(sink, scratch, first, f.needed, f.cached_templates)?;
     emit_partial_str_field(sink, scratch, first, "inventory", f.updated_inv_hex)?;
     emit_partial_str_field(sink, scratch, first, "path", f.request_path)?;
-    emit_partial_json_field(sink, scratch, first, "chain", f.chain_array)?;
+    emit_partial_chain_field(sink, scratch, first, f.chain, f.resolved_invalidates)?;
     if !f.cache_tags.is_empty() {
         emit_partial_json_field(sink, scratch, first, "cacheTags", f.cache_tags)?;
     }
@@ -1139,26 +1595,19 @@ fn write_tape_partial_object(
     sink.write("}")
 }
 
-fn build_partial_component_styles(
+fn build_partial_component_styles_json(
     meta: &StaticProtocolMeta,
     needed: &[(usize, &StaticComponentMeta)],
     client_inventory: &[u8],
-) -> Result<(Value, String)> {
+) -> Result<(String, String)> {
     let strategy_wire = meta.css_strategy.wire_name();
-
     if !meta.has_style_closures {
         return Ok((
-            make_component_styles_value(strategy_wire, Map::new(), Map::new()),
+            format!("{{\"closures\":{{}},\"resources\":{{}},\"strategy\":\"{strategy_wire}\",\"version\":1}}"),
             String::new(),
         ));
     }
 
-    let mut resources = Map::new();
-    let mut closures = Map::new();
-    let mut seen_roots: HashSet<&str> = HashSet::new();
-    let mut style_inv_bits: Vec<u8> = Vec::new();
-
-    // Covered components when chunks are present (mirrors `covered_components` in `route_handler.rs`).
     let mut covered: HashSet<&str> = HashSet::new();
     if meta.has_style_chunks {
         for &(_, comp) in needed {
@@ -1172,13 +1621,19 @@ fn build_partial_component_styles(
         }
     }
 
+    let mut closures: Vec<(&'static str, Vec<&'static str>)> = Vec::with_capacity(needed.len());
+    let mut seen_closures = SmallStrSet::new();
+    let mut resource_indices: Vec<u32> = Vec::new();
+    let mut seen_res_bits = [0u64; 4];
+    let mut style_inv_bits: Vec<u8> = Vec::new();
+
     for &(_, comp) in needed {
         if comp.is_client_fragment
             && !(comp.client_fragment_entry && !comp.style_closure_units.is_empty())
         {
             continue;
         }
-        if !comp.has_style_closure || !seen_roots.insert(comp.name) {
+        if !comp.has_style_closure || !seen_closures.insert(comp.name) {
             continue;
         }
         if is_closure_covered(
@@ -1189,80 +1644,125 @@ fn build_partial_component_styles(
             continue;
         }
 
-        let mut ordered = Vec::with_capacity(comp.style_closure_units.len());
-        let mut emitted: HashSet<&str> = HashSet::new();
+        let mut ordered: Vec<&'static str> = Vec::with_capacity(comp.style_closure_units.len());
         for &res_idx in comp.style_closure_units {
             let Some(res) = meta.style_resources.get(res_idx as usize) else {
                 continue;
             };
-            if !emitted.insert(res.name) {
+            if ordered.contains(&res.name) {
                 continue;
             }
             let client_has_it = !res.is_chunk
                 && res
                     .component_bit
                     .is_some_and(|bit| has_component(client_inventory, bit));
-            if !client_has_it && !resources.contains_key(res.name) {
-                let mut entry = Map::new();
-                match res.css_strategy {
-                    StaticCssStrategy::Link => {
-                        entry.insert("href".into(), Value::String(res.resource.to_owned()));
-                        entry.insert("kind".into(), Value::String("link".into()));
+            if !client_has_it {
+                let already_seen = if (res_idx as usize) < 256 {
+                    let word = (res_idx / 64) as usize;
+                    let mask = 1u64 << (res_idx % 64);
+                    let had = (seen_res_bits[word] & mask) != 0;
+                    seen_res_bits[word] |= mask;
+                    had
+                } else {
+                    resource_indices.contains(&res_idx)
+                };
+                if !already_seen {
+                    resource_indices.push(res_idx);
+                    if !meta.build_id.is_empty() {
+                        set_component(&mut style_inv_bits, res.style_bit);
                     }
-                    StaticCssStrategy::Style => {
-                        entry.insert("css".into(), Value::String(res.resource.to_owned()));
-                        entry.insert("kind".into(), Value::String("style".into()));
-                    }
-                    StaticCssStrategy::Module => {
-                        entry.insert("css".into(), Value::String(res.resource.to_owned()));
-                        entry.insert("kind".into(), Value::String("module".into()));
-                        entry.insert("specifier".into(), Value::String(res.name.to_owned()));
-                    }
-                }
-                if res.members.len() > 1 {
-                    entry.insert(
-                        "members".into(),
-                        Value::Array(
-                            res.members
-                                .iter()
-                                .map(|m| Value::String((*m).to_owned()))
-                                .collect(),
-                        ),
-                    );
-                }
-                entry.sort_keys();
-                resources.insert(res.name.to_owned(), Value::Object(entry));
-                if !meta.build_id.is_empty() {
-                    set_component(&mut style_inv_bits, res.style_bit);
                 }
             }
-            ordered.push(Value::String(res.name.to_owned()));
+            ordered.push(res.name);
         }
-        closures.insert(comp.name.to_owned(), Value::Array(ordered));
+        closures.push((comp.name, ordered));
     }
+
+    closures.sort_unstable_by_key(|(name, _)| *name);
+    resource_indices.sort_unstable_by_key(|&idx| {
+        meta.style_resources
+            .get(idx as usize)
+            .map_or("", |r| r.name)
+    });
+
+    let mut json = String::with_capacity(256);
+    let mut sink = super::StringSink(&mut json);
+    let mut scratch = Vec::new();
+    sink.write("{\"closures\":{")?;
+    for (idx, (root, names)) in closures.iter().enumerate() {
+        if idx > 0 {
+            sink.write(",")?;
+        }
+        write_raw_json_string(&mut sink, &mut scratch, root)?;
+        sink.write(":[")?;
+        for (u_idx, name) in names.iter().enumerate() {
+            if u_idx > 0 {
+                sink.write(",")?;
+            }
+            write_raw_json_string(&mut sink, &mut scratch, name)?;
+        }
+        sink.write("]")?;
+    }
+    sink.write("},\"resources\":{")?;
+    for (idx, &res_idx) in resource_indices.iter().enumerate() {
+        let Some(res) = meta.style_resources.get(res_idx as usize) else {
+            continue;
+        };
+        if idx > 0 {
+            sink.write(",")?;
+        }
+        write_raw_json_string(&mut sink, &mut scratch, res.name)?;
+        sink.write(":{")?;
+        write_partial_style_resource_entry(&mut sink, &mut scratch, res)?;
+        sink.write("}")?;
+    }
+    sink.write("},\"strategy\":\"")?;
+    sink.write(strategy_wire)?;
+    sink.write("\",\"version\":1}")?;
 
     let style_inv_hex = if meta.build_id.is_empty() {
         String::new()
     } else {
         encode_inventory(&style_inv_bits)
     };
-    Ok((
-        make_component_styles_value(strategy_wire, resources, closures),
-        style_inv_hex,
-    ))
+    Ok((json, style_inv_hex))
 }
 
-fn make_component_styles_value(
-    strategy_wire: &str,
-    mut resources: Map<String, Value>,
-    mut closures: Map<String, Value>,
-) -> Value {
-    resources.sort_keys();
-    closures.sort_keys();
-    let mut payload = Map::with_capacity(4);
-    payload.insert("closures".into(), Value::Object(closures));
-    payload.insert("resources".into(), Value::Object(resources));
-    payload.insert("strategy".into(), Value::String(strategy_wire.to_owned()));
-    payload.insert("version".into(), Value::Number(1.into()));
-    Value::Object(payload)
+fn write_partial_style_resource_entry(
+    sink: &mut super::StringSink<'_>,
+    scratch: &mut Vec<u8>,
+    res: &StaticStyleResourceMeta,
+) -> Result<()> {
+    match res.css_strategy {
+        StaticCssStrategy::Link => {
+            sink.write("\"href\":")?;
+            write_raw_json_string(sink, scratch, res.resource)?;
+            sink.write(",\"kind\":\"link\"")?;
+        }
+        StaticCssStrategy::Style => {
+            sink.write("\"css\":")?;
+            write_raw_json_string(sink, scratch, res.resource)?;
+            sink.write(",\"kind\":\"style\"")?;
+        }
+        StaticCssStrategy::Module => {
+            sink.write("\"css\":")?;
+            write_raw_json_string(sink, scratch, res.resource)?;
+            sink.write(",\"kind\":\"module\"")?;
+        }
+    }
+    if res.members.len() > 1 {
+        sink.write(",\"members\":[")?;
+        for (i, m) in res.members.iter().enumerate() {
+            if i > 0 {
+                sink.write(",")?;
+            }
+            write_raw_json_string(sink, scratch, m)?;
+        }
+        sink.write("]")?;
+    }
+    if res.css_strategy == StaticCssStrategy::Module {
+        sink.write(",\"specifier\":")?;
+        write_raw_json_string(sink, scratch, res.name)?;
+    }
+    Ok(())
 }

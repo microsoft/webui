@@ -253,7 +253,7 @@ impl WebUIHandler {
             &protocol.protocol().build_id,
             options.style_inventory,
         )?;
-        let mut core = SessionCore::new(self, protocol, options.entry_id)?;
+        let mut core = SessionCore::new(self, protocol, options.entry_id, options.request_path)?;
         core.set_client_inventories(client_inventory_bits, client_style_inventory_bits);
         Ok(StreamingResponse {
             handler: self,
@@ -381,9 +381,9 @@ impl<W: FlushWriter + ?Sized> StreamingResponse<'_, W> {
         core.update(call, instance_id, patch)
     }
 
-    pub(crate) fn render_all(&mut self, state: &Value) -> Result<()> {
+    pub(crate) fn render_all<S: crate::StateSource + ?Sized>(&mut self, state: &S) -> Result<()> {
         let (core, call) = self.parts();
-        core.render_all(call, state)
+        core.render_all(call, state.as_state_ref(), state.as_json_value())
     }
 
     /// Whether the response has emitted its terminal and ended its writer.
@@ -473,7 +473,6 @@ impl PersistentRenderState {
 pub(crate) struct SessionCore {
     pub(crate) vm: ContinuationVm,
     state_plan: Arc<ContinuationStatePlan>,
-    route_callback: bool,
     frozen_state: SessionState,
     started: bool,
     pub(crate) done: bool,
@@ -506,21 +505,33 @@ impl SessionCore {
         self.streaming.client_style_inventory_bits = style_inv;
     }
 
-    pub(crate) fn new(handler: &WebUIHandler, protocol: &Protocol, entry_id: &str) -> Result<Self> {
+    pub(crate) fn new(
+        handler: &WebUIHandler,
+        protocol: &Protocol,
+        entry_id: &str,
+        request_path: &str,
+    ) -> Result<Self> {
         if !protocol.protocol().fragments.contains_key(entry_id) {
             return Err(HandlerError::MissingFragment(entry_id.to_string()));
         }
-        let state_plan = protocol.continuation_state_plan(entry_id)?.resolve()?;
+        let render = PersistentRenderState::new(handler.plugin_factory.map(|factory| factory()));
+        let reads_route_state = render
+            .plugin
+            .as_ref()
+            .is_some_and(|p| p.reads_route_component_state());
+        let mut state_plan = protocol.continuation_state_plan(entry_id, request_path)?;
+        if state_plan.has_route_host && reads_route_state && !state_plan.requires_full_state {
+            state_plan = ContinuationStatePlan::full_state_for_route_plugin();
+        }
         Ok(Self {
             vm: ContinuationVm::new(entry_id, protocol)?,
-            state_plan: Arc::clone(state_plan),
-            route_callback: false,
+            state_plan,
             frozen_state: SessionState::empty(),
             started: false,
             done: false,
             failed: false,
             awaiting_advance: false,
-            render: PersistentRenderState::new(handler.plugin_factory.map(|factory| factory())),
+            render,
             streaming: StreamingProgress::new(
                 protocol.component_index().len(),
                 protocol.style_resource_index().len(),
@@ -542,28 +553,7 @@ impl SessionCore {
                 "the streaming response has already started",
             ));
         }
-        if self.state_plan.has_route_host
-            && !self.state_plan.events.is_empty()
-            && self
-                .render
-                .plugin
-                .as_ref()
-                .is_some_and(|p| p.reads_route_component_state())
-        {
-            // Resume can open a different condition, but cannot change the
-            // request's route. Reuse this matched plan at the first checkpoint.
-            let routes = crate::route_handler::collect_route_chain_plan(
-                call.protocol.protocol(),
-                call.options.entry_id,
-                call.options.request_path,
-                call.protocol.route_index(),
-            );
-            self.route_callback = !routes.entries.is_empty() || routes.matched_inline_content;
-            self.render.route_chain = Some(routes.entries);
-            self.render.route_document_style_targets = routes.document_style_targets;
-        }
-        self.frozen_state
-            .init(state, &self.state_plan, self.route_callback)?;
+        self.frozen_state.init(state, &self.state_plan)?;
         self.started = true;
         self.run_step(call, StepGoal::NextBoundary, None)
     }
@@ -606,7 +596,6 @@ impl SessionCore {
             let changed = self.frozen_state.overlay_tracking(
                 state,
                 &self.state_plan,
-                self.route_callback,
                 &mut self.streaming.range_state.changed_keys,
             )?;
             self.record_state_change(changed)?;
@@ -662,7 +651,12 @@ impl SessionCore {
     /// The synchronous helper has no async host handoff, so retaining the
     /// caller's state borrow for the complete traversal avoids both a state clone
     /// and per-boundary context teardown while preserving every transport flush.
-    pub(crate) fn render_all(&mut self, call: SessionCall<'_, '_>, state: &Value) -> Result<()> {
+    pub(crate) fn render_all(
+        &mut self,
+        call: SessionCall<'_, '_>,
+        state: StateRef<'_>,
+        json_value: Option<&Value>,
+    ) -> Result<()> {
         self.require_usable("render_streaming")?;
         if self.started {
             return Err(boundary_order_error(
@@ -673,27 +667,22 @@ impl SessionCore {
         self.started = true;
         let handler = call.handler;
         let protocol = call.protocol;
-        let result = self.with_context(
-            call,
-            StateRef::from_json_value(state),
-            Some(state),
-            |vm, context| {
-                let mut status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
-                while !status.done {
-                    context.writer.stream_flush()?;
-                    let Some(boundary) = status.boundary.as_ref() else {
-                        return Err(HandlerError::Invariant(
-                            "unfinished streaming step has no pending boundary".to_string(),
-                        ));
-                    };
-                    vm.validate_resume(boundary.instance_id)?;
-                    vm.validate_resume_mode(BoundaryMode::Final)?;
-                    vm.begin_resume(boundary.instance_id, BoundaryMode::Final, context)?;
-                    status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
-                }
-                Ok(())
-            },
-        );
+        let result = self.with_context(call, state, json_value, |vm, context| {
+            let mut status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
+            while !status.done {
+                context.writer.stream_flush()?;
+                let Some(boundary) = status.boundary.as_ref() else {
+                    return Err(HandlerError::Invariant(
+                        "unfinished streaming step has no pending boundary".to_string(),
+                    ));
+                };
+                vm.validate_resume(boundary.instance_id)?;
+                vm.validate_resume_mode(BoundaryMode::Final)?;
+                vm.begin_resume(boundary.instance_id, BoundaryMode::Final, context)?;
+                status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
+            }
+            Ok(())
+        });
         match result {
             Ok(()) if !self.render.shadow_style_roots.is_empty() => {
                 self.failed = true;
@@ -1964,6 +1953,91 @@ mod tests {
             "missing SSR text: {}",
             streamed.output
         );
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn unmatched_route_keys_are_not_retained_in_frozen_state() -> Result<()> {
+        let mut parser = HtmlParser::new();
+        for (tag, html) in [
+            (
+                "alpha-page",
+                r#"<boundary name="alpha"><p>{{alphaKey}}</p></boundary>"#,
+            ),
+            (
+                "beta-page",
+                r#"<boundary name="beta"><p>{{betaKey}}</p></boundary>"#,
+            ),
+        ] {
+            parser
+                .component_registry_mut()
+                .register_component(ComponentRegistration {
+                    tag_name: tag,
+                    html_content: html,
+                    css_content: None,
+                    is_client_owned: false,
+                    script_path: None,
+                })
+                .expect("component registration should succeed");
+        }
+        parser
+            .parse(
+                "index.html",
+                concat!(
+                    "<html><head></head><body>",
+                    r#"<route path="/alpha" component="alpha-page"></route>"#,
+                    r#"<route path="/beta" component="beta-page"></route>"#,
+                    "</body></html>",
+                ),
+            )
+            .expect("entry parse should succeed");
+        let mut document = WebUIProtocol::new(parser.into_fragment_records());
+        document.initial_state_strategy = InitialStateStrategy::Components as i32;
+        document.components.insert(
+            "alpha-page".to_string(),
+            ComponentData {
+                hydration_mode: StateProjectionMode::Keys as i32,
+                hydration_keys: vec!["alphaKey".to_string()],
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+        document.components.insert(
+            "beta-page".to_string(),
+            ComponentData {
+                hydration_mode: StateProjectionMode::Keys as i32,
+                hydration_keys: vec!["betaKey".to_string()],
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+        document.populate_style_closures(&["index.html"]);
+        let protocol = Protocol::new(document);
+        let handler = WebUIHandler::with_plugin(|| {
+            Box::new(crate::plugin::webui::WebUIHydrationPlugin::new())
+        });
+        let mut sink = SharedSink::default();
+        let mut stream = handler.stream_response(
+            &protocol,
+            &RenderOptions::new("index.html", "/alpha"),
+            &mut sink,
+        )?;
+        let boundary = stream
+            .start(test_json!({
+                "alphaKey": "kept",
+                "betaKey": "must-not-be-retained"
+            }))?
+            .boundary
+            .unwrap();
+        let frozen = stream.core.frozen_state.as_json();
+        assert_eq!(frozen.get("alphaKey"), Some(&test_json!("kept")));
+        assert!(
+            frozen.get("betaKey").is_none(),
+            "unmatched route state key must not be retained in frozen continuation state: {frozen}"
+        );
+        stream.resume_current(boundary.instance_id, BoundaryMode::Final)?;
+        assert!(stream.advance()?.done);
         Ok(())
     }
 
