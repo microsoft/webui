@@ -19,7 +19,7 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{Map, Value};
 use webui_projection::StaticImportScanner;
 
-use package::{PackageScope, PackageTargetCollector};
+use package::{PackageScope, PackageTargetCollector, SubpathScope};
 
 const MAX_SCAN_FILES: usize = 2_048;
 const MAX_SCAN_DIRS: usize = 4_096;
@@ -29,21 +29,38 @@ const DIR_DISCOVERABLE_NO_DIST: u8 = 1 << 0;
 const DIR_DISCOVERABLE_WITH_DIST: u8 = 1 << 1;
 const DIR_ALL_EXECUTABLE: u8 = 1 << 2;
 
+#[cold]
+#[inline(never)]
+pub(super) fn fail_scan(reason: String) -> String {
+    reason
+}
+
+/// Inputs for build-time local and package `.define(...)` ownership scanning.
+pub(crate) struct ScanContext<'a> {
+    pub(crate) app_dir: &'a Path,
+    pub(crate) component_sources: &'a [String],
+    pub(crate) modules_out: Option<&'a Path>,
+    pub(crate) component_asset_roots: &'a [String],
+    pub(crate) asset_base: Option<&'a str>,
+}
+
 pub(super) enum ScanFilter {
     /// Implicit source/catalog walk: skips dev-only files (`*.test.*`,
-    /// `*.spec.*`, `*.stories.*`) and dev directories (`__tests__`, `__mocks__`,
-    /// `__snapshots__`).
+    /// `*.spec.*`, `*.stories.*`), dot-prefixed entries, and dev directories
+    /// (`__tests__`, `__mocks__`, `__snapshots__`).
     Discoverable,
     /// Explicit package folder export: scans every executable script without
-    /// dev-name exclusions.
+    /// dev-name or dot-name exclusions.
     AllExecutable,
     /// Explicit package wildcard export (e.g. `dist/*.js`, `dist/*/index.*`):
-    /// scans only matching executable files without dev-name exclusions.
+    /// scans only matching executable files without dev-name or dot-name
+    /// exclusions.
     Wildcard(String),
 }
 
 pub(super) struct ScanRoot {
     pub(super) dir: PathBuf,
+    pub(super) lexical_dir: PathBuf,
     pub(super) boundary: PathBuf,
     pub(super) origin_package: Option<usize>,
     pub(super) skip_dist: bool,
@@ -75,22 +92,25 @@ impl PendingScript {
 /// directory walks, while explicit runtime imports, `<script src>`, and
 /// declared package exports/entries still scan them.
 ///
-/// Returns `None` if scanning encounters an escaping/broken code symlink, an
-/// unresolved package component source, a missing declared package runtime
-/// entry, an unmapped root-relative HTML `<script src>`, a dynamic/computed
-/// `.define(...)`/`require(...)`/`import(...)`, an I/O error, or exceeds safety
-/// bounds so callers fail closed.
-pub(crate) fn scan_local_defined_tags(
-    app_dir: &Path,
-    component_sources: &[String],
-) -> Option<Vec<String>> {
-    let canonical_app = fs::canonicalize(app_dir).ok()?;
+/// Returns `Err(reason)` when scanning is incomplete so callers fail closed
+/// with the exact offending path/specifier and cause.
+pub(crate) fn scan_local_defined_tags(ctx: &ScanContext<'_>) -> Result<Vec<String>, String> {
+    let canonical_app = fs::canonicalize(ctx.app_dir).map_err(|_| {
+        fail_scan(format!(
+            "cannot resolve app_dir '{}'",
+            ctx.app_dir.display()
+        ))
+    })?;
     if !canonical_app.is_dir() {
-        return None;
+        return Err(fail_scan(format!(
+            "app_dir '{}' is not a directory",
+            ctx.app_dir.display()
+        )));
     }
 
     let mut scan_roots = vec![ScanRoot {
         dir: canonical_app.clone(),
+        lexical_dir: canonical_app.clone(),
         boundary: canonical_app.clone(),
         origin_package: None,
         skip_dist: true,
@@ -100,28 +120,40 @@ pub(crate) fn scan_local_defined_tags(
     let mut pending_scripts = Vec::new();
     let mut packages = Vec::new();
 
-    for source in component_sources {
+    for source in ctx.component_sources {
         if webui_discovery::is_local_source(source) {
             let candidate = Path::new(source);
             let raw = if candidate.is_absolute() {
                 candidate.to_path_buf()
             } else {
-                app_dir.join(candidate)
+                ctx.app_dir.join(candidate)
             };
-            let canonical = fs::canonicalize(&raw).ok()?;
+            let canonical = fs::canonicalize(&raw).map_err(|_| {
+                fail_scan(format!(
+                    "cannot resolve local `--components` source `{source}`"
+                ))
+            })?;
             if !canonical.is_dir() {
-                return None;
+                return Err(fail_scan(format!(
+                    "local `--components` source `{source}` is not a directory"
+                )));
             }
             boundary_roots.push(canonical.clone());
             scan_roots.push(ScanRoot {
                 dir: canonical.clone(),
+                lexical_dir: canonical.clone(),
                 boundary: canonical,
                 origin_package: None,
                 skip_dist: true,
                 filter: ScanFilter::Discoverable,
             });
         } else {
-            let resolved_pkgs = webui_discovery::resolve_npm_package_roots(source, app_dir).ok()?;
+            let resolved_pkgs = webui_discovery::resolve_npm_package_roots(source, ctx.app_dir)
+                .map_err(|err| {
+                    fail_scan(format!(
+                        "unresolved package `--components` source `{source}` ({err})"
+                    ))
+                })?;
             let mut collector = PackageTargetCollector {
                 scan_roots: &mut scan_roots,
                 pending_scripts: &mut pending_scripts,
@@ -134,10 +166,18 @@ pub(crate) fn scan_local_defined_tags(
         }
     }
 
-    // Run broader-policy roots (AllExecutable and `skip_dist: false`) before
+    // Run broader-policy roots (`AllExecutable` and `skip_dist: false`) before
     // narrower `skip_dist: true` walks so an enclosing app walk never suppresses
     // a workspace package's `dist/` scan.
     scan_roots.sort_by_key(scan_root_priority);
+
+    let generated_modules_dir = ctx
+        .modules_out
+        .map(canonicalize_existing_ancestor)
+        .unwrap_or_else(|| canonical_app.clone());
+    let component_asset_roots: HashSet<String> =
+        ctx.component_asset_roots.iter().cloned().collect();
+    let asset_url_prefixes = collect_asset_url_prefixes(ctx.asset_base);
 
     let mut state = LocalTagScan {
         scanner: StaticImportScanner::new(),
@@ -149,9 +189,12 @@ pub(crate) fn scan_local_defined_tags(
         visited_html: HashSet::new(),
         pending_scripts,
         app_root: canonical_app,
+        generated_modules_dir,
+        component_asset_roots,
+        asset_url_prefixes,
         boundary_roots,
         packages,
-        local_package_imports: None,
+        package_imports_cache: HashMap::new(),
     };
 
     for root in &scan_roots {
@@ -163,7 +206,7 @@ pub(crate) fn scan_local_defined_tags(
 
     state.tags.sort_unstable();
     state.tags.dedup();
-    Some(state.tags)
+    Ok(state.tags)
 }
 
 fn scan_root_priority(root: &ScanRoot) -> u8 {
@@ -175,6 +218,8 @@ fn scan_root_priority(root: &ScanRoot) -> u8 {
     }
 }
 
+type ImportsCacheEntry = Option<(PathBuf, Map<String, Value>)>;
+
 struct LocalTagScan {
     scanner: StaticImportScanner,
     tags: Vec<String>,
@@ -185,14 +230,27 @@ struct LocalTagScan {
     visited_html: HashSet<PathBuf>,
     pending_scripts: Vec<PendingScript>,
     app_root: PathBuf,
+    generated_modules_dir: PathBuf,
+    component_asset_roots: HashSet<String>,
+    asset_url_prefixes: Vec<String>,
     boundary_roots: Vec<PathBuf>,
     packages: Vec<PackageScope>,
-    local_package_imports: Option<Option<(PathBuf, Map<String, Value>)>>,
+    package_imports_cache: HashMap<(PathBuf, Option<PathBuf>), ImportsCacheEntry>,
 }
 
-struct DirWalkState {
+struct DirWalkFrame {
+    canonical_dir: PathBuf,
+    lexical_dir: PathBuf,
+    /// Active canonical ancestor chain used for order-independent cycle
+    /// detection during wildcard walks (where canonical deduplication would
+    /// hide matching symlinked aliases).
+    ancestors: Vec<PathBuf>,
+}
+
+struct DirWalkState<'a> {
+    root: &'a ScanRoot,
     visited: HashSet<PathBuf>,
-    stack: Vec<(PathBuf, PathBuf)>,
+    stack: Vec<DirWalkFrame>,
 }
 
 impl LocalTagScan {
@@ -200,53 +258,88 @@ impl LocalTagScan {
         &mut self,
         canonical_dir: PathBuf,
         lexical_dir: PathBuf,
-        root: &ScanRoot,
-        walk: &mut DirWalkState,
-    ) -> Option<()> {
-        if !walk.visited.insert(canonical_dir.clone()) {
-            return Some(());
-        }
-        if !matches!(root.filter, ScanFilter::Wildcard(_)) {
-            let (needed_bit, covered_bits) = dir_policy_bits(root);
+        ancestors: &[PathBuf],
+        walk: &mut DirWalkState<'_>,
+    ) -> Result<(), String> {
+        let is_wildcard = matches!(walk.root.filter, ScanFilter::Wildcard(_));
+        if is_wildcard {
+            if ancestors.iter().any(|a| a == &canonical_dir) {
+                return Ok(());
+            }
+            if !walk.visited.insert(lexical_dir.clone()) {
+                return Ok(());
+            }
+        } else {
+            if !walk.visited.insert(canonical_dir.clone()) {
+                return Ok(());
+            }
+            let (needed_bit, covered_bits) = dir_policy_bits(walk.root);
             let mask = self.visited_dirs.entry(canonical_dir.clone()).or_insert(0);
             if (*mask & needed_bit) != 0 {
-                return Some(());
+                return Ok(());
             }
             *mask |= covered_bits;
         }
         self.visited_dir_count += 1;
         if self.visited_dir_count > MAX_SCAN_DIRS {
-            return None;
+            return Err(fail_scan(format!(
+                "directory scan limit ({MAX_SCAN_DIRS}) exceeded"
+            )));
         }
-        walk.stack.push((canonical_dir, lexical_dir));
-        Some(())
+        let next_ancestors = if is_wildcard {
+            let mut next = Vec::with_capacity(ancestors.len() + 1);
+            next.extend_from_slice(ancestors);
+            next.push(canonical_dir.clone());
+            next
+        } else {
+            Vec::new()
+        };
+        walk.stack.push(DirWalkFrame {
+            canonical_dir,
+            lexical_dir,
+            ancestors: next_ancestors,
+        });
+        Ok(())
     }
 
-    fn scan_dir(&mut self, root: &ScanRoot) -> Option<()> {
+    fn scan_dir(&mut self, root: &ScanRoot) -> Result<(), String> {
         let mut walk = DirWalkState {
+            root,
             visited: HashSet::new(),
             stack: Vec::new(),
         };
-        self.enter_dir(root.dir.clone(), root.dir.clone(), root, &mut walk)?;
+        self.enter_dir(root.dir.clone(), root.lexical_dir.clone(), &[], &mut walk)?;
 
-        while let Some((dir, lexical_dir)) = walk.stack.pop() {
-            let entries = fs::read_dir(&dir).ok()?;
+        while let Some(frame) = walk.stack.pop() {
+            let entries = fs::read_dir(&frame.canonical_dir).map_err(|_| {
+                fail_scan(format!(
+                    "cannot read directory '{}'",
+                    frame.canonical_dir.display()
+                ))
+            })?;
             for entry in entries {
-                let entry = entry.ok()?;
+                let entry = entry.map_err(|_| {
+                    fail_scan(format!(
+                        "cannot read directory entry under '{}'",
+                        frame.canonical_dir.display()
+                    ))
+                })?;
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
                 if is_ignored_dir_name(&name_str, root) {
                     continue;
                 }
-                let file_type = entry.file_type().ok()?;
+                let file_type = entry.file_type().map_err(|_| {
+                    fail_scan(format!("cannot inspect entry '{}'", entry.path().display()))
+                })?;
                 let path = entry.path();
-                let alias = lexical_dir.join(&name);
+                let alias = frame.lexical_dir.join(&name);
                 if file_type.is_symlink() {
-                    self.handle_dir_symlink(&path, &alias, root, &mut walk)?;
+                    self.handle_dir_symlink(&path, &alias, &frame.ancestors, &mut walk)?;
                     continue;
                 }
                 if file_type.is_dir() {
-                    self.enter_dir(path, alias, root, &mut walk)?;
+                    self.enter_dir(path, alias, &frame.ancestors, &mut walk)?;
                     continue;
                 }
                 if !file_type.is_file() {
@@ -255,7 +348,7 @@ impl LocalTagScan {
                 self.scan_dir_file(&alias, &path, root)?;
             }
         }
-        Some(())
+        Ok(())
     }
 
     fn scan_dir_file(
@@ -263,7 +356,7 @@ impl LocalTagScan {
         alias_path: &Path,
         target_path: &Path,
         root: &ScanRoot,
-    ) -> Option<()> {
+    ) -> Result<(), String> {
         match &root.filter {
             ScanFilter::Discoverable => {
                 if is_discoverable_script_path(alias_path)
@@ -298,68 +391,94 @@ impl LocalTagScan {
                 }
             }
         }
-        Some(())
+        Ok(())
     }
 
     fn handle_dir_symlink(
         &mut self,
         path: &Path,
         alias: &Path,
-        root: &ScanRoot,
-        walk: &mut DirWalkState,
-    ) -> Option<()> {
+        ancestors: &[PathBuf],
+        walk: &mut DirWalkState<'_>,
+    ) -> Result<(), String> {
+        let root = walk.root;
         match fs::canonicalize(path) {
             Ok(target) if target.starts_with(&root.boundary) => {
                 if target.is_dir() {
-                    self.enter_dir(target, alias.to_path_buf(), root, walk)?;
+                    self.enter_dir(target, alias.to_path_buf(), ancestors, walk)?;
                 } else if target.is_file() {
                     self.scan_dir_file(alias, &target, root)?;
                 }
-                Some(())
+                Ok(())
             }
             Ok(outside) => {
                 if outside.is_dir()
                     || (outside.is_file() && symlink_file_is_relevant(alias, &outside, root))
                 {
-                    return None;
+                    return Err(fail_scan(format!(
+                        "symlink '{}' escapes scan root '{}'",
+                        alias.display(),
+                        root.boundary.display()
+                    )));
                 }
-                Some(())
+                Ok(())
             }
             // Broken symlink or symlink loop (`ELOOP`): fail closed if it has
             // no extension (possible directory) or a relevant runtime extension.
             Err(_) => {
                 if alias.extension().is_none() || symlink_file_is_relevant(alias, alias, root) {
-                    return None;
+                    return Err(fail_scan(format!(
+                        "broken or cyclic code symlink '{}'",
+                        alias.display()
+                    )));
                 }
-                Some(())
+                Ok(())
             }
         }
     }
 
-    fn scan_script_file(&mut self, pending: &PendingScript) -> Option<()> {
+    fn scan_script_file(&mut self, pending: &PendingScript) -> Result<(), String> {
         let normalized = normalize_lexical(&pending.path);
-        let sym_meta = fs::symlink_metadata(&normalized).ok()?;
-        let canonical = fs::canonicalize(&normalized).ok()?;
-        let target_meta = fs::metadata(&canonical).ok()?;
+        let sym_meta = fs::symlink_metadata(&normalized)
+            .map_err(|_| fail_scan(format!("cannot inspect script '{}'", normalized.display())))?;
+        let canonical = fs::canonicalize(&normalized).map_err(|_| {
+            fail_scan(format!(
+                "broken symlink at script '{}'",
+                normalized.display()
+            ))
+        })?;
+        let target_meta = fs::metadata(&canonical)
+            .map_err(|_| fail_scan(format!("cannot stat script '{}'", canonical.display())))?;
         if !target_meta.is_file() {
-            return None;
+            return Err(fail_scan(format!(
+                "script path '{}' is not a regular file",
+                canonical.display()
+            )));
         }
         if let Some(pkg_idx) = pending.origin_package {
             if !canonical.starts_with(&self.packages[pkg_idx].root) {
-                return None;
+                return Err(fail_scan(format!(
+                    "package script '{}' escapes package '{}'",
+                    normalized.display(),
+                    self.packages[pkg_idx].root.display()
+                )));
             }
         } else {
             let traversed_symlink =
                 sym_meta.file_type().is_symlink() || !paths_equal_platform(&canonical, &normalized);
             if traversed_symlink && !self.is_inside_roots(&canonical) {
-                return None;
+                return Err(fail_scan(format!(
+                    "symlinked script '{}' escapes local scan roots",
+                    normalized.display()
+                )));
             }
         }
         if !self.visited_scripts.insert(canonical.clone()) {
-            return Some(());
+            return Ok(());
         }
-        self.bump_and_check_size(target_meta.len())?;
-        let text = fs::read_to_string(&canonical).ok()?;
+        self.bump_and_check_size(&canonical, target_meta.len())?;
+        let text = fs::read_to_string(&canonical)
+            .map_err(|_| fail_scan(format!("cannot read script '{}'", canonical.display())))?;
         // Use the alias extension (e.g. `.cjs`) when an exported symlink points
         // to an in-package backing file with a non-JS extension (e.g. `.txt`).
         let syntax_path = if is_executable_script_path(&canonical) {
@@ -369,10 +488,19 @@ impl LocalTagScan {
         };
         let specifiers = self
             .scanner
-            .scan_ownership(syntax_path, &text, &mut self.tags)?;
-        let parent = canonical.parent()?.to_path_buf();
+            .scan_ownership(syntax_path, &text, &mut self.tags)
+            .ok_or_else(|| {
+                fail_scan(format!(
+                    "parse error or dynamic/computed `.define(...)`, `require(...)`, or `import(...)` in '{}'",
+                    canonical.display()
+                ))
+            })?;
+        let parent = canonical
+            .parent()
+            .ok_or_else(|| fail_scan(format!("missing parent for '{}'", canonical.display())))?
+            .to_path_buf();
         self.queue_runtime_specifiers(&parent, &specifiers, pending.origin_package)?;
-        Some(())
+        Ok(())
     }
 
     fn queue_runtime_specifiers(
@@ -380,7 +508,7 @@ impl LocalTagScan {
         parent: &Path,
         specifiers: &[String],
         origin_package: Option<usize>,
-    ) -> Option<()> {
+    ) -> Result<(), String> {
         for specifier in specifiers {
             if specifier.starts_with("./") || specifier.starts_with("../") {
                 self.queue_relative_specifier(parent, specifier, origin_package)?;
@@ -388,7 +516,7 @@ impl LocalTagScan {
                 self.queue_subpath_import(parent, specifier, origin_package)?;
             }
         }
-        Some(())
+        Ok(())
     }
 
     fn queue_subpath_import(
@@ -396,29 +524,47 @@ impl LocalTagScan {
         parent: &Path,
         specifier: &str,
         origin_package: Option<usize>,
-    ) -> Option<()> {
-        if let Some(pkg_idx) = origin_package {
-            let scope = self.packages.get(pkg_idx)?;
-            let imports_map = scope.imports.as_ref()?;
-            return package::resolve_subpath_import(
-                &scope.root,
-                imports_map,
-                Some(pkg_idx),
-                specifier,
-                &mut self.pending_scripts,
-            );
-        }
-        let local_imports = self
-            .local_package_imports
-            .get_or_insert_with(|| load_nearest_package_imports(parent));
-        let (pkg_root, imports_map) = local_imports.as_ref()?;
+    ) -> Result<(), String> {
+        let stop_at = origin_package.map(|idx| self.packages[idx].root.clone());
+        let cache_key = (parent.to_path_buf(), stop_at.clone());
+        let nearest = self
+            .package_imports_cache
+            .entry(cache_key)
+            .or_insert_with(|| load_nearest_package_imports(parent, stop_at.as_deref()));
+        let Some((imports_pkg_root, imports_map)) = nearest.as_ref() else {
+            return Err(fail_scan(format!(
+                "unresolved `#subpath` import `{specifier}` from '{}' (no enclosing package.json `imports` map)",
+                parent.display()
+            )));
+        };
+        let containment_root = stop_at.as_deref().unwrap_or(imports_pkg_root.as_path());
         package::resolve_subpath_import(
-            pkg_root,
+            SubpathScope {
+                imports_pkg_root,
+                containment_root,
+                origin_package,
+            },
             imports_map,
-            None,
             specifier,
             &mut self.pending_scripts,
         )
+    }
+
+    fn is_generated_module_target(&self, probe: &Path) -> bool {
+        let Some(parent) = probe.parent() else {
+            return false;
+        };
+        if !paths_equal_platform(parent, &self.generated_modules_dir) {
+            return false;
+        }
+        let Some(name) = probe.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        if name == "lazy.webui.js" || webui_handler::lazy_packs::is_sidecar_module_name(name) {
+            return true;
+        }
+        name.strip_suffix(".webui.js")
+            .is_some_and(|tag| self.component_asset_roots.contains(tag))
     }
 
     fn queue_relative_specifier(
@@ -426,42 +572,60 @@ impl LocalTagScan {
         parent: &Path,
         specifier: &str,
         origin_package: Option<usize>,
-    ) -> Option<()> {
+    ) -> Result<(), String> {
         let clean = strip_specifier_query_and_hash(specifier);
         if clean.is_empty() {
-            return Some(());
+            return Ok(());
         }
-        let target = resolve_relative_script(parent, clean).or_else(|| {
-            let raw = join_relative_specifier(parent, clean);
-            (raw.extension().is_none() && raw.is_file()).then_some(raw)
-        });
-        let Some(resolved) = target else {
-            let probe = join_relative_specifier(parent, clean);
+        let probe = join_relative_specifier(parent, clean);
+        if origin_package.is_none() && self.is_generated_module_target(&probe) {
+            return Ok(());
+        }
+        let candidates = resolve_relative_script_candidates(parent, clean);
+        if candidates.is_empty() {
             // Exclude existing non-code asset imports (e.g. `../package.json`,
             // `../theme.css`, `../types.d.ts`) and declaration-only TS modules.
             if (probe.is_file() && !is_executable_script_path(&probe) && !is_html_path(&probe))
                 || resolves_to_declaration_only(&probe)
             {
-                return Some(());
+                return Ok(());
             }
             if let Some(pkg_idx) = origin_package {
                 if !probe.starts_with(&self.packages[pkg_idx].root) {
-                    return None;
+                    return Err(fail_scan(format!(
+                        "package import `{specifier}` from '{}' escapes package '{}'",
+                        parent.display(),
+                        self.packages[pkg_idx].root.display()
+                    )));
                 }
             } else if clean.starts_with("../") && !self.is_inside_roots(&probe) {
-                return None;
+                return Err(fail_scan(format!(
+                    "unresolved relative import `{specifier}` from '{}' outside scan roots",
+                    parent.display()
+                )));
             }
-            return Some(());
-        };
-        if let Some(pkg_idx) = origin_package {
-            let canonical = fs::canonicalize(&resolved).ok()?;
-            if !canonical.starts_with(&self.packages[pkg_idx].root) {
-                return None;
-            }
+            return Ok(());
         }
-        self.pending_scripts
-            .push(PendingScript::new(resolved, origin_package));
-        Some(())
+        for resolved in candidates {
+            if let Some(pkg_idx) = origin_package {
+                let canonical = fs::canonicalize(&resolved).map_err(|_| {
+                    fail_scan(format!(
+                        "broken symlink at package import `{specifier}` from '{}'",
+                        parent.display()
+                    ))
+                })?;
+                if !canonical.starts_with(&self.packages[pkg_idx].root) {
+                    return Err(fail_scan(format!(
+                        "package import `{specifier}` from '{}' escapes package '{}'",
+                        parent.display(),
+                        self.packages[pkg_idx].root.display()
+                    )));
+                }
+            }
+            self.pending_scripts
+                .push(PendingScript::new(resolved, origin_package));
+        }
+        Ok(())
     }
 
     fn queue_html_script_src(
@@ -469,30 +633,57 @@ impl LocalTagScan {
         html_parent: &Path,
         src: &str,
         origin_package: Option<usize>,
-    ) -> Option<()> {
+    ) -> Result<(), String> {
         if src.is_empty() || src.contains("{{") || src.starts_with("//") || has_uri_scheme(src) {
-            return Some(());
+            return Ok(());
         }
         if let Some(root_rel) = src.strip_prefix('/') {
             let clean = strip_specifier_query_and_hash(root_rel);
             if clean.is_empty() {
-                return Some(());
+                return Ok(());
             }
             let base_root = match origin_package {
                 Some(pkg_idx) => self.packages[pkg_idx].root.clone(),
                 None => self.app_root.clone(),
             };
-            let resolved = resolve_relative_script(&base_root, clean).or_else(|| {
-                let raw = join_relative_specifier(&base_root, clean);
-                (raw.extension().is_none() && raw.is_file()).then_some(raw)
-            })?;
-            let canonical = fs::canonicalize(&resolved).ok()?;
-            if !canonical.starts_with(&base_root) {
-                return None;
+            let mut candidates = resolve_relative_script_candidates(&base_root, clean);
+            if candidates.is_empty() && origin_package.is_none() {
+                // Map configured `asset_base` (and default `/assets/` starter
+                // prefix) URLs such as `/assets/index.js` back to `app_root`.
+                for prefix in &self.asset_url_prefixes {
+                    if let Some(stripped) = clean.strip_prefix(prefix.as_str()) {
+                        if !stripped.is_empty() {
+                            candidates = resolve_relative_script_candidates(&base_root, stripped);
+                            if !candidates.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
-            self.pending_scripts
-                .push(PendingScript::new(resolved, origin_package));
-            return Some(());
+            if candidates.is_empty() {
+                return Err(fail_scan(format!(
+                    "unmapped root-relative HTML `<script src=\"{src}\">` in '{}'",
+                    html_parent.display()
+                )));
+            }
+            for resolved in candidates {
+                let canonical = fs::canonicalize(&resolved).map_err(|_| {
+                    fail_scan(format!(
+                        "broken symlink at HTML `<script src=\"{src}\">` in '{}'",
+                        html_parent.display()
+                    ))
+                })?;
+                if !canonical.starts_with(&base_root) {
+                    return Err(fail_scan(format!(
+                        "HTML `<script src=\"{src}\">` escapes '{}'",
+                        base_root.display()
+                    )));
+                }
+                self.pending_scripts
+                    .push(PendingScript::new(resolved, origin_package));
+            }
+            return Ok(());
         }
         self.queue_relative_specifier(html_parent, src, origin_package)
     }
@@ -501,27 +692,44 @@ impl LocalTagScan {
         &mut self,
         path: &Path,
         origin_package: Option<usize>,
-    ) -> Option<()> {
+    ) -> Result<(), String> {
         let normalized = normalize_lexical(path);
-        let canonical = fs::canonicalize(&normalized).ok()?;
-        let meta = fs::metadata(&canonical).ok()?;
+        let canonical = fs::canonicalize(&normalized).map_err(|_| {
+            fail_scan(format!(
+                "broken symlink at HTML file '{}'",
+                normalized.display()
+            ))
+        })?;
+        let meta = fs::metadata(&canonical)
+            .map_err(|_| fail_scan(format!("cannot stat HTML file '{}'", canonical.display())))?;
         if !meta.is_file() {
-            return None;
+            return Err(fail_scan(format!(
+                "HTML path '{}' is not a regular file",
+                canonical.display()
+            )));
         }
         if let Some(pkg_idx) = origin_package {
             if !canonical.starts_with(&self.packages[pkg_idx].root) {
-                return None;
+                return Err(fail_scan(format!(
+                    "package HTML '{}' escapes package '{}'",
+                    normalized.display(),
+                    self.packages[pkg_idx].root.display()
+                )));
             }
         }
         if !self.visited_html.insert(canonical.clone()) {
-            return Some(());
+            return Ok(());
         }
-        self.bump_and_check_size(meta.len())?;
-        let text = fs::read_to_string(&canonical).ok()?;
+        self.bump_and_check_size(&canonical, meta.len())?;
+        let text = fs::read_to_string(&canonical)
+            .map_err(|_| fail_scan(format!("cannot read HTML file '{}'", canonical.display())))?;
         if !contains_ascii_icase(&text, b"<script") {
-            return Some(());
+            return Ok(());
         }
-        let html_parent = canonical.parent()?.to_path_buf();
+        let html_parent = canonical
+            .parent()
+            .ok_or_else(|| fail_scan(format!("missing parent for '{}'", canonical.display())))?
+            .to_path_buf();
         let bytes = text.as_bytes();
         let mut cursor = 0usize;
         while let Some(rel) = find_ascii_icase(&text[cursor..], b"<script") {
@@ -556,19 +764,33 @@ impl LocalTagScan {
                 let inline_path = Path::new("inline-script.js");
                 let specifiers = self
                     .scanner
-                    .scan_ownership(inline_path, body, &mut self.tags)?;
+                    .scan_ownership(inline_path, body, &mut self.tags)
+                    .ok_or_else(|| {
+                        fail_scan(format!(
+                            "parse error or dynamic/computed `.define(...)`, `require(...)`, or `import(...)` in inline `<script>` of '{}'",
+                            canonical.display()
+                        ))
+                    })?;
                 self.queue_runtime_specifiers(&html_parent, &specifiers, origin_package)?;
             }
         }
-        Some(())
+        Ok(())
     }
 
-    fn bump_and_check_size(&mut self, file_len: u64) -> Option<()> {
+    fn bump_and_check_size(&mut self, path: &Path, file_len: u64) -> Result<(), String> {
         self.scanned_files += 1;
-        if self.scanned_files > MAX_SCAN_FILES || file_len > MAX_SCAN_FILE_BYTES {
-            return None;
+        if self.scanned_files > MAX_SCAN_FILES {
+            return Err(fail_scan(format!(
+                "file scan limit ({MAX_SCAN_FILES}) exceeded"
+            )));
         }
-        Some(())
+        if file_len > MAX_SCAN_FILE_BYTES {
+            return Err(fail_scan(format!(
+                "file '{}' exceeds {MAX_SCAN_FILE_BYTES}-byte scan size limit",
+                path.display()
+            )));
+        }
+        Ok(())
     }
 
     fn is_inside_roots(&self, path: &Path) -> bool {
@@ -580,10 +802,9 @@ impl LocalTagScan {
 
 fn dir_policy_bits(root: &ScanRoot) -> (u8, u8) {
     match &root.filter {
-        ScanFilter::AllExecutable => (
-            DIR_ALL_EXECUTABLE,
-            DIR_DISCOVERABLE_NO_DIST | DIR_DISCOVERABLE_WITH_DIST | DIR_ALL_EXECUTABLE,
-        ),
+        // `AllExecutable` scans only script files, never `.html` inline scripts,
+        // so it must not suppress a subsequent `Discoverable` walk.
+        ScanFilter::AllExecutable => (DIR_ALL_EXECUTABLE, DIR_ALL_EXECUTABLE),
         ScanFilter::Discoverable if !root.skip_dist => (
             DIR_DISCOVERABLE_WITH_DIST,
             DIR_DISCOVERABLE_NO_DIST | DIR_DISCOVERABLE_WITH_DIST,
@@ -594,18 +815,71 @@ fn dir_policy_bits(root: &ScanRoot) -> (u8, u8) {
 }
 
 fn is_ignored_dir_name(name: &str, root: &ScanRoot) -> bool {
-    if name.starts_with('.') || name == "node_modules" {
+    if name == "node_modules" {
         return true;
     }
     match &root.filter {
         ScanFilter::Discoverable => {
-            name == "__tests__"
+            name.starts_with('.')
+                || name == "__tests__"
                 || name == "__mocks__"
                 || name == "__snapshots__"
                 || (root.skip_dist && name == "dist")
         }
         ScanFilter::AllExecutable | ScanFilter::Wildcard(_) => false,
     }
+}
+
+fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
+    let anchored = if path.is_absolute() {
+        normalize_lexical(path)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        normalize_lexical(&cwd.join(path))
+    } else {
+        normalize_lexical(path)
+    };
+    if let Ok(canonical) = fs::canonicalize(&anchored) {
+        return canonical;
+    }
+    let mut tail = Vec::new();
+    let mut cur = anchored.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(canonical_parent) = fs::canonicalize(parent) {
+            let mut out = canonical_parent;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    anchored
+}
+
+fn collect_asset_url_prefixes(asset_base: Option<&str>) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    if let Some(base) = asset_base {
+        let trimmed = base.trim();
+        if let Some(path_part) = trimmed.strip_prefix('/') {
+            if !path_part.starts_with('/') {
+                let norm = path_part.trim_matches('/');
+                if !norm.is_empty() {
+                    let mut p = String::with_capacity(norm.len() + 1);
+                    p.push_str(norm);
+                    p.push('/');
+                    prefixes.push(p);
+                }
+            }
+        }
+    }
+    if !prefixes.iter().any(|p| p == "assets/") {
+        prefixes.push("assets/".to_string());
+    }
+    prefixes
 }
 
 fn symlink_file_is_relevant(alias_path: &Path, target_path: &Path, root: &ScanRoot) -> bool {
@@ -674,10 +948,21 @@ fn has_uri_scheme(src: &str) -> bool {
     false
 }
 
-fn load_nearest_package_imports(start: &Path) -> Option<(PathBuf, Map<String, Value>)> {
+fn load_nearest_package_imports(
+    start: &Path,
+    stop_at: Option<&Path>,
+) -> Option<(PathBuf, Map<String, Value>)> {
     for dir in start.ancestors() {
+        if let Some(boundary) = stop_at {
+            if !dir.starts_with(boundary) {
+                break;
+            }
+        }
         let pkg_json = dir.join("package.json");
         let Ok(meta) = fs::metadata(&pkg_json) else {
+            if stop_at.is_some_and(|b| dir == b) {
+                break;
+            }
             continue;
         };
         if !meta.is_file() || meta.len() > MAX_SCAN_FILE_BYTES {
@@ -685,6 +970,8 @@ fn load_nearest_package_imports(start: &Path) -> Option<(PathBuf, Map<String, Va
         }
         let text = fs::read_to_string(&pkg_json).ok()?;
         let parsed: Value = serde_json::from_str(&text).ok()?;
+        // Stop at the nearest enclosing `package.json` per Node's
+        // `LOOKUP_PACKAGE_SCOPE`, even when it has no `imports` field.
         let imports = parsed.get("imports")?.as_object()?.clone();
         let canonical_dir = fs::canonicalize(dir).ok()?;
         return Some((canonical_dir, imports));
@@ -854,10 +1141,15 @@ pub(super) fn join_relative_specifier(base: &Path, rel: &str) -> PathBuf {
     out
 }
 
-pub(super) fn resolve_relative_script(parent: &Path, specifier: &str) -> Option<PathBuf> {
+/// Resolve all plausible existing executable runtime script candidates for a
+/// relative specifier (prioritizing an existing extensionless file before
+/// suffixed files, and collecting every matching extension/index candidate so
+/// ambiguous `.ts` vs `.js` pairs never hide a CommonJS or ESM registration).
+pub(super) fn resolve_relative_script_candidates(parent: &Path, specifier: &str) -> Vec<PathBuf> {
     let base = join_relative_specifier(parent, specifier);
-    if base.is_file() && is_executable_script_path(&base) {
-        return Some(base);
+    let mut out = Vec::new();
+    if base.is_file() && (is_executable_script_path(&base) || base.extension().is_none()) {
+        out.push(base.clone());
     }
     // Map TypeScript ESM `.js`/`.mjs`/`.cjs` specifiers to `.ts`/`.tsx`/`.mts`/`.cts` too.
     if let Some(ext) = base.extension().and_then(|e| e.to_str()) {
@@ -873,14 +1165,14 @@ pub(super) fn resolve_relative_script(parent: &Path, specifier: &str) -> Option<
         for alt in alts {
             let candidate = base.with_extension(alt);
             if candidate.is_file() && is_executable_script_path(&candidate) {
-                return Some(candidate);
+                out.push(candidate);
             }
         }
     }
     for ext in ["ts", "tsx", "js", "jsx", "mjs", "mts", "cjs", "cts"] {
         let candidate = append_extension(&base, ext);
         if candidate.is_file() && is_executable_script_path(&candidate) {
-            return Some(candidate);
+            out.push(candidate);
         }
     }
     for index in [
@@ -895,10 +1187,10 @@ pub(super) fn resolve_relative_script(parent: &Path, specifier: &str) -> Option<
     ] {
         let candidate = base.join(index);
         if candidate.is_file() && is_executable_script_path(&candidate) {
-            return Some(candidate);
+            out.push(candidate);
         }
     }
-    None
+    out
 }
 
 fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
@@ -995,14 +1287,24 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    fn scan_tags(app_dir: &Path, component_sources: &[String]) -> Result<Vec<String>, String> {
+        scan_local_defined_tags(&ScanContext {
+            app_dir,
+            component_sources,
+            modules_out: None,
+            component_asset_roots: &[],
+            asset_base: None,
+        })
+    }
+
     #[test]
     fn non_path_component_source_fails_closed() {
         let dir = TempDir::new().unwrap();
         // Even if a matching directory `@scope/ui-kit` exists under `app_dir`,
         // `is_local_source` classifies it as an npm package and fails closed.
         fs::create_dir_all(dir.path().join("@scope/ui-kit")).unwrap();
-        assert!(scan_local_defined_tags(dir.path(), &[]).is_some());
-        assert!(scan_local_defined_tags(dir.path(), &["@scope/ui-kit".to_string()]).is_none());
+        assert!(scan_tags(dir.path(), &[]).is_ok());
+        assert!(scan_tags(dir.path(), &["@scope/ui-kit".to_string()]).is_err());
     }
 
     #[test]
@@ -1056,7 +1358,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let tags = scan_local_defined_tags(&app_dir, &[]).unwrap();
+        let tags = scan_tags(&app_dir, &[]).unwrap();
         assert_eq!(
             tags,
             [
@@ -1133,7 +1435,7 @@ mod tests {
         )
         .unwrap();
 
-        let tags = scan_local_defined_tags(&app_dir, &[]).unwrap();
+        let tags = scan_tags(&app_dir, &[]).unwrap();
         assert_eq!(tags, ["dotted-helper", "explicit-test-tag"]);
     }
 
@@ -1205,7 +1507,7 @@ mod tests {
         )
         .unwrap();
 
-        let scope_tags = scan_local_defined_tags(&app_dir, &["@scope/*".to_string()]).unwrap();
+        let scope_tags = scan_tags(&app_dir, &["@scope/*".to_string()]).unwrap();
         assert_eq!(scope_tags, ["kit-folder", "kit-main", "kit-wild"]);
 
         // 3. Open npm package (no `exports` field) must still scan `dist/`.
@@ -1224,7 +1526,7 @@ mod tests {
         )
         .unwrap();
 
-        let open_tags = scan_local_defined_tags(&app_dir, &["open-kit".to_string()]).unwrap();
+        let open_tags = scan_tags(&app_dir, &["open-kit".to_string()]).unwrap();
         assert_eq!(open_tags, ["open-chip"]);
 
         // 4. Escaping export path must fail closed.
@@ -1235,7 +1537,7 @@ mod tests {
             r#"{"name":"bad-kit","exports":{"." : "../outside.js"}}"#,
         )
         .unwrap();
-        assert!(scan_local_defined_tags(&app_dir, &["bad-kit".to_string()]).is_none());
+        assert!(scan_tags(&app_dir, &["bad-kit".to_string()]).is_err());
     }
 
     #[test]
@@ -1294,14 +1596,14 @@ mod tests {
         // In-boundary directory cycle inside app_dir must terminate cleanly.
         link_dir(&sub_dir, &sub_dir.join("loop")).unwrap();
 
-        let tags = scan_local_defined_tags(&app_dir, &["@scope/pnpm-kit".to_string()]).unwrap();
+        let tags = scan_tags(&app_dir, &["@scope/pnpm-kit".to_string()]).unwrap();
         assert_eq!(tags, ["pnpm-tag"]);
 
         // Escaping script symlink inside app_dir must fail closed.
         let outside = root.path().join("outside.js");
         fs::write(&outside, "OutsideEl.define('outside-el');\n").unwrap();
         if link_file(&outside, &app_dir.join("escape.js")).is_ok() {
-            assert!(scan_local_defined_tags(&app_dir, &[]).is_none());
+            assert!(scan_tags(&app_dir, &[]).is_err());
         }
     }
 
@@ -1368,7 +1670,7 @@ mod tests {
         )
         .unwrap();
 
-        let tags = scan_local_defined_tags(&app_dir, &[]).unwrap();
+        let tags = scan_tags(&app_dir, &[]).unwrap();
         assert_eq!(
             tags,
             [
@@ -1381,13 +1683,14 @@ mod tests {
             ]
         );
 
-        // Unmapped root-relative HTML script URL fails closed.
+        // Unmapped root-relative HTML script URL fails closed with actionable cause.
         fs::write(
             app_dir.join("unmapped.html"),
             r#"<script src="/unmapped/bundle.js"></script>"#,
         )
         .unwrap();
-        assert!(scan_local_defined_tags(&app_dir, &[]).is_none());
+        let err = scan_tags(&app_dir, &[]).unwrap_err();
+        assert!(err.contains("/unmapped/bundle.js"), "{err}");
     }
 
     #[test]
@@ -1452,7 +1755,7 @@ mod tests {
         )
         .unwrap();
 
-        let tags = scan_local_defined_tags(&app_dir, &["@scope/edge-kit".to_string()]).unwrap();
+        let tags = scan_tags(&app_dir, &["@scope/edge-kit".to_string()]).unwrap();
         assert_eq!(
             tags,
             [
@@ -1488,16 +1791,21 @@ mod tests {
             "NullMain.define('null-main-test');\n",
         )
         .unwrap();
-        let null_tags =
-            scan_local_defined_tags(&app_dir, &["@scope/null-exports".to_string()]).unwrap();
+        let null_tags = scan_tags(&app_dir, &["@scope/null-exports".to_string()]).unwrap();
         assert_eq!(null_tags, ["null-main-test", "null-open"]);
 
-        // 3. Missing declared concrete `exports` target fails closed.
+        // 3. Missing declared concrete `exports` target fails closed even when `.d.ts` exists.
         let missing_pkg = root.path().join("node_modules/@scope/unbuilt-kit");
         fs::create_dir_all(missing_pkg.join("components/unbuilt-a")).unwrap();
+        fs::create_dir_all(missing_pkg.join("dist")).unwrap();
         fs::write(
             missing_pkg.join("package.json"),
             r#"{"name":"@scope/unbuilt-kit","exports":{".":{"types":"./dist/index.d.ts","import":"./dist/index.js"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            missing_pkg.join("dist/index.d.ts"),
+            "export declare const x: string;\n",
         )
         .unwrap();
         fs::write(
@@ -1505,7 +1813,7 @@ mod tests {
             "<span>u</span>",
         )
         .unwrap();
-        assert!(scan_local_defined_tags(&app_dir, &["@scope/unbuilt-kit".to_string()]).is_none());
+        assert!(scan_tags(&app_dir, &["@scope/unbuilt-kit".to_string()]).is_err());
 
         // 4. Workspace package nested under `app_dir` still scans `dist/` despite app's `skip_dist: true`.
         let ws_pkg = app_dir.join("packages/ws-kit");
@@ -1526,7 +1834,7 @@ mod tests {
             std::os::windows::fs::symlink_dir(&ws_pkg, root.path().join("node_modules/ws-kit"))
                 .is_ok();
         if linked {
-            let ws_tags = scan_local_defined_tags(&app_dir, &["ws-kit".to_string()]).unwrap();
+            let ws_tags = scan_tags(&app_dir, &["ws-kit".to_string()]).unwrap();
             assert_eq!(ws_tags, ["ws-dist-tag"]);
         }
 
@@ -1548,7 +1856,7 @@ mod tests {
             "import '../../sibling.js';\n",
         )
         .unwrap();
-        assert!(scan_local_defined_tags(&app_dir, &["@scope/esc-kit".to_string()]).is_none());
+        assert!(scan_tags(&app_dir, &["@scope/esc-kit".to_string()]).is_err());
     }
 
     #[test]
@@ -1606,7 +1914,184 @@ mod tests {
             return;
         }
 
-        let tags = scan_local_defined_tags(&app_dir, &["@scope/sym-kit".to_string()]).unwrap();
+        let tags = scan_tags(&app_dir, &["@scope/sym-kit".to_string()]).unwrap();
         assert_eq!(tags, ["canonical-parent-tag", "cjs-backing-tag"]);
+    }
+
+    #[test]
+    fn round2_soundness_generated_modules_assets_url_nested_imports_ambiguous_and_wildcards() {
+        #[cfg(unix)]
+        fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+            std::os::windows::fs::symlink_dir(target, link)
+        }
+
+        let root = TempDir::new().unwrap();
+        let app_dir = root.path().join("src");
+        let generated_dir = root.path().join(".webui");
+        fs::create_dir_all(app_dir.join("app-shell")).unwrap();
+        fs::create_dir_all(app_dir.join("sub-scope/private")).unwrap();
+
+        // 1. Starter `/assets/index.js` + clean-checkout `../../.webui/settings-dialog.webui.js`
+        //    + ambiguous `.ts`/`.js` & extensionless/suffixed pairs + per-scope `#register` maps.
+        fs::write(
+            root.path().join("package.json"),
+            r##"{"name":"root","imports":{"#register":"./src/root-reg.js"}}"##,
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("sub-scope/package.json"),
+            r##"{"name":"sub","imports":{"#register":"./private/sub-reg.test.js"}}"##,
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("index.html"),
+            r#"<script type="module" src="/assets/index.js"></script>"#,
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("index.ts"),
+            concat!(
+                "import '#register';\n",
+                "import './sub-scope/entry.js';\n",
+                "import './ambig';\n",
+                "const c = require('./dual.test');\n",
+                "void c;\n",
+                "AppEntry.define('assets-entry-tag');\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("app-shell/app-shell.ts"),
+            concat!(
+                "export const load = () => import('../../.webui/settings-dialog.webui.js');\n",
+                "AppShell.define('app-shell');\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("root-reg.js"),
+            "RootReg.define('root-scope-reg');\n",
+        )
+        .unwrap();
+        fs::write(app_dir.join("sub-scope/entry.js"), "import '#register';\n").unwrap();
+        fs::write(
+            app_dir.join("sub-scope/private/sub-reg.test.js"),
+            "SubReg.define('sub-scope-reg');\n",
+        )
+        .unwrap();
+        // Both extensionless `ambig` AND `ambig.js` exist; both must be scanned!
+        fs::write(app_dir.join("ambig"), "AmbigBare.define('ambig-bare');\n").unwrap();
+        fs::write(app_dir.join("ambig.js"), "AmbigJs.define('ambig-js');\n").unwrap();
+        // Both `dual.test.ts` AND `dual.test.js` exist; CJS `require('./dual.test')` must catch `.js` too!
+        fs::write(app_dir.join("dual.test.ts"), "export const x = 1;\n").unwrap();
+        fs::write(
+            app_dir.join("dual.test.js"),
+            "DualJs.define('dual-test-js');\n",
+        )
+        .unwrap();
+
+        // 2. Package testing:
+        //    - Folder export `./components/` overlapping catalog still scans HTML inline scripts
+        //    - Dot-named exported script `./dist/.hidden.test.js` under `./dist/*.js`
+        //    - Multi-`*` shared substitution `./dist/*/index.*` skips unexported `dist/tools/index.js`
+        //    - Lexical symlinked wildcard root `./dist/link/*.js` (where `dist/link -> src_export`)
+        //    - Wildcard alias dedup `./dist/a*/index.js` (where `dist/alias -> dist/other`)
+        let pkg = root.path().join("node_modules/@scope/r2-kit");
+        fs::create_dir_all(pkg.join("components/r2-card")).unwrap();
+        fs::create_dir_all(pkg.join("dist/flat")).unwrap();
+        fs::create_dir_all(pkg.join("dist/multi/tools")).unwrap();
+        fs::create_dir_all(pkg.join("dist/multi/js")).unwrap();
+        fs::create_dir_all(pkg.join("dist/other")).unwrap();
+        fs::create_dir_all(pkg.join("src_export")).unwrap();
+        fs::write(
+            pkg.join("package.json"),
+            r#"{
+  "name": "@scope/r2-kit",
+  "webui": { "components": ["./components"] },
+  "exports": {
+    "./components/": "./components/",
+    "./flat/*": "./dist/flat/*.js",
+    "./multi/*": "./dist/multi/*/index.*",
+    "./linked/*": "./dist/link/*.js",
+    "./aliased/*": "./dist/a*/index.js"
+  }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("components/r2-card/r2-card.html"),
+            "<script>HtmlOverlap.define('folder-overlap-html');</script><span>ok</span>",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("dist/flat/.hidden.test.js"),
+            "HiddenDot.define('dot-export-tag');\n",
+        )
+        .unwrap();
+        // Unexported `dist/multi/tools/index.js` must NOT match `./dist/multi/*/index.*` (shared `*` = tools != js).
+        fs::write(
+            pkg.join("dist/multi/tools/index.js"),
+            "const d = 'x'; customElements.define(d, class extends HTMLElement {});\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("dist/multi/js/index.js"),
+            "SharedStar.define('shared-star-tag');\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("src_export/exported.test.js"),
+            "LexWild.define('lexical-wildcard-root');\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("dist/other/index.js"),
+            "AliasWild.define('alias-wildcard-tag');\n",
+        )
+        .unwrap();
+
+        let symlinks_ok = link_dir(&pkg.join("src_export"), &pkg.join("dist/link")).is_ok()
+            && link_dir(&pkg.join("dist/other"), &pkg.join("dist/alias")).is_ok();
+
+        let tags = scan_local_defined_tags(&ScanContext {
+            app_dir: &app_dir,
+            component_sources: &["@scope/r2-kit".to_string()],
+            modules_out: Some(&generated_dir),
+            component_asset_roots: &["settings-dialog".to_string()],
+            asset_base: None,
+        })
+        .unwrap();
+
+        for expected in [
+            "ambig-bare",
+            "ambig-js",
+            "app-shell",
+            "assets-entry-tag",
+            "dot-export-tag",
+            "dual-test-js",
+            "folder-overlap-html",
+            "root-scope-reg",
+            "shared-star-tag",
+            "sub-scope-reg",
+        ] {
+            assert!(
+                tags.iter().any(|t| t == expected),
+                "missing expected tag `{expected}` in {tags:?}"
+            );
+        }
+        if symlinks_ok {
+            assert!(
+                tags.iter().any(|t| t == "lexical-wildcard-root"),
+                "missing `lexical-wildcard-root` in {tags:?}"
+            );
+            assert!(
+                tags.iter().any(|t| t == "alias-wildcard-tag"),
+                "missing `alias-wildcard-tag` in {tags:?}"
+            );
+        }
     }
 }

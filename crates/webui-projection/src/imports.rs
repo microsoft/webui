@@ -275,6 +275,12 @@ fn extract_require_call_specifier(call: &CallExpression<'_>, out: &mut Vec<Strin
             member.property.name == "require"
                 && matches!(&member.object, Expression::Identifier(obj) if obj.name == "module")
         }
+        Expression::ComputedMemberExpression(member) if matches!(&member.object, Expression::Identifier(obj) if obj.name == "module") => {
+            match static_string_expr(&member.expression) {
+                Some(prop) => prop == "require",
+                None => return false,
+            }
+        }
         _ => false,
     };
     if !is_require {
@@ -641,6 +647,22 @@ void cjs; void mod; void load;
             .scan_ownership(
                 Path::new("dyn-imp.js"),
                 "const p = './a'; import(p);",
+                &mut fail_tags,
+            )
+            .is_none());
+        let mut comp_tags = Vec::new();
+        let comp_edges = scanner
+            .scan_ownership(
+                Path::new("comp-req.cjs"),
+                "module['require']('./comp.test.cjs');",
+                &mut comp_tags,
+            )
+            .unwrap();
+        assert_eq!(comp_edges, ["./comp.test.cjs"]);
+        assert!(scanner
+            .scan_ownership(
+                Path::new("dyn-mod.cjs"),
+                "const m = 'require'; module[m]('./a.cjs');",
                 &mut fail_tags,
             )
             .is_none());

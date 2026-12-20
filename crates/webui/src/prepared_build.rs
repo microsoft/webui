@@ -374,9 +374,11 @@ impl PreparedBuild {
             return Ok(());
         }
         if self.options.projection_manifests.is_empty() {
-            if !self.raw.ownership_scan_complete && !self.raw.inlined_fragment_tags.is_empty() {
+            if self.raw.ownership_scan_error.is_some() && !self.raw.inlined_fragment_tags.is_empty()
+            {
                 return Err(crate::unverified_inline_fragment_ownership_error(
                     &self.raw.inlined_fragment_tags,
+                    self.raw.ownership_scan_error.as_deref(),
                 ));
             }
             return Ok(());
@@ -386,9 +388,11 @@ impl PreparedBuild {
         // checked against final bundle class ownership.
         let preloaded = projection::load_and_merge_preloaded(&self.options.projection_manifests)?;
         let Some(loaded) = preloaded else {
-            if !self.raw.ownership_scan_complete && !self.raw.inlined_fragment_tags.is_empty() {
+            if self.raw.ownership_scan_error.is_some() && !self.raw.inlined_fragment_tags.is_empty()
+            {
                 return Err(crate::unverified_inline_fragment_ownership_error(
                     &self.raw.inlined_fragment_tags,
+                    self.raw.ownership_scan_error.as_deref(),
                 ));
             }
             return Ok(());
