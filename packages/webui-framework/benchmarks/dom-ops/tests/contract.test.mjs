@@ -154,10 +154,11 @@ test("aggregateResults, hill-climb ranking, and baseline comparison render webui
 
     const fastReport = makeReport(10, 0.6, 4.0, true);
     fastReport.config.quick = true;
+    fastReport.config.headless = false;
     const mismatches = findModeMismatches(fastReport.config, baselineReport.config);
     assert.deepEqual(
       mismatches.map((m) => m.key),
-      ["quick", "jsOnly", "reuseBrowser"],
+      ["quick", "jsOnly", "reuseBrowser", "headless"],
     );
     fastReport.comparison = compareReports(fastReport, loaded.report, loaded.baselinePath);
     assert.deepEqual(fastReport.comparison.modeMismatches, mismatches);
@@ -165,7 +166,10 @@ test("aggregateResults, hill-climb ranking, and baseline comparison render webui
     assert.match(jsOnlyText, /\[js-only\]/u);
     assert.doesNotMatch(jsOnlyText, /End-to-End Commit \+ Paint/u);
     assert.match(jsOnlyText, /WARNING: Measurement mode mismatch vs baseline/u);
-    assert.match(jsOnlyText, /quick: false -> true, jsOnly: false -> true, reuseBrowser: false -> true/u);
+    assert.match(
+      jsOnlyText,
+      /quick: false -> true, jsOnly: false -> true, reuseBrowser: false -> true, headless: true -> false/u,
+    );
   } finally {
     await rm(tmp, { force: true, recursive: true });
   }

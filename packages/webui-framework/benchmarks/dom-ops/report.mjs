@@ -145,17 +145,22 @@ export async function loadBaselineReport(filePath) {
   return { baselinePath: resolvedPath, report: parsed };
 }
 
-const COMPARISON_MODE_KEYS = Object.freeze([
-  "quick",
-  "jsOnly",
-  "reuseBrowser",
+const COMPARISON_MODE_DEFAULTS = Object.freeze([
+  ["quick", false],
+  ["jsOnly", false],
+  ["reuseBrowser", false],
+  ["headless", true],
 ]);
 
 export function findModeMismatches(currentConfig = {}, baselineConfig = {}) {
   const mismatches = [];
-  for (const key of COMPARISON_MODE_KEYS) {
-    const baseline = Boolean(baselineConfig?.[key]);
-    const current = Boolean(currentConfig?.[key]);
+  for (const [key, fallback] of COMPARISON_MODE_DEFAULTS) {
+    const baseline = typeof baselineConfig?.[key] === "boolean"
+      ? baselineConfig[key]
+      : fallback;
+    const current = typeof currentConfig?.[key] === "boolean"
+      ? currentConfig[key]
+      : fallback;
     if (baseline !== current) {
       mismatches.push({ key, baseline, current });
     }
