@@ -98,12 +98,31 @@ struct BaselineArgs<'a> {
     compare: Option<&'a str>,
 }
 
+fn validate_baselines(suite: &FrameworkBench, baselines: &BaselineArgs<'_>) -> Result<(), String> {
+    if !suite.supports_baselines && (baselines.save.is_some() || baselines.compare.is_some()) {
+        return Err(format!(
+            "{} bench does not support --save-baseline or --baseline (pass suite-specific options after `--` instead)",
+            suite.name
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn run(
     suite: &FrameworkBench,
     extra_args: &[&str],
     save_baseline: Option<String>,
     compare_baseline: Option<String>,
 ) -> ExitCode {
+    let baselines = BaselineArgs {
+        save: save_baseline.as_deref(),
+        compare: compare_baseline.as_deref(),
+    };
+    if let Err(message) = validate_baselines(suite, &baselines) {
+        eprintln!("{message}");
+        return ExitCode::FAILURE;
+    }
+
     let root = match workspace_root() {
         Ok(path) => path,
         Err(message) => {
@@ -125,10 +144,6 @@ pub(crate) fn run(
         None
     };
 
-    let baselines = BaselineArgs {
-        save: save_baseline.as_deref(),
-        compare: compare_baseline.as_deref(),
-    };
     let mut command = build_suite_command(&root, suite, &forwarded, &baselines, addons.as_ref());
 
     match command.status() {
@@ -167,14 +182,27 @@ fn native_addon_filename() -> &'static str {
     }
 }
 
+fn resolve_existing_file(root: &Path, raw: &Path) -> Option<PathBuf> {
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        root.join(raw)
+    };
+    if !candidate.is_file() {
+        return None;
+    }
+    std::fs::canonicalize(&candidate).ok().or(Some(candidate))
+}
+
 fn existing_local_addons(root: &Path) -> Option<Addons> {
     if let (Ok(runtime), Ok(builder)) = (
         std::env::var("WEBUI_ADDON_PATH"),
         std::env::var("WEBUI_BUILD_ADDON_PATH"),
     ) {
-        let runtime_path = PathBuf::from(runtime);
-        let builder_path = PathBuf::from(builder);
-        if runtime_path.is_file() && builder_path.is_file() {
+        if let (Some(runtime_path), Some(builder_path)) = (
+            resolve_existing_file(root, Path::new(&runtime)),
+            resolve_existing_file(root, Path::new(&builder)),
+        ) {
             return Some(Addons {
                 runtime: runtime_path,
                 builder: builder_path,
@@ -182,17 +210,14 @@ fn existing_local_addons(root: &Path) -> Option<Addons> {
         }
     }
 
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("target"));
+    let target_dir = node_addons::target_directory(root).ok()?;
     let filename = native_addon_filename();
-    let runtime = target_dir.join("release").join(filename);
-    let builder = target_dir.join("node-build").join("release").join(filename);
-    if runtime.is_file() && builder.is_file() {
-        Some(Addons { runtime, builder })
-    } else {
-        None
-    }
+    let runtime = resolve_existing_file(root, &target_dir.join("release").join(filename))?;
+    let builder = resolve_existing_file(
+        root,
+        &target_dir.join("node-build").join("release").join(filename),
+    )?;
+    Some(Addons { runtime, builder })
 }
 
 fn ensure_local_webui_ready(root: &Path, force_rebuild: bool) -> Result<Addons, String> {
@@ -271,8 +296,8 @@ fn build_suite_command(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_suite_command, find, resolve_baseline_arg, split_rebuild_flag, Addons, BaselineArgs,
-        SUITES,
+        build_suite_command, find, resolve_baseline_arg, resolve_existing_file, split_rebuild_flag,
+        validate_baselines, Addons, BaselineArgs, SUITES,
     };
     use std::ffi::OsStr;
     use std::path::Path;
@@ -345,5 +370,55 @@ mod tests {
         assert!(command
             .get_envs()
             .any(|(k, v)| k == "WEBUI_BUILD_ADDON_PATH" && v == Some(addons.builder.as_os_str())));
+    }
+
+    #[test]
+    fn rejects_baseline_flags_for_unsupported_suites() {
+        let Some(runtime_suite) = find("runtime") else {
+            panic!("runtime suite should be registered");
+        };
+        let Some(dom_ops_suite) = find("dom-ops") else {
+            panic!("dom-ops suite should be registered");
+        };
+        let none = BaselineArgs {
+            save: None,
+            compare: None,
+        };
+        let save = BaselineArgs {
+            save: Some("before"),
+            compare: None,
+        };
+        let compare = BaselineArgs {
+            save: None,
+            compare: Some("before"),
+        };
+
+        assert!(validate_baselines(runtime_suite, &none).is_ok());
+        assert!(validate_baselines(runtime_suite, &save).is_err());
+        assert!(validate_baselines(runtime_suite, &compare).is_err());
+        assert!(validate_baselines(dom_ops_suite, &save).is_ok());
+        assert!(validate_baselines(dom_ops_suite, &compare).is_ok());
+    }
+
+    #[test]
+    fn resolves_relative_addon_paths_to_absolute_files() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("failed to create tempdir");
+        };
+        let nested = tmp.path().join("custom-target").join("release");
+        assert!(std::fs::create_dir_all(&nested).is_ok());
+        let addon = nested.join("webui_node.dll");
+        assert!(std::fs::write(&addon, b"stub").is_ok());
+
+        let resolved = resolve_existing_file(
+            tmp.path(),
+            Path::new("custom-target/release/webui_node.dll"),
+        );
+        let Some(resolved) = resolved else {
+            panic!("expected relative addon path to resolve");
+        };
+        assert!(resolved.is_absolute());
+        assert!(resolved.is_file());
+        assert!(resolve_existing_file(tmp.path(), Path::new("missing.dll")).is_none());
     }
 }

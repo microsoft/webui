@@ -176,14 +176,18 @@ export async function runDomOpsBenchmark(options) {
   }));
 
   const server = await startStaticServer(built.distDir);
-  const sharedBrowser = reuseBrowser
-    ? await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: options.headless })
-    : null;
+  let sharedBrowser = null;
   const rawRounds = [];
   let browserVersion = null;
   let crossOriginIsolated = false;
 
   try {
+    if (reuseBrowser) {
+      sharedBrowser = await chromium.launch({
+        args: CHROMIUM_BENCH_ARGS,
+        headless: options.headless,
+      });
+    }
     for (let round = 0; round < options.rounds; round += 1) {
       const order = roundOrder(enrichedFrameworks, round);
       progress(

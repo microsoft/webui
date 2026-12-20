@@ -110,7 +110,6 @@ function computeLisSet(positions) {
 }
 
 let currentEntries = [];
-const entryById = new Map();
 
 function setRows(nextRows) {
   const nextLen = nextRows.length;
@@ -120,7 +119,6 @@ function setRows(nextRows) {
     if (prevLen > 0) {
       tbody.textContent = "";
       currentEntries = [];
-      entryById.clear();
     }
     return;
   }
@@ -132,7 +130,6 @@ function setRows(nextRows) {
       const row = nextRows[i];
       const entry = createRowEntry(row);
       nextEntries[i] = entry;
-      entryById.set(row.id, entry);
       frag.appendChild(entry.tr);
     }
     tbody.appendChild(frag);
@@ -176,7 +173,6 @@ function setRows(nextRows) {
     for (let i = start; i <= nextEnd; i += 1) {
       const entry = createRowEntry(nextRows[i]);
       nextEntries[i] = entry;
-      entryById.set(nextRows[i].id, entry);
       frag.appendChild(entry.tr);
     }
     tbody.insertBefore(frag, anchor);
@@ -188,7 +184,6 @@ function setRows(nextRows) {
   if (start > nextEnd && start <= prevEnd) {
     for (let i = start; i <= prevEnd; i += 1) {
       const entry = currentEntries[i];
-      entryById.delete(entry.row.id);
       entry.tr.remove();
     }
     currentEntries = nextEntries;
@@ -217,7 +212,6 @@ function setRows(nextRows) {
     } else {
       const entry = createRowEntry(row);
       nextEntries[start + i] = entry;
-      entryById.set(row.id, entry);
     }
   }
 
@@ -225,7 +219,6 @@ function setRows(nextRows) {
   for (let i = start; i <= prevEnd; i += 1) {
     const entry = currentEntries[i];
     if (!reused.has(entry.row.id)) {
-      entryById.delete(entry.row.id);
       entry.tr.remove();
     }
   }
