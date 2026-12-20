@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use proc_macro::TokenStream;
-use proc_macro2::TokenStream as TokenStream2;
+use proc_macro2::{Delimiter, Group, Span, TokenStream as TokenStream2, TokenTree};
 use quote::quote;
 use syn::punctuated::Punctuated;
 use syn::{
@@ -487,6 +487,10 @@ fn expand_derive(input: DeriveInput, default_crate_path: Path) -> Result<TokenSt
         quote! { ::core::matches!(key, #(#key_literals)|*) }
     };
 
+    // Emit monomorphic `TypedField<KEY_HASH>` impls for opt-in AOT typed state
+    // rendering, failing loudly if two fields on the same struct ever collide.
+    let typed_field_impls = build_typed_field_impls(&input, &generics, crate_path, &fields)?;
+
     Ok(quote! {
         #[automatically_derived]
         impl #impl_generics #crate_path::StateSource for #struct_ident #ty_generics #where_clause {
@@ -532,5 +536,234 @@ fn expand_derive(input: DeriveInput, default_crate_path: Path) -> Result<TokenSt
                 #visit_body
             }
         }
+
+        #typed_field_impls
     })
+}
+
+fn fnv1a64(key: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in key.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Iteratively replace every `Self` keyword token in `tokens` with the concrete
+/// `#struct_ident #ty_generics` type (or `<#struct_ident #ty_generics>` before
+/// `::` when `has_ty_generics` is true) so types, generic bounds, and where
+/// predicates copied into `impl ... for &'__webui_typed Struct` refer to the
+/// struct rather than `&Struct`.
+fn replace_self_in_tokens(
+    tokens: TokenStream2,
+    struct_ident: &Ident,
+    ty_generics: &syn::TypeGenerics<'_>,
+    has_ty_generics: bool,
+) -> TokenStream2 {
+    struct GroupFrame {
+        delimiter: Delimiter,
+        span: Span,
+        parent_out: Vec<TokenTree>,
+        items: Vec<TokenTree>,
+        idx: usize,
+    }
+
+    let replacement_plain: Vec<TokenTree> =
+        quote!(#struct_ident #ty_generics).into_iter().collect();
+    let replacement_qualified: Vec<TokenTree> = if has_ty_generics {
+        quote!(<#struct_ident #ty_generics>).into_iter().collect()
+    } else {
+        replacement_plain.clone()
+    };
+
+    let mut cur_items: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut cur_idx = 0usize;
+    let mut cur_out: Vec<TokenTree> = Vec::with_capacity(cur_items.len());
+    let mut stack: Vec<GroupFrame> = Vec::new();
+
+    loop {
+        if cur_idx < cur_items.len() {
+            let tt = cur_items[cur_idx].clone();
+            cur_idx += 1;
+            match tt {
+                TokenTree::Ident(ref id) if id == "Self" => {
+                    let followed_by_path_sep = matches!(
+                        (cur_items.get(cur_idx), cur_items.get(cur_idx + 1)),
+                        (Some(TokenTree::Punct(p1)), Some(TokenTree::Punct(p2)))
+                            if p1.as_char() == ':' && p2.as_char() == ':'
+                    );
+                    let rep = if followed_by_path_sep {
+                        &replacement_qualified
+                    } else {
+                        &replacement_plain
+                    };
+                    cur_out.extend(rep.iter().cloned());
+                }
+                TokenTree::Group(group) => {
+                    let delimiter = group.delimiter();
+                    let span = group.span();
+                    let inner_items: Vec<TokenTree> = group.stream().into_iter().collect();
+                    let parent_out = std::mem::take(&mut cur_out);
+                    let parent_items = std::mem::replace(&mut cur_items, inner_items);
+                    let parent_idx = std::mem::replace(&mut cur_idx, 0);
+                    stack.push(GroupFrame {
+                        delimiter,
+                        span,
+                        parent_out,
+                        items: parent_items,
+                        idx: parent_idx,
+                    });
+                }
+                other => cur_out.push(other),
+            }
+        } else if let Some(GroupFrame {
+            delimiter,
+            span,
+            mut parent_out,
+            items,
+            idx,
+        }) = stack.pop()
+        {
+            let mut rebuilt = Group::new(delimiter, cur_out.into_iter().collect::<TokenStream2>());
+            rebuilt.set_span(span);
+            parent_out.push(TokenTree::Group(rebuilt));
+            cur_out = parent_out;
+            cur_items = items;
+            cur_idx = idx;
+        } else {
+            break;
+        }
+    }
+
+    cur_out.into_iter().collect()
+}
+
+fn build_typed_field_impls(
+    input: &DeriveInput,
+    generics: &syn::Generics,
+    crate_path: &Path,
+    fields: &[ExposedField],
+) -> syn::Result<TokenStream2> {
+    let mut seen_hashes: std::collections::HashMap<u64, &str> =
+        std::collections::HashMap::with_capacity(fields.len());
+    for field in fields {
+        let hash = fnv1a64(&field.key);
+        if let Some(prev) = seen_hashes.insert(hash, &field.key) {
+            return Err(syn::Error::new(
+                field.ident.span(),
+                format!(
+                    "WebUIState field key `{}` collides on 64-bit FNV-1a hash with `{prev}`; rename one key with `#[webui(rename = \"...\")]`",
+                    field.key
+                ),
+            ));
+        }
+    }
+
+    let struct_ident = &input.ident;
+    let (_, ty_generics, where_clause) = generics.split_for_impl();
+    let has_ty_generics = !input.generics.params.is_empty();
+    let mut typed_generics = input.generics.clone();
+    typed_generics
+        .params
+        .insert(0, parse_quote!('__webui_typed));
+    let (raw_typed_impl_generics, _, _) = typed_generics.split_for_impl();
+    let typed_impl_generics = replace_self_in_tokens(
+        quote!(#raw_typed_impl_generics),
+        struct_ident,
+        &ty_generics,
+        has_ty_generics,
+    );
+    let typed_where_clause = replace_self_in_tokens(
+        quote!(#where_clause),
+        struct_ident,
+        &ty_generics,
+        has_ty_generics,
+    );
+
+    let impls = fields.iter().map(|field| {
+        let ident = &field.ident;
+        let raw_field_ty = &field.ty;
+        let field_ty = replace_self_in_tokens(
+            quote!(#raw_field_ty),
+            struct_ident,
+            &ty_generics,
+            has_ty_generics,
+        );
+        let hash = fnv1a64(&field.key);
+        quote! {
+            #[automatically_derived]
+            impl #typed_impl_generics #crate_path::TypedField<'__webui_typed, #hash, &'__webui_typed #field_ty>
+                for &'__webui_typed #struct_ident #ty_generics #typed_where_clause
+            {
+                #[inline(always)]
+                fn webui_typed_field(
+                    self,
+                    _tag: #crate_path::FieldTag<#hash>,
+                    _key: &str,
+                ) -> &'__webui_typed #field_ty {
+                    &self.#ident
+                }
+            }
+        }
+    });
+    let struct_impls = quote! {
+        #[automatically_derived]
+        impl #typed_impl_generics #crate_path::TypedIterable<'__webui_typed>
+            for &'__webui_typed #struct_ident #ty_generics #typed_where_clause
+        {
+            type Item = #crate_path::TypedAbsent;
+            type Iter = ::core::iter::Empty<#crate_path::TypedAbsent>;
+
+            #[inline(always)]
+            fn into_typed_iter(
+                self,
+            ) -> #crate_path::TypedIterOutcome<Self::Iter> {
+                #crate_path::TypedIterOutcome::NotArray
+            }
+        }
+
+        #[automatically_derived]
+        impl #typed_impl_generics #crate_path::TypedLength
+            for &'__webui_typed #struct_ident #ty_generics #typed_where_clause
+        {
+            #[inline(always)]
+            fn typed_length(self) -> #crate_path::TypedMaybe<u64> {
+                #crate_path::TypedMaybe::Absent
+            }
+        }
+    };
+
+    Ok(quote! { #struct_impls #(#impls)* })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_typed_field_impls_rejects_hash_collisions() {
+        let input: DeriveInput = parse_quote! {
+            struct Dup {
+                a: String,
+                b: String,
+            }
+        };
+        let fields = vec![
+            ExposedField {
+                ident: parse_quote!(a),
+                key: "same".to_owned(),
+                ty: parse_quote!(String),
+            },
+            ExposedField {
+                ident: parse_quote!(b),
+                key: "same".to_owned(),
+                ty: parse_quote!(String),
+            },
+        ];
+        let crate_path: Path = parse_quote!(::webui_state);
+        let err = build_typed_field_impls(&input, &input.generics, &crate_path, &fields)
+            .expect_err("duplicate field hash must fail derive");
+        assert!(err.to_string().contains("collides on 64-bit FNV-1a hash"));
+    }
 }

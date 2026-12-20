@@ -24,7 +24,7 @@ use crate::{ResponseWriter, Result};
 pub fn encode_safe(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
 
-    // Fast path: SWAR 8-byte scan for the first byte that needs escaping.
+    // Fast path: 8-byte unrolled LUT scan for the first byte that needs escaping.
     let Some(pos) = find_first_escape(bytes) else {
         return Cow::Borrowed(input);
     };
@@ -33,74 +33,42 @@ pub fn encode_safe(input: &str) -> Cow<'_, str> {
     // bytes per `/` and would otherwise reallocate partway through.
     let extra: usize = bytes[pos..].iter().map(|&b| escaped_extra_len(b)).sum();
     let mut out = String::with_capacity(input.len() + extra);
-    out.push_str(&input[..pos]);
-
-    let mut start = pos;
-    let mut i = pos;
-    while i < bytes.len() {
-        let Some(rel) = find_first_escape(&bytes[i..]) else {
-            break;
-        };
-        let index = i + rel;
-        if let Some(replacement) = escaped_replacement(bytes[index]) {
-            if start < index {
-                out.push_str(&input[start..index]);
-            }
-            out.push_str(replacement);
-            start = index + 1;
-        }
-        i = index + 1;
-    }
-    // Flush any remaining unescaped tail.
-    if start < input.len() {
-        out.push_str(&input[start..]);
-    }
+    escaped_chunks_from(input, pos, |chunk| out.push_str(chunk));
 
     Cow::Owned(out)
 }
 
-/// Bitmask covering the 6 HTML-escaped ASCII bytes (`"`, `&`, `'`, `/`, `<`, `>`),
-/// all of which are strictly `< 64`.
-const ESCAPE_MASK: u64 = (1u64 << b'"')
-    | (1u64 << b'&')
-    | (1u64 << b'\'')
-    | (1u64 << b'/')
-    | (1u64 << b'<')
-    | (1u64 << b'>');
+/// 256-byte lookup table mapping the 6 HTML-escaped ASCII bytes to non-zero
+/// replacement codes (`0` = safe byte). Outperforms SWAR on real-world strings
+/// containing spaces, digits, hyphens, and dots where `(b & 0xC0) == 0`.
+const ESCAPE_LUT: [u8; 256] = {
+    let mut table = [0u8; 256];
+    table[b'&' as usize] = 1;
+    table[b'<' as usize] = 2;
+    table[b'>' as usize] = 3;
+    table[b'"' as usize] = 4;
+    table[b'\'' as usize] = 5;
+    table[b'/' as usize] = 6;
+    table
+};
 
 #[inline(always)]
-const fn needs_escape(byte: u8) -> bool {
-    byte < 64 && ((ESCAPE_MASK >> byte) & 1) != 0
-}
-
-#[inline(always)]
-const fn has_zero_byte(x: u64) -> bool {
-    (x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080) != 0
-}
-
-#[inline(always)]
-const fn word_has_escape(w: u64) -> bool {
-    // All 6 escaped bytes have `(b & 0xC0) == 0`; if every byte in the 8-byte
-    // word has bit 6 or bit 7 set (ASCII letters, '_', non-ASCII UTF-8), skip immediately.
-    if !has_zero_byte(w & 0xC0C0_C0C0_C0C0_C0C0) {
-        return false;
-    }
-    has_zero_byte(w ^ 0x2626_2626_2626_2626) // '&'
-        | has_zero_byte(w ^ 0x3C3C_3C3C_3C3C_3C3C) // '<'
-        | has_zero_byte(w ^ 0x3E3E_3E3E_3E3E_3E3E) // '>'
-        | has_zero_byte(w ^ 0x2222_2222_2222_2222) // '"'
-        | has_zero_byte(w ^ 0x2727_2727_2727_2727) // '\''
-        | has_zero_byte(w ^ 0x2F2F_2F2F_2F2F_2F2F) // '/'
-}
-
-#[inline]
 fn find_first_escape(bytes: &[u8]) -> Option<usize> {
     let mut offset = 0usize;
     let (chunks, tail) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        if word_has_escape(u64::from_ne_bytes(*chunk)) {
-            for (i, &b) in chunk.iter().enumerate() {
-                if needs_escape(b) {
+    for c in chunks {
+        if (ESCAPE_LUT[usize::from(c[0])]
+            | ESCAPE_LUT[usize::from(c[1])]
+            | ESCAPE_LUT[usize::from(c[2])]
+            | ESCAPE_LUT[usize::from(c[3])]
+            | ESCAPE_LUT[usize::from(c[4])]
+            | ESCAPE_LUT[usize::from(c[5])]
+            | ESCAPE_LUT[usize::from(c[6])]
+            | ESCAPE_LUT[usize::from(c[7])])
+            != 0
+        {
+            for (i, &b) in c.iter().enumerate() {
+                if ESCAPE_LUT[usize::from(b)] != 0 {
                     return Some(offset + i);
                 }
             }
@@ -108,7 +76,7 @@ fn find_first_escape(bytes: &[u8]) -> Option<usize> {
         offset += 8;
     }
     for (i, &b) in tail.iter().enumerate() {
-        if needs_escape(b) {
+        if ESCAPE_LUT[usize::from(b)] != 0 {
             return Some(offset + i);
         }
     }
@@ -129,23 +97,41 @@ const fn escaped_replacement(byte: u8) -> Option<&'static str> {
 }
 
 #[inline]
+const fn replacement_for_code(code: u8) -> &'static str {
+    match code {
+        1 => "&amp;",
+        2 => "&lt;",
+        3 => "&gt;",
+        4 => "&quot;",
+        5 => "&#x27;",
+        _ => "&#x2F;",
+    }
+}
+
+#[inline]
 fn escaped_chunks_from(input: &str, first: usize, mut append: impl FnMut(&str)) {
     let bytes = input.as_bytes();
     if first > 0 {
         append(&input[..first]);
     }
-    let mut start = first;
-    let mut i = first;
+    // `first` is already known to be an escape byte — emit it directly without re-scanning.
+    let first_code = ESCAPE_LUT[usize::from(bytes[first])];
+    if first_code != 0 {
+        append(replacement_for_code(first_code));
+    }
+    let mut start = first + 1;
+    let mut i = first + 1;
     while i < bytes.len() {
         let Some(rel) = find_first_escape(&bytes[i..]) else {
             break;
         };
         let index = i + rel;
-        if let Some(replacement) = escaped_replacement(bytes[index]) {
+        let code = ESCAPE_LUT[usize::from(bytes[index])];
+        if code != 0 {
             if start < index {
                 append(&input[start..index]);
             }
-            append(replacement);
+            append(replacement_for_code(code));
             start = index + 1;
         }
         i = index + 1;
@@ -428,6 +414,36 @@ mod tests {
         for (input, expected) in test_cases {
             assert_eq!(encode_safe(input), expected, "Failed for input: {input:?}");
         }
+    }
+
+    #[test]
+    fn lut_scan_handles_every_offset_across_8_byte_chunks_and_utf8() {
+        for (ch, entity) in [
+            ('&', "&amp;"),
+            ('<', "&lt;"),
+            ('>', "&gt;"),
+            ('"', "&quot;"),
+            ('\'', "&#x27;"),
+            ('/', "&#x2F;"),
+        ] {
+            for prefix_len in 0..=17 {
+                // Mix ASCII digits/spaces/hyphens that previously missed SWAR's 0xC0 early-out.
+                let prefix: String = "01-3 5.789-a c.e12".chars().take(prefix_len).collect();
+                let input = format!("{prefix}{ch}tail-99{ch}");
+                let expected = format!("{prefix}{entity}tail-99{entity}");
+                assert_eq!(encode_safe(&input), expected, "prefix_len={prefix_len}");
+                let mut s = String::new();
+                let mut b = Vec::new();
+                append_escaped_to_string(&mut s, &input);
+                append_escaped_to_bytes(&mut b, &input);
+                assert_eq!(s, expected);
+                assert_eq!(b, expected.as_bytes());
+            }
+        }
+        // Multi-byte UTF-8 straddling an 8-byte chunk boundary followed by an escape.
+        let utf8 = "abcdef\u{1F642}gh/ij";
+        let expected = "abcdef\u{1F642}gh&#x2F;ij";
+        assert_eq!(encode_safe(utf8), expected);
     }
 
     #[test]

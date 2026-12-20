@@ -201,6 +201,45 @@ pub(crate) fn validate_param(value: &str) -> Option<String> {
     Some(decoded)
 }
 
+/// Allocation-free validation counterpart to [`validate_param`] used during
+/// route hit selection before materializing parameter values for the winning route.
+pub(crate) fn is_valid_param(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if !bytes.contains(&b'%') {
+        return value != ".." && !bytes.contains(&0);
+    }
+    let mut stack_buf = [0u8; 256];
+    if bytes.len() <= stack_buf.len() {
+        let mut out_len = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = if bytes[i] == b'%' {
+                if i + 2 >= bytes.len() {
+                    return false;
+                }
+                let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) else {
+                    return false;
+                };
+                i += 3;
+                (hi << 4) | lo
+            } else {
+                let raw = bytes[i];
+                i += 1;
+                raw
+            };
+            if b == 0 {
+                return false;
+            }
+            stack_buf[out_len] = b;
+            out_len += 1;
+        }
+        let decoded = &stack_buf[..out_len];
+        decoded != b".." && std::str::from_utf8(decoded).is_ok()
+    } else {
+        validate_param(value).is_some()
+    }
+}
+
 /// Try matching a request path against pre-parsed route template patterns.
 ///
 /// Returns `Some(RouteMatch)` if the path matches, `None` otherwise.

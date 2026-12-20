@@ -104,16 +104,26 @@ fn compile_fixture(
     let proto_path = out_dir.join(format!("{}.protocol.bin", spec.name));
     fs::write(&proto_path, &proto_bytes)?;
 
-    Codegen::from_protocol_file(&proto_path)?
+    let mut codegen = Codegen::from_protocol_file(&proto_path)?
         .with_plugin(spec.plugin)
-        .emit_rerun_if_changed(false)
-        .generate_to_out_dir(&format!("{}_aot.rs", spec.name))?;
+        .emit_rerun_if_changed(false);
+    if spec.name == "todo_100" {
+        codegen = codegen.with_state_type("crate::TodoPageState");
+    } else if spec.name == "shared_repeat_props" {
+        codegen = codegen.with_state_type("crate::SharedRepeatPageState");
+    } else if spec.name == "control_flow" {
+        codegen = codegen.with_state_type("crate::ControlFlowTypedState");
+    }
+    codegen.generate_to_out_dir(&format!("{}_aot.rs", spec.name))?;
 
     if spec.also_plain {
-        Codegen::from_protocol_file(&proto_path)?
+        let mut plain_codegen = Codegen::from_protocol_file(&proto_path)?
             .with_plugin(CodegenPlugin::None)
-            .emit_rerun_if_changed(false)
-            .generate_to_out_dir(&format!("{}_plain_aot.rs", spec.name))?;
+            .emit_rerun_if_changed(false);
+        if spec.name == "todo_100" {
+            plain_codegen = plain_codegen.with_state_type("crate::TodoPageState");
+        }
+        plain_codegen.generate_to_out_dir(&format!("{}_plain_aot.rs", spec.name))?;
     }
 
     Ok(())

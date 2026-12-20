@@ -358,7 +358,8 @@ fn compare_values(
     }
 }
 
-// Helper for ordered comparisons
+// Helper for ordered comparisons using IEEE 754 f64 to match browser/JS
+// hydration and `webui-codegen-js` numeric ordering semantics.
 fn compare_ordered<F>(left: StateRef<'_>, right: StateRef<'_>, compare_fn: F) -> Result<bool>
 where
     F: Fn(&f64, &f64) -> bool,
@@ -915,6 +916,24 @@ mod tests {
             "Expected Ok(true), got {:?}",
             result
         );
+    }
+
+    #[test]
+    fn test_f64_ordered_comparison_matches_js_above_2_pow_53() {
+        let cond_gt = ConditionExpr::predicate("big", ComparisonOperator::GreaterThan, "base");
+        // Both 2^53 + 1 and 2^53 round to the same IEEE 754 f64 (matching JS Number).
+        let state = test_json!({
+            "big": 9_007_199_254_740_993_i64,
+            "base": 9_007_199_254_740_992_i64,
+        });
+        assert!(matches!(evaluate(&cond_gt, &state), Ok(false)));
+
+        // Strictly distinct f64 values still compare accurately.
+        let state_distinct = test_json!({
+            "big": 9_007_199_254_740_994_i64,
+            "base": 9_007_199_254_740_992_i64,
+        });
+        assert!(matches!(evaluate(&cond_gt, &state_distinct), Ok(true)));
     }
 
     // === Short-Circuit Evaluation ===
