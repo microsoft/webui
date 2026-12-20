@@ -38,6 +38,7 @@ pub(super) fn fail_scan(reason: String) -> String {
 /// Inputs for build-time local and package `.define(...)` ownership scanning.
 pub(crate) struct ScanContext<'a> {
     pub(crate) app_dir: &'a Path,
+    pub(crate) entry: &'a str,
     pub(crate) component_sources: &'a [String],
     pub(crate) modules_out: Option<&'a Path>,
     pub(crate) component_asset_roots: &'a [String],
@@ -152,7 +153,7 @@ pub(crate) fn scan_local_defined_tags(ctx: &ScanContext<'_>) -> Result<Vec<Strin
             let resolved_pkgs = webui_discovery::resolve_npm_package_roots(source, ctx.app_dir)
                 .map_err(|err| {
                     fail_scan(format!(
-                        "unresolved package `--components` source `{source}` ({err})"
+                        "unresolved package `--components` source `{source}` ({err:#})"
                     ))
                 })?;
             let mut collector = PackageTargetCollector {
@@ -201,16 +202,34 @@ pub(crate) fn scan_local_defined_tags(ctx: &ScanContext<'_>) -> Result<Vec<Strin
     for root in &scan_roots {
         state.scan_dir(root)?;
     }
-    // Follow explicitly configured local `component_modules` targets relative to
-    // `generated_modules_dir` so dev-named or `__tests__` mappings are scanned.
+    // Always scan the configured entry HTML explicitly even if it sits under an
+    // excluded directory such as `__tests__/index.html`.
+    if !ctx.entry.is_empty() {
+        let entry_path = join_relative_specifier(&state.app_root, ctx.entry);
+        if entry_path.is_file() {
+            state.scan_html_inline_scripts(&entry_path, None)?;
+        }
+    }
+    // Follow existing local `component_modules` targets relative to
+    // `generated_modules_dir` so dev-named or `__tests__` mappings are scanned,
+    // without failing on unused/nonexistent mappings that only emit warnings.
     let modules_dir = state.generated_modules_dir.clone();
     for specifier in ctx.component_modules.values() {
+        let clean = strip_specifier_query_and_hash(specifier);
         if specifier.starts_with("./") || specifier.starts_with("../") {
-            state.queue_relative_specifier(&modules_dir, specifier, None)?;
-        } else if specifier.starts_with('/') {
-            state.queue_html_script_src(&modules_dir, specifier, None)?;
-        } else if specifier.starts_with('#') {
-            state.queue_subpath_import(&modules_dir, specifier, None)?;
+            let candidates = resolve_relative_script_candidates(&modules_dir, clean);
+            for resolved in candidates {
+                state
+                    .pending_scripts
+                    .push(PendingScript::new(resolved, None));
+            }
+        } else if let Some(root_rel) = clean.strip_prefix('/') {
+            let candidates = resolve_relative_script_candidates(&state.app_root, root_rel);
+            for resolved in candidates {
+                state
+                    .pending_scripts
+                    .push(PendingScript::new(resolved, None));
+            }
         }
     }
     while let Some(pending) = state.pending_scripts.pop() {
@@ -398,10 +417,7 @@ impl LocalTagScan {
                 }
             }
             ScanFilter::AllExecutable => {
-                if is_executable_script_path(alias_path)
-                    || is_executable_script_path(target_path)
-                    || alias_path.extension().is_none()
-                {
+                if is_executable_script_path(alias_path) || is_executable_script_path(target_path) {
                     self.scan_script_file(&PendingScript::new(
                         alias_path.to_path_buf(),
                         root.origin_package,
@@ -411,8 +427,7 @@ impl LocalTagScan {
             ScanFilter::Wildcard(pattern) => {
                 if path_matches_wildcard(alias_path, &root.boundary, pattern)
                     && (is_executable_script_path(alias_path)
-                        || is_executable_script_path(target_path)
-                        || alias_path.extension().is_none())
+                        || is_executable_script_path(target_path))
                 {
                     self.scan_script_file(&PendingScript::new(
                         alias_path.to_path_buf(),
@@ -442,6 +457,11 @@ impl LocalTagScan {
                 Ok(())
             }
             Ok(outside) => {
+                if root.origin_package.is_none()
+                    && self.packages.iter().any(|pkg| pkg.root == outside)
+                {
+                    return Ok(());
+                }
                 if outside.is_dir()
                     || (outside.is_file() && symlink_file_is_relevant(alias, &outside, root))
                 {
@@ -948,15 +968,11 @@ fn symlink_file_is_relevant(alias_path: &Path, target_path: &Path, root: &ScanRo
                 || is_html_path(target_path)
         }
         ScanFilter::AllExecutable => {
-            is_executable_script_path(alias_path)
-                || is_executable_script_path(target_path)
-                || alias_path.extension().is_none()
+            is_executable_script_path(alias_path) || is_executable_script_path(target_path)
         }
         ScanFilter::Wildcard(pattern) => {
             path_matches_wildcard(alias_path, &root.boundary, pattern)
-                && (is_executable_script_path(alias_path)
-                    || is_executable_script_path(target_path)
-                    || alias_path.extension().is_none())
+                && (is_executable_script_path(alias_path) || is_executable_script_path(target_path))
         }
     }
 }
@@ -1388,6 +1404,7 @@ mod tests {
         let empty_modules = BTreeMap::new();
         scan_local_defined_tags(&ScanContext {
             app_dir,
+            entry: "",
             component_sources,
             modules_out: None,
             component_asset_roots: &[],
@@ -2159,6 +2176,7 @@ mod tests {
         let empty_modules = BTreeMap::new();
         let tags = scan_local_defined_tags(&ScanContext {
             app_dir: &app_dir,
+            entry: "index.html",
             component_sources: &["@scope/r2-kit".to_string()],
             modules_out: Some(&generated_dir),
             component_asset_roots: &["settings-dialog".to_string()],
@@ -2203,7 +2221,13 @@ mod tests {
         fs::create_dir_all(app_dir.join("__tests__")).unwrap();
 
         // Rooted runtime `import '/root-imp.test.js'` + `component_modules` local target
-        // + package with folder-export extensionless script + legacy `"main": "./dist/reg.test"`.
+        // (plus an unused missing mapping that must not fail the scan) + explicit `entry`
+        // inside `__tests__/` + broad `"./*": "./*"` with `.npmignore` containing `node_modules/`.
+        fs::write(
+            app_dir.join("__tests__/entry.html"),
+            "<script>EntryInTests.define('entry-in-tests-tag');</script>",
+        )
+        .unwrap();
         fs::write(app_dir.join("entry.ts"), "import '/root-imp.test.js';\n").unwrap();
         fs::write(
             app_dir.join("root-imp.test.js"),
@@ -2218,33 +2242,36 @@ mod tests {
 
         let pkg = root.path().join("node_modules/@scope/r3-kit");
         fs::create_dir_all(pkg.join("dist")).unwrap();
-        fs::create_dir_all(pkg.join("folder")).unwrap();
         fs::write(
             pkg.join("package.json"),
             r#"{
   "name": "@scope/r3-kit",
   "main": "./dist/reg.test",
-  "exports": { "./folder/": "./folder/" }
+  "exports": { "./*": "./*" }
 }"#,
         )
         .unwrap();
+        fs::write(pkg.join(".npmignore"), "node_modules/\ndist/\n*.log\n").unwrap();
+        fs::write(pkg.join("LICENSE"), "MIT License - module terms\n").unwrap();
         fs::write(
             pkg.join("dist/reg.test.js"),
             "LegacyDotTest.define('legacy-dot-test-tag');\n",
         )
         .unwrap();
-        fs::write(
-            pkg.join("folder/bare-mod"),
-            "FolderBare.define('folder-bare-tag');\n",
-        )
-        .unwrap();
 
-        let component_modules = BTreeMap::from([(
-            "mapped-owner".to_string(),
-            "./__tests__/mapped.test.js".to_string(),
-        )]);
+        let component_modules = BTreeMap::from([
+            (
+                "mapped-owner".to_string(),
+                "./__tests__/mapped.test.js".to_string(),
+            ),
+            (
+                "unused-panel".to_string(),
+                "../other-app/missing.js".to_string(),
+            ),
+        ]);
         let tags = scan_local_defined_tags(&ScanContext {
             app_dir: &app_dir,
+            entry: "__tests__/entry.html",
             component_sources: &["@scope/r3-kit".to_string()],
             modules_out: None,
             component_asset_roots: &[],
@@ -2255,7 +2282,7 @@ mod tests {
         assert_eq!(
             tags,
             [
-                "folder-bare-tag",
+                "entry-in-tests-tag",
                 "legacy-dot-test-tag",
                 "mapped-mod-tag",
                 "rooted-import-tag",

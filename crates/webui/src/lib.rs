@@ -744,6 +744,7 @@ fn configure_inlining_and_preload_projection(
         } else if options.plugin == Some(Plugin::WebUI) && preloaded.is_none() {
             let scan_ctx = defined_tags::ScanContext {
                 app_dir: &options.app_dir,
+                entry: &options.entry,
                 component_sources: &options.components,
                 modules_out: options.modules_out.as_deref(),
                 component_asset_roots: &options.component_asset_roots,
