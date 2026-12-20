@@ -11,7 +11,7 @@ use quote::quote;
 use syn::punctuated::Punctuated;
 use syn::{
     parse_macro_input, parse_quote, Attribute, Data, DeriveInput, Error, Expr, ExprLit, Fields,
-    GenericArgument, GenericParam, Ident, Lit, Meta, Path, PathArguments, Token, Type, Visibility,
+    GenericArgument, GenericParam, Ident, Lit, Meta, Path, PathArguments, Token, Type,
 };
 
 /// Derive zero-copy `StateSource` and `StateObject` implementations for a struct.
@@ -230,7 +230,6 @@ struct ExposedField {
     ident: Ident,
     key: String,
     ty: Type,
-    vis: Visibility,
 }
 
 fn collect_fields(input: &DeriveInput, rename_all: RenameRule) -> Result<Vec<ExposedField>, Error> {
@@ -275,7 +274,6 @@ fn collect_fields(input: &DeriveInput, rename_all: RenameRule) -> Result<Vec<Exp
             ident,
             key,
             ty: field.ty.clone(),
-            vis: field.vis.clone(),
         });
     }
     Ok(exposed)
@@ -552,28 +550,6 @@ fn fnv1a64(key: &str) -> u64 {
     hash
 }
 
-/// Returns `true` when `field_vis` is at least as visible as `struct_vis`,
-/// guaranteeing that naming the field's concrete type in an associated type of
-/// a public trait impl for `&Struct` cannot introduce a privacy violation (E0446).
-///
-/// Fields with narrower visibility (for example a private field of a private
-/// struct type on a `pub struct`) skip concrete `TypedField` emission and
-/// transparently resolve via `FieldProbe`'s `StateSource` fallback tier.
-fn field_vis_covers_struct_vis(field_vis: &Visibility, struct_vis: &Visibility) -> bool {
-    match (field_vis, struct_vis) {
-        (Visibility::Public(_), _) | (Visibility::Inherited, Visibility::Inherited) => true,
-        (Visibility::Restricted(f), Visibility::Inherited) => {
-            f.path.is_ident("crate") || f.path.is_ident("super") || f.path.is_ident("self")
-        }
-        (Visibility::Restricted(f), Visibility::Restricted(s)) => {
-            (f.path.is_ident("crate") && s.path.is_ident("crate"))
-                || (f.path.is_ident("super") && s.path.is_ident("super"))
-                || (f.path.is_ident("self") && s.path.is_ident("self"))
-        }
-        _ => false,
-    }
-}
-
 /// Iteratively replace every `Self` keyword token in `tokens` with the concrete
 /// `#struct_ident #ty_generics` type (or `<#struct_ident #ty_generics>` before
 /// `::` when `has_ty_generics` is true) so types, generic bounds, and where
@@ -671,11 +647,7 @@ fn build_typed_field_impls(
 ) -> syn::Result<TokenStream2> {
     let mut seen_hashes: std::collections::HashMap<u64, &str> =
         std::collections::HashMap::with_capacity(fields.len());
-    let mut typed_fields: Vec<&ExposedField> = Vec::with_capacity(fields.len());
     for field in fields {
-        if !field_vis_covers_struct_vis(&field.vis, &input.vis) {
-            continue;
-        }
         let hash = fnv1a64(&field.key);
         if let Some(prev) = seen_hashes.insert(hash, &field.key) {
             return Err(syn::Error::new(
@@ -686,7 +658,6 @@ fn build_typed_field_impls(
                 ),
             ));
         }
-        typed_fields.push(field);
     }
 
     let struct_ident = &input.ident;
@@ -710,7 +681,7 @@ fn build_typed_field_impls(
         has_ty_generics,
     );
 
-    let impls = typed_fields.iter().map(|field| {
+    let impls = fields.iter().map(|field| {
         let ident = &field.ident;
         let raw_field_ty = &field.ty;
         let field_ty = replace_self_in_tokens(
@@ -722,11 +693,9 @@ fn build_typed_field_impls(
         let hash = fnv1a64(&field.key);
         quote! {
             #[automatically_derived]
-            impl #typed_impl_generics #crate_path::TypedField<'__webui_typed, #hash>
+            impl #typed_impl_generics #crate_path::TypedField<'__webui_typed, #hash, &'__webui_typed #field_ty>
                 for &'__webui_typed #struct_ident #ty_generics #typed_where_clause
             {
-                type Output = &'__webui_typed #field_ty;
-
                 #[inline(always)]
                 fn webui_typed_field(
                     self,
@@ -785,13 +754,11 @@ mod tests {
                 ident: parse_quote!(a),
                 key: "same".to_owned(),
                 ty: parse_quote!(String),
-                vis: Visibility::Inherited,
             },
             ExposedField {
                 ident: parse_quote!(b),
                 key: "same".to_owned(),
                 ty: parse_quote!(String),
-                vis: Visibility::Inherited,
             },
         ];
         let crate_path: Path = parse_quote!(::webui_state);

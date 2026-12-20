@@ -1985,15 +1985,13 @@ mod tests {
     const H_LABEL: u64 = field_key_hash("label");
     const H_MISSING: u64 = field_key_hash("missing");
 
-    impl<'a> TypedField<'a, H_LENGTH> for &'a CustomObj {
-        type Output = &'a u64;
+    impl<'a> TypedField<'a, H_LENGTH, &'a u64> for &'a CustomObj {
         fn webui_typed_field(self, _tag: FieldTag<H_LENGTH>, _key: &str) -> &'a u64 {
             &self.length
         }
     }
 
-    impl<'a> TypedField<'a, H_LABEL> for &'a CustomObj {
-        type Output = &'a String;
+    impl<'a> TypedField<'a, H_LABEL, &'a String> for &'a CustomObj {
         fn webui_typed_field(self, _tag: FieldTag<H_LABEL>, _key: &str) -> &'a String {
             &self.label
         }

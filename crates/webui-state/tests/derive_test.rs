@@ -238,10 +238,10 @@ fn derive_typed_field_hashes_match_shared_field_key_hash() {
     const H_RENAMED: u64 = field_key_hash("custom-key");
     const H_MISSING: u64 = field_key_hash("missing");
 
-    fn project_plain<'a, T: TypedField<'a, H_PLAIN, Output = &'a String>>(v: T) -> &'a String {
+    fn project_plain<'a, T: TypedField<'a, H_PLAIN, &'a String>>(v: T) -> &'a String {
         v.webui_typed_field(FieldTag::<H_PLAIN>, "plainTitle")
     }
-    fn project_renamed<'a, T: TypedField<'a, H_RENAMED, Output = &'a u64>>(v: T) -> &'a u64 {
+    fn project_renamed<'a, T: TypedField<'a, H_RENAMED, &'a u64>>(v: T) -> &'a u64 {
         v.webui_typed_field(FieldTag::<H_RENAMED>, "custom-key")
     }
 
@@ -317,9 +317,7 @@ fn derive_handles_self_in_fields_bounds_and_where_clauses() {
 }
 
 mod pub_struct_with_private_nested_item {
-    use webui_state::{
-        field_key_hash, FieldProbe, StateSource, TypedStateFieldFallback, WebUIState,
-    };
+    use webui_state::{field_key_hash, FieldProbe, StateSource, TypedFieldLookup, WebUIState};
 
     #[derive(WebUIState)]
     #[webui(crate = "webui_state")]
@@ -331,6 +329,8 @@ mod pub_struct_with_private_nested_item {
     #[webui(crate = "webui_state")]
     pub struct PublicPage {
         items: Vec<PrivateItem>,
+        #[allow(private_interfaces)]
+        pub featured: PrivateItem,
         pub title: String,
     }
 
@@ -340,24 +340,27 @@ mod pub_struct_with_private_nested_item {
                 items: vec![PrivateItem {
                     name: "secret-item".to_owned(),
                 }],
+                featured: PrivateItem {
+                    name: "featured-secret".to_owned(),
+                },
                 title: "Public Title".to_owned(),
             }
         }
     }
 
     #[test]
-    fn public_struct_with_private_field_type_compiles_and_resolves_via_fallback() {
+    fn public_struct_with_private_and_public_fields_of_private_type_compiles() {
         let page = PublicPage::sample();
         const H_ITEMS: u64 = field_key_hash("items");
-        let items_ref = (&FieldProbe::<_, H_ITEMS>(&page)).webui_typed_field("items");
-        let first_name = items_ref
-            .0
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.get(0))
-            .and_then(|v| v.as_object())
-            .and_then(|o| o.get("name"))
-            .and_then(|v| v.as_str());
-        assert_eq!(first_name, Some("secret-item"));
+        const H_FEATURED: u64 = field_key_hash("featured");
+        const H_NAME: u64 = field_key_hash("name");
+        let items: &Vec<PrivateItem> =
+            (&FieldProbe::<_, H_ITEMS>(&page)).webui_typed_field("items");
+        assert_eq!(items[0].name, "secret-item");
+        let featured: &PrivateItem =
+            (&FieldProbe::<_, H_FEATURED>(&page)).webui_typed_field("featured");
+        let featured_name: &String = (&FieldProbe::<_, H_NAME>(featured)).webui_typed_field("name");
+        assert_eq!(featured_name, "featured-secret");
         assert_eq!(page.as_state_ref().to_value()["title"], "Public Title");
     }
 }

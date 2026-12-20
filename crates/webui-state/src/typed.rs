@@ -88,15 +88,17 @@ pub struct FieldProbe<T, const KEY_HASH: u64>(pub T);
 
 /// Compile-time typed field projection implemented by `#[derive(WebUIState)]`
 /// for `&'a Struct`, and dynamically for map/`serde_json::Value` containers.
+///
+/// The projected output type `Out` is a trait type parameter rather than an
+/// associated type so derived `impl TypedField<'a, H, &'a PrivateTy> for &'a PubStruct`
+/// remains effectively private in Rust's privacy model and never triggers E0446
+/// even when a `pub` struct contains private or `pub` fields of private types.
 #[doc(hidden)]
-pub trait TypedField<'a, const KEY_HASH: u64>: Copy {
-    /// Concrete borrowed field type returned directly without `StateRef` wrapping.
-    type Output: Copy;
-
+pub trait TypedField<'a, const KEY_HASH: u64, Out: Copy>: Copy {
     /// Project the field directly by reference. Concrete structs ignore `key`;
     /// dynamic maps use `key` for runtime lookup.
     #[must_use]
-    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Self::Output;
+    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Out;
 }
 
 /// By-value fallback conversion to `Option<StateRef<'a>>` used by
@@ -182,22 +184,17 @@ impl<'a> IntoFallbackStateRef<'a> for f64 {
 /// Step-1 method-resolution adapter (`self` on `&FieldProbe`) for statically
 /// present typed fields.
 #[doc(hidden)]
-pub trait TypedFieldLookup<'a>: Copy {
-    /// Concrete borrowed field type returned directly without `StateRef` wrapping.
-    type Output: Copy;
-
+pub trait TypedFieldLookup<'a, Out: Copy>: Copy {
     /// Project the field directly by reference.
     #[must_use]
-    fn webui_typed_field(self, key: &str) -> Self::Output;
+    fn webui_typed_field(self, key: &str) -> Out;
 }
 
-impl<'a, const KEY_HASH: u64, T: TypedField<'a, KEY_HASH>> TypedFieldLookup<'a>
+impl<'a, const KEY_HASH: u64, Out: Copy, T: TypedField<'a, KEY_HASH, Out>> TypedFieldLookup<'a, Out>
     for &FieldProbe<T, KEY_HASH>
 {
-    type Output = T::Output;
-
     #[inline(always)]
-    fn webui_typed_field(self, key: &str) -> Self::Output {
+    fn webui_typed_field(self, key: &str) -> Out {
         TypedField::webui_typed_field(self.0, FieldTag::<KEY_HASH>, key)
     }
 }
@@ -384,14 +381,13 @@ impl<T: Copy, F: FnOnce() -> R, R> TypedPresentKeep<F, R> for PresentProbe<T> {
 
 /// Forward `TypedField` through `&'a Option<T>` -> [`TypedMaybe`]: when the
 /// outer `Option` is `None` (`null`), any nested field path is **absent** (not `null`).
-impl<'a, T, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for &'a Option<T>
+impl<'a, T, Out: Copy, const KEY_HASH: u64> TypedField<'a, KEY_HASH, TypedMaybe<Out>>
+    for &'a Option<T>
 where
-    &'a T: TypedField<'a, KEY_HASH>,
+    &'a T: TypedField<'a, KEY_HASH, Out>,
 {
-    type Output = TypedMaybe<<&'a T as TypedField<'a, KEY_HASH>>::Output>;
-
     #[inline(always)]
-    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Self::Output {
+    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> TypedMaybe<Out> {
         match self.as_ref() {
             Some(inner) => TypedMaybe::Present(TypedField::webui_typed_field(inner, tag, key)),
             None => TypedMaybe::Absent,
@@ -399,14 +395,13 @@ where
     }
 }
 
-impl<'a, T, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for TypedMaybe<T>
+impl<'a, T, Out: Copy, const KEY_HASH: u64> TypedField<'a, KEY_HASH, TypedMaybe<Out>>
+    for TypedMaybe<T>
 where
-    T: TypedField<'a, KEY_HASH>,
+    T: TypedField<'a, KEY_HASH, Out>,
 {
-    type Output = TypedMaybe<T::Output>;
-
     #[inline(always)]
-    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Self::Output {
+    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> TypedMaybe<Out> {
         match self {
             TypedMaybe::Present(inner) => {
                 TypedMaybe::Present(TypedField::webui_typed_field(inner, tag, key))
@@ -416,15 +411,14 @@ where
     }
 }
 
-impl<'a, A, B, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for TypedEither<A, B>
+impl<'a, A, B, OutA: Copy, OutB: Copy, const KEY_HASH: u64>
+    TypedField<'a, KEY_HASH, TypedEither<OutA, OutB>> for TypedEither<A, B>
 where
-    A: TypedField<'a, KEY_HASH>,
-    B: TypedField<'a, KEY_HASH>,
+    A: TypedField<'a, KEY_HASH, OutA>,
+    B: TypedField<'a, KEY_HASH, OutB>,
 {
-    type Output = TypedEither<A::Output, B::Output>;
-
     #[inline(always)]
-    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Self::Output {
+    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> TypedEither<OutA, OutB> {
         match self {
             TypedEither::Left(a) => TypedEither::Left(TypedField::webui_typed_field(a, tag, key)),
             TypedEither::Right(b) => TypedEither::Right(TypedField::webui_typed_field(b, tag, key)),
@@ -432,18 +426,14 @@ where
     }
 }
 
-impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for TypedAbsent {
-    type Output = TypedAbsent;
-
+impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH, TypedAbsent> for TypedAbsent {
     #[inline(always)]
     fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, _key: &str) -> TypedAbsent {
         TypedAbsent
     }
 }
 
-impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for u64 {
-    type Output = TypedAbsent;
-
+impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH, TypedAbsent> for u64 {
     #[inline(always)]
     fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, _key: &str) -> TypedAbsent {
         TypedAbsent
@@ -451,112 +441,94 @@ impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for u64 {
 }
 
 /// Forward `TypedField` through borrowed struct references (`child: &Child` -> `&&Child`).
-impl<'b, T: ?Sized, const KEY_HASH: u64> TypedField<'b, KEY_HASH> for &&'b T
+impl<'b, T: ?Sized, Out: Copy, const KEY_HASH: u64> TypedField<'b, KEY_HASH, Out> for &&'b T
 where
-    &'b T: TypedField<'b, KEY_HASH>,
+    &'b T: TypedField<'b, KEY_HASH, Out>,
 {
-    type Output = <&'b T as TypedField<'b, KEY_HASH>>::Output;
-
     #[inline(always)]
-    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Self::Output {
+    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Out {
         TypedField::webui_typed_field(*self, tag, key)
     }
 }
 
 /// Forward `TypedField` through `Box`/`Arc`/`Rc` smart-pointer fields.
-impl<'a, T: ?Sized, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for &'a Box<T>
+impl<'a, T: ?Sized, Out: Copy, const KEY_HASH: u64> TypedField<'a, KEY_HASH, Out> for &'a Box<T>
 where
-    &'a T: TypedField<'a, KEY_HASH>,
+    &'a T: TypedField<'a, KEY_HASH, Out>,
 {
-    type Output = <&'a T as TypedField<'a, KEY_HASH>>::Output;
-
     #[inline(always)]
-    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Self::Output {
+    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Out {
         TypedField::webui_typed_field(&**self, tag, key)
     }
 }
 
-impl<'a, T: ?Sized, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for &'a Arc<T>
+impl<'a, T: ?Sized, Out: Copy, const KEY_HASH: u64> TypedField<'a, KEY_HASH, Out> for &'a Arc<T>
 where
-    &'a T: TypedField<'a, KEY_HASH>,
+    &'a T: TypedField<'a, KEY_HASH, Out>,
 {
-    type Output = <&'a T as TypedField<'a, KEY_HASH>>::Output;
-
     #[inline(always)]
-    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Self::Output {
+    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Out {
         TypedField::webui_typed_field(&**self, tag, key)
     }
 }
 
-impl<'a, T: ?Sized, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for &'a Rc<T>
+impl<'a, T: ?Sized, Out: Copy, const KEY_HASH: u64> TypedField<'a, KEY_HASH, Out> for &'a Rc<T>
 where
-    &'a T: TypedField<'a, KEY_HASH>,
+    &'a T: TypedField<'a, KEY_HASH, Out>,
 {
-    type Output = <&'a T as TypedField<'a, KEY_HASH>>::Output;
-
     #[inline(always)]
-    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Self::Output {
+    fn webui_typed_field(self, tag: FieldTag<KEY_HASH>, key: &str) -> Out {
         TypedField::webui_typed_field(&**self, tag, key)
     }
 }
 
 /// Dynamic key lookups on map-like & JSON fields inside typed structs.
-impl<'a, V: StateSource, S: BuildHasher, const KEY_HASH: u64> TypedField<'a, KEY_HASH>
-    for &'a HashMap<String, V, S>
+impl<'a, V: StateSource, S: BuildHasher, const KEY_HASH: u64>
+    TypedField<'a, KEY_HASH, TypedDynRef<'a>> for &'a HashMap<String, V, S>
 {
-    type Output = TypedDynRef<'a>;
-
     #[inline]
     fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, key: &str) -> TypedDynRef<'a> {
         TypedDynRef(self.get(key).map(StateSource::as_state_ref))
     }
 }
 
-impl<'a, V: StateSource, S: BuildHasher, const KEY_HASH: u64> TypedField<'a, KEY_HASH>
-    for &'a HashMap<&'a str, V, S>
+impl<'a, V: StateSource, S: BuildHasher, const KEY_HASH: u64>
+    TypedField<'a, KEY_HASH, TypedDynRef<'a>> for &'a HashMap<&'a str, V, S>
 {
-    type Output = TypedDynRef<'a>;
-
     #[inline]
     fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, key: &str) -> TypedDynRef<'a> {
         TypedDynRef(self.get(key).map(StateSource::as_state_ref))
     }
 }
 
-impl<'a, V: StateSource, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for &'a BTreeMap<String, V> {
-    type Output = TypedDynRef<'a>;
-
+impl<'a, V: StateSource, const KEY_HASH: u64> TypedField<'a, KEY_HASH, TypedDynRef<'a>>
+    for &'a BTreeMap<String, V>
+{
     #[inline]
     fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, key: &str) -> TypedDynRef<'a> {
         TypedDynRef(self.get(key).map(StateSource::as_state_ref))
     }
 }
 
-impl<'a, V: StateSource, const KEY_HASH: u64> TypedField<'a, KEY_HASH>
+impl<'a, V: StateSource, const KEY_HASH: u64> TypedField<'a, KEY_HASH, TypedDynRef<'a>>
     for &'a BTreeMap<&'a str, V>
 {
-    type Output = TypedDynRef<'a>;
-
     #[inline]
     fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, key: &str) -> TypedDynRef<'a> {
         TypedDynRef(self.get(key).map(StateSource::as_state_ref))
     }
 }
 
-impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH>
+impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH, TypedDynRef<'a>>
     for &'a serde_json::Map<String, serde_json::Value>
 {
-    type Output = TypedDynRef<'a>;
-
     #[inline]
     fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, key: &str) -> TypedDynRef<'a> {
         TypedDynRef(self.get(key).map(StateSource::as_state_ref))
     }
 }
 
-impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for &'a serde_json::Value {
-    type Output = TypedDynRef<'a>;
-
+impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH, TypedDynRef<'a>> for &'a serde_json::Value {
     #[inline]
     fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, key: &str) -> TypedDynRef<'a> {
         TypedDynRef(
@@ -567,9 +539,7 @@ impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for &'a serde_json::Value
     }
 }
 
-impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH> for TypedDynRef<'a> {
-    type Output = TypedDynRef<'a>;
-
+impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH, TypedDynRef<'a>> for TypedDynRef<'a> {
     #[inline]
     fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, key: &str) -> TypedDynRef<'a> {
         TypedDynRef(self.0.and_then(|v| v.as_object()).and_then(|o| o.get(key)))
@@ -1295,14 +1265,12 @@ mod tests {
         const H_NAME: u64 = field_key_hash("name");
         const H_MISSING: u64 = field_key_hash("missing");
 
-        impl<'a> TypedField<'a, H_TITLE> for &'a Sample {
-            type Output = &'a String;
+        impl<'a> TypedField<'a, H_TITLE, &'a String> for &'a Sample {
             fn webui_typed_field(self, _tag: FieldTag<H_TITLE>, _key: &str) -> &'a String {
                 &self.title
             }
         }
-        impl<'a> TypedField<'a, H_META> for &'a Sample {
-            type Output = &'a HashMap<String, String>;
+        impl<'a> TypedField<'a, H_META, &'a HashMap<String, String>> for &'a Sample {
             fn webui_typed_field(
                 self,
                 _tag: FieldTag<H_META>,

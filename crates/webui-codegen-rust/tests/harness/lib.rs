@@ -283,6 +283,8 @@ pub struct ControlFlowTypedState {
     pub title: webui_handler::OwnedJsonTape,
     pub item: webui_handler::OwnedJsonTape,
     groups: Vec<PrivateControlFlowGroup>,
+    #[allow(private_interfaces)]
+    pub featured: Option<PrivateControlFlowItem>,
     pub next: Option<Box<Self>>,
     pub children: Vec<Self>,
 }
@@ -324,6 +326,7 @@ impl ControlFlowTypedState {
                     items: Vec::new(),
                 },
             ],
+            featured: None,
             next: None,
             children: Vec::new(),
         }
