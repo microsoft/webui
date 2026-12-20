@@ -14,7 +14,9 @@
 //! Bundling composes with the `CssStrategy` rather than replacing it: it decides
 //! *how stylesheets are grouped*, while the strategy decides *how they reach the
 //! page*. A Link build gets fewer `<link>` tags and a Style build fewer inline
-//! blocks. Module delivery is already inlined and therefore rejects bundling.
+//! blocks. A Module build rejects bundling because its import maps register
+//! component names, not shared chunk names. Module overrides in Link or Style
+//! builds remain single-component chunks.
 //!
 //! # Cascade order is preserved exactly
 //!

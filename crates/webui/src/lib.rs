@@ -1464,7 +1464,7 @@ fn from_discovery_css_strategy(strategy: webui_discovery::CssStrategy) -> CssStr
 #[inline(never)]
 fn css_bundle_module_error() -> WebUIError {
     WebUIError::InvalidBuildOptions(
-        "CSS bundling is not supported with the Module strategy. Module builds already inline every stylesheet as a data URI, so there are no requests to merge, and their import-map specifiers are resolved per component before chunks exist. Use --css link (or --css style) with --css-bundle, or drop --css-bundle.".to_string(),
+        "CSS bundling is not supported with --css module: CSS module import maps register component names, so the browser cannot resolve shared stylesheet chunk names. Use --css link or --css style with --css-bundle, or omit --css-bundle to keep --css module.".to_string(),
     )
 }
 

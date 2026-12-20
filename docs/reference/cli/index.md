@@ -656,10 +656,13 @@ Measure transferred CSS, stylesheet count, and cache reuse with your app and
 delivery setup. Fewer resources do not guarantee a faster page on every
 workload or transport.
 
-`--css-bundle` is rejected with `--css module`, which already inlines every
-stylesheet as a data URI: there is no request to merge, and module specifiers are
-resolved per component at compile time. Bundling is off by default, so protocol
-size and emitted resource names are unchanged unless you opt in.
+`--css-bundle` is rejected with `--css module` because CSS module import maps
+register component names, not shared stylesheet chunk names. Use `--css link`
+or `--css style` with `--css-bundle`, or omit `--css-bundle` to keep
+`--css module`. In a bundled Link or Style build, a per-component
+`<component>.module.css` override still works and keeps its own chunk.
+Bundling is off by default, so protocol size and emitted resource names are
+unchanged unless you opt in.
 
 **Component assets:**
 
