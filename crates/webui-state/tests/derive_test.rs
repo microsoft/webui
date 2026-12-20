@@ -223,7 +223,7 @@ fn derive_webui_state_supports_recursive_generic_structs() {
 #[test]
 fn derive_typed_field_hashes_match_shared_field_key_hash() {
     use webui_state::{
-        field_key_hash, FieldProbe, FieldTag, TypedAbsent, TypedField, TypedFieldFallback,
+        field_key_hash, FieldProbe, FieldTag, TypedDynRef, TypedField, TypedStateFieldFallback,
     };
 
     #[derive(WebUIState)]
@@ -251,6 +251,113 @@ fn derive_typed_field_hashes_match_shared_field_key_hash() {
     };
     assert_eq!(project_plain(&s), "ok");
     assert_eq!(*project_renamed(&s), 7);
-    let absent: TypedAbsent = (&FieldProbe::<_, H_MISSING>(&s)).webui_typed_field("missing");
-    assert_eq!(absent, TypedAbsent);
+    let absent: TypedDynRef<'_> = (&FieldProbe::<_, H_MISSING>(&s)).webui_typed_field("missing");
+    assert!(absent.0.is_none());
+}
+
+#[test]
+fn derive_handles_self_in_fields_bounds_and_where_clauses() {
+    use webui_state::{field_key_hash, FieldProbe, TypedFieldLookup};
+
+    #[derive(WebUIState)]
+    #[webui(crate = "webui_state")]
+    struct SelfTree {
+        label: String,
+        next: Option<Box<Self>>,
+        children: Vec<Self>,
+    }
+
+    #[derive(WebUIState)]
+    #[webui(crate = "webui_state")]
+    struct GenericSelfTree<T>
+    where
+        Self: Sized,
+    {
+        value: T,
+        children: Vec<Self>,
+    }
+
+    let leaf = SelfTree {
+        label: "leaf".to_owned(),
+        next: None,
+        children: Vec::new(),
+    };
+    let root = SelfTree {
+        label: "root".to_owned(),
+        next: Some(Box::new(SelfTree {
+            label: "next".to_owned(),
+            next: None,
+            children: Vec::new(),
+        })),
+        children: vec![leaf],
+    };
+    const H_CHILDREN: u64 = field_key_hash("children");
+    const H_NEXT: u64 = field_key_hash("next");
+    const H_LABEL: u64 = field_key_hash("label");
+
+    let children: &Vec<SelfTree> =
+        (&FieldProbe::<_, H_CHILDREN>(&root)).webui_typed_field("children");
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].label, "leaf");
+    let next_label =
+        (&FieldProbe::<_, H_LABEL>((&FieldProbe::<_, H_NEXT>(&root)).webui_typed_field("next")))
+            .webui_typed_field("label");
+    assert_eq!(
+        next_label,
+        webui_state::TypedMaybe::Present(&"next".to_owned())
+    );
+
+    let g = GenericSelfTree {
+        value: 42u64,
+        children: Vec::new(),
+    };
+    let g_children: &Vec<GenericSelfTree<u64>> =
+        (&FieldProbe::<_, H_CHILDREN>(&g)).webui_typed_field("children");
+    assert!(g_children.is_empty());
+}
+
+mod pub_struct_with_private_nested_item {
+    use webui_state::{
+        field_key_hash, FieldProbe, StateSource, TypedStateFieldFallback, WebUIState,
+    };
+
+    #[derive(WebUIState)]
+    #[webui(crate = "webui_state")]
+    struct PrivateItem {
+        name: String,
+    }
+
+    #[derive(WebUIState)]
+    #[webui(crate = "webui_state")]
+    pub struct PublicPage {
+        items: Vec<PrivateItem>,
+        pub title: String,
+    }
+
+    impl PublicPage {
+        pub fn sample() -> Self {
+            Self {
+                items: vec![PrivateItem {
+                    name: "secret-item".to_owned(),
+                }],
+                title: "Public Title".to_owned(),
+            }
+        }
+    }
+
+    #[test]
+    fn public_struct_with_private_field_type_compiles_and_resolves_via_fallback() {
+        let page = PublicPage::sample();
+        const H_ITEMS: u64 = field_key_hash("items");
+        let items_ref = (&FieldProbe::<_, H_ITEMS>(&page)).webui_typed_field("items");
+        let first_name = items_ref
+            .0
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.get(0))
+            .and_then(|v| v.as_object())
+            .and_then(|o| o.get("name"))
+            .and_then(|v| v.as_str());
+        assert_eq!(first_name, Some("secret-item"));
+        assert_eq!(page.as_state_ref().to_value()["title"], "Public Title");
+    }
 }

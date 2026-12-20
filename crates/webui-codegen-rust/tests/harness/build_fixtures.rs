@@ -111,6 +111,8 @@ fn compile_fixture(
         codegen = codegen.with_state_type("crate::TodoPageState");
     } else if spec.name == "shared_repeat_props" {
         codegen = codegen.with_state_type("crate::SharedRepeatPageState");
+    } else if spec.name == "control_flow" {
+        codegen = codegen.with_state_type("crate::ControlFlowTypedState");
     }
     codegen.generate_to_out_dir(&format!("{}_aot.rs", spec.name))?;
 

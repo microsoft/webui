@@ -11,10 +11,11 @@ use std::sync::Arc;
 use crate::{HandlerError, ResponseWriter, Result, StateRef, StateSource};
 
 pub use webui_state::{
-    field_key_hash, FieldProbe, FieldTag, IntoFallbackStateRef, LengthProbe, PresentProbe,
-    TypedAbsent, TypedAbsentFallback, TypedDynRef, TypedEither, TypedEitherFieldFallback,
-    TypedField, TypedFieldFallback, TypedFieldLookup, TypedIterOutcome, TypedIterable, TypedLength,
-    TypedLengthFallback, TypedLengthLookup, TypedMaybe, TypedPresence, TypedPresentKeep,
+    field_key_hash, FieldProbe, FieldTag, IntoFallbackStateRef, IterProbe, LengthProbe,
+    PresentProbe, TypedAbsent, TypedAbsentFallback, TypedDynRef, TypedEither, TypedField,
+    TypedFieldFallback, TypedFieldLookup, TypedIterLookup, TypedIterOutcome, TypedIterable,
+    TypedLength, TypedLengthFallback, TypedLengthLookup, TypedMaybe, TypedPresence,
+    TypedPresentKeep, TypedStateFieldFallback, TypedStateIterFallback, TypedStateLengthFallback,
 };
 
 /// Monomorphic value rendering & expression trait for typed AOT state fields.
@@ -1921,14 +1922,20 @@ pub fn cmp_opt_state_refs(
     super::cmp_ordered(l, r, op).map(Some)
 }
 
-/// Iterate a typed `<for>` collection, returning `collection_not_array` on scalars.
+/// Convert a [`TypedIterOutcome`] produced by `IterProbe` into a `<for>` result.
 #[inline(always)]
-pub fn typed_iter<'a, C: TypedIterable<'a>>(collection: C, name: &str) -> Result<Option<C::Iter>> {
-    match collection.into_typed_iter() {
+pub fn typed_iter_outcome<I>(outcome: TypedIterOutcome<I>, name: &str) -> Result<Option<I>> {
+    match outcome {
         TypedIterOutcome::Array(iter) => Ok(Some(iter)),
         TypedIterOutcome::Absent => Ok(None),
         TypedIterOutcome::NotArray => Err(super::collection_not_array(name)),
     }
+}
+
+/// Iterate a typed `<for>` collection, returning `collection_not_array` on scalars.
+#[inline(always)]
+pub fn typed_iter<'a, C: TypedIterable<'a>>(collection: C, name: &str) -> Result<Option<C::Iter>> {
+    typed_iter_outcome(collection.into_typed_iter(), name)
 }
 
 /// Evaluate `.length` on any typed value (array/slice/string), returning [`TypedMaybe<u64>`].
@@ -2028,13 +2035,18 @@ mod tests {
         // Struct `.length` field takes precedence over synthetic typed_len via PresentProbe.
         let len_val =
             PresentProbe((&FieldProbe::<_, H_LENGTH>(obj_ref)).webui_typed_field("length"))
-                .webui_or_fallback(|| LengthProbe(obj_ref).webui_typed_length());
+                .webui_or_fallback(|| (&LengthProbe(obj_ref)).webui_typed_length());
         assert_eq!(*len_val, 42);
 
         // Missing field falls back via PresentProbe to root value.
         let fb = PresentProbe((&FieldProbe::<_, H_MISSING>(obj_ref)).webui_typed_field("missing"))
             .webui_or_fallback(|| (&FieldProbe::<_, H_LABEL>(obj_ref)).webui_typed_field("label"));
-        assert_eq!(fb, "a&b");
+        let mut fb_missing_buf = Vec::new();
+        {
+            let mut sink = BytesSink(&mut fb_missing_buf);
+            ValueProbe(fb).webui_write_escaped(&mut sink).unwrap();
+        }
+        assert_eq!(String::from_utf8(fb_missing_buf).unwrap(), "a&amp;b");
 
         // Optional nested path through `None` produces `TypedMaybe::Absent` (renders "",
         // falls back via PresentProbe, and converts to `PropValue::Absent`).

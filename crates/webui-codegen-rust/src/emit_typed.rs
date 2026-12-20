@@ -77,7 +77,7 @@ pub(crate) fn emit_typed_entries(
         );
         let _ = writeln!(
             out,
-            "    use aot::typed::{{TypedAbsentFallback as _, TypedEitherFieldFallback as _, TypedFieldFallback as _, TypedFieldLookup as _, TypedIntoPropValue as _, TypedLengthFallback as _, TypedLengthLookup as _, TypedPresentKeep as _, TypedValueFast as _, TypedValueStateFallback as _}};"
+            "    use aot::typed::{{TypedAbsentFallback as _, TypedFieldFallback as _, TypedFieldLookup as _, TypedIntoPropValue as _, TypedIterLookup as _, TypedLengthFallback as _, TypedLengthLookup as _, TypedPresentKeep as _, TypedStateFieldFallback as _, TypedStateIterFallback as _, TypedStateLengthFallback as _, TypedValueFast as _, TypedValueStateFallback as _}};"
         );
 
         let owns_css = codegen::component_owns_css_tree(&spec.entry_id, protocol);
@@ -290,7 +290,7 @@ fn emit_typed_field_chain(base_expr: &str, segments: &[&str]) -> String {
         let h = field_key_hash(seg);
         if seg == "length" {
             expr = format!(
-                "{{ let __tlp = {expr}; aot::typed::PresentProbe((&aot::typed::FieldProbe::<_, {h}_u64>(__tlp)).webui_typed_field(\"length\")).webui_or_fallback(|| aot::typed::LengthProbe(__tlp).webui_typed_length()) }}"
+                "{{ let __tlp = {expr}; aot::typed::PresentProbe((&aot::typed::FieldProbe::<_, {h}_u64>(__tlp)).webui_typed_field(\"length\")).webui_or_fallback(|| (&aot::typed::LengthProbe(__tlp)).webui_typed_length()) }}"
             );
         } else {
             expr = format!(
@@ -339,7 +339,7 @@ fn emit_typed_path_expr(path: &str, scope: &TypedScope) -> String {
     let h = field_key_hash(first);
     let first_expr = if first == "length" {
         format!(
-            "aot::typed::PresentProbe((&aot::typed::FieldProbe::<_, {h}_u64>(__root)).webui_typed_field(\"length\")).webui_or_fallback(|| aot::typed::LengthProbe(__root).webui_typed_length())"
+            "aot::typed::PresentProbe((&aot::typed::FieldProbe::<_, {h}_u64>(__root)).webui_typed_field(\"length\")).webui_or_fallback(|| (&aot::typed::LengthProbe(__root)).webui_typed_length())"
         )
     } else {
         format!("(&aot::typed::FieldProbe::<_, {h}_u64>(__root)).webui_typed_field({first_lit})")
@@ -1515,7 +1515,7 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
         let iter_var = format!("__titer_{}", self.fresh_id());
         let _ = writeln!(
             self.out,
-            "{ind}let {iter_var} = aot::typed::typed_iter({col_expr}, {col_lit})?;"
+            "{ind}let {iter_var} = aot::typed::typed_iter_outcome((&aot::typed::IterProbe({col_expr})).webui_typed_iter(), {col_lit})?;"
         );
         if self.plugin == CodegenPlugin::WebUI {
             let _ = writeln!(self.out, "{ind}out.write(\"<!--wr-->\")?;");

@@ -6,12 +6,12 @@
 use std::collections::HashSet;
 
 use proc_macro::TokenStream;
-use proc_macro2::TokenStream as TokenStream2;
+use proc_macro2::{Delimiter, Group, Span, TokenStream as TokenStream2, TokenTree};
 use quote::quote;
 use syn::punctuated::Punctuated;
 use syn::{
     parse_macro_input, parse_quote, Attribute, Data, DeriveInput, Error, Expr, ExprLit, Fields,
-    GenericArgument, GenericParam, Ident, Lit, Meta, Path, PathArguments, Token, Type,
+    GenericArgument, GenericParam, Ident, Lit, Meta, Path, PathArguments, Token, Type, Visibility,
 };
 
 /// Derive zero-copy `StateSource` and `StateObject` implementations for a struct.
@@ -230,6 +230,7 @@ struct ExposedField {
     ident: Ident,
     key: String,
     ty: Type,
+    vis: Visibility,
 }
 
 fn collect_fields(input: &DeriveInput, rename_all: RenameRule) -> Result<Vec<ExposedField>, Error> {
@@ -274,6 +275,7 @@ fn collect_fields(input: &DeriveInput, rename_all: RenameRule) -> Result<Vec<Exp
             ident,
             key,
             ty: field.ty.clone(),
+            vis: field.vis.clone(),
         });
     }
     Ok(exposed)
@@ -550,6 +552,117 @@ fn fnv1a64(key: &str) -> u64 {
     hash
 }
 
+/// Returns `true` when `field_vis` is at least as visible as `struct_vis`,
+/// guaranteeing that naming the field's concrete type in an associated type of
+/// a public trait impl for `&Struct` cannot introduce a privacy violation (E0446).
+///
+/// Fields with narrower visibility (for example a private field of a private
+/// struct type on a `pub struct`) skip concrete `TypedField` emission and
+/// transparently resolve via `FieldProbe`'s `StateSource` fallback tier.
+fn field_vis_covers_struct_vis(field_vis: &Visibility, struct_vis: &Visibility) -> bool {
+    match (field_vis, struct_vis) {
+        (Visibility::Public(_), _) | (Visibility::Inherited, Visibility::Inherited) => true,
+        (Visibility::Restricted(f), Visibility::Inherited) => {
+            f.path.is_ident("crate") || f.path.is_ident("super") || f.path.is_ident("self")
+        }
+        (Visibility::Restricted(f), Visibility::Restricted(s)) => {
+            (f.path.is_ident("crate") && s.path.is_ident("crate"))
+                || (f.path.is_ident("super") && s.path.is_ident("super"))
+                || (f.path.is_ident("self") && s.path.is_ident("self"))
+        }
+        _ => false,
+    }
+}
+
+/// Iteratively replace every `Self` keyword token in `tokens` with the concrete
+/// `#struct_ident #ty_generics` type (or `<#struct_ident #ty_generics>` before
+/// `::` when `has_ty_generics` is true) so types, generic bounds, and where
+/// predicates copied into `impl ... for &'__webui_typed Struct` refer to the
+/// struct rather than `&Struct`.
+fn replace_self_in_tokens(
+    tokens: TokenStream2,
+    struct_ident: &Ident,
+    ty_generics: &syn::TypeGenerics<'_>,
+    has_ty_generics: bool,
+) -> TokenStream2 {
+    struct GroupFrame {
+        delimiter: Delimiter,
+        span: Span,
+        parent_out: Vec<TokenTree>,
+        items: Vec<TokenTree>,
+        idx: usize,
+    }
+
+    let replacement_plain: Vec<TokenTree> =
+        quote!(#struct_ident #ty_generics).into_iter().collect();
+    let replacement_qualified: Vec<TokenTree> = if has_ty_generics {
+        quote!(<#struct_ident #ty_generics>).into_iter().collect()
+    } else {
+        replacement_plain.clone()
+    };
+
+    let mut cur_items: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut cur_idx = 0usize;
+    let mut cur_out: Vec<TokenTree> = Vec::with_capacity(cur_items.len());
+    let mut stack: Vec<GroupFrame> = Vec::new();
+
+    loop {
+        if cur_idx < cur_items.len() {
+            let tt = cur_items[cur_idx].clone();
+            cur_idx += 1;
+            match tt {
+                TokenTree::Ident(ref id) if id == "Self" => {
+                    let followed_by_path_sep = matches!(
+                        (cur_items.get(cur_idx), cur_items.get(cur_idx + 1)),
+                        (Some(TokenTree::Punct(p1)), Some(TokenTree::Punct(p2)))
+                            if p1.as_char() == ':' && p2.as_char() == ':'
+                    );
+                    let rep = if followed_by_path_sep {
+                        &replacement_qualified
+                    } else {
+                        &replacement_plain
+                    };
+                    cur_out.extend(rep.iter().cloned());
+                }
+                TokenTree::Group(group) => {
+                    let delimiter = group.delimiter();
+                    let span = group.span();
+                    let inner_items: Vec<TokenTree> = group.stream().into_iter().collect();
+                    let parent_out = std::mem::take(&mut cur_out);
+                    let parent_items = std::mem::replace(&mut cur_items, inner_items);
+                    let parent_idx = std::mem::replace(&mut cur_idx, 0);
+                    stack.push(GroupFrame {
+                        delimiter,
+                        span,
+                        parent_out,
+                        items: parent_items,
+                        idx: parent_idx,
+                    });
+                }
+                other => cur_out.push(other),
+            }
+        } else if let Some(GroupFrame {
+            delimiter,
+            span,
+            mut parent_out,
+            items,
+            idx,
+        }) = stack.pop()
+        {
+            let mut rebuilt = Group::new(delimiter, cur_out.into_iter().collect::<TokenStream2>());
+            rebuilt.set_span(span);
+            parent_out.push(TokenTree::Group(rebuilt));
+            cur_out = parent_out;
+            cur_items = items;
+            cur_idx = idx;
+        } else {
+            break;
+        }
+    }
+
+    cur_out.into_iter().collect()
+}
+
 fn build_typed_field_impls(
     input: &DeriveInput,
     generics: &syn::Generics,
@@ -558,7 +671,11 @@ fn build_typed_field_impls(
 ) -> syn::Result<TokenStream2> {
     let mut seen_hashes: std::collections::HashMap<u64, &str> =
         std::collections::HashMap::with_capacity(fields.len());
+    let mut typed_fields: Vec<&ExposedField> = Vec::with_capacity(fields.len());
     for field in fields {
+        if !field_vis_covers_struct_vis(&field.vis, &input.vis) {
+            continue;
+        }
         let hash = fnv1a64(&field.key);
         if let Some(prev) = seen_hashes.insert(hash, &field.key) {
             return Err(syn::Error::new(
@@ -569,24 +686,44 @@ fn build_typed_field_impls(
                 ),
             ));
         }
+        typed_fields.push(field);
     }
 
     let struct_ident = &input.ident;
     let (_, ty_generics, where_clause) = generics.split_for_impl();
+    let has_ty_generics = !input.generics.params.is_empty();
     let mut typed_generics = input.generics.clone();
     typed_generics
         .params
         .insert(0, parse_quote!('__webui_typed));
-    let (typed_impl_generics, _, _) = typed_generics.split_for_impl();
+    let (raw_typed_impl_generics, _, _) = typed_generics.split_for_impl();
+    let typed_impl_generics = replace_self_in_tokens(
+        quote!(#raw_typed_impl_generics),
+        struct_ident,
+        &ty_generics,
+        has_ty_generics,
+    );
+    let typed_where_clause = replace_self_in_tokens(
+        quote!(#where_clause),
+        struct_ident,
+        &ty_generics,
+        has_ty_generics,
+    );
 
-    let impls = fields.iter().map(|field| {
+    let impls = typed_fields.iter().map(|field| {
         let ident = &field.ident;
-        let field_ty = &field.ty;
+        let raw_field_ty = &field.ty;
+        let field_ty = replace_self_in_tokens(
+            quote!(#raw_field_ty),
+            struct_ident,
+            &ty_generics,
+            has_ty_generics,
+        );
         let hash = fnv1a64(&field.key);
         quote! {
             #[automatically_derived]
             impl #typed_impl_generics #crate_path::TypedField<'__webui_typed, #hash>
-                for &'__webui_typed #struct_ident #ty_generics #where_clause
+                for &'__webui_typed #struct_ident #ty_generics #typed_where_clause
             {
                 type Output = &'__webui_typed #field_ty;
 
@@ -604,7 +741,7 @@ fn build_typed_field_impls(
     let struct_impls = quote! {
         #[automatically_derived]
         impl #typed_impl_generics #crate_path::TypedIterable<'__webui_typed>
-            for &'__webui_typed #struct_ident #ty_generics #where_clause
+            for &'__webui_typed #struct_ident #ty_generics #typed_where_clause
         {
             type Item = #crate_path::TypedAbsent;
             type Iter = ::core::iter::Empty<#crate_path::TypedAbsent>;
@@ -619,7 +756,7 @@ fn build_typed_field_impls(
 
         #[automatically_derived]
         impl #typed_impl_generics #crate_path::TypedLength
-            for &'__webui_typed #struct_ident #ty_generics #where_clause
+            for &'__webui_typed #struct_ident #ty_generics #typed_where_clause
         {
             #[inline(always)]
             fn typed_length(self) -> #crate_path::TypedMaybe<u64> {
@@ -648,11 +785,13 @@ mod tests {
                 ident: parse_quote!(a),
                 key: "same".to_owned(),
                 ty: parse_quote!(String),
+                vis: Visibility::Inherited,
             },
             ExposedField {
                 ident: parse_quote!(b),
                 key: "same".to_owned(),
                 ty: parse_quote!(String),
+                vis: Visibility::Inherited,
             },
         ];
         let crate_path: Path = parse_quote!(::webui_state);

@@ -157,6 +157,13 @@ fn parity_control_flow_and_nested_loops() {
     let aot_webui = fx::control_flow::render_to_bytes(&state, &opts).unwrap();
     assert_bytes_eq("control_flow/webui", &aot_webui, &rt_webui);
 
+    // Typed root holding OwnedJsonTape fields, private nested structs on a pub struct,
+    // and Self-referencing fields must match runtime byte-for-byte.
+    let typed_state = fx::ControlFlowTypedState::sample();
+    let rt_typed = render_runtime(fx::CONTROL_FLOW_PROTO, true, &typed_state, &opts).unwrap();
+    let aot_typed = fx::control_flow::render_to_bytes(&typed_state, &opts).unwrap();
+    assert_bytes_eq("control_flow/typed_tape_and_private", &aot_typed, &rt_typed);
+
     let rt_plain = render_runtime(fx::CONTROL_FLOW_PROTO, false, &state, &opts).unwrap();
     let aot_plain = fx::control_flow_plain::render_to_bytes(&state, &opts).unwrap();
     assert_bytes_eq("control_flow/plain", &aot_plain, &rt_plain);

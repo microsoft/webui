@@ -202,30 +202,21 @@ impl<'a, const KEY_HASH: u64, T: TypedField<'a, KEY_HASH>> TypedFieldLookup<'a>
     }
 }
 
-/// Step-2 method-resolution adapter (`&self` on `&FieldProbe<TypedEither<...>>`)
-/// projecting each alternative of a heterogeneous [`TypedEither`] independently
-/// when only one arm implements [`TypedField`] for `KEY_HASH`.
+/// Step-2 method-resolution adapter (`&self` on `&FieldProbe<T, KEY_HASH>`)
+/// backed by [`IntoFallbackStateRef`] (`StateSource`).
+///
+/// Handles any `StateSource` field without a concrete `TypedField` impl —
+/// including `OwnedJsonTape`, `JsonTape<'_>`, `StateRef<'_>`, hand-written
+/// `StateObject` implementations, private fields on `pub` derived structs, and
+/// heterogeneous `TypedEither` branches — without silently discarding keys.
 #[doc(hidden)]
-pub trait TypedEitherFieldFallback<'a> {
+pub trait TypedStateFieldFallback<'a> {
     #[must_use]
     fn webui_typed_field(&self, key: &str) -> TypedDynRef<'a>;
 }
 
-impl<'a, A: IntoFallbackStateRef<'a>, B: IntoFallbackStateRef<'a>, const KEY_HASH: u64>
-    TypedEitherFieldFallback<'a> for &FieldProbe<TypedEither<A, B>, KEY_HASH>
-{
-    #[inline]
-    fn webui_typed_field(&self, key: &str) -> TypedDynRef<'a> {
-        let val = match self.0 {
-            TypedEither::Left(a) => a.into_fallback_state_ref(),
-            TypedEither::Right(b) => b.into_fallback_state_ref(),
-        };
-        TypedDynRef(val.and_then(|v| v.as_object()).and_then(|o| o.get(key)))
-    }
-}
-
-impl<'a, A: IntoFallbackStateRef<'a>, B: IntoFallbackStateRef<'a>, const KEY_HASH: u64>
-    TypedEitherFieldFallback<'a> for &FieldProbe<TypedMaybe<TypedEither<A, B>>, KEY_HASH>
+impl<'a, T: IntoFallbackStateRef<'a>, const KEY_HASH: u64> TypedStateFieldFallback<'a>
+    for &FieldProbe<T, KEY_HASH>
 {
     #[inline]
     fn webui_typed_field(&self, key: &str) -> TypedDynRef<'a> {
@@ -234,8 +225,8 @@ impl<'a, A: IntoFallbackStateRef<'a>, B: IntoFallbackStateRef<'a>, const KEY_HAS
     }
 }
 
-/// Step-3 autoref fallback (deref to `FieldProbe`) for template keys not
-/// declared on a typed struct.
+/// Step-3 autoref fallback (deref to `FieldProbe`) for non-`StateSource` types
+/// without a declared field.
 #[doc(hidden)]
 pub trait TypedFieldFallback: Copy {
     /// Return [`TypedAbsent`] for an undeclared field.
@@ -953,8 +944,60 @@ impl<'a> TypedIterable<'a> for u64 {
     }
 }
 
-/// Zero-cost wrapper separating types implementing [`TypedLength`] (step 1)
-/// from scalars/other types without synthetic `.length` (step 2, [`TypedMaybe::Absent`]).
+/// Zero-cost wrapper separating concrete [`TypedIterable`] collections (step 1)
+/// from dynamic [`IntoFallbackStateRef`] (`StateSource`) values such as
+/// `OwnedJsonTape`, `JsonTape`, `StateRef`, and custom `StateSeq` types (step 2).
+#[doc(hidden)]
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct IterProbe<T>(pub T);
+
+/// Step-1 adapter (`self` on `&IterProbe`) for concrete [`TypedIterable`] collections.
+#[doc(hidden)]
+pub trait TypedIterLookup<'a>: Copy {
+    type Item: Copy;
+    type Iter: ExactSizeIterator<Item = Self::Item>;
+
+    fn webui_typed_iter(self) -> TypedIterOutcome<Self::Iter>;
+}
+
+impl<'a, T: TypedIterable<'a>> TypedIterLookup<'a> for &IterProbe<T> {
+    type Item = T::Item;
+    type Iter = T::Iter;
+
+    #[inline(always)]
+    fn webui_typed_iter(self) -> TypedIterOutcome<Self::Iter> {
+        self.0.into_typed_iter()
+    }
+}
+
+/// Step-2 fallback (`&self` on `&IterProbe`) iterating any dynamic [`StateSource`]
+/// array (`OwnedJsonTape`, `JsonTape`, `StateRef`, custom `StateSeq`).
+#[doc(hidden)]
+pub trait TypedStateIterFallback<'a> {
+    fn webui_typed_iter(&self) -> TypedIterOutcome<TypedDynIter<'a>>;
+}
+
+impl<'a, T: IntoFallbackStateRef<'a>> TypedStateIterFallback<'a> for &IterProbe<T> {
+    #[inline]
+    fn webui_typed_iter(&self) -> TypedIterOutcome<TypedDynIter<'a>> {
+        let Some(v) = self.0.into_fallback_state_ref() else {
+            return TypedIterOutcome::Absent;
+        };
+        match v.as_array() {
+            Some(arr) => TypedIterOutcome::Array(TypedDynIter {
+                arr,
+                idx: 0,
+                len: arr.len(),
+            }),
+            None => TypedIterOutcome::NotArray,
+        }
+    }
+}
+
+/// Zero-cost wrapper separating concrete [`TypedLength`] types (step 1),
+/// dynamic [`IntoFallbackStateRef`] (`StateSource`) values (step 2), and
+/// non-state scalars without synthetic `.length` (step 3, [`TypedMaybe::Absent`]).
 #[doc(hidden)]
 #[repr(transparent)]
 #[derive(Clone, Copy)]
@@ -967,32 +1010,57 @@ pub trait TypedLength: Copy {
     fn typed_length(self) -> TypedMaybe<u64>;
 }
 
-/// Step-1 adapter (`self` on [`LengthProbe`]) for types implementing [`TypedLength`].
+/// Step-1 adapter (`self` on `&LengthProbe`) for types implementing [`TypedLength`].
 #[doc(hidden)]
 pub trait TypedLengthLookup: Copy {
     #[must_use]
     fn webui_typed_length(self) -> TypedMaybe<u64>;
 }
 
-impl<T: TypedLength> TypedLengthLookup for LengthProbe<T> {
+impl<T: TypedLength> TypedLengthLookup for &LengthProbe<T> {
     #[inline(always)]
     fn webui_typed_length(self) -> TypedMaybe<u64> {
         self.0.typed_length()
     }
 }
 
-/// Step-2 fallback (`&self` on [`LengthProbe`]) returning [`TypedMaybe::Absent`]
-/// for scalars/objects without synthetic `.length`.
+/// Step-2 adapter (`&self` on `&LengthProbe`) synthesizing `.length` for any
+/// dynamic [`StateSource`] array or string (`OwnedJsonTape`, `JsonTape`, `StateRef`,
+/// custom `StateSeq`).
 #[doc(hidden)]
-pub trait TypedLengthFallback {
+pub trait TypedStateLengthFallback {
+    #[must_use]
+    fn webui_typed_length(&self) -> TypedMaybe<u64>;
+}
+
+impl<'a, T: IntoFallbackStateRef<'a>> TypedStateLengthFallback for &LengthProbe<T> {
+    #[inline]
+    fn webui_typed_length(&self) -> TypedMaybe<u64> {
+        let Some(v) = self.0.into_fallback_state_ref() else {
+            return TypedMaybe::Absent;
+        };
+        if let Some(arr) = v.as_array() {
+            TypedMaybe::Present(arr.len() as u64)
+        } else if let Some(s) = v.as_str() {
+            TypedMaybe::Present(s.len() as u64)
+        } else {
+            TypedMaybe::Absent
+        }
+    }
+}
+
+/// Step-3 fallback (deref to `LengthProbe`) returning [`TypedMaybe::Absent`]
+/// for non-`StateSource` types without synthetic `.length`.
+#[doc(hidden)]
+pub trait TypedLengthFallback: Copy {
     #[inline(always)]
     #[must_use]
-    fn webui_typed_length(&self) -> TypedMaybe<u64> {
+    fn webui_typed_length(self) -> TypedMaybe<u64> {
         TypedMaybe::Absent
     }
 }
 
-impl<T> TypedLengthFallback for LengthProbe<T> {}
+impl<T: Copy> TypedLengthFallback for LengthProbe<T> {}
 
 impl TypedLength for &str {
     #[inline(always)]
@@ -1253,8 +1321,16 @@ mod tests {
         let r: &Sample = &s;
         let present: &String = (&FieldProbe::<_, H_TITLE>(r)).webui_typed_field("title");
         assert_eq!(present, "hello");
-        let missing: TypedAbsent = (&FieldProbe::<_, H_MISSING>(r)).webui_typed_field("missing");
-        assert_eq!(missing, TypedAbsent);
+        // Missing field on a StateSource struct falls through Step 2 (`TypedDynRef(None)`),
+        // while a non-StateSource struct hits Step 3 (`TypedAbsent`).
+        let missing: TypedDynRef<'_> =
+            (&FieldProbe::<_, H_MISSING>(r)).webui_typed_field("missing");
+        assert!(missing.0.is_none());
+        struct NonState;
+        let non_state = NonState;
+        let non_state_missing: TypedAbsent =
+            (&FieldProbe::<_, H_MISSING>(&non_state)).webui_typed_field("missing");
+        assert_eq!(non_state_missing, TypedAbsent);
 
         // Borrowed struct reference (`&&Sample`, e.g. `child: &Sample` field) forwards cleanly.
         let rr: &&Sample = &r;
@@ -1266,6 +1342,46 @@ mod tests {
             (&FieldProbe::<_, H_NAME>((&FieldProbe::<_, H_META>(r)).webui_typed_field("meta")))
                 .webui_typed_field("name");
         assert_eq!(dyn_name.0.and_then(|v| v.as_str()), Some("webui"));
+
+        // Non-derived StateSource (`OwnedJsonTape`, `StateRef`) resolves fields, `.length`,
+        // and `<for>` iteration via the Step-2 `StateSource` fallback tier.
+        let tape = crate::OwnedJsonTape::parse_str(
+            r#"{"key":"from-tape","flag":true,"items":["x","y"],"str":"abcd"}"#,
+        )
+        .expect("parse tape");
+        const H_KEY: u64 = field_key_hash("key");
+        const H_FLAG: u64 = field_key_hash("flag");
+        const H_ITEMS: u64 = field_key_hash("items");
+        const H_STR: u64 = field_key_hash("str");
+        let tape_key: TypedDynRef<'_> = (&FieldProbe::<_, H_KEY>(&tape)).webui_typed_field("key");
+        assert_eq!(tape_key.0.and_then(|v| v.as_str()), Some("from-tape"));
+        let tape_flag: TypedDynRef<'_> =
+            (&FieldProbe::<_, H_FLAG>(&tape)).webui_typed_field("flag");
+        assert_eq!(tape_flag.0.and_then(|v| v.as_bool()), Some(true));
+        let tape_items: TypedDynRef<'_> =
+            (&FieldProbe::<_, H_ITEMS>(&tape)).webui_typed_field("items");
+        assert_eq!(
+            (&LengthProbe(tape_items)).webui_typed_length(),
+            TypedMaybe::Present(2)
+        );
+        let tape_str: TypedDynRef<'_> = (&FieldProbe::<_, H_STR>(&tape)).webui_typed_field("str");
+        assert_eq!(
+            (&LengthProbe(tape_str)).webui_typed_length(),
+            TypedMaybe::Present(4)
+        );
+        let tape_arr = crate::OwnedJsonTape::parse_str(r#"[10,20,30]"#).expect("parse arr");
+        assert_eq!(
+            (&LengthProbe(&tape_arr)).webui_typed_length(),
+            TypedMaybe::Present(3)
+        );
+        match (&IterProbe(&tape_arr)).webui_typed_iter() {
+            TypedIterOutcome::Array(it) => assert_eq!(it.len(), 3),
+            _ => panic!("expected Array outcome for OwnedJsonTape array"),
+        }
+        let state_ref_val = tape.as_state_ref();
+        let ref_key: TypedDynRef<'_> =
+            (&FieldProbe::<_, H_KEY>(&state_ref_val)).webui_typed_field("key");
+        assert_eq!(ref_key.0.and_then(|v| v.as_str()), Some("from-tape"));
 
         // TypedEither where only one branch declares the field projects independently!
         struct OtherOnly;
@@ -1321,7 +1437,7 @@ mod tests {
         const H_LEN: u64 = field_key_hash("length");
         let len_or_syn =
             PresentProbe((&FieldProbe::<_, H_LEN>(&json_obj)).webui_typed_field("length"))
-                .webui_or_fallback(|| LengthProbe(&json_obj).webui_typed_length());
+                .webui_or_fallback(|| (&LengthProbe(&json_obj)).webui_typed_length());
         let len_name = (&FieldProbe::<_, H_NAME>(len_or_syn)).webui_typed_field("name");
         match len_name {
             TypedEither::Left(d) => assert_eq!(d.0.and_then(|v| v.as_str()), Some("ok")),
@@ -1331,30 +1447,33 @@ mod tests {
         // Scalar `.length` resolves cleanly via LengthProbe fallback to Absent,
         // and borrowed `&&Vec<T>` / `&&[T; N]` and JSON `{"length":"abc"}` -> `data.length.length` work.
         let num = 42u64;
-        assert_eq!(LengthProbe(&num).webui_typed_length(), TypedMaybe::Absent);
         assert_eq!(
-            LengthProbe(present).webui_typed_length(),
+            (&LengthProbe(&num)).webui_typed_length(),
+            TypedMaybe::Absent
+        );
+        assert_eq!(
+            (&LengthProbe(present)).webui_typed_length(),
             TypedMaybe::Present(5)
         );
         let v = vec![1u32, 2, 3];
         let vr: &Vec<u32> = &v;
         assert_eq!(
-            LengthProbe(&vr).webui_typed_length(),
+            (&LengthProbe(&vr)).webui_typed_length(),
             TypedMaybe::Present(3)
         );
         let arr = [10u32, 20];
         let ar: &[u32; 2] = &arr;
         assert_eq!(
-            LengthProbe(&ar).webui_typed_length(),
+            (&LengthProbe(&ar)).webui_typed_length(),
             TypedMaybe::Present(2)
         );
 
         let json_len_str = serde_json::json!({ "length": "abc" });
         let len_str =
             PresentProbe((&FieldProbe::<_, H_LEN>(&json_len_str)).webui_typed_field("length"))
-                .webui_or_fallback(|| LengthProbe(&json_len_str).webui_typed_length());
+                .webui_or_fallback(|| (&LengthProbe(&json_len_str)).webui_typed_length());
         assert_eq!(
-            LengthProbe(len_str).webui_typed_length(),
+            (&LengthProbe(len_str)).webui_typed_length(),
             TypedMaybe::Present(3)
         );
     }
