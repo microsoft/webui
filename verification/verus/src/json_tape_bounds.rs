@@ -11,6 +11,33 @@ verus! {
 pub const NODE_NON_COMPACT: u32 = 1u32 << 31;
 pub const NODE_RAW_END_MASK: u32 = !NODE_NON_COMPACT;
 pub const KEY_ESCAPED_FLAG: u32 = 1u32 << 31;
+pub const KEY_LEN_MASK: u32 = !KEY_ESCAPED_FLAG;
+
+/// Proves that packing `(key_len, escaped)` into `key_len_and_flags` is an
+/// exact bijection for all `key_len <= KEY_LEN_MASK`.
+pub fn pack_unpack_key_len(key_len: u32, escaped: bool) -> (res: (u32, bool))
+    requires
+        key_len <= KEY_LEN_MASK,
+    ensures
+        res.0 == key_len,
+        res.1 == escaped,
+{
+    let flag: u32 = if escaped { KEY_ESCAPED_FLAG } else { 0u32 };
+    let packed: u32 = key_len | flag;
+    let unpacked_len: u32 = packed & KEY_LEN_MASK;
+    let unpacked_flag: bool = (packed & KEY_ESCAPED_FLAG) != 0u32;
+    proof {
+        assert(unpacked_len == key_len && unpacked_flag == escaped) by (bit_vector)
+            requires
+                key_len <= KEY_LEN_MASK,
+                flag == (if escaped { KEY_ESCAPED_FLAG } else { 0u32 }),
+                packed == (key_len | flag),
+                unpacked_len == (packed & KEY_LEN_MASK),
+                unpacked_flag == ((packed & KEY_ESCAPED_FLAG) != 0u32),
+        ;
+    }
+    (unpacked_len, unpacked_flag)
+}
 
 /// Proves that packing `(raw_end, non_compact)` into `raw_end_and_flags` is an
 /// exact bijection for all `raw_end <= NODE_RAW_END_MASK`.

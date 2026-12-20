@@ -2140,20 +2140,30 @@ fn virtual_repeat_ssr_matches_rust_handler_byte_for_byte_across_ffi() {
 
 #[test]
 fn last_error_is_isolated_across_concurrent_threads() {
+    use std::sync::{Arc, Barrier};
+
+    let set_barrier = Arc::new(Barrier::new(4));
+    let read_barrier = Arc::new(Barrier::new(4));
     let handles: Vec<_> = (0..4)
         .map(|tid| {
+            let set_b = Arc::clone(&set_barrier);
+            let read_b = Arc::clone(&read_barrier);
             std::thread::spawn(move || unsafe {
                 // Trigger an error on this thread with a thread-unique invalid plugin name.
                 let bad_plugin = CString::new(format!("nonexistent-plugin-{tid}")).unwrap();
                 let ptr = webui_handler_create_with_plugin(bad_plugin.as_ptr());
                 assert!(ptr.is_null());
+
+                // Synchronize so all 4 threads hold distinct errors simultaneously before any reads.
+                set_b.wait();
                 let err = last_error_string().expect("expected thread-local error");
                 assert!(
                     err.contains(&format!("nonexistent-plugin-{tid}")),
                     "thread {tid} observed wrong thread-local error: {err}"
                 );
 
-                // A subsequent valid FFI call on the same thread clears or replaces LAST_ERROR cleanly.
+                // Synchronize again before any thread runs a subsequent FFI call.
+                read_b.wait();
                 let ok_handler = webui_handler_create();
                 assert!(!ok_handler.is_null());
                 webui_handler_destroy(ok_handler);

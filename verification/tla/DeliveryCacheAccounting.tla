@@ -30,11 +30,16 @@ EvictPath(e, ti, tb, p) ==
       ti |-> [t \in Tags |-> ti[t] \ {p}],
       tb |-> tb - e[p].bytes ]
 
+SumRemoved(e, vset) ==
+  (IF "p1" \in vset /\ e["p1"].present THEN e["p1"].bytes ELSE 0) +
+  (IF "p2" \in vset /\ e["p2"].present THEN e["p2"].bytes ELSE 0) +
+  (IF "p3" \in vset /\ e["p3"].present THEN e["p3"].bytes ELSE 0)
+
 EvictSet(e, ti, tb, vset) ==
   LET newE == [q \in Paths |-> IF q \in vset THEN [present |-> FALSE, bytes |-> 0, tags |-> {}] ELSE e[q]] IN
   [ e  |-> newE,
     ti |-> [t \in Tags |-> ti[t] \ vset],
-    tb |-> SumBytes(newE) ]
+    tb |-> tb - SumRemoved(e, vset) ]
 
 Store(p, sz, tset) ==
   /\ sz <= MaxBytes
@@ -59,7 +64,7 @@ InvalidateTag(tag) ==
   /\ LET toEvict == tagIndex[tag] IN
      /\ entries' = [p \in Paths |-> IF p \in toEvict THEN [present |-> FALSE, bytes |-> 0, tags |-> {}] ELSE entries[p]]
      /\ tagIndex' = [t \in Tags |-> tagIndex[t] \ toEvict]
-     /\ totalBytes' = SumBytes(entries')
+     /\ totalBytes' = totalBytes - SumRemoved(entries, toEvict)
 
 ClearAll ==
   /\ entries' = [p \in Paths |-> [present |-> FALSE, bytes |-> 0, tags |-> {}]]

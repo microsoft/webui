@@ -88,10 +88,9 @@ proptest! {
     }
 
     #[test]
-    fn route_specificity_and_query_allowlist_invariants(
+    fn route_specificity_and_query_allowlist_metadata_invariants(
         seg in arb_segment(),
         extra in arb_segment(),
-        unallowed_q in "[a-z]{1,8}",
     ) {
         let mut parser = HtmlParser::new();
         // Declare `:id` (exact) before `*rest` (both have specificity 1; declaration order
@@ -163,8 +162,9 @@ proptest! {
             };
             prop_assert_eq!(partial["chain"][0]["component"].as_str(), Some("param-view"));
             prop_assert_eq!(partial["chain"][0]["params"]["id"].as_str(), Some(seg.as_str()));
+            // Behavioral query filtering is enforced by webui-delivery; here we verify
+            // the handler emits the declared `allowedQuery` metadata accurately in chain JSON.
             prop_assert_eq!(partial["chain"][0]["allowedQuery"].as_str(), Some("allowed"));
-            let _ = unallowed_q;
         }
 
         // 3. Multi-segment path skips exact `:id` and matches `*rest` splat with joined rest param.

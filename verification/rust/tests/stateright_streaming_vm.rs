@@ -146,6 +146,62 @@ fn count_duplicate_ws_styles(html: &str) -> Option<String> {
 }
 
 impl StreamingVmModel {
+    fn replay_html_only(&self, ops: &[HostOp]) -> Option<String> {
+        let mut session = StreamingSession::new(
+            Arc::clone(&self.handler),
+            Arc::clone(&self.protocol),
+            SessionOptions::new("index.html", "/"),
+        )
+        .ok()?;
+        let mut full_html = String::new();
+        let start = session
+            .start(json!({ "a": "init-a", "b": "init-b" }))
+            .ok()?;
+        full_html.push_str(&String::from_utf8_lossy(&start.bytes));
+        for op in ops {
+            match *op {
+                HostOp::Resume {
+                    id,
+                    updatable,
+                    use_current,
+                } => {
+                    let mode = if updatable {
+                        BoundaryMode::Updatable
+                    } else {
+                        BoundaryMode::Final
+                    };
+                    let step = if use_current {
+                        session
+                            .resume_current(BoundaryInstanceId::from_raw(id), mode)
+                            .ok()?
+                    } else {
+                        session
+                            .resume(
+                                BoundaryInstanceId::from_raw(id),
+                                json!({ "a": format!("resumed-a-{id}"), "b": format!("resumed-b-{id}") }),
+                                mode,
+                            )
+                            .ok()?
+                    };
+                    full_html.push_str(&String::from_utf8_lossy(&step.bytes));
+                }
+                HostOp::Advance => {
+                    let step = session.advance().ok()?;
+                    full_html.push_str(&String::from_utf8_lossy(&step.bytes));
+                }
+                HostOp::Update { id } => {
+                    let patch = json!({ "a": "upd-a", "b": "upd-b" });
+                    let bytes = session
+                        .update(BoundaryInstanceId::from_raw(id), &patch)
+                        .ok()?;
+                    full_html.push_str(&String::from_utf8_lossy(&bytes));
+                }
+                HostOp::InvalidResume { .. } => {}
+            }
+        }
+        Some(full_html)
+    }
+
     fn replay(&self, ops: &[HostOp]) -> TraceState {
         let mut session = StreamingSession::new(
             Arc::clone(&self.handler),
@@ -261,7 +317,6 @@ impl StreamingVmModel {
                     }
                 }
                 HostOp::InvalidResume { id } => {
-                    let before_len = full_html.len();
                     let res = session.resume(
                         BoundaryInstanceId::from_raw(id),
                         json!({}),
@@ -271,12 +326,24 @@ impl StreamingVmModel {
                         violation = Some(format!("invalid resume({id}) unexpectedly succeeded"));
                         break;
                     }
-                    if full_html.len() != before_len {
-                        violation = Some("invalid resume emitted bytes".to_string());
-                        break;
-                    }
                     invalids_tried += 1;
                 }
+            }
+        }
+
+        // Verify that rejected InvalidResume calls had zero side effects on subsequent
+        // emitted bytes by comparing against an identical trace with InvalidResume omitted.
+        if violation.is_none() && invalids_tried > 0 {
+            let clean_ops: Vec<HostOp> = ops
+                .iter()
+                .cloned()
+                .filter(|op| !matches!(op, HostOp::InvalidResume { .. }))
+                .collect();
+            let clean_html = self.replay_html_only(&clean_ops);
+            if clean_html.as_deref() != Some(full_html.as_str()) {
+                violation = Some(
+                    "rejected invalid resume altered subsequent emitted streaming HTML".to_string(),
+                );
             }
         }
 

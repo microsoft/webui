@@ -77,12 +77,13 @@ Optional CSS bundling (`--css-bundle`) may concatenate component styles into a
   definitions that are purely private) into `WebUIProtocol.tokens` (sorted,
   deduplicated).
 - Theme resolution resolves referenced tokens and chained fallbacks at
-  build/serve time; unresolved required tokens fail explicitly with
-  `missing-theme-token` / `unthemed-token` diagnostics.
+  build/serve time; unresolved required tokens fail explicitly with the
+  `missing-theme-token` error, while tokens with a literal `var()` fallback
+  that no theme defines emit the non-fatal `unthemed-token` warning.
 
 ## Defining sources
 
-- `crates/webui-css/src/` & `crates/webui-css/tests/proptest_css.rs`
+- `crates/webui-css/src/` & `verification/rust/tests/proptest_css.rs`
 - `crates/webui-tokens/src/`
 - `crates/webui-parser/src/css_parser.rs` & `crates/webui-parser/src/css_light.rs`
 - `crates/webui-handler/src/html_encode.rs` (`style_text_needs_escape`)

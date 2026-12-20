@@ -20,8 +20,15 @@ every rule below to prevent SSR/hydration divergence.
      `new TextEncoder().encode(str).byteLength`, NOT JS UTF-16 code units).
      For example, `"A\u{1F642}".length === 5` (1 + 4 bytes) and lone UTF-16
      surrogates count as 3 bytes (U+FFFD) each.
-   - Accessing `.length.extra` or numeric string indexing (`"abc".0`) resolves
-     to missing (`None` / `undefined`).
+   - Accessing `.length.extra` or numeric string indexing (`"abc".0`):
+     - In the browser (`dotWalk`), `.length` is synthesized **only** on the
+       final segment, so `"abc".length.extra` and `"abc".0` resolve to
+       `undefined`.
+     - **Current server divergence:** Rust's `webui-state` JSON/tape walkers
+       currently return the synthetic `length` value immediately upon encountering
+       the `length` segment even if trailing segments follow (so `title.length.extra`
+       resolves to `title`'s UTF-8 byte length during SSR while the browser sees
+       `undefined`). Authors should not traverse past `.length`.
    - When an object has an actual own property named `"length"`, normal member
      lookup takes precedence.
 
@@ -116,7 +123,9 @@ every rule below to prevent SSR/hydration divergence.
 - **64-bit integers:** Large integers outside IEEE-754 safe range (`> 2^53 - 1`)
   are preserved verbatim in JSON serialization (`JsonTape` raw slices / `u64`/`i64`).
 - **Reserved `$webui` host state key:**
-  - `$webui.headEnd`, `$webui.bodyEnd`: trusted host HTML injections.
+  - `$webui.headEnd`, `$webui.bodyStart`, `$webui.bodyEnd`: trusted host HTML
+    injections (emitted before `</head>`, immediately after `<body>`, and
+    before `</body>`).
   - `$webui.assetBase`: per-request asset base override (validated for safe
     URL/attribute characters).
   - Reserved `$webui` keys are stripped from client-delivered `#webui-data` and
@@ -127,4 +136,4 @@ every rule below to prevent SSR/hydration divergence.
 - `crates/webui-expressions/src/lib.rs`
 - `crates/webui-state/src/source.rs` & `crates/webui-state/src/tape/`
 - `packages/webui-framework/src/template-conditions.ts` & `packages/webui-framework/src/element/diff.ts`
-- Parity tests: `crates/webui/tests/differential_oracle.rs`, `crates/webui/tests/js_ssr_differential_parity.rs`
+- Parity tests: `verification/rust/tests/differential_oracle.rs` (nightly), `crates/webui/tests/js_ssr_differential_parity.rs` (PR)

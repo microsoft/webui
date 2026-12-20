@@ -22,25 +22,58 @@ fn every_parser_diagnostic_code_is_documented_in_spec() {
     let root = workspace_root();
     let diag_src = fs::read_to_string(root.join("crates/webui-parser/src/diagnostic.rs"))
         .expect("read diagnostic.rs");
+    let fast_diag_src =
+        fs::read_to_string(root.join("crates/webui-parser/src/plugin/fast/diagnostic.rs"))
+            .expect("read plugin/fast/diagnostic.rs");
     let spec_src = fs::read_to_string(root.join("specs/template-syntax-and-diagnostics.md"))
         .expect("read specs/template-syntax-and-diagnostics.md");
 
-    let mut codes = Vec::new();
-    for line in diag_src.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("pub const ") {
-            if let Some((_, rhs)) = rest.split_once(": &str = \"") {
+    let mut fast_consts = std::collections::HashMap::new();
+    for stmt in fast_diag_src.split(';') {
+        let normalized: String = stmt.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some(idx) = normalized.find("const ") {
+            let rest = &normalized[idx + "const ".len()..];
+            if let Some((name, rhs)) = rest.split_once(": &str = \"") {
                 if let Some((code, _)) = rhs.split_once('"') {
-                    codes.push(code.to_string());
+                    fast_consts.insert(name.trim().to_string(), code.to_string());
                 }
             }
         }
     }
 
+    let mut codes = Vec::new();
+    let mut unparsed = Vec::new();
+    for stmt in diag_src.split(';') {
+        let normalized: String = stmt.split_whitespace().collect::<Vec<_>>().join(" ");
+        let Some(idx) = normalized.find("pub const ") else {
+            continue;
+        };
+        let rest = &normalized[idx + "pub const ".len()..];
+        let Some((name, rhs)) = rest.split_once(": &str = ") else {
+            continue;
+        };
+        if let Some(after_quote) = rhs.strip_prefix('"') {
+            if let Some((code, _)) = after_quote.split_once('"') {
+                codes.push(code.to_string());
+                continue;
+            }
+        }
+        if let Some(ident) = rhs.strip_prefix("crate::plugin::fast::diagnostic::") {
+            if let Some(code) = fast_consts.get(ident.trim()) {
+                codes.push(code.clone());
+                continue;
+            }
+        }
+        unparsed.push(format!("{name} = {rhs}"));
+    }
+
     assert!(
-        codes.len() >= 90,
-        "expected >= 90 diagnostic codes in diagnostic.rs, parsed {}",
-        codes.len()
+        unparsed.is_empty(),
+        "Failed to parse pub const diagnostic code declarations in diagnostic.rs: {unparsed:?}"
+    );
+    assert!(
+        !codes.is_empty(),
+        "expected diagnostic codes in diagnostic.rs"
     );
 
     let missing: Vec<String> = codes

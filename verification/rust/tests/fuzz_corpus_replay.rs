@@ -58,6 +58,7 @@ fn replay_fuzz_parser_html_corpus() {
 #[test]
 fn replay_fuzz_protocol_decode_corpus() {
     let mut seeds = corpus_files("fuzz_protocol_decode");
+    assert!(!seeds.is_empty(), "expected protocol_decode fuzz seeds");
     // Always exercise malformed/truncated varint and wire-type payloads too.
     seeds.push(vec![]);
     seeds.push(vec![0xff, 0xff, 0xff, 0xff, 0x0f]);

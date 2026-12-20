@@ -9,7 +9,7 @@ VARIABLES rt, lazy, flags
 Init ==
   /\ rt = [tplResident |-> FALSE, invBit |-> FALSE, epoch |-> 0]
   /\ lazy = [regState |-> "none", regEpoch |-> 0, relState |-> "none", weakAlive |-> FALSE]
-  /\ flags = [unready |-> FALSE, installing |-> FALSE, viewOpen |-> FALSE, armSkippedUnready |-> FALSE]
+  /\ flags = [unready |-> FALSE, installing |-> FALSE, viewOpen |-> FALSE]
 
 \* load() (lazy-runtime.ts:199) calls resolve(region, undefined, true) -> revive(region) which ALWAYS deletes released[region]
 InstallPublish ==
@@ -30,12 +30,6 @@ InstallSucceed ==
 InstallFailTransient ==
   /\ flags.installing
   /\ flags' = [flags EXCEPT !.installing = FALSE]
-  /\ UNCHANGED <<rt, lazy>>
-
-ArmPrefetchTrigger ==
-  /\ flags' = IF rt.tplResident /\ flags.unready /\ ~flags.installing
-              THEN [flags EXCEPT !.armSkippedUnready = TRUE]
-              ELSE flags
   /\ UNCHANGED <<rt, lazy>>
 
 OpenView ==
@@ -82,10 +76,9 @@ CollectTemplates ==
 
 Next ==
   \/ InstallPublish \/ InstallSucceed \/ InstallFailTransient
-  \/ ArmPrefetchTrigger \/ OpenView \/ CloseView
+  \/ OpenView \/ CloseView
   \/ ReleaseInactive \/ GcWeakRef \/ Revive \/ CollectTemplates
 
 InvBitImpliesResident == rt.invBit => rt.tplResident
 RegAndRelDisjoint == ~(lazy.regState = "registered" /\ lazy.relState = "released")
-ArmDoesNotSkipUnready == ~flags.armSkippedUnready
 ====

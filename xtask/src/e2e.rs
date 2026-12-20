@@ -232,6 +232,7 @@ pub fn run(args: &[String]) -> ExitCode {
     } else if level2 {
         set_env_var("WEBUI_CONFORMANCE_LEVEL", "level2");
     }
+    let mut requested_browsers: Option<Vec<String>> = None;
     if let Some(browsers_arg) = args.iter().find_map(|a| a.strip_prefix("--browsers=")) {
         let mut parsed = Vec::new();
         for raw in browsers_arg.split(',') {
@@ -258,6 +259,7 @@ pub fn run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
         set_env_var("WEBUI_BROWSERS", parsed.join(","));
+        requested_browsers = Some(parsed);
     }
 
     eprintln!("\n{} E2E tests", console::style("▸").cyan().bold());
@@ -274,34 +276,52 @@ pub fn run(args: &[String]) -> ExitCode {
     // are not recompiled with differing incremental settings.
     set_env_var("CARGO_INCREMENTAL", "0");
 
-    // Filter to apps that exist on disk (and honor --level1 / --level2 suite classification).
-    let suites: Vec<&PlaywrightSuite> = SUITES
-        .iter()
-        .filter(|suite| Path::new(suite.dir).join("package.json").exists())
-        .filter(|suite| {
-            if level1 {
-                matches!(
+    // Filter to apps that exist on disk (and honor --level1 / --level2 suite classification
+    // and --browsers overlap so Chromium-only example suites are not launched for Firefox/WebKit).
+    let mut suites: Vec<&PlaywrightSuite> = Vec::new();
+    for suite in SUITES.iter() {
+        if !Path::new(suite.dir).join("package.json").exists() {
+            continue;
+        }
+        let matches_level = if level1 {
+            matches!(
+                suite.name,
+                "webui-framework"
+                    | "todo-webui"
+                    | "hello-world"
+                    | "calculator"
+                    | "commerce"
+                    | "todo-fast"
+            )
+        } else if level2 {
+            matches!(
+                suite.name,
+                "webui-framework" | "todo-webui" | "webui-delivery"
+            )
+        } else {
+            true
+        };
+        if !matches_level {
+            continue;
+        }
+        if let Some(ref browsers) = requested_browsers {
+            let supports_multi_browser = matches!(suite.name, "webui-framework" | "webui-delivery");
+            let has_overlap = supports_multi_browser || browsers.iter().any(|b| b == "chromium");
+            if !has_overlap {
+                eprintln!(
+                    "  {} skipping suite '{}' (only supports chromium; requested --browsers={})",
+                    console::style("–").dim(),
                     suite.name,
-                    "webui-framework"
-                        | "todo-webui"
-                        | "hello-world"
-                        | "calculator"
-                        | "commerce"
-                        | "todo-fast"
-                )
-            } else if level2 {
-                matches!(
-                    suite.name,
-                    "webui-framework" | "todo-webui" | "webui-delivery"
-                )
-            } else {
-                true
+                    browsers.join(","),
+                );
+                continue;
             }
-        })
-        .collect();
+        }
+        suites.push(suite);
+    }
 
     if suites.is_empty() {
-        eprintln!("  No test suites with package.json found");
+        eprintln!("  No matching test suites found for the selected options");
         return ExitCode::FAILURE;
     }
 

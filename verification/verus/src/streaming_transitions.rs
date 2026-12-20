@@ -155,6 +155,7 @@ impl BoundaryCommitTracker {
             old(self).next_seq < u64::MAX,
         ensures
             final(self).well_formed(),
+            final(self).words@ =~= old(self).words@,
             match seq {
                 Some(s) => {
                     !old(self).terminal_emitted

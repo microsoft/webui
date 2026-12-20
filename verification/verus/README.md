@@ -16,8 +16,8 @@ completely unaffected.
 |---|---|---|
 | `src/html_encode_swar.rs` | `crates/webui-handler/src/html_encode.rs` | `needs_escape` bitmask equivalence, chunk-loop termination, and exact first-escape index equivalence for all slice lengths `N >= 0`. |
 | `src/expressions_stack.rs` | `crates/webui-expressions/src/lib.rs` | Stack-based logical operator counter termination, `<= 5` operator cap, and strict mixed `AND`/`OR` rejection. |
-| `src/json_tape_bounds.rs` | `crates/webui-state/src/tape/mod.rs` | `NODE_RAW_END_MASK` / `KEY_ESCAPED_FLAG` disjoint packing bijection and zero-panic slice bounds for arbitrary tape lengths. |
-| `src/streaming_transitions.rs` | `crates/webui-handler/src/streaming/session.rs` | Monotonic gapless `record_sequence`, single terminal record invariant, and `BoundaryInstanceId < 512` 16×`u32` bitset bounds & duplicate rejection. |
+| `src/json_tape_bounds.rs` | `crates/webui-state/src/tape/mod.rs` | `(raw_end, non_compact)` and `(key_len, escaped)` bit-packing bijections (`NODE_RAW_END_MASK` / `KEY_ESCAPED_FLAG`), plus numeric slice-bound range checks (`s <= e <= input_len`). |
+| `src/streaming_transitions.rs` | `packages/webui-framework/src/streaming-coordinator.ts` & `crates/webui-handler/src/streaming/session.rs` | Browser-shaped 16×`u32` bitset (`BoundaryInstanceId < 512`) bounds, duplicate rejection, and frame preservation, plus monotonic sequence numbering across modeled boundary commits and the single terminal record (note: the Rust server VM uses `[u64; 8]` and also sequences update/span-completion records). |
 
 ## Running Locally
 

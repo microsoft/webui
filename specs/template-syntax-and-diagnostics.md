@@ -58,9 +58,10 @@ produces compatible artifacts and actionable errors.
      caller `class`/`style`/attribute/`@event`/`w-ref`/`key` passthrough while
      emitting zero standalone `TemplateMeta`.
 
-## Stable diagnostic code inventory (94 codes)
+## Stable diagnostic code inventory (95 codes)
 
 Build-time authoring errors return `ParserError::Template(Box<Diagnostic>)`
+(and non-fatal warnings such as `unthemed-token` emit `Diagnostic::warning`)
 with a plain color-free message, `--> owner:line:column` span, source snippet,
 actionable `help:`, and one of these stable machine-readable codes (defined in
 `crates/webui-parser/src/diagnostic.rs`):
@@ -88,12 +89,13 @@ actionable `help:`, and one of these stable machine-readable codes (defined in
   `unexpected-closing-tag`, `unterminated-html-comment`,
   `unterminated-html-declaration`, `excessive-nesting`, `recursive-template`,
   `dynamic-annotation-xml-noscript`.
-- **DOM mode, Light CSS & tokens (11):** `light-dom-slot`,
+- **DOM mode, Light CSS & tokens (12):** `light-dom-slot`,
   `invalid-shadow-root-mode`, `invalid-shadow-root-option`,
   `reserved-light-dom-marker`, `light-scope-collision`,
-  `unsupported-light-css`, `dynamic-light-keyframe`, `invalid-css`,
-  `missing-theme-token`, `unthemed-token`, `multiple-outlets`.
-- **Streaming boundaries (14):** `missing-boundary-name`,
+  `unsupported-light-css`, `fast-light-dom-unsupported`,
+  `dynamic-light-keyframe`, `invalid-css`, `missing-theme-token`,
+  `unthemed-token` *(warning)*, `multiple-outlets`.
+- **Streaming boundaries (17):** `missing-boundary-name`,
   `invalid-boundary-name`, `duplicate-boundary-name`, `missing-boundary-key`,
   `boundary-in-repeat`, `invalid-boundary-key`, `invalid-boundary-attribute`,
   `invalid-boundary-fallback`, `boundary-not-deferrable`,

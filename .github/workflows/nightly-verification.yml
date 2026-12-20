@@ -90,7 +90,15 @@ jobs:
           cargo install --locked cargo-fuzz
 
       - name: Run timed fuzz target
-        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=${{ inputs.fuzz_seconds || '120' }}
+        env:
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '120' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$FUZZ_SECONDS" =~ ^[1-9][0-9]*$ ]] || (( FUZZ_SECONDS > 1200 )); then
+            echo "::error::Invalid fuzz_seconds '$FUZZ_SECONDS' (expected integer 1..1200)" >&2
+            exit 1
+          fi
+          cargo +nightly fuzz run ${{ matrix.target }} -- "-max_total_time=${FUZZ_SECONDS}"
 
       - name: Upload crash artifacts on failure
         if: failure()
@@ -165,10 +173,12 @@ jobs:
       - name: Install cargo-mutants
         run: cargo install --locked cargo-mutants
 
-      - name: Run mutation audit on high-risk kernels
-        run: |
-          cargo mutants -p microsoft-webui-expressions --timeout 60 --output target/mutants-expressions
-          cargo mutants -p microsoft-webui-handler --file crates/webui-handler/src/html_encode.rs --file crates/webui-handler/src/route_matcher.rs --timeout 60 --output target/mutants-handler
+      - name: Run mutation audit on webui-expressions
+        run: cargo mutants -p microsoft-webui-expressions --timeout 60 --output target/mutants-expressions
+
+      - name: Run mutation audit on webui-handler kernels
+        if: ${{ !cancelled() }}
+        run: cargo mutants -p microsoft-webui-handler --file crates/webui-handler/src/html_encode.rs --file crates/webui-handler/src/route_matcher.rs --timeout 60 --output target/mutants-handler
 
       - name: Upload mutation reports
         if: always()
