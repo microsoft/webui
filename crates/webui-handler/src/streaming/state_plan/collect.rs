@@ -135,6 +135,7 @@ struct KeyCollector<'a, 'req> {
     visited_hydration_roots: HashSet<&'a str>,
     has_route_host: bool,
     requires_full_state: bool,
+    key_limit_exceeded: bool,
 }
 
 impl<'a, 'req> KeyCollector<'a, 'req> {
@@ -169,6 +170,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
             visited_hydration_roots: HashSet::new(),
             has_route_host: false,
             requires_full_state,
+            key_limit_exceeded: false,
         }
     }
 
@@ -181,8 +183,16 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         raw_base
     }
 
+    #[inline]
+    fn note_key_budget(&mut self) {
+        if !self.requires_full_state && self.keys.len() > self.limit {
+            self.key_limit_exceeded = true;
+            self.keys.clear();
+        }
+    }
+
     fn insert_path_key(&mut self, path: &str, scope: &LoopScope<'a>) {
-        if self.requires_full_state {
+        if self.requires_full_state || self.key_limit_exceeded {
             return;
         }
         let Some(first) = path.split('.').next() else {
@@ -197,10 +207,11 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
             return;
         }
         self.keys.insert(first.to_owned());
+        self.note_key_budget();
     }
 
     fn collect_condition_keys(&mut self, condition: &ConditionExpr, scope: &LoopScope<'a>) {
-        if self.requires_full_state {
+        if self.requires_full_state || self.key_limit_exceeded {
             return;
         }
         let mut pending = vec![condition];
@@ -254,18 +265,20 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         } else if mode == StateProjectionMode::Keys as i32
             || (mode == StateProjectionMode::None as i32 && !data.hydration_keys.is_empty())
         {
-            self.keys.extend(data.hydration_keys.iter().cloned());
+            if !self.key_limit_exceeded {
+                for key in &data.hydration_keys {
+                    self.keys.insert(key.clone());
+                    if self.keys.len() > self.limit {
+                        self.key_limit_exceeded = true;
+                        self.keys.clear();
+                        break;
+                    }
+                }
+            }
         } else if mode != StateProjectionMode::None as i32 {
             self.requires_full_state = true;
             self.keys.clear();
         }
-    }
-
-    fn check_limit(&self) -> Result<()> {
-        if !self.requires_full_state && self.keys.len() > self.limit {
-            return Err(state_key_limit_error(self.limit));
-        }
-        Ok(())
     }
 
     fn visit_server_fragment(
@@ -336,7 +349,6 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                 &effective_scope,
                 selected_route,
             );
-            self.check_limit()?;
         }
         Ok(())
     }
@@ -595,7 +607,6 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
             return Err(HandlerError::MissingFragment(id.to_string()));
         }
         self.collect_component_hydration_keys(id);
-        self.check_limit()?;
         if let Some(fragment) = self.protocol.client_fragments.get(id) {
             for dependency in &fragment.dependencies {
                 self.pending
@@ -685,6 +696,10 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                 has_route_host: self.has_route_host,
                 requires_full_state: true,
             });
+        }
+
+        if self.key_limit_exceeded || self.keys.len() > self.limit {
+            return Err(state_key_limit_error(self.limit));
         }
 
         let mut keys: Vec<Box<str>> = self.keys.into_iter().map(String::into_boxed_str).collect();

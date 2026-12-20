@@ -1629,3 +1629,70 @@ fn full_state_static_plan_validates_missing_route_targets_up_front() {
         other => panic!("expected MissingFragment up front for Full strategy, got {other:?}"),
     }
 }
+
+#[test]
+fn queued_all_projection_component_wins_over_intermediate_key_cap_overflow() -> Result<()> {
+    // Parent route declares an `All` pending_component (queued earlier on the
+    // LIFO stack, so visited AFTER the matched child route whose 1,024 keys +
+    // `$webui` exceed `MAX_FROZEN_STATE_KEYS = 1,024`). Final plan must retain
+    // full state rather than rejecting mid-walk.
+    let child = WebUiFragmentRoute {
+        path: "wide".to_string(),
+        fragment_id: "wide-child".to_string(),
+        ..Default::default()
+    };
+    let parent = WebUiFragmentRoute {
+        path: "/p".to_string(),
+        fragment_id: "parent-route".to_string(),
+        pending_component: "all-pending".to_string(),
+        children: vec![child],
+        ..Default::default()
+    };
+    let fragments = HashMap::from([
+        (
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(Fragment::Route(parent)),
+                }],
+                contains_boundary: false,
+            },
+        ),
+        ("parent-route".to_string(), FragmentList::default()),
+        ("wide-child".to_string(), FragmentList::default()),
+        ("all-pending".to_string(), FragmentList::default()),
+    ]);
+    let mut doc = WebUIProtocol::new(fragments);
+    doc.initial_state_strategy = InitialStateStrategy::Components as i32;
+    doc.components.insert(
+        "parent-route".to_string(),
+        ComponentData {
+            hydration_mode: StateProjectionMode::None as i32,
+            ..Default::default()
+        },
+    );
+    doc.components.insert(
+        "wide-child".to_string(),
+        ComponentData {
+            hydration_mode: StateProjectionMode::Keys as i32,
+            hydration_keys: (0..1_024).map(|i| format!("k{i}")).collect(),
+            ..Default::default()
+        },
+    );
+    doc.components.insert(
+        "all-pending".to_string(),
+        ComponentData {
+            hydration_mode: StateProjectionMode::All as i32,
+            ..Default::default()
+        },
+    );
+    let protocol = Protocol::new(doc);
+
+    let plan = protocol.continuation_state_plan("index.html", "/p/wide")?;
+    assert!(
+        plan.requires_full_state,
+        "queued StateProjectionMode::All component must yield full-state plan instead of failing key cap"
+    );
+    assert!(plan.keys.is_empty());
+    Ok(())
+}
