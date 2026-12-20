@@ -2152,27 +2152,36 @@ fn last_error_is_isolated_across_concurrent_threads() {
                 // Trigger an error on this thread with a thread-unique invalid plugin name.
                 let bad_plugin = CString::new(format!("nonexistent-plugin-{tid}")).unwrap();
                 let ptr = webui_handler_create_with_plugin(bad_plugin.as_ptr());
-                assert!(ptr.is_null());
 
                 // Synchronize so all 4 threads hold distinct errors simultaneously before any reads.
                 set_b.wait();
-                let err = last_error_string().expect("expected thread-local error");
-                assert!(
-                    err.contains(&format!("nonexistent-plugin-{tid}")),
-                    "thread {tid} observed wrong thread-local error: {err}"
-                );
+                let err = last_error_string();
 
-                // Synchronize again before any thread runs a subsequent FFI call.
+                // Synchronize again before any thread runs a subsequent FFI call so no worker
+                // can panic between barriers and deadlock the others.
                 read_b.wait();
                 let ok_handler = webui_handler_create();
-                assert!(!ok_handler.is_null());
-                webui_handler_destroy(ok_handler);
+                let created_ok = !ok_handler.is_null();
+                if created_ok {
+                    webui_handler_destroy(ok_handler);
+                }
+                if !ptr.is_null() {
+                    webui_handler_destroy(ptr);
+                }
+                (tid, ptr.is_null(), err, created_ok)
             })
         })
         .collect();
 
     for handle in handles {
-        handle.join().expect("thread panicked");
+        let (tid, bad_was_null, err, created_ok) = handle.join().expect("thread panicked");
+        assert!(bad_was_null, "thread {tid} unexpectedly created handler");
+        let err = err.unwrap_or_else(|| panic!("thread {tid} expected thread-local error"));
+        assert!(
+            err.contains(&format!("nonexistent-plugin-{tid}")),
+            "thread {tid} observed wrong thread-local error: {err}"
+        );
+        assert!(created_ok, "thread {tid} failed subsequent valid FFI call");
     }
 }
 
