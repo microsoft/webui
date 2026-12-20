@@ -2,9 +2,22 @@ name: Nightly Formal & Deep Verification
 
 on:
   schedule:
-    # Run daily at 06:00 UTC.
+    # Run automatically every night at 06:00 UTC on the default branch.
     - cron: '0 6 * * *'
   workflow_dispatch:
+    inputs:
+      proptest_cases:
+        description: 'Number of proptest cases per property'
+        required: false
+        default: '10000'
+      fuzz_seconds:
+        description: 'Seconds to run each cargo-fuzz target'
+        required: false
+        default: '120'
+
+concurrency:
+  group: nightly-verification-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -16,6 +29,7 @@ jobs:
   deep-oracles-and-stateright:
     name: Deep Proptest, Differential Oracles & Stateright
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/build
@@ -26,9 +40,9 @@ jobs:
       - name: Build TypeScript packages for Rust<->TS parity
         run: pnpm --filter @microsoft/webui-framework build
 
-      - name: Run deep proptest (10,000 cases/property)
+      - name: Run deep proptest
         env:
-          PROPTEST_CASES: '10000'
+          PROPTEST_CASES: ${{ inputs.proptest_cases || '10000' }}
         run: |
           cargo test --locked -p microsoft-webui-state --test proptest_tape
           cargo test --locked -p microsoft-webui-expressions --test proptest_expressions
@@ -47,8 +61,9 @@ jobs:
           cargo test --locked --release -p microsoft-webui-handler --test stateright_delivery_epochs
 
   miri-ffi:
-    name: Miri C FFI & State UB Check
+    name: Miri C FFI UB Check
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install nightly with Miri
@@ -62,6 +77,7 @@ jobs:
   cargo-fuzz:
     name: Structure-Aware & Byte Fuzzing (cargo-fuzz)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -79,9 +95,8 @@ jobs:
           rustup toolchain install nightly --profile minimal
           cargo install --locked cargo-fuzz
 
-      - name: Run timed fuzz target (120s)
-        working-directory: fuzz
-        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=120
+      - name: Run timed fuzz target
+        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=${{ inputs.fuzz_seconds || '120' }}
 
       - name: Upload crash artifacts on failure
         if: failure()
@@ -94,8 +109,14 @@ jobs:
   kani-bounded-proofs:
     name: Kani Bounded Model Checking
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Rust 1.100.0
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.0
+
       - name: Install Kani
         run: |
           cargo install --locked kani-verifier
@@ -112,14 +133,20 @@ jobs:
   verus-unbounded-proofs:
     name: Verus Unbounded Z3 Deductive Proofs
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Download & run Verus release binary
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          VERUS_URL="$(curl -fsSL https://api.github.com/repos/verus-lang/verus/releases/latest \
+          VERUS_URL="$(curl -fsSL --retry 3 --retry-all-errors \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/verus-lang/verus/releases/latest \
             | python3 -c "import sys, json; assets = json.load(sys.stdin)['assets']; print(next(a['browser_download_url'] for a in assets if 'x86-linux' in a['name'] and a['name'].endswith('.zip')))")"
-          curl -fsSL "$VERUS_URL" -o "$RUNNER_TEMP/verus.zip"
+          curl -fsSL --retry 3 --retry-all-errors "$VERUS_URL" -o "$RUNNER_TEMP/verus.zip"
           unzip -q "$RUNNER_TEMP/verus.zip" -d "$RUNNER_TEMP/verus"
           VERUS_BIN="$(find "$RUNNER_TEMP/verus" -name verus -type f | head -n 1)"
           chmod +x "$VERUS_BIN"
@@ -128,6 +155,7 @@ jobs:
   mutation-testing:
     name: Mutation Testing (cargo-mutants)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/build
@@ -154,6 +182,7 @@ jobs:
   multi-browser-level1-conformance:
     name: 3-Browser Level-1 Conformance (Chromium + Firefox + WebKit)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/build
@@ -161,13 +190,59 @@ jobs:
           skip-build: 'true'
           save-rust-cache: 'false'
 
-      - name: Build packages & native Node addons
+      - name: Build TypeScript packages & CLI binary
         run: |
           pnpm build
-          cargo xtask build-node-addons --release
+          cargo build -p microsoft-webui-cli
 
       - name: Install Chromium, Firefox, and WebKit
         run: pnpm exec playwright install --with-deps chromium firefox webkit
 
-      - name: Run Level-1 behavioral conformance across all 3 browser engines
-        run: cargo xtask e2e --level1 --browsers=chromium,firefox,webkit
+      - name: Run Level-1 framework conformance across Chromium, Firefox, and WebKit
+        env:
+          WEBUI_CONFORMANCE_LEVEL: level1
+          WEBUI_BROWSERS: chromium,firefox,webkit
+        run: cargo xtask build-node-addons --release -- pnpm --filter @microsoft/webui-framework test:e2e
+
+      - name: Run delivery conformance across Chromium, Firefox, and WebKit
+        env:
+          WEBUI_BROWSERS: chromium,firefox,webkit
+        run: cargo xtask build-node-addons --release -- pnpm --filter @microsoft/webui-delivery test:e2e
+
+  nightly-summary:
+    name: Nightly Verification Summary
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - deep-oracles-and-stateright
+      - miri-ffi
+      - cargo-fuzz
+      - kani-bounded-proofs
+      - verus-unbounded-proofs
+      - mutation-testing
+      - multi-browser-level1-conformance
+    steps:
+      - name: Write job summary & fail if any nightly check failed
+        env:
+          RESULTS_JSON: ${{ toJson(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ['RESULTS_JSON'])
+          summary_path = os.environ.get('GITHUB_STEP_SUMMARY')
+          lines = ["## Nightly Formal & Deep Verification Summary", "", "| Job | Result |", "|---|---|"]
+          failed = []
+          for name, info in sorted(needs.items()):
+              res = info.get('result', 'unknown')
+              icon = "✅" if res == "success" else "❌"
+              lines.append(f"| `{name}` | {icon} `{res}` |")
+              if res != "success":
+                  failed.append(f"{name}={res}")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          if failed:
+              print(f"::error::Nightly verification failed: {', '.join(failed)}", file=sys.stderr)
+              sys.exit(1)
+          PY

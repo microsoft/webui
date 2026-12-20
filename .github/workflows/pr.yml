@@ -199,7 +199,7 @@ jobs:
         env:
           WEBUI_CONFORMANCE_LEVEL: level1
           WEBUI_BROWSERS: firefox,webkit
-        run: pnpm --filter @microsoft/webui-framework exec playwright test tests/fixtures/fastcheck-oracle/ tests/fixtures/attr/ tests/fixtures/list/
+        run: cargo xtask build-node-addons --release -- pnpm --filter @microsoft/webui-framework exec playwright test tests/fixtures/fastcheck-oracle/ tests/fixtures/attr/ tests/fixtures/list/
 
       - name: Regenerate baselines (on failure)
         if: failure()
