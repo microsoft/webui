@@ -1,14 +1,12 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { FLUSH_UPDATES } from '../../../src/render-scheduler.js';
 import { expect, test, type Page } from '@playwright/test';
 
 type RenderHost = HTMLElement & {
   value: string;
   $whenRendered(): Promise<void>;
   $whenRendered<T>(callback: () => T): Promise<Awaited<T> | undefined>;
-  [FLUSH_UPDATES](): void;
   captureInChanged: boolean;
   throwInChanged: boolean;
   pending: Promise<void> | undefined;

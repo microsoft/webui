@@ -67,12 +67,15 @@ fn check_runtime_dependencies(output: &[u8]) -> Result<(), String> {
                 | "microsoft-webui-projection"
                 | "rolldown"
                 | "oxc"
+                | "regex"
+                | "regex-automata"
+                | "regex-lite"
         ) || package.starts_with("rolldown_")
             || package.starts_with("oxc_")
         {
             return Err(format!(
                 "WebUI handler addon has a production dependency on {package}; \
-                 gate compiler dependencies behind the build feature (parser dev-tests are allowed)"
+                 core runtime handlers must not pull compiler crates or regex engines"
             ));
         }
     }

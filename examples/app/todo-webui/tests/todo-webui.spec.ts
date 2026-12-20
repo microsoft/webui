@@ -25,7 +25,7 @@ test.describe('SSR rendering', () => {
     await expect(doneItem).toContainText('Buy groceries');
   });
 
-  test('compiled template is a metadata object', async ({ page }) => {
+  test('compiled template is a metadata object', { tag: '@level2' }, async ({ page }) => {
     await page.goto('/');
     const meta = await page.evaluate(() => {
       const template = window.__webui?.templates?.['todo-app'];

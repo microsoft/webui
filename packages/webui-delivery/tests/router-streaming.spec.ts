@@ -4,7 +4,7 @@
 import { createServer, request, type Server, type ServerResponse } from 'node:http';
 import { writeFile } from 'node:fs/promises';
 import { test, expect } from '@playwright/test';
-import type { PartialResponse } from '../src/cache.js';
+import type { PartialResponse } from '@microsoft/webui-delivery/resources.js';
 
 type StreamingTestWindow = typeof window & {
   __webui?: {

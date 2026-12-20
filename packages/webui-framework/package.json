@@ -230,9 +230,11 @@
     "test:e2e:update-snapshots": "pnpm typecheck:e2e && playwright test --update-snapshots"
   },
   "devDependencies": {
+    "@microsoft/webui": "workspace:*",
     "@microsoft/webui-test-support": "workspace:*",
     "@playwright/test": "catalog:",
     "@types/node": "catalog:",
+    "fast-check": "catalog:",
     "typescript": "catalog:"
   }
 }

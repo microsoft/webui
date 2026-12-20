@@ -1,0 +1,163 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Deterministic PR regression replay of all committed `fuzz/corpus/` seeds.
+//!
+//! Ensures every fuzz seed (and any future minimized crash reproducer checked
+//! into `fuzz/corpus/<target>/`) is automatically replayed during `cargo test`
+//! without requiring `cargo-fuzz` or `libfuzzer-sys` on the developer machine.
+
+#![allow(clippy::disallowed_methods)]
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use webui_css::{minify_css, CssMinifyOptions};
+use webui_handler::{BoundaryMode, Protocol, SessionOptions, StreamingSession, WebUIHandler};
+use webui_parser::{ComponentRegistration, HtmlParser};
+use webui_protocol::{html_scan, WebUIProtocol};
+use webui_state::{JsonTapeBuf, StateSource};
+
+fn corpus_files(target: &str) -> Vec<Vec<u8>> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .join("fuzz")
+        .join("corpus")
+        .join(target);
+    let mut inputs = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                inputs.push(fs::read(&path).expect("read fuzz seed"));
+            }
+        }
+    }
+    inputs
+}
+
+#[test]
+fn replay_fuzz_parser_html_corpus() {
+    let seeds = corpus_files("fuzz_parser_html");
+    assert!(!seeds.is_empty(), "expected parser fuzz seeds");
+    for data in seeds {
+        if let Ok(input) = std::str::from_utf8(&data) {
+            let mut parser = HtmlParser::new();
+            let _ = parser
+                .component_registry_mut()
+                .register_component(ComponentRegistration::new("fuzz-card", input, None, true));
+            let _ = parser.parse("index.html", input);
+        }
+    }
+}
+
+#[test]
+fn replay_fuzz_protocol_decode_corpus() {
+    let mut seeds = corpus_files("fuzz_protocol_decode");
+    assert!(!seeds.is_empty(), "expected protocol_decode fuzz seeds");
+    // Always exercise malformed/truncated varint and wire-type payloads too.
+    seeds.push(vec![]);
+    seeds.push(vec![0xff, 0xff, 0xff, 0xff, 0x0f]);
+    seeds.push(vec![0x0a, 0x99, 0x01, 0x00]);
+    for data in seeds {
+        if let Ok(proto) = WebUIProtocol::from_protobuf(&data) {
+            let _ = Protocol::new(proto);
+        }
+        let _ = Protocol::from_protobuf(&data);
+    }
+}
+
+#[test]
+fn replay_fuzz_css_minify_corpus() {
+    let seeds = corpus_files("fuzz_css_minify");
+    assert!(!seeds.is_empty(), "expected css_minify fuzz seeds");
+    let opts = CssMinifyOptions::default();
+    for data in seeds {
+        if let Ok(input) = std::str::from_utf8(&data) {
+            let once = minify_css(input, opts);
+            let twice = minify_css(&once, opts);
+            let thrice = minify_css(&twice, opts);
+            assert_eq!(
+                twice, thrice,
+                "CSS minifier failed to converge on fuzz seed"
+            );
+        }
+    }
+}
+
+#[test]
+fn replay_fuzz_json_tape_corpus() {
+    let seeds = corpus_files("fuzz_json_tape");
+    assert!(!seeds.is_empty(), "expected json_tape fuzz seeds");
+    let mut buf = JsonTapeBuf::new();
+    for data in seeds {
+        if let Ok(input) = std::str::from_utf8(&data) {
+            let tape_res = buf.parse(input);
+            let serde_res = serde_json::from_str::<Value>(input);
+            if let (Ok(tape), Ok(val)) = (tape_res, serde_res) {
+                assert_eq!(
+                    tape.as_state_ref().is_truthy(),
+                    val.as_state_ref().is_truthy()
+                );
+                assert!(tape.as_state_ref().json_equals(val.as_state_ref()));
+                let mut canonical = Vec::new();
+                let _ = tape.root().write_tape_canonical_json(&mut canonical);
+            }
+        }
+    }
+}
+
+#[test]
+fn replay_fuzz_html_scan_corpus() {
+    let seeds = corpus_files("fuzz_html_scan");
+    assert!(!seeds.is_empty(), "expected html_scan fuzz seeds");
+    for data in seeds {
+        let _ = html_scan::find_tag_close(&data, 0);
+        let _ = html_scan::find_comment_end(&data, 0);
+        let _ = html_scan::find_cdata_end(&data, 0);
+        for tag in ["script", "style", "textarea", "title", "xmp"] {
+            let end = html_scan::find_raw_text_close(&data, 0, tag);
+            assert!(end <= data.len());
+        }
+        if let Ok(text) = std::str::from_utf8(&data) {
+            let _ = html_scan::parse_html_tag(text, 0);
+        }
+    }
+}
+
+#[test]
+fn replay_fuzz_preload_hoist_corpus() {
+    let seeds = corpus_files("fuzz_preload_hoist");
+    assert!(!seeds.is_empty(), "expected preload_hoist fuzz seeds");
+    let entry = r#"<!doctype html><html><head></head><body><boundary name="b"><fallback><p>wait</p></fallback>{{{payload}}}</boundary></body></html>"#;
+    let mut parser = HtmlParser::new();
+    parser.parse("index.html", entry).expect("parse entry");
+    let proto = Arc::new(Protocol::new(WebUIProtocol::new(
+        parser.into_fragment_records(),
+    )));
+    let handler = Arc::new(WebUIHandler::new());
+
+    for data in seeds {
+        if let Ok(raw_html) = std::str::from_utf8(&data) {
+            let mut session = StreamingSession::new(
+                Arc::clone(&handler),
+                Arc::clone(&proto),
+                SessionOptions::new("index.html", "/"),
+            )
+            .expect("session");
+            let start = session.start(json!({})).expect("start");
+            let desc = start.boundary.expect("boundary");
+            session.advance().expect("defer");
+            let _ = session.resume(
+                desc.instance_id,
+                json!({ "payload": raw_html }),
+                BoundaryMode::Final,
+            );
+            let _ = session.advance();
+        }
+    }
+}

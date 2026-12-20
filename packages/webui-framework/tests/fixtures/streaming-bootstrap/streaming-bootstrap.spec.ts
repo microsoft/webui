@@ -5,7 +5,7 @@ import { expect, test } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import type { StreamingFixtureAssets } from '@microsoft/webui-test-support/fixture-streaming';
-import type { TemplateMeta } from '../../../src/template-types.js';
+import type { TemplateMeta } from '@microsoft/webui-framework';
 import type { BoundaryBootstrap } from '../../../src/streaming-protocol.js';
 
 test.beforeEach(async ({ page }) => {

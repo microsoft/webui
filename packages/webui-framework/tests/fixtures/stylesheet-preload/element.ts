@@ -1,12 +1,12 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '../../../src/runtime.js';
-import { linkStyles } from '../../../src/styles/link.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import {
   registerTemplateData,
   WebUIElement,
-} from '../../../src/index.js';
+} from '@microsoft/webui-framework';
 import {
   preloadComponentAssetStyles,
 } from '../../../src/element/link-styles.js';

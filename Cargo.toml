@@ -7,7 +7,12 @@ members = [
     "examples/app/commerce/server",
     "examples/demo/server",
 ]
-exclude = ["examples/integration/tauri"]
+exclude = [
+    "examples/integration/tauri",
+    "fuzz",
+    "verification/rust",
+    "verification/verus",
+]
 resolver = "2"
 
 [workspace.package]

@@ -13,7 +13,7 @@ test('adopts formatted repeat items in place', async ({ page }) => {
 test('creates repeat items with the same formatting edges as SSR', async ({ page }) => {
   await page.goto('/ssr-adoption/fixture.html');
   const library = page.locator('adoption-library');
-  await expect(library).toHaveJSProperty('$ready', true);
+  await expect.poll(() => library.evaluate(el => el.matches(':defined'))).toBe(true);
   await library.getByRole('button', { name: 'Add project' }).click();
   await expect(library.locator('adoption-project')).toHaveCount(3);
   const formatting = await library.locator('[aria-label="Projects"]').evaluate(section =>

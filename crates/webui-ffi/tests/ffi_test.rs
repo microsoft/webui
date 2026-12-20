@@ -2137,3 +2137,143 @@ fn virtual_repeat_ssr_matches_rust_handler_byte_for_byte_across_ffi() {
         assert!(ffi_out.contains(&format!("nonce=\"{nonce_str}\"")));
     }
 }
+
+#[test]
+fn last_error_is_isolated_across_concurrent_threads() {
+    use std::sync::{Arc, Barrier};
+
+    let set_barrier = Arc::new(Barrier::new(4));
+    let read_barrier = Arc::new(Barrier::new(4));
+    let handles: Vec<_> = (0..4)
+        .map(|tid| {
+            let set_b = Arc::clone(&set_barrier);
+            let read_b = Arc::clone(&read_barrier);
+            std::thread::spawn(move || unsafe {
+                // Trigger an error on this thread with a thread-unique invalid plugin name.
+                let bad_plugin = CString::new(format!("nonexistent-plugin-{tid}")).unwrap();
+                let ptr = webui_handler_create_with_plugin(bad_plugin.as_ptr());
+
+                // Synchronize so all 4 threads hold distinct errors simultaneously before any reads.
+                set_b.wait();
+                let err = last_error_string();
+
+                // Synchronize again before any thread runs a subsequent FFI call so no worker
+                // can panic between barriers and deadlock the others.
+                read_b.wait();
+                let ok_handler = webui_handler_create();
+                let created_ok = !ok_handler.is_null();
+                if created_ok {
+                    webui_handler_destroy(ok_handler);
+                }
+                if !ptr.is_null() {
+                    webui_handler_destroy(ptr);
+                }
+                (tid, ptr.is_null(), err, created_ok)
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        let (tid, bad_was_null, err, created_ok) = handle.join().expect("thread panicked");
+        assert!(bad_was_null, "thread {tid} unexpectedly created handler");
+        let err = err.unwrap_or_else(|| panic!("thread {tid} expected thread-local error"));
+        assert!(
+            err.contains(&format!("nonexistent-plugin-{tid}")),
+            "thread {tid} observed wrong thread-local error: {err}"
+        );
+        assert!(created_ok, "thread {tid} failed subsequent valid FFI call");
+    }
+}
+
+#[test]
+fn shared_protocol_and_handler_support_concurrent_renders_before_destroy() {
+    let mut fragments = HashMap::new();
+    fragments.insert(
+        "index.html".to_string(),
+        FragmentList {
+            fragments: vec![
+                WebUIFragment::raw("<p>"),
+                WebUIFragment::signal("msg", false),
+                WebUIFragment::raw("</p>"),
+            ],
+            contains_boundary: false,
+        },
+    );
+    let proto_bytes = WebUIProtocol::new(fragments).to_protobuf().unwrap();
+
+    struct SendPtr<T>(*mut T);
+    impl<T> Copy for SendPtr<T> {}
+    impl<T> Clone for SendPtr<T> {
+        fn clone(&self) -> Self {
+            *self
+        }
+    }
+    impl<T> SendPtr<T> {
+        fn as_ptr(self) -> *mut T {
+            self.0
+        }
+    }
+    // SAFETY: `webui_handler_t` and `webui_protocol_t` are explicitly thread-safe for concurrent
+    // shared renders while alive, and all worker threads join before either handle is destroyed.
+    unsafe impl<T> Send for SendPtr<T> {}
+
+    unsafe {
+        let handler = webui_handler_create();
+        assert!(!handler.is_null());
+        let protocol = prepare_protocol(&proto_bytes);
+        let handler_ptr = SendPtr(handler);
+        let protocol_ptr = SendPtr(protocol);
+
+        let workers: Vec<_> = (0..4)
+            .map(|worker| {
+                std::thread::spawn(move || {
+                    let h = handler_ptr.as_ptr();
+                    let p = protocol_ptr.as_ptr();
+                    let entry_c = CString::new("index.html").unwrap();
+                    let path_c = CString::new("/").unwrap();
+                    for iter in 0..8 {
+                        let msg = format!("w{worker}-i{iter}");
+                        let state_c = CString::new(format!(r#"{{"msg":"{msg}"}}"#)).unwrap();
+                        let res = webui_handler_render(
+                            h,
+                            p,
+                            state_c.as_ptr(),
+                            entry_c.as_ptr(),
+                            path_c.as_ptr(),
+                        );
+                        assert!(
+                            !res.is_null(),
+                            "concurrent FFI render failed: {}",
+                            last_error_string().unwrap_or_default()
+                        );
+                        let html = take_rendered_document(res);
+                        assert_eq!(html, format!("<p>{msg}</p>"));
+                    }
+                })
+            })
+            .collect();
+
+        for w in workers {
+            w.join().expect("worker thread panicked");
+        }
+        webui_protocol_destroy(protocol);
+        webui_handler_destroy(handler);
+    }
+}
+
+#[test]
+fn invalid_utf8_c_strings_are_rejected_without_ub() {
+    let invalid_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
+    let bad_ptr = invalid_utf8.as_ptr() as *const std::os::raw::c_char;
+    unsafe {
+        let bad_handler = webui_handler_create_with_plugin(bad_ptr);
+        assert!(bad_handler.is_null());
+        assert!(last_error_string().is_some());
+
+        let handler = webui_handler_create();
+        assert!(!handler.is_null());
+        webui_handler_set_nonce(handler, bad_ptr);
+        assert!(last_error_string().is_some());
+        webui_handler_destroy(handler);
+    }
+}

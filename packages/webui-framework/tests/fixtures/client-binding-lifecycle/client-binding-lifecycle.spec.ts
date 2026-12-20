@@ -81,7 +81,7 @@ test.describe('client binding lifecycle', () => {
     await page.goto('/client-binding-lifecycle/fixture.html');
     await page.waitForFunction(() => {
       const el = document.querySelector('#ssr-parent-seed');
-      return (el as HTMLElement & { $ready?: boolean } | null)?.$ready === true;
+      return (el)?.matches(':defined') === true;
     });
   });
 

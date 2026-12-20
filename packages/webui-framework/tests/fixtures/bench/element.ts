@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '../../../src/runtime.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 /**
  * Benchmark fixture — a component with many bindings to measure setter batching.
  *
@@ -15,7 +15,7 @@ import { startRuntime } from '../../../src/runtime.js';
  */
 
 import { FLUSH_UPDATES } from '../../../src/render-scheduler.js';
-import { WebUIElement, observable } from '../../../src/index.js';
+import { WebUIElement, observable } from '@microsoft/webui-framework';
 
 startRuntime();
 

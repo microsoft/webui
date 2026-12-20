@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '../../../src/runtime.js';
-import { WebUIElement, observable } from '../../../src/index.js';
-import { createStreamText, type StreamText } from '../../../src/stream-text.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { WebUIElement, observable } from '@microsoft/webui-framework';
+import { createStreamText, type StreamText } from '@microsoft/webui-framework/stream-text.js';
 
 interface Turn {
   id: string;

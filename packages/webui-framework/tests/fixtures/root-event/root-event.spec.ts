@@ -9,7 +9,7 @@ test.describe('root-event fixture', () => {
     await page.waitForSelector('test-root-event');
     await page.waitForFunction(() => {
       const el = document.querySelector('test-root-event');
-      return el && (el as any).$ready === true;
+      return el && el.matches(':defined');
     });
   });
 

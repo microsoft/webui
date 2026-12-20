@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { FLUSH_UPDATES } from '../../../src/render-scheduler.js';
 import { expect, test } from '@playwright/test';
 
 test.describe('non-bubbling event fixture', () => {
@@ -20,7 +19,7 @@ test.describe('non-bubbling event fixture', () => {
       const field = root.querySelector('.field') as HTMLInputElement;
       field.focus();
       field.blur();
-      host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+      await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
       return {
         focuses: host.focuses,
         blurs: host.blurs,
@@ -39,12 +38,12 @@ test.describe('non-bubbling event fixture', () => {
   });
 
   test('error and mouseenter bindings fire', async ({ page }) => {
-    const result = await page.evaluate(() => {
+    const result = await page.evaluate(async () => {
       const host = document.querySelector('test-non-bubbling') as any;
       const root = host.shadowRoot ?? host;
       root.querySelector('.thumb').dispatchEvent(new Event('error'));
       root.querySelector('.box').dispatchEvent(new MouseEvent('mouseenter'));
-      host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+      await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
       return { errors: host.errors, enters: host.enters };
     });
 
@@ -53,12 +52,12 @@ test.describe('non-bubbling event fixture', () => {
   });
 
   test('non-bubbling bindings inside a repeat keep their item scope', async ({ page }) => {
-    const result = await page.evaluate(() => {
+    const result = await page.evaluate(async () => {
       const host = document.querySelector('test-non-bubbling') as any;
       const root = host.shadowRoot ?? host;
       const rows = root.querySelectorAll('.row-input');
       (rows[1] as HTMLInputElement).focus();
-      host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+      await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
       return { rowCount: rows.length, lastRowId: host.lastRowId };
     });
 
@@ -69,13 +68,13 @@ test.describe('non-bubbling event fixture', () => {
   test('application-defined events fire even when dispatched without bubbles', async ({ page }) => {
     // `new CustomEvent(name)` defaults to bubbles: false, and an app-defined
     // name can never appear in a framework-shipped event list.
-    const result = await page.evaluate(() => {
+    const result = await page.evaluate(async () => {
       const host = document.querySelector('test-non-bubbling') as any;
       const root = host.shadowRoot ?? host;
       const widget = root.querySelector('.widget');
       const picked = new CustomEvent('ui-picked');
       widget.dispatchEvent(picked);
-      host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+      await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
       return { picks: host.picks, bubbles: picked.bubbles };
     });
 
@@ -84,14 +83,14 @@ test.describe('non-bubbling event fixture', () => {
   });
 
   test('a bubbling application-defined event still reaches its binding from a descendant', async ({ page }) => {
-    const result = await page.evaluate(() => {
+    const result = await page.evaluate(async () => {
       const host = document.querySelector('test-non-bubbling') as any;
       const root = host.shadowRoot ?? host;
       const widget = root.querySelector('.widget');
       const child = document.createElement('span');
       widget.appendChild(child);
       child.dispatchEvent(new CustomEvent('ui-picked', { bubbles: true }));
-      host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+      await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
       return host.picks;
     });
 
@@ -101,14 +100,14 @@ test.describe('non-bubbling event fixture', () => {
   test('a binding fires when an ancestor stops propagation before the render root', async ({ page }) => {
     // A listener on the bound element runs during the target phase, before an
     // ancestor can stop anything. One on the render root would be suppressed.
-    const result = await page.evaluate(() => {
+    const result = await page.evaluate(async () => {
       const host = document.querySelector('test-non-bubbling') as any;
       const root = host.shadowRoot ?? host;
       const guard = root.querySelector('.guard') as HTMLElement;
       guard.addEventListener('click', (event: Event) => event.stopPropagation());
       const button = root.querySelector('.guarded') as HTMLButtonElement;
       button.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }));
-      host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+      await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
       return host.guardedClicks;
     });
 
@@ -116,22 +115,22 @@ test.describe('non-bubbling event fixture', () => {
   });
 
   test('listeners are removed when a repeat block instance is removed', async ({ page }) => {
-    const result = await page.evaluate(() => {
+    const result = await page.evaluate(async () => {
       const host = document.querySelector('test-non-bubbling') as any;
       const root = host.shadowRoot ?? host;
       const removed = root.querySelectorAll('.row-input')[1] as HTMLInputElement;
 
       // Positive control: the same node, same dispatch, before its block is torn down.
       removed.dispatchEvent(new FocusEvent('focus'));
-      host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+      await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
       const before = host.lastRowId;
 
       host.items = [{ id: 'a' }];
-      host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+      await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
 
       host.lastRowId = '';
       removed.dispatchEvent(new FocusEvent('focus'));
-      host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+      await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
 
       return { before, rows: root.querySelectorAll('.row-input').length, after: host.lastRowId };
     });

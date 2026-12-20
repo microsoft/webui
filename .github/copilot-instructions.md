@@ -133,6 +133,7 @@ Every code change ships with tests. No exceptions.
 - Run the **targeted** crate first (`cargo test -p <crate>`), then the full workspace (`cargo test --workspace`).
 - Never remove, weaken, or `#[ignore]` an existing test unless the user explicitly asks.
 - Performance, caching, serialization, and codegen changes must include adversarial parity and edge-case tests — see the matrix in `skills/testing/SKILL.md`.
+- **Formal verification & Outside Harness (`specs/verification.md`):** Changes touching parsers/scanners/CSS/JSON/protobuf, pure bit-level/bounds kernels, async/concurrent state machines, `unsafe`/FFI, cross-layer directives/expressions, or retained browser structures must ship with the matching verification artifact (`proptest`/fuzz seed, Verus proof, Stateright/TLA-ts/`fast-check` model, Miri test, Level-1 black-box fixture + differential parity case, or WeakRef/CDP leak gate) as defined in `specs/verification.md`.
 
 ---
 

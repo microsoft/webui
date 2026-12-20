@@ -26,6 +26,7 @@ import type {
   VirtualScrollToOptions,
   VirtualSeedV1,
 } from '../template-types.js';
+export type { VirtualFocusRecoveredDetail, VirtualRangeDetail };
 import {
   announcePolite,
   consumeRepeatSeed,

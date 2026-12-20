@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { FLUSH_UPDATES } from '../../../src/render-scheduler.js';
 import { expect, test } from '@playwright/test';
 
 test.beforeEach(async ({ page }) => {
@@ -98,7 +97,7 @@ for (const tag of ['test-owner-shadow', 'test-owner-light']) {
       customElements.define('test-owner-probe', IframeOwnerProbe);
     });
 
-    const result = await page.evaluate((tag) => {
+    const result = await page.evaluate(async (tag) => {
       const iframe = document.querySelector<HTMLIFrameElement>('#owner-document-frame');
       const target = iframe?.contentDocument;
       if (!target) throw new Error('fixture iframe has no document');
@@ -170,11 +169,11 @@ for (const tag of ['test-owner-shadow', 'test-owner-light']) {
         host.label = 'updated';
         host.showConditional = false;
         host.items = [];
-        host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+        await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
         const cleared = snapshot();
         host.showConditional = true;
         host.items = [{ id: 'second' }, { id: 'third' }];
-        host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+        await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
         return {
           initial,
           cleared,
@@ -245,7 +244,6 @@ declare global {
     showConditional: boolean;
     items: { id: string }[];
     readonly $ready: boolean;
-    [FLUSH_UPDATES](): void;
   }
 
   interface TestOwnerProbe extends HTMLElement {

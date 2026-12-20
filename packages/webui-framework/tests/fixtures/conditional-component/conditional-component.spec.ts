@@ -14,7 +14,7 @@ test.describe('conditional-component', () => {
     await page.goto('/conditional-component/fixture.html');
     await page.waitForFunction(() => {
       const el = document.querySelector('test-cond-parent') as any;
-      return el && el.$ready === true;
+      return el && el.matches(':defined');
     });
   });
 
@@ -36,7 +36,7 @@ test.describe('conditional-component', () => {
     await page.waitForFunction(() => {
       const parent = document.querySelector('test-cond-parent') as any;
       const child = parent.shadowRoot?.querySelector('test-child-comp');
-      return child && child.$ready === true;
+      return child && child.matches(':defined');
     }, null, { timeout: 2000 });
 
     await page.evaluate(() => {
@@ -53,7 +53,7 @@ test.describe('conditional-component', () => {
     await page.waitForFunction(() => {
       const parent = document.querySelector('test-cond-parent') as any;
       const child = parent.shadowRoot?.querySelector('test-child-comp');
-      return child && child.shadowRoot && child.$ready === true;
+      return child && child.shadowRoot && child.matches(':defined');
     }, null, { timeout: 2000 });
 
     const result = await page.evaluate(() => {
@@ -70,7 +70,7 @@ test.describe('conditional-component', () => {
   test('nested: mid and grandchild components mount through two <if> layers', async ({ page }) => {
     await page.waitForFunction(() => {
       const el = document.querySelector('test-nested-cond-parent') as any;
-      return el && el.$ready === true;
+      return el && el.matches(':defined');
     });
 
     const before = await page.evaluate(() => {
@@ -86,9 +86,9 @@ test.describe('conditional-component', () => {
     await page.waitForFunction(() => {
       const parent = document.querySelector('test-nested-cond-parent') as any;
       const mid = parent.shadowRoot?.querySelector('test-mid-comp');
-      if (!mid || !mid.shadowRoot || !mid.$ready) return false;
+      if (!mid || !mid.shadowRoot || !mid.matches(':defined')) return false;
       const grandchild = mid.shadowRoot.querySelector('test-grandchild-comp');
-      return grandchild && grandchild.shadowRoot && grandchild.$ready === true;
+      return grandchild && grandchild.shadowRoot && grandchild.matches(':defined');
     }, null, { timeout: 2000 });
 
     const result = await page.evaluate(() => {
@@ -96,9 +96,9 @@ test.describe('conditional-component', () => {
       const mid = parent.shadowRoot?.querySelector('test-mid-comp');
       const grandchild = mid?.shadowRoot?.querySelector('test-grandchild-comp');
       return {
-        midReady: mid?.$ready,
+        midReady: mid?.matches(':defined'),
         midText: mid?.shadowRoot?.querySelector('.mid-label')?.textContent,
-        grandchildReady: grandchild?.$ready,
+        grandchildReady: grandchild?.matches(':defined'),
         grandchildText: grandchild?.shadowRoot?.querySelector('.grandchild-text')?.textContent,
       };
     });
@@ -117,7 +117,7 @@ test.describe('conditional-component', () => {
     await page.waitForFunction(() => {
       const parent = document.querySelector('test-cond-parent') as any;
       const child = parent.shadowRoot?.querySelector('test-child-comp');
-      return child && child.shadowRoot && child.$ready === true;
+      return child && child.shadowRoot && child.matches(':defined');
     }, null, { timeout: 2000 });
 
     const result = await page.evaluate(() => {

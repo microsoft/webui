@@ -8,7 +8,7 @@ test.describe('light DOM structural bindings', () => {
     await page.goto('/light-dom-structural/fixture.html');
     await page.waitForFunction(() => {
       const element = document.querySelector('test-light-dom-structural');
-      return element && (element as unknown as { $ready?: boolean }).$ready === true;
+      return element && element.matches(':defined');
     });
   });
 
@@ -38,14 +38,12 @@ test.describe('light DOM structural bindings', () => {
 
   test('creates the same text-only structure entirely on the client', async ({ page }) => {
     const result = await page.evaluate(() => {
-      const element = document.createElement('test-light-dom-structural') as HTMLElement & {
-        $ready?: boolean;
-      };
+      const element = document.createElement('test-light-dom-structural');
       element.id = 'client-light-structural';
       document.body.appendChild(element);
       return {
         hasShadow: element.shadowRoot !== null,
-        ready: element.$ready === true,
+        ready: element.matches(':defined'),
         text: element.textContent,
       };
     });

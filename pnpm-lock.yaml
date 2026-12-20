@@ -228,6 +228,9 @@ catalogs:
     esbuild:
       specifier: ^0.28.2
       version: 0.28.2
+    fast-check:
+      specifier: ^4.1.1
+      version: 4.11.1
     terser:
       specifier: ^5.51.3
       version: 5.51.4
@@ -735,6 +738,9 @@ importers:
 
   packages/webui-framework:
     devDependencies:
+      '@microsoft/webui':
+        specifier: workspace:*
+        version: link:../webui
       '@microsoft/webui-test-support':
         specifier: workspace:*
         version: link:../webui-test-support
@@ -744,6 +750,9 @@ importers:
       '@types/node':
         specifier: 'catalog:'
         version: 26.5.1
+      fast-check:
+        specifier: 'catalog:'
+        version: 4.11.1
       typescript:
         specifier: 'catalog:'
         version: 7.0.2
@@ -1342,6 +1351,10 @@ packages:
     resolution: {integrity: sha512-hIS4idWWai69NezIdRt2xFVofaF4j+6INOpJlVOLDO8zXGpUVEVzIYk12UUi2JzjEzWL3IOAxcTubgz9Po0yXw==}
     engines: {node: '>= 18'}
 
+  fast-check@4.11.1:
+    resolution: {integrity: sha512-Kj5b8mS4aSm19XLX0jMewF+uixh57G8Uw2kE5vhjXETUuJzAQ6r3j3c3intUplKjbw4q8nq9UkBHeSHw4gw5tA==}
+    engines: {node: '>=12.17.0'}
+
   finalhandler@2.1.1:
     resolution: {integrity: sha512-S8KoZgRZN+a5rNwqTxlZZePjT/4cnm0ROV70LedRHZ0p8u9fRID0hJUZQpkKLzro8LfmC8sx23bY6tVNxv8pQA==}
     engines: {node: '>= 18.0.0'}
@@ -1469,6 +1482,9 @@ packages:
   proxy-addr@2.0.8:
     resolution: {integrity: sha512-5nnx0yGyVUcY6t9RnWcARWtwT9F1D8O9rt08htPvnd49W1IgZtmLkhu9WfMzQj1cFxjHIO6connUNVW5k7AVyQ==}
     engines: {node: '>= 0.10'}
+
+  pure-rand@8.4.2:
+    resolution: {integrity: sha512-vvuOGgcuPJAirlHvuQw1TrOiw7ptaIXXmIbNuiNOY6lNGJJH49PQ1Kj4nd783nPdQhQdicgOjVI2yI/9BD6/Ng==}
 
   qs@6.17.1:
     resolution: {integrity: sha512-jd3COkaKVgGUW+ZHyEHCG9bH7RoaaiWuMgzsIBjUMVjLAaWGWpoUAVwljVvBHxRu/2qEHnadLGZrkutYUBPQJA==}
@@ -2097,6 +2113,10 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
+  fast-check@4.11.1:
+    dependencies:
+      pure-rand: 8.4.2
+
   finalhandler@2.1.1:
     dependencies:
       debug: 4.4.3
@@ -2209,6 +2229,8 @@ snapshots:
     dependencies:
       forwarded: 0.2.0
       ipaddr.js: 1.9.1
+
+  pure-rand@8.4.2: {}
 
   qs@6.17.1:
     dependencies:

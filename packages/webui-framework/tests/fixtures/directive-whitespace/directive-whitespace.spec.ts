@@ -4,7 +4,6 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { buildFixtureEntries, workspaceRoot } from '@microsoft/webui-test-support/fixture-build';
-import { FLUSH_UPDATES } from '../../../src/render-scheduler.js';
 import { expect, test, type Page } from '@playwright/test';
 import {
   buildBrowserModule,
@@ -118,12 +117,12 @@ async function exerciseMinimal(page: Page, fixture: DirectiveCase): Promise<void
   await expectOriginalElements(page);
   await expect(page.locator('test-directive-whitespace if, test-directive-whitespace for')).toHaveCount(0);
 
-  await page.evaluate(() => {
+  await page.evaluate(async () => {
     const host = document.querySelector('test-directive-whitespace')!;
     host.label = 'Updated';
     host.message = { ...host.message, label: 'Updated' };
     host.items = host.items.map(item => ({ ...item, label: `${item.label}!` }));
-    host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+    await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
   });
   await expect(buttons).toHaveText(fixture.kind === 'if' ? ['Updated'] : ['Alpha!', 'Beta!']);
   if (fixture.kind === 'for') {
@@ -132,35 +131,35 @@ async function exerciseMinimal(page: Page, fixture: DirectiveCase): Promise<void
       document.querySelector('test-directive-whitespace')!.selected)).toBe('b');
   }
 
-  await page.evaluate(({ kind, message }) => {
+  await page.evaluate(async ({ kind, message }) => {
     const host = document.querySelector('test-directive-whitespace')!;
     if (message) host.message = { ...host.message, enabled: false };
     else if (kind === 'if') host.enabled = false;
     else host.items = [];
-    host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+    await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
   }, fixture);
   await expect(buttons).toHaveCount(0);
   expect(await page.evaluate(() => window.__directiveWhitespaceSsr
     .filter(element => element.tagName === 'BUTTON')
     .every(element => !element.isConnected))).toBe(true);
 
-  await page.evaluate(({ kind, message }) => {
+  await page.evaluate(async ({ kind, message }) => {
     const host = document.querySelector('test-directive-whitespace')!;
     if (message) host.message = { ...host.message, enabled: true };
     else if (kind === 'if') host.enabled = true;
     else host.items = [{ id: 'c', label: 'New', visible: true, detail: true, children: [] }];
-    host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+    await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
   }, fixture);
   await expect(buttons).toHaveText(fixture.kind === 'if' ? ['Updated'] : ['New']);
   expect(await buttons.evaluateAll(elements =>
     elements.map(element => element.parentElement?.tagName))).toEqual([fixture.parent]);
 
   if (fixture.conditions === 2) {
-    await page.evaluate(() => {
+    await page.evaluate(async () => {
       const host = document.querySelector('test-directive-whitespace')!;
       host.ready = false;
       host.message = { ...host.message, ready: false };
-      host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+      await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
     });
     await expect(buttons).toHaveCount(0);
     await expect(page.locator('test-directive-whitespace article > footer')).toHaveCount(1);
@@ -183,12 +182,12 @@ async function exerciseKeyed(page: Page): Promise<void> {
   await expectOriginalElements(page);
   await expect(root.locator('if, for, [key]')).toHaveCount(0);
 
-  await page.evaluate(() => {
+  await page.evaluate(async () => {
     const host = document.querySelector('test-directive-whitespace')!;
     host.items = [...host.items].reverse().map(item => ({
       ...item, label: `${item.label}!`, children: [...item.children].reverse().map(child => ({ ...child })),
     }));
-    host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+    await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
   });
   await expect(root.locator('.pick')).toHaveText(['Beta!', 'Alpha!']);
   await expect(root.locator('.child')).toHaveText(['B child 2', 'B child 1', 'A child 2', 'A child 1']);
@@ -211,30 +210,30 @@ async function exerciseKeyed(page: Page): Promise<void> {
   await root.locator('.tail').click();
   await expect(root.locator('output')).toHaveText('tail');
 
-  await page.evaluate(() => {
+  await page.evaluate(async () => {
     const host = document.querySelector('test-directive-whitespace')!;
     host.items = host.items.map(item => ({ ...item, visible: item.id !== 'a', detail: true }));
     host.ready = false;
-    host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+    await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
   });
   await expect(root.locator('button')).toHaveCount(3);
   await expect(root.locator('article > .rows > div > .pick')).toHaveText(['Beta!']);
   await expect(root.locator('.detail')).toHaveText(['Beta!']);
   await expect(root.locator('footer')).toHaveCount(0);
 
-  await page.evaluate(() => {
+  await page.evaluate(async () => {
     const host = document.querySelector('test-directive-whitespace')!;
     host.enabled = false;
-    host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+    await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
   });
   await expect(root.locator('button, .rows, .detail')).toHaveCount(0);
   await expect(root.locator('output')).toHaveText('tail');
-  await page.evaluate(() => {
+  await page.evaluate(async () => {
     const host = document.querySelector('test-directive-whitespace')!;
     host.enabled = true;
     host.ready = true;
     host.items = host.items.map(item => ({ ...item, visible: true }));
-    host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+    await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
   });
   await expect(root.locator('button')).toHaveCount(7);
   await expect(root.locator('article > .rows > div > .pick')).toHaveText(['Beta!', 'Alpha!']);

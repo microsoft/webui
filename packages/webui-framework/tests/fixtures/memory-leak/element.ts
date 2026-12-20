@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '../../../src/runtime.js';
-import '../../../src/lazy-entry.js';
-import { hydrationCompletion, whenHydrated } from '../../../src/hydration-completion.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import '@microsoft/webui-framework/lazy.js';
+import { hydrationCompletion, whenHydrated } from '@microsoft/webui-framework/hydration.js';
 import { FLUSH_UPDATES } from '../../../src/render-scheduler.js';
 import {
   WebUIElement,
@@ -12,7 +12,7 @@ import {
   getTemplate,
   observable,
   retainSSRState,
-} from '../../../src/index.js';
+} from '@microsoft/webui-framework';
 import { releaseNonRoutedSSRBootstrapState } from '../../../src/template-registry.js';
 
 startRuntime({ renderCompletion: hydrationCompletion });

@@ -266,4 +266,45 @@ test.describe('WeakRef memory-leak gate (--expose-gc)', () => {
       `concurrent $whenRendered()/$whenHydrated() retained ${gc.alive}/${gc.total} WeakRefs`,
     ).toBe(0);
   });
+
+  test('9. CDP JSEventListeners, DOM Nodes, and JSHeapUsedSize stay bounded after churn cycles', async ({ page }) => {
+    await cdp.send('Performance.enable');
+    const sampleMetrics = async (): Promise<Record<string, number>> => {
+      await cdp.send('HeapProfiler.collectGarbage');
+      await page.evaluate(() => (window as unknown as { gc?: () => void }).gc?.());
+      await cdp.send('HeapProfiler.collectGarbage');
+      const { metrics } = await cdp.send('Performance.getMetrics');
+      return Object.fromEntries(metrics.map(m => [m.name, m.value]));
+    };
+
+    // Warm up once, then capture post-GC baseline.
+    await page.evaluate(() => window.__leakHarness.runIfToggleScenario(50));
+    await page.evaluate(() => window.__leakHarness.reset());
+    const before = await sampleMetrics();
+
+    // Run 400 mount/unmount cycles of components, <for> rows, and <if> branches.
+    await page.evaluate(() => window.__leakHarness.runComponentDestroyScenario(200, 'destroy'));
+    await page.evaluate(() => window.__leakHarness.runForReplaceAndClearScenario(200));
+    await page.evaluate(() => window.__leakHarness.clearForList());
+    await page.evaluate(() => window.__leakHarness.runIfToggleScenario(200));
+    await page.evaluate(() => window.__leakHarness.reset());
+
+    const after = await sampleMetrics();
+    const listenerDelta = (after.JSEventListeners ?? 0) - (before.JSEventListeners ?? 0);
+    const nodeDelta = (after.Nodes ?? 0) - (before.Nodes ?? 0);
+    const heapDeltaBytes = (after.JSHeapUsedSize ?? 0) - (before.JSHeapUsedSize ?? 0);
+
+    expect(
+      listenerDelta,
+      `CDP JSEventListeners grew by ${listenerDelta} after churn (${before.JSEventListeners} -> ${after.JSEventListeners})`,
+    ).toBeLessThanOrEqual(4);
+    expect(
+      nodeDelta,
+      `CDP DOM Nodes grew by ${nodeDelta} after churn (${before.Nodes} -> ${after.Nodes})`,
+    ).toBeLessThanOrEqual(32);
+    expect(
+      heapDeltaBytes,
+      `CDP JSHeapUsedSize grew by ${heapDeltaBytes} bytes after churn`,
+    ).toBeLessThanOrEqual(4 * 1024 * 1024);
+  });
 });

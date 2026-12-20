@@ -1,0 +1,257 @@
+name: Nightly Formal & Deep Verification
+
+on:
+  schedule:
+    # Run automatically every night at 06:00 UTC on the default branch.
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      proptest_cases:
+        description: 'Number of proptest cases per property'
+        required: false
+        default: '10000'
+      fuzz_seconds:
+        description: 'Seconds to run each cargo-fuzz target'
+        required: false
+        default: '120'
+
+concurrency:
+  group: nightly-verification-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  deep-oracles-and-stateright:
+    name: Deep Proptest, Differential Oracles & Stateright
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/build
+        with:
+          skip-build: 'true'
+          save-rust-cache: 'false'
+
+      - name: Build TypeScript packages for Rust<->TS parity
+        run: pnpm --filter @microsoft/webui-framework build
+
+      - name: Run deep proptest, differential oracles, fuzz replay & Stateright
+        env:
+          PROPTEST_CASES: ${{ inputs.proptest_cases || '10000' }}
+        run: |
+          cargo test --manifest-path verification/rust/Cargo.toml --release --test proptest_tape
+          cargo test --manifest-path verification/rust/Cargo.toml --release --test proptest_expressions
+          cargo test --manifest-path verification/rust/Cargo.toml --release --test proptest_css
+          cargo test --manifest-path verification/rust/Cargo.toml --release --test proptest_handler_kernels
+          cargo test --manifest-path verification/rust/Cargo.toml --release --test differential_oracle
+          cargo test --manifest-path verification/rust/Cargo.toml --release --test fuzz_corpus_replay
+          cargo test --manifest-path verification/rust/Cargo.toml --release --test stateright_streaming_vm
+          cargo test --manifest-path verification/rust/Cargo.toml --release --test stateright_delivery_epochs
+          cargo test --locked -p microsoft-webui --test ssr_allocation_budget --test spec_drift_guards
+
+  miri-ffi:
+    name: Miri C FFI UB Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install nightly with Miri
+        run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+
+      - name: Run Miri (strict provenance) on webui-ffi C ABI
+        env:
+          MIRIFLAGS: '-Zmiri-strict-provenance'
+        run: cargo +nightly miri test -p microsoft-webui-ffi --test ffi_test
+
+  cargo-fuzz:
+    name: Structure-Aware & Byte Fuzzing (cargo-fuzz)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_parser_html
+          - fuzz_css_minify
+          - fuzz_protocol_decode
+          - fuzz_json_tape
+          - fuzz_html_scan
+          - fuzz_preload_hoist
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install nightly & cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install --locked cargo-fuzz
+
+      - name: Run timed fuzz target
+        env:
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '120' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$FUZZ_SECONDS" =~ ^[1-9][0-9]*$ ]] || (( FUZZ_SECONDS > 1200 )); then
+            echo "::error::Invalid fuzz_seconds '$FUZZ_SECONDS' (expected integer 1..1200)" >&2
+            exit 1
+          fi
+          cargo +nightly fuzz run ${{ matrix.target }} -- "-max_total_time=${FUZZ_SECONDS}"
+
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+          retention-days: 14
+
+  verus-unbounded-proofs:
+    name: Verus Unbounded Z3 Deductive Proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download & run pinned Verus release binary
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERUS_TAG: release/0.2026.12.13.c2ee748
+          VERUS_RUST_TOOLCHAIN: 1.100.1
+        run: |
+          set -euo pipefail
+          # Install the exact rustup toolchain expected by this pinned Verus release
+          # before invoking the Verus launcher.
+          rustup toolchain install "${VERUS_RUST_TOOLCHAIN}" --profile minimal
+          VERUS_URL="$(curl -fsSL --retry 3 --retry-all-errors \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/verus-lang/verus/releases/tags/${VERUS_TAG}" \
+            | python3 -c "import sys, json; assets = json.load(sys.stdin)['assets']; print(next(a['browser_download_url'] for a in assets if 'x86-linux' in a['name'] and a['name'].endswith('.zip')))")"
+          curl -fsSL --retry 3 --retry-all-errors "$VERUS_URL" -o "$RUNNER_TEMP/verus.zip"
+          unzip -q "$RUNNER_TEMP/verus.zip" -d "$RUNNER_TEMP/verus"
+          VERUS_BIN="$(find "$RUNNER_TEMP/verus" -name verus -type f | head -n 1)"
+          chmod +x "$VERUS_BIN"
+          "$VERUS_BIN" --crate-type=lib verification/verus/src/lib.rs
+
+  tla-ts-models:
+    name: TLA+ TypeScript State-Machine Models (TLA-ts)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/setup@703c52620218391530e48b9e8870d5c0082e1b9b # v2.1.0
+        with:
+          version: 12.26.0
+          runtime: node@26
+          install: false
+
+      - name: Install TLA-ts (tla@0.0.22) and verify all TypeScript TLA+ models
+        run: |
+          set -euo pipefail
+          TLA_DIR="$RUNNER_TEMP/tla-runner"
+          mkdir -p "$TLA_DIR"
+          npm --prefix "$TLA_DIR" install --no-save tla@0.0.22 --registry=https://registry.npmjs.org/
+          for spec in verification/tla/*.tla; do
+            cfg="${spec%.tla}.cfg"
+            echo "▸ Verifying $(basename "$spec")"
+            "$TLA_DIR/node_modules/.bin/tla" "$spec" -config "$cfg" -deadlock -noTE
+          done
+
+  mutation-testing:
+    name: Mutation Testing (cargo-mutants)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/build
+        with:
+          skip-build: 'true'
+          save-rust-cache: 'false'
+
+      - name: Install cargo-mutants
+        run: cargo install --locked cargo-mutants
+
+      - name: Run mutation audit on webui-expressions
+        run: cargo mutants -p microsoft-webui-expressions --timeout 60 --output target/mutants-expressions
+
+      - name: Run mutation audit on webui-handler kernels
+        if: ${{ !cancelled() }}
+        run: cargo mutants -p microsoft-webui-handler --file crates/webui-handler/src/html_encode.rs --file crates/webui-handler/src/route_matcher.rs --timeout 60 --output target/mutants-handler
+
+      - name: Upload mutation reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-mutants-reports
+          path: target/mutants-*/
+          retention-days: 14
+
+  multi-browser-level1-conformance:
+    name: 3-Browser Level-1 Conformance (Chromium + Firefox + WebKit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/build
+        with:
+          skip-build: 'true'
+          save-rust-cache: 'false'
+
+      - name: Build TypeScript packages & CLI binary
+        run: |
+          pnpm build
+          cargo build -p microsoft-webui-cli
+
+      - name: Install Chromium, Firefox, and WebKit
+        run: pnpm exec playwright install --with-deps chromium firefox webkit
+
+      - name: Run Level-1 framework conformance across Chromium, Firefox, and WebKit
+        env:
+          WEBUI_CONFORMANCE_LEVEL: level1
+          WEBUI_BROWSERS: chromium,firefox,webkit
+        run: cargo xtask build-node-addons --release -- pnpm --filter @microsoft/webui-framework test:e2e
+
+      - name: Run delivery conformance across Chromium, Firefox, and WebKit
+        env:
+          WEBUI_BROWSERS: chromium,firefox,webkit
+        run: cargo xtask build-node-addons --release -- pnpm --filter @microsoft/webui-delivery test:e2e
+
+  nightly-summary:
+    name: Nightly Verification Summary
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - deep-oracles-and-stateright
+      - miri-ffi
+      - cargo-fuzz
+      - verus-unbounded-proofs
+      - tla-ts-models
+      - mutation-testing
+      - multi-browser-level1-conformance
+    steps:
+      - name: Write job summary & fail if any nightly check failed
+        env:
+          RESULTS_JSON: ${{ toJson(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ['RESULTS_JSON'])
+          summary_path = os.environ.get('GITHUB_STEP_SUMMARY')
+          lines = ["## Nightly Formal & Deep Verification Summary", "", "| Job | Result |", "|---|---|"]
+          failed = []
+          for name, info in sorted(needs.items()):
+              res = info.get('result', 'unknown')
+              icon = "✅" if res == "success" else "❌"
+              lines.append(f"| `{name}` | {icon} `{res}` |")
+              if res != "success":
+                  failed.append(f"{name}={res}")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          if failed:
+              print(f"::error::Nightly verification failed: {', '.join(failed)}", file=sys.stderr)
+              sys.exit(1)
+          PY

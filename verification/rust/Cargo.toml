@@ -1,0 +1,20 @@
+[package]
+name = "webui-verification"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+microsoft-webui = { path = "../../crates/webui" }
+microsoft-webui-css = { path = "../../crates/webui-css" }
+microsoft-webui-expressions = { path = "../../crates/webui-expressions" }
+microsoft-webui-handler = { path = "../../crates/webui-handler" }
+microsoft-webui-parser = { path = "../../crates/webui-parser" }
+microsoft-webui-protocol = { path = "../../crates/webui-protocol", features = ["projection-manifest"] }
+microsoft-webui-state = { path = "../../crates/webui-state" }
+proptest = { version = "1.6.0", default-features = false, features = ["std"] }
+serde_json = "1.0.157"
+stateright = "0.31.0"
+tempfile = "3.27.0"

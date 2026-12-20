@@ -7,7 +7,7 @@ test('light DOM raw updates preserve static and conditional siblings', async ({ 
   await page.goto('/raw-html-light/fixture.html');
   await page.waitForFunction(() => {
     const element = document.querySelector('test-raw-html-light');
-    return element && (element as unknown as { $ready?: boolean }).$ready === true;
+    return element && element.matches(':defined');
   });
 
   const host = page.locator('test-raw-html-light');
@@ -90,7 +90,7 @@ test('raw HTML parses in the live table context', async ({ page }) => {
   await page.goto('/raw-html-light/fixture.html');
   await page.waitForFunction(() => {
     const element = document.querySelector('test-raw-html-light');
-    return element && (element as unknown as { $ready?: boolean }).$ready === true;
+    return element && element.matches(':defined');
   });
 
   const rows = page.locator('test-raw-html-light .rows');

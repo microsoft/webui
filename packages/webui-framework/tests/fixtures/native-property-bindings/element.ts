@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { observable, WebUIElement } from '../../../src/index.js';
-import { startRuntime } from '../../../src/runtime.js';
-import { renderCompletion } from '../../../src/render-completion-entry.js';
+import { observable, WebUIElement } from '@microsoft/webui-framework';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
 
 export class ExtDemoBox extends HTMLElement {
   payload: unknown;
