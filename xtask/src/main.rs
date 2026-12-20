@@ -195,7 +195,7 @@ fn usage() -> ExitCode {
            bench <target> [-- <extra>] [--save-baseline NAME | --baseline NAME]\n  \
                        List all: list\n  \
                        Criterion: parser, handler, protocol, expressions, state, contact-book, streaming, all\n  \
-                       Framework (browser): dom-ops, runtime, conditions, virtualization, render-completion\n  \
+                       Framework (browser): dom-ops, runtime, conditions, virtualization\n  \
                        Integration: node-addon, streaming-resource, streaming-e2e-ttfb, streaming-browser, lazy-hydration\n  \
                        Streaming suite: streaming-all/full\n  \
                        Baselines: --save-baseline NAME records, --baseline NAME compares\n  \

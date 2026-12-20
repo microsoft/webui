@@ -863,9 +863,13 @@ const CASE_RUNNERS = Object.freeze({
 
       const urgentDelays = [];
       let urgentDoneResolve;
-      const urgentAllDone = new Promise((resolve) => {
+      let urgentDoneReject;
+      const urgentAllDone = new Promise((resolve, reject) => {
         urgentDoneResolve = resolve;
+        urgentDoneReject = reject;
       });
+      // Prevent unhandledRejection if an urgent tick fails before Promise.all awaits it.
+      urgentAllDone.catch(() => {});
 
       const scheduleUrgentTick = (step, postedAtOverride = null) => {
         const postedAt = postedAtOverride ?? performance.now();
@@ -873,14 +877,18 @@ const CASE_RUNNERS = Object.freeze({
         channel.port1.onmessage = async () => {
           channel.port1.close();
           channel.port2.close();
-          const expectedText = `urgent-${step}`;
-          await app.setUrgentInput(expectedText);
-          const committedAt = performance.now();
-          urgentDelays.push(committedAt - postedAt);
-          if (step < INTERRUPT_COUNT) {
-            scheduleUrgentTick(step + 1);
-          } else {
-            urgentDoneResolve();
+          try {
+            const expectedText = `urgent-${step}`;
+            await app.setUrgentInput(expectedText);
+            const committedAt = performance.now();
+            urgentDelays.push(committedAt - postedAt);
+            if (step < INTERRUPT_COUNT) {
+              scheduleUrgentTick(step + 1);
+            } else {
+              urgentDoneResolve();
+            }
+          } catch (error) {
+            urgentDoneReject(error);
           }
         };
         channel.port2.postMessage(null);
@@ -892,13 +900,16 @@ const CASE_RUNNERS = Object.freeze({
       // cannot hide their blocking mount before tick #1 is posted.
       scheduleUrgentTick(1, t0);
 
-      const richCommittedAt = await richCommitPromise;
-      const jsMs = richCommittedAt - t0;
-      const paintPromise = jsOnly
-        ? Promise.resolve(null)
-        : afterPaint().then(() => performance.now() - t0);
-
-      await urgentAllDone;
+      const richDone = richCommitPromise.then((committedAt) => ({
+        jsMs: committedAt - t0,
+        paintPromise: jsOnly
+          ? Promise.resolve(null)
+          : afterPaint().then(() => performance.now() - t0),
+      }));
+      const [{ jsMs, paintPromise }] = await Promise.all([
+        richDone,
+        urgentAllDone,
+      ]);
       const paintMs = await paintPromise;
 
       const cards = surface.querySelectorAll(

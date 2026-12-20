@@ -51,13 +51,6 @@ pub(crate) const SUITES: &[FrameworkBench] = &[
         needs_native_addons: false,
         supports_baselines: false,
     },
-    FrameworkBench {
-        name: "render-completion",
-        script: "benchmarks/render-completion.mjs",
-        description: "Nested render-completion latency and retained heap snapshot benchmark",
-        needs_native_addons: false,
-        supports_baselines: false,
-    },
 ];
 
 pub(crate) fn find(name: &str) -> Option<&'static FrameworkBench> {
@@ -194,50 +187,81 @@ fn resolve_existing_file(root: &Path, raw: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(&candidate).ok().or(Some(candidate))
 }
 
-fn existing_local_addons(root: &Path) -> Option<Addons> {
-    if let (Ok(runtime), Ok(builder)) = (
-        std::env::var("WEBUI_ADDON_PATH"),
-        std::env::var("WEBUI_BUILD_ADDON_PATH"),
-    ) {
-        if let (Some(runtime_path), Some(builder_path)) = (
-            resolve_existing_file(root, Path::new(&runtime)),
-            resolve_existing_file(root, Path::new(&builder)),
-        ) {
-            return Some(Addons {
-                runtime: runtime_path,
-                builder: builder_path,
-            });
+fn resolve_env_override(root: &Path, var_name: &str) -> Result<Option<PathBuf>, String> {
+    let Ok(raw) = std::env::var(var_name) else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    resolve_existing_file(root, Path::new(&raw))
+        .map(Some)
+        .ok_or_else(|| format!("{var_name} does not point to an existing file: {raw}"))
+}
+
+fn resolve_addons_with(
+    root: &Path,
+    runtime_override: Option<PathBuf>,
+    builder_override: Option<PathBuf>,
+    force_rebuild: bool,
+    build_missing: impl FnOnce() -> Result<Addons, String>,
+) -> Result<Addons, String> {
+    let mut runtime = runtime_override;
+    let mut builder = builder_override;
+
+    if !force_rebuild && (runtime.is_none() || builder.is_none()) {
+        if let Ok(target_dir) = node_addons::target_directory(root) {
+            let filename = native_addon_filename();
+            if runtime.is_none() {
+                runtime = resolve_existing_file(root, &target_dir.join("release").join(filename));
+            }
+            if builder.is_none() {
+                builder = resolve_existing_file(
+                    root,
+                    &target_dir.join("node-build").join("release").join(filename),
+                );
+            }
         }
     }
 
-    let target_dir = node_addons::target_directory(root).ok()?;
-    let filename = native_addon_filename();
-    let runtime = resolve_existing_file(root, &target_dir.join("release").join(filename))?;
-    let builder = resolve_existing_file(
-        root,
-        &target_dir.join("node-build").join("release").join(filename),
-    )?;
-    Some(Addons { runtime, builder })
+    if let (Some(runtime), Some(builder)) = (runtime.as_ref(), builder.as_ref()) {
+        return Ok(Addons {
+            runtime: runtime.clone(),
+            builder: builder.clone(),
+        });
+    }
+
+    let built = build_missing()?;
+    Ok(Addons {
+        runtime: runtime.unwrap_or(built.runtime),
+        builder: builder.unwrap_or(built.builder),
+    })
 }
 
 fn ensure_local_webui_ready(root: &Path, force_rebuild: bool) -> Result<Addons, String> {
-    let addons = if !force_rebuild {
-        if let Some(existing) = existing_local_addons(root) {
-            existing
-        } else {
-            eprintln!(
-                "  {} building release Node addons (use --rebuild after Rust edits)",
-                console::style("•").dim()
-            );
-            node_addons::build(true)?
-        }
-    } else {
-        eprintln!(
-            "  {} rebuilding release Node addons",
-            console::style("•").dim()
-        );
-        node_addons::build(true)?
-    };
+    let runtime_override = resolve_env_override(root, "WEBUI_ADDON_PATH")?;
+    let builder_override = resolve_env_override(root, "WEBUI_BUILD_ADDON_PATH")?;
+
+    let addons = resolve_addons_with(
+        root,
+        runtime_override,
+        builder_override,
+        force_rebuild,
+        || {
+            if force_rebuild {
+                eprintln!(
+                    "  {} rebuilding release Node addons",
+                    console::style("•").dim()
+                );
+            } else {
+                eprintln!(
+                    "  {} building release Node addons (use --rebuild after Rust edits)",
+                    console::style("•").dim()
+                );
+            }
+            node_addons::build(true)
+        },
+    )?;
 
     let webui_dist = root.join("packages").join("webui").join("dist");
     let has_dist = webui_dist.join("index.js").is_file() && webui_dist.join("build.js").is_file();
@@ -296,8 +320,9 @@ fn build_suite_command(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_suite_command, find, resolve_baseline_arg, resolve_existing_file, split_rebuild_flag,
-        validate_baselines, Addons, BaselineArgs, SUITES,
+        build_suite_command, find, resolve_addons_with, resolve_baseline_arg,
+        resolve_existing_file, split_rebuild_flag, validate_baselines, Addons, BaselineArgs,
+        SUITES,
     };
     use std::ffi::OsStr;
     use std::path::Path;
@@ -308,9 +333,9 @@ mod tests {
         assert!(find("runtime").is_some());
         assert!(find("conditions").is_some());
         assert!(find("virtualization").is_some());
-        assert!(find("render-completion").is_some());
+        assert!(find("render-completion").is_none());
         assert!(find("unknown").is_none());
-        assert!(SUITES.len() >= 5);
+        assert!(SUITES.len() >= 4);
     }
 
     #[test]
@@ -420,5 +445,28 @@ mod tests {
         assert!(resolved.is_absolute());
         assert!(resolved.is_file());
         assert!(resolve_existing_file(tmp.path(), Path::new("missing.dll")).is_none());
+    }
+
+    #[test]
+    fn preserves_single_sided_addon_override_when_building_missing_counterpart() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("failed to create tempdir");
+        };
+        let custom_runtime = tmp.path().join("custom-runtime.node");
+        let built_runtime = tmp.path().join("built-runtime.node");
+        let built_compiler = tmp.path().join("built-compiler.node");
+
+        let resolved =
+            resolve_addons_with(tmp.path(), Some(custom_runtime.clone()), None, true, || {
+                Ok(Addons {
+                    runtime: built_runtime.clone(),
+                    builder: built_compiler.clone(),
+                })
+            });
+        let Ok(addons) = resolved else {
+            panic!("expected single-sided override to succeed");
+        };
+        assert_eq!(addons.runtime, custom_runtime);
+        assert_eq!(addons.builder, built_compiler);
     }
 }
