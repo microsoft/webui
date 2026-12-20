@@ -173,7 +173,12 @@ pub(super) fn plan_range_state_ref(
     plan_projected_to_projected(history, input, state_obj, sequence, hydration_reads)
 }
 
-/// Record the committed browser `lastRangeState` after writing the record.
+/// Record the committed browser range state after writing the record.
+///
+/// An empty non-referenced range record (`{}`) leaves the prior non-empty
+/// snapshot intact so later records (notably out-of-order deferred patches
+/// emitted after empty enclosing shell spans) can still reuse unchanged keys
+/// via `stateRef`.
 pub(super) fn commit_range_state(
     history: &mut RangeStateHistory,
     record_sequence: usize,
@@ -181,10 +186,39 @@ pub(super) fn commit_range_state(
     planned: Option<PlannedStateRef>,
     has_narrow_state: bool,
 ) {
-    history.record_sequence = Some(record_sequence);
-    history.changed_keys.clear();
     history.delta_key_ids.clear();
     history.retained_key_ids.clear();
+
+    let has_present_narrow = has_narrow_state
+        && input.state.as_object().is_some_and(|obj| {
+            history.cur_narrow_keys.iter().any(|&id| {
+                input
+                    .reachability
+                    .hydration_key(id)
+                    .is_some_and(|k| k != STATE_INJECT_KEY && obj.contains_key(k))
+            })
+        });
+
+    if planned.is_none()
+        && !input.requires_full_state
+        && !has_present_narrow
+        && history.record_sequence.is_some()
+    {
+        let emitted_any = input.state.as_object().is_some_and(|obj| {
+            input.state_key_ids.iter().any(|&id| {
+                input
+                    .reachability
+                    .hydration_key(id)
+                    .is_some_and(|k| k != STATE_INJECT_KEY && obj.contains_key(k))
+            })
+        });
+        if !emitted_any {
+            return;
+        }
+    }
+
+    history.record_sequence = Some(record_sequence);
+    history.changed_keys.clear();
 
     match planned {
         Some(plan) if plan.result_full => {
@@ -202,12 +236,7 @@ pub(super) fn commit_range_state(
             history.narrow_keys.clear();
             history.narrow_tags.clear();
             if has_narrow_state {
-                history
-                    .narrow_keys
-                    .extend_from_slice(&history.cur_narrow_keys);
-                history
-                    .narrow_tags
-                    .extend_from_slice(&history.cur_narrow_tags);
+                record_present_narrow_keys(history, input);
             }
         }
         None => {
@@ -218,15 +247,33 @@ pub(super) fn commit_range_state(
             if !input.requires_full_state {
                 history.whole_keys.extend_from_slice(input.state_key_ids);
                 if has_narrow_state {
-                    history
-                        .narrow_keys
-                        .extend_from_slice(&history.cur_narrow_keys);
-                    history
-                        .narrow_tags
-                        .extend_from_slice(&history.cur_narrow_tags);
+                    record_present_narrow_keys(history, input);
                 }
             }
         }
+    }
+}
+
+/// Retain only narrow hydration-read root keys that actually exist in `input.state`
+/// (component-local prop names absent from the root state object are never emitted
+/// in the record JSON and therefore cannot leak into later `stateRef` consumers).
+fn record_present_narrow_keys(history: &mut RangeStateHistory, input: &RangeStateInput<'_>) {
+    let Some(obj) = input.state.as_object() else {
+        return;
+    };
+    for &id in &history.cur_narrow_keys {
+        if input
+            .reachability
+            .hydration_key(id)
+            .is_some_and(|key| key != STATE_INJECT_KEY && obj.contains_key(key))
+        {
+            history.narrow_keys.push(id);
+        }
+    }
+    if !history.narrow_keys.is_empty() {
+        history
+            .narrow_tags
+            .extend_from_slice(&history.cur_narrow_tags);
     }
 }
 

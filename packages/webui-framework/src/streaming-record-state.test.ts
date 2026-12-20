@@ -55,10 +55,23 @@ describe('streaming range state references', () => {
     });
   });
 
-  test('rejects missing, stale, forward, and malformed references', () => {
+  test('reuses an earlier non-empty range record across intervening empty records (OOO patches)', () => {
+    resolveRangeState(payload({ state: { todos: [{ id: 1 }] } }), 0);
+    resolveRangeState(payload({ state: {} }), 1);
+    const deferred = resolveRangeState(
+      payload({ stateRef: 0, stateDelta: { summary: { count: 1 } } }),
+      2,
+    );
+    assert.deepEqual(deferred, {
+      todos: [{ id: 1 }],
+      summary: { count: 1 },
+    });
+  });
+
+  test('rejects missing, unknown, forward, and malformed references', () => {
     assert.throws(
       () => resolveRangeState(payload({ stateRef: 0 }), 1),
-      /prior range record none/,
+      /has no prior range record/,
     );
 
     clearRangeState();
@@ -85,10 +98,9 @@ describe('streaming range state references', () => {
 
     clearRangeState();
     resolveRangeState(payload({ state: { a: 1 } }), 0);
-    resolveRangeState(payload({ stateRef: 0 }), 1);
     assert.throws(
-      () => resolveRangeState(payload({ stateRef: 0 }), 2),
-      /does not match prior range record 1/,
+      () => resolveRangeState(payload({ stateRef: 1 }), 2),
+      /has no prior range record/,
     );
   });
 
@@ -98,7 +110,7 @@ describe('streaming range state references', () => {
 
     assert.throws(
       () => resolveRangeState(payload({ stateRef: 0 }), 1),
-      /prior range record none/,
+      /has no prior range record/,
     );
   });
 });

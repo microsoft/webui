@@ -139,6 +139,11 @@ impl ResponseWriter for BytesSink<'_> {
     }
 
     #[inline]
+    fn as_byte_buf_mut(&mut self) -> Option<&mut Vec<u8>> {
+        Some(self.0)
+    }
+
+    #[inline]
     fn end(&mut self) -> Result<()> {
         Ok(())
     }
@@ -148,6 +153,11 @@ impl ResponseWriter for BytesSink<'_> {
 pub struct StringSink<'a>(pub &'a mut String);
 
 impl ResponseWriter for StringSink<'_> {
+    #[inline]
+    fn as_string_mut(&mut self) -> Option<&mut String> {
+        Some(self.0)
+    }
+
     #[inline]
     fn reserve(&mut self, additional: usize) {
         self.0.reserve(additional);
@@ -292,6 +302,16 @@ impl<W: ResponseWriter + ?Sized> ResponseWriter for DynWriterBridge<'_, W> {
     #[inline]
     fn write_raw_utf8_bytes(&mut self, bytes: &[u8]) -> Option<Result<()>> {
         self.0.write_raw_utf8_bytes(bytes)
+    }
+
+    #[inline]
+    fn as_byte_buf_mut(&mut self) -> Option<&mut Vec<u8>> {
+        self.0.as_byte_buf_mut()
+    }
+
+    #[inline]
+    fn as_string_mut(&mut self) -> Option<&mut String> {
+        self.0.as_string_mut()
     }
 
     #[inline]

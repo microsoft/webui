@@ -20,6 +20,7 @@ import {
 interface EmittedSsrModule {
   render(state: object | string | Uint8Array, options?: { entry?: string; requestPath?: string; nonce?: string; inventory?: string; styleInventory?: string }): string;
   renderToBytes(state: object | string | Uint8Array, options?: { entry?: string; requestPath?: string; nonce?: string; inventory?: string; styleInventory?: string }): Uint8Array;
+  renderStreaming(state: object | string | Uint8Array, onChunk: (chunk: Uint8Array) => void, options?: { entry?: string; requestPath?: string; nonce?: string; inventory?: string; styleInventory?: string }): void;
   streamResponse(options?: { entry?: string; requestPath?: string; nonce?: string; inventory?: string; styleInventory?: string }): {
     start(state: object | string | Uint8Array): { bytes: Uint8Array; done: boolean; boundary?: { instanceId: number; name: string; deferrable: boolean } };
     resume(id: number, state: object | string | Uint8Array, mode?: 'final' | 'updatable'): { bytes: Uint8Array; done: boolean };
@@ -96,6 +97,48 @@ test('emitJsSsr, build({ emitJsSsr }), and prepareBuild({ emitJsSsr }) emit byte
     assert.equal(aot.render(state), nativeHtml);
     assert.equal(Buffer.from(aot.renderToBytes(state)).toString('utf8'), nativeHtml);
     assert.deepEqual(aot.tokens(), native.tokens());
+
+    // One-shot borrowed renderStreaming matches across AOT JS and native Protocol.renderStreaming()
+    const aotStreamChunks: Uint8Array[] = [];
+    aot.renderStreaming(state, (chunk) => aotStreamChunks.push(chunk), { nonce: 'n123' });
+    const nativeStreamChunks: Buffer[] = [];
+    native.renderStreaming(state, (chunk) => nativeStreamChunks.push(chunk), { nonce: 'n123' });
+    assert.ok(aotStreamChunks.length > 1);
+    assert.equal(
+      Buffer.concat(aotStreamChunks).toString('utf8'),
+      Buffer.concat(nativeStreamChunks).toString('utf8'),
+    );
+
+    // Slab retention guard: a large outlier response must not pin a huge ArrayBuffer on a subsequent small renderStreaming()
+    const bigHeading = 'X'.repeat(256 * 1024);
+    aot.renderStreaming({ title: 'Big', heading: bigHeading }, () => {}, { nonce: 'n123' });
+    const smallChunks: Uint8Array[] = [];
+    aot.renderStreaming(state, (chunk) => smallChunks.push(chunk), { nonce: 'n123' });
+    const maxSmallBacking = Math.max(16384, Buffer.poolSize + 1024);
+    for (const chunk of smallChunks) {
+      assert.ok(
+        chunk.buffer.byteLength <= maxSmallBacking,
+        `small renderStreaming chunk pinned oversized ${chunk.buffer.byteLength}-byte slab (limit ${maxSmallBacking})`,
+      );
+    }
+
+    // Boxed primitives and toJSON() objects passed to streamResponse().resume() must match native Protocol parity
+    const boxedNative = native.streamResponse({ nonce: 'n123' });
+    const boxedAot = aot.streamResponse({ nonce: 'n123' });
+    const bn0 = boxedNative.start(state);
+    const ba0 = boxedAot.start(state);
+    // eslint-disable-next-line no-new-wrappers
+    const boxedNum = new Number(42);
+    const bn1 = boxedNative.resume(bn0.boundary!.instanceId, boxedNum as unknown as object, 'final');
+    const ba1 = boxedAot.resume(ba0.boundary!.instanceId, boxedNum as unknown as object, 'final');
+    assert.equal(Buffer.from(ba1.bytes).toString('utf8'), bn1.bytes.toString('utf8'));
+    const bn2 = boxedNative.advance();
+    const ba2 = boxedAot.advance();
+    const toJsonPatch = { toJSON: () => ({ heading: 'From toJSON' }) };
+    const bn3 = boxedNative.resume(bn2.boundary!.instanceId, toJsonPatch, 'final');
+    const ba3 = boxedAot.resume(ba2.boundary!.instanceId, toJsonPatch, 'final');
+    assert.equal(Buffer.from(ba3.bytes).toString('utf8'), bn3.bytes.toString('utf8'));
+    assert.ok(Buffer.from(ba3.bytes).toString('utf8').includes('From toJSON'));
 
     // Matching and stale build-qualified template/style inventories match byte-for-byte on buffered and streaming renders.
     const sharedMod = native.renderSharedTemplatesModule();

@@ -1495,6 +1495,49 @@ fn emit_streaming_bridge(
         let _ = writeln!(out, "#[allow(dead_code, unused_mut, unused_variables)]");
         let _ = writeln!(
             out,
+            "fn aot_streaming_dispatch<W: aot::ResponseWriter + ?Sized>(fragment_id: &str, call: &mut aot::AotStreamingCall<'_, '_, '_>, ctx: &mut RenderCtx<'_, '_>, writer: &mut W) -> Option<aot::AotResult<()>> {{"
+        );
+        let _ = writeln!(out, "    Some(match fragment_id {{");
+        for comp_id in &analyzed.streaming_aot_components {
+            let Some(&slot) = analyzed.fragment_slots.get(comp_id) else {
+                continue;
+            };
+            let props = analyzed
+                .component_props
+                .get(comp_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if props.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "        {} => render_comp_{slot}(writer, ctx),",
+                    rust_str_lit(comp_id)
+                );
+            } else {
+                let inits: Vec<String> = props
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{}: call.props.get({})",
+                            p.rust_ident,
+                            rust_str_lit(&p.prop_name)
+                        )
+                    })
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "        {} => {{ let __p = Props_{slot} {{ {} }}; render_comp_{slot}(writer, ctx, &__p) }}",
+                    rust_str_lit(comp_id),
+                    inits.join(", ")
+                );
+            }
+        }
+        let _ = writeln!(out, "        _ => return None,");
+        let _ = writeln!(out, "    }})");
+        let _ = writeln!(out, "}}\n");
+        let _ = writeln!(out, "#[allow(dead_code, unused_mut, unused_variables)]");
+        let _ = writeln!(
+            out,
             "fn aot_streaming_comp_hook(fragment_id: &str, call: &mut aot::AotStreamingCall<'_, '_, '_>, writer: &mut dyn aot::ResponseWriter) -> Option<aot::Result<()>> {{"
         );
         let _ = writeln!(out, "    let mut ctx = RenderCtx {{");
@@ -1545,43 +1588,27 @@ fn emit_streaming_bridge(
         let _ = writeln!(out, "    }};");
         let _ = writeln!(
             out,
-            "    let __res: aot::AotResult<()> = match fragment_id {{"
+            "    let __res: aot::AotResult<()> = if let Some(__buf) = writer.as_byte_buf_mut() {{"
         );
-        for comp_id in &analyzed.streaming_aot_components {
-            let Some(&slot) = analyzed.fragment_slots.get(comp_id) else {
-                continue;
-            };
-            let props = analyzed
-                .component_props
-                .get(comp_id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            if props.is_empty() {
-                let _ = writeln!(
-                    out,
-                    "        {} => render_comp_{slot}(writer, &mut ctx),",
-                    rust_str_lit(comp_id)
-                );
-            } else {
-                let inits: Vec<String> = props
-                    .iter()
-                    .map(|p| {
-                        format!(
-                            "{}: call.props.get({})",
-                            p.rust_ident,
-                            rust_str_lit(&p.prop_name)
-                        )
-                    })
-                    .collect();
-                let _ = writeln!(
-                    out,
-                    "        {} => {{ let __p = Props_{slot} {{ {} }}; render_comp_{slot}(writer, &mut ctx, &__p) }}",
-                    rust_str_lit(comp_id),
-                    inits.join(", ")
-                );
-            }
-        }
-        let _ = writeln!(out, "        _ => return None,");
+        let _ = writeln!(out, "        let mut __sink = aot::BytesSink(__buf);");
+        let _ = writeln!(
+            out,
+            "        aot_streaming_dispatch(fragment_id, call, &mut ctx, &mut __sink)?"
+        );
+        let _ = writeln!(
+            out,
+            "    }} else if let Some(__str) = writer.as_string_mut() {{"
+        );
+        let _ = writeln!(out, "        let mut __sink = aot::StringSink(__str);");
+        let _ = writeln!(
+            out,
+            "        aot_streaming_dispatch(fragment_id, call, &mut ctx, &mut __sink)?"
+        );
+        let _ = writeln!(out, "    }} else {{");
+        let _ = writeln!(
+            out,
+            "        aot_streaming_dispatch(fragment_id, call, &mut ctx, writer)?"
+        );
         let _ = writeln!(out, "    }};");
         let _ = writeln!(
             out,

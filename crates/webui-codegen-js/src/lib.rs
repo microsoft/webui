@@ -219,6 +219,18 @@ export function renderToBytes(
   options?: RenderOptions,
 ): Uint8Array;
 
+/**
+ * Render a progressive streaming HTML response in one synchronous call,
+ * borrowing `state` with zero deep cloning, committing every `<boundary>`
+ * inline as `"final"`, and invoking `onChunk` with each UTF-8 chunk at
+ * boundary flushes.
+ */
+export function renderStreaming(
+  state: object | string | Uint8Array,
+  onChunk: (chunk: Uint8Array) => void,
+  options?: StreamOptions,
+): void;
+
 /** Open a host-driven progressive streaming SSR session. */
 export function streamResponse(options?: StreamOptions): StreamingSession;
 
@@ -265,6 +277,7 @@ mod tests {
         let js = emit(&proto, &JsSsrOptions::default()).expect("emit");
         assert!(js.contains("export function render("));
         assert!(js.contains("export function renderToBytes("));
+        assert!(js.contains("export function renderStreaming("));
         assert!(js.contains("export function streamResponse("));
         assert!(js.contains("export function renderPartial("));
         assert!(js.contains("export function renderComponentTemplates("));
@@ -303,6 +316,7 @@ mod tests {
         let dts = emit_declaration();
         assert!(dts.contains("export function render("));
         assert!(dts.contains("export function renderToBytes("));
+        assert!(dts.contains("export function renderStreaming("));
         assert!(dts.contains("export function streamResponse("));
         assert!(dts.contains("export function renderPartial("));
         assert!(dts.contains("export function renderComponentTemplates("));

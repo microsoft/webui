@@ -1277,10 +1277,77 @@ fn adjacent_boundaries_do_not_flush_the_same_position_twice() {
         "every flush must release bytes the previous flush did not: {:?}",
         writer.flush_positions
     );
-    // Shell prefix, one checkpoint per boundary, terminal. The step that
-    // returns immediately at the second boundary produced no bytes, so it
-    // collapses into the first checkpoint's flush.
-    assert_eq!(writer.flushes, 4);
+    // One-shot `render_streaming` coalesces the shell prefix into the first
+    // boundary commit: one checkpoint flush per boundary plus terminal.
+    assert_eq!(writer.flushes, 3);
+}
+
+#[test]
+fn deferred_boundary_reuses_earlier_non_empty_state_ref_across_empty_record() {
+    let mut doc = parsed_protocol_data(
+        &document(concat!(
+            r#"<boundary name="deferred-first" defer><card-b></card-b></boundary>"#,
+            r#"<boundary name="inline-heavy"><card-a></card-a></boundary>"#,
+            r#"<boundary name="inline-empty"><static-nav></static-nav></boundary>"#,
+        )),
+        &[
+            ("static-nav", "<nav>Home</nav>"),
+            ("card-a", "<section>{{shared}} {{onlyA}}</section>"),
+            ("card-b", "<aside>{{shared}} {{onlyB}}</aside>"),
+        ],
+    );
+    doc.initial_state_strategy = InitialStateStrategy::Components as i32;
+    for (name, keys) in [
+        ("static-nav", vec![]),
+        ("card-a", vec!["onlyA", "shared"]),
+        ("card-b", vec!["onlyB", "shared"]),
+    ] {
+        if let Some(c) = doc.components.get_mut(name) {
+            c.hydration_mode = StateProjectionMode::Keys as i32;
+            c.hydration_keys = keys.into_iter().map(str::to_string).collect();
+        }
+    }
+    let protocol = Protocol::new(doc);
+    let handler = WebUIHandler::with_plugin(|| {
+        Box::new(webui_handler::plugin::webui::WebUIHydrationPlugin::new())
+    });
+    let big_shared = "x".repeat(1024);
+    let state = test_json!({ "shared": big_shared, "onlyA": "a", "onlyB": "b" });
+    let mut writer = FlushStringWriter::default();
+    let mut response = handler
+        .stream_response(
+            &protocol,
+            &RenderOptions::new("index.html", "/"),
+            &mut writer,
+        )
+        .unwrap();
+    // Defer boundary 0 (`card-b`), commit boundary 1 (`card-a`, seq 0, sends `shared`),
+    // commit boundary 2 (`static-nav`, seq 1, empty `{}`), advance to body_end, then
+    // resume deferred boundary 0 (`card-b`, seq 2) — must reference seq 0 (`stateRef: 0`)
+    // across the intervening empty record instead of duplicating `shared`!
+    let s0 = response.start(&state).unwrap();
+    let b0 = s0.boundary.unwrap().instance_id;
+    let s1 = response.advance().unwrap();
+    let b1 = s1.boundary.unwrap().instance_id;
+    response.resume_current(b1, BoundaryMode::Final).unwrap();
+    let s2 = response.advance().unwrap();
+    let b2 = s2.boundary.unwrap().instance_id;
+    response.resume_current(b2, BoundaryMode::Final).unwrap();
+    response.advance().unwrap();
+    response.resume_current(b0, BoundaryMode::Final).unwrap();
+    response.advance().unwrap();
+
+    assert_eq!(
+        writer.output.matches(&big_shared).count(),
+        // Rendered HTML in card-a + rendered HTML in card-b + ONE serialized JSON copy (not two!)
+        3,
+        "deferred boundary duplicated shared state instead of using stateRef"
+    );
+    assert!(
+        writer.output.contains(r#""stateRef":0"#),
+        "expected deferred boundary to emit stateRef:0 across empty intervening record: {}",
+        writer.output
+    );
 }
 
 #[test]

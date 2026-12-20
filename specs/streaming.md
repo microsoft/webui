@@ -232,21 +232,24 @@ route, or structural reconnect subtrees, and before validating a conflicting
 non-null registration. Standalone partial and component-asset payloads
 continue to carry full definitions.
 
-A range payload may use `stateRef` pointing to the **exact preceding range
-record** plus a top-level `stateDelta`, instead of a full `state`, whenever the
-reference reuses unchanged keys from the prior record without leaking partial
-narrow shapes or stale values. Whole keys present in the prior record are
-inherited directly; newly required whole keys, top-level keys modified since
-the prior record, and narrow event-read keys whose shape changed or was not
-inherited are written in `stateDelta` (replacing any prior value at that top-level
-key). Non-subset whole-key reuse (including `Full` followed by projected keys)
-is gated so prior unrequested keys are retained only when the saved shared bytes
-exceed the retained extra bytes; unrequested partial narrow keys are never
-carried forward. When no unchanged key is inherited, the record emits complete
-projected `state`.
+A range payload may use `stateRef` pointing to an **earlier range record** in
+the same response plus a top-level `stateDelta`, instead of a full `state`,
+whenever the reference reuses unchanged keys from that prior record without
+leaking partial narrow shapes or stale values. Empty `{}` range records (for
+example an enclosing layout-shell span before deferred tail patches) do not
+discard the prior non-empty snapshot, so out-of-order deferred patches can
+reference earlier range state without re-serializing shared data. Whole keys
+present in the referenced record are inherited directly; newly required whole
+keys, top-level keys modified since the referenced record, and narrow event-read
+keys whose shape changed or was not inherited are written in `stateDelta`
+(replacing any prior value at that top-level key). Non-subset whole-key reuse
+(including `Full` followed by projected keys) is gated so prior unrequested keys
+are retained only when the saved shared bytes exceed the retained extra bytes;
+unrequested partial narrow keys are never carried forward. When no unchanged key
+is inherited, the record emits complete projected `state`.
 The browser resolves a new state object before activation; missing, forward,
-stale, or malformed references fail the stream. Updates are independent patches
-and never become the next range-state reference base. The update surface
+unknown, or malformed references fail the stream. Updates are independent
+patches and never become a range-state reference base. The update surface
 preserves authored state and adds the committed resources' template state
 keys, so bindings without authored fields can react to updates without
 inflating initial hydration state. Narrow event reads still apply outside

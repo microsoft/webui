@@ -244,6 +244,27 @@ impl WebUIHandler {
         options: &RenderOptions<'a>,
         writer: &'a mut W,
     ) -> Result<StreamingResponse<'a, W>> {
+        self.create_streaming_response(protocol, options, writer, false)
+    }
+
+    /// Create an internal one-shot progressive response for `render_streaming`,
+    /// skipping unused continuation state-plan construction.
+    pub(super) fn stream_response_one_shot<'a, W: FlushWriter + ?Sized>(
+        &'a self,
+        protocol: &'a Protocol,
+        options: &RenderOptions<'a>,
+        writer: &'a mut W,
+    ) -> Result<StreamingResponse<'a, W>> {
+        self.create_streaming_response(protocol, options, writer, true)
+    }
+
+    fn create_streaming_response<'a, W: FlushWriter + ?Sized>(
+        &'a self,
+        protocol: &'a Protocol,
+        options: &RenderOptions<'a>,
+        writer: &'a mut W,
+        one_shot: bool,
+    ) -> Result<StreamingResponse<'a, W>> {
         protocol.ensure_style_metadata()?;
         let client_inventory_bits = crate::route_handler::resolve_client_inventory(
             &protocol.protocol().build_id,
@@ -253,7 +274,11 @@ impl WebUIHandler {
             &protocol.protocol().build_id,
             options.style_inventory,
         )?;
-        let mut core = SessionCore::new(self, protocol, options.entry_id, options.request_path)?;
+        let mut core = if one_shot {
+            SessionCore::new_one_shot(self, protocol, options.entry_id)?
+        } else {
+            SessionCore::new(self, protocol, options.entry_id, options.request_path)?
+        };
         core.set_client_inventories(client_inventory_bits, client_style_inventory_bits);
         Ok(StreamingResponse {
             handler: self,
@@ -472,7 +497,7 @@ impl PersistentRenderState {
 
 pub(crate) struct SessionCore {
     pub(crate) vm: ContinuationVm,
-    state_plan: Arc<ContinuationStatePlan>,
+    state_plan: Option<Arc<ContinuationStatePlan>>,
     frozen_state: SessionState,
     started: bool,
     pub(crate) done: bool,
@@ -525,7 +550,34 @@ impl SessionCore {
         }
         Ok(Self {
             vm: ContinuationVm::new(entry_id, protocol)?,
-            state_plan,
+            state_plan: Some(state_plan),
+            frozen_state: SessionState::empty(),
+            started: false,
+            done: false,
+            failed: false,
+            awaiting_advance: false,
+            render,
+            streaming: StreamingProgress::new(
+                protocol.component_index().len(),
+                protocol.style_resource_index().len(),
+                protocol.check_streaming_root_openings(),
+            ),
+            deferred_scratch: None,
+        })
+    }
+
+    pub(crate) fn new_one_shot(
+        handler: &WebUIHandler,
+        protocol: &Protocol,
+        entry_id: &str,
+    ) -> Result<Self> {
+        if !protocol.protocol().fragments.contains_key(entry_id) {
+            return Err(HandlerError::MissingFragment(entry_id.to_string()));
+        }
+        let render = PersistentRenderState::new(handler.plugin_factory.map(|factory| factory()));
+        Ok(Self {
+            vm: ContinuationVm::new(entry_id, protocol)?,
+            state_plan: None,
             frozen_state: SessionState::empty(),
             started: false,
             done: false,
@@ -553,7 +605,10 @@ impl SessionCore {
                 "the streaming response has already started",
             ));
         }
-        self.frozen_state.init(state, &self.state_plan)?;
+        let plan = self.state_plan.as_deref().ok_or_else(|| {
+            HandlerError::Invariant("streaming session is missing its state plan".to_string())
+        })?;
+        self.frozen_state.init(state, plan)?;
         self.started = true;
         self.run_step(call, StepGoal::NextBoundary, None)
     }
@@ -593,9 +648,12 @@ impl SessionCore {
         let kind = self.vm.validate_resume(instance_id)?;
         self.vm.validate_resume_mode(mode)?;
         if let Some(state) = state {
+            let plan = self.state_plan.as_deref().ok_or_else(|| {
+                HandlerError::Invariant("streaming session is missing its state plan".to_string())
+            })?;
             let changed = self.frozen_state.overlay_tracking(
                 state,
-                &self.state_plan,
+                plan,
                 &mut self.streaming.range_state.changed_keys,
             )?;
             self.record_state_change(changed)?;
@@ -665,12 +723,12 @@ impl SessionCore {
             ));
         }
         self.started = true;
+        self.streaming.one_shot = true;
         let handler = call.handler;
         let protocol = call.protocol;
         let result = self.with_context(call, state, json_value, |vm, context| {
             let mut status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
             while !status.done {
-                context.writer.stream_flush()?;
                 let Some(boundary) = status.boundary.as_ref() else {
                     return Err(HandlerError::Invariant(
                         "unfinished streaming step has no pending boundary".to_string(),
@@ -2361,7 +2419,14 @@ mod tests {
         handler.render_streaming(&protocol, &state, &render_options, &mut fused)?;
 
         assert_eq!(fused.output, split.output, "bytes must match");
-        assert_eq!(fused.flushes, split.flushes, "flush positions must match");
+        // One-shot `render_streaming` omits the pre-boundary shell flush because
+        // boundary 0 is committed immediately without an async pause, then matches
+        // every boundary commit and terminal flush position identically.
+        assert_eq!(
+            fused.flushes.as_slice(),
+            &split.flushes[1..],
+            "boundary-commit and terminal flush positions must match"
+        );
         Ok(())
     }
 

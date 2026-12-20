@@ -298,6 +298,30 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
         self.transport.write_raw_utf8_bytes(bytes)
     }
 
+    #[inline]
+    fn as_byte_buf_mut(&mut self) -> Option<&mut Vec<u8>> {
+        if self.opening_active {
+            return None;
+        }
+        if let Some(buf) = self.transport.as_byte_buf_mut() {
+            self.written |= 1;
+            return Some(buf);
+        }
+        None
+    }
+
+    #[inline]
+    fn as_string_mut(&mut self) -> Option<&mut String> {
+        if self.opening_active {
+            return None;
+        }
+        if let Some(out) = self.transport.as_string_mut() {
+            self.written |= 1;
+            return Some(out);
+        }
+        None
+    }
+
     fn write_boolean_attribute(&mut self, name: &str) -> Result<()> {
         if self.opening_active {
             crate::response_writer::append_boolean_attribute_to_string(&mut self.opening_buf, name);
@@ -557,7 +581,7 @@ impl WebUIHandler {
         options: &RenderOptions<'a>,
         writer: &'a mut W,
     ) -> Result<()> {
-        self.stream_response(protocol, options, writer)?
+        self.stream_response_one_shot(protocol, options, writer)?
             .render_all(state)
     }
 }

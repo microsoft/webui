@@ -11,8 +11,7 @@ import {
 type RangePayload = BoundaryBootstrap | SpanCompletionPayload;
 type StreamedState = Record<string, unknown> | undefined;
 
-let lastRangeSequence: number | undefined;
-let lastRangeState: StreamedState;
+const rangeStates = new Map<number, StreamedState>();
 
 function cloneState(s: Record<string, unknown>): Record<string, unknown> {
   for (const v of Object.values(s)) if (v && typeof v === 'object') return structuredClone(s);
@@ -26,8 +25,8 @@ function badState(): never {
 }
 
 /**
- * Resolve one range record's exact state from its complete projection or an
- * ordered reference to the immediately preceding range record.
+ * Resolve one range record's exact state from its complete projection or a
+ * backward reference to an earlier range record in the same response.
  */
 export function resolveRangeState(
   payload: RangePayload,
@@ -43,8 +42,7 @@ export function resolveRangeState(
       if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) bad('streaming range state must be an object');
       badState();
     }
-    lastRangeSequence = sequence;
-    lastRangeState = incoming && cloneState(incoming);
+    rangeStates.set(sequence, incoming && cloneState(incoming));
     return incoming;
   }
 
@@ -56,9 +54,9 @@ export function resolveRangeState(
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) bad('referenced streaming state must not include complete state');
     badState();
   }
-  if (reference !== lastRangeSequence) {
+  if (!rangeStates.has(reference)) {
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-      bad(`streaming state reference ${reference} does not match prior range record ${lastRangeSequence ?? 'none'}`);
+      bad(`streaming state reference ${reference} has no prior range record`);
     }
     badState();
   }
@@ -67,7 +65,7 @@ export function resolveRangeState(
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) bad('streaming state delta must be an object');
     badState();
   }
-  let state = lastRangeState;
+  let state = rangeStates.get(reference);
   if (delta !== undefined && Object.keys(delta).length > 0) {
     if (state === undefined) {
       if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) bad('streaming state delta references missing base state');
@@ -75,11 +73,10 @@ export function resolveRangeState(
     }
     state = { ...state, ...delta };
   }
-  lastRangeSequence = sequence;
-  lastRangeState = state;
+  rangeStates.set(sequence, state);
   return state && cloneState(state);
 }
 
 export function clearRangeState(): void {
-  lastRangeSequence = lastRangeState = undefined;
+  rangeStates.clear();
 }

@@ -1621,8 +1621,8 @@ function _writeBootstrapJson(b) {
   let out = "{", w = false;
   const f = (name, val) => { out += (w ? "," : "") + '"' + name + '":' + val; w = true; };
   if (_BUILD_ID) {
-    f("buildId", _jstr(_BUILD_ID));
-    f("styleInventory", _jstr(b.styleInv));
+    if (b.sendBuildId !== false) f("buildId", _jstr(_BUILD_ID));
+    if (b.sendBuildId !== false || b.styleInv) f("styleInventory", _jstr(b.styleInv));
   }
   if (b.ab !== null) f("assetBase", _jstr(b.ab));
   if (b.docLinkRoot !== null) f("documentLinkRoot", _jstr(b.docLinkRoot));
