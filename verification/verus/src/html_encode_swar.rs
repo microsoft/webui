@@ -26,7 +26,7 @@ pub open spec fn spec_needs_escape(b: u8) -> bool {
 }
 
 pub open spec fn spec_no_escape_in(bytes: Seq<u8>, lo: int, hi: int) -> bool {
-    forall|k: int| lo <= k < hi ==> !spec_needs_escape(bytes[k])
+    forall|k: int| lo <= k < hi ==> !spec_needs_escape(#[trigger] bytes[k])
 }
 
 pub fn needs_escape(byte: u8) -> (res: bool)

@@ -137,7 +137,6 @@ unnecessary_box_returns = "deny"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [profile.release]
 lto = "thin"

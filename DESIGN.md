@@ -725,6 +725,7 @@ engineering another; they are not public application-authoring guides.
 | Native application tooling, resources, and checker distribution | [`specs/native-toolchain.md`](specs/native-toolchain.md), `crates/webui-cli/src/commands/app/` |
 | AI authoring reference and agent skill | [`docs/ai.md`](docs/ai.md), `ai/SKILL.md`, `webui-reference` skill |
 | Performance guidance and CI client bundle budgets | [`docs/build/performance.md`](docs/build/performance.md), `packages/webui-delivery/src/bundle-boundaries.test.ts` |
+| Formal verification, Outside Harness, and rewrite readiness | [`specs/verification.md`](specs/verification.md), `verification/README.md`, `.github/workflows/nightly-verification.yml` |
 | Official cross-framework benchmarks | [`docs/reference/benchmarks.md`](docs/reference/benchmarks.md), <https://github.com/microsoft/webui-benchmarks> |
 
 Tests at each boundary are the executable compatibility checks. Add focused

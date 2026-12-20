@@ -81,21 +81,21 @@ impl BoundaryCommitTracker {
             old(self).well_formed(),
             old(self).next_seq < u64::MAX,
         ensures
-            self.well_formed(),
+            final(self).well_formed(),
             match seq {
                 Some(s) => {
                     s == old(self).next_seq
-                        && self.next_seq == old(self).next_seq + 1
+                        && final(self).next_seq == old(self).next_seq + 1
                         && !old(self).terminal_emitted
                         && id < MAX_BOUNDARY_OCCURRENCES
                         && !old(self).spec_is_committed(id)
-                        && self.spec_is_committed(id)
-                        && self.terminal_emitted == old(self).terminal_emitted
+                        && final(self).spec_is_committed(id)
+                        && final(self).terminal_emitted == old(self).terminal_emitted
                 }
                 None => {
-                    self.next_seq == old(self).next_seq
-                        && self.terminal_emitted == old(self).terminal_emitted
-                        && self.words@ =~= old(self).words@
+                    final(self).next_seq == old(self).next_seq
+                        && final(self).terminal_emitted == old(self).terminal_emitted
+                        && final(self).words@ =~= old(self).words@
                 }
             },
     {
@@ -134,18 +134,18 @@ impl BoundaryCommitTracker {
             old(self).well_formed(),
             old(self).next_seq < u64::MAX,
         ensures
-            self.well_formed(),
+            final(self).well_formed(),
             match seq {
                 Some(s) => {
                     !old(self).terminal_emitted
-                        && self.terminal_emitted
+                        && final(self).terminal_emitted
                         && s == old(self).next_seq
-                        && self.next_seq == old(self).next_seq + 1
+                        && final(self).next_seq == old(self).next_seq + 1
                 }
                 None => {
                     old(self).terminal_emitted
-                        && self.terminal_emitted
-                        && self.next_seq == old(self).next_seq
+                        && final(self).terminal_emitted
+                        && final(self).next_seq == old(self).next_seq
                 }
             },
     {

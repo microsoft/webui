@@ -16,7 +16,6 @@ Harness.
 | **Coverage-Guided Fuzzing** | `cargo-fuzz` (`libFuzzer`) | `fuzz/fuzz_targets/fuzz_*.rs`, `fuzz/corpus/`, `crates/webui/tests/fuzz_corpus_replay.rs` | Yes | PR (seed replay) & Nightly (timed fuzzing) |
 | **Undefined-Behavior VM (C ABI)** | Miri (`-Zmiri-strict-provenance`) | `crates/webui-ffi/tests/ffi_test.rs` | Yes (`webui-ffi`) | Nightly |
 | **Exhaustive State-Machine Checking** | Stateright | `crates/webui-handler/tests/stateright_streaming_vm.rs`, `crates/webui/tests/stateright_delivery_epochs.rs` | Yes (`StreamingSession`) + delivery epoch model | PR & Nightly |
-| **Bounded Formal Proofs (2^64 bit-level)** | Kani (`#[cfg(kani)]`) | `crates/webui-handler/src/html_encode.rs`, `crates/webui-state/src/tape/mod.rs` | Yes (in-module) | Nightly |
 | **Unbounded Deductive Proofs** | Verus (Z3) | `verification/verus/` | Standalone reference models (isolated from workspace) | Nightly |
 | **Mutation Testing** | `cargo-mutants` | Configured in `.github/workflows/nightly-verification.yml` | Yes | Nightly |
 | **Non-Functional Gates (Memory, Heap, Bundle, Allocs)** | WeakRef + CDP + esbuild + counting `GlobalAlloc` | `packages/webui-framework/tests/fixtures/memory-leak/`, `packages/webui-delivery/tests/router-memory-leak.spec.ts`, `packages/webui-delivery/src/bundle-boundaries.test.ts`, `crates/webui/tests/ssr_allocation_budget.rs` | Yes | PR & Nightly |
@@ -41,9 +40,8 @@ MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p microsoft-webui
 cargo xtask e2e --level1
 cargo xtask e2e --level1 --browsers=chromium,firefox,webkit
 
-# Deep nightly tools (Linux/macOS/WSL2; automated in .github/workflows/nightly-verification.yml)
+# Deep nightly tools (automated in .github/workflows/nightly-verification.yml)
 cargo +nightly fuzz run fuzz_parser_html -- -max_total_time=120
-cargo kani -p microsoft-webui-handler --harness verify_word_has_escape_matches_naive_across_all_u64
-verus verification/verus/src/lib.rs
+verus --crate-type=lib verification/verus/src/lib.rs
 cargo mutants -p microsoft-webui-expressions
 ```

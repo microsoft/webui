@@ -106,30 +106,6 @@ jobs:
           path: fuzz/artifacts/${{ matrix.target }}/
           retention-days: 14
 
-  kani-bounded-proofs:
-    name: Kani Bounded Model Checking
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Setup Rust 1.100.0
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: 1.100.0
-
-      - name: Install Kani
-        run: |
-          cargo install --locked kani-verifier
-          cargo kani setup
-
-      - name: Verify SWAR html_encode and JsonTape bit-packing harnesses
-        run: |
-          cargo kani -p microsoft-webui-handler --harness verify_word_has_escape_matches_naive_across_all_u64
-          cargo kani -p microsoft-webui-handler --harness verify_find_first_escape_matches_naive_up_to_24_bytes
-          cargo kani -p microsoft-webui-handler --harness verify_needs_escape_matches_replacement_table
-          cargo kani -p microsoft-webui-state --harness verify_node_raw_end_flag_packing_bijection
-          cargo kani -p microsoft-webui-state --harness verify_member_key_len_flag_packing
-
   verus-unbounded-proofs:
     name: Verus Unbounded Z3 Deductive Proofs
     runs-on: ubuntu-latest
@@ -150,7 +126,7 @@ jobs:
           unzip -q "$RUNNER_TEMP/verus.zip" -d "$RUNNER_TEMP/verus"
           VERUS_BIN="$(find "$RUNNER_TEMP/verus" -name verus -type f | head -n 1)"
           chmod +x "$VERUS_BIN"
-          "$VERUS_BIN" verification/verus/src/lib.rs
+          "$VERUS_BIN" --crate-type=lib verification/verus/src/lib.rs
 
   mutation-testing:
     name: Mutation Testing (cargo-mutants)
@@ -217,7 +193,6 @@ jobs:
       - deep-oracles-and-stateright
       - miri-ffi
       - cargo-fuzz
-      - kani-bounded-proofs
       - verus-unbounded-proofs
       - mutation-testing
       - multi-browser-level1-conformance

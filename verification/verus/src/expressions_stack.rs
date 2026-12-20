@@ -46,14 +46,41 @@ pub fn validate_logical_ops(ops: &[Op]) -> (ok: bool)
         decreases ops@.len() - i,
     {
         let op = ops[i];
+        let ghost prev_mixed = has_mixed;
         match last {
             Some(prev) => {
-                if prev != op {
+                let same = match (prev, op) {
+                    (Op::And, Op::And) | (Op::Or, Op::Or) => true,
+                    _ => false,
+                };
+                if !same {
                     has_mixed = true;
                 }
             }
             None => {
                 last = Some(op);
+            }
+        }
+        proof {
+            let next_sub = ops@.subrange(0, (i + 1) as int);
+            if !has_mixed {
+                assert forall|a: int, b: int| 0 <= a < next_sub.len() && 0 <= b < next_sub.len()
+                    implies next_sub[a] == next_sub[b] by {
+                    if i > 0 {
+                        if a < i as int {
+                            assert(ops@.subrange(0, i as int)[a] == ops@.subrange(0, i as int)[0]);
+                        }
+                        if b < i as int {
+                            assert(ops@.subrange(0, i as int)[b] == ops@.subrange(0, i as int)[0]);
+                        }
+                    }
+                };
+            } else if prev_mixed {
+                let (a, b) = choose|a: int, b: int|
+                    0 <= a < i as int && 0 <= b < i as int && ops@[a] != ops@[b];
+                assert(next_sub[a] != next_sub[b]);
+            } else {
+                assert(next_sub[0] != next_sub[i as int]);
             }
         }
         count = count + 1;

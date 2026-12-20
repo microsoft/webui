@@ -3,7 +3,7 @@
 This standalone directory holds Z3-backed deductive Rust proofs written with
 [Verus](https://github.com/verus-lang/verus) to harden WebUI's pure, loop-heavy,
 zero-`unsafe` core algorithms for **all input lengths `N >= 0`** (complementing
-bounded Kani proofs, Miri C ABI checks, Stateright state-machine checking, and
+Miri C ABI checks, Stateright state-machine checking, `proptest`, and
 `cargo-fuzz`).
 
 It is excluded from the root Cargo workspace (`Cargo.toml` `exclude = [...]`)
@@ -22,7 +22,7 @@ completely unaffected.
 ## Running Locally
 
 ```bash
-verus verification/verus/src/lib.rs
+verus --crate-type=lib verification/verus/src/lib.rs
 ```
 
 In CI, this runs automatically in `.github/workflows/nightly-verification.yml`.
