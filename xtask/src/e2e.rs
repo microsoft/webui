@@ -232,12 +232,32 @@ pub fn run(args: &[String]) -> ExitCode {
     } else if level2 {
         set_env_var("WEBUI_CONFORMANCE_LEVEL", "level2");
     }
-    if let Some(browsers) = args
-        .iter()
-        .find_map(|a| a.strip_prefix("--browsers="))
-        .filter(|value| !value.is_empty())
-    {
-        set_env_var("WEBUI_BROWSERS", browsers);
+    if let Some(browsers_arg) = args.iter().find_map(|a| a.strip_prefix("--browsers=")) {
+        let mut parsed = Vec::new();
+        for raw in browsers_arg.split(',') {
+            let entry = raw.trim().to_ascii_lowercase();
+            if entry.is_empty() {
+                continue;
+            }
+            if !matches!(entry.as_str(), "chromium" | "firefox" | "webkit") {
+                eprintln!(
+                    "  xtask e2e: unsupported browser '{entry}' in --browsers (expected chromium, firefox, webkit)"
+                );
+                return ExitCode::FAILURE;
+            }
+            parsed.push(entry);
+        }
+        if parsed.is_empty() {
+            eprintln!(
+                "  xtask e2e: --browsers requires at least one browser (chromium, firefox, webkit)"
+            );
+            return ExitCode::FAILURE;
+        }
+        if level2 && !parsed.iter().any(|b| b == "chromium") {
+            eprintln!("  xtask e2e: --level2 requires chromium in --browsers");
+            return ExitCode::FAILURE;
+        }
+        set_env_var("WEBUI_BROWSERS", parsed.join(","));
     }
 
     eprintln!("\n{} E2E tests", console::style("▸").cyan().bold());

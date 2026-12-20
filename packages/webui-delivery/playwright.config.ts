@@ -29,6 +29,13 @@ if (requestedBrowsers.includes('webkit')) {
   });
 }
 
+if (projects.length === 0) {
+  throw new Error(
+    `No Playwright projects selected for WEBUI_BROWSERS="${process.env.WEBUI_BROWSERS ?? 'chromium'}" ` +
+      `(expected one or more of: chromium, firefox, webkit).`,
+  );
+}
+
 export default defineConfig({
   testDir: './tests',
   fullyParallel: true,

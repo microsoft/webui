@@ -50,6 +50,13 @@ if (requestedBrowsers.includes('webkit') && level !== 'level2') {
   });
 }
 
+if (projects.length === 0) {
+  throw new Error(
+    `No Playwright projects selected for WEBUI_BROWSERS="${process.env.WEBUI_BROWSERS ?? 'chromium'}" ` +
+      `and WEBUI_CONFORMANCE_LEVEL="${level}" (expected chromium/firefox/webkit; level2 requires chromium).`,
+  );
+}
+
 export default defineConfig({
   testDir: './tests/fixtures',
   testMatch: '**/*.spec.ts',
