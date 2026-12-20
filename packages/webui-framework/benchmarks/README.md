@@ -60,10 +60,12 @@ addons and `@microsoft/webui` are built) or via pnpm scripts:
 
 ```bash
 cargo xtask bench list                                           # list all Rust & browser benches
-cargo xtask bench dom-ops -- --fast                              # ~5s JS-only hill-climb loop (all 19 cases)
+cargo xtask bench dom-ops -- --fast                              # fast JS-only hill-climb loop (all 19 cases)
 cargo xtask bench dom-ops -- --quick                             # 1-round full paint + CDP heap check
+cargo xtask bench dom-ops --save-baseline before-fast -- --fast  # save a fast-mode baseline
+cargo xtask bench dom-ops --baseline before-fast -- --fast       # compare local edits in matching mode
 cargo xtask bench dom-ops --save-baseline before                 # 3-round interleaved fresh-browser baseline
-cargo xtask bench dom-ops --baseline before -- --js-only         # compare local edits against saved baseline
+cargo xtask bench dom-ops --baseline before                      # full 3-round comparison
 ```
 
 See [`dom-ops/README.md`](./dom-ops/README.md) for full options and metrics.

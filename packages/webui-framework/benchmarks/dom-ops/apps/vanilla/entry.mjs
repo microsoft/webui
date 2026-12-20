@@ -52,14 +52,15 @@ function createRowEntry(row) {
   const button = tr.lastChild.firstChild;
   tr.setAttribute("data-row-id", String(row.id));
   idCell.textContent = String(row.id);
-  link.textContent = row.label;
+  const labelNode = document.createTextNode(row.label);
+  link.appendChild(labelNode);
   button.setAttribute("data-remove-id", String(row.id));
   if (row.selected) {
     tr.setAttribute("data-selected", "");
   }
   return {
     tr,
-    link,
+    labelNode,
     row,
   };
 }
@@ -67,7 +68,7 @@ function createRowEntry(row) {
 function patchRowEntry(entry, nextRow) {
   if (entry.row === nextRow) return;
   if (entry.row.label !== nextRow.label) {
-    entry.link.textContent = nextRow.label;
+    entry.labelNode.data = nextRow.label;
   }
   if (entry.row.selected !== nextRow.selected) {
     if (nextRow.selected) {
@@ -166,6 +167,12 @@ function setRows(nextRows) {
     nextEnd -= 1;
   }
 
+  // All keys matched in place via prefix/suffix loops
+  if (start > prevEnd && start > nextEnd) {
+    currentEntries = nextEntries;
+    return;
+  }
+
   // Pure insertion (append / prepend / middle insert)
   if (start > prevEnd && start <= nextEnd) {
     const anchor = nextEnd + 1 < nextLen ? nextEntries[nextEnd + 1].tr : null;
@@ -237,7 +244,7 @@ function setRows(nextRows) {
   currentEntries = nextEntries;
 }
 
-let deepLeafEl = null;
+let deepLeafText = null;
 
 function mountDeepTree(depth) {
   deepSection.textContent = "";
@@ -250,20 +257,21 @@ function mountDeepTree(depth) {
   }
   const span = document.createElement("span");
   span.setAttribute("data-deep-leaf", "");
-  span.textContent = "0";
+  const textNode = document.createTextNode("0");
+  span.appendChild(textNode);
   parent.appendChild(span);
-  deepLeafEl = span;
+  deepLeafText = textNode;
 }
 
 function updateDeepLeaf(value) {
-  if (deepLeafEl !== null) {
-    deepLeafEl.textContent = String(value);
+  if (deepLeafText !== null) {
+    deepLeafText.data = String(value);
   }
 }
 
 function unmountDeepTree() {
   deepSection.textContent = "";
-  deepLeafEl = null;
+  deepLeafText = null;
 }
 
 function openRichView(items) {

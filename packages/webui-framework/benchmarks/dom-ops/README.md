@@ -35,10 +35,15 @@ cargo xtask bench dom-ops
 # Focus on specific hill-climb targets while iterating
 cargo xtask bench dom-ops -- --js-only --reuse-browser --cases create10k,update1RowOf10k,updateAll10k,clear10k --rounds 3
 
-# Save a named baseline before editing packages/webui-framework/src/, then compare after
+# Fast hill-climb loop: save and compare with matching --fast flags
+cargo xtask bench dom-ops --save-baseline before-fast -- --fast
+# ... make optimization edits ...
+cargo xtask bench dom-ops --baseline before-fast -- --fast
+
+# Final confirmation: save and compare with matching full 3-round runs
 cargo xtask bench dom-ops --save-baseline before
 # ... make optimization edits ...
-cargo xtask bench dom-ops --baseline before -- --fast
+cargo xtask bench dom-ops --baseline before
 
 # Force rebuilding local Rust addons + @microsoft/webui after Rust edits
 cargo xtask bench dom-ops -- --rebuild --fast

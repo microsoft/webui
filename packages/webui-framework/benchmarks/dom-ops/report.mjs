@@ -145,7 +145,29 @@ export async function loadBaselineReport(filePath) {
   return { baselinePath: resolvedPath, report: parsed };
 }
 
+const COMPARISON_MODE_KEYS = Object.freeze([
+  "quick",
+  "jsOnly",
+  "reuseBrowser",
+]);
+
+export function findModeMismatches(currentConfig = {}, baselineConfig = {}) {
+  const mismatches = [];
+  for (const key of COMPARISON_MODE_KEYS) {
+    const baseline = Boolean(baselineConfig?.[key]);
+    const current = Boolean(currentConfig?.[key]);
+    if (baseline !== current) {
+      mismatches.push({ key, baseline, current });
+    }
+  }
+  return mismatches;
+}
+
 export function compareReports(currentReport, baselineReport, baselinePath = null) {
+  const modeMismatches = findModeMismatches(
+    currentReport.config,
+    baselineReport.config,
+  );
   const currentFwIds = currentReport.frameworks.map((fw) => fw.id);
   const sharedFwIds = currentFwIds.filter((id) =>
     Object.prototype.hasOwnProperty.call(baselineReport.summary ?? {}, id),
@@ -207,6 +229,7 @@ export function compareReports(currentReport, baselineReport, baselinePath = nul
     baselinePath,
     baselineGeneratedAt: baselineReport.generatedAt ?? null,
     baselineGitSha: baselineReport.environment?.gitSha ?? null,
+    modeMismatches,
     sharedFwIds,
     sharedCaseIds,
     frameworks,
@@ -494,6 +517,17 @@ export function formatTerminalReport(report) {
 
       const baseLabel = cmp.baselinePath ?? "baseline";
       sections.push(`6) Baseline Comparison for '${focusFw}' (vs ${baseLabel}):`);
+      if (Array.isArray(cmp.modeMismatches) && cmp.modeMismatches.length > 0) {
+        const diffSummary = cmp.modeMismatches
+          .map((m) => `${m.key}: ${m.baseline} -> ${m.current}`)
+          .join(", ");
+        sections.push(
+          `WARNING: Measurement mode mismatch vs baseline (${diffSummary}).`,
+        );
+        sections.push(
+          "         Deltas are not apples-to-apples; save and compare baselines with identical mode flags.",
+        );
+      }
       sections.push(renderAsciiTable(cmpHeaders, cmpRows, cmpAlign));
 
       const heapDeltaCmp = fwCmp.memory?.heapUpdate10kDeltaMB;

@@ -12,6 +12,7 @@ import {
   computeHillClimbTargets,
   computeIqr,
   computeMedian,
+  findModeMismatches,
   formatTerminalReport,
   loadBaselineReport,
   writeDomOpsReport,
@@ -135,6 +136,7 @@ test("aggregateResults, hill-climb ranking, and baseline comparison render webui
       loaded.report,
       loaded.baselinePath,
     );
+    assert.deepEqual(currentReport.comparison.modeMismatches, []);
     assert.equal(currentReport.comparison.frameworks["webui-light"].cases.clear10k.js.delta, -10);
     assert.equal(currentReport.comparison.frameworks["webui-light"].cases.clear10k.js.pctChange, -50);
     assert.equal(currentReport.comparison.vanillaGapShift.clear10k.baselineRatio, 5);
@@ -148,10 +150,22 @@ test("aggregateResults, hill-climb ranking, and baseline comparison render webui
     assert.match(text, /Baseline Comparison for 'webui-light'/u);
     assert.match(text, /5\.00x -> 2\.50x/u);
     assert.match(text, /-50\.0%/u);
+    assert.doesNotMatch(text, /WARNING: Measurement mode mismatch/u);
 
-    const jsOnlyText = formatTerminalReport(makeReport(10, 0.6, 4.0, true));
+    const fastReport = makeReport(10, 0.6, 4.0, true);
+    fastReport.config.quick = true;
+    const mismatches = findModeMismatches(fastReport.config, baselineReport.config);
+    assert.deepEqual(
+      mismatches.map((m) => m.key),
+      ["quick", "jsOnly", "reuseBrowser"],
+    );
+    fastReport.comparison = compareReports(fastReport, loaded.report, loaded.baselinePath);
+    assert.deepEqual(fastReport.comparison.modeMismatches, mismatches);
+    const jsOnlyText = formatTerminalReport(fastReport);
     assert.match(jsOnlyText, /\[js-only\]/u);
     assert.doesNotMatch(jsOnlyText, /End-to-End Commit \+ Paint/u);
+    assert.match(jsOnlyText, /WARNING: Measurement mode mismatch vs baseline/u);
+    assert.match(jsOnlyText, /quick: false -> true, jsOnly: false -> true, reuseBrowser: false -> true/u);
   } finally {
     await rm(tmp, { force: true, recursive: true });
   }

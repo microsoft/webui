@@ -89,9 +89,14 @@ test("Chromium end-to-end parity verifies all 19 DOM cases, identity, CDP heap, 
       write: false,
     });
     assert.ok(compared.report.comparison, "comparison should be attached");
+    assert.deepEqual(
+      compared.report.comparison.modeMismatches.map((m) => m.key),
+      ["jsOnly", "reuseBrowser"],
+    );
     assert.equal(compared.report.summary["webui-light"].cases.swap1k.paintMs, null);
     assert.deepEqual(compared.report.comparison.sharedCaseIds, ["swap1k", "small4"]);
     assert.match(compared.terminalText, /Baseline Comparison for 'webui-light'/u);
+    assert.match(compared.terminalText, /WARNING: Measurement mode mismatch vs baseline/u);
     assert.match(compared.terminalText, /Top Hill-Climb Targets/u);
     assert.doesNotMatch(compared.terminalText, /End-to-End Commit \+ Paint/u);
   } finally {
