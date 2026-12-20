@@ -58,7 +58,7 @@ jobs:
       - name: Run Stateright exhaustive state-machine model checkers
         run: |
           cargo test --locked --release -p microsoft-webui-handler --test stateright_streaming_vm
-          cargo test --locked --release -p microsoft-webui-handler --test stateright_delivery_epochs
+          cargo test --locked --release -p microsoft-webui --test stateright_delivery_epochs
 
   miri-ffi:
     name: Miri C FFI UB Check
