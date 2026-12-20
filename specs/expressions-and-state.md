@@ -64,7 +64,19 @@ every rule below to prevent SSR/hydration divergence.
 
 ## Predicate equality vs. numeric ordering coercion
 
-- **Missing operands in predicates:** Unlike bare identifiers, a missing `left`
+> **Server vs. current browser distinction (`template-conditions.ts`):**
+> The strict JSON equality and Rust `f64` ordering rules below define the
+> **server-side contract** (`webui-expressions`, `webui-handler`,
+> `webui-codegen-rust`, `webui-codegen-js`). The current browser runtime
+> (`packages/webui-framework/src/template-conditions.ts:55-64`) evaluates
+> compiled comparison ops using native JavaScript `==` / `!=` and `<`/`>`/`<=`/`>=`
+> (so cross-type comparisons like `"42" == 42` or `false == 0` coerce in the
+> browser, and distinct object instances compare by reference rather than deep
+> structural equality, while missing predicate operands evaluate via JS
+> `undefined` rather than throwing `MissingValue`). Authors should compare
+> like-typed scalar operands for guaranteed server/browser parity.
+
+- **Missing operands in predicates (server):** Unlike bare identifiers, a missing `left`
   or missing `right` path in a comparison predicate returns
   `ExpressionError::MissingValue` on the server (never silently `false`).
 - **Right operand classification (`PredicateOperand::classify`):**

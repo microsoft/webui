@@ -36,8 +36,6 @@ thiserror = { workspace = true }
 microsoft-webui-test-utils = { path = "../webui-test-utils", version = "3.6.1" }
 microsoft-webui-parser = { path = "../webui-parser", version = "3.6.1" }
 criterion = { workspace = true }
-proptest = { workspace = true }
-stateright = { workspace = true }
 
 [[bench]]
 name = "handler_bench"

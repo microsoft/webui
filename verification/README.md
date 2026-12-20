@@ -10,12 +10,12 @@ Harness.
 | Layer | Tool | Location | Verifies live code directly? | CI Cadence |
 |---|---|---|---|---|
 | **Outside Harness (L1 Behavioral + L2 Wire)** | Playwright + static boundary guard | `packages/webui-framework/tests/conformance-manifest.ts`, `packages/webui-framework/src/fixture-conformance-boundaries.test.ts` | Yes (Chromium, Firefox, WebKit) | PR (Chromium) & Nightly (full 3-browser) |
-| **Rust Property Testing** | `proptest` | `crates/webui-{state,expressions,css,handler}/tests/proptest_*.rs` | Yes | PR (`cargo xtask test`) & Nightly (`PROPTEST_CASES=10000`) |
-| **Cross-Engine & Rust↔TS Differential Oracles** | `proptest` + Node | `crates/webui/tests/differential_oracle.rs`, `crates/webui/tests/js_ssr_differential_parity.rs`, `crates/webui-codegen-rust/tests/` | Yes | PR & Nightly |
+| **Rust Property Testing** | `proptest` | `verification/rust/tests/proptest_*.rs` (workspace-excluded; zero extra deps in `Cargo.lock`) | Yes | Nightly (`PROPTEST_CASES=10000`) & local |
+| **Cross-Engine & Rust↔TS Differential Oracles** | `proptest` + Node | `verification/rust/tests/differential_oracle.rs`, `crates/webui/tests/js_ssr_differential_parity.rs`, `crates/webui-codegen-rust/tests/` | Yes | PR (`js_ssr_differential_parity`) & Nightly (`differential_oracle`) |
 | **TypeScript Property Oracles** | `fast-check` | `packages/webui-framework/src/fastcheck-oracle.test.ts`, `packages/webui-framework/tests/fixtures/fastcheck-oracle/` | Yes | PR & Nightly |
-| **Coverage-Guided Fuzzing** | `cargo-fuzz` (`libFuzzer`) | `fuzz/fuzz_targets/fuzz_*.rs`, `fuzz/corpus/`, `crates/webui/tests/fuzz_corpus_replay.rs` | Yes | PR (seed replay) & Nightly (timed fuzzing) |
+| **Coverage-Guided Fuzzing** | `cargo-fuzz` (`libFuzzer`) | `fuzz/fuzz_targets/fuzz_*.rs`, `fuzz/corpus/`, `verification/rust/tests/fuzz_corpus_replay.rs` | Yes | Nightly (seed replay + timed fuzzing) |
 | **Undefined-Behavior VM (C ABI)** | Miri (`-Zmiri-strict-provenance`) | `crates/webui-ffi/tests/ffi_test.rs` | Yes (`webui-ffi`) | Nightly |
-| **Exhaustive State-Machine Checking (Rust)** | Stateright | `crates/webui-handler/tests/stateright_streaming_vm.rs`, `crates/webui/tests/stateright_delivery_epochs.rs` | Yes (`StreamingSession`) + delivery epoch model | PR & Nightly |
+| **Exhaustive State-Machine Checking (Rust)** | Stateright | `verification/rust/tests/stateright_streaming_vm.rs` (live `StreamingSession`), `verification/rust/tests/stateright_delivery_epochs.rs` (reference model) | Yes (`StreamingSession`) + spec model | Nightly & local |
 | **Exhaustive State-Machine Checking (TypeScript)** | TLA-ts (TLC2) | `verification/tla/` (10 `.tla` + `.cfg` models) | Models `webui-delivery` & `webui-framework` async/lifecycle transitions | Nightly |
 | **Unbounded Deductive Proofs (Rust)** | Verus (Z3) | `verification/verus/` | Standalone reference models (isolated from workspace) | Nightly |
 | **Mutation Testing** | `cargo-mutants` | Configured in `.github/workflows/nightly-verification.yml` | Yes | Nightly |
@@ -27,12 +27,12 @@ Harness.
 # Full PR quality gate (fmt, clippy, deny, workspace/Node tests, wasm, examples, docs)
 cargo xtask check
 
-# Targeted Rust property, differential, Stateright & allocation suites
-cargo test -p microsoft-webui-state --test proptest_tape
-cargo test -p microsoft-webui-expressions --test proptest_expressions
-cargo test -p microsoft-webui-css --test proptest_css
-cargo test -p microsoft-webui-handler --test proptest_handler_kernels --test stateright_streaming_vm
-cargo test -p microsoft-webui --test differential_oracle --test fuzz_corpus_replay --test ssr_allocation_budget --test stateright_delivery_epochs
+# Standalone Rust property, differential, fuzz-replay & Stateright suites (zero root Cargo.lock deps)
+pnpm --filter @microsoft/webui-framework build
+cargo test --manifest-path verification/rust/Cargo.toml
+
+# Workspace PR-level allocation & spec-drift guards
+cargo test -p microsoft-webui --test ssr_allocation_budget --test spec_drift_guards
 
 # Strict-provenance Miri check on webui-ffi
 MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p microsoft-webui-ffi --test ffi_test

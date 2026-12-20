@@ -24,7 +24,6 @@ thiserror = { workspace = true }
 [dev-dependencies]
 microsoft-webui-test-utils = { path = "../webui-test-utils", version = "3.6.1" }
 criterion = { workspace = true }
-proptest = { workspace = true }
 
 [[bench]]
 name = "expressions_bench"

@@ -10,6 +10,7 @@ members = [
 exclude = [
     "examples/integration/tauri",
     "fuzz",
+    "verification/rust",
     "verification/verus",
 ]
 resolver = "2"
@@ -95,8 +96,6 @@ windows-sys = { version = "0.61.2", features = [
 
 # Test dependencies
 criterion = "0.8.2"
-proptest = { version = "1.6.0", default-features = false, features = ["std"] }
-stateright = "0.31.0"
 tempfile = "3.27.0"
 
 # Proc-macro dependencies

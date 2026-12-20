@@ -30,23 +30,23 @@ artifact:
 
 | Change Surface | Required Verification Artifact |
 |---|---|
-| **Parser, CSS, JSON tape, HTML scanner, or protobuf decoder** | `proptest` property test + `fuzz/corpus/` seed replayed in `crates/webui/tests/fuzz_corpus_replay.rs` |
+| **Parser, CSS, JSON tape, HTML scanner, or protobuf decoder** | `proptest` property test + `fuzz/corpus/` seed replayed in `verification/rust/tests/fuzz_corpus_replay.rs` |
 | **Pure bit-level, SWAR, bitset, or bounds-packed Rust kernel** | Unbounded **Verus** Z3 proof in `verification/verus/src/` + `proptest` against a naive reference |
 | **Async / concurrent / lifecycle state machine** (streaming, router, cache, lazy, virtualizer) | **Stateright** exhaustive model (Rust) or **TLA-ts / stateful `fast-check`** check (TS) covering `await`/abort/reconnect interleavings |
 | **Any `unsafe` block or C FFI (`webui-ffi`)** | Strict-provenance **Miri** (`-Zmiri-strict-provenance`) clean test in `crates/webui-ffi/tests/ffi_test.rs` |
-| **New directive, expression, or cross-layer SSR/hydration contract** | Pure **Level-1** Playwright fixture + case in `crates/webui/tests/differential_oracle.rs` + matching `specs/*.md` update |
+| **New directive, expression, or cross-layer SSR/hydration contract** | Pure **Level-1** Playwright fixture + case in `verification/rust/tests/differential_oracle.rs` + matching `specs/*.md` update |
 | **New retained browser structure** (listeners, DOM, cache, observers) | WeakRef 0-leak scenario in `memory-leak.spec.ts` or `router-memory-leak.spec.ts` (plus CDP `JSEventListeners`/`Nodes`/`JSHeapUsedSize` bounds) |
 
 ## PR vs. Nightly CI Ownership
 
-- **PR CI (`.github/workflows/pr.yml`, fast turnaround):** `cargo xtask check`
-  (lint, clippy, deny, workspace/Node/Go/Dart tests including `proptest`,
-  `differential_oracle`, `fuzz_corpus_replay`, `stateright_*`,
-  `ssr_allocation_budget`, core `regex` dependency ban) + Chromium E2E
+- **PR CI (`.github/workflows/pr.yml`, fast turnaround, zero extra Rust workspace deps):** `cargo xtask check`
+  (lint, clippy, deny, workspace/Node/Go/Dart tests including `js_ssr_differential_parity`,
+  `ssr_allocation_budget`, `spec_drift_guards`, core `regex` dependency ban) + Chromium E2E
   (including `fastcheck-oracle`, `fixture-conformance-boundaries`,
   `bundle-boundaries`, and WeakRef/CDP leak gates).
 - **Nightly CI (`.github/workflows/nightly-verification.yml`, daily 06:00 UTC +
-  `workflow_dispatch`):** 10,000-case `proptest`, strict-provenance **Miri** on
+  `workflow_dispatch`):** standalone `verification/rust/` suite at 10,000 cases (`proptest`,
+  `differential_oracle`, `fuzz_corpus_replay`, `stateright_*`), strict-provenance **Miri** on
   `webui-ffi`, timed **`cargo-fuzz`** across all 6 targets, **Verus** unbounded
   Z3 proofs (`verification/verus/src/lib.rs`), **TLA-ts** exhaustive TypeScript
   state-machine models (`verification/tla/*.tla`), **`cargo-mutants`** mutation
@@ -67,5 +67,5 @@ A subsystem is eligible for clean-room replacement only when:
 - `.github/workflows/nightly-verification.yml`
 - `packages/webui-framework/tests/conformance-manifest.ts`
 - `packages/webui-framework/src/fixture-conformance-boundaries.test.ts`
-- `crates/webui/tests/differential_oracle.rs`, `fuzz_corpus_replay.rs`, `ssr_allocation_budget.rs`, `stateright_delivery_epochs.rs`
-- `crates/webui-handler/tests/stateright_streaming_vm.rs`
+- `verification/rust/tests/` (`differential_oracle.rs`, `fuzz_corpus_replay.rs`, `proptest_*.rs`, `stateright_*.rs`)
+- `crates/webui/tests/` (`ssr_allocation_budget.rs`, `spec_drift_guards.rs`)

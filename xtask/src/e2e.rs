@@ -254,10 +254,30 @@ pub fn run(args: &[String]) -> ExitCode {
     // are not recompiled with differing incremental settings.
     set_env_var("CARGO_INCREMENTAL", "0");
 
-    // Filter to apps that exist on disk
+    // Filter to apps that exist on disk (and honor --level1 / --level2 suite classification).
     let suites: Vec<&PlaywrightSuite> = SUITES
         .iter()
         .filter(|suite| Path::new(suite.dir).join("package.json").exists())
+        .filter(|suite| {
+            if level1 {
+                matches!(
+                    suite.name,
+                    "webui-framework"
+                        | "todo-webui"
+                        | "hello-world"
+                        | "calculator"
+                        | "commerce"
+                        | "todo-fast"
+                )
+            } else if level2 {
+                matches!(
+                    suite.name,
+                    "webui-framework" | "todo-webui" | "webui-delivery"
+                )
+            } else {
+                true
+            }
+        })
         .collect();
 
     if suites.is_empty() {

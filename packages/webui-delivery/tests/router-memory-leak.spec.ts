@@ -68,7 +68,16 @@ test.describe('Router WeakRef & CDP memory-leak gate', () => {
       await page.waitForSelector('page-alpha');
     }
 
-    let alive = 1;
+    const tracked = await page.evaluate(() => {
+      const w = window as unknown as { __routerLeakRefs?: WeakRef<Element>[] };
+      return w.__routerLeakRefs?.length ?? 0;
+    });
+    expect(
+      tracked,
+      `expected all 24 soft-navigation WeakRefs to survive without full-page reload fallback (got ${tracked})`,
+    ).toBe(24);
+
+    let alive = tracked;
     for (let attempt = 0; attempt < 8; attempt++) {
       await collectGarbage(page, cdp);
       alive = await page.evaluate(() => {

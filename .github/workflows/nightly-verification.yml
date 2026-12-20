@@ -40,25 +40,19 @@ jobs:
       - name: Build TypeScript packages for Rust<->TS parity
         run: pnpm --filter @microsoft/webui-framework build
 
-      - name: Run deep proptest
+      - name: Run deep proptest, differential oracles, fuzz replay & Stateright
         env:
           PROPTEST_CASES: ${{ inputs.proptest_cases || '10000' }}
         run: |
-          cargo test --locked -p microsoft-webui-state --test proptest_tape
-          cargo test --locked -p microsoft-webui-expressions --test proptest_expressions
-          cargo test --locked -p microsoft-webui-css --test proptest_css
-          cargo test --locked -p microsoft-webui-handler --test proptest_handler_kernels
-
-      - name: Run cross-engine differential & allocation-budget oracles
-        run: |
-          cargo test --locked -p microsoft-webui --test differential_oracle
-          cargo test --locked -p microsoft-webui --test fuzz_corpus_replay
-          cargo test --locked -p microsoft-webui --test ssr_allocation_budget
-
-      - name: Run Stateright exhaustive state-machine model checkers
-        run: |
-          cargo test --locked --release -p microsoft-webui-handler --test stateright_streaming_vm
-          cargo test --locked --release -p microsoft-webui --test stateright_delivery_epochs
+          cargo test --manifest-path verification/rust/Cargo.toml --release --test proptest_tape
+          cargo test --manifest-path verification/rust/Cargo.toml --release --test proptest_expressions
+          cargo test --manifest-path verification/rust/Cargo.toml --release --test proptest_css
+          cargo test --manifest-path verification/rust/Cargo.toml --release --test proptest_handler_kernels
+          cargo test --manifest-path verification/rust/Cargo.toml --release --test differential_oracle
+          cargo test --manifest-path verification/rust/Cargo.toml --release --test fuzz_corpus_replay
+          cargo test --manifest-path verification/rust/Cargo.toml --release --test stateright_streaming_vm
+          cargo test --manifest-path verification/rust/Cargo.toml --release --test stateright_delivery_epochs
+          cargo test --locked -p microsoft-webui --test ssr_allocation_budget --test spec_drift_guards
 
   miri-ffi:
     name: Miri C FFI UB Check
@@ -112,20 +106,26 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Download & run Verus release binary
+      - name: Download & run pinned Verus release binary
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERUS_TAG: release/0.2026.12.13.c2ee748
         run: |
           set -euo pipefail
           VERUS_URL="$(curl -fsSL --retry 3 --retry-all-errors \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
-            https://api.github.com/repos/verus-lang/verus/releases/latest \
+            "https://api.github.com/repos/verus-lang/verus/releases/tags/${VERUS_TAG}" \
             | python3 -c "import sys, json; assets = json.load(sys.stdin)['assets']; print(next(a['browser_download_url'] for a in assets if 'x86-linux' in a['name'] and a['name'].endswith('.zip')))")"
           curl -fsSL --retry 3 --retry-all-errors "$VERUS_URL" -o "$RUNNER_TEMP/verus.zip"
           unzip -q "$RUNNER_TEMP/verus.zip" -d "$RUNNER_TEMP/verus"
           VERUS_BIN="$(find "$RUNNER_TEMP/verus" -name verus -type f | head -n 1)"
           chmod +x "$VERUS_BIN"
+          # Install the exact rustup toolchain Verus expects if not already present.
+          VERUS_TOOLCHAIN="$("$VERUS_BIN" --version 2>&1 | sed -n 's/.*Toolchain: \([^ ]*\).*/\1/p' | head -n 1)"
+          if [[ -n "$VERUS_TOOLCHAIN" ]]; then
+            rustup toolchain install "$VERUS_TOOLCHAIN" --profile minimal
+          fi
           "$VERUS_BIN" --crate-type=lib verification/verus/src/lib.rs
 
   tla-ts-models:

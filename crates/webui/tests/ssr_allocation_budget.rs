@@ -19,7 +19,6 @@ use tempfile::TempDir;
 use webui::{build, BuildOptions, CssStrategy, DomStrategy, Plugin};
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{Protocol, RenderOptions, ResponseWriter, WebUIHandler};
-use webui_state::JsonTapeBuf;
 
 struct CountingAlloc;
 
@@ -112,16 +111,13 @@ fn ssr_100_item_render_stays_within_allocation_budget() {
         })
         .collect();
     let state = json!({ "title": "Allocation Budget Benchmark", "items": items });
-    let raw_state = serde_json::to_string(&state).expect("serialize state");
-    let mut tape_buf = JsonTapeBuf::new();
-    let tape = tape_buf.parse(&raw_state).expect("parse tape");
 
     let mut writer = ReusableWriter(String::with_capacity(64 * 1024));
     let opts = RenderOptions::new("index.html", "/");
 
     // Warm up lazy protocol caches (`OnceLock`, template metadata cache, etc.).
     handler
-        .render(&protocol, &tape, &opts, &mut writer)
+        .render(&protocol, &state, &opts, &mut writer)
         .expect("warmup render");
     assert!(writer.0.contains("Item #99"));
 
@@ -130,7 +126,7 @@ fn ssr_100_item_render_stays_within_allocation_budget() {
     ALLOC_COUNT.store(0, Ordering::SeqCst);
     ALLOC_BYTES.store(0, Ordering::SeqCst);
     handler
-        .render(&protocol, &tape, &opts, &mut writer)
+        .render(&protocol, &state, &opts, &mut writer)
         .expect("measured render");
     let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
     let bytes = ALLOC_BYTES.load(Ordering::SeqCst);

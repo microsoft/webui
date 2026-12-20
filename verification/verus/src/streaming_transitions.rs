@@ -90,6 +90,10 @@ impl BoundaryCommitTracker {
                         && id < MAX_BOUNDARY_OCCURRENCES
                         && !old(self).spec_is_committed(id)
                         && final(self).spec_is_committed(id)
+                        && (forall|other: usize|
+                            other < MAX_BOUNDARY_OCCURRENCES && other != id
+                                ==> final(self).spec_is_committed(other)
+                                    == old(self).spec_is_committed(other))
                         && final(self).terminal_emitted == old(self).terminal_emitted
                 }
                 None => {
@@ -124,6 +128,22 @@ impl BoundaryCommitTracker {
                     bit_idx < 32u32,
                     (prev_word & (1u32 << bit_idx)) == 0u32,
             ;
+            assert forall|other: usize|
+                other < MAX_BOUNDARY_OCCURRENCES && other != id
+                implies self.spec_is_committed(other) == old(self).spec_is_committed(other) by {
+                let ow = other / 32;
+                let ob = (other % 32) as u32;
+                if ow == word_idx {
+                    assert(ob != bit_idx);
+                    assert((((prev_word | (1u32 << bit_idx)) >> ob) & 1u32)
+                        == ((prev_word >> ob) & 1u32)) by (bit_vector)
+                        requires
+                            bit_idx < 32u32,
+                            ob < 32u32,
+                            ob != bit_idx,
+                    ;
+                }
+            };
         }
         Some(assigned)
     }

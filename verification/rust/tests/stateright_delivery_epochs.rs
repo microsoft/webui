@@ -1,7 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Exhaustive Stateright model check of `specs/client-delivery.md` invariants:
+//! Standalone Stateright reference model of the `specs/client-delivery.md`
+//! protocol specification (the live browser implementation lives in TypeScript
+//! under `packages/webui-delivery/` and is separately model-checked via TLA+ in
+//! `verification/tla/DeliveryInventoryEpoch.tla`):
 //! - Concurrent same-epoch partial responses merge inventory bitsets monotonically.
 //! - Template collection advances the document-local epoch and resets inventory;
 //!   in-flight responses captured before collection NEVER resurrect evicted bits.
@@ -28,10 +31,9 @@ struct DeliveryState {
     committed_nav_gen: u8,
     next_req_id: u8,
     in_flight: Vec<InFlightRequest>,
-    /// Tracks bits evicted at `epoch` that must NOT reappear in `inventory_bits`
-    /// purely from an older-epoch completion.
-    stale_resurrection: bool,
-    stale_commit: bool,
+    /// Count of stale/cancelled completions observed and safely rejected.
+    rejected_stale_commits: u8,
+    monotonic_violation: bool,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -57,8 +59,8 @@ impl Model for DeliveryEpochModel {
             committed_nav_gen: 0,
             next_req_id: 0,
             in_flight: Vec::new(),
-            stale_resurrection: false,
-            stale_commit: false,
+            rejected_stale_commits: 0,
+            monotonic_violation: false,
         }]
     }
 
@@ -120,17 +122,15 @@ impl Model for DeliveryEpochModel {
                 if req.captured_epoch == next.epoch {
                     next.inventory_bits |= req.payload_bits;
                 }
-                // Stale or cancelled navigations MUST NOT overwrite a newer committed generation.
+                let prev_committed = next.committed_nav_gen;
+                // Commit guard under test: only an uncancelled latest-generation request commits.
                 if !req.cancelled && req.nav_gen == next.active_nav_gen {
-                    if req.nav_gen < next.committed_nav_gen {
-                        next.stale_commit = true;
-                    } else {
-                        next.committed_nav_gen = req.nav_gen;
-                    }
+                    next.committed_nav_gen = req.nav_gen;
+                } else {
+                    next.rejected_stale_commits = next.rejected_stale_commits.saturating_add(1);
                 }
-                // Safety check: inventory bits can never exceed resident templates.
-                if (next.inventory_bits & !next.resident_templates) != 0 {
-                    next.stale_resurrection = true;
+                if next.committed_nav_gen < prev_committed {
+                    next.monotonic_violation = true;
                 }
             }
         }
@@ -141,15 +141,19 @@ impl Model for DeliveryEpochModel {
         vec![
             Property::<Self>::always(
                 "inventory bits are always a subset of resident templates",
-                |_, s| !s.stale_resurrection && (s.inventory_bits & !s.resident_templates) == 0,
+                |_, s| (s.inventory_bits & !s.resident_templates) == 0,
             ),
             Property::<Self>::always(
-                "committed navigation generation is monotonically non-decreasing",
-                |_, s| !s.stale_commit && s.committed_nav_gen <= s.active_nav_gen,
+                "committed navigation generation never regresses and never exceeds active generation",
+                |_, s| !s.monotonic_violation && s.committed_nav_gen <= s.active_nav_gen,
             ),
             Property::<Self>::sometimes(
                 "concurrent same-epoch responses merge both bits",
                 |_, s| s.inventory_bits == 0b11,
+            ),
+            Property::<Self>::sometimes(
+                "stale or cancelled completions are reached and rejected without regressing committed generation",
+                |_, s| s.rejected_stale_commits >= 1 && s.committed_nav_gen >= 1,
             ),
             Property::<Self>::sometimes(
                 "eviction followed by stale completion keeps inventory zero",

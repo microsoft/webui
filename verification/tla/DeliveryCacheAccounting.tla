@@ -30,22 +30,30 @@ EvictPath(e, ti, tb, p) ==
       ti |-> [t \in Tags |-> ti[t] \ {p}],
       tb |-> tb - e[p].bytes ]
 
+EvictSet(e, ti, tb, vset) ==
+  LET newE == [q \in Paths |-> IF q \in vset THEN [present |-> FALSE, bytes |-> 0, tags |-> {}] ELSE e[q]] IN
+  [ e  |-> newE,
+    ti |-> [t \in Tags |-> ti[t] \ vset],
+    tb |-> SumBytes(newE) ]
+
 Store(p, sz, tset) ==
   /\ sz <= MaxBytes
   /\ LET afterOld == EvictPath(entries, tagIndex, totalBytes, p) IN
-     \* If still over capacity after evicting old p, pick any present path to evict (abstracting LRU)
+     \* If still over capacity after evicting old p, evict any sufficient subset of present entries
+     \* (abstracting cache.ts's multi-victim LRU eviction loop).
      IF CountPresent(afterOld.e) < MaxEntries /\ afterOld.tb + sz <= MaxBytes THEN
        /\ entries' = [afterOld.e EXCEPT ![p] = [present |-> TRUE, bytes |-> sz, tags |-> tset]]
        /\ tagIndex' = [t \in Tags |-> IF t \in tset THEN afterOld.ti[t] \cup {p} ELSE afterOld.ti[t]]
        /\ totalBytes' = afterOld.tb + sz
      ELSE
-       \E victim \in {q \in Paths : afterOld.e[q].present} :
-         LET afterV == EvictPath(afterOld.e, afterOld.ti, afterOld.tb, victim) IN
-         /\ CountPresent(afterV.e) < MaxEntries
-         /\ afterV.tb + sz <= MaxBytes
-         /\ entries' = [afterV.e EXCEPT ![p] = [present |-> TRUE, bytes |-> sz, tags |-> tset]]
-         /\ tagIndex' = [t \in Tags |-> IF t \in tset THEN afterV.ti[t] \cup {p} ELSE afterV.ti[t]]
-         /\ totalBytes' = afterV.tb + sz
+       \E victims \in SUBSET {q \in Paths : afterOld.e[q].present} :
+         /\ victims /= {}
+         /\ LET afterV == EvictSet(afterOld.e, afterOld.ti, afterOld.tb, victims) IN
+            /\ CountPresent(afterV.e) < MaxEntries
+            /\ afterV.tb + sz <= MaxBytes
+            /\ entries' = [afterV.e EXCEPT ![p] = [present |-> TRUE, bytes |-> sz, tags |-> tset]]
+            /\ tagIndex' = [t \in Tags |-> IF t \in tset THEN afterV.ti[t] \cup {p} ELSE afterV.ti[t]]
+            /\ totalBytes' = afterV.tb + sz
 
 InvalidateTag(tag) ==
   /\ LET toEvict == tagIndex[tag] IN

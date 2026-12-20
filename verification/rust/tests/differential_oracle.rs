@@ -173,13 +173,17 @@ fn differential_oracle_rust_value_tape_and_aot_js_byte_parity() {
     )
     .expect("write css");
 
-    // Generate 32 deterministic states via proptest's TestRunner so PR CI stays fast
-    // while covering rich adversarial combinations across all CSS/DOM matrices.
+    // Honor PROPTEST_CASES (default 32 fast; 10,000 in nightly deep runs).
+    let case_count: usize = std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(32);
     let mut runner = proptest::test_runner::TestRunner::deterministic();
     let strategy = arb_app_state();
-    let mut states = Vec::with_capacity(32);
-    let mut raw_states = Vec::with_capacity(32);
-    for _ in 0..32 {
+    let mut states = Vec::with_capacity(case_count);
+    let mut raw_states = Vec::with_capacity(case_count);
+    for _ in 0..case_count {
         let tree = strategy
             .new_tree(&mut runner)
             .expect("generate proptest state");
@@ -337,14 +341,11 @@ fn rust_ssr_and_ts_framework_condition_plans_agree_across_edge_cases() {
         .expect("workspace root")
         .to_path_buf();
     let fw_template_el = workspace_root.join("packages/webui-framework/dist/template-element.js");
-    if !fw_template_el.exists() {
-        // Framework dist is built in `xtask e2e` / `pnpm build`; skip cleanly if not built yet.
-        eprintln!(
-            "skipping Rust<->TS condition parity: {} not built",
-            fw_template_el.display()
-        );
-        return;
-    }
+    assert!(
+        fw_template_el.exists(),
+        "missing built framework artifact {}; run `pnpm --filter @microsoft/webui-framework build` first",
+        fw_template_el.display()
+    );
 
     let conditions: &[(&str, &str)] = &[
         ("c0", "show"),
@@ -514,6 +515,16 @@ process.stdout.write(JSON.stringify(out));
 
     assert_eq!(rust_results.len(), ts_results.len());
     for (i, (r_row, t_row)) in rust_results.iter().zip(ts_results.iter()).enumerate() {
+        assert_eq!(
+            r_row.len(),
+            conditions.len(),
+            "Rust row[{i}] condition count mismatch"
+        );
+        assert_eq!(
+            t_row.len(),
+            conditions.len(),
+            "TS row[{i}] condition count mismatch (missing compiled meta.c plans)"
+        );
         for (j, (&r_val, &t_val)) in r_row.iter().zip(t_row.iter()).enumerate() {
             assert_eq!(
                 r_val, t_val,

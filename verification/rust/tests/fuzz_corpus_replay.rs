@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
+use webui_css::{minify_css, CssMinifyOptions};
 use webui_handler::{BoundaryMode, Protocol, SessionOptions, StreamingSession, WebUIHandler};
 use webui_parser::{ComponentRegistration, HtmlParser};
 use webui_protocol::{html_scan, WebUIProtocol};
@@ -70,6 +71,24 @@ fn replay_fuzz_protocol_decode_corpus() {
 }
 
 #[test]
+fn replay_fuzz_css_minify_corpus() {
+    let seeds = corpus_files("fuzz_css_minify");
+    assert!(!seeds.is_empty(), "expected css_minify fuzz seeds");
+    let opts = CssMinifyOptions::default();
+    for data in seeds {
+        if let Ok(input) = std::str::from_utf8(&data) {
+            let once = minify_css(input, opts);
+            let twice = minify_css(&once, opts);
+            let thrice = minify_css(&twice, opts);
+            assert_eq!(
+                twice, thrice,
+                "CSS minifier failed to converge on fuzz seed"
+            );
+        }
+    }
+}
+
+#[test]
 fn replay_fuzz_json_tape_corpus() {
     let seeds = corpus_files("fuzz_json_tape");
     assert!(!seeds.is_empty(), "expected json_tape fuzz seeds");
@@ -84,6 +103,8 @@ fn replay_fuzz_json_tape_corpus() {
                     val.as_state_ref().is_truthy()
                 );
                 assert!(tape.as_state_ref().json_equals(val.as_state_ref()));
+                let mut canonical = Vec::new();
+                let _ = tape.root().write_tape_canonical_json(&mut canonical);
             }
         }
     }
