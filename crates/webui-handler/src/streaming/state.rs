@@ -321,29 +321,29 @@ impl SnapshotInput<'_> {
 }
 
 #[inline]
-fn overlay_selected_entry(
+fn overlay_whole_key(
     target: &mut Map<String, Value>,
     key: &str,
     value: SnapshotInput<'_>,
-    plan: &super::vm::ContinuationStatePlan,
     changed_keys: &mut ChangedStateKeys,
 ) -> bool {
-    if plan.contains_key(key) {
-        if value.overlay(target, key) {
-            changed_keys.record(key);
-            return true;
-        }
-        return false;
+    if value.overlay(target, key) {
+        changed_keys.record(key);
+        return true;
     }
-    let Some(root) = plan.find_event(key) else {
-        return false;
-    };
+    false
+}
+
+#[inline]
+fn overlay_event_root(
+    target: &mut Map<String, Value>,
+    root: &crate::hydration_reads::FrozenEventRoot,
+    value: SnapshotInput<'_>,
+    changed_keys: &mut ChangedStateKeys,
+) -> bool {
+    let key = root.key.as_ref();
     if root.is_whole() {
-        if value.overlay(target, key) {
-            changed_keys.record(key);
-            return true;
-        }
-        return false;
+        return overlay_whole_key(target, key, value, changed_keys);
     }
     if !target
         .get(key)
@@ -354,6 +354,23 @@ fn overlay_selected_entry(
         return true;
     }
     false
+}
+
+#[inline]
+fn overlay_selected_entry(
+    target: &mut Map<String, Value>,
+    key: &str,
+    value: SnapshotInput<'_>,
+    plan: &super::vm::ContinuationStatePlan,
+    changed_keys: &mut ChangedStateKeys,
+) -> bool {
+    if plan.contains_key(key) {
+        return overlay_whole_key(target, key, value, changed_keys);
+    }
+    let Some(root) = plan.find_event(key) else {
+        return false;
+    };
+    overlay_event_root(target, root, value, changed_keys)
 }
 
 /// Merge the caller's state for this step into the retained continuation
@@ -417,28 +434,16 @@ pub(super) fn overlay_selected_state(
     let mut changed = false;
     for key in &plan.keys {
         if let Some(value) = input.reborrow().child(key.as_ref()) {
-            if value.overlay(target, key) {
-                changed_keys.record(key);
+            if overlay_whole_key(target, key, value, changed_keys) {
                 changed = true;
             }
         }
     }
     for root in &plan.events {
-        let Some(value) = input.reborrow().child(root.key.as_ref()) else {
-            continue;
-        };
-        if root.is_whole() {
-            if value.overlay(target, &root.key) {
-                changed_keys.record(&root.key);
+        if let Some(value) = input.reborrow().child(root.key.as_ref()) {
+            if overlay_event_root(target, root, value, changed_keys) {
                 changed = true;
             }
-        } else if !target
-            .get(root.key.as_ref())
-            .is_some_and(|frozen| root.unchanged(value.value(), frozen))
-        {
-            target.insert(root.key.to_string(), root.snapshot(value));
-            changed_keys.record(&root.key);
-            changed = true;
         }
     }
     changed

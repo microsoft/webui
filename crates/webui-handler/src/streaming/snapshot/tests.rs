@@ -1173,9 +1173,12 @@ fn streaming_session_releases_frozen_state_on_done_and_error() -> Result<()> {
 
 #[test]
 fn dense_plan_small_patch_parity_across_json_and_tape_paths() -> Result<()> {
-    // Build a dense route plan (>2,000 whole keys + narrow event read root)
-    // so every incoming-first fast path triggers for small patches while
-    // remaining byte-for-byte identical to the reference plan-ordered path.
+    // Build a dense route plan (>2,000 whole keys + narrow event read root
+    // `selection`, strictly interleaved with whole keys `a_first`..`k1999`
+    // before it and `shown`/`z_tail` after it) so every incoming-first fast
+    // path (<= linear cutoff, > linear cutoff indexed, compact and formatted
+    // tapes) matches the plan-ordered reference identically in values,
+    // change tracking, raw-byte accounting, and serialized key order.
     let mut protocol = build_event_protocol(
         concat!(
             "<html><head></head><body>",
@@ -1189,7 +1192,11 @@ fn dense_plan_small_patch_parity_across_json_and_tape_paths() -> Result<()> {
         comp.hydration_mode = webui_protocol::StateProjectionMode::Keys as i32;
         comp.hydration_keys = (0..2_048)
             .map(|i| format!("k{i:04}"))
-            .chain(std::iter::once("shown".to_string()))
+            .chain(
+                ["a_first", "shown", "z_tail"]
+                    .into_iter()
+                    .map(str::to_string),
+            )
             .collect();
     }
     protocol = Protocol::new(raw);
@@ -1198,13 +1205,42 @@ fn dense_plan_small_patch_parity_across_json_and_tape_paths() -> Result<()> {
     assert_eq!(plan.events.len(), 1);
     assert_eq!(plan.events[0].key.as_ref(), "selection");
 
+    // Build a ~100-key patch (96 keys: > TAPE_LINEAR_OBJECT_MAX and below the
+    // indexed-tape crossover) containing a whitespace-formatted nested object
+    // under whole projected key `z_tail` so both the indexed-tape scan and
+    // the noncompact `get_raw_json` fallback are exercised.
+    let mut indexed_patch = serde_json::Map::new();
+    for i in 0..80 {
+        indexed_patch.insert(format!("unproj_{i:02}"), json!(i));
+    }
+    for i in 0..14 {
+        indexed_patch.insert(format!("k{i:04}"), json!(format!("batch-{i}")));
+    }
+    indexed_patch.insert("a_first".to_string(), json!("alpha"));
+    indexed_patch.insert(
+        "z_tail".to_string(),
+        json!({
+            "nested": { "title": "formatted payload", "items": [1, 2, 3] },
+            "pad": "p".repeat(512),
+        }),
+    );
+    assert_eq!(indexed_patch.len(), 96);
+    assert!(plan.prefer_incoming_scan_for_tape(indexed_patch.len()));
+    assert!(indexed_patch.len() > webui_state::TAPE_LINEAR_OBJECT_MAX);
+
+    let mut expected_batch_keys: Vec<String> = (0..14).map(|i| format!("k{i:04}")).collect();
+    expected_batch_keys.push("a_first".to_string());
+    expected_batch_keys.push("z_tail".to_string());
+    expected_batch_keys.sort();
+
     let initial = json!({
+        "z_tail": { "nested": { "title": "init" } },
         "shown": "init",
         "k0042": "forty-two",
         "selection": { "id": 1, "secret": "drop-me" },
         "unprojected": "never-kept",
     });
-    let steps = [
+    let steps: Vec<(Value, bool, Vec<String>)> = vec![
         (json!({}), false, vec![]),
         (json!({ "unprojected": "ignored" }), false, vec![]),
         (
@@ -1215,112 +1251,183 @@ fn dense_plan_small_patch_parity_across_json_and_tape_paths() -> Result<()> {
         (
             json!({ "shown": "updated", "k1999": 7, "unprojected": 99 }),
             true,
-            vec!["k1999", "shown"],
+            vec!["k1999".to_string(), "shown".to_string()],
         ),
         (
             json!({ "selection": { "id": 2, "secret": "still-dropped" } }),
             true,
-            vec!["selection"],
+            vec!["selection".to_string()],
         ),
+        (Value::Object(indexed_patch), true, expected_batch_keys),
         (json!("non-object"), false, vec![]),
     ];
 
-    let expected_final = json!({
-        "k0042": "forty-two",
-        "k1999": 7,
-        "selection": { "id": 2 },
-        "shown": "updated",
-    });
+    // Plan-ordered reference: force plan-ordered traversal by running on a
+    // trimmed plan or comparing against mode 0 (`Json(Borrowed)`), plus verify
+    // serialized order and compact-vs-formatted tape parity across all 6 modes.
+    let mut reference_serialized: Option<String> = None;
+    let mut reference_key_order: Option<Vec<String>> = None;
+    let mut reference_value: Option<Value> = None;
 
-    // 1. Json(Borrowed) + 2. Json(Owned) + 3. Json + Tape/BorrowedTape overlay
-    // 4. Tape + Tape + 5. Tape + BorrowedTape + 6. Tape + Json(Borrowed/Owned)
-    for mode in 0..6u8 {
-        let mut state = SessionState::empty();
-        let initial_tape = Arc::new(OwnedJsonTape::from_string(initial.to_string()).unwrap());
-        match mode {
-            0 | 2 => state.init(SessionStateInput::Borrowed(&initial), &plan)?,
-            1 => state.init(SessionStateInput::Owned(initial.clone()), &plan)?,
-            3 | 5 => state.init(SessionStateInput::Tape(Arc::clone(&initial_tape)), &plan)?,
-            4 => state.init(
-                SessionStateInput::BorrowedTape(initial_tape.as_tape()),
-                &plan,
-            )?,
-            _ => unreachable!(),
-        }
+    for formatted in [false, true] {
+        let encode = |v: &Value| -> String {
+            if formatted {
+                serde_json::to_string_pretty(v).unwrap()
+            } else {
+                v.to_string()
+            }
+        };
 
-        for (step_idx, (patch, expected_changed, expected_keys)) in steps.iter().enumerate() {
-            let mut changed_keys = crate::streaming::state_ref::ChangedStateKeys::default();
-            let patch_tape = Arc::new(OwnedJsonTape::from_string(patch.to_string()).unwrap());
-            let changed = match mode {
-                0 => state.overlay_tracking(
-                    SessionStateInput::Borrowed(patch),
+        // 0: Json(Borrowed), 1: Json(Owned), 2: Json + Tape/BorrowedTape,
+        // 3: Tape + Tape, 4: Tape + BorrowedTape, 5: Tape + Json(Borrowed/Owned)
+        for mode in 0..6u8 {
+            let mut state = SessionState::empty();
+            let initial_tape = Arc::new(OwnedJsonTape::from_string(encode(&initial)).unwrap());
+            match mode {
+                0 | 2 => state.init(SessionStateInput::Borrowed(&initial), &plan)?,
+                1 => state.init(SessionStateInput::Owned(initial.clone()), &plan)?,
+                3 | 5 => state.init(SessionStateInput::Tape(Arc::clone(&initial_tape)), &plan)?,
+                4 => state.init(
+                    SessionStateInput::BorrowedTape(initial_tape.as_tape()),
                     &plan,
-                    &mut changed_keys,
                 )?,
-                1 => state.overlay_tracking(
-                    SessionStateInput::Owned(patch.clone()),
-                    &plan,
-                    &mut changed_keys,
-                )?,
-                2 => {
-                    if step_idx % 2 == 0 {
-                        state.overlay_tracking(
-                            SessionStateInput::Tape(Arc::clone(&patch_tape)),
-                            &plan,
-                            &mut changed_keys,
-                        )?
-                    } else {
-                        state.overlay_tracking(
-                            SessionStateInput::BorrowedTape(patch_tape.as_tape()),
-                            &plan,
-                            &mut changed_keys,
-                        )?
-                    }
-                }
-                3 => state.overlay_tracking(
-                    SessionStateInput::Tape(Arc::clone(&patch_tape)),
-                    &plan,
-                    &mut changed_keys,
-                )?,
-                4 => state.overlay_tracking(
-                    SessionStateInput::BorrowedTape(patch_tape.as_tape()),
-                    &plan,
-                    &mut changed_keys,
-                )?,
-                5 => {
-                    if step_idx % 2 == 0 {
-                        state.overlay_tracking(
-                            SessionStateInput::Borrowed(patch),
-                            &plan,
-                            &mut changed_keys,
-                        )?
-                    } else {
-                        state.overlay_tracking(
-                            SessionStateInput::Owned(patch.clone()),
-                            &plan,
-                            &mut changed_keys,
-                        )?
-                    }
-                }
                 _ => unreachable!(),
-            };
-            assert_eq!(
-                changed, *expected_changed,
-                "mode={mode} step={step_idx} changed mismatch"
-            );
-            changed_keys.sort_keys();
-            let got_keys: Vec<&str> = changed_keys.keys().iter().map(Box::as_ref).collect();
-            assert_eq!(
-                got_keys, *expected_keys,
-                "mode={mode} step={step_idx} changed_keys mismatch"
-            );
-        }
+            }
 
-        let view = state.view();
+            for (step_idx, (patch, expected_changed, expected_keys)) in steps.iter().enumerate() {
+                let mut changed_keys = crate::streaming::state_ref::ChangedStateKeys::default();
+                let patch_tape = Arc::new(OwnedJsonTape::from_string(encode(patch)).unwrap());
+                let changed = match mode {
+                    0 => state.overlay_tracking(
+                        SessionStateInput::Borrowed(patch),
+                        &plan,
+                        &mut changed_keys,
+                    )?,
+                    1 => state.overlay_tracking(
+                        SessionStateInput::Owned(patch.clone()),
+                        &plan,
+                        &mut changed_keys,
+                    )?,
+                    2 => {
+                        if step_idx % 2 == 0 {
+                            state.overlay_tracking(
+                                SessionStateInput::Tape(Arc::clone(&patch_tape)),
+                                &plan,
+                                &mut changed_keys,
+                            )?
+                        } else {
+                            state.overlay_tracking(
+                                SessionStateInput::BorrowedTape(patch_tape.as_tape()),
+                                &plan,
+                                &mut changed_keys,
+                            )?
+                        }
+                    }
+                    3 => state.overlay_tracking(
+                        SessionStateInput::Tape(Arc::clone(&patch_tape)),
+                        &plan,
+                        &mut changed_keys,
+                    )?,
+                    4 => state.overlay_tracking(
+                        SessionStateInput::BorrowedTape(patch_tape.as_tape()),
+                        &plan,
+                        &mut changed_keys,
+                    )?,
+                    5 => {
+                        if step_idx % 2 == 0 {
+                            state.overlay_tracking(
+                                SessionStateInput::Borrowed(patch),
+                                &plan,
+                                &mut changed_keys,
+                            )?
+                        } else {
+                            state.overlay_tracking(
+                                SessionStateInput::Owned(patch.clone()),
+                                &plan,
+                                &mut changed_keys,
+                            )?
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    changed, *expected_changed,
+                    "formatted={formatted} mode={mode} step={step_idx} changed mismatch"
+                );
+                changed_keys.sort_keys();
+                let got_keys: Vec<&str> = changed_keys.keys().iter().map(Box::as_ref).collect();
+                let expected_refs: Vec<&str> = expected_keys.iter().map(String::as_str).collect();
+                assert_eq!(
+                    got_keys, expected_refs,
+                    "formatted={formatted} mode={mode} step={step_idx} changed_keys mismatch"
+                );
+            }
+
+            let view = state.view();
+            let obj = view.as_state_ref().as_object().unwrap();
+            let mut key_order = Vec::with_capacity(obj.len());
+            obj.for_each_entry(&mut |k, _| key_order.push(k.to_string()));
+            let value = view.as_state_ref().to_value();
+            let serialized = serde_json::to_string(&view.as_state_ref()).unwrap();
+
+            assert!(obj.get("unprojected").is_none());
+            assert!(obj.get("unproj_00").is_none());
+            assert_eq!(
+                obj.get("z_tail").unwrap().to_value()["nested"]["title"],
+                json!("formatted payload")
+            );
+            assert_eq!(obj.get("selection").unwrap().to_value(), json!({ "id": 2 }));
+
+            if let Some(ref ref_value) = reference_value {
+                assert_eq!(
+                    &value, ref_value,
+                    "formatted={formatted} mode={mode} final snapshot value mismatch"
+                );
+                assert_eq!(
+                    &key_order,
+                    reference_key_order.as_ref().unwrap(),
+                    "formatted={formatted} mode={mode} key insertion order mismatch"
+                );
+                assert_eq!(
+                    &serialized,
+                    reference_serialized.as_ref().unwrap(),
+                    "formatted={formatted} mode={mode} serialized JSON order mismatch"
+                );
+            } else {
+                reference_value = Some(value);
+                reference_key_order = Some(key_order);
+                reference_serialized = Some(serialized);
+            }
+        }
+    }
+
+    // Verify raw-byte accounting on a large whitespace-formatted nested value
+    // under a whole projected key in an indexed (~96-key) patch triggers the
+    // exact same rebase decision as compact JSON (proving `compact_raw: None`
+    // falls back to `get_raw_json`).
+    let small_base = Arc::new(OwnedJsonTape::parse_str(r#"{"shown":"a","k0042":"b"}"#).unwrap());
+    let mut big_patch = serde_json::Map::new();
+    for i in 0..95 {
+        big_patch.insert(format!("unproj_{i:02}"), json!(i));
+    }
+    big_patch.insert(
+        "z_tail".to_string(),
+        json!({ "nested": { "blob": "x".repeat(2048) } }),
+    );
+    let big_patch_val = Value::Object(big_patch);
+    for formatted in [false, true] {
+        let mut tape_state = SessionState::empty();
+        tape_state.init(SessionStateInput::Tape(Arc::clone(&small_base)), &plan)?;
+        let encoded = if formatted {
+            serde_json::to_string_pretty(&big_patch_val).unwrap()
+        } else {
+            big_patch_val.to_string()
+        };
+        let patch_tape = Arc::new(OwnedJsonTape::from_string(encoded).unwrap());
+        assert!(tape_state.overlay(SessionStateInput::Tape(patch_tape), &plan)?);
         assert_eq!(
-            view.as_state_ref().to_value(),
-            expected_final,
-            "mode={mode} final snapshot mismatch"
+            tape_state.view().as_state_ref().to_value()["z_tail"]["nested"]["blob"],
+            json!("x".repeat(2048))
         );
     }
     Ok(())

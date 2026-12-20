@@ -97,10 +97,11 @@ impl ContinuationStatePlan {
     /// True when iterating `incoming_len` entries of a tape object and binary-
     /// searching `self` beats probing `incoming` once per planned key.
     ///
-    /// Small tape objects (`<= 16` members) scan linearly on `.get()`, so
-    /// incoming-first wins whenever `incoming_len < plan_len`. Larger tape
-    /// objects use an O(1) hash or binary-search index, so incoming-first is
-    /// selected only when `incoming_len * ceil(log2(plan_len)) < plan_len`.
+    /// Small tape objects (`<= webui_state::TAPE_LINEAR_OBJECT_MAX` members)
+    /// scan linearly on `.get()`, so incoming-first wins whenever
+    /// `incoming_len < plan_len`. Larger tape objects use an O(1) hash or
+    /// binary-search index, so incoming-first is selected only when
+    /// `incoming_len * ceil(log2(plan_len)) < plan_len`.
     #[inline]
     #[cfg(feature = "streaming-tape")]
     pub(crate) fn prefer_incoming_scan_for_tape(&self, incoming_len: usize) -> bool {
@@ -108,7 +109,7 @@ impl ContinuationStatePlan {
         if incoming_len == 0 || plan_len == 0 || incoming_len >= plan_len {
             return false;
         }
-        if incoming_len <= 16 {
+        if incoming_len <= webui_state::TAPE_LINEAR_OBJECT_MAX {
             return true;
         }
         let log2_plan = (usize::BITS - plan_len.leading_zeros()) as usize;

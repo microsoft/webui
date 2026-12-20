@@ -128,6 +128,25 @@ fn push_whole_projected_entry<'a>(
     Ok(())
 }
 
+#[inline]
+fn push_event_projected_entry<'a>(
+    entries: &mut Vec<ProjectedEntry<'a>>,
+    approx_bytes: &mut usize,
+    root: &'a crate::hydration_reads::FrozenEventRoot,
+    raw: Option<&'a str>,
+    val: webui_state::StateRef<'a>,
+) -> Result<()> {
+    let key = root.key.as_ref();
+    if root.is_whole() {
+        return push_whole_projected_entry(entries, approx_bytes, key, raw, val);
+    }
+    let projected = root.snapshot_state_ref(val);
+    let serialized = serde_json::to_string(&projected).map_err(projection_serialize_error)?;
+    *approx_bytes = approx_bytes.saturating_add(key.len() + serialized.len() + 4);
+    entries.push(ProjectedEntry::Owned(key, serialized));
+    Ok(())
+}
+
 /// Build a compact `OwnedJsonTape` containing only keys projected by `plan`.
 ///
 /// Copies raw JSON slices directly for whole keys and whole event roots, and
@@ -147,40 +166,28 @@ pub(super) fn project_tape_to_owned<'a>(
 
     if !serde_json_preserves_order() && plan.prefer_incoming_scan_for_tape(source_len) {
         let mut error: Option<HandlerError> = None;
-        let mut visit = |key: &'a str,
-                         compact_raw: Option<&'a str>,
-                         val: webui_state::StateRef<'a>| {
-            if error.is_some() {
-                return;
-            }
-            if plan.contains_key(key) {
-                let raw = compact_raw.or_else(|| source.get_raw_json(key));
-                if let Err(err) =
+        let mut visit =
+            |key: &'a str, compact_raw: Option<&'a str>, val: webui_state::StateRef<'a>| {
+                if error.is_some() {
+                    return;
+                }
+                let result = if plan.contains_key(key) {
+                    let raw = compact_raw.or_else(|| source.get_raw_json(key));
                     push_whole_projected_entry(&mut entries, &mut approx_bytes, key, raw, val)
-                {
+                } else if let Some(root) = plan.find_event(key) {
+                    let raw = if root.is_whole() {
+                        compact_raw.or_else(|| source.get_raw_json(key))
+                    } else {
+                        None
+                    };
+                    push_event_projected_entry(&mut entries, &mut approx_bytes, root, raw, val)
+                } else {
+                    Ok(())
+                };
+                if let Err(err) = result {
                     error = Some(err);
                 }
-            } else if let Some(root) = plan.find_event(key) {
-                if root.is_whole() {
-                    let raw = compact_raw.or_else(|| source.get_raw_json(key));
-                    if let Err(err) =
-                        push_whole_projected_entry(&mut entries, &mut approx_bytes, key, raw, val)
-                    {
-                        error = Some(err);
-                    }
-                } else {
-                    let projected = root.snapshot_state_ref(val);
-                    match serde_json::to_string(&projected).map_err(projection_serialize_error) {
-                        Ok(serialized) => {
-                            approx_bytes =
-                                approx_bytes.saturating_add(key.len() + serialized.len() + 4);
-                            entries.push(ProjectedEntry::Owned(key, serialized));
-                        }
-                        Err(err) => error = Some(err),
-                    }
-                }
-            }
-        };
+            };
         if !source.for_each_tape_entry(&mut visit) {
             source.for_each_entry(&mut |key, val| visit(key, None, val));
         }
@@ -213,22 +220,12 @@ pub(super) fn project_tape_to_owned<'a>(
             let Some(incoming) = source.get(root.key.as_ref()) else {
                 continue;
             };
-            if root.is_whole() {
-                let raw = source.get_raw_json(root.key.as_ref());
-                push_whole_projected_entry(
-                    &mut entries,
-                    &mut approx_bytes,
-                    root.key.as_ref(),
-                    raw,
-                    incoming,
-                )?;
+            let raw = if root.is_whole() {
+                source.get_raw_json(root.key.as_ref())
             } else {
-                let projected = root.snapshot_state_ref(incoming);
-                let serialized =
-                    serde_json::to_string(&projected).map_err(projection_serialize_error)?;
-                approx_bytes = approx_bytes.saturating_add(root.key.len() + serialized.len() + 4);
-                entries.push(ProjectedEntry::Owned(root.key.as_ref(), serialized));
-            }
+                None
+            };
+            push_event_projected_entry(&mut entries, &mut approx_bytes, root, raw, incoming)?;
         }
     }
 

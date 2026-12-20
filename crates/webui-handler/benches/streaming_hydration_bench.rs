@@ -940,9 +940,201 @@ fn large_state(rows: usize) -> Value {
     })
 }
 
+fn projected_plan_protocol(boundaries: usize, projected_keys: usize) -> Protocol {
+    let entry_html = entry_html(boundaries);
+    let mut parser =
+        HtmlParser::with_plugin_options(Box::new(WebUIParserPlugin::new()), CssStrategy::Style);
+    if let Err(error) = parser
+        .component_registry_mut()
+        .register_component(ComponentRegistration {
+            tag_name: ISLAND_TAG,
+            html_content: "<button>{{title}}</button>",
+            css_content: None,
+            is_client_owned: false,
+            script_path: None,
+        })
+    {
+        panic!("registering <bench-island> failed: {error}");
+    }
+    if let Err(error) = parser.parse(ENTRY_ID, &entry_html) {
+        panic!("parsing benchmark entry failed: {error}");
+    }
+    let mut document = WebUIProtocol::new(parser.into_fragment_records());
+    document.initial_state_strategy = InitialStateStrategy::Components as i32;
+    let mut hydration_keys = Vec::with_capacity(projected_keys);
+    hydration_keys.push("title".to_string());
+    hydration_keys.push("count".to_string());
+    for i in 2..projected_keys {
+        hydration_keys.push(format!("k{i:04}"));
+    }
+    document.components.insert(
+        ISLAND_TAG.to_string(),
+        ComponentData {
+            template_json: r#"{"h":"<button></button>","th":1}"#.to_string(),
+            uses_shadow_dom: true,
+            hydration_mode: StateProjectionMode::Keys as i32,
+            hydration_keys,
+            ..Default::default()
+        },
+    );
+    document.populate_style_closures(&[ENTRY_ID]);
+    Protocol::new(document)
+}
+
+fn projected_patch_state(total_keys: usize, step: usize) -> Value {
+    let mut map = serde_json::Map::with_capacity(total_keys);
+    map.insert("title".to_string(), json!(format!("step-{step}")));
+    map.insert("count".to_string(), json!(step));
+    for i in 2..total_keys {
+        if i % 4 == 0 {
+            map.insert(format!("k{i:04}"), json!(step + i));
+        } else {
+            map.insert(format!("unproj_{i:04}"), json!(i));
+        }
+    }
+    Value::Object(map)
+}
+
+fn run_projected_json_stream(
+    handler: &WebUIHandler,
+    protocol: &Protocol,
+    initial: &Value,
+    patches: &[Value],
+    writer: &mut BenchWriter,
+) {
+    let options = RenderOptions::new(ENTRY_ID, REQUEST_PATH);
+    let mut response = match handler.stream_response(protocol, &options, writer) {
+        Ok(response) => response,
+        Err(error) => panic!("starting projected benchmark stream failed: {error}"),
+    };
+    let mut next = match response.start(initial) {
+        Ok(status) => status.boundary,
+        Err(error) => panic!("starting projected benchmark shell failed: {error}"),
+    };
+    let mut idx = 0usize;
+    while let Some(boundary) = next {
+        let patch = &patches[idx % patches.len()];
+        idx += 1;
+        if let Err(error) = response.resume(boundary.instance_id, patch, BoundaryMode::Final) {
+            panic!("resuming projected benchmark boundary failed: {error}");
+        }
+        match response.advance() {
+            Ok(status) if status.done => break,
+            Ok(status) => next = status.boundary,
+            Err(error) => panic!("advancing projected benchmark stream failed: {error}"),
+        }
+    }
+}
+
+#[cfg(feature = "streaming-tape")]
+fn run_projected_tape_stream(
+    handler: &WebUIHandler,
+    protocol: &Protocol,
+    initial: &Arc<webui_state::OwnedJsonTape>,
+    patches: &[Arc<webui_state::OwnedJsonTape>],
+    writer: &mut BenchWriter,
+) {
+    let options = RenderOptions::new(ENTRY_ID, REQUEST_PATH);
+    let mut response = match handler.stream_response(protocol, &options, writer) {
+        Ok(response) => response,
+        Err(error) => panic!("starting projected tape benchmark stream failed: {error}"),
+    };
+    let mut next = match response.start_tape(Arc::clone(initial)) {
+        Ok(status) => status.boundary,
+        Err(error) => panic!("starting projected tape benchmark shell failed: {error}"),
+    };
+    let mut idx = 0usize;
+    while let Some(boundary) = next {
+        let patch = &patches[idx % patches.len()];
+        idx += 1;
+        if let Err(error) =
+            response.resume_tape(boundary.instance_id, Arc::clone(patch), BoundaryMode::Final)
+        {
+            panic!("resuming projected tape benchmark boundary failed: {error}");
+        }
+        match response.advance() {
+            Ok(status) if status.done => break,
+            Ok(status) => next = status.boundary,
+            Err(error) => panic!("advancing projected tape benchmark stream failed: {error}"),
+        }
+    }
+}
+
+/// Time projected continuation plans across small and dense key surfaces on
+/// both sides of the incoming-vs-plan scan crossover (JSON and tape inputs).
+fn bench_projected_state_plan(c: &mut Criterion) {
+    const BOUNDARIES: usize = 4;
+    let cases: &[(&str, usize, &[usize])] = &[
+        ("small_12", 12, &[4, 24]),
+        ("dense_1000", 1_000, &[4, 64, 256]),
+        ("dense_2048", 2_048, &[4, 96, 512]),
+    ];
+
+    let mut group = c.benchmark_group("streaming_projected_state_plan");
+    for &(label, plan_keys, patch_sizes) in cases {
+        let protocol = projected_plan_protocol(BOUNDARIES, plan_keys);
+        let initial = projected_patch_state(4, 0);
+        #[cfg(feature = "streaming-tape")]
+        let initial_tape = Arc::new(
+            webui_state::OwnedJsonTape::from_string(initial.to_string())
+                .expect("benchmark initial tape must parse"),
+        );
+        for &patch_keys in patch_sizes {
+            let patches: Vec<Value> = (1..=BOUNDARIES)
+                .map(|step| projected_patch_state(patch_keys, step))
+                .collect();
+            let id = format!("{label}_patch_{patch_keys}");
+            group.bench_function(BenchmarkId::new("json", &id), |b| {
+                let handler = hydration_handler();
+                let mut writer = BenchWriter::new(BOUNDARIES + 2);
+                b.iter(|| {
+                    writer.reset();
+                    run_projected_json_stream(
+                        &handler,
+                        black_box(&protocol),
+                        black_box(&initial),
+                        black_box(&patches),
+                        &mut writer,
+                    );
+                    black_box(writer.output.len());
+                });
+            });
+            #[cfg(feature = "streaming-tape")]
+            {
+                let patch_tapes: Vec<Arc<webui_state::OwnedJsonTape>> = patches
+                    .iter()
+                    .map(|p| {
+                        Arc::new(
+                            webui_state::OwnedJsonTape::from_string(p.to_string())
+                                .expect("benchmark patch tape must parse"),
+                        )
+                    })
+                    .collect();
+                group.bench_function(BenchmarkId::new("tape", &id), |b| {
+                    let handler = hydration_handler();
+                    let mut writer = BenchWriter::new(BOUNDARIES + 2);
+                    b.iter(|| {
+                        writer.reset();
+                        run_projected_tape_stream(
+                            &handler,
+                            black_box(&protocol),
+                            black_box(&initial_tape),
+                            black_box(&patch_tapes),
+                            &mut writer,
+                        );
+                        black_box(writer.output.len());
+                    });
+                });
+            }
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_streaming_hydration,
+    bench_projected_state_plan,
     inline_css::bench_inline_css
 );
 criterion_main!(benches);

@@ -18,7 +18,7 @@ pub use source::{
 };
 pub use tape::{
     with_thread_local_tape, JsonTape, JsonTapeBuf, OwnedJsonTape, TapeError,
-    MAX_RETAINED_TAPE_BYTES,
+    LINEAR_OBJECT_MAX as TAPE_LINEAR_OBJECT_MAX, MAX_RETAINED_TAPE_BYTES,
 };
 #[doc(hidden)]
 pub use typed::{
