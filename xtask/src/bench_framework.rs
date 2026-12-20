@@ -1,0 +1,349 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Registry and runner for `@microsoft/webui-framework` browser benchmarks.
+//!
+//! Adding a new browser benchmark suite under `packages/webui-framework/benchmarks/`:
+//! 1. Build on the shared `benchmarks/lib/index.mjs` kit (workspace bundling,
+//!    COOP/COEP server, CDP forced-GC heap, stats/tables).
+//! 2. Add a single entry to [`SUITES`] below so `cargo xtask bench <name>`
+//!    discovers and runs it consistently.
+
+use crate::node_addons::{self, Addons};
+use crate::util::{build_command, run_command_quiet, workspace_root};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+pub(crate) struct FrameworkBench {
+    pub(crate) name: &'static str,
+    pub(crate) script: &'static str,
+    pub(crate) description: &'static str,
+    pub(crate) needs_native_addons: bool,
+    pub(crate) supports_baselines: bool,
+}
+
+pub(crate) const SUITES: &[FrameworkBench] = &[
+    FrameworkBench {
+        name: "dom-ops",
+        script: "benchmarks/dom-ops/cli.mjs",
+        description: "19 keyed DOM-ops + CDP 3x-GC heap (webui-light vs vanilla; --fast/--js-only)",
+        needs_native_addons: true,
+        supports_baselines: true,
+    },
+    FrameworkBench {
+        name: "runtime",
+        script: "benchmarks/runtime-microbench.mjs",
+        description: "ABBA hydration, keyed <for> mutations, and bulk unmount microbenchmark",
+        needs_native_addons: false,
+        supports_baselines: false,
+    },
+    FrameworkBench {
+        name: "conditions",
+        script: "benchmarks/conditions.mjs",
+        description: "Compiled <if> condition plan vs direct check microbenchmark",
+        needs_native_addons: false,
+        supports_baselines: false,
+    },
+    FrameworkBench {
+        name: "virtualization",
+        script: "benchmarks/virtualization.mjs",
+        description: "Virtual list, grid, and rail memory and frame-time benchmark",
+        needs_native_addons: false,
+        supports_baselines: false,
+    },
+    FrameworkBench {
+        name: "render-completion",
+        script: "benchmarks/render-completion.mjs",
+        description: "Nested render-completion latency and retained heap snapshot benchmark",
+        needs_native_addons: false,
+        supports_baselines: false,
+    },
+];
+
+pub(crate) fn find(name: &str) -> Option<&'static FrameworkBench> {
+    SUITES.iter().find(|suite| suite.name == name)
+}
+
+pub(crate) fn print_list() -> ExitCode {
+    eprintln!(
+        "{} Framework browser benchmarks (`cargo xtask bench <name> [-- <args>]`):",
+        console::style("▸").cyan().bold()
+    );
+    for suite in SUITES {
+        eprintln!(
+            "  {:<18} {}",
+            console::style(suite.name).bold(),
+            suite.description
+        );
+    }
+    eprintln!();
+    eprintln!(
+        "{} Rust Criterion benchmarks:",
+        console::style("▸").cyan().bold()
+    );
+    eprintln!("  parser, handler, protocol, expressions, state, contact-book, streaming, all");
+    eprintln!();
+    eprintln!(
+        "{} Integration benchmarks:",
+        console::style("▸").cyan().bold()
+    );
+    eprintln!(
+        "  node-addon, streaming-resource, streaming-e2e-ttfb, streaming-browser, lazy-hydration, full"
+    );
+    ExitCode::SUCCESS
+}
+
+struct BaselineArgs<'a> {
+    save: Option<&'a str>,
+    compare: Option<&'a str>,
+}
+
+pub(crate) fn run(
+    suite: &FrameworkBench,
+    extra_args: &[&str],
+    save_baseline: Option<String>,
+    compare_baseline: Option<String>,
+) -> ExitCode {
+    let root = match workspace_root() {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("{} bench: {message}", suite.name);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let (rebuild, forwarded) = split_rebuild_flag(extra_args);
+    let addons = if suite.needs_native_addons {
+        match ensure_local_webui_ready(&root, rebuild) {
+            Ok(addons) => Some(addons),
+            Err(message) => {
+                eprintln!("{} bench: {message}", suite.name);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    let baselines = BaselineArgs {
+        save: save_baseline.as_deref(),
+        compare: compare_baseline.as_deref(),
+    };
+    let mut command = build_suite_command(&root, suite, &forwarded, &baselines, addons.as_ref());
+
+    match command.status() {
+        Ok(status) if status.success() => ExitCode::SUCCESS,
+        Ok(status) => {
+            eprintln!("{} bench exited with {status}", suite.name);
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("{} bench: failed to spawn node: {error}", suite.name);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn split_rebuild_flag<'a>(extra_args: &[&'a str]) -> (bool, Vec<&'a str>) {
+    let mut rebuild = false;
+    let mut forwarded = Vec::with_capacity(extra_args.len());
+    for &arg in extra_args {
+        if arg == "--rebuild" {
+            rebuild = true;
+        } else if arg != "--" {
+            forwarded.push(arg);
+        }
+    }
+    (rebuild, forwarded)
+}
+
+fn native_addon_filename() -> &'static str {
+    if cfg!(windows) {
+        "webui_node.dll"
+    } else if cfg!(target_os = "macos") {
+        "libwebui_node.dylib"
+    } else {
+        "libwebui_node.so"
+    }
+}
+
+fn existing_local_addons(root: &Path) -> Option<Addons> {
+    if let (Ok(runtime), Ok(builder)) = (
+        std::env::var("WEBUI_ADDON_PATH"),
+        std::env::var("WEBUI_BUILD_ADDON_PATH"),
+    ) {
+        let runtime_path = PathBuf::from(runtime);
+        let builder_path = PathBuf::from(builder);
+        if runtime_path.is_file() && builder_path.is_file() {
+            return Some(Addons {
+                runtime: runtime_path,
+                builder: builder_path,
+            });
+        }
+    }
+
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target"));
+    let filename = native_addon_filename();
+    let runtime = target_dir.join("release").join(filename);
+    let builder = target_dir.join("node-build").join("release").join(filename);
+    if runtime.is_file() && builder.is_file() {
+        Some(Addons { runtime, builder })
+    } else {
+        None
+    }
+}
+
+fn ensure_local_webui_ready(root: &Path, force_rebuild: bool) -> Result<Addons, String> {
+    let addons = if !force_rebuild {
+        if let Some(existing) = existing_local_addons(root) {
+            existing
+        } else {
+            eprintln!(
+                "  {} building release Node addons (use --rebuild after Rust edits)",
+                console::style("•").dim()
+            );
+            node_addons::build(true)?
+        }
+    } else {
+        eprintln!(
+            "  {} rebuilding release Node addons",
+            console::style("•").dim()
+        );
+        node_addons::build(true)?
+    };
+
+    let webui_dist = root.join("packages").join("webui").join("dist");
+    let has_dist = webui_dist.join("index.js").is_file() && webui_dist.join("build.js").is_file();
+    if force_rebuild || !has_dist {
+        eprintln!(
+            "  {} building @microsoft/webui workspace package",
+            console::style("•").dim()
+        );
+        run_command_quiet("pnpm", &["--filter", "@microsoft/webui", "build"], None)
+            .map_err(|error| format!("@microsoft/webui build failed:\n{error}"))?;
+    }
+
+    Ok(addons)
+}
+
+fn resolve_baseline_arg(suite_name: &str, value: &str) -> String {
+    if value.contains('/') || value.contains('\\') || value.ends_with(".json") {
+        value.to_string()
+    } else {
+        format!("benchmarks/{suite_name}/results/{value}.json")
+    }
+}
+
+fn build_suite_command(
+    root: &Path,
+    suite: &FrameworkBench,
+    forwarded_args: &[&str],
+    baselines: &BaselineArgs<'_>,
+    addons: Option<&Addons>,
+) -> Command {
+    let framework_dir = root.join("packages").join("webui-framework");
+    let mut command = build_command("node", &[suite.script]);
+    command.current_dir(&framework_dir);
+
+    if let Some(addons) = addons {
+        addons.apply(&mut command);
+    }
+
+    if suite.supports_baselines {
+        if let Some(name) = baselines.save {
+            command
+                .arg("--save-baseline")
+                .arg(resolve_baseline_arg(suite.name, name));
+        }
+        if let Some(name) = baselines.compare {
+            command
+                .arg("--compare")
+                .arg(resolve_baseline_arg(suite.name, name));
+        }
+    }
+
+    command.args(forwarded_args);
+    command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        build_suite_command, find, resolve_baseline_arg, split_rebuild_flag, Addons, BaselineArgs,
+        SUITES,
+    };
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    #[test]
+    fn registry_exposes_dom_ops_and_core_framework_suites() {
+        assert!(find("dom-ops").is_some());
+        assert!(find("runtime").is_some());
+        assert!(find("conditions").is_some());
+        assert!(find("virtualization").is_some());
+        assert!(find("render-completion").is_some());
+        assert!(find("unknown").is_none());
+        assert!(SUITES.len() >= 5);
+    }
+
+    #[test]
+    fn resolves_bare_baseline_names_into_suite_results_and_preserves_paths() {
+        assert_eq!(
+            resolve_baseline_arg("dom-ops", "before"),
+            "benchmarks/dom-ops/results/before.json"
+        );
+        assert_eq!(
+            resolve_baseline_arg("dom-ops", "custom/ref.json"),
+            "custom/ref.json"
+        );
+        assert_eq!(resolve_baseline_arg("dom-ops", "out.json"), "out.json");
+    }
+
+    #[test]
+    fn splits_rebuild_flag_and_builds_command_with_addons_and_baselines() {
+        let (rebuild, forwarded) = split_rebuild_flag(&["--", "--fast", "--rebuild", "--json"]);
+        assert!(rebuild);
+        assert_eq!(forwarded, vec!["--fast", "--json"]);
+
+        let suite = match find("dom-ops") {
+            Some(suite) => suite,
+            None => panic!("dom-ops suite should be registered"),
+        };
+        let addons = Addons {
+            runtime: "target/release/webui_node.dll".into(),
+            builder: "target/node-build/release/webui_node.dll".into(),
+        };
+        let baselines = BaselineArgs {
+            save: Some("before"),
+            compare: Some("after.json"),
+        };
+        let command = build_suite_command(
+            Path::new("/repo"),
+            suite,
+            &forwarded,
+            &baselines,
+            Some(&addons),
+        );
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("benchmarks/dom-ops/cli.mjs"),
+                OsStr::new("--save-baseline"),
+                OsStr::new("benchmarks/dom-ops/results/before.json"),
+                OsStr::new("--compare"),
+                OsStr::new("after.json"),
+                OsStr::new("--fast"),
+                OsStr::new("--json"),
+            ]
+        );
+        assert!(command
+            .get_envs()
+            .any(|(k, v)| k == "WEBUI_ADDON_PATH" && v == Some(addons.runtime.as_os_str())));
+        assert!(command
+            .get_envs()
+            .any(|(k, v)| k == "WEBUI_BUILD_ADDON_PATH" && v == Some(addons.builder.as_os_str())));
+    }
+}

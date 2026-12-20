@@ -1,0 +1,52 @@
+<!-- Copyright (c) Microsoft Corporation. -->
+<!-- Licensed under the MIT license. -->
+
+<div class="bench-surface" data-bench-surface>
+  <header class="bench-header">
+    <h1 class="bench-title" data-bench-title>{{headerText}}</h1>
+    <span class="bench-tick" data-bench-tick>{{parentTick}}</span>
+    <span class="bench-urgent" data-bench-urgent>{{urgentInput}}</span>
+  </header>
+
+  <table class="bench-table">
+    <tbody data-bench-list>
+      <for each="row in rows" key="{{row.id}}">
+        <tr class="bench-row" data-row-id="{{row.id}}" ?data-selected="{{row.selected}}">
+          <td class="col-id">{{row.id}}</td>
+          <td class="col-label"><a class="row-link" tabindex="0">{{row.label}}</a></td>
+          <td class="col-action"><button type="button" class="row-remove" data-remove-id="{{row.id}}">x</button></td>
+        </tr>
+      </for>
+    </tbody>
+  </table>
+
+  <section class="bench-deep" data-bench-deep>
+    <for id="deep-chain" each="node in deepNodes">
+      <div class="deep-node">
+        <if condition="node.isLeaf">
+          <deep-leaf></deep-leaf>
+        </if>
+        <for id="deep-chain" each="node in node.children" />
+      </div>
+    </for>
+  </section>
+
+  <section class="bench-rich" data-bench-rich>
+    <if condition="richOpen">
+      <for each="item in richItems" key="{{item.id}}">
+        <article class="rich-card" data-rich-id="{{item.id}}">
+          <header class="rich-head">
+            <h3 class="rich-title">{{item.title}}</h3>
+            <span class="rich-badge">{{item.category}}</span>
+          </header>
+          <p class="rich-summary">{{item.summary}}</p>
+          <footer class="rich-meta">
+            <span>{{item.metricA}}</span>
+            <span>{{item.metricB}}</span>
+            <span>{{item.metricC}}</span>
+          </footer>
+        </article>
+      </for>
+    </if>
+  </section>
+</div>
