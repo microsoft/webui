@@ -282,6 +282,204 @@ fn sticky_condition_collects_global_and_dotted_keys_while_excluding_bare_loop_it
 }
 
 #[test]
+fn nested_loops_preserve_inherited_shadowed_spilled_and_shared_inner_items() -> Result<()> {
+    // 5 nested loops spill LoopScope's 4-item inline buffer into overflow, plus
+    // a 6th loop shadowing `l1`. Bare reads of all 5 items must stay excluded,
+    // while `outerGlobal` and dotted `l4.name` fallback remain retained.
+    let mut fragments = HashMap::from([
+        (
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment {
+                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                            item: "l0".to_string(),
+                            collection: "c0".to_string(),
+                            fragment_id: "nest-1".to_string(),
+                            virtual_config: None,
+                        })),
+                    },
+                    WebUIFragment {
+                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                            item: "sharedOuter".to_string(),
+                            collection: "cSharedOuter".to_string(),
+                            fragment_id: "shared-outer-body".to_string(),
+                            virtual_config: None,
+                        })),
+                    },
+                ],
+                contains_boundary: false,
+            },
+        ),
+        (
+            "nest-1".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        item: "l1".to_string(),
+                        collection: "c1".to_string(),
+                        fragment_id: "nest-2".to_string(),
+                        virtual_config: None,
+                    })),
+                }],
+                contains_boundary: false,
+            },
+        ),
+        (
+            "nest-2".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        item: "l2".to_string(),
+                        collection: "c2".to_string(),
+                        fragment_id: "nest-3".to_string(),
+                        virtual_config: None,
+                    })),
+                }],
+                contains_boundary: false,
+            },
+        ),
+        (
+            "nest-3".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        item: "l3".to_string(),
+                        collection: "c3".to_string(),
+                        fragment_id: "nest-4".to_string(),
+                        virtual_config: None,
+                    })),
+                }],
+                contains_boundary: false,
+            },
+        ),
+        (
+            "nest-4".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        item: "l4".to_string(),
+                        collection: "c4".to_string(),
+                        fragment_id: "nest-5-shadow".to_string(),
+                        virtual_config: None,
+                    })),
+                }],
+                contains_boundary: false,
+            },
+        ),
+        (
+            "nest-5-shadow".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        // Repeated / shadowed item name.
+                        item: "l1".to_string(),
+                        collection: "c5".to_string(),
+                        fragment_id: "nest-leaf".to_string(),
+                        virtual_config: None,
+                    })),
+                }],
+                contains_boundary: false,
+            },
+        ),
+        (
+            "nest-leaf".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::signal("l0", false),
+                    WebUIFragment::signal("l1", false),
+                    WebUIFragment::signal("l2", false),
+                    WebUIFragment::signal("l3", false),
+                    WebUIFragment::signal("l4", false),
+                    WebUIFragment::signal("l4.name", false),
+                    WebUIFragment::signal("outerGlobal", false),
+                ],
+                contains_boundary: false,
+            },
+        ),
+        // Shared fragment entered under `{sharedOuter, alpha}` and `{sharedOuter, beta}`
+        // that itself enters an inner `<for item="inner">`:
+        // - `sharedOuter` is guaranteed across both visits -> excluded
+        // - `inner` is entered inside the shared fragment -> excluded
+        // - `alpha` is absent on the second visit -> retained as global
+        (
+            "shared-outer-body".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment {
+                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                            item: "alpha".to_string(),
+                            collection: "cAlpha".to_string(),
+                            fragment_id: "shared-mid".to_string(),
+                            virtual_config: None,
+                        })),
+                    },
+                    WebUIFragment {
+                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                            item: "beta".to_string(),
+                            collection: "cBeta".to_string(),
+                            fragment_id: "shared-mid".to_string(),
+                            virtual_config: None,
+                        })),
+                    },
+                ],
+                contains_boundary: false,
+            },
+        ),
+        (
+            "shared-mid".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        item: "inner".to_string(),
+                        collection: "cInner".to_string(),
+                        fragment_id: "shared-inner-body".to_string(),
+                        virtual_config: None,
+                    })),
+                }],
+                contains_boundary: false,
+            },
+        ),
+        (
+            "shared-inner-body".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::signal("sharedOuter", false),
+                    WebUIFragment::signal("inner", false),
+                    WebUIFragment::signal("alpha", false),
+                ],
+                contains_boundary: false,
+            },
+        ),
+    ]);
+    let mut protocol = WebUIProtocol::new(std::mem::take(&mut fragments));
+    protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
+    let route_index = CompiledRouteIndex::empty();
+
+    let plan = collect_state_keys_for_request(&protocol, "index.html", None, &route_index, 32)?;
+    assert_eq!(
+        plan.keys.iter().map(Box::as_ref).collect::<Vec<_>>(),
+        [
+            "$webui",
+            "alpha",
+            "c0",
+            "c1",
+            "c2",
+            "c3",
+            "c4",
+            "c5",
+            "cAlpha",
+            "cBeta",
+            "cInner",
+            "cSharedOuter",
+            "l4",
+            "outerGlobal",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn route_scoped_plan_cache_shares_parameterized_paths_and_evicts_with_clock() -> Result<()> {
     let mut fragments = HashMap::new();
     let mut route_frags = Vec::new();

@@ -48,6 +48,32 @@ impl<'a> LoopScope<'a> {
         }
     }
 
+    fn as_slice(&self) -> &[&'a str] {
+        if self.overflow.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.overflow
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    fn is_subset_of(&self, other: &Self) -> bool {
+        self.as_slice().iter().all(|name| other.contains(name))
+    }
+
+    fn intersect(&self, other: &Self) -> Self {
+        let mut out = Self::empty();
+        for &name in self.as_slice() {
+            if other.contains(name) {
+                out = out.with_item(name);
+            }
+        }
+        out
+    }
+
     fn with_item(&self, item: &'a str) -> Self {
         if item.is_empty() || self.contains(item) {
             return self.clone();
@@ -90,6 +116,12 @@ pub(super) struct RouteWalkContext<'req> {
     pub(super) reachability: Option<(&'req Protocol, &'req [u8])>,
 }
 
+enum VisitedLoopScope<'a> {
+    Exact(LoopScope<'a>),
+    Intersected(LoopScope<'a>),
+    Empty,
+}
+
 struct KeyCollector<'a, 'req> {
     protocol: &'a WebUIProtocol,
     request_segments: Option<PathSegmentsBuf<'req>>,
@@ -97,7 +129,7 @@ struct KeyCollector<'a, 'req> {
     limit: usize,
     keys: HashSet<String>,
     pending: Vec<WalkItem<'a>>,
-    visited_server: HashMap<(&'a str, usize), Option<LoopScope<'a>>>,
+    visited_server: HashMap<(&'a str, usize), VisitedLoopScope<'a>>,
     visited_client_components: HashSet<&'a str>,
     visited_client_fragments: HashSet<&'a str>,
     visited_hydration_roots: HashSet<&'a str>,
@@ -149,7 +181,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         raw_base
     }
 
-    fn insert_path_key(&mut self, path: &str, scope: Option<&LoopScope<'a>>) {
+    fn insert_path_key(&mut self, path: &str, scope: &LoopScope<'a>) {
         if self.requires_full_state {
             return;
         }
@@ -161,13 +193,13 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         }
         // Bare references to an active `<for>` item always resolve from the
         // lexical loop binding and never read top-level state.
-        if first.len() == path.len() && scope.is_some_and(|active| active.contains(first)) {
+        if first.len() == path.len() && scope.contains(first) {
             return;
         }
         self.keys.insert(first.to_owned());
     }
 
-    fn collect_condition_keys(&mut self, condition: &ConditionExpr, scope: Option<&LoopScope<'a>>) {
+    fn collect_condition_keys(&mut self, condition: &ConditionExpr, scope: &LoopScope<'a>) {
         if self.requires_full_state {
             return;
         }
@@ -243,21 +275,41 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         loop_scope: LoopScope<'a>,
     ) -> Result<()> {
         let (base_segments, route_depth) = pos;
-        // O(V) bounded visit check for shared loop bodies: first sighting
-        // records its lexical loop scope; a second sighting with a different
-        // scope upgrades to `None` (no shadowing) and walks once more.
+        // O(V) bounded visit check (at most 3 visits per node) for shared
+        // fragments: preserve outer loop bindings guaranteed across visits,
+        // while inner `<for>` directives always add their own item binding.
         let effective_scope = match self.visited_server.get_mut(&(id, base_segments)) {
             None => {
-                self.visited_server
-                    .insert((id, base_segments), Some(loop_scope.clone()));
-                Some(loop_scope)
+                self.visited_server.insert(
+                    (id, base_segments),
+                    VisitedLoopScope::Exact(loop_scope.clone()),
+                );
+                loop_scope
             }
-            Some(Some(prev)) if *prev == loop_scope => return Ok(()),
-            Some(slot @ Some(_)) => {
-                *slot = None;
-                None
+            Some(VisitedLoopScope::Exact(prev)) if prev.is_subset_of(&loop_scope) => {
+                return Ok(());
             }
-            Some(None) => return Ok(()),
+            Some(slot @ VisitedLoopScope::Exact(_)) => {
+                let intersected = match slot {
+                    VisitedLoopScope::Exact(prev) => prev.intersect(&loop_scope),
+                    _ => LoopScope::empty(),
+                };
+                if intersected.is_empty() {
+                    *slot = VisitedLoopScope::Empty;
+                    LoopScope::empty()
+                } else {
+                    *slot = VisitedLoopScope::Intersected(intersected.clone());
+                    intersected
+                }
+            }
+            Some(VisitedLoopScope::Intersected(prev)) if prev.is_subset_of(&loop_scope) => {
+                return Ok(());
+            }
+            Some(slot @ VisitedLoopScope::Intersected(_)) => {
+                *slot = VisitedLoopScope::Empty;
+                LoopScope::empty()
+            }
+            Some(VisitedLoopScope::Empty) => return Ok(()),
         };
         self.visited_hydration_roots.insert(id);
         let list = self
@@ -290,7 +342,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
             self.visit_fragment(
                 fragment,
                 (base_segments, route_depth),
-                effective_scope.as_ref(),
+                &effective_scope,
                 selected_route,
             );
             self.check_limit()?;
@@ -302,7 +354,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         &mut self,
         fragment: &'a WebUIFragment,
         pos: (usize, usize),
-        scope: Option<&LoopScope<'a>>,
+        scope: &LoopScope<'a>,
         selected_route: Option<route_matcher::RouteMatchShape>,
     ) {
         let (base_segments, route_depth) = pos;
@@ -323,8 +375,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
             }
             Some(Fragment::ForLoop(for_loop)) => {
                 self.insert_path_key(&for_loop.collection, scope);
-                let child_scope =
-                    scope.map_or_else(LoopScope::empty, |active| active.with_item(&for_loop.item));
+                let child_scope = scope.with_item(&for_loop.item);
                 if let Some(vcfg) = for_loop.virtual_config.as_ref() {
                     if !vcfg.count_path.is_empty() {
                         self.insert_path_key(&vcfg.count_path, scope);
@@ -336,8 +387,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                         self.insert_path_key(&vcfg.columns_path, scope);
                     }
                     if let Some(sticky) = vcfg.sticky_condition.as_ref() {
-                        let sticky_scope = scope.map(|_| &child_scope);
-                        self.collect_condition_keys(sticky, sticky_scope);
+                        self.collect_condition_keys(sticky, &child_scope);
                     }
                 }
                 self.pending.push(WalkItem::ServerFragment {
@@ -355,7 +405,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                     id: &if_cond.fragment_id,
                     base_segments,
                     route_depth,
-                    loop_scope: scope.cloned().unwrap_or_default(),
+                    loop_scope: scope.clone(),
                 });
             }
             Some(Fragment::Attribute(attribute)) => {
@@ -370,7 +420,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                         id: &attribute.template,
                         base_segments,
                         route_depth,
-                        loop_scope: scope.cloned().unwrap_or_default(),
+                        loop_scope: scope.clone(),
                     });
                 }
             }
@@ -383,7 +433,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                         id: &boundary.fallback_fragment_id,
                         base_segments,
                         route_depth,
-                        loop_scope: scope.cloned().unwrap_or_default(),
+                        loop_scope: scope.clone(),
                     });
                 }
             }
@@ -398,7 +448,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         &mut self,
         route: &'a WebUiFragmentRoute,
         route_depth: usize,
-        scope: Option<&LoopScope<'a>>,
+        scope: &LoopScope<'a>,
         selected_route: Option<route_matcher::RouteMatchShape>,
     ) {
         if self.request_segments.is_none() {
@@ -462,7 +512,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         &mut self,
         route: &'a WebUiFragmentRoute,
         child_pos: (usize, usize),
-        scope: Option<&LoopScope<'a>>,
+        scope: &LoopScope<'a>,
     ) {
         let (child_base, child_depth) = child_pos;
         if !route.content_fragment_id.is_empty() {
@@ -470,7 +520,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                 id: &route.content_fragment_id,
                 base_segments: child_base,
                 route_depth: child_depth,
-                loop_scope: scope.cloned().unwrap_or_default(),
+                loop_scope: scope.clone(),
             });
         }
         if !route.fragment_id.is_empty() {
@@ -536,7 +586,8 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                 base_segments
             };
             let next_base = self.canonical_child_base(matched, raw_next);
-            self.enqueue_matched_route_targets(matched, (next_base, route_depth), None);
+            let empty_scope = LoopScope::empty();
+            self.enqueue_matched_route_targets(matched, (next_base, route_depth), &empty_scope);
             current = &matched.children;
             base_segments = next_base;
         }

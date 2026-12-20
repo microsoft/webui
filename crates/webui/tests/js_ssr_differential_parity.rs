@@ -3581,12 +3581,45 @@ fn parity_shared_component_sibling_routes_activate_only_matched_sibling() {
             "index.html",
             concat!(
                 "<!doctype html><html><head><title>Shared Siblings</title></head><body>",
-                r#"<route path="/first" component="shared-view"></route>"#,
-                r#"<route path="/second" component="shared-view"></route>"#,
+                r#"<route path="/first" component="shared-view">"#,
+                r#"<route path="child" component="first-child"></route>"#,
+                "</route>",
+                r#"<route path="/second" component="shared-view">"#,
+                r#"<route path="child" component="second-child"></route>"#,
+                "</route>",
                 "</body></html>",
             ),
         ),
-        ("shared-view.html", "<template><p>{{label}}</p></template>"),
+        (
+            "shared-view.html",
+            "<template><section><p>{{label}}</p><outlet></outlet></section></template>",
+        ),
+        (
+            "shared-view.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class SharedView extends WebUIElement { @observable label = ""; }
+customElements.define("shared-view", SharedView);"#,
+        ),
+        (
+            "first-child.html",
+            "<template><span>{{firstOnly}}</span></template>",
+        ),
+        (
+            "first-child.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class FirstChild extends WebUIElement { @observable firstOnly = ""; }
+customElements.define("first-child", FirstChild);"#,
+        ),
+        (
+            "second-child.html",
+            "<template><span>{{secondOnly}}</span></template>",
+        ),
+        (
+            "second-child.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class SecondChild extends WebUIElement { @observable secondOnly = ""; }
+customElements.define("second-child", SecondChild);"#,
+        ),
     ];
 
     let fx = CompiledFixture::build(
@@ -3599,39 +3632,55 @@ fn parity_shared_component_sibling_routes_activate_only_matched_sibling() {
             asset_base: None,
         },
     );
-    let state = json!({ "label": "Only Once" });
+    let state = json!({
+        "label": "Only Once",
+        "firstOnly": "UNMATCHED_FIRST_SECRET",
+        "secondOnly": "MATCHED_SECOND_VALUE",
+        "unrelated": "NEVER_EMITTED"
+    });
     let state_str = serde_json::to_string(&state).unwrap();
-    let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", "/second"));
+    let rust_html = fx.rust_render(&state, &RenderOptions::new("index.html", "/second/child"));
     let rust_partial = fx
         .protocol
-        .render_partial_json(&state_str, "index.html", "/second", "")
+        .render_partial_json(&state_str, "index.html", "/second/child", "")
         .expect("rust partial");
     assert_eq!(
         rust_html.matches(" active>").count(),
-        1,
-        "only the matched sibling route must activate: {rust_html}"
+        2,
+        "only the matched parent + child routes must activate: {rust_html}"
     );
     assert_eq!(
         rust_partial.matches(r#""component":"shared-view""#).count(),
         1,
-        "route chain must contain exactly one entry: {rust_partial}"
+        "route chain must contain exactly one shared-view entry: {rust_partial}"
+    );
+    assert!(
+        !rust_html.contains("UNMATCHED_FIRST_SECRET")
+            && !rust_partial.contains("UNMATCHED_FIRST_SECRET"),
+        "unmatched sibling route state must not leak into emitted state"
+    );
+    assert!(
+        rust_html.contains("MATCHED_SECOND_VALUE") && rust_partial.contains("MATCHED_SECOND_VALUE")
     );
 
     let res = run_node_cases(
         &fx.js_path,
         &json!([
-            { "kind": "render", "name": "shared-sibling-render", "state": state, "options": { "requestPath": "/second" } },
-            { "kind": "partial", "name": "shared-sibling-partial", "state": state, "entry": "index.html", "requestPath": "/second", "inventory": "" }
+            { "kind": "render", "name": "shared-sibling-render", "state": state, "options": { "requestPath": "/second/child" } },
+            { "kind": "partial", "name": "shared-sibling-partial", "state": state, "entry": "index.html", "requestPath": "/second/child", "inventory": "" }
         ]),
     );
-    assert_route_html_parity(
-        "shared sibling render /second",
-        res[0]["html"].as_str().unwrap(),
-        &rust_html,
+    let js_html = res[0]["html"].as_str().unwrap();
+    let js_partial = res[1]["json"].as_str().unwrap();
+    assert!(
+        !js_html.contains("UNMATCHED_FIRST_SECRET")
+            && !js_partial.contains("UNMATCHED_FIRST_SECRET"),
+        "AOT JS must not retain unmatched sibling state: {js_html} / {js_partial}"
     );
+    assert_route_html_parity("shared sibling render /second/child", js_html, &rust_html);
     assert_json_parity(
-        "shared sibling partial /second",
-        res[1]["json"].as_str().unwrap(),
+        "shared sibling partial /second/child",
+        js_partial,
         &rust_partial,
     );
 }
