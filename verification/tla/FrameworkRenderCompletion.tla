@@ -144,5 +144,5 @@ ObserverBijection ==
   /\ (1 \in work.w2Obs <=> c1.hasW2)
   /\ (2 \in work.w2Obs <=> c2.hasW2)
 NoCallbackAfterDisconnect ==
-  (~obs.connected) => (c1.settled # "ok" \/ TRUE) \* checked below: cannot deliver "ok" when disconnected
+  (~obs.connected) => (~c1.inPendCb /\ ~c2.inPendCb)
 ====

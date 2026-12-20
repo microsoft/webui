@@ -88,9 +88,13 @@ every rule below to prevent SSR/hydration divergence.
   - Otherwise -> dotted state path.
 - **Equality (`==`, `!=`):** Uses exact JSON equality (`StateRef::json_equals`):
   - No cross-type coercion (`"1" != 1`, `true != 1`, `null != false`).
-  - Numeric equality compares mathematically across `i64`/`u64`/`f64`
-    (`1 == 1.0`, exact 64-bit integer comparison without `f64` precision loss).
-  - Deep equality on arrays/objects compares elements/own entries structurally.
+  - Numeric equality compares mathematically across `i64`/`u64`/`f64` for
+    **top-level** operands (`1 == 1.0`, exact 64-bit integer comparison without
+    `f64` precision loss).
+  - Deep equality on nested array/object entries uses `strict_shallow_equals`
+    (`crates/webui-state/src/source.rs`), which does **not** coerce integer vs.
+    floating-point representations inside containers (`[1] != [1.0]` and
+    `{"a":1} != {"a":1.0}`).
 - **Ordering (`>`, `<`, `>=`, `<=`):** Converts each operand to `f64` via:
   - Number -> `f64`
   - String -> Rust `str::parse::<f64>()` directly (including Rust's accepted

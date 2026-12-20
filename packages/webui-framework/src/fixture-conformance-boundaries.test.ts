@@ -153,13 +153,16 @@ describe('Fixture outside-harness import boundaries', () => {
       if (privImportPattern.test(specText)) {
         violations.push(`${rel}: Level-1 behavioral spec imports private ../src or ../dist module`);
       }
-      // Sibling fixture TypeScript files must also stay private-import-free.
+      // Sibling fixture TypeScript files must stay both private-import-free and wire-contract-free.
       const dir = dirname(file);
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         if (!entry.isFile() || !entry.name.endsWith('.ts') || entry.name.endsWith('.spec.ts')) continue;
         const siblingText = readFileSync(resolve(dir, entry.name), 'utf8');
         if (privImportPattern.test(siblingText)) {
           violations.push(`${rel}: sibling ${entry.name} imports private ../src or ../dist module`);
+        }
+        if (wirePattern.test(siblingText)) {
+          violations.push(`${rel}: sibling ${entry.name} references internal wire/marker contract (classify in LEVEL2_WIRE_AND_INTERNAL_SPECS or remove wire usage)`);
         }
       }
     }

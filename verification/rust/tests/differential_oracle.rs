@@ -13,9 +13,15 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use std::collections::hash_map::RandomState;
 use std::fs;
+use std::hash::BuildHasher;
 use std::path::PathBuf;
 use std::process::Command;
+
+fn test_nonce() -> String {
+    format!("{:016x}", RandomState::new().hash_one(std::process::id()))
+}
 
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
@@ -98,7 +104,11 @@ fn arb_app_state() -> impl Strategy<Value = Value> {
         })
 }
 
-fn run_node_batch(js_module_path: &std::path::Path, states_json: &[String]) -> Vec<String> {
+fn run_node_batch(
+    js_module_path: &std::path::Path,
+    states_json: &[String],
+    nonce: &str,
+) -> Vec<String> {
     let dir = js_module_path.parent().expect("module parent");
     let states_file = dir.join("states.json");
     let runner_file = dir.join("runner.mjs");
@@ -114,11 +124,12 @@ fn run_node_batch(js_module_path: &std::path::Path, states_json: &[String]) -> V
     );
     let states_path_json = serde_json::to_string(&states_file.to_string_lossy().to_string())
         .expect("serialize states path");
+    let nonce_json = serde_json::to_string(nonce).expect("serialize nonce");
     let runner_src = format!(
         r#"import {{ readFileSync }} from 'node:fs';
 import {{ render }} from {mod_url:?};
 const states = JSON.parse(readFileSync({states_path_json}, 'utf8'));
-const results = states.map(raw => render(raw, {{ entry: 'index.html', requestPath: '/', nonce: 'test-nonce-1' }}));
+const results = states.map(raw => render(raw, {{ entry: 'index.html', requestPath: '/', nonce: {nonce_json} }}));
 process.stdout.write(JSON.stringify(results));
 "#
     );
@@ -223,12 +234,13 @@ fn differential_oracle_rust_value_tape_and_aot_js_byte_parity() {
         let js_path = js_dir.join("app.ssr.mjs");
         fs::write(&js_path, &js_src).expect("write js module");
 
-        let node_outputs = run_node_batch(&js_path, &raw_states);
+        let nonce = test_nonce();
+        let node_outputs = run_node_batch(&js_path, &raw_states, &nonce);
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
         let mut tape_buf = JsonTapeBuf::new();
 
         for (idx, (state_val, raw_state)) in states.iter().zip(raw_states.iter()).enumerate() {
-            let opts = RenderOptions::new("index.html", "/").with_nonce("test-nonce-1");
+            let opts = RenderOptions::new("index.html", "/").with_nonce(&nonce);
 
             let mut val_writer = StringWriter::default();
             handler

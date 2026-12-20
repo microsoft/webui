@@ -14,9 +14,9 @@ as part of path segment matching).
 | Pattern segment | Meaning | Specificity contribution |
 |---|---|---|
 | `literal` (e.g. `users`) | Exact segment match | `+1` |
-| `:name` | Required single-segment parameter (percent-decoded UTF-8; malformed `%XX` or invalid UTF-8 rejects match) | `0` |
-| `:name?` | Optional single-segment parameter | `0` |
-| `*name` (or `*` -> `rest`) | Catch-all splat consuming all remaining segments joined by `/` | `0` |
+| `:name` | Required single-segment parameter (percent-decoded UTF-8; rejects malformed `%XX`, invalid UTF-8, decoded `..` segments, and NUL `\0` bytes via `validate_param`) | `0` |
+| `:name?` | Optional single-segment parameter (same `validate_param` checks as `:name`) | `0` |
+| `*name` (or `*` -> `rest`) | Catch-all splat consuming all remaining segments joined by `/` (each segment independently validated via `validate_param`, rejecting malformed `%XX`, invalid UTF-8, decoded `..`, and `\0`) | `0` |
 
 ### Relative child paths
 - Leading `./` is stripped; paths not starting with `/` resolve relative to the

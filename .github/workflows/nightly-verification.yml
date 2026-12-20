@@ -110,8 +110,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERUS_TAG: release/0.2026.12.13.c2ee748
+          VERUS_RUST_TOOLCHAIN: 1.100.1
         run: |
           set -euo pipefail
+          # Install the exact rustup toolchain expected by this pinned Verus release
+          # before invoking the Verus launcher.
+          rustup toolchain install "${VERUS_RUST_TOOLCHAIN}" --profile minimal
           VERUS_URL="$(curl -fsSL --retry 3 --retry-all-errors \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
@@ -121,11 +125,6 @@ jobs:
           unzip -q "$RUNNER_TEMP/verus.zip" -d "$RUNNER_TEMP/verus"
           VERUS_BIN="$(find "$RUNNER_TEMP/verus" -name verus -type f | head -n 1)"
           chmod +x "$VERUS_BIN"
-          # Install the exact rustup toolchain Verus expects if not already present.
-          VERUS_TOOLCHAIN="$("$VERUS_BIN" --version 2>&1 | sed -n 's/.*Toolchain: \([^ ]*\).*/\1/p' | head -n 1)"
-          if [[ -n "$VERUS_TOOLCHAIN" ]]; then
-            rustup toolchain install "$VERUS_TOOLCHAIN" --profile minimal
-          fi
           "$VERUS_BIN" --crate-type=lib verification/verus/src/lib.rs
 
   tla-ts-models:

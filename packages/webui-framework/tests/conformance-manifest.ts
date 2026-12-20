@@ -61,9 +61,12 @@ export const LEVEL2_WIRE_AND_INTERNAL_SPECS: readonly string[] = [
 ];
 
 /**
- * Level-1 specs that depend on Chromium-only experimental Blink flags (e.g.
- * DeclarativeCSSModules) and are excluded from Firefox/WebKit runs.
+ * Level-1 specs that depend on Chromium-only capabilities (DeclarativeCSSModules,
+ * CDP `newCDPSession()`, or explicit Chromium launch) and are excluded from
+ * Firefox/WebKit runs.
  */
 export const CHROMIUM_ONLY_L1_SPECS: readonly string[] = [
   'css-module/css-module.spec.ts',
+  'form-associated/form-associated.spec.ts',
+  'mpa-navigation/mpa-navigation.spec.ts',
 ];
