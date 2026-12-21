@@ -1959,7 +1959,8 @@ export class TemplateElement extends HTMLElement {
           && applyBpRow(instances[d1], bp, items[d1], expectedLen);
       }
       for (let i = lo; i <= hi; i++) {
-        if (!Object.is(instances[i].scope!.value, items[i]) && !applyBpRow(instances[i], bp, items[i], expectedLen)) {
+        const s = instances[i].scope!;
+        if ((s.u || !Object.is(s.value, items[i])) && !applyBpRow(instances[i], bp, items[i], expectedLen)) {
           return false;
         }
       }
@@ -3369,16 +3370,21 @@ function swapOwnedRange(
   replacement: Node | readonly Node[],
   rangeLast?: Node | null,
 ): void {
-  const cur = Array.isArray(current) ? current : [current as Node];
-  const first = cur[0];
+  const curIsArr = Array.isArray(current);
+  const first = curIsArr ? current[0] : current as Node;
   if (!first) return;
-  const count = cur.length, last = cur[count - 1], container = first.parentNode;
-  const rep = Array.isArray(replacement) ? replacement : [replacement as Node];
+  const count = curIsArr ? current.length : 1;
+  const last = curIsArr ? current[count - 1] : first;
+  const container = first.parentNode;
+  const repIsArr = Array.isArray(replacement);
   for (let inst: TemplateInstance | undefined = owner; container && inst && inst.container === container; inst = inst.parent) {
     const nodes = inst.nodes, index = nodes.indexOf(first);
     if (index < 0) continue;
     const end = rangeLast && rangeLast !== last ? nodes.indexOf(rangeLast, index) : -1;
     const span = end >= index ? end - index + 1 : nodes[index + count - 1] === last ? count : 0;
-    if (span > 0) nodes.splice(index, span, ...rep);
+    if (span > 0) {
+      if (repIsArr) nodes.splice(index, span, ...replacement);
+      else nodes.splice(index, span, replacement as Node);
+    }
   }
 }

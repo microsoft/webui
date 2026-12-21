@@ -302,7 +302,8 @@ function syncPositional(
 }
 
 function keyPropOf(path: PathSpec): string | null {
-  return typeof path === 'string' && path.indexOf('.') < 0 ? path : null;
+  // Keep `length` on `dotWalk` so string items (`key="{{item.length}}"`) retain UTF-8 byte-length semantics.
+  return typeof path === 'string' && path !== 'length' && path.indexOf('.') < 0 ? path : null;
 }
 
 function collectRepeatKeys(items: readonly unknown[], state: RepeatKeyState): 0 | 1 | 2 {
@@ -358,6 +359,22 @@ function flushFastRow(host: RepeatHost, inst: TemplateInstance, item: unknown, r
   flushRow(host, inst, rep);
 }
 
+function rebindFastDirty(
+  instances: readonly TemplateInstance[],
+  items: readonly unknown[],
+  c: number,
+  lo: number,
+  hi: number,
+  gapStart: number,
+  gapLen: number,
+): void {
+  if (!c) return;
+  for (let pos = lo; pos <= hi; pos++) {
+    const s = instances[pos < gapStart ? pos : pos + gapLen].scope!;
+    if (!Object.is(s.value, items[pos])) { s.value = items[pos]; s.u = 1; }
+  }
+}
+
 function flushFastDirty(
   host: RepeatHost,
   instances: readonly TemplateInstance[],
@@ -378,7 +395,8 @@ function flushFastDirty(
   }
   for (let i = lo; i <= hi; i++) {
     const inst = instances[i];
-    if (!Object.is(inst.scope!.value, items[i])) flushFastRow(host, inst, items[i], rep);
+    const s = inst.scope!;
+    if (s.u || !Object.is(s.value, items[i])) flushFastRow(host, inst, items[i], rep);
   }
 }
 
@@ -496,6 +514,7 @@ function syncKeyedFast(
     return true;
   }
   if (matched === 2) {
+    rebindFastDirty(instances, items, c, lo, hi, start, oldEnd - start);
     for (let i = start; i < oldEnd; i++) host.$removeInstance(instances[i]);
     if (oldEnd < oldLen) {
       instances.copyWithin(start, oldEnd, oldLen);
@@ -512,6 +531,7 @@ function syncKeyedFast(
     const afterB = lastInstanceNode(instB)?.nextSibling ?? null;
     instances[a] = instB; instances[b] = instA;
     const tmpK = oldKeys[a]; oldKeys[a] = oldKeys[b]; oldKeys[b] = tmpK;
+    rebindFastDirty(instances, items, c, lo, hi, oldLen, 0);
     host.$insertInstanceBefore(afterB, container, instA);
     if (b > a + 1) host.$insertInstanceBefore(afterA, container, instB);
     flushFastDirty(host, instances, items, rep, c, d0, d1, lo, hi);

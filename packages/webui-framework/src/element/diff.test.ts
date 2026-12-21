@@ -1632,11 +1632,15 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
         const visit = (idx: number) => {
           const s = instances[idx].scope!;
           s.value = list[idx];
+          s.u = 0;
           patched.push(list[idx] as { id: number; v: string });
         };
         if (count === 1) visit(d0);
         else if (count === 2) { visit(d0); visit(d1); }
-        else for (let i = lo; i <= hi; i++) if (!Object.is(instances[i].scope!.value, list[i])) visit(i);
+        else for (let i = lo; i <= hi; i++) {
+          const s = instances[i].scope!;
+          if (s.u || !Object.is(s.value, list[i])) visit(i);
+        }
         return true;
       },
       $removeInstance: (inst) => { for (const n of inst.nodes) n.parentNode?.removeChild(n); },
@@ -1694,5 +1698,128 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
     } finally {
       console.warn = origWarn;
     }
+  });
+
+  test('syncKeyedFast rebinds dirty surviving scopes before DOM remove/move and key="length" preserves UTF-8 string keys', () => {
+    interface MiniEl { nodeType: number; id: string; parentNode: MiniBox | null; nextSibling: MiniEl | null; }
+    interface MiniBox {
+      nodeType: number;
+      children: MiniEl[];
+      readonly firstChild: MiniEl | null;
+      insertBefore(n: MiniEl, ref: MiniEl | null): MiniEl;
+      removeChild(n: MiniEl): MiniEl;
+    }
+    const relink = (b: MiniBox) => {
+      for (let i = 0; i < b.children.length; i++) {
+        b.children[i].parentNode = b;
+        b.children[i].nextSibling = b.children[i + 1] ?? null;
+      }
+    };
+    const mk = (id: string, nodeType = 1): MiniEl => ({ nodeType, id, parentNode: null, nextSibling: null });
+    const makeBox = (): MiniBox => ({
+      nodeType: 1,
+      children: [],
+      get firstChild() { return this.children[0] ?? null; },
+      insertBefore(n, ref) {
+        if (n.parentNode === this) {
+          const old = this.children.indexOf(n);
+          if (old >= 0) this.children.splice(old, 1);
+        }
+        const i = ref ? this.children.indexOf(ref) : this.children.length;
+        this.children.splice(i < 0 ? this.children.length : i, 0, n);
+        relink(this);
+        return n;
+      },
+      removeChild(n) {
+        const i = this.children.indexOf(n);
+        if (i >= 0) this.children.splice(i, 1);
+        n.parentNode = null;
+        n.nextSibling = null;
+        relink(this);
+        return n;
+      },
+    });
+
+    // 1. Scope rebind happens BEFORE $removeInstance and BEFORE $insertInstanceBefore.
+    const box = makeBox();
+    const anchor = mk('a', 8);
+    box.insertBefore(anchor, null);
+    const rowMeta = { h: '<li></li>', fs: 3 as const };
+    let rows: Array<{ id: number; label: string }> = [
+      { id: 1, label: 'old-1' },
+      { id: 2, label: 'old-2' },
+      { id: 3, label: 'old-3' },
+    ];
+    let observedDuringRemove: unknown;
+    let observedDuringMove: unknown;
+    const rep: RepeatBinding = {
+      collection: 'rows', itemVar: 'row', blockIndex: 0,
+      container: box as unknown as ParentNode & Node,
+      start: anchor as unknown as Comment,
+      owner: emptyInstance(), instances: [], synced: true,
+      keyState: createRepeatKeyState('id'),
+    };
+    const host: RepeatHost = {
+      $resolveValue: () => rows,
+      $hasStateRoot: () => true,
+      $createBlockInstance: (_b, scope, parent, cont) => ({
+        meta: rowMeta, scope, parent, container: cont,
+        nodes: [mk(`r${(scope!.value as { id: number }).id}`) as unknown as Node],
+        targets: [], conds: [], repeats: [],
+      }),
+      $updateInstance: () => {},
+      $removeInstance: (inst) => {
+        observedDuringRemove = (rep.instances[2]?.scope?.value as { label: string } | undefined)?.label;
+        for (const n of inst.nodes) n.parentNode?.removeChild(n);
+      },
+      $changeStructure: () => {},
+      $insertInstanceBefore: (ref, cont, inst) => {
+        if (rep.instances.length === 2) {
+          observedDuringMove = (rep.instances[0]?.scope?.value as { label: string } | undefined)?.label;
+        }
+        moveInstanceBefore(ref, cont, inst);
+      },
+    };
+    syncRepeat(host, rep);
+    // Delete row 2 while updating surviving row 3: $removeInstance must observe 'new-3'.
+    rows = [{ id: 1, label: 'old-1' }, { id: 3, label: 'new-3' }];
+    syncRepeat(host, rep);
+    assert.equal(observedDuringRemove, 'new-3', 'surviving scope must be rebound before $removeInstance');
+    // Swap rows [1, 3] -> [3, 1] while updating row 3: $insertInstanceBefore must observe 'swapped-3'.
+    rows = [{ id: 3, label: 'swapped-3' }, { id: 1, label: 'old-1' }];
+    syncRepeat(host, rep);
+    assert.equal(observedDuringMove, 'swapped-3', 'swapped scope must be rebound before $insertInstanceBefore');
+
+    // 2. key="{{item.length}}" on string items preserves keyed DOM identity via UTF-8 byte lengths.
+    const sBox = makeBox();
+    const sAnchor = mk('sa', 8);
+    sBox.insertBefore(sAnchor, null);
+    let words = ['a', 'é', 'abc']; // UTF-8 byte lengths: 1, 2, 3
+    const sRep: RepeatBinding = {
+      collection: 'words', itemVar: 'word', blockIndex: 0,
+      container: sBox as unknown as ParentNode & Node,
+      start: sAnchor as unknown as Comment,
+      owner: emptyInstance(), instances: [], synced: true,
+      keyState: createRepeatKeyState('length'),
+    };
+    const sHost: RepeatHost = {
+      $resolveValue: () => words,
+      $hasStateRoot: () => true,
+      $createBlockInstance: (_b, scope, parent, cont) => ({
+        meta: rowMeta, scope, parent, container: cont,
+        nodes: [mk(`w-${scope!.value}`) as unknown as Node],
+        targets: [], conds: [], repeats: [],
+      }),
+      $updateInstance: () => {},
+      $removeInstance: (inst) => { for (const n of inst.nodes) n.parentNode?.removeChild(n); },
+      $changeStructure: () => {},
+      $insertInstanceBefore: (ref, cont, inst) => { moveInstanceBefore(ref, cont, inst); },
+    };
+    syncRepeat(sHost, sRep);
+    const nodeE = sRep.instances[1].nodes[0];
+    words = ['abc', 'a', 'é'];
+    syncRepeat(sHost, sRep);
+    assert.deepEqual(sRep.keyState?.keys, [3, 1, 2], 'string length keys must stay keyed with UTF-8 byte lengths');
+    assert.equal(sRep.instances[2].nodes[0], nodeE, 'string item "é" must preserve its DOM node across reorder');
   });
 });
