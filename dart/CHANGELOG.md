@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.6.2
+
+- Synchronized with Microsoft WebUI release [v3.6.2](https://github.com/microsoft/webui/releases/tag/v3.6.2).
+
 ## 3.6.1
 
 - Synchronized with Microsoft WebUI release [v3.6.1](https://github.com/microsoft/webui/releases/tag/v3.6.1).
