@@ -107,7 +107,7 @@ export interface VirtualHostElement extends HTMLElement {
   ): void;
   $disposeInstance(root: TemplateInstance, removeNodes: boolean, retainFragments?: boolean): void;
   $primeSSRStateForDeferral(): void;
-  $observableNames(): Set<string>;
+  $on(): Set<string>;
   $scrollToIndex(index: number, options?: VirtualScrollToOptions): Promise<boolean>;
   $scrollToKey(key: RepeatKey, options?: VirtualScrollToOptions): Promise<boolean>;
 }

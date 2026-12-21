@@ -227,6 +227,26 @@ export interface VirtualFocusRecoveredDetail {
   readonly targetKey?: string | number;
 }
 
+/**
+ * Build-time compiled fast-row blueprint for a single-root, effect-free,
+ * custom-element-free `fs === 3` repeat body block:
+ * - `ops`: DOM element walk steps from cloned root (`slots[0] = el`);
+ *   `o >= 0` => `slots[o].firstElementChild`, `o < 0` => `slots[~o].nextElementSibling`.
+ * - `txS`: slot index for each `meta.tx[i]` parent (`targets[i] = slots[txS[i]].firstChild`).
+ * - `aS`: slot index for each `meta.a[j]` element (`targets[txLen + j] = slots[aS[j]]`).
+ * - `tk`: item property name for each `meta.tx[i]`.
+ * - `ak`: item property name for each `meta.a[j]`.
+ * - `am`: attribute mode per `meta.a[j]`: `0` = string, `1` = bool, `2` = inverted bool.
+ */
+export type CompiledBlueprintMeta = readonly [
+  ops: readonly number[],
+  txS: readonly number[],
+  aS: readonly number[],
+  tk: readonly string[],
+  ak: readonly string[],
+  am: readonly number[],
+];
+
 export interface TemplateBlockMeta {
   /** Compiled owner refs using the same element ordinal space. */
   rf?: [name: string, target: TemplateNodeIndex][];
@@ -262,6 +282,8 @@ export interface TemplateBlockMeta {
    *   bindings — never skip reused rows.
    */
   fs?: 1 | 2 | 3;
+  /** Build-time fast-row blueprint tuple (`[ops, txS, aS, tk, ak, am]`) for eligible `fs === 3` repeat blocks. */
+  bp?: CompiledBlueprintMeta;
 }
 
 export const TEMPLATE_META_VERSION = 8;

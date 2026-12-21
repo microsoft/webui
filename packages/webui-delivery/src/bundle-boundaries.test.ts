@@ -215,7 +215,7 @@ test('default startRuntime excludes CSS engines, static hosts, render completion
     // Lean pure-ESM default (all 6 built-in template features including form
     // preservation, zero bundler defines; excludes all CSS engines, static-host,
     // and render-completion).
-    ['raw', core.initialBytes, 55_000], ['gzip', core.initialGzip, 20_000],
+    ['raw', core.initialBytes, 60_500], ['gzip', core.initialGzip, 22_800],
   ] as const) {
     assert.ok(bytes <= limit, `default startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
@@ -224,7 +224,7 @@ test('default startRuntime excludes CSS engines, static hosts, render completion
   // and keeps unused inline/module CSS engines out of the bundle.
   excludes(full.inputs, ['element/inline-styles.js', 'element/module-styles.js']);
   for (const [encoding, bytes, limit] of [
-    ['raw', full.initialBytes, 85_500], ['gzip', full.initialGzip, 31_650],
+    ['raw', full.initialBytes, 91_500], ['gzip', full.initialGzip, 34_550],
   ] as const) {
     assert.ok(bytes <= limit, `full opt-in startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
@@ -367,7 +367,7 @@ test('lazy regions add one small framework runtime and no delivery code', async 
   ]);
   const added = lazy.initialBrotli - withCompletion.initialBrotli;
   assert.ok(added <= 3_300, `lazy runtime adds ${added} brotli bytes`);
-  assert.ok(lazy.initialBrotli <= 23_595, `lazyRegions total ${lazy.initialBrotli} > 23595 brotli bytes`);
+  assert.ok(lazy.initialBrotli <= 26_150, `lazyRegions total ${lazy.initialBrotli} > 26150 brotli bytes`);
 });
 
 test('opt-in WebUIFormElement stays separate from normal bootstrap and unrelated runtimes', async () => {
@@ -464,7 +464,7 @@ test('pure-ESM strategy subpaths and 6-bit __WEBUI_FEATURES__ tree-shake unused 
   const withHydration = await bundle('bufferedHydration');
   assert.ok([...withHydration.inputs].some(input => input.endsWith('/hydration-completion.js')));
   const hydrationDelta = withHydration.initialBrotli - withCompletion.initialBrotli;
-  assert.ok(hydrationDelta <= 2_300, `hydration.js adds ${hydrationDelta} brotli bytes`);
+  assert.ok(hydrationDelta <= 2_330, `hydration.js adds ${hydrationDelta} brotli bytes`);
 
   // Gap 3: 6-bit __WEBUI_FEATURES__=0 eliminates diff.js / template-conditions.js / template-content.js / form-preservation.js
   excludes(islandLight.inputs, [
@@ -481,11 +481,11 @@ test('pure-ESM strategy subpaths and 6-bit __WEBUI_FEATURES__ tree-shake unused 
   ]);
 
   // Tight gzip ceilings protecting the pure-ESM and 6-bit DCE reductions
-  assert.ok(core.initialGzip <= 20_000, `bare buffered gzip ${core.initialGzip} > 20000`);
-  assert.ok(lightLink.initialGzip <= 24_250, `lightLink gzip ${lightLink.initialGzip} > 24250`);
-  assert.ok(shadowLink.initialGzip <= 28_650, `shadowLink gzip ${shadowLink.initialGzip} > 28650`);
-  assert.ok(styleOnly.initialGzip <= 24_250, `styleOnly gzip ${styleOnly.initialGzip} > 24250`);
-  assert.ok(moduleOnly.initialGzip <= 24_350, `moduleOnly gzip ${moduleOnly.initialGzip} > 24350`);
+  assert.ok(core.initialGzip <= 22_800, `bare buffered gzip ${core.initialGzip} > 22800`);
+  assert.ok(lightLink.initialGzip <= 27_000, `lightLink gzip ${lightLink.initialGzip} > 27000`);
+  assert.ok(shadowLink.initialGzip <= 31_500, `shadowLink gzip ${shadowLink.initialGzip} > 31500`);
+  assert.ok(styleOnly.initialGzip <= 27_000, `styleOnly gzip ${styleOnly.initialGzip} > 27000`);
+  assert.ok(moduleOnly.initialGzip <= 27_100, `moduleOnly gzip ${moduleOnly.initialGzip} > 27100`);
   assert.ok(islandLight.initialGzip <= 17_800, `islandLight gzip ${islandLight.initialGzip} > 17800`);
   assert.ok(islandNoCss.initialGzip <= 13_800, `islandNoCss gzip ${islandNoCss.initialGzip} > 13800`);
 

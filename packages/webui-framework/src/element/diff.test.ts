@@ -1416,4 +1416,469 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
       ['x:1', 'x:2', 'y:1', 'y:2', 'a:1', 'a:2', 'b:1', 'b:2', 'c:1', 'c:2'],
     );
   });
+
+  test('syncPositional dirty range, reconcileByKey anyDirty/swap, $rr bulk hooks, and dotWalk 2-segment path', () => {
+    // 1. dotWalk 2-segment array fast path: object prop, nullish, UTF-8 string.length, and own=true prototype guard.
+    const proto = { inherited: 'from-proto' };
+    const obj = Object.create(proto) as Record<string, unknown>;
+    obj.label = 'hello';
+    assert.equal(dotWalk(obj, ['item', 'label'], 1), 'hello');
+    assert.equal(dotWalk(null, ['item', 'label'], 1), undefined);
+    assert.equal(dotWalk('é', ['item', 'length'], 1), 2, 'string .length must still return UTF-8 byte length');
+    assert.equal(dotWalk(obj, ['item', 'inherited'], 1, true), false, 'own=true must reject prototype properties');
+    assert.equal(dotWalk(obj, ['item', 'label'], 1, true), true);
+
+    // 2. Positional firstDirty..lastDirty skips untouched prefix/suffix and keyed swap skips flushRow entirely.
+    const flushed: unknown[] = [];
+    let bulkClears = 0;
+    let singleRemovals = 0;
+    const rowMeta = { h: '', fs: 3 as const, dp: { item: [0] } };
+    const a = { id: 1, label: 'A' };
+    const b = { id: 2, label: 'B' };
+    const c = { id: 3, label: 'C' };
+    const d = { id: 4, label: 'D' };
+    let items: Array<{ id: number; label: string }> = [a, b, c, d];
+    interface MiniNode {
+      nodeType: number;
+      label: string;
+      parentNode: MiniNode | null;
+      childNodes: MiniNode[];
+      readonly firstChild: MiniNode | null;
+      readonly nextSibling: MiniNode | null;
+      insertBefore(n: MiniNode, ref: MiniNode | null): MiniNode;
+      removeChild(n: MiniNode): MiniNode;
+    }
+    const mk = (label: string, nodeType = 1): MiniNode => ({
+      nodeType,
+      label,
+      parentNode: null,
+      childNodes: [],
+      get firstChild() { return this.childNodes[0] ?? null; },
+      get nextSibling() {
+        const p = this.parentNode;
+        if (!p) return null;
+        const i = p.childNodes.indexOf(this);
+        return i >= 0 ? (p.childNodes[i + 1] ?? null) : null;
+      },
+      insertBefore(child: MiniNode, ref: MiniNode | null) {
+        if (child.parentNode) child.parentNode.removeChild(child);
+        const idx = ref ? this.childNodes.indexOf(ref) : this.childNodes.length;
+        this.childNodes.splice(idx < 0 ? this.childNodes.length : idx, 0, child);
+        child.parentNode = this;
+        return child;
+      },
+      removeChild(child: MiniNode) {
+        const idx = this.childNodes.indexOf(child);
+        if (idx >= 0) this.childNodes.splice(idx, 1);
+        child.parentNode = null;
+        return child;
+      },
+    });
+    const container = mk('tbody');
+    const anchor = mk('#comment', 8);
+    container.insertBefore(anchor, null);
+
+    const host: RepeatHost = {
+      $resolveValue: () => items,
+      $hasStateRoot: () => true,
+      $createBlockInstance: (_bi, scope, parent, cont) => ({
+        meta: rowMeta,
+        scope,
+        parent,
+        container: cont,
+        nodes: [mk(`row-${(scope!.value as { id: number }).id}`) as unknown as Node],
+        targets: [],
+        conds: [],
+        repeats: [],
+      }),
+      $updateInstance: (inst) => { flushed.push(inst.scope?.value); },
+      $removeInstance: (inst) => {
+        singleRemovals++;
+        for (const n of inst.nodes) n.parentNode?.removeChild(n);
+      },
+      $rr: (r) => {
+        bulkClears++;
+        for (const inst of r.instances) for (const n of inst.nodes) n.parentNode?.removeChild(n);
+      },
+      $changeStructure: () => {},
+      $insertInstanceBefore: (ref, cont, inst) => { moveInstanceBefore(ref, cont, inst); },
+    };
+
+    const rep: RepeatBinding = {
+      collection: 'items',
+      itemVar: 'item',
+      blockIndex: 0,
+      container: container as unknown as ParentNode & Node,
+      start: anchor as unknown as Comment,
+      owner: emptyInstance(),
+      instances: [],
+      synced: true,
+      keyState: createRepeatKeyState('id'),
+    };
+
+    syncRepeat(host, rep);
+    assert.equal(flushed.length, 0);
+
+    // Replace only middle row b -> b2: positional path flushes ONLY b2.
+    const b2 = { id: 2, label: 'B2' };
+    items = [a, b2, c, d];
+    syncRepeat(host, rep);
+    assert.deepEqual(flushed, [b2]);
+
+    // Pure keyed swap of identical object refs [a, d, c, b2]: anyDirty stays false -> zero flushes!
+    flushed.length = 0;
+    items = [a, d, c, b2];
+    syncRepeat(host, rep);
+    assert.deepEqual(flushed, [], 'pure keyed swap of unchanged fs:3 items must skip flushRow');
+
+    // Keyed reorder + suffix mutation: suffix row must still be rebound and flushed (regression for ||= short-circuit).
+    const b3 = { id: 2, label: 'B3' };
+    const a2 = { id: 1, label: 'A2' };
+    items = [a2, c, d, b3];
+    syncRepeat(host, rep);
+    assert.deepEqual(flushed, [a2, b3], 'keyed reconcile with dirty prefix AND dirty suffix must flush both');
+
+    // Full keyed replacement (all new keys) invokes $rr once instead of per-row $removeInstance.
+    bulkClears = 0;
+    singleRemovals = 0;
+    items = [{ id: 10, label: 'X' }, { id: 11, label: 'Y' }];
+    syncRepeat(host, rep);
+    assert.equal(bulkClears, 1, 'full keyed replacement must invoke $rr');
+    assert.equal(singleRemovals, 0);
+
+    // Full clear (items = []) invokes $rr once on positional path.
+    bulkClears = 0;
+    items = [];
+    syncRepeat(host, rep);
+    assert.equal(bulkClears, 1, 'full clear of >1 rows must invoke $rr');
+    assert.equal(singleRemovals, 0);
+  });
+
+  test('syncKeyedFast handles pure deletion, adjacent and non-adjacent 2-row swaps with dirty rows, and falls back on duplicate keys', () => {
+    interface NodeStub {
+      nodeType: number;
+      id: string;
+      parentNode: ContainerStub | null;
+      nextSibling: NodeStub | null;
+    }
+    interface ContainerStub {
+      nodeType: number;
+      children: NodeStub[];
+      readonly firstChild: NodeStub | null;
+      insertBefore(n: NodeStub, ref: NodeStub | null): NodeStub;
+      removeChild(n: NodeStub): NodeStub;
+    }
+    const relink = (c: ContainerStub) => {
+      for (let i = 0; i < c.children.length; i++) {
+        c.children[i].parentNode = c;
+        c.children[i].nextSibling = c.children[i + 1] ?? null;
+      }
+    };
+    const mk = (id: string): NodeStub => ({ nodeType: 1, id, parentNode: null, nextSibling: null });
+    const container: ContainerStub = {
+      nodeType: 1,
+      children: [],
+      get firstChild() { return this.children[0] ?? null; },
+      insertBefore(n, ref) {
+        if (n.parentNode === this) {
+          const old = this.children.indexOf(n);
+          if (old >= 0) this.children.splice(old, 1);
+        }
+        const idx = ref ? this.children.indexOf(ref) : this.children.length;
+        this.children.splice(idx < 0 ? this.children.length : idx, 0, n);
+        relink(this);
+        return n;
+      },
+      removeChild(n) {
+        const idx = this.children.indexOf(n);
+        if (idx >= 0) this.children.splice(idx, 1);
+        n.parentNode = null;
+        n.nextSibling = null;
+        relink(this);
+        return n;
+      },
+    };
+    const anchor = mk('anchor');
+    anchor.nodeType = 8;
+    container.insertBefore(anchor, null);
+
+    const rowMeta = { h: '<li></li>', fs: 3 as const };
+    const r = [
+      { id: 1, v: 'A' },
+      { id: 2, v: 'B' },
+      { id: 3, v: 'C' },
+      { id: 4, v: 'D' },
+      { id: 5, v: 'E' },
+    ];
+    let items: Array<{ id: number; v: string }> = [...r];
+    const patched: Array<{ id: number; v: string }> = [];
+    let bpCalls = 0;
+    const host: RepeatHost = {
+      $resolveValue: () => items,
+      $hasStateRoot: () => true,
+      $createBlockInstance: (_b, scope, parent, cont) => ({
+        meta: rowMeta,
+        scope,
+        parent,
+        container: cont,
+        nodes: [mk(`row-${(scope!.value as { id: number }).id}`) as unknown as Node],
+        targets: [],
+        conds: [],
+        repeats: [],
+      }),
+      $updateInstance: (inst) => { patched.push(inst.scope!.value as { id: number; v: string }); },
+      $bp: (_rep, instances, list, count, d0, d1, lo, hi) => {
+        bpCalls++;
+        const visit = (idx: number) => {
+          const s = instances[idx].scope!;
+          s.value = list[idx];
+          s.u = 0;
+          patched.push(list[idx] as { id: number; v: string });
+        };
+        if (count === 1) visit(d0);
+        else if (count === 2) { visit(d0); visit(d1); }
+        else for (let i = lo; i <= hi; i++) {
+          const s = instances[i].scope!;
+          if (s.u || !Object.is(s.value, list[i])) visit(i);
+        }
+        return true;
+      },
+      $removeInstance: (inst) => { for (const n of inst.nodes) n.parentNode?.removeChild(n); },
+      $changeStructure: () => {},
+      $insertInstanceBefore: (ref, cont, inst) => { moveInstanceBefore(ref, cont, inst); },
+    };
+
+    const rep: RepeatBinding = {
+      collection: 'items',
+      itemVar: 'item',
+      blockIndex: 0,
+      container: container as unknown as ParentNode & Node,
+      start: anchor as unknown as Comment,
+      owner: emptyInstance(),
+      instances: [],
+      synced: true,
+      keyState: createRepeatKeyState('id'),
+    };
+    const domIds = () => container.children.slice(1).map((n) => n.id);
+
+    syncRepeat(host, rep);
+    assert.deepEqual(domIds(), ['row-1', 'row-2', 'row-3', 'row-4', 'row-5']);
+
+    // 1. Non-adjacent 2-row swap (indices 1 and 3) with dirty payload on one swapped item.
+    const r4Next = { id: 4, v: 'D*' };
+    items = [r[0], r4Next, r[2], r[1], r[4]];
+    syncRepeat(host, rep);
+    assert.deepEqual(domIds(), ['row-1', 'row-4', 'row-3', 'row-2', 'row-5']);
+    assert.deepEqual(patched, [r4Next]);
+    assert.equal(bpCalls, 1);
+
+    // 2. Adjacent 2-row swap (indices 2 and 3) with zero dirty items.
+    patched.length = 0;
+    items = [r[0], r4Next, r[1], r[2], r[4]];
+    syncRepeat(host, rep);
+    assert.deepEqual(domIds(), ['row-1', 'row-4', 'row-2', 'row-3', 'row-5']);
+    assert.deepEqual(patched, []);
+
+    // 3. Pure contiguous middle deletion (remove row-2) with dirty surviving suffix row.
+    const r5Next = { id: 5, v: 'E*' };
+    items = [r[0], r4Next, r[2], r5Next];
+    syncRepeat(host, rep);
+    assert.deepEqual(domIds(), ['row-1', 'row-4', 'row-3', 'row-5']);
+    assert.deepEqual(patched, [r5Next]);
+
+    // 4. Duplicate keys must NOT be accepted by syncKeyedFast; falls back cleanly to positional.
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      patched.length = 0;
+      items = [r[0], r[0], r[2], r5Next];
+      syncRepeat(host, rep);
+      assert.equal(rep.instances.length, 4);
+      assert.equal(rep.keyState?.keys.length, 0, 'duplicate keys must clear keyState via positional fallback');
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  test('syncKeyedFast rebinds dirty surviving scopes before DOM remove/move and key="length" preserves UTF-8 string keys', () => {
+    interface MiniEl { nodeType: number; id: string; parentNode: MiniBox | null; nextSibling: MiniEl | null; }
+    interface MiniBox {
+      nodeType: number;
+      children: MiniEl[];
+      readonly firstChild: MiniEl | null;
+      insertBefore(n: MiniEl, ref: MiniEl | null): MiniEl;
+      removeChild(n: MiniEl): MiniEl;
+    }
+    const relink = (b: MiniBox) => {
+      for (let i = 0; i < b.children.length; i++) {
+        b.children[i].parentNode = b;
+        b.children[i].nextSibling = b.children[i + 1] ?? null;
+      }
+    };
+    const mk = (id: string, nodeType = 1): MiniEl => ({ nodeType, id, parentNode: null, nextSibling: null });
+    const makeBox = (): MiniBox => ({
+      nodeType: 1,
+      children: [],
+      get firstChild() { return this.children[0] ?? null; },
+      insertBefore(n, ref) {
+        if (n.parentNode === this) {
+          const old = this.children.indexOf(n);
+          if (old >= 0) this.children.splice(old, 1);
+        }
+        const i = ref ? this.children.indexOf(ref) : this.children.length;
+        this.children.splice(i < 0 ? this.children.length : i, 0, n);
+        relink(this);
+        return n;
+      },
+      removeChild(n) {
+        const i = this.children.indexOf(n);
+        if (i >= 0) this.children.splice(i, 1);
+        n.parentNode = null;
+        n.nextSibling = null;
+        relink(this);
+        return n;
+      },
+    });
+
+    // 1. Scope rebind happens BEFORE $removeInstance and BEFORE $insertInstanceBefore.
+    const box = makeBox();
+    const anchor = mk('a', 8);
+    box.insertBefore(anchor, null);
+    const rowMeta = { h: '<li></li>', fs: 3 as const };
+    let rows: Array<{ id: number; label: string }> = [
+      { id: 1, label: 'old-1' },
+      { id: 2, label: 'old-2' },
+      { id: 3, label: 'old-3' },
+    ];
+    let observedDuringRemove: unknown;
+    let observedDuringMove: unknown;
+    const observedSiblingDuringPatch: unknown[] = [];
+    const rep: RepeatBinding = {
+      collection: 'rows', itemVar: 'row', blockIndex: 0,
+      container: box as unknown as ParentNode & Node,
+      start: anchor as unknown as Comment,
+      owner: emptyInstance(), instances: [], synced: true,
+      keyState: createRepeatKeyState('id'),
+    };
+    const host: RepeatHost = {
+      $resolveValue: () => rows,
+      $hasStateRoot: () => true,
+      $createBlockInstance: (_b, scope, parent, cont) => ({
+        meta: rowMeta, scope, parent, container: cont,
+        nodes: [mk(`r${(scope!.value as { id: number }).id}`) as unknown as Node],
+        targets: [], conds: [], repeats: [],
+      }),
+      $updateInstance: (inst) => {
+        if (inst === rep.instances[0]) {
+          observedSiblingDuringPatch.push(
+            rep.instances.map((r) => (r.scope?.value as { label: string } | undefined)?.label),
+          );
+        }
+      },
+      $removeInstance: (inst) => {
+        observedDuringRemove = (rep.instances[2]?.scope?.value as { label: string } | undefined)?.label;
+        for (const n of inst.nodes) n.parentNode?.removeChild(n);
+      },
+      $changeStructure: () => {},
+      $insertInstanceBefore: (ref, cont, inst) => {
+        if (rep.instances.length === 2) {
+          observedDuringMove = (rep.instances[0]?.scope?.value as { label: string } | undefined)?.label;
+        }
+        moveInstanceBefore(ref, cont, inst);
+      },
+    };
+    syncRepeat(host, rep);
+    // Same-length replacement (c === 2 and c === 3): all dirty sibling scopes must already hold new items before row 0 flushes.
+    rows = [{ id: 1, label: 'same2-1' }, rows[1], { id: 3, label: 'same2-3' }];
+    syncRepeat(host, rep);
+    rows = [{ id: 1, label: 'same3-1' }, { id: 2, label: 'same3-2' }, { id: 3, label: 'same3-3' }];
+    syncRepeat(host, rep);
+    assert.deepEqual(observedSiblingDuringPatch, [
+      ['same2-1', 'old-2', 'same2-3'],
+      ['same3-1', 'same3-2', 'same3-3'],
+    ], 'all dirty sibling scopes must be rebound before first same-length row flushes');
+    // Delete row 2 while updating surviving row 3: $removeInstance must observe 'new-3'.
+    rows = [{ id: 1, label: 'same3-1' }, { id: 3, label: 'new-3' }];
+    syncRepeat(host, rep);
+    assert.equal(observedDuringRemove, 'new-3', 'surviving scope must be rebound before $removeInstance');
+    // Swap rows [1, 3] -> [3, 1] while updating row 3: $insertInstanceBefore must observe 'swapped-3'.
+    rows = [{ id: 3, label: 'swapped-3' }, { id: 1, label: 'same3-1' }];
+    syncRepeat(host, rep);
+    assert.equal(observedDuringMove, 'swapped-3', 'swapped scope must be rebound before $insertInstanceBefore');
+
+    // 2. key="{{item.length}}" on string items preserves keyed DOM identity via UTF-8 byte lengths.
+    const sBox = makeBox();
+    const sAnchor = mk('sa', 8);
+    sBox.insertBefore(sAnchor, null);
+    let words = ['a', 'é', 'abc']; // UTF-8 byte lengths: 1, 2, 3
+    const sRep: RepeatBinding = {
+      collection: 'words', itemVar: 'word', blockIndex: 0,
+      container: sBox as unknown as ParentNode & Node,
+      start: sAnchor as unknown as Comment,
+      owner: emptyInstance(), instances: [], synced: true,
+      keyState: createRepeatKeyState('length'),
+    };
+    const sHost: RepeatHost = {
+      $resolveValue: () => words,
+      $hasStateRoot: () => true,
+      $createBlockInstance: (_b, scope, parent, cont) => ({
+        meta: rowMeta, scope, parent, container: cont,
+        nodes: [mk(`w-${scope!.value}`) as unknown as Node],
+        targets: [], conds: [], repeats: [],
+      }),
+      $updateInstance: () => {},
+      $removeInstance: (inst) => { for (const n of inst.nodes) n.parentNode?.removeChild(n); },
+      $changeStructure: () => {},
+      $insertInstanceBefore: (ref, cont, inst) => { moveInstanceBefore(ref, cont, inst); },
+    };
+    syncRepeat(sHost, sRep);
+    const nodeE = sRep.instances[1].nodes[0];
+    words = ['abc', 'a', 'é'];
+    syncRepeat(sHost, sRep);
+    assert.deepEqual(sRep.keyState?.keys, [3, 1, 2], 'string length keys must stay keyed with UTF-8 byte lengths');
+    assert.equal(sRep.instances[2].nodes[0], nodeE, 'string item "é" must preserve its DOM node across reorder');
+
+    // 3. Keyed append (newLen > oldLen) bails before scanning so key getters run once,
+    //    and a throwing mount leaves rep.instances dense with zero undefined holes.
+    const aBox = makeBox();
+    const aAnchor = mk('aa', 8);
+    aBox.insertBefore(aAnchor, null);
+    let keyReads = 0;
+    const mkKeyed = (id: number, explode = false) => ({
+      get id() { keyReads++; return id; },
+      explode,
+    });
+    let appendItems = [mkKeyed(1), mkKeyed(2)];
+    const aRep: RepeatBinding = {
+      collection: 'items', itemVar: 'item', blockIndex: 0,
+      container: aBox as unknown as ParentNode & Node,
+      start: aAnchor as unknown as Comment,
+      owner: emptyInstance(), instances: [], synced: true,
+      keyState: createRepeatKeyState('id'),
+    };
+    const aHost: RepeatHost = {
+      $resolveValue: () => appendItems,
+      $hasStateRoot: () => true,
+      $createBlockInstance: (_b, scope, parent, cont) => {
+        const val = scope!.value as { id: number; explode: boolean };
+        if (val.explode) throw new Error('mount failed');
+        return {
+          meta: rowMeta, scope, parent, container: cont,
+          nodes: [mk(`a-${val.id}`) as unknown as Node],
+          targets: [], conds: [], repeats: [],
+        };
+      },
+      $updateInstance: () => {},
+      $removeInstance: (inst) => { for (const n of inst.nodes) n.parentNode?.removeChild(n); },
+      $changeStructure: () => {},
+      $insertInstanceBefore: (ref, cont, inst) => { moveInstanceBefore(ref, cont, inst); },
+    };
+    syncRepeat(aHost, aRep);
+    keyReads = 0;
+    appendItems = [appendItems[0], appendItems[1], mkKeyed(3), mkKeyed(4, true), mkKeyed(5)];
+    assert.throws(() => syncRepeat(aHost, aRep), /mount failed/);
+    assert.equal(keyReads, 6, 'keyed append must read keys once in collectRepeatKeys (5) plus 1 for mounted row 3');
+    assert.equal(aRep.instances.length, 3, 'throwing append must leave rep.instances dense with zero holes');
+    assert.equal(aRep.instances.every(Boolean), true);
+  });
 });

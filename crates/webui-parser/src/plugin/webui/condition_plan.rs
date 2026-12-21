@@ -47,6 +47,16 @@ enum Pending<'a> {
     Left(Option<&'a ConditionExpr>, bool, Target, Target),
 }
 
+pub(super) fn simple_identifier(condition: &ConditionExpr) -> Option<(&str, bool)> {
+    let (expr, yes, _) = strip_negation(Some(condition), Target::True, Target::False);
+    if let Some(Expr::Identifier(id)) = expr {
+        if boolean_literal(&id.value).is_none() {
+            return Some((id.value.as_str(), yes != Target::True));
+        }
+    }
+    None
+}
+
 pub(super) fn emit(condition: &ConditionExpr, paths_table: &mut PathTable, out: &mut String) {
     let (expr, yes, _) = strip_negation(Some(condition), Target::True, Target::False);
     if let Some(Expr::Identifier(id)) = expr {

@@ -5228,7 +5228,7 @@ describe('streaming coordinator pipeline', () => {
 
   test('a stateless static opt-out is not retained for updates', async () => {
     // A compiler-owned static host defines the hook but returns without
-    // activating ($shouldActivateOnBoundaryCommit() === false). The coordinator
+    // activating ($sb() === false). The coordinator
     // must still strip its marker so the committed host is not left deferred.
     let called = false;
     const host = element('my-optout', {

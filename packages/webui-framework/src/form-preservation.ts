@@ -27,13 +27,6 @@ function isTextControl(el: Element): boolean {
   return el.localName === 'input' || el.localName === 'textarea';
 }
 
-function isOptionDisabled(opt: HTMLOptionElement, select: HTMLSelectElement): boolean {
-  for (let n: Element | null = opt; n && n !== select; n = n.parentElement) {
-    if ((n === opt || n.localName === 'optgroup') && (n as HTMLOptionElement).disabled) return true;
-  }
-  return false;
-}
-
 function activeControlInRoot(root: ShadowRoot | HTMLElement, host: HTMLElement): Element | null {
   const scope = root !== host ? root : host.getRootNode?.();
   const el = (scope && 'activeElement' in scope ? scope as Document : host.ownerDocument)?.activeElement;
@@ -142,7 +135,13 @@ export function isUserEditedControl(el: Element, name: string): boolean {
     let def: HTMLOptionElement | undefined;
     let cur: HTMLOptionElement | undefined;
     for (const o of sel.options) {
-      if (o.defaultSelected || (!def && sel.size <= 1 && !isOptionDisabled(o, sel))) def = o;
+      let dis = false;
+      if (!o.defaultSelected && !def && sel.size <= 1) {
+        for (let n: Element | null = o; n && n !== sel; n = n.parentElement) {
+          if ((n === o || n.localName === 'optgroup') && (n as HTMLOptionElement).disabled) { dis = true; break; }
+        }
+      }
+      if (o.defaultSelected || (!def && sel.size <= 1 && !dis)) def = o;
       if (o.selected) cur = o;
     }
     const edited = cur !== def;

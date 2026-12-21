@@ -39,7 +39,7 @@ export class TestConditionalHydrationRanges extends WebUIElement {
   @observable snapshotOpen = false;
   @observable snapshotItems: string[] = [];
 
-  protected $shouldApplySSRBootstrapState(): boolean {
+  protected $su(): boolean {
     return false;
   }
 

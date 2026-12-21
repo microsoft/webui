@@ -38,8 +38,8 @@ const leaveRenderWork = (element: Element, previous: ReturnType<typeof enterRend
   renderWork?.l(element, previous);
 const failRenderWork = (element: Element, error: unknown) => renderWork?.x(element, error);
 const disconnectRenderWork = (element: Element) => renderWork?.c(element);
-const expectRenderRemoval = (node: Node, end?: Node) => renderWork?.m(node, end);
-const finishRenderRemoval = (previous: readonly Node[] | undefined) => renderWork?.u(previous);
+const expectRenderRemoval = (node: Node, end?: Node | null) => renderWork?.m(node, end);
+const finishRenderRemoval = (previous: unknown) => renderWork?.u(previous);
 
 Object.defineProperty(globalThis, 'HTMLElement', {
   value: class {},
@@ -1912,6 +1912,60 @@ test('synchronously flushed unobserved enqueueRender work is skipped in turn sna
 
   const parentWait = whenRendered(parent, undefined, () => 'parent-settled');
   assert.deepEqual(await Promise.all([waitA, waitB, parentWait]), ['a', 'b', 'parent-settled']);
+  assert.equal(observingRender, false);
+});
+
+test('expectRenderRemoval handles range removal with null end and skips self-only waits', async () => {
+  // 1. Bulk removal with `(anchor, null)` marks pending child as expected so parent settles.
+  const parent = new Host();
+  const child = new Host();
+  child.parent = parent;
+  const anchor = { nodeType: 8, nextSibling: child } as unknown as Node;
+  Object.defineProperty(child, 'nextSibling', { value: null, configurable: true });
+
+  queueRenderWork(parent, UPDATE_WORK);
+  queueRenderWork(child, UPDATE_WORK);
+  const parentWait = whenRendered(parent, undefined, () => 'settled-child-removed');
+  await Promise.resolve();
+
+  const prevExec = enterRenderWork(parent);
+  const prev = expectRenderRemoval(anchor, null);
+  child.connected = false;
+  disconnectRenderWork(child);
+  destroyRenderWork(child);
+  finishRenderRemoval(prev);
+  finishRenderWork(parent, UPDATE_WORK);
+  leaveRenderWork(parent, prevExec);
+
+  assert.equal(await parentWait, 'settled-child-removed');
+  assert.equal(observingRender, false);
+
+  // 2. Sibling enrolled mid-bulk-clear (when only parent was initially in `c.j`) must still be recognized as an expected removal.
+  const sib1 = new Host();
+  const sib2 = new Host();
+  sib1.parent = parent;
+  sib2.parent = parent;
+  Object.defineProperty(sib1, 'nextSibling', { value: sib2, configurable: true });
+  Object.defineProperty(sib2, 'nextSibling', { value: null, configurable: true });
+  const bulkAnchor = { nodeType: 8, nextSibling: sib1 } as unknown as Node;
+
+  queueRenderWork(parent, UPDATE_WORK);
+  const midWait = whenRendered(parent, undefined, () => 'mid-clear-enrolled');
+  await Promise.resolve();
+
+  const prevExec2 = enterRenderWork(parent);
+  const prev2 = expectRenderRemoval(bulkAnchor, null);
+  sib1.connected = false;
+  disconnectRenderWork(sib1);
+  // sib1's disconnect synchronously enqueues render work on sib2 right before sib2 disconnects.
+  queueRenderWork(sib2, UPDATE_WORK);
+  sib2.connected = false;
+  disconnectRenderWork(sib2);
+  destroyRenderWork(sib2);
+  finishRenderRemoval(prev2);
+  finishRenderWork(parent, UPDATE_WORK);
+  leaveRenderWork(parent, prevExec2);
+  assert.equal(await midWait, 'mid-clear-enrolled');
   assert.equal(observingRender, false);
 });
 
