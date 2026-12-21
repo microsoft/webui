@@ -5375,6 +5375,95 @@ test('build-time meta.bp ($mb and $bp) patches primitives, null/undefined, NaN, 
     assert.equal(host.$bp(rep, rep.instances, [backToV1, next[1]], 1, 0, -1, 0, 0), true);
     assert.equal((rep.instances[0].targets[1] as unknown as BpNode).data, 'v1', 'returning to pre-fallback value must not hit stale cache');
     assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.has('data-active'), false);
+
+    // Dropped-element fallback (e.g. nested <form> or stray <tr>/<td> dropped by browser HTML parser):
+    // getBpEl caches null and falls back to $wire, leaving missing ordinals unwired.
+    // wireAttrs must truncate targets.length to tc so $updateInstance and $bp never dereference undefined in patchBpRow.
+    const droppedMeta: TemplateBlockMeta = {
+      h: '<form><form><span></span></form></form>',
+      fs: 3,
+      dp: { row: [0, 1] },
+      tx: [[[3, 0], [0]]],
+      a: [['class', 0, 1]],
+      ag: [[3, 0, 1]],
+      bp: [[0, 1], [2], [2], ['name'], ['cls'], [0]],
+    };
+    const partialDropMeta: TemplateBlockMeta = {
+      h: '<div><span></span><form><form></form></form><b></b></div>',
+      fs: 3,
+      dp: { row: [0, 1] },
+      tx: [[[2, 0], [2]], [[5, 0], [3]]],
+      bp: [[0, 0, ~1, 2, ~2], [1, 4], [], ['a', 'b'], [], []],
+    };
+    fakeDoc.createElement = () => {
+      const box = { html: '' };
+      return {
+        set innerHTML(v: string) { box.html = v; },
+        get content() { return box; },
+      };
+    };
+    fakeDoc.importNode = (tplContent: unknown) => {
+      const html = (tplContent as { html?: string })?.html;
+      const frag = makeEl(11, '#frag');
+      if (html === droppedMeta.h) {
+        // Browser drops inner <form> -> <form><span></span></form> (2 elements, ordinal 2 missing).
+        const form = makeEl(1, 'form');
+        form.appendChild(makeEl(1, 'span'));
+        frag.appendChild(form);
+      } else if (html === partialDropMeta.h) {
+        // Browser drops inner <form> -> <div><span></span><form></form><b></b></div> (4 elements, ordinal 4 missing).
+        const div = makeEl(1, 'div');
+        div.appendChild(makeEl(1, 'span'));
+        div.appendChild(makeEl(1, 'form'));
+        div.appendChild(makeEl(1, 'b'));
+        frag.appendChild(div);
+      }
+      return frag;
+    };
+    const host2 = new TemplateElement();
+    Object.defineProperties(host2, {
+      $meta: {
+        value: {
+          v: 8, h: '', b: [droppedMeta, partialDropMeta],
+          p: [['row', 'name'], ['row', 'cls'], ['row', 'a'], ['row', 'b']],
+        },
+        configurable: true,
+      },
+      ownerDocument: { value: globalThis.document, configurable: true },
+    });
+    const frag2 = makeEl(11, '#frag');
+    const owner2: TemplateInstance = {
+      meta: { h: '' }, container: frag2 as unknown as ParentNode & Node,
+      nodes: [], targets: [], conds: [], repeats: [],
+    };
+    const scope0 = { name: 'row', value: { id: 1, name: 'Ada', cls: 'hi' }, known: true };
+    const instDropped = host2.$createBlockInstance(0, scope0, owner2, frag2 as unknown as ParentNode & Node)!;
+    assert.ok(instDropped, 'dropped-element block must still mount via $wire fallback without throwing');
+    assert.equal(instDropped.targets.length, 2, 'missing targets must truncate targets.length to tc');
+    const repDropped: RepeatBinding = {
+      collection: 'rows', itemVar: 'row', blockIndex: 0,
+      container: frag2 as unknown as ParentNode & Node, start: null,
+      owner: owner2, instances: [instDropped],
+    };
+    const nextDropped = [{ id: 1, name: 'Grace', cls: 'ok' }];
+    assert.equal(host2.$bp(repDropped, repDropped.instances, nextDropped, 1, 0, -1, 0, 0), false);
+    scope0.value = nextDropped[0];
+    host2.$updateInstance(instDropped, false, 'row');
+
+    const scope1 = { name: 'row', value: { id: 2, a: 'first', b: 'second' }, known: true };
+    const instPartial = host2.$createBlockInstance(1, scope1, owner2, frag2 as unknown as ParentNode & Node)!;
+    assert.equal(instPartial.targets.length, 2, 'partial target drop must disable blueprint cache length');
+    assert.equal((instPartial.targets[0] as unknown as BpNode).data, 'first');
+    const repPartial: RepeatBinding = {
+      collection: 'rows', itemVar: 'row', blockIndex: 1,
+      container: frag2 as unknown as ParentNode & Node, start: null,
+      owner: owner2, instances: [instPartial],
+    };
+    const nextPartial = [{ id: 2, a: 'updated', b: 'still-missing' }];
+    assert.equal(host2.$bp(repPartial, repPartial.instances, nextPartial, 1, 0, -1, 0, 0), false);
+    scope1.value = nextPartial[0];
+    host2.$updateInstance(instPartial, false, 'row');
+    assert.equal((instPartial.targets[0] as unknown as BpNode).data, 'updated');
   } finally {
     fakeDoc.createElement = origCE;
     fakeDoc.createTextNode = origCT;

@@ -203,7 +203,9 @@ function walkBpSlots(el: Element, ops: readonly number[]): boolean {
   return true;
 }
 
-function getBpEl(meta: TemplateBlockMeta, bp: NonNullable<TemplateBlockMeta['bp']>): Element | null {
+function getBpEl(meta: TemplateBlockMeta | undefined, container: Node, doc: Document): Element | null {
+  const bp = meta?.bp;
+  if (!bp || doc !== document || (container.nodeType === 1 && !(container instanceof HTMLElement))) return null;
   let el = bpElCache.get(meta);
   if (el === undefined) {
     const first = cloneTemplateContent(meta, document).firstElementChild;
@@ -1860,13 +1862,10 @@ export class TemplateElement extends HTMLElement {
         }
         return null;
       }
-      const context = container.nodeType === 1 ? container as Element : undefined;
       const doc = this.ownerDocument;
-      const bpEl = bm.bp && scope && !scope.partial && !this.$us
-        && doc === document && (!context || context instanceof HTMLElement)
-        ? getBpEl(bm, bm.bp) : null;
+      const bpEl = scope && !scope.partial && !this.$us ? getBpEl(bm, container, doc) : null;
       if (bpEl) return mountBpOne(bm, bm.bp!, bpEl, scope!.value, scope!.name, scope!.parent, parent, container);
-      const staging = createStagingRoot(doc, bm, context);
+      const staging = createStagingRoot(doc, bm, container.nodeType === 1 ? container as Element : undefined);
       const inst = this.$wire(staging, bm, scope);
       // Snapshot own root nodes before initial updates expand nested repeats.
       inst.nodes = childNodesArray(staging);
@@ -1896,14 +1895,11 @@ export class TemplateElement extends HTMLElement {
     beforeInsert?: () => Node | null,
   ): number {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 5) === 5) {
-      if (rep.partial || this.$us || this.ownerDocument !== document) return -1;
-      const context = container.nodeType === 1 ? container as Element : undefined;
-      if (context && !(context instanceof HTMLElement)) return -1;
+      if (rep.partial || this.$us) return -1;
       const bm = this.$block(rep.blockIndex, rep.owner.fragment);
-      const bp = bm?.bp;
-      if (!bp) return -1;
-      const bpEl = getBpEl(bm!, bp);
+      const bpEl = getBpEl(bm, container, this.ownerDocument);
       if (!bpEl) return -1;
+      const bp = bm!.bp!;
       const count = end - start;
       const frag = count > 1 ? document.createDocumentFragment() : null;
       // When replacing existing rows (`beforeInsert`), stage instances separately
@@ -2195,21 +2191,26 @@ function wireAttrs(
   elements: readonly (Node | undefined)[],
   primeSSRComplexProperties = false,
 ): void {
-  const { a, ag } = meta;
-  if (!a || !ag) return;
+  const { a, ag, bp } = meta;
   const txLen = meta.tx?.length ?? 0;
   const targets = instance.targets;
-  const paths = primeSSRComplexProperties ? pathsOf(host, instance) : undefined;
-  for (const [targetIndex, start, count] of ag) {
-    const element = elements[targetIndex] as Element | undefined;
-    if (element?.nodeType !== 1) continue;
-    for (let j = 0; j < count; j++) {
-      const idx = start + j;
-      targets[txLen + idx] = element;
-      if (primeSSRComplexProperties && (a[idx][1] === ATTR_KIND_COMPLEX || a[idx][1] === ATTR_KIND_PROP_BOOL_PRIME)) {
-        patchAttrAt(host, instance, idx, paths, true, false);
+  if (a && ag) {
+    const paths = primeSSRComplexProperties ? pathsOf(host, instance) : undefined;
+    for (const [targetIndex, start, count] of ag) {
+      const element = elements[targetIndex] as Element | undefined;
+      if (element?.nodeType !== 1) continue;
+      for (let j = 0; j < count; j++) {
+        const idx = start + j;
+        targets[txLen + idx] = element;
+        if (primeSSRComplexProperties && (a[idx][1] === ATTR_KIND_COMPLEX || a[idx][1] === ATTR_KIND_PROP_BOOL_PRIME)) {
+          patchAttrAt(host, instance, idx, paths, true, false);
+        }
       }
     }
+  }
+  if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) && bp) {
+    const tc = targets.length >> 1;
+    for (let i = tc; i--;) if (!targets[i]) { targets.length = tc; break; }
   }
 }
 
