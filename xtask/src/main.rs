@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+mod bench_framework;
 mod build_examples;
 mod build_wasm;
 mod cargo_artifacts;
@@ -192,7 +193,9 @@ fn usage() -> ExitCode {
            build-wasm [--handler]  Build WASM playground modules (or only handler)\n  \
            docs    Build the documentation site\n  \
            bench <target> [-- <extra>] [--save-baseline NAME | --baseline NAME]\n  \
+                       List all: list\n  \
                        Criterion: parser, handler, protocol, expressions, state, contact-book, streaming, all\n  \
+                       Framework (browser): dom-ops, runtime, conditions, virtualization\n  \
                        Integration: node-addon, streaming-resource, streaming-e2e-ttfb, streaming-browser, lazy-hydration\n  \
                        Streaming suite: streaming-all/full\n  \
                        Baselines: --save-baseline NAME records, --baseline NAME compares\n  \
@@ -247,6 +250,14 @@ fn bench(target: Option<&str>, extra_args: &[&str]) -> ExitCode {
     }
 
     match target {
+        Some("list") => bench_framework::print_list(),
+        Some(name) if bench_framework::find(name).is_some() => {
+            if let Some(suite) = bench_framework::find(name) {
+                bench_framework::run(suite, &criterion_args, save_baseline, compare_baseline)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Some("streaming-resource") => bench_resource(save_baseline, compare_baseline),
         Some("streaming-e2e-ttfb") => bench_e2e_ttfb(save_baseline, compare_baseline),
         Some("streaming-browser") => bench_browser(save_baseline, compare_baseline),
