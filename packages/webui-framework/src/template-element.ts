@@ -107,6 +107,7 @@ import {
 } from './streaming-mode.js';
 import type { ActivationOutcome } from './streaming-mode.js';
 import {
+  clearRepeatKeyState,
   createRepeatKeyState,
   findRootRepeat,
   lastInstanceNode,
@@ -187,7 +188,156 @@ declare const __WEBUI_FEATURES__: number | undefined;
 /** Encoded next marker boundary per text slot, built once per template. */
 const textMarkerBoundaryCache = new WeakMap<TemplateBlockMeta, ArrayLike<number>>();
 const RAW_MARKER_BOUNDARY_BASE = 0x40000000;
-const upgradeCache = new WeakMap<TemplateBlockMeta, boolean>();
+// Bitmask per block: 1=hasCE, 2=hasCE known, 4=directText, 8=directText known.
+const blockFlagsCache = new WeakMap<TemplateBlockMeta, number>();
+/** Pre-wired single-root Element clones keyed by compiled block metadata (`meta.bp`). */
+const bpElCache = /* @__PURE__ */ new WeakMap<TemplateBlockMeta, Element>();
+const bpSlots: Element[] = [];
+
+function walkBpSlots(el: Element, ops: readonly number[]): void {
+  bpSlots[0] = el;
+  for (let s = 0; s < ops.length; s++) {
+    const o = ops[s];
+    bpSlots[s + 1] = o < 0 ? bpSlots[~o].nextElementSibling! : bpSlots[o].firstElementChild!;
+  }
+}
+
+function getBpEl(meta: TemplateBlockMeta, bp: NonNullable<TemplateBlockMeta['bp']>): Element {
+  let el = bpElCache.get(meta);
+  if (!el) {
+    el = cloneTemplateContent(meta, document).firstElementChild!;
+    walkBpSlots(el, bp[0]);
+    for (const slot of bp[1]) {
+      const p = bpSlots[slot];
+      p.insertBefore(document.createTextNode(''), p.firstChild);
+    }
+    bpSlots.length = 0;
+    bpElCache.set(meta, el);
+  }
+  return el;
+}
+
+function mountBpOne(
+  meta: TemplateBlockMeta,
+  bp: NonNullable<TemplateBlockMeta['bp']>,
+  bpEl: Element,
+  item: unknown,
+  itemVar: string,
+  parentScope: ScopeFrame | undefined,
+  parent: TemplateInstance,
+  container: ParentNode & Node,
+): TemplateInstance {
+  const [ops, txS, aS] = bp;
+  const el = bpEl.cloneNode(true) as Element;
+  const txLen = txS.length;
+  const aLen = aS.length;
+  const targets = new Array<Node | undefined>((txLen + aLen) * 2);
+  walkBpSlots(el, ops);
+  for (let i = 0; i < txLen; i++) targets[i] = bpSlots[txS[i]].firstChild!;
+  for (let j = 0; j < aLen; j++) targets[txLen + j] = bpSlots[aS[j]];
+  bpSlots.length = 0;
+  const inst: TemplateInstance = {
+    meta,
+    scope: { name: itemVar, value: item, parent: parentScope, known: true },
+    container,
+    parent,
+    nodes: [el],
+    targets,
+    conds: EMPTY_ARR,
+    repeats: EMPTY_ARR,
+  };
+  patchBpRow(inst, bp, item, 1);
+  return inst;
+}
+
+function applyBpRow(
+  inst: TemplateInstance,
+  bp: NonNullable<TemplateBlockMeta['bp']>,
+  item: unknown,
+  expectedLen: number,
+): boolean {
+  if (inst.targets.length !== expectedLen) return false;
+  const s = inst.scope!;
+  s.value = item;
+  s.u = 1;
+  patchBpRow(inst, bp, item);
+  s.u = 0;
+  return true;
+}
+
+function patchBpRow(
+  instance: TemplateInstance,
+  bp: NonNullable<TemplateBlockMeta['bp']>,
+  item: unknown,
+  fresh?: 1,
+): void {
+  const [, , , tk, ak, am] = bp;
+  const obj = item && typeof item === 'object' ? item as Record<string, unknown> : undefined;
+  const targets = instance.targets as unknown[];
+  const txLen = tk.length;
+  const aLen = ak.length;
+  const tc = txLen + aLen;
+  for (let i = 0; i < txLen; i++) {
+    const raw = (obj ? obj[tk[i]] : undefined) ?? '';
+    const prev = targets[tc + i];
+    const prim = typeof raw !== 'object';
+    if (!fresh && prev !== undefined && prim && Object.is(prev, raw)) continue;
+    const val = String(raw);
+    const node = targets[i] as CharacterData;
+    if (fresh ? val : ((prev !== undefined && prim && typeof prev === typeof raw) || node.data !== val)) {
+      node.data = val;
+    }
+    targets[tc + i] = prim ? raw : undefined;
+  }
+  const attrs = instance.meta.a;
+  for (let j = 0; j < aLen; j++) {
+    const name = attrs![j][0];
+    const mode = am[j];
+    const vIdx = tc + txLen + j;
+    const prev = targets[vIdx];
+    const el = targets[txLen + j] as Element;
+    if (mode) {
+      const bool = (mode === 2) !== Boolean(obj ? obj[ak[j]] : undefined);
+      if (!fresh && prev === bool) continue;
+      targets[vIdx] = bool;
+      if (fresh ? bool : (prev !== undefined || el.hasAttribute(name) !== bool)) {
+        if (bool) el.setAttribute(name, '');
+        else el.removeAttribute(name);
+      }
+    } else {
+      const raw = (obj ? obj[ak[j]] : undefined) ?? null;
+      const prim = raw === null || typeof raw !== 'object';
+      if (!fresh && prev !== undefined && prim && Object.is(prev, raw)) continue;
+      const text = raw === null ? null : String(raw);
+      if (
+        fresh
+          ? text !== null
+          : ((prev !== undefined && prim && ((prev === null) !== (raw === null) || typeof prev === typeof raw))
+            || el.getAttribute(name) !== text)
+      ) {
+        if (text === null) el.removeAttribute(name);
+        else el.setAttribute(name, text);
+      }
+      targets[vIdx] = prim ? raw : undefined;
+    }
+  }
+}
+
+function checkBlockFlag(meta: TemplateBlockMeta, staging?: Node): boolean {
+  let f = blockFlagsCache.get(meta) ?? 0;
+  if (staging) {
+    if (!(f & 2)) {
+      blockFlagsCache.set(meta, f |= 2 | (collectTemplateElements(staging).some(
+        (e, i) => i > 0 && ((e as Element).localName.includes('-') || !!(e as Element).hasAttribute?.('is')),
+      ) ? 1 : 0));
+    }
+    return !!(f & 1);
+  }
+  if (!(f & 8)) {
+    blockFlagsCache.set(meta, f |= 8 | (meta.tx && !meta.c && !meta.r && !meta.tx.some(t => t[2] || t[0][1] || t[0][2]) ? 4 : 0));
+  }
+  return !!(f & 4);
+}
 
 /**
  * A dynamic node and the static DOM reference captured before wiring mutates
@@ -357,12 +507,13 @@ function hasInnerBindings(meta: TemplateBlockMeta): boolean {
 function createTemplateInstance(
   root: Node, meta: TemplateBlockMeta, scope?: ScopeFrame,
 ): TemplateInstance {
+  const tc = (meta.tx?.length ?? 0) + (meta.a?.length ?? 0);
   const instance: TemplateInstance = {
     meta,
     scope,
     container: root as ParentNode & Node,
     nodes: EMPTY_ARR,
-    targets: bindingArray((meta.tx?.length ?? 0) + (meta.a?.length ?? 0)),
+    targets: bindingArray(meta.bp ? tc * 2 : tc),
     conds: bindingArray(meta.c?.length),
     repeats: bindingArray(meta.r?.length),
   };
@@ -1207,13 +1358,15 @@ export class TemplateElement extends HTMLElement {
       const texts = meta.tx;
       const targets = instance.targets;
 
-      if (texts && !meta.c && !meta.r && !texts.some(t => t[2] || t[0][1] || t[0][2])) {
-        for (let i = texts.length; i--;) {
-          const p = elements[texts[i][0][0]];
+      if (checkBlockFlag(meta)) {
+        for (let i = texts!.length; i--;) {
+          const p = elements[texts![i][0][0]];
           if (p) p.insertBefore(targets[i] = ownerDocument.createTextNode(''), p.firstChild);
         }
       } else if (texts || meta.c || meta.r) {
-        const pendingSlots: PendingSlot[] = [];
+        const pendingSlots = bindingArray<PendingSlot>(
+          (texts?.length ?? 0) + instance.conds.length + instance.repeats.length,
+        );
         let pendingSlotCount = 0;
         let rawIndex = 0;
         if (texts) {
@@ -1566,6 +1719,11 @@ export class TemplateElement extends HTMLElement {
     const scope = instance.scope;
     if (this.$us && scope && !scopeIsKnown(scope)) return;
     const meta = instance.meta;
+    const bp = meta.bp;
+    if (!requireKnownState && scope && !scope.partial && bp && instance.targets.length === (bp[3].length + bp[4].length) * 2) {
+      patchBpRow(instance, bp, scope.value);
+      return;
+    }
     const paths = pathsOf(this, instance);
     for (let i = 0, n = meta.tx?.length ?? 0; i < n; i++) patchTextAt(this, instance, i, paths, requireKnownState);
     for (let i = 0, n = meta.a?.length ?? 0; i < n; i++) patchAttrAt(this, instance, i, paths, requireKnownState);
@@ -1625,10 +1783,16 @@ export class TemplateElement extends HTMLElement {
         const container = first?.parentNode;
         let anchor = active.anchor;
         if (first && container) {
-          container.insertBefore(anchor = this.ownerDocument.createComment(''), first);
-          swapOwnedRange(owner, active.nodes, anchor, lastInstanceNode(active));
+          const prev = first.previousSibling;
+          const last = lastInstanceNode(active);
+          const next = last?.nextSibling ?? null;
+          anchor = this.ownerDocument.createComment('');
+          swapOwnedRange(owner, active.nodes, anchor, last);
+          this.$removeInstance(active);
+          container.insertBefore(anchor, prev?.parentNode === container ? prev.nextSibling : next?.parentNode === container ? next : null);
+        } else {
+          this.$removeInstance(active);
         }
-        this.$removeInstance(active);
         owner.conds[index] = anchor;
         this.$changeStructure();
       } else if (slot && (slot as Comment).data === MARKER_COND_START) {
@@ -1703,16 +1867,21 @@ export class TemplateElement extends HTMLElement {
         return null;
       }
       const context = container.nodeType === 1 ? container as Element : undefined;
-      const staging = createStagingRoot(this.ownerDocument, bm, context);
+      const doc = this.ownerDocument;
+      if (
+        bm.bp && scope && !scope.partial && !this.$us
+        && doc === document && (!context || context instanceof HTMLElement)
+      ) {
+        return mountBpOne(bm, bm.bp, getBpEl(bm, bm.bp), scope.value, scope.name, scope.parent, parent, container);
+      }
+      const staging = createStagingRoot(doc, bm, context);
       const inst = this.$wire(staging, bm, scope);
       // Snapshot own root nodes before initial updates expand nested repeats.
       inst.nodes = childNodesArray(staging);
       this.$updateInstance(inst, false);
-      if (inst.repeats.length || inst.conds.length) {
-        replaceInstanceContainer(inst, staging, container);
-      } else {
-        inst.container = container;
-      }
+      inst.repeats.length || inst.conds.length
+        ? replaceInstanceContainer(inst, staging, container)
+        : (inst.container = container);
       inst.parent = parent;
       return inst;
     }
@@ -1723,7 +1892,68 @@ export class TemplateElement extends HTMLElement {
     this.$disposeInstance(instance, true);
   }
 
-  $rr(rep: RepeatBinding, container: ParentNode & Node): void {
+  $mb(
+    rep: RepeatBinding,
+    items: readonly unknown[],
+    start: number,
+    end: number,
+    container: ParentNode & Node,
+    out: TemplateInstance[],
+    outStart: number,
+    ref: Node | null,
+  ): number {
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 5) === 5) {
+      if (rep.partial || this.$us || this.ownerDocument !== document) return -1;
+      const context = container.nodeType === 1 ? container as Element : undefined;
+      if (context && !(context instanceof HTMLElement)) return -1;
+      const bm = this.$block(rep.blockIndex, rep.owner.fragment);
+      const bp = bm?.bp;
+      if (!bp) return -1;
+      const bpEl = getBpEl(bm!, bp);
+      const frag = end - start > 1 ? document.createDocumentFragment() : null;
+      let cursor = outStart;
+      for (let idx = start; idx < end; idx++) {
+        const inst = mountBpOne(bm!, bp, bpEl, items[idx], rep.itemVar, rep.scope, rep.owner, container);
+        if (frag) frag.appendChild(inst.nodes[0]);
+        out[cursor++] = inst;
+      }
+      if (cursor > outStart) container.insertBefore(frag ?? out[outStart].nodes[0], ref);
+      return cursor;
+    }
+    return -1;
+  }
+
+  $bp(
+    rep: RepeatBinding,
+    instances: readonly TemplateInstance[],
+    items: readonly unknown[],
+    count: number,
+    d0: number,
+    d1: number,
+    lo: number,
+    hi: number,
+  ): boolean {
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) {
+      if (rep.partial || this.$us) return false;
+      const bp = instances[0]?.meta.bp;
+      if (!bp) return false;
+      const expectedLen = (bp[3].length + bp[4].length) * 2;
+      if (count === 1) return applyBpRow(instances[d0], bp, items[d0], expectedLen);
+      if (count === 2) {
+        return applyBpRow(instances[d0], bp, items[d0], expectedLen)
+          && applyBpRow(instances[d1], bp, items[d1], expectedLen);
+      }
+      for (let i = lo; i <= hi; i++) {
+        if (!Object.is(instances[i].scope!.value, items[i]) && !applyBpRow(instances[i], bp, items[i], expectedLen)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  $rr(rep: RepeatBinding, container: ParentNode & Node, noFallback?: boolean): boolean {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) {
       const insts = rep.instances, a = rep.start;
       if (container.nodeType === 1 && a && a === container.firstChild
@@ -1731,37 +1961,40 @@ export class TemplateElement extends HTMLElement {
         for (const inst of insts) this.$disposeInstance(inst, 2);
         componentStyleRuntime?.cb?.([container]);
         withRenderRemoval(a, null, () => { container.textContent = ''; container.appendChild(a); });
-        return;
+        return true;
       }
+      if (noFallback) return false;
       for (const inst of insts) this.$removeInstance(inst);
     }
+    return true;
   }
 
   private $disposeInstance(root: TemplateInstance, removeNodes: boolean | 2, retainFragments = false): void {
-    const stack: TemplateInstance[] = [];
-    for (let instance: TemplateInstance | undefined = root; instance; instance = stack.pop()) {
+    let stack: TemplateInstance[] | undefined;
+    for (let instance: TemplateInstance | undefined = root; instance; instance = stack?.pop()) {
       if (retainFragments && instance.fragment) {
         (this.$rf ??= new Set()).add(instance.fragment);
       }
       if (instance.refs || instance.listeners) disposeInstanceEffects(this, instance, !!removeNodes);
-      for (const repeat of instance.repeats) {
-        if (removeNodes === true && !retainFragments && repeat.instances.length > 1 && repeat.container) {
-          this.$rr(repeat, repeat.container);
-        } else {
-          for (const child of repeat.instances) stack.push(child);
-        }
-        repeat.instances.length = 0;
-        repeat.container = repeat.start = null;
-        if (repeat.keyState) {
-          repeat.keyState.keys.length = 0;
-          repeat.keyState.map.clear();
+      if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) {
+        for (const repeat of instance.repeats) {
+          if (
+            removeNodes !== true || retainFragments || repeat.instances.length < 2
+            || !repeat.container || repeat.container !== instance.container
+            || !this.$rr(repeat, repeat.container, true)
+          ) {
+            for (const child of repeat.instances) (stack ??= []).push(child);
+          }
+          repeat.instances.length = 0;
+          repeat.container = repeat.start = null;
+          if (repeat.keyState) clearRepeatKeyState(repeat.keyState);
         }
       }
       if (removeNodes === true) {
         removeInstanceNodes(instance.nodes);
       }
       for (const slot of instance.conds) {
-        if (slot && (slot as TemplateInstance).meta) stack.push(slot as TemplateInstance);
+        if (slot && (slot as TemplateInstance).meta) (stack ??= []).push(slot as TemplateInstance);
       }
       instance.scope = instance.parent = instance.raws = instance.fragment = instance.anchor = undefined;
       instance.container = null;
@@ -1822,14 +2055,7 @@ function createStagingRoot(
     ? cloneTemplateContent(meta, owner)
     : createTemplateContainer(owner, context);
   if (staging.nodeType === 1) staging.appendChild(cloneTemplateContent(meta, owner, staging as Element));
-  let up = upgradeCache.get(meta);
-  if (up === undefined) {
-    up = collectTemplateElements(staging).some(
-      (e, i) => i > 0 && ((e as Element).localName.includes('-') || !!(e as Element).hasAttribute?.('is')),
-    );
-    upgradeCache.set(meta, up);
-  }
-  if (up) customElements.upgrade(staging);
+  if (checkBlockFlag(meta, staging)) customElements.upgrade(staging);
   return staging;
 }
 
@@ -1845,7 +2071,12 @@ function withRenderRemoval(start: Node, end: Node | null | undefined, fn: () => 
 function removeInstanceNodes(nodes: readonly Node[]): void {
   componentStyleRuntime?.cb?.(nodes);
   for (const node of nodes) {
-    withRenderRemoval(node, undefined, () => { node.parentNode?.removeChild(node); });
+    const prev = renderWork?.m(node, undefined);
+    try {
+      node.parentNode?.removeChild(node);
+    } finally {
+      renderWork?.u(prev);
+    }
   }
 }
 
@@ -1889,6 +2120,10 @@ function hydrateAnchor(
   );
 }
 
+function offListener(l: { t: EventTarget; e: string; c?: boolean } & EventListenerObject): void {
+  l.t.removeEventListener(l.e, l, l.c);
+}
+
 function disposeInstanceEffects(
   host: TemplateElement,
   instance: TemplateInstance,
@@ -1906,10 +2141,13 @@ function disposeInstanceEffects(
     refs.length = 0;
   }
   if (listeners) {
-    const list = Array.isArray(listeners) ? listeners : [listeners];
-    for (const l of list) l.t.removeEventListener(l.e, l, l.c);
-    if (Array.isArray(listeners)) listeners.length = 0;
-    else instance.listeners = undefined;
+    if (Array.isArray(listeners)) {
+      for (const l of listeners) offListener(l);
+      listeners.length = 0;
+    } else {
+      offListener(listeners);
+      instance.listeners = undefined;
+    }
   }
 }
 
@@ -2717,7 +2955,7 @@ function updateRoot(
       continue;
     }
     const textLen = meta.tx?.length ?? 0;
-    const attrEnd = instance.targets.length;
+    const attrEnd = textLen + (meta.a?.length ?? 0);
     const condLen = instance.conds.length;
     const slots = typeof roots === 'string'
       ? (Object.hasOwn(dp, roots) ? dp[roots] : null)
@@ -2840,7 +3078,10 @@ function pathsAreKnown(
   paths: readonly PathSpec[] | undefined,
   scope?: ScopeFrame,
 ): boolean {
-  return !list.some(item => typeof item === 'number' && !host.$hasStateRoot(paths![item], scope));
+  for (const item of list) {
+    if (typeof item === 'number' && !host.$hasStateRoot(paths![item], scope)) return false;
+  }
+  return true;
 }
 
 function resolveParts(

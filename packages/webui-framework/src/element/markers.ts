@@ -369,7 +369,7 @@ export function findByOrdinal(
       if (isRangeStart(data)) {
         // A text binding before an outlet inserts before its range, not a route.
         if (data === MARKER_OUTLET_START && nodeType === 1 && count++ === ordinal) return child;
-        child = findBlockEnd(child as Comment, data)?.nextSibling ?? null;
+        child = skipBlockRange(child as Comment, data);
         continue;
       }
     }

@@ -5020,6 +5020,40 @@ test('$rr bulk repeat clear preserves anchor and siblings, disposes effects, and
   assert.equal(c3.textClears, 0, 'container with trailing sibling must not use textContent = ""');
   assert.equal(c3.singleRemovals, 2);
   assert.deepEqual(c3.childNodes, [a3, after]);
+
+  // 4. Nested repeat disposal stays iterative (no recursive $disposeInstance fallback)
+  //    and does not bulk-clear a child container while its parent wrapper is still attached.
+  const outer = makeNode(1, 'outer');
+  const wrapper = makeNode(1, 'wrapper');
+  outer.appendChild(wrapper);
+  const a4 = makeNode(8, 'inner-anchor');
+  wrapper.appendChild(a4);
+  const innerRows = [makeRowInst(wrapper, '7'), makeRowInst(wrapper, '8')];
+  const parentInst: TemplateInstance = {
+    meta: { h: '' },
+    container: outer as unknown as ParentNode & Node,
+    nodes: [wrapper as unknown as Node],
+    targets: [],
+    conds: [],
+    repeats: [],
+  };
+  parentInst.repeats.push({
+    collection: 'items', itemVar: 'item', blockIndex: 0,
+    container: wrapper as unknown as ParentNode & Node,
+    start: a4 as unknown as Comment,
+    owner: parentInst,
+    instances: innerRows,
+  });
+  let rrCalls = 0;
+  const origRr = host.$rr.bind(host);
+  host.$rr = ((rep: RepeatBinding, container: ParentNode & Node) => {
+    rrCalls++;
+    origRr(rep, container);
+  }) as typeof host.$rr;
+  host.$removeInstance(parentInst);
+  assert.equal(rrCalls, 0, 'child-container repeat must not call $rr before parent wrapper detaches');
+  assert.equal(wrapper.textClears, 0, 'child container must not be wiped via textContent = "" during parent disposal');
+  assert.equal(outer.childNodes.length, 0, 'parent wrapper must be detached from outer container');
 });
 
 test('$wire direct text-slot fast path preserves document order for colliding [parent, 0] slots and upgradeCache skips plain blocks', () => {
@@ -5154,5 +5188,179 @@ test('$wire direct text-slot fast path preserves document order for colliding [p
     fakeDoc.createElement = origCE;
     fakeDoc.importNode = origIN;
     fakeCustom.upgrade = origUp;
+  }
+});
+
+test('build-time meta.bp ($mb and $bp) patches primitives, null/undefined, NaN, mutable objects, inverted booleans, and SSR cache misses', () => {
+  interface BpNode {
+    nodeType: number;
+    localName: string;
+    data: string;
+    childNodes: BpNode[];
+    attrs: Map<string, string>;
+    parentNode: BpNode | null;
+    readonly firstChild: BpNode | null;
+    readonly firstElementChild: BpNode | null;
+    readonly nextSibling: BpNode | null;
+    readonly nextElementSibling: BpNode | null;
+    insertBefore(n: BpNode, ref: BpNode | null): BpNode;
+    appendChild(n: BpNode): BpNode;
+    setAttribute(k: string, v: string): void;
+    removeAttribute(k: string): void;
+    getAttribute(k: string): string | null;
+    hasAttribute(k: string): boolean;
+    cloneNode(deep?: boolean): BpNode;
+  }
+  let attrReads = 0;
+  let dataReads = 0;
+  const makeEl = (nodeType: number, localName: string, data = ''): BpNode => {
+    let rawData = data;
+    const node: BpNode = {
+      nodeType,
+      localName,
+      get data() { dataReads++; return rawData; },
+      set data(v: string) { rawData = v; },
+      childNodes: [],
+      attrs: new Map(),
+      parentNode: null,
+      get firstChild() { return this.childNodes[0] ?? null; },
+      get firstElementChild() { return this.childNodes.find(c => c.nodeType === 1) ?? null; },
+      get nextSibling() {
+        const p = this.parentNode;
+        if (!p) return null;
+        const i = p.childNodes.indexOf(this);
+        return i >= 0 ? (p.childNodes[i + 1] ?? null) : null;
+      },
+      get nextElementSibling() {
+        for (let c = this.nextSibling; c; c = c.nextSibling) if (c.nodeType === 1) return c;
+        return null;
+      },
+      insertBefore(child: BpNode, ref: BpNode | null) {
+        if (child.nodeType === 11) {
+          for (const sub of child.childNodes.splice(0)) this.insertBefore(sub, ref);
+          return child;
+        }
+        const idx = ref ? this.childNodes.indexOf(ref) : this.childNodes.length;
+        child.parentNode = this;
+        this.childNodes.splice(idx < 0 ? this.childNodes.length : idx, 0, child);
+        return child;
+      },
+      appendChild(child: BpNode) { return this.insertBefore(child, null); },
+      setAttribute(k: string, v: string) { this.attrs.set(k, v); },
+      removeAttribute(k: string) { this.attrs.delete(k); },
+      getAttribute(k: string) { attrReads++; return this.attrs.get(k) ?? null; },
+      hasAttribute(k: string) { attrReads++; return this.attrs.has(k); },
+      cloneNode(deep?: boolean) {
+        const copy = makeEl(this.nodeType, this.localName, rawData);
+        for (const [k, v] of this.attrs) copy.attrs.set(k, v);
+        if (deep) for (const c of this.childNodes) copy.appendChild(c.cloneNode(true));
+        return copy;
+      },
+    };
+    return node;
+  };
+
+  const bpMeta: TemplateBlockMeta = {
+    h: '<tr class="row"><td></td><td><a></a></td></tr>',
+    tx: [[[2, 0], [0]], [[4, 0], [1]]],
+    a: [
+      ['data-id', 0, 0],
+      ['data-active', 2, [[0], [2]]],
+      ['data-hidden', 2, [[1], [3]]],
+    ],
+    ag: [[1, 0, 3]],
+    fs: 3,
+    bp: [[0, -2, 2], [1, 3], [0, 0, 0], ['id', 'label'], ['id', 'active', 'visible'], [0, 1, 2]],
+  };
+
+  const fakeDoc = globalThis.document as unknown as {
+    createElement?: (tag: string) => unknown;
+    createTextNode?: (s: string) => unknown;
+    createDocumentFragment?: () => unknown;
+    importNode?: (f: unknown) => unknown;
+  };
+  const origCE = fakeDoc.createElement;
+  const origCT = fakeDoc.createTextNode;
+  const origCF = fakeDoc.createDocumentFragment;
+  const origIN = fakeDoc.importNode;
+
+  const buildRowFrag = () => {
+    const frag = makeEl(11, '#frag');
+    const tr = makeEl(1, 'tr');
+    const td1 = makeEl(1, 'td');
+    const td2 = makeEl(1, 'td');
+    const a = makeEl(1, 'a');
+    td2.appendChild(a);
+    tr.appendChild(td1);
+    tr.appendChild(td2);
+    frag.appendChild(tr);
+    return frag;
+  };
+  fakeDoc.createElement = () => ({ set innerHTML(_v: string) {}, get content() { return {}; } });
+  fakeDoc.createTextNode = (s: string) => makeEl(3, '#text', s);
+  fakeDoc.createDocumentFragment = () => makeEl(11, '#frag');
+  fakeDoc.importNode = () => buildRowFrag();
+
+  try {
+    const host = new TemplateElement();
+    Object.defineProperties(host, {
+      $meta: { value: { v: 8, h: '', b: [bpMeta], p: [['row', 'id'], ['row', 'label'], ['row', 'active'], ['row', 'visible']] }, configurable: true },
+      ownerDocument: { value: globalThis.document, configurable: true },
+    });
+    const container = makeEl(11, '#frag');
+    const owner: TemplateInstance = {
+      meta: { h: '' }, container: container as unknown as ParentNode & Node,
+      nodes: [], targets: [], conds: [], repeats: [],
+    };
+    const rep: RepeatBinding = {
+      collection: 'rows', itemVar: 'row', blockIndex: 0,
+      container: container as unknown as ParentNode & Node, start: null,
+      owner, instances: [],
+    };
+
+    const dynObj = { n: 1, toString() { return `obj-${this.n}`; } };
+    const initial = [
+      { id: 10, label: 'Alpha', active: true, visible: true },
+      { id: Number.NaN, label: dynObj, active: false, visible: false },
+    ];
+    const mounted = host.$mb(rep, initial, 0, 2, container as unknown as ParentNode & Node, rep.instances, 0, null);
+    assert.equal(mounted, 2);
+    assert.equal(container.childNodes.length, 2);
+    assert.equal((rep.instances[0].targets[0] as unknown as BpNode).data, '10');
+    assert.equal((rep.instances[0].targets[1] as unknown as BpNode).data, 'Alpha');
+    assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.get('data-id'), '10');
+    assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.has('data-active'), true);
+    assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.has('data-hidden'), false);
+    assert.equal((rep.instances[1].targets[0] as unknown as BpNode).data, 'NaN');
+    assert.equal((rep.instances[1].targets[1] as unknown as BpNode).data, 'obj-1');
+    assert.equal((rep.instances[1].nodes[0] as unknown as BpNode).attrs.has('data-hidden'), true);
+
+    // Patch row 0 (label changed, id/active/visible unchanged) & row 1 (NaN unchanged, mutable toString object mutated).
+    attrReads = 0;
+    dataReads = 0;
+    dynObj.n = 2;
+    const next = [
+      { id: 10, label: 'Alpha!', active: true, visible: true },
+      { id: Number.NaN, label: dynObj, active: false, visible: true },
+    ];
+    assert.equal(host.$bp(rep, rep.instances, next, 2, 0, 1, 0, 1), true);
+    assert.equal(attrReads, 0, 'cached primitive/boolean attrs must skip DOM reads on steady-state $bp');
+    assert.equal((rep.instances[0].targets[1] as unknown as BpNode).data, 'Alpha!');
+    assert.equal((rep.instances[1].targets[1] as unknown as BpNode).data, 'obj-2', 'mutable object must never skip toString re-evaluation');
+    assert.equal((rep.instances[1].nodes[0] as unknown as BpNode).attrs.has('data-hidden'), false);
+
+    // Null/undefined removes string attribute and clears text to ''.
+    const cleared = [{ id: null, label: undefined, active: false, visible: false }, next[1]];
+    assert.equal(host.$bp(rep, rep.instances, cleared, 1, 0, -1, 0, 0), true);
+    assert.equal((rep.instances[0].targets[0] as unknown as BpNode).data, '');
+    assert.equal((rep.instances[0].targets[1] as unknown as BpNode).data, '');
+    assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.has('data-id'), false);
+    assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.has('data-active'), false);
+    assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.has('data-hidden'), true);
+  } finally {
+    fakeDoc.createElement = origCE;
+    fakeDoc.createTextNode = origCT;
+    fakeDoc.createDocumentFragment = origCF;
+    fakeDoc.importNode = origIN;
   }
 });

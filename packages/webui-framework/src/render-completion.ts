@@ -327,7 +327,7 @@ function createRenderObserver() {
   // Execution is LIFO; destruction tombstones only the old generation's frames.
   const executing: Array<WorkElement | undefined> = [];
   let expectedRemovals: WeakMap<Work, Set<Completion>> | undefined;
-  let removing: readonly Node[] | undefined;
+  let removing: Set<Node> | undefined;
 
   function forOpeningAt(
     element: Element,
@@ -555,10 +555,12 @@ function createRenderObserver() {
     }
     cancelRoot(element);
     const work = observersByWork.get(element);
-    if (active && removing?.some(root => inScope(element, root))) {
+    let cur: Node | null = active && removing ? element : null;
+    while (cur && !removing!.has(cur)) cur = nextScopeNode(cur);
+    if (cur) {
       if (work) {
         for (const completion of work) {
-          if (active.has(completion)) {
+          if (active!.has(completion)) {
             addByKey(expectedRemovals ??= new WeakMap(), element, completion);
           }
         }
@@ -568,7 +570,7 @@ function createRenderObserver() {
           const observers = observersByWork.get(task);
           if (!observers) continue;
           for (const completion of observers) {
-            if (!active.has(completion)) continue;
+            if (!active!.has(completion)) continue;
             deleteByKey(observersByWork, task, completion);
             completion.j.delete(task);
             completion.t--;
@@ -613,18 +615,14 @@ function createRenderObserver() {
   function expectRenderRemoval(
     node: Node,
     end?: Node | null,
-  ): readonly Node[] | undefined {
+  ): Set<Node> | undefined {
     const previous = removing;
     if (observingRender && active) {
-      for (const c of active) {
-        if (c.j.size > 1) {
-          if (end === undefined) removing = [node];
-          else {
-            removing = [];
-            for (let cur = node.nextSibling; cur && cur !== end; cur = cur.nextSibling) (removing as Node[]).push(cur);
-          }
-          break;
-        }
+      for (const c of active) if (c.j.size > 1) {
+        const s = removing = new Set<Node>();
+        if (end === undefined) s.add(node);
+        else for (let n = node.nextSibling; n && n !== end; n = n.nextSibling) s.add(n);
+        break;
       }
     }
     return previous;
@@ -738,7 +736,7 @@ function createRenderObserver() {
     get g() { return !!pendingCallbacks?.size; },
     n: enterRenderWork, l: leaveRenderWork, x: failRenderWork,
     c: disconnectRenderWork, d: destroyRenderWork,
-    m: expectRenderRemoval, u(p: readonly Node[] | undefined) { removing = p; }, w: whenRendered,
+    m: expectRenderRemoval, u(p: unknown) { removing = p as Set<Node> | undefined; }, w: whenRendered,
     b: observeBlocked,
   };
 

@@ -210,6 +210,10 @@ export function moveInstanceBefore(
   if (!nodes.length) return null;
   const first = nodes[0];
   const p = first.parentNode;
+  if (!p && nodes.length === 1) {
+    container.insertBefore(first, ref);
+    return first;
+  }
   if (p && p !== container && p.nodeType === 11 && !(p as ShadowRoot).host) {
     const last = p.lastChild;
     container.insertBefore(p, ref);
@@ -267,20 +271,38 @@ function syncPositional(
       lastDirty = i;
     }
   }
-  for (let i = reuseCount; i < items.length; i++) {
-    const instance = host.$createBlockInstance(rep.blockIndex, itemScope(rep, items[i]), rep.owner, container);
-    if (instance) instances[nextCount++] = instance;
+  let mounted = false;
+  if (items.length > reuseCount) {
+    if (items.length > instances.length) instances.length = items.length;
+    if (host.$mb) {
+      const tail = lastRepeatNode(rep, reuseCount);
+      const done = host.$mb(
+        rep, items, reuseCount, items.length, container, instances, reuseCount,
+        tail ? tail.nextSibling : container.firstChild,
+      );
+      if (done >= 0) { nextCount = done; mounted = true; }
+    }
+    if (!mounted) {
+      for (let i = reuseCount; i < items.length; i++) {
+        const instance = host.$createBlockInstance(rep.blockIndex, itemScope(rep, items[i]), rep.owner, container);
+        if (instance) instances[nextCount++] = instance;
+      }
+    }
   }
   if (!reuseCount && oldLength > 1 && host.$rr) host.$rr(rep, container);
   else for (let i = reuseCount; i < oldLength; i++) host.$removeInstance(instances[i]);
   instances.length = nextCount;
 
-  if (nextCount > reuseCount) {
+  if (!mounted && nextCount > reuseCount) {
     const tail = lastRepeatNode(rep, reuseCount);
     insertNewRange(host, tail ? tail.nextSibling : container.firstChild, container, instances, reuseCount, nextCount);
   }
   for (let i = firstDirty; i <= lastDirty; i++) flushRow(host, instances[i], rep);
   if (nextCount !== oldLength) host.$changeStructure();
+}
+
+function keyPropOf(path: PathSpec): string | null {
+  return typeof path === 'string' && path.indexOf('.') < 0 ? path : null;
 }
 
 function collectRepeatKeys(items: readonly unknown[], state: RepeatKeyState): 0 | 1 | 2 {
@@ -289,12 +311,16 @@ function collectRepeatKeys(items: readonly unknown[], state: RepeatKeyState): 0 
   const oldLen = oldKeys.length;
   const newLen = items.length;
   const path = state.path;
+  const keyProp = keyPropOf(path);
   keys.length = newLen;
   let sharedOrder = true;
 
   try {
     for (let i = 0; i < newLen; i++) {
-      const value = path ? dotWalk(items[i], path, 0) : items[i];
+      const item = items[i];
+      const value = keyProp
+        ? (item && typeof item === 'object' ? (item as Record<string, unknown>)[keyProp] : undefined)
+        : (path ? dotWalk(item, path, 0) : item);
       if (typeof value !== 'string' && !Number.isFinite(value)) return 0;
       keys[i] = value as string | number;
       if (i < oldLen && value !== oldKeys[i]) sharedOrder = false;
@@ -311,6 +337,179 @@ function collectRepeatKeys(items: readonly unknown[], state: RepeatKeyState): 0 
     if (!unique) return 0;
   }
   return sharedOrder ? 1 : 2;
+}
+
+// Reusable 5-slot dirty tracker for tiny OSR-friendly keyed fast-path loops:
+// `[dirtyCount, d0, d1, dMin, dMax]`. Plain array literal stays 100% side-effect-free for tree-shaking.
+const fastDirty = [0, -1, -1, 0, -1];
+
+function markFastDirty(pos: number): void {
+  const c = ++fastDirty[0];
+  if (c === 1) fastDirty[1] = pos;
+  else if (c === 2) fastDirty[2] = pos;
+  if (pos < fastDirty[3]) fastDirty[3] = pos;
+  if (pos > fastDirty[4]) fastDirty[4] = pos;
+}
+
+function flushFastRow(host: RepeatHost, inst: TemplateInstance, item: unknown, rep: RepeatBinding): void {
+  const s = inst.scope!;
+  s.value = item;
+  s.u = 1;
+  flushRow(host, inst, rep);
+}
+
+function flushFastDirty(
+  host: RepeatHost,
+  instances: readonly TemplateInstance[],
+  items: readonly unknown[],
+  rep: RepeatBinding,
+): void {
+  const c = fastDirty[0];
+  if (!c) return;
+  const d0 = fastDirty[1], d1 = fastDirty[2], lo = fastDirty[3], hi = fastDirty[4];
+  if (host.$bp?.(rep, instances, items, c, d0, d1, lo, hi)) return;
+  if (c === 2) {
+    flushFastRow(host, instances[d0], items[d0], rep);
+    flushFastRow(host, instances[d1], items[d1], rep);
+    return;
+  }
+  for (let i = lo; i <= hi; i++) {
+    const inst = instances[i];
+    if (!Object.is(inst.scope!.value, items[i])) flushFastRow(host, inst, items[i], rep);
+  }
+}
+
+function scanKeyRange(
+  instances: readonly TemplateInstance[],
+  oldKeys: readonly (string | number)[],
+  items: readonly unknown[],
+  path: string,
+  m0: TemplateInstance['meta'],
+  partial: boolean,
+  from: number,
+  to: number,
+): number {
+  for (let i = from; i < to; i++) {
+    const item = items[i];
+    const k = item && typeof item === 'object' ? (item as Record<string, unknown>)[path] : undefined;
+    if (typeof k !== 'string' && !Number.isFinite(k)) return -1;
+    if (k !== oldKeys[i]) return i;
+    const inst = instances[i], s = inst.scope;
+    if (inst.meta !== m0 || !s || !s.known || s.u || !!s.partial !== partial) return -1;
+    if (!Object.is(s.value, item)) markFastDirty(i);
+  }
+  return to;
+}
+
+function scanKeySuffix(
+  instances: readonly TemplateInstance[],
+  oldKeys: readonly (string | number)[],
+  items: readonly unknown[],
+  path: string,
+  m0: TemplateInstance['meta'],
+  partial: boolean,
+  start: number,
+  oldLen: number,
+  newLen: number,
+): number {
+  let oldEnd = oldLen, newEnd = newLen;
+  while (newEnd > start) {
+    const item = items[newEnd - 1];
+    const k = item && typeof item === 'object' ? (item as Record<string, unknown>)[path] : undefined;
+    if (typeof k !== 'string' && !Number.isFinite(k)) return -1;
+    if (k !== oldKeys[oldEnd - 1]) return oldEnd;
+    const inst = instances[oldEnd - 1], s = inst.scope;
+    if (inst.meta !== m0 || !s || !s.known || s.u || !!s.partial !== partial) return -1;
+    if (!Object.is(s.value, item)) markFastDirty(newEnd - 1);
+    oldEnd--;
+    newEnd--;
+  }
+  return oldEnd;
+}
+
+/** Single-pass fused keyed reconciler: same-length updates, pure deletion, and general 2-row swap. */
+function syncKeyedFast(
+  host: RepeatHost,
+  rep: RepeatBinding,
+  items: readonly unknown[],
+  container: ParentNode & Node,
+  state: RepeatKeyState,
+): boolean {
+  const path = keyPropOf(state.path);
+  const instances = rep.instances, oldKeys = state.keys;
+  const oldLen = instances.length, newLen = items.length;
+  if (!path || !oldLen || !newLen || oldKeys.length !== oldLen) return false;
+  const m0 = instances[0].meta;
+  if (m0.fs !== 3 || (dpKind(m0, rep.itemVar) & 1) === 0) return false;
+  const partial = !!rep.partial;
+
+  fastDirty[0] = 0; fastDirty[1] = -1; fastDirty[2] = -1; fastDirty[3] = newLen; fastDirty[4] = -1;
+  let start: number, oldEnd = oldLen, matched: 0 | 1 | 2 | 3 = 0;
+
+  try {
+    start = scanKeyRange(instances, oldKeys, items, path, m0, partial, 0, oldLen < newLen ? oldLen : newLen);
+    if (start < 0) return false;
+    if (start === oldLen && start === newLen) {
+      matched = 1;
+    } else if (newLen < oldLen) {
+      oldEnd = scanKeySuffix(instances, oldKeys, items, path, m0, partial, start, oldLen, newLen);
+      if (oldEnd !== oldLen - (newLen - start)) return false;
+      matched = 2;
+    } else if (oldLen === newLen && start < oldLen - 1) {
+      oldEnd = scanKeySuffix(instances, oldKeys, items, path, m0, partial, start, oldLen, newLen);
+      const a = start, b = oldEnd - 1;
+      if (oldEnd < 0 || b <= a) return false;
+      const itemA = items[a], itemB = items[b];
+      const kA = itemA && typeof itemA === 'object' ? (itemA as Record<string, unknown>)[path] : undefined;
+      const kB = itemB && typeof itemB === 'object' ? (itemB as Record<string, unknown>)[path] : undefined;
+      const instA = instances[a], instB = instances[b], sA = instA.scope, sB = instB.scope;
+      const prevA = a > 0 ? lastInstanceNode(instances[a - 1]) : rep.start;
+      const prevB = lastInstanceNode(instances[b - 1]);
+      if (
+        kA !== oldKeys[b] || kB !== oldKeys[a]
+        || !instA.nodes.length || !instB.nodes.length
+        || !prevA || prevA.nextSibling !== instA.nodes[0]
+        || !prevB || prevB.nextSibling !== instB.nodes[0]
+        || instA.meta !== m0 || instB.meta !== m0
+        || !sA || !sA.known || sA.u || !!sA.partial !== partial
+        || !sB || !sB.known || sB.u || !!sB.partial !== partial
+        || scanKeyRange(instances, oldKeys, items, path, m0, partial, a + 1, b) !== b
+      ) return false;
+      if (!Object.is(sB.value, itemA)) markFastDirty(a);
+      if (!Object.is(sA.value, itemB)) markFastDirty(b);
+      matched = 3;
+    }
+  } catch {
+    return false;
+  }
+
+  if (matched === 1) {
+    flushFastDirty(host, instances, items, rep);
+    return true;
+  }
+  if (matched === 2) {
+    for (let i = start; i < oldEnd; i++) host.$removeInstance(instances[i]);
+    if (oldEnd < oldLen) {
+      instances.copyWithin(start, oldEnd, oldLen);
+      oldKeys.copyWithin(start, oldEnd, oldLen);
+    }
+    instances.length = oldKeys.length = newLen;
+    flushFastDirty(host, instances, items, rep);
+    host.$changeStructure();
+    return true;
+  }
+  if (matched === 3) {
+    const a = start, b = oldEnd - 1, instA = instances[a], instB = instances[b];
+    const afterA = b > a + 1 ? (lastInstanceNode(instA)?.nextSibling ?? null) : null;
+    const afterB = lastInstanceNode(instB)?.nextSibling ?? null;
+    instances[a] = instB; instances[b] = instA;
+    const tmpK = oldKeys[a]; oldKeys[a] = oldKeys[b]; oldKeys[b] = tmpK;
+    host.$insertInstanceBefore(afterB, container, instA);
+    if (b > a + 1) host.$insertInstanceBefore(afterA, container, instB);
+    flushFastDirty(host, instances, items, rep);
+    return true;
+  }
+  return false;
 }
 
 function commitKeyIdentity(state: RepeatKeyState): void {
@@ -403,6 +602,43 @@ function reconcileByKey(
     }
     const map = state.map;
     for (let i = start; i < oldEnd; i++) map.set(oldKeys[i], i);
+    // Pure insertion (`start === oldEnd`, e.g. prepend) or pure replacement (0 reused keys in middle):
+    // batch-mount via `$mb` in one DocumentFragment pass without `midInstances`/`Int32Array`/`computeLis`.
+    let pureBatch = !!host.$mb && (start === oldEnd || midNewLen > 1);
+    if (pureBatch && oldEnd > start) {
+      for (let i = start; i < newEnd; i++) if (map.has(nextKeys[i])) { pureBatch = false; break; }
+    }
+    if (pureBatch) {
+      map.clear();
+      if (oldEnd > start) {
+        changed = true;
+        if (oldEnd - start === oldLen && oldLen > 1 && host.$rr) host.$rr(rep, container);
+        else for (let i = start; i < oldEnd; i++) host.$removeInstance(instances[i]);
+        if (!ref) {
+          const tail = lastRepeatNode(rep, start);
+          ref = tail ? tail.nextSibling : container.firstChild;
+        }
+      }
+      const nextCount = start + midNewLen + suffixLen;
+      if (nextCount > oldLen) instances.length = nextCount;
+      if (suffixLen && start + midNewLen !== oldEnd) instances.copyWithin(start + midNewLen, oldEnd, oldLen);
+      const done = host.$mb!(rep, items, start, newEnd, container, instances, start, ref);
+      if (done >= 0) {
+        if (done !== start + midNewLen) {
+          if (suffixLen) instances.copyWithin(done, start + midNewLen, nextCount);
+        }
+        instances.length = done + suffixLen;
+        if (anyDirty) {
+          for (let i = 0; i < start; i++) flushRow(host, instances[i], rep);
+          for (let i = done; i < instances.length; i++) flushRow(host, instances[i], rep);
+        }
+        commitKeyIdentity(state);
+        host.$changeStructure();
+        return;
+      }
+      if (suffixLen && start + midNewLen !== oldEnd) instances.copyWithin(oldEnd, start + midNewLen, nextCount);
+      instances.length = oldLen;
+    }
     midInstances = new Array<TemplateInstance>(midNewLen);
     sources = new Int32Array(midNewLen);
     let maxOld = -1;
@@ -503,6 +739,7 @@ export function syncRepeat(
   rep.synced = true;
 
   const state = rep.keyState;
+  if (!full && state && syncKeyedFast(host, rep, items, container, state)) return;
   const order = state && items.length ? collectRepeatKeys(items, state) : 0;
   if (order === 2 && state!.keys.length === rep.instances.length) {
     reconcileByKey(host, rep, items, container, state!, full);

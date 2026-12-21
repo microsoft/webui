@@ -39,7 +39,7 @@ const leaveRenderWork = (element: Element, previous: ReturnType<typeof enterRend
 const failRenderWork = (element: Element, error: unknown) => renderWork?.x(element, error);
 const disconnectRenderWork = (element: Element) => renderWork?.c(element);
 const expectRenderRemoval = (node: Node, end?: Node | null) => renderWork?.m(node, end);
-const finishRenderRemoval = (previous: readonly Node[] | undefined) => renderWork?.u(previous);
+const finishRenderRemoval = (previous: unknown) => renderWork?.u(previous);
 
 Object.defineProperty(globalThis, 'HTMLElement', {
   value: class {},

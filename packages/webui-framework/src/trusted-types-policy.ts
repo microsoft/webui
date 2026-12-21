@@ -57,7 +57,7 @@ function getDocumentPolicy(view: BrowserWindow | null): BrowserPolicy | undefine
     throw new Error(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? '[WebUI] Could not create Trusted Types policy "webui". Allow "webui" in CSP and share one framework module.'
-        : '[WebUI] Policy.',
+        : '[WebUI] Policy "webui" CSP/module error.',
       { cause },
     );
   }

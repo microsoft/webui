@@ -81,6 +81,7 @@ use std::fmt::Write;
 use std::ops::Range;
 use webui_protocol::{ConditionExpr, WebUIElementData};
 
+mod blueprint_plan;
 mod condition_plan;
 mod hydration_reads;
 mod lazy_templates;
@@ -937,6 +938,8 @@ struct TemplateSectionMeta {
     has_form_controls: bool,
     /// Indices into `conditionals` authored inside an inert `<template>`.
     inert_conditionals: Vec<usize>,
+    /// Minimal DOM topology for build-time fast-row blueprint generation.
+    blueprint_dom: Option<Box<blueprint_plan::BlueprintDom>>,
 }
 
 /// Build-time record of a custom-element instantiation inside one template
@@ -2319,6 +2322,7 @@ fn compile_section<'a>(
         ssr_layout: SsrLayout::default(),
         has_form_controls: false,
         inert_conditionals: Vec::new(),
+        blueprint_dom: None,
     };
 
     let bytes = input.as_bytes();
@@ -2952,6 +2956,8 @@ fn finalize_template_section(
     meta.repeat_slots = repeat_slots.into_iter().flatten().collect();
     meta.event_targets = event_targets.into_iter().flatten().collect();
     meta.ssr_layout = ssr_layout;
+    meta.blueprint_dom =
+        blueprint_plan::BlueprintDom::capture(&nodes, meta.initial_namespace).map(Box::new);
     Ok(cond_contexts)
 }
 
@@ -5734,7 +5740,7 @@ mod tests {
     /// exercise valid templates; tests that assert on authoring errors call
     /// [`super::generate_compiled_template`] directly and inspect the `Result`.
     #[allow(clippy::disallowed_methods)]
-    fn generate_compiled_template(tag_name: &str, html_content: &str) -> String {
+    pub(super) fn generate_compiled_template(tag_name: &str, html_content: &str) -> String {
         super::generate_compiled_template(tag_name, html_content).expect("valid template compiles")
     }
 
