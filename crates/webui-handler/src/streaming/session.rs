@@ -710,6 +710,36 @@ impl SessionCore {
         instance_id: BoundaryInstanceId,
         patch: &Value,
     ) -> Result<()> {
+        self.update_state_ref(
+            call,
+            instance_id,
+            StateRef::from_json_value(patch),
+            Some(patch),
+        )
+    }
+
+    #[cfg(feature = "streaming-tape")]
+    pub(crate) fn update_borrowed_tape(
+        &mut self,
+        call: SessionCall<'_, '_>,
+        instance_id: BoundaryInstanceId,
+        patch: webui_state::JsonTape<'_>,
+    ) -> Result<()> {
+        self.update_state_ref(
+            call,
+            instance_id,
+            webui_state::StateSource::as_state_ref(&patch),
+            None,
+        )
+    }
+
+    fn update_state_ref(
+        &mut self,
+        call: SessionCall<'_, '_>,
+        instance_id: BoundaryInstanceId,
+        patch: StateRef<'_>,
+        json_patch: Option<&Value>,
+    ) -> Result<()> {
         self.require_usable("update")?;
         self.require_started("update")?;
         if self.done {
@@ -718,21 +748,16 @@ impl SessionCore {
                 "the streaming response has already completed",
             ));
         }
-        if !patch.is_object() {
+        if patch.as_object().is_none() {
             return Err(state_update_type_error());
         }
         let target = self.vm.validate_update(instance_id)?;
         let handler = call.handler;
-        let result = self.with_context(
-            call,
-            StateRef::from_json_value(patch),
-            Some(patch),
-            |_, context| {
-                let sequence = super::streaming_state(context)?.next_record_sequence;
-                handler.emit_streaming_state_update(sequence, target, context)?;
-                increment_streaming_record_sequence("update", super::streaming_state(context)?)
-            },
-        );
+        let result = self.with_context(call, patch, json_patch, |_, context| {
+            let sequence = super::streaming_state(context)?.next_record_sequence;
+            handler.emit_streaming_state_update(sequence, target, context)?;
+            increment_streaming_record_sequence("update", super::streaming_state(context)?)
+        });
         if result.is_err() {
             self.failed = true;
             self.frozen_state = SessionState::empty();

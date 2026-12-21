@@ -25,7 +25,7 @@ repository = "https://github.com/microsoft/webui"
 homepage = "https://microsoft.github.io/webui"
 
 [workspace.dependencies]
-serde = { version = "1.0.228", features = ["derive"] }
+serde = "1.0.228"
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 thiserror = "2.0.18"
 anyhow = "1.0.104"
@@ -36,7 +36,6 @@ clap = { version = "4.6.3", features = ["derive", "color"] }
 console = "0.16.6"
 rayon = "1.12.0"
 ctrlc = "3.5.2"
-prost = "0.14.4"
 napi = { version = "3.12.4", features = ["napi4"] }
 napi-derive = "3.6.5"
 wasm-bindgen = "=0.2.127"
@@ -104,7 +103,6 @@ quote = "1.0.47"
 syn = { version = "2.0.119", features = ["derive"] }
 
 # Build dependencies
-prost-build = "0.14.4"
 napi-build = "2.4.2"
 cbindgen = "0.29.4"
 
@@ -139,6 +137,17 @@ unsafe_code = "deny"
 
 [profile.release]
 lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+
+# Size-optimized profile for browser WebAssembly builds (`cargo xtask build-wasm`).
+# Native binaries stay on `[profile.release]` (`opt-level = 3`) for peak SSR speed.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true

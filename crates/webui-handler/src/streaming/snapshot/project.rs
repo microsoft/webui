@@ -90,7 +90,7 @@ pub(super) fn classify_tape_projection(
             allowed.push(Box::from(key));
         }
     });
-    allowed.sort_unstable();
+    crate::small_sort::sort(&mut allowed);
     TapeProjectionPlan::Filtered {
         allowed_keys: allowed.into_boxed_slice(),
     }
@@ -195,7 +195,7 @@ pub(super) fn project_tape_to_owned<'a>(
             return Err(err);
         }
         if entries.len() > 1 {
-            entries.sort_unstable_by(|a, b| a.key().cmp(b.key()));
+            crate::small_sort::sort_by(&mut entries, |a, b| a.key().cmp(b.key()));
         }
     } else {
         for key in &plan.keys {

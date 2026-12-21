@@ -100,6 +100,9 @@ fn build_variant(crate_dir: &Path, out_root: &Path, variant: &WasmVariant) -> Re
     cmd.args([
         "build",
         &crate_dir.display().to_string(),
+        "--profile",
+        "wasm-release",
+        "--no-opt",
         "--target",
         "web",
         "--out-dir",

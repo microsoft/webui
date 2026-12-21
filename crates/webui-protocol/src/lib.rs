@@ -4,15 +4,17 @@
 //! WebUI Protocol implementation.
 //!
 //! This crate defines the protocol used by the WebUI framework for cross-platform
-//! representation of UI components and templates. Types are generated directly
-//! from `proto/webui.proto` using prost for optimal runtime performance —
-//! no conversion layer between domain types and protobuf types.
+//! representation of UI components and templates. Types mirror `proto/webui.proto`
+//! with a zero-dependency Protobuf 3 wire codec for optimal runtime speed and
+//! minimal binary footprint across FFI, Node, and WASM hosts.
 
-use prost::Message;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
-use thiserror::Error;
+use wire::WireMessage;
+
+/// Zero-dependency Protobuf 3 wire encoder/decoder.
+pub(crate) mod wire;
 
 /// Shared zero-allocation HTML5 byte scanner primitives.
 pub mod html_scan;
@@ -41,8 +43,9 @@ mod build_hash;
 #[cfg(feature = "content-identity")]
 mod content_identity;
 
-/// Generated protobuf types from `proto/webui.proto`.
+/// Protobuf types mirroring `proto/webui.proto` with zero-dependency wire codecs.
 pub mod proto {
+    use crate::wire::WireMessage;
     include!("gen_webui.rs");
 }
 
@@ -157,13 +160,34 @@ impl WebUiProtocol {
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum ProtocolError {
-    #[error("IO error: {0}")]
-    Io(#[from] io::Error),
-
-    #[error("Protocol validation error: {0}")]
+    Io(io::Error),
     Validation(String),
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "IO error: {err}"),
+            Self::Validation(msg) => write!(f, "Protocol validation error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Validation(_) => None,
+        }
+    }
+}
+
+impl From<io::Error> for ProtocolError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ProtocolError>;
@@ -1348,16 +1372,15 @@ impl WebUiProtocol {
     }
 
     /// Serialize protocol to pretty JSON (for debug/inspect output only).
+    #[cfg(feature = "serde")]
     pub fn to_json_pretty(&self) -> std::result::Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)
     }
 
     /// Serialize protocol to protobuf binary format.
     pub fn to_protobuf(&self) -> Result<Vec<u8>> {
-        let len = self.encoded_len();
-        let mut buf = Vec::with_capacity(len);
-        self.encode(&mut buf)
-            .map_err(|e| ProtocolError::Validation(format!("Protobuf encode error: {e}")))?;
+        let mut buf = Vec::with_capacity(4096);
+        self.encode_wire(&mut buf);
         Ok(buf)
     }
 
@@ -1381,37 +1404,27 @@ impl WebUiProtocol {
             hydration_reads,
         } = self;
 
-        let mut buf = Vec::with_capacity(self.encoded_len());
-        encode_sorted_message_map(1, fragments, &mut buf);
-        prost::encoding::string::encode_repeated(2, tokens, &mut buf);
-        encode_sorted_message_map(3, components, &mut buf);
-        if *css_strategy != 0 {
-            prost::encoding::int32::encode(4, css_strategy, &mut buf);
-        }
-        if *initial_state_strategy != 0 {
-            prost::encoding::int32::encode(6, initial_state_strategy, &mut buf);
-        }
-        prost::encoding::string::encode_repeated(7, module_preloads, &mut buf);
-        if !component_render_css.is_empty() {
-            prost::encoding::string::encode(9, component_render_css, &mut buf);
-        }
-        encode_sorted_message_map(10, style_closures, &mut buf);
-        prost::encoding::message::encode_repeated(11, style_chunks, &mut buf);
-        prost::encoding::message::encode_repeated(12, component_asset_style_preloads, &mut buf);
-        if !build_id.is_empty() {
-            prost::encoding::string::encode(13, build_id, &mut buf);
-        }
-        encode_sorted_message_map(14, client_fragments, &mut buf);
-        if !asset_base.is_empty() {
-            prost::encoding::string::encode(15, asset_base, &mut buf);
-        }
-        encode_sorted_message_map(16, hydration_reads, &mut buf);
+        let mut buf = Vec::with_capacity(4096);
+        wire::encode_sorted_string_message_map(1, fragments, &mut buf);
+        wire::encode_string_repeated(2, tokens, &mut buf);
+        wire::encode_sorted_string_message_map(3, components, &mut buf);
+        wire::encode_i32(4, *css_strategy, &mut buf);
+        wire::encode_i32(6, *initial_state_strategy, &mut buf);
+        wire::encode_string_repeated(7, module_preloads, &mut buf);
+        wire::encode_string(9, component_render_css, &mut buf);
+        wire::encode_sorted_string_message_map(10, style_closures, &mut buf);
+        wire::encode_message_repeated(11, style_chunks, &mut buf);
+        wire::encode_message_repeated(12, component_asset_style_preloads, &mut buf);
+        wire::encode_string(13, build_id, &mut buf);
+        wire::encode_sorted_string_message_map(14, client_fragments, &mut buf);
+        wire::encode_string(15, asset_base, &mut buf);
+        wire::encode_sorted_string_message_map(16, hydration_reads, &mut buf);
         Ok(buf)
     }
 
     /// Deserialize protocol from protobuf binary bytes with validation.
     pub fn from_protobuf(bytes: &[u8]) -> Result<Self> {
-        let protocol = Self::decode(bytes)
+        let protocol = Self::decode_wire(bytes, 0)
             .map_err(|e| ProtocolError::Validation(format!("Protobuf decode error: {e}")))?;
         Self::validate_protocol(protocol)
     }
@@ -1427,29 +1440,6 @@ impl WebUiProtocol {
         let bytes = self.to_protobuf()?;
         std::fs::write(path, bytes)?;
         Ok(())
-    }
-}
-
-fn encode_sorted_message_map<V: Message>(tag: u32, map: &HashMap<String, V>, buf: &mut Vec<u8>) {
-    if map.is_empty() {
-        return;
-    }
-    let mut entries: Vec<(&String, &V)> = map.iter().collect();
-    entries.sort_unstable_by_key(|(a, _)| *a);
-    for (key, value) in entries {
-        let key_len = if key.is_empty() {
-            0
-        } else {
-            prost::encoding::string::encoded_len(1, key)
-        };
-        let val_len = prost::encoding::message::encoded_len(2, value);
-        let entry_len = key_len + val_len;
-        prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, buf);
-        prost::encoding::encode_varint(entry_len as u64, buf);
-        if !key.is_empty() {
-            prost::encoding::string::encode(1, key, buf);
-        }
-        prost::encoding::message::encode(2, value, buf);
     }
 }
 

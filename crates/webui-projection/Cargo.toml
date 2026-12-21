@@ -19,7 +19,7 @@ path = "src/lib.rs"
 [dependencies]
 oxc = { workspace = true }
 thiserror = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 
 [lints]
 workspace = true

@@ -8,7 +8,6 @@
 //! one layer accepts is never rejected by another.
 
 use std::fmt;
-use thiserror::Error;
 
 /// Longest prefix of a rejected value quoted in an error message.
 const MAX_QUOTED_CHARS: usize = 120;
@@ -50,16 +49,24 @@ impl AssetBaseProblem {
 /// A rejected asset base.
 ///
 /// The message names the value, the rule it breaks, and an accepted example.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error(
-    "invalid asset base {}: {}. Use a URL or path ending in '/', e.g. 'https://cdn.example.com/app/' or '/static/'",
-    QuotedValue(.value),
-    .problem.describe()
-)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetBaseError {
     value: String,
     problem: AssetBaseProblem,
 }
+
+impl fmt::Display for AssetBaseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid asset base {}: {}. Use a URL or path ending in '/', e.g. 'https://cdn.example.com/app/' or '/static/'",
+            QuotedValue(&self.value),
+            self.problem.describe()
+        )
+    }
+}
+
+impl std::error::Error for AssetBaseError {}
 
 impl AssetBaseError {
     #[cold]

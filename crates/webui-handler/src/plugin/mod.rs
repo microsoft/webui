@@ -6,8 +6,11 @@
 //! Handler plugins write framework-specific hydration markers while shared
 //! completion work, such as component template emission, stays in handler core.
 
+#[cfg(feature = "fast-plugins")]
 pub mod fast;
+#[cfg(feature = "fast-plugins")]
 pub mod fast_v2;
+#[cfg(feature = "fast-plugins")]
 pub mod fast_v3;
 pub mod webui;
 

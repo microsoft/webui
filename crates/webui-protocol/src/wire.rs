@@ -1,0 +1,567 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Minimal zero-dependency Protobuf 3 wire encoder and decoder.
+//!
+//! Preserves 100% wire compatibility with `proto/webui.proto` while eliminating
+//! `prost`, `prost-derive`, `bytes`, and their transitive crates from all
+//! runtime bindings (FFI, Node, WASM).
+
+use std::collections::HashMap;
+use std::fmt;
+
+/// Maximum nested message/group depth accepted during decode (DoS guard).
+pub(crate) const MAX_RECURSION_DEPTH: u8 = 64;
+
+/// Wire types defined by the Protocol Buffers binary wire specification.
+pub(crate) const WIRE_VARINT: u8 = 0;
+pub(crate) const WIRE_64BIT: u8 = 1;
+pub(crate) const WIRE_LEN: u8 = 2;
+pub(crate) const WIRE_START_GROUP: u8 = 3;
+pub(crate) const WIRE_END_GROUP: u8 = 4;
+pub(crate) const WIRE_32BIT: u8 = 5;
+
+/// Wire-level decoding error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WireError(pub(crate) &'static str);
+
+impl fmt::Display for WireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+/// Trait implemented by every protocol message struct.
+pub(crate) trait WireMessage: Default {
+    /// Encode this message's fields directly onto `buf`.
+    fn encode_wire(&self, buf: &mut Vec<u8>);
+
+    /// Merge one decoded field `(tag, wire_type)` from `input` into `self`.
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: u8,
+        input: &mut &[u8],
+        depth: u8,
+    ) -> Result<(), WireError>;
+
+    /// Decode a complete message from `input`.
+    fn decode_wire(mut input: &[u8], depth: u8) -> Result<Self, WireError> {
+        let mut msg = Self::default();
+        msg.merge_wire(&mut input, depth)?;
+        Ok(msg)
+    }
+
+    /// Merge all fields remaining in `input` into `self`.
+    fn merge_wire(&mut self, input: &mut &[u8], depth: u8) -> Result<(), WireError> {
+        if depth > MAX_RECURSION_DEPTH {
+            return Err(WireError("protobuf recursion limit exceeded"));
+        }
+        while !input.is_empty() {
+            let (tag, wire_type) = read_tag(input)?;
+            self.merge_field(tag, wire_type, input, depth)?;
+        }
+        Ok(())
+    }
+}
+
+// ── Encoding primitives ────────────────────────────────────────────
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn encode_varint(mut value: u64, buf: &mut Vec<u8>) {
+    loop {
+        if value < 0x80 {
+            buf.push(value as u8);
+            return;
+        }
+        buf.push(((value as u8) & 0x7f) | 0x80);
+        value >>= 7;
+    }
+}
+
+#[inline]
+pub(crate) fn encode_key(tag: u32, wire_type: u8, buf: &mut Vec<u8>) {
+    encode_varint((u64::from(tag) << 3) | u64::from(wire_type), buf);
+}
+
+#[inline]
+const fn varint_len(mut value: u64) -> usize {
+    let mut n = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        n += 1;
+    }
+    n
+}
+
+/// Encode a length-delimited payload in a single pass with zero intermediate `Vec`.
+/// Reserves 1 byte for the length varint and shifts only when payload >= 128 bytes.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn encode_len_delimited(
+    tag: u32,
+    buf: &mut Vec<u8>,
+    write_body: impl FnOnce(&mut Vec<u8>),
+) {
+    encode_key(tag, WIRE_LEN, buf);
+    let len_pos = buf.len();
+    buf.push(0);
+    let body_start = buf.len();
+    write_body(buf);
+    let body_len = buf.len() - body_start;
+    let vlen = varint_len(body_len as u64);
+    if vlen == 1 {
+        buf[len_pos] = body_len as u8;
+    } else {
+        let extra = vlen - 1;
+        buf.resize(buf.len() + extra, 0);
+        buf.copy_within(body_start..body_start + body_len, body_start + extra);
+        let mut v = body_len as u64;
+        let mut pos = len_pos;
+        loop {
+            if v < 0x80 {
+                buf[pos] = v as u8;
+                break;
+            }
+            buf[pos] = ((v as u8) & 0x7f) | 0x80;
+            v >>= 7;
+            pos += 1;
+        }
+    }
+}
+
+pub(crate) fn encode_string(tag: u32, value: &str, buf: &mut Vec<u8>) {
+    if !value.is_empty() {
+        encode_string_always(tag, value, buf);
+    }
+}
+
+pub(crate) fn encode_string_opt(tag: u32, value: &Option<String>, buf: &mut Vec<u8>) {
+    if let Some(s) = value {
+        encode_string_always(tag, s, buf);
+    }
+}
+
+pub(crate) fn encode_string_always(tag: u32, value: &str, buf: &mut Vec<u8>) {
+    encode_key(tag, WIRE_LEN, buf);
+    encode_varint(value.len() as u64, buf);
+    buf.extend_from_slice(value.as_bytes());
+}
+
+pub(crate) fn encode_string_repeated(tag: u32, values: &[String], buf: &mut Vec<u8>) {
+    for v in values {
+        encode_string_always(tag, v, buf);
+    }
+}
+
+pub(crate) fn encode_bytes(tag: u32, value: &[u8], buf: &mut Vec<u8>) {
+    if !value.is_empty() {
+        encode_key(tag, WIRE_LEN, buf);
+        encode_varint(value.len() as u64, buf);
+        buf.extend_from_slice(value);
+    }
+}
+
+pub(crate) fn encode_bool(tag: u32, value: bool, buf: &mut Vec<u8>) {
+    if value {
+        encode_key(tag, WIRE_VARINT, buf);
+        buf.push(1);
+    }
+}
+
+pub(crate) fn encode_u32(tag: u32, value: u32, buf: &mut Vec<u8>) {
+    if value != 0 {
+        encode_key(tag, WIRE_VARINT, buf);
+        encode_varint(u64::from(value), buf);
+    }
+}
+
+pub(crate) fn encode_u32_opt(tag: u32, value: Option<u32>, buf: &mut Vec<u8>) {
+    if let Some(v) = value {
+        encode_key(tag, WIRE_VARINT, buf);
+        encode_varint(u64::from(v), buf);
+    }
+}
+
+pub(crate) fn encode_u32_packed(tag: u32, values: &[u32], buf: &mut Vec<u8>) {
+    if values.is_empty() {
+        return;
+    }
+    encode_len_delimited(tag, buf, |out| {
+        for &v in values {
+            encode_varint(u64::from(v), out);
+        }
+    });
+}
+
+pub(crate) fn encode_i32(tag: u32, value: i32, buf: &mut Vec<u8>) {
+    if value != 0 {
+        encode_key(tag, WIRE_VARINT, buf);
+        // Protobuf encodes negative int32/enum as 10-byte sign-extended 64-bit two's complement.
+        #[allow(clippy::cast_sign_loss)]
+        encode_varint(i64::from(value) as u64, buf);
+    }
+}
+
+pub(crate) fn encode_i32_opt(tag: u32, value: Option<i32>, buf: &mut Vec<u8>) {
+    if let Some(v) = value {
+        encode_key(tag, WIRE_VARINT, buf);
+        #[allow(clippy::cast_sign_loss)]
+        encode_varint(i64::from(v) as u64, buf);
+    }
+}
+
+pub(crate) fn encode_f64(tag: u32, value: f64, buf: &mut Vec<u8>) {
+    if value.to_bits() != 0 {
+        encode_key(tag, WIRE_64BIT, buf);
+        buf.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+pub(crate) fn encode_message<M: WireMessage>(tag: u32, msg: &M, buf: &mut Vec<u8>) {
+    encode_len_delimited(tag, buf, |out| msg.encode_wire(out));
+}
+
+pub(crate) fn encode_message_opt<M: WireMessage>(tag: u32, msg: &Option<M>, buf: &mut Vec<u8>) {
+    if let Some(m) = msg {
+        encode_message(tag, m, buf);
+    }
+}
+
+pub(crate) fn encode_message_boxed_opt<M: WireMessage>(
+    tag: u32,
+    msg: &Option<Box<M>>,
+    buf: &mut Vec<u8>,
+) {
+    if let Some(m) = msg {
+        encode_message(tag, m.as_ref(), buf);
+    }
+}
+
+pub(crate) fn encode_message_repeated<M: WireMessage>(tag: u32, msgs: &[M], buf: &mut Vec<u8>) {
+    for m in msgs {
+        encode_message(tag, m, buf);
+    }
+}
+
+pub(crate) fn encode_string_message_map<V: WireMessage>(
+    tag: u32,
+    map: &HashMap<String, V>,
+    buf: &mut Vec<u8>,
+) {
+    for (k, v) in map {
+        encode_map_entry(tag, k, v, buf);
+    }
+}
+
+pub(crate) fn encode_sorted_string_message_map<V: WireMessage>(
+    tag: u32,
+    map: &HashMap<String, V>,
+    buf: &mut Vec<u8>,
+) {
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_unstable();
+    for key in keys {
+        if let Some(value) = map.get(key) {
+            encode_map_entry(tag, key, value, buf);
+        }
+    }
+}
+
+fn encode_map_entry<V: WireMessage>(tag: u32, key: &str, value: &V, buf: &mut Vec<u8>) {
+    encode_len_delimited(tag, buf, |out| {
+        encode_string(1, key, out);
+        encode_message(2, value, out);
+    });
+}
+
+// ── Decoding primitives ────────────────────────────────────────────
+
+#[inline]
+pub(crate) fn read_varint(input: &mut &[u8]) -> Result<u64, WireError> {
+    let bytes = *input;
+    if bytes.is_empty() {
+        return Err(WireError("unexpected EOF reading varint"));
+    }
+    // Fast path for 1-byte varints (< 128): covers almost all tags, bools, and small lengths.
+    let b0 = bytes[0];
+    if b0 < 0x80 {
+        *input = &bytes[1..];
+        return Ok(u64::from(b0));
+    }
+    let mut value = u64::from(b0 & 0x7f);
+    let mut shift = 7u32;
+    let max = bytes.len().min(10);
+    for (i, &b) in bytes.iter().enumerate().take(max).skip(1) {
+        if i == 9 && b > 1 {
+            return Err(WireError("varint overflow"));
+        }
+        value |= u64::from(b & 0x7f) << shift;
+        if b < 0x80 {
+            *input = &bytes[i + 1..];
+            return Ok(value);
+        }
+        shift += 7;
+    }
+    Err(WireError(if bytes.len() < 10 {
+        "unexpected EOF reading varint"
+    } else {
+        "varint exceeds 10 bytes"
+    }))
+}
+
+#[inline]
+pub(crate) fn read_tag(input: &mut &[u8]) -> Result<(u32, u8), WireError> {
+    let key = read_varint(input)?;
+    let wire_type = (key & 0x07) as u8;
+    let tag = key >> 3;
+    if tag == 0 || tag > u64::from(u32::MAX) {
+        return Err(WireError("invalid protobuf field tag"));
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Ok((tag as u32, wire_type))
+}
+
+#[inline]
+pub(crate) fn read_len_slice<'a>(
+    wire_type: u8,
+    input: &mut &'a [u8],
+) -> Result<&'a [u8], WireError> {
+    if wire_type != WIRE_LEN {
+        return Err(WireError("expected length-delimited wire type"));
+    }
+    let len_u64 = read_varint(input)?;
+    let len = usize::try_from(len_u64).map_err(|_| WireError("length exceeds address space"))?;
+    if len > input.len() {
+        return Err(WireError("unexpected EOF reading length-delimited field"));
+    }
+    let (head, tail) = input.split_at(len);
+    *input = tail;
+    Ok(head)
+}
+
+pub(crate) fn read_string(wire_type: u8, input: &mut &[u8]) -> Result<String, WireError> {
+    let slice = read_len_slice(wire_type, input)?;
+    let s = std::str::from_utf8(slice).map_err(|_| WireError("invalid UTF-8 in string field"))?;
+    Ok(s.to_owned())
+}
+
+pub(crate) fn read_bytes(wire_type: u8, input: &mut &[u8]) -> Result<Vec<u8>, WireError> {
+    let slice = read_len_slice(wire_type, input)?;
+    Ok(slice.to_vec())
+}
+
+pub(crate) fn read_bool(wire_type: u8, input: &mut &[u8]) -> Result<bool, WireError> {
+    if wire_type != WIRE_VARINT {
+        return Err(WireError("expected varint wire type for bool"));
+    }
+    Ok(read_varint(input)? != 0)
+}
+
+pub(crate) fn read_u32(wire_type: u8, input: &mut &[u8]) -> Result<u32, WireError> {
+    if wire_type != WIRE_VARINT {
+        return Err(WireError("expected varint wire type for uint32"));
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Ok(read_varint(input)? as u32)
+}
+
+pub(crate) fn read_i32(wire_type: u8, input: &mut &[u8]) -> Result<i32, WireError> {
+    if wire_type != WIRE_VARINT {
+        return Err(WireError("expected varint wire type for enum/int32"));
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Ok(read_varint(input)? as i32)
+}
+
+pub(crate) fn read_f64(wire_type: u8, input: &mut &[u8]) -> Result<f64, WireError> {
+    if wire_type != WIRE_64BIT {
+        return Err(WireError("expected 64-bit wire type for double"));
+    }
+    if input.len() < 8 {
+        return Err(WireError("unexpected EOF reading double"));
+    }
+    let (head, tail) = input.split_at(8);
+    *input = tail;
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(head);
+    Ok(f64::from_le_bytes(arr))
+}
+
+pub(crate) fn merge_u32_repeated(
+    wire_type: u8,
+    input: &mut &[u8],
+    out: &mut Vec<u32>,
+) -> Result<(), WireError> {
+    if wire_type == WIRE_LEN {
+        let mut sub = read_len_slice(wire_type, input)?;
+        while !sub.is_empty() {
+            #[allow(clippy::cast_possible_truncation)]
+            out.push(read_varint(&mut sub)? as u32);
+        }
+        Ok(())
+    } else if wire_type == WIRE_VARINT {
+        out.push(read_u32(wire_type, input)?);
+        Ok(())
+    } else {
+        Err(WireError(
+            "expected packed or varint wire type for repeated uint32",
+        ))
+    }
+}
+
+pub(crate) fn merge_message_field<M: WireMessage>(
+    wire_type: u8,
+    input: &mut &[u8],
+    slot: &mut Option<M>,
+    depth: u8,
+) -> Result<(), WireError> {
+    let mut sub = read_len_slice(wire_type, input)?;
+    slot.get_or_insert_with(M::default)
+        .merge_wire(&mut sub, depth + 1)
+}
+
+pub(crate) fn merge_message_boxed_field<M: WireMessage>(
+    wire_type: u8,
+    input: &mut &[u8],
+    slot: &mut Option<Box<M>>,
+    depth: u8,
+) -> Result<(), WireError> {
+    let mut sub = read_len_slice(wire_type, input)?;
+    slot.get_or_insert_with(|| Box::new(M::default()))
+        .merge_wire(&mut sub, depth + 1)
+}
+
+pub(crate) fn merge_message_repeated<M: WireMessage>(
+    wire_type: u8,
+    input: &mut &[u8],
+    out: &mut Vec<M>,
+    depth: u8,
+) -> Result<(), WireError> {
+    let sub = read_len_slice(wire_type, input)?;
+    out.push(M::decode_wire(sub, depth + 1)?);
+    Ok(())
+}
+
+pub(crate) fn merge_string_message_map<V: WireMessage>(
+    wire_type: u8,
+    input: &mut &[u8],
+    map: &mut HashMap<String, V>,
+    depth: u8,
+) -> Result<(), WireError> {
+    let mut sub = read_len_slice(wire_type, input)?;
+    if depth + 1 > MAX_RECURSION_DEPTH {
+        return Err(WireError("protobuf recursion limit exceeded"));
+    }
+    let mut key = String::new();
+    let mut value = V::default();
+    while !sub.is_empty() {
+        let (field_tag, field_wt) = read_tag(&mut sub)?;
+        match field_tag {
+            1 => key = read_string(field_wt, &mut sub)?,
+            2 => {
+                let mut vsub = read_len_slice(field_wt, &mut sub)?;
+                value.merge_wire(&mut vsub, depth + 2)?;
+            }
+            _ => skip_field(field_wt, &mut sub, depth + 1)?,
+        }
+    }
+    map.insert(key, value);
+    Ok(())
+}
+
+/// Skip an unknown protobuf field iteratively (zero recursion; bounded group nesting).
+pub(crate) fn skip_field(wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), WireError> {
+    let mut group_depth = 0u8;
+    let mut current_wt = wire_type;
+    loop {
+        match current_wt {
+            WIRE_VARINT => {
+                let _ = read_varint(input)?;
+            }
+            WIRE_64BIT => {
+                if input.len() < 8 {
+                    return Err(WireError("unexpected EOF skipping 64-bit field"));
+                }
+                *input = &input[8..];
+            }
+            WIRE_LEN => {
+                let _ = read_len_slice(WIRE_LEN, input)?;
+            }
+            WIRE_32BIT => {
+                if input.len() < 4 {
+                    return Err(WireError("unexpected EOF skipping 32-bit field"));
+                }
+                *input = &input[4..];
+            }
+            WIRE_START_GROUP => {
+                group_depth = group_depth.saturating_add(1);
+                if depth.saturating_add(group_depth) > MAX_RECURSION_DEPTH {
+                    return Err(WireError("protobuf group recursion limit exceeded"));
+                }
+            }
+            WIRE_END_GROUP => {
+                if group_depth == 0 {
+                    return Err(WireError("unexpected end-group wire type"));
+                }
+                group_depth -= 1;
+            }
+            _ => return Err(WireError("invalid protobuf wire type")),
+        }
+        if group_depth == 0 {
+            return Ok(());
+        }
+        let (_, next_wt) = read_tag(input)?;
+        current_wt = next_wt;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varint_roundtrips_boundaries() {
+        for v in [0u64, 1, 127, 128, 16383, 16384, u32::MAX as u64, u64::MAX] {
+            let mut buf = Vec::new();
+            encode_varint(v, &mut buf);
+            let mut slice = buf.as_slice();
+            assert_eq!(read_varint(&mut slice).expect("decode"), v);
+            assert!(slice.is_empty());
+        }
+    }
+
+    #[test]
+    fn len_delimited_handles_short_and_long_payloads() {
+        for len in [0usize, 1, 127, 128, 300, 20_000] {
+            let mut buf = Vec::new();
+            encode_len_delimited(5, &mut buf, |out| out.resize(out.len() + len, b'x'));
+            let mut slice = buf.as_slice();
+            let (tag, wt) = read_tag(&mut slice).expect("tag");
+            assert_eq!((tag, wt), (5, WIRE_LEN));
+            let body = read_len_slice(wt, &mut slice).expect("body");
+            assert_eq!(body.len(), len);
+            assert!(slice.is_empty());
+        }
+    }
+
+    #[test]
+    fn packed_and_unpacked_u32_both_decode() {
+        let mut packed = Vec::new();
+        encode_u32_packed(3, &[10, 200, 3000], &mut packed);
+        let mut slice = packed.as_slice();
+        let (tag, wt) = read_tag(&mut slice).expect("tag");
+        assert_eq!((tag, wt), (3, WIRE_LEN));
+        let mut out = Vec::new();
+        merge_u32_repeated(wt, &mut slice, &mut out).expect("packed");
+        assert_eq!(out, vec![10, 200, 3000]);
+
+        let mut unpacked = Vec::new();
+        encode_u32(3, 42, &mut unpacked);
+        let mut s2 = unpacked.as_slice();
+        let (_, wt2) = read_tag(&mut s2).expect("tag2");
+        merge_u32_repeated(wt2, &mut s2, &mut out).expect("unpacked");
+        assert_eq!(out, vec![10, 200, 3000, 42]);
+    }
+}

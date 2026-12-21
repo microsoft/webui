@@ -64,6 +64,7 @@ pub(crate) fn write_hidden_routes(
 ///
 /// Escapes `&`, `"`, `<`, and `>` using HTML entities. Writes unescaped
 /// segments directly to avoid intermediate string allocation.
+#[cfg(feature = "fast-plugins")]
 pub(crate) fn write_escaped_state_attr(writer: &mut dyn ResponseWriter, value: &str) -> Result<()> {
     let mut last = 0;
 

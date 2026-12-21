@@ -4,18 +4,20 @@
 //! Handler-only WASM exports.
 
 use crate::error::WasmError;
-use js_sys::{Function, Object, Reflect, Uint8Array};
-use serde_json::Value;
+#[cfg(feature = "handler-streaming")]
+use js_sys::Uint8Array;
+use js_sys::{Array, Function, Object, Reflect};
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
-use webui_handler::plugin::fast_v2::FastV2HydrationPlugin;
-use webui_handler::plugin::fast_v3::FastV3HydrationPlugin;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
-    with_thread_local_tape, BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode,
-    HandlerError, Protocol as HandlerProtocol, RenderCapacityHints, RenderOptions, ResponseWriter,
-    SessionOptions, StateSource, StreamStep as HandlerStreamStep,
-    StreamingSession as HandlerStreamingSession, WebUIHandler,
+    with_thread_local_tape, HandlerError, Protocol as HandlerProtocol, RenderCapacityHints,
+    RenderOptions, ResponseWriter, StateSource, WebUIHandler,
+};
+#[cfg(feature = "handler-streaming")]
+use webui_handler::{
+    BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, OwnedJsonTape,
+    SessionOptions, StreamStep as HandlerStreamStep, StreamingSession as HandlerStreamingSession,
 };
 #[cfg(test)]
 use webui_protocol::WebUIProtocol;
@@ -83,16 +85,12 @@ impl ResponseWriter for CallbackWriter<'_> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HandlerPluginKind {
-    FastV2,
-    FastV3,
     WebUI,
 }
 
 impl HandlerPluginKind {
     fn parse(name: &str) -> Result<Self, WasmError> {
         match name {
-            "fast" | "fast-v2" => Ok(Self::FastV2),
-            "fast-v3" => Ok(Self::FastV3),
             "webui" => Ok(Self::WebUI),
             other => Err(WasmError::UnknownPlugin(other.to_string())),
         }
@@ -164,6 +162,7 @@ impl Protocol {
     }
 
     /// Produce a complete partial-navigation response.
+    #[cfg(feature = "handler-partial")]
     #[wasm_bindgen(js_name = renderPartial)]
     pub fn render_partial(
         &self,
@@ -178,14 +177,14 @@ impl Protocol {
     }
 
     /// Return component template payloads for requested component tags.
+    #[cfg(feature = "handler-partial")]
     #[wasm_bindgen(js_name = renderComponentTemplates)]
     pub fn render_component_templates(
         &self,
         component_tags: JsValue,
         inventory_hex: &str,
     ) -> Result<String, JsValue> {
-        let tags: Vec<String> = serde_wasm_bindgen::from_value(component_tags)
-            .map_err(|error| JsValue::from_str(&format!("invalid component tags: {error}")))?;
+        let tags = parse_string_array(&component_tags)?;
         let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
         let result = self
             .inner
@@ -200,8 +199,14 @@ impl Protocol {
     /// Return CSS token names in build order.
     #[wasm_bindgen(js_name = tokens)]
     pub fn tokens(&self) -> Result<JsValue, JsValue> {
-        serde_wasm_bindgen::to_value(self.inner.tokens())
-            .map_err(|error| JsValue::from_str(&format!("Serialization error: {error}")))
+        let tokens = self.inner.tokens();
+        let array = Array::new_with_length(u32::try_from(tokens.len()).unwrap_or(u32::MAX));
+        for (idx, token) in tokens.iter().enumerate() {
+            if let Ok(index) = u32::try_from(idx) {
+                array.set(index, JsValue::from_str(token));
+            }
+        }
+        Ok(array.into())
     }
 
     /// Open a host-driven progressive response for a streaming entry.
@@ -209,6 +214,7 @@ impl Protocol {
     /// Unlike `renderStream`, which pushes every chunk through one callback
     /// during a single synchronous call, the returned session hands each chunk
     /// back so the host owns the socket, the write order, and backpressure.
+    #[cfg(feature = "handler-streaming")]
     #[wasm_bindgen(js_name = streamResponse)]
     pub fn stream_response(
         &self,
@@ -234,38 +240,20 @@ impl Protocol {
 }
 
 /// A progressive HTML response driven one semantic step at a time from JavaScript.
-///
-/// `start()`, `resume()`, and `advance()` return
-/// `{ bytes, done, boundary? }`, where `bytes` is a `Uint8Array` and a boundary is
-/// `{ instanceId, declarationId, owner, name, key }`. Boundary keys retain
-/// their authored JSON type: strings are JavaScript strings and finite numbers
-/// are JavaScript numbers.
-///
-/// ```js
-/// const session = protocol.streamResponse('index.html', '/');
-/// let step = session.start(JSON.stringify(shellState));
-/// controller.enqueue(step.bytes);
-/// while (!step.done) {
-///   const { instanceId, name, key } = step.boundary;
-///   const state = await loadBoundary(name, key);
-///   step = session.resume(instanceId, JSON.stringify(state), 'updatable');
-///   controller.enqueue(step.bytes);
-///   step = session.advance();
-///   controller.enqueue(step.bytes);
-/// }
-/// ```
+#[cfg(feature = "handler-streaming")]
 #[wasm_bindgen]
 pub struct StreamingSession {
     inner: HandlerStreamingSession,
 }
 
+#[cfg(feature = "handler-streaming")]
 #[wasm_bindgen]
 impl StreamingSession {
     /// Render until the first runtime boundary occurrence or terminal.
     #[wasm_bindgen(js_name = start)]
     pub fn start(&mut self, state_json: &str) -> Result<Object, JsValue> {
-        let state = session_state(state_json)?;
-        let step = self.inner.start(state).map_err(streaming_error)?;
+        let state = session_tape(state_json)?;
+        let step = self.inner.start_tape(state).map_err(streaming_error)?;
         stream_step_object(step)
     }
 
@@ -280,12 +268,17 @@ impl StreamingSession {
         state_json: &str,
         mode: Option<String>,
     ) -> Result<Object, JsValue> {
-        let state = session_state(state_json)?;
         let mode = parse_boundary_mode(mode.as_deref())?;
-        let step = self
-            .inner
-            .resume(BoundaryInstanceId::from_raw(instance_id), state, mode)
-            .map_err(streaming_error)?;
+        let step = with_thread_local_tape(state_json, |tape| {
+            self.inner
+                .resume_borrowed_tape(BoundaryInstanceId::from_raw(instance_id), *tape, mode)
+                .map_err(streaming_error)
+        })
+        .unwrap_or_else(|error| {
+            Err(JsValue::from_str(
+                &WasmError::State(error.to_string()).to_string(),
+            ))
+        })?;
         stream_step_object(step)
     }
 
@@ -321,14 +314,20 @@ impl StreamingSession {
     /// Push a projected state patch to a committed updatable boundary.
     #[wasm_bindgen(js_name = update)]
     pub fn update(&mut self, instance_id: u32, patch_json: &str) -> Result<Vec<u8>, JsValue> {
-        let patch = session_state(patch_json)?;
-
-        self.inner
-            .update(BoundaryInstanceId::from_raw(instance_id), &patch)
-            .map_err(streaming_error)
+        with_thread_local_tape(patch_json, |tape| {
+            self.inner
+                .update_borrowed_tape(BoundaryInstanceId::from_raw(instance_id), *tape)
+                .map_err(streaming_error)
+        })
+        .unwrap_or_else(|error| {
+            Err(JsValue::from_str(
+                &WasmError::State(error.to_string()).to_string(),
+            ))
+        })
     }
 }
 
+#[cfg(feature = "handler-streaming")]
 fn stream_step_object(step: HandlerStreamStep) -> Result<Object, JsValue> {
     let result = Object::new();
     let bytes = Uint8Array::from(step.bytes.as_slice());
@@ -341,6 +340,7 @@ fn stream_step_object(step: HandlerStreamStep) -> Result<Object, JsValue> {
     Ok(result)
 }
 
+#[cfg(feature = "handler-streaming")]
 fn boundary_object(boundary: BoundaryDescriptor) -> Result<Object, JsValue> {
     let result = Object::new();
     set_object_property(
@@ -366,6 +366,7 @@ fn boundary_object(boundary: BoundaryDescriptor) -> Result<Object, JsValue> {
     Ok(result)
 }
 
+#[cfg(feature = "handler-streaming")]
 fn boundary_key_value(key: BoundaryKey) -> Result<JsValue, JsValue> {
     match key {
         BoundaryKey::String(value) => Ok(JsValue::from_str(&value)),
@@ -375,6 +376,7 @@ fn boundary_key_value(key: BoundaryKey) -> Result<JsValue, JsValue> {
     }
 }
 
+#[cfg(feature = "handler-streaming")]
 fn set_object_property(object: &Object, key: &str, value: &JsValue) -> Result<(), JsValue> {
     let written = Reflect::set(object.as_ref(), &JsValue::from_str(key), value)
         .map_err(|_| JsValue::from_str(&format!("failed to set StreamStep '{key}' property")))?;
@@ -387,10 +389,34 @@ fn set_object_property(object: &Object, key: &str, value: &JsValue) -> Result<()
     }
 }
 
-fn session_state(state_json: &str) -> Result<Value, JsValue> {
-    parse_state_json(state_json).map_err(|error| JsValue::from_str(&error.to_string()))
+#[cfg(feature = "handler-streaming")]
+fn session_tape(state_json: &str) -> Result<Arc<OwnedJsonTape>, JsValue> {
+    OwnedJsonTape::parse_str(state_json)
+        .map(Arc::new)
+        .map_err(|error| JsValue::from_str(&WasmError::State(error.to_string()).to_string()))
 }
 
+#[cfg(feature = "handler-partial")]
+fn parse_string_array(value: &JsValue) -> Result<Vec<String>, JsValue> {
+    if !Array::is_array(value) {
+        return Err(JsValue::from_str(
+            "invalid component tags: expected an array of strings",
+        ));
+    }
+    let array = Array::from(value);
+    let len = array.length();
+    let mut tags = Vec::with_capacity(len as usize);
+    for idx in 0..len {
+        let item = array.get(idx);
+        let tag = item.as_string().ok_or_else(|| {
+            JsValue::from_str("invalid component tags: every item must be a string")
+        })?;
+        tags.push(tag);
+    }
+    Ok(tags)
+}
+
+#[cfg(feature = "handler-streaming")]
 fn parse_boundary_mode(mode: Option<&str>) -> Result<BoundaryMode, JsValue> {
     match mode {
         None | Some("final") => Ok(BoundaryMode::Final),
@@ -401,10 +427,12 @@ fn parse_boundary_mode(mode: Option<&str>) -> Result<BoundaryMode, JsValue> {
     }
 }
 
+#[cfg(feature = "handler-streaming")]
 fn streaming_error(error: HandlerError) -> JsValue {
     JsValue::from_str(&error.to_string())
 }
 
+#[cfg(feature = "handler-streaming")]
 fn optional_string_property(options: &Object, key: &str) -> Result<Option<String>, JsValue> {
     let value = Reflect::get(options, &JsValue::from_str(key))
         .map_err(|_| JsValue::from_str(&format!("failed to read '{key}' option")))?;
@@ -435,10 +463,6 @@ pub(crate) fn render_protocol_to_string(
         output_capacity_hints: RenderCapacityHints::new(),
     };
     protocol.render_json(state_json, &options)
-}
-
-fn parse_state_json(state_json: &str) -> Result<Value, WasmError> {
-    serde_json::from_str(state_json).map_err(|error| WasmError::State(error.to_string()))
 }
 
 impl Protocol {
@@ -528,12 +552,6 @@ fn optional_string_field(options: &JsValue, field: &str) -> Result<Option<String
 
 fn create_handler(plugin: Option<HandlerPluginKind>) -> WebUIHandler {
     match plugin {
-        Some(HandlerPluginKind::FastV2) => {
-            WebUIHandler::with_plugin(|| Box::new(FastV2HydrationPlugin::new()))
-        }
-        Some(HandlerPluginKind::FastV3) => {
-            WebUIHandler::with_plugin(|| Box::new(FastV3HydrationPlugin::new()))
-        }
         Some(HandlerPluginKind::WebUI) => {
             WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()))
         }
@@ -553,32 +571,19 @@ mod tests {
     }
 
     #[test]
-    fn parse_plugin_keeps_fast_aliases_parser_free() {
-        assert_eq!(
-            parse_optional_plugin(Some("fast")).unwrap(),
-            Some(HandlerPluginKind::FastV2)
-        );
-        assert_eq!(
-            parse_optional_plugin(Some("fast-v2")).unwrap(),
-            Some(HandlerPluginKind::FastV2)
-        );
-        assert_eq!(
-            parse_optional_plugin(Some("fast-v3")).unwrap(),
-            Some(HandlerPluginKind::FastV3)
-        );
+    fn parse_plugin_accepts_only_webui() {
         assert_eq!(
             parse_optional_plugin(Some("webui")).unwrap(),
             Some(HandlerPluginKind::WebUI)
         );
-    }
-
-    #[test]
-    fn parse_plugin_rejects_unknown_names() {
-        let err = parse_optional_plugin(Some("unknown")).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "Unknown plugin: unknown. Use \"webui\", \"fast-v3\", \"fast-v2\", or \"fast\"."
-        );
+        assert_eq!(parse_optional_plugin(None).unwrap(), None);
+        for unsupported in ["fast", "fast-v2", "fast-v3", "unknown"] {
+            let err = parse_optional_plugin(Some(unsupported)).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Unknown plugin: {unsupported}. Use \"webui\".")
+            );
+        }
     }
 
     #[test]
@@ -701,8 +706,8 @@ mod tests {
             .expect("session should open")
         }
 
-        fn state(json: &str) -> Value {
-            parse_state_json(json).expect("state should parse")
+        fn state(json: &str) -> serde_json::Value {
+            serde_json::from_str(json).expect("state should parse")
         }
 
         #[test]

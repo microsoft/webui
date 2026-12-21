@@ -23,6 +23,7 @@ pub mod route_handler;
 pub mod route_matcher;
 pub(crate) mod route_renderer;
 pub mod shared_templates;
+pub(crate) mod small_sort;
 pub(crate) mod streaming;
 mod template_assets;
 pub(crate) mod virtual_ssr;
@@ -45,8 +46,10 @@ pub use mpa::{
 };
 pub use route_handler::Protocol;
 pub use shared_templates::SharedTemplatesModule;
+#[cfg(feature = "derive")]
 #[doc(hidden)]
 pub use webui_state::__derive::WebUIStateFacade;
+#[cfg(feature = "derive")]
 pub use webui_state::__derive::WebUIStateHandler as WebUIState;
 #[doc(hidden)]
 pub use webui_state::serde_json_preserves_order;
@@ -99,7 +102,6 @@ pub use streaming::{
     SpanInstanceId, StreamStatus, StreamStep, StreamingResponse, StreamingSession, StreamingState,
     MAX_BOUNDARY_OCCURRENCES, MAX_CONTINUATION_DEPTH, MAX_KEYED_INSTANCES, MAX_SPAN_NESTING,
 };
-use thiserror::Error;
 use webui_expressions::{evaluate_with_state_resolver, ExpressionError};
 use webui_protocol::{
     web_ui_fragment::Fragment, ComponentAssetStylePreload, ComponentWorkPolicy, FragmentList,
@@ -108,9 +110,8 @@ use webui_protocol::{
 use webui_state::find_in_state_ref;
 
 /// Error types for the WebUI handler.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum HandlerError {
-    #[error("Rendering error: {0}")]
     Rendering(String),
 
     /// Host-supplied state JSON could not be parsed or validated.
@@ -118,34 +119,24 @@ pub enum HandlerError {
     /// This is a caller input error, not a render failure. Bindings map it to
     /// their own state-error type, so it must stay distinguishable from
     /// [`HandlerError::Rendering`] without inspecting the message text.
-    #[error("invalid state JSON: {0}")]
     InvalidState(String),
 
-    #[error("Rendering invariant error: {0}")]
     Invariant(String),
 
-    #[error("Missing fragment: {0}")]
     MissingFragment(String),
 
-    #[error("Missing data field: {0}")]
     MissingData(String),
 
-    #[error("Type error: {0}")]
     TypeError(String),
 
-    #[error("Protocol error: {0}")]
-    Protocol(#[from] webui_protocol::ProtocolError),
+    Protocol(webui_protocol::ProtocolError),
 
-    #[error("Evaluation error: {0}")]
     Evaluation(String),
 
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
 
-    #[error("Writer error: {0}")]
     Writer(String),
 
-    #[error("Plugin data error: {0}")]
     PluginData(String),
 
     /// The HTTP client disconnected before the render completed.
@@ -154,7 +145,6 @@ pub enum HandlerError {
     /// `write()` once their channel/socket is closed, so the handler
     /// can abort the render rather than do CPU work that has nowhere
     /// to go. Allocation-free (the variant carries no payload).
-    #[error("client disconnected")]
     ClientDisconnected,
 
     /// The streaming writer's flush exceeded its configured deadline.
@@ -163,7 +153,6 @@ pub enum HandlerError {
     /// stuck proxy, etc.). The render thread is freed; downstream
     /// telemetry should distinguish this from `ClientDisconnected`
     /// so ops can alert on slow-client attacks.
-    #[error("streaming flush timed out")]
     StreamTimeout,
 
     /// A streaming-boundary signal was malformed or arrived out of order.
@@ -172,26 +161,79 @@ pub enum HandlerError {
     /// widen [`HandlerError`] — and therefore `Result<(), HandlerError>`
     /// threaded through the entire hot legacy render path — with two inline
     /// `String`s.
-    #[error("invalid streaming boundary signal `{}`: {}", .0.signal, .0.reason)]
     StreamingBoundary(Box<StreamingBoundaryError>),
 
     /// A streaming render ended without its structural `body_end` signal.
-    #[error("streaming render ended before `body_end`; no terminal boundary record was emitted")]
     MissingStreamingBodyEnd,
 
     /// Streaming initialization cannot be emitted before document content.
-    #[error(
-        "streaming protocol is missing the required `head_start` signal before `{before}`; \
-         rebuild the protocol with streaming-boundary parser support"
-    )]
     MissingStreamingHeadStart {
         /// Structural point that made initialization too late.
         before: &'static str,
     },
 
     /// A malformed protocol emitted streaming initialization more than once.
-    #[error("streaming protocol emitted duplicate `head_start` signals")]
     DuplicateStreamingHeadStart,
+}
+
+impl fmt::Display for HandlerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rendering(msg) => write!(f, "Rendering error: {msg}"),
+            Self::InvalidState(msg) => write!(f, "invalid state JSON: {msg}"),
+            Self::Invariant(msg) => write!(f, "Rendering invariant error: {msg}"),
+            Self::MissingFragment(msg) => write!(f, "Missing fragment: {msg}"),
+            Self::MissingData(msg) => write!(f, "Missing data field: {msg}"),
+            Self::TypeError(msg) => write!(f, "Type error: {msg}"),
+            Self::Protocol(err) => write!(f, "Protocol error: {err}"),
+            Self::Evaluation(msg) => write!(f, "Evaluation error: {msg}"),
+            Self::Io(err) => write!(f, "I/O error: {err}"),
+            Self::Writer(msg) => write!(f, "Writer error: {msg}"),
+            Self::PluginData(msg) => write!(f, "Plugin data error: {msg}"),
+            Self::ClientDisconnected => f.write_str("client disconnected"),
+            Self::StreamTimeout => f.write_str("streaming flush timed out"),
+            Self::StreamingBoundary(err) => {
+                write!(
+                    f,
+                    "invalid streaming boundary signal `{}`: {}",
+                    err.signal, err.reason
+                )
+            }
+            Self::MissingStreamingBodyEnd => f.write_str(
+                "streaming render ended before `body_end`; no terminal boundary record was emitted",
+            ),
+            Self::MissingStreamingHeadStart { before } => write!(
+                f,
+                "streaming protocol is missing the required `head_start` signal before `{before}`; \
+                 rebuild the protocol with streaming-boundary parser support"
+            ),
+            Self::DuplicateStreamingHeadStart => {
+                f.write_str("streaming protocol emitted duplicate `head_start` signals")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HandlerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Protocol(err) => Some(err),
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<webui_protocol::ProtocolError> for HandlerError {
+    fn from(err: webui_protocol::ProtocolError) -> Self {
+        Self::Protocol(err)
+    }
+}
+
+impl From<std::io::Error> for HandlerError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
 }
 
 /// Boxed payload for [`HandlerError::StreamingBoundary`].
@@ -2778,7 +2820,7 @@ pub(crate) fn collect_hydration_key_ids_into(
             return true;
         }
     }
-    ids.sort_unstable();
+    crate::small_sort::sort(ids);
     ids.dedup();
     false
 }
@@ -2819,7 +2861,7 @@ fn extend_streaming_update_keys(
         }
     }
     if ids.len() != authored_len {
-        ids.sort_unstable();
+        crate::small_sort::sort(ids);
         ids.dedup();
     }
     false
@@ -2863,7 +2905,7 @@ fn collect_component_state_into<'a, 'b>(
             return true;
         }
     }
-    keys.sort_unstable();
+    crate::small_sort::sort(keys);
     keys.dedup();
     false
 }

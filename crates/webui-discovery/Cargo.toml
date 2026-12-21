@@ -19,7 +19,7 @@ name = "webui_discovery"
 anyhow = { workspace = true }
 expand-tilde = { workspace = true }
 microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.1" }
-serde = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 walkdir = { workspace = true }
 

@@ -74,7 +74,7 @@ impl ChangedStateKeys {
 
     pub(crate) fn sort_keys(&mut self) {
         if self.keys.len() > 1 {
-            self.keys.sort_unstable();
+            crate::small_sort::sort(&mut self.keys);
         }
     }
 
@@ -247,7 +247,7 @@ fn collect_current_narrow_meta(
         };
         history.cur_narrow_keys.push(id);
     }
-    history.cur_narrow_keys.sort_unstable();
+    crate::small_sort::sort(&mut history.cur_narrow_keys);
     history.cur_narrow_keys.dedup();
 
     for &tag_id in input.checkpoint_tags {
@@ -268,7 +268,7 @@ fn collect_current_narrow_meta(
             history.cur_narrow_tags.push(tag_id);
         }
     }
-    history.cur_narrow_tags.sort_unstable();
+    crate::small_sort::sort(&mut history.cur_narrow_tags);
     history.cur_narrow_tags.dedup();
     true
 }

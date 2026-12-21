@@ -25,7 +25,6 @@ owned-tape-ref = []
 microsoft-webui-state-derive = { path = "../webui-state-derive", version = "3.6.1", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
 
 [dev-dependencies]
 microsoft-webui-test-utils = { path = "../webui-test-utils", version = "3.6.1" }

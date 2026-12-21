@@ -353,6 +353,19 @@ impl StreamingSession {
         Ok(std::mem::take(&mut self.sink.bytes))
     }
 
+    /// Emit a state update using a borrowed JSON tape without allocating a `serde_json::Value`.
+    #[cfg(feature = "streaming-tape")]
+    pub fn update_borrowed_tape(
+        &mut self,
+        instance_id: BoundaryInstanceId,
+        patch: JsonTape<'_>,
+    ) -> Result<Vec<u8>> {
+        self.run_in_place(0, |core, call| {
+            core.update_borrowed_tape(call, instance_id, patch)
+        })?;
+        Ok(std::mem::take(&mut self.sink.bytes))
+    }
+
     /// Emit a state update, leaving bytes in [`Self::last_bytes`].
     pub fn update_in_place(
         &mut self,
