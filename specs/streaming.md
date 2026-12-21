@@ -84,7 +84,7 @@ or repackaged as a successful response.
 
 The continuation retains only the parent-state projection reachable from the
 entry and the request's matched route chain (bounded per matched route to
-1,024 top-level keys under component-scoped state projection), plus lexical
+4,096 top-level keys under component-scoped state projection), plus lexical
 scope, not the entire original state or unmatched sibling routes. Matched
 routes also retain the client hydration declarations of `pending` and `error`
 navigation boundary components for their navigable descendant subtree so

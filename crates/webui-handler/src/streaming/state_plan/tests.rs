@@ -15,7 +15,7 @@ use super::signature::{PathSegmentsBuf, SignatureStack, MAX_CACHED_SIGNATURE_SEL
 use super::{EntryContinuationPlan, RouteScopedPlanCache};
 use crate::route_handler::Protocol;
 use crate::route_matcher::CompiledRouteIndex;
-use crate::streaming::session::MAX_CONTINUATION_DEPTH;
+use crate::streaming::session::{MAX_CONTINUATION_DEPTH, MAX_FROZEN_STATE_KEYS};
 use crate::{HandlerError, Result};
 
 #[test]
@@ -1633,9 +1633,9 @@ fn full_state_static_plan_validates_missing_route_targets_up_front() {
 #[test]
 fn queued_all_projection_component_wins_over_intermediate_key_cap_overflow() -> Result<()> {
     // Parent route declares an `All` pending_component (queued earlier on the
-    // LIFO stack, so visited AFTER the matched child route whose 1,024 keys +
-    // `$webui` exceed `MAX_FROZEN_STATE_KEYS = 1,024`). Final plan must retain
-    // full state rather than rejecting mid-walk.
+    // LIFO stack, so visited AFTER the matched child route whose
+    // `MAX_FROZEN_STATE_KEYS` keys + `$webui` exceed `MAX_FROZEN_STATE_KEYS`).
+    // Final plan must retain full state rather than rejecting mid-walk.
     let child = WebUiFragmentRoute {
         path: "wide".to_string(),
         fragment_id: "wide-child".to_string(),
@@ -1675,7 +1675,9 @@ fn queued_all_projection_component_wins_over_intermediate_key_cap_overflow() -> 
         "wide-child".to_string(),
         ComponentData {
             hydration_mode: StateProjectionMode::Keys as i32,
-            hydration_keys: (0..1_024).map(|i| format!("k{i}")).collect(),
+            hydration_keys: (0..MAX_FROZEN_STATE_KEYS)
+                .map(|i| format!("k{i}"))
+                .collect(),
             ..Default::default()
         },
     );
@@ -1694,5 +1696,74 @@ fn queued_all_projection_component_wins_over_intermediate_key_cap_overflow() -> 
         "queued StateProjectionMode::All component must yield full-state plan instead of failing key cap"
     );
     assert!(plan.keys.is_empty());
+    Ok(())
+}
+
+#[test]
+fn frozen_state_key_cap_enforces_4096_boundary_without_overallocating() -> Result<()> {
+    assert_eq!(MAX_FROZEN_STATE_KEYS, 4_096);
+
+    let build_protocol = |authored_keys: usize| -> Protocol {
+        let fragments = HashMap::from([
+            (
+                "index.html".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::component("wide-host")],
+                    contains_boundary: true,
+                },
+            ),
+            ("wide-host".to_string(), FragmentList::default()),
+        ]);
+        let mut doc = WebUIProtocol::new(fragments);
+        doc.initial_state_strategy = InitialStateStrategy::Components as i32;
+        doc.components.insert(
+            "wide-host".to_string(),
+            ComponentData {
+                hydration_mode: StateProjectionMode::Keys as i32,
+                hydration_keys: (0..authored_keys).map(|i| format!("k{i:04}")).collect(),
+                ..Default::default()
+            },
+        );
+        Protocol::new(doc)
+    };
+
+    // Normal small route only retains discovered keys (`$webui` + 3).
+    let small = build_protocol(3).continuation_state_plan("index.html", "/")?;
+    assert_eq!(small.keys.len(), 4);
+
+    // Exact ceiling (`4_095` authored + `$webui` = `4_096`) succeeds.
+    let at_cap =
+        build_protocol(MAX_FROZEN_STATE_KEYS - 1).continuation_state_plan("index.html", "/")?;
+    assert_eq!(at_cap.keys.len(), MAX_FROZEN_STATE_KEYS);
+    assert!(at_cap.contains_key("k0000"));
+    assert!(at_cap.contains_key("k4094"));
+    assert!(!at_cap.contains_key("k4095"));
+
+    // One key past the ceiling (`4_096` authored + `$webui` = `4_097`) fails closed.
+    let err = build_protocol(MAX_FROZEN_STATE_KEYS)
+        .continuation_state_plan("index.html", "/")
+        .err()
+        .expect("4,097 keys must exceed MAX_FROZEN_STATE_KEYS");
+    assert!(
+        err.to_string().contains("exceeds 4096 top-level keys"),
+        "unexpected error: {err}"
+    );
+
+    // Verify incoming-first scan crossover avoids regressing hash-indexed tapes.
+    assert!(!at_cap.prefer_incoming_scan_for_json(0));
+    assert!(at_cap.prefer_incoming_scan_for_json(100));
+    assert!(!at_cap.prefer_incoming_scan_for_json(MAX_FROZEN_STATE_KEYS));
+    #[cfg(feature = "streaming-tape")]
+    {
+        let medium = build_protocol(99).continuation_state_plan("index.html", "/")?;
+        assert!(!medium.prefer_incoming_scan_for_tape(0));
+        assert!(medium.prefer_incoming_scan_for_tape(10));
+        assert!(
+            !medium.prefer_incoming_scan_for_tape(80),
+            "hash-indexed 80-key tape should probe incoming rather than binary-search 80 times"
+        );
+        assert!(at_cap.prefer_incoming_scan_for_tape(20));
+        assert!(!at_cap.prefer_incoming_scan_for_tape(500));
+    }
     Ok(())
 }

@@ -24,7 +24,7 @@ use crate::source::{StateRef, StateSource};
 pub(crate) const MAX_TAPE_INPUT_LEN: usize = i32::MAX as usize;
 
 /// Objects with at most this many members use contiguous linear scan on `TapeMember`.
-pub(crate) const LINEAR_OBJECT_MAX: usize = 16;
+pub const LINEAR_OBJECT_MAX: usize = 16;
 
 /// Maximum open-addressing probe distance before falling back to O(log N) binary search.
 pub(crate) const MAX_HASH_PROBES: usize = 32;
