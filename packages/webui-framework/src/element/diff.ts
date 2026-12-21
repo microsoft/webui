@@ -351,23 +351,27 @@ function markFastDirty(pos: number): void {
   if (pos > fastDirty[4]) fastDirty[4] = pos;
 }
 
-function flushFastRow(host: RepeatHost, inst: TemplateInstance, item: unknown, rep: RepeatBinding): void {
-  const s = inst.scope!;
-  s.value = item;
-  s.u = 1;
-  flushRow(host, inst, rep);
-}
-
 function rebindFastDirty(
   instances: readonly TemplateInstance[],
   items: readonly unknown[],
   c: number,
+  d0: number,
+  d1: number,
   lo: number,
   hi: number,
   gapStart: number,
   gapLen: number,
 ): void {
   if (!c) return;
+  if (c <= 2) {
+    let s = instances[d0 < gapStart ? d0 : d0 + gapLen].scope!;
+    s.value = items[d0]; s.u = 1;
+    if (c === 2) {
+      s = instances[d1 < gapStart ? d1 : d1 + gapLen].scope!;
+      s.value = items[d1]; s.u = 1;
+    }
+    return;
+  }
   for (let pos = lo; pos <= hi; pos++) {
     const s = instances[pos < gapStart ? pos : pos + gapLen].scope!;
     if (!Object.is(s.value, items[pos])) { s.value = items[pos]; s.u = 1; }
@@ -385,18 +389,14 @@ function flushFastDirty(
   lo: number,
   hi: number,
 ): void {
-  if (!c) return;
-  if (host.$bp?.(rep, instances, items, c, d0, d1, lo, hi)) return;
+  if (!c || host.$bp?.(rep, instances, items, c, d0, d1, lo, hi)) return;
+  if (c === 1) return flushRow(host, instances[d0], rep);
   if (c === 2) {
-    flushFastRow(host, instances[d0], items[d0], rep);
-    flushFastRow(host, instances[d1], items[d1], rep);
+    flushRow(host, instances[d0], rep);
+    flushRow(host, instances[d1], rep);
     return;
   }
-  for (let i = lo; i <= hi; i++) {
-    const inst = instances[i];
-    const s = inst.scope!;
-    if (s.u || !Object.is(s.value, items[i])) flushFastRow(host, inst, items[i], rep);
-  }
+  for (let i = lo; i <= hi; i++) flushRow(host, instances[i], rep);
 }
 
 function scanKeyRange(
@@ -509,11 +509,12 @@ function syncKeyedFast(
   }
 
   if (matched === 1) {
+    rebindFastDirty(instances, items, c, d0, d1, lo, hi, oldLen, 0);
     flushFastDirty(host, instances, items, rep, c, d0, d1, lo, hi);
     return true;
   }
   if (matched === 2) {
-    rebindFastDirty(instances, items, c, lo, hi, start, oldEnd - start);
+    rebindFastDirty(instances, items, c, d0, d1, lo, hi, start, oldEnd - start);
     for (let i = start; i < oldEnd; i++) host.$removeInstance(instances[i]);
     if (oldEnd < oldLen) {
       instances.copyWithin(start, oldEnd, oldLen);
@@ -530,7 +531,7 @@ function syncKeyedFast(
     const afterB = lastInstanceNode(instB)?.nextSibling ?? null;
     instances[a] = instB; instances[b] = instA;
     const tmpK = oldKeys[a]; oldKeys[a] = oldKeys[b]; oldKeys[b] = tmpK;
-    rebindFastDirty(instances, items, c, lo, hi, oldLen, 0);
+    rebindFastDirty(instances, items, c, d0, d1, lo, hi, oldLen, 0);
     host.$insertInstanceBefore(afterB, container, instA);
     if (b > a + 1) host.$insertInstanceBefore(afterA, container, instB);
     flushFastDirty(host, instances, items, rep, c, d0, d1, lo, hi);

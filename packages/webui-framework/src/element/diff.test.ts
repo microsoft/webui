@@ -1752,6 +1752,7 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
     ];
     let observedDuringRemove: unknown;
     let observedDuringMove: unknown;
+    const observedSiblingDuringPatch: unknown[] = [];
     const rep: RepeatBinding = {
       collection: 'rows', itemVar: 'row', blockIndex: 0,
       container: box as unknown as ParentNode & Node,
@@ -1767,7 +1768,13 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
         nodes: [mk(`r${(scope!.value as { id: number }).id}`) as unknown as Node],
         targets: [], conds: [], repeats: [],
       }),
-      $updateInstance: () => {},
+      $updateInstance: (inst) => {
+        if (inst === rep.instances[0]) {
+          observedSiblingDuringPatch.push(
+            rep.instances.map((r) => (r.scope?.value as { label: string } | undefined)?.label),
+          );
+        }
+      },
       $removeInstance: (inst) => {
         observedDuringRemove = (rep.instances[2]?.scope?.value as { label: string } | undefined)?.label;
         for (const n of inst.nodes) n.parentNode?.removeChild(n);
@@ -1781,12 +1788,21 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
       },
     };
     syncRepeat(host, rep);
+    // Same-length replacement (c === 2 and c === 3): all dirty sibling scopes must already hold new items before row 0 flushes.
+    rows = [{ id: 1, label: 'same2-1' }, rows[1], { id: 3, label: 'same2-3' }];
+    syncRepeat(host, rep);
+    rows = [{ id: 1, label: 'same3-1' }, { id: 2, label: 'same3-2' }, { id: 3, label: 'same3-3' }];
+    syncRepeat(host, rep);
+    assert.deepEqual(observedSiblingDuringPatch, [
+      ['same2-1', 'old-2', 'same2-3'],
+      ['same3-1', 'same3-2', 'same3-3'],
+    ], 'all dirty sibling scopes must be rebound before first same-length row flushes');
     // Delete row 2 while updating surviving row 3: $removeInstance must observe 'new-3'.
-    rows = [{ id: 1, label: 'old-1' }, { id: 3, label: 'new-3' }];
+    rows = [{ id: 1, label: 'same3-1' }, { id: 3, label: 'new-3' }];
     syncRepeat(host, rep);
     assert.equal(observedDuringRemove, 'new-3', 'surviving scope must be rebound before $removeInstance');
     // Swap rows [1, 3] -> [3, 1] while updating row 3: $insertInstanceBefore must observe 'swapped-3'.
-    rows = [{ id: 3, label: 'swapped-3' }, { id: 1, label: 'old-1' }];
+    rows = [{ id: 3, label: 'swapped-3' }, { id: 1, label: 'same3-1' }];
     syncRepeat(host, rep);
     assert.equal(observedDuringMove, 'swapped-3', 'swapped scope must be rebound before $insertInstanceBefore');
 
