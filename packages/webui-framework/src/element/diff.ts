@@ -469,7 +469,7 @@ function syncKeyedFast(
   let c = 0, d0 = -1, d1 = -1, lo = newLen, hi = -1;
 
   try {
-    start = scanKeyRange(instances, oldKeys, items, path, m0, partial, 0, oldLen < newLen ? oldLen : newLen);
+    start = scanKeyRange(instances, oldKeys, items, path, m0, partial, 0, newLen);
     if (start < 0) return false;
     if (start === oldLen && start === newLen) {
       matched = 1;
