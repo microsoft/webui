@@ -58,6 +58,7 @@ use crate::plugin::{
     AttributeAction, AttributeContext, ComponentBuildContext, ComponentProcessing,
     ElementStartContext, FragmentContext, ParserPlugin, ParserPluginArtifacts,
 };
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use webui_protocol::{
@@ -754,6 +755,81 @@ pub(crate) fn is_formatting_whitespace(content: &str) -> bool {
         line_break |= matches!(ch, '\n' | '\r');
     }
     line_break
+}
+
+fn is_whitespace_sensitive_tag(name: &str) -> bool {
+    name.eq_ignore_ascii_case("pre")
+        || name.eq_ignore_ascii_case("svg")
+        || name.eq_ignore_ascii_case("math")
+}
+
+/// Remove inter-tag formatting whitespace (whitespace-only runs containing a
+/// line break between `>` and `<`) outside whitespace-sensitive elements.
+/// Matches SSR's `should_emit_text_content` rule so minified client templates
+/// do not clone dead indentation text nodes.
+fn strip_inter_tag_formatting_whitespace(html: &str) -> Cow<'_, str> {
+    if !html.contains('\n') && !html.contains('\r') {
+        return Cow::Borrowed(html);
+    }
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut index = 0usize;
+    let mut preserve_depth = 0usize;
+    let mut after_tag = false;
+
+    while index < len {
+        let rem = &html[index..];
+        if rem.starts_with("<!--") {
+            index += html::find_comment_close(rem).unwrap_or(rem.len());
+            after_tag = true;
+            continue;
+        }
+        if bytes[index] == b'<' {
+            if let Some(tag) = html::parse_tag(rem) {
+                if !tag.closing && !tag.self_closing && html::is_raw_text_element(tag.name) {
+                    index += html::find_raw_text_end(rem, tag.name, tag.close + 1);
+                    after_tag = true;
+                    continue;
+                }
+                if is_whitespace_sensitive_tag(tag.name) {
+                    if tag.closing {
+                        preserve_depth = preserve_depth.saturating_sub(1);
+                    } else if !tag.self_closing {
+                        preserve_depth += 1;
+                    }
+                }
+                index += tag.close + 1;
+                after_tag = true;
+                continue;
+            }
+            index += 1;
+            after_tag = false;
+            continue;
+        }
+        let next_lt = rem.find('<').map(|rel| index + rel).unwrap_or(len);
+        if after_tag
+            && preserve_depth == 0
+            && next_lt < len
+            && is_formatting_whitespace(&html[index..next_lt])
+        {
+            let buf = out.get_or_insert_with(|| String::with_capacity(len));
+            buf.push_str(&html[copied..index]);
+            copied = next_lt;
+        } else {
+            after_tag = false;
+        }
+        index = next_lt;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&html[copied..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(html),
+    }
 }
 
 #[cold]
@@ -8027,7 +8103,10 @@ impl HtmlParser {
                 .map_err(|e| self.css_diagnostic(e))?;
         }
         if comment_ranges.is_empty() && style_ranges.is_empty() {
-            return Ok(html);
+            return Ok(match strip_inter_tag_formatting_whitespace(&html) {
+                Cow::Borrowed(_) => html,
+                Cow::Owned(minified) => minified,
+            });
         }
 
         let minify_options = comment_policy::css_minify_options(self.options.legal_comments);
@@ -8065,7 +8144,10 @@ impl HtmlParser {
         }
 
         output.push_str(&html[cursor..]);
-        Ok(output)
+        Ok(match strip_inter_tag_formatting_whitespace(&output) {
+            Cow::Borrowed(_) => output,
+            Cow::Owned(minified) => minified,
+        })
     }
 
     /// Collect HTML comment ranges and `<style>` raw-text ranges in one scan.
@@ -15532,6 +15614,86 @@ mod tests {
                 signal("value2"),
                 raw("<button>Click2</button>"),
             ]
+        );
+    }
+
+    #[test]
+    fn test_strip_inter_tag_formatting_whitespace_rules() {
+        let formatted =
+            "<tr>\n  <td>{{id}}</td>\n  <td>\n    <span>a</span> <span>b</span>\n  </td>\n</tr>";
+        assert_eq!(
+            strip_inter_tag_formatting_whitespace(formatted).as_ref(),
+            "<tr><td>{{id}}</td><td><span>a</span> <span>b</span></td></tr>",
+            "newline indentation between tags must be stripped while inline spaces stay intact",
+        );
+
+        // Preserve whitespace inside <pre>, <textarea>, <script> (including nested `<script>` / `<` + quote),
+        // <style>, <svg>, and non-ASCII UTF-8 text without panicking on multi-byte char boundaries.
+        let sensitive = concat!(
+            "café\n",
+            "<div>\n",
+            "  <pre>\n    café\n    <span>1</span>\n    <span>2</span>\n  </pre>\n",
+            "  <textarea>\n    <textarea>\n    line2\n  </textarea>\n",
+            "  <script>const s = \"<script>\"; if (a < b) { const q = '\"'; }\n  </script>\n",
+            "  <svg>\n    <text>✓</text>\n    <text>b</text>\n  </svg>\n",
+            "  <div>a < b café</div>\n",
+            "  <p>\n    <span>ok</span>\n  </p>\n",
+            "</div>",
+        );
+        let stripped = strip_inter_tag_formatting_whitespace(sensitive);
+        assert!(stripped.starts_with("café\n<div><pre>"));
+        assert!(
+            stripped.contains("<pre>\n    café\n    <span>1</span>\n    <span>2</span>\n  </pre>")
+        );
+        assert!(stripped.contains("<textarea>\n    <textarea>\n    line2\n  </textarea>"));
+        assert!(stripped.contains(
+            "<script>const s = \"<script>\"; if (a < b) { const q = '\"'; }\n  </script>"
+        ));
+        assert!(stripped.contains("<svg>\n    <text>✓</text>\n    <text>b</text>\n  </svg>"));
+        assert!(
+            stripped.contains("<div>a < b café</div><p><span>ok</span></p></div>"),
+            "formatting whitespace after raw-text/UTF-8 content must still be stripped: {stripped}",
+        );
+
+        // End-to-end component compilation: minify: true strips formatting whitespace; minify: false keeps it.
+        use crate::plugin::webui::WebUIParserPlugin;
+        let template = "<div>\n  <span>{{a}}</span>\n  <span>{{b}}</span>\n</div>";
+        let compile = |minify: bool| -> String {
+            let mut parser = HtmlParser::with_plugin_options(
+                Box::new(WebUIParserPlugin::new()),
+                ParserOptions {
+                    dom_strategy: DomStrategy::Light,
+                    minify,
+                    ..ParserOptions::default()
+                },
+            );
+            parser
+                .component_registry_mut()
+                .register_component(ComponentRegistration::new("ws-card", template, None, false))
+                .expect("register ws-card");
+            parser
+                .parse("index.html", "<ws-card></ws-card>")
+                .expect("parse ws-card");
+            let ParserPluginArtifacts::ComponentTemplates(templates) =
+                parser.take_plugin_artifacts().expect("artifacts")
+            else {
+                panic!("expected ComponentTemplates");
+            };
+            templates
+                .into_iter()
+                .find(|t| t.tag_name == "ws-card")
+                .expect("ws-card template")
+                .template_json
+        };
+        let min_tpl = compile(true);
+        assert!(
+            !min_tpl.contains("\\n"),
+            "minified component template should strip inter-tag newlines: {min_tpl}",
+        );
+        let raw_tpl = compile(false);
+        assert!(
+            raw_tpl.contains("\\n"),
+            "unminified component template should preserve formatting newlines: {raw_tpl}",
         );
     }
 }

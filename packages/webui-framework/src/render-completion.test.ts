@@ -38,7 +38,7 @@ const leaveRenderWork = (element: Element, previous: ReturnType<typeof enterRend
   renderWork?.l(element, previous);
 const failRenderWork = (element: Element, error: unknown) => renderWork?.x(element, error);
 const disconnectRenderWork = (element: Element) => renderWork?.c(element);
-const expectRenderRemoval = (node: Node, end?: Node) => renderWork?.m(node, end);
+const expectRenderRemoval = (node: Node, end?: Node | null) => renderWork?.m(node, end);
 const finishRenderRemoval = (previous: readonly Node[] | undefined) => renderWork?.u(previous);
 
 Object.defineProperty(globalThis, 'HTMLElement', {
@@ -1912,6 +1912,49 @@ test('synchronously flushed unobserved enqueueRender work is skipped in turn sna
 
   const parentWait = whenRendered(parent, undefined, () => 'parent-settled');
   assert.deepEqual(await Promise.all([waitA, waitB, parentWait]), ['a', 'b', 'parent-settled']);
+  assert.equal(observingRender, false);
+});
+
+test('expectRenderRemoval handles range removal with null end and skips self-only waits', async () => {
+  // 1. Bulk removal with `(anchor, null)` marks pending child as expected so parent settles.
+  const parent = new Host();
+  const child = new Host();
+  child.parent = parent;
+  const anchor = { nodeType: 8, nextSibling: child } as unknown as Node;
+  Object.defineProperty(child, 'nextSibling', { value: null, configurable: true });
+
+  queueRenderWork(parent, UPDATE_WORK);
+  queueRenderWork(child, UPDATE_WORK);
+  const parentWait = whenRendered(parent, undefined, () => 'settled-child-removed');
+  await Promise.resolve();
+
+  const prevExec = enterRenderWork(parent);
+  const prev = expectRenderRemoval(anchor, null);
+  child.connected = false;
+  disconnectRenderWork(child);
+  destroyRenderWork(child);
+  finishRenderRemoval(prev);
+  finishRenderWork(parent, UPDATE_WORK);
+  leaveRenderWork(parent, prevExec);
+
+  assert.equal(await parentWait, 'settled-child-removed');
+  assert.equal(observingRender, false);
+
+  // 2. Self-only wait (`c.j.size === 1 && c.j.has(c.r)`): expectRenderRemoval must not walk siblings.
+  let siblingReads = 0;
+  const spyAnchor = {
+    nodeType: 8,
+    get nextSibling() { siblingReads++; return null; },
+  } as unknown as Node;
+  queueRenderWork(parent, UPDATE_WORK);
+  const selfWait = whenRendered(parent, undefined, () => 'self-only');
+  const prevExec2 = enterRenderWork(parent);
+  const prev2 = expectRenderRemoval(spyAnchor, null);
+  finishRenderRemoval(prev2);
+  finishRenderWork(parent, UPDATE_WORK);
+  leaveRenderWork(parent, prevExec2);
+  assert.equal(siblingReads, 0, 'self-only completion must skip sibling scan in expectRenderRemoval');
+  assert.equal(await selfWait, 'self-only');
   assert.equal(observingRender, false);
 });
 

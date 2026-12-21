@@ -1416,4 +1416,141 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
       ['x:1', 'x:2', 'y:1', 'y:2', 'a:1', 'a:2', 'b:1', 'b:2', 'c:1', 'c:2'],
     );
   });
+
+  test('syncPositional dirty range, reconcileByKey anyDirty/swap, $rr bulk hooks, and dotWalk 2-segment path', () => {
+    // 1. dotWalk 2-segment array fast path: object prop, nullish, UTF-8 string.length, and own=true prototype guard.
+    const proto = { inherited: 'from-proto' };
+    const obj = Object.create(proto) as Record<string, unknown>;
+    obj.label = 'hello';
+    assert.equal(dotWalk(obj, ['item', 'label'], 1), 'hello');
+    assert.equal(dotWalk(null, ['item', 'label'], 1), undefined);
+    assert.equal(dotWalk('é', ['item', 'length'], 1), 2, 'string .length must still return UTF-8 byte length');
+    assert.equal(dotWalk(obj, ['item', 'inherited'], 1, true), false, 'own=true must reject prototype properties');
+    assert.equal(dotWalk(obj, ['item', 'label'], 1, true), true);
+
+    // 2. Positional firstDirty..lastDirty skips untouched prefix/suffix and keyed swap skips flushRow entirely.
+    const flushed: unknown[] = [];
+    let bulkClears = 0;
+    let singleRemovals = 0;
+    const rowMeta = { h: '', fs: 3 as const, dp: { item: [0] } };
+    const a = { id: 1, label: 'A' };
+    const b = { id: 2, label: 'B' };
+    const c = { id: 3, label: 'C' };
+    const d = { id: 4, label: 'D' };
+    let items: Array<{ id: number; label: string }> = [a, b, c, d];
+    interface MiniNode {
+      nodeType: number;
+      label: string;
+      parentNode: MiniNode | null;
+      childNodes: MiniNode[];
+      readonly firstChild: MiniNode | null;
+      readonly nextSibling: MiniNode | null;
+      insertBefore(n: MiniNode, ref: MiniNode | null): MiniNode;
+      removeChild(n: MiniNode): MiniNode;
+    }
+    const mk = (label: string, nodeType = 1): MiniNode => ({
+      nodeType,
+      label,
+      parentNode: null,
+      childNodes: [],
+      get firstChild() { return this.childNodes[0] ?? null; },
+      get nextSibling() {
+        const p = this.parentNode;
+        if (!p) return null;
+        const i = p.childNodes.indexOf(this);
+        return i >= 0 ? (p.childNodes[i + 1] ?? null) : null;
+      },
+      insertBefore(child: MiniNode, ref: MiniNode | null) {
+        if (child.parentNode) child.parentNode.removeChild(child);
+        const idx = ref ? this.childNodes.indexOf(ref) : this.childNodes.length;
+        this.childNodes.splice(idx < 0 ? this.childNodes.length : idx, 0, child);
+        child.parentNode = this;
+        return child;
+      },
+      removeChild(child: MiniNode) {
+        const idx = this.childNodes.indexOf(child);
+        if (idx >= 0) this.childNodes.splice(idx, 1);
+        child.parentNode = null;
+        return child;
+      },
+    });
+    const container = mk('tbody');
+    const anchor = mk('#comment', 8);
+    container.insertBefore(anchor, null);
+
+    const host: RepeatHost = {
+      $resolveValue: () => items,
+      $hasStateRoot: () => true,
+      $createBlockInstance: (_bi, scope, parent, cont) => ({
+        meta: rowMeta,
+        scope,
+        parent,
+        container: cont,
+        nodes: [mk(`row-${(scope!.value as { id: number }).id}`) as unknown as Node],
+        targets: [],
+        conds: [],
+        repeats: [],
+      }),
+      $updateInstance: (inst) => { flushed.push(inst.scope?.value); },
+      $removeInstance: (inst) => {
+        singleRemovals++;
+        for (const n of inst.nodes) n.parentNode?.removeChild(n);
+      },
+      $rr: (r) => {
+        bulkClears++;
+        for (const inst of r.instances) for (const n of inst.nodes) n.parentNode?.removeChild(n);
+      },
+      $changeStructure: () => {},
+      $insertInstanceBefore: (ref, cont, inst) => { moveInstanceBefore(ref, cont, inst); },
+    };
+
+    const rep: RepeatBinding = {
+      collection: 'items',
+      itemVar: 'item',
+      blockIndex: 0,
+      container: container as unknown as ParentNode & Node,
+      start: anchor as unknown as Comment,
+      owner: emptyInstance(),
+      instances: [],
+      synced: true,
+      keyState: createRepeatKeyState('id'),
+    };
+
+    syncRepeat(host, rep);
+    assert.equal(flushed.length, 0);
+
+    // Replace only middle row b -> b2: positional path flushes ONLY b2.
+    const b2 = { id: 2, label: 'B2' };
+    items = [a, b2, c, d];
+    syncRepeat(host, rep);
+    assert.deepEqual(flushed, [b2]);
+
+    // Pure keyed swap of identical object refs [a, d, c, b2]: anyDirty stays false -> zero flushes!
+    flushed.length = 0;
+    items = [a, d, c, b2];
+    syncRepeat(host, rep);
+    assert.deepEqual(flushed, [], 'pure keyed swap of unchanged fs:3 items must skip flushRow');
+
+    // Keyed reorder + suffix mutation: suffix row must still be rebound and flushed (regression for ||= short-circuit).
+    const b3 = { id: 2, label: 'B3' };
+    const a2 = { id: 1, label: 'A2' };
+    items = [a2, c, d, b3];
+    syncRepeat(host, rep);
+    assert.deepEqual(flushed, [a2, b3], 'keyed reconcile with dirty prefix AND dirty suffix must flush both');
+
+    // Full keyed replacement (all new keys) invokes $rr once instead of per-row $removeInstance.
+    bulkClears = 0;
+    singleRemovals = 0;
+    items = [{ id: 10, label: 'X' }, { id: 11, label: 'Y' }];
+    syncRepeat(host, rep);
+    assert.equal(bulkClears, 1, 'full keyed replacement must invoke $rr');
+    assert.equal(singleRemovals, 0);
+
+    // Full clear (items = []) invokes $rr once on positional path.
+    bulkClears = 0;
+    items = [];
+    syncRepeat(host, rep);
+    assert.equal(bulkClears, 1, 'full clear of >1 rows must invoke $rr');
+    assert.equal(singleRemovals, 0);
+  });
 });

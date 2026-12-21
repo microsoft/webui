@@ -177,7 +177,7 @@ describe('WebUIRouter initial virtualSeeds cleanup with deferred end-anchored ho
       shadowRoot,
       ownerDocument: fakeDoc,
       chatMessages: messages,
-      $shouldApplySSRBootstrapState: () => false,
+      $su: () => false,
       $ai() {},
       $pp() {},
       $read: (path: string) => (path === 'chatMessages' ? messages : undefined),

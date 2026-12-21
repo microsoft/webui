@@ -612,12 +612,20 @@ function createRenderObserver() {
 
   function expectRenderRemoval(
     node: Node,
-    end?: Node,
+    end?: Node | null,
   ): readonly Node[] | undefined {
     const previous = removing;
-    if (observingRender) {
-      removing = end ? [] : [node];
-      if (end) for (let c = node.nextSibling; c && c !== end; c = c.nextSibling) (removing as Node[]).push(c);
+    if (observingRender && active) {
+      for (const c of active) {
+        if (c.j.size > 1) {
+          if (end === undefined) removing = [node];
+          else {
+            removing = [];
+            for (let cur = node.nextSibling; cur && cur !== end; cur = cur.nextSibling) (removing as Node[]).push(cur);
+          }
+          break;
+        }
+      }
     }
     return previous;
   }

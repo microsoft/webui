@@ -6,7 +6,7 @@ import { strict as assert } from 'node:assert';
 import { describe, test } from 'node:test';
 import type { TemplateBlockMeta, TemplateMeta } from './template.js';
 import { TEMPLATE_META_VERSION } from './template-types.js';
-import type { TemplateInstance } from './element/types.js';
+import type { RepeatBinding, TemplateInstance } from './element/types.js';
 import { registerStreamingRootResume, resumeStreamingRoot } from './streaming-mode.js';
 import { installRenderCompletionRuntime } from './render-completion-entry.js';
 
@@ -359,8 +359,8 @@ test('parent render flush keeps partial-path checks strict for synchronously act
   });
 
   class DeferredStaticChild extends TemplateElement {
-    protected override $shouldDeferSSRHydration(): boolean { return true; }
-    protected override $shouldApplySSRBootstrapState(): boolean { return false; }
+    protected override $sd(): boolean { return true; }
+    protected override $su(): boolean { return false; }
     protected override $ew(applied: boolean): void {
       if (applied) this.$activateDeferredSSR();
     }
@@ -466,7 +466,7 @@ for (const wildcard of [false, true]) {
       $meta: { value: meta },
       $ready: { value: true },
       $root: { value: root },
-      $observableNames: { value: () => new Set(['derived', 'value']) },
+      $on: { value: () => new Set(['derived', 'value']) },
       $updateInstance: { value(inst: TemplateInstance) {
         if (inst === root) fullRefreshes++;
       } },
@@ -553,7 +553,7 @@ test('static dp maps dispatch multi-root updates directly without allocating ins
       $meta: { value: meta },
       $ready: { value: true },
       $root: { value: { meta, container: null, nodes: [], targets: [t0, t1, el], conds: [], repeats: [] } },
-      $observableNames: { value: () => new Set(['first', 'second']) },
+      $on: { value: () => new Set(['first', 'second']) },
     });
     return { host, t0, t1, attrs };
   };
@@ -641,7 +641,7 @@ test('body-only writes can reach a text-only conditional with an empty SSR range
   const origToggle = TemplateElement.prototype['$toggleCond'];
   Object.defineProperties(host, {
     $meta: { value: meta },
-    $observableNames: { value: () => new Set(['show', 'details', 'hidden', 'unmounted', 'probe', 'staticBody']) },
+    $on: { value: () => new Set(['show', 'details', 'hidden', 'unmounted', 'probe', 'staticBody']) },
   });
   const root = (host as unknown as { $hydrate(r: Node, m: TemplateMeta): TemplateInstance })
     .$hydrate(ssrRoot as unknown as Node, meta);
@@ -867,7 +867,7 @@ for (const wildcard of [false, true]) {
 test('an observable without live bindings does not trigger a full template update', () => {
   const names = new Set(['deferredValue']);
   class DormantObservable extends TemplateElement {
-    protected override $observableNames(): Set<string> { return names; }
+    protected override $on(): Set<string> { return names; }
   }
   const element = new DormantObservable();
   let updates = 0;
@@ -909,7 +909,7 @@ test('a rejected binding releases the flush gate and preserves re-entrant update
   Object.defineProperties(element, {
     $ready: { value: true },
     $meta: { value: meta },
-    $observableNames: { value: () => new Set(['raw', 'count']) },
+    $on: { value: () => new Set(['raw', 'count']) },
     $root: { value: { meta, container: null, nodes: [], targets: [failingNode, okNode], conds: [], repeats: [] } },
   });
   try {
@@ -950,7 +950,7 @@ test('single dirty paths allocate no collection and promotion preserves reentran
   Object.defineProperties(element, {
     $ready: { value: true },
     $meta: { value: meta },
-    $observableNames: { value: () => new Set(['first', 'second']) },
+    $on: { value: () => new Set(['first', 'second']) },
     $root: { value: { meta, container: null, nodes: [], targets: [makeNode('first'), makeNode('second')], conds: [], repeats: [] } },
   });
   element[REQUEST_UPDATE]('first');
@@ -976,7 +976,7 @@ test('flat reactive plans are shared without allocating instance indexes', () =>
       $root: { value: {
         meta, container: null, nodes: [node], targets: [node], conds: [], repeats: [],
       } },
-      $observableNames: { value: () => new Set(['value']) },
+      $on: { value: () => new Set(['value']) },
     });
     element[REQUEST_UPDATE]('value');
     element[FLUSH_UPDATES]();
@@ -1011,7 +1011,7 @@ test('flat reactive plans are shared without allocating instance indexes', () =>
 test('static dp plan preserves wildcard updates for an authored non-observable value', () => {
   class ComputedHost extends TemplateElement {
     get computed(): string { return 'derived'; }
-    protected override $observableNames(): Set<string> { return new Set(['trigger']); }
+    protected override $on(): Set<string> { return new Set(['trigger']); }
   }
   const element = new ComputedHost();
   const node = { data: '' } as CharacterData;
@@ -1045,7 +1045,7 @@ test('a shared plan stops when a binding destroys its current root', () => {
     $meta: { value: meta },
     $ready: { value: true },
     $root: { value: root, writable: true },
-    $observableNames: { value: () => new Set(['value']) },
+    $on: { value: () => new Set(['value']) },
   });
   Object.defineProperty(first, 'data', {
     get: () => '',
@@ -1097,7 +1097,7 @@ for (const paths of [
     Object.defineProperties(element, {
       $ready: { value: true },
       $meta: { value: meta },
-      $observableNames: { value: () => new Set(allPaths) },
+      $on: { value: () => new Set(allPaths) },
       $root: { value: { meta, container: null, nodes: [], targets, conds: [], repeats: [] } },
     });
     try {
@@ -1144,7 +1144,7 @@ test('a rejected binding does not drop a later path queued before the flush', ()
   Object.defineProperties(element, {
     $ready: { value: true },
     $meta: { value: meta },
-    $observableNames: { value: () => new Set(['raw', 'count']) },
+    $on: { value: () => new Set(['raw', 'count']) },
     $root: { value: { meta, container: null, nodes: [], targets: [rawNode, countNode], conds: [], repeats: [] } },
   });
   try {
@@ -1202,7 +1202,7 @@ describe('TemplateElement complex-property delivery', () => {
     const tag = 'test-pending-property';
     registerTemplate(tag);
     class PendingChild extends TemplateElement {
-      protected override $observableNames(): Set<string> {
+      protected override $on(): Set<string> {
         return new Set(['payload']);
       }
     }
@@ -1631,9 +1631,9 @@ describe('TemplateElement — streamed-host activation ownership', () => {
 
   test('authored components do not globally defer unmarked SSR-shaped light DOM', () => {
     const el = new TemplateElement() as unknown as {
-      $shouldDeferSSRHydration(): boolean;
+      $sd(): boolean;
     };
-    assert.equal(el.$shouldDeferSSRHydration(), false);
+    assert.equal(el.$sd(), false);
   });
 
   test('reports missing metadata numerically and explicitly abandons internal deferral', () => {
@@ -1659,7 +1659,7 @@ describe('TemplateElement — streamed-host activation ownership', () => {
   test('caches metadata before static-host opt-out so a later state write can wake it', () => {
     let activationMeta: TemplateMeta | undefined;
     class OptOutElement extends TemplateElement {
-      protected override $shouldActivateOnBoundaryCommit(): boolean {
+      protected override $sb(): boolean {
         return false;
       }
 
@@ -1815,7 +1815,7 @@ describe('TemplateElement — scoped state availability', () => {
 describe('TemplateElement — hydration lifecycle exceptions', () => {
   test('a real streamed activation throw balances lifecycle and does not wedge terminal completion', () => {
     class ThrowingStateElement extends TemplateElement {
-      protected override $shouldApplySSRBootstrapState(): boolean {
+      protected override $su(): boolean {
         throw new Error('state hydration failed');
       }
     }
@@ -1873,7 +1873,7 @@ describe('TemplateElement — hydration lifecycle exceptions', () => {
       $hydrated: true, $ready: true,
       $root: { meta, container: null, nodes: [], targets: [throwingNode], conds: [], repeats: [] },
     });
-    Object.defineProperty(el, '$observableNames', { value: () => new Set(['count']) });
+    Object.defineProperty(el, '$on', { value: () => new Set(['count']) });
     el[REQUEST_UPDATE]('count');
 
     assert.throws(() => el.connectedCallback(), /reconnect update failed/);
@@ -1901,7 +1901,7 @@ describe('TemplateElement — deferred SSR seeding and hydration unblock orderin
     let externalWrites = 0;
 
     class DeferredChild extends TemplateElement {
-      protected override $observableNames(): Set<string> {
+      protected override $on(): Set<string> {
         return new Set(['label']);
       }
 
@@ -1998,7 +1998,7 @@ describe('TemplateElement — deferred SSR seeding and hydration unblock orderin
     registerTemplateData({ [tag]: { v: 8, h: '', l: [0], tr: ['label'] } });
 
     class DeferredChild extends TemplateElement {
-      protected override $observableNames(): Set<string> {
+      protected override $on(): Set<string> {
         return new Set(['label']);
       }
     }
@@ -2074,7 +2074,7 @@ describe('TemplateElement — deferred SSR seeding and hydration unblock orderin
     });
 
     class LeakChild extends TemplateElement {
-      protected override $observableNames(): Set<string> {
+      protected override $on(): Set<string> {
         return new Set(['payload']);
       }
     }
@@ -2131,7 +2131,7 @@ describe('TemplateElement — deferred SSR seeding and hydration unblock orderin
 
     class LeakParent extends TemplateElement {
       payload: unknown = { version: 2 };
-      protected override $observableNames(): Set<string> {
+      protected override $on(): Set<string> {
         return new Set(['payload']);
       }
     }
@@ -2278,7 +2278,7 @@ describe('$hydratedFromSSR hydration-origin flag', () => {
     const seen: boolean[] = [];
 
     class LazySSREl extends TemplateElement {
-      protected override $shouldDeferSSRHydration(): boolean {
+      protected override $sd(): boolean {
         return true;
       }
 
@@ -2473,7 +2473,7 @@ describe('TemplateElement — WeakMap member cache and wide/nested dp descent', 
       $meta: { value: meta },
       $ready: { value: true },
       $root: { value: root },
-      $observableNames: { value: () => new Set(['theme']) },
+      $on: { value: () => new Set(['theme']) },
     });
 
     host[REQUEST_UPDATE]('theme');
@@ -2534,7 +2534,7 @@ describe('TemplateElement — WeakMap member cache and wide/nested dp descent', 
     class TwoWildcards extends TemplateElement {
       a = 'A';
       b = 'B';
-      protected override $observableNames(): Set<string> { return new Set(['trigger']); }
+      protected override $on(): Set<string> { return new Set(['trigger']); }
     }
     const host = new TwoWildcards();
     Object.defineProperties(host, {
@@ -2590,7 +2590,7 @@ describe('TemplateElement — WeakMap member cache and wide/nested dp descent', 
         $meta: { value: meta },
         $ready: { value: true },
         $root: { value: { meta, container: null, nodes: [node], targets: [node], conds: [], repeats: [] } },
-        $observableNames: { value: () => new Set(['__proto__']) },
+        $on: { value: () => new Set(['__proto__']) },
       });
       host[REQUEST_UPDATE]('__proto__');
       host[FLUSH_UPDATES]();
@@ -3178,7 +3178,7 @@ describe('TemplateElement — nested root structural block placement and movemen
     let currentTheme = 'light';
     const observableSet = new Set(['rows', 'theme']);
     const host = Object.assign(new TemplateElement(), { rows: [r0, r1, r2] });
-    Object.defineProperty(host, '$observableNames', { value: () => observableSet });
+    Object.defineProperty(host, '$on', { value: () => observableSet });
     Object.defineProperty(host, 'theme', {
       enumerable: true,
       get() { themeReads += 1; return currentTheme; },
@@ -3436,7 +3436,7 @@ describe('TemplateElement — nested root structural block placement and movemen
     };
     const obs = new Set(['rows', 'theme']);
     const host = Object.assign(new TemplateElement(), { theme: 'light', rows: undefined as unknown });
-    Object.defineProperty(host, '$observableNames', { value: () => obs });
+    Object.defineProperty(host, '$on', { value: () => obs });
     Object.defineProperty(host, '$meta', { value: meta, writable: true });
     Object.defineProperty(host, '$ready', { value: true, writable: true });
     Object.defineProperty(host, '$hydrated', { value: true, writable: true });
@@ -3503,7 +3503,7 @@ describe('TemplateElement — nested root structural block placement and movemen
       b: [inputBlock],
     };
     const inputHost = Object.assign(new TemplateElement(), { items: ['123'] });
-    Object.defineProperty(inputHost, '$observableNames', { value: () => new Set(['items']) });
+    Object.defineProperty(inputHost, '$on', { value: () => new Set(['items']) });
     Object.defineProperty(inputHost, '$meta', { value: inputMeta, writable: true });
     Object.defineProperty(inputHost, '$ready', { value: true, writable: true });
     Object.defineProperty(inputHost, '$hydrated', { value: true, writable: true });
@@ -3948,7 +3948,7 @@ test('updateRoot descends into single-root dp-less conditional subtrees', () => 
     $meta: { value: rootMeta },
     $ready: { value: true },
     $root: { value: rootInst },
-    $observableNames: { value: () => new Set(['count']) },
+    $on: { value: () => new Set(['count']) },
   });
 
   host[REQUEST_UPDATE]('count');
@@ -4087,7 +4087,7 @@ test('late-chunk :prop handoff hydrates SSR priming before replaying live parent
     set items(v: unknown) { this._items = v; this[REQUEST_UPDATE]('items'); }
     get label(): unknown { return this._label; }
     set label(v: unknown) { this._label = v; this[REQUEST_UPDATE]('label'); }
-    protected override $observableNames(): Set<string> {
+    protected override $on(): Set<string> {
       return new Set(['items', 'label']);
     }
     override $createBlockInstance(
@@ -4199,7 +4199,7 @@ test('hydration mismatch snapshots synchronously so async post-hydration mutatio
 
   class AsyncMutator extends TemplateElement {
     _title = 'Client Default';
-    protected override $observableNames(): Set<string> {
+    protected override $on(): Set<string> {
       return new Set(['title']);
     }
     get title(): string { return this._title; }
@@ -4359,10 +4359,10 @@ test('deferred SSR activation keeps newer $dr writes over older queued live delt
 
   class DeferredPrecedence extends TemplateElement {
     _label = 'SSR';
-    protected override $observableNames(): Set<string> {
+    protected override $on(): Set<string> {
       return new Set(['label']);
     }
-    protected override $shouldDeferSSRHydration(): boolean {
+    protected override $sd(): boolean {
       return true;
     }
     get label(): string { return this._label; }
@@ -4432,7 +4432,7 @@ test('hydration mismatch snapshot captures nested object leaf values synchronous
 
   class NestedMutator extends TemplateElement {
     profile = { name: 'Server Name' };
-    protected override $observableNames(): Set<string> {
+    protected override $on(): Set<string> {
       return new Set(['profile']);
     }
     protected override hydratedCallback(): void {
@@ -4596,7 +4596,7 @@ test('captured undecorated meta.tr own property preserves own-property identity 
   // 4. Deferred SSR child with captured undecorated root: pending.s SSR priming must not overwrite $pu,
   //    and $destroy() before mount must restore an ordinary own data property without leaving an orphaned accessor.
   class DeferredOwnRootEl extends TemplateElement {
-    protected override $shouldDeferSSRHydration(): boolean { return true; }
+    protected override $sd(): boolean { return true; }
   }
   const textD = { nodeType: 3, data: 'SSR', nextSibling: null };
   const spanD = { nodeType: 1, localName: 'span', firstChild: textD, lastChild: textD, childNodes: [textD], nextSibling: null };
@@ -4693,8 +4693,8 @@ test('captured undecorated meta.tr own property preserves own-property identity 
     get label(): string { return this._label; }
     set label(v: string) { this._label = v; this[REQUEST_UPDATE]('label'); }
     get title(): string { return 'readonly-proto'; }
-    protected override $observableNames(): Set<string> { return new Set(['label']); }
-    protected override $shouldDeferSSRHydration(): boolean { return deferH; }
+    protected override $on(): Set<string> { return new Set(['label']); }
+    protected override $sd(): boolean { return deferH; }
   }
   const textH = { nodeType: 3, data: 'SSR', nextSibling: null };
   const spanH = { nodeType: 1, localName: 'span', firstChild: textH, lastChild: textH, childNodes: [textH], nextSibling: null };
@@ -4731,8 +4731,8 @@ test('captured undecorated meta.tr own property preserves own-property identity 
   let deferI = true;
   class DeferredAttrEl extends TemplateElement {
     declare label: string;
-    protected override $observableNames(): Set<string> { return new Set(['label']); }
-    protected override $shouldDeferSSRHydration(): boolean { return deferI; }
+    protected override $on(): Set<string> { return new Set(['label']); }
+    protected override $sd(): boolean { return deferI; }
   }
   attr(DeferredAttrEl.prototype, 'label');
   const textI = { nodeType: 3, data: 'SSR', nextSibling: null };
@@ -4783,7 +4783,7 @@ test('captured undecorated meta.tr own property preserves own-property identity 
   // 9. Detached SSR host with captured @observable overwritten before connection replays the newer write after SSR adoption.
   class DetachedObsEl extends TemplateElement {
     declare label: string;
-    protected override $observableNames(): Set<string> { return new Set(['label']); }
+    protected override $on(): Set<string> { return new Set(['label']); }
   }
   attr(DetachedObsEl.prototype, 'label');
   const textJ = { nodeType: 3, data: 'SSR', nextSibling: null };
@@ -4819,7 +4819,7 @@ test('captured undecorated meta.tr own property preserves own-property identity 
   const { syncAttrProperties } = await import('./decorators.js');
   class DetachedAttrOrderEl extends TemplateElement {
     declare label: string;
-    protected override $observableNames(): Set<string> { return new Set(['label']); }
+    protected override $on(): Set<string> { return new Set(['label']); }
     protected override $sas(key: string): boolean { return !this.hasAttribute(key); }
     protected override $sa(): void { if (this.isConnected) syncAttrProperties(this, this.constructor as Function); }
   }
@@ -4884,4 +4884,275 @@ test('captured undecorated meta.tr own property preserves own-property identity 
     { prop: 'A', attr: 'A', dom: 'A' },
     'upgrade-time attribute reaction must not overwrite pre-upgrade own property capture',
   );
+});
+
+test('$rr bulk repeat clear preserves anchor and siblings, disposes effects, and falls back safely', () => {
+  interface MiniNode {
+    nodeType: number;
+    label: string;
+    parentNode: MiniNode | null;
+    childNodes: MiniNode[];
+    readonly firstChild: MiniNode | null;
+    readonly lastChild: MiniNode | null;
+    readonly nextSibling: MiniNode | null;
+    textContent: string;
+    textClears: number;
+    singleRemovals: number;
+    appendChild(n: MiniNode): MiniNode;
+    removeChild(n: MiniNode): MiniNode;
+  }
+  const makeNode = (nodeType: number, label: string): MiniNode => {
+    const node: MiniNode = {
+      nodeType,
+      label,
+      parentNode: null,
+      childNodes: [],
+      textClears: 0,
+      singleRemovals: 0,
+      get firstChild() { return this.childNodes[0] ?? null; },
+      get lastChild() { return this.childNodes[this.childNodes.length - 1] ?? null; },
+      get nextSibling() {
+        const p = this.parentNode;
+        if (!p) return null;
+        const idx = p.childNodes.indexOf(this);
+        return idx >= 0 ? (p.childNodes[idx + 1] ?? null) : null;
+      },
+      get textContent() { return ''; },
+      set textContent(v: string) {
+        if (v === '') {
+          this.textClears++;
+          for (const c of this.childNodes) c.parentNode = null;
+          this.childNodes.length = 0;
+        }
+      },
+      appendChild(child: MiniNode) {
+        child.parentNode = this;
+        this.childNodes.push(child);
+        return child;
+      },
+      removeChild(child: MiniNode) {
+        this.singleRemovals++;
+        const idx = this.childNodes.indexOf(child);
+        if (idx >= 0) this.childNodes.splice(idx, 1);
+        child.parentNode = null;
+        return child;
+      },
+    };
+    return node;
+  };
+
+  const host = new TemplateElement();
+  const removedListeners: string[] = [];
+  const makeRowInst = (container: MiniNode, id: string): TemplateInstance => {
+    const row = makeNode(1, `row-${id}`);
+    container.appendChild(row);
+    return {
+      meta: { h: '' },
+      container: container as unknown as ParentNode & Node,
+      nodes: [row as unknown as Node],
+      targets: [],
+      conds: [],
+      repeats: [],
+      listeners: {
+        t: { removeEventListener: (e: string) => removedListeners.push(`${id}:${e}`) } as unknown as EventTarget,
+        e: 'click',
+        c: false,
+        handleEvent() {},
+      },
+    };
+  };
+
+  // 1. Whole-container clear uses textContent = '', preserves exact anchor, and disposes listeners + refs.
+  const c1 = makeNode(1, 'tbody');
+  const a1 = makeNode(8, 'anchor');
+  c1.appendChild(a1);
+  const r1 = makeRowInst(c1, '1');
+  const r2 = makeRowInst(c1, '2');
+  (host as unknown as Record<string, unknown>).lastRow = r2.nodes[0];
+  r2.refs = ['lastRow', r2.nodes[0]];
+  const rep1: RepeatBinding = {
+    collection: 'items', itemVar: 'item', blockIndex: 0,
+    container: c1 as unknown as ParentNode & Node,
+    start: a1 as unknown as Comment,
+    owner: { meta: { h: '' }, container: null, nodes: [], targets: [], conds: [], repeats: [] },
+    instances: [r1, r2],
+  };
+  host.$rr(rep1, c1 as unknown as ParentNode & Node);
+  assert.equal(c1.textClears, 1, 'whole-container clear must use bulk textContent = ""');
+  assert.equal(c1.singleRemovals, 0);
+  assert.deepEqual(c1.childNodes, [a1], 'anchor identity must be preserved as sole remaining child');
+  assert.deepEqual(removedListeners, ['1:click', '2:click'], 'row listeners must be disposed before bulk clear');
+  assert.equal((host as unknown as Record<string, unknown>).lastRow, undefined, 'row refs must be cleared on bulk clear');
+
+  // 2. Sibling BEFORE anchor falls back to per-row removal without wiping sibling.
+  const c2 = makeNode(1, 'div');
+  const before = makeNode(1, 'before');
+  const a2 = makeNode(8, 'anchor');
+  c2.appendChild(before);
+  c2.appendChild(a2);
+  const rep2: RepeatBinding = {
+    collection: 'items', itemVar: 'item', blockIndex: 0,
+    container: c2 as unknown as ParentNode & Node,
+    start: a2 as unknown as Comment,
+    owner: { meta: { h: '' }, container: null, nodes: [], targets: [], conds: [], repeats: [] },
+    instances: [makeRowInst(c2, '3'), makeRowInst(c2, '4')],
+  };
+  host.$rr(rep2, c2 as unknown as ParentNode & Node);
+  assert.equal(c2.textClears, 0, 'container with leading sibling must not use textContent = ""');
+  assert.equal(c2.singleRemovals, 2);
+  assert.deepEqual(c2.childNodes, [before, a2]);
+
+  // 3. Sibling AFTER last row falls back to per-row removal without wiping trailing sibling.
+  const c3 = makeNode(1, 'div');
+  const a3 = makeNode(8, 'anchor');
+  c3.appendChild(a3);
+  const rows3 = [makeRowInst(c3, '5'), makeRowInst(c3, '6')];
+  const after = makeNode(1, 'after');
+  c3.appendChild(after);
+  const rep3: RepeatBinding = {
+    collection: 'items', itemVar: 'item', blockIndex: 0,
+    container: c3 as unknown as ParentNode & Node,
+    start: a3 as unknown as Comment,
+    owner: { meta: { h: '' }, container: null, nodes: [], targets: [], conds: [], repeats: [] },
+    instances: rows3,
+  };
+  host.$rr(rep3, c3 as unknown as ParentNode & Node);
+  assert.equal(c3.textClears, 0, 'container with trailing sibling must not use textContent = ""');
+  assert.equal(c3.singleRemovals, 2);
+  assert.deepEqual(c3.childNodes, [a3, after]);
+});
+
+test('$wire direct text-slot fast path preserves document order for colliding [parent, 0] slots and upgradeCache skips plain blocks', () => {
+  interface WireNode {
+    nodeType: number;
+    localName: string;
+    data?: string;
+    childNodes: WireNode[];
+    readonly firstChild: WireNode | null;
+    nextSibling: WireNode | null;
+    attrs?: Set<string>;
+    hasAttribute?(n: string): boolean;
+    insertBefore(n: WireNode, ref: WireNode | null): WireNode;
+  }
+  const makeWireNode = (nodeType: number, localName: string, attrs?: string[]): WireNode => {
+    const attrSet = new Set(attrs);
+    const n: WireNode = {
+      nodeType,
+      localName,
+      childNodes: [],
+      nextSibling: null,
+      get firstChild() { return this.childNodes[0] ?? null; },
+      hasAttribute: (k: string) => attrSet.has(k),
+      insertBefore(child: WireNode, ref: WireNode | null) {
+        const idx = ref ? this.childNodes.indexOf(ref) : this.childNodes.length;
+        this.childNodes.splice(idx < 0 ? this.childNodes.length : idx, 0, child);
+        for (let i = 0; i < this.childNodes.length; i++) {
+          this.childNodes[i].nextSibling = this.childNodes[i + 1] ?? null;
+        }
+        return child;
+      },
+    };
+    return n;
+  };
+
+  // 1. Direct text-slot fast path in $wire: colliding [1, 0] slots without explicit order must land in [t0, t1, staticSpan] order.
+  const host = new TemplateElement();
+  const rootFrag = makeWireNode(11, '#frag');
+  const cell = makeWireNode(1, 'td');
+  const staticSpan = makeWireNode(1, 'span');
+  cell.insertBefore(staticSpan, null);
+  rootFrag.insertBefore(cell, null);
+
+  let textSeq = 0;
+  Object.defineProperty(host, 'ownerDocument', {
+    value: {
+      createTextNode: (d: string) => {
+        const t = makeWireNode(3, '#text');
+        t.data = `${d}#${textSeq++}`;
+        return t;
+      },
+    },
+    configurable: true,
+  });
+  const collidingMeta: TemplateBlockMeta = {
+    h: '<td><span></span></td>',
+    tx: [[[1, 0], [0]], [[1, 0], [1]]],
+  };
+  const wired = (host as unknown as {
+    $wire(r: Node, m: TemplateBlockMeta): TemplateInstance;
+  }).$wire(rootFrag as unknown as Node, collidingMeta);
+  assert.deepEqual(
+    cell.childNodes,
+    [wired.targets[0], wired.targets[1], staticSpan],
+    'direct text-slot fast path must keep slot 0 before slot 1 before existing static firstChild',
+  );
+
+  // 2. upgradeCache in createStagingRoot: skips customElements.upgrade for plain HTML blocks,
+  //    but always calls it for blocks containing custom elements (`<my-el>`) or customized built-ins (`is=...`).
+  const fakeDoc = globalThis.document as unknown as {
+    createElement?: () => unknown;
+    importNode?: (frag: unknown) => unknown;
+  };
+  const origCE = fakeDoc.createElement;
+  const origIN = fakeDoc.importNode;
+  const fakeCustom = globalThis.customElements as unknown as { upgrade?: (n: unknown) => void };
+  const origUp = fakeCustom.upgrade;
+  let upgradeCalls = 0;
+  const plainMeta: TemplateBlockMeta = { h: '<tr><td></td></tr>' };
+  const customElMeta: TemplateBlockMeta = { h: '<div><my-widget></my-widget></div>' };
+  const isAttrMeta: TemplateBlockMeta = { h: '<button is="fancy-btn"></button>' };
+
+  const buildFragFor = (html: string): WireNode => {
+    const f = makeWireNode(11, '#frag');
+    if (html.includes('my-widget')) {
+      const d = makeWireNode(1, 'div');
+      d.insertBefore(makeWireNode(1, 'my-widget'), null);
+      f.insertBefore(d, null);
+    } else if (html.includes('fancy-btn')) {
+      f.insertBefore(makeWireNode(1, 'button', ['is']), null);
+    } else {
+      const tr = makeWireNode(1, 'tr');
+      tr.insertBefore(makeWireNode(1, 'td'), null);
+      f.insertBefore(tr, null);
+    }
+    return f;
+  };
+
+  fakeDoc.createElement = () => {
+    let html = '';
+    return {
+      set innerHTML(v: string) { html = v; },
+      get content() { return { __html: html }; },
+    };
+  };
+  fakeDoc.importNode = (frag: unknown) => buildFragFor((frag as { __html: string }).__html);
+  fakeCustom.upgrade = () => { upgradeCalls++; };
+  try {
+    const blockHost = new TemplateElement();
+    Object.defineProperty(blockHost, '$meta', {
+      value: { v: 8, h: '', b: [plainMeta, customElMeta, isAttrMeta] },
+      configurable: true,
+    });
+    const parentInst: TemplateInstance = {
+      meta: { h: '' }, container: null, nodes: [], targets: [], conds: [], repeats: [],
+    };
+    const cont = makeWireNode(11, '#frag') as unknown as ParentNode & Node;
+
+    upgradeCalls = 0;
+    blockHost.$createBlockInstance(0, undefined, parentInst, cont);
+    blockHost.$createBlockInstance(0, undefined, parentInst, cont);
+    assert.equal(upgradeCalls, 0, 'plain HTML block must never invoke customElements.upgrade');
+
+    blockHost.$createBlockInstance(1, undefined, parentInst, cont);
+    blockHost.$createBlockInstance(1, undefined, parentInst, cont);
+    assert.equal(upgradeCalls, 2, 'block containing <my-widget> must invoke customElements.upgrade every time');
+
+    upgradeCalls = 0;
+    blockHost.$createBlockInstance(2, undefined, parentInst, cont);
+    assert.equal(upgradeCalls, 1, 'block containing customized built-in is="..." must invoke customElements.upgrade');
+  } finally {
+    fakeDoc.createElement = origCE;
+    fakeDoc.importNode = origIN;
+    fakeCustom.upgrade = origUp;
+  }
 });

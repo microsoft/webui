@@ -18,6 +18,7 @@ import {
   installedStyleCaps,
   noteStaticHosts,
   pendingCatalogStyles,
+  styleBags,
   styleCatalogBridge,
 } from './element/style-catalog-contract.js';
 import type { ComponentStyles } from './element/style-catalog.js';
@@ -83,8 +84,7 @@ export function startRuntime(options?: RuntimeOptions): void {
     if (hasWin) {
       const t = getTemplateRegistry();
       const bag = window.__webui;
-      const bags = [bag?.componentStyles as ComponentStyles | undefined];
-      if (pending) for (const e of pending) if (!e[1] || e[1] === document) bags.push(e[0] as ComponentStyles);
+      const bags = styleBags(document, pending);
       for (const b of bags) {
         const def = b?.strategy;
         const cls = b?.closures;

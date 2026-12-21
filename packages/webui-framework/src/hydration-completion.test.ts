@@ -266,7 +266,7 @@ test('whenHydrated passively awaits deferred SSR hydration and survives synchron
   let allowHydrate = false;
   class HydDeferred extends TemplateElement {
     hydratedCount = 0;
-    protected override $shouldDeferSSRHydration(): boolean {
+    protected override $sd(): boolean {
       return !allowHydrate;
     }
     protected override hydratedCallback(): void {
@@ -476,7 +476,7 @@ test('whenHydrated handles lazy-script failures, retries, shadow composedPath, a
   // Already-upgraded child behind failed undefined ancestor rejects immediately.
   registerTemplateData({ 'hyd-inner-upgraded': { v: 8, h: '' } });
   class HydInnerUpgraded extends TemplateElement {
-    protected override $shouldDeferSSRHydration(): boolean { return true; }
+    protected override $sd(): boolean { return true; }
   }
   HydInnerUpgraded.define('hyd-inner-upgraded');
   const innerUpgraded = new HydInnerUpgraded();
@@ -513,7 +513,7 @@ test('whenHydrated handles lazy-script failures, retries, shadow composedPath, a
   // Sibling lazyerror on owner must not reject an already-defined child waiting behind a barrier.
   registerTemplateData({ 'hyd-barrier-child': { v: 8, h: '', l: [0] } });
   class HydBarrierChild extends TemplateElement {
-    protected override $shouldDeferSSRHydration(): boolean { return true; }
+    protected override $sd(): boolean { return true; }
     activate(): void { this.$activateDeferredSSR(); }
   }
   HydBarrierChild.define('hyd-barrier-child');
@@ -671,7 +671,7 @@ test('whenHydrated handles late upgrades, GC, non-HTML/invalid hyphenated tags, 
   // and failed upgrades (including throwing after super(), where :defined is false) reject with InvalidStateError.
   registerTemplateData({ 'hyd-mid-define': { v: 8, h: '', l: [0] } });
   class HydMidDefine extends TemplateElement {
-    protected override $shouldDeferSSRHydration(): boolean { return true; }
+    protected override $sd(): boolean { return true; }
     activate(): void { this.$activateDeferredSSR(); }
   }
   HydMidDefine.define('hyd-mid-define');
@@ -801,7 +801,7 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
 
     registerTemplateData({ 'hyd-stream-static': { v: 8, h: '', l: [0], th: 1 } });
     class HydStreamStatic extends TemplateElement {
-      protected override $shouldDeferSSRHydration(): boolean { return true; }
+      protected override $sd(): boolean { return true; }
     }
     HydStreamStatic.define('hyd-stream-static');
     const staticEl = new HydStreamStatic();
@@ -993,7 +993,7 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
     },
   });
   class HydDeferLazyOwner extends TemplateElement {
-    protected override $shouldDeferSSRHydration(): boolean { return true; }
+    protected override $sd(): boolean { return true; }
     activate(): void { this.$activateDeferredSSR(); }
   }
   HydDeferLazyOwner.define('hyd-defer-lazy-owner');
@@ -1044,7 +1044,7 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
   });
   await assert.rejects(loadScripts('root::lazy:@outer')!, err => err === outerTermErr);
   class HydInnerY extends TemplateElement {
-    protected override $shouldDeferSSRHydration(): boolean { return true; }
+    protected override $sd(): boolean { return true; }
   }
   HydInnerY.define('hyd-inner-y');
   const outerX = new MockElement() as unknown as Element;
@@ -1178,7 +1178,7 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
     protected override hydratedCallback(): void { this.hydratedCount++; }
   }
   class HydSelfDeferredChild extends TemplateElement {
-    protected override $shouldDeferSSRHydration(): boolean { return true; }
+    protected override $sd(): boolean { return true; }
     activate(): void { this.$activateDeferredSSR(); }
   }
   HydCbFailParent.define('hyd-cb-fail-parent');
@@ -1389,7 +1389,7 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
     'hyd-moved-barrier-child': { v: 8, h: '', l: [0] },
   });
   class HydLazyBarrier extends TemplateElement {
-    protected override $shouldDeferSSRHydration(): boolean { return true; }
+    protected override $sd(): boolean { return true; }
   }
   class HydMovedBarrierChild extends TemplateElement {}
   HydLazyBarrier.define('hyd-lazy-barrier');

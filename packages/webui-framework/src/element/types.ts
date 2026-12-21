@@ -154,6 +154,10 @@ export interface RepeatHost {
   ): TemplateInstance | null;
   $updateInstance(instance: TemplateInstance, requireKnownState?: boolean, root?: string): void;
   $removeInstance(instance: TemplateInstance): void;
+  $rr?(
+    rep: RepeatBinding,
+    container: ParentNode & Node,
+  ): void;
   $changeStructure(): void;
   $insertInstanceBefore(ref: Node | null, container: ParentNode & Node, instance: TemplateInstance): void;
 }

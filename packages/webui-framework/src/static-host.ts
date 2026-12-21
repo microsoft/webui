@@ -83,7 +83,7 @@ class StaticTemplateHost extends TemplateElement {
     if (applied) this.$activateDeferredSSR();
   }
 
-  protected $shouldDeferSSRHydration(): boolean {
+  protected $sd(): boolean {
     return true;
   }
 
@@ -108,14 +108,14 @@ class StaticTemplateHost extends TemplateElement {
     notifyStaticHost(this);
   }
 
-  protected $shouldApplySSRBootstrapState(): boolean {
+  protected $su(): boolean {
     return false;
   }
 
   // Streaming boundaries have no per-root activation signal, so
   // a committed boundary alone must not wake a compiler-owned host — it
   // stays dormant until an explicit client state write, same as today.
-  protected $shouldActivateOnBoundaryCommit(): boolean {
+  protected $sb(): boolean {
     return this.$hw();
   }
 }

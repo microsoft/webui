@@ -100,7 +100,10 @@ function lookupRegistry<T>(
 ): T | undefined {
   let cur = ctor;
   let entry: T | null | undefined;
-  while (cur && (entry = registry.get(cur)) === undefined) cur = parentConstructor(cur);
+  while (cur && (entry = registry.get(cur)) === undefined) {
+    const p = Object.getPrototypeOf(cur);
+    cur = typeof p === 'function' && p !== Function.prototype ? p : null;
+  }
   if (ctor && cur !== ctor) registry.set(ctor, entry ?? null);
   return entry ?? undefined;
 }

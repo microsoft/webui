@@ -50,6 +50,15 @@ export function installStyleCatalogBridge(next: StyleCatalogBridge): void {
   for (const e of queued) next[3](e[0], e[1]);
 }
 
+export function styleBags(
+  doc: Document | undefined,
+  pending: typeof pendingCatalogStyles = pendingCatalogStyles,
+): Array<ComponentStyles | undefined> {
+  const bags: Array<ComponentStyles | undefined> = [(doc?.defaultView ?? globalThis.window)?.__webui?.componentStyles as ComponentStyles | undefined];
+  if (pending) for (const e of pending) if (!e[1] || e[1] === doc) bags.push(e[0] as ComponentStyles);
+  return bags;
+}
+
 export function queueCatalogStyles(
   value: unknown,
   document: Document | undefined = globalThis.document,
