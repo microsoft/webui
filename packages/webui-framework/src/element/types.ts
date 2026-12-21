@@ -169,6 +169,7 @@ export interface RepeatHost {
     out: TemplateInstance[],
     outStart: number,
     ref: Node | null,
+    beforeInsert?: () => Node | null,
   ): number;
   /** Batch-patch dirty build-time blueprint rows in one hoisted pass. Returns `true` if handled. */
   $bp?(

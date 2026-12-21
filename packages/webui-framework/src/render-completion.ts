@@ -618,12 +618,9 @@ function createRenderObserver() {
   ): Set<Node> | undefined {
     const previous = removing;
     if (observingRender && active) {
-      for (const c of active) if (c.j.size > 1) {
-        const s = removing = new Set<Node>();
-        if (end === undefined) s.add(node);
-        else for (let n = node.nextSibling; n && n !== end; n = n.nextSibling) s.add(n);
-        break;
-      }
+      const s = removing = new Set<Node>();
+      if (end === undefined) s.add(node);
+      else for (let n = node.nextSibling; n && n !== end; n = n.nextSibling) s.add(n);
     }
     return previous;
   }

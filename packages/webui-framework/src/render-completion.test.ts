@@ -1940,21 +1940,32 @@ test('expectRenderRemoval handles range removal with null end and skips self-onl
   assert.equal(await parentWait, 'settled-child-removed');
   assert.equal(observingRender, false);
 
-  // 2. Self-only wait (`c.j.size === 1 && c.j.has(c.r)`): expectRenderRemoval must not walk siblings.
-  let siblingReads = 0;
-  const spyAnchor = {
-    nodeType: 8,
-    get nextSibling() { siblingReads++; return null; },
-  } as unknown as Node;
+  // 2. Sibling enrolled mid-bulk-clear (when only parent was initially in `c.j`) must still be recognized as an expected removal.
+  const sib1 = new Host();
+  const sib2 = new Host();
+  sib1.parent = parent;
+  sib2.parent = parent;
+  Object.defineProperty(sib1, 'nextSibling', { value: sib2, configurable: true });
+  Object.defineProperty(sib2, 'nextSibling', { value: null, configurable: true });
+  const bulkAnchor = { nodeType: 8, nextSibling: sib1 } as unknown as Node;
+
   queueRenderWork(parent, UPDATE_WORK);
-  const selfWait = whenRendered(parent, undefined, () => 'self-only');
+  const midWait = whenRendered(parent, undefined, () => 'mid-clear-enrolled');
+  await Promise.resolve();
+
   const prevExec2 = enterRenderWork(parent);
-  const prev2 = expectRenderRemoval(spyAnchor, null);
+  const prev2 = expectRenderRemoval(bulkAnchor, null);
+  sib1.connected = false;
+  disconnectRenderWork(sib1);
+  // sib1's disconnect synchronously enqueues render work on sib2 right before sib2 disconnects.
+  queueRenderWork(sib2, UPDATE_WORK);
+  sib2.connected = false;
+  disconnectRenderWork(sib2);
+  destroyRenderWork(sib2);
   finishRenderRemoval(prev2);
   finishRenderWork(parent, UPDATE_WORK);
   leaveRenderWork(parent, prevExec2);
-  assert.equal(siblingReads, 0, 'self-only completion must skip sibling scan in expectRenderRemoval');
-  assert.equal(await selfWait, 'self-only');
+  assert.equal(await midWait, 'mid-clear-enrolled');
   assert.equal(observingRender, false);
 });
 

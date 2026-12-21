@@ -5357,6 +5357,24 @@ test('build-time meta.bp ($mb and $bp) patches primitives, null/undefined, NaN, 
     assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.has('data-id'), false);
     assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.has('data-active'), false);
     assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.has('data-hidden'), true);
+
+    // Empty arrays and empty objects must evaluate falsy in boolean attributes (SSR parity with isConditionTruthy).
+    const emptyCollections = [{ id: 1, label: 'x', active: [], visible: {} }, next[1]];
+    assert.equal(host.$bp(rep, rep.instances, emptyCollections, 1, 0, -1, 0, 0), true);
+    assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.has('data-active'), false, '[] must be falsy');
+    assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.has('data-hidden'), true, '!{} must be true');
+
+    // Non-blueprint $updateInstance (requireKnownState=true) must invalidate cached values so returning to an earlier value writes DOM.
+    const backToV1 = { id: 1, label: 'v1', active: false, visible: true };
+    const toV2 = { id: 1, label: 'v2', active: true, visible: false };
+    assert.equal(host.$bp(rep, rep.instances, [backToV1, next[1]], 1, 0, -1, 0, 0), true);
+    rep.instances[0].scope!.value = toV2;
+    host.$updateInstance(rep.instances[0], true);
+    assert.equal((rep.instances[0].targets[1] as unknown as BpNode).data, 'v2');
+    assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.has('data-active'), true);
+    assert.equal(host.$bp(rep, rep.instances, [backToV1, next[1]], 1, 0, -1, 0, 0), true);
+    assert.equal((rep.instances[0].targets[1] as unknown as BpNode).data, 'v1', 'returning to pre-fallback value must not hit stale cache');
+    assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.has('data-active'), false);
   } finally {
     fakeDoc.createElement = origCE;
     fakeDoc.createTextNode = origCT;

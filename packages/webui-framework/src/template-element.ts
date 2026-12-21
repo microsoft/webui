@@ -246,6 +246,8 @@ function mountBpOne(
     conds: EMPTY_ARR,
     repeats: EMPTY_ARR,
   };
+  const fragment = lazyBlockOwner(meta, inst);
+  if (fragment) inst.fragment = fragment;
   patchBpRow(inst, bp, item, 1);
   return inst;
 }
@@ -297,7 +299,11 @@ function patchBpRow(
     const prev = targets[vIdx];
     const el = targets[txLen + j] as Element;
     if (mode) {
-      const bool = (mode === 2) !== Boolean(obj ? obj[ak[j]] : undefined);
+      const rawBool = obj ? obj[ak[j]] : undefined;
+      const truthy = rawBool && typeof rawBool === 'object'
+        ? (Array.isArray(rawBool) ? rawBool.length : Object.keys(rawBool).length) > 0
+        : Boolean(rawBool);
+      const bool = (mode === 2) !== truthy;
       if (!fresh && prev === bool) continue;
       targets[vIdx] = bool;
       if (fresh ? bool : (prev !== undefined || el.hasAttribute(name) !== bool)) {
@@ -1715,15 +1721,20 @@ export class TemplateElement extends HTMLElement {
     requireKnownState = this.$gu === true,
     root?: string,
   ): void {
-    if (root) return updateRoot(this, instance, root, requireKnownState);
     const scope = instance.scope;
-    if (this.$us && scope && !scopeIsKnown(scope)) return;
     const meta = instance.meta;
     const bp = meta.bp;
-    if (!requireKnownState && scope && !scope.partial && bp && instance.targets.length === (bp[3].length + bp[4].length) * 2) {
+    if (
+      bp && !requireKnownState && scope && !scope.partial
+      && (!root || root === scope.name)
+      && (!this.$us || scopeIsKnown(scope))
+      && instance.targets.length === (bp[3].length + bp[4].length) * 2
+    ) {
       patchBpRow(instance, bp, scope.value);
       return;
     }
+    if (root) return updateRoot(this, instance, root, requireKnownState);
+    if (this.$us && scope && !scopeIsKnown(scope)) return;
     const paths = pathsOf(this, instance);
     for (let i = 0, n = meta.tx?.length ?? 0; i < n; i++) patchTextAt(this, instance, i, paths, requireKnownState);
     for (let i = 0, n = meta.a?.length ?? 0; i < n; i++) patchAttrAt(this, instance, i, paths, requireKnownState);
@@ -1783,16 +1794,10 @@ export class TemplateElement extends HTMLElement {
         const container = first?.parentNode;
         let anchor = active.anchor;
         if (first && container) {
-          const prev = first.previousSibling;
-          const last = lastInstanceNode(active);
-          const next = last?.nextSibling ?? null;
-          anchor = this.ownerDocument.createComment('');
-          swapOwnedRange(owner, active.nodes, anchor, last);
-          this.$removeInstance(active);
-          container.insertBefore(anchor, prev?.parentNode === container ? prev.nextSibling : next?.parentNode === container ? next : null);
-        } else {
-          this.$removeInstance(active);
+          container.insertBefore(anchor = this.ownerDocument.createComment(''), first);
+          swapOwnedRange(owner, active.nodes, anchor, lastInstanceNode(active));
         }
+        this.$removeInstance(active);
         owner.conds[index] = anchor;
         this.$changeStructure();
       } else if (slot && (slot as Comment).data === MARKER_COND_START) {
@@ -1901,6 +1906,7 @@ export class TemplateElement extends HTMLElement {
     out: TemplateInstance[],
     outStart: number,
     ref: Node | null,
+    beforeInsert?: () => Node | null,
   ): number {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 5) === 5) {
       if (rep.partial || this.$us || this.ownerDocument !== document) return -1;
@@ -1910,12 +1916,21 @@ export class TemplateElement extends HTMLElement {
       const bp = bm?.bp;
       if (!bp) return -1;
       const bpEl = getBpEl(bm!, bp);
-      const frag = end - start > 1 ? document.createDocumentFragment() : null;
+      const count = end - start;
+      const frag = count > 1 ? document.createDocumentFragment() : null;
+      // When replacing existing rows (`beforeInsert`), stage instances separately
+      // until all items mount cleanly so exceptions never leave disposed zombies.
+      const staged = beforeInsert ? new Array<TemplateInstance>(count) : null;
       let cursor = outStart;
       for (let idx = start; idx < end; idx++) {
         const inst = mountBpOne(bm!, bp, bpEl, items[idx], rep.itemVar, rep.scope, rep.owner, container);
         if (frag) frag.appendChild(inst.nodes[0]);
-        out[cursor++] = inst;
+        if (staged) staged[idx - start] = inst;
+        else out[cursor++] = inst;
+      }
+      if (staged) {
+        ref = beforeInsert!();
+        for (let i = 0; i < count; i++) out[cursor++] = staged[i];
       }
       if (cursor > outStart) container.insertBefore(frag ?? out[outStart].nodes[0], ref);
       return cursor;
@@ -1956,11 +1971,20 @@ export class TemplateElement extends HTMLElement {
   $rr(rep: RepeatBinding, container: ParentNode & Node, noFallback?: boolean): boolean {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) {
       const insts = rep.instances, a = rep.start;
-      if (container.nodeType === 1 && a && a === container.firstChild
+      const lead = container.firstChild;
+      const keepLead = !!(noFallback && lead && lead !== a && lead.nodeType === 8 && lead.nextSibling === a);
+      if (container.nodeType === 1 && a && (a === lead || keepLead)
         && a.nextSibling === insts[0]?.nodes[0] && lastInstanceNode(insts[insts.length - 1]) === container.lastChild) {
+        const bpOnly = !!insts[0]?.meta.bp && insts.every(inst => inst.meta === insts[0].meta);
         for (const inst of insts) this.$disposeInstance(inst, 2);
         componentStyleRuntime?.cb?.([container]);
-        withRenderRemoval(a, null, () => { container.textContent = ''; container.appendChild(a); });
+        const wipe = () => {
+          container.textContent = '';
+          if (keepLead) container.appendChild(lead!);
+          container.appendChild(a);
+        };
+        if (bpOnly) wipe();
+        else withRenderRemoval(a, null, wipe);
         return true;
       }
       if (noFallback) return false;
@@ -3016,8 +3040,12 @@ function patchTextAt(
   if (entry[2] === 1 && (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 2))) {
     const rawState = instance.raws?.[index];
     if (rawState) patchRawText(node as Comment, rawState, val, instance);
-  } else if (node.data !== val) {
-    node.data = val;
+  } else {
+    if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) && instance.meta.bp) {
+      const vIdx = instance.meta.tx!.length + (instance.meta.a?.length ?? 0) + index;
+      if (vIdx < instance.targets.length) instance.targets[vIdx] = undefined;
+    }
+    if (node.data !== val) node.data = val;
   }
 }
 
@@ -3059,6 +3087,10 @@ function patchAttrAt(
     return;
   }
   const text = isCond ? value ? '' : null : value == null ? null : String(value);
+  if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) && meta.bp) {
+    const vIdx = txLen + meta.a!.length + txLen + attrIndex;
+    if (vIdx < instance.targets.length) instance.targets[vIdx] = undefined;
+  }
   if (isCond ? el.hasAttribute(name) === value : el.getAttribute(name) === text) return;
   if (!(el instanceof TemplateElement) && isUnupgradedWebUITarget(el)) {
     blockRenderWork(

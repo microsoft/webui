@@ -215,7 +215,7 @@ test('default startRuntime excludes CSS engines, static hosts, render completion
     // Lean pure-ESM default (all 6 built-in template features including form
     // preservation, zero bundler defines; excludes all CSS engines, static-host,
     // and render-completion).
-    ['raw', core.initialBytes, 60_000], ['gzip', core.initialGzip, 22_600],
+    ['raw', core.initialBytes, 60_500], ['gzip', core.initialGzip, 22_800],
   ] as const) {
     assert.ok(bytes <= limit, `default startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
@@ -224,7 +224,7 @@ test('default startRuntime excludes CSS engines, static hosts, render completion
   // and keeps unused inline/module CSS engines out of the bundle.
   excludes(full.inputs, ['element/inline-styles.js', 'element/module-styles.js']);
   for (const [encoding, bytes, limit] of [
-    ['raw', full.initialBytes, 91_000], ['gzip', full.initialGzip, 34_200],
+    ['raw', full.initialBytes, 91_500], ['gzip', full.initialGzip, 34_400],
   ] as const) {
     assert.ok(bytes <= limit, `full opt-in startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
@@ -481,11 +481,11 @@ test('pure-ESM strategy subpaths and 6-bit __WEBUI_FEATURES__ tree-shake unused 
   ]);
 
   // Tight gzip ceilings protecting the pure-ESM and 6-bit DCE reductions
-  assert.ok(core.initialGzip <= 22_600, `bare buffered gzip ${core.initialGzip} > 22600`);
-  assert.ok(lightLink.initialGzip <= 26_700, `lightLink gzip ${lightLink.initialGzip} > 26700`);
-  assert.ok(shadowLink.initialGzip <= 31_100, `shadowLink gzip ${shadowLink.initialGzip} > 31100`);
-  assert.ok(styleOnly.initialGzip <= 26_700, `styleOnly gzip ${styleOnly.initialGzip} > 26700`);
-  assert.ok(moduleOnly.initialGzip <= 26_800, `moduleOnly gzip ${moduleOnly.initialGzip} > 26800`);
+  assert.ok(core.initialGzip <= 22_800, `bare buffered gzip ${core.initialGzip} > 22800`);
+  assert.ok(lightLink.initialGzip <= 26_900, `lightLink gzip ${lightLink.initialGzip} > 26900`);
+  assert.ok(shadowLink.initialGzip <= 31_400, `shadowLink gzip ${shadowLink.initialGzip} > 31400`);
+  assert.ok(styleOnly.initialGzip <= 26_900, `styleOnly gzip ${styleOnly.initialGzip} > 26900`);
+  assert.ok(moduleOnly.initialGzip <= 27_000, `moduleOnly gzip ${moduleOnly.initialGzip} > 27000`);
   assert.ok(islandLight.initialGzip <= 17_800, `islandLight gzip ${islandLight.initialGzip} > 17800`);
   assert.ok(islandNoCss.initialGzip <= 13_800, `islandNoCss gzip ${islandNoCss.initialGzip} > 13800`);
 

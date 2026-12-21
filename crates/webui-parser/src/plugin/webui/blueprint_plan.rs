@@ -193,7 +193,8 @@ fn is_section_eligible(meta: &TemplateSectionMeta) -> bool {
 
 fn item_prop<'a>(path: &'a str, item_var: &str) -> Option<&'a str> {
     let rest = path.strip_prefix(item_var)?.strip_prefix('.')?;
-    if rest.is_empty() || rest.as_bytes().contains(&b'.') {
+    // `.length` on primitive string items uses UTF-8 byte length via `dotWalk`.
+    if rest.is_empty() || rest == "length" || rest.as_bytes().contains(&b'.') {
         return None;
     }
     Some(rest)
@@ -253,6 +254,7 @@ fn extract_attr_plan(
 
     let mut ak = Vec::with_capacity(a_len);
     let mut am = Vec::with_capacity(a_len);
+    let mut seen_attrs: HashSet<(usize, String)> = HashSet::with_capacity(a_len);
     for (j, binding) in meta.attr_bindings.iter().enumerate() {
         let el_idx = attr_els[j];
         if el_idx == 0 {
@@ -276,7 +278,9 @@ fn extract_attr_plan(
             return None;
         }
         let lower = name.to_ascii_lowercase();
-        if dom.static_attrs[el_idx].iter().any(|s| s == &lower) {
+        if dom.static_attrs[el_idx].iter().any(|s| s == &lower)
+            || !seen_attrs.insert((el_idx, lower))
+        {
             return None;
         }
         ak.push(prop.to_owned());
@@ -440,6 +444,24 @@ mod tests {
         assert!(
             inverted.contains(r#""bp":[[],[0],[0],["name"],["visible"],[2]]"#),
             "inverted boolean attribute must emit mode 2 in bp: {inverted}"
+        );
+
+        let str_len = generate_compiled_template(
+            "t-len",
+            r#"<ul><for each="word in words"><li>{{word.length}}</li></for></ul>"#,
+        );
+        assert!(
+            !str_len.contains(r#""bp":"#),
+            ".length binding must omit bp for string UTF-8 length parity: {str_len}"
+        );
+
+        let dup_attr = generate_compiled_template(
+            "t-dup-attr",
+            r#"<ul><for each="row in rows"><li data-x="{{row.a}}" ?data-x="{{row.b}}">{{row.a}}</li></for></ul>"#,
+        );
+        assert!(
+            !dup_attr.contains(r#""bp":"#),
+            "duplicate dynamic attribute names on one element must omit bp: {dup_attr}"
         );
     }
 }
