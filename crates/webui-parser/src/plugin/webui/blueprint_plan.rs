@@ -13,6 +13,7 @@ use super::{
     condition_plan, emit_js_string, CompiledAttrBinding, CompiledAttrPart, FragmentElement,
     FragmentNode, MarkupNamespace, TemplateSectionMeta,
 };
+use crate::html_parser::is_void_element;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
@@ -83,14 +84,60 @@ impl BlueprintDom {
     }
 }
 
+fn is_p_auto_closing_tag(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "details"
+            | "dialog"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "search"
+            | "section"
+            | "table"
+            | "ul"
+    )
+}
+
 fn is_ineligible_element(el: &FragmentElement) -> bool {
     let tag = el.tag_name.as_str();
     if tag.contains('-')
+        || (el.self_closing && !is_void_element(tag))
         || tag.eq_ignore_ascii_case("template")
         || tag.eq_ignore_ascii_case("svg")
         || tag.eq_ignore_ascii_case("math")
         || tag.eq_ignore_ascii_case("script")
         || tag.eq_ignore_ascii_case("style")
+    {
+        return true;
+    }
+    if tag.eq_ignore_ascii_case("p")
+        && el.children.iter().any(
+            |child| matches!(child, FragmentNode::Element(c) if is_p_auto_closing_tag(&c.tag_name)),
+        )
     {
         return true;
     }
@@ -462,6 +509,24 @@ mod tests {
         assert!(
             !dup_attr.contains(r#""bp":"#),
             "duplicate dynamic attribute names on one element must omit bp: {dup_attr}"
+        );
+
+        let non_void_sc = generate_compiled_template(
+            "t-sc",
+            r#"<ul><for each="row in rows"><li><i class="icon"/><span>{{row.name}}</span></li></for></ul>"#,
+        );
+        assert!(
+            !non_void_sc.contains(r#""bp":"#),
+            "non-void self-closing HTML tag must omit bp: {non_void_sc}"
+        );
+
+        let p_div = generate_compiled_template(
+            "t-p-div",
+            r#"<div><for each="row in rows"><p><div>{{row.x}}</div></p></for></div>"#,
+        );
+        assert!(
+            !p_div.contains(r#""bp":"#),
+            "<p> containing auto-closing block child must omit bp: {p_div}"
         );
     }
 }

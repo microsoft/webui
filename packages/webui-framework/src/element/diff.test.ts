@@ -1821,5 +1821,48 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
     syncRepeat(sHost, sRep);
     assert.deepEqual(sRep.keyState?.keys, [3, 1, 2], 'string length keys must stay keyed with UTF-8 byte lengths');
     assert.equal(sRep.instances[2].nodes[0], nodeE, 'string item "é" must preserve its DOM node across reorder');
+
+    // 3. Keyed append (newLen > oldLen) bails before scanning so key getters run once,
+    //    and a throwing mount leaves rep.instances dense with zero undefined holes.
+    const aBox = makeBox();
+    const aAnchor = mk('aa', 8);
+    aBox.insertBefore(aAnchor, null);
+    let keyReads = 0;
+    const mkKeyed = (id: number, explode = false) => ({
+      get id() { keyReads++; return id; },
+      explode,
+    });
+    let appendItems = [mkKeyed(1), mkKeyed(2)];
+    const aRep: RepeatBinding = {
+      collection: 'items', itemVar: 'item', blockIndex: 0,
+      container: aBox as unknown as ParentNode & Node,
+      start: aAnchor as unknown as Comment,
+      owner: emptyInstance(), instances: [], synced: true,
+      keyState: createRepeatKeyState('id'),
+    };
+    const aHost: RepeatHost = {
+      $resolveValue: () => appendItems,
+      $hasStateRoot: () => true,
+      $createBlockInstance: (_b, scope, parent, cont) => {
+        const val = scope!.value as { id: number; explode: boolean };
+        if (val.explode) throw new Error('mount failed');
+        return {
+          meta: rowMeta, scope, parent, container: cont,
+          nodes: [mk(`a-${val.id}`) as unknown as Node],
+          targets: [], conds: [], repeats: [],
+        };
+      },
+      $updateInstance: () => {},
+      $removeInstance: (inst) => { for (const n of inst.nodes) n.parentNode?.removeChild(n); },
+      $changeStructure: () => {},
+      $insertInstanceBefore: (ref, cont, inst) => { moveInstanceBefore(ref, cont, inst); },
+    };
+    syncRepeat(aHost, aRep);
+    keyReads = 0;
+    appendItems = [appendItems[0], appendItems[1], mkKeyed(3), mkKeyed(4, true), mkKeyed(5)];
+    assert.throws(() => syncRepeat(aHost, aRep), /mount failed/);
+    assert.equal(keyReads, 6, 'keyed append must read keys once in collectRepeatKeys (5) plus 1 for mounted row 3');
+    assert.equal(aRep.instances.length, 3, 'throwing append must leave rep.instances dense with zero holes');
+    assert.equal(aRep.instances.every(Boolean), true);
   });
 });

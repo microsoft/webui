@@ -273,7 +273,6 @@ function syncPositional(
   }
   let mounted = false;
   if (items.length > reuseCount) {
-    if (items.length > instances.length) instances.length = items.length;
     if (host.$mb) {
       const tail = lastRepeatNode(rep, reuseCount);
       const done = host.$mb(
@@ -459,7 +458,7 @@ function syncKeyedFast(
   const path = keyPropOf(state.path);
   const instances = rep.instances, oldKeys = state.keys;
   const oldLen = instances.length, newLen = items.length;
-  if (!path || !oldLen || !newLen || oldKeys.length !== oldLen) return false;
+  if (!path || !oldLen || !newLen || newLen > oldLen || oldKeys.length !== oldLen) return false;
   const m0 = instances[0].meta;
   if (m0.fs !== 3 || (dpKind(m0, rep.itemVar) & 1) === 0) return false;
   const partial = !!rep.partial;

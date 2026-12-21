@@ -190,27 +190,25 @@ const textMarkerBoundaryCache = new WeakMap<TemplateBlockMeta, ArrayLike<number>
 const RAW_MARKER_BOUNDARY_BASE = 0x40000000;
 // Bitmask per block: 1=hasCE, 2=hasCE known, 4=directText, 8=directText known.
 const blockFlagsCache = new WeakMap<TemplateBlockMeta, number>();
-/** Pre-wired single-root Element clones keyed by compiled block metadata (`meta.bp`). */
-const bpElCache = /* @__PURE__ */ new WeakMap<TemplateBlockMeta, Element>();
+/** Pre-wired single-root Element clones keyed by compiled block metadata (`meta.bp`), or `null` if DOM reshaped. */
+const bpElCache = /* @__PURE__ */ new WeakMap<TemplateBlockMeta, Element | null>();
 const bpSlots: Element[] = [];
 
-function walkBpSlots(el: Element, ops: readonly number[]): void {
+function walkBpSlots(el: Element, ops: readonly number[]): boolean {
   bpSlots[0] = el;
   for (let s = 0; s < ops.length; s++) {
     const o = ops[s];
-    bpSlots[s + 1] = o < 0 ? bpSlots[~o].nextElementSibling! : bpSlots[o].firstElementChild!;
+    if (!(bpSlots[s + 1] = (o < 0 ? bpSlots[~o].nextElementSibling : bpSlots[o].firstElementChild)!)) return false;
   }
+  return true;
 }
 
-function getBpEl(meta: TemplateBlockMeta, bp: NonNullable<TemplateBlockMeta['bp']>): Element {
+function getBpEl(meta: TemplateBlockMeta, bp: NonNullable<TemplateBlockMeta['bp']>): Element | null {
   let el = bpElCache.get(meta);
-  if (!el) {
-    el = cloneTemplateContent(meta, document).firstElementChild!;
-    walkBpSlots(el, bp[0]);
-    for (const slot of bp[1]) {
-      const p = bpSlots[slot];
-      p.insertBefore(document.createTextNode(''), p.firstChild);
-    }
+  if (el === undefined) {
+    const first = cloneTemplateContent(meta, document).firstElementChild;
+    el = first && !first.nextSibling && walkBpSlots(first, bp[0]) ? first : null;
+    if (el) for (const slot of bp[1]) bpSlots[slot].insertBefore(document.createTextNode(''), bpSlots[slot].firstChild);
     bpSlots.length = 0;
     bpElCache.set(meta, el);
   }
@@ -229,25 +227,15 @@ function mountBpOne(
 ): TemplateInstance {
   const [ops, txS, aS] = bp;
   const el = bpEl.cloneNode(true) as Element;
+  const inst = createTemplateInstance(container, meta, { name: itemVar, value: item, parent: parentScope, known: true });
+  const targets = inst.targets;
   const txLen = txS.length;
-  const aLen = aS.length;
-  const targets = new Array<Node | undefined>((txLen + aLen) * 2);
   walkBpSlots(el, ops);
   for (let i = 0; i < txLen; i++) targets[i] = bpSlots[txS[i]].firstChild!;
-  for (let j = 0; j < aLen; j++) targets[txLen + j] = bpSlots[aS[j]];
+  for (let j = 0; j < aS.length; j++) targets[txLen + j] = bpSlots[aS[j]];
   bpSlots.length = 0;
-  const inst: TemplateInstance = {
-    meta,
-    scope: { name: itemVar, value: item, parent: parentScope, known: true },
-    container,
-    parent,
-    nodes: [el],
-    targets,
-    conds: EMPTY_ARR,
-    repeats: EMPTY_ARR,
-  };
-  const fragment = lazyBlockOwner(meta, inst);
-  if (fragment) inst.fragment = fragment;
+  inst.parent = parent;
+  inst.nodes = [el];
   patchBpRow(inst, bp, item, 1);
   return inst;
 }
@@ -281,7 +269,8 @@ function patchBpRow(
   const tc = txLen + aLen;
   for (let i = 0; i < txLen; i++) {
     const raw = (obj ? obj[tk[i]] : undefined) ?? '';
-    const prev = targets[tc + i];
+    const vIdx = tc + i;
+    const prev = targets[vIdx];
     const prim = typeof raw !== 'object';
     if (!fresh && prev !== undefined && prim && Object.is(prev, raw)) continue;
     const val = String(raw);
@@ -289,7 +278,7 @@ function patchBpRow(
     if (fresh ? val : ((prev !== undefined && prim && typeof prev === typeof raw) || node.data !== val)) {
       node.data = val;
     }
-    targets[tc + i] = prim ? raw : undefined;
+    targets[vIdx] = prim ? raw : undefined;
   }
   const attrs = instance.meta.a;
   for (let j = 0; j < aLen; j++) {
@@ -298,11 +287,11 @@ function patchBpRow(
     const vIdx = tc + txLen + j;
     const prev = targets[vIdx];
     const el = targets[txLen + j] as Element;
+    const rawVal = obj ? obj[ak[j]] : undefined;
     if (mode) {
-      const rawBool = obj ? obj[ak[j]] : undefined;
-      const truthy = rawBool && typeof rawBool === 'object'
-        ? (Array.isArray(rawBool) ? rawBool.length : Object.keys(rawBool).length) > 0
-        : Boolean(rawBool);
+      const truthy = rawVal && typeof rawVal === 'object'
+        ? (Array.isArray(rawVal) ? rawVal.length : Object.keys(rawVal).length) > 0
+        : Boolean(rawVal);
       const bool = (mode === 2) !== truthy;
       if (!fresh && prev === bool) continue;
       targets[vIdx] = bool;
@@ -311,7 +300,7 @@ function patchBpRow(
         else el.removeAttribute(name);
       }
     } else {
-      const raw = (obj ? obj[ak[j]] : undefined) ?? null;
+      const raw = rawVal ?? null;
       const prim = raw === null || typeof raw !== 'object';
       if (!fresh && prev !== undefined && prim && Object.is(prev, raw)) continue;
       const text = raw === null ? null : String(raw);
@@ -1873,12 +1862,10 @@ export class TemplateElement extends HTMLElement {
       }
       const context = container.nodeType === 1 ? container as Element : undefined;
       const doc = this.ownerDocument;
-      if (
-        bm.bp && scope && !scope.partial && !this.$us
+      const bpEl = bm.bp && scope && !scope.partial && !this.$us
         && doc === document && (!context || context instanceof HTMLElement)
-      ) {
-        return mountBpOne(bm, bm.bp, getBpEl(bm, bm.bp), scope.value, scope.name, scope.parent, parent, container);
-      }
+        ? getBpEl(bm, bm.bp) : null;
+      if (bpEl) return mountBpOne(bm, bm.bp!, bpEl, scope!.value, scope!.name, scope!.parent, parent, container);
       const staging = createStagingRoot(doc, bm, context);
       const inst = this.$wire(staging, bm, scope);
       // Snapshot own root nodes before initial updates expand nested repeats.
@@ -1916,6 +1903,7 @@ export class TemplateElement extends HTMLElement {
       const bp = bm?.bp;
       if (!bp) return -1;
       const bpEl = getBpEl(bm!, bp);
+      if (!bpEl) return -1;
       const count = end - start;
       const frag = count > 1 ? document.createDocumentFragment() : null;
       // When replacing existing rows (`beforeInsert`), stage instances separately
@@ -1976,7 +1964,7 @@ export class TemplateElement extends HTMLElement {
       const keepLead = !!(noFallback && lead && lead !== a && lead.nodeType === 8 && lead.nextSibling === a);
       if (container.nodeType === 1 && a && (a === lead || keepLead)
         && a.nextSibling === insts[0]?.nodes[0] && lastInstanceNode(insts[insts.length - 1]) === container.lastChild) {
-        const bpOnly = !!insts[0]?.meta.bp && insts.every(inst => inst.meta === insts[0].meta);
+        const m0 = insts[0]?.meta, bpOnly = !!m0?.bp && insts.every(i => i.meta === m0);
         for (const inst of insts) this.$disposeInstance(inst, 2);
         componentStyleRuntime?.cb?.([container]);
         const wipe = () => {
@@ -1984,8 +1972,7 @@ export class TemplateElement extends HTMLElement {
           if (keepLead) container.appendChild(lead!);
           container.appendChild(a);
         };
-        if (bpOnly) wipe();
-        else withRenderRemoval(a, null, wipe);
+        bpOnly ? wipe() : withRenderRemoval(a, null, wipe);
         return true;
       }
       if (noFallback) return false;
