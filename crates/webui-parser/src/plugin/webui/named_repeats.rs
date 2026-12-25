@@ -42,11 +42,6 @@ pub(super) struct RepeatSite {
     pub(super) compile_body: bool,
 }
 
-#[inline]
-fn context_bit(namespace: MarkupNamespace, preserve_whitespace: bool) -> u16 {
-    1u16 << (namespace.index() * 2 + usize::from(preserve_whitespace))
-}
-
 struct NamedBlock<'a> {
     id: String,
     primary_block_index: usize,
@@ -103,8 +98,9 @@ impl<'a> CompileBlocks<'a> {
             .enumerate()
             .find(|(_, named)| named.id == id)
         {
-            named.used_contexts |=
-                context_bit(context.initial_namespace, context.preserve_whitespace);
+            named.used_contexts |= context
+                .initial_namespace
+                .context_bit(context.preserve_whitespace);
             let block_index = named.variants[context.initial_namespace.index()]
                 [usize::from(context.preserve_whitespace)]
             .unwrap_or(named.primary_block_index);
@@ -148,7 +144,7 @@ impl<'a> CompileBlocks<'a> {
                 };
                 source.locate_error(error)
             })?;
-        let ctx_bit = context_bit(namespace, preserve_whitespace);
+        let ctx_bit = namespace.context_bit(preserve_whitespace);
         if let Some((named_id, named)) = self
             .named
             .iter_mut()
@@ -291,16 +287,10 @@ impl<'a> CompileBlocks<'a> {
             let used_contexts = self.named[idx].used_contexts;
             let def_ns = self.named[idx].def_namespace;
             let def_ws = self.named[idx].def_preserve_whitespace;
-            for ns in [
-                MarkupNamespace::Html,
-                MarkupNamespace::Svg,
-                MarkupNamespace::MathMl,
-                MarkupNamespace::MathMlTextIntegration,
-                MarkupNamespace::MathMlDynamicAnnotationXml,
-            ] {
+            for ns in MarkupNamespace::ALL {
                 let target_ns = if ns_sensitive[idx] { ns } else { def_ns };
                 for preserve_ws in [false, true] {
-                    if (used_contexts & context_bit(ns, preserve_ws)) == 0 {
+                    if (used_contexts & ns.context_bit(preserve_ws)) == 0 {
                         continue;
                     }
                     let target_ws = if ws_sensitive[idx] {

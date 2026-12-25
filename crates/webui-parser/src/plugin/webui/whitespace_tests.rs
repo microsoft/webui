@@ -344,6 +344,42 @@ fn ssr_and_client_preserve_whitespace_across_all_exempted_tags_and_descendants()
         );
     }
 
+    // Non-ASCII Unicode spaces like U+00A0 (NBSP) followed by `\n` are visible content
+    // in HTML5 (only the 5 ASCII whitespace bytes are formatting) and must be retained
+    // in both SSR and compiled client `h`.
+    let nbsp = "<div><span>a</span>\u{00A0}\n<span>b</span></div>";
+    let nbsp_meta = compile_to_metadata("test-whitespace", nbsp.into(), Vec::new())?;
+    assert_eq!(nbsp_meta.root.html, nbsp);
+    assert_eq!(ssr_raw_text(nbsp)?, nbsp);
+
+    // SVG `<textarea>` does NOT ignore its initial LF in browser DOM parsing, so
+    // the conditional after `\n` must mount at `before_index == 1` (after `\n`).
+    let svg_ta = "<svg><textarea>\n<if condition=\"show\"><g /></if><circle /></textarea></svg>";
+    let svg_meta = compile_to_metadata("test-whitespace", svg_ta.into(), Vec::new())?;
+    assert_eq!(
+        svg_meta.root.html,
+        "<svg><textarea>\n<circle /></textarea></svg>"
+    );
+    assert_eq!(
+        svg_meta.root.condition_slots[0].before_index, 1,
+        "SVG <textarea> must keep initial LF as a real text node before the conditional"
+    );
+
+    // Three `<if>` directives separated by preserved newlines inside `<pre>`:
+    // the second newline must not merge with the first in `meta.h`, so all three
+    // conditionals stay separated by their own `\n` text nodes on client remount.
+    let triple_if = "<pre><if condition=\"a\"><span>A</span></if>\n<if condition=\"b\"><span>B</span></if>\n<if condition=\"c\"><span>C</span></if><b>D</b></pre>";
+    let triple_meta = compile_to_metadata("test-whitespace", triple_if.into(), Vec::new())?;
+    assert_eq!(triple_meta.root.html, "<pre>\n\n<b>D</b></pre>");
+    assert_eq!(triple_meta.root.text_runs.len(), 1);
+    assert_eq!(triple_meta.root.condition_slots[0].before_index, 0);
+    assert_eq!(triple_meta.root.condition_slots[1].before_index, 1);
+    assert_eq!(triple_meta.root.condition_slots[1].order, 0);
+    assert_eq!(triple_meta.root.text_runs[0].0.before_index, 1);
+    assert_eq!(triple_meta.root.text_runs[0].0.order, 1);
+    assert_eq!(triple_meta.root.condition_slots[2].before_index, 1);
+    assert_eq!(triple_meta.root.condition_slots[2].order, 2);
+
     // Closing a nested `<template shadowrootmode="open">` inside an enclosing inert
     // `<template>` must keep preservation active for following directives/markup.
     let inert_with_nested_shadow = concat!(
@@ -374,8 +410,13 @@ fn extracted_directives_and_shared_named_repeats_preserve_enclosing_pre_whitespa
         let meta = compile_to_metadata("test-whitespace", source.as_str().into(), Vec::new())?;
         assert_eq!(meta.blocks.len(), 2, "expected if + for blocks for <{tag}>");
         assert_eq!(
-            meta.blocks[0].html, "\n<span>A</span>\n\n<span>B</span>\n",
-            "client <if> block inside <{tag}>"
+            meta.blocks[0].html, "\n<span>A</span>\n<span>B</span>\n",
+            "client <if> block inside <{tag}> keeps the second newline split out of h"
+        );
+        assert_eq!(
+            meta.blocks[0].text_runs.len(),
+            1,
+            "second newline after <for> must be a separate static text slot"
         );
         assert_eq!(
             meta.blocks[1].html, "\n<em></em>\n",
@@ -674,6 +715,56 @@ fn named_for_with_lazy_if_keeps_ssr_and_client_lazy_ids_aligned_across_pre() -> 
         mixed_ssr_lazy, mixed_client_lazy,
         "SSR and client lazy IDs must match 1:1 for mixed namespace+whitespace contexts"
     );
+
+    // Three-context case: HTML + `<pre>` + `<pre><svg>` with `<noscript>` + `<if lazy>`
+    // plus a trailing lazy repeat — SSR and client must both emit 3 lazy IDs for `m`
+    // and keep the trailing repeat's lazy ID and every body 1:1 aligned!
+    let three_ctx = concat!(
+        "<div><for id=\"m\" each=\"x in xs\">\n  <noscript>fb</noscript>\n  <if condition=\"x.ok\" lazy>\n    <span class=\"m\">{{x.v}}</span>\n  </if>\n</for></div>",
+        "<pre><for id=\"m\" each=\"x in ys\" /></pre>",
+        "<pre><svg><for id=\"m\" each=\"x in zs\" /></svg></pre>",
+        "<if condition=\"tail\" lazy><b class=\"tail\">done</b></if>",
+    );
+    let three_client = compile_to_metadata("three-host", three_ctx.into(), Vec::new())?;
+    assert_eq!(three_client.lazy.len(), 4);
+    let mut three_parser =
+        crate::HtmlParser::with_plugin(Box::new(super::WebUIParserPlugin::new()));
+    three_parser
+        .component_registry_mut()
+        .register_component(crate::ComponentRegistration::new(
+            "three-host",
+            three_ctx,
+            None,
+            true,
+        ))?;
+    three_parser.parse("entry", "<three-host></three-host>")?;
+    let three_records = three_parser.into_fragment_records();
+    let mut three_ssr_lazy: Vec<&str> = three_records
+        .keys()
+        .filter(|id| id.contains("::lazy:"))
+        .map(String::as_str)
+        .collect();
+    three_ssr_lazy.sort_unstable();
+    let mut three_client_lazy: Vec<&str> =
+        three_client.lazy.iter().map(|d| d.id.as_str()).collect();
+    three_client_lazy.sort_unstable();
+    assert_eq!(three_ssr_lazy, three_client_lazy);
+    for def in &three_client.lazy {
+        let client_html = &three_client.blocks[def.block_index].html;
+        let ssr_raw: String = three_records[&def.id]
+            .fragments
+            .iter()
+            .filter_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::Raw(r)) => Some(r.value.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            client_html, &ssr_raw,
+            "three-context lazy ID {} body mismatch between SSR and client",
+            def.id
+        );
+    }
     Ok(())
 }
 

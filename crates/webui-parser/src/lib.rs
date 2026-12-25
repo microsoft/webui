@@ -740,19 +740,25 @@ fn reference_for_key_error(owner: &str) -> Diagnostic {
         .help("place key on the <for id=\"...\"> definition; references inherit it automatically")
 }
 
-/// Returns true for whitespace-only text that contains a line break.
+/// Returns true for HTML5 ASCII whitespace characters:
+/// space, tab, LF, FF (`\x0c`), and CR.
+#[inline]
+pub(crate) fn is_html_ascii_whitespace(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c')
+}
+
+/// Returns true for HTML5 ASCII-whitespace-only text that contains a line break.
 ///
-/// SSR drops these formatting runs outside whitespace-preserving elements,
-/// while inline spaces and tabs remain content. Compiled block and component
-/// markup uses the same rule, so client-created blocks keep the same text
-/// nodes as SSR.
+/// Non-ASCII Unicode spaces such as U+00A0 (NBSP) are visible content in HTML
+/// and return `false` here so both SSR and compiled client markup retain them.
 pub(crate) fn is_formatting_whitespace(content: &str) -> bool {
     let mut line_break = false;
-    for ch in content.chars() {
-        if !ch.is_whitespace() {
-            return false;
+    for b in content.bytes() {
+        match b {
+            b'\n' | b'\r' => line_break = true,
+            b' ' | b'\t' | 0x0c => {}
+            _ => return false,
         }
-        line_break |= matches!(ch, '\n' | '\r');
     }
     line_break
 }
@@ -996,6 +1002,9 @@ enum ParseOp<'a> {
     /// Restore [`HtmlParser::preserve_whitespace`] after leaving a
     /// whitespace-preserving element.
     RestorePreserveWhitespace(bool),
+    /// Restore [`HtmlParser::markup_namespace`] after leaving an element that
+    /// changed the HTML/SVG/MathML namespace.
+    RestoreNamespace(plugin::webui::MarkupNamespace),
     PopOpenElement,
     CompleteFor {
         parent: ParseContext,
@@ -1028,11 +1037,26 @@ fn rewrite_for_loop_ids(fragments: &mut [WebUIFragment], rewrites: &[(String, St
     }
 }
 
+fn named_for_variant_id(
+    base_scoped_id: &str,
+    ns: plugin::webui::MarkupNamespace,
+    preserve_ws: bool,
+) -> String {
+    if ns == plugin::webui::MarkupNamespace::Html && !preserve_ws {
+        base_scoped_id.to_owned()
+    } else {
+        format!(
+            "{base_scoped_id}~c{}",
+            ns.index() * 2 + usize::from(preserve_ws)
+        )
+    }
+}
+
 struct NamedForWsVariant {
     base_scoped_id: String,
-    def_range: Option<(Range<usize>, usize, bool)>,
-    used_modes: u8,
-    built_modes: u8,
+    def_range: Option<(Range<usize>, usize, plugin::webui::MarkupNamespace, bool)>,
+    used_contexts: u16,
+    built_contexts: u16,
 }
 
 enum TokenGraphOp<'a> {
@@ -1192,7 +1216,9 @@ pub struct HtmlParser {
     /// True while inside a whitespace-preserving element (`<pre>`, `<textarea>`,
     /// `<listing>`, `<script>`, `<style>`, inert `<template>`, `<xmp>`, `<plaintext>`).
     preserve_whitespace: bool,
-    /// Named `<for>` definitions and requested whitespace modes in the active fragment.
+    /// Effective HTML/SVG/MathML markup namespace of the active element.
+    markup_namespace: plugin::webui::MarkupNamespace,
+    /// Named `<for>` definitions and requested `(namespace, whitespace)` contexts.
     named_for_ws_variants: Vec<NamedForWsVariant>,
     /// True while compiling a secondary whitespace variant of a shared named `<for>`.
     specializing_named_for_ws: bool,
@@ -2520,6 +2546,7 @@ impl HtmlParser {
             opaque_style_source_scope: false,
             in_interactive_select: false,
             preserve_whitespace: false,
+            markup_namespace: plugin::webui::MarkupNamespace::Html,
             named_for_ws_variants: Vec::new(),
             specializing_named_for_ws: false,
             warning_line_cursor: diagnostic::LineCursor::new(),
@@ -4077,6 +4104,10 @@ impl HtmlParser {
         let previous_in_interactive_select =
             std::mem::replace(&mut self.in_interactive_select, false);
         let previous_preserve_whitespace = std::mem::replace(&mut self.preserve_whitespace, false);
+        let previous_markup_namespace = std::mem::replace(
+            &mut self.markup_namespace,
+            plugin::webui::MarkupNamespace::Html,
+        );
         let previous_named_for_ws_variants = std::mem::take(&mut self.named_for_ws_variants);
         let previous_specializing_named_for_ws =
             std::mem::replace(&mut self.specializing_named_for_ws, false);
@@ -4124,6 +4155,7 @@ impl HtmlParser {
         self.opaque_style_source_scope = previous_style_scope;
         self.in_interactive_select = previous_in_interactive_select;
         self.preserve_whitespace = previous_preserve_whitespace;
+        self.markup_namespace = previous_markup_namespace;
         self.named_for_ws_variants = previous_named_for_ws_variants;
         self.specializing_named_for_ws = previous_specializing_named_for_ws;
         self.warning_line_cursor = previous_warning_cursor;
@@ -4252,17 +4284,22 @@ impl HtmlParser {
         !content.is_empty() && (self.preserve_whitespace || !is_formatting_whitespace(content))
     }
 
-    fn compute_named_for_ws_sensitivity(&self, html_content: &str) -> Vec<bool> {
+    fn compute_named_for_sensitivity(
+        &self,
+        html_content: &str,
+        predicate: impl Fn(&str) -> bool,
+    ) -> Vec<bool> {
         let count = self.named_for_ws_variants.len();
-        let mut sensitive: Vec<bool> =
-            self.named_for_ws_variants
-                .iter()
-                .map(|variant| {
-                    variant.def_range.as_ref().is_some_and(|(range, _, _)| {
-                        contains_line_break(&html_content[range.clone()])
-                    })
-                })
-                .collect();
+        let mut sensitive: Vec<bool> = self
+            .named_for_ws_variants
+            .iter()
+            .map(|variant| {
+                variant
+                    .def_range
+                    .as_ref()
+                    .is_some_and(|(range, _, _, _)| predicate(&html_content[range.clone()]))
+            })
+            .collect();
 
         // Collect direct named-repeat callees from each primary built fragment graph
         // iteratively with cycle protection.
@@ -4270,12 +4307,8 @@ impl HtmlParser {
         for (idx, variant) in self.named_for_ws_variants.iter().enumerate() {
             let mut callees = Vec::new();
             if !sensitive[idx] {
-                if let Some((_, _, def_ws)) = variant.def_range {
-                    let root_id = if def_ws {
-                        format!("{}~ws", variant.base_scoped_id)
-                    } else {
-                        variant.base_scoped_id.clone()
-                    };
+                if let Some((_, _, def_ns, def_ws)) = variant.def_range {
+                    let root_id = named_for_variant_id(&variant.base_scoped_id, def_ns, def_ws);
                     let mut stack = vec![root_id];
                     let mut visited = HashSet::new();
                     while let Some(frag_id) = stack.pop() {
@@ -4293,8 +4326,8 @@ impl HtmlParser {
                                 Some(Fragment::ForLoop(repeat)) => {
                                     let base = repeat
                                         .fragment_id
-                                        .strip_suffix("~ws")
-                                        .unwrap_or(&repeat.fragment_id);
+                                        .split_once("~c")
+                                        .map_or(repeat.fragment_id.as_str(), |(b, _)| b);
                                     if let Some(callee) = self
                                         .named_for_ws_variants
                                         .iter()
@@ -4325,22 +4358,48 @@ impl HtmlParser {
         html_content: &str,
         entry_fragment: &mut [WebUIFragment],
     ) -> Result<()> {
+        use plugin::webui::MarkupNamespace;
+
         if self.named_for_ws_variants.is_empty() {
             return Ok(());
         }
-        let has_cross_mode = self
-            .named_for_ws_variants
-            .iter()
-            .any(|variant| variant.used_modes == 3);
-        let sensitive = if has_cross_mode {
-            self.compute_named_for_ws_sensitivity(html_content)
+        let has_cross_namespace = self.named_for_ws_variants.iter().any(|variant| {
+            variant
+                .def_range
+                .as_ref()
+                .is_some_and(|&(_, _, def_ns, _)| {
+                    let def_ns_mask = 0b11u16 << (def_ns.index() * 2);
+                    (variant.used_contexts & !def_ns_mask) != 0
+                })
+        });
+        let has_cross_whitespace = self.named_for_ws_variants.iter().any(|variant| {
+            variant
+                .def_range
+                .as_ref()
+                .is_some_and(|&(_, _, _, def_ws)| {
+                    let def_ws_mask = if def_ws {
+                        0b10_10_10_10_10u16
+                    } else {
+                        0b01_01_01_01_01u16
+                    };
+                    (variant.used_contexts & !def_ws_mask) != 0
+                })
+        });
+        let ns_sensitive = if has_cross_namespace {
+            self.compute_named_for_sensitivity(html_content, plugin::webui::contains_noscript_tag)
+        } else {
+            vec![false; self.named_for_ws_variants.len()]
+        };
+        let ws_sensitive = if has_cross_whitespace {
+            self.compute_named_for_sensitivity(html_content, contains_line_break)
         } else {
             vec![false; self.named_for_ws_variants.len()]
         };
 
-        if sensitive.iter().any(|&flag| flag) {
+        if ns_sensitive.iter().any(|&flag| flag) || ws_sensitive.iter().any(|&flag| flag) {
             let saved_raw = std::mem::take(&mut self.raw_buffer);
             let saved_preserve = self.preserve_whitespace;
+            let saved_ns = self.markup_namespace;
             let saved_style_scope = self.opaque_style_source_scope;
             let saved_for_depth = std::mem::replace(&mut self.for_depth, 1);
             // Keep `current_inlined_style_sites` intact so rebuilt variants replay
@@ -4350,60 +4409,85 @@ impl HtmlParser {
             self.specializing_named_for_ws = true;
             let mut idx = 0usize;
             let mut result = Ok(());
+            // Mirror `CompileBlocks::rewrite_specialized_repeats` canonical
+            // `(named_id, ns, preserve_ws)` order so SSR and client emit 1:1 `::lazy:@N` IDs.
             while idx < self.named_for_ws_variants.len() {
-                if !sensitive[idx] {
-                    idx += 1;
-                    continue;
-                }
-                let missing = self.named_for_ws_variants[idx].used_modes
-                    & !self.named_for_ws_variants[idx].built_modes;
-                if missing == 0 {
-                    idx += 1;
-                    continue;
-                }
-                let Some((range, depth, _)) = self.named_for_ws_variants[idx].def_range.clone()
+                let mut built_any = false;
+                let Some((range, depth, def_ns, def_ws)) =
+                    self.named_for_ws_variants[idx].def_range.clone()
                 else {
                     idx += 1;
                     continue;
                 };
-                let preserve_ws = (missing & 2) != 0;
-                let bit = 1u8 << u8::from(preserve_ws);
-                self.named_for_ws_variants[idx].built_modes |= bit;
-                let variant_id = if preserve_ws {
-                    format!("{}~ws", self.named_for_ws_variants[idx].base_scoped_id)
-                } else {
-                    self.named_for_ws_variants[idx].base_scoped_id.clone()
-                };
-                self.preserve_whitespace = preserve_ws;
-                self.opaque_style_source_scope = true;
-                self.raw_buffer.clear();
-                self.current_fragment_inlined_styles.clear();
-                let mut variant_fragments = Vec::new();
-                if let Err(err) =
-                    self.parse_range(html_content, range, &mut variant_fragments, depth)
-                {
-                    result = Err(err);
+                let used_contexts = self.named_for_ws_variants[idx].used_contexts;
+                for ns in MarkupNamespace::ALL {
+                    let target_ns = if ns_sensitive[idx] { ns } else { def_ns };
+                    for preserve_ws in [false, true] {
+                        if (used_contexts & ns.context_bit(preserve_ws)) == 0 {
+                            continue;
+                        }
+                        let target_ws = if ws_sensitive[idx] {
+                            preserve_ws
+                        } else {
+                            def_ws
+                        };
+                        let target_bit = target_ns.context_bit(target_ws);
+                        if (self.named_for_ws_variants[idx].built_contexts & target_bit) != 0 {
+                            continue;
+                        }
+                        self.named_for_ws_variants[idx].built_contexts |= target_bit;
+                        let variant_id = named_for_variant_id(
+                            &self.named_for_ws_variants[idx].base_scoped_id,
+                            target_ns,
+                            target_ws,
+                        );
+                        self.markup_namespace = target_ns;
+                        self.preserve_whitespace = target_ws;
+                        self.opaque_style_source_scope = true;
+                        self.raw_buffer.clear();
+                        self.current_fragment_inlined_styles.clear();
+                        let mut variant_fragments = Vec::new();
+                        if let Err(err) = self.parse_range(
+                            html_content,
+                            range.clone(),
+                            &mut variant_fragments,
+                            depth,
+                        ) {
+                            result = Err(err);
+                            break;
+                        }
+                        self.flush_raw_buffer(&mut variant_fragments);
+                        let variant_styles =
+                            std::mem::take(&mut self.current_fragment_inlined_styles);
+                        if !variant_styles.is_empty() {
+                            self.inlined_style_deps
+                                .insert(variant_id.clone(), variant_styles);
+                        }
+                        self.fragment_records.insert(
+                            variant_id,
+                            FragmentList {
+                                fragments: variant_fragments,
+                                contains_boundary: false,
+                            },
+                        );
+                        built_any = true;
+                    }
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                if result.is_err() {
                     break;
                 }
-                self.flush_raw_buffer(&mut variant_fragments);
-                let variant_styles = std::mem::take(&mut self.current_fragment_inlined_styles);
-                if !variant_styles.is_empty() {
-                    self.inlined_style_deps
-                        .insert(variant_id.clone(), variant_styles);
+                if built_any {
+                    idx = 0;
+                } else {
+                    idx += 1;
                 }
-                self.fragment_records.insert(
-                    variant_id,
-                    FragmentList {
-                        fragments: variant_fragments,
-                        contains_boundary: false,
-                    },
-                );
-                // Re-scan from start because parsing this variant may mark a nested
-                // whitespace-sensitive named `<for>` as needed in the alternate mode.
-                idx = 0;
             }
             self.specializing_named_for_ws = false;
             self.preserve_whitespace = saved_preserve;
+            self.markup_namespace = saved_ns;
             self.opaque_style_source_scope = saved_style_scope;
             self.for_depth = saved_for_depth;
             self.current_fragment_inlined_styles = saved_frag_styles;
@@ -4412,22 +4496,58 @@ impl HtmlParser {
             result?;
         }
 
-        // Collapse preserve-only (`used_modes == 2`) or whitespace-insensitive
-        // cross-mode variants back to the base scoped ID without reparsing, moving
-        // both the fragment record and its `inlined_style_deps`.
+        // Collapse single-variant records back to `base_scoped_id` (moving
+        // `inlined_style_deps` alongside the record) and rewrite any unbuilt
+        // insensitive callsite IDs to their canonical built target ID.
         let mut rewrites: Vec<(String, String)> = Vec::new();
         for (idx, variant) in self.named_for_ws_variants.iter().enumerate() {
-            let ws_id = format!("{}~ws", variant.base_scoped_id);
-            if variant.used_modes == 2 || (!sensitive[idx] && variant.used_modes == 3) {
-                if let Some(record) = self.fragment_records.remove(&ws_id) {
-                    self.fragment_records
-                        .insert(variant.base_scoped_id.clone(), record);
+            let Some((_, _, def_ns, def_ws)) = variant.def_range else {
+                continue;
+            };
+            let single_variant = variant.built_contexts.count_ones() == 1;
+            if single_variant {
+                let primary_id = named_for_variant_id(&variant.base_scoped_id, def_ns, def_ws);
+                if primary_id != variant.base_scoped_id {
+                    if let Some(record) = self.fragment_records.remove(&primary_id) {
+                        self.fragment_records
+                            .insert(variant.base_scoped_id.clone(), record);
+                    }
+                    if let Some(deps) = self.inlined_style_deps.remove(&primary_id) {
+                        self.inlined_style_deps
+                            .insert(variant.base_scoped_id.clone(), deps);
+                    }
                 }
-                if let Some(deps) = self.inlined_style_deps.remove(&ws_id) {
-                    self.inlined_style_deps
-                        .insert(variant.base_scoped_id.clone(), deps);
+                for ns in MarkupNamespace::ALL {
+                    for preserve_ws in [false, true] {
+                        if (variant.used_contexts & ns.context_bit(preserve_ws)) == 0 {
+                            continue;
+                        }
+                        let raw_id = named_for_variant_id(&variant.base_scoped_id, ns, preserve_ws);
+                        if raw_id != variant.base_scoped_id {
+                            rewrites.push((raw_id, variant.base_scoped_id.clone()));
+                        }
+                    }
                 }
-                rewrites.push((ws_id, variant.base_scoped_id.clone()));
+            } else {
+                for ns in MarkupNamespace::ALL {
+                    let target_ns = if ns_sensitive[idx] { ns } else { def_ns };
+                    for preserve_ws in [false, true] {
+                        if (variant.used_contexts & ns.context_bit(preserve_ws)) == 0 {
+                            continue;
+                        }
+                        let target_ws = if ws_sensitive[idx] {
+                            preserve_ws
+                        } else {
+                            def_ws
+                        };
+                        let raw_id = named_for_variant_id(&variant.base_scoped_id, ns, preserve_ws);
+                        let target_id =
+                            named_for_variant_id(&variant.base_scoped_id, target_ns, target_ws);
+                        if raw_id != target_id {
+                            rewrites.push((raw_id, target_id));
+                        }
+                    }
+                }
             }
         }
         if !rewrites.is_empty() {
@@ -4784,6 +4904,9 @@ impl HtmlParser {
                 ParseOp::RestorePreserveWhitespace(previous) => {
                     self.preserve_whitespace = previous;
                 }
+                ParseOp::RestoreNamespace(previous) => {
+                    self.markup_namespace = previous;
+                }
                 ParseOp::PopOpenElement => {
                     self.open_elements.pop();
                 }
@@ -4978,6 +5101,14 @@ impl HtmlParser {
             {
                 ops.push(ParseOp::RestorePreserveWhitespace(false));
                 self.preserve_whitespace = true;
+            }
+            let next_namespace = self.markup_namespace.child_for_element(
+                element.name(),
+                element.attrs().map(|attr| (attr.name, attr.value)),
+            );
+            if next_namespace != self.markup_namespace {
+                ops.push(ParseOp::RestoreNamespace(self.markup_namespace));
+                self.markup_namespace = next_namespace;
             }
             if self.has_any_style_strategy()
                 && ((is_template && !(shadow_style_hook && depth == 0))
@@ -5377,7 +5508,7 @@ impl HtmlParser {
                 }
                 self.named_for_fragment_ids.insert(scoped_id.clone());
             }
-            let mode_bit = 1u8 << u8::from(self.preserve_whitespace);
+            let ctx_bit = self.markup_namespace.context_bit(self.preserve_whitespace);
             let variant_idx = if let Some(idx) = self
                 .named_for_ws_variants
                 .iter()
@@ -5389,22 +5520,23 @@ impl HtmlParser {
                 self.named_for_ws_variants.push(NamedForWsVariant {
                     base_scoped_id: scoped_id.clone(),
                     def_range: None,
-                    used_modes: 0,
-                    built_modes: 0,
+                    used_contexts: 0,
+                    built_contexts: 0,
                 });
                 idx
             };
             let variant = &mut self.named_for_ws_variants[variant_idx];
-            variant.used_modes |= mode_bit;
+            variant.used_contexts |= ctx_bit;
             if !element.self_closing() && !self.specializing_named_for_ws {
-                variant.def_range = Some((element.inner(), depth + 1, self.preserve_whitespace));
-                variant.built_modes |= mode_bit;
+                variant.def_range = Some((
+                    element.inner(),
+                    depth + 1,
+                    self.markup_namespace,
+                    self.preserve_whitespace,
+                ));
+                variant.built_contexts |= ctx_bit;
             }
-            if self.preserve_whitespace {
-                format!("{scoped_id}~ws")
-            } else {
-                scoped_id
-            }
+            named_for_variant_id(&scoped_id, self.markup_namespace, self.preserve_whitespace)
         } else {
             self.next_fragment_id("for")
         };

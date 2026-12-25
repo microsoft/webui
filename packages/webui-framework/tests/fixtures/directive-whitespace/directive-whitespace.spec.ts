@@ -111,6 +111,7 @@ test('whitespace-preserving elements, initial-LF directives, and shared named re
       '<article>',
       '<pre id="init-lf">\n<if condition="enabled"><span class="first">A</span></if><b class="second">B</b></pre>',
       '<pre id="lead-dir"><if condition="enabled"><span class="d1">A</span></if>\n<if condition="ready"><span class="d2">B</span></if><b class="tail">C</b></pre>',
+      '<pre id="triple-if"><if condition="enabled"><span>A</span></if>\n<if condition="ready"><span>B</span></if>\n<if condition="enabled"><span>C</span></if></pre>',
       '<pre id="num-cr">&#13;<if condition="enabled"><span class="after-cr">A</span></if><b class="cr-tail">B</b></pre>',
       '<pre id="nested-if"><if condition="enabled"><span>X</span>\n<span>Y</span></if></pre>',
       '<div id="normal-for"><for id="shared" each="item in items">\n  <span>{{item.label}}</span>\n  <i>!</i>\n</for></div>',
@@ -130,6 +131,7 @@ test('whitespace-preserving elements, initial-LF directives, and shared named re
       initOrder: [...init.children].map(el => el.className),
       leadOrder: [...lead.children].map(el => el.className),
       leadText: lead.textContent,
+      tripleText: sr.querySelector('#triple-if')!.textContent,
       crNodes: [...cr.childNodes]
         .filter(n => n.nodeType === 1 || n.nodeType === 3)
         .map(n => n.nodeType === 3 ? `T:${JSON.stringify(n.nodeValue)}` : `E:${(n as Element).className}`),
@@ -143,6 +145,7 @@ test('whitespace-preserving elements, initial-LF directives, and shared named re
   expect(ssrSnap.initOrder).toEqual(['first', 'second']);
   expect(ssrSnap.leadOrder).toEqual(['d1', 'd2', 'tail']);
   expect(ssrSnap.leadText).toBe('A\nBC');
+  expect(ssrSnap.tripleText).toBe('A\nB\nC');
   expect(ssrSnap.crNodes).toEqual(['T:"\\r"', 'E:after-cr', 'E:cr-tail']);
   expect(ssrSnap.nestedText).toBe('X\nY');
   expect(ssrSnap.normalText).toBe('Alpha!Beta!');

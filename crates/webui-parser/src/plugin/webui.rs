@@ -553,7 +553,7 @@ const TEXT_MARKER_INDEX_RADIX: usize = 10;
 const MARKUP_NAMESPACE_COUNT: usize = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum MarkupNamespace {
+pub(crate) enum MarkupNamespace {
     #[default]
     Html,
     Svg,
@@ -567,13 +567,21 @@ enum MarkupNamespace {
 }
 
 impl MarkupNamespace {
+    pub(crate) const ALL: [Self; MARKUP_NAMESPACE_COUNT] = [
+        Self::Html,
+        Self::Svg,
+        Self::MathMl,
+        Self::MathMlTextIntegration,
+        Self::MathMlDynamicAnnotationXml,
+    ];
+
     #[inline]
-    fn is_html_context(self) -> bool {
+    pub(crate) fn is_html_context(self) -> bool {
         matches!(self, Self::Html | Self::MathMlTextIntegration)
     }
 
     #[inline]
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         match self {
             Self::Html => 0,
             Self::Svg => 1,
@@ -581,6 +589,21 @@ impl MarkupNamespace {
             Self::MathMlTextIntegration => 3,
             Self::MathMlDynamicAnnotationXml => 4,
         }
+    }
+
+    /// Single-bit key for an exact `(namespace, preserve_whitespace)` context pair.
+    #[inline]
+    pub(crate) fn context_bit(self, preserve_whitespace: bool) -> u16 {
+        1u16 << (self.index() * 2 + usize::from(preserve_whitespace))
+    }
+
+    /// Compute the child markup namespace for `tag_name` with `attrs`.
+    pub(crate) fn child_for_element<'a>(
+        self,
+        tag_name: &str,
+        attrs: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+    ) -> Self {
+        child_namespace_for_tag(self, tag_name, || classify_annotation_encoding(attrs))
     }
 }
 
@@ -925,13 +948,14 @@ struct SectionCompileContext {
 
 #[derive(Clone, Copy, Default)]
 struct FragmentTextMode {
+    namespace: MarkupNamespace,
     ignore_initial_lf: bool,
     preserve_whitespace: bool,
 }
 
 /// Fast ASCII case-insensitive check for whether template markup contains any
 /// `<noscript` opening tag.
-pub(super) fn contains_noscript_tag(html: &str) -> bool {
+pub(crate) fn contains_noscript_tag(html: &str) -> bool {
     let bytes = html.as_bytes();
     const NEEDLE: &[u8] = b"noscript";
     let mut i = 0;
@@ -1102,7 +1126,7 @@ impl<'a> TemplateSource<'a> {
 
     fn with_trimmed_leading_boundary(mut self) -> Self {
         let html = self.html();
-        let trimmed = html.trim_start();
+        let trimmed = html.trim_start_matches(crate::is_html_ascii_whitespace);
         let leading = html.len() - trimmed.len();
         if (trimmed.is_empty() || trimmed.starts_with('<'))
             && crate::is_formatting_whitespace(&html[..leading])
@@ -3042,6 +3066,7 @@ fn finalize_template_section(
         &nodes,
         0,
         FragmentTextMode {
+            namespace: meta.initial_namespace,
             ignore_initial_lf: false,
             preserve_whitespace: meta.initial_preserve_whitespace,
         },
@@ -3117,9 +3142,14 @@ fn process_fragment_children(
     // Browser HTML parsing merges adjacent emitted text into a single Text node.
     // Track that here so marker-free locator paths match the real client DOM.
     let mut previous_emitted_text = false;
+    // True when a stripped `<if>`/`<for>` directive marker appeared after the
+    // most recent emitted static text node. Any subsequent static text run is
+    // routed to `text_runs` so browser parsing does not merge the two runs across
+    // the stripped directive boundary.
+    let mut directive_since_last_text = false;
     // True once any bytes have been written to `out` for this parent's children.
     // Used to protect a newline that becomes newly leading in `meta.h` after
-    // stripped directives inside `<pre>`/`<textarea>`/`<listing>`.
+    // stripped directives inside HTML `<pre>`/`<textarea>`/`<listing>`.
     let mut emitted_any_html = false;
     let mut slot_orders = std::collections::BTreeMap::<usize, usize>::new();
     let mut ssr_children = SsrChildren::default();
@@ -3132,7 +3162,19 @@ fn process_fragment_children(
                 && ((index > 0 && is_raw_text_marker(&nodes[index - 1], text_bindings))
                     || (index + consumed < nodes.len()
                         && is_raw_text_marker(&nodes[index + consumed], text_bindings)));
-            if has_dynamic || adjacent_to_raw {
+            let static_text = if has_dynamic || adjacent_to_raw {
+                String::new()
+            } else {
+                collect_static_text(&parts)
+            };
+            let should_emit_static = !has_dynamic
+                && !adjacent_to_raw
+                && !static_text.is_empty()
+                && (text_mode.preserve_whitespace
+                    || !crate::is_formatting_whitespace(&static_text));
+            let split_after_directive =
+                should_emit_static && previous_emitted_text && directive_since_last_text;
+            if has_dynamic || adjacent_to_raw || split_after_directive {
                 // Decode HTML entities in static parts so that runtime
                 // textContent assignment renders decoded characters
                 // (e.g. `&gt;` → `>`).  Static-only text runs are
@@ -3152,28 +3194,22 @@ fn process_fragment_children(
                     is_raw,
                 ));
                 ssr_children.text(ssr_layout, text_runs.len() - 1);
-            } else {
-                let static_text = collect_static_text(&parts);
-                if !static_text.is_empty()
-                    && (text_mode.preserve_whitespace
-                        || !crate::is_formatting_whitespace(&static_text))
+            } else if should_emit_static {
+                if text_mode.ignore_initial_lf
+                    && !emitted_any_html
+                    && index > 0
+                    && starts_with_html5_initial_lf(&static_text)
                 {
-                    if text_mode.ignore_initial_lf
-                        && !emitted_any_html
-                        && index > 0
-                        && starts_with_html5_initial_lf(&static_text)
-                    {
-                        out.push('\n');
-                    }
-                    out.push_str(&static_text);
-                    emitted_any_html = true;
-                    if !is_ignored_initial_lf(&static_text, text_mode, index)
-                        && !previous_emitted_text
-                    {
-                        child_index += 1;
-                        ssr_children.node(ssr_layout, 3);
-                        previous_emitted_text = true;
-                    }
+                    out.push('\n');
+                }
+                out.push_str(&static_text);
+                emitted_any_html = true;
+                if !is_ignored_initial_lf(&static_text, text_mode, index) && !previous_emitted_text
+                {
+                    child_index += 1;
+                    ssr_children.node(ssr_layout, 3);
+                    previous_emitted_text = true;
+                    directive_since_last_text = false;
                 }
             }
             index += consumed;
@@ -3193,6 +3229,7 @@ fn process_fragment_children(
                             before_index: child_index,
                             order,
                         });
+                        directive_since_last_text = true;
                     }
                 } else if let Some(idx) = parse_marker_index(data, "r:") {
                     if let Some(slot) = repeat_slots.get_mut(idx) {
@@ -3204,6 +3241,7 @@ fn process_fragment_children(
                             before_index: child_index,
                             order,
                         });
+                        directive_since_last_text = true;
                     }
                 } else {
                     out.push_str("<!--");
@@ -3213,6 +3251,7 @@ fn process_fragment_children(
                     child_index += 1;
                     ssr_children.node(ssr_layout, 8);
                     previous_emitted_text = false;
+                    directive_since_last_text = false;
                 }
             }
             FragmentNode::Text(text) => {
@@ -3232,6 +3271,7 @@ fn process_fragment_children(
                         child_index += 1;
                         ssr_children.node(ssr_layout, 3);
                         previous_emitted_text = true;
+                        directive_since_last_text = false;
                     }
                 }
             }
@@ -3258,6 +3298,7 @@ fn process_fragment_children(
                 emitted_any_html = true;
                 child_index += 1;
                 previous_emitted_text = false;
+                directive_since_last_text = false;
             }
         }
 
@@ -3383,13 +3424,22 @@ fn serialize_fragment_element(
     } else {
         ssr_layout
     };
+    let child_namespace = parent_text_mode.namespace.child_for_element(
+        &element.tag_name,
+        element
+            .attrs
+            .iter()
+            .map(|attr| (attr.name.as_str(), attr.value.as_deref())),
+    );
     let is_shadow_template = element.tag_name.eq_ignore_ascii_case("template")
         && element
             .attrs
             .iter()
             .any(|attr| attr.name.eq_ignore_ascii_case("shadowrootmode"));
     let child_text_mode = FragmentTextMode {
-        ignore_initial_lf: crate::ignores_initial_lf_tag(&element.tag_name),
+        namespace: child_namespace,
+        ignore_initial_lf: parent_text_mode.namespace.is_html_context()
+            && crate::ignores_initial_lf_tag(&element.tag_name),
         preserve_whitespace: parent_text_mode.preserve_whitespace
             || (crate::preserves_whitespace_tag(&element.tag_name) && !is_shadow_template),
     };
