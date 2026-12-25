@@ -501,6 +501,7 @@ function commitKeyIdentity(state: RepeatKeyState): void {
   const oldKeys = state.keys;
   state.keys = state.nextKeys;
   (state.nextKeys = oldKeys).length = 0;
+  state.d = false;
 }
 
 /** Release retained keys and scratch indexes when a repeat loses its identity. */
@@ -636,34 +637,31 @@ function reconcileByKey(
           removeRange(host, rep, container, 0, oldLen, oldKeys);
           map.clear();
         }
-        if (midCount) {
-          state.d = true;
-          try {
-            const lis = moved ? computeLis(sources!, midCount) : undefined;
-            let lisIdx = lis ? lis.length - 1 : -1;
-            for (let i = midCount - 1; i >= 0; i--) {
-              const instance = midInstances[i];
-              if (lisIdx >= 0 && i === lis![lisIdx]) lisIdx--;
-              else if (!sources![i]) {
-                let runStart = i;
-                while (runStart > 0 && !sources![runStart - 1]) runStart--;
-                ref = insertNewRange(host, ref, container, midInstances, runStart, i + 1);
-                i = runStart;
-                continue;
-              } else if (moved) host.$insertInstanceBefore(ref, container, instance);
-              ref = instance.nodes[0] ?? ref;
-            }
-          } catch (err) {
-            for (let i = midCount; i--;) {
-              if (!sources![i]) host.$removeInstance(midInstances[i]);
-            }
-            throw err;
+        state.d = true;
+        try {
+          const lis = moved ? computeLis(sources!, midCount) : undefined;
+          let lisIdx = lis ? lis.length - 1 : -1;
+          for (let i = midCount - 1; i >= 0; i--) {
+            const instance = midInstances[i];
+            if (lisIdx >= 0 && i === lis![lisIdx]) lisIdx--;
+            else if (!sources![i]) {
+              let runStart = i;
+              while (runStart > 0 && !sources![runStart - 1]) runStart--;
+              ref = insertNewRange(host, ref, container, midInstances, runStart, i + 1);
+              i = runStart;
+              continue;
+            } else if (moved) host.$insertInstanceBefore(ref, container, instance);
+            ref = instance.nodes[0] ?? ref;
           }
-          state.d = false;
-        }
-        if (map.size) {
-          changed = true;
-          for (const oldIdx of map.values()) host.$removeInstance(instances[oldIdx]);
+          if (map.size) {
+            changed = true;
+            for (const oldIdx of map.values()) host.$removeInstance(instances[oldIdx]);
+          }
+        } catch (err) {
+          for (let i = midCount; i--;) {
+            if (!sources![i]) host.$removeInstance(midInstances[i]);
+          }
+          throw err;
         }
       }
     } finally {

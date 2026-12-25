@@ -2617,6 +2617,51 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
       syncRepeat(dMoveHost, dMoveRep);
       assert.deepEqual(dMoveBox.labels(), ['Y1', 'Y2', 'Y3', 'Y4'], 'invalid-key fallback after partial move displays items in order');
       assert.deepEqual(dMoveRep.keyState!.keys, []);
+
+      // 13. Disposal failure ($removeInstance throws, e.g. author w-ref setter) after a successful
+      //     move ([a,b,c,d] -> [b,c,a] moves `a`, then disposing `d` throws): state.d must stay true
+      //     so restoring [a,b,c,d] repairs DOM order back to [a,b,c,d] instead of short-circuiting.
+      const dispBox = new LinkedContainer();
+      const dispAnchor = makeLinkedNode(8, 'disp-anchor');
+      dispBox.insertBefore(dispAnchor, null);
+      const da = { id: 'a' }, db = { id: 'b' }, dc = { id: 'c' }, dd = { id: 'd' };
+      let dispList = [da, db, dc, dd];
+      const dispInsts = dispList.map((v) => {
+        const el = makeLinkedNode(1, v.id);
+        dispBox.insertBefore(el, null);
+        const inst = itemInstance(v);
+        inst.meta = rowMeta;
+        inst.container = dispBox as unknown as ParentNode & Node;
+        inst.nodes = [el as unknown as Node];
+        return inst;
+      });
+      let failDispose = true;
+      const dispHost: RepeatHost = {
+        ...repeatHost(dispList, [], [], [], []),
+        $resolveValue: () => dispList,
+        $insertInstanceBefore: insertLinkedInstanceBefore,
+        $removeInstance: (inst) => {
+          if (failDispose && (inst.scope!.value as { id: string }).id === 'd') {
+            failDispose = false;
+            throw new Error('dispose failed');
+          }
+          for (const n of inst.nodes) {
+            const ln = n as unknown as LinkedNode;
+            ln.parentNode?.removeChild(ln);
+          }
+        },
+      };
+      const dispRep = keyedRepeatBinding(dispList, dispInsts, 'id', ['a', 'b', 'c', 'd']);
+      dispRep.container = dispBox as unknown as ParentNode & Node;
+      dispRep.start = dispAnchor as unknown as Comment;
+      dispList = [db, dc, da];
+      assert.throws(() => syncRepeat(dispHost, dispRep), /dispose failed/);
+      assert.deepEqual(dispBox.labels(), ['b', 'c', 'd', 'a'], 'a moved before disposing d threw');
+      assert.equal(dispRep.keyState!.d, true, 'state.d stays pending when disposal fails after move');
+      dispList = [da, db, dc, dd];
+      syncRepeat(dispHost, dispRep);
+      assert.deepEqual(dispBox.labels(), ['a', 'b', 'c', 'd'], 'restoring original refs repairs DOM order after disposal throw');
+      assert.equal(dispRep.keyState!.d, false);
     } finally {
       console.warn = origWarn;
     }
