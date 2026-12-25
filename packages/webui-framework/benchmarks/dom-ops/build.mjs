@@ -48,7 +48,7 @@ function standardShellHtml(title) {
 }
 
 async function buildWebuiLightApp({ distDir }) {
-  const { Protocol, buildWebuiProtocol, addons } = await loadWorkspaceWebui();
+  const { Protocol, buildWebuiProtocol, createRuntimeDefines, addons } = await loadWorkspaceWebui();
 
   const id = "webui-light";
   const outDir = resolve(distDir, id);
@@ -80,6 +80,7 @@ async function buildWebuiLightApp({ distDir }) {
     const { bundleBytes } = await bundleBrowserEntry({
       entryPoint: resolve(here, "apps", "webui-light", "entry.ts"),
       outfile: resolve(outDir, "app.js"),
+      define: createRuntimeDefines(built),
       useWorkspaceSrc: true,
     });
 

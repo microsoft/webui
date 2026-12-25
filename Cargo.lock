@@ -2239,6 +2239,8 @@ dependencies = [
  "microsoft-webui-discovery",
  "microsoft-webui-handler",
  "microsoft-webui-parser",
+ "microsoft-webui-projection",
+ "microsoft-webui-protocol",
  "microsoft-webui-tokens",
  "rayon",
  "serde",

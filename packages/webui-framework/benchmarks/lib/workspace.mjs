@@ -124,13 +124,14 @@ export async function loadWorkspaceWebui() {
   }
 
   try {
-    const [{ Protocol }, { build: buildWebuiProtocol }] = await Promise.all([
+    const [{ Protocol }, { build: buildWebuiProtocol, createRuntimeDefines }] = await Promise.all([
       import(pathToFileURL(indexPath).href),
       import(pathToFileURL(buildPath).href),
     ]);
     return {
       Protocol,
       buildWebuiProtocol,
+      createRuntimeDefines,
       addons: {
         runtime: process.env.WEBUI_ADDON_PATH ?? null,
         build: process.env.WEBUI_BUILD_ADDON_PATH ?? null,

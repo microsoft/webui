@@ -42,8 +42,8 @@ pub mod streaming;
 mod style_bundle;
 
 pub use capabilities::{
-    derive_required_capabilities, verify_retained_client_modules, RequiredCapabilities,
-    RequiredStyleCapability,
+    derive_required_capabilities, verify_retained_client_modules, verify_retained_runtime_features,
+    RequiredCapabilities, RequiredStyleCapability,
 };
 pub use chunk_groups::{ChunkGroup, ChunkGroupComponent, ChunkGroupKind};
 pub use component_assets::{render_component_assets, ComponentAssetFile, ComponentAssetGraph};
@@ -52,9 +52,10 @@ pub use external_projection::{compile_projection, ExternalProjection, ExternalPr
 pub use lazy_scripts::{GeneratedDeclaration, GeneratedModule, GeneratedSidecar};
 pub use prepared_build::{prepare_build, PreparedBuild};
 pub use runtime_features::{
-    derive_runtime_features, refine_runtime_features_for_source, runtime_defines,
-    source_may_create_client_elements, FEATURE_ALL, FEATURE_CLIENT_MOUNT, FEATURE_CONDITIONS,
-    FEATURE_FOR, FEATURE_FORMS, FEATURE_RAW_HTML, FEATURE_STREAMING,
+    derive_runtime_features, derive_runtime_features_for_entry, refine_runtime_features_for_source,
+    runtime_defines, source_may_create_client_elements, FEATURE_ALL, FEATURE_CLIENT_MOUNT,
+    FEATURE_CONDITIONS, FEATURE_FOR, FEATURE_FORMS, FEATURE_HYDRATE, FEATURE_RAW_HTML,
+    FEATURE_STREAMING,
 };
 pub use source_projection::FULL_STATE_WARNING;
 pub use webui_handler::lazy_packs::{
@@ -1308,8 +1309,9 @@ fn build_protocol_inner_with_sources(
             && component.navigation_mode == Some(webui_protocol::StateProjectionMode::None as i32)
             && runtime_features::is_inert_static_scriptless_json(&component.template_json);
     }
-    let mut derived_runtime_features = runtime_features::derive_runtime_features(
+    let mut derived_runtime_features = runtime_features::derive_runtime_features_for_entry(
         &protocol,
+        Some(&options.entry),
         &component_templates,
         !component_asset_graph.files.is_empty(),
     );

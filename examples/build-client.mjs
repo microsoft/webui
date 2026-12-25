@@ -91,14 +91,21 @@ export async function runWebUIBuild({
 }
 
 export async function runWebUIClientBuild(options = {}) {
-  const { esbuild, compileProjection } = await loadBuildTools();
+  const { esbuild, compileProjection, createRuntimeDefines } = await loadBuildTools();
+  const watch = process.argv.includes("--watch");
+  const { runtimeFeatures, defines, ...rest } = options;
+  const development = rest.development ?? watch;
+  const mergedDefines = runtimeFeatures !== undefined
+    ? { ...createRuntimeDefines(runtimeFeatures, { development }), ...defines }
+    : defines;
   return buildExampleClient(esbuild, compileProjection, {
     project: workspaceRoot,
     entries: { index: path.resolve("src/index.ts") },
     outDir: path.resolve("dist"),
     color: process.argv.includes("--color=true") ? true : undefined,
-    ...options,
-  }, process.argv.includes("--watch"));
+    ...rest,
+    ...(mergedDefines ? { defines: mergedDefines } : {}),
+  }, watch);
 }
 
 const invokedPath = process.argv[1];
