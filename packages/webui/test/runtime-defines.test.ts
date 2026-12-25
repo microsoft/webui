@@ -122,12 +122,20 @@ test("createViteConfig, createEsbuildOptions, and createRolldownOptions auto-wir
     viteRollup.plugins![0].config({ define: viteRollup.define }, { command: "serve" }),
     { define: { __WEBUI_DEV__: "true" } },
   );
+  // Composing `{ ...viteRollup.define, APP_FLAG: '"true"' }` still enables dev during `vite serve`.
+  assert.deepEqual(
+    viteRollup.plugins![0].config(
+      { define: { ...viteRollup.define, APP_FLAG: '"true"' } },
+      { command: "serve" },
+    ),
+    { define: { __WEBUI_DEV__: "true" } },
+  );
   assert.equal(
     viteRollup.plugins![0].config({ define: viteRollup.define }, { command: "build" }),
     undefined,
   );
   assert.equal(
-    viteRollup.plugins![0].config({ define: { __WEBUI_DEV__: "false" } }, { command: "serve" }),
+    viteRollup.plugins![0].config({ define: { __WEBUI_DEV__: "globalThis.__CUSTOM_DEV__" } }, { command: "serve" }),
     undefined,
   );
   assert.equal(viteRollup.build.rollupOptions?.output.onlyExplicitManualChunks, true);

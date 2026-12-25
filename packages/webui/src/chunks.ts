@@ -1251,9 +1251,11 @@ export function createViteConfig(
   if (define && !explicitDev && defines !== false) {
     // Keep `__WEBUI_DEV__: "false"` in `define` as a production-safe fallback
     // (even if a caller spreads `{ ...createViteConfig(prepared), plugins: [...] }`),
-    // and let the plugin flip `__WEBUI_DEV__` to `"true"` during `vite serve`
-    // unless the user supplied an explicit `define.__WEBUI_DEV__` override.
-    const defaultDefine = define;
+    // and let the plugin flip the automatic `"false"` fallback to `"true"` during
+    // `vite serve` (including when composed via `{ ...fragment.define, ... }`)
+    // while preserving non-default custom `__WEBUI_DEV__` expressions. Callers
+    // wanting `__WEBUI_DEV__: "false"` even in `vite serve` pass
+    // `{ defines: { development: false } }` or `{ define: { __WEBUI_DEV__: "false" } }`.
     plugins = [
       {
         name: "webui:runtime-defines",
@@ -1261,11 +1263,8 @@ export function createViteConfig(
           if (env.command !== "serve") {
             return undefined;
           }
-          if (
-            userConfig.define &&
-            userConfig.define !== defaultDefine &&
-            "__WEBUI_DEV__" in userConfig.define
-          ) {
+          const existing = userConfig.define?.__WEBUI_DEV__;
+          if (existing !== undefined && existing !== "false") {
             return undefined;
           }
           return {
