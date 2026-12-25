@@ -81,9 +81,11 @@ proptest! {
             "l": layout,
         }).to_string();
         let proto = protocol_with_template_json("prop-box", json);
-        if let Ok(code) = emit_js_client(&proto, &JsClientOptions::default()) {
-            prop_assert!(!code.contains("eval("));
-            prop_assert!(!code.contains("new Function"));
+        if let Ok(output) = emit_js_client(&proto, &JsClientOptions::default()) {
+            for file in &output.files {
+                prop_assert!(!file.content.contains("eval("));
+                prop_assert!(!file.content.contains("new Function"));
+            }
         }
     }
 
