@@ -124,6 +124,7 @@ export interface AotLeafRepeat {
   mp?: Map<AotKey, number>;
   w?: boolean;
   y?: boolean;
+  pr?: boolean;
 }
 
 /** General `<for>` repeat state (supports nested `<if>`, `<for>`, custom elements, events, refs). */

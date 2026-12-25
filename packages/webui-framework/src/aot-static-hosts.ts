@@ -77,12 +77,24 @@ function defineStaticHostFor(tag: string, spec: AotComponentSpec): void {
     override connectedCallback(): void {
       const sp = this.$s ?? aotRegistry.get(this.localName);
       if (sp && !this.$h && !this.$mp && (this.shadowRoot || (!sp.sd && this.firstChild))) {
-        const hasPendingWrite = Boolean(peekPendingParentState(this) || this.$dr?.size);
+        const pending = peekPendingParentState(this);
+        let hadPendingAttr = false;
+        if (pending?.a) {
+          hadPendingAttr = true;
+          for (const attrName of pending.a) {
+            const prop = b.attrRoot(sp, attrName);
+            if (prop) (this.$dr ??= new Set()).add(prop);
+          }
+          delete pending.a;
+          if (!pending.d && !pending.s) takePendingParentState(this);
+        }
+        const hasPendingWrite = Boolean(pending?.d || pending?.s || this.$dr?.size);
         this.$s = sp;
         this.$sr = true;
         this.$st = 1;
         b.prime(this, sp);
         if (hasPendingWrite) this.$wake(sp);
+        else if (hadPendingAttr) unblockRenderWork(this);
         return;
       }
       super.connectedCallback();

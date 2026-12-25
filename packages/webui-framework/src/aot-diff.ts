@@ -692,6 +692,7 @@ function hydrateRepeatCommon(
   if (!count) return;
 
   if (rep.f === 0) {
+    rep.pr = host.$i(rep.col, rep.s) || undefined;
     const rows = rep.rs;
     rows.length = count;
     let valid = 0;
@@ -1136,8 +1137,11 @@ function syncRepeatCore(host: AotHost, rep: AotRepeat, resolved: unknown, full?:
 /** Reconcile a fast monomorphic leaf `<for>` repeat. */
 export function _forF(host: AotHost, rep: AotLeafRepeat | undefined, resolved: unknown, full?: boolean): void {
   if (!rep) return;
-  if (host.$i(rep.col, rep.s) && !host.$x && rep.rs.length > 0) return;
-  syncRepeatCore(host, rep, resolved, full);
+  const partial = host.$i(rep.col, rep.s);
+  if (partial && !host.$x && rep.rs.length > 0) return;
+  const wasPartial = !!rep.pr;
+  rep.pr = partial || undefined;
+  syncRepeatCore(host, rep, resolved, full || (wasPartial && !partial));
 }
 
 function hasAncestorItem(scope: AotScope | undefined, item: unknown, block: AotBlockSpec): boolean {

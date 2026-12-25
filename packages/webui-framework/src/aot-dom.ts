@@ -319,12 +319,7 @@ export function _sa(node: Node | undefined, name: string, value: unknown): void 
   const text = value == null ? null : String(value);
   if (el.getAttribute(name) === text) return;
   if (isUnupgradedCustomElement(el)) {
-    blockRenderWork(
-      el,
-      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-        ? 'the component has not upgraded'
-        : 'blocked',
-    );
+    queuePendingParentAttr(el, name);
   }
   if (text === null) el.removeAttribute(name);
   else el.setAttribute(name, text);
@@ -335,12 +330,7 @@ export function _sb(node: Node | undefined, name: string, value: boolean): void 
   const el = node as Element | undefined;
   if (!el || el.hasAttribute(name) === value) return;
   if (isUnupgradedCustomElement(el)) {
-    blockRenderWork(
-      el,
-      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-        ? 'the component has not upgraded'
-        : 'blocked',
-    );
+    queuePendingParentAttr(el, name);
   }
   if (value) el.setAttribute(name, '');
   else el.removeAttribute(name);
@@ -357,6 +347,7 @@ export function _sp(host: AotHost, node: Node | undefined, name: string, value: 
 export interface PendingParentState {
   s?: Record<string, unknown>;
   d?: Record<string, unknown>;
+  a?: Set<string>;
 }
 
 const pendingParentState = new WeakMap<Element, PendingParentState>();
@@ -373,6 +364,18 @@ function isUnupgradedCustomElement(el: Element): boolean {
   return ctor
     ? WEBUI_SET_STATE_KEY in (ctor.prototype as object)
     : !!(isKnownWebUITag?.(tag) || window.__webui?.templates?.[tag]);
+}
+
+function queuePendingParentAttr(el: Element, name: string): void {
+  let pending = pendingParentState.get(el);
+  if (!pending) pendingParentState.set(el, pending = {});
+  blockRenderWork(
+    el,
+    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? 'the component has not upgraded'
+      : 'blocked',
+  );
+  (pending.a ??= new Set()).add(name);
 }
 
 export function queuePendingParentState(

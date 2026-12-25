@@ -1359,3 +1359,152 @@ test("AOT late registration: pending parent acts as hydration barrier so child r
   }
 });
 
+test("AOT regressions: projected-SSR leaf repeat same-identity patch and pre-upgrade static-host attribute activation", async () => {
+  const { Protocol, buildWebuiProtocol } = await loadWorkspaceWebui();
+  const tmp = await mkdtemp(resolve(os.tmpdir(), "webui-aot-proj-attr-"));
+  const srcDir = resolve(tmp, "src");
+  await mkdir(srcDir, { recursive: true });
+
+  const files = {
+    "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><proj-host></proj-host><script type="module" src="/app.js"></script></body></html>`,
+    "proj-host/proj-host.html": `<template><ul><for each="r in rows" key="{{r.id}}"><li class="row">{{r.label}}</li></for></ul><attr-badge heading="{{badgeText}}"></attr-badge><idle-badge heading="Unchanged"></idle-badge></template>`,
+    "proj-host/proj-host.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class ProjHost extends WebUIElement {
+        @observable badgeText = "Initial";
+        protected override hydratedCallback(): void {
+          (window as Record<string, unknown>).__PROJ_HOST__ = this;
+        }
+      }
+      ProjHost.define("proj-host");
+    `,
+    "attr-badge/attr-badge.html": `<template><em class="ab">{{heading}}</em></template>`,
+    "idle-badge/idle-badge.html": `<template><em class="ib">{{heading}}</em></template>`,
+  };
+
+  try {
+    for (const [rel, content] of Object.entries(files)) {
+      const full = resolve(srcDir, rel);
+      await mkdir(dirname(full), { recursive: true });
+      await writeFile(full, content, "utf8");
+    }
+    const built = buildWebuiProtocol({
+      appDir: srcDir,
+      entry: "index.html",
+      css: "style",
+      dom: "light",
+      plugin: "webui",
+      emitJsClient: true,
+    });
+    for (const [rel, content] of Object.entries(built.jsClientFiles)) {
+      const dest = resolve(tmp, rel);
+      await mkdir(dirname(dest), { recursive: true });
+      await writeFile(dest, content, "utf8");
+    }
+
+    const protocol = new Protocol(built.protocol, { plugin: "webui" });
+    // Render SSR HTML with full row objects, then simulate a projected SSR payload
+    // where `rows` is marked partial (`r.label` omitted in `#webui-data`).
+    const fullSsrHtml = protocol
+      .render(
+        { rows: [{ id: 1, label: "SSR-Label" }], badgeText: "Initial" },
+        { requestPath: "/" },
+      )
+      .toString("utf8");
+    const ssrHtml = fullSsrHtml.replace(
+      `"rows":[{"id":1,"label":"SSR-Label"}]`,
+      `"rows":[{"id":1}]`,
+    );
+
+    const aotBundle = await bundleBrowserEntry({
+      stdin: {
+        contents: [
+          `import { startRuntime, renderCompletion, defineAotStaticHosts, getSSRState } from "@microsoft/webui-framework/aot.js";`,
+          `import { registerAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientEntry))};`,
+          `import ${JSON.stringify(resolve(srcDir, "proj-host/proj-host.ts"))};`,
+          `registerAotClient();`,
+          // Start WITHOUT staticHosts yet so attr-badge & idle-badge stay unupgraded
+          // while parent mutates attr-badge's heading attribute!
+          `startRuntime({`,
+          `  renderCompletion,`,
+          `  staticHosts: () => { (window as Record<string, unknown>).__DEFINE_STATIC__ = defineAotStaticHosts; },`,
+          `});`,
+        ].join("\n"),
+        resolveDir: srcDir,
+        sourcefile: "proj-entry.ts",
+        loader: "ts",
+      },
+      plugins: [createAotAliasPlugin()],
+      useWorkspaceSrc: true,
+      minify: true,
+    });
+
+    const server = await startFixtureServer(new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: ssrHtml }],
+      ["/app.js", { type: "text/javascript; charset=utf-8", body: aotBundle.outputText }],
+    ]));
+    const chromium = loadChromium();
+    const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+      await page.waitForFunction(() => Boolean(window.__PROJ_HOST__));
+
+      const res = await page.evaluate(async () => {
+        const host = window.__PROJ_HOST__;
+        // 1. Projected SSR leaf repeat: mutate the SAME row object in place to fill in
+        //    the previously missing field, then pass the same object reference via setState.
+        const row0 = host.$ts?.rows?.[0] ?? { id: 1 };
+        row0.label = "Hydrated-Same-Identity";
+        host.setState({ rows: [row0] });
+        await host.$whenRendered();
+        const leafText = host.querySelector(".row")?.textContent;
+
+        // 2. Pre-upgrade attribute write on unupgraded static host BEFORE defineAotStaticHosts().
+        host.badgeText = "PreUpgradeAttr";
+        // Let host's render microtask run `_sa` while <attr-badge> is STILL unupgraded!
+        await Promise.resolve();
+        await Promise.resolve();
+        const attrBeforeUpgrade = host.querySelector("attr-badge")?.getAttribute("heading");
+        // Now run delayed static-host registration and verify render completion unblocks & wakes <attr-badge>!
+        window.__DEFINE_STATIC__();
+        await host.$whenRendered();
+
+        const attrBadge = host.querySelector("attr-badge");
+        const idleBadge = host.querySelector("idle-badge");
+        return {
+          leafText,
+          attrBeforeUpgrade,
+          attrBadgeText: attrBadge?.querySelector(".ab")?.textContent,
+          attrBadgeHydrated: Boolean(attrBadge?.$h),
+          idleBadgeDormant: Boolean(idleBadge?.$st && !idleBadge?.$h),
+        };
+      });
+
+      assert.equal(
+        res.leafText,
+        "Hydrated-Same-Identity",
+        "leaf repeat transitioning from partial SSR must patch same-identity row objects",
+      );
+      assert.equal(res.attrBeforeUpgrade, "PreUpgradeAttr");
+      assert.equal(
+        res.attrBadgeText,
+        "PreUpgradeAttr",
+        "pre-upgrade attribute write must wake StaticAotHost and patch its template",
+      );
+      assert.equal(res.attrBadgeHydrated, true);
+      assert.equal(
+        res.idleBadgeDormant,
+        true,
+        "unchanged SSR static host must remain dormant after defineAotStaticHosts()",
+      );
+    } finally {
+      await browser.close();
+      await server.close();
+    }
+  } finally {
+    await rm(tmp, { force: true, recursive: true });
+  }
+});
+
