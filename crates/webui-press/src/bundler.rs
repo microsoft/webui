@@ -1285,16 +1285,149 @@ fn import_specifiers(input: &str) -> Vec<&str> {
     specifiers
 }
 
+/// Scan from inside a template literal (after `` ` `` or after `}` closing a
+/// `${...}` substitution), returning `(next_cursor, entered_expr)`.
+fn scan_template_chunk(bytes: &[u8], mut cursor: usize) -> (usize, bool) {
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'\\' => cursor = (cursor + 2).min(bytes.len()),
+            b'`' => return (cursor + 1, false),
+            b'$' if cursor + 1 < bytes.len() && bytes[cursor + 1] == b'{' => {
+                return (cursor + 2, true);
+            }
+            _ => cursor += 1,
+        }
+    }
+    (bytes.len(), false)
+}
+
+/// Return whether a `/` at `cursor` can begin a JS regex literal (rather than
+/// division), based on the preceding non-whitespace token.
+fn can_start_regex(input: &str, cursor: usize) -> bool {
+    let bytes = input.as_bytes();
+    let mut i = cursor;
+    while i > 0 {
+        i -= 1;
+        if bytes[i].is_ascii_whitespace() {
+            continue;
+        }
+        let b = bytes[i];
+        if matches!(b, b')' | b']' | b'"' | b'\'' | b'`') {
+            return false;
+        }
+        if !is_identifier_byte(b) {
+            return true;
+        }
+        let end = i + 1;
+        while i > 0 && is_identifier_byte(bytes[i - 1]) {
+            i -= 1;
+        }
+        return matches!(
+            &bytes[i..end],
+            b"return"
+                | b"case"
+                | b"throw"
+                | b"in"
+                | b"of"
+                | b"typeof"
+                | b"void"
+                | b"delete"
+                | b"new"
+                | b"yield"
+                | b"await"
+                | b"else"
+                | b"do"
+        );
+    }
+    true
+}
+
+/// Skip a regex literal starting at `cursor` (`bytes[cursor] == b'/'`), or
+/// return `None` if an unclosed `/` hits a newline/EOF.
+fn skip_regex_literal(bytes: &[u8], cursor: usize) -> Option<usize> {
+    let mut i = cursor + 1;
+    let mut in_class = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' | b'\r' => return None,
+            b'\\' => i = (i + 2).min(bytes.len()),
+            b'[' => {
+                in_class = true;
+                i += 1;
+            }
+            b']' if in_class => {
+                in_class = false;
+                i += 1;
+            }
+            b'/' if !in_class => {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                return Some(i);
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_dep_non_code(
+    input: &str,
+    cursor: usize,
+    template_braces: &mut Vec<usize>,
+) -> Option<usize> {
+    let bytes = input.as_bytes();
+    match bytes[cursor] {
+        b'\'' | b'"' => Some(skip_quoted_js(input, cursor, bytes[cursor])),
+        b'`' => {
+            let (next, entered) = scan_template_chunk(bytes, cursor + 1);
+            if entered {
+                template_braces.push(0);
+            }
+            Some(next)
+        }
+        b'{' if !template_braces.is_empty() => {
+            if let Some(depth) = template_braces.last_mut() {
+                *depth += 1;
+            }
+            Some(cursor + 1)
+        }
+        b'}' if !template_braces.is_empty() => {
+            let depth = template_braces.pop().unwrap_or(0);
+            if depth > 0 {
+                template_braces.push(depth - 1);
+                return Some(cursor + 1);
+            }
+            let (next, entered) = scan_template_chunk(bytes, cursor + 1);
+            if entered {
+                template_braces.push(0);
+            }
+            Some(next)
+        }
+        b'/' if cursor + 1 < bytes.len() && bytes[cursor + 1] == b'/' => {
+            Some(skip_line_comment(input, cursor))
+        }
+        b'/' if cursor + 1 < bytes.len() && bytes[cursor + 1] == b'*' => {
+            Some(skip_block_comment(input, cursor))
+        }
+        b'/' if can_start_regex(input, cursor) => skip_regex_literal(bytes, cursor),
+        _ => None,
+    }
+}
+
 /// Extract all statically known `import`, `export ... from`, and `require()`
-/// module specifiers (byte-safe on arbitrary UTF-8 JS/TS), returning `None` to
-/// fail closed when a computed/non-literal `import(...)` or `require(...)` call
-/// cannot be statically resolved.
+/// module specifiers (byte-safe on arbitrary UTF-8 JS/TS), scanning inside
+/// template `${...}` expressions and skipping regex literals, and returning
+/// `None` to fail closed when a computed/non-literal `import(...)` or
+/// `require(...)` call cannot be statically resolved.
 fn module_dependency_specifiers(input: &str) -> Option<Vec<&str>> {
     let bytes = input.as_bytes();
     let mut specifiers = Vec::new();
+    let mut template_braces: Vec<usize> = Vec::new();
     let mut cursor = 0;
     while cursor < bytes.len() {
-        if let Some(next) = skip_js_non_code(input, cursor) {
+        if let Some(next) = skip_dep_non_code(input, cursor, &mut template_braces) {
             cursor = next;
             continue;
         }
@@ -1319,8 +1452,12 @@ fn module_dependency_specifiers(input: &str) -> Option<Vec<&str>> {
             if bytes.get(after) == Some(&b'(') {
                 let arg = skip_js_ws_and_comments(input, after + 1);
                 let (specifier, end) = quoted_js_string_at(input, arg)?;
+                let close = skip_js_ws_and_comments(input, end);
+                if bytes.get(close) != Some(&b')') {
+                    return None;
+                }
                 specifiers.push(specifier);
-                cursor = end;
+                cursor = close + 1;
                 continue;
             }
         }
@@ -1343,8 +1480,12 @@ fn scan_import_dependency<'a>(
     if bytes.get(after) == Some(&b'(') {
         let arg = skip_js_ws_and_comments(input, after + 1);
         let (specifier, end) = quoted_js_string_at(input, arg)?;
+        let close = skip_js_ws_and_comments(input, end);
+        if !matches!(bytes.get(close), Some(b')' | b',')) {
+            return None;
+        }
         specifiers.push(specifier);
-        return Some(end);
+        return Some(close + 1);
     }
     if bytes.get(after) == Some(&b'.') {
         // `import.meta`
@@ -3386,13 +3527,18 @@ mod tests {
         );
 
         // Semicolonless consecutive imports, commented `from` / `export /* ... */`,
-        // CommonJS `require(...)`, and computed/template dynamic `import(...)` all fail closed.
+        // CommonJS `require(...)`, computed/concatenated `import(...)`/`require(...)`,
+        // template `${...}` imports, and regex literals containing quotes all fail closed.
         for script in [
             "import { A } from '@vendor/a'\nimport { B } from '@microsoft/webui-framework'\n",
             "import { A } from /* vendor */ '@vendor/a';\n",
             "export /* shared */ { Widget } from /* vendor */ '@vendor/widgets';\n",
             "const w = require('@vendor/widgets');\n",
             "const dyn = import(`./chunks/${name}.js`);\n",
+            "const concatImp = import('./my-card/my-card' + '.runtime.js');\n",
+            "const concatReq = require('./my-card/my-card' + '.runtime.js');\n",
+            "const tpl = `prefix ${await import('@vendor/widgets')} suffix`;\n",
+            "const re = /'/; import '@vendor/widgets';\n",
         ] {
             assert_eq!(
                 derive_press_runtime_features(

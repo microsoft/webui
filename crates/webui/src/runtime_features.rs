@@ -229,9 +229,7 @@ fn protocol_may_hydrate_ssr(
                 ) => {
                     return true;
                 }
-                Some(Fragment::Signal(sig))
-                    if sig.raw && !sig.raw_text_context && !sig.value.starts_with("}}}webui:") =>
-                {
+                Some(Fragment::Signal(sig)) if sig.raw && !sig.value.starts_with("}}}webui:") => {
                     return true;
                 }
                 Some(Fragment::Raw(raw)) if raw_html_may_contain_custom_element(&raw.value) => {
@@ -560,32 +558,34 @@ mod tests {
 
     #[test]
     fn raw_html_signal_or_unregistered_custom_element_retains_feature_hydrate() {
-        let mut raw_sig = WebUIProtocol::default();
-        raw_sig.fragments.insert(
-            "index.html".into(),
-            FragmentList {
-                contains_boundary: false,
-                fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::Signal(WebUIFragmentSignal {
-                        value: "bodyHtml".into(),
-                        raw: true,
-                        raw_text_context: false,
-                    })),
-                }],
-            },
-        );
-        raw_sig.components.insert(
-            "my-widget".into(),
-            ComponentData {
-                template_json: r#"{"v":8,"h":"<p></p>"}"#.into(),
-                ..Default::default()
-            },
-        );
-        assert_ne!(
-            derive_runtime_features_for_entry(&raw_sig, Some("index.html"), &[], true)
-                & FEATURE_HYDRATE,
-            0
-        );
+        for raw_text_context in [false, true] {
+            let mut raw_sig = WebUIProtocol::default();
+            raw_sig.fragments.insert(
+                "index.html".into(),
+                FragmentList {
+                    contains_boundary: false,
+                    fragments: vec![WebUIFragment {
+                        fragment: Some(Fragment::Signal(WebUIFragmentSignal {
+                            value: "bodyHtml".into(),
+                            raw: true,
+                            raw_text_context,
+                        })),
+                    }],
+                },
+            );
+            raw_sig.components.insert(
+                "my-widget".into(),
+                ComponentData {
+                    template_json: r#"{"v":8,"h":"<p></p>"}"#.into(),
+                    ..Default::default()
+                },
+            );
+            assert_ne!(
+                derive_runtime_features_for_entry(&raw_sig, Some("index.html"), &[], true)
+                    & FEATURE_HYDRATE,
+                0
+            );
+        }
 
         for snippet in [
             "<div><ext-widget>Hi</ext-widget></div>",

@@ -2037,7 +2037,7 @@ not the root:
   Verify client bundles with `verifyRuntimeCapabilities(built, { metafile })` or
   `assertClientCapabilities(built, { metafile })` (accepting `{ metafile }`,
   `{ modules }`, or `{ sources }`, plus optional
-  `{ checkRuntime?: boolean, checkStreaming?: boolean }`). `webui app build`
+  `{ checkRuntime?: boolean, checkHydrate?: boolean, checkStreaming?: boolean }`). `webui app build`
   runs this check automatically. See
   [Build-time capability verification](/build/integrations/node#build-time-capability-verification).
 

@@ -701,13 +701,21 @@ pub fn build_docs_with_cache(
     for custom_page in config.custom_pages.values() {
         extra_press_html.push(custom_page.html());
     }
-    let press_runtime_features = derive_press_runtime_features(
-        &component_sources,
-        root_bundle.as_ref(),
-        &page_bundles,
-        &extra_press_html,
-        config_dir,
-    );
+    let press_runtime_features = if config
+        .bundler
+        .as_ref()
+        .is_some_and(|cfg| !cfg.alias.is_empty())
+    {
+        webui::FEATURE_ALL
+    } else {
+        derive_press_runtime_features(
+            &component_sources,
+            root_bundle.as_ref(),
+            &page_bundles,
+            &extra_press_html,
+            config_dir,
+        )
+    };
     let bundle_thread = BundleThread::spawn(move || {
         match bundle_assets(&BundleOptions {
             site_dir: &site_dir_for_bundle,
