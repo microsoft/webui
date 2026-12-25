@@ -34,6 +34,7 @@ export function createRepeatKeyState(path: PathSpec): RepeatKeyState {
     keys: [],
     nextKeys: [],
     map: new Map(),
+    d: false,
   };
 }
 
@@ -737,27 +738,30 @@ export function syncRepeat(
   const container = rep.container;
   if (!container) return;
 
+  const instances = rep.instances;
   // Preserve SSR children until the collection root is explicitly supplied.
   // An explicit [] must still remove them, so root presence - not length -
   // distinguishes missing state from an empty collection.
   if (
     !rep.synced
-    && rep.instances.length > 0
+    && instances.length
     && !host.$hasStateRoot(rep.collection, rep.scope)
   ) return;
   rep.synced = true;
 
-  const state = rep.keyState, instances = rep.instances;
-  if (state?.d && items.length) {
-    let ref = repeatEndRef(rep, container);
-    for (let i = instances.length; i--;) {
-      const inst = instances[i];
-      host.$insertInstanceBefore(ref, container, inst);
-      if (inst.nodes.length) ref = inst.nodes[0];
+  const state = rep.keyState;
+  if (state) {
+    if (state.d && items.length) {
+      let ref = repeatEndRef(rep, container);
+      for (let i = instances.length; i--;) {
+        const inst = instances[i];
+        host.$insertInstanceBefore(ref, container, inst);
+        if (inst.nodes.length) ref = inst.nodes[0];
+      }
+      state.d = false;
     }
-    state.d = false;
+    if (!full && syncKeyedFast(host, rep, items, container, state)) return;
   }
-  if (!full && state && syncKeyedFast(host, rep, items, container, state)) return;
   const order = state && items.length ? collectRepeatKeys(items, state, instances) : 0;
   if (order === 2 && state!.keys.length === instances.length) {
     reconcileByKey(host, rep, items, container, state!, full);

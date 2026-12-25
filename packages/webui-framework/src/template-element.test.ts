@@ -3231,6 +3231,7 @@ describe('TemplateElement — nested root structural block placement and movemen
           keys: ['a', 'b', 'c'],
           nextKeys: [],
           map: new Map(),
+          d: false,
         },
       }],
     };
@@ -3330,7 +3331,7 @@ describe('TemplateElement — nested root structural block placement and movemen
         owner: null as unknown as TemplateInstance,
         instances,
         synced: true,
-        keyState: { path: 'id', warned: false, keys: ['a', 'b'], nextKeys: [], map: new Map() },
+        keyState: { path: 'id', warned: false, keys: ['a', 'b'], nextKeys: [], map: new Map(), d: false },
       }],
     };
     rootInst.repeats[0].owner = rootInst;

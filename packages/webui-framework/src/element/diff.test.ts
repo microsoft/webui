@@ -24,6 +24,7 @@ import type {
 
 test('repeat identity cleanup reuses its arrays and map without changing key policy', () => {
   const state = createRepeatKeyState('id');
+  assert.equal(state.d, false);
   const keys = state.keys;
   const next = state.nextKeys;
   const map = state.map;
@@ -31,6 +32,7 @@ test('repeat identity cleanup reuses its arrays and map without changing key pol
   next.push('next');
   map.set('old', 0);
   state.warned = true;
+  state.d = true;
   clearRepeatKeyState(state);
   assert.equal(state.keys, keys);
   assert.equal(state.nextKeys, next);
@@ -40,6 +42,7 @@ test('repeat identity cleanup reuses its arrays and map without changing key pol
   assert.equal(map.size, 0);
   assert.equal(state.path, 'id');
   assert.equal(state.warned, true);
+  assert.equal(state.d, false);
 });
 
 describe('dotWalk (allocation-free dotted path)', () => {
