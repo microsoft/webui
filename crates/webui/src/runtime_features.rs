@@ -262,21 +262,27 @@ pub fn source_may_create_client_elements(source_dir: &Path) -> bool {
 /// Narrow a protocol-derived bitmask using bounded static inspection of authored
 /// browser scripts in `source_dir` (for example `web/` in `webui app build`).
 ///
-/// Conservatively enables [`FEATURE_CLIENT_MOUNT`], [`FEATURE_FORMS`], and
-/// [`FEATURE_HYDRATE`] on I/O errors or oversized projects, and enables feature
-/// bits for imperative `createElement` / `defineComponentAsset` calls, router,
-/// streaming, hydration, form, or lazy/virtual imports.
+/// Conservatively enables [`FEATURE_CLIENT_MOUNT`], [`FEATURE_STREAMING`],
+/// [`FEATURE_FORMS`], and [`FEATURE_HYDRATE`] on I/O errors, oversized projects,
+/// or uninspectable imports, and enables feature bits for imperative
+/// `createElement` / `defineComponentAsset` calls, router, streaming, hydration,
+/// form, or lazy/virtual imports.
 #[must_use]
 pub fn refine_runtime_features_for_source(
     _protocol: &WebUIProtocol,
     features: u32,
     source_dir: &Path,
 ) -> u32 {
+    const FALLBACK_BITS: u32 =
+        FEATURE_CLIENT_MOUNT | FEATURE_STREAMING | FEATURE_FORMS | FEATURE_HYDRATE;
     let mut mask = features;
     let Some(summary) = scan_source_scripts(source_dir) else {
-        return mask | FEATURE_CLIENT_MOUNT | FEATURE_FORMS | FEATURE_HYDRATE;
+        return mask | FALLBACK_BITS;
     };
 
+    if summary.has_uninspectable_imports {
+        mask |= FALLBACK_BITS;
+    }
     if summary.has_streaming_import {
         mask |= FEATURE_STREAMING | FEATURE_HYDRATE;
     }
@@ -385,6 +391,7 @@ struct SourceScanSummary {
     has_router_import: bool,
     has_lazy_or_virtual_import: bool,
     has_form_import: bool,
+    has_uninspectable_imports: bool,
 }
 
 fn scan_source_scripts(root: &Path) -> Option<SourceScanSummary> {
@@ -422,9 +429,7 @@ fn scan_source_scripts(root: &Path) -> Option<SourceScanSummary> {
                 return None;
             }
             let text = fs::read_to_string(&path).ok()?;
-            if !inspect_script_text(&mut scanner, &path, &text, &mut summary) {
-                return None;
-            }
+            inspect_script_text(&mut scanner, &path, &text, &mut summary);
         }
     }
 
@@ -469,7 +474,7 @@ fn inspect_script_text(
     path: &Path,
     text: &str,
     summary: &mut SourceScanSummary,
-) -> bool {
+) {
     if text.contains("createElement") || text.contains("defineComponentAsset") {
         summary.has_client_create = true;
     }
@@ -477,13 +482,16 @@ fn inspect_script_text(
         summary.has_lazy_or_virtual_import = true;
     }
     let mut defined_tags = Vec::new();
-    let Some(specifiers) = scanner.scan_ownership(path, text, &mut defined_tags) else {
-        return false;
-    };
-    for specifier in &specifiers {
-        apply_source_specifier(specifier, summary);
+    match scanner.scan_ownership(path, text, &mut defined_tags) {
+        Some(specifiers) => {
+            for specifier in &specifiers {
+                apply_source_specifier(specifier, summary);
+            }
+        }
+        None => {
+            summary.has_uninspectable_imports = true;
+        }
     }
-    true
 }
 
 #[cfg(test)]
@@ -718,7 +726,7 @@ mod tests {
         let refined = refine_runtime_features_for_source(&protocol, 0, missing);
         assert_eq!(
             refined,
-            FEATURE_CLIENT_MOUNT | FEATURE_FORMS | FEATURE_HYDRATE
+            FEATURE_CLIENT_MOUNT | FEATURE_STREAMING | FEATURE_FORMS | FEATURE_HYDRATE
         );
     }
 
@@ -830,6 +838,19 @@ mod tests {
             refine_runtime_features_for_source(&protocol, 0, escaped_dir.path()),
             FEATURE_HYDRATE
         );
+
+        // Mixed static streaming import + dynamic `import(expr)` retains FEATURE_STREAMING
+        // without falsely marking client element creation when no createElement call exists.
+        let mixed_dir = tempfile::tempdir()?;
+        fs::write(
+            mixed_dir.path().join("mixed.ts"),
+            "import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js';\nexport const load = (p: string) => import(p);\nstartStreaming();\n",
+        )?;
+        assert_eq!(
+            refine_runtime_features_for_source(&protocol, 0, mixed_dir.path()),
+            FEATURE_CLIENT_MOUNT | FEATURE_STREAMING | FEATURE_FORMS | FEATURE_HYDRATE
+        );
+        assert!(!source_may_create_client_elements(mixed_dir.path()));
         Ok(())
     }
 }

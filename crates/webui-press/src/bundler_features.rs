@@ -13,10 +13,29 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use webui_projection::StaticImportScanner;
+use webui_protocol::html_scan::{
+    find_cdata_end, find_comment_end, find_raw_text_close, is_raw_text_element, parse_html_tag,
+    ForeignNamespaceStack, HtmlAttrs,
+};
 
 use crate::bundler::{
     has_allowed_extension, resolve_existing_path, PageBundleEntry, RootBundleEntry, ScriptSource,
 };
+
+/// HTML inputs split by whether `<pre>` blocks are protected at compile time
+/// (`build.rs::protect_pre_blocks` protects only markdown `page_contents`).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PressHtmlInputs<'a> {
+    pub(crate) template_and_regions: &'a [&'a str],
+    pub(crate) page_contents: &'a [&'a str],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HtmlScanKind {
+    Component,
+    TemplateOrRegion,
+    PageContent,
+}
 
 const MAX_FEATURE_SCAN_FILES: usize = 2_048;
 const MAX_FEATURE_SCAN_BYTES: u64 = 2 * 1024 * 1024;
@@ -106,173 +125,69 @@ fn resolve_press_script_specifier(dir: &Path, specifier: &str) -> Option<PathBuf
     None
 }
 
-fn find_tag_close(bytes: &[u8], mut i: usize) -> usize {
-    let mut quote = 0_u8;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if quote != 0 {
-            if b == quote {
-                quote = 0;
-            }
-        } else if b == b'"' || b == b'\'' {
-            quote = b;
-        } else if b == b'>' {
-            return i;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn find_closing_tag_end(bytes: &[u8], mut i: usize, tag: &[u8]) -> usize {
-    while i + tag.len() + 2 < bytes.len() {
-        if bytes[i] == b'<'
-            && bytes[i + 1] == b'/'
-            && bytes[i + 2..i + 2 + tag.len()].eq_ignore_ascii_case(tag)
-        {
-            let next = bytes[i + 2 + tag.len()];
-            if next.is_ascii_whitespace() || next == b'>' || next == b'/' {
-                return (find_tag_close(bytes, i + 2 + tag.len()) + 1).min(bytes.len());
-            }
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn apply_tag_attr_features(attrs: &[u8], mask: &mut u32) {
+fn apply_tag_attr_features(attrs: &str, mask: &mut u32) {
     const ATTR_BITS: u32 =
         webui::FEATURE_CONDITIONS | webui::FEATURE_CLIENT_MOUNT | webui::FEATURE_FORMS;
     if (*mask & ATTR_BITS) == ATTR_BITS {
         return;
     }
-    let mut i = 0;
-    while i < attrs.len() {
-        while i < attrs.len() && (attrs[i].is_ascii_whitespace() || attrs[i] == b'/') {
-            i += 1;
-        }
-        if i >= attrs.len() {
-            break;
-        }
-        let name_start = i;
-        while i < attrs.len()
-            && !attrs[i].is_ascii_whitespace()
-            && attrs[i] != b'='
-            && attrs[i] != b'/'
-        {
-            i += 1;
-        }
-        let name = &attrs[name_start..i];
-        if let Some(&first) = name.first() {
-            if first == b'?' {
+    for attr in HtmlAttrs::new(attrs) {
+        let name = attr.name;
+        if name.starts_with('?') {
+            *mask |= webui::FEATURE_CONDITIONS | webui::FEATURE_CLIENT_MOUNT;
+        } else if name.starts_with(':') {
+            if name.eq_ignore_ascii_case(":checked")
+                || name.eq_ignore_ascii_case(":indeterminate")
+                || name.eq_ignore_ascii_case(":selected")
+            {
+                *mask |= ATTR_BITS;
+            } else if name.eq_ignore_ascii_case(":disabled")
+                || name.eq_ignore_ascii_case(":readonly")
+                || name.eq_ignore_ascii_case(":read-only")
+                || name.eq_ignore_ascii_case(":multiple")
+            {
                 *mask |= webui::FEATURE_CONDITIONS | webui::FEATURE_CLIENT_MOUNT;
-            } else if first == b':' {
-                if name.eq_ignore_ascii_case(b":checked")
-                    || name.eq_ignore_ascii_case(b":indeterminate")
-                    || name.eq_ignore_ascii_case(b":selected")
-                {
-                    *mask |= ATTR_BITS;
-                } else if name.eq_ignore_ascii_case(b":disabled")
-                    || name.eq_ignore_ascii_case(b":readonly")
-                    || name.eq_ignore_ascii_case(b":read-only")
-                    || name.eq_ignore_ascii_case(b":multiple")
-                {
-                    *mask |= webui::FEATURE_CONDITIONS | webui::FEATURE_CLIENT_MOUNT;
-                } else if name.eq_ignore_ascii_case(b":value") {
-                    *mask |= webui::FEATURE_FORMS;
-                }
+            } else if name.eq_ignore_ascii_case(":value") {
+                *mask |= webui::FEATURE_FORMS;
             }
         }
         if (*mask & ATTR_BITS) == ATTR_BITS {
             return;
         }
-        while i < attrs.len() && attrs[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i < attrs.len() && attrs[i] == b'=' {
-            i += 1;
-            while i < attrs.len() && attrs[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < attrs.len() && (attrs[i] == b'"' || attrs[i] == b'\'') {
-                let q = attrs[i];
-                i += 1;
-                while i < attrs.len() && attrs[i] != q {
-                    i += 1;
-                }
-                i = (i + 1).min(attrs.len());
-            } else {
-                while i < attrs.len() && !attrs[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-            }
-        }
     }
 }
 
-fn apply_tag_name_features(tag: &[u8], is_component: bool, mask: &mut u32) {
-    if tag.eq_ignore_ascii_case(b"for") {
+fn apply_tag_name_features(tag: &str, kind: HtmlScanKind, mask: &mut u32) {
+    if tag.eq_ignore_ascii_case("for") {
         *mask |= webui::FEATURE_FOR | webui::FEATURE_CLIENT_MOUNT;
-    } else if tag.eq_ignore_ascii_case(b"if") {
+    } else if tag.eq_ignore_ascii_case("if") {
         *mask |= webui::FEATURE_CONDITIONS | webui::FEATURE_CLIENT_MOUNT;
-    } else if tag.eq_ignore_ascii_case(b"boundary") {
+    } else if tag.eq_ignore_ascii_case("boundary") {
         *mask |= webui::FEATURE_STREAMING;
-    } else if tag.eq_ignore_ascii_case(b"input")
-        || tag.eq_ignore_ascii_case(b"textarea")
-        || tag.eq_ignore_ascii_case(b"select")
-        || tag.eq_ignore_ascii_case(b"option")
+    } else if tag.eq_ignore_ascii_case("input")
+        || tag.eq_ignore_ascii_case("textarea")
+        || tag.eq_ignore_ascii_case("select")
+        || tag.eq_ignore_ascii_case("option")
     {
         *mask |= webui::FEATURE_FORMS;
-    } else if is_component
-        && (tag.eq_ignore_ascii_case(b"style") || tag.eq_ignore_ascii_case(b"link"))
+    } else if kind == HtmlScanKind::Component
+        && (tag.eq_ignore_ascii_case("style") || tag.eq_ignore_ascii_case("link"))
     {
         *mask |= webui::FEATURE_CLIENT_MOUNT;
     }
 }
 
-fn is_raw_text_tag(tag: &[u8]) -> bool {
-    if tag.len() < 3 || tag.len() > 9 {
-        return false;
-    }
-    let mut buf = [0u8; 9];
-    let lower = &mut buf[..tag.len()];
-    lower.copy_from_slice(tag);
-    lower.make_ascii_lowercase();
-    matches!(
-        &*lower,
-        b"script"
-            | b"style"
-            | b"textarea"
-            | b"title"
-            | b"xmp"
-            | b"iframe"
-            | b"noembed"
-            | b"noframes"
-            | b"noscript"
-            | b"plaintext"
-    )
-}
-
-fn should_skip_tag_body(tag: &[u8], is_component: bool) -> bool {
-    is_raw_text_tag(tag)
-        || (!is_component
-            && (tag.eq_ignore_ascii_case(b"pre") || tag.eq_ignore_ascii_case(b"code")))
-}
-
-fn is_foreign_root_tag(tag: &[u8]) -> bool {
-    tag.eq_ignore_ascii_case(b"svg") || tag.eq_ignore_ascii_case(b"math")
-}
-
-/// Single-pass HTML scanner that checks opening tags and their attributes (and
-/// `{{{` raw interpolations outside protected blocks), exiting immediately once
-/// all HTML-derivable feature bits are already set.
-fn scan_press_html_features(text: &str, is_component: bool, mask: &mut u32) {
+/// Single-pass HTML5 scanner reusing `webui_protocol::html_scan` (with
+/// `ForeignNamespaceStack` for `<svg>`/`<math>` integration points and
+/// `find_raw_text_close` for double-escaped `<script>`), exiting immediately
+/// once all HTML-derivable feature bits are already set.
+fn scan_press_html_features(text: &str, kind: HtmlScanKind, mask: &mut u32) {
     if (*mask & ALL_HTML_FEATURE_BITS) == ALL_HTML_FEATURE_BITS {
         return;
     }
     let bytes = text.as_bytes();
     let mut i = 0;
-    let mut foreign_depth = 0_usize;
+    let mut ns = ForeignNamespaceStack::new();
     while i < bytes.len() {
         if (*mask & ALL_HTML_FEATURE_BITS) == ALL_HTML_FEATURE_BITS {
             return;
@@ -290,62 +205,38 @@ fn scan_press_html_features(text: &str, is_component: bool, mask: &mut u32) {
             continue;
         }
         if bytes[i..].starts_with(b"<!--") {
-            let start = i + 4;
-            i = bytes[start..]
-                .windows(3)
-                .position(|w| w == b"-->")
-                .map_or(bytes.len(), |pos| start + pos + 3);
+            i = find_comment_end(bytes, i + 4);
             continue;
         }
-        if foreign_depth > 0 && bytes.get(i + 1) == Some(&b'/') {
-            let tag_start = i + 2;
-            let mut tag_end = tag_start;
-            while tag_end < bytes.len()
-                && !bytes[tag_end].is_ascii_whitespace()
-                && bytes[tag_end] != b'/'
-                && bytes[tag_end] != b'>'
-            {
-                tag_end += 1;
-            }
-            if is_foreign_root_tag(&bytes[tag_start..tag_end]) {
-                foreign_depth -= 1;
-            }
-            i = (find_tag_close(bytes, tag_end) + 1).min(bytes.len());
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            i = find_cdata_end(bytes, i + 9);
             continue;
         }
-        if i + 1 >= bytes.len() || !bytes[i + 1].is_ascii_alphabetic() {
+        let Some(tag) = parse_html_tag(text, i) else {
             i += 1;
             continue;
+        };
+        i = tag.end;
+        if tag.closing {
+            ns.exit_tag(tag.name);
+            continue;
         }
-        let tag_start = i + 1;
-        let mut tag_end = tag_start + 1;
-        while tag_end < bytes.len()
-            && !bytes[tag_end].is_ascii_whitespace()
-            && bytes[tag_end] != b'/'
-            && bytes[tag_end] != b'>'
-        {
-            tag_end += 1;
+        let in_html = ns.is_html_context();
+        apply_tag_name_features(tag.name, kind, mask);
+        if !tag.attrs.is_empty() {
+            apply_tag_attr_features(tag.attrs, mask);
         }
-        let tag = &bytes[tag_start..tag_end];
-        let tag_close = find_tag_close(bytes, tag_end);
-        let attrs = &bytes[tag_end..tag_close];
-        apply_tag_name_features(tag, is_component, mask);
-        if !attrs.is_empty() {
-            apply_tag_attr_features(attrs, mask);
-        }
-        let self_closing = attrs
-            .iter()
-            .rev()
-            .find(|b| !b.is_ascii_whitespace())
-            .is_some_and(|&b| b == b'/');
-        i = (tag_close + 1).min(bytes.len());
-        if !self_closing {
-            if is_foreign_root_tag(tag) {
-                foreign_depth += 1;
-            } else if foreign_depth == 0 && should_skip_tag_body(tag, is_component) {
-                i = find_closing_tag_end(bytes, i, tag);
+        if !tag.self_closing && in_html {
+            // `build.rs::protect_pre_blocks` protects `<pre>` blocks in markdown
+            // `page_contents` only; region/component `<pre>` bodies stay live.
+            if is_raw_text_element(tag.name)
+                || (kind == HtmlScanKind::PageContent && tag.name.eq_ignore_ascii_case("pre"))
+            {
+                i = find_raw_text_close(bytes, i, tag.name);
+                continue;
             }
         }
+        ns.enter_tag(tag.name, tag.attrs, tag.self_closing);
     }
 }
 
@@ -370,6 +261,56 @@ fn read_feature_scan_file(path: &Path, scanned: &mut usize) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
+/// Return true if `text` contains a `\u` Unicode escape outside string
+/// literals, template text, and comments (which can obscure identifier names
+/// such as `regis\u0074erTemplateData`).
+fn has_escaped_identifier(text: &str) -> bool {
+    if !text.contains("\\u") {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = bytes[i + 2..]
+                    .windows(2)
+                    .position(|w| w == b"*/")
+                    .map_or(bytes.len(), |pos| i + 2 + pos + 2);
+            }
+            b'\\' if bytes.get(i + 1) == Some(&b'u') => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn is_dynamic_registration_specifier(specifier: &str) -> bool {
+    specifier.starts_with("@microsoft/webui-framework/template-registry")
+        || specifier.starts_with("@microsoft/webui-framework/component-asset-runtime")
+}
+
 fn apply_internal_specifier_features(specifier: &str, mask: &mut u32) {
     if specifier == "@microsoft/webui-delivery"
         || specifier.starts_with("@microsoft/webui-delivery/")
@@ -388,9 +329,9 @@ fn apply_internal_specifier_features(specifier: &str, mask: &mut u32) {
 
 /// Scan script text using `StaticImportScanner::scan_ownership()`, returning
 /// `false` when it must fail closed to `FEATURE_ALL` (dynamic template/asset
-/// registration, external npm component imports, parse errors, or computed
-/// `import()`/`require()`/`.define()`) and queuing relative dependency edges
-/// for bounded transitive inspection.
+/// registration, escaped identifiers, external npm component imports, parse
+/// errors, or computed `import()`/`require()`/`.define()`) and queuing relative
+/// dependency edges for bounded transitive inspection.
 fn scan_press_script_text(
     scanner: &mut StaticImportScanner,
     path: &Path,
@@ -398,7 +339,10 @@ fn scan_press_script_text(
     mask: &mut u32,
     pending_scripts: &mut Vec<PathBuf>,
 ) -> bool {
-    if text.contains("registerTemplate") || text.contains("defineComponentAsset") {
+    if text.contains("registerTemplate")
+        || text.contains("defineComponentAsset")
+        || has_escaped_identifier(text)
+    {
         return false;
     }
     if text.contains("createElement") || text.contains("lazy.webui") {
@@ -421,6 +365,8 @@ fn scan_press_script_text(
                 return false;
             };
             pending_scripts.push(resolved);
+        } else if is_dynamic_registration_specifier(&specifier) {
+            return false;
         } else if is_known_internal_package(&specifier) {
             apply_internal_specifier_features(&specifier, mask);
         } else {
@@ -469,7 +415,7 @@ fn scan_press_dir_features(
                 let Some(text) = read_feature_scan_file(&path, scanned) else {
                     return false;
                 };
-                scan_press_html_features(&text, true, mask);
+                scan_press_html_features(&text, HtmlScanKind::Component, mask);
             } else if FEATURE_SCAN_SCRIPT_EXTENSIONS.contains(&ext) {
                 let name = entry.file_name();
                 if !is_non_runtime_script_name(&name.to_string_lossy()) {
@@ -496,7 +442,7 @@ pub(crate) fn derive_press_runtime_features(
     component_sources: &[String],
     root_bundle: Option<&RootBundleEntry>,
     page_bundles: &[PageBundleEntry],
-    extra_html: &[&str],
+    html_inputs: PressHtmlInputs<'_>,
     config_dir: &Path,
 ) -> u32 {
     let mut mask = webui::FEATURE_HYDRATE;
@@ -504,8 +450,11 @@ pub(crate) fn derive_press_runtime_features(
     let mut pending_scripts: Vec<PathBuf> = Vec::new();
     let mut scanner = StaticImportScanner::new();
 
-    for html in extra_html {
-        scan_press_html_features(html, false, &mut mask);
+    for html in html_inputs.template_and_regions {
+        scan_press_html_features(html, HtmlScanKind::TemplateOrRegion, &mut mask);
+    }
+    for html in html_inputs.page_contents {
+        scan_press_html_features(html, HtmlScanKind::PageContent, &mut mask);
     }
 
     for source in component_sources {
@@ -588,6 +537,13 @@ mod tests {
 
     type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
+    fn html<'a>(template_and_regions: &'a [&'a str]) -> PressHtmlInputs<'a> {
+        PressHtmlInputs {
+            template_and_regions,
+            page_contents: &[],
+        }
+    }
+
     #[test]
     fn derive_press_runtime_features_drops_unused_bits_and_fails_closed_for_npm() -> TestResult {
         let dir = tempfile::tempdir()?;
@@ -602,7 +558,7 @@ mod tests {
             &[dir.path().to_string_lossy().into_owned()],
             None,
             &[],
-            &[],
+            PressHtmlInputs::default(),
             dir.path(),
         );
         assert_eq!(
@@ -621,7 +577,7 @@ mod tests {
             ],
             None,
             &[],
-            &[],
+            PressHtmlInputs::default(),
             dir.path(),
         );
         assert_eq!(with_npm, webui::FEATURE_ALL);
@@ -638,7 +594,7 @@ mod tests {
                     "import '@mai-ui/button/define.js';".to_string(),
                 )],
             }],
-            &[],
+            PressHtmlInputs::default(),
             dir.path(),
         );
         assert_eq!(with_npm_script, webui::FEATURE_ALL);
@@ -667,7 +623,7 @@ mod tests {
             &[rich.path().to_string_lossy().into_owned()],
             None,
             &[],
-            &[],
+            PressHtmlInputs::default(),
             rich.path(),
         );
         assert_eq!(
@@ -693,7 +649,7 @@ mod tests {
                     component_scripts: Vec::new(),
                 }),
                 &[],
-                &[],
+                PressHtmlInputs::default(),
                 barrel.path(),
             ),
             webui::FEATURE_ALL
@@ -711,7 +667,7 @@ mod tests {
                         "import { defineComponentAsset } from '@microsoft/webui-framework/component-asset-runtime.js'; defineComponentAsset(a);".to_string(),
                     )],
                 }],
-                &[],
+                PressHtmlInputs::default(),
                 dir.path(),
             ),
             webui::FEATURE_ALL
@@ -729,7 +685,7 @@ mod tests {
                 &[cr_dist.path().to_string_lossy().into_owned()],
                 None,
                 &[],
-                &[],
+                PressHtmlInputs::default(),
                 cr_dist.path(),
             ),
             webui::FEATURE_HYDRATE | webui::FEATURE_CONDITIONS | webui::FEATURE_CLIENT_MOUNT
@@ -737,8 +693,9 @@ mod tests {
 
         // Semicolonless consecutive imports, commented `from` / `export /* ... */`,
         // CommonJS `require(...)`, computed/concatenated `import(...)`/`require(...)`,
-        // template `${...}` imports, regex literals containing quotes, and non-ASCII
-        // ECMAScript whitespace (U+00A0, U+2028, U+2029) all fail closed.
+        // template `${...}` imports, regex literals containing quotes, non-ASCII
+        // ECMAScript whitespace (U+00A0, U+2028, U+2029), escaped registration
+        // identifiers, and template-registry imports all fail closed.
         for script in [
             "import { A } from '@vendor/a'\nimport { B } from '@microsoft/webui-framework'\n",
             "import { A } from /* vendor */ '@vendor/a';\n",
@@ -763,6 +720,8 @@ mod tests {
             "import\u{2028}{ A }\u{2028}from\u{2028}'@vendor/widgets';\n",
             "export\u{00A0}*\u{00A0}from\u{00A0}'@vendor/widgets';\n",
             "export\u{2028}{ A }\u{2028}from\u{2028}'@vendor/widgets';\n",
+            "import * as runtime from '@microsoft/webui-framework'; runtime.regis\\u0074erTemplateData({});\n",
+            "import '@microsoft/webui-framework/template-registry.js';\n",
         ] {
             assert_eq!(
                 derive_press_runtime_features(
@@ -774,7 +733,7 @@ mod tests {
                         component_scripts: Vec::new(),
                         explicit_scripts: vec![ScriptSource::Inline(script.to_string())],
                     }],
-                    &[],
+                    PressHtmlInputs::default(),
                     dir.path(),
                 ),
                 webui::FEATURE_ALL,
@@ -796,7 +755,7 @@ mod tests {
                     component_scripts: Vec::new(),
                 }),
                 &[],
-                &[],
+                PressHtmlInputs::default(),
                 ambig.path(),
             ),
             webui::FEATURE_ALL
@@ -813,7 +772,7 @@ mod tests {
                     component_scripts: vec![test_comp_script],
                 }),
                 &[],
-                &[],
+                PressHtmlInputs::default(),
                 bundled_test.path(),
             ),
             webui::FEATURE_ALL
@@ -842,7 +801,7 @@ mod tests {
                     component_scripts: Vec::new(),
                 }),
                 &[],
-                &[],
+                PressHtmlInputs::default(),
                 dir.path(),
             );
             assert_eq!(
@@ -879,7 +838,7 @@ mod tests {
                 component_scripts: Vec::new(),
             }),
             &[],
-            &[],
+            PressHtmlInputs::default(),
             dir.path(),
         );
         assert_eq!(mask, webui::FEATURE_ALL);
@@ -889,17 +848,51 @@ mod tests {
     #[test]
     fn component_style_or_link_enables_client_mount_while_prose_and_code_blocks_stay_pruned(
     ) -> TestResult {
-        // Prose question marks and CSS/raw examples in code blocks must leave the mask at FEATURE_HYDRATE.
+        // Prose question marks and protected markdown `<pre>` blocks in page_contents stay pruned.
         let page_only = derive_press_runtime_features(
             &[],
             None,
             &[],
-            &[
-                "<html><head><link rel=\"stylesheet\" href=\"/site.css\"></head><body><p>Why ?</p><pre><code>input:checked { color: red; }\n{{{raw}}}\n</code></pre></body></html>",
-            ],
+            PressHtmlInputs {
+                template_and_regions: &[
+                    "<html><head><link rel=\"stylesheet\" href=\"/site.css\"></head><body>{{{page.content}}}</body></html>",
+                ],
+                page_contents: &[
+                    "<p>Why ?</p><pre><code>input:checked { color: red; }\n{{{raw}}}\n</code></pre>",
+                ],
+            },
             Path::new("."),
         );
-        assert_eq!(page_only, webui::FEATURE_HYDRATE);
+        assert_eq!(page_only, webui::FEATURE_HYDRATE | webui::FEATURE_RAW_HTML);
+
+        let page_content_only = derive_press_runtime_features(
+            &[],
+            None,
+            &[],
+            PressHtmlInputs {
+                template_and_regions: &[
+                    "<html><head><link rel=\"stylesheet\" href=\"/site.css\"></head><body></body></html>",
+                ],
+                page_contents: &[
+                    "<p>Why ?</p><pre><code>input:checked { color: red; }\n{{{raw}}}\n</code></pre>",
+                ],
+            },
+            Path::new("."),
+        );
+        assert_eq!(page_content_only, webui::FEATURE_HYDRATE);
+
+        // Live `<for>` inside a region `<pre>` is NOT protected by `protect_pre_blocks` and must retain repeat bits.
+        let region_pre = derive_press_runtime_features(
+            &[],
+            None,
+            &[],
+            html(&["<pre><for each=\"line in lines\"><span>{{line}}</span></for></pre>"]),
+            Path::new("."),
+        );
+        assert_eq!(
+            region_pre,
+            webui::FEATURE_HYDRATE | webui::FEATURE_FOR | webui::FEATURE_CLIENT_MOUNT
+        );
 
         // Component templates with <style> or <link> keep client HTML for constructor mounting (`new StyledCard()`).
         for snippet in [
@@ -917,7 +910,7 @@ mod tests {
                 &[dir.path().to_string_lossy().into_owned()],
                 None,
                 &[],
-                &[],
+                PressHtmlInputs::default(),
                 dir.path(),
             );
             assert_eq!(
@@ -932,14 +925,14 @@ mod tests {
     #[test]
     fn raw_text_elements_custom_tag_delimiters_escaped_specifiers_and_inline_limits() -> TestResult
     {
-        // `<script>` inside `<textarea>` is RCDATA text and must not consume a following `<for>`.
-        // Also verify `/` after a raw-text closing tag name (`</textarea/>`) terminates raw text.
+        // `<script>` inside `<textarea>` is RCDATA text, `</textarea/>` closes raw text,
+        // and double-escaped `<script><!-- <script></script><textarea></script>` stays inside script.
         for snippet in [
             "<textarea><script></textarea><for each=\"x in xs\"><li>{{x}}</li></for>",
             "<textarea></textarea/><for each=\"x in xs\"><li>{{x}}</li></for>",
         ] {
             let rcdata_mask =
-                derive_press_runtime_features(&[], None, &[], &[snippet], Path::new("."));
+                derive_press_runtime_features(&[], None, &[], html(&[snippet]), Path::new("."));
             assert_eq!(
                 rcdata_mask,
                 webui::FEATURE_HYDRATE
@@ -950,23 +943,49 @@ mod tests {
             );
         }
 
+        let double_escaped_script = derive_press_runtime_features(
+            &[],
+            None,
+            &[],
+            html(&[
+                "<script><!-- <script></script><textarea></script><for each=\"x in xs\"><li>{{x}}</li></for>",
+            ]),
+            Path::new("."),
+        );
+        assert_eq!(
+            double_escaped_script,
+            webui::FEATURE_HYDRATE | webui::FEATURE_FOR | webui::FEATURE_CLIENT_MOUNT
+        );
+
         // Foreign SVG/MathML `<textarea>` and `<noscript>` are not HTML raw-text elements,
-        // so live directives inside them must still be scanned.
+        // while `<svg><foreignObject>` returns to HTML context where `<textarea>` IS RCDATA.
         let svg_mask = derive_press_runtime_features(
             &[],
             None,
             &[],
-            &["<svg><textarea><if condition=\"show\"><g /></if></textarea></svg>"],
+            html(&["<svg><textarea><if condition=\"show\"><g /></if></textarea></svg>"]),
             Path::new("."),
         );
         assert_ne!(svg_mask & webui::FEATURE_CONDITIONS, 0);
         assert_ne!(svg_mask & webui::FEATURE_CLIENT_MOUNT, 0);
 
+        let foreign_object_mask = derive_press_runtime_features(
+            &[],
+            None,
+            &[],
+            html(&[
+                "<svg><foreignObject><textarea></svg><style></textarea><for each=\"x in xs\"><li>{{x}}</li></for></foreignObject></svg>",
+            ]),
+            Path::new("."),
+        );
+        assert_ne!(foreign_object_mask & webui::FEATURE_FOR, 0);
+        assert_ne!(foreign_object_mask & webui::FEATURE_CLIENT_MOUNT, 0);
+
         let math_mask = derive_press_runtime_features(
             &[],
             None,
             &[],
-            &["<math><noscript><for each=\"x in xs\"><mi>{{x}}</mi></for></noscript></math>"],
+            html(&["<math><noscript><for each=\"x in xs\"><mi>{{x}}</mi></for></noscript></math>"]),
             Path::new("."),
         );
         assert_ne!(math_mask & webui::FEATURE_FOR, 0);
@@ -977,9 +996,9 @@ mod tests {
             &[],
             None,
             &[],
-            &[
+            html(&[
                 "<script_box-widget></script_box-widget><for each=\"x in xs\"><li>{{x}}</li></for><style.box-widget></style.box-widget><if condition=\"ok\"><p>hi</p></if>",
-            ],
+            ]),
             Path::new("."),
         );
         assert_eq!(
@@ -1004,7 +1023,7 @@ mod tests {
                         .to_string(),
                 )],
             }],
-            &[],
+            PressHtmlInputs::default(),
             dir.path(),
         );
         assert_eq!(
@@ -1026,7 +1045,7 @@ mod tests {
                 component_scripts: Vec::new(),
                 explicit_scripts: vec![ScriptSource::Inline(oversized)],
             }],
-            &[],
+            PressHtmlInputs::default(),
             dir.path(),
         );
         assert_eq!(oversized_mask, webui::FEATURE_ALL);

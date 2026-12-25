@@ -24,7 +24,7 @@ use crate::bundler::{
     page_bundle_signature, resolve_config_component_source, resolve_node_modules, BundleOptions,
     BundleResult, BundleThread, PageBundleEntry, RootBundleEntry, ScriptSource,
 };
-use crate::bundler_features::derive_press_runtime_features;
+use crate::bundler_features::{derive_press_runtime_features, PressHtmlInputs};
 use crate::content::process_content_with_states;
 use crate::error::{Error, Result};
 use crate::markdown::Highlighter;
@@ -721,16 +721,20 @@ pub fn build_docs_with_cache(
         for custom_page in config.custom_pages.values() {
             extra_press_html.push(custom_page.html());
         }
+        let mut page_contents: Vec<&str> = Vec::with_capacity(pages.len());
         for page in &pages {
             if let Some(content) = page.state["page"]["content"].as_str() {
-                extra_press_html.push(content);
+                page_contents.push(content);
             }
         }
         Some(derive_press_runtime_features(
             &component_sources,
             root_bundle.as_ref(),
             &page_bundles,
-            &extra_press_html,
+            PressHtmlInputs {
+                template_and_regions: &extra_press_html,
+                page_contents: &page_contents,
+            },
             config_dir,
         ))
     };
@@ -1972,7 +1976,16 @@ mod tests {
         for layout in layouts {
             extra_html.extend(regions.html_fragments(layout, None));
         }
-        let features = derive_press_runtime_features(&[], None, &[], &extra_html, dir.path());
+        let features = derive_press_runtime_features(
+            &[],
+            None,
+            &[],
+            PressHtmlInputs {
+                template_and_regions: &extra_html,
+                page_contents: &[],
+            },
+            dir.path(),
+        );
         assert_ne!(features & webui::FEATURE_FOR, 0);
         assert_ne!(features & webui::FEATURE_CONDITIONS, 0);
         assert_ne!(features & webui::FEATURE_CLIENT_MOUNT, 0);
