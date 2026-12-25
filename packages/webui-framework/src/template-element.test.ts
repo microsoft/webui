@@ -1869,6 +1869,7 @@ describe('TemplateElement — hydration lifecycle exceptions', () => {
     const el = Object.assign(new TemplateElement(), { count: '1' });
     Object.assign(el, {
       tagName: 'test-throwing-reconnect-widget',
+      isConnected: true,
       $meta: meta,
       $hydrated: true, $ready: true,
       $root: { meta, container: null, nodes: [], targets: [throwingNode], conds: [], repeats: [] },

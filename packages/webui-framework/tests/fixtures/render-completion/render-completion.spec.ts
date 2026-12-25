@@ -1606,3 +1606,171 @@ test('re-entrant $flush() from a child callback during SSR replay does not re-en
   expect(errors).toEqual([]);
 });
 
+test('detach -> @attr write -> $flush() -> same-turn reconnect converges attribute and DOM, including ancestor disconnectedCallback window', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await page.goto('/render-completion/fixture.html');
+
+  const result = await page.evaluate(async () => {
+    const root = document.querySelector<HTMLElement & {
+      count: number;
+      $flush(): void;
+      $whenRendered(): Promise<void>;
+      disconnectedCallback(): void;
+    }>('test-completion-root')!;
+    const child = root.shadowRoot!.querySelector<HTMLElement & {
+      value: string;
+      $flush(): void;
+    }>('test-completion-child')!;
+    const leaf = child.shadowRoot!.querySelector<HTMLElement>('test-completion-leaf')!;
+    const parent = root.parentElement!;
+
+    // 1. Detach -> @attr write -> $flush() -> same-turn reconnect.
+    child.value = '10';
+    child.$flush();
+    const beforeDetach = { attr: child.getAttribute('value'), leaf: leaf.textContent?.trim() };
+
+    root.remove();
+    child.value = '42';
+    child.$flush();
+    const whileDetached = { attr: child.getAttribute('value'), leaf: leaf.textContent?.trim() };
+
+    parent.appendChild(root);
+    child.$flush();
+    const afterReconnect = { attr: child.getAttribute('value'), leaf: leaf.textContent?.trim() };
+
+    // 2. Write child @attr and call $flush() inside ancestor's disconnectedCallback
+    //    (after isConnected becomes false, BEFORE child.disconnectedCallback runs).
+    let leafDuringAncestorDisconnect: string | undefined;
+    let ancestorDisconnectRan = false;
+    if (!customElements.get('test-ancestor-disconnect-wrapper')) {
+      customElements.define('test-ancestor-disconnect-wrapper', class extends HTMLElement {
+        onDisconnect?: () => void;
+        disconnectedCallback(): void {
+          this.onDisconnect?.();
+        }
+      });
+    }
+    const wrapper = document.createElement('test-ancestor-disconnect-wrapper') as HTMLElement & {
+      onDisconnect?: () => void;
+    };
+    parent.appendChild(wrapper);
+    wrapper.appendChild(root);
+    child.$flush();
+    wrapper.onDisconnect = () => {
+      ancestorDisconnectRan = true;
+      child.value = '77';
+      child.$flush();
+      leafDuringAncestorDisconnect = leaf.textContent?.trim();
+    };
+
+    wrapper.remove();
+    parent.appendChild(wrapper);
+    child.$flush();
+    const afterAncestorDisconnectReconnect = {
+      attr: child.getAttribute('value'),
+      leaf: leaf.textContent?.trim(),
+    };
+
+    return {
+      beforeDetach,
+      whileDetached,
+      afterReconnect,
+      ancestorDisconnectRan,
+      leafDuringAncestorDisconnect,
+      afterAncestorDisconnectReconnect,
+    };
+  });
+
+  expect(result).toEqual({
+    beforeDetach: { attr: '10', leaf: '11' },
+    whileDetached: { attr: '10', leaf: '11' },
+    afterReconnect: { attr: '42', leaf: '43' },
+    ancestorDisconnectRan: true,
+    leafDuringAncestorDisconnect: '43',
+    afterAncestorDisconnectReconnect: { attr: '77', leaf: '78' },
+  });
+  expect(errors).toEqual([]);
+});
+
+test('re-entrant $flush() in @attr attributeChangedCallback does not swallow nested external setAttribute() for the same attribute', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await page.goto('/render-completion/fixture.html');
+
+  const result = await page.evaluate(() => {
+    const root = document.querySelector<HTMLElement & { value: string }>('test-completion-root')!;
+    const existingChild = root.shadowRoot!.querySelector<HTMLElement & {
+      value: string;
+      valueChanged(o: unknown, n: string): void;
+    }>('test-completion-child')!;
+    const ChildCtor = existingChild.constructor as {
+      new (): HTMLElement & {
+        value: string;
+        $flush(): void;
+        attributeChangedCallback(name: string, oldVal: string | null, newVal: string | null): void;
+      };
+      observedAttributes: string[];
+    };
+
+    // Subclass the real @attr component so Chromium invokes our attributeChangedCallback
+    // synchronously inside reflectPropertyToAttribute's setAttribute('value', '50').
+    if (!customElements.get('test-reentrant-attr-child')) {
+      class ReentrantAttrChild extends ChildCtor {
+        static override get observedAttributes(): string[] {
+          return ChildCtor.observedAttributes;
+        }
+        override attributeChangedCallback(name: string, oldVal: string | null, newVal: string | null): void {
+          super.attributeChangedCallback(name, oldVal, newVal);
+          if (name === 'value' && newVal === '50') {
+            this.$flush();
+          }
+        }
+      }
+      // Share test-completion-child's compiled template under the subclass tag.
+      const templates = (window as unknown as { __webui?: { templates?: Record<string, unknown> } }).__webui?.templates;
+      if (templates?.['test-completion-child']) {
+        templates['test-reentrant-attr-child'] = templates['test-completion-child'];
+      }
+      customElements.define('test-reentrant-attr-child', ReentrantAttrChild);
+    }
+
+    const child = document.createElement('test-reentrant-attr-child') as HTMLElement & {
+      value: string;
+      $flush(): void;
+    };
+    document.body.appendChild(child);
+    const leaf = child.shadowRoot!.querySelector<HTMLElement>('test-completion-leaf')!;
+
+    // Queue a sibling render on root; when child's attributeChangedCallback calls $flush()
+    // mid-reflection, existingChild.valueChanged externally calls child.setAttribute('value', '99').
+    let nestedTriggered = false;
+    const origExistingChanged = Object.getPrototypeOf(existingChild).valueChanged as (o: unknown, n: string) => void;
+    existingChild.valueChanged = function (o, n) {
+      origExistingChanged.call(this, o, n);
+      if (n === '12' && !nestedTriggered) {
+        nestedTriggered = true;
+        child.setAttribute('value', '99');
+      }
+    };
+
+    root.value = '12';
+    child.value = '50';
+    child.$flush();
+    return {
+      nestedTriggered,
+      prop: child.value,
+      attr: child.getAttribute('value'),
+      leaf: leaf.textContent?.trim(),
+    };
+  });
+
+  expect(result).toEqual({
+    nestedTriggered: true,
+    prop: '99',
+    attr: '99',
+    leaf: '100',
+  });
+  expect(errors).toEqual([]);
+});
+

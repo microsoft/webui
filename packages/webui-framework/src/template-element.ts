@@ -411,7 +411,7 @@ const STREAMING_BOUNDARY_ABANDON = Symbol.for('microsoft.webui.boundaryAbandon')
 /** Ancestor-barrier deferral record: `[ancestor, hasBoundaryState, boundaryState]`. */
 type AncestorDeferral = [
   ancestor: Element | undefined,
-  hasBoundaryState: boolean,
+  hasBoundaryState: boolean | undefined,
   boundaryState: Record<string, unknown> | undefined,
 ];
 
@@ -538,12 +538,12 @@ function queuePendingParentState(
 /** Internal seam for compiler-owned hosts defined after a parent state write. */
 export function consumePendingParentState(
   element: Element,
-  unblock = true,
+  unblock?: boolean,
 ): PendingParentState | undefined {
   const pending = pendingParentStateByElement.get(element);
   if (pending) {
     pendingParentStateByElement.delete(element);
-    if (unblock && pending.d) unblockRenderWork(element);
+    if (unblock !== false && pending.d) unblockRenderWork(element);
   }
   return pending;
 }
@@ -686,7 +686,9 @@ export class TemplateElement extends HTMLElement {
   declare private $dw: Set<string> | undefined;
   declare private $dp: string | Set<string> | null | undefined;
   declare [RENDER_PENDING]?: number;
-  /** 1-based slot in `pendingDestroy` while disconnected teardown is queued (`0` = none). */
+  /** Disconnect/reconnect bitmask (`0` = connected/none, `1` = queued in
+   *  `pendingDestroy`, `2` = synchronous move, `4` = detached `@attr` write
+   *  awaiting attribute reflection on same-turn reconnect). */
   declare private $dq: number | undefined;
   /** Observable paths written while connected but before hydration finished
    *  (constructor, `@observable` field initializer, or before
@@ -860,7 +862,7 @@ export class TemplateElement extends HTMLElement {
       return;
     }
 
-    const meta = templateMeta(this);
+    const meta = this.$meta = templateMeta(this);
     if (!meta) {
       blockRenderWork(this, MISSING_TEMPLATE);
       if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
@@ -870,7 +872,6 @@ export class TemplateElement extends HTMLElement {
       }
       return;
     }
-    this.$meta = meta;
     // Under WebUI's loading contract, deferred scripts run after parsing and
     // blocking scripts follow every component instance they may upgrade.
     // Mount synchronously so super.connectedCallback() is the hydration boundary.
@@ -882,8 +883,8 @@ export class TemplateElement extends HTMLElement {
     meta: TemplateMeta,
     forceSSR: boolean,
     ssrState?: Record<string, unknown>,
-    hasBoundaryState = false,
-    reconnecting = false,
+    hasBoundaryState?: boolean,
+    reconnecting?: boolean,
   ): void {
     if (this.$hydrated) return;
     const w = observingRender ? renderWork : undefined;
@@ -910,8 +911,8 @@ export class TemplateElement extends HTMLElement {
     // runs (e.g. repeat reconciliation), connectedCallback clears $dq in O(1).
     const guarded = styleGuarded.has(this);
     if (this.$root || guarded) {
-      if (!this.$dq) {
-        this.$dq = 1;
+      if (!(this.$dq! & 1)) {
+        this.$dq = this.$dq! | 1;
         pendingDestroy.push(this);
       }
       const urgent = guarded || observingRender || pendingDestroy.length - destroyCursor > PENDING_DESTROY_LIMIT;
@@ -1155,7 +1156,7 @@ export class TemplateElement extends HTMLElement {
    * properties. Newer writes made while deferred take precedence over both.
    * Neither source schedules updates before bindings are wired.
    */
-  private $ai(state: Record<string, unknown> | undefined, fromParent = false): void {
+  private $ai(state: Record<string, unknown> | undefined, fromParent?: boolean): void {
     if (!state || typeof state !== 'object') return;
     const observableNames = this.$on();
     const deferredWrites = this.$dr;
@@ -1185,7 +1186,7 @@ export class TemplateElement extends HTMLElement {
 
   private $pp(replay: boolean): Record<string, unknown> | undefined {
     const p = pendingParentStateByElement.get(this);
-    if (!p) return undefined;
+    if (!p) return;
     const defer = replay && this.$deferredSSR;
     if (p.s && !(defer && this.$pu)) {
       this.$ai(p.s, true);
@@ -1194,10 +1195,13 @@ export class TemplateElement extends HTMLElement {
     if (defer) {
       if (p.d) blockRenderWork(this, DEFERRED_REASON);
       else if (!p.s) pendingParentStateByElement.delete(this);
-      return undefined;
+      return;
     }
     pendingParentStateByElement.delete(this);
-    return p.d ? (replay ? p.d : (this.$ai(p.d, true), undefined)) : undefined;
+    if (p.d) {
+      if (replay) return p.d;
+      this.$ai(p.d, true);
+    }
   }
 
   [REQUEST_UPDATE](path?: string): void {
@@ -1306,14 +1310,13 @@ export class TemplateElement extends HTMLElement {
 
   /** Flush all queued path updates. Handles re-entrant setter calls. */
   [RENDER](
-    requireKnownState = this.$gu === true,
+    requireKnownState = !!this.$gu,
     full?: boolean,
   ): void {
     if (!this[RENDER_PENDING]) return;
-    if (!this.$ready || !this.$root || (this.$dq! & 1)) {
-      if (!this.$dq) this.$dp = null;
-      return finishRender(this);
-    }
+    const root = this.$root;
+    if (!this.$ready || !root) this.$dp = null;
+    if (!this.$dp || (this.$dq! & 1) || (this.$mp && !this.isConnected)) return finishRender(this);
     const previousRelaxed = relaxedPartialHost;
     relaxedPartialHost = this;
     try {
@@ -1326,7 +1329,7 @@ export class TemplateElement extends HTMLElement {
         let path = paths ? paths.next().value : dirty as string;
         try {
           while (path !== undefined) {
-            updateRoot(this, this.$root, path, requireKnownState, full);
+            updateRoot(this, root!, path, requireKnownState, full);
             path = paths?.next().value;
           }
         } catch (error) {
@@ -1336,7 +1339,7 @@ export class TemplateElement extends HTMLElement {
         }
         // Update wildcard roots once per flush (not per dirty path)
         const wildcards = resolveWildcards(this);
-        if (wildcards) updateRoot(this, this.$root, wildcards, requireKnownState, full);
+        if (wildcards) updateRoot(this, root!, wildcards, requireKnownState, full);
       }
     } catch (error) {
       renderWork?.x(this, error);
@@ -1722,7 +1725,7 @@ export class TemplateElement extends HTMLElement {
   /** Reconcile every binding of a complete instance (mount, reconnect, repeat row rebind). */
   $updateInstance(
     instance: TemplateInstance,
-    requireKnownState = this.$gu === true,
+    requireKnownState = !!this.$gu,
     root?: string,
   ): void {
     const scope = instance.scope;
@@ -1760,7 +1763,7 @@ export class TemplateElement extends HTMLElement {
     }
   }
 
-  private $toggleCond(owner: TemplateInstance, index: number, requireKnown = false, cascade = true): void {
+  private $toggleCond(owner: TemplateInstance, index: number, requireKnown?: boolean, cascade?: boolean): void {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) {
       const entry = owner.meta.c?.[index];
       if (!entry) return;
@@ -1990,7 +1993,7 @@ export class TemplateElement extends HTMLElement {
     return true;
   }
 
-  private $disposeInstance(root: TemplateInstance, removeNodes: boolean | 2, retainFragments = false): void {
+  private $disposeInstance(root: TemplateInstance, removeNodes: boolean | 2, retainFragments?: boolean): void {
     let stack: TemplateInstance[] | undefined;
     for (let instance: TemplateInstance | undefined = root; instance; instance = stack?.pop()) {
       if (retainFragments && instance.fragment) {
@@ -2202,7 +2205,7 @@ function wireAttrs(
   instance: TemplateInstance,
   meta: TemplateBlockMeta,
   elements: readonly (Node | undefined)[],
-  primeSSRComplexProperties = false,
+  primeSSRComplexProperties?: boolean,
 ): void {
   const { a, ag, bp } = meta;
   const txLen = meta.tx?.length ?? 0;
@@ -2216,7 +2219,7 @@ function wireAttrs(
         const idx = start + j;
         targets[txLen + idx] = element;
         if (primeSSRComplexProperties && (a[idx][1] === ATTR_KIND_COMPLEX || a[idx][1] === ATTR_KIND_PROP_BOOL_PRIME)) {
-          patchAttrAt(host, instance, idx, paths, true, false);
+          patchAttrAt(host, instance, idx, paths, true, true);
         }
       }
     }
@@ -2326,27 +2329,14 @@ function snapshotHydrationMismatch(
       const slots = idp[w];
       for (let si = 0; si < slots.length; si++) {
         const slot = slots[si];
-        if (slot < 0) {
-          const k = ~slot;
-          if (k < condLen) {
-            const s = inst.conds[k];
-            if (s && (s as TemplateInstance).meta && !reachable.has(s as TemplateInstance)) {
-              reachable.add(s as TemplateInstance);
-              stack.push(s as TemplateInstance);
-            }
-          } else {
-            const children = inst.repeats[k - condLen]?.instances;
-            if (children) {
-              for (let j = 0; j < children.length; j++) {
-                if (!reachable.has(children[j])) {
-                  reachable.add(children[j]);
-                  stack.push(children[j]);
-                }
-              }
-            }
+        const k = slot < 0 ? ~slot : slot - condEnd;
+        if (slot < 0 && k >= condLen) {
+          const children = inst.repeats[k - condLen]?.instances;
+          if (children) {
+            for (const c of children) if (!reachable.has(c)) { reachable.add(c); stack.push(c); }
           }
-        } else if (slot >= condEnd && slot < condDescEnd) {
-          const s = inst.conds[slot - condEnd];
+        } else if (k >= 0 && k < condLen) {
+          const s = inst.conds[k];
           if (s && (s as TemplateInstance).meta && !reachable.has(s as TemplateInstance)) {
             reachable.add(s as TemplateInstance);
             stack.push(s as TemplateInstance);
@@ -2511,9 +2501,9 @@ function checkHydrationMismatch(host: TemplateElement): void {
 function installStyles(
   host: TemplateElement,
   meta: TemplateMeta,
-  freshShadow = false,
+  freshShadow?: boolean,
   root?: ShadowRoot | HTMLElement,
-  ssrLight = false,
+  ssrLight?: boolean,
 ): void {
   const tag = host.localName;
   const styles = requireComponentStyleRuntime(tag, meta, host.ownerDocument, ssrLight);
@@ -2526,7 +2516,7 @@ function installStyles(
     tag,
     root?.nodeType === 11 ? root as ShadowRoot : styleTargetFor(host),
     host,
-    freshShadow,
+    !!freshShadow,
     meta,
   )?.catch(console.error);
 }
@@ -2658,8 +2648,8 @@ function mountTemplate(
   meta: TemplateMeta,
   forceSSR: boolean,
   ssrState: Record<string, unknown> | undefined,
-  hasBoundaryState: boolean,
-  reconnecting: boolean,
+  hasBoundaryState: boolean | undefined,
+  reconnecting: boolean | undefined,
 ): void {
   const shadow = host.shadowRoot;
   const shadowInit = meta.sd;
@@ -2910,7 +2900,7 @@ function toggleCondIfKnown(
   index: number,
   paths: readonly PathSpec[] | undefined,
   requireKnown: boolean,
-  cascade = false,
+  cascade?: boolean,
 ): void {
   const entry = owner.meta.c?.[index];
   if (entry && (!requireKnown || pathsAreKnown(host, entry[0][1], paths, owner.scope))) {
@@ -3058,7 +3048,7 @@ function patchAttrAt(
   attrIndex: number,
   paths: readonly PathSpec[] | undefined,
   requireKnown?: boolean,
-  replay = true,
+  skipReplay?: boolean,
 ): void {
   const meta = instance.meta;
   const txLen = meta.tx?.length ?? 0;
@@ -3079,7 +3069,7 @@ function patchAttrAt(
     : isTpl
       ? resolveParts(host, operand as CompiledAttrPart[], paths, scope)
       : host.$resolveValue(paths![operand as PathRef], scope, 1);
-  if (kind === ATTR_KIND_COMPLEX) return writeComplexProperty(el, name, value, replay);
+  if (kind === ATTR_KIND_COMPLEX) return writeComplexProperty(el, name, value, !skipReplay);
   if (kind >= ATTR_KIND_PROP_STRING) {
     const next = isCond ? value : String(value ?? '');
     const target = el as unknown as Record<string, unknown>;
@@ -3196,7 +3186,7 @@ function nearestHydrationBarrier(
       const root = current.getRootNode?.();
       parent = root?.nodeType === 11 ? (root as ShadowRoot).host ?? null : null;
     }
-    if (!parent) return undefined;
+    if (!parent) return;
     current = parent;
     if (parent === bypass) { bypass = undefined; continue; }
     const te = parent instanceof TemplateElement ? parent : null;
@@ -3208,7 +3198,7 @@ function nearestHydrationBarrier(
 function registerHydrationBarrier(
   child: TemplateElement,
   ancestor: Element,
-  hasBoundaryState = false,
+  hasBoundaryState?: boolean,
   boundaryState?: Record<string, unknown>,
 ): void {
   detachDeferredAncestor(child);
@@ -3218,7 +3208,7 @@ function registerHydrationBarrier(
   list.push(child);
 }
 
-function detachDeferredAncestor(child: TemplateElement, clear = false): void {
+function detachDeferredAncestor(child: TemplateElement, clear?: boolean): void {
   const deferral = ancestorDeferrals.get(child);
   const ancestor = deferral?.[0];
   if (ancestor) {
@@ -3300,7 +3290,7 @@ function drainDestroy(): void {
     while (destroyCursor < pendingDestroy.length) {
       const el = pendingDestroy[destroyCursor]!;
       pendingDestroy[destroyCursor++] = undefined;
-      if (el['$dq']) {
+      if (el['$dq']! & 1) {
         el['$dq'] = 0;
         if (!el.isConnected) {
           el.$destroy();

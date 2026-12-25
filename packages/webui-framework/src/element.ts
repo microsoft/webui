@@ -138,7 +138,7 @@ export class WebUIElement extends TemplateElement {
       try {
         invokePropertyChange(this, name, oldValue);
       } finally {
-        if (!this.$pc?.size && !((this.$ap ?? 0) & AUTHORED_FLUSHING)) this.$pc = undefined;
+        if (!this.$pc?.size && !(this.$ap! & AUTHORED_FLUSHING)) this.$pc = undefined;
       }
     } else if (!(this.$pc ??= new Map()).has(name)) {
       this.$pc.set(name, oldValue);
@@ -155,8 +155,8 @@ export class WebUIElement extends TemplateElement {
           (this.$pc ??= new Map()).set(name, undefined);
         }
       }
+      if (this.$ap === undefined) return true;
     }
-    if (this.$ap === undefined) return true;
     this.$ap |= AUTHORED_LIVE;
     if (this.$ap & AUTHORED_FLUSHING) return false;
     if (this.$pc) flushAuthoredChanges(this);
@@ -199,15 +199,13 @@ export class WebUIElement extends TemplateElement {
       this.$lm = undefined;
       return super.$adb(state);
     }
-    const mode = this.$lm ??
-      resolveLazyHydrationMode(this, this.$cm());
     if (
       (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) &&
       isStreamingHydrationMode() &&
-      this.hasAttribute(STREAMED_HOST_ATTR) &&
-      mode
+      this.hasAttribute(STREAMED_HOST_ATTR)
     ) {
-      return observeStreamedLazyHydration(this, state, this.$lm = mode);
+      const mode = this.$lm ?? resolveLazyHydrationMode(this, this.$cm());
+      if (mode) return observeStreamedLazyHydration(this, state, this.$lm = mode);
     }
     this.$lm = undefined;
     super.$activateDeferredSSR(state);
@@ -324,12 +322,12 @@ function resolveLazyHydrationMode(
     (policy !== LAZY_HYDRATION_VIEWPORT && policy !== LAZY_HYDRATION_CONTENT_VISIBILITY) ||
     (policy === LAZY_HYDRATION_CONTENT_VISIBILITY && host.getAttribute(RENDER_ATTR) === HYDRATE_EAGER) ||
     host.getAttribute(HYDRATE_ATTR) === HYDRATE_EAGER
-  ) return undefined;
+  ) return;
   if (!isLazyHydrationCoordinatorInstalled()) {
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
       warnMissingLazyHydrationEntry(host.tagName, policy);
     }
-    return undefined;
+    return;
   }
   return supportsLazyHydration() ? policy : undefined;
 }

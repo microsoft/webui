@@ -84,7 +84,10 @@ function drain(single?: RenderTarget | 0, invoke?: () => void): void {
   try {
     if (single) {
       const index = single[RENDER_PENDING];
-      if (index) pendingRenders[index - 1] = undefined;
+      if (index) {
+        if (pendingRenders[index - 1] !== single) return;
+        pendingRenders[index - 1] = undefined;
+      }
       invoke ? invoke() : render(single);
     } else {
       while (cursor < pendingRenders.length) {

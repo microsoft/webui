@@ -12,6 +12,14 @@ import {
   observable,
   toKebabCase,
 } from './decorators.js';
+import {
+  enqueueRender,
+  finishRender,
+  flush,
+  RENDER,
+  REQUEST_UPDATE,
+  type RenderTarget,
+} from './render-scheduler.js';
 
 class FakeElement {
   $ready = true;
@@ -271,5 +279,49 @@ describe('observable decorators', () => {
     observable(InheritedLeaf.prototype, 'extra');
     assert.equal(getObservableNames(InheritedLeaf).has('extra'), true);
     assert.equal(getObservableNames(DecoratedBase).has('extra'), false, 'parent metadata must remain unmodified');
+  });
+
+  test('@attr reflection with re-entrant $flush() in attributeChangedCallback preserves nested external setAttribute() writes', () => {
+    const seen: string[] = [];
+
+    let triggeredX = false;
+    class ReentrantAttrElement extends FakeElement {
+      [RENDER](): void {
+        finishRender(this as unknown as RenderTarget);
+        // Descendant callback re-entrantly writes the same attribute externally during reflection's flush.
+        if (this.getAttribute('label') === 'A') {
+          this.setAttribute('label', 'B');
+        } else if (this.getAttribute('label') === 'X' && !triggeredX) {
+          triggeredX = true;
+          this.setAttribute('label', 'Y');
+          this.setAttribute('label', 'X');
+        }
+      }
+      override attributeChangedCallback(name: string, _old: string | null, next: string | null): void {
+        if (name === 'label' && next !== null) {
+          seen.push(next);
+          if (next === 'A' || next === 'X') flush();
+        }
+      }
+      [REQUEST_UPDATE](_path?: string): void {
+        enqueueRender(this as unknown as RenderTarget);
+      }
+    }
+    attr(ReentrantAttrElement.prototype, 'label');
+
+    const el = new ReentrantAttrElement() as ReentrantAttrElement & { label: string };
+    el.isConnected = true;
+    el.$ready = true;
+
+    // Case 1: A -> reflection -> origACB -> flush() -> external setAttribute('label', 'B').
+    el.label = 'A';
+    assert.equal(el.getAttribute('label'), 'B', 'attribute holds external nested write');
+    assert.equal(el.label, 'B', 'property must not ignore external nested setAttribute during reflection');
+
+    // Case 2: X -> reflection -> origACB -> flush() -> external setAttribute('Y') then back to 'X'.
+    el.label = 'X';
+    assert.equal(el.getAttribute('label'), 'X');
+    assert.equal(el.label, 'X', 'external write back to reflected value after intermediate write must still apply');
+    assert.deepEqual(seen, ['A', 'B', 'X', 'Y', 'X']);
   });
 });

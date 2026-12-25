@@ -79,8 +79,10 @@ interface AttrDefinition {
   b: boolean;
 }
 
-/** Marks the attribute currently being reflected so the reverse
- *  attributeChangedCallback path does not echo it back into the property. */
+/** Marks the active reflection `(attribute, value)` token so the reverse
+ *  attributeChangedCallback path suppresses only our own synchronous echo,
+ *  without swallowing nested external `setAttribute` writes during re-entrant
+ *  `$flush()` callbacks. */
 const reflectingAttribute = Symbol();
 /** Tracks captured `$pu` keys superseded by an explicit detached post-upgrade write. */
 const detachedWritten = Symbol();
@@ -172,12 +174,13 @@ function reflectPropertyToAttribute(
     ? (value ? '' : null)
     : value == null ? null : String(value);
   if (definition.b ? element.hasAttribute(attrName) === !!value : element.getAttribute(attrName) === attrValue) return;
-  instance[reflectingAttribute] = attrName;
+  const prev = instance[reflectingAttribute];
+  instance[reflectingAttribute] = attrValue === null ? attrName : `${attrName}=${attrValue}`;
   try {
     if (attrValue === null) element.removeAttribute(attrName);
     else element.setAttribute(attrName, attrValue);
   } finally {
-    instance[reflectingAttribute] = undefined;
+    instance[reflectingAttribute] = prev;
   }
 }
 
@@ -244,8 +247,8 @@ function createReactiveProperty(
       if (attrDefinition) {
         if ((this['$ce'] as (() => boolean) | undefined)?.()) {
           reflectPropertyToAttribute(this, attrDefinition, newValue);
-        } else if (this['$dq'] === 1) {
-          this['$dq'] = 3;
+        } else if (this['$hydrated']) {
+          this['$dq'] = (this['$dq'] as number) | 4;
         }
       }
 
@@ -348,7 +351,8 @@ function applyAttr(
     ) {
       // Route the attribute change to the corresponding property.
       const definition = lookupRegistry(attrByAttribute, this.constructor as Function)?.get(attribute);
-      if (definition && (this as ReactiveInstance)[reflectingAttribute] !== attribute) {
+      if (definition && (this as ReactiveInstance)[reflectingAttribute] !== (newVal === null ? attribute : `${attribute}=${newVal}`)) {
+        (this as ReactiveInstance)[reflectingAttribute] = undefined;
         // Initial attribute reactions must not replace pre-upgrade own properties.
         const p = definition.p;
         const captured = this['$pu'] as CapturedPreUpgrade | undefined;
