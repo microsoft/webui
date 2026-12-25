@@ -567,4 +567,13 @@ RawStyle.define("raw-style");"#,
         raw_style_out.contains("parentNode==="),
         "raw SSR ranges must match by parentNode so <style> doesn't steal <div>'s range:\n{raw_style_out}"
     );
+
+    // Recursive block entered with two conflicting repeat item variable names must terminate.
+    let mut conflict_rec = built.protocol.clone();
+    if let Some(comp) = conflict_rec.components.get_mut("cond-box") {
+        comp.template_json = r#"{"v":8,"h":"<div></div>","l":[3,1],"r":[[0,"a",0,[1,0]],[0,"b",0,[1,0]]],"p":["xs"],"b":[{"h":"<span></span>","l":[3,1],"r":[[0,"a",0,[1,0]]]}]}"#.to_owned();
+    }
+    let conflict_out =
+        emit_js_client(&conflict_rec, &JsClientOptions::default()).expect("conflict rec emit");
+    assert!(conflict_out.contains("templates"));
 }

@@ -138,15 +138,11 @@ fn analyze_blocks(meta: &ComponentMeta) -> Vec<BlockAnalysis> {
     let mut body_chains: Vec<Option<Option<Vec<String>>>> = vec![None; count];
 
     let mut queue: Vec<Option<usize>> = vec![None];
-    let mut in_queue_root = true;
     let mut in_queue = vec![false; count];
 
     while let Some(sec) = queue.pop() {
         let (block, cur_body_chain, parent_foreign) = match sec {
-            None => {
-                in_queue_root = false;
-                (&meta.root, Some(Vec::new()), false)
-            }
+            None => (&meta.root, Some(Vec::new()), false),
             Some(bi) => {
                 in_queue[bi] = false;
                 (
@@ -196,7 +192,7 @@ fn analyze_blocks(meta: &ComponentMeta) -> Vec<BlockAnalysis> {
                     *slot = Some(Some(r.item_var.clone()));
                     changed = true;
                 }
-                Some(Some(existing)) if existing != &r.item_var => {
+                Some(Some(existing)) if !existing.is_empty() && existing != &r.item_var => {
                     *existing = String::new();
                     changed = true;
                 }
@@ -222,7 +218,6 @@ fn analyze_blocks(meta: &ComponentMeta) -> Vec<BlockAnalysis> {
             }
         }
     }
-    let _ = in_queue_root;
 
     let mut out = Vec::with_capacity(count);
     for bi in 0..count {
