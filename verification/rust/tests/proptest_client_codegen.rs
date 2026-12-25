@@ -52,6 +52,9 @@ fn malformed_metadata_fuzz_seeds_never_panic() {
         r#"{"v":8,"h":"<div></div>","l":[3,1],"tx":[[[1,0,18446744073709551615],[0]]],"p":["x"]}"#,
         // Self-referential conditional-only cycle (`b[0]` -> `b[0]`)
         r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0],[0]],0,[1,0]]],"p":["x"],"b":[{"h":"<span></span>","l":[3,1],"c":[[[[0],[0]],0,[1,0]]]}]}"#,
+        // Out-of-range 32-bit layout shape & incomplete layout tree
+        r#"{"v":8,"h":"<div></div>","l":[2147483648,0]}"#,
+        r#"{"v":8,"h":"<div></div>","l":[5,0]}"#,
     ];
 
     let opts = JsClientOptions::default();

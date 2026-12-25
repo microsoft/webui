@@ -1136,7 +1136,7 @@ function syncRepeatCore(host: AotHost, rep: AotRepeat, resolved: unknown, full?:
 /** Reconcile a fast monomorphic leaf `<for>` repeat. */
 export function _forF(host: AotHost, rep: AotLeafRepeat | undefined, resolved: unknown, full?: boolean): void {
   if (!rep) return;
-  if (host.$i(rep.col, rep.s) && !host.$x) return;
+  if (host.$i(rep.col, rep.s) && !host.$x && rep.rs.length > 0) return;
   syncRepeatCore(host, rep, resolved, full);
 }
 

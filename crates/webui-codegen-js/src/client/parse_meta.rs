@@ -829,6 +829,14 @@ fn parse_block(
         .to_owned();
 
     let layout = parse_usize_vec(tag, label, "l", obj.get("l"))?;
+    if !layout.is_empty()
+        && (layout.iter().any(|&shape| shape > 0x7FFF_FFFF)
+            || LayoutTree::from_ssr_layout(&layout).is_none())
+    {
+        return Err(CodegenError::InvalidProtocol(format!(
+            "invalid or incomplete SSR layout `l` in <{tag}> ({label})"
+        )));
+    }
     let refs = parse_refs(tag, label, obj.get("rf"))?;
     let texts = parse_texts(tag, label, obj.get("tx"))?;
     let attrs = parse_attrs(tag, label, obj.get("a"))?;

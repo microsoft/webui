@@ -576,4 +576,17 @@ RawStyle.define("raw-style");"#,
     let conflict_out =
         emit_js_client(&conflict_rec, &JsClientOptions::default()).expect("conflict rec emit");
     assert!(conflict_out.contains("templates"));
+
+    // Out-of-range 32-bit layout shape and incomplete layout trees must return InvalidProtocol.
+    for bad_l in ["[2147483648,0]", "[5,0]"] {
+        let mut bad_l_proto = built.protocol.clone();
+        if let Some(comp) = bad_l_proto.components.get_mut("cond-box") {
+            comp.template_json = format!(r#"{{"v":8,"h":"<div></div>","l":{bad_l}}}"#);
+        }
+        let err = emit_js_client(&bad_l_proto, &JsClientOptions::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("SSR layout"),
+            "expected invalid SSR layout error for {bad_l}, got: {err}"
+        );
+    }
 }
