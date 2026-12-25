@@ -498,6 +498,49 @@ fn apply_source_specifier(specifier: &str, summary: &mut SourceScanSummary) {
     }
 }
 
+fn has_escaped_identifier(text: &str) -> bool {
+    if !text.contains("\\u") {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'`' => return true,
+            b'\'' | b'"' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = bytes[i + 2..]
+                    .windows(2)
+                    .position(|w| w == b"*/")
+                    .map_or(bytes.len(), |pos| i + 2 + pos + 2);
+            }
+            b'\\' if bytes.get(i + 1) == Some(&b'u') => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 fn inspect_script_text(
     root: &Path,
     scanner: Option<&mut webui_projection::StaticImportScanner>,
@@ -514,6 +557,9 @@ fn inspect_script_text(
     let Some(scanner) = scanner else {
         return;
     };
+    if has_escaped_identifier(text) {
+        summary.has_uninspectable_imports = true;
+    }
     let mut defined_tags = Vec::new();
     match scanner.scan_ownership(path, text, &mut defined_tags) {
         Some(specifiers) => {
@@ -523,6 +569,8 @@ fn inspect_script_text(
                     if relative_specifier_is_unscanned(root, owner_dir, specifier) {
                         summary.has_uninspectable_imports = true;
                     }
+                } else if specifier.starts_with('/') || Path::new(specifier).is_absolute() {
+                    summary.has_uninspectable_imports = true;
                 } else {
                     apply_source_specifier(specifier, summary);
                 }
@@ -914,6 +962,7 @@ mod tests {
             "../shared/boot.ts",
             "./dist/boot.js",
             "./.generated/boot.ts",
+            "/abs/shared/boot.js",
         ] {
             let escape_dir = tempfile::tempdir()?;
             fs::write(
@@ -923,9 +972,20 @@ mod tests {
             assert_eq!(
                 refine_runtime_features_for_source(&protocol, 0, escape_dir.path()),
                 FEATURE_CLIENT_MOUNT | FEATURE_STREAMING | FEATURE_FORMS | FEATURE_HYDRATE,
-                "expected fallback bits for unscanned relative import {unscanned_specifier}"
+                "expected fallback bits for unscanned import {unscanned_specifier}"
             );
         }
+
+        // Escaped CommonJS `requ\u0069re(...)` identifier fails closed to fallback bits.
+        let escaped_req_dir = tempfile::tempdir()?;
+        fs::write(
+            escaped_req_dir.path().join("boot.cjs"),
+            "const s = requ\\u0069re('@microsoft/webui-framework/streaming-runtime.js');\nmodule.exports = s;\n",
+        )?;
+        assert_eq!(
+            refine_runtime_features_for_source(&protocol, 0, escaped_req_dir.path()),
+            FEATURE_CLIENT_MOUNT | FEATURE_STREAMING | FEATURE_FORMS | FEATURE_HYDRATE
+        );
         Ok(())
     }
 
