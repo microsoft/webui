@@ -26,6 +26,15 @@ collapsing and CSS such as `white-space: pre-wrap` determine their appearance.
 Native HTML rules still apply, including ignoring the first newline immediately
 after an opening `<pre>` or `<textarea>` tag.
 
+Formatting-only ASCII whitespace containing a line break between elements or
+directives is omitted from both server HTML and browser-rendered blocks, while
+inline spaces, tabs, and non-ASCII spaces (such as `&nbsp;` or literal U+00A0)
+are preserved. Inside `<pre>`, `<textarea>`, `<listing>`, `<script>`,
+`<style>`, inert `<template>` (without `shadowrootmode`), `<xmp>`, and
+`<plaintext>` — and their descendants, including `<if>` and `<for>` blocks —
+all authored formatting whitespace is preserved identically on the server and
+in the browser.
+
 Use `<noscript>` for ordinary no-JavaScript fallback HTML, including form
 controls. Server HTML preserves the fallback markup for documents with
 scripting disabled, while compiled client templates strip `<noscript>` bodies

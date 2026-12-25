@@ -135,6 +135,8 @@ export interface RepeatBinding {
   synced?: boolean;
   /** True while reconciling a partial SSR bootstrap collection. */
   partial?: boolean;
+  /** True when every live row in `instances` is a known, non-partial uniform blueprint row. */
+  bpUniform?: boolean;
 }
 
 /**
