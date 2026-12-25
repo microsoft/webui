@@ -744,6 +744,7 @@ test('stateful fast-check model verifies disconnect, detached @attr write, $flus
   type ConnAction =
     | { kind: 'detachPreCallback' }
     | { kind: 'disconnectedCallback' }
+    | { kind: 'reattachPreCallback' }
     | { kind: 'writeAttr'; value: string }
     | { kind: 'parentAttr'; value: string }
     | { kind: 'flush' }
@@ -753,6 +754,7 @@ test('stateful fast-check model verifies disconnect, detached @attr write, $flus
   const arbConnAction: fc.Arbitrary<ConnAction> = fc.oneof(
     fc.constant({ kind: 'detachPreCallback' as const }),
     fc.constant({ kind: 'disconnectedCallback' as const }),
+    fc.constant({ kind: 'reattachPreCallback' as const }),
     fc.record({ kind: fc.constant('writeAttr' as const), value: fc.constantFrom('a', 'b', 'c', 'd') }),
     fc.record({ kind: fc.constant('parentAttr' as const), value: fc.constantFrom('p1', 'p2') }),
     fc.constant({ kind: 'flush' as const }),
@@ -798,11 +800,18 @@ test('stateful fast-check model verifies disconnect, detached @attr write, $flus
       finishRender(this);
     }
     disconnectedCallback(): void {
+      if (this.connected) {
+        if (this.$hydrated) this.$dq |= 2;
+        return;
+      }
       if (!(this.$dq & 1)) this.$dq |= 1;
     }
     connectedCallback(): void {
       const dq = this.$dq;
-      if (dq) this.$dq = 0;
+      if (dq) {
+        this.$dq = 0;
+        if (dq === 2 && !this.$dp) return;
+      }
       const skipAttrSync = dq === 1;
       if (!skipAttrSync) this.$sa();
       if (this.$dp) {
@@ -840,6 +849,19 @@ test('stateful fast-check model verifies disconnect, detached @attr write, $flus
             }
           } else if (action.kind === 'disconnectedCallback') {
             if (!host.connected) host.disconnectedCallback();
+          } else if (action.kind === 'reattachPreCallback') {
+            // Ancestor reattaches inside its disconnectedCallback before child's own reactions run.
+            if (!host.connected && !(host.$dq & 1)) {
+              host.connected = true;
+              host.disconnectedCallback();
+              host.connectedCallback();
+              assert.equal(host.getAttribute('label'), host.label,
+                'reattach inside ancestor disconnectedCallback must reflect detached @attr write');
+              assert.equal(host.renderedValue, host.label,
+                'reattach inside ancestor disconnectedCallback must replay retained dirty paths');
+              detachedAttrWritten = false;
+              expectedParentAttr = null;
+            }
           } else if (action.kind === 'writeAttr') {
             const prev = host.label;
             host.label = action.value;

@@ -1614,6 +1614,7 @@ test('detach -> @attr write -> $flush() -> same-turn reconnect converges attribu
   const result = await page.evaluate(async () => {
     const root = document.querySelector<HTMLElement & {
       count: number;
+      value: string;
       $flush(): void;
       $whenRendered(): Promise<void>;
       disconnectedCallback(): void;
@@ -1672,6 +1673,36 @@ test('detach -> @attr write -> $flush() -> same-turn reconnect converges attribu
       leaf: leaf.textContent?.trim(),
     };
 
+    // 3. Ancestor reattaches ITSELF inside its disconnectedCallback after writing and flushing child.
+    let reattachedInsideDisconnect = false;
+    wrapper.onDisconnect = () => {
+      if (reattachedInsideDisconnect) return;
+      reattachedInsideDisconnect = true;
+      child.value = '63';
+      child.$flush();
+      parent.appendChild(wrapper);
+    };
+    wrapper.remove();
+    child.$flush();
+    const afterSelfReattachInDisconnect = {
+      attr: child.getAttribute('value'),
+      leaf: leaf.textContent?.trim(),
+    };
+
+    // 4. Both parent AND child change while detached, then same-turn reconnect
+    //    (must not ping-pong / overflow when parent attribute reaction precedes child echo).
+    wrapper.onDisconnect = undefined;
+    wrapper.remove();
+    root.value = '88';
+    child.value = '44';
+    parent.appendChild(wrapper);
+    root.$flush();
+    const afterBothDetachedReconnect = {
+      attr: child.getAttribute('value'),
+      prop: child.value,
+      leaf: leaf.textContent?.trim(),
+    };
+
     return {
       beforeDetach,
       whileDetached,
@@ -1679,6 +1710,8 @@ test('detach -> @attr write -> $flush() -> same-turn reconnect converges attribu
       ancestorDisconnectRan,
       leafDuringAncestorDisconnect,
       afterAncestorDisconnectReconnect,
+      afterSelfReattachInDisconnect,
+      afterBothDetachedReconnect,
     };
   });
 
@@ -1689,7 +1722,14 @@ test('detach -> @attr write -> $flush() -> same-turn reconnect converges attribu
     ancestorDisconnectRan: true,
     leafDuringAncestorDisconnect: '43',
     afterAncestorDisconnectReconnect: { attr: '77', leaf: '78' },
+    afterSelfReattachInDisconnect: { attr: '63', leaf: '64' },
+    afterBothDetachedReconnect: {
+      attr: result.afterBothDetachedReconnect.prop,
+      prop: result.afterBothDetachedReconnect.prop,
+      leaf: String(Number(result.afterBothDetachedReconnect.prop) + 1),
+    },
   });
+  expect(['44', '88']).toContain(result.afterBothDetachedReconnect.prop);
   expect(errors).toEqual([]);
 });
 

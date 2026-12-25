@@ -195,17 +195,15 @@ export class WebUIElement extends TemplateElement {
   protected override $activateDeferredSSR(
     state?: Record<string, unknown>,
   ): void {
-    if (isStreamedLazyActivation(this)) {
-      this.$lm = undefined;
-      return super.$adb(state);
-    }
-    if (
-      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) &&
-      isStreamingHydrationMode() &&
-      this.hasAttribute(STREAMED_HOST_ATTR)
-    ) {
-      const mode = this.$lm ?? resolveLazyHydrationMode(this, this.$cm());
-      if (mode) return observeStreamedLazyHydration(this, state, this.$lm = mode);
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
+      if (isStreamedLazyActivation(this)) {
+        this.$lm = undefined;
+        return super.$adb(state);
+      }
+      if (isStreamingHydrationMode() && this.hasAttribute(STREAMED_HOST_ATTR)) {
+        const mode = this.$lm ?? resolveLazyHydrationMode(this, this.$cm());
+        if (mode) return observeStreamedLazyHydration(this, state, this.$lm = mode);
+      }
     }
     this.$lm = undefined;
     super.$activateDeferredSSR(state);
@@ -264,7 +262,7 @@ export class WebUIElement extends TemplateElement {
     if (meta.eg || (meta as TemplateMeta).re) wireEvents(this, instance, meta, elements);
     if (meta.rf) {
       const owner = this as Record<string, unknown>;
-      const removable = !(meta as TemplateMeta).v || !!meta.f;
+      const removable = !(meta as TemplateMeta).v || meta.f;
       let tracked: (string | Node)[] | undefined;
       for (const [name, target] of meta.rf) {
         const node = elements[target];

@@ -324,4 +324,70 @@ describe('observable decorators', () => {
     assert.equal(el.label, 'X', 'external write back to reflected value after intermediate write must still apply');
     assert.deepEqual(seen, ['A', 'B', 'X', 'Y', 'X']);
   });
+
+  test('@attr reflection never revives obsolete tokens after nested property writes or other @attr reflections', () => {
+    class MultiAttrElement extends FakeElement {
+      mode: 'same' | 'other' | null = null;
+      override attributeChangedCallback(name: string, _old: string | null, next: string | null): void {
+        if (name !== 'label' || next !== 'A') return;
+        const mode = this.mode;
+        this.mode = null;
+        const self = this as unknown as MultiAttrElement & { label: string; other: string };
+        if (mode === 'same') {
+          // Callback sets label = 'B' (nested reflection) then externally writes setAttribute('label', 'A').
+          self.label = 'B';
+          this.setAttribute('label', 'A');
+        } else if (mode === 'other') {
+          // Callback invalidates label=A via setAttribute('label', 'B'), reflects another @attr, then writes 'A'.
+          this.setAttribute('label', 'B');
+          self.other = 'Z';
+          this.setAttribute('label', 'A');
+        }
+      }
+    }
+    attr(MultiAttrElement.prototype, 'label');
+    attr(MultiAttrElement.prototype, 'other');
+
+    const el = new MultiAttrElement() as MultiAttrElement & { label: string; other: string };
+    el.isConnected = true;
+    el.$ready = true;
+
+    el.mode = 'same';
+    el.label = 'A';
+    assert.equal(el.getAttribute('label'), 'A');
+    assert.equal(el.label, 'A', 'nested label = B must not restore obsolete label=A token');
+
+    el.label = 'init';
+    el.mode = 'other';
+    el.label = 'A';
+    assert.equal(el.getAttribute('other'), 'Z');
+    assert.equal(el.other, 'Z');
+    assert.equal(el.getAttribute('label'), 'A');
+    assert.equal(el.label, 'A', 'nested reflection of another @attr must not revive invalidated label=A token');
+  });
+
+  test('stale attributeChangedCallback reaction behind a newer live attribute does not ping-pong or overflow', () => {
+    let calls = 0;
+    class StaleReactionElement extends FakeElement {
+      override setAttribute(name: string, value: string): void {
+        // Override to only mutate the backing attribute without firing ACB synchronously,
+        // so we can deliver an older queued reaction ahead of a newer live attribute.
+        if (++calls > 20) throw new Error('infinite reflection loop');
+        super.setAttribute(name, value);
+      }
+    }
+    attr(StaleReactionElement.prototype, 'value');
+
+    const el = new StaleReactionElement() as StaleReactionElement & { value: string };
+    el.isConnected = true;
+    el.$ready = true;
+    el.value = 'C';
+    assert.equal(el.getAttribute('value'), 'C');
+
+    // Deliver a stale earlier reaction ('0' -> 'P') while live attribute is already 'C'.
+    el.attributeChangedCallback?.('value', '0', 'P');
+    assert.equal(el.value, 'C', 'stale reaction must be ignored when live attribute differs');
+    assert.equal(el.getAttribute('value'), 'C');
+    assert.ok(calls < 5, `expected no reflection ping-pong, saw ${calls} setAttribute calls`);
+  });
 });

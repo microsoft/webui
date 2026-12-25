@@ -832,7 +832,7 @@ export class TemplateElement extends HTMLElement {
 
   connectedCallback(): void {
     const dq = this.$dq;
-    if (dq) { this.$dq = 0; if (dq === 2) return; }
+    if (dq) { this.$dq = 0; if (dq === 2 && !this.$dp) return; }
     if (this.$deferredSSR || (this.$hydrated && this.$root)) return restoreConnection(this, dq === 1);
 
     // Streamed SSR hosts carry an explicit `data-ws` marker emitted by the
@@ -905,7 +905,7 @@ export class TemplateElement extends HTMLElement {
 
   disconnectedCallback(): void {
     renderWork?.c(this);
-    if (this.isConnected) return void (this.$hydrated && (this.$dq = 2));
+    if (this.isConnected) return void (this.$hydrated && (this.$dq = this.$dq! | 2));
     detachDeferredAncestor(this);
     // Coalesce teardown into a shared queue — if re-connected before teardown
     // runs (e.g. repeat reconciliation), connectedCallback clears $dq in O(1).

@@ -174,13 +174,12 @@ function reflectPropertyToAttribute(
     ? (value ? '' : null)
     : value == null ? null : String(value);
   if (definition.b ? element.hasAttribute(attrName) === !!value : element.getAttribute(attrName) === attrValue) return;
-  const prev = instance[reflectingAttribute];
-  instance[reflectingAttribute] = attrValue === null ? attrName : `${attrName}=${attrValue}`;
+  const token = instance[reflectingAttribute] = attrValue === null ? attrName : `${attrName}=${attrValue}`;
   try {
     if (attrValue === null) element.removeAttribute(attrName);
     else element.setAttribute(attrName, attrValue);
   } finally {
-    instance[reflectingAttribute] = prev;
+    if (instance[reflectingAttribute] === token) instance[reflectingAttribute] = undefined;
   }
 }
 
@@ -351,7 +350,11 @@ function applyAttr(
     ) {
       // Route the attribute change to the corresponding property.
       const definition = lookupRegistry(attrByAttribute, this.constructor as Function)?.get(attribute);
-      if (definition && (this as ReactiveInstance)[reflectingAttribute] !== (newVal === null ? attribute : `${attribute}=${newVal}`)) {
+      if (
+        definition &&
+        (this as unknown as Element).getAttribute(attribute) === newVal &&
+        (this as ReactiveInstance)[reflectingAttribute] !== (newVal === null ? attribute : `${attribute}=${newVal}`)
+      ) {
         (this as ReactiveInstance)[reflectingAttribute] = undefined;
         // Initial attribute reactions must not replace pre-upgrade own properties.
         const p = definition.p;
