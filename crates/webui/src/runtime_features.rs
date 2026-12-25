@@ -448,24 +448,28 @@ fn is_script_path(path: &Path) -> bool {
     )
 }
 
-fn relative_specifier_escapes_root(root: &Path, owner_dir: Option<&Path>, specifier: &str) -> bool {
+fn relative_specifier_is_unscanned(root: &Path, owner_dir: Option<&Path>, specifier: &str) -> bool {
     let Some(rel_dir) = owner_dir.and_then(|dir| dir.strip_prefix(root).ok()) else {
         return true;
     };
-    let mut depth = rel_dir.components().count();
+    let mut parts: Vec<std::borrow::Cow<'_, str>> = rel_dir
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
     for segment in specifier.split(['/', '\\']) {
         match segment {
             "" | "." => {}
             ".." => {
-                if depth == 0 {
+                if parts.pop().is_none() {
                     return true;
                 }
-                depth -= 1;
             }
-            _ => depth += 1,
+            seg => parts.push(std::borrow::Cow::Borrowed(seg)),
         }
     }
-    false
+    parts
+        .iter()
+        .any(|seg| seg.starts_with('.') || seg == "node_modules" || seg == "dist")
 }
 
 fn apply_source_specifier(specifier: &str, summary: &mut SourceScanSummary) {
@@ -516,7 +520,7 @@ fn inspect_script_text(
             let owner_dir = path.parent();
             for specifier in &specifiers {
                 if specifier.starts_with('.') {
-                    if relative_specifier_escapes_root(root, owner_dir, specifier) {
+                    if relative_specifier_is_unscanned(root, owner_dir, specifier) {
                         summary.has_uninspectable_imports = true;
                     }
                 } else {
@@ -906,15 +910,22 @@ mod tests {
             0
         );
 
-        let escape_dir = tempfile::tempdir()?;
-        fs::write(
-            escape_dir.path().join("index.ts"),
-            "import '../shared/boot.ts';\n",
-        )?;
-        assert_eq!(
-            refine_runtime_features_for_source(&protocol, 0, escape_dir.path()),
-            FEATURE_CLIENT_MOUNT | FEATURE_STREAMING | FEATURE_FORMS | FEATURE_HYDRATE
-        );
+        for unscanned_specifier in [
+            "../shared/boot.ts",
+            "./dist/boot.js",
+            "./.generated/boot.ts",
+        ] {
+            let escape_dir = tempfile::tempdir()?;
+            fs::write(
+                escape_dir.path().join("index.ts"),
+                format!("import '{unscanned_specifier}';\n"),
+            )?;
+            assert_eq!(
+                refine_runtime_features_for_source(&protocol, 0, escape_dir.path()),
+                FEATURE_CLIENT_MOUNT | FEATURE_STREAMING | FEATURE_FORMS | FEATURE_HYDRATE,
+                "expected fallback bits for unscanned relative import {unscanned_specifier}"
+            );
+        }
         Ok(())
     }
 
