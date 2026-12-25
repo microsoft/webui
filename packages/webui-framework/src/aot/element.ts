@@ -10,35 +10,35 @@
  * while preserving full WebUI component semantics and 0 B impact on default builds.
  */
 
-import { kebabCase } from './attribute-name.js';
+import { kebabCase } from '../attribute-name.js';
 import {
   attributeNameForProperty,
   getObservableNames,
   syncAttrProperties,
-} from './decorators.js';
-import { dotWalk } from './element/path.js';
+} from '../decorators.js';
+import { dotWalk } from '../element/path.js';
 import {
   installedStyleCaps,
   queueCatalogStyles,
   styleBags,
   styleCatalogBridge,
-} from './element/style-catalog-contract.js';
-import type { ComponentStyles } from './element/style-catalog.js';
-import { isComponentStyleMarker } from './element/style-markers.js';
+} from '../element/style-catalog-contract.js';
+import type { ComponentStyles } from '../element/style-catalog.js';
+import { isComponentStyleMarker } from '../element/style-markers.js';
 import {
   componentStyleRuntime,
   requireComponentStyleRuntime,
   styleTargetFor,
   type ComponentStyleRuntime,
-} from './element/style-runtime.js';
-import { fail } from './fail.js';
-import type { FormHydrationState } from './form-preservation.js';
-import { runHydrationBatch } from './hydration-batch.js';
+} from '../element/style-runtime.js';
+import { fail } from '../fail.js';
+import type { FormHydrationState } from '../form-preservation.js';
+import { runHydrationBatch } from '../hydration-batch.js';
 import {
   hydrationEnd,
   hydrationStart,
   installHydrationLifecycle,
-} from './lifecycle.js';
+} from '../lifecycle.js';
 import {
   blockRenderWork,
   destroyRenderWork,
@@ -52,7 +52,7 @@ import {
   STYLE_WORK,
   unblockRenderWork,
   UPDATE_WORK,
-} from './render-completion-contract.js';
+} from '../render-completion-contract.js';
 import {
   enqueueRender,
   finishRender,
@@ -62,7 +62,7 @@ import {
   RENDER,
   RENDER_PENDING,
   REQUEST_UPDATE,
-} from './render-scheduler.js';
+} from '../render-scheduler.js';
 import {
   _cn,
   _vw,
@@ -75,17 +75,17 @@ import {
   setKnownTagChecker,
   takePendingParentState,
   WEBUI_SET_STATE_KEY,
-} from './aot-dom.js';
-import { _rc, disposeView, hydrateRoot, withIsolatedStructuralQueues } from './aot-diff.js';
-import { bindAotStaticHostBridge } from './aot-static-hosts-contract.js';
+} from './dom.js';
+import { _rc, disposeView, hydrateRoot, withIsolatedStructuralQueues } from './diff.js';
+import { bindAotStaticHostBridge } from './static-hosts-contract.js';
 import type {
   AotComponentSpec,
   AotHost,
   AotListener,
   AotScope,
   AotView,
-} from './aot-types.js';
-import type { PathSpec, TemplateMeta } from './template-types.js';
+} from './types.js';
+import type { PathSpec, TemplateMeta } from '../template-types.js';
 
 declare const __WEBUI_DEV__: boolean;
 

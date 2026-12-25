@@ -2,11 +2,11 @@
 // Licensed under the MIT license.
 
 /**
- * Leaf contract bridging `aot-static-hosts.ts` to `aot-element.ts` without
+ * Leaf contract bridging `aot/static-hosts.ts` to `aot/element.ts` without
  * increasing `aot.js` static ESM import chain depth.
  */
 
-import type { AotComponentSpec, AotHost } from './aot-types.js';
+import type { AotComponentSpec, AotHost } from './types.js';
 
 export interface AotStaticHostBridge {
   readonly Base: CustomElementConstructor;

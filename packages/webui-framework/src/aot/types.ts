@@ -8,8 +8,8 @@
  * leaf `<for>` rows with fixed hidden classes and minimal heap overhead.
  */
 
-import type { ComponentStyles } from './element/style-catalog.js';
-import type { PathSpec, CompiledShadowRootInit } from './template-types.js';
+import type { ComponentStyles } from '../element/style-catalog.js';
+import type { PathSpec, CompiledShadowRootInit } from '../template-types.js';
 
 export type { ComponentStyles };
 
@@ -166,7 +166,7 @@ export interface AotView {
   up: AotPatchFn;
 }
 
-import type { FormHydrationState } from './form-preservation.js';
+import type { FormHydrationState } from '../form-preservation.js';
 
 export type AotFormHooks = () => readonly [
   enter: (root: ShadowRoot | HTMLElement, host: HTMLElement, guard: boolean) => FormHydrationState,

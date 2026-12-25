@@ -9,16 +9,16 @@
  * can observe exact retention from bundler metafiles.
  */
 
-import { hasCatalogStyleWork } from './element/style-runtime.js';
-import { unblockRenderWork } from './render-completion-contract.js';
+import { hasCatalogStyleWork } from '../element/style-runtime.js';
+import { unblockRenderWork } from '../render-completion-contract.js';
 import {
   aotRegistry,
   peekPendingParentState,
   takePendingParentState,
   WEBUI_SET_STATE_KEY,
-} from './aot-dom.js';
-import { aotStaticHostBridge } from './aot-static-hosts-contract.js';
-import type { AotComponentSpec, AotHost } from './aot-types.js';
+} from './dom.js';
+import { aotStaticHostBridge } from './static-hosts-contract.js';
+import type { AotComponentSpec, AotHost } from './types.js';
 
 function applyNoopPending(host: HTMLElement): void {
   const pending = takePendingParentState(host);

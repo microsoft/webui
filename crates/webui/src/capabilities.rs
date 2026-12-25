@@ -793,7 +793,7 @@ fn record_runtime_module_flags(path: &str, flags: &mut RetainedCapabilityFlags) 
     if matches_any_marker(path, &["styles/module.", "element/module-styles."]) {
         flags.has_module_styles = true;
     }
-    if matches_any_marker(path, &["aot-static-hosts."]) {
+    if matches_any_marker(path, &["aot/static-hosts."]) {
         flags.has_aot_static_hosts = true;
     } else if !matches_any_marker(
         path,
@@ -952,18 +952,11 @@ fn matches_runtime_module(path: &str) -> bool {
         "template-registry.ts",
         "template-registry.mjs",
         "template-registry.mts",
-        "aot.js",
-        "aot.ts",
-        "aot.mjs",
-        "aot.mts",
-        "aot-element.js",
-        "aot-element.ts",
-        "aot-element.mjs",
-        "aot-element.mts",
     ];
-    RUNTIME_MODULES
-        .iter()
-        .any(|name| matches_exact_module(path, name))
+    matches_aot_runtime_module(path)
+        || RUNTIME_MODULES
+            .iter()
+            .any(|name| matches_exact_module(path, name))
 }
 
 fn matches_aot_runtime_module(path: &str) -> bool {
@@ -972,10 +965,18 @@ fn matches_aot_runtime_module(path: &str) -> bool {
         "aot.ts",
         "aot.mjs",
         "aot.mts",
-        "aot-element.js",
-        "aot-element.ts",
-        "aot-element.mjs",
-        "aot-element.mts",
+        "aot/index.js",
+        "aot/index.ts",
+        "aot/index.mjs",
+        "aot/index.mts",
+        "aot/element.js",
+        "aot/element.ts",
+        "aot/element.mjs",
+        "aot/element.mts",
+        "aot/runtime.js",
+        "aot/runtime.ts",
+        "aot/runtime.mjs",
+        "aot/runtime.mts",
     ];
     AOT_MODULES
         .iter()
@@ -1533,7 +1534,7 @@ mod tests {
             .any(|m| m.contains("streamingStaticHosts")));
 
         // AOT runtime static-host verification: missing or interpreted-only staticHosts
-        // must fail with the defineAotStaticHosts remediation, while aot-static-hosts passes.
+        // must fail with the defineAotStaticHosts remediation, while aot/static-hosts passes.
         let aot_static_req = RequiredCapabilities {
             static_hosts: true,
             ..Default::default()
@@ -1558,8 +1559,8 @@ mod tests {
         let aot_ok = verify_retained_client_modules(
             &aot_static_req,
             [
-                "node_modules/@microsoft/webui-framework/dist/aot.js",
-                "node_modules/@microsoft/webui-framework/dist/aot-static-hosts.js",
+                "node_modules/@microsoft/webui-framework/dist/aot/index.js",
+                "node_modules/@microsoft/webui-framework/dist/aot/static-hosts.js",
             ],
         );
         assert!(aot_ok.is_empty());

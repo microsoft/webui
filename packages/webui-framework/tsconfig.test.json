@@ -6,8 +6,8 @@
     "paths": {
       "@microsoft/webui-framework": ["./src/index.ts"],
       "@microsoft/webui-framework/runtime.js": ["./src/runtime.ts"],
-      "@microsoft/webui-framework/aot.js": ["./src/aot.ts"],
-      "@microsoft/webui-framework/aot-runtime.js": ["./src/aot-runtime.ts"],
+      "@microsoft/webui-framework/aot.js": ["./src/aot/index.ts"],
+      "@microsoft/webui-framework/aot-runtime.js": ["./src/aot/runtime.ts"],
       "@microsoft/webui-framework/static-hosts.js": ["./src/static-hosts.ts"],
       "@microsoft/webui-framework/render-completion.js": ["./src/render-completion-entry.ts"],
       "@microsoft/webui-framework/hydration.js": ["./src/hydration-completion.ts"],

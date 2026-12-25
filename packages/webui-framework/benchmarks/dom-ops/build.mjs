@@ -135,8 +135,8 @@ async function buildWebuiLightAotApp({ distDir }) {
       .toString("utf8");
     await writeFile(resolve(outDir, "index.html"), renderedHtml, "utf8");
 
-    const aotEntryPath = resolve(here, "..", "..", "src", "aot.ts");
-    const aotRuntimePath = resolve(here, "..", "..", "src", "aot-runtime.ts");
+    const aotEntryPath = resolve(here, "..", "..", "src", "aot", "index.ts");
+    const aotRuntimePath = resolve(here, "..", "..", "src", "aot", "runtime.ts");
     const aotAliasPlugin = {
       name: "webui-aot-alias",
       setup(build) {

@@ -10,9 +10,9 @@
  * between leaf and general structural blocks to minimize shipped JS and V8 heap.
  */
 
-import { MARKER_COND_START, type SSRRepeatRange } from './element/markers.js';
-import { pathString } from './element/path.js';
-import { renderWork } from './render-completion-contract.js';
+import { MARKER_COND_START, type SSRRepeatRange } from '../element/markers.js';
+import { pathString } from '../element/path.js';
+import { renderWork } from '../render-completion-contract.js';
 import {
   _mv,
   EMPTY,
@@ -21,7 +21,7 @@ import {
   setDeferStaleHook,
   setHydrateViewHook,
   withRenderRemoval,
-} from './aot-dom.js';
+} from './dom.js';
 import type {
   AotBlockSpec,
   AotGeneralRepeat,
@@ -35,8 +35,8 @@ import type {
   AotRootBlockSpec,
   AotScope,
   AotView,
-} from './aot-types.js';
-import type { PathSpec } from './template-types.js';
+} from './types.js';
+import type { PathSpec } from '../template-types.js';
 
 declare const __WEBUI_DEV__: boolean;
 

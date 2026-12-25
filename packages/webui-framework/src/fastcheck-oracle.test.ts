@@ -4,7 +4,7 @@
 import { strict as assert } from 'node:assert';
 import { describe, test } from 'node:test';
 import fc from 'fast-check';
-import type { AotComponentSpec, AotHost, AotView } from './aot-types.js';
+import type { AotComponentSpec, AotHost, AotView } from './aot/types.js';
 import { createRepeatKeyState, dotWalk, syncRepeat } from './element/diff.js';
 import type { RepeatBinding, RepeatHost, ScopeFrame, TemplateInstance } from './element/types.js';
 import {
@@ -364,8 +364,8 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
         define(tag: string, ctor: CustomElementConstructor) { defined.set(tag, ctor); },
       };
 
-      const { AotElement, registerAotTemplates, startRuntime } = await import('./aot-element.js');
-      const { _pt, _vw } = await import('./aot-dom.js');
+      const { AotElement, registerAotTemplates, startRuntime } = await import('./aot/element.js');
+      const { _pt, _vw } = await import('./aot/dom.js');
 
       const patch = (host: AotHost, view: AotView): void => {
         const val = host.$ts && Object.hasOwn(host.$ts, 'label') ? host.$ts.label : '';

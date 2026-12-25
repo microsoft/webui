@@ -398,7 +398,7 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
     streamingStaticHosts: false,
   };
 
-  // Without defineAotStaticHosts, esbuild tree-shakes aot-static-hosts.js and verification reports it missing.
+  // Without defineAotStaticHosts, esbuild tree-shakes aot/static-hosts.js and verification reports it missing.
   const withoutStatic = await bundleAotMetafile(`
     import { startRuntime } from '@microsoft/webui-framework/aot.js';
     import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
@@ -411,7 +411,7 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
   assert.equal(missingStatic.importName, 'defineAotStaticHosts');
   assert.equal(missingStatic.importSpecifier, '@microsoft/webui-framework/aot.js');
 
-  // With defineAotStaticHosts, esbuild retains aot-static-hosts.js and verification passes.
+  // With defineAotStaticHosts, esbuild retains aot/static-hosts.js and verification passes.
   const withStatic = await bundleAotMetafile(`
     import { startRuntime, defineAotStaticHosts } from '@microsoft/webui-framework/aot.js';
     import { linkStyles } from '@microsoft/webui-framework/styles/link.js';

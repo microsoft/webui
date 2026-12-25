@@ -1112,7 +1112,7 @@ per-component `aot/components/<tag>.client.mjs`, per-style
 `aot/styles/<id>.client.mjs`, and per-route `aot/routes/<slug>.client.mjs` +
 `aot/routes.client.mjs`) backed by the thin, decoupled
 `@microsoft/webui-framework/aot.js` and `@microsoft/webui-framework/aot-runtime.js`
-entrypoints (`aot-element.ts`, `aot-diff.ts`, `aot-dom.ts`). Each component
+entrypoints (`src/aot/{index,runtime,element,diff,dom,static-hosts,types}.ts`). Each component
 module imports only its own runtime helpers and CSS style closure, and
 `aot/entry.client.mjs` imports only entry-reachable components so bundlers
 deliver only the functions and styles actually used on each route. The AOT path

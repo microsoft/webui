@@ -10,20 +10,20 @@ import {
   buildSSRIndex,
   findByOrdinal,
   rangeChildAt,
-} from './element/markers.js';
-import { dotWalk, utf8Length } from './element/path.js';
-import { isComponentStyleResourceMarker } from './element/style-markers.js';
-import { fail } from './fail.js';
+} from '../element/markers.js';
+import { dotWalk, utf8Length } from '../element/path.js';
+import { isComponentStyleResourceMarker } from '../element/style-markers.js';
+import { fail } from '../fail.js';
 import {
   enterFormHydration,
   leaveFormHydration,
   shouldPreserveFormEdit,
-} from './form-preservation.js';
-import { blockRenderWork, renderWork } from './render-completion-contract.js';
-import { batchingRender, FLUSH_UPDATES } from './render-scheduler.js';
-import { isConditionTruthy } from './template-conditions.js';
-import { collectTemplateElements } from './template-content.js';
-import { registerTrustedTemplateBlock, setTemplateContent } from './trusted-types-policy.js';
+} from '../form-preservation.js';
+import { blockRenderWork, renderWork } from '../render-completion-contract.js';
+import { batchingRender, FLUSH_UPDATES } from '../render-scheduler.js';
+import { isConditionTruthy } from '../template-conditions.js';
+import { collectTemplateElements } from '../template-content.js';
+import { registerTrustedTemplateBlock, setTemplateContent } from '../trusted-types-policy.js';
 import type {
   AotComponentSpec,
   AotFormHooks,
@@ -36,8 +36,8 @@ import type {
   AotScope,
   AotView,
   ComponentStyles,
-} from './aot-types.js';
-import type { PathSpec } from './template-types.js';
+} from './types.js';
+import type { PathSpec } from '../template-types.js';
 
 declare const __WEBUI_DEV__: boolean;
 

@@ -30,8 +30,8 @@ import {
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pkgRoot = resolve(here, "..");
-const aotEntryPath = resolve(pkgRoot, "src", "aot.ts");
-const aotRuntimePath = resolve(pkgRoot, "src", "aot-runtime.ts");
+const aotEntryPath = resolve(pkgRoot, "src", "aot", "index.ts");
+const aotRuntimePath = resolve(pkgRoot, "src", "aot", "runtime.ts");
 
 function createAotAliasPlugin() {
   return {
