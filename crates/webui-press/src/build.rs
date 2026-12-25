@@ -19,10 +19,11 @@ use webui_tokens::TokenFile;
 
 use crate::appearance::{PreparedAppearance, BOOTSTRAP_SCRIPT};
 use crate::bundler::{
-    bundle_assets, collect_component_scripts_for_html, discover_component_scripts,
-    extract_bundle_scripts, inject_module_script_tags, inject_script_tag, module_script_tag,
-    page_bundle_signature, resolve_config_component_source, resolve_node_modules, BundleOptions,
-    BundleResult, BundleThread, PageBundleEntry, RootBundleEntry, ScriptSource,
+    bundle_assets, collect_component_scripts_for_html, derive_press_runtime_features,
+    discover_component_scripts, extract_bundle_scripts, inject_module_script_tags,
+    inject_script_tag, module_script_tag, page_bundle_signature, resolve_config_component_source,
+    resolve_node_modules, BundleOptions, BundleResult, BundleThread, PageBundleEntry,
+    RootBundleEntry, ScriptSource,
 };
 use crate::content::process_content_with_states;
 use crate::error::{Error, Result};
@@ -693,6 +694,20 @@ pub fn build_docs_with_cache(
     // available before each protocol is handed to the renderer.
     let generated_preloads = Arc::new(OnceLock::new());
     let generated_preloads_for_bundle = Arc::clone(&generated_preloads);
+    let mut extra_press_html: Vec<&str> = vec![template_shell.as_str()];
+    for layout in ["doc", "home", "full"] {
+        extra_press_html.extend(regions.html_fragments(layout, None));
+    }
+    for custom_page in config.custom_pages.values() {
+        extra_press_html.push(custom_page.html());
+    }
+    let press_runtime_features = derive_press_runtime_features(
+        &component_sources,
+        root_bundle.as_ref(),
+        &page_bundles,
+        &extra_press_html,
+        config_dir,
+    );
     let bundle_thread = BundleThread::spawn(move || {
         match bundle_assets(&BundleOptions {
             site_dir: &site_dir_for_bundle,
@@ -704,6 +719,7 @@ pub fn build_docs_with_cache(
             dev_mode,
             config_dir: &config_dir_for_bundle,
             content_dir: &content_dir_for_bundle,
+            runtime_features: Some(press_runtime_features),
         }) {
             Ok(result) => {
                 if generated_preloads_for_bundle

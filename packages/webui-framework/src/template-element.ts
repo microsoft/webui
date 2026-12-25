@@ -55,7 +55,11 @@ import {
 } from './template-registry.js';
 import { lazyBlockOwner, findLazyFragment, requireLazyFragment } from './lazy-contract.js';
 import { templateCacheHooks } from './template-cache-contract.js';
-import { cloneTemplateContent, createTemplateContainer } from './template-content.js';
+import {
+  cloneTemplateContent,
+  collectTemplateElements,
+  createTemplateContainer,
+} from './template-content.js';
 import { getTemplateSSRLayout } from './template-layout.js';
 import type {
   TemplateMeta,
@@ -120,13 +124,10 @@ import { dotWalk, pathString } from './element/path.js';
 import {
   findByOrdinal,
   buildSSRIndex,
-  collectTemplateElements,
-  MARKER_COND_START,
   MARKER_NEED_COND,
   MARKER_NEED_RAW,
   MARKER_NEED_REPEAT,
   rangeChildAt,
-  rawMarker,
   type SSRIndex,
 } from './element/markers.js';
 import { isComponentStyleMarker } from './element/style-markers.js';
@@ -186,10 +187,10 @@ declare const __WEBUI_FEATURES__: number | undefined;
 // ── Caches ──────────────────────────────────────────────────────
 
 /** Encoded next marker boundary per text slot, built once per template. */
-const textMarkerBoundaryCache = new WeakMap<TemplateBlockMeta, ArrayLike<number>>();
+const textMarkerBoundaryCache = /* @__PURE__ */ new WeakMap<TemplateBlockMeta, ArrayLike<number>>();
 const RAW_MARKER_BOUNDARY_BASE = 0x40000000;
 // Bitmask per block: 1=hasCE, 2=hasCE known, 4=directText, 8=directText known.
-const blockFlagsCache = new WeakMap<TemplateBlockMeta, number>();
+const blockFlagsCache = /* @__PURE__ */ new WeakMap<TemplateBlockMeta, number>();
 /** Pre-wired single-root Element clones keyed by compiled block metadata (`meta.bp`), or `null` if DOM reshaped. */
 const bpElCache = /* @__PURE__ */ new WeakMap<TemplateBlockMeta, Element | null>();
 const bpSlots: Element[] = [];
@@ -384,7 +385,7 @@ function getTextMarkerBoundaries(meta: TemplateBlockMeta, texts: CompiledTextRun
 // ── Sentinels ───────────────────────────────────────────────────
 
 const EMPTY_ARR: never[] = [];
-const EMPTY_SET: ReadonlySet<string> = new Set<string>();
+const EMPTY_SET: ReadonlySet<string> = /* @__PURE__ */ new Set<string>();
 const MISSING_TEMPLATE = typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
   ? 'template metadata is unavailable'
   : 'missing';
@@ -414,8 +415,8 @@ type AncestorDeferral = [
   boundaryState: Record<string, unknown> | undefined,
 ];
 
-const ancestorDeferrals = new WeakMap<TemplateElement, AncestorDeferral>();
-const deferredDescendants = new WeakMap<Element, TemplateElement[]>();
+const ancestorDeferrals = /* @__PURE__ */ new WeakMap<TemplateElement, AncestorDeferral>();
+const deferredDescendants = /* @__PURE__ */ new WeakMap<Element, TemplateElement[]>();
 
 interface PendingParentState {
   /** Initial SSR priming values (`replayAfterHydration === false`). */
@@ -432,8 +433,8 @@ type SSRHydrationContext = readonly [
   stale: Node[],
 ];
 
-const pendingParentStateByElement = new WeakMap<Element, PendingParentState>();
-const styleGuarded = new WeakSet<Element>();
+const pendingParentStateByElement = /* @__PURE__ */ new WeakMap<Element, PendingParentState>();
+const styleGuarded = /* @__PURE__ */ new WeakSet<Element>();
 
 const STATIC_META: TemplateBlockMeta = { h: '' };
 
@@ -623,7 +624,7 @@ function defineTemplateConstructor(
   customElements.define(tagName, ctor);
 }
 
-const authoredMembersCache = new WeakMap<Function, ReadonlySet<string>>();
+const authoredMembersCache = /* @__PURE__ */ new WeakMap<Function, ReadonlySet<string>>();
 
 /**
  * Return true for properties intentionally provided by component code.
@@ -1373,8 +1374,8 @@ export class TemplateElement extends HTMLElement {
             if (!pending) continue;
             if (entry[2] === 1) {
               const index = rawIndex++;
-              const e = ownerDocument.createComment(rawMarker(index, true));
-              targets[i] = pending.n = ownerDocument.createComment(rawMarker(index));
+              const e = ownerDocument.createComment(`/w${index}`);
+              targets[i] = pending.n = ownerDocument.createComment(`w${index}`);
               (instance.raws ??= bindingArray(texts.length))[i] = { e };
               pending.e = e;
             } else {
@@ -1420,7 +1421,7 @@ export class TemplateElement extends HTMLElement {
         }
         return pending;
       };
-      if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) && meta.c) {
+      if (meta.c) {
         for (let i = 0; i < meta.c.length; i++) {
           const pending = queueAnchor(meta.c[i][2]);
           if (pending) instance.conds[i] = pending.n as Comment;
@@ -1468,135 +1469,138 @@ export class TemplateElement extends HTMLElement {
     rangeStart?: Node,
     rangeEnd: Node | null = null,
   ): TemplateInstance {
-    const ownerDocument = this.ownerDocument;
-    // A block range snapshots its nodes once its own markers are gone.
-    const instance = createTemplateInstance(ssrRoot, meta, scope);
-    const layout = getTemplateSSRLayout(meta);
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
+      const ownerDocument = this.ownerDocument;
+      // A block range snapshots its nodes once its own markers are gone.
+      const instance = createTemplateInstance(ssrRoot, meta, scope);
+      const layout = getTemplateSSRLayout(meta);
 
-    if (hasInnerBindings(meta)) {
-      const hasStructural = !!((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 17)) && (meta.c || meta.r));
+      if (hasInnerBindings(meta)) {
+        const hasStructural = !!((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 17)) && (meta.c || meta.r));
 
-      let rawTextCount = 0;
-      if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 2)) && meta.tx) {
-        for (const entry of meta.tx) if (entry[2] === 1) rawTextCount++;
-      }
-      const needMarkers = (hasStructural ? (meta.c ? MARKER_NEED_COND : 0) | (meta.r ? MARKER_NEED_REPEAT : 0) : 0)
-        | (rawTextCount ? MARKER_NEED_RAW : 0);
-      const ssrIndex = buildSSRIndex(
-        layout,
-        ssrRoot,
-        needMarkers,
-        rangeStart ? rangeStart.nextSibling : ssrRoot.firstChild,
-        rangeEnd,
-      );
-      const ssrElements = ssrIndex.elements;
-      const textMarkerBoundaries = meta.tx && needMarkers
-        ? getTextMarkerBoundaries(meta, meta.tx)
-        : EMPTY_ARR;
-      const paths = pathsOf(this, instance);
-      if (meta.tx) {
-        const targets = instance.targets;
-        const rawRanges = ssrIndex.raws.length === rawTextCount ? ssrIndex.raws : null;
-        let rawIndex = 0;
-        for (let i = 0; i < meta.tx.length; i++) {
-          const [slot, parts, raw, textRef] = meta.tx[i];
-          const ssrParent = ssrElements[slot[0]];
-          if (!ssrParent) continue;
-          if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 2)) && raw === 1) {
-            const rawRange = rawRanges?.[rawIndex++];
-            if (!rawRange) continue;
-            targets[i] = rawRange[0];
-            (instance.raws ??= bindingArray(meta.tx.length))[i] = {
-              e: rawRange[1],
-              v: (!scope || scopeIsKnown(scope)) && pathsAreKnown(this, parts, paths, scope)
-                ? resolveParts(this, parts, paths, scope)
-                : undefined,
-            };
-          } else if (raw !== 1) {
-            const rootStart = ssrParent === ssrRoot ? rangeStart : undefined;
-            const slotEnd = rootStart ? rangeEnd : null;
-            const mb = textMarkerBoundaries[i] ?? 0;
-            const marker = mb >= RAW_MARKER_BOUNDARY_BASE
-              ? ssrIndex.raws[mb - RAW_MARKER_BOUNDARY_BASE - 1]?.[0]
-              : mb > 0 && ssrIndex.conds.length === meta.c!.length * 2
-                ? ssrIndex.conds[(mb - 1) * 2]
-                : mb < 0 && ssrIndex.repeats.length === meta.r!.length
-                  ? ssrIndex.repeats[-mb - 1].start
+        let rawTextCount = 0;
+        if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 2)) && meta.tx) {
+          for (const entry of meta.tx) if (entry[2] === 1) rawTextCount++;
+        }
+        const needMarkers = (hasStructural ? (meta.c ? MARKER_NEED_COND : 0) | (meta.r ? MARKER_NEED_REPEAT : 0) : 0)
+          | (rawTextCount ? MARKER_NEED_RAW : 0);
+        const ssrIndex = buildSSRIndex(
+          layout,
+          ssrRoot,
+          needMarkers,
+          rangeStart ? rangeStart.nextSibling : ssrRoot.firstChild,
+          rangeEnd,
+        );
+        const ssrElements = ssrIndex.elements;
+        const textMarkerBoundaries = meta.tx && needMarkers
+          ? getTextMarkerBoundaries(meta, meta.tx)
+          : EMPTY_ARR;
+        const paths = pathsOf(this, instance);
+        if (meta.tx) {
+          const targets = instance.targets;
+          const rawRanges = ssrIndex.raws.length === rawTextCount ? ssrIndex.raws : null;
+          let rawIndex = 0;
+          for (let i = 0; i < meta.tx.length; i++) {
+            const [slot, parts, raw, textRef] = meta.tx[i];
+            const ssrParent = ssrElements[slot[0]];
+            if (!ssrParent) continue;
+            if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 2)) && raw === 1) {
+              const rawRange = rawRanges?.[rawIndex++];
+              if (!rawRange) continue;
+              targets[i] = rawRange[0];
+              (instance.raws ??= bindingArray(meta.tx.length))[i] = {
+                e: rawRange[1],
+                v: (!scope || scopeIsKnown(scope)) && pathsAreKnown(this, parts, paths, scope)
+                  ? resolveParts(this, parts, paths, scope)
+                  : undefined,
+              };
+            } else if (raw !== 1) {
+              const rootStart = ssrParent === ssrRoot ? rangeStart : undefined;
+              const slotEnd = rootStart ? rangeEnd : null;
+              const mb = textMarkerBoundaries[i] ?? 0;
+              const marker = mb >= RAW_MARKER_BOUNDARY_BASE
+                ? ssrIndex.raws[mb - RAW_MARKER_BOUNDARY_BASE - 1]?.[0]
+                : mb > 0 && ssrIndex.conds.length === meta.c!.length * 2
+                  ? ssrIndex.conds[(mb - 1) * 2]
+                  : mb < 0 && ssrIndex.repeats.length === meta.r!.length
+                    ? ssrIndex.repeats[-mb - 1].start
+                    : null;
+              const sb = textRef ?? 0;
+              const insertRef = marker?.parentNode === ssrParent
+                ? marker
+                : sb
+                  ? findByOrdinal(ssrParent, (sb & 3) < 2 ? 1 : (sb & 3) === 2 ? 3 : 8, sb >> 2, rootStart ? rootStart.nextSibling : ssrParent.firstChild, slotEnd)
                   : null;
-            const sb = textRef ?? 0;
-            const insertRef = marker?.parentNode === ssrParent
-              ? marker
-              : sb
-                ? findByOrdinal(ssrParent, (sb & 3) < 2 ? 1 : (sb & 3) === 2 ? 3 : 8, sb >> 2, rootStart ? rootStart.nextSibling : ssrParent.firstChild, slotEnd)
-                : null;
-            const before = insertRef ?? slotEnd;
-            let previous = before ? before.previousSibling : ssrParent.lastChild;
-            if (
-              previous?.nodeType === 8
-              && !(previous as Comment).data
-              && previous.previousSibling?.nodeType === 3
-            ) {
-              previous = previous.previousSibling;
-            }
-            targets[i] = previous?.nodeType === 3
-              ? previous as Text
-              : ssrParent.insertBefore(ownerDocument.createTextNode(''), before);
-          }
-        }
-      }
-
-      wireAttrs(this, instance, meta, ssrElements, !this.$mp);
-
-      const staleBase = staleMarkerStack.length;
-      try {
-        if (hasStructural) {
-          const context: SSRHydrationContext = [
-            ssrRoot, ssrIndex, rangeStart, rangeEnd, staleMarkerStack,
-          ];
-          if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) && meta.c) {
-            const condsMeta = meta.c;
-            const condMarkers = ssrIndex.conds.length === condsMeta.length * 2 ? ssrIndex.conds : null;
-            for (let i = 0; i < condsMeta.length; i++) {
-              const [, blockIndex, slotMeta] = condsMeta[i];
-              const marker = condMarkers?.[i * 2];
-              const condAnchor = marker ?? hydrateAnchor(ownerDocument, context, slotMeta);
-              let condInst: TemplateInstance | undefined;
-              if (marker) {
-                const endMarker = condMarkers![i * 2 + 1];
-                if (marker.nextSibling !== endMarker) {
-                  const blockMeta = this.$block(blockIndex, instance.fragment)
-                    ?? (typeof blockIndex === 'string' ? requireLazyFragment(blockIndex, this.localName) : undefined);
-                  if (blockMeta) {
-                    (condInst = this.$hydrate(condAnchor.parentNode ?? ssrRoot, blockMeta, scope, marker, endMarker)).parent = instance;
-                  }
-                }
-                if (endMarker) staleMarkerStack.push(endMarker);
+              const before = insertRef ?? slotEnd;
+              let previous = before ? before.previousSibling : ssrParent.lastChild;
+              if (
+                previous?.nodeType === 8
+                && !(previous as Comment).data
+                && previous.previousSibling?.nodeType === 3
+              ) {
+                previous = previous.previousSibling;
               }
-
-              instance.conds[i] = condInst
-                ? (condInst.nodes.length ? staleMarkerStack.push(condAnchor) : condInst.anchor = condAnchor, condInst)
-                : condAnchor;
+              targets[i] = previous?.nodeType === 3
+                ? previous as Text
+                : ssrParent.insertBefore(ownerDocument.createTextNode(''), before);
             }
           }
-          if (meta.r) this.$hydrateRepeats(instance, meta.r, context);
         }
-        this.$finalize(instance, meta, ssrElements);
-        for (let i = staleBase; i < staleMarkerStack.length; i++) {
-          staleMarkerStack[i].parentNode?.removeChild(staleMarkerStack[i]);
-        }
-      } finally {
-        staleMarkerStack.length = staleBase;
-      }
-    } else {
-      // Fast path: binding-free SSR templates skip the DOM index walk and marker array.
-      this.$finalize(instance, meta, [ssrRoot]);
-    }
-    if (rangeStart) {
-      // The parent still holds this range's boundary markers.
-      instance.nodes = rangeNodesArray(rangeStart, rangeEnd, instance);
-    }
 
-    return instance;
+        wireAttrs(this, instance, meta, ssrElements, !this.$mp);
+
+        const staleBase = staleMarkerStack.length;
+        try {
+          if (hasStructural) {
+            const context: SSRHydrationContext = [
+              ssrRoot, ssrIndex, rangeStart, rangeEnd, staleMarkerStack,
+            ];
+            if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) && meta.c) {
+              const condsMeta = meta.c;
+              const condMarkers = ssrIndex.conds.length === condsMeta.length * 2 ? ssrIndex.conds : null;
+              for (let i = 0; i < condsMeta.length; i++) {
+                const [, blockIndex, slotMeta] = condsMeta[i];
+                const marker = condMarkers?.[i * 2];
+                const condAnchor = marker ?? hydrateAnchor(ownerDocument, context, slotMeta);
+                let condInst: TemplateInstance | undefined;
+                if (marker) {
+                  const endMarker = condMarkers![i * 2 + 1];
+                  if (marker.nextSibling !== endMarker) {
+                    const blockMeta = this.$block(blockIndex, instance.fragment)
+                      ?? (typeof blockIndex === 'string' ? requireLazyFragment(blockIndex, this.localName) : undefined);
+                    if (blockMeta) {
+                      (condInst = this.$hydrate(condAnchor.parentNode ?? ssrRoot, blockMeta, scope, marker, endMarker)).parent = instance;
+                    }
+                  }
+                  if (endMarker) staleMarkerStack.push(endMarker);
+                }
+
+                instance.conds[i] = condInst
+                  ? (condInst.nodes.length ? staleMarkerStack.push(condAnchor) : condInst.anchor = condAnchor, condInst)
+                  : condAnchor;
+              }
+            }
+            if (meta.r) this.$hydrateRepeats(instance, meta.r, context);
+          }
+          this.$finalize(instance, meta, ssrElements);
+          for (let i = staleBase; i < staleMarkerStack.length; i++) {
+            staleMarkerStack[i].parentNode?.removeChild(staleMarkerStack[i]);
+          }
+        } finally {
+          staleMarkerStack.length = staleBase;
+        }
+      } else {
+        // Fast path: binding-free SSR templates skip the DOM index walk and marker array.
+        this.$finalize(instance, meta, [ssrRoot]);
+      }
+      if (rangeStart) {
+        // The parent still holds this range's boundary markers.
+        instance.nodes = rangeNodesArray(rangeStart, rangeEnd, instance);
+      }
+
+      return instance;
+    }
+    return STATIC_CLIENT_VIEW;
   }
 
   private $hydrateRepeats(
@@ -1604,7 +1608,7 @@ export class TemplateElement extends HTMLElement {
     repeats: NonNullable<TemplateBlockMeta['r']>,
     context: SSRHydrationContext,
   ): void {
-    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) {
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 65) === 65) {
       const [ssrRoot, ssrIndex, , , staleMarkers] = context;
       const scope = instance.scope;
       const paths = pathsOf(this, instance);
@@ -1716,7 +1720,8 @@ export class TemplateElement extends HTMLElement {
     const meta = instance.meta;
     const bp = meta.bp;
     if (
-      bp && !requireKnownState && scope && !scope.partial
+      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1))
+      && bp && !requireKnownState && scope && !scope.partial
       && (!root || root === scope.name)
       && (!this.$us || scopeIsKnown(scope))
       && instance.targets.length === (bp[3].length + bp[4].length) * 2
@@ -1791,7 +1796,7 @@ export class TemplateElement extends HTMLElement {
         this.$removeInstance(active);
         owner.conds[index] = anchor;
         this.$changeStructure();
-      } else if (slot && (slot as Comment).data === MARKER_COND_START) {
+      } else if (slot && (slot as Comment).data === 'wc') {
         // Reconciled to known-inactive: end provisional empty-SSR body tracking.
         (slot as Comment).data = '';
       }
@@ -2208,7 +2213,7 @@ function wireAttrs(
       }
     }
   }
-  if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) && bp) {
+  if (bp) {
     const tc = targets.length >> 1;
     for (let i = tc; i--;) if (!targets[i]) { targets.length = tc; break; }
   }
@@ -2656,7 +2661,10 @@ function mountTemplate(
     : null);
   const resetClientShadow = host['$rs'];
   if (resetClientShadow) host['$rs'] = false;
-  const remountStructuralTemplate = reconnecting && (meta.c?.length || meta.r?.length);
+  const remountStructuralTemplate = reconnecting && (
+    (typeof __WEBUI_FEATURES__ !== 'undefined' && !(__WEBUI_FEATURES__ & 64))
+    || meta.c?.length || meta.r?.length
+  );
 
   let root: ShadowRoot | HTMLElement = host;
   let isSSR = false;
@@ -2686,27 +2694,35 @@ function mountTemplate(
 
   installStyles(host, meta, freshShadow, root, (isSSR || forceSSR) && !renderShadow);
 
-  if (isSSR && !forceSSR && !reconnecting) {
-    const ancestor = nearestHydrationBarrier(host);
-    if (ancestor || host['$sd'](meta)) {
-      takePreUpgrade(host, 1);
-      host['$meta'] = meta;
-      host['$deferredSSR'] = host['$ready'] = true;
-      if (ancestor) {
-        host['$primeSSRStateForDeferral']();
-        registerHydrationBarrier(host, ancestor);
-      } else {
-        host['$dd']();
+  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
+    if (isSSR && !forceSSR && !reconnecting) {
+      const ancestor = nearestHydrationBarrier(host);
+      if (ancestor || host['$sd'](meta)) {
+        takePreUpgrade(host, 1);
+        host['$meta'] = meta;
+        host['$deferredSSR'] = host['$ready'] = true;
+        if (ancestor) {
+          host['$primeSSRStateForDeferral']();
+          registerHydrationBarrier(host, ancestor);
+        } else {
+          host['$dd']();
+        }
+        return;
       }
-      return;
     }
+  } else if (isSSR) {
+    fail(
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? `<${host.localName}> has server-rendered DOM to hydrate, but FEATURE_HYDRATE is disabled in __WEBUI_FEATURES__. Enable hydrate (RUNTIME_FEATURE_HYDRATE) in createRuntimeDefines().`
+        : 'Missing.',
+    );
   }
 
   let deferredHydrationFinish = false;
   let formState: FormHydrationState | undefined;
   let formOk = false;
   if (
-    (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32)) &&
+    (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 96) === 96) &&
     isSSR && (meta.fc === 1 || host['$fc'] === 1)
   ) {
     formState = enterFormHydration(root, host, !reconnecting);
@@ -2777,7 +2793,7 @@ function mountTemplate(
       }
       formOk = true;
     } finally {
-      if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32)) && formState !== undefined) {
+      if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 96) === 96) && formState !== undefined) {
         leaveFormHydration(root, host, formState, formOk);
       }
     }
@@ -2808,7 +2824,7 @@ function mountTemplate(
 
 function restoreConnection(host: TemplateElement): void {
   renderWork?.c(host);
-  if (host['$deferredSSR']) {
+  if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) && host['$deferredSSR']) {
     host['$ready'] = true;
     const deferral = ancestorDeferrals.get(host);
     if (!deferral) return host['$dd']();
@@ -2986,7 +3002,7 @@ function updateRoot(
           if (slot) {
             if ((slot as TemplateInstance).meta) (stack ??= []).push(slot as TemplateInstance);
             else if (
-              (slot as Comment).data === MARKER_COND_START
+              (slot as Comment).data === 'wc'
               && host.$block(meta.c![k][1], instance.fragment)?.h === ''
             ) toggleCondIfKnown(host, instance, k, paths, requireKnown);
           }
@@ -3030,7 +3046,7 @@ function patchTextAt(
     const rawState = instance.raws?.[index];
     if (rawState) patchRawText(node as Comment, rawState, val, instance);
   } else {
-    if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) && instance.meta.bp) {
+    if (instance.meta.bp) {
       const vIdx = instance.meta.tx!.length + (instance.meta.a?.length ?? 0) + index;
       if (vIdx < instance.targets.length) instance.targets[vIdx] = undefined;
     }
@@ -3070,13 +3086,13 @@ function patchAttrAt(
     const next = isCond ? value : String(value ?? '');
     const target = el as unknown as Record<string, unknown>;
     if (target[name] !== next && !(
-      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32)) &&
+      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 96) === 96) &&
       shouldPreserveFormEdit(host, el, name)
     )) target[name] = next;
     return;
   }
   const text = isCond ? value ? '' : null : value == null ? null : String(value);
-  if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) && meta.bp) {
+  if (meta.bp) {
     const vIdx = txLen + meta.a!.length + txLen + attrIndex;
     if (vIdx < instance.targets.length) instance.targets[vIdx] = undefined;
   }
@@ -3243,39 +3259,41 @@ function releaseAncestorBarrier(host: TemplateElement): void {
   if (!deferral || !host.isConnected) return;
   ancestorDeferrals.delete(host);
   const [, hasBoundaryState, boundaryState] = deferral;
-  if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) && resumeStreamingRoot?.(host)) return;
+  if (resumeStreamingRoot?.(host)) return;
   const meta = host['$meta'];
   if (meta && host['$sd'](meta)) hasBoundaryState ? host['$dds'](boundaryState) : host['$dd']();
   else hasBoundaryState ? host['$adb'](boundaryState) : host['$activateDeferredSSR']();
 }
 
 function releaseDeferredDescendants(ancestor: TemplateElement): void {
-  drainDeferredDescendants(ancestor, ancestorReleaseQueue);
-  if (ancestorReleaseActive) return;
+  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
+    drainDeferredDescendants(ancestor, ancestorReleaseQueue);
+    if (ancestorReleaseActive) return;
 
-  ancestorReleaseActive = true;
-  let errors: unknown[] | undefined;
-  try {
-    while (ancestorReleaseIndex < ancestorReleaseQueue.length) {
-      const descendant = ancestorReleaseQueue[ancestorReleaseIndex++];
-      try {
-        releaseAncestorBarrier(descendant);
-      } catch (error) {
-        (errors ??= []).push(error);
+    ancestorReleaseActive = true;
+    let errors: unknown[] | undefined;
+    try {
+      while (ancestorReleaseIndex < ancestorReleaseQueue.length) {
+        const descendant = ancestorReleaseQueue[ancestorReleaseIndex++];
+        try {
+          releaseAncestorBarrier(descendant);
+        } catch (error) {
+          (errors ??= []).push(error);
+        }
       }
+    } finally {
+      ancestorReleaseQueue.length = 0;
+      ancestorReleaseIndex = 0;
+      ancestorReleaseActive = false;
     }
-  } finally {
-    ancestorReleaseQueue.length = 0;
-    ancestorReleaseIndex = 0;
-    ancestorReleaseActive = false;
-  }
-  if (errors) {
-    throwHydrationErrors(
-      errors,
-      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-        ? 'multiple deferred descendants failed to hydrate'
-        : undefined,
-    );
+    if (errors) {
+      throwHydrationErrors(
+        errors,
+        typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+          ? 'multiple deferred descendants failed to hydrate'
+          : undefined,
+      );
+    }
   }
 }
 

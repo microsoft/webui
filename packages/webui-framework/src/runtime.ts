@@ -26,6 +26,7 @@ import { installHydrationLifecycle } from './lifecycle.js';
 import { runHydrationBatch } from './hydration-batch.js';
 
 declare const __WEBUI_DEV__: boolean;
+declare const __WEBUI_FEATURES__: number | undefined;
 
 /** A single CSS strategy installer (e.g. `linkStyles`, `lightLinkStyles`, `inlineStyles`, `moduleStyles`). */
 export type StyleInstaller = () => void;
@@ -83,6 +84,15 @@ export function startRuntime(options?: RuntimeOptions): void {
   try {
     if (hasWin) {
       const t = getTemplateRegistry();
+      if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && typeof __WEBUI_FEATURES__ !== 'undefined' && !(__WEBUI_FEATURES__ & 64) && t) {
+        for (const tag of Object.keys(t)) {
+          if (t[tag]?.se) {
+            fail(
+              `<${tag}> was compiled as SSR-only (TemplateMeta.h elided), but FEATURE_HYDRATE is disabled in __WEBUI_FEATURES__. Enable hydrate (RUNTIME_FEATURE_HYDRATE) in createRuntimeDefines().`,
+            );
+          }
+        }
+      }
       const bag = window.__webui;
       const bags = styleBags(document, pending);
       for (const b of bags) {

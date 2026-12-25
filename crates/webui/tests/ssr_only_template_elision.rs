@@ -285,8 +285,8 @@ fn completely_inert_ssr_only_scriptless_component_is_omitted_from_initial_webui_
         ..Default::default()
     })?;
 
-    // Styleless inert static scriptless host needs zero template-engine feature bits.
-    assert_eq!(built.runtime_features, 0);
+    // Styleless inert static scriptless host + SSR-only <live-counter> island need only FEATURE_HYDRATE.
+    assert_eq!(built.runtime_features, webui::FEATURE_HYDRATE);
 
     // protocol.bin retains full template_json for static-banner.
     assert!(

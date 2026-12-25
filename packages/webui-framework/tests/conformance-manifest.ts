@@ -29,6 +29,7 @@ export const LEVEL2_WIRE_AND_INTERNAL_SPECS: readonly string[] = [
   'dom-download-paint-bench/dom-download-paint-bench.spec.ts',
   'empty-text-slot/empty-text-slot.spec.ts',
   'fast-assets/fast-assets.spec.ts',
+  'feature-split/feature-split.spec.ts',
   'for-immutable-stream/for-immutable-stream.spec.ts',
   'foreign-content/foreign-content.spec.ts',
   'html-only-ssr/html-only-ssr.spec.ts',

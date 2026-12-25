@@ -83,10 +83,12 @@ One npm package ships both native addons. Import runtime APIs (`Protocol`,
 streaming, and `inspect`) from `@microsoft/webui`. Import compiler and
 verification APIs (`build`, `prepareBuild`, `emitJsSsr`, `compileProjection`,
 `verifyRuntimeCapabilities`, `assertClientCapabilities`, `createRuntimeDefines`,
-`createManualChunks`, and `createAdvancedChunks`) from
+`createManualChunks`, `createAdvancedChunks`, `createViteConfig`,
+`createRolldownOptions`, and `createEsbuildOptions`) from
 `@microsoft/webui/build.js`; the root does not export them. Bundler configs that
 consume a pre-generated `--metafile` JSON can import `createManualChunks`,
-`createAdvancedChunks`, and `createRuntimeDefines` directly from
+`createAdvancedChunks`, `createRuntimeDefines`, `createViteConfig`,
+`createRolldownOptions`, and `createEsbuildOptions` directly from
 `@microsoft/webui/chunks.js` without loading any native addon.
 
 ```typescript
@@ -230,7 +232,10 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 | `verifyRuntimeCapabilities(built, options)` | Verify client bundle evidence (`{ metafile }`, `{ modules }`, or `{ sources }`) against `built.requiredCapabilities` without throwing |
 | `assertClientCapabilities(built, options)` | Verify client bundle evidence against `built.requiredCapabilities` and throw an actionable error if any required capability import is missing |
 | `compileProjection(input)` | Generate a validated manifest from captured external bundle evidence |
-| `createRuntimeDefines(input?, overrides?)` | Build `__WEBUI_DEV__` and `__WEBUI_FEATURES__` bundler defines from a `PreparedBuild`, `BuildResult`, or metafile |
+| `createRuntimeDefines(input?, overrides?)` | Build 7-bit `__WEBUI_DEV__` and `__WEBUI_FEATURES__` bundler defines (`FOR`, `RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`, `FORMS`, `HYDRATE`) from a `PreparedBuild`, `BuildResult`, or metafile |
+| `createEsbuildOptions(input?, options?)` | Build an esbuild options fragment with auto-wired `createRuntimeDefines()` (`{ defines: false }` opts out) |
+| `createRolldownOptions(input, options?)` | Build a Rolldown options fragment combining auto-wired `createRuntimeDefines()` and `createAdvancedChunks()` |
+| `createViteConfig(input, options?)` | Build a Vite config fragment combining auto-wired `createRuntimeDefines()` with Rollup `manualChunks` (or Rolldown `codeSplitting` when `bundler: "rolldown"`) |
 | `createManualChunks(input, options?)` | Create a Rollup / Vite `output.manualChunks` function from WebUI `chunkGroups` without crossing `<if lazy>` boundaries |
 | `createAdvancedChunks(input, options?)` | Create a Rolldown / Vite 8 `output.codeSplitting` (or `output.advancedChunks`) config from WebUI `chunkGroups` |
 

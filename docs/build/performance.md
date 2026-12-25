@@ -61,7 +61,7 @@ enforces production bundle ceilings in CI (minified ESM with
 | Scriptless SSR page | No browser runtime required | Omit `@microsoft/webui-framework` on static pages |
 | Default buffered runtime (`startRuntime()` + `WebUIElement`) | Pure-ESM minimal core (~54.7 KB raw / ~19.9 KB gzip) with **0 B** CSS strategy runtime, **0 B** `static-host`, and **0 B** `render-completion` - sufficient out of the box for styleless apps and Light DOM SSR-only Link/Style pages | Tight raw (55 KB) and gzip (20 KB) startup ceilings and module exclusions enforced in `packages/webui-delivery/src/bundle-boundaries.test.ts` |
 | Opt-in capability composition (`startRuntime({ styles, staticHosts, renderCompletion })`) | Pure-ESM opt-in for only the CSS strategy your build uses (`lightLinkStyles`, `linkStyles`, `inlineStyles`, `moduleStyles`), dormant `staticHosts`, and `$whenRendered()` `renderCompletion` - tree-shakes in every bundler with zero defines | Per-strategy module exclusions and gzip ceilings enforced in `bundle-boundaries.test.ts` |
-| Template-pruned runtime (`__WEBUI_FEATURES__` / `createRuntimeDefines()`) | 6-bit protocol-derived bitmask (`FOR`, `RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`, `FORMS`) dropping unused `TemplateElement` subsystems automatically in `webui app build` or via `createRuntimeDefines()` in custom bundlers | Per-profile exclusions, gzip ceilings, and Rolldown DCE tests enforced in `bundle-boundaries.test.ts` and `treeshake_defines.rs` |
+| Template-pruned runtime (`__WEBUI_FEATURES__` / `createRuntimeDefines()`) | 7-bit protocol-derived bitmask (`FOR`, `RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`, `FORMS`, `HYDRATE`) dropping unused `TemplateElement` subsystems automatically in `webui app build` and `webui-press`, or via `createRuntimeDefines()` / `createViteConfig()` / `createRolldownOptions()` / `createEsbuildOptions()` in custom bundlers | Per-profile exclusions (including pure client-mount without `FEATURE_HYDRATE` and SSR-only without `FEATURE_CLIENT_MOUNT`), gzip ceilings, and Rolldown DCE tests enforced in `bundle-boundaries.test.ts` and `treeshake_defines.rs` |
 | Per-island event delegation (`island-delegation.js`) | ~1.8 KB gzip global document-level event delegator (`installIslandDelegation()`) with zero framework core imports, zero `customElements.define()`, and zero `#webui-data` parse at page load; loads and replays clicks and coalesced `input`/`change` edits per interacted island | Raw/gzip ceilings and core-exclusion assertions enforced in `bundle-boundaries.test.ts` and `island-delegation.spec.ts` |
 | Opt-in streaming text (`stream-text.js`) | ~630 B gzip standalone `createStreamText()` rAF-coalesced `Text.appendData()` sink with zero framework core imports and 0 B impact on `startRuntime()` when unused | Core-exclusion and single-module depth-1 ESM ceiling enforced in `bundle-boundaries.test.ts` and `index-decoupling.test.ts` |
 | Progressive streaming early bootstrap (`streaming-runtime.js`) | Streams and gates checkpoints before the application bundle loads, without pulling in authored rendering or routing | Raw and gzip bootstrap ceilings enforced in `bundle-boundaries.test.ts` and `streaming-bootstrap.spec.ts` |
@@ -101,22 +101,41 @@ import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 startRuntime({ styles: linkStyles, staticHosts });
 ```
 
-On top of pure-ESM capability selection, `webui app build` automatically derives
-a 6-bit `__WEBUI_FEATURES__` bitmask from the compiled protocol (`FOR`,
-`RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`, `FORMS`) and passes it to Rolldown
-so unused `TemplateElement` subsystems (`element/diff.ts`, raw `Range` patching,
-`$wire` cloning, streaming hooks, `<if>` conditions, pre-hydration form
-preservation) are dead-code-eliminated.
+On top of pure-ESM capability selection, `webui app build` and `webui-press`
+automatically derive a 7-bit `__WEBUI_FEATURES__` bitmask from the compiled
+protocol (`FOR`, `RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`,
+`FORMS`, `HYDRATE`) and pass it to Rolldown so unused `TemplateElement`
+subsystems (`element/diff.ts`, raw `Range` patching, `$wire` cloning, streaming
+hooks, `<if>` conditions, pre-hydration form preservation, and SSR hydration
+adoption) are dead-code-eliminated. Pure SSR-only islands drop client-mount
+cloning (`FEATURE_CLIENT_MOUNT = 0`), while pure client-mounted apps drop the
+SSR hydration engine (`FEATURE_HYDRATE = 0`). The compiler fails closed —
+keeping `FEATURE_HYDRATE` enabled whenever SSR hydration is possible — and
+throws an actionable error at startup/mount (and in `assertClientCapabilities()`)
+if an app attempts to hydrate SSR markup with `FEATURE_HYDRATE` compiled out.
+
 For custom Vite, Rollup, Rolldown, or esbuild builds, pass
-`createRuntimeDefines()` from `@microsoft/webui/build.js` (or
-`@microsoft/webui/chunks.js`) into your bundler's `define` config:
+`createRuntimeDefines()` directly into `define` or spread the auto-wired
+bundler helpers (`createViteConfig()`, `createRolldownOptions()`,
+`createEsbuildOptions()`) from `@microsoft/webui/build.js` (or
+`@microsoft/webui/chunks.js`, which loads zero native addons). Pass
+`{ defines: false }` to opt out of automatic defines, or `{ defines: { ... } }`
+/ `{ define: { ... } }` to override individual flags:
 
 ```typescript
-import { createRuntimeDefines, prepareBuild } from '@microsoft/webui/build.js';
+import {
+  createEsbuildOptions,
+  createRuntimeDefines,
+  createViteConfig,
+  prepareBuild,
+} from '@microsoft/webui/build.js';
 
 const prepared = prepareBuild({ appDir: './src', plugin: 'webui', css: 'link', dom: 'light' });
-// Passes { __WEBUI_DEV__: "false", __WEBUI_FEATURES__: "<bitmask>" }
+// Direct define map: { __WEBUI_DEV__: "false", __WEBUI_FEATURES__: "<bitmask>" }
 const define = createRuntimeDefines(prepared);
+// Or auto-wired Vite / esbuild config fragments (define + chunk grouping):
+const viteFragment = createViteConfig(prepared);
+const esbuildFragment = createEsbuildOptions(prepared);
 ```
 
 For content/feed pages with scattered interactive islands,

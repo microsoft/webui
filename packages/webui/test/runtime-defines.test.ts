@@ -12,6 +12,7 @@ import {
   RUNTIME_FEATURE_CONDITIONS,
   RUNTIME_FEATURE_FOR,
   RUNTIME_FEATURE_FORMS,
+  RUNTIME_FEATURE_HYDRATE,
   RUNTIME_FEATURE_RAW_HTML,
   RUNTIME_FEATURE_STREAMING,
 } from "@microsoft/webui/chunks.js";
@@ -28,6 +29,7 @@ test("RUNTIME_FEATURE_* constants match @microsoft/webui-framework/features.js b
   assert.equal(RUNTIME_FEATURE_STREAMING, frameworkFeatures.FEATURE_STREAMING);
   assert.equal(RUNTIME_FEATURE_CONDITIONS, frameworkFeatures.FEATURE_CONDITIONS);
   assert.equal(RUNTIME_FEATURE_FORMS, frameworkFeatures.FEATURE_FORMS);
+  assert.equal(RUNTIME_FEATURE_HYDRATE, frameworkFeatures.FEATURE_HYDRATE);
   assert.equal(RUNTIME_FEATURE_ALL, frameworkFeatures.FEATURE_ALL);
 });
 
@@ -37,15 +39,17 @@ test("createRuntimeDefines derives defines from PreparedBuild/metafile or standa
     __WEBUI_FEATURES__: String(RUNTIME_FEATURE_ALL),
   });
 
-  const fromPrepared = createRuntimeDefines({ runtimeFeatures: RUNTIME_FEATURE_FOR });
+  const fromPrepared = createRuntimeDefines({
+    runtimeFeatures: RUNTIME_FEATURE_FOR | RUNTIME_FEATURE_HYDRATE,
+  });
   assert.deepEqual(fromPrepared, {
     __WEBUI_DEV__: "false",
-    __WEBUI_FEATURES__: String(RUNTIME_FEATURE_FOR),
+    __WEBUI_FEATURES__: String(RUNTIME_FEATURE_FOR | RUNTIME_FEATURE_HYDRATE),
   });
 
   const overridden = createRuntimeDefines(
-    { runtimeFeatures: RUNTIME_FEATURE_FOR | RUNTIME_FEATURE_STREAMING },
-    { streaming: false, development: true },
+    { runtimeFeatures: RUNTIME_FEATURE_FOR | RUNTIME_FEATURE_STREAMING | RUNTIME_FEATURE_HYDRATE },
+    { streaming: false, hydrate: false, development: true },
   );
   assert.deepEqual(overridden, {
     __WEBUI_DEV__: "true",
@@ -59,9 +63,125 @@ test("createRuntimeDefines derives defines from PreparedBuild/metafile or standa
     streaming: false,
     conditions: false,
     forms: false,
+    hydrate: false,
   });
   assert.deepEqual(standalone, {
     __WEBUI_DEV__: "false",
     __WEBUI_FEATURES__: "0",
   });
+});
+
+test("createViteConfig, createEsbuildOptions, and createRolldownOptions auto-wire defines with safe opt-out and overrides", async () => {
+  const {
+    createEsbuildOptions,
+    createRolldownOptions,
+    createViteConfig,
+  } = await import("@microsoft/webui/chunks.js");
+
+  const built = {
+    runtimeFeatures: RUNTIME_FEATURE_FOR | RUNTIME_FEATURE_CLIENT_MOUNT,
+    chunkGroups: [],
+  };
+
+  assert.deepEqual(createEsbuildOptions(built), {
+    define: {
+      __WEBUI_DEV__: "false",
+      __WEBUI_FEATURES__: String(RUNTIME_FEATURE_FOR | RUNTIME_FEATURE_CLIENT_MOUNT),
+    },
+  });
+  assert.deepEqual(createEsbuildOptions(built, { defines: false }), {});
+  assert.deepEqual(
+    createEsbuildOptions(built, {
+      defines: { hydrate: true, development: true },
+      define: { "process.env.NODE_ENV": '"development"' },
+    }),
+    {
+      define: {
+        __WEBUI_DEV__: "true",
+        __WEBUI_FEATURES__: String(
+          RUNTIME_FEATURE_FOR | RUNTIME_FEATURE_CLIENT_MOUNT | RUNTIME_FEATURE_HYDRATE,
+        ),
+        "process.env.NODE_ENV": '"development"',
+      },
+    },
+  );
+
+  const viteRollup = createViteConfig(built);
+  assert.deepEqual(viteRollup.define, {
+    __WEBUI_DEV__: "false",
+    __WEBUI_FEATURES__: String(RUNTIME_FEATURE_FOR | RUNTIME_FEATURE_CLIENT_MOUNT),
+  });
+  assert.equal(viteRollup.build.rollupOptions?.output.onlyExplicitManualChunks, true);
+  assert.equal(typeof viteRollup.build.rollupOptions?.output.manualChunks, "function");
+
+  const viteRolldown = createViteConfig(built, { bundler: "rolldown", defines: false });
+  assert.equal(viteRolldown.define, undefined);
+  assert.deepEqual(viteRolldown.build.rolldownOptions?.output.codeSplitting, { groups: [] });
+
+  // Input omitting runtimeFeatures must still apply overrides (never discard defines!).
+  const withoutFeatures = createViteConfig(
+    { chunkGroups: [] },
+    { defines: { hydrate: false, development: true } },
+  );
+  assert.deepEqual(withoutFeatures.define, {
+    __WEBUI_DEV__: "true",
+    __WEBUI_FEATURES__: String(RUNTIME_FEATURE_ALL & ~RUNTIME_FEATURE_HYDRATE),
+  });
+
+  const rolldown = createRolldownOptions(built, { defines: { hydrate: true } });
+  assert.deepEqual(rolldown.define, {
+    __WEBUI_DEV__: "false",
+    __WEBUI_FEATURES__: String(
+      RUNTIME_FEATURE_FOR | RUNTIME_FEATURE_CLIENT_MOUNT | RUNTIME_FEATURE_HYDRATE,
+    ),
+  });
+  assert.deepEqual(rolldown.output.codeSplitting, { groups: [] });
+});
+
+test("verifyRuntimeCapabilities / assertClientCapabilities fail loudly when FEATURE_HYDRATE is stripped from an SSR build", async () => {
+  const { assertClientCapabilities, verifyRuntimeCapabilities } = await import("@microsoft/webui/build.js");
+  const ssrTarget = {
+    runtimeFeatures: RUNTIME_FEATURE_HYDRATE,
+    requiredCapabilities: {
+      styles: null,
+      styleStrategies: [],
+      staticHosts: false,
+      streaming: false,
+      streamingSpans: false,
+      streamingStyles: false,
+      streamingStaticHosts: false,
+    },
+  };
+  const strippedMeta = {
+    outputs: {
+      "dist/index.js": {
+        inputs: {
+          "packages/webui-framework/dist/runtime.js": { bytesInOutput: 500 },
+          "packages/webui-framework/dist/template-element.js": { bytesInOutput: 12000 },
+          "packages/webui-framework/dist/template-layout.js": { bytesInOutput: 0 },
+        },
+      },
+    },
+  };
+  const check = verifyRuntimeCapabilities(ssrTarget, { metafile: strippedMeta });
+  assert.equal(check.ok, false);
+  assert.deepEqual(check.missing.map((m) => m.capability), ["hydrate"]);
+  assert.throws(
+    () => assertClientCapabilities(ssrTarget, { metafile: strippedMeta }),
+    /FEATURE_HYDRATE.*createRuntimeDefines/,
+  );
+
+  // When template-layout.js is retained, verification succeeds.
+  const validMeta = {
+    outputs: {
+      "dist/index.js": {
+        inputs: {
+          "packages/webui-framework/dist/runtime.js": { bytesInOutput: 500 },
+          "packages/webui-framework/dist/template-element.js": { bytesInOutput: 12000 },
+          "packages/webui-framework/dist/template-layout.js": { bytesInOutput: 368 },
+        },
+      },
+    },
+  };
+  assert.doesNotThrow(() => assertClientCapabilities(ssrTarget, { metafile: validMeta }));
 });

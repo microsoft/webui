@@ -423,6 +423,273 @@ pub(crate) struct BundleOptions<'a> {
     pub(crate) dev_mode: bool,
     pub(crate) config_dir: &'a Path,
     pub(crate) content_dir: &'a Path,
+    pub(crate) runtime_features: Option<u32>,
+}
+
+const MAX_FEATURE_SCAN_FILES: usize = 2_048;
+const MAX_FEATURE_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+
+fn contains_ascii_tag(text: &str, tag: &[u8]) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() <= tag.len() + 1 {
+        return false;
+    }
+    let mut i = 0;
+    while i + tag.len() + 1 < bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1..i + 1 + tag.len()]
+                .iter()
+                .zip(tag)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            let next = bytes[i + 1 + tag.len()];
+            if next.is_ascii_whitespace() || next == b'>' || next == b'/' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_ascii_ci(text: &str, needle: &[u8]) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < needle.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if bytes[i..i + needle.len()]
+            .iter()
+            .zip(needle)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn scan_press_html_features(text: &str, mask: &mut u32) {
+    if contains_ascii_tag(text, b"for") {
+        *mask |= webui::FEATURE_FOR | webui::FEATURE_CLIENT_MOUNT;
+    }
+    if text.contains("{{{") {
+        *mask |= webui::FEATURE_RAW_HTML;
+    }
+    if contains_ascii_tag(text, b"if")
+        || text.contains(" ?")
+        || text.contains("\n?")
+        || text.contains("\t?")
+    {
+        *mask |= webui::FEATURE_CONDITIONS | webui::FEATURE_CLIENT_MOUNT;
+    }
+    if contains_ascii_tag(text, b"boundary") {
+        *mask |= webui::FEATURE_STREAMING;
+    }
+    if contains_ascii_tag(text, b"input")
+        || contains_ascii_tag(text, b"textarea")
+        || contains_ascii_tag(text, b"select")
+        || contains_ascii_tag(text, b"option")
+        || contains_ascii_ci(text, b":value")
+        || contains_ascii_ci(text, b":checked")
+        || contains_ascii_ci(text, b":selected")
+        || contains_ascii_ci(text, b":indeterminate")
+    {
+        *mask |= webui::FEATURE_FORMS;
+    }
+}
+
+fn is_known_internal_package(specifier: &str) -> bool {
+    specifier == "@microsoft/webui-framework"
+        || specifier.starts_with("@microsoft/webui-framework/")
+        || specifier == "@microsoft/webui-press"
+        || specifier.starts_with("@microsoft/webui-press/")
+        || specifier == "@microsoft/webui-delivery"
+        || specifier.starts_with("@microsoft/webui-delivery/")
+}
+
+fn read_feature_scan_file(path: &Path, scanned: &mut usize) -> Option<String> {
+    *scanned += 1;
+    if *scanned > MAX_FEATURE_SCAN_FILES {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_FEATURE_SCAN_BYTES {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+/// Scan script text, returning `false` when it must fail closed to `FEATURE_ALL`
+/// (dynamic template registration or external npm component imports) and queuing
+/// relative imports for bounded transitive inspection.
+fn scan_press_script_text(
+    text: &str,
+    owner_dir: Option<&Path>,
+    mask: &mut u32,
+    pending_scripts: &mut Vec<PathBuf>,
+) -> bool {
+    if text.contains("registerTemplate") {
+        return false;
+    }
+    if text.contains("createElement")
+        || text.contains("defineComponentAsset")
+        || text.contains("@microsoft/webui-delivery")
+        || text.contains("@microsoft/webui-framework/lazy")
+        || text.contains("@microsoft/webui-framework/virtual/")
+        || text.contains("lazy.webui")
+    {
+        *mask |= webui::FEATURE_CLIENT_MOUNT;
+    }
+    if text.contains("@microsoft/webui-framework/streaming") {
+        *mask |= webui::FEATURE_STREAMING;
+    }
+    if text.contains("@microsoft/webui-framework/form") || text.contains("WebUIFormElement") {
+        *mask |= webui::FEATURE_FORMS;
+    }
+    for specifier in import_specifiers(text) {
+        if specifier.starts_with('.') {
+            let Some(dir) = owner_dir else {
+                return false;
+            };
+            let Ok(resolved) = resolve_existing_path(&dir.join(specifier)) else {
+                return false;
+            };
+            pending_scripts.push(resolved);
+        } else if !is_known_internal_package(specifier) {
+            // External npm package or alias may register arbitrary WebUI components.
+            return false;
+        }
+    }
+    true
+}
+
+fn scan_press_dir_features(
+    root: &Path,
+    mask: &mut u32,
+    scanned: &mut usize,
+    pending_scripts: &mut Vec<PathBuf>,
+) -> bool {
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { return false };
+            let Ok(ft) = entry.file_type() else {
+                return false;
+            };
+            if ft.is_symlink() {
+                return false;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if !name.starts_with('.') && name != "node_modules" && name != "dist" {
+                    dirs.push(path);
+                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if ext == "html" {
+                let Some(text) = read_feature_scan_file(&path, scanned) else {
+                    return false;
+                };
+                scan_press_html_features(&text, mask);
+            } else if matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "mts") {
+                pending_scripts.push(path);
+            }
+        }
+    }
+    true
+}
+
+/// Conservatively derive `__WEBUI_FEATURES__` for a Press site build.
+///
+/// Always retains [`webui::FEATURE_HYDRATE`], walks transitive relative script
+/// imports within file-count and byte limits, fails closed to
+/// [`webui::FEATURE_ALL`] when external npm component packages or unreadable /
+/// oversized scripts are present, and still allows explicit `bundler.define`
+/// overrides in `config.json`.
+pub(crate) fn derive_press_runtime_features(
+    component_sources: &[String],
+    root_bundle: Option<&RootBundleEntry>,
+    page_bundles: &[PageBundleEntry],
+    extra_html: &[&str],
+    config_dir: &Path,
+) -> u32 {
+    let mut mask = webui::FEATURE_HYDRATE;
+    let mut scanned = 0_usize;
+    let mut pending_scripts: Vec<PathBuf> = Vec::new();
+
+    for html in extra_html {
+        scan_press_html_features(html, &mut mask);
+    }
+
+    for source in component_sources {
+        let path = Path::new(source);
+        if !path.is_dir()
+            || !scan_press_dir_features(path, &mut mask, &mut scanned, &mut pending_scripts)
+        {
+            return webui::FEATURE_ALL;
+        }
+    }
+
+    if let Some(root) = root_bundle {
+        if let Some(script) = &root.script_path {
+            pending_scripts.push(script.clone());
+        }
+    }
+
+    for page in page_bundles {
+        for script in &page.explicit_scripts {
+            match script {
+                ScriptSource::Inline(code) => {
+                    if !scan_press_script_text(
+                        code,
+                        Some(config_dir),
+                        &mut mask,
+                        &mut pending_scripts,
+                    ) {
+                        return webui::FEATURE_ALL;
+                    }
+                }
+                ScriptSource::File(rel) => {
+                    pending_scripts.push(config_dir.join(rel));
+                }
+            }
+        }
+    }
+
+    let mut visited_scripts: HashSet<PathBuf> = HashSet::with_capacity(pending_scripts.len());
+    while let Some(path) = pending_scripts.pop() {
+        let Ok(resolved) = resolve_existing_path(&path) else {
+            return webui::FEATURE_ALL;
+        };
+        if !visited_scripts.insert(resolved.clone()) {
+            continue;
+        }
+        if !has_allowed_extension(&resolved, SCRIPT_GRAPH_EXTENSIONS) {
+            continue;
+        }
+        let Some(text) = read_feature_scan_file(&resolved, &mut scanned) else {
+            return webui::FEATURE_ALL;
+        };
+        if !scan_press_script_text(&text, resolved.parent(), &mut mask, &mut pending_scripts) {
+            return webui::FEATURE_ALL;
+        }
+    }
+
+    mask
 }
 
 /// Convert a filesystem path to a forward-slash string for use as an ES module
@@ -1214,6 +1481,9 @@ fn native_build_options(
     if !opts.dev_mode {
         define.insert("__WEBUI_DEV__".to_string(), "false".to_string());
     }
+    if let Some(features) = opts.runtime_features {
+        define.insert("__WEBUI_FEATURES__".to_string(), features.to_string());
+    }
     if let Some(cfg) = opts.bundler_config {
         for (key, value) in &cfg.define {
             define.insert(key.clone(), value.clone());
@@ -1964,6 +2234,7 @@ mod tests {
             dev_mode: false,
             config_dir: &config,
             content_dir: fixture.path(),
+            runtime_features: None,
         })?;
         assert_eq!(result.page_entry_count, 1);
         assert_eq!(result.component_count, 0);
@@ -2059,6 +2330,7 @@ mod tests {
             dev_mode: false,
             config_dir: &config,
             content_dir: fixture.path(),
+            runtime_features: None,
         };
         let first = bundle_assets(&opts)?;
         let bytes = fs::read(site.join("assets/page-0.js"))?;
@@ -2119,6 +2391,7 @@ mod tests {
             dev_mode: false,
             config_dir: &config_dir,
             content_dir: fixture.path(),
+            runtime_features: None,
         };
         let entries = [("assets/page-2".to_string(), config_dir.join("alias.ts"))];
         let tsconfig = config_dir.join("tsconfig.json");
@@ -2181,6 +2454,7 @@ mod tests {
             dev_mode: false,
             config_dir: fixture.path(),
             content_dir: fixture.path(),
+            runtime_features: None,
         };
         let tsconfig = fixture.path().join("tsconfig.json");
         let prod = native_build_options(&opts, &[], &tsconfig)?;
@@ -2224,6 +2498,7 @@ mod tests {
             dev_mode: false,
             config_dir: fixture.path(),
             content_dir: fixture.path(),
+            runtime_features: None,
         })?;
         assert_eq!(result.page_entry_count, 1);
         let source = fs::read_to_string(site.join("assets/page-0.js"))?;
@@ -2260,6 +2535,7 @@ mod tests {
             dev_mode: false,
             config_dir: fixture.path(),
             content_dir: fixture.path(),
+            runtime_features: None,
         })?;
         let source = fs::read_to_string(site.join("assets/page-0.js"))?;
         assert!(source.contains("nativeDevOverride"));
@@ -2288,6 +2564,7 @@ mod tests {
             dev_mode: false,
             config_dir: fixture.path(),
             content_dir: fixture.path(),
+            runtime_features: None,
         });
         assert!(result.is_err());
         assert!(!site.join("assets/page-0.js").exists());
@@ -2441,6 +2718,7 @@ mod tests {
             dev_mode: false,
             config_dir: &root,
             content_dir: &root,
+            runtime_features: None,
         });
 
         fs::remove_dir_all(&root)?;
@@ -2753,6 +3031,114 @@ mod tests {
             module_script_tag("/", "assets/page-0.js"),
             "\n<script type=\"module\" src=\"/assets/page-0.js\"></script>"
         );
+    }
+
+    #[test]
+    fn derive_press_runtime_features_drops_unused_bits_and_fails_closed_for_npm() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir_all(dir.path().join("my-card"))?;
+        fs::write(
+            dir.path().join("my-card/my-card.html"),
+            "<section><if condition=\"open\"><p>{{title}}</p></if></section>",
+        )?;
+        fs::write(dir.path().join("my-card/my-card.ts"), "export {};")?;
+
+        let local = derive_press_runtime_features(
+            &[dir.path().to_string_lossy().into_owned()],
+            None,
+            &[],
+            &[],
+            dir.path(),
+        );
+        assert_eq!(
+            local,
+            webui::FEATURE_HYDRATE | webui::FEATURE_CONDITIONS | webui::FEATURE_CLIENT_MOUNT
+        );
+        assert_eq!(local & webui::FEATURE_STREAMING, 0);
+        assert_eq!(local & webui::FEATURE_FOR, 0);
+        assert_eq!(local & webui::FEATURE_RAW_HTML, 0);
+
+        // External npm component package fails closed to FEATURE_ALL.
+        let with_npm = derive_press_runtime_features(
+            &[
+                dir.path().to_string_lossy().into_owned(),
+                "@mai-ui/button".to_string(),
+            ],
+            None,
+            &[],
+            &[],
+            dir.path(),
+        );
+        assert_eq!(with_npm, webui::FEATURE_ALL);
+
+        // External npm import inside a page script also fails closed to FEATURE_ALL.
+        let with_npm_script = derive_press_runtime_features(
+            &[dir.path().to_string_lossy().into_owned()],
+            None,
+            &[PageBundleEntry {
+                id: 0,
+                page_path: "/".to_string(),
+                component_scripts: Vec::new(),
+                explicit_scripts: vec![ScriptSource::Inline(
+                    "import '@mai-ui/button/define.js';".to_string(),
+                )],
+            }],
+            &[],
+            dir.path(),
+        );
+        assert_eq!(with_npm_script, webui::FEATURE_ALL);
+        Ok(())
+    }
+
+    #[test]
+    fn native_options_emit_derived_features_and_honor_explicit_define_override() -> TestResult {
+        let fixture = tempfile::tempdir()?;
+        let site = fixture.path().join("site");
+        fs::create_dir_all(&site)?;
+        let entry = fixture.path().join("entry.ts");
+        let tsconfig = fixture.path().join("tsconfig.json");
+        fs::write(&entry, "export const x = 1;")?;
+        fs::write(&tsconfig, WEBUI_TSCONFIG)?;
+
+        let opts = BundleOptions {
+            site_dir: &site,
+            base_path: "/",
+            node_modules: None,
+            root_bundle: None,
+            page_bundles: &[],
+            bundler_config: None,
+            dev_mode: false,
+            config_dir: fixture.path(),
+            content_dir: fixture.path(),
+            runtime_features: Some(webui::FEATURE_HYDRATE | webui::FEATURE_CONDITIONS),
+        };
+        let derived = native_build_options(&opts, &[("root".into(), entry.clone())], &tsconfig)?;
+        assert_eq!(
+            derived
+                .defines
+                .get("__WEBUI_FEATURES__")
+                .map(String::as_str),
+            Some("80")
+        );
+
+        let override_cfg = BundlerConfig {
+            define: HashMap::from([("__WEBUI_FEATURES__".to_string(), "127".to_string())]),
+            ..BundlerConfig::default()
+        };
+        let overridden_opts = BundleOptions {
+            bundler_config: Some(&override_cfg),
+            ..opts
+        };
+        let overridden =
+            native_build_options(&overridden_opts, &[("root".into(), entry)], &tsconfig)?;
+        assert_eq!(
+            overridden
+                .defines
+                .get("__WEBUI_FEATURES__")
+                .map(String::as_str),
+            Some("127")
+        );
+        Ok(())
     }
 
     #[test]

@@ -37,8 +37,33 @@ const HTML_ENCODING = 'text/html';
 const XHTML_ENCODING = 'application/xhtml+xml';
 let emptyStylesheets: readonly TemplateStylesheetDescriptor[] | undefined;
 let supportedLinkAttrs: Set<string> | undefined;
-const templateFragmentCache = new WeakMap<TemplateBlockMeta, DocumentFragment>();
+const templateFragmentCache = /* @__PURE__ */ new WeakMap<TemplateBlockMeta, DocumentFragment>();
 let foreignTemplateContentCache: WeakMap<TemplateBlockMeta, ForeignTemplateContent[]> | undefined;
+
+/**
+ * Number a client-created subtree the way the compiler numbered the template.
+ *
+ * Cloned template DOM matches `h` node for node, so a plain pre-order walk
+ * reproduces the compiled indices — no server markers are involved and nothing
+ * needs to be skipped. Index `0` is the section root.
+ */
+export function collectTemplateElements(root: Node): Array<Node | undefined> {
+  const elements: Array<Node | undefined> = [root];
+  const stack: ChildNode[] = [];
+  let child = root.firstChild;
+  while (child) {
+    if (child.nodeType === 1) {
+      elements.push(child);
+      if (child.firstChild) {
+        if (child.nextSibling) stack.push(child.nextSibling);
+        child = child.firstChild;
+        continue;
+      }
+    }
+    child = child.nextSibling ?? stack.pop() ?? null;
+  }
+  return elements;
+}
 
 /** Import cached template DOM into the document that will own the live instance. */
 export function cloneTemplateContent(

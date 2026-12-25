@@ -26,8 +26,6 @@ import { isComponentStyleResourceMarker } from './style-markers.js';
 // Marker data constants matching the handler plugin output.
 export const MARKER_REPEAT_START = 'wr';
 export const MARKER_COND_START = 'wc';
-export const MARKER_RAW_START = 'w';
-export const MARKER_RAW_END = '/w';
 
 /** 3-bit marker collection flags for `buildSSRIndex`. */
 export const MARKER_NEED_COND = 1;
@@ -49,11 +47,6 @@ export interface SSRRepeatRange {
   start: Comment;
   items: Comment[];
   end: Comment | null;
-}
-
-/** Build the paired marker data for a client-created raw binding. */
-export function rawMarker(index: number, closing = false): string {
-  return `${closing ? MARKER_RAW_END : MARKER_RAW_START}${index}`;
 }
 
 function isRangeStart(data: string): boolean {
@@ -120,31 +113,6 @@ export function rangeChildAt(first: ChildNode | null, end: Node | null, index: n
     index--;
   }
   return node;
-}
-
-/**
- * Number a client-created subtree the way the compiler numbered the template.
- *
- * Cloned template DOM matches `h` node for node, so a plain pre-order walk
- * reproduces the compiled indices — no server markers are involved and nothing
- * needs to be skipped.  Index `0` is the section root.
- */
-export function collectTemplateElements(root: Node): Array<Node | undefined> {
-  const elements: Array<Node | undefined> = [root];
-  const stack: ChildNode[] = [];
-  let child = root.firstChild;
-  while (child) {
-    if (child.nodeType === 1) {
-      elements.push(child);
-      if (child.firstChild) {
-        if (child.nextSibling) stack.push(child.nextSibling);
-        child = child.firstChild;
-        continue;
-      }
-    }
-    child = child.nextSibling ?? stack.pop() ?? null;
-  }
-  return elements;
 }
 
 /**

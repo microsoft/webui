@@ -16,7 +16,13 @@ const { build } = require('esbuild') as {
 
 let isolatedSeq = 0;
 
-async function loadIsolated(entryCode: string, dev = true): Promise<Record<string, unknown>> {
+async function loadIsolated(
+  entryCode: string,
+  dev = true,
+  features?: number,
+): Promise<Record<string, unknown>> {
+  const define: Record<string, string> = { __WEBUI_DEV__: String(dev) };
+  if (features !== undefined) define.__WEBUI_FEATURES__ = String(features);
   const result = await build({
     absWorkingDir: root,
     stdin: {
@@ -29,7 +35,7 @@ async function loadIsolated(entryCode: string, dev = true): Promise<Record<strin
     write: false,
     platform: 'browser',
     target: 'es2022',
-    define: { __WEBUI_DEV__: String(dev) },
+    define,
   });
   const encoded = Buffer.from(result.outputFiles[0].text).toString('base64');
   return import(`data:text/javascript;base64,${encoded}`);
@@ -613,6 +619,59 @@ test('composed [lightLinkStyles, inlineStyles/moduleStyles] allows Shadow author
         ),
         mod.componentStyleRuntime,
         `[lightLinkStyles, ${fn}] must allow Shadow authored <link>`,
+      );
+    } finally {
+      env.restore();
+    }
+  }
+});
+
+test('startRuntime() fails loudly in dev when FEATURE_HYDRATE is disabled on an SSR-only elided template', async () => {
+  const env = installBrowserMocks({
+    state: {},
+    templates: { 'ssr-island': { v: 8, h: '', se: 1 } },
+  });
+  try {
+    const mod = await loadIsolated(`export { startRuntime } from './runtime.js';`, true, 4);
+    assert.throws(
+      () => (mod.startRuntime as () => void)(),
+      /ssr-island.*FEATURE_HYDRATE.*RUNTIME_FEATURE_HYDRATE/,
+    );
+  } finally {
+    env.restore();
+  }
+});
+
+test('TemplateElement fails loudly when hydrating SSR DOM with FEATURE_HYDRATE disabled (dev and prod)', async () => {
+  for (const dev of [true, false]) {
+    const env = installBrowserMocks({
+      state: {},
+      templates: { 'ssr-box': { v: 8, h: '<p></p>', l: [3, 1] } },
+    });
+    try {
+      const mod = await loadIsolated(
+        `export { TemplateElement } from './template-element.js'; export { startRuntime } from './runtime.js';`,
+        dev,
+        4,
+      );
+      (mod.startRuntime as () => void)();
+      const Ctor = mod.TemplateElement as new () => {
+        localName: string;
+        firstChild: unknown;
+        shadowRoot: unknown;
+        ownerDocument: unknown;
+        isConnected: boolean;
+        connectedCallback(): void;
+      };
+      const el = new Ctor();
+      el.localName = 'ssr-box';
+      el.firstChild = { nodeType: 1 };
+      el.shadowRoot = null;
+      el.ownerDocument = globalThis.document;
+      el.isConnected = true;
+      assert.throws(
+        () => el.connectedCallback(),
+        dev ? /ssr-box.*FEATURE_HYDRATE.*createRuntimeDefines/ : /\[WebUI\] Missing\./,
       );
     } finally {
       env.restore();

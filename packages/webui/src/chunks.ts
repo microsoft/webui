@@ -5,6 +5,12 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 
+import {
+  createRuntimeDefines,
+  type RuntimeDefinesOptions,
+  type RuntimeFeaturesInput,
+} from "./runtime-defines.js";
+
 export {
   createRuntimeDefines,
   RUNTIME_FEATURE_ALL,
@@ -12,6 +18,7 @@ export {
   RUNTIME_FEATURE_CONDITIONS,
   RUNTIME_FEATURE_FOR,
   RUNTIME_FEATURE_FORMS,
+  RUNTIME_FEATURE_HYDRATE,
   RUNTIME_FEATURE_RAW_HTML,
   RUNTIME_FEATURE_STREAMING,
   type RuntimeDefinesOptions,
@@ -1065,4 +1072,176 @@ export function createAdvancedChunks(
   }
 
   return { groups: rules };
+}
+
+/**
+ * Compiler output accepted by bundler integration helpers: a `PreparedBuild`,
+ * `BuildResult`, or parsed `webui build --metafile` JSON object.
+ */
+export type WebUIBundlerInput = {
+  readonly chunkGroups?: readonly ChunkGroup[];
+  readonly runtimeFeatures?: number;
+};
+
+/** Options for {@link createEsbuildOptions}. */
+export interface EsbuildOptionsConfig {
+  /**
+   * Override derived `__WEBUI_DEV__` / `__WEBUI_FEATURES__` flags, or pass
+   * `false` to opt out of automatic runtime defines entirely.
+   */
+  defines?: RuntimeDefinesOptions | false;
+  /** Additional esbuild `define` entries merged after WebUI's runtime defines. */
+  define?: Readonly<Record<string, string>>;
+}
+
+/** esbuild configuration fragment returned by {@link createEsbuildOptions}. */
+export interface WebUIEsbuildOptions {
+  define?: Record<string, string>;
+}
+
+/** Options for {@link createRolldownOptions}. */
+export interface RolldownOptionsConfig extends AdvancedChunksOptions {
+  /**
+   * Override derived `__WEBUI_DEV__` / `__WEBUI_FEATURES__` flags, or pass
+   * `false` to opt out of automatic runtime defines entirely.
+   */
+  defines?: RuntimeDefinesOptions | false;
+  /** Additional Rolldown `define` entries merged after WebUI's runtime defines. */
+  define?: Readonly<Record<string, string>>;
+}
+
+/** Rolldown configuration fragment returned by {@link createRolldownOptions}. */
+export interface WebUIRolldownOptions {
+  define?: Record<string, string>;
+  output: {
+    codeSplitting: AdvancedChunksConfig;
+  };
+}
+
+/** Options for {@link createViteConfig}. */
+export interface ViteConfigOptions extends ChunkGroupingOptions {
+  /**
+   * Target Vite's Rollup output (`"rollup"`, default) or Vite 8 Rolldown
+   * output (`"rolldown"`).
+   */
+  bundler?: "rollup" | "rolldown";
+  /** Rolldown `includeDependenciesRecursively` when `bundler: "rolldown"`. */
+  includeDependenciesRecursively?: boolean;
+  /**
+   * Override derived `__WEBUI_DEV__` / `__WEBUI_FEATURES__` flags, or pass
+   * `false` to opt out of automatic runtime defines entirely.
+   */
+  defines?: RuntimeDefinesOptions | false;
+  /** Additional Vite `define` entries merged after WebUI's runtime defines. */
+  define?: Readonly<Record<string, string>>;
+}
+
+/** Vite configuration fragment returned by {@link createViteConfig}. */
+export interface WebUIViteConfig {
+  define?: Record<string, string>;
+  build: {
+    rollupOptions?: {
+      output: {
+        onlyExplicitManualChunks: true;
+        manualChunks: ManualChunksFunction;
+      };
+    };
+    rolldownOptions?: {
+      output: {
+        codeSplitting: AdvancedChunksConfig;
+      };
+    };
+  };
+}
+
+function buildAutoDefines(
+  input: WebUIBundlerInput | RuntimeFeaturesInput | undefined,
+  definesOption: RuntimeDefinesOptions | false | undefined,
+  extraDefine: Readonly<Record<string, string>> | undefined,
+): Record<string, string> | undefined {
+  const base = definesOption === false
+    ? undefined
+    : createRuntimeDefines(input, definesOption);
+  if (!base && !extraDefine) {
+    return undefined;
+  }
+  return { ...base, ...extraDefine };
+}
+
+/**
+ * Create an esbuild options fragment with compiler-derived `__WEBUI_DEV__` and
+ * `__WEBUI_FEATURES__` defines auto-wired from a `PreparedBuild`, `BuildResult`,
+ * or `--metafile` JSON object.
+ *
+ * Pass `{ defines: false }` to opt out of automatic runtime defines, or
+ * `{ defines: { hydrate: true, ... } }` / `{ define: { ... } }` to override.
+ */
+export function createEsbuildOptions(
+  input?: WebUIBundlerInput | RuntimeFeaturesInput,
+  options: EsbuildOptionsConfig = {},
+): WebUIEsbuildOptions {
+  const define = buildAutoDefines(input, options.defines, options.define);
+  return define ? { define } : {};
+}
+
+/**
+ * Create a Rolldown options fragment combining auto-wired
+ * {@link createRuntimeDefines} with {@link createAdvancedChunks}.
+ *
+ * Pass `{ defines: false }` to opt out of automatic runtime defines, or
+ * `{ defines: { ... } }` / `{ define: { ... } }` to override.
+ */
+export function createRolldownOptions(
+  input: WebUIBundlerInput,
+  options: RolldownOptionsConfig = {},
+): WebUIRolldownOptions {
+  const { defines, define: extraDefine, ...chunkOptions } = options;
+  const define = buildAutoDefines(input, defines, extraDefine);
+  const codeSplitting = createAdvancedChunks(input, chunkOptions);
+  return define
+    ? { define, output: { codeSplitting } }
+    : { output: { codeSplitting } };
+}
+
+/**
+ * Create a Vite configuration fragment combining auto-wired
+ * {@link createRuntimeDefines} with WebUI route and lazy-pack chunk grouping
+ * (`createManualChunks` for Rollup or `createAdvancedChunks` when
+ * `bundler: "rolldown"`).
+ *
+ * Pass `{ defines: false }` to opt out of automatic runtime defines, or
+ * `{ defines: { ... } }` / `{ define: { ... } }` to override.
+ */
+export function createViteConfig(
+  input: WebUIBundlerInput,
+  options: ViteConfigOptions = {},
+): WebUIViteConfig {
+  const {
+    bundler = "rollup",
+    includeDependenciesRecursively,
+    defines,
+    define: extraDefine,
+    ...chunkOptions
+  } = options;
+  const define = buildAutoDefines(input, defines, extraDefine);
+  const build = bundler === "rolldown"
+    ? {
+        rolldownOptions: {
+          output: {
+            codeSplitting: createAdvancedChunks(input, {
+              ...chunkOptions,
+              includeDependenciesRecursively,
+            }),
+          },
+        },
+      }
+    : {
+        rollupOptions: {
+          output: {
+            onlyExplicitManualChunks: true as const,
+            manualChunks: createManualChunks(input, chunkOptions),
+          },
+        },
+      };
+  return define ? { define, build } : { build };
 }

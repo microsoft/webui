@@ -141,11 +141,17 @@ startRuntime({
 
 `startRuntime()` validates `#webui-data` capabilities immediately at startup and
 throws an actionable error naming the exact missing import if a required style
-strategy (or routed scriptless `staticHosts` in development) is omitted. Native
-`webui app build` also verifies client capabilities automatically at build time,
-and custom Node pipelines can verify bundles ahead of deployment with
-`built.requiredCapabilities`, `verifyRuntimeCapabilities()`, and
-`assertClientCapabilities()` from `@microsoft/webui/build.js`; see
+strategy (or routed scriptless `staticHosts` in development, or SSR hydration
+when `FEATURE_HYDRATE` was compiled out via `__WEBUI_FEATURES__`) is omitted.
+Native `webui app build` and `webui-press` automatically inject compiler-derived
+`__WEBUI_FEATURES__` defines (keeping `FEATURE_HYDRATE` enabled whenever SSR
+hydration is possible, while allowing pure client-mounted apps to drop SSR
+hydration with `{ hydrate: false }` and SSR-only islands to drop client-mount
+cloning with `{ clientMount: false }`). Custom Node pipelines can auto-wire
+defines and chunk grouping with `createRuntimeDefines()`, `createViteConfig()`,
+`createRolldownOptions()`, or `createEsbuildOptions()` and verify bundles ahead
+of deployment with `built.requiredCapabilities`, `verifyRuntimeCapabilities()`,
+and `assertClientCapabilities()` from `@microsoft/webui/build.js`; see
 [Build-time capability verification](/build/integrations/node#build-time-capability-verification).
 
 <a id="lazy-hydration"></a>

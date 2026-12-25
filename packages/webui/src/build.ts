@@ -3,17 +3,21 @@
 
 import { types } from "node:util";
 import { addonInstallHelp, loadBinding } from "./binding.js";
-import type { ChunkGroup } from "./chunks.js";
+import { RUNTIME_FEATURE_HYDRATE, type ChunkGroup } from "./chunks.js";
 
 export {
   createAdvancedChunks,
+  createEsbuildOptions,
   createManualChunks,
+  createRolldownOptions,
   createRuntimeDefines,
+  createViteConfig,
   RUNTIME_FEATURE_ALL,
   RUNTIME_FEATURE_CLIENT_MOUNT,
   RUNTIME_FEATURE_CONDITIONS,
   RUNTIME_FEATURE_FOR,
   RUNTIME_FEATURE_FORMS,
+  RUNTIME_FEATURE_HYDRATE,
   RUNTIME_FEATURE_RAW_HTML,
   RUNTIME_FEATURE_STREAMING,
   type AdvancedChunkGroup,
@@ -24,10 +28,17 @@ export {
   type ChunkGroupKind,
   type ChunkGroupingOptions,
   type ChunkGroupsInput,
+  type EsbuildOptionsConfig,
   type ManualChunkMeta,
   type ManualChunksFunction,
+  type RolldownOptionsConfig,
   type RuntimeDefinesOptions,
   type RuntimeFeaturesInput,
+  type ViteConfigOptions,
+  type WebUIBundlerInput,
+  type WebUIEsbuildOptions,
+  type WebUIRolldownOptions,
+  type WebUIViteConfig,
 } from "./chunks.js";
 
 /** Exact source/output proof produced by the projection compiler. */
@@ -296,6 +307,7 @@ export interface MissingCapability {
   capability:
     | "styles"
     | "staticHosts"
+    | "hydrate"
     | "streaming"
     | "streamingSpans"
     | "streamingStyles"
@@ -498,6 +510,8 @@ interface ScannedCapabilities {
   hasInlineStyles: boolean;
   hasModuleStyles: boolean;
   hasStaticHosts: boolean;
+  hasTemplateElement: boolean;
+  hasTemplateLayout: boolean;
   hasStreamingRuntime: boolean;
   hasStreamingSpans: boolean;
   hasStreamingStyles: boolean;
@@ -537,6 +551,12 @@ function scanCapabilityModulePath(raw: string, flags: ScannedCapabilities): void
     hasMarker(text, "static-host.")
   ) {
     flags.hasStaticHosts = true;
+  }
+  if (hasMarker(text, "template-element.")) {
+    flags.hasTemplateElement = true;
+  }
+  if (hasMarker(text, "template-layout.")) {
+    flags.hasTemplateLayout = true;
   }
   if (
     hasMarker(text, "streaming-runtime.") ||
@@ -603,6 +623,8 @@ function scanClientCapabilities(input: ClientCapabilityInput): ScannedCapabiliti
     hasInlineStyles: false,
     hasModuleStyles: false,
     hasStaticHosts: false,
+    hasTemplateElement: false,
+    hasTemplateLayout: false,
     hasStreamingRuntime: false,
     hasStreamingSpans: false,
     hasStreamingStyles: false,
@@ -618,7 +640,15 @@ function scanClientCapabilities(input: ClientCapabilityInput): ScannedCapabiliti
     const outputInputs = outputs.filter((output) => output?.inputs);
     if (outputInputs.length > 0) {
       for (const output of outputInputs) {
-        for (const key of Object.keys(output.inputs!)) {
+        for (const [key, contribution] of Object.entries(output.inputs!)) {
+          if (
+            contribution &&
+            typeof contribution === "object" &&
+            "bytesInOutput" in contribution &&
+            (contribution as { bytesInOutput?: unknown }).bytesInOutput === 0
+          ) {
+            continue;
+          }
           scanCapabilityModulePath(key, flags);
         }
       }
@@ -705,6 +735,25 @@ export function verifyRuntimeCapabilities(
         importSpecifier: "@microsoft/webui-framework/static-hosts.js",
         message:
           "Missing dormant static-host capability: import { staticHosts } from '@microsoft/webui-framework/static-hosts.js' and pass startRuntime({ staticHosts }).",
+      });
+    }
+
+    const runtimeFeatures =
+      "runtimeFeatures" in target && typeof (target as { runtimeFeatures?: unknown }).runtimeFeatures === "number"
+        ? (target as { runtimeFeatures: number }).runtimeFeatures
+        : undefined;
+    if (
+      runtimeFeatures !== undefined &&
+      (runtimeFeatures & RUNTIME_FEATURE_HYDRATE) !== 0 &&
+      flags.hasTemplateElement &&
+      !flags.hasTemplateLayout
+    ) {
+      missing.push({
+        capability: "hydrate",
+        importName: "RUNTIME_FEATURE_HYDRATE",
+        importSpecifier: "@microsoft/webui/build.js",
+        message:
+          "Missing SSR hydration engine: __WEBUI_FEATURES__ disabled FEATURE_HYDRATE, but this protocol renders SSR components. Pass createRuntimeDefines(prepared) (or { hydrate: true }) to your bundler.",
       });
     }
   }
