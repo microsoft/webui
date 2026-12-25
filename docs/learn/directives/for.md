@@ -167,8 +167,9 @@ each reused item against its previous value with `Object.is(prevItem, nextItem)`
   list with `this.entries = [...this.entries, next]` only renders the newly
   appended row.
 - **Replace the changed item object when updating a row:** Matching `@observable`,
-  treat `<for>` row items as immutable snapshots. Replace the edited item (and
-  any mutated nested object along its path) rather than mutating it in place:
+  treat `<for>` row items (including their `key` property on keyed lists) as
+  immutable snapshots. Replace the edited item (and any mutated nested object
+  along its path) rather than mutating it in place:
 
   ```typescript
   // ✅ Replaces only the toggled item; all other rows keep their reference and skip in O(1)

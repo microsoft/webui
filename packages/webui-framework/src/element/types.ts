@@ -116,6 +116,8 @@ export interface RepeatKeyState {
   keys: RepeatKey[];
   nextKeys: RepeatKey[];
   map: Map<RepeatKey, number>;
+  /** Set while DOM moves are in flight so a thrown move forces DOM repair on the next sync. */
+  d: boolean;
 }
 
 /** Repeat block tracking. */
@@ -133,6 +135,8 @@ export interface RepeatBinding {
   synced?: boolean;
   /** True while reconciling a partial SSR bootstrap collection. */
   partial?: boolean;
+  /** True when every live row in `instances` is a known, non-partial uniform blueprint row. */
+  bpUniform?: boolean;
 }
 
 /**
