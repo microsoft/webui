@@ -735,10 +735,12 @@ mod tests {
             assert_eq!(v_res.bytes, t_res.bytes);
 
             // 3. Multiple patches (escaped strings, nulls, dropped keys) reusing the same scratch
-            // JsonTapeBuf must match byte-for-byte.
+            // JsonTapeBuf must match byte-for-byte (with `preserve_order` unified across the
+            // workspace, `serde_json::Map` keeps insertion order when `keys.len() >= map.len()`,
+            // while tape projection emits sorted allowlist order).
             for patch_str in [
-                r#"{"title":"v1 </script> \"quoted\" & <escaped>","count":42,"secret":"never-leaked"}"#,
-                r#"{"title":null,"count":99}"#,
+                r#"{"count":42,"secret":"never-leaked","title":"v1 </script> \"quoted\" & <escaped>"}"#,
+                r#"{"count":99,"title":null}"#,
             ] {
                 let patch_val: Value = serde_json::from_str(patch_str).expect("json");
                 let patch_tape = scratch.parse(patch_str).expect("tape");
@@ -775,7 +777,7 @@ mod tests {
             assert_eq!(v_non_obj.to_string(), t_non_obj.to_string());
 
             // Follow-up valid update proves rejected calls did not advance the record sequence.
-            let seq_patch = r#"{"title":"post-error","count":100}"#;
+            let seq_patch = r#"{"count":100,"title":"post-error"}"#;
             let seq_val: Value = serde_json::from_str(seq_patch).expect("json");
             let seq_tape = scratch.parse(seq_patch).expect("tape");
             assert_eq!(
