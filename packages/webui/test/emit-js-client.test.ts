@@ -180,7 +180,18 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
   const interpHint = interpMissing.missing.find((m) => m.capability === 'staticHosts');
   assert.equal(interpHint?.importSpecifier, '@microsoft/webui-framework/static-hosts.js');
 
-  // Source scanning also recognizes AOT defineAotStaticHosts.
+  // Source scanning also recognizes AOT defineAotStaticHosts (and rejects aliased interpreted staticHosts).
+  const aliasedWrongSource = verifyRuntimeCapabilities(required, {
+    sources: `
+      import { startRuntime } from '@microsoft/webui-framework/aot.js';
+      import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+      import { staticHosts as defineAotStaticHosts } from '@microsoft/webui-framework/static-hosts.js';
+      startRuntime({ styles: linkStyles, staticHosts: defineAotStaticHosts });
+    `,
+  });
+  assert.equal(aliasedWrongSource.ok, false);
+  assert.equal(aliasedWrongSource.missing[0]?.importName, 'defineAotStaticHosts');
+
   const okSource = verifyRuntimeCapabilities(required, {
     sources: `
       import { startRuntime, defineAotStaticHosts } from '@microsoft/webui-framework/aot.js';

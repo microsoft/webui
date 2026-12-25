@@ -1417,6 +1417,18 @@ function activateAotRuntime(staticHosts?: () => void): void {
   }
   if (aotRuntimeReady) return;
 
+  // Validate compiled stylesheet requirements before activating any definitions so
+  // a missing/mismatched `{ styles }` installer throws without consuming definitions.
+  if (typeof document < 'u') {
+    for (const [tag, spec] of aotRegistry) {
+      const shim = styleMetaShim(spec);
+      const checkMeta = spec.hl && !shim.h
+        ? ({ v: 8, h: '<link>', sd: spec.sd } as TemplateMeta)
+        : shim;
+      requireComponentStyleRuntime(tag, checkMeta, document, !spec.sd && !spec.r.m);
+    }
+  }
+
   let deferredStaticBoot: Record<string, unknown> | undefined;
   if (staticHosts) {
     if (typeof window < 'u') {
@@ -1429,8 +1441,9 @@ function activateAotRuntime(staticHosts?: () => void): void {
       mount: (h, sp, f, r) => mountHost(h as AotElement, sp, f, r),
       prime: (h, sp) => {
         const el = h as AotElement;
-        if (el['$bp']) return;
         el['$s'] = sp;
+        installStyles(el, sp, false, el.shadowRoot ?? el, true);
+        if (el['$bp']) return;
         const boot = getSSRState<Record<string, unknown>>() ?? deferredStaticBoot;
         if (boot) {
           seedState(el, boot, false);

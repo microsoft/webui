@@ -1993,7 +1993,7 @@ webui build ./src --out ./dist --plugin=webui --minify
 webui build ./src --out ./dist --plugin=webui --emit-js-ssr
 
 # Optional: also emit an AOT ESM client template module (protocol.client.mjs + .d.mts)
-# Paired with @microsoft/webui-framework/aot.js; requires --plugin=webui (rejects <if lazy> and virtualized <for>).
+# Paired with @microsoft/webui-framework/aot.js; requires --plugin=webui (rejects <if lazy>, virtualized <for>, streaming <boundary>, non-default w-hydrate policies, and --emit-component-assets).
 webui build ./src --out ./dist --plugin=webui --emit-js-client
 
 # Inspect the compiled protocol

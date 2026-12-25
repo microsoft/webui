@@ -357,14 +357,19 @@ directly from `@microsoft/webui-framework/aot.js`, or by aliasing
 from the AOT base class rather than the interpreted runtime:
 
 ```ts
-import { startRuntime, renderCompletion } from '@microsoft/webui-framework/aot.js';
+import {
+  startRuntime,
+  defineAotStaticHosts,
+  renderCompletion,
+} from '@microsoft/webui-framework/aot.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { registerAotClient } from './protocol.client.mjs';
 import './my-app.ts';
 
 registerAotClient();
 // Pass the stylesheet installer matching your build's `css` strategy (`linkStyles` for the default `css: 'link'`).
-startRuntime({ styles: linkStyles, renderCompletion });
+// Include `staticHosts: defineAotStaticHosts` (not the interpreted `staticHosts` installer) when `requiredCapabilities.staticHosts` is true.
+startRuntime({ styles: linkStyles, staticHosts: defineAotStaticHosts, renderCompletion });
 ```
 
 Requires `plugin: 'webui'`. Protocols using `<if lazy>`, virtualized `<for>`

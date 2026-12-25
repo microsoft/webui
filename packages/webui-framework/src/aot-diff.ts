@@ -12,6 +12,7 @@
 
 import { MARKER_COND_START, type SSRRepeatRange } from './element/markers.js';
 import { pathString } from './element/path.js';
+import { renderWork } from './render-completion-contract.js';
 import {
   _mv,
   EMPTY,
@@ -247,7 +248,9 @@ function clearRepeatBulk(
     container.appendChild(a);
   };
   if (rep.f === 0) {
-    wipe();
+    if (typeof window < 'u') window.__webuiCaptureStyles?.([container]);
+    if (renderWork) withRenderRemoval(a, null, wipe);
+    else wipe();
   } else {
     for (let i = 0; i < len; i++) disposeView(host, rep.rs[i], 2);
     if (typeof window < 'u') window.__webuiCaptureStyles?.([container]);
@@ -256,8 +259,16 @@ function clearRepeatBulk(
   return true;
 }
 
+function removeLeafNode(el: Element): void {
+  const parent = el.parentNode;
+  if (!parent) return;
+  if (typeof window < 'u') window.__webuiCaptureStyles?.([el]);
+  if (renderWork) withRenderRemoval(el, el, () => { parent.removeChild(el); });
+  else parent.removeChild(el);
+}
+
 function removeEntry(host: AotHost, rep: AotRepeat, entry: AotLeafRow | AotView): void {
-  if (rep.f === 0) (entry as AotLeafRow).n.parentNode?.removeChild((entry as AotLeafRow).n);
+  if (rep.f === 0) removeLeafNode((entry as AotLeafRow).n);
   else disposeView(host, entry as AotView, true);
 }
 
@@ -294,7 +305,7 @@ export function disposeView(host: AotHost, root: AotView, remove: boolean | 2): 
       const rep = view.rp[i];
       if (rep.f === 0) {
         if (remove === true && rep.rs.length && (!rep.c || rep.rs.length < 2 || !clearRepeatBulk(host, rep, rep.c, true))) {
-          for (let j = 0; j < rep.rs.length; j++) rep.rs[j].n.parentNode?.removeChild(rep.rs[j].n);
+          for (let j = 0; j < rep.rs.length; j++) removeLeafNode(rep.rs[j].n);
         }
       } else if (remove !== true || rep.rs.length < 2 || !rep.c || rep.c !== view.c || !clearRepeatBulk(host, rep, rep.c, true)) {
         for (let j = 0; j < rep.rs.length; j++) (stack ??= []).push(rep.rs[j]);
@@ -823,7 +834,7 @@ function syncLeafFastKeyed(rep: AotLeafRepeat, items: readonly unknown[], contai
 
   if (matched === 1) { flushLeafDirty(spec, rows, items, c, d0, d1, lo, hi); return true; }
   if (matched === 2) {
-    for (let i = start; i < oldEnd; i++) rows[i].n.parentNode?.removeChild(rows[i].n);
+    for (let i = start; i < oldEnd; i++) removeLeafNode(rows[i].n);
     if (oldEnd < oldLen) { rows.copyWithin(start, oldEnd, oldLen); oldKeys.copyWithin(start, oldEnd, oldLen); }
     rows.length = oldKeys.length = newLen;
     flushLeafDirty(spec, rows, items, c, d0, d1, lo, hi);
@@ -1016,7 +1027,7 @@ function reconcileByKey(host: AotHost, rep: AotRepeat, items: readonly unknown[]
       map.clear();
       if (oldEnd > start) {
         if (oldEnd - start === oldLen && oldLen > 1 && clearRepeatBulk(host, rep, container)) ref = null;
-        else for (let i = start; i < oldEnd; i++) (arr[i] as AotLeafRow).n.parentNode?.removeChild((arr[i] as AotLeafRow).n);
+        else for (let i = start; i < oldEnd; i++) removeLeafNode((arr[i] as AotLeafRow).n);
         if (!ref) {
           const tail = lastRepeatNode(rep, start);
           ref = tail ? tail.nextSibling : container.firstChild;

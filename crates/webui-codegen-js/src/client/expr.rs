@@ -317,7 +317,7 @@ pub(crate) fn emit_condition_expr(
         }
     }
 
-    if in_degree.iter().all(|&d| d <= 1) {
+    if node_count <= 32 && in_degree.iter().all(|&d| d <= 1) {
         let mut exprs: Vec<String> = Vec::with_capacity(node_count);
         for node in 0..node_count {
             let offset = node * 5;

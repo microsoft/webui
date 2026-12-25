@@ -781,8 +781,12 @@ test("AOT runtime review regressions: bootstrap removal, Object.hasOwn getSSRSta
       const dataElGone = document.getElementById("webui-data") === null;
       const protoLeak = window.__AOT_API__.getSSRState("toString");
       const badge = document.querySelector("static-badge");
-      // Verify static-badge stayed dormant at startup (no AotView allocated before first write)
+      // Verify static-badge stayed dormant at startup AND stays dormant across no-write reconnect!
       const dormantBeforeWrite = badge.$r === null && badge.$hydratedFromSSR === true;
+      const badgeParent = badge.parentNode;
+      badge.remove();
+      badgeParent.appendChild(badge);
+      const dormantAfterReconnect = badge.$r === null;
       badge.setState({ heading: "BadgeUpdated", items: [{ id: 1, label: "WokenItem" }] });
       await badge.$whenRendered();
       const hydratedAfterWrite = badge.$r !== null;
@@ -800,6 +804,7 @@ test("AOT runtime review regressions: bootstrap removal, Object.hasOwn getSSRSta
         dataElGone,
         protoLeak,
         dormantBeforeWrite,
+        dormantAfterReconnect,
         hydratedAfterWrite,
         badgeText: badge.querySelector(".badge")?.textContent,
         wokenItemText: badge.querySelector(".st-it")?.textContent,
@@ -811,6 +816,7 @@ test("AOT runtime review regressions: bootstrap removal, Object.hasOwn getSSRSta
     assert.equal(res.dataElGone, true, "#webui-data script tag should be removed after parsing");
     assert.equal(res.protoLeak, undefined, "getSSRState must guard keyed lookup with Object.hasOwn");
     assert.equal(res.dormantBeforeWrite, true, "StaticAotHost must stay dormant on SSR startup");
+    assert.equal(res.dormantAfterReconnect, true, "unchanged dormant StaticAotHost must stay dormant across reconnect");
     assert.equal(res.hydratedAfterWrite, true, "StaticAotHost must wake up on first client state write");
     assert.equal(res.badgeText, "BadgeUpdated", "staticHosts should hydrate on first write and accept updates");
     assert.equal(res.wokenItemText, "WokenItem", "same-key collection write waking a dormant static host must patch SSR row text");

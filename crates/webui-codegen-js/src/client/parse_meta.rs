@@ -472,6 +472,10 @@ pub(crate) fn can_unroll_mount_html(html: &str, layout: &[usize]) -> bool {
             || tag.eq_ignore_ascii_case("optgroup")
             || tag.eq_ignore_ascii_case("option")
             || tag.eq_ignore_ascii_case("colgroup")
+            || tag.eq_ignore_ascii_case("rb")
+            || tag.eq_ignore_ascii_case("rt")
+            || tag.eq_ignore_ascii_case("rtc")
+            || tag.eq_ignore_ascii_case("rp")
             || tag.eq_ignore_ascii_case("outlet")
         {
             return false;

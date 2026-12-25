@@ -39,6 +39,7 @@ interface StaticHostInstance extends AotHost {
   $s?: AotComponentSpec;
   $h?: boolean;
   $sr?: boolean;
+  $bp?: boolean;
   $dr?: Set<string>;
   $st?: number;
   connectedCallback(): void;
@@ -76,7 +77,11 @@ function defineStaticHostFor(tag: string, spec: AotComponentSpec): void {
     override connectedCallback(): void {
       const sp = this.$s ?? aotRegistry.get(this.localName);
       if (sp && !this.$h && !this.$mp && (this.shadowRoot || (!sp.sd && this.firstChild))) {
-        const hasPendingWrite = Boolean(peekPendingParentState(this) || this.$ts || this.$ds);
+        const hasPendingWrite = Boolean(
+          peekPendingParentState(this)
+          || this.$dr?.size
+          || (!this.$bp && (this.$ts || this.$ds)),
+        );
         this.$s = sp;
         this.$sr = true;
         this.$st = 1;

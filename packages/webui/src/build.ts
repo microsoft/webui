@@ -614,6 +614,32 @@ function scanCapabilityModulePath(raw: string, flags: ScannedCapabilities): void
 
 const FRAMEWORK_SPECIFIER_PREFIX = "@microsoft/webui-framework/";
 
+function hasNamedImportFrom(raw: string, specifierPrefix: string, exportName: string): boolean {
+  let offset = 0;
+  while (offset < raw.length) {
+    const specIdx = raw.indexOf(specifierPrefix, offset);
+    if (specIdx === -1) return false;
+    offset = specIdx + specifierPrefix.length;
+    // Walk back to the nearest `import` keyword before the specifier in the same statement.
+    const importIdx = raw.lastIndexOf("import", specIdx);
+    if (importIdx === -1) continue;
+    const stmt = raw.slice(importIdx, specIdx);
+    if (stmt.includes(";")) continue;
+    const openBrace = stmt.indexOf("{");
+    const closeBrace = stmt.lastIndexOf("}");
+    if (openBrace === -1 || closeBrace <= openBrace) continue;
+    const specifiers = stmt.slice(openBrace + 1, closeBrace).split(",");
+    for (const part of specifiers) {
+      const trimmed = part.trim();
+      if (!trimmed || trimmed.startsWith("type ")) continue;
+      let end = 0;
+      while (end < trimmed.length && trimmed.charCodeAt(end) > 32) end++;
+      if (trimmed.slice(0, end) === exportName) return true;
+    }
+  }
+  return false;
+}
+
 function scanCapabilitySource(raw: string, flags: ScannedCapabilities): void {
   if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}aot.`)) {
     flags.hasAotRuntime = true;
@@ -633,7 +659,7 @@ function scanCapabilitySource(raw: string, flags: ScannedCapabilities): void {
   if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}static-hosts.`)) {
     flags.hasStaticHosts = true;
   }
-  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}aot.`) && raw.includes("defineAotStaticHosts")) {
+  if (hasNamedImportFrom(raw, `${FRAMEWORK_SPECIFIER_PREFIX}aot.`, "defineAotStaticHosts")) {
     flags.hasAotStaticHosts = true;
   }
   if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}streaming-runtime.`)) {

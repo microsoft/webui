@@ -318,7 +318,7 @@ export function _sa(node: Node | undefined, name: string, value: unknown): void 
   if (!el) return;
   const text = value == null ? null : String(value);
   if (el.getAttribute(name) === text) return;
-  if (observingRender && isUnupgradedCustomElement(el)) {
+  if (isUnupgradedCustomElement(el)) {
     blockRenderWork(
       el,
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
@@ -334,7 +334,7 @@ export function _sa(node: Node | undefined, name: string, value: unknown): void 
 export function _sb(node: Node | undefined, name: string, value: boolean): void {
   const el = node as Element | undefined;
   if (!el || el.hasAttribute(name) === value) return;
-  if (observingRender && isUnupgradedCustomElement(el)) {
+  if (isUnupgradedCustomElement(el)) {
     blockRenderWork(
       el,
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
