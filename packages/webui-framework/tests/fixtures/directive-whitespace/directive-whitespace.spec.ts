@@ -100,6 +100,85 @@ test('compiled exponent comparisons agree across SSR, hydration, and reactive up
   await expect(root.locator('#unequal')).toHaveText('Not two');
 });
 
+test('whitespace-preserving elements, initial-LF directives, and shared named repeats match across SSR, hydration, and client remount', async ({ page }) => {
+  const { html } = compileFixture({
+    name: 'pre whitespace parity',
+    kind: 'if',
+    conditions: 2,
+    repeats: 2,
+    parent: 'ARTICLE',
+    source: [
+      '<article>',
+      '<pre id="init-lf">\n<if condition="enabled"><span class="first">A</span></if><b class="second">B</b></pre>',
+      '<pre id="lead-dir"><if condition="enabled"><span class="d1">A</span></if>\n<if condition="ready"><span class="d2">B</span></if><b class="tail">C</b></pre>',
+      '<pre id="triple-if"><if condition="enabled"><span>A</span></if>\n<if condition="ready"><span>B</span></if>\n<if condition="enabled"><span>C</span></if></pre>',
+      '<pre id="num-cr">&#13;<if condition="enabled"><span class="after-cr">A</span></if><b class="cr-tail">B</b></pre>',
+      '<pre id="nested-if"><if condition="enabled"><span>X</span>\n<span>Y</span></if></pre>',
+      '<div id="normal-for"><for id="shared" each="item in items">\n  <span>{{item.label}}</span>\n  <i>!</i>\n</for></div>',
+      '<pre id="pre-for"><for id="shared" each="item in items" /></pre>',
+      '</article>',
+    ].join(''),
+  }, workspace);
+  await loadSsr(page, html, browserModule);
+  const root = page.locator('test-directive-whitespace');
+
+  const snapshotDom = () => page.evaluate(() => {
+    const sr = document.querySelector('test-directive-whitespace')!.shadowRoot!;
+    const init = sr.querySelector('#init-lf')!;
+    const lead = sr.querySelector('#lead-dir')!;
+    const cr = sr.querySelector('#num-cr')!;
+    return {
+      initOrder: [...init.children].map(el => el.className),
+      leadOrder: [...lead.children].map(el => el.className),
+      leadText: lead.textContent,
+      tripleText: sr.querySelector('#triple-if')!.textContent,
+      crNodes: [...cr.childNodes]
+        .filter(n => n.nodeType === 1 || n.nodeType === 3)
+        .map(n => n.nodeType === 3 ? `T:${JSON.stringify(n.nodeValue)}` : `E:${(n as Element).className}`),
+      nestedText: sr.querySelector('#nested-if')!.textContent,
+      normalText: sr.querySelector('#normal-for')!.textContent,
+      preText: sr.querySelector('#pre-for')!.textContent,
+    };
+  });
+
+  const ssrSnap = await snapshotDom();
+  expect(ssrSnap.initOrder).toEqual(['first', 'second']);
+  expect(ssrSnap.leadOrder).toEqual(['d1', 'd2', 'tail']);
+  expect(ssrSnap.leadText).toBe('A\nBC');
+  expect(ssrSnap.tripleText).toBe('A\nB\nC');
+  expect(ssrSnap.crNodes).toEqual(['T:"\\r"', 'E:after-cr', 'E:cr-tail']);
+  expect(ssrSnap.nestedText).toBe('X\nY');
+  expect(ssrSnap.normalText).toBe('Alpha!Beta!');
+  expect(ssrSnap.preText).toBe('\n  Alpha\n  !\n\n  Beta\n  !\n');
+
+  await hydrate(page);
+  await expectOriginalElements(page);
+  expect(await snapshotDom()).toEqual(ssrSnap);
+
+  // Toggle off and remount from compiled client templates — client DOM must match SSR identically.
+  await page.evaluate(async () => {
+    const host = document.querySelector('test-directive-whitespace')!;
+    host.enabled = false;
+    host.ready = false;
+    host.items = [];
+    await host.$whenRendered();
+  });
+  await expect(root.locator('#init-lf .first')).toHaveCount(0);
+  await expect(root.locator('#init-lf .second')).toHaveCount(1);
+
+  await page.evaluate(async () => {
+    const host = document.querySelector('test-directive-whitespace')!;
+    host.enabled = true;
+    host.ready = true;
+    host.items = [
+      { id: 'a', label: 'Alpha', visible: true, detail: false, children: [] },
+      { id: 'b', label: 'Beta', visible: true, detail: false, children: [] },
+    ];
+    await host.$whenRendered();
+  });
+  expect(await snapshotDom()).toEqual(ssrSnap);
+});
+
 async function exerciseMinimal(page: Page, fixture: DirectiveCase): Promise<void> {
   const buttons = page.locator('test-directive-whitespace button');
   const labels = fixture.kind === 'if' ? ['Action'] : ['Alpha', 'Beta'];

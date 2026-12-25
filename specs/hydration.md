@@ -317,9 +317,12 @@ Static text parts follow browser HTML parsing: source CR/CRLF becomes LF,
 character references are decoded, and the initial LF after
 `pre`/`textarea`/`listing` is ignored before client text assignment.
 SSR drops whitespace-only text that contains a line break and keeps inline
-spaces and tabs. The leading and trailing edges of a component, `<if>`, or
-`<for>` body follow the same rule in `h`, so client-created blocks start and
-end with the same nodes as adopted ones.
+spaces and tabs, except inside whitespace-preserving elements (`<pre>`,
+`<textarea>`, `<listing>`, `<script>`, `<style>`, inert `<template>`, `<xmp>`,
+`<plaintext>`) and their descendants. Compiled client `h` — including inner
+markup, leading/trailing edges, and extracted `<if>`, `<for>`, and shared
+named `<for id>` bodies — follows the exact same preservation rule, so
+client-created blocks match SSR DOM layout and child-node indices.
 
 Whole-value dynamic attributes omit missing and null values during SSR and
 client binding updates. Empty strings, zero, and false remain values; mixed

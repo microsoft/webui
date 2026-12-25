@@ -232,19 +232,19 @@ function createReactiveProperty(
       }
       const oldValue = this[backingKey];
       if (Object.is(oldValue, newValue)) {
-        if (this['$deferredSSR'] === true) {
-          (this[REQUEST_UPDATE] as ((path?: string) => void) | undefined)?.call(this, name);
+        if (this['$deferredSSR']) {
+          (this as { [REQUEST_UPDATE]?: (path?: string) => void })[REQUEST_UPDATE]?.(name);
         }
         return;
       }
       this[backingKey] = newValue;
 
-      if (this['$ready'] === true || (this as unknown as HTMLElement).isConnected) {
-        (this[REQUEST_UPDATE] as ((path?: string) => void) | undefined)?.call(this, name);
+      if (this['$ready'] || (this as unknown as HTMLElement).isConnected) {
+        (this as { [REQUEST_UPDATE]?: (path?: string) => void })[REQUEST_UPDATE]?.(name);
       }
 
       if (attrDefinition) {
-        if ((this['$ce'] as (() => boolean) | undefined)?.()) {
+        if ((this as { $ce?: () => boolean }).$ce?.()) {
           reflectPropertyToAttribute(this, attrDefinition, newValue);
         } else if (this['$hydrated']) {
           this['$dq'] = (this['$dq'] as number) | 4;
@@ -253,9 +253,8 @@ function createReactiveProperty(
 
       const callback = this[changedKey];
       if (typeof callback === 'function') {
-        const record = this['$rc'];
-        if (typeof record === 'function') {
-          (record as (name: string, old: unknown) => void).call(this, name, oldValue);
+        if (typeof this['$rc'] === 'function') {
+          (this as { $rc(name: string, old: unknown): void }).$rc(name, oldValue);
         } else {
           invokeRenderCallback(
             this as unknown as HTMLElement,
