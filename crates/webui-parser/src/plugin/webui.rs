@@ -582,11 +582,6 @@ impl MarkupNamespace {
             Self::MathMlDynamicAnnotationXml => 4,
         }
     }
-
-    #[inline]
-    fn bit(self) -> u8 {
-        1u8 << self.index()
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -863,7 +858,11 @@ impl<'a> ForeignNamespaceStack<'a> {
 
 struct PreserveWhitespaceStack<'a> {
     initial: bool,
-    frames: Vec<&'a str>,
+    /// `(tag_name, preserves_whitespace)` — tracks active preserving tags plus
+    /// nested `<template shadowrootmode=...>` while already active so closing
+    /// the shadow template pops itself rather than an enclosing inert `<template>`.
+    frames: Vec<(&'a str, bool)>,
+    preserving_depth: usize,
 }
 
 impl<'a> PreserveWhitespaceStack<'a> {
@@ -872,21 +871,29 @@ impl<'a> PreserveWhitespaceStack<'a> {
         Self {
             initial,
             frames: Vec::new(),
+            preserving_depth: 0,
         }
     }
 
     #[inline]
     fn active(&self) -> bool {
-        self.initial || !self.frames.is_empty()
+        self.initial || self.preserving_depth > 0
     }
 
     #[inline]
     fn enter_tag(&mut self, tag: &crate::html_parser::Tag<'a>) {
-        if !tag.self_closing
-            && !is_void_element(tag.name)
-            && crate::preserves_whitespace_tag(tag.name)
-        {
-            self.frames.push(tag.name);
+        if tag.self_closing || is_void_element(tag.name) {
+            return;
+        }
+        let is_shadow_template = tag.name.eq_ignore_ascii_case("template")
+            && tag
+                .attrs()
+                .any(|attr| attr.name.eq_ignore_ascii_case("shadowrootmode"));
+        if crate::preserves_whitespace_tag(tag.name) && !is_shadow_template {
+            self.frames.push((tag.name, true));
+            self.preserving_depth += 1;
+        } else if is_shadow_template && !self.frames.is_empty() {
+            self.frames.push((tag.name, false));
         }
     }
 
@@ -896,8 +903,13 @@ impl<'a> PreserveWhitespaceStack<'a> {
             if let Some(pos) = self
                 .frames
                 .iter()
-                .rposition(|open| open.eq_ignore_ascii_case(tag_name))
+                .rposition(|&(open, _)| open.eq_ignore_ascii_case(tag_name))
             {
+                for &(_, preserves) in &self.frames[pos..] {
+                    if preserves {
+                        self.preserving_depth -= 1;
+                    }
+                }
                 self.frames.truncate(pos);
             }
         }
@@ -3371,10 +3383,15 @@ fn serialize_fragment_element(
     } else {
         ssr_layout
     };
+    let is_shadow_template = element.tag_name.eq_ignore_ascii_case("template")
+        && element
+            .attrs
+            .iter()
+            .any(|attr| attr.name.eq_ignore_ascii_case("shadowrootmode"));
     let child_text_mode = FragmentTextMode {
         ignore_initial_lf: crate::ignores_initial_lf_tag(&element.tag_name),
         preserve_whitespace: parent_text_mode.preserve_whitespace
-            || crate::preserves_whitespace_tag(&element.tag_name),
+            || (crate::preserves_whitespace_tag(&element.tag_name) && !is_shadow_template),
     };
     process_fragment_children(
         &element.children,

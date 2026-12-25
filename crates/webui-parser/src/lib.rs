@@ -757,6 +757,30 @@ pub(crate) fn is_formatting_whitespace(content: &str) -> bool {
     line_break
 }
 
+/// Returns true when `html` contains any ASCII line break (`\n` or `\r`),
+/// meaning formatting-whitespace preservation can change its parsed text nodes.
+#[inline]
+pub(crate) fn contains_line_break(html: &str) -> bool {
+    html.bytes().any(|b| b == b'\n' || b == b'\r')
+}
+
+/// Propagate per-block sensitivity flags transitively across a callee adjacency
+/// list until a fixed point is reached (iterative, cycle-safe).
+pub(crate) fn propagate_callee_sensitivity(sensitive: &mut [bool], calls: &[Vec<usize>]) {
+    loop {
+        let mut changed = false;
+        for i in 0..sensitive.len() {
+            if !sensitive[i] && calls[i].iter().any(|&callee| sensitive[callee]) {
+                sensitive[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 /// Elements whose first immediate LF is ignored by HTML5 parsing.
 #[inline]
 pub(crate) fn ignores_initial_lf_tag(name: &str) -> bool {
@@ -4230,17 +4254,15 @@ impl HtmlParser {
 
     fn compute_named_for_ws_sensitivity(&self, html_content: &str) -> Vec<bool> {
         let count = self.named_for_ws_variants.len();
-        let mut sensitive: Vec<bool> = self
-            .named_for_ws_variants
-            .iter()
-            .map(|variant| {
-                variant.def_range.as_ref().is_some_and(|(range, _, _)| {
-                    html_content[range.clone()]
-                        .bytes()
-                        .any(|b| b == b'\n' || b == b'\r')
+        let mut sensitive: Vec<bool> =
+            self.named_for_ws_variants
+                .iter()
+                .map(|variant| {
+                    variant.def_range.as_ref().is_some_and(|(range, _, _)| {
+                        contains_line_break(&html_content[range.clone()])
+                    })
                 })
-            })
-            .collect();
+                .collect();
 
         // Collect direct named-repeat callees from each primary built fragment graph
         // iteratively with cycle protection.
@@ -4294,18 +4316,7 @@ impl HtmlParser {
             calls.push(callees);
         }
 
-        loop {
-            let mut changed = false;
-            for i in 0..count {
-                if !sensitive[i] && calls[i].iter().any(|&callee| sensitive[callee]) {
-                    sensitive[i] = true;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
+        propagate_callee_sensitivity(&mut sensitive, &calls);
         sensitive
     }
 
@@ -4960,7 +4971,10 @@ impl HtmlParser {
             }
             if !self.preserve_whitespace
                 && preserves_whitespace_tag(element.name())
-                && !(is_template && element.has_attr("shadowrootmode"))
+                && !(is_template
+                    && element
+                        .attrs()
+                        .any(|attr| attr.name.eq_ignore_ascii_case("shadowrootmode")))
             {
                 ops.push(ParseOp::RestorePreserveWhitespace(false));
                 self.preserve_whitespace = true;

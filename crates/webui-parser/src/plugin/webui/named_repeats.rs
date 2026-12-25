@@ -42,6 +42,11 @@ pub(super) struct RepeatSite {
     pub(super) compile_body: bool,
 }
 
+#[inline]
+fn context_bit(namespace: MarkupNamespace, preserve_whitespace: bool) -> u16 {
+    1u16 << (namespace.index() * 2 + usize::from(preserve_whitespace))
+}
+
 struct NamedBlock<'a> {
     id: String,
     primary_block_index: usize,
@@ -50,8 +55,8 @@ struct NamedBlock<'a> {
     def_namespace: MarkupNamespace,
     def_preserve_whitespace: bool,
     variants: [[Option<usize>; 2]; MARKUP_NAMESPACE_COUNT],
-    used_namespaces: u8,
-    used_preserve_whitespace: u8,
+    /// Exact `(namespace, preserve_whitespace)` pairs observed at callsites (5 namespaces × 2 modes = 10 bits).
+    used_contexts: u16,
 }
 
 impl<'a> CompileBlocks<'a> {
@@ -98,8 +103,8 @@ impl<'a> CompileBlocks<'a> {
             .enumerate()
             .find(|(_, named)| named.id == id)
         {
-            named.used_namespaces |= context.initial_namespace.bit();
-            named.used_preserve_whitespace |= 1u8 << u8::from(context.preserve_whitespace);
+            named.used_contexts |=
+                context_bit(context.initial_namespace, context.preserve_whitespace);
             let block_index = named.variants[context.initial_namespace.index()]
                 [usize::from(context.preserve_whitespace)]
             .unwrap_or(named.primary_block_index);
@@ -143,16 +148,14 @@ impl<'a> CompileBlocks<'a> {
                 };
                 source.locate_error(error)
             })?;
-        let ns_bit = namespace.bit();
-        let ws_bit = 1u8 << u8::from(preserve_whitespace);
+        let ctx_bit = context_bit(namespace, preserve_whitespace);
         if let Some((named_id, named)) = self
             .named
             .iter_mut()
             .enumerate()
             .find(|(_, named)| named.id == id)
         {
-            named.used_namespaces |= ns_bit;
-            named.used_preserve_whitespace |= ws_bit;
+            named.used_contexts |= ctx_bit;
             if repeat.definition {
                 named.key_path.clone_from(&repeat.key_path);
                 named.body = Some(repeat.body.clone());
@@ -184,8 +187,7 @@ impl<'a> CompileBlocks<'a> {
             def_namespace: namespace,
             def_preserve_whitespace: preserve_whitespace,
             variants,
-            used_namespaces: ns_bit,
-            used_preserve_whitespace: ws_bit,
+            used_contexts: ctx_bit,
         });
         Ok(RepeatSite {
             block_index,
@@ -217,12 +219,17 @@ impl<'a> CompileBlocks<'a> {
         component: &str,
         root: &mut TemplateSectionMeta,
     ) -> Result<()> {
-        let has_cross_namespace = self
-            .named
-            .iter()
-            .any(|named| named.used_namespaces != named.def_namespace.bit());
+        let has_cross_namespace = self.named.iter().any(|named| {
+            let def_ns_mask = 0b11u16 << (named.def_namespace.index() * 2);
+            (named.used_contexts & !def_ns_mask) != 0
+        });
         let has_cross_whitespace = self.named.iter().any(|named| {
-            named.used_preserve_whitespace != (1u8 << u8::from(named.def_preserve_whitespace))
+            let def_ws_mask = if named.def_preserve_whitespace {
+                0b10_10_10_10_10u16
+            } else {
+                0b01_01_01_01_01u16
+            };
+            (named.used_contexts & !def_ws_mask) != 0
         });
         if !has_cross_namespace && !has_cross_whitespace {
             return Ok(());
@@ -234,7 +241,7 @@ impl<'a> CompileBlocks<'a> {
             vec![false; self.named.len()]
         };
         let ws_sensitive = if has_cross_whitespace {
-            self.compute_sensitivity(|body| body.html().bytes().any(|b| b == b'\n' || b == b'\r'))
+            self.compute_sensitivity(|body| crate::contains_line_break(body.html()))
         } else {
             vec![false; self.named.len()]
         };
@@ -264,18 +271,7 @@ impl<'a> CompileBlocks<'a> {
             }
             calls.push(callees);
         }
-        loop {
-            let mut changed = false;
-            for i in 0..count {
-                if !sensitive[i] && calls[i].iter().any(|&callee| sensitive[callee]) {
-                    sensitive[i] = true;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
+        crate::propagate_callee_sensitivity(&mut sensitive, &calls);
         sensitive
     }
 
@@ -286,27 +282,25 @@ impl<'a> CompileBlocks<'a> {
         ns_sensitive: &[bool],
         ws_sensitive: &[bool],
     ) -> Result<()> {
-        // Materialize variants in canonical `named_id` (first-encounter) order so
-        // nested `<if lazy>` ordinals match `HtmlParser::build_missing_named_for_ws_variants`
-        // regardless of callsite ordering.
+        // Materialize only actually observed `(namespace, preserve_whitespace)`
+        // contexts in canonical `named_id` (first-encounter) order so nested
+        // `<if lazy>` ordinals stay aligned with `HtmlParser::build_missing_named_for_ws_variants`.
         let mut idx = 0usize;
         while idx < self.named.len() {
             let mut built_any = false;
-            let used_ns = self.named[idx].used_namespaces;
-            let used_ws = self.named[idx].used_preserve_whitespace;
+            let used_contexts = self.named[idx].used_contexts;
             let def_ns = self.named[idx].def_namespace;
             let def_ws = self.named[idx].def_preserve_whitespace;
             for ns in [
                 MarkupNamespace::Html,
                 MarkupNamespace::Svg,
                 MarkupNamespace::MathMl,
+                MarkupNamespace::MathMlTextIntegration,
+                MarkupNamespace::MathMlDynamicAnnotationXml,
             ] {
-                if (used_ns & ns.bit()) == 0 {
-                    continue;
-                }
                 let target_ns = if ns_sensitive[idx] { ns } else { def_ns };
                 for preserve_ws in [false, true] {
-                    if (used_ws & (1u8 << u8::from(preserve_ws))) == 0 {
+                    if (used_contexts & context_bit(ns, preserve_ws)) == 0 {
                         continue;
                     }
                     let target_ws = if ws_sensitive[idx] {

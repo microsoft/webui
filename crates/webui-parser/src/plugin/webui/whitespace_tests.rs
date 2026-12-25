@@ -317,14 +317,47 @@ fn ssr_and_client_preserve_whitespace_across_all_exempted_tags_and_descendants()
         .collect();
     assert_eq!(ssr_pieces.concat(), bound_pre);
 
-    // Declarative shadow-root `<template shadowrootmode="open">` must NOT preserve
-    // formatting whitespace in SSR (only inert `<template>` without `shadowrootmode` does).
-    let shadow =
-        "<template shadowrootmode=\"open\">\n  <div>\n    <span>a</span>\n  </div>\n</template>";
-    let ssr_shadow = ssr_raw_text(shadow)?;
+    // Declarative shadow-root `<template shadowrootmode="open">` (including mixed-case
+    // `SHADOWROOTMODE` / `shadowRootMode`) must NOT preserve formatting whitespace in
+    // SSR or client `h`, and closing a nested shadow template inside an enclosing inert
+    // `<template>` must NOT clear the enclosing inert preservation frame.
+    for attr_name in ["shadowrootmode", "SHADOWROOTMODE", "shadowRootMode"] {
+        let shadow = format!(
+            "<template {attr_name}=\"open\">\n  <div>\n    <span>a</span>\n  </div>\n</template>"
+        );
+        let expected =
+            format!("<template {attr_name}=\"open\"><div><span>a</span></div></template>");
+        assert_eq!(ssr_raw_text(&shadow)?, expected, "SSR for {attr_name}");
+
+        let nested_shadow = format!("<div>{shadow}</div>");
+        let nested_meta =
+            compile_to_metadata("test-whitespace", nested_shadow.as_str().into(), Vec::new())?;
+        assert_eq!(
+            nested_meta.root.html,
+            format!("<div>{expected}</div>"),
+            "client `h` for nested {attr_name}"
+        );
+        assert_eq!(
+            ssr_raw_text(&nested_shadow)?,
+            format!("<div>{expected}</div>"),
+            "SSR for nested {attr_name}"
+        );
+    }
+
+    // Closing a nested `<template shadowrootmode="open">` inside an enclosing inert
+    // `<template>` must keep preservation active for following directives/markup.
+    let inert_with_nested_shadow = concat!(
+        "<template>\n  <div><template shadowrootmode=\"open\">\n  <b>x</b>\n</template></div>\n",
+        "  <if condition=\"show\">\n<span>A</span>\n<span>B</span>\n</if>\n</template>",
+    );
+    let inert_meta = compile_to_metadata(
+        "test-whitespace",
+        inert_with_nested_shadow.into(),
+        Vec::new(),
+    )?;
     assert_eq!(
-        ssr_shadow,
-        "<template shadowrootmode=\"open\"><div><span>a</span></div></template>"
+        inert_meta.blocks[0].html,
+        "\n<span>A</span>\n<span>B</span>\n"
     );
     Ok(())
 }
@@ -601,6 +634,46 @@ fn named_for_with_lazy_if_keeps_ssr_and_client_lazy_ids_aligned_across_pre() -> 
             def.id
         );
     }
+
+    // Mixed namespace + whitespace context: newline-containing named loop with `<noscript>`
+    // and `<if lazy>` defined in HTML and referenced ONLY under `<pre><svg>`.
+    // Exact `(namespace, whitespace)` pair tracking avoids unused Cartesian ghost variants so
+    // both SSR and client emit only `::lazy:@0` and `::lazy:@1`!
+    let mixed = concat!(
+        "<div><for id=\"m\" each=\"x in xs\">\n  <noscript>fb</noscript>\n  <if condition=\"x.ok\" lazy>\n    <span class=\"m\">{{x.v}}</span>\n  </if>\n</for></div>",
+        "<pre><svg><for id=\"m\" each=\"x in ys\" /></svg></pre>",
+    );
+    let mixed_client = compile_to_metadata("mixed-host", mixed.into(), Vec::new())?;
+    assert_eq!(
+        mixed_client.lazy.len(),
+        2,
+        "client must materialize only observed (Html,false) and (Svg,true) contexts"
+    );
+    let mut mixed_parser =
+        crate::HtmlParser::with_plugin(Box::new(super::WebUIParserPlugin::new()));
+    mixed_parser
+        .component_registry_mut()
+        .register_component(crate::ComponentRegistration::new(
+            "mixed-host",
+            mixed,
+            None,
+            true,
+        ))?;
+    mixed_parser.parse("entry", "<mixed-host></mixed-host>")?;
+    let mixed_records = mixed_parser.into_fragment_records();
+    let mut mixed_ssr_lazy: Vec<&str> = mixed_records
+        .keys()
+        .filter(|id| id.contains("::lazy:"))
+        .map(String::as_str)
+        .collect();
+    mixed_ssr_lazy.sort_unstable();
+    let mut mixed_client_lazy: Vec<&str> =
+        mixed_client.lazy.iter().map(|d| d.id.as_str()).collect();
+    mixed_client_lazy.sort_unstable();
+    assert_eq!(
+        mixed_ssr_lazy, mixed_client_lazy,
+        "SSR and client lazy IDs must match 1:1 for mixed namespace+whitespace contexts"
+    );
     Ok(())
 }
 

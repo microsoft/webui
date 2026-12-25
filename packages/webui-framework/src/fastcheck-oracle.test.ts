@@ -374,15 +374,27 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
           }
         };
 
+        const finishWork = (who: 0 | 1): void => {
+          if (hasWork(who)) return;
+          for (const w of waits) {
+            if (w.expected !== 'pending' || !w.jobs.has(who)) continue;
+            w.jobs.delete(who);
+            if (!hosts[who].connected) {
+              w.jobs.clear();
+              w.open = false;
+              w.expected = 'cancelled';
+            }
+          }
+          settleReady();
+        };
+
         for (const step of steps) {
           if (step.op === 'tick') {
             // Scheduler microtasks flush any queued `schedPending` targets during the tick!
             for (const who of [0, 1] as const) {
               if (schedPending[who]) {
                 schedPending[who] = false;
-                if (!hasWork(who)) {
-                  for (const w of waits) if (w.expected === 'pending') w.jobs.delete(who);
-                }
+                finishWork(who);
               }
             }
             for (const w of waits) w.open = false;
@@ -446,26 +458,25 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
                     w.expected = 'rejected';
                   }
                 }
-              } else if (!hasWork(who)) {
-                for (const w of waits) if (w.expected === 'pending') w.jobs.delete(who);
-                settleReady();
+              } else {
+                finishWork(who);
               }
               break;
             }
             case 'finishGate':
               gatePending[who] = false;
               finishRenderWork(h, UPDATE_WORK);
-              if (!hasWork(who)) {
-                for (const w of waits) if (w.expected === 'pending') w.jobs.delete(who);
-                settleReady();
-              }
+              finishWork(who);
               break;
             case 'disconnect':
               h.connected = step.reconnect;
               renderWork?.c(h);
               if (!step.reconnect) {
+                // Disconnecting cancels only waits rooted at `who` immediately;
+                // ancestor waits capturing `who`'s gated work stay pending until
+                // `who` detaches while still disconnected or is destroyed.
                 for (const w of waits) {
-                  if (w.expected === 'pending' && (w.root === who || w.jobs.has(who))) {
+                  if (w.expected === 'pending' && w.root === who) {
                     w.jobs.clear();
                     w.open = false;
                     w.expected = 'cancelled';
@@ -492,11 +503,15 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
         // Drain all remaining work on both hosts so every non-abandoned wait settles.
         for (const who of [0, 1] as const) {
           hosts[who].shouldThrow = false;
-          try { flushRender(hosts[who]); } catch { /* ignore */ }
-          finishRenderWork(hosts[who], UPDATE_WORK);
-          schedPending[who] = false;
-          gatePending[who] = false;
-          for (const w of waits) if (w.expected === 'pending') w.jobs.delete(who);
+          if (schedPending[who]) {
+            try { flushRender(hosts[who]); } catch { /* ignore */ }
+            schedPending[who] = false;
+          }
+          if (gatePending[who]) {
+            finishRenderWork(hosts[who], UPDATE_WORK);
+            gatePending[who] = false;
+          }
+          finishWork(who);
         }
         for (const w of waits) w.open = false;
         settleReady();
@@ -508,5 +523,34 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
       }),
       { numRuns: 120, seed: 0x7e57_5010 },
     );
+
+    // Explicit regression: disconnecting a child with captured gated work keeps the
+    // parent callback wait pending across a microtask tick, resolves 'cb-ok' when the
+    // child reconnects before finishing, and cancels (resolves undefined) if it detaches disconnected.
+    for (const reconnectBeforeFinish of [true, false]) {
+      const p = new ModelHost();
+      const c = new ModelHost();
+      c.parent = p;
+      queueRenderWork(c, UPDATE_WORK);
+      let state: 'pending' | 'ok' | 'err' = 'pending';
+      let value: unknown;
+      const wait = whenRendered(p, undefined, () => 'cb-ok');
+      void wait.then(v => { state = 'ok'; value = v; }, () => { state = 'err'; });
+
+      c.connected = false;
+      renderWork?.c(c);
+      await flushMicrotasks();
+      assert.equal(state, 'pending', 'parent wait must remain pending while child gate is open');
+
+      if (reconnectBeforeFinish) {
+        c.connected = true;
+        renderWork?.c(c);
+      }
+      finishRenderWork(c, UPDATE_WORK);
+      await flushMicrotasks();
+      assert.equal(state, 'ok');
+      assert.equal(value, reconnectBeforeFinish ? 'cb-ok' : undefined);
+      assert.equal(observingRender, false);
+    }
   });
 });
