@@ -91,6 +91,7 @@ declare const __WEBUI_DEV__: boolean;
 // ── AOT Template Registry & SSR Bootstrap State ─────────────────────
 
 const pendingDefinitions = new Map<string, CustomElementConstructor>();
+const waitingSpecHosts = new Map<string, Set<AotElement>>();
 let bootstrapKnownTags: Map<string, boolean> | undefined;
 let aotRuntimeReady = false;
 let aotStartQueued = false;
@@ -116,7 +117,10 @@ setKnownTagChecker((tag) => aotRegistry.has(tag) || pendingDefinitions.has(tag) 
 connectAotRegistry(
   (tag, spec) => {
     if (!aotRuntimeReady) return;
-    completeDefinition(tag, spec);
+    runHydrationBatch(() => {
+      completeDefinition(tag, spec);
+      flushWaitingHosts(tag, spec);
+    });
     staticHostHook?.(tag, spec);
   },
   (styles) => {
@@ -338,6 +342,38 @@ function completeDefinition(tag: string, spec: AotComponentSpec): void {
   if (!ctor) return;
   pendingDefinitions.delete(tag);
   defineAotConstructor(ctor, tag, spec);
+}
+
+function trackWaitingHost(host: AotElement): void {
+  const tag = host.localName;
+  let set = waitingSpecHosts.get(tag);
+  if (!set) waitingSpecHosts.set(tag, set = new Set());
+  set.add(host);
+}
+
+function untrackWaitingHost(host: AotElement): void {
+  const tag = host.localName;
+  const set = waitingSpecHosts.get(tag);
+  if (!set) return;
+  set.delete(host);
+  if (!set.size) waitingSpecHosts.delete(tag);
+}
+
+function flushWaitingHosts(tag: string, spec: AotComponentSpec): void {
+  const set = waitingSpecHosts.get(tag);
+  if (!set) return;
+  waitingSpecHosts.delete(tag);
+  let errs: unknown[] | undefined;
+  for (const host of set) {
+    if (!host.isConnected || host['$h'] || host['$r'] || host['$dm']) continue;
+    host['$s'] = spec;
+    try {
+      mountHost(host, spec, false, !!host['$mp']);
+    } catch (e) {
+      (errs ??= []).push(e);
+    }
+  }
+  if (errs) throwHydrationErrors(errs);
 }
 
 // ── Authored Member Cache & Ancestor Hydration Barrier ──────────────
@@ -751,12 +787,11 @@ export class AotElement extends HTMLElement implements AotHost {
       return;
     }
     const spec = this.$s ?? aotRegistry.get(this.localName);
-    if (!spec) {
-      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-        console.warn(`[WebUI] AOT template for <${this.localName}> not found. Call registerAotClient() before startRuntime().`);
-      }
+    if (!spec || !aotRuntimeReady) {
+      trackWaitingHost(this);
       return;
     }
+    untrackWaitingHost(this);
     this.$s = spec;
     mountHost(this, spec, false, !!this.$mp);
   }
@@ -764,6 +799,7 @@ export class AotElement extends HTMLElement implements AotHost {
   disconnectedCallback(): void {
     renderWork?.c(this);
     if (this.isConnected) return void (this.$h && (this.$dq = 2));
+    untrackWaitingHost(this);
     detachBarrier(this);
     const guarded = styleGuarded.has(this);
     if (this.$r || guarded) {
@@ -795,6 +831,7 @@ export class AotElement extends HTMLElement implements AotHost {
     }
     this.$ready = this.$us = this.$deferredSSR = this.$dm = this.$bp = false;
     this.$dr = this.$dw = undefined;
+    untrackWaitingHost(this);
     detachBarrier(this);
     const waitingChildren = deferredByAncestor.get(this);
     if (waitingChildren) {
@@ -1500,6 +1537,10 @@ function activateAotRuntime(staticHosts?: () => void): void {
           pendingDefinitions.delete(tag);
           defineAotConstructor(ctor, tag, spec);
         }
+      }
+      for (const tag of [...waitingSpecHosts.keys()]) {
+        const spec = aotRegistry.get(tag);
+        if (spec) flushWaitingHosts(tag, spec);
       }
       return true;
     });

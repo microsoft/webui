@@ -714,12 +714,12 @@ fn splits_entry_and_per_route_modules_so_unused_and_other_route_components_never
     assert!(shell_mod.contains("../styles/app-shell.client.mjs"));
     assert!(!shell_mod.contains("admin-page"));
 
-    // Dynamic import() loader map covers both routes in declaration order via hierarchical _matchLoader.
+    // Dynamic import() loader map covers both routes in declaration order via hierarchical _matchLoaders.
     assert!(routes_idx.contains("()=>import(\"./routes/index.client.mjs\")"));
     assert!(routes_idx.contains("()=>import(\"./routes/admin.client.mjs\")"));
     assert!(routes_idx.contains("\"/\":_l[0]"));
     assert!(routes_idx.contains("\"/admin\":_l[1]"));
-    assert!(routes_idx.contains("_matchLoader(p)"));
+    assert!(routes_idx.contains("_matchLoaders(p)"));
 }
 
 #[test]
@@ -776,9 +776,9 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
     assert!(!routes_idx.contains("\"/account/settings\":"));
     assert!(!routes_idx.contains("\"/account/./profile\":"));
 
-    // Dynamic route pattern emits segment matcher `_matchLoader(p)`
+    // Dynamic route pattern emits segment matcher `_matchLoaders(p)`
     assert!(routes_idx.contains("\"/users/:id\":"));
-    assert!(routes_idx.contains("_matchLoader(p)"));
+    assert!(routes_idx.contains("_matchLoaders(p)"));
 
     // Child route `/account/profile` carries ancestor `account-shell` closure without sibling `settings-view`
     let profile_route = out
@@ -870,6 +870,85 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
     let reused_routes = reused_out
         .file("aot/routes.client.mjs")
         .expect("reused routes.client.mjs");
-    assert!(reused_routes.contains("[\"/a\",0,_l[0],[1]]"));
+    assert!(reused_routes.contains("[\"/a\",0,_l[0],[[1]]]"));
     assert!(reused_routes.contains("[\"b\",1,_l[1],[]]"));
+
+    // Entry-HTML `<if lazy>` and virtualized `<for>` in protocol.fragments must be rejected
+    // with actionable `UnsupportedFeature` help.
+    let entry_lazy_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><if condition="show" lazy><lazy-card></lazy-card></if></body></html>"#,
+        ),
+        ("lazy-card.html", r#"<template><p>{{x}}</p></template>"#),
+        ("lazy-card.ts", "export class LazyCard {}"),
+    ]);
+    let entry_lazy_built = build(BuildOptions {
+        app_dir: entry_lazy_app.path().to_path_buf(),
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("entry lazy build");
+    let entry_lazy_err =
+        emit_js_client(&entry_lazy_built.protocol, &JsClientOptions::default()).unwrap_err();
+    assert!(entry_lazy_err.to_string().contains("lazy <if>"));
+    assert!(entry_lazy_err.to_string().contains("help:"));
+
+    let mut virt_frag_proto = reused_built.protocol.clone();
+    virt_frag_proto.fragments.insert(
+        "index.html".to_owned(),
+        FragmentList {
+            fragments: vec![WebUIFragment {
+                fragment: Some(Fragment::ForLoop(webui_protocol::WebUIFragmentFor {
+                    item: "r".to_owned(),
+                    collection: "rows".to_owned(),
+                    fragment_id: "virt-body".to_owned(),
+                    virtual_config: Some(Box::new(webui_protocol::VirtualRepeatConfig::default())),
+                })),
+            }],
+            ..Default::default()
+        },
+    );
+    let virt_frag_err = emit_js_client(&virt_frag_proto, &JsClientOptions::default()).unwrap_err();
+    assert!(virt_frag_err.to_string().contains("virtualized <for>"));
+    assert!(virt_frag_err.to_string().contains("help:"));
+
+    // Two separate fragments each declaring `/home` must produce two independent root groups.
+    let multi_slot_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><left-pane></left-pane><right-pane></right-pane></body></html>"#,
+        ),
+        (
+            "left-pane.html",
+            r#"<template><route path="/home" component="left-home" exact></route></template>"#,
+        ),
+        ("left-pane.ts", "export class LeftPane {}"),
+        ("left-home.html", r#"<template><p>{{a}}</p></template>"#),
+        ("left-home.ts", "export class LeftHome {}"),
+        (
+            "right-pane.html",
+            r#"<template><route path="/home" component="right-home" exact></route></template>"#,
+        ),
+        ("right-pane.ts", "export class RightPane {}"),
+        ("right-home.html", r#"<template><p>{{b}}</p></template>"#),
+        ("right-home.ts", "export class RightHome {}"),
+    ]);
+    let multi_built = build(BuildOptions {
+        app_dir: multi_slot_app.path().to_path_buf(),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("multi-slot build");
+    let multi_out =
+        emit_js_client(&multi_built.protocol, &JsClientOptions::default()).expect("multi emit");
+    let multi_routes = multi_out
+        .file("aot/routes.client.mjs")
+        .expect("multi routes.client.mjs");
+    assert!(
+        multi_routes.contains("const _rootGroups=[[0],[1]];"),
+        "expected two independent fragment-local root groups, got:\n{multi_routes}"
+    );
 }

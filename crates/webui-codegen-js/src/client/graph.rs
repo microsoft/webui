@@ -21,8 +21,8 @@ pub(crate) struct ClientModuleGraph {
     pub(crate) entry_components: Vec<String>,
     /// Per-route non-entry component modules in exact declaration priority order.
     pub(crate) routes: Vec<RouteModulePlan>,
-    /// Indices into `routes` for top-level routes in declaration order.
-    pub(crate) root_routes: Vec<usize>,
+    /// Independent fragment-local sibling groups of top-level route indices.
+    pub(crate) root_groups: Vec<Vec<usize>>,
 }
 
 /// One route's split AOT client module plan.
@@ -34,8 +34,8 @@ pub(crate) struct RouteModulePlan {
     pub(crate) path: String,
     /// Whether this route requires an exact full-path match (mirrors `WebUIFragmentRoute.exact`).
     pub(crate) exact: bool,
-    /// Child route indices in `ClientModuleGraph::routes` (exact declaration order).
-    pub(crate) children: Vec<usize>,
+    /// Independent fragment-local sibling groups of child route indices.
+    pub(crate) child_groups: Vec<Vec<usize>>,
     /// Unique filesystem-safe slug for `aot/routes/<slug>.client.mjs`.
     pub(crate) slug: String,
     /// Sorted non-entry component tags reachable from this route (including
@@ -43,11 +43,10 @@ pub(crate) struct RouteModulePlan {
     pub(crate) components: Vec<String>,
 }
 
-struct RouteParentCtx<'a> {
-    base_path: &'a str,
-    parent_idx: Option<usize>,
-    expanded_fragments: &'a [String],
-    ancestor_tags: &'a BTreeSet<String>,
+#[derive(Clone, Copy)]
+enum GroupTarget {
+    Root(usize),
+    Child(usize, usize),
 }
 
 struct RawRoute {
@@ -55,12 +54,12 @@ struct RawRoute {
     path: String,
     exact: bool,
     tags: BTreeSet<String>,
-    children: Vec<usize>,
+    child_groups: Vec<Vec<usize>>,
 }
 
 struct PendingRoute<'a> {
     parent_path: String,
-    parent_idx: Option<usize>,
+    target: GroupTarget,
     route: &'a WebUIFragmentRoute,
     /// Fragment IDs actually expanded via `protocol.fragments` along this ancestry.
     /// Explicit `route.children` form a finite protobuf tree and inherit this list
@@ -81,37 +80,45 @@ pub(crate) fn plan_client_module_graph(
         return Ok(ClientModuleGraph {
             entry_components: known_components.iter().map(|&t| t.to_owned()).collect(),
             routes: Vec::new(),
-            root_routes: Vec::new(),
+            root_groups: Vec::new(),
         });
     }
 
     let mut entry_set: BTreeSet<String> = BTreeSet::new();
     collect_non_route_closure(protocol, &[entry], known_components, &mut entry_set);
 
-    // Collect all <route> declarations in exact declaration order using a DFS stack
-    // where children/siblings are pushed in reverse so pop() visits top-down left-to-right.
+    // Collect top-level <route> declarations grouped by their declaring FragmentList
+    // so independent fragments match routes independently (mirroring SSR).
     let mut pending_routes: Vec<PendingRoute<'_>> = Vec::new();
+    let mut raw_routes: Vec<RawRoute> = Vec::new();
+    let mut root_groups: Vec<Vec<usize>> = Vec::new();
     let root_expanded = vec![entry.to_owned()];
     let empty_tags = BTreeSet::new();
-    collect_direct_routes(
-        protocol,
-        entry,
-        &RouteParentCtx {
-            base_path: "",
-            parent_idx: None,
-            expanded_fragments: &root_expanded,
-            ancestor_tags: &empty_tags,
-        },
-        &mut pending_routes,
-    );
 
-    let mut raw_routes: Vec<RawRoute> = Vec::new();
-    let mut root_routes: Vec<usize> = Vec::new();
+    let entry_groups = collect_direct_route_groups(protocol, entry);
+    let mut root_group_targets: Vec<(GroupTarget, Vec<&WebUIFragmentRoute>)> =
+        Vec::with_capacity(entry_groups.len());
+    for grp in entry_groups {
+        let gid = root_groups.len();
+        root_groups.push(Vec::with_capacity(grp.len()));
+        root_group_targets.push((GroupTarget::Root(gid), grp));
+    }
+    for (target, grp) in root_group_targets.into_iter().rev() {
+        for route in grp.into_iter().rev() {
+            pending_routes.push(PendingRoute {
+                parent_path: String::new(),
+                target,
+                route,
+                expanded_fragments: root_expanded.clone(),
+                ancestor_tags: empty_tags.clone(),
+            });
+        }
+    }
 
     while let Some(item) = pending_routes.pop() {
         let PendingRoute {
             parent_path,
-            parent_idx,
+            target,
             route,
             expanded_fragments,
             ancestor_tags,
@@ -152,20 +159,30 @@ pub(crate) fn plan_client_module_graph(
             path: full_path.clone(),
             exact: route.exact,
             tags: route_tags.clone(),
-            children: Vec::new(),
+            child_groups: Vec::new(),
         });
-        if let Some(p) = parent_idx {
-            raw_routes[p].children.push(my_idx);
-        } else {
-            root_routes.push(my_idx);
+        match target {
+            GroupTarget::Root(gid) => root_groups[gid].push(my_idx),
+            GroupTarget::Child(p, gid) => raw_routes[p].child_groups[gid].push(my_idx),
         }
 
-        // Push fragment-expanded routes first (so explicit `route.children` pop first
-        // in declaration order), checking fragment-reference cycles only when expanding
-        // back into `protocol.fragments`.
+        // Allocate explicit `route.children` group first (if any), followed by each
+        // fragment-local group discovered inside `fragment_id` / `content_fragment_id`.
+        let explicit_gid = if route.children.is_empty() {
+            None
+        } else {
+            let gid = raw_routes[my_idx].child_groups.len();
+            raw_routes[my_idx]
+                .child_groups
+                .push(Vec::with_capacity(route.children.len()));
+            Some(gid)
+        };
+
+        let mut expanded_batches: Vec<(GroupTarget, Vec<&WebUIFragmentRoute>, Vec<String>)> =
+            Vec::new();
         for frag_id in [
-            route.content_fragment_id.as_str(),
             route.fragment_id.as_str(),
+            route.content_fragment_id.as_str(),
         ] {
             if frag_id.is_empty() {
                 continue;
@@ -177,25 +194,42 @@ pub(crate) fn plan_client_module_graph(
             }
             let mut next_expanded = expanded_fragments.clone();
             next_expanded.push(frag_id.to_owned());
-            let child_ctx = RouteParentCtx {
-                base_path: &full_path,
-                parent_idx: Some(my_idx),
-                expanded_fragments: &next_expanded,
-                ancestor_tags: &route_tags,
-            };
-            collect_direct_routes(protocol, frag_id, &child_ctx, &mut pending_routes);
+            for grp in collect_direct_route_groups(protocol, frag_id) {
+                let gid = raw_routes[my_idx].child_groups.len();
+                raw_routes[my_idx]
+                    .child_groups
+                    .push(Vec::with_capacity(grp.len()));
+                expanded_batches.push((
+                    GroupTarget::Child(my_idx, gid),
+                    grp,
+                    next_expanded.clone(),
+                ));
+            }
         }
 
-        // Explicit `route.children` form a finite tree: allow layout component reuse
-        // across parent/child while preserving exact declaration order.
-        for child in route.children.iter().rev() {
-            pending_routes.push(PendingRoute {
-                parent_path: full_path.clone(),
-                parent_idx: Some(my_idx),
-                route: child,
-                expanded_fragments: expanded_fragments.clone(),
-                ancestor_tags: route_tags.clone(),
-            });
+        // Push fragment-expanded groups in reverse first, then explicit `route.children`
+        // in reverse so `pending_routes.pop()` visits all groups & routes in exact order.
+        for (grp_target, grp, next_exp) in expanded_batches.into_iter().rev() {
+            for child_route in grp.into_iter().rev() {
+                pending_routes.push(PendingRoute {
+                    parent_path: full_path.clone(),
+                    target: grp_target,
+                    route: child_route,
+                    expanded_fragments: next_exp.clone(),
+                    ancestor_tags: route_tags.clone(),
+                });
+            }
+        }
+        if let Some(gid) = explicit_gid {
+            for child in route.children.iter().rev() {
+                pending_routes.push(PendingRoute {
+                    parent_path: full_path.clone(),
+                    target: GroupTarget::Child(my_idx, gid),
+                    route: child,
+                    expanded_fragments: expanded_fragments.clone(),
+                    ancestor_tags: route_tags.clone(),
+                });
+            }
         }
     }
 
@@ -212,7 +246,7 @@ pub(crate) fn plan_client_module_graph(
             raw_path: raw.raw_path,
             path: raw.path,
             exact: raw.exact,
-            children: raw.children,
+            child_groups: raw.child_groups,
             slug,
             components,
         });
@@ -221,7 +255,7 @@ pub(crate) fn plan_client_module_graph(
     Ok(ClientModuleGraph {
         entry_components: entry_set.into_iter().collect(),
         routes,
-        root_routes,
+        root_groups,
     })
 }
 
@@ -269,15 +303,16 @@ fn collect_non_route_closure(
     }
 }
 
-fn collect_direct_routes<'a>(
+/// Collect direct `<route>` declarations reachable from `root`, preserving each
+/// declaring `FragmentList` as its own independent sibling group (mirroring SSR
+/// `find_best_route_match` per fragment list).
+fn collect_direct_route_groups<'a>(
     protocol: &'a WebUIProtocol,
     root: &'a str,
-    ctx: &RouteParentCtx<'_>,
-    out: &mut Vec<PendingRoute<'a>>,
-) {
+) -> Vec<Vec<&'a WebUIFragmentRoute>> {
     let mut visited: HashSet<&str> = HashSet::new();
     let mut stack: Vec<&str> = vec![root];
-    let mut found: Vec<&'a WebUIFragmentRoute> = Vec::new();
+    let mut groups: Vec<Vec<&'a WebUIFragmentRoute>> = Vec::new();
     while let Some(id) = stack.pop() {
         if !visited.insert(id) {
             continue;
@@ -285,10 +320,11 @@ fn collect_direct_routes<'a>(
         let Some(list) = protocol.fragments.get(id) else {
             continue;
         };
+        let mut local_routes: Vec<&'a WebUIFragmentRoute> = Vec::new();
         let mut child_frags: Vec<&str> = Vec::new();
         for frag in &list.fragments {
             match frag.fragment.as_ref() {
-                Some(Fragment::Route(route)) => found.push(route),
+                Some(Fragment::Route(route)) => local_routes.push(route),
                 Some(Fragment::Component(comp)) => child_frags.push(comp.fragment_id.as_str()),
                 Some(Fragment::ForLoop(rep)) => child_frags.push(rep.fragment_id.as_str()),
                 Some(Fragment::IfCond(cond)) if !cond.lazy => {
@@ -297,20 +333,14 @@ fn collect_direct_routes<'a>(
                 _ => {}
             }
         }
+        if !local_routes.is_empty() {
+            groups.push(local_routes);
+        }
         for child_id in child_frags.into_iter().rev() {
             stack.push(child_id);
         }
     }
-    // Push in reverse onto the caller's DFS stack so routes pop in exact declaration order.
-    for route in found.into_iter().rev() {
-        out.push(PendingRoute {
-            parent_path: ctx.base_path.to_owned(),
-            parent_idx: ctx.parent_idx,
-            route,
-            expanded_fragments: ctx.expanded_fragments.to_vec(),
-            ancestor_tags: ctx.ancestor_tags.clone(),
-        });
-    }
+    groups
 }
 
 /// Mirror `webui_handler::route_matcher::resolve_route_path_cow`:

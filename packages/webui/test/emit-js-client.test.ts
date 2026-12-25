@@ -206,9 +206,9 @@ test('split AOT client modules code-split by route: bundling entry.client.mjs sh
     assert.ok(adminRouteMod.includes('../components/admin-view.client.mjs'));
     assert.ok(!adminRouteMod.includes('home-view'));
 
-    // Hierarchical _matchLoader never indexes Object.prototype keys.
+    // Hierarchical _matchLoaders never indexes Object.prototype keys.
     const routesSrc = built.jsClientFiles!['aot/routes.client.mjs'];
-    assert.ok(routesSrc.includes('_matchLoader(p)'));
+    assert.ok(routesSrc.includes('_matchLoaders(p)'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -315,6 +315,73 @@ test('loadRouteAotClient matches SSR priority: literal-only specificity, declara
     assert.equal((await pick('constructor')).ok, false);
     // Path traversal segment rejected
     assert.equal((await pick('/..')).ok, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('loadRouteAotClient loads all matched routes across independent fragment-local route groups', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'webui-aot-multi-groups-'));
+  try {
+    writeFileSync(
+      join(dir, 'index.html'),
+      '<!DOCTYPE html><html><body><left-slot></left-slot><right-slot></right-slot></body></html>',
+    );
+    writeFileSync(
+      join(dir, 'left-slot.html'),
+      '<template><route path="/home" component="left-home" exact></route><route path="/other" component="left-other" exact></route></template>',
+    );
+    writeFileSync(join(dir, 'left-slot.ts'), 'export {};');
+    writeFileSync(
+      join(dir, 'right-slot.html'),
+      '<template><route path="/home" component="right-home" exact></route></template>',
+    );
+    writeFileSync(join(dir, 'right-slot.ts'), 'export {};');
+    for (const tag of ['left-home', 'left-other', 'right-home']) {
+      writeFileSync(join(dir, `${tag}.html`), `<template><p>{{v}}</p></template>`);
+      writeFileSync(join(dir, `${tag}.ts`), 'export {};');
+    }
+
+    const mockRtUrl = pathToFileURL(join(dir, 'mock-rt.mjs')).href;
+    const built = build({
+      appDir: dir,
+      plugin: 'webui',
+      css: 'style',
+      dom: 'light',
+      emitJsClient: true,
+      jsClientRuntimeSpecifier: mockRtUrl,
+    });
+    writeFileSync(
+      join(dir, 'mock-rt.mjs'),
+      `export const registered = [];
+       export function _reg(map) { registered.push(...Object.keys(map)); }
+       export function _clf() { return {}; }
+       export function _els() { return []; }
+       export function _ft() {}
+       export function _hs() { return {}; }
+       export function _pt() {}
+       export function _r() { return {}; }
+       export function _s(v) { return String(v ?? ""); }
+       export function _ssi() { return {}; }
+       export function _vw() { return {}; }`,
+      'utf8',
+    );
+    for (const [relPath, content] of Object.entries(built.jsClientFiles!)) {
+      const dest = join(dir, relPath);
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, content, 'utf8');
+    }
+
+    const rtMod = await import(mockRtUrl);
+    const routesMod = await import(pathToFileURL(join(dir, built.jsClientRoutesEntry!)).href);
+
+    const ok = await routesMod.loadRouteAotClient('/home');
+    assert.equal(ok, true);
+    assert.deepEqual(
+      [...rtMod.registered].sort(),
+      ['left-home', 'right-home'],
+      'independent fragment lists declaring /home must both load and register',
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

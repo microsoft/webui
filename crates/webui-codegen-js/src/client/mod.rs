@@ -17,7 +17,7 @@ mod parse_meta;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
-use webui_protocol::{ComponentData, CssStrategy, WebUIProtocol};
+use webui_protocol::{web_ui_fragment::Fragment, ComponentData, CssStrategy, WebUIProtocol};
 
 use crate::js_str::push_js_string;
 use crate::CodegenError;
@@ -105,6 +105,34 @@ struct ComponentStylePlan {
     unit_ids: Vec<String>,
 }
 
+fn validate_protocol_fragments(protocol: &WebUIProtocol) -> Result<(), CodegenError> {
+    for (frag_name, list) in &protocol.fragments {
+        if list.contains_boundary {
+            return Err(parse_meta::unsupported_client_feature(
+                "protocol uses progressive streaming `<boundary>` declarations, which are not yet supported by AOT client codegen".to_owned(),
+            ));
+        }
+        for frag in &list.fragments {
+            match frag.fragment.as_ref() {
+                Some(Fragment::IfCond(cond)) if cond.lazy => {
+                    return Err(parse_meta::unsupported_client_feature(format!(
+                        "fragment `{frag_name}` uses lazy <if> region `{}`, which is not yet supported by AOT client codegen",
+                        cond.fragment_id
+                    )));
+                }
+                Some(Fragment::ForLoop(rep)) if rep.virtual_config.is_some() => {
+                    return Err(parse_meta::unsupported_client_feature(format!(
+                        "fragment `{frag_name}` uses virtualized <for> repeat `{}`, which is not yet supported by AOT client codegen",
+                        rep.fragment_id
+                    )));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Compile an already-decoded [`WebUIProtocol`] IR into a split AOT JavaScript
 /// ESM client module graph.
 ///
@@ -118,11 +146,7 @@ pub fn emit_client(
     protocol: &WebUIProtocol,
     options: &JsClientOptions,
 ) -> Result<JsClientOutput, CodegenError> {
-    if protocol.fragments.values().any(|f| f.contains_boundary) {
-        return Err(parse_meta::unsupported_client_feature(
-            "protocol uses progressive streaming `<boundary>` declarations, which are not yet supported by AOT client codegen".to_owned(),
-        ));
-    }
+    validate_protocol_fragments(protocol)?;
 
     let components = collect_emittable_components(protocol)?;
     let runtime_spec = if options.runtime_specifier.is_empty() {
@@ -427,14 +451,9 @@ fn emit_route_files(
         );
         table_entries.push_str("  [");
         push_js_string(&mut table_entries, &route.raw_path);
-        let _ = write!(table_entries, ",{},_l[{idx}],[", u8::from(route.exact));
-        for (ci, child_idx) in route.children.iter().enumerate() {
-            if ci > 0 {
-                table_entries.push(',');
-            }
-            let _ = write!(table_entries, "{child_idx}");
-        }
-        table_entries.push_str("]],\n");
+        let _ = write!(table_entries, ",{},_l[{idx}],", u8::from(route.exact));
+        push_route_groups_literal(&mut table_entries, &route.child_groups);
+        table_entries.push_str("],\n");
     }
 
     loader_js.push_str("];\nexport const routeLoaders={\n");
@@ -445,22 +464,18 @@ fn emit_route_files(
             let _ = writeln!(loader_js, ":_l[{idx}],");
         }
     }
-    loader_js.push_str("};\nconst _roots=[");
-    for (ri, root_idx) in module_graph.root_routes.iter().enumerate() {
-        if ri > 0 {
-            loader_js.push(',');
-        }
-        let _ = write!(loader_js, "{root_idx}");
-    }
-    loader_js.push_str("];\nconst _routes=[\n");
+    loader_js.push_str("};\nconst _rootGroups=");
+    push_route_groups_literal(&mut loader_js, &module_graph.root_groups);
+    loader_js.push_str(";\nconst _routes=[\n");
     loader_js.push_str(&table_entries);
     loader_js.push_str(
         "];\n\
 function _segs(p){const s=p.split(\"/\");const o=[];for(let i=0;i<s.length;i++)if(s[i])o.push(s[i]);return o;}\n\
 function _validSeg(s){if(!s.includes(\"%\"))return s!==\"..\"&&!s.includes(\"\\0\");try{const d=decodeURIComponent(s);return d!==\"..\"&&!d.includes(\"\\0\");}catch{return false;}}\n\
 function _matchOne(pat,ps,base,ex){const rel=!pat||!pat.startsWith(\"/\"),off=rel?base:0;if(off>ps.length)return null;const ks=_segs(pat.startsWith(\"./\")?pat.slice(2):pat);let spec=off,ri=off;for(let pi=0;pi<ks.length;pi++){const seg=ks[pi];if(seg[0]===\"*\"){for(;ri<ps.length;ri++)if(!_validSeg(ps[ri]))return null;}else if(seg[0]===\":\"&&seg.endsWith(\"?\")){if(ri<ps.length){if(!_validSeg(ps[ri]))return null;ri++;}}else if(seg[0]===\":\"){if(ri>=ps.length||!_validSeg(ps[ri]))return null;ri++;}else{if(ri>=ps.length||ps[ri]!==seg)return null;spec++;ri++;}}if(ex&&ri<ps.length)return null;return [spec,ri];}\n\
-function _matchLoader(p){const ps=_segs(p);let lvl=_roots,base=0,best=null;while(lvl.length){let win=-1,wSpec=-1,wCons=base;for(let i=0;i<lvl.length;i++){const idx=lvl[i],e=_routes[idx],m=_matchOne(e[0],ps,base,e[1]);if(m&&m[0]>wSpec){win=idx;wSpec=m[0];wCons=m[1];}}if(win<0)break;const c=_routes[win];best=c[2];base=wCons;lvl=c[3];}return best;}\n\
-export async function loadRouteAotClient(path){if(typeof path!==\"string\"||!path.startsWith(\"/\"))return false;let p=path,q=p.indexOf(\"?\");if(q>=0)p=p.slice(0,q);q=p.indexOf(\"#\");if(q>=0)p=p.slice(0,q);if(p.length>1&&p.endsWith(\"/\"))p=p.slice(0,-1);const l=_matchLoader(p);if(!l)return false;const m=await l();m.registerRoute();return true;}\n",
+function _pick(grp,ps,base){let win=-1,wSpec=-1,wCons=base;for(let i=0;i<grp.length;i++){const idx=grp[i],e=_routes[idx],m=_matchOne(e[0],ps,base,e[1]);if(m&&m[0]>wSpec){win=idx;wSpec=m[0];wCons=m[1];}}return win<0?null:[win,wCons];}\n\
+function _matchLoaders(p){const ps=_segs(p),out=[],stk=[];for(let g=_rootGroups.length-1;g>=0;g--){const hit=_pick(_rootGroups[g],ps,0);if(hit)stk.push(hit[0],hit[1]);}while(stk.length){const base=stk.pop(),idx=stk.pop(),c=_routes[idx],cgs=c[3];let pushed=false;for(let g=cgs.length-1;g>=0;g--){const hit=_pick(cgs[g],ps,base);if(hit){stk.push(hit[0],hit[1]);pushed=true;}}if(!pushed)out.push(c[2]);}return out;}\n\
+export async function loadRouteAotClient(path){if(typeof path!==\"string\"||!path.startsWith(\"/\"))return false;let p=path,q=p.indexOf(\"?\");if(q>=0)p=p.slice(0,q);q=p.indexOf(\"#\");if(q>=0)p=p.slice(0,q);if(p.length>1&&p.endsWith(\"/\"))p=p.slice(0,-1);const ls=_matchLoaders(p);if(!ls.length)return false;const ms=await Promise.all(ls.map((l)=>l()));for(let i=0;i<ms.length;i++)ms[i].registerRoute();return true;}\n",
     );
     files.push(JsClientFile {
         path: AOT_ROUTES_MODULE_PATH.to_owned(),
@@ -471,6 +486,24 @@ export async function loadRouteAotClient(path){if(typeof path!==\"string\"||!pat
         content: emit_routes_index_declaration().to_owned(),
     });
     Some(AOT_ROUTES_MODULE_PATH.to_owned())
+}
+
+fn push_route_groups_literal(out: &mut String, groups: &[Vec<usize>]) {
+    out.push('[');
+    for (gi, grp) in groups.iter().enumerate() {
+        if gi > 0 {
+            out.push(',');
+        }
+        out.push('[');
+        for (ri, idx) in grp.iter().enumerate() {
+            if ri > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{idx}");
+        }
+        out.push(']');
+    }
+    out.push(']');
 }
 
 fn emit_component_declaration(runtime_spec: &str) -> String {

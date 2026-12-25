@@ -1627,3 +1627,110 @@ test("AOT hydration failure rollback: throwing nested block disposes root listen
   }
 });
 
+test("AOT direct customElements.define() before registerAotClient() and startRuntime() hydrates waiting SSR instances and cleans up disconnected ones", async () => {
+  const { Protocol, buildWebuiProtocol } = await loadWorkspaceWebui();
+  const tmp = await mkdtemp(resolve(os.tmpdir(), "webui-aot-raw-define-"));
+  const srcDir = resolve(tmp, "src");
+  await mkdir(srcDir, { recursive: true });
+
+  const files = {
+    "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><raw-def-box id="stay"></raw-def-box><raw-def-box id="gone"></raw-def-box><script type="module" src="/app.js"></script></body></html>`,
+    "raw-def-box/raw-def-box.html": `<template><span class="msg">{{msg}}</span></template>`,
+    "raw-def-box/raw-def-box.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class RawDefBox extends WebUIElement {
+        @observable msg = "";
+        hydratedCount = 0;
+        protected override hydratedCallback(): void {
+          this.hydratedCount++;
+        }
+      }
+      customElements.define("raw-def-box", RawDefBox);
+    `,
+  };
+
+  try {
+    for (const [rel, content] of Object.entries(files)) {
+      const full = resolve(srcDir, rel);
+      await mkdir(dirname(full), { recursive: true });
+      await writeFile(full, content, "utf8");
+    }
+    const built = buildWebuiProtocol({
+      appDir: srcDir,
+      entry: "index.html",
+      css: "style",
+      dom: "light",
+      plugin: "webui",
+      emitJsClient: true,
+    });
+    for (const [rel, content] of Object.entries(built.jsClientFiles)) {
+      const dest = resolve(tmp, rel);
+      await mkdir(dirname(dest), { recursive: true });
+      await writeFile(dest, content, "utf8");
+    }
+
+    const protocol = new Protocol(built.protocol, { plugin: "webui" });
+    const ssrHtml = protocol
+      .render({ msg: "InitialSSR" }, { requestPath: "/" })
+      .toString("utf8");
+
+    // 1. customElements.define() runs FIRST (before startRuntime() AND before registerAotClient()).
+    // 2. Disconnect `#gone` while waiting, then startRuntime(), then registerAotClient() lazily!
+    const aotBundle = await bundleBrowserEntry({
+      stdin: {
+        contents: [
+          `import ${JSON.stringify(resolve(srcDir, "raw-def-box/raw-def-box.ts"))};`,
+          `import { startRuntime, renderCompletion } from "@microsoft/webui-framework/aot.js";`,
+          `import { registerAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientEntry))};`,
+          `const gone = document.getElementById("gone");`,
+          `gone?.remove();`,
+          `(window as Record<string, unknown>).__GONE__ = gone;`,
+          `startRuntime({ renderCompletion });`,
+          `registerAotClient();`,
+          `(window as Record<string, unknown>).__READY__ = true;`,
+        ].join("\n"),
+        resolveDir: srcDir,
+        sourcefile: "raw-def-entry.ts",
+        loader: "ts",
+      },
+      plugins: [createAotAliasPlugin()],
+      useWorkspaceSrc: true,
+      minify: true,
+    });
+
+    const server = await startFixtureServer(new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: ssrHtml }],
+      ["/app.js", { type: "text/javascript; charset=utf-8", body: aotBundle.outputText }],
+    ]));
+    const chromium = loadChromium();
+    const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+      await page.waitForFunction(() => Boolean(window.__READY__));
+
+      const res = await page.evaluate(async () => {
+        const stay = document.getElementById("stay");
+        const gone = window.__GONE__;
+        stay.msg = "ReactiveAfterLateSpec";
+        await stay.$whenRendered();
+        return {
+          stayHydrated: stay.hydratedCount,
+          stayText: stay.querySelector(".msg")?.textContent,
+          goneHydrated: gone.hydratedCount,
+        };
+      });
+
+      assert.equal(res.stayHydrated, 1, "waiting connected instance must hydrate once spec & runtime become ready");
+      assert.equal(res.stayText, "ReactiveAfterLateSpec");
+      assert.equal(res.goneHydrated, 0, "disconnected waiting instance must be cleaned up and not hydrate");
+    } finally {
+      await browser.close();
+      await server.close();
+    }
+  } finally {
+    await rm(tmp, { force: true, recursive: true });
+  }
+});
+
