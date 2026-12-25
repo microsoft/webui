@@ -2108,19 +2108,19 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
       };
 
       // Append duplicate of skipped prefix key `1`.
-      let case1 = mkHostAndRep();
+      const case1 = mkHostAndRep();
       case1.set([r1, r2, r3, { id: 1, v: 'dup' }]);
       syncRepeat(case1.host, case1.rep);
       assert.deepEqual(case1.rep.keyState!.keys, [], 'append colliding with skipped prefix must fall back');
 
       // Prepend duplicate of skipped suffix key `3`.
-      let case2 = mkHostAndRep();
+      const case2 = mkHostAndRep();
       case2.set([{ id: 3, v: 'dup' }, r1, r2, r3]);
       syncRepeat(case2.host, case2.rep);
       assert.deepEqual(case2.rep.keyState!.keys, [], 'prepend colliding with skipped suffix must fall back');
 
       // Delete + duplicate key (`[r1, { id: 1 }]`).
-      let case3 = mkHostAndRep();
+      const case3 = mkHostAndRep();
       case3.set([r1, { id: 1, v: 'dup' }]);
       syncRepeat(case3.host, case3.rep);
       assert.deepEqual(case3.rep.keyState!.keys, [], 'delete with duplicate of prefix key must fall back');
@@ -2224,32 +2224,131 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
       syncRepeat(throwHost, throwRep);
       assert.deepEqual(retried, [x2Next, x1Next]);
 
-      // 5. Throwing DOM move inside reconcileByKey clears state.keys rather than committing
-      //    keys ahead of a failed DOM placement, so a subsequent sync never trusts stale keys.
+      // 5. Throwing DOM move inside reconcileByKey keeps instances/keys untouched so retry
+      //    actually repairs the live DOM order (not merely committing keys positionally).
+      const moveBox = new LinkedContainer();
+      const moveAnchor = makeLinkedNode(8, 'anchor');
+      moveBox.insertBefore(moveAnchor, null);
       const m1 = { id: 'm1', v: 1 };
       const m2 = { id: 'm2', v: 2 };
       const m3 = { id: 'm3', v: 3 };
       let moveList = [m1, m2, m3];
       const moveInsts = moveList.map((v) => {
+        const el = makeLinkedNode(1, v.id);
+        moveBox.insertBefore(el, null);
         const inst = itemInstance(v);
         inst.meta = rowMeta;
+        inst.container = moveBox as unknown as ParentNode & Node;
+        inst.nodes = [el as unknown as Node];
         return inst;
       });
       let failMove = true;
       const moveHost = repeatHost(moveList, [], [], [], []);
       moveHost.$resolveValue = () => moveList;
-      moveHost.$insertInstanceBefore = () => {
+      moveHost.$insertInstanceBefore = (ref, cont, inst) => {
         if (failMove) {
           failMove = false;
           throw new Error('move failed');
         }
+        insertLinkedInstanceBefore(ref, cont, inst);
       };
       const moveRep = keyedRepeatBinding(moveList, moveInsts, 'id', ['m1', 'm2', 'm3']);
+      moveRep.container = moveBox as unknown as ParentNode & Node;
+      moveRep.start = moveAnchor as unknown as Comment;
       moveList = [m3, m1, m2];
       assert.throws(() => syncRepeat(moveHost, moveRep), /move failed/);
-      assert.deepEqual(moveRep.keyState!.keys, [], 'throwing DOM placement must clear key identity rather than committing stale keys');
+      assert.deepEqual(moveBox.labels(), ['m1', 'm2', 'm3'], 'DOM unchanged after failed first move');
+      assert.deepEqual(moveRep.keyState!.keys, ['m1', 'm2', 'm3'], 'key identity remains aligned with unmoved DOM');
       syncRepeat(moveHost, moveRep);
-      assert.deepEqual(moveRep.keyState!.keys, ['m3', 'm1', 'm2'], 'subsequent sync re-establishes key identity cleanly');
+      assert.deepEqual(moveRep.keyState!.keys, ['m3', 'm1', 'm2']);
+      assert.deepEqual(moveBox.labels(), ['m3', 'm1', 'm2'], 'retry repairs actual DOM order');
+
+      // 6. Throwing insertion in pureBatch ($mb) on replacement and prepend leaves zero detached
+      //    rows or stale keys in rep.instances/keyState so retry inserts into exact DOM order.
+      const bpMeta = { h: '<li></li>', fs: 3 as const, dp: { item: [0] }, bp: [[], [], [], [], [], []] as unknown as TemplateInstance['meta']['bp'] };
+      const bpBox = new LinkedContainer();
+      const bpAnchor = makeLinkedNode(8, 'bp-anchor');
+      bpBox.insertBefore(bpAnchor, null);
+      const b1 = { id: 'b1' }, b2 = { id: 'b2' };
+      const b3 = { id: 'b3' }, b4 = { id: 'b4' };
+      const b0 = { id: 'b0' };
+      let bpList = [b1, b2];
+      const mkBpInst = (val: { id: string }) => {
+        const el = makeLinkedNode(1, val.id);
+        const inst = itemInstance(val);
+        inst.meta = bpMeta;
+        inst.container = bpBox as unknown as ParentNode & Node;
+        inst.nodes = [el as unknown as Node];
+        return inst;
+      };
+      const bpInsts = bpList.map((v) => {
+        const inst = mkBpInst(v);
+        bpBox.insertBefore(inst.nodes[0] as unknown as LinkedNode, null);
+        return inst;
+      });
+      let failBatchInsert = false;
+      const bpHost: RepeatHost = {
+        ...repeatHost(bpList, [], [], [], []),
+        $resolveValue: () => bpList,
+        $removeInstance: (inst) => {
+          for (const n of inst.nodes) {
+            const ln = n as unknown as LinkedNode;
+            ln.parentNode?.removeChild(ln);
+          }
+        },
+        $insertInstanceBefore: insertLinkedInstanceBefore,
+        $mb: (_rep, items, start, end, cont, out, outStart, ref, beforeInsert) => {
+          const count = end - start;
+          const staged = beforeInsert ? new Array<TemplateInstance>(count) : null;
+          let cursor = outStart;
+          for (let i = start; i < end; i++) {
+            const inst = mkBpInst(items[i] as { id: string });
+            if (staged) staged[i - start] = inst;
+            else out[cursor++] = inst;
+          }
+          if (staged) ref = beforeInsert!();
+          if (failBatchInsert) {
+            failBatchInsert = false;
+            throw new Error('batch insert failed');
+          }
+          for (let i = 0; i < count; i++) {
+            insertLinkedInstanceBefore(ref, cont, staged ? staged[i] : out[outStart + i]);
+          }
+          if (staged) {
+            const tailLen = out.length - outStart;
+            if (tailLen > 0) {
+              out.length = outStart + count + tailLen;
+              out.copyWithin(outStart + count, outStart, outStart + tailLen);
+            }
+            for (let i = 0; i < count; i++) out[cursor++] = staged[i];
+          }
+          return cursor;
+        },
+      };
+      const bpRep = keyedRepeatBinding(bpList, bpInsts, 'id', ['b1', 'b2']);
+      bpRep.container = bpBox as unknown as ParentNode & Node;
+      bpRep.start = bpAnchor as unknown as Comment;
+
+      // 6a. Same-length full replacement throws during insertBefore: must not leave detached rows paired with stale keys.
+      bpList = [b3, b4];
+      failBatchInsert = true;
+      assert.throws(() => syncRepeat(bpHost, bpRep), /batch insert failed/);
+      assert.deepEqual(bpBox.labels(), []);
+      assert.equal(bpRep.instances.length, 0);
+      assert.deepEqual(bpRep.keyState!.keys, []);
+      syncRepeat(bpHost, bpRep);
+      assert.deepEqual(bpBox.labels(), ['b3', 'b4'], 'retry after failed pureBatch replacement populates DOM');
+      assert.deepEqual(bpRep.keyState!.keys, ['b3', 'b4']);
+
+      // 6b. Prepend throws during insertBefore: existing connected rows and keys stay intact and retry prepends cleanly.
+      bpList = [b0, b3, b4];
+      failBatchInsert = true;
+      assert.throws(() => syncRepeat(bpHost, bpRep), /batch insert failed/);
+      assert.deepEqual(bpBox.labels(), ['b3', 'b4']);
+      assert.deepEqual(bpRep.keyState!.keys, ['b3', 'b4']);
+      syncRepeat(bpHost, bpRep);
+      assert.deepEqual(bpBox.labels(), ['b0', 'b3', 'b4'], 'retry after failed pureBatch prepend inserts in exact order');
+      assert.deepEqual(bpRep.keyState!.keys, ['b0', 'b3', 'b4']);
     } finally {
       console.warn = origWarn;
     }

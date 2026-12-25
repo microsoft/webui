@@ -1912,11 +1912,16 @@ export class TemplateElement extends HTMLElement {
         if (staged) staged[idx - start] = inst;
         else out[cursor++] = inst;
       }
+      if (staged) ref = beforeInsert!();
+      if (count > 0) container.insertBefore(frag ?? (staged ? staged[0] : out[outStart]).nodes[0], ref);
       if (staged) {
-        ref = beforeInsert!();
+        const n = out.length;
+        if (n > outStart) {
+          out.length = n + count;
+          out.copyWithin(outStart + count, outStart, n);
+        }
         for (let i = 0; i < count; i++) out[cursor++] = staged[i];
       }
-      if (cursor > outStart) container.insertBefore(frag ?? out[outStart].nodes[0], ref);
       return cursor;
     }
     return -1;
