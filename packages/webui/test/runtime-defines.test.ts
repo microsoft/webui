@@ -120,33 +120,48 @@ test("createViteConfig, createEsbuildOptions, and createRolldownOptions auto-wir
   assert.equal(viteRollup.plugins?.length, 1);
   assert.deepEqual(
     viteRollup.plugins![0].config({ define: viteRollup.define }, { command: "serve" }),
-    { define: { __WEBUI_DEV__: "true" } },
+    { define: { __WEBUI_DEV__: "true", __WEBUI_FEATURES__: String(RUNTIME_FEATURE_ALL) } },
   );
-  // Composing `{ ...viteRollup.define, APP_FLAG: '"true"' }` still enables dev during `vite serve`.
+  // Composing `{ ...viteRollup.define, APP_FLAG: '"true"' }` still enables dev + all features during `vite serve`.
   assert.deepEqual(
     viteRollup.plugins![0].config(
       { define: { ...viteRollup.define, APP_FLAG: '"true"' } },
       { command: "serve" },
     ),
-    { define: { __WEBUI_DEV__: "true" } },
+    { define: { __WEBUI_DEV__: "true", __WEBUI_FEATURES__: String(RUNTIME_FEATURE_ALL) } },
   );
   assert.equal(
     viteRollup.plugins![0].config({ define: viteRollup.define }, { command: "build" }),
     undefined,
   );
   assert.equal(
-    viteRollup.plugins![0].config({ define: { __WEBUI_DEV__: "globalThis.__CUSTOM_DEV__" } }, { command: "serve" }),
+    viteRollup.plugins![0].config(
+      { define: { __WEBUI_DEV__: "globalThis.__CUSTOM_DEV__", __WEBUI_FEATURES__: "4" } },
+      { command: "serve" },
+    ),
     undefined,
   );
   assert.equal(viteRollup.build.rollupOptions?.output.onlyExplicitManualChunks, true);
   assert.equal(typeof viteRollup.build.rollupOptions?.output.manualChunks, "function");
 
-  const viteExplicitDev = createViteConfig(built, { define: { __WEBUI_DEV__: "false" } });
+  const viteExplicitDev = createViteConfig(built, {
+    define: { __WEBUI_DEV__: "false", __WEBUI_FEATURES__: "4" },
+  });
   assert.deepEqual(viteExplicitDev.define, {
     __WEBUI_DEV__: "false",
-    __WEBUI_FEATURES__: String(RUNTIME_FEATURE_FOR | RUNTIME_FEATURE_CLIENT_MOUNT),
+    __WEBUI_FEATURES__: "4",
   });
   assert.equal(viteExplicitDev.plugins, undefined);
+
+  // Explicit feature override keeps `__WEBUI_FEATURES__` fixed in `vite serve` while still flipping `__WEBUI_DEV__`.
+  const viteExplicitFeature = createViteConfig(built, { defines: { hydrate: false } });
+  assert.deepEqual(
+    viteExplicitFeature.plugins![0].config(
+      { define: viteExplicitFeature.define },
+      { command: "serve" },
+    ),
+    { define: { __WEBUI_DEV__: "true" } },
+  );
 
   const viteRolldown = createViteConfig(built, { bundler: "rolldown", defines: false });
   assert.equal(viteRolldown.define, undefined);

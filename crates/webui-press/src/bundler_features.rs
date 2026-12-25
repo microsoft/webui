@@ -216,6 +216,7 @@ fn scan_press_html_features(text: &str, kind: HtmlScanKind, mask: &mut u32) {
             i += 1;
             continue;
         };
+        let tag_open = i;
         i = tag.end;
         if tag.closing {
             ns.exit_tag(tag.name);
@@ -227,13 +228,24 @@ fn scan_press_html_features(text: &str, kind: HtmlScanKind, mask: &mut u32) {
             apply_tag_attr_features(tag.attrs, mask);
         }
         if !tag.self_closing && in_html {
-            // `build.rs::protect_pre_blocks` protects `<pre>` blocks in markdown
-            // `page_contents` only; region/component `<pre>` bodies stay live.
-            if is_raw_text_element(tag.name)
-                || (kind == HtmlScanKind::PageContent && tag.name.eq_ignore_ascii_case("pre"))
-            {
+            if is_raw_text_element(tag.name) {
                 i = find_raw_text_close(bytes, i, tag.name);
                 continue;
+            }
+            // Match `build.rs::protect_pre_blocks` exactly: only lowercase
+            // `<pre>` with a matching lowercase `</pre>` in markdown
+            // `page_contents` is protected from compilation.
+            if kind == HtmlScanKind::PageContent
+                && tag.name == "pre"
+                && matches!(
+                    bytes.get(tag_open + 4),
+                    Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')
+                )
+            {
+                if let Some(rel_end) = text[tag_open..].find("</pre>") {
+                    i = tag_open + rel_end + "</pre>".len();
+                    continue;
+                }
             }
         }
         ns.enter_tag(tag.name, tag.attrs, tag.self_closing);
@@ -328,6 +340,32 @@ fn apply_internal_specifier_features(specifier: &str, mask: &mut u32) {
     }
 }
 
+struct ScriptWorklist {
+    pending: Vec<PathBuf>,
+    queued: HashSet<PathBuf>,
+}
+
+impl ScriptWorklist {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            queued: HashSet::new(),
+        }
+    }
+
+    /// Deduplicate on enqueue and bound queued work to `MAX_FEATURE_SCAN_FILES`.
+    fn enqueue(&mut self, path: PathBuf) -> bool {
+        if !self.queued.insert(path.clone()) {
+            return true;
+        }
+        if self.queued.len() > MAX_FEATURE_SCAN_FILES {
+            return false;
+        }
+        self.pending.push(path);
+        true
+    }
+}
+
 /// Scan script text using `StaticImportScanner::scan_ownership()`, returning
 /// `false` when it must fail closed to `FEATURE_ALL` (dynamic template/asset
 /// registration, escaped identifiers, external npm component imports, parse
@@ -338,7 +376,7 @@ fn scan_press_script_text(
     path: &Path,
     text: &str,
     mask: &mut u32,
-    pending_scripts: &mut Vec<PathBuf>,
+    worklist: &mut ScriptWorklist,
 ) -> bool {
     if text.contains("registerTemplate")
         || text.contains("defineComponentAsset")
@@ -365,7 +403,9 @@ fn scan_press_script_text(
             let Some(resolved) = resolve_press_script_specifier(dir, &specifier) else {
                 return false;
             };
-            pending_scripts.push(resolved);
+            if !worklist.enqueue(resolved) {
+                return false;
+            }
         } else if is_dynamic_registration_specifier(&specifier) {
             return false;
         } else if is_known_internal_package(&specifier) {
@@ -382,7 +422,7 @@ fn scan_press_dir_features(
     root: &Path,
     mask: &mut u32,
     scanned: &mut usize,
-    pending_scripts: &mut Vec<PathBuf>,
+    worklist: &mut ScriptWorklist,
 ) -> bool {
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
@@ -420,10 +460,14 @@ fn scan_press_dir_features(
             } else if FEATURE_SCAN_SCRIPT_EXTENSIONS.contains(&ext) {
                 let name = entry.file_name();
                 if !is_non_runtime_script_name(&name.to_string_lossy()) {
-                    if *scanned + pending_scripts.len() >= MAX_FEATURE_SCAN_FILES {
+                    let Ok(resolved) = resolve_existing_path(&path) else {
+                        return false;
+                    };
+                    if *scanned + worklist.queued.len() >= MAX_FEATURE_SCAN_FILES
+                        || !worklist.enqueue(resolved)
+                    {
                         return false;
                     }
-                    pending_scripts.push(path);
                 }
             }
         }
@@ -448,7 +492,7 @@ pub(crate) fn derive_press_runtime_features(
 ) -> u32 {
     let mut mask = webui::FEATURE_HYDRATE;
     let mut scanned = 0_usize;
-    let mut pending_scripts: Vec<PathBuf> = Vec::new();
+    let mut worklist = ScriptWorklist::new();
     let mut scanner = StaticImportScanner::new();
 
     for html in html_inputs.template_and_regions {
@@ -460,8 +504,7 @@ pub(crate) fn derive_press_runtime_features(
 
     for source in component_sources {
         let path = Path::new(source);
-        if !path.is_dir()
-            || !scan_press_dir_features(path, &mut mask, &mut scanned, &mut pending_scripts)
+        if !path.is_dir() || !scan_press_dir_features(path, &mut mask, &mut scanned, &mut worklist)
         {
             return webui::FEATURE_ALL;
         }
@@ -469,14 +512,33 @@ pub(crate) fn derive_press_runtime_features(
 
     if let Some(root) = root_bundle {
         if let Some(script) = &root.script_path {
-            pending_scripts.push(script.clone());
+            let Ok(resolved) = resolve_existing_path(script) else {
+                return webui::FEATURE_ALL;
+            };
+            if !worklist.enqueue(resolved) {
+                return webui::FEATURE_ALL;
+            }
         }
-        pending_scripts.extend(root.component_scripts.iter().cloned());
+        for script in &root.component_scripts {
+            let Ok(resolved) = resolve_existing_path(script) else {
+                return webui::FEATURE_ALL;
+            };
+            if !worklist.enqueue(resolved) {
+                return webui::FEATURE_ALL;
+            }
+        }
     }
 
     let inline_path = config_dir.join("<inline-script>.ts");
     for page in page_bundles {
-        pending_scripts.extend(page.component_scripts.iter().cloned());
+        for script in &page.component_scripts {
+            let Ok(resolved) = resolve_existing_path(script) else {
+                return webui::FEATURE_ALL;
+            };
+            if !worklist.enqueue(resolved) {
+                return webui::FEATURE_ALL;
+            }
+        }
         for script in &page.explicit_scripts {
             match script {
                 ScriptSource::Inline(code) => {
@@ -488,27 +550,25 @@ pub(crate) fn derive_press_runtime_features(
                             &inline_path,
                             code,
                             &mut mask,
-                            &mut pending_scripts,
+                            &mut worklist,
                         )
                     {
                         return webui::FEATURE_ALL;
                     }
                 }
                 ScriptSource::File(rel) => {
-                    pending_scripts.push(config_dir.join(rel));
+                    let Ok(resolved) = resolve_existing_path(&config_dir.join(rel)) else {
+                        return webui::FEATURE_ALL;
+                    };
+                    if !worklist.enqueue(resolved) {
+                        return webui::FEATURE_ALL;
+                    }
                 }
             }
         }
     }
 
-    let mut visited_scripts: HashSet<PathBuf> = HashSet::with_capacity(pending_scripts.len());
-    while let Some(path) = pending_scripts.pop() {
-        let Ok(resolved) = resolve_existing_path(&path) else {
-            return webui::FEATURE_ALL;
-        };
-        if !visited_scripts.insert(resolved.clone()) {
-            continue;
-        }
+    while let Some(resolved) = worklist.pending.pop() {
         if has_allowed_extension(&resolved, FEATURE_SCAN_NON_SCRIPT_EXTENSIONS) {
             continue;
         }
@@ -518,13 +578,7 @@ pub(crate) fn derive_press_runtime_features(
         let Some(text) = read_feature_scan_file(&resolved, &mut scanned) else {
             return webui::FEATURE_ALL;
         };
-        if !scan_press_script_text(
-            &mut scanner,
-            &resolved,
-            &text,
-            &mut mask,
-            &mut pending_scripts,
-        ) {
+        if !scan_press_script_text(&mut scanner, &resolved, &text, &mut mask, &mut worklist) {
             return webui::FEATURE_ALL;
         }
     }
@@ -883,6 +937,29 @@ mod tests {
         );
         assert_eq!(page_content_only, webui::FEATURE_HYDRATE);
 
+        // Uppercase `<PRE>` or mixed-case `</PRE>` in page_contents is NOT protected by
+        // `build.rs::protect_pre_blocks`, so live directives inside it must still be scanned.
+        for snippet in [
+            "<PRE><for each=\"x in xs\"><span>{{x}}</span></for></PRE>",
+            "<pre><for each=\"x in xs\"><span>{{x}}</span></for></PRE>",
+        ] {
+            let uppercase_pre = derive_press_runtime_features(
+                &[],
+                None,
+                &[],
+                PressHtmlInputs {
+                    template_and_regions: &[],
+                    page_contents: &[snippet],
+                },
+                Path::new("."),
+            );
+            assert_eq!(
+                uppercase_pre,
+                webui::FEATURE_HYDRATE | webui::FEATURE_FOR | webui::FEATURE_CLIENT_MOUNT,
+                "unprotected {snippet} must retain repeat bits"
+            );
+        }
+
         // Live `<for>` inside a region `<pre>` is NOT protected by `protect_pre_blocks` and must retain repeat bits.
         let region_pre = derive_press_runtime_features(
             &[],
@@ -1051,6 +1128,32 @@ mod tests {
             dir.path(),
         );
         assert_eq!(oversized_mask, webui::FEATURE_ALL);
+
+        // Repeated shared imports across a fan-out chain are deduplicated on enqueue
+        // so `pending` stays bounded by unique files rather than multiplying quadratically.
+        let fanout = tempfile::tempdir()?;
+        fs::write(fanout.path().join("leaf.ts"), "export const leaf = 1;\n")?;
+        for idx in 0..8 {
+            let mut src = String::new();
+            for _ in 0..50 {
+                src.push_str("import './leaf.js';\n");
+            }
+            if idx + 1 < 8 {
+                src.push_str(&format!("import './node-{}.js';\n", idx + 1));
+            }
+            fs::write(fanout.path().join(format!("node-{idx}.ts")), src)?;
+        }
+        let fanout_mask = derive_press_runtime_features(
+            &[],
+            Some(&RootBundleEntry {
+                script_path: Some(fanout.path().join("node-0.ts")),
+                component_scripts: Vec::new(),
+            }),
+            &[],
+            PressHtmlInputs::default(),
+            fanout.path(),
+        );
+        assert_eq!(fanout_mask, webui::FEATURE_HYDRATE);
         Ok(())
     }
 }
