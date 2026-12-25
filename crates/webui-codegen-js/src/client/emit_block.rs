@@ -229,7 +229,8 @@ fn analyze_blocks(meta: &ComponentMeta) -> Vec<BlockAnalysis> {
         let is_leaf_row = block.blueprint.is_some()
             && block.skip_mode == 3
             && repeat_vars[bi].is_some()
-            && !used_in_foreign[bi];
+            && !used_in_foreign[bi]
+            && can_unroll_mount_html(&block.html, &block.layout);
         let leaf_only = is_leaf_row && !used_by_cond[bi];
 
         out.push(BlockAnalysis {
@@ -1366,7 +1367,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             if removable {
                 let _ = writeln!(
                     out,
-                    "  const _rf=new Array({});\n  let _rfi=0;",
+                    "  const _rfs=new Array({});\n  let _rfk=0;",
                     self.block.refs.len() * 2
                 );
             }
@@ -1376,14 +1377,14 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 push_prop_access(out, "h", name);
                 let _ = write!(out, "={el};");
                 if removable {
-                    out.push_str("_rf[_rfi++]=");
+                    out.push_str("_rfs[_rfk++]=");
                     push_js_string(out, name);
-                    let _ = write!(out, ";_rf[_rfi++]={el};");
+                    let _ = write!(out, ";_rfs[_rfk++]={el};");
                 }
                 out.push_str("}\n");
             }
             if removable {
-                out.push_str("  if(_rfi){if(_rfi<_rf.length)_rf.length=_rfi;v.rf=_rf;}\n");
+                out.push_str("  if(_rfk){if(_rfk<_rfs.length)_rfs.length=_rfk;v.rf=_rfs;}\n");
             }
         }
     }

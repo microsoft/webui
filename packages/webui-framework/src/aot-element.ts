@@ -88,6 +88,7 @@ declare const __WEBUI_DEV__: boolean;
 // ── AOT Template Registry & SSR Bootstrap State ─────────────────────
 
 const pendingDefinitions = new Map<string, CustomElementConstructor>();
+let bootstrapKnownTags: Set<string> | undefined;
 let aotRuntimeReady = false;
 let webuiDataParsed = false;
 let activeLeases: Set<() => void> | undefined;
@@ -106,7 +107,7 @@ const HYDRATION_NOTIFIED = 2;
 const AUTHORED_LIVE = 1;
 const AUTHORED_FLUSHING = 2;
 
-setKnownTagChecker((tag) => aotRegistry.has(tag) || pendingDefinitions.has(tag));
+setKnownTagChecker((tag) => aotRegistry.has(tag) || pendingDefinitions.has(tag) || !!bootstrapKnownTags?.has(tag));
 connectAotRegistry(
   (tag, spec) => {
     if (!aotRuntimeReady) return;
@@ -150,6 +151,14 @@ function loadBootstrapData(): void {
     const prev = window.__webui;
     if (typeof data.buildId === 'string' && prev?.buildId && prev.buildId !== data.buildId) {
       buildMismatch();
+    }
+    const incomingTemplates = data.templates;
+    if (incomingTemplates) {
+      const known = bootstrapKnownTags ??= new Set();
+      for (const t in incomingTemplates) known.add(t);
+      // AOT renders from `aotRegistry`; drop duplicate interpreted JSON TemplateMeta
+      // unless an interpreted registry was already present on `window.__webui`.
+      if (!prev?.templates) delete data.templates;
     }
     if (prev) {
       const { templates: pt, inventory: pi, styleInventory: psi, componentStyles: ps } = prev;
@@ -902,7 +911,7 @@ function writeTplState(host: AotElement, key: string, value: unknown): boolean {
   const ts = host.$ts ?? (host.$ts = Object.create(null) as Record<string, unknown>);
   const changed = !Object.hasOwn(ts, key) || !Object.is(ts[key], value);
   ts[key] = value;
-  if (host.$pr?.delete(key) || changed) { host[REQUEST_UPDATE](key); return true; }
+  if (host.$pr?.delete(key) || changed || host.$deferredSSR) { host[REQUEST_UPDATE](key); return true; }
   return false;
 }
 

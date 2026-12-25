@@ -476,4 +476,40 @@ AotProj.define("aot-proj");"#,
         "direct @microsoft/webui-framework/aot.js import must not emit PROJ-B003 fallback: {:?}",
         aot_proj_built.warnings
     );
+
+    // Non-root `<if>` block containing BOTH `w-ref` AND a leaf `<for>` must not shadow `_rf`.
+    let ref_leaf_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><ref-leaf></ref-leaf></body></html>"#,
+        ),
+        (
+            "ref-leaf/ref-leaf.html",
+            r#"<template><if condition="open"><div w-ref={panel}><ul><for each="r in rows" key="{{r.id}}"><li>{{r.label}}</li></for></ul></div></if></template>"#,
+        ),
+        (
+            "ref-leaf/ref-leaf.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework/aot.js";
+export class RefLeaf extends WebUIElement {
+  @observable open = false;
+  @observable rows: Array<{ id: number; label: string }> = [];
+  panel?: HTMLElement;
+}
+RefLeaf.define("ref-leaf");"#,
+        ),
+    ]);
+    let ref_leaf_built = build(BuildOptions {
+        app_dir: ref_leaf_app.path().to_path_buf(),
+        plugin: Some(Plugin::WebUI),
+        keep_client_templates: true,
+        ..BuildOptions::default()
+    })
+    .expect("ref-leaf build");
+    let ref_leaf_out =
+        emit_js_client(&ref_leaf_built.protocol, &JsClientOptions::default()).expect("emit");
+    assert!(
+        !ref_leaf_out.contains("const _rf="),
+        "ref-tracking array must not shadow imported `_rf` leaf repeat constructor:\n{ref_leaf_out}"
+    );
+    assert!(ref_leaf_out.contains("_rf("));
 }
