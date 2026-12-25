@@ -2783,7 +2783,7 @@ function mountTemplate(
       }
       formOk = true;
     } finally {
-      if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32)) && formState) {
+      if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32)) && formState !== undefined) {
         leaveFormHydration(root, host, formState, formOk);
       }
     }
