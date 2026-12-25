@@ -109,6 +109,25 @@ describe('streaming range state references', () => {
     );
   });
 
+  test('ignores inherited enumerable Object.prototype properties when checking empty records', () => {
+    const proto = Object.prototype as Record<string, unknown>;
+    Object.defineProperty(proto, '__webuiStreamingProtoTest', {
+      value: { polluted: true },
+      enumerable: true,
+      configurable: true,
+    });
+    try {
+      resolveRangeState(payload({ state: { shared: 'ok' } }), 0);
+      resolveRangeState(payload({ state: {} }), 1);
+      assert.deepEqual(
+        resolveRangeState(payload({ stateRef: 0, stateDelta: { extra: 1 } }), 2),
+        { shared: 'ok', extra: 1 },
+      );
+    } finally {
+      delete proto.__webuiStreamingProtoTest;
+    }
+  });
+
   test('rejects missing, unknown, forward, and malformed references', () => {
     assert.throws(
       () => resolveRangeState(payload({ stateRef: 0 }), 1),

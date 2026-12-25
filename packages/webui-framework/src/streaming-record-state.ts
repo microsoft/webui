@@ -21,7 +21,7 @@ let lastRangeSequence: number | undefined;
 let lastRangeState: Record<string, unknown> | undefined;
 
 function cloneState(s: Record<string, unknown>): Record<string, unknown> {
-  for (const k in s) if (s[k] && typeof s[k] === 'object') return structuredClone(s);
+  for (const v of Object.values(s)) if (v && typeof v === 'object') return structuredClone(s);
   return { ...s };
 }
 
@@ -52,12 +52,9 @@ export function resolveRangeState(
       }
       badState();
     }
-    if (incoming) {
-      for (const _ in incoming) {
-        lastRangeSequence = sequence;
-        lastRangeState = cloneState(incoming);
-        break;
-      }
+    if (incoming && Object.keys(incoming).length) {
+      lastRangeSequence = sequence;
+      lastRangeState = cloneState(incoming);
     }
     return incoming;
   }
