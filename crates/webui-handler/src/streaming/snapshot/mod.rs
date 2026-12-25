@@ -180,7 +180,7 @@ impl SessionState {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "streaming-tape"))]
     pub(crate) fn overlay(
         &mut self,
         state: SessionStateInput<'_>,

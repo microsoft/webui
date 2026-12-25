@@ -628,4 +628,170 @@ mod tests {
         assert_eq!(steps, 5);
         assert!(session.is_done());
     }
+
+    #[cfg(feature = "streaming-tape")]
+    #[test]
+    fn update_borrowed_tape_matches_value_update_and_lifecycle_errors() {
+        use webui_protocol::{ComponentData, InitialStateStrategy, StateProjectionMode};
+        use webui_state::JsonTapeBuf;
+
+        let make_protocol = |projected: bool| {
+            let mut parser = webui_parser::HtmlParser::new();
+            parser
+                .component_registry_mut()
+                .register_component(webui_parser::ComponentRegistration::new(
+                    "live-card",
+                    "<template shadowrootmode=\"open\"><p>{{title}}</p><span>{{count}}</span></template>",
+                    None,
+                    true,
+                ))
+                .expect("register component");
+            parser
+                .parse(
+                    "index.html",
+                    concat!(
+                        "<html><head></head><body>",
+                        r#"<boundary name="card"><live-card></live-card></boundary>"#,
+                        "</body></html>",
+                    ),
+                )
+                .expect("parse");
+            let mut proto = webui_protocol::WebUIProtocol::new(parser.into_fragment_records());
+            if projected {
+                proto.initial_state_strategy = InitialStateStrategy::Components as i32;
+                proto.components.insert(
+                    "live-card".to_string(),
+                    ComponentData {
+                        hydration_mode: StateProjectionMode::Keys as i32,
+                        hydration_keys: vec!["count".to_string(), "title".to_string()],
+                        uses_shadow_dom: true,
+                        ..Default::default()
+                    },
+                );
+            } else {
+                proto.components.insert(
+                    "live-card".to_string(),
+                    ComponentData {
+                        uses_shadow_dom: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            proto.populate_style_closures(&["index.html"]);
+            Arc::new(Protocol::new(proto))
+        };
+
+        for projected in [false, true] {
+            let protocol = make_protocol(projected);
+            let handler = Arc::new(WebUIHandler::new());
+            let mut value_session = StreamingSession::new(
+                Arc::clone(&handler),
+                Arc::clone(&protocol),
+                SessionOptions::new("index.html", "/"),
+            )
+            .expect("value session");
+            let mut tape_session = StreamingSession::new(
+                Arc::clone(&handler),
+                Arc::clone(&protocol),
+                SessionOptions::new("index.html", "/"),
+            )
+            .expect("tape session");
+
+            let mut scratch = JsonTapeBuf::new();
+
+            // 1. Invalid lifecycle: update before start must fail identically.
+            let pre_patch = r#"{"title":"early","count":1}"#;
+            let pre_val: Value = serde_json::from_str(pre_patch).expect("json");
+            let pre_tape = scratch.parse(pre_patch).expect("tape");
+            assert!(value_session
+                .update(crate::BoundaryInstanceId::from_raw(1), &pre_val)
+                .is_err());
+            assert!(tape_session
+                .update_borrowed_tape(crate::BoundaryInstanceId::from_raw(1), pre_tape)
+                .is_err());
+
+            // 2. Start & commit updatable boundary.
+            let initial_json = r#"{"title":"v0","count":0,"secret":"drop-when-projected"}"#;
+            let initial_val: Value = serde_json::from_str(initial_json).expect("json");
+            let v_start = value_session.start(&initial_val).expect("v start");
+            let t_start = tape_session
+                .start_tape(Arc::new(
+                    webui_state::OwnedJsonTape::parse_str(initial_json).expect("owned tape"),
+                ))
+                .expect("t start");
+            assert_eq!(v_start.bytes, t_start.bytes);
+            let id = v_start.boundary.expect("boundary").instance_id;
+
+            let v_res = value_session
+                .resume(id, &initial_val, BoundaryMode::Updatable)
+                .expect("v resume");
+            let t_res = tape_session
+                .resume_borrowed_tape(
+                    id,
+                    scratch.parse(initial_json).expect("tape"),
+                    BoundaryMode::Updatable,
+                )
+                .expect("t resume");
+            assert_eq!(v_res.bytes, t_res.bytes);
+
+            // 3. Multiple patches (escaped strings, nulls, dropped keys) reusing the same scratch
+            // JsonTapeBuf must match byte-for-byte.
+            for patch_str in [
+                r#"{"title":"v1 </script> \"quoted\" & <escaped>","count":42,"secret":"never-leaked"}"#,
+                r#"{"title":null,"count":99}"#,
+            ] {
+                let patch_val: Value = serde_json::from_str(patch_str).expect("json");
+                let patch_tape = scratch.parse(patch_str).expect("tape");
+                let v_bytes = value_session.update(id, &patch_val).expect("v update");
+                let t_bytes = tape_session
+                    .update_borrowed_tape(id, patch_tape)
+                    .expect("t update");
+                assert_eq!(
+                    v_bytes, t_bytes,
+                    "update_borrowed_tape diverged from update(&Value) (projected={projected})"
+                );
+            }
+
+            // 4. Invalid target & non-object patch must produce identical errors without advancing sequence.
+            let invalid_target = crate::BoundaryInstanceId::from_raw(999);
+            let valid_patch = r#"{"title":"bad-target","count":1}"#;
+            let valid_val: Value = serde_json::from_str(valid_patch).expect("json");
+            let valid_tape = scratch.parse(valid_patch).expect("tape");
+            let v_bad_id = value_session
+                .update(invalid_target, &valid_val)
+                .unwrap_err();
+            let t_bad_id = tape_session
+                .update_borrowed_tape(invalid_target, valid_tape)
+                .unwrap_err();
+            assert_eq!(v_bad_id.to_string(), t_bad_id.to_string());
+
+            let non_obj = "[1, 2, 3]";
+            let non_obj_val: Value = serde_json::from_str(non_obj).expect("json");
+            let non_obj_tape = scratch.parse(non_obj).expect("tape");
+            let v_non_obj = value_session.update(id, &non_obj_val).unwrap_err();
+            let t_non_obj = tape_session
+                .update_borrowed_tape(id, non_obj_tape)
+                .unwrap_err();
+            assert_eq!(v_non_obj.to_string(), t_non_obj.to_string());
+
+            // Follow-up valid update proves rejected calls did not advance the record sequence.
+            let seq_patch = r#"{"title":"post-error","count":100}"#;
+            let seq_val: Value = serde_json::from_str(seq_patch).expect("json");
+            let seq_tape = scratch.parse(seq_patch).expect("tape");
+            assert_eq!(
+                value_session.update(id, &seq_val).expect("v seq"),
+                tape_session
+                    .update_borrowed_tape(id, seq_tape)
+                    .expect("t seq")
+            );
+
+            // 5. Complete stream and verify post-completion update is rejected identically.
+            assert!(value_session.advance().expect("v done").done);
+            assert!(tape_session.advance().expect("t done").done);
+            let post_val: Value = serde_json::from_str(r#"{"count":100}"#).expect("json");
+            let post_tape = scratch.parse(r#"{"count":100}"#).expect("tape");
+            assert!(value_session.update(id, &post_val).is_err());
+            assert!(tape_session.update_borrowed_tape(id, post_tape).is_err());
+        }
+    }
 }

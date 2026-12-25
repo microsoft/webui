@@ -1,6 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+// Protocol types and Protobuf 3 wire codecs mirroring `proto/webui.proto`.
+// When editing `proto/webui.proto`, update the matching struct/enum/codec
+// entries below; `cargo test -p microsoft-webui-protocol` verifies every
+// message, field tag, oneof tag, and enum value against `proto/webui.proto`.
+
 /// Per-component metadata keyed by tag name.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
@@ -932,7 +937,7 @@ impl web_ui_fragment::Fragment {
         9 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Outlet(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Outlet(<WebUiFragmentOutlet as WireMessage>::decode_wire(sub, depth + 1)?)); Ok(()) } }
         10 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Boundary(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Boundary(Box::new(<WebUiFragmentBoundary as WireMessage>::decode_wire(sub, depth + 1)?))); Ok(()) } }
         11 => { *slot = Some(Self::BoundaryEnd(crate::wire::read_u32(wire_type, input)?)); Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl condition_expr::Expr {
@@ -947,7 +952,7 @@ impl condition_expr::Expr {
         2 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Not(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Not(Box::new(<NotCondition as WireMessage>::decode_wire(sub, depth + 1)?))); Ok(()) } }
         3 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Compound(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Compound(Box::new(<CompoundCondition as WireMessage>::decode_wire(sub, depth + 1)?))); Ok(()) } }
         4 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Identifier(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Identifier(<IdentifierCondition as WireMessage>::decode_wire(sub, depth + 1)?)); Ok(()) } }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl ComponentData {
@@ -990,7 +995,7 @@ impl WireMessage for ComponentData {
         12 => { self.ssr_only_html = crate::wire::read_bool(wire_type, input)?; Ok(()) }
         13 => { self.inert_ssr_only = crate::wire::read_bool(wire_type, input)?; Ok(()) }
         14 => { self.css_strategy = Some(crate::wire::read_i32(wire_type, input)?); Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for HydrationReadPlan {
@@ -1003,7 +1008,7 @@ impl WireMessage for HydrationReadPlan {
         1 => crate::wire::merge_message_repeated(wire_type, input, &mut self.roots, depth),
         2 => crate::wire::merge_message_repeated(wire_type, input, &mut self.nodes, depth),
         3 => { self.has_lazy_edges = crate::wire::read_bool(wire_type, input)?; Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for HydrationReadRoot {
@@ -1016,7 +1021,7 @@ impl WireMessage for HydrationReadRoot {
         1 => { self.key = crate::wire::read_string(wire_type, input)?; Ok(()) }
         2 => { self.node = crate::wire::read_u32(wire_type, input)?; Ok(()) }
         3 => { self.reaches_event = crate::wire::read_bool(wire_type, input)?; Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for HydrationReadNode {
@@ -1031,7 +1036,7 @@ impl WireMessage for HydrationReadNode {
         2 => crate::wire::merge_message_repeated(wire_type, input, &mut self.repeats, depth),
         3 => crate::wire::merge_message_repeated(wire_type, input, &mut self.scopes, depth),
         4 => { self.reads_event = crate::wire::read_bool(wire_type, input)?; Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for HydrationReadPath {
@@ -1042,7 +1047,7 @@ impl WireMessage for HydrationReadPath {
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => crate::wire::merge_message_repeated(wire_type, input, &mut self.path, depth),
         2 => { self.truthy = crate::wire::read_bool(wire_type, input)?; Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for HydrationReadRepeat {
@@ -1053,7 +1058,7 @@ impl WireMessage for HydrationReadRepeat {
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => crate::wire::merge_message_repeated(wire_type, input, &mut self.collection, depth),
         2 => { self.item = crate::wire::read_u32(wire_type, input)?; Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for HydrationReadField {
@@ -1064,7 +1069,7 @@ impl WireMessage for HydrationReadField {
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => { self.key = crate::wire::read_string(wire_type, input)?; Ok(()) }
         2 => { self.array_index = Some(crate::wire::read_u32(wire_type, input)?); Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for HydrationReadScope {
@@ -1075,7 +1080,7 @@ impl WireMessage for HydrationReadScope {
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => { self.node = crate::wire::read_u32(wire_type, input)?; Ok(()) }
         2 => { self.lazy_fragment = crate::wire::read_string(wire_type, input)?; Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for ComponentAssetStylePreload {
@@ -1086,7 +1091,7 @@ impl WireMessage for ComponentAssetStylePreload {
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => { self.root = crate::wire::read_string(wire_type, input)?; Ok(()) }
         2 => { self.style_hrefs.push(crate::wire::read_string(wire_type, input)?); Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WebUiProtocol {
@@ -1127,7 +1132,7 @@ impl WireMessage for WebUiProtocol {
         14 => crate::wire::merge_string_message_map(wire_type, input, &mut self.client_fragments, depth),
         15 => { self.asset_base = crate::wire::read_string(wire_type, input)?; Ok(()) }
         16 => crate::wire::merge_string_message_map(wire_type, input, &mut self.hydration_reads, depth),
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for ComponentStyleClosure {
@@ -1138,7 +1143,7 @@ impl WireMessage for ComponentStyleClosure {
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => { self.component_tags.push(crate::wire::read_string(wire_type, input)?); Ok(()) }
         2 => crate::wire::merge_u32_repeated(wire_type, input, &mut self.style_chunks),
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl StyleChunk {
@@ -1159,7 +1164,7 @@ impl WireMessage for StyleChunk {
         3 => { self.css_href = crate::wire::read_string(wire_type, input)?; Ok(()) }
         4 => { self.component_tags.push(crate::wire::read_string(wire_type, input)?); Ok(()) }
         5 => { self.css_strategy = Some(crate::wire::read_i32(wire_type, input)?); Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for FragmentList {
@@ -1170,7 +1175,7 @@ impl WireMessage for FragmentList {
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => crate::wire::merge_message_repeated(wire_type, input, &mut self.fragments, depth),
         2 => { self.contains_boundary = crate::wire::read_bool(wire_type, input)?; Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for WebUiFragment {
@@ -1179,7 +1184,7 @@ impl WireMessage for WebUiFragment {
     }
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1..=11 => web_ui_fragment::Fragment::merge_field(&mut self.fragment, tag, wire_type, input, depth),
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for WebUiFragmentBoundary {
@@ -1200,7 +1205,7 @@ impl WireMessage for WebUiFragmentBoundary {
         6 => { self.may_repeat = crate::wire::read_bool(wire_type, input)?; Ok(()) }
         8 => { self.fallback_fragment_id = crate::wire::read_string(wire_type, input)?; Ok(()) }
         9 => { self.deferrable = crate::wire::read_bool(wire_type, input)?; Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for WebUiFragmentRoute {
@@ -1231,7 +1236,7 @@ impl WireMessage for WebUiFragmentRoute {
         10 => { self.error_component = crate::wire::read_string(wire_type, input)?; Ok(()) }
         11 => { self.content_fragment_id = crate::wire::read_string(wire_type, input)?; Ok(()) }
         12 => { self.streaming_style_source = crate::wire::read_bool(wire_type, input)?; Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for WebUiFragmentOutlet {
@@ -1240,7 +1245,7 @@ impl WireMessage for WebUiFragmentOutlet {
     }
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => { self.streaming_style_source = crate::wire::read_bool(wire_type, input)?; Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for WebUiFragmentPlugin {
@@ -1249,7 +1254,7 @@ impl WireMessage for WebUiFragmentPlugin {
     }
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => { self.data = crate::wire::read_bytes(wire_type, input)?; Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for WebUiFragmentRaw {
@@ -1258,7 +1263,7 @@ impl WireMessage for WebUiFragmentRaw {
     }
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => { self.value = crate::wire::read_string(wire_type, input)?; Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for WebUiFragmentComponent {
@@ -1269,7 +1274,7 @@ impl WireMessage for WebUiFragmentComponent {
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => { self.fragment_id = crate::wire::read_string(wire_type, input)?; Ok(()) }
         2 => { self.streaming_style_source = crate::wire::read_bool(wire_type, input)?; Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl VirtualRepeatConfig {
@@ -1312,7 +1317,7 @@ impl WireMessage for VirtualRepeatConfig {
         12 => { self.is_aria_grid = crate::wire::read_bool(wire_type, input)?; Ok(()) }
         13 => { self.row_unit = crate::wire::read_string(wire_type, input)?; Ok(()) }
         14 => { self.column_unit = crate::wire::read_string(wire_type, input)?; Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for WebUiFragmentFor {
@@ -1327,7 +1332,7 @@ impl WireMessage for WebUiFragmentFor {
         2 => { self.collection = crate::wire::read_string(wire_type, input)?; Ok(()) }
         3 => { self.fragment_id = crate::wire::read_string(wire_type, input)?; Ok(()) }
         4 => crate::wire::merge_message_boxed_field(wire_type, input, &mut self.virtual_config, depth),
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for WebUiFragmentSignal {
@@ -1340,7 +1345,7 @@ impl WireMessage for WebUiFragmentSignal {
         1 => { self.value = crate::wire::read_string(wire_type, input)?; Ok(()) }
         2 => { self.raw = crate::wire::read_bool(wire_type, input)?; Ok(()) }
         3 => { self.raw_text_context = crate::wire::read_bool(wire_type, input)?; Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for WebUiFragmentIf {
@@ -1353,7 +1358,7 @@ impl WireMessage for WebUiFragmentIf {
         1 => crate::wire::merge_message_field(wire_type, input, &mut self.condition, depth),
         2 => { self.fragment_id = crate::wire::read_string(wire_type, input)?; Ok(()) }
         3 => { self.lazy = crate::wire::read_bool(wire_type, input)?; Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl ClientFragmentData {
@@ -1376,7 +1381,7 @@ impl WireMessage for ClientFragmentData {
         6 => { self.state_keys.push(crate::wire::read_string(wire_type, input)?); Ok(()) }
         7 => { self.state_mode = Some(crate::wire::read_i32(wire_type, input)?); Ok(()) }
         8 => { self.entry = crate::wire::read_bool(wire_type, input)?; Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for WebUiFragmentAttribute {
@@ -1399,7 +1404,7 @@ impl WireMessage for WebUiFragmentAttribute {
         6 => { self.attr_skip = crate::wire::read_bool(wire_type, input)?; Ok(()) }
         7 => { self.raw_value = crate::wire::read_bool(wire_type, input)?; Ok(()) }
         8 => crate::wire::merge_message_field(wire_type, input, &mut self.condition_tree, depth),
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for ConditionExpr {
@@ -1408,7 +1413,7 @@ impl WireMessage for ConditionExpr {
     }
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1..=4 => condition_expr::Expr::merge_field(&mut self.expr, tag, wire_type, input, depth),
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl Predicate {
@@ -1425,7 +1430,7 @@ impl WireMessage for Predicate {
         1 => { self.left = crate::wire::read_string(wire_type, input)?; Ok(()) }
         2 => { self.operator = crate::wire::read_i32(wire_type, input)?; Ok(()) }
         3 => { self.right = crate::wire::read_string(wire_type, input)?; Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for NotCondition {
@@ -1434,7 +1439,7 @@ impl WireMessage for NotCondition {
     }
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => crate::wire::merge_message_boxed_field(wire_type, input, &mut self.condition, depth),
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl CompoundCondition {
@@ -1451,7 +1456,7 @@ impl WireMessage for CompoundCondition {
         1 => crate::wire::merge_message_boxed_field(wire_type, input, &mut self.left, depth),
         2 => { self.op = crate::wire::read_i32(wire_type, input)?; Ok(()) }
         3 => crate::wire::merge_message_boxed_field(wire_type, input, &mut self.right, depth),
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
 impl WireMessage for IdentifierCondition {
@@ -1460,6 +1465,6 @@ impl WireMessage for IdentifierCondition {
     }
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => { self.value = crate::wire::read_string(wire_type, input)?; Ok(()) }
-        _ => crate::wire::skip_field(wire_type, input, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }

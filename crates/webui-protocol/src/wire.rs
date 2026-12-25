@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use std::fmt;
 
 /// Maximum nested message/group depth accepted during decode (DoS guard).
-pub(crate) const MAX_RECURSION_DEPTH: u8 = 64;
+/// Matches Protobuf's standard 100-level recursion limit so deeply nested
+/// compiled condition trees (e.g. 32+ nested negations) round-trip cleanly.
+pub(crate) const MAX_RECURSION_DEPTH: u8 = 100;
 
 /// Wire types defined by the Protocol Buffers binary wire specification.
 pub(crate) const WIRE_VARINT: u8 = 0;
@@ -45,6 +47,7 @@ pub(crate) enum WireError {
     UnexpectedEofFixed64Skip,
     UnexpectedEofFixed32Skip,
     UnexpectedEndGroup,
+    MismatchedEndGroup,
     InvalidWireType,
 }
 
@@ -72,9 +75,36 @@ impl fmt::Display for WireError {
             Self::UnexpectedEofFixed64Skip => "unexpected EOF skipping 64-bit field",
             Self::UnexpectedEofFixed32Skip => "unexpected EOF skipping 32-bit field",
             Self::UnexpectedEndGroup => "unexpected end-group wire type",
+            Self::MismatchedEndGroup => "end-group tag does not match opening start-group tag",
             Self::InvalidWireType => "invalid protobuf wire type",
         };
         f.write_str(msg)
+    }
+}
+
+/// Public Protobuf 3 binary encoding and decoding interface for all protocol
+/// messages and submessages (replaces `prost::Message`).
+pub trait ProtobufMessage: Sized {
+    /// Encode this message into Protobuf 3 binary wire bytes.
+    #[must_use]
+    fn encode_to_vec(&self) -> Vec<u8>;
+
+    /// Decode a message from Protobuf 3 binary wire bytes.
+    fn decode_from_slice(bytes: &[u8]) -> crate::Result<Self>;
+}
+
+impl<T: WireMessage> ProtobufMessage for T {
+    #[inline]
+    fn encode_to_vec(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        self.encode_wire(&mut buf);
+        buf
+    }
+
+    #[inline]
+    fn decode_from_slice(bytes: &[u8]) -> crate::Result<Self> {
+        Self::decode_wire(bytes, 0)
+            .map_err(|e| crate::ProtocolError::Validation(format!("Protobuf decode error: {e}")))
     }
 }
 
@@ -374,13 +404,17 @@ fn read_varint_slow(input: &mut &[u8]) -> Result<u64, WireError> {
 #[inline(always)]
 pub(crate) fn read_tag(input: &mut &[u8]) -> Result<(u32, u8), WireError> {
     let key = read_varint(input)?;
-    let wire_type = (key & 0x07) as u8;
-    let tag = key >> 3;
-    if tag == 0 || tag > u64::from(u32::MAX) {
+    // Protobuf field keys are 32-bit unsigned integers (29-bit field number + 3-bit wire type).
+    if key > u64::from(u32::MAX) {
         return Err(WireError::InvalidTag);
     }
+    let wire_type = (key & 0x07) as u8;
     #[allow(clippy::cast_possible_truncation)]
-    Ok((tag as u32, wire_type))
+    let tag = (key >> 3) as u32;
+    if tag == 0 {
+        return Err(WireError::InvalidTag);
+    }
+    Ok((tag, wire_type))
 }
 
 #[inline(always)]
@@ -562,18 +596,26 @@ fn merge_string_message_map_slow<V: WireMessage>(
                 let mut vsub = read_len_slice(field_wt, &mut sub)?;
                 value.merge_wire(&mut vsub, depth + 2)?;
             }
-            _ => skip_field(field_wt, &mut sub, depth + 1)?,
+            _ => skip_field(field_tag, field_wt, &mut sub, depth + 1)?,
         }
     }
     map.insert(key, value);
     Ok(())
 }
 
-/// Skip an unknown protobuf field iteratively (zero recursion; bounded group nesting).
+/// Skip an unknown protobuf field iteratively (zero recursion; bounded group
+/// nesting with strict start/end group tag matching).
 #[cold]
 #[inline(never)]
-pub(crate) fn skip_field(wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), WireError> {
-    let mut group_depth = 0u8;
+pub(crate) fn skip_field(
+    tag: u32,
+    wire_type: u8,
+    input: &mut &[u8],
+    depth: u8,
+) -> Result<(), WireError> {
+    let mut group_stack = [0u32; MAX_RECURSION_DEPTH as usize];
+    let mut group_depth = 0usize;
+    let mut current_tag = tag;
     let mut current_wt = wire_type;
     loop {
         match current_wt {
@@ -596,23 +638,29 @@ pub(crate) fn skip_field(wire_type: u8, input: &mut &[u8], depth: u8) -> Result<
                 *input = &input[4..];
             }
             WIRE_START_GROUP => {
-                group_depth = group_depth.saturating_add(1);
-                if depth.saturating_add(group_depth) > MAX_RECURSION_DEPTH {
+                let total_depth = usize::from(depth) + group_depth + 1;
+                if total_depth > usize::from(MAX_RECURSION_DEPTH) {
                     return Err(WireError::GroupRecursionLimit);
                 }
+                group_stack[group_depth] = current_tag;
+                group_depth += 1;
             }
             WIRE_END_GROUP => {
                 if group_depth == 0 {
                     return Err(WireError::UnexpectedEndGroup);
                 }
                 group_depth -= 1;
+                if group_stack[group_depth] != current_tag {
+                    return Err(WireError::MismatchedEndGroup);
+                }
             }
             _ => return Err(WireError::InvalidWireType),
         }
         if group_depth == 0 {
             return Ok(());
         }
-        let (_, next_wt) = read_tag(input)?;
+        let (next_tag, next_wt) = read_tag(input)?;
+        current_tag = next_tag;
         current_wt = next_wt;
     }
 }
@@ -663,5 +711,35 @@ mod tests {
         let (_, wt2) = read_tag(&mut s2).expect("tag2");
         merge_u32_repeated(wt2, &mut s2, &mut out).expect("unpacked");
         assert_eq!(out, vec![10, 200, 3000, 42]);
+    }
+
+    #[test]
+    fn read_tag_rejects_field_numbers_above_29_bits() {
+        // 80 80 80 80 10 = varint 2^32 (field number 2^29, wire type 0)
+        let mut input: &[u8] = &[0x80, 0x80, 0x80, 0x80, 0x10, 0x00];
+        assert_eq!(read_tag(&mut input), Err(WireError::InvalidTag));
+
+        // Maximum valid 29-bit field number: (1 << 29) - 1 = 536_870_911, wire type 0
+        let mut valid_buf = Vec::new();
+        encode_key((1 << 29) - 1, WIRE_VARINT, &mut valid_buf);
+        let mut valid_slice = valid_buf.as_slice();
+        assert_eq!(read_tag(&mut valid_slice), Ok(((1 << 29) - 1, WIRE_VARINT)));
+    }
+
+    #[test]
+    fn skip_field_rejects_mismatched_group_tags_and_accepts_matched_nested_groups() {
+        // 8b 01 = start group 17, 94 01 = end group 18 -> must reject
+        let mut mismatched: &[u8] = &[0x8b, 0x01, 0x94, 0x01];
+        let (tag, wt) = read_tag(&mut mismatched).expect("start group 17");
+        assert_eq!(
+            skip_field(tag, wt, &mut mismatched, 0),
+            Err(WireError::MismatchedEndGroup)
+        );
+
+        // Matched nested groups: start 17, start 18, varint field 1 = 5, end 18, end 17
+        let mut matched: &[u8] = &[0x8b, 0x01, 0x93, 0x01, 0x08, 0x05, 0x94, 0x01, 0x8c, 0x01];
+        let (tag, wt) = read_tag(&mut matched).expect("start group 17");
+        assert_eq!(skip_field(tag, wt, &mut matched, 0), Ok(()));
+        assert!(matched.is_empty());
     }
 }

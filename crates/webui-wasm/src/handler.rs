@@ -92,6 +92,9 @@ impl HandlerPluginKind {
     fn parse(name: &str) -> Result<Self, WasmError> {
         match name {
             "webui" => Ok(Self::WebUI),
+            "fast" | "fast-v2" | "fast-v3" => {
+                Err(WasmError::UnsupportedFastPlugin(name.to_string()))
+            }
             other => Err(WasmError::UnknownPlugin(other.to_string())),
         }
     }
@@ -240,6 +243,26 @@ impl Protocol {
 }
 
 /// A progressive HTML response driven one semantic step at a time from JavaScript.
+///
+/// `start()`, `resume()`, and `advance()` return
+/// `{ bytes, done, boundary? }`, where `bytes` is a `Uint8Array` and a boundary is
+/// `{ instanceId, declarationId, owner, name, key }`. Boundary keys retain
+/// their authored JSON type: strings are JavaScript strings and finite numbers
+/// are JavaScript numbers.
+///
+/// ```js
+/// const session = protocol.streamResponse('index.html', '/');
+/// let step = session.start(JSON.stringify(shellState));
+/// controller.enqueue(step.bytes);
+/// while (!step.done) {
+///   const { instanceId, name, key } = step.boundary;
+///   const state = await loadBoundary(name, key);
+///   step = session.resume(instanceId, JSON.stringify(state), 'updatable');
+///   controller.enqueue(step.bytes);
+///   step = session.advance();
+///   controller.enqueue(step.bytes);
+/// }
+/// ```
 #[cfg(feature = "handler-streaming")]
 #[wasm_bindgen]
 pub struct StreamingSession {
@@ -577,13 +600,20 @@ mod tests {
             Some(HandlerPluginKind::WebUI)
         );
         assert_eq!(parse_optional_plugin(None).unwrap(), None);
-        for unsupported in ["fast", "fast-v2", "fast-v3", "unknown"] {
-            let err = parse_optional_plugin(Some(unsupported)).unwrap_err();
+        for fast_name in ["fast", "fast-v2", "fast-v3"] {
+            let err = parse_optional_plugin(Some(fast_name)).unwrap_err();
             assert_eq!(
                 err.to_string(),
-                format!("Unknown plugin: {unsupported}. Use \"webui\".")
+                format!(
+                    "Plugin \"{fast_name}\" is not included in WASM bundles. Use a native Rust, Node, or FFI host for FAST hydration, or use \"webui\" / plain SSR in WASM."
+                )
             );
         }
+        let err = parse_optional_plugin(Some("unknown")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Unknown plugin: unknown. Use \"webui\" or omit the plugin for plain SSR."
+        );
     }
 
     #[test]
@@ -688,7 +718,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "parser")]
+    #[cfg(all(feature = "parser", feature = "handler-streaming"))]
     mod streaming_tests {
         use std::collections::HashMap;
 

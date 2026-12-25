@@ -16061,6 +16061,7 @@ mod tests {
         assert_eq!(sink.get_content(), r#"{"a":1,"z":2}"#);
     }
 
+    #[cfg(feature = "derive")]
     #[test]
     fn tape_and_derived_struct_match_value_projection_and_reserved_key_stripping() {
         #[derive(WebUIState)]

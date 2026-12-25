@@ -44,9 +44,14 @@ pub(crate) enum WasmError {
     #[cfg(feature = "handler-lite")]
     Render(webui_handler::HandlerError),
 
-    /// A requested handler plugin name is not supported.
+    /// A requested handler plugin name is not recognized.
     #[cfg(feature = "handler-lite")]
     UnknownPlugin(String),
+
+    /// A FAST hydration plugin was requested in a WASM bundle, which only ships
+    /// plain SSR and the `"webui"` plugin.
+    #[cfg(feature = "handler-lite")]
+    UnsupportedFastPlugin(String),
 
     /// The JavaScript render options object was invalid.
     #[cfg(feature = "handler-lite")]
@@ -73,8 +78,13 @@ impl fmt::Display for WasmError {
             Self::Render(err) => write!(f, "{err}"),
             #[cfg(feature = "handler-lite")]
             Self::UnknownPlugin(name) => {
-                write!(f, "Unknown plugin: {name}. Use \"webui\".")
+                write!(f, "Unknown plugin: {name}. Use \"webui\" or omit the plugin for plain SSR.")
             }
+            #[cfg(feature = "handler-lite")]
+            Self::UnsupportedFastPlugin(name) => write!(
+                f,
+                "Plugin \"{name}\" is not included in WASM bundles. Use a native Rust, Node, or FFI host for FAST hydration, or use \"webui\" / plain SSR in WASM."
+            ),
             #[cfg(feature = "handler-lite")]
             Self::InvalidOptions(msg) => write!(f, "Invalid render options: {msg}"),
         }

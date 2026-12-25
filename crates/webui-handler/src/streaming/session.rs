@@ -2066,6 +2066,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "fast-plugins")]
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn unmatched_route_callback_does_not_change_event_snapshot_or_state_ref() -> Result<()> {
@@ -2117,6 +2118,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "fast-plugins")]
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn matched_inline_route_content_can_call_a_nested_route_plugin() -> Result<()> {
@@ -2209,22 +2211,25 @@ mod tests {
         assert!(stream.advance()?.done);
         assert!(bytes.0.borrow().contains(r#""selection":{"id":"routed"}"#));
 
-        // FAST's route hook writes primitive state on the generated host.
-        // The checkpoint's selection.id cannot observe this primitive at all.
-        let handler = WebUIHandler::with_plugin(|| {
-            Box::new(crate::plugin::fast_v2::FastV2HydrationPlugin::new())
-        });
-        let mut sink = SharedSink::default();
-        let bytes = sink.clone();
-        let mut response = handler.stream_response(&protocol, &options, &mut sink)?;
-        assert!(response
-            .start(test_json!({"selection":"callback-visible"}))?
-            .boundary
-            .is_some());
-        assert!(bytes
-            .0
-            .borrow()
-            .contains(r#"<state-island selection="callback-visible""#));
+        #[cfg(feature = "fast-plugins")]
+        {
+            // FAST's route hook writes primitive state on the generated host.
+            // The checkpoint's selection.id cannot observe this primitive at all.
+            let handler = WebUIHandler::with_plugin(|| {
+                Box::new(crate::plugin::fast_v2::FastV2HydrationPlugin::new())
+            });
+            let mut sink = SharedSink::default();
+            let bytes = sink.clone();
+            let mut response = handler.stream_response(&protocol, &options, &mut sink)?;
+            assert!(response
+                .start(test_json!({"selection":"callback-visible"}))?
+                .boundary
+                .is_some());
+            assert!(bytes
+                .0
+                .borrow()
+                .contains(r#"<state-island selection="callback-visible""#));
+        }
         Ok(())
     }
 
