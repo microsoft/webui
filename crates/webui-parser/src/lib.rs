@@ -3987,12 +3987,28 @@ impl HtmlParser {
         result
     }
 
+    #[cold]
+    #[inline(never)]
+    fn reserved_named_for_source_collision_error(fragment_id: &str) -> ParserError {
+        Diagnostic::error("fragment id conflicts with a named <for> fragment")
+            .code(codes::INVALID_FOR_ID)
+            .component(fragment_id)
+            .element("for")
+            .help(format!(
+                "choose a different id; the fragment name '{fragment_id}' is already reserved by a named <for>"
+            ))
+            .into()
+    }
+
     fn parse_source(
         &mut self,
         fragment_id: &str,
         html_content: &str,
         is_transformed_component: bool,
     ) -> Result<()> {
+        if self.named_for_fragment_ids.contains(fragment_id) {
+            return Err(Self::reserved_named_for_source_collision_error(fragment_id));
+        }
         let fragment_key = fragment_id.to_string();
         let is_token_root = self.in_progress_fragments.is_empty();
         struct SavedRootInlineState {

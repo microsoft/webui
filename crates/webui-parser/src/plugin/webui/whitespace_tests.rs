@@ -966,6 +966,42 @@ fn named_for_context_variant_id_rejects_collision_with_existing_entry() -> Resul
         records.contains_key("rows-2~c1"),
         "existing entry record must remain intact after rejected collision"
     );
+
+    // Reverse order: parse a whitespace-sensitive named loop in normal + `<pre>` contexts
+    // first (`rows-1` and `rows-1~c1`), then attempt to parse an entry named `rows-1~c1`.
+    let mut rev_parser = crate::HtmlParser::new();
+    rev_parser.parse(
+        "first.html",
+        concat!(
+            "<div><for id=\"rows\" each=\"x in xs\">\n<span>{{x}}</span>\n</for></div>",
+            "<pre><for id=\"rows\" each=\"x in ys\" /></pre>",
+        ),
+    )?;
+    let rev_err = rev_parser
+        .parse("rows-1~c1", "<p>overwrite</p>")
+        .expect_err("later source ID colliding with reserved named <for> variant must fail");
+    match rev_err {
+        crate::ParserError::Template(diag) => {
+            assert_eq!(
+                diag.error_code(),
+                Some(crate::diagnostic::codes::INVALID_FOR_ID)
+            );
+        }
+        other => panic!("expected INVALID_FOR_ID diagnostic, got {other:?}"),
+    }
+    let rev_records = rev_parser.into_fragment_records();
+    let preserved_raw: String = rev_records["rows-1~c1"]
+        .fragments
+        .iter()
+        .filter_map(|f| match f.fragment.as_ref() {
+            Some(webui_protocol::web_ui_fragment::Fragment::Raw(r)) => Some(r.value.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        preserved_raw, "\n<span></span>\n",
+        "reserved preserving variant must remain intact after rejected reverse-order parse"
+    );
     Ok(())
 }
 
