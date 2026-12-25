@@ -370,63 +370,16 @@ function collectRepeatKeys(
   return sharedOrder ? 1 : 2;
 }
 
-// Reusable 5-slot dirty tracker for tiny OSR-friendly keyed fast-path loops:
-// `[dirtyCount, d0, d1, dMin, dMax]`. Plain array literal stays 100% side-effect-free for tree-shaking.
-const fastDirty = [0, -1, -1, 0, -1];
+// Reusable dirty-tracking scalars for tiny OSR-friendly keyed fast-path loops (side-effect-free for tree-shaking).
+let fdC = 0, fd0 = 0, fd1 = 0, fdLo = 0, fdHi = 0;
 
 function markFastDirty(pos: number): void {
-  const c = ++fastDirty[0];
-  if (c === 1) fastDirty[1] = pos;
-  else if (c === 2) fastDirty[2] = pos;
-  if (pos < fastDirty[3]) fastDirty[3] = pos;
-  if (pos > fastDirty[4]) fastDirty[4] = pos;
-}
-
-function rebindFastDirty(
-  instances: readonly TemplateInstance[],
-  items: readonly unknown[],
-  c: number,
-  d0: number,
-  d1: number,
-  lo: number,
-  hi: number,
-  gapStart: number,
-  gapLen: number,
-): void {
-  if (!c) return;
-  if (c <= 2) {
-    let s = instances[d0 < gapStart ? d0 : d0 + gapLen].scope!;
-    s.value = items[d0]; s.u = 1;
-    if (c === 2) {
-      s = instances[d1 < gapStart ? d1 : d1 + gapLen].scope!;
-      s.value = items[d1]; s.u = 1;
-    }
-    return;
+  if (++fdC === 1) fd0 = fdLo = fdHi = pos;
+  else {
+    if (fdC === 2) fd1 = pos;
+    if (pos < fdLo) fdLo = pos;
+    if (pos > fdHi) fdHi = pos;
   }
-  for (let pos = lo; pos <= hi; pos++) {
-    const s = instances[pos < gapStart ? pos : pos + gapLen].scope!;
-    if (!Object.is(s.value, items[pos])) { s.value = items[pos]; s.u = 1; }
-  }
-}
-
-function flushFastDirty(
-  host: RepeatHost,
-  instances: readonly TemplateInstance[],
-  items: readonly unknown[],
-  rep: RepeatBinding,
-  c: number,
-  d0: number,
-  d1: number,
-  lo: number,
-  hi: number,
-): void {
-  if (!c || host.$bp?.(rep, instances, items, c, d0, d1, lo, hi)) return;
-  if (c <= 2) {
-    flushRow(host, instances[d0], rep);
-    if (c === 2) flushRow(host, instances[d1], rep);
-    return;
-  }
-  for (let i = lo; i <= hi; i++) flushRow(host, instances[i], rep);
 }
 
 function scanKeys(
@@ -463,20 +416,20 @@ function syncKeyedFast(
   const path = state.path, prop = keyPropOf(path);
   const instances = rep.instances, oldKeys = state.keys;
   const oldLen = instances.length, newLen = items.length;
-  if (!oldLen || !newLen || newLen > oldLen || oldKeys.length !== oldLen) return false;
+  if (state.d || !newLen || newLen > oldLen || oldKeys.length !== oldLen) return false;
   const m0 = instances[0].meta;
   if (m0.fs !== 3 || (dpKind(m0, rep.itemVar) & 1) === 0) return false;
   const partial = !!rep.partial;
 
-  const prev0 = fastDirty[0], prev1 = fastDirty[1], prev2 = fastDirty[2], prev3 = fastDirty[3], prev4 = fastDirty[4];
-  fastDirty[0] = 0; fastDirty[1] = -1; fastDirty[2] = -1; fastDirty[3] = newLen; fastDirty[4] = -1;
+  const prev0 = fdC, prev1 = fd0, prev2 = fd1, prev3 = fdLo, prev4 = fdHi;
+  fdC = 0;
   let start = 0, oldEnd = oldLen, matched: 0 | 1 | 2 | 3 = 0;
-  let c = 0, d0 = -1, d1 = -1, lo = newLen, hi = -1;
+  let c = 0, d0 = 0, d1 = 0, lo = 0, hi = 0;
 
   try {
     start = scanKeys(rep, state, items, 0, 0, newLen, 1);
     if (start < 0) return false;
-    if (start === oldLen && start === newLen) {
+    if (start === oldLen) {
       matched = 1;
     } else if (newLen < oldLen || start < oldLen - 1) {
       oldEnd = scanKeys(rep, state, items, oldLen - 1, newLen - 1, newLen - start, -1);
@@ -485,40 +438,55 @@ function syncKeyedFast(
         if (oldEnd !== oldLen - (newLen - start)) return false;
         matched = 2;
       } else {
-        const a = start, b = oldEnd - 1;
-        if (b <= a) return false;
-        const itemA = items[a], itemB = items[b], instA = instances[a], instB = instances[b];
+        const b = oldEnd - 1;
+        if (b <= start) return false;
+        const itemA = items[start], itemB = items[b], instA = instances[start], instB = instances[b];
         const rA = checkRow(instB, itemA, m0, partial), rB = checkRow(instA, itemB, m0, partial);
-        const prevA = a > 0 ? lastInstanceNode(instances[a - 1]) : rep.start;
+        const prevA = start > 0 ? lastInstanceNode(instances[start - 1]) : rep.start;
         const prevB = lastInstanceNode(instances[b - 1]);
         if (
           rA < 0 || rB < 0 || !instA.nodes.length || !instB.nodes.length
           || !prevA || prevA.nextSibling !== instA.nodes[0]
           || !prevB || prevB.nextSibling !== instB.nodes[0]
           || (!rA && readKey(itemA, path, prop) !== oldKeys[b])
-          || (!rB && readKey(itemB, path, prop) !== oldKeys[a])
-          || scanKeys(rep, state, items, a + 1, a + 1, b - a - 1, 1) !== b
+          || (!rB && readKey(itemB, path, prop) !== oldKeys[start])
+          || scanKeys(rep, state, items, start + 1, start + 1, b - start - 1, 1) !== b
         ) return false;
-        if (!rA) markFastDirty(a);
+        if (!rA) markFastDirty(start);
         if (!rB) markFastDirty(b);
         matched = 3;
       }
     }
-    c = fastDirty[0]; d0 = fastDirty[1]; d1 = fastDirty[2]; lo = fastDirty[3]; hi = fastDirty[4];
+    c = fdC; d0 = fd0; d1 = fd1; lo = fdLo; hi = fdHi;
   } catch {
     return false;
   } finally {
-    fastDirty[0] = prev0; fastDirty[1] = prev1; fastDirty[2] = prev2; fastDirty[3] = prev3; fastDirty[4] = prev4;
+    fdC = prev0; fd0 = prev1; fd1 = prev2; fdLo = prev3; fdHi = prev4;
   }
 
   if (!matched) return false;
+  const b = oldEnd - 1, gap = matched === 2 ? oldEnd - start : 0;
   if (matched === 3) {
-    const a = start, b = oldEnd - 1, t = instances[a], k = oldKeys[a];
-    instances[a] = instances[b]; instances[b] = t;
-    oldKeys[a] = oldKeys[b]; oldKeys[b] = k;
+    const t = instances[start], k = oldKeys[start];
+    instances[start] = instances[b]; instances[b] = t;
+    oldKeys[start] = oldKeys[b]; oldKeys[b] = k;
   }
-  rebindFastDirty(instances, items, c, d0, d1, lo, hi, matched === 2 ? start : oldLen, matched === 2 ? oldEnd - start : 0);
-  if (matched === 2) {
+  if (c) {
+    if (c <= 2) {
+      let s = instances[d0 < start ? d0 : d0 + gap].scope!;
+      s.value = items[d0]; s.u = 1;
+      if (c === 2) {
+        s = instances[d1 < start ? d1 : d1 + gap].scope!;
+        s.value = items[d1]; s.u = 1;
+      }
+    } else {
+      for (let i = lo; i <= hi; i++) {
+        const s = instances[i < start ? i : i + gap].scope!;
+        if (!Object.is(s.value, items[i])) { s.value = items[i]; s.u = 1; }
+      }
+    }
+  }
+  if (gap) {
     for (let i = start; i < oldEnd; i++) host.$removeInstance(instances[i]);
     if (oldEnd < oldLen) {
       instances.copyWithin(start, oldEnd, oldLen);
@@ -526,14 +494,23 @@ function syncKeyedFast(
     }
     instances.length = oldKeys.length = newLen;
   } else if (matched === 3) {
-    const a = start, b = oldEnd - 1, instB = instances[a], instA = instances[b];
-    const afterA = b > a + 1 ? lastInstanceNode(instA)!.nextSibling : null;
+    const instB = instances[start], instA = instances[b];
+    const afterA = b > start + 1 ? lastInstanceNode(instA)!.nextSibling : null;
     const afterB = lastInstanceNode(instB)!.nextSibling;
+    state.d = true;
     host.$insertInstanceBefore(afterB, container, instA);
-    if (b > a + 1) host.$insertInstanceBefore(afterA, container, instB);
+    if (b > start + 1) host.$insertInstanceBefore(afterA, container, instB);
+    state.d = false;
   }
-  flushFastDirty(host, instances, items, rep, c, d0, d1, lo, hi);
-  if (matched === 2) host.$changeStructure();
+  if (c && !host.$bp?.(rep, instances, items, c, d0, d1, lo, hi)) {
+    if (c <= 2) {
+      flushRow(host, instances[d0], rep);
+      if (c === 2) flushRow(host, instances[d1], rep);
+    } else {
+      for (let i = lo; i <= hi; i++) flushRow(host, instances[i], rep);
+    }
+  }
+  if (gap) host.$changeStructure();
   return true;
 }
 
@@ -547,6 +524,7 @@ function commitKeyIdentity(state: RepeatKeyState): void {
 export function clearRepeatKeyState(state: RepeatKeyState): void {
   state.keys.length = state.nextKeys.length = 0;
   state.map.clear();
+  state.d = false;
 }
 
 function warnKeyFallback(rep: RepeatBinding, state: RepeatKeyState): void {
@@ -596,16 +574,16 @@ function reconcileByKey(
   const m0 = instances[0]?.meta;
   const k0 = dpKind(m0, rep.itemVar);
 
-  let start = 0;
-  let anyDirty = false;
-  while (start < oldLen && start < newLen && oldKeys[start] === nextKeys[start]) {
-    if (rebindRow(instances[start], items[start], rep, full, m0, k0)) anyDirty = true;
-    start++;
-  }
-  let oldEnd = oldLen;
-  let newEnd = newLen;
-  while (oldEnd > start && newEnd > start && oldKeys[oldEnd - 1] === nextKeys[newEnd - 1]) {
-    if (rebindRow(instances[--oldEnd], items[--newEnd], rep, full, m0, k0)) anyDirty = true;
+  const dirty = !!state.d;
+  let start = 0, oldEnd = oldLen, newEnd = newLen, anyDirty = false;
+  if (!dirty) {
+    while (start < oldEnd && start < newEnd && oldKeys[start] === nextKeys[start]) {
+      if (rebindRow(instances[start], items[start], rep, full, m0, k0)) anyDirty = true;
+      start++;
+    }
+    while (oldEnd > start && newEnd > start && oldKeys[oldEnd - 1] === nextKeys[newEnd - 1]) {
+      if (rebindRow(instances[--oldEnd], items[--newEnd], rep, full, m0, k0)) anyDirty = true;
+    }
   }
 
   const suffixLen = oldLen - oldEnd;
@@ -614,20 +592,21 @@ function reconcileByKey(
   let midCount = 0;
   let midInstances: TemplateInstance[] | undefined;
   let sources: Int32Array | undefined;
-  let moved = false;
+  let moved = dirty;
   let ref: Node | null = null;
 
   const map = state.map;
   map.clear();
   if (!midNewLen) {
-    for (let i = start; i < oldEnd; i++) { host.$removeInstance(instances[i]); changed = true; }
+    for (let i = start; i < oldEnd; i++) host.$removeInstance(instances[i]);
+    changed = true;
   } else {
     for (let i = oldEnd; i < oldLen && !(ref = instances[i].nodes[0] ?? null); i++);
     if (!ref) ref = repeatEndRef(rep, container);
     for (let i = start; i < oldEnd; i++) map.set(oldKeys[i], i);
     // Pure insertion (`start === oldEnd`, e.g. prepend) or pure replacement (0 reused keys in middle)
     // on blueprint-eligible rows: mount detached first, then remove old rows & insert in one pass.
-    let pureBatch = !!host.$mb && !!m0?.bp && (start === oldEnd || midNewLen > 1);
+    let pureBatch = !dirty && !!host.$mb && !!m0?.bp && (start === oldEnd || midNewLen > 1);
     if (pureBatch && oldEnd > start) {
       for (let i = start; i < newEnd; i++) if (map.has(nextKeys[i])) { pureBatch = false; break; }
     }
@@ -639,7 +618,7 @@ function reconcileByKey(
           if (oldEnd > start) {
             if (oldEnd - start === oldLen && oldLen > 1 && host.$rr) host.$rr(rep, container);
             else for (let i = start; i < oldEnd; i++) host.$removeInstance(instances[i]);
-            if (oldEnd < oldLen) {
+            if (suffixLen) {
               instances.copyWithin(start, oldEnd, oldLen);
               oldKeys.copyWithin(start, oldEnd, oldLen);
             }
@@ -686,10 +665,12 @@ function reconcileByKey(
     }
   }
 
+  const midEnd = start + midCount;
   if (midInstances || !midNewLen) {
     if (midCount) {
+      state.d = true;
       try {
-        const lis = moved ? computeLis(sources!, midCount) : undefined;
+        const lis = moved && !dirty ? computeLis(sources!, midCount) : undefined;
         let lisIdx = lis ? lis.length - 1 : -1;
         for (let i = midCount - 1; i >= 0; i--) {
           const instance = midInstances![i];
@@ -705,30 +686,31 @@ function reconcileByKey(
         }
       } catch (err) {
         map.clear();
-        for (let i = 0; i < midCount; i++) {
+        for (let i = midCount; i--;) {
           if (!sources![i]) host.$removeInstance(midInstances![i]);
         }
         throw err;
       }
     }
+    state.d = false;
     if (map.size) {
       changed = true;
       for (const oldIdx of map.values()) host.$removeInstance(instances[oldIdx]);
       map.clear();
     }
-    const nextCount = start + midCount + suffixLen;
-    if (suffixLen && start + midCount !== oldEnd) {
+    const nextCount = midEnd + suffixLen;
+    if (suffixLen && midEnd !== oldEnd) {
       if (nextCount > oldLen) instances.length = nextCount;
-      instances.copyWithin(start + midCount, oldEnd, oldLen);
+      instances.copyWithin(midEnd, oldEnd, oldLen);
     }
     for (let i = 0; i < midCount; i++) instances[start + i] = midInstances![i];
-    if (start + midCount !== newEnd) nextKeys.copyWithin(start + midCount, newEnd, newLen);
+    if (midEnd !== newEnd) nextKeys.copyWithin(midEnd, newEnd, newLen);
     instances.length = nextKeys.length = nextCount;
   }
   commitKeyIdentity(state);
   if (anyDirty) {
     for (let i = 0; i < instances.length; i++) {
-      if (i < start || i >= start + midCount || (sources && sources[i - start] > 0)) {
+      if (i < start || i >= midEnd || (sources && sources[i - start] > 0)) {
         flushRow(host, instances[i], rep);
       }
     }
@@ -771,7 +753,7 @@ export function syncRepeat(
   const state = rep.keyState;
   if (!full && state && syncKeyedFast(host, rep, items, container, state)) return;
   const order = state && items.length ? collectRepeatKeys(items, state, rep.instances) : 0;
-  if (order === 2 && state!.keys.length === rep.instances.length) {
+  if (order && (order === 2 || state!.d) && state!.keys.length === rep.instances.length) {
     reconcileByKey(host, rep, items, container, state!, full);
     return;
   }

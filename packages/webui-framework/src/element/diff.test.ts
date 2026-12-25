@@ -2450,6 +2450,84 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
       syncRepeat(rbHost, rbRep);
       assert.deepEqual(rbBox.labels(), ['x', 'a', 'y', 'b', 'c'], 'retry inserts x and y exactly once without duplicating y');
       assert.deepEqual(rbRep.keyState!.keys, ['x', 'a', 'y', 'b', 'c']);
+
+      // 9. Throwing fast-swap on nested key (`item.meta.id`): [a,b,c] -> [c,b,a] throws on first move;
+      //    retrying the same collection must repair the DOM to [c,b,a] instead of short-circuiting.
+      const fsBox = new LinkedContainer();
+      const fsAnchor = makeLinkedNode(8, 'fs-anchor');
+      fsBox.insertBefore(fsAnchor, null);
+      const fa = { meta: { id: 'a' } }, fb = { meta: { id: 'b' } }, fc = { meta: { id: 'c' } };
+      let fsList = [fa, fb, fc];
+      const fsInsts = fsList.map((v) => {
+        const el = makeLinkedNode(1, v.meta.id);
+        fsBox.insertBefore(el, null);
+        const inst = itemInstance(v);
+        inst.meta = rowMeta;
+        inst.container = fsBox as unknown as ParentNode & Node;
+        inst.nodes = [el as unknown as Node];
+        return inst;
+      });
+      let failFastSwap = true;
+      const fsHost: RepeatHost = {
+        ...repeatHost(fsList, [], [], [], []),
+        $resolveValue: () => fsList,
+        $insertInstanceBefore: (ref, cont, inst) => {
+          if (failFastSwap) {
+            failFastSwap = false;
+            throw new Error('fast swap failed');
+          }
+          insertLinkedInstanceBefore(ref, cont, inst);
+        },
+      };
+      const fsRep = keyedRepeatBinding(fsList, fsInsts, 'meta.id', ['a', 'b', 'c']);
+      fsRep.container = fsBox as unknown as ParentNode & Node;
+      fsRep.start = fsAnchor as unknown as Comment;
+      fsList = [fc, fb, fa];
+      assert.throws(() => syncRepeat(fsHost, fsRep), /fast swap failed/);
+      assert.deepEqual(fsBox.labels(), ['a', 'b', 'c']);
+      syncRepeat(fsHost, fsRep);
+      assert.deepEqual(fsBox.labels(), ['c', 'b', 'a'], 'retry after throwing fast-swap repairs DOM order');
+      assert.deepEqual(fsRep.keyState!.keys, ['c', 'b', 'a']);
+
+      // 10. Partial multi-move failure ([a,b,c,d] -> [d,c,a,b] where moving `c` succeeds and `d` throws):
+      //     restoring the original [a,b,c,d] references must repair the DOM back to [a,b,c,d].
+      const pmBox = new LinkedContainer();
+      const pmAnchor = makeLinkedNode(8, 'pm-anchor');
+      pmBox.insertBefore(pmAnchor, null);
+      const pa = { id: 'a' }, pb = { id: 'b' }, pc = { id: 'c' }, pd = { id: 'd' };
+      let pmList = [pa, pb, pc, pd];
+      const pmInsts = pmList.map((v) => {
+        const el = makeLinkedNode(1, v.id);
+        pmBox.insertBefore(el, null);
+        const inst = itemInstance(v);
+        inst.meta = rowMeta;
+        inst.container = pmBox as unknown as ParentNode & Node;
+        inst.nodes = [el as unknown as Node];
+        return inst;
+      });
+      let failSecondMove = true;
+      const pmHost: RepeatHost = {
+        ...repeatHost(pmList, [], [], [], []),
+        $resolveValue: () => pmList,
+        $insertInstanceBefore: (ref, cont, inst) => {
+          const id = (inst.scope!.value as { id: string }).id;
+          if (failSecondMove && id === 'd') {
+            failSecondMove = false;
+            throw new Error('second move failed');
+          }
+          insertLinkedInstanceBefore(ref, cont, inst);
+        },
+      };
+      const pmRep = keyedRepeatBinding(pmList, pmInsts, 'id', ['a', 'b', 'c', 'd']);
+      pmRep.container = pmBox as unknown as ParentNode & Node;
+      pmRep.start = pmAnchor as unknown as Comment;
+      pmList = [pd, pc, pa, pb];
+      assert.throws(() => syncRepeat(pmHost, pmRep), /second move failed/);
+      assert.deepEqual(pmBox.labels(), ['c', 'a', 'b', 'd'], 'c already moved before d threw');
+      pmList = [pa, pb, pc, pd];
+      syncRepeat(pmHost, pmRep);
+      assert.deepEqual(pmBox.labels(), ['a', 'b', 'c', 'd'], 'restoring original refs repairs DOM order after partial move throw');
+      assert.deepEqual(pmRep.keyState!.keys, ['a', 'b', 'c', 'd']);
     } finally {
       console.warn = origWarn;
     }
