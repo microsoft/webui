@@ -13,7 +13,7 @@ import {
   rangeChildAt,
 } from './element/markers.js';
 import { dotWalk } from './element/path.js';
-import { isComponentStyleMarker } from './element/style-markers.js';
+import { isComponentStyleResourceMarker } from './element/style-markers.js';
 import { fail } from './fail.js';
 import {
   enterFormHydration,
@@ -589,14 +589,25 @@ export function _ssi(
   return { e: idx.elements, c: idx.conds, r: idx.repeats, w: idx.raws };
 }
 
-/** First non-style-marker element child starting from `rs?.nextSibling ?? root.firstChild`. */
-export function _fc(root: Node, rangeStart?: Node): Element | null {
+/** First non-style-resource element child starting from `rs?.nextSibling ?? root.firstChild`. */
+export function _fc(root: Node | null | undefined, rangeStart?: Node): Element | null {
+  if (!root) return null;
   let node: ChildNode | null = rangeStart ? rangeStart.nextSibling : root.firstChild;
   while (node) {
-    if (node.nodeType === 1 && !isComponentStyleMarker(node as Element)) {
+    if (node.nodeType === 1 && !isComponentStyleResourceMarker(node as Element)) {
       return node as Element;
     }
     node = node.nextSibling;
+  }
+  return null;
+}
+
+/** Next non-style-resource element sibling after `el` (skips link/style/importmap markers). */
+export function _ns(el: Element | null | undefined): Element | null {
+  let node: Element | null = el ? el.nextElementSibling : null;
+  while (node) {
+    if (!isComponentStyleResourceMarker(node)) return node;
+    node = node.nextElementSibling;
   }
   return null;
 }

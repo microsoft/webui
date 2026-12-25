@@ -23,6 +23,7 @@ export {
   _lt,
   _mv,
   _ne,
+  _ns,
   _pr,
   _pt,
   _r,

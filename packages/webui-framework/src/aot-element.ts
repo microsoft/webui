@@ -91,8 +91,6 @@ const pendingDefinitions = new Map<string, CustomElementConstructor>();
 let aotRuntimeReady = false;
 let webuiDataParsed = false;
 let activeLeases: Set<() => void> | undefined;
-let holdStaticBootstrap = false;
-let heldStaticBootstrap: Record<string, unknown> | undefined;
 let staticHostHook: ((tag: string, spec: AotComponentSpec) => void) | undefined;
 
 const HYDRATION_COMPLETE_EVENT = 'webui:hydration-complete';
@@ -126,49 +124,70 @@ connectAotRegistry(
 
 export { registerAotTemplates };
 
+function mergeHexBits(current = '', delta = ''): string {
+  let merged = '';
+  for (let i = 0; delta && (i < current.length || i < delta.length); i++) {
+    merged += (+('0x' + (current[i] || 0)) | +('0x' + (delta[i] || 0))).toString(16);
+  }
+  return delta ? merged : current;
+}
+
 function loadBootstrapData(): void {
   if (webuiDataParsed || typeof document > 'u') return;
   const el = document.getElementById('webui-data');
   if (!el && document.readyState === 'loading') return;
   const text = el?.textContent;
-  let data: Record<string, unknown> | undefined;
+  let data: NonNullable<Window['__webui']> | undefined;
   if (text) {
     try {
-      data = JSON.parse(text) as Record<string, unknown>;
+      data = JSON.parse(text) as NonNullable<Window['__webui']>;
     } catch {
       // Ignore malformed bootstrap JSON
     }
   }
+  let incomingStyles: ComponentStyles | undefined;
   if (data) {
     const prev = window.__webui;
     if (typeof data.buildId === 'string' && prev?.buildId && prev.buildId !== data.buildId) {
       buildMismatch();
     }
-    const bag = (window.__webui ??= {});
-    if (data.state !== undefined && bag.state === undefined) {
-      bag.state = data.state as Record<string, unknown>;
+    if (prev) {
+      const { templates: pt, inventory: pi, styleInventory: psi, componentStyles: ps } = prev;
+      const incoming = data.templates, ns = data.componentStyles;
+      if (ps && !styleCatalogBridge && !window.__webuiRegisterComponentStyles) {
+        if (ns) {
+          if (ps.strategy !== ns.strategy) buildMismatch();
+          const nr = ns.resources, pr = ps.resources;
+          for (const id in pr) {
+            if (!Object.hasOwn(nr, id) || ((nr[id] as { css?: unknown }).css === null && (pr[id] as { css?: unknown }).css != null)) nr[id] = pr[id];
+          }
+          Object.assign(ns.closures, ps.closures);
+        } else {
+          data.componentStyles = ps;
+        }
+      }
+      if (pt) {
+        for (const t in incoming) {
+          if (!Object.hasOwn(pt, t) || (pt[t].se && !incoming[t].se)) pt[t] = incoming[t];
+        }
+        data.templates = pt;
+      }
+      if (pi) data.inventory = mergeHexBits(pi, data.inventory);
+      if (psi) data.styleInventory = mergeHexBits(psi, data.styleInventory);
+      Object.assign(prev, data);
+    } else {
+      window.__webui = data;
     }
-    if (typeof data.assetBase === 'string' && bag.assetBase === undefined) {
-      bag.assetBase = data.assetBase;
-    }
-    if (typeof data.buildId === 'string' && bag.buildId === undefined) {
-      bag.buildId = data.buildId;
-    }
-    if (typeof data.nonce === 'string' && bag.nonce === undefined) {
-      bag.nonce = data.nonce;
-    }
-    if (data.componentStyles && !bag.componentStyles) {
-      bag.componentStyles = data.componentStyles as ComponentStyles;
-      registerStyles(data.componentStyles);
-    }
+    incomingStyles = data.componentStyles;
   }
   el?.remove();
   webuiDataParsed = true;
+  if (incomingStyles !== undefined) registerStyles(incomingStyles);
 }
 
 function registerStyles(styles: unknown): void {
   if (!styles) return;
-  if (styleCatalogBridge) styleCatalogBridge[2](styles as ComponentStyles);
+  if (styleCatalogBridge) styleCatalogBridge[3](styles as ComponentStyles);
   else queueCatalogStyles(styles);
 }
 
@@ -259,7 +278,6 @@ function releaseSSRBootstrapState(): void {
   bag._sc?.();
   delete bag._sc;
   delete bag._sl;
-  if (holdStaticBootstrap && bag.state) heldStaticBootstrap = bag.state;
   if ('state' in bag) delete bag.state;
 }
 
@@ -563,6 +581,14 @@ function finishHostHydration(host: AotElement): void {
 
 // ── Pre-upgrade Property Capture ────────────────────────────────────
 
+function definePreUpgrade(host: Element, pu: Record<string, unknown>, k: string): void {
+  Object.defineProperty(host, k, {
+    configurable: true,
+    get: () => pu[k],
+    set: (v: unknown) => { if (host.matches(':defined')) pu[k] = v; },
+  });
+}
+
 function capturePreUpgrade(host: AotElement, observables: ReadonlySet<string>): void {
   const rec = host as unknown as Record<string, unknown>;
   let tr: readonly string[] | undefined;
@@ -571,7 +597,8 @@ function capturePreUpgrade(host: AotElement, observables: ReadonlySet<string>): 
     if (!isObs && !(tr ??= aotRegistry.get(host.localName)?.tr)?.includes(name)) continue;
     const pu = (host.$pu ??= (host.$pk = host.isConnected, Object.create(null) as Record<string, unknown>));
     pu[name] = rec[name];
-    delete rec[name];
+    if (isObs) delete rec[name];
+    else definePreUpgrade(host, pu, name);
   }
 }
 
@@ -920,7 +947,7 @@ function seedState(host: AotElement, state: Record<string, unknown> | undefined,
   if (!state || typeof state !== 'object') return;
   const obs = host['$on'](), spec = host['$s'], tr = spec?.tr, deferred = host['$dr'];
   for (const key of Object.keys(state)) {
-    if (!fromParent && deferred?.has(key)) continue;
+    if (deferred?.has(key)) continue;
     const val = state[key];
     if (obs.has(key)) {
       if (fromParent || host['$sas'](key)) (host as unknown as Record<string, unknown>)[`_${key}`] = val;
@@ -1038,17 +1065,16 @@ function mountHost(
   spec: AotComponentSpec,
   forceSSR: boolean,
   reconnecting: boolean,
-  useStaticBoot = false,
 ): void {
   if (host['$h']) return;
   const w = observingRender ? renderWork : undefined;
   const prev = w?.n(host);
   let shouldFinish = false;
+  let hydrationActive = false;
   try {
     const shadow = host.shadowRoot, shadowInit = spec.sd;
     const renderShadow = shadow ?? (shadowInit ? host.attachShadow(shadowInit === 1 ? OPEN_SHADOW : shadowInit) : null);
     let root: ShadowRoot | HTMLElement = host, isSSR = false, freshShadow = false;
-
     const resetRoot = reconnecting && (spec.st || host['$mr']);
     if (host['$mr']) host['$mr'] = false;
 
@@ -1090,100 +1116,102 @@ function mountHost(
     let deferredHydrationFinish = false;
 
     hydrationStart();
+    hydrationActive = true;
+    const preUpgrade = takePreUpgrade(host);
+    const pending = takePendingParentState(host);
+    let liveDelta: Record<string, unknown> | undefined;
+    let staging: DocumentFragment | Element | null = null;
     try {
-      const preUpgrade = takePreUpgrade(host);
-      const pending = takePendingParentState(host);
-      let liveDelta: Record<string, unknown> | undefined;
-      let staging: DocumentFragment | Element | null = null;
-      try {
-        if (!reconnecting) {
-          if (!primed) {
-            const boot = isSSR
-              ? (getSSRState<Record<string, unknown>>() ?? (useStaticBoot ? heldStaticBootstrap : undefined))
-              : activeBootstrapState;
-            if (boot) seedState(host, boot, false);
-          }
-          host['$dw'] = undefined;
-          if (pending?.s) seedState(host, pending.s, true);
-          if (pending?.d) isSSR ? (liveDelta = pending.d) : seedState(host, pending.d, true);
+      if (!reconnecting) {
+        if (!primed) {
+          const boot = isSSR ? getSSRState<Record<string, unknown>>() : activeBootstrapState;
+          if (boot) seedState(host, boot, false);
         }
-        if (!isSSR && preUpgrade) applyMap(host, preUpgrade, true);
+        host['$dw'] = undefined;
+        if (pending?.s) seedState(host, pending.s, true);
+        if (pending?.d) isSSR ? (liveDelta = pending.d) : seedState(host, pending.d, true);
+      }
+      if (!isSSR && preUpgrade) applyMap(host, preUpgrade, true);
 
-        if (isSSR) {
-          host['$r'] = spec.r.y(host, root, void 0);
-        } else if (!spec.se && spec.r.m) {
-          const tmp = spec.r.m(host, void 0, void 0, null);
-          staging = tmp.c as DocumentFragment | Element;
-          host['$r'] = tmp;
-        } else {
-          if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-            console.warn(
-              `[WebUI] <${host.localName}> was compiled as SSR-only so its client HTML was elided. Pass --keep-client-templates if you instantiate <${host.localName}> imperatively on the client.`,
-            );
-          }
-          host['$r'] = _vw(root, void 0, void 0, 0, 0, 0, noopPatch);
+      if (isSSR) {
+        host['$r'] = spec.r.y(host, root, void 0);
+      } else if (!spec.se && spec.r.m) {
+        const tmp = spec.r.m(host, void 0, void 0, null);
+        staging = tmp.c as DocumentFragment | Element;
+        host['$r'] = tmp;
+      } else {
+        if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+          console.warn(
+            `[WebUI] <${host.localName}> was compiled as SSR-only so its client HTML was elided. Pass --keep-client-templates if you instantiate <${host.localName}> imperatively on the client.`,
+          );
         }
-
-        host['$h'] = host['$ready'] = true;
-        unblockRenderWork(host);
-
-        if (isSSR && (liveDelta || preUpgrade || reconnecting)) {
-          clearRawCaches(host['$r']);
-          const deferred = host['$dr'];
-          applyMap(host, liveDelta, false, deferred);
-          applyMap(host, preUpgrade, true, deferred);
-        }
-
-        host['$sa']();
-        if (isSSR) {
-          const writes = host['$dr'];
-          if (writes) {
-            host['$dr'] = undefined;
-            for (const key of writes) markDirtyKey(host, key);
-            enqueueRender(host);
-            host[RENDER](true);
-          } else if (host[RENDER_PENDING]) {
-            host[RENDER](true);
-          }
-          if (reconnecting) host['$r'].up(host, host['$r'], void 0, void 0, true, true);
-        }
-        formOk = true;
-      } finally {
-        if (fc && formState !== undefined) fc[1](root, host, formState, formOk);
+        host['$r'] = _vw(root, void 0, void 0, 0, 0, 0, noopPatch);
       }
 
-      if (!isSSR && staging) {
-        const view = host['$r']!;
-        const meta = styleMetaShim(spec);
-        const hasLinks = !!(spec.hl && componentStyleRuntime?.hl?.(meta));
-        if (hasLinks) view.n = _cn(staging);
-        view.up(host, view, void 0, void 0, false, true);
-        if (hasLinks && deferClientTemplate(host, meta, root, staging, view)) {
-          host['$dm'] = true;
-          host['$ready'] = false;
-          deferredHydrationFinish = true;
-        } else {
-          _rc(view, staging, root);
-          view.c = root;
-          if (staging.firstChild) host.$b(() => { root.appendChild(staging!); });
-        }
+      host['$h'] = host['$ready'] = true;
+      unblockRenderWork(host);
+
+      if (isSSR && (liveDelta || preUpgrade || reconnecting)) {
+        clearRawCaches(host['$r']);
+        const deferred = host['$dr'];
+        applyMap(host, liveDelta, false, deferred);
+        applyMap(host, preUpgrade, true, deferred);
       }
 
-      if (!deferredHydrationFinish) shouldFinish = true;
+      host['$sa']();
+      if (isSSR) {
+        const writes = host['$dr'];
+        if (writes) {
+          host['$dr'] = undefined;
+          for (const key of writes) markDirtyKey(host, key);
+          enqueueRender(host);
+          host[RENDER](true);
+        } else if (host[RENDER_PENDING]) {
+          host[RENDER](true);
+        }
+        if (reconnecting) host['$r'].up(host, host['$r'], void 0, void 0, true, true);
+      }
+      formOk = true;
     } finally {
-      hydrationEnd();
+      if (fc && formState !== undefined) fc[1](root, host, formState, formOk);
     }
+
+    if (!isSSR && staging) {
+      const view = host['$r']!;
+      const meta = styleMetaShim(spec);
+      const hasLinks = !!(spec.hl && componentStyleRuntime?.hl?.(meta));
+      if (hasLinks) view.n = _cn(staging);
+      view.up(host, view, void 0, void 0, false, true);
+      if (hasLinks && deferClientTemplate(host, meta, root, staging, view)) {
+        host['$dm'] = true;
+        host['$ready'] = false;
+        deferredHydrationFinish = true;
+      } else {
+        _rc(view, staging, root);
+        view.c = root;
+        if (staging.firstChild) host.$b(() => { root.appendChild(staging!); });
+      }
+    }
+
+    if (!deferredHydrationFinish) shouldFinish = true;
   } catch (error) {
     renderWork?.x(host, error);
     if (!host['$h'] && styleGuarded.delete(host)) {
       componentStyleRuntime?.cm?.(null, host);
       finishRenderWork(host, STYLE_WORK);
     }
+    if (hydrationActive) { hydrationActive = false; hydrationEnd(); }
     throw error;
   } finally {
     w?.l(host, prev);
   }
-  if (shouldFinish) finishHostHydration(host);
+  if (hydrationActive) {
+    try {
+      if (shouldFinish) finishHostHydration(host);
+    } finally {
+      hydrationEnd();
+    }
+  }
 }
 
 function deliverHydration(this: AotElement): void {
@@ -1367,10 +1395,19 @@ export function startRuntime(options?: AotRuntimeOptions): void {
       bindAotStaticHostBridge({
         Base: AotElement,
         define: defineAotConstructor,
-        mount: (h, sp, f, r, sb) => mountHost(h as AotElement, sp, f, r, sb),
+        mount: (h, sp, f, r) => mountHost(h as AotElement, sp, f, r),
+        prime: (h, sp) => {
+          const el = h as AotElement;
+          if (el['$bp']) return;
+          el['$s'] = sp;
+          const boot = getSSRState<Record<string, unknown>>();
+          if (boot) {
+            seedState(el, boot, false);
+            el['$bp'] = true;
+          }
+        },
         attrRoot: specRootForAttribute,
         hasPending: (tag) => pendingDefinitions.has(tag),
-        holdBootstrap: () => { holdStaticBootstrap = true; },
         setHook: (fn) => { staticHostHook = fn; },
       });
       options.staticHosts();

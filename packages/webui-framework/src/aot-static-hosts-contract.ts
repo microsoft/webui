@@ -15,10 +15,10 @@ export interface AotStaticHostBridge {
     tag: string,
     spec: AotComponentSpec,
   ): void;
-  mount(host: AotHost, spec: AotComponentSpec, forceSSR: boolean, reconnecting: boolean, useStaticBoot?: boolean): void;
+  mount(host: AotHost, spec: AotComponentSpec, forceSSR: boolean, reconnecting: boolean): void;
+  prime(host: AotHost, spec: AotComponentSpec): void;
   attrRoot(spec: AotComponentSpec, attrName: string): string | undefined;
   hasPending(tag: string): boolean;
-  holdBootstrap(): void;
   setHook(fn: (tag: string, spec: AotComponentSpec) => void): void;
 }
 

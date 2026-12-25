@@ -62,16 +62,17 @@ function defineStaticHostFor(tag: string, spec: AotComponentSpec): void {
     return;
   }
   const b = bridge;
-  b.holdBootstrap();
   const Base = b.Base as unknown as new () => StaticHostInstance;
   class StaticAotHost extends Base {
     override connectedCallback(): void {
       const sp = this.$s ?? aotRegistry.get(this.localName);
       if (sp && !this.$h && !this.$mp && (this.shadowRoot || (!sp.sd && this.firstChild))) {
+        const hasPendingWrite = Boolean(peekPendingParentState(this) || this.$ts || this.$ds);
         this.$s = sp;
         this.$sr = true;
         this.$st = 1;
-        if (peekPendingParentState(this) || this.$ts || this.$ds) this.$wake(sp);
+        b.prime(this, sp);
+        if (hasPendingWrite) this.$wake(sp);
         return;
       }
       super.connectedCallback();
@@ -112,7 +113,7 @@ function defineStaticHostFor(tag: string, spec: AotComponentSpec): void {
     }
     private $wake(sp: AotComponentSpec): void {
       this.$st = 0;
-      b.mount(this, sp, true, false, true);
+      b.mount(this, sp, true, false);
     }
   }
   b.define(StaticAotHost as unknown as CustomElementConstructor, tag, spec);

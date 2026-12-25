@@ -133,10 +133,11 @@ fn analyze_blocks(meta: &ComponentMeta) -> Vec<BlockAnalysis> {
     // For each block: None = unvisited, Some(Some(chain)) = unique outer chain, Some(None) = dynamic.
     let mut outer_chains: Vec<Option<Option<Vec<String>>>> = vec![None; count];
 
-    // Worklist: (section_idx: None for root or Some(bi), enclosing_vars_outer_to_inner, in_foreign_ns)
-    let mut queue: Vec<(Option<usize>, Vec<String>, bool)> = vec![(None, Vec::new(), false)];
-    let mut visited_states: HashSet<(Option<usize>, Vec<String>, bool)> = HashSet::new();
-    visited_states.insert((None, Vec::new(), false));
+    // Worklist: (section_idx: None for root or Some(bi), enclosing_vars_outer_to_inner or None for dynamic, in_foreign_ns)
+    let mut queue: Vec<(Option<usize>, Option<Vec<String>>, bool)> =
+        vec![(None, Some(Vec::new()), false)];
+    let mut visited_states: HashSet<(Option<usize>, Option<Vec<String>>, bool)> = HashSet::new();
+    visited_states.insert((None, Some(Vec::new()), false));
 
     while let Some((sec, chain, parent_foreign)) = queue.pop() {
         let block = match sec {
@@ -152,7 +153,7 @@ fn analyze_blocks(meta: &ComponentMeta) -> Vec<BlockAnalysis> {
             if section_foreign {
                 used_in_foreign[c.block_index] = true;
             }
-            merge_outer_chain(&mut outer_chains[c.block_index], &chain);
+            merge_outer_chain(&mut outer_chains[c.block_index], chain.as_deref());
             if visited_states.insert((Some(c.block_index), chain.clone(), section_foreign)) {
                 queue.push((Some(c.block_index), chain.clone(), section_foreign));
             }
@@ -171,18 +172,20 @@ fn analyze_blocks(meta: &ComponentMeta) -> Vec<BlockAnalysis> {
             }
             // Keep the full runtime ScopeFrame stack (including shadowed frames) so
             // static `.p` hop counts always match runtime `s.p` chains exactly.
-            merge_outer_chain(&mut outer_chains[r.block_index], &chain);
+            merge_outer_chain(&mut outer_chains[r.block_index], chain.as_deref());
 
-            let mut next_chain = chain.clone();
-            next_chain.push(r.item_var.clone());
-            if next_chain.len() > 8 {
-                // Beyond tracked depth: mark callee dynamic so it resolves via `_rs(h, s, ...)`.
-                outer_chains[r.block_index] = Some(None);
-            } else if visited_states.insert((
-                Some(r.block_index),
-                next_chain.clone(),
-                section_foreign,
-            )) {
+            // Beyond tracked depth (8 frames), transition to a bounded dynamic-scope state (`None`)
+            // and continue traversing so shared descendant blocks still get analyzed for dynamic
+            // scope and foreign-namespace ancestry without losing cycle termination.
+            let next_chain = match &chain {
+                Some(c) if c.len() < 8 => {
+                    let mut next = c.clone();
+                    next.push(r.item_var.clone());
+                    Some(next)
+                }
+                _ => None,
+            };
+            if visited_states.insert((Some(r.block_index), next_chain.clone(), section_foreign)) {
                 queue.push((Some(r.block_index), next_chain, section_foreign));
             }
         }
@@ -273,10 +276,13 @@ fn html_has_foreign_container(html: &str) -> bool {
     false
 }
 
-fn merge_outer_chain(slot: &mut Option<Option<Vec<String>>>, incoming: &[String]) {
-    match slot {
-        None => *slot = Some(Some(incoming.to_vec())),
-        Some(Some(existing)) if existing.as_slice() != incoming => *slot = Some(None),
+fn merge_outer_chain(slot: &mut Option<Option<Vec<String>>>, incoming: Option<&[String]>) {
+    match (slot, incoming) {
+        (s, None) => *s = Some(None),
+        (s @ None, Some(inc)) => *s = Some(Some(inc.to_vec())),
+        (s @ Some(Some(_)), Some(inc)) if s.as_ref().and_then(|v| v.as_deref()) != Some(inc) => {
+            *s = Some(None);
+        }
         _ => {}
     }
 }
@@ -623,7 +629,12 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             let prev = tree.prev_sib_of[idx];
             let parent = tree.parent_of[idx];
             if prev > 0 {
-                let _ = writeln!(out, "  const _e{idx}=_e{prev}?.nextElementSibling;");
+                if ssr_root_skip {
+                    self.ctx.imports.need("_ns");
+                    let _ = writeln!(out, "  const _e{idx}=_ns(_e{prev});");
+                } else {
+                    let _ = writeln!(out, "  const _e{idx}=_e{prev}?.nextElementSibling;");
+                }
             } else if parent == 0 {
                 if ssr_root_skip {
                     self.ctx.imports.need("_fc");
@@ -631,6 +642,9 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 } else {
                     let _ = writeln!(out, "  const _e{idx}={root_var}.firstElementChild;");
                 }
+            } else if ssr_root_skip {
+                self.ctx.imports.need("_fc");
+                let _ = writeln!(out, "  const _e{idx}=_fc(_e{parent});");
             } else {
                 let _ = writeln!(out, "  const _e{idx}=_e{parent}?.firstElementChild;");
             }
