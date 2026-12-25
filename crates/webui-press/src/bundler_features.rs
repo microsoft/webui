@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 use webui_projection::StaticImportScanner;
 use webui_protocol::html_scan::{
-    find_cdata_end, find_comment_end, find_raw_text_close, is_raw_text_element, parse_html_tag,
-    ForeignNamespaceStack, HtmlAttrs,
+    find_cdata_end, find_comment_end, find_raw_text_close, find_tag_close, is_raw_text_element,
+    parse_html_tag, ForeignNamespaceStack, HtmlAttrs,
 };
 
 use crate::bundler::{
@@ -215,8 +215,12 @@ fn scan_press_html_features(text: &str, kind: HtmlScanKind, mask: &mut u32) {
             i = find_comment_end(bytes, i + 4);
             continue;
         }
-        if bytes[i..].starts_with(b"<![CDATA[") {
+        if !ns.is_html_context() && bytes[i..].starts_with(b"<![CDATA[") {
             i = find_cdata_end(bytes, i + 9);
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!") {
+            i = find_tag_close(bytes, i).map_or(bytes.len(), |c| c + 1);
             continue;
         }
         let Some(tag) = parse_html_tag(text, i) else {
@@ -1094,6 +1098,32 @@ mod tests {
         );
         assert_ne!(math_mask & webui::FEATURE_FOR, 0);
         assert_ne!(math_mask & webui::FEATURE_CLIENT_MOUNT, 0);
+
+        // In HTML context (and SVG `<foreignObject>` HTML integration points), `<![CDATA[` is
+        // parsed as a declaration ending at the first unquoted `>` (matching `html_parser.rs`),
+        // whereas foreign content (`<svg>`) skips CDATA through `]]>`.
+        for html_cdata in [
+            "<![CDATA[><for each=\"item in items\"><span>{{item}}</span></for>]]>",
+            "<svg><foreignObject><![CDATA[><for each=\"item in items\"><span>{{item}}</span></for>]]></foreignObject></svg>",
+        ] {
+            let html_cdata_mask =
+                derive_press_runtime_features(&[], None, &[], html(&[html_cdata]), Path::new("."));
+            assert_eq!(
+                html_cdata_mask,
+                webui::FEATURE_HYDRATE | webui::FEATURE_FOR | webui::FEATURE_CLIENT_MOUNT,
+                "HTML-context declaration boundary must scan live <for> in: {html_cdata}"
+            );
+        }
+        let svg_cdata_mask = derive_press_runtime_features(
+            &[],
+            None,
+            &[],
+            html(&[
+                "<svg><![CDATA[><for each=\"item in items\"><span>{{item}}</span></for>]]></svg>",
+            ]),
+            Path::new("."),
+        );
+        assert_eq!(svg_cdata_mask, webui::FEATURE_HYDRATE);
 
         // Custom elements starting with `script` or `style` (e.g. `_`/`.` in tag name) must not skip bodies.
         let custom_tag_mask = derive_press_runtime_features(
