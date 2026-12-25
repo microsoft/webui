@@ -634,16 +634,24 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   "return", "case", "throw", "typeof", "void", "in", "of", "new",
   "delete", "await", "yield", "else", "do", "instanceof", "export", "default",
 ]);
+const CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
+
+function isExprEnd(tok: JsTok | undefined): boolean {
+  if (!tok) return false;
+  if (tok.kind === "str") return true;
+  if (tok.kind === "id") return !REGEX_PRECEDING_KEYWORDS.has(tok.value);
+  return tok.value === ")" || tok.value === "]" || tok.value === "}" || tok.value === "++p" || tok.value === "--p";
+}
 
 function canStartRegex(prev: JsTok | undefined): boolean {
   if (!prev) return true;
-  if (prev.kind === "str") return false;
-  if (prev.kind === "id") return REGEX_PRECEDING_KEYWORDS.has(prev.value);
-  return prev.value !== ")" && prev.value !== "]" && prev.value !== "}";
+  if (prev.kind === "punct" && prev.value === ")c") return true;
+  return !isExprEnd(prev);
 }
 
 function tokenizeJs(raw: string): JsTok[] {
   const tokens: JsTok[] = [];
+  const parenControlStack: boolean[] = [];
   let i = 0;
   const len = raw.length;
   while (i < len) {
@@ -706,6 +714,25 @@ function tokenizeJs(raw: string): JsTok[] {
       const start = i++;
       while (i < len && isJsIdentChar(raw.charCodeAt(i))) i++;
       tokens.push({ kind: "id", value: raw.slice(start, i) });
+      continue;
+    }
+    if ((ch === "+" || ch === "-") && i + 1 < len && raw[i + 1] === ch) {
+      const postfix = isExprEnd(tokens[tokens.length - 1]);
+      tokens.push({ kind: "punct", value: postfix ? `${ch}${ch}p` : `${ch}${ch}` });
+      i += 2;
+      continue;
+    }
+    if (ch === "(") {
+      const prev = tokens[tokens.length - 1];
+      parenControlStack.push(prev?.kind === "id" && CONTROL_PAREN_KEYWORDS.has(prev.value));
+      tokens.push({ kind: "punct", value: "(" });
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      const isCtrl = parenControlStack.pop() ?? false;
+      tokens.push({ kind: "punct", value: isCtrl ? ")c" : ")" });
+      i++;
       continue;
     }
     tokens.push({ kind: "punct", value: ch });
