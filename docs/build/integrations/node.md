@@ -58,7 +58,13 @@ self-contained ESM module (`protocol.ssr.mjs` and `protocol.ssr.d.mts`) directly
 from the compiled protocol IR:
 
 ```js
-import { render, renderToBytes, streamResponse, renderPartial } from './dist/protocol.ssr.mjs';
+import {
+  render,
+  renderToBytes,
+  renderStreaming,
+  streamResponse,
+  renderPartial,
+} from './dist/protocol.ssr.mjs';
 
 const html = render({ title: 'Home', items }, { requestPath: '/items' });
 ```
@@ -204,8 +210,9 @@ Bun.serve({
 | `protocol.prepareState(state)` | Parse an immutable, process-local native state snapshot once |
 | `protocol.renderPrepared(state, options?)` | Render a prepared snapshot without serializing or parsing it again |
 | `protocol.renderPreparedWithPatch(state, patch, options?)` | Render a prepared snapshot overlaid with a small per-request top-level JSON patch without re-serializing or re-parsing the base snapshot |
-| `protocol.renderStream(state, onChunk, options?)` | Render with callbacks coalesced around a 16 KiB target before crossing into JavaScript |
-| `protocol.streamResponse(options?)` | Open a [progressive streaming session](#progressive-streaming) that returns one `Buffer` per host call |
+| `protocol.renderStream(state, onChunk, options?)` | Render buffered-mode HTML with callbacks coalesced around a 16 KiB target before crossing into JavaScript |
+| `protocol.renderStreaming(state, onChunk, options?)` | Render a one-shot [progressive streaming](#progressive-streaming) HTML response synchronously, committing every `<boundary>` inline as `"final"` and invoking `onChunk` with UTF-8 `Buffer` chunks at boundary checkpoints and terminal |
+| `protocol.streamResponse(options?)` | Open a host-driven [progressive streaming session](#progressive-streaming) that returns one `Buffer` per host call |
 | `protocol.renderPartial(state, entry, requestPath, inventory)` | Produce a complete partial-navigation JSON response |
 | `protocol.renderComponentTemplates(tags, inventory)` | Return on-demand template payloads |
 | `protocol.renderSharedTemplatesModule(entry?)` | Emit a content-addressed ES module (`{ fileName, content, buildId, inventory, cookieValue, components }`) registering compiled component templates for warm-load HTTP caching; bundle it (or map `@microsoft/webui-framework/templates.js` via `<script type="importmap">`), include `<script type="module" src="...">` before hydration on pages using `inventory`, persist `cookieValue` in a cookie/header, and memoize per `(buildId, entry)` or `fileName` |
@@ -1094,12 +1101,59 @@ the `webui` CLI explicitly when a filesystem-oriented build is preferred.
 
 ## Progressive Streaming
 
-`renderStream()` calls a synchronous callback and ignores its return value.
-It cannot wait for `response.write()` backpressure. Use a progressive session
-when the host needs to pace delivery or wait for boundary data.
+Choose the streaming entry point that matches how your server loads data and
+handles transport backpressure:
 
-`protocol.streamResponse()` inverts that. It opens a **session** whose methods
-return bytes, so your server owns the socket and backpressure:
+- **One-shot progressive SSR (`renderStreaming`):** when all request state is
+  already in memory and every `<boundary>` commits inline in document order as
+  `"final"`. Available on both native `Protocol` (`protocol.renderStreaming()`,
+  delivering UTF-8 `Buffer` chunks) and emitted AOT JS modules
+  (`renderStreaming()` from `protocol.ssr.mjs`, delivering UTF-8 `Uint8Array`
+  or `Buffer` chunks). Flushes are coalesced to committed `<boundary>`
+  checkpoints and the terminal record. Like `renderStream()`, `onChunk` runs
+  synchronously and its return value is ignored, so it cannot await
+  `response.write()` socket backpressure (`drain`) or perform async work between
+  boundaries; any exception thrown by `onChunk` aborts rendering immediately and
+  rethrows.
+- **Host-driven progressive SSR (`streamResponse`):** when your server needs
+  shell-first flushing, async data loading per boundary, out-of-order deferral,
+  live `update()` patches, or explicit socket backpressure.
+
+```js
+// Native @microsoft/webui (Buffer chunks)
+res.writeHead(200, {
+  'Content-Type': 'text/html; charset=utf-8',
+  'X-Accel-Buffering': 'no',
+});
+protocol.renderStreaming(state, (chunk) => {
+  res.write(chunk);
+}, { entry: 'index.html', requestPath: req.url });
+res.end();
+```
+
+```js
+// Emitted AOT JS module (Uint8Array / Buffer chunks, no native addon)
+import { renderStreaming } from './dist/protocol.ssr.mjs';
+
+res.writeHead(200, {
+  'Content-Type': 'text/html; charset=utf-8',
+  'X-Accel-Buffering': 'no',
+});
+renderStreaming(state, (chunk) => {
+  res.write(chunk);
+}, { entry: 'index.html', requestPath: req.url });
+res.end();
+```
+
+`renderStream()` (non-progressive buffered HTML chunked at ~16 KiB) and
+`renderStreaming()` (progressive `<boundary>` checkpoints) both invoke a
+synchronous callback and ignore its return value, so neither can wait for
+`response.write()` backpressure. Use `streamResponse()` when the host needs to
+pace delivery or wait for boundary data.
+
+`protocol.streamResponse()` (and `streamResponse()` on emitted `.ssr.mjs`)
+inverts that. It opens a **session** whose methods return bytes, so your server
+owns the socket and backpressure:
 
 ```js
 const session = protocol.streamResponse({

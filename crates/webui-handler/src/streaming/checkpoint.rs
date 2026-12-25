@@ -336,7 +336,8 @@ impl WebUIHandler {
                 (pending_deferred > 0).then_some(pending_deferred),
             ),
         };
-        if context.protocol.build_id.is_empty() {
+        let has_style_resources = component_styles.has_resources();
+        if context.protocol.build_id.is_empty() || (!first_checkpoint && !has_style_resources) {
             streaming_state(context)?.style_inventory_hex.clear();
         } else {
             let style_resource_index = context.style_resource_index;
@@ -425,7 +426,7 @@ impl WebUIHandler {
                     && context.route_index.has_routes()
                     && has_link_strategy)
                     .then_some(context.entry_id),
-                style_inventory: if first_checkpoint || !component_styles.is_empty() {
+                style_inventory: if first_checkpoint || has_style_resources {
                     style_inventory
                 } else {
                     ""

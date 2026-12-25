@@ -456,11 +456,19 @@ pub trait FlushWriter: ResponseWriter {
 ```
 
 `render_streaming` and `stream_response` accept a `FlushWriter`;
-`StreamingWriter` implements that trait. `resume` flushes immediately after the
-occurrence's hydration checkpoint. The matching `advance` separately flushes
-the following parent bytes through the next descriptor or terminal. Generated
-component span completions, state updates, and terminal records also flush. The
-normal `render` method still accepts any `ResponseWriter`.
+`StreamingWriter` implements that trait.
+
+- **Host-driven `stream_response` (shell-first):** `start` flushes the shell
+  through the first descriptor (or terminal), `resume` flushes immediately after
+  the occurrence's hydration checkpoint, and `advance` separately flushes the
+  following parent bytes through the next descriptor or terminal. Generated
+  component span completions, state updates, and terminal records also flush.
+- **One-shot `render_streaming` (coalesced):** borrows the caller's state and
+  commits every `<boundary>` inline as `Final`, coalescing transport flushes to
+  committed `<boundary>` checkpoints and the terminal record (omitting
+  pre-boundary shell and non-boundary component-span flushes).
+
+The normal `render` method still accepts any `ResponseWriter`.
 
 The entry template must load its application module with an early
 `<script type="module" async>` in `<head>`, before boundary content. See

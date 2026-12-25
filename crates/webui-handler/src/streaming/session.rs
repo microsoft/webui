@@ -548,22 +548,7 @@ impl SessionCore {
         if state_plan.has_route_host && reads_route_state && !state_plan.requires_full_state {
             state_plan = ContinuationStatePlan::full_state_for_route_plugin();
         }
-        Ok(Self {
-            vm: ContinuationVm::new(entry_id, protocol)?,
-            state_plan: Some(state_plan),
-            frozen_state: SessionState::empty(),
-            started: false,
-            done: false,
-            failed: false,
-            awaiting_advance: false,
-            render,
-            streaming: StreamingProgress::new(
-                protocol.component_index().len(),
-                protocol.style_resource_index().len(),
-                protocol.check_streaming_root_openings(),
-            ),
-            deferred_scratch: None,
-        })
+        Self::from_parts(protocol, entry_id, render, Some(state_plan))
     }
 
     pub(crate) fn new_one_shot(
@@ -575,9 +560,18 @@ impl SessionCore {
             return Err(HandlerError::MissingFragment(entry_id.to_string()));
         }
         let render = PersistentRenderState::new(handler.plugin_factory.map(|factory| factory()));
+        Self::from_parts(protocol, entry_id, render, None)
+    }
+
+    fn from_parts(
+        protocol: &Protocol,
+        entry_id: &str,
+        render: PersistentRenderState,
+        state_plan: Option<Arc<ContinuationStatePlan>>,
+    ) -> Result<Self> {
         Ok(Self {
             vm: ContinuationVm::new(entry_id, protocol)?,
-            state_plan: None,
+            state_plan,
             frozen_state: SessionState::empty(),
             started: false,
             done: false,
@@ -708,7 +702,8 @@ impl SessionCore {
     ///
     /// The synchronous helper has no async host handoff, so retaining the
     /// caller's state borrow for the complete traversal avoids both a state clone
-    /// and per-boundary context teardown while preserving every transport flush.
+    /// and per-boundary context teardown, while coalescing transport flushes to
+    /// committed `<boundary>` checkpoints and the terminal record.
     pub(crate) fn render_all(
         &mut self,
         call: SessionCall<'_, '_>,

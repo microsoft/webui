@@ -292,14 +292,41 @@ function _parseJsonStr(text) {
   JSON.parse(text);
   return _parseJsonFallback(text);
 }
-function _parseState(v) {
-  if (typeof v === "object" && v !== null && !(v instanceof Uint8Array)) return v;
-  if (typeof v === "string") return _parseJsonStr(v);
-  if (v instanceof Uint8Array) {
-    if (_td === null) _td = new TextDecoder("utf-8", { fatal: true });
-    return _parseJsonStr(_td.decode(v));
-  }
+const _toStr = Object.prototype.toString;
+function _unboxObj(v) {
+  const tag = _toStr.call(v);
+  if (tag === "[object Number]") { const n = Number(v); return Number.isFinite(n) ? n : null; }
+  if (tag === "[object String]") return String(v);
+  if (tag === "[object Boolean]") return Boolean.prototype.valueOf.call(v);
+  if (tag === "[object BigInt]") return BigInt.prototype.valueOf.call(v);
   return v;
+}
+function _parseState(v) {
+  if (typeof v === "object" && v !== null) {
+    if (v instanceof Uint8Array) {
+      if (_td === null) _td = new TextDecoder("utf-8", { fatal: true });
+      return _parseJsonStr(_td.decode(v));
+    }
+    if (typeof v.toJSON === "function") v = v.toJSON("");
+    if (v !== null && typeof v === "object" && !Array.isArray(v)) {
+      const p = Object.getPrototypeOf(v);
+      if (p !== Object.prototype && p !== null) v = _unboxObj(v);
+    }
+    return typeof v === "number" && !Number.isFinite(v) ? null : v;
+  }
+  if (typeof v === "string") return _parseJsonStr(v);
+  if (typeof v === "function") {
+    if (typeof v.toJSON === "function") {
+      v = v.toJSON("");
+      if (v !== null && typeof v === "object" && !Array.isArray(v)) {
+        const p = Object.getPrototypeOf(v);
+        if (p !== Object.prototype && p !== null) v = _unboxObj(v);
+      }
+      return typeof v === "number" && !Number.isFinite(v) ? null : v;
+    }
+    return undefined;
+  }
+  return typeof v === "number" && !Number.isFinite(v) ? null : v;
 }
 function _unwrapJson(v, key) {
   return v !== null && typeof v === "object" && typeof v.toJSON === "function" ? v.toJSON(key) : v;

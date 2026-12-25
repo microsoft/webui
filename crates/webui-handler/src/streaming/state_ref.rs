@@ -199,18 +199,24 @@ pub(super) fn commit_range_state(
             })
         });
 
-    if planned.is_none()
-        && !input.requires_full_state
-        && !has_present_narrow
-        && history.record_sequence.is_some()
-    {
+    if planned.is_none() && !has_present_narrow {
         let emitted_any = input.state.as_object().is_some_and(|obj| {
-            input.state_key_ids.iter().any(|&id| {
-                input
-                    .reachability
-                    .hydration_key(id)
-                    .is_some_and(|k| k != STATE_INJECT_KEY && obj.contains_key(k))
-            })
+            if input.requires_full_state {
+                let mut found = false;
+                obj.for_each_entry(&mut |k, _| {
+                    if !found && k != STATE_INJECT_KEY {
+                        found = true;
+                    }
+                });
+                found
+            } else {
+                input.state_key_ids.iter().any(|&id| {
+                    input
+                        .reachability
+                        .hydration_key(id)
+                        .is_some_and(|k| k != STATE_INJECT_KEY && obj.contains_key(k))
+                })
+            }
         });
         if !emitted_any {
             return;

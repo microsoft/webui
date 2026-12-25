@@ -58,14 +58,55 @@ describe('streaming range state references', () => {
   test('reuses an earlier non-empty range record across intervening empty records (OOO patches)', () => {
     resolveRangeState(payload({ state: { todos: [{ id: 1 }] } }), 0);
     resolveRangeState(payload({ state: {} }), 1);
+    resolveRangeState(payload({}), 2);
     const deferred = resolveRangeState(
       payload({ stateRef: 0, stateDelta: { summary: { count: 1 } } }),
-      2,
+      3,
     );
     assert.deepEqual(deferred, {
       todos: [{ id: 1 }],
       summary: { count: 1 },
     });
+  });
+
+  test('bounds history to the single most recent non-empty range record and rejects superseded refs', () => {
+    resolveRangeState(payload({ state: { a: 1 } }), 0);
+    const merged = resolveRangeState(
+      payload({ stateRef: 0, stateDelta: { b: 2 } }),
+      1,
+    );
+    assert.deepEqual(merged, { a: 1, b: 2 });
+
+    // Sequence 1 replaced sequence 0 as the sole retained reference base.
+    assert.throws(
+      () => resolveRangeState(payload({ stateRef: 0 }), 2),
+      /has no prior range record/,
+    );
+
+    const chained = resolveRangeState(
+      payload({ stateRef: 1, stateDelta: { c: 3 } }),
+      2,
+    );
+    assert.deepEqual(chained, { a: 1, b: 2, c: 3 });
+
+    // A new non-empty complete projection also supersedes the previous base.
+    resolveRangeState(payload({ state: { fresh: true } }), 3);
+    assert.throws(
+      () => resolveRangeState(payload({ stateRef: 2 }), 4),
+      /has no prior range record/,
+    );
+    assert.deepEqual(
+      resolveRangeState(payload({ stateRef: 3 }), 4),
+      { fresh: true },
+    );
+
+    // An initial empty {} record never becomes a referenceable base.
+    clearRangeState();
+    assert.deepEqual(resolveRangeState(payload({ state: {} }), 0), {});
+    assert.throws(
+      () => resolveRangeState(payload({ stateRef: 0 }), 1),
+      /has no prior range record/,
+    );
   });
 
   test('rejects missing, unknown, forward, and malformed references', () => {

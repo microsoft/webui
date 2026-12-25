@@ -221,9 +221,10 @@ export function renderToBytes(
 
 /**
  * Render a progressive streaming HTML response in one synchronous call,
- * borrowing `state` with zero deep cloning, committing every `<boundary>`
- * inline as `"final"`, and invoking `onChunk` with each UTF-8 chunk at
- * boundary flushes.
+ * avoiding deep cloning for JSON string/byte inputs (and snapshotting JS
+ * object inputs), committing every `<boundary>` inline as `"final"`, and
+ * invoking `onChunk` with each UTF-8 chunk at committed boundary checkpoints
+ * and the terminal record.
  */
 export function renderStreaming(
   state: object | string | Uint8Array,

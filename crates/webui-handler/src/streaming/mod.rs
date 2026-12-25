@@ -569,11 +569,13 @@ impl WebUIHandler {
     /// Render every runtime boundary in document order as final.
     ///
     /// Uses one prepared render context and borrows the caller's state for the
-    /// complete traversal. Every compiler-selected flush still reaches the
-    /// transport, but the synchronous convenience path does not clone the state
-    /// or rebuild the continuation context at each boundary. Hosts that need
-    /// asynchronous work between occurrences should use
-    /// [`Self::stream_response`] or [`StreamingSession`].
+    /// complete traversal, avoiding state cloning and per-boundary context
+    /// teardown while coalescing transport flushes to committed `<boundary>`
+    /// checkpoints and the terminal record (omitting pre-boundary shell and
+    /// non-boundary component-span flushes). Hosts that need shell-first
+    /// delivery, asynchronous work between occurrences, out-of-order deferral,
+    /// or state updates should use [`Self::stream_response`] or
+    /// [`StreamingSession`].
     pub fn render_streaming<'a, S: crate::StateSource + ?Sized, W: FlushWriter + ?Sized>(
         &self,
         protocol: &'a Protocol,

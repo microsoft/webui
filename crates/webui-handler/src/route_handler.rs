@@ -813,6 +813,11 @@ impl<'a> BorrowedComponentStyleDelta<'a> {
         self.resources.iter().map(|resource| resource.name)
     }
 
+    /// Whether the delta registers at least one new style resource.
+    pub(crate) fn has_resources(&self) -> bool {
+        !self.resources.is_empty()
+    }
+
     /// Whether the delta carries no style resources or closures.
     pub(crate) fn is_empty(&self) -> bool {
         self.resources.is_empty() && self.closures.is_empty()

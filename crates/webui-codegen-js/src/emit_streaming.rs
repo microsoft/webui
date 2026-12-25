@@ -99,6 +99,10 @@ fn emit_zero_boundary_streaming(out: &mut String) {
 function _strRecordTag() {}
 export function renderStreaming(state, onChunk, options) {
   if (typeof onChunk !== "function") throw new TypeError("renderStreaming requires an onChunk callback");
+  const entryId = (options && options.entry) || _DEF_ENTRY;
+  if (!_FNS[entryId]) throw new Error("Missing fragment: " + entryId);
+  if (options && options.inventory) _resolveClientInv(options.inventory);
+  if (options && options.styleInventory) _resolveClientInv(options.styleInventory);
   const bytes = _renderInternal(state, options, true, true);
   if (bytes.byteLength > 0) onChunk(bytes);
 }
@@ -772,12 +776,20 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
     }
   }
   let emptyRecord = false;
-  if (planned === null && !reqFull && presentNarrow.length === 0 && rs.seq !== null) {
+  if (planned === null && presentNarrow.length === 0) {
     emptyRecord = true;
     if (_isObj(ctx.s)) {
-      for (let i = 0; i < surf.keys.length; i++) {
-        const k = surf.keys[i];
-        if (k !== "$webui" && _h(ctx.s, k) && ctx.s[k] !== undefined) { emptyRecord = false; break; }
+      if (reqFull) {
+        const ks = Object.keys(ctx.s);
+        for (let i = 0; i < ks.length; i++) {
+          const k = ks[i];
+          if (k !== "$webui" && ctx.s[k] !== undefined) { emptyRecord = false; break; }
+        }
+      } else {
+        for (let i = 0; i < surf.keys.length; i++) {
+          const k = surf.keys[i];
+          if (k !== "$webui" && _h(ctx.s, k) && ctx.s[k] !== undefined) { emptyRecord = false; break; }
+        }
       }
     }
   }
@@ -2133,16 +2145,7 @@ function* _strRenderOutlet(ctx) {
         emit_deferred_patch_helpers(out);
     }
     out.push_str(&format!(
-        r#"const _toStr = Object.prototype.toString;
-function _unboxObj(v) {{
-  const tag = _toStr.call(v);
-  if (tag === "[object Number]") {{ const n = Number(v); return Number.isFinite(n) ? n : null; }}
-  if (tag === "[object String]") return String(v);
-  if (tag === "[object Boolean]") return Boolean.prototype.valueOf.call(v);
-  if (tag === "[object BigInt]") return BigInt.prototype.valueOf.call(v);
-  return v;
-}}
-function _unwrapClone(v, key) {{
+        r#"function _unwrapClone(v, key) {{
   if (v !== null && (typeof v === "object" || typeof v === "function")) {{
     if (typeof v.toJSON === "function") v = v.toJSON(key);
     if (v !== null && typeof v === "object" && !Array.isArray(v)) {{
@@ -2183,6 +2186,30 @@ function _cloneUnwrapped(root, allow, outer) {{
         if (t === "string" || t === "boolean" || v === null || t === "bigint") {{ dst[idx] = v; continue; }}
         if (t === "number") {{ dst[idx] = Number.isFinite(v) ? v : null; continue; }}
         if (t === "object" || t === "function") {{
+          if (t === "object" && !Array.isArray(v)) {{
+            const p = Object.getPrototypeOf(v);
+            if ((p === Object.prototype || p === null) && typeof v.toJSON !== "function") {{
+              let leaf = true;
+              const lc = {{}};
+              for (const k in v) {{
+                if (!_h(v, k)) continue;
+                const fv = v[k];
+                const ft = typeof fv;
+                if (ft === "string" || ft === "boolean" || fv === null || ft === "bigint") {{
+                  if (k === "__proto__") _setOwn(lc, k, fv);
+                  else lc[k] = fv;
+                }} else if (ft === "number") {{
+                  const nv = Number.isFinite(fv) ? fv : null;
+                  if (k === "__proto__") _setOwn(lc, k, nv);
+                  else lc[k] = nv;
+                }} else if (ft === "object" || ft === "function") {{
+                  leaf = false;
+                  break;
+                }}
+              }}
+              if (leaf) {{ dst[idx] = lc; continue; }}
+            }}
+          }}
           v = _unwrapClone(v, "" + idx);
           if (v !== null && typeof v === "object") {{
             if (v === outer) throw new TypeError("Converting circular structure to JSON");
@@ -2257,15 +2284,18 @@ function _cloneUnwrapped(root, allow, outer) {{
   }}
   return out;
 }}
-function _initStreamState(rawState, allow) {{
+function _snapshotStreamState(rawState, allow) {{
   if (typeof rawState === "string" || rawState instanceof Uint8Array) {{
-    return {{ state: _parseState(rawState), keyJson: Object.create(null) }};
+    return _parseState(rawState);
   }}
   const unwrapped = _unwrapClone(rawState, "");
   if (unwrapped === null || typeof unwrapped !== "object") {{
-    return {{ state: typeof unwrapped === "number" && !Number.isFinite(unwrapped) ? null : unwrapped, keyJson: Object.create(null) }};
+    return typeof unwrapped === "number" && !Number.isFinite(unwrapped) ? null : unwrapped;
   }}
-  return {{ state: _cloneUnwrapped(unwrapped, allow, null), keyJson: Object.create(null) }};
+  return _cloneUnwrapped(unwrapped, allow, null);
+}}
+function _initStreamState(rawState, allow) {{
+  return {{ state: _snapshotStreamState(rawState, allow), keyJson: Object.create(null) }};
 }}
 function _jeq(a, b) {{
   if (a === b) return true;
@@ -2301,7 +2331,6 @@ function _jeq(a, b) {{
   return true;
 }}
 function _overlayState(cur, next, clone, curKeyJson) {{
-  if (clone) next = _unwrapClone(next, "");
   if (!_isObj(next)) {{
     return {{ state: cur, keyJson: curKeyJson, changed: false, chgAll: false, chgKeys: [] }};
   }}
@@ -2504,7 +2533,7 @@ export function streamResponse(options) {{
       if (m === "updatable" && st.updatableCount >= _MAX_UPDATABLE) throw new Error("updatable boundary limit exceeded (" + _MAX_UPDATABLE + ")");
       const proto = typeof state === "object" && state !== null ? Object.getPrototypeOf(state) : undefined;
       const isPlainObj = proto === Object.prototype || proto === null;
-      const emptyPatch = isPlainObj && typeof state.toJSON !== "function" && Object.keys(state).length === 0;
+      const emptyPatch = ctx._so && isPlainObj && typeof state.toJSON !== "function" && Object.keys(state).length === 0;
       if (!emptyPatch) {{
         const parsed = _parseState(state);
         const ov = _overlayState(ctx.s, parsed, typeof state !== "string" && !(state instanceof Uint8Array), st.keyJson);
@@ -2677,9 +2706,6 @@ export function renderStreaming(state, onChunk, options) {{
   const sInvOpt = (options && options.styleInventory) ? options.styleInventory : null;
   const knownInv = invOpt ? _resolveClientInv(invOpt) : null;
   const knownStyle = sInvOpt ? _resolveClientInv(sInvOpt) : null;
-  const s = _parseState(state);
-  const inj = _resolveInject(s);
-  const ab = _effBase(inj);
   const st = {{
     headMarker: false,
     activeBoundary: null,
@@ -2703,7 +2729,7 @@ export function renderStreaming(state, onChunk, options) {{
     nextSpanId: 0,
     nextSeq: 0,
     stateRev: 0,
-    keyJson: null,
+    keyJson: Object.create(null),
     rs: {{ seq: null, full: false, whole: [], narrow: [], narrowTags: [], chgAll: false, chgKeys: [] }},
     bootstrapSent: false,
     bodyInjectEmitted: false,
@@ -2728,36 +2754,33 @@ export function renderStreaming(state, onChunk, options) {{
     updatableCount: 0,
     updatePlans: [],
   }};
-  const bw = _bwNew(_bwHint);
-  let slabOff = 0;
-  let totalBytes = 0;
   const ctx = {{
-    out: "", bw, s, _so: _isObj(s), entryId, reqPath, routeBase: "/", routeChildren: [],
-    routeChainIdx: 0, nonce, headInject, bodyInject, invOpt, sInvOpt, inj,
-    ab, fastShadow: false, rc: new Uint8Array(_RC_BYTES),
+    out: "", bw: null, s: null, _so: false, entryId, reqPath, routeBase: "/", routeChildren: [],
+    routeChainIdx: 0, nonce, headInject, bodyInject, invOpt, sInvOpt, inj: {{ he: null, bs: null, be: null, ab: null }},
+    ab: _DEF_BASE || null, fastShadow: false, rc: new Uint8Array(_RC_BYTES),
     bis: new Uint8Array(_BIS_BYTES), bss: false, ssr: [], dsr: new Set(),
     ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false,
     bodyEndEmitted: false, casEmitted: false, chainPlan: null, routePlan: null, reach: null,
     hasLazy: {has_lazy}, activeLazy: null, str: st,
   }};
-  function emitFlush(isFinal) {{
-    if (bw.hs !== 0) _bwFlushHs(bw);
-    const p = bw.p;
-    if (p <= slabOff) return;
-    const len = p - slabOff;
-    totalBytes += len;
-    let chunk;
-    if ((isFinal && totalBytes * 3 < bw.b.length && (bw.b.length - totalBytes) > 16384) || (!isFinal && len <= 8192 && len * 4 < bw.b.length && bw.b.length > 16384)) {{
-      chunk = _B ? _B.allocUnsafe(len) : new Uint8Array(len);
-      if (_B) bw.b.copy(chunk, 0, slabOff, p);
-      else chunk.set(bw.b.subarray(slabOff, p));
-      if (!isFinal && slabOff === 0) {{ bw.p = 0; }}
-      else {{ slabOff = p; }}
-    }} else {{
-      chunk = bw.b.subarray(slabOff, p);
-      slabOff = p;
+  const allow = ({allow_expr});
+  const s = _snapshotStreamState(state, allow);
+  const inj = _resolveInject(s);
+  const ab = _effBase(inj);
+  ctx.s = s;
+  ctx._so = _isObj(s);
+  ctx.inj = inj;
+  ctx.ab = ab;
+  function emitFlush() {{
+    if (ctx.bw !== null) {{
+      const b = _bwTake(ctx.bw);
+      ctx.bw = null;
+      if (b.byteLength > 0) onChunk(b);
+    }} else if (ctx.out.length > 0) {{
+      const b = _enc(ctx.out);
+      ctx.out = "";
+      onChunk(b);
     }}
-    onChunk(chunk);
   }}
   const entryGen = _SFNS[entryId];
   const gen = entryGen ? entryGen(ctx, null, null) : (function*() {{ _strPut(ctx, _FNS[entryId](ctx, ctx.s, ctx._so, null, null)); }})();
@@ -2772,9 +2795,9 @@ export function renderStreaming(state, onChunk, options) {{
       st.capTags = [];
       st.capBits.fill(0);
       st.capSeen = null;
-      _bwStr(bw, "<!--wb:" + p.instanceId + "-->");
+      _strPut(ctx, "<!--wb:" + p.instanceId + "-->");
     }} else if (res.value.type === "committed") {{
-      emitFlush(false);
+      emitFlush();
     }}
     res = gen.next(false);
   }}
@@ -2782,8 +2805,7 @@ export function renderStreaming(state, onChunk, options) {{
   if (st.openSpans.length !== 0 || st.pendingSpanTag !== null) throw new Error("traversal completed before every component span closed");
   if (!st.headMarker) throw new Error("streaming protocol is missing the required `head_start` signal before `terminal`");
   if (!st.bodyEnded) throw new Error("streaming render ended before `body_end`; no terminal boundary record was emitted");
-  emitFlush(true);
-  _bwHint = _bwAdjustHint(_bwHint, totalBytes, 16384, 2097152);
+  emitFlush();
 }}
 "#,
         _commit_deferred = if analyzed.flags.has_deferrable_boundaries {

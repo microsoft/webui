@@ -1351,6 +1351,160 @@ fn deferred_boundary_reuses_earlier_non_empty_state_ref_across_empty_record() {
 }
 
 #[test]
+fn subsequent_checkpoint_with_only_already_sent_style_closure_omits_style_inventory() {
+    let mut parser = HtmlParser::with_options(ParserOptions {
+        css_strategy: webui_parser::CssStrategy::Style,
+        ..Default::default()
+    });
+    const LEAF_CSS: &str = ".leaf{color:navy}";
+    parser
+        .component_registry_mut()
+        .register_component(ComponentRegistration::new(
+            "shared-leaf",
+            "<template><span class=\"leaf\">leaf</span></template>",
+            Some(LEAF_CSS),
+            false,
+        ))
+        .unwrap();
+    for host in ["box-a", "box-b"] {
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                host,
+                r#"<template shadowrootmode="open"><shared-leaf></shared-leaf></template>"#,
+                None,
+                true,
+            ))
+            .unwrap();
+    }
+    let entry = document(concat!(
+        r#"<boundary name="first"><box-a></box-a></boundary>"#,
+        r#"<boundary name="second"><box-b></box-b></boundary>"#,
+    ));
+    parser.parse("index.html", &entry).unwrap();
+    let mut doc = WebUIProtocol::new(parser.into_fragment_records());
+    doc.set_css_strategy(CssStrategy::Style);
+    doc.components.insert(
+        "shared-leaf".to_string(),
+        ComponentData {
+            css: LEAF_CSS.to_string(),
+            uses_shadow_dom: false,
+            ..Default::default()
+        },
+    );
+    for host in ["box-a", "box-b"] {
+        doc.components.insert(
+            host.to_string(),
+            ComponentData {
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+    }
+    doc.populate_style_closures(&["index.html"]);
+    doc.build_id = "sha256:test-style-closure".to_string();
+    let protocol = Protocol::new(doc);
+    let handler = WebUIHandler::with_plugin(|| {
+        Box::new(webui_handler::plugin::webui::WebUIHydrationPlugin::new())
+    });
+    let mut writer = FlushStringWriter::default();
+    handler
+        .render_streaming(
+            &protocol,
+            &test_json!({}),
+            &RenderOptions::new("index.html", "/"),
+            &mut writer,
+        )
+        .unwrap();
+
+    let records: Vec<serde_json::Value> = writer
+        .output
+        .split(" data-webui-boundary>")
+        .skip(1)
+        .map(|tail| {
+            let (json, _) = tail.split_once("</script>").unwrap();
+            serde_json::from_str(json).unwrap()
+        })
+        .collect();
+    assert_eq!(records.len(), 3, "expected 2 checkpoints + terminal");
+    assert!(records[0][3].get("styleInventory").is_some());
+    assert!(
+        records[1][3]["componentStyles"]["closures"]
+            .get("box-b")
+            .is_some(),
+        "second checkpoint must still carry box-b's style closure"
+    );
+    assert!(
+        records[1][3]["componentStyles"]["resources"]
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty),
+        "shared-leaf resource was already sent in first checkpoint"
+    );
+    assert!(
+        records[1][3].get("styleInventory").is_none(),
+        "second checkpoint with no new style resources must omit styleInventory: {}",
+        records[1][3]
+    );
+}
+
+#[test]
+fn empty_initial_full_state_record_does_not_become_state_ref_base() {
+    let mut doc = parsed_protocol_data(
+        &document(concat!(
+            r#"<boundary name="first"><card-a></card-a></boundary>"#,
+            r#"<boundary name="second"><card-b></card-b></boundary>"#,
+        )),
+        &[
+            ("card-a", "<section>{{a}}</section>"),
+            ("card-b", "<aside>{{b}}</aside>"),
+        ],
+    );
+    doc.initial_state_strategy = InitialStateStrategy::Full as i32;
+    let protocol = Protocol::new(doc);
+    let handler = WebUIHandler::with_plugin(|| {
+        Box::new(webui_handler::plugin::webui::WebUIHydrationPlugin::new())
+    });
+    let mut writer = FlushStringWriter::default();
+    let mut response = handler
+        .stream_response(
+            &protocol,
+            &RenderOptions::new("index.html", "/"),
+            &mut writer,
+        )
+        .unwrap();
+    let s0 = response.start(&test_json!({})).unwrap();
+    response
+        .resume_current(s0.boundary.unwrap().instance_id, BoundaryMode::Final)
+        .unwrap();
+    let s1 = response.advance().unwrap();
+    response
+        .resume(
+            s1.boundary.unwrap().instance_id,
+            &test_json!({ "b": "hello" }),
+            BoundaryMode::Final,
+        )
+        .unwrap();
+    response.advance().unwrap();
+
+    let records: Vec<serde_json::Value> = writer
+        .output
+        .split(" data-webui-boundary>")
+        .skip(1)
+        .map(|tail| {
+            let (json, _) = tail.split_once("</script>").unwrap();
+            serde_json::from_str(json).unwrap()
+        })
+        .collect();
+    assert_eq!(records[0][3]["state"], test_json!({}));
+    assert!(
+        records[1][3].get("stateRef").is_none(),
+        "empty initial record must not become a stateRef base: {}",
+        records[1][3]
+    );
+    assert_eq!(records[1][3]["state"], test_json!({ "b": "hello" }));
+}
+
+#[test]
 fn template_attribute_pieces_stay_inside_their_semantic_checkpoint() {
     let protocol = parsed_protocol(
         &document(concat!(

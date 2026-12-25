@@ -146,7 +146,7 @@ fn verify_inline_css_output(writer: &BenchWriter, progressive: bool) {
             "progressive",
             resources,
             INLINE_CSS_BOUNDARIES + 1,
-            INLINE_CSS_BOUNDARIES + 2,
+            INLINE_CSS_BOUNDARIES + 1,
         )
     } else {
         ("ordinary", 0, 0, 0)
