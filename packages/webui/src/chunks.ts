@@ -1138,9 +1138,19 @@ export interface ViteConfigOptions extends ChunkGroupingOptions {
   define?: Readonly<Record<string, string>>;
 }
 
+/** Minimal Vite plugin shape used by {@link createViteConfig} to derive `__WEBUI_DEV__` per command. */
+export interface WebUIVitePlugin {
+  name: string;
+  config(
+    userConfig: { readonly define?: Readonly<Record<string, unknown>> },
+    env: { readonly command: string },
+  ): { define: Record<string, string> } | undefined;
+}
+
 /** Vite configuration fragment returned by {@link createViteConfig}. */
 export interface WebUIViteConfig {
   define?: Record<string, string>;
+  plugins?: WebUIVitePlugin[];
   build: {
     rollupOptions?: {
       output: {
@@ -1225,7 +1235,32 @@ export function createViteConfig(
     define: extraDefine,
     ...chunkOptions
   } = options;
-  const define = buildAutoDefines(input, defines, extraDefine);
+  const explicitDev =
+    (defines !== false && defines?.development !== undefined) ||
+    (extraDefine !== undefined && "__WEBUI_DEV__" in extraDefine);
+  let define = buildAutoDefines(input, defines, extraDefine);
+  let plugins: WebUIVitePlugin[] | undefined;
+  if (define && !explicitDev && defines !== false) {
+    // Derive `__WEBUI_DEV__` from Vite's command (`serve` => true, `build` => false)
+    // so `vite serve` keeps dev diagnostics and capability messages intact.
+    const { __WEBUI_DEV__: _omitted, ...rest } = define;
+    define = rest;
+    plugins = [
+      {
+        name: "webui:runtime-defines",
+        config(userConfig, env) {
+          if (userConfig.define && "__WEBUI_DEV__" in userConfig.define) {
+            return undefined;
+          }
+          return {
+            define: {
+              __WEBUI_DEV__: String(env.command === "serve"),
+            },
+          };
+        },
+      },
+    ];
+  }
   const build = bundler === "rolldown"
     ? {
         rolldownOptions: {
@@ -1245,5 +1280,9 @@ export function createViteConfig(
           },
         },
       };
-  return define ? { define, build } : { build };
+  return {
+    ...(define ? { define } : {}),
+    ...(plugins ? { plugins } : {}),
+    build,
+  };
 }

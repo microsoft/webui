@@ -27,59 +27,12 @@ const FEATURE_SCAN_NON_SCRIPT_EXTENSIONS: &[&str] = &[
     "css", "html", "json", "svg", "png", "jpg", "jpeg", "webp", "gif", "woff", "woff2", "txt",
 ];
 
-fn contains_ascii_tag(text: &str, tag: &[u8]) -> bool {
-    let bytes = text.as_bytes();
-    if bytes.len() <= tag.len() + 1 {
-        return false;
-    }
-    let mut i = 0;
-    while i + tag.len() + 1 < bytes.len() {
-        if bytes[i] == b'<'
-            && bytes[i + 1..i + 1 + tag.len()]
-                .iter()
-                .zip(tag)
-                .all(|(a, b)| a.eq_ignore_ascii_case(b))
-        {
-            let next = bytes[i + 1 + tag.len()];
-            if next.is_ascii_whitespace() || next == b'>' || next == b'/' {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-fn contains_ascii_ci(text: &str, needle: &[u8]) -> bool {
-    let bytes = text.as_bytes();
-    if bytes.len() < needle.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i + needle.len() <= bytes.len() {
-        if bytes[i..i + needle.len()]
-            .iter()
-            .zip(needle)
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn contains_ascii_ws_prefix(text: &str, ch: u8) -> bool {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        if bytes[i].is_ascii_whitespace() && bytes[i + 1] == ch {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
+const ALL_HTML_FEATURE_BITS: u32 = webui::FEATURE_FOR
+    | webui::FEATURE_RAW_HTML
+    | webui::FEATURE_CLIENT_MOUNT
+    | webui::FEATURE_STREAMING
+    | webui::FEATURE_CONDITIONS
+    | webui::FEATURE_FORMS;
 
 fn is_non_runtime_script_name(name: &str) -> bool {
     name.ends_with(".d.ts")
@@ -131,6 +84,12 @@ fn resolve_press_script_specifier(dir: &Path, specifier: &str) -> Option<PathBuf
         if matched.is_some() {
             return matched;
         }
+        // Fail closed when a directory contains (or cannot be checked for)
+        // `package.json`, since Rolldown resolves `browser`/`module`/`main`
+        // before falling back to `index.*`.
+        if !matches!(target.join("package.json").try_exists(), Ok(false)) {
+            return None;
+        }
         for suffix in FEATURE_SCAN_SCRIPT_EXTENSIONS {
             let candidate = target.join(format!("index.{suffix}"));
             if let Ok(resolved) = resolve_existing_path(&candidate) {
@@ -147,38 +106,199 @@ fn resolve_press_script_specifier(dir: &Path, specifier: &str) -> Option<PathBuf
     None
 }
 
-fn scan_press_html_features(text: &str, mask: &mut u32) {
-    if contains_ascii_tag(text, b"for") {
+fn find_tag_close(bytes: &[u8], mut i: usize) -> usize {
+    let mut quote = 0_u8;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'>' {
+            return i;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn find_closing_tag_end(bytes: &[u8], mut i: usize, tag: &[u8]) -> usize {
+    while i + tag.len() + 2 < bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + 2 + tag.len()].eq_ignore_ascii_case(tag)
+        {
+            let next = bytes[i + 2 + tag.len()];
+            if next.is_ascii_whitespace() || next == b'>' {
+                return (find_tag_close(bytes, i + 2 + tag.len()) + 1).min(bytes.len());
+            }
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn apply_tag_attr_features(attrs: &[u8], mask: &mut u32) {
+    const ATTR_BITS: u32 =
+        webui::FEATURE_CONDITIONS | webui::FEATURE_CLIENT_MOUNT | webui::FEATURE_FORMS;
+    if (*mask & ATTR_BITS) == ATTR_BITS {
+        return;
+    }
+    let mut i = 0;
+    while i < attrs.len() {
+        while i < attrs.len() && (attrs[i].is_ascii_whitespace() || attrs[i] == b'/') {
+            i += 1;
+        }
+        if i >= attrs.len() {
+            break;
+        }
+        let name_start = i;
+        while i < attrs.len()
+            && !attrs[i].is_ascii_whitespace()
+            && attrs[i] != b'='
+            && attrs[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &attrs[name_start..i];
+        if let Some(&first) = name.first() {
+            if first == b'?' {
+                *mask |= webui::FEATURE_CONDITIONS | webui::FEATURE_CLIENT_MOUNT;
+            } else if first == b':' {
+                if name.eq_ignore_ascii_case(b":checked")
+                    || name.eq_ignore_ascii_case(b":indeterminate")
+                    || name.eq_ignore_ascii_case(b":selected")
+                {
+                    *mask |= ATTR_BITS;
+                } else if name.eq_ignore_ascii_case(b":disabled")
+                    || name.eq_ignore_ascii_case(b":readonly")
+                    || name.eq_ignore_ascii_case(b":read-only")
+                    || name.eq_ignore_ascii_case(b":multiple")
+                {
+                    *mask |= webui::FEATURE_CONDITIONS | webui::FEATURE_CLIENT_MOUNT;
+                } else if name.eq_ignore_ascii_case(b":value") {
+                    *mask |= webui::FEATURE_FORMS;
+                }
+            }
+        }
+        if (*mask & ATTR_BITS) == ATTR_BITS {
+            return;
+        }
+        while i < attrs.len() && attrs[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < attrs.len() && attrs[i] == b'=' {
+            i += 1;
+            while i < attrs.len() && attrs[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < attrs.len() && (attrs[i] == b'"' || attrs[i] == b'\'') {
+                let q = attrs[i];
+                i += 1;
+                while i < attrs.len() && attrs[i] != q {
+                    i += 1;
+                }
+                i = (i + 1).min(attrs.len());
+            } else {
+                while i < attrs.len() && !attrs[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+            }
+        }
+    }
+}
+
+fn apply_tag_name_features(tag: &[u8], is_component: bool, mask: &mut u32) {
+    if tag.eq_ignore_ascii_case(b"for") {
         *mask |= webui::FEATURE_FOR | webui::FEATURE_CLIENT_MOUNT;
-    }
-    if text.contains("{{{") {
-        *mask |= webui::FEATURE_RAW_HTML;
-    }
-    if contains_ascii_tag(text, b"if")
-        || contains_ascii_ws_prefix(text, b'?')
-        || contains_ascii_ci(text, b":checked")
-        || contains_ascii_ci(text, b":indeterminate")
-        || contains_ascii_ci(text, b":selected")
-        || contains_ascii_ci(text, b":disabled")
-        || contains_ascii_ci(text, b":readonly")
-        || contains_ascii_ci(text, b":read-only")
-        || contains_ascii_ci(text, b":multiple")
-    {
+    } else if tag.eq_ignore_ascii_case(b"if") {
         *mask |= webui::FEATURE_CONDITIONS | webui::FEATURE_CLIENT_MOUNT;
-    }
-    if contains_ascii_tag(text, b"boundary") {
+    } else if tag.eq_ignore_ascii_case(b"boundary") {
         *mask |= webui::FEATURE_STREAMING;
-    }
-    if contains_ascii_tag(text, b"input")
-        || contains_ascii_tag(text, b"textarea")
-        || contains_ascii_tag(text, b"select")
-        || contains_ascii_tag(text, b"option")
-        || contains_ascii_ci(text, b":value")
-        || contains_ascii_ci(text, b":checked")
-        || contains_ascii_ci(text, b":selected")
-        || contains_ascii_ci(text, b":indeterminate")
+    } else if tag.eq_ignore_ascii_case(b"input")
+        || tag.eq_ignore_ascii_case(b"textarea")
+        || tag.eq_ignore_ascii_case(b"select")
+        || tag.eq_ignore_ascii_case(b"option")
     {
         *mask |= webui::FEATURE_FORMS;
+    } else if is_component
+        && (tag.eq_ignore_ascii_case(b"style") || tag.eq_ignore_ascii_case(b"link"))
+    {
+        *mask |= webui::FEATURE_CLIENT_MOUNT;
+    }
+}
+
+fn should_skip_tag_body(tag: &[u8], is_component: bool) -> bool {
+    tag.eq_ignore_ascii_case(b"script")
+        || tag.eq_ignore_ascii_case(b"style")
+        || (!is_component
+            && (tag.eq_ignore_ascii_case(b"pre") || tag.eq_ignore_ascii_case(b"code")))
+}
+
+/// Single-pass HTML scanner that checks opening tags and their attributes (and
+/// `{{{` raw interpolations outside protected blocks), exiting immediately once
+/// all HTML-derivable feature bits are already set.
+fn scan_press_html_features(text: &str, is_component: bool, mask: &mut u32) {
+    if (*mask & ALL_HTML_FEATURE_BITS) == ALL_HTML_FEATURE_BITS {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if (*mask & ALL_HTML_FEATURE_BITS) == ALL_HTML_FEATURE_BITS {
+            return;
+        }
+        if bytes[i] == b'{'
+            && (*mask & webui::FEATURE_RAW_HTML) == 0
+            && bytes[i..].starts_with(b"{{{")
+        {
+            *mask |= webui::FEATURE_RAW_HTML;
+            i += 3;
+            continue;
+        }
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            let start = i + 4;
+            i = bytes[start..]
+                .windows(3)
+                .position(|w| w == b"-->")
+                .map_or(bytes.len(), |pos| start + pos + 3);
+            continue;
+        }
+        if i + 1 >= bytes.len() || !bytes[i + 1].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let tag_start = i + 1;
+        let mut tag_end = tag_start + 1;
+        while tag_end < bytes.len()
+            && (bytes[tag_end].is_ascii_alphanumeric()
+                || bytes[tag_end] == b'-'
+                || bytes[tag_end] == b':')
+        {
+            tag_end += 1;
+        }
+        let tag = &bytes[tag_start..tag_end];
+        let tag_close = find_tag_close(bytes, tag_end);
+        let attrs = &bytes[tag_end..tag_close];
+        apply_tag_name_features(tag, is_component, mask);
+        if !attrs.is_empty() {
+            apply_tag_attr_features(attrs, mask);
+        }
+        let self_closing = attrs
+            .iter()
+            .rev()
+            .find(|b| !b.is_ascii_whitespace())
+            .is_some_and(|&b| b == b'/');
+        i = (tag_close + 1).min(bytes.len());
+        if !self_closing && should_skip_tag_body(tag, is_component) {
+            i = find_closing_tag_end(bytes, i, tag);
+        }
     }
 }
 
@@ -292,10 +412,13 @@ fn scan_press_dir_features(
                 let Some(text) = read_feature_scan_file(&path, scanned) else {
                     return false;
                 };
-                scan_press_html_features(&text, mask);
+                scan_press_html_features(&text, true, mask);
             } else if FEATURE_SCAN_SCRIPT_EXTENSIONS.contains(&ext) {
                 let name = entry.file_name();
                 if !is_non_runtime_script_name(&name.to_string_lossy()) {
+                    if *scanned + pending_scripts.len() >= MAX_FEATURE_SCAN_FILES {
+                        return false;
+                    }
                     pending_scripts.push(path);
                 }
             }
@@ -325,7 +448,7 @@ pub(crate) fn derive_press_runtime_features(
     let mut scanner = StaticImportScanner::new();
 
     for html in extra_html {
-        scan_press_html_features(html, &mut mask);
+        scan_press_html_features(html, false, &mut mask);
     }
 
     for source in component_sources {
@@ -665,6 +788,81 @@ mod tests {
                 mask,
                 webui::FEATURE_ALL,
                 "explicit .{ext} import must resolve .ts before .tsx"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn directory_import_with_package_json_fails_closed() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir_all(dir.path().join("helpers"))?;
+        fs::write(dir.path().join("entry.ts"), "import './helpers';\n")?;
+        fs::write(
+            dir.path().join("helpers/package.json"),
+            r#"{"main":"./alt.js"}"#,
+        )?;
+        fs::write(
+            dir.path().join("helpers/index.ts"),
+            "export const ok = 1;\n",
+        )?;
+        fs::write(
+            dir.path().join("helpers/alt.js"),
+            "import '@vendor/widgets';\n",
+        )?;
+
+        let mask = derive_press_runtime_features(
+            &[],
+            Some(&RootBundleEntry {
+                script_path: Some(dir.path().join("entry.ts")),
+                component_scripts: Vec::new(),
+            }),
+            &[],
+            &[],
+            dir.path(),
+        );
+        assert_eq!(mask, webui::FEATURE_ALL);
+        Ok(())
+    }
+
+    #[test]
+    fn component_style_or_link_enables_client_mount_while_prose_and_code_blocks_stay_pruned(
+    ) -> TestResult {
+        // Prose question marks and CSS/raw examples in code blocks must leave the mask at FEATURE_HYDRATE.
+        let page_only = derive_press_runtime_features(
+            &[],
+            None,
+            &[],
+            &[
+                "<html><head><link rel=\"stylesheet\" href=\"/site.css\"></head><body><p>Why ?</p><pre><code>input:checked { color: red; }\n{{{raw}}}\n</code></pre></body></html>",
+            ],
+            Path::new("."),
+        );
+        assert_eq!(page_only, webui::FEATURE_HYDRATE);
+
+        // Component templates with <style> or <link> keep client HTML for constructor mounting (`new StyledCard()`).
+        for snippet in [
+            "<style>.card { color: red; }</style><div class=\"card\">{{title}}</div>",
+            "<link rel=\"stylesheet\" href=\"./card.css\"><div>{{title}}</div>",
+        ] {
+            let dir = tempfile::tempdir()?;
+            fs::create_dir_all(dir.path().join("styled-card"))?;
+            fs::write(dir.path().join("styled-card/styled-card.html"), snippet)?;
+            fs::write(
+                dir.path().join("styled-card/styled-card.ts"),
+                "export class StyledCard {}\n",
+            )?;
+            let mask = derive_press_runtime_features(
+                &[dir.path().to_string_lossy().into_owned()],
+                None,
+                &[],
+                &[],
+                dir.path(),
+            );
+            assert_eq!(
+                mask,
+                webui::FEATURE_HYDRATE | webui::FEATURE_CLIENT_MOUNT,
+                "component template with style/link must retain FEATURE_CLIENT_MOUNT: {snippet}"
             );
         }
         Ok(())

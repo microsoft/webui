@@ -694,32 +694,45 @@ pub fn build_docs_with_cache(
     // available before each protocol is handed to the renderer.
     let generated_preloads = Arc::new(OnceLock::new());
     let generated_preloads_for_bundle = Arc::clone(&generated_preloads);
-    let mut extra_press_html: Vec<&str> = vec![template_shell.as_str()];
-    for layout in ["doc", "page", "home", "full"] {
-        extra_press_html.extend(regions.html_fragments(layout, None));
-    }
-    for custom_page in config.custom_pages.values() {
-        extra_press_html.push(custom_page.html());
-    }
-    for page in &pages {
-        if let Some(content) = page.state["page"]["content"].as_str() {
-            extra_press_html.push(content);
-        }
-    }
     let press_runtime_features = if config
+        .bundler
+        .as_ref()
+        .is_some_and(|cfg| cfg.define.contains_key("__WEBUI_FEATURES__"))
+    {
+        None
+    } else if config
         .bundler
         .as_ref()
         .is_some_and(|cfg| !cfg.alias.is_empty())
     {
-        webui::FEATURE_ALL
+        Some(webui::FEATURE_ALL)
     } else {
-        derive_press_runtime_features(
+        let mut scanned_layouts: Vec<&str> = vec!["doc", "page", "home", "full"];
+        for page in &pages {
+            let layout = region_layout(page);
+            if !scanned_layouts.contains(&layout) {
+                scanned_layouts.push(layout);
+            }
+        }
+        let mut extra_press_html: Vec<&str> = vec![template_shell.as_str()];
+        for layout in scanned_layouts {
+            extra_press_html.extend(regions.html_fragments(layout, None));
+        }
+        for custom_page in config.custom_pages.values() {
+            extra_press_html.push(custom_page.html());
+        }
+        for page in &pages {
+            if let Some(content) = page.state["page"]["content"].as_str() {
+                extra_press_html.push(content);
+            }
+        }
+        Some(derive_press_runtime_features(
             &component_sources,
             root_bundle.as_ref(),
             &page_bundles,
             &extra_press_html,
             config_dir,
-        )
+        ))
     };
     let bundle_thread = BundleThread::spawn(move || {
         match bundle_assets(&BundleOptions {
@@ -732,7 +745,7 @@ pub fn build_docs_with_cache(
             dev_mode,
             config_dir: &config_dir_for_bundle,
             content_dir: &content_dir_for_bundle,
-            runtime_features: Some(press_runtime_features),
+            runtime_features: press_runtime_features,
         }) {
             Ok(result) => {
                 if generated_preloads_for_bundle
@@ -1910,7 +1923,12 @@ mod tests {
             "<ul><for each=\"item in items\"><li>{{item}}</li></for></ul>",
         )
         .expect("write region html");
-        let template = r#"<html><body><webui-press-region name="page.beforeContent" layout="page"></webui-press-region></body></html>"#;
+        let template = r#"<html><body><webui-press-region name="page.beforeContent" layout="page"></webui-press-region><webui-press-region name="landing.hero" layout="landing"></webui-press-region></body></html>"#;
+        fs::write(
+            dir.path().join("landing.html"),
+            "<section><if condition=\"showHero\"><h1>Hi</h1></if></section>",
+        )
+        .expect("write landing html");
         let mut region_configs = std::collections::BTreeMap::new();
         region_configs.insert(
             "page.beforeContent".to_string(),
@@ -1922,14 +1940,41 @@ mod tests {
                 script_file: None,
             },
         );
+        region_configs.insert(
+            "landing.hero".to_string(),
+            crate::types::RegionConfig {
+                html: None,
+                html_file: Some("landing.html".to_string()),
+                state: None,
+                state_file: None,
+                script_file: None,
+            },
+        );
         let regions = RegionSet::load(&region_configs, dir.path(), template.to_string())
             .expect("load regions");
+        let landing_page = PageDescriptor {
+            path: "/landing/".to_string(),
+            is_home: false,
+            state: Value::Object(Map::from_iter([(
+                "page".to_string(),
+                Value::Object(Map::from_iter([(
+                    "layout".to_string(),
+                    string_value("landing"),
+                )])),
+            )])),
+        };
+        let mut layouts: Vec<&str> = vec!["doc", "page", "home", "full"];
+        let custom = region_layout(&landing_page);
+        if !layouts.contains(&custom) {
+            layouts.push(custom);
+        }
         let mut extra_html: Vec<&str> = Vec::new();
-        for layout in ["doc", "page", "home", "full"] {
+        for layout in layouts {
             extra_html.extend(regions.html_fragments(layout, None));
         }
         let features = derive_press_runtime_features(&[], None, &[], &extra_html, dir.path());
         assert_ne!(features & webui::FEATURE_FOR, 0);
+        assert_ne!(features & webui::FEATURE_CONDITIONS, 0);
         assert_ne!(features & webui::FEATURE_CLIENT_MOUNT, 0);
         assert_ne!(features & webui::FEATURE_HYDRATE, 0);
     }

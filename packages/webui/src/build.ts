@@ -39,6 +39,7 @@ export {
   type WebUIEsbuildOptions,
   type WebUIRolldownOptions,
   type WebUIViteConfig,
+  type WebUIVitePlugin,
 } from "./chunks.js";
 
 /** Exact source/output proof produced by the projection compiler. */

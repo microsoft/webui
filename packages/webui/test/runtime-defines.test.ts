@@ -114,14 +114,34 @@ test("createViteConfig, createEsbuildOptions, and createRolldownOptions auto-wir
 
   const viteRollup = createViteConfig(built);
   assert.deepEqual(viteRollup.define, {
-    __WEBUI_DEV__: "false",
     __WEBUI_FEATURES__: String(RUNTIME_FEATURE_FOR | RUNTIME_FEATURE_CLIENT_MOUNT),
   });
+  assert.equal(viteRollup.plugins?.length, 1);
+  assert.deepEqual(
+    viteRollup.plugins![0].config({}, { command: "serve" }),
+    { define: { __WEBUI_DEV__: "true" } },
+  );
+  assert.deepEqual(
+    viteRollup.plugins![0].config({}, { command: "build" }),
+    { define: { __WEBUI_DEV__: "false" } },
+  );
+  assert.equal(
+    viteRollup.plugins![0].config({ define: { __WEBUI_DEV__: "false" } }, { command: "serve" }),
+    undefined,
+  );
   assert.equal(viteRollup.build.rollupOptions?.output.onlyExplicitManualChunks, true);
   assert.equal(typeof viteRollup.build.rollupOptions?.output.manualChunks, "function");
 
+  const viteExplicitDev = createViteConfig(built, { define: { __WEBUI_DEV__: "false" } });
+  assert.deepEqual(viteExplicitDev.define, {
+    __WEBUI_DEV__: "false",
+    __WEBUI_FEATURES__: String(RUNTIME_FEATURE_FOR | RUNTIME_FEATURE_CLIENT_MOUNT),
+  });
+  assert.equal(viteExplicitDev.plugins, undefined);
+
   const viteRolldown = createViteConfig(built, { bundler: "rolldown", defines: false });
   assert.equal(viteRolldown.define, undefined);
+  assert.equal(viteRolldown.plugins, undefined);
   assert.deepEqual(viteRolldown.build.rolldownOptions?.output.codeSplitting, { groups: [] });
 
   // Input omitting runtimeFeatures must still apply overrides (never discard defines!).
@@ -133,6 +153,7 @@ test("createViteConfig, createEsbuildOptions, and createRolldownOptions auto-wir
     __WEBUI_DEV__: "true",
     __WEBUI_FEATURES__: String(RUNTIME_FEATURE_ALL & ~RUNTIME_FEATURE_HYDRATE),
   });
+  assert.equal(withoutFeatures.plugins, undefined);
 
   const rolldown = createRolldownOptions(built, { defines: { hydrate: true } });
   assert.deepEqual(rolldown.transform?.define, {

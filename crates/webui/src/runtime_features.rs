@@ -180,9 +180,8 @@ fn protocol_may_hydrate_ssr(
     if protocol.components.values().any(|c| c.ssr_only_html) {
         return true;
     }
-    // Non-asset builds with registered components cannot prove pure client-mount
-    // from an incomplete synthetic fragment map.
-    if !has_assets && entry.is_none() {
+    // Non-asset builds with registered components always retain FEATURE_HYDRATE.
+    if !has_assets {
         return true;
     }
 
@@ -432,7 +431,7 @@ fn scan_source_scripts(root: &Path) -> Option<SourceScanSummary> {
 fn is_script_path(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|ext| ext.to_str()),
-        Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "mts")
+        Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "mts" | "cjs" | "cts")
     )
 }
 
@@ -782,6 +781,19 @@ mod tests {
                 refine_runtime_features_for_source(&protocol, 0, dir.path()),
                 expected,
                 "unexpected mask for {specifier}"
+            );
+        }
+
+        for ext in ["cjs", "cts"] {
+            let dir = tempfile::tempdir()?;
+            fs::write(
+                dir.path().join(format!("entry.{ext}")),
+                "const h = require('@microsoft/webui-framework/hydration.js');\nmodule.exports = h;\n",
+            )?;
+            assert_eq!(
+                refine_runtime_features_for_source(&protocol, 0, dir.path()),
+                FEATURE_HYDRATE,
+                "expected FEATURE_HYDRATE for .{ext} CommonJS hydration require"
             );
         }
         Ok(())
