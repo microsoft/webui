@@ -714,9 +714,13 @@ pub fn build_docs_with_cache(
                 scanned_layouts.push(layout);
             }
         }
+        let rendered_layouts: Vec<String> = scanned_layouts
+            .iter()
+            .map(|layout| regions.render(layout, None))
+            .collect();
         let mut extra_press_html: Vec<&str> = vec![template_shell.as_str()];
-        for layout in scanned_layouts {
-            extra_press_html.extend(regions.html_fragments(layout, None));
+        for rendered in &rendered_layouts {
+            extra_press_html.push(rendered.as_str());
         }
         for custom_page in config.custom_pages.values() {
             extra_press_html.push(custom_page.html());
@@ -1927,10 +1931,10 @@ mod tests {
             "<ul><for each=\"item in items\"><li>{{item}}</li></for></ul>",
         )
         .expect("write region html");
-        let template = r#"<html><body><webui-press-region name="page.beforeContent" layout="page"></webui-press-region><webui-press-region name="landing.hero" layout="landing"></webui-press-region></body></html>"#;
+        let template = r#"<html><body><webui-press-region name="page.beforeContent" layout="page"></webui-press-region><svg><webui-press-region name="landing.hero" layout="landing"></webui-press-region></svg></body></html>"#;
         fs::write(
             dir.path().join("landing.html"),
-            "<section><if condition=\"showHero\"><h1>Hi</h1></if></section>",
+            "<textarea><if condition=\"showHero\"><g /></if></textarea>",
         )
         .expect("write landing html");
         let mut region_configs = std::collections::BTreeMap::new();
@@ -1972,10 +1976,11 @@ mod tests {
         if !layouts.contains(&custom) {
             layouts.push(custom);
         }
-        let mut extra_html: Vec<&str> = Vec::new();
-        for layout in layouts {
-            extra_html.extend(regions.html_fragments(layout, None));
-        }
+        let rendered_layouts: Vec<String> = layouts
+            .iter()
+            .map(|layout| regions.render(layout, None))
+            .collect();
+        let extra_html: Vec<&str> = rendered_layouts.iter().map(String::as_str).collect();
         let features = derive_press_runtime_features(
             &[],
             None,
