@@ -1261,3 +1261,101 @@ test("split AOT modules: multi-route code-splitting delivers only active route c
   }
 });
 
+test("AOT late registration: pending parent acts as hydration barrier so child receives :prop before hydratedCallback", async () => {
+  const { Protocol, buildWebuiProtocol } = await loadWorkspaceWebui();
+  const tmp = await mkdtemp(resolve(os.tmpdir(), "webui-aot-barrier-"));
+  const srcDir = resolve(tmp, "src");
+  await mkdir(srcDir, { recursive: true });
+
+  const files = {
+    "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><late-parent></late-parent><script type="module" src="/app.js"></script></body></html>`,
+    "late-parent/late-parent.html": `<template><late-child :label="{{parentLabel}}"></late-child></template>`,
+    "late-parent/late-parent.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class LateParent extends WebUIElement {
+        @observable parentLabel = "FromParent";
+      }
+      LateParent.define("late-parent");
+    `,
+    "late-child/late-child.html": `<template><span class="lbl">{{label}}</span></template>`,
+    "late-child/late-child.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class LateChild extends WebUIElement {
+        @observable label = "";
+        protected override hydratedCallback(): void {
+          (window as Record<string, unknown>).__CHILD_SEEN_LABEL__ = this.label;
+        }
+      }
+      LateChild.define("late-child");
+    `,
+  };
+
+  try {
+    for (const [rel, content] of Object.entries(files)) {
+      const full = resolve(srcDir, rel);
+      await mkdir(dirname(full), { recursive: true });
+      await writeFile(full, content, "utf8");
+    }
+    const built = buildWebuiProtocol({
+      appDir: srcDir,
+      entry: "index.html",
+      css: "style",
+      dom: "light",
+      plugin: "webui",
+      emitJsClient: true,
+    });
+    for (const [rel, content] of Object.entries(built.jsClientFiles)) {
+      const dest = resolve(tmp, rel);
+      await mkdir(dirname(dest), { recursive: true });
+      await writeFile(dest, content, "utf8");
+    }
+
+    const protocol = new Protocol(built.protocol, { plugin: "webui" });
+    const ssrHtml = protocol
+      .render({ parentLabel: "BoundByParent" }, { requestPath: "/" })
+      .toString("utf8");
+
+    // Register CHILD's AOT spec FIRST while PARENT is still in pendingDefinitions!
+    const aotBundle = await bundleBrowserEntry({
+      stdin: {
+        contents: [
+          `import { startRuntime, renderCompletion } from "@microsoft/webui-framework/aot.js";`,
+          `import { register as registerChild } from ${JSON.stringify(resolve(tmp, "aot/components/late-child.client.mjs"))};`,
+          `import { register as registerParent } from ${JSON.stringify(resolve(tmp, "aot/components/late-parent.client.mjs"))};`,
+          `import ${JSON.stringify(resolve(srcDir, "late-parent/late-parent.ts"))};`,
+          `import ${JSON.stringify(resolve(srcDir, "late-child/late-child.ts"))};`,
+          `startRuntime({ renderCompletion });`,
+          `registerChild();`,
+          `registerParent();`,
+        ].join("\n"),
+        resolveDir: srcDir,
+        sourcefile: "late-entry.ts",
+        loader: "ts",
+      },
+      plugins: [createAotAliasPlugin()],
+      useWorkspaceSrc: true,
+      minify: true,
+    });
+
+    const server = await startFixtureServer(new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: ssrHtml }],
+      ["/app.js", { type: "text/javascript; charset=utf-8", body: aotBundle.outputText }],
+    ]));
+    const chromium = loadChromium();
+    const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+      await page.waitForFunction(() => window.__CHILD_SEEN_LABEL__ !== undefined);
+      const seen = await page.evaluate(() => window.__CHILD_SEEN_LABEL__);
+      assert.equal(seen, "BoundByParent", "child must wait for pending parent to hydrate and pass :label before hydratedCallback()");
+    } finally {
+      await browser.close();
+      await server.close();
+    }
+  } finally {
+    await rm(tmp, { force: true, recursive: true });
+  }
+});
+

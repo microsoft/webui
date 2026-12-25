@@ -12,6 +12,8 @@ use std::collections::{BTreeSet, HashSet};
 
 use webui_protocol::{web_ui_fragment::Fragment, WebUIFragmentRoute, WebUIProtocol};
 
+use crate::CodegenError;
+
 /// Partition of a protocol's non-inert components into startup entry vs. per-route sets.
 #[derive(Debug, Clone)]
 pub(crate) struct ClientModuleGraph {
@@ -28,8 +30,22 @@ pub(crate) struct RouteModulePlan {
     pub(crate) path: String,
     /// Unique filesystem-safe slug for `aot/routes/<slug>.client.mjs`.
     pub(crate) slug: String,
-    /// Sorted non-entry component tags reachable from this route.
+    /// Sorted non-entry component tags reachable from this route (including
+    /// ancestor route layouts so direct visits hydrate completely).
     pub(crate) components: Vec<String>,
+}
+
+struct RouteParentCtx<'a> {
+    base_path: &'a str,
+    ancestor_fragments: &'a [String],
+    ancestor_tags: &'a BTreeSet<String>,
+}
+
+struct PendingRoute<'a> {
+    parent_path: String,
+    route: &'a WebUIFragmentRoute,
+    ancestor_fragments: Vec<String>,
+    ancestor_tags: BTreeSet<String>,
 }
 
 /// Compute entry and per-route component sets strictly iteratively (zero recursion).
@@ -37,31 +53,60 @@ pub(crate) fn plan_client_module_graph(
     protocol: &WebUIProtocol,
     entry: &str,
     known_components: &BTreeSet<&str>,
-) -> ClientModuleGraph {
+) -> Result<ClientModuleGraph, CodegenError> {
     if !protocol.fragments.contains_key(entry) {
         // Synthetic protocols without an entry HTML fragment (e.g. unit/property tests)
         // register all known non-inert components in the entry module.
-        return ClientModuleGraph {
+        return Ok(ClientModuleGraph {
             entry_components: known_components.iter().map(|&t| t.to_owned()).collect(),
             routes: Vec::new(),
-        };
+        });
     }
 
     let mut entry_set: BTreeSet<String> = BTreeSet::new();
     collect_non_route_closure(protocol, &[entry], known_components, &mut entry_set);
 
     // Collect all <route> declarations reachable from entry and nested route bodies.
-    let mut pending_routes: Vec<(String, &WebUIFragmentRoute)> = Vec::new();
-    collect_direct_routes(protocol, entry, "", &mut pending_routes);
+    let mut pending_routes: Vec<PendingRoute<'_>> = Vec::new();
+    let root_ancestors = vec![entry.to_owned()];
+    let empty_tags = BTreeSet::new();
+    collect_direct_routes(
+        protocol,
+        entry,
+        &RouteParentCtx {
+            base_path: "",
+            ancestor_fragments: &root_ancestors,
+            ancestor_tags: &empty_tags,
+        },
+        &mut pending_routes,
+    );
 
-    let mut seen_routes: HashSet<(String, String)> = HashSet::new();
     let mut raw_routes: Vec<(String, BTreeSet<String>)> = Vec::new();
 
-    while let Some((parent_path, route)) = pending_routes.pop() {
+    while let Some(item) = pending_routes.pop() {
+        let PendingRoute {
+            parent_path,
+            route,
+            ancestor_fragments,
+            ancestor_tags,
+        } = item;
         let full_path = join_route_path(&parent_path, &route.path);
-        let dedup_key = (full_path.clone(), route.fragment_id.clone());
-        if !seen_routes.insert(dedup_key) {
-            continue;
+
+        // Guard against cyclic route-fragment graphs along the active ancestry
+        // while still allowing acyclic DAG reuse under independent parents.
+        let mut next_ancestors = ancestor_fragments;
+        for frag_id in [
+            route.fragment_id.as_str(),
+            route.content_fragment_id.as_str(),
+        ] {
+            if !frag_id.is_empty() {
+                if next_ancestors.iter().any(|a| a == frag_id) {
+                    return Err(CodegenError::InvalidProtocol(format!(
+                        "cyclic route reference involving fragment `{frag_id}` at `{full_path}`"
+                    )));
+                }
+                next_ancestors.push(frag_id.to_owned());
+            }
         }
 
         // Pending and error boundary components must be available before the route chunk loads.
@@ -74,7 +119,9 @@ pub(crate) fn plan_client_module_graph(
             }
         }
 
-        let mut route_tags: BTreeSet<String> = BTreeSet::new();
+        // Carry ancestor route component closures into nested routes so a direct
+        // visit to a child route hydrates its ancestor layout components too.
+        let mut route_tags = ancestor_tags;
         let mut seeds: Vec<&str> = Vec::new();
         if !route.fragment_id.is_empty() {
             if known_components.contains(route.fragment_id.as_str()) {
@@ -89,16 +136,26 @@ pub(crate) fn plan_client_module_graph(
             seeds.push(route.content_fragment_id.as_str());
         }
         collect_non_route_closure(protocol, &seeds, known_components, &mut route_tags);
-        raw_routes.push((full_path.clone(), route_tags));
+        raw_routes.push((full_path.clone(), route_tags.clone()));
 
         for child in &route.children {
-            pending_routes.push((full_path.clone(), child));
+            pending_routes.push(PendingRoute {
+                parent_path: full_path.clone(),
+                route: child,
+                ancestor_fragments: next_ancestors.clone(),
+                ancestor_tags: route_tags.clone(),
+            });
         }
+        let child_ctx = RouteParentCtx {
+            base_path: &full_path,
+            ancestor_fragments: &next_ancestors,
+            ancestor_tags: &route_tags,
+        };
         if !route.fragment_id.is_empty() {
             collect_direct_routes(
                 protocol,
                 &route.fragment_id,
-                &full_path,
+                &child_ctx,
                 &mut pending_routes,
             );
         }
@@ -106,7 +163,7 @@ pub(crate) fn plan_client_module_graph(
             collect_direct_routes(
                 protocol,
                 &route.content_fragment_id,
-                &full_path,
+                &child_ctx,
                 &mut pending_routes,
             );
         }
@@ -141,10 +198,10 @@ pub(crate) fn plan_client_module_graph(
         });
     }
 
-    ClientModuleGraph {
+    Ok(ClientModuleGraph {
         entry_components: entry_set.into_iter().collect(),
         routes,
-    }
+    })
 }
 
 fn collect_non_route_closure(
@@ -194,8 +251,8 @@ fn collect_non_route_closure(
 fn collect_direct_routes<'a>(
     protocol: &'a WebUIProtocol,
     root: &'a str,
-    base_path: &str,
-    out: &mut Vec<(String, &'a WebUIFragmentRoute)>,
+    ctx: &RouteParentCtx<'_>,
+    out: &mut Vec<PendingRoute<'a>>,
 ) {
     let mut visited: HashSet<&str> = HashSet::new();
     let mut stack: Vec<&str> = vec![root];
@@ -209,7 +266,12 @@ fn collect_direct_routes<'a>(
         for frag in &list.fragments {
             match frag.fragment.as_ref() {
                 Some(Fragment::Route(route)) => {
-                    out.push((base_path.to_owned(), route));
+                    out.push(PendingRoute {
+                        parent_path: ctx.base_path.to_owned(),
+                        route,
+                        ancestor_fragments: ctx.ancestor_fragments.to_vec(),
+                        ancestor_tags: ctx.ancestor_tags.clone(),
+                    });
                 }
                 Some(Fragment::Component(comp)) => stack.push(comp.fragment_id.as_str()),
                 Some(Fragment::ForLoop(rep)) => stack.push(rep.fragment_id.as_str()),
@@ -222,20 +284,29 @@ fn collect_direct_routes<'a>(
     }
 }
 
+/// Mirror `webui_handler::route_matcher::resolve_route_path_cow`:
+/// - empty child resolves to parent base (`"/"` when top-level)
+/// - absolute child (starting with `'/'`) is preserved verbatim
+/// - relative child strips a leading `"./"` and joins onto parent base
 fn join_route_path(parent: &str, child: &str) -> String {
-    if parent.is_empty() || parent == "/" {
-        if child.starts_with('/') {
-            child.to_owned()
-        } else {
-            format!("/{child}")
-        }
-    } else if child.is_empty() || child == "/" {
-        parent.to_owned()
-    } else if child.starts_with('/') {
-        format!("{}{}", parent.trim_end_matches('/'), child)
-    } else {
-        format!("{}/{child}", parent.trim_end_matches('/'))
+    let route_base = if parent.is_empty() { "/" } else { parent };
+    if child.is_empty() {
+        return route_base.to_owned();
     }
+    if child.starts_with('/') {
+        return child.to_owned();
+    }
+    let relative = child.strip_prefix("./").unwrap_or(child);
+    if relative.is_empty() {
+        return route_base.to_owned();
+    }
+    let mut resolved = String::with_capacity(route_base.len() + relative.len() + 1);
+    resolved.push_str(route_base);
+    if !route_base.ends_with('/') {
+        resolved.push('/');
+    }
+    resolved.push_str(relative);
+    resolved
 }
 
 fn route_path_slug(path: &str) -> String {

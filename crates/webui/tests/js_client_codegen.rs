@@ -714,7 +714,127 @@ fn splits_entry_and_per_route_modules_so_unused_and_other_route_components_never
     assert!(shell_mod.contains("../styles/app-shell.client.mjs"));
     assert!(!shell_mod.contains("admin-page"));
 
-    // Dynamic import() loader map covers both routes.
+    // Dynamic import() loader map covers both routes and guards lookup with Object.hasOwn.
     assert!(routes_idx.contains("\"/\":()=>import(\"./routes/index.client.mjs\")"));
     assert!(routes_idx.contains("\"/admin\":()=>import(\"./routes/admin.client.mjs\")"));
+    assert!(routes_idx.contains("Object.hasOwn(routeLoaders,p)"));
+}
+
+#[test]
+fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_routes_and_route_cycles(
+) {
+    let app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body>
+  <route path="/account" component="account-shell">
+    <route path="./profile" component="profile-view"></route>
+    <route path="/settings" component="settings-view"></route>
+  </route>
+  <route path="/users/:id" component="user-detail"></route>
+</body></html>"#,
+        ),
+        (
+            "account-shell.html",
+            r#"<template><section class="acct"><outlet></outlet></section></template>"#,
+        ),
+        ("account-shell.ts", "export class AccountShell {}"),
+        (
+            "profile-view.html",
+            r#"<template><p>{{bio}}</p></template>"#,
+        ),
+        ("profile-view.ts", "export class ProfileView {}"),
+        (
+            "settings-view.html",
+            r#"<template><p>{{theme}}</p></template>"#,
+        ),
+        ("settings-view.ts", "export class SettingsView {}"),
+        (
+            "user-detail.html",
+            r#"<template><h2>{{userName}}</h2></template>"#,
+        ),
+        ("user-detail.ts", "export class UserDetail {}"),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("nested routed app build");
+
+    let out = emit_js_client(&built.protocol, &JsClientOptions::default()).expect("nested emit");
+    let routes_idx = out.file("aot/routes.client.mjs").expect("routes loader");
+
+    // Server-exact path joining: `./profile` -> `/account/profile`, absolute `/settings` -> `/settings`
+    assert!(routes_idx.contains("\"/account/profile\":"));
+    assert!(routes_idx.contains("\"/settings\":"));
+    assert!(!routes_idx.contains("\"/account/settings\":"));
+    assert!(!routes_idx.contains("\"/account/./profile\":"));
+
+    // Dynamic route pattern emits segment matcher `_matchLoader(p)`
+    assert!(routes_idx.contains("\"/users/:id\":"));
+    assert!(routes_idx.contains("_matchLoader(p)"));
+
+    // Child route `/account/profile` carries ancestor `account-shell` closure without sibling `settings-view`
+    let profile_route = out
+        .file("aot/routes/account-profile.client.mjs")
+        .expect("account-profile route module");
+    assert!(profile_route.contains("../components/account-shell.client.mjs"));
+    assert!(profile_route.contains("../components/profile-view.client.mjs"));
+    assert!(!profile_route.contains("settings-view"));
+
+    // Valid custom-element tag containing `.` emits a safe unique module stem while preserving tag name.
+    let mut dotted_proto = built.protocol.clone();
+    if let Some(comp) = dotted_proto.components.get("profile-view").cloned() {
+        dotted_proto
+            .components
+            .insert("my-card.v2".to_owned(), comp);
+    }
+    let dotted_out =
+        emit_js_client(&dotted_proto, &JsClientOptions::default()).expect("dotted tag emit");
+    let dotted_mod = dotted_out
+        .file("aot/components/my-card-v2.client.mjs")
+        .expect("sanitized stem for my-card.v2");
+    assert!(dotted_mod.contains("export const tag=\"my-card.v2\";"));
+    assert!(dotted_mod.contains("_reg({\"my-card.v2\":_c0}"));
+
+    // Self-referential relative route cycle must return Err(InvalidProtocol), never hang.
+    use webui_protocol::{
+        web_ui_fragment::Fragment, FragmentList, WebUIFragment, WebUIFragmentRoute, WebUIProtocol,
+    };
+    let mut cyc = WebUIProtocol::default();
+    cyc.fragments.insert(
+        "index.html".to_owned(),
+        FragmentList {
+            fragments: vec![WebUIFragment {
+                fragment: Some(Fragment::Route(WebUIFragmentRoute {
+                    path: "next".to_owned(),
+                    fragment_id: "loop-frag".to_owned(),
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        },
+    );
+    cyc.fragments.insert(
+        "loop-frag".to_owned(),
+        FragmentList {
+            fragments: vec![WebUIFragment {
+                fragment: Some(Fragment::Route(WebUIFragmentRoute {
+                    path: "next".to_owned(),
+                    fragment_id: "loop-frag".to_owned(),
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        },
+    );
+    let cyc_err = emit_js_client(&cyc, &JsClientOptions::default()).unwrap_err();
+    assert!(
+        cyc_err.to_string().contains("cyclic route"),
+        "expected cyclic route error, got: {cyc_err}"
+    );
 }

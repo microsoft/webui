@@ -487,7 +487,7 @@ function nearestBarrier(start: Element): Element | undefined {
       if (!sp?.th && (parent.$deferredSSR || !parent['$h'])) return parent;
     } else {
       const sp = aotRegistry.get(parent.localName);
-      if (sp && !sp.th) return parent;
+      if ((sp && !sp.th) || pendingDefinitions.has(parent.localName)) return parent;
     }
   }
 }

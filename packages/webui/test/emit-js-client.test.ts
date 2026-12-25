@@ -204,6 +204,10 @@ test('split AOT client modules code-split by route: bundling entry.client.mjs sh
     const adminRouteMod = built.jsClientFiles!['aot/routes/admin.client.mjs'];
     assert.ok(adminRouteMod.includes('../components/admin-view.client.mjs'));
     assert.ok(!adminRouteMod.includes('home-view'));
+
+    // Prototype keys like "constructor" must safely return false (never throw) from loadRouteAotClient.
+    const routesSrc = built.jsClientFiles!['aot/routes.client.mjs'];
+    assert.ok(routesSrc.includes('Object.hasOwn(routeLoaders,p)'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -348,9 +352,19 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
   assert.equal(interpretedWithAotTypeImport.ok, true);
 
   const namespaceWithRegexQuote = verifyRuntimeCapabilities(required, {
-    sources: `import * as aot from '@microsoft/webui-framework/aot.js'; import { linkStyles } from '@microsoft/webui-framework/styles/link.js'; const quotePattern = /["']/g; if (ok) /["']/.test(text); const ratio = x++ / 2; aot.startRuntime({ styles: linkStyles, staticHosts: aot.defineAotStaticHosts });`,
+    sources: `import * as aot from '@microsoft/webui-framework/aot.js'; import { linkStyles } from '@microsoft/webui-framework/styles/link.js'; const quotePattern = /["']/g; if (ok) /["']/.test(text); function f() {} /["']/.test(text); const ratio = x++ / 2; aot.startRuntime({ styles: linkStyles, staticHosts: aot.defineAotStaticHosts });`,
   });
   assert.equal(namespaceWithRegexQuote.ok, true);
+
+  const nestedTemplateFakeImport = verifyRuntimeCapabilities(required, {
+    sources: `
+      import { startRuntime } from '@microsoft/webui-framework/aot.js';
+      import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+      const fake = \`outer \${\`import { defineAotStaticHosts } from "@microsoft/webui-framework/aot.js"\`} tail\`;
+      startRuntime({ styles: linkStyles });
+    `,
+  });
+  assert.equal(nestedTemplateFakeImport.ok, false);
 
   const okSource = verifyRuntimeCapabilities(required, {
     sources: `

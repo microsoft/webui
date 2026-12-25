@@ -55,9 +55,10 @@ pub struct BuildArgs {
     #[arg(long)]
     pub emit_js_ssr: bool,
 
-    /// Emit an ahead-of-time JavaScript ESM client template module
-    /// (`<protocol>.client.mjs` and `<protocol>.client.d.mts`) alongside the
-    /// compiled protocol (or into `--modules-out`). Zero `eval`, strict CSP &
+    /// Emit split ahead-of-time JavaScript ESM client modules (`aot/entry.client.mjs`,
+    /// `aot/components/<tag>.client.mjs`, `aot/styles/<id>.client.mjs`, and for routed
+    /// apps `aot/routes/<slug>.client.mjs` + `aot/routes.client.mjs`, each with `.d.mts`)
+    /// into `--modules-out` (defaulting to `--out`). Zero `eval`, strict CSP &
     /// Trusted Types compliant; requires `--plugin webui`.
     #[arg(long)]
     pub emit_js_client: bool,

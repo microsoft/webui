@@ -662,7 +662,8 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   "return", "case", "throw", "typeof", "void", "in", "of", "new",
   "delete", "await", "yield", "else", "do", "instanceof", "export", "default",
 ]);
-const CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
+const CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with", "catch"]);
+const BLOCK_PRECEDING_KEYWORDS = new Set(["else", "do", "try", "finally"]);
 
 function isExprEnd(tok: JsTok | undefined): boolean {
   if (!tok) return false;
@@ -673,13 +674,60 @@ function isExprEnd(tok: JsTok | undefined): boolean {
 
 function canStartRegex(prev: JsTok | undefined): boolean {
   if (!prev) return true;
-  if (prev.kind === "punct" && prev.value === ")c") return true;
+  if (prev.kind === "punct" && (prev.value === ")c" || prev.value === "}b")) return true;
   return !isExprEnd(prev);
+}
+
+function isBlockOpeningBrace(tokens: readonly JsTok[]): boolean {
+  const prev = tokens[tokens.length - 1];
+  if (!prev) return true;
+  if (prev.kind === "punct") {
+    return prev.value === ")c" || prev.value === ")f" || prev.value === ";" || prev.value === "{" || prev.value === "}b";
+  }
+  if (prev.kind === "id") {
+    if (BLOCK_PRECEDING_KEYWORDS.has(prev.value)) return true;
+    const prev2 = tokens[tokens.length - 2];
+    if (prev2?.kind === "id" && (prev2.value === "class" || prev2.value === "extends")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function scanTemplateSegment(
+  raw: string,
+  start: number,
+  braceStack: Array<"block" | "expr" | "tpl">,
+  tokens: JsTok[],
+): number {
+  let i = start;
+  const len = raw.length;
+  let val = "";
+  while (i < len) {
+    const c = raw[i++];
+    if (c === "\\" && i < len) {
+      val += raw[i++];
+    } else if (c === "`") {
+      tokens.push({ kind: "str", value: val });
+      return i;
+    } else if (c === "$" && i < len && raw[i] === "{") {
+      i++;
+      tokens.push({ kind: "str", value: val });
+      tokens.push({ kind: "punct", value: "${" });
+      braceStack.push("tpl");
+      return i;
+    } else {
+      val += c;
+    }
+  }
+  tokens.push({ kind: "str", value: val });
+  return i;
 }
 
 function tokenizeJs(raw: string): JsTok[] {
   const tokens: JsTok[] = [];
-  const parenControlStack: boolean[] = [];
+  const parenStack: Array<"ctrl" | "fn" | "expr"> = [];
+  const braceStack: Array<"block" | "expr" | "tpl"> = [];
   let i = 0;
   const len = raw.length;
   while (i < len) {
@@ -721,7 +769,7 @@ function tokenizeJs(raw: string): JsTok[] {
       tokens.push({ kind: "str", value: "" });
       continue;
     }
-    if (ch === "'" || ch === '"' || ch === "`") {
+    if (ch === "'" || ch === '"') {
       const quote = ch;
       let val = "";
       i++;
@@ -738,6 +786,10 @@ function tokenizeJs(raw: string): JsTok[] {
       tokens.push({ kind: "str", value: val });
       continue;
     }
+    if (ch === "`") {
+      i = scanTemplateSegment(raw, i + 1, braceStack, tokens);
+      continue;
+    }
     if (isJsIdentChar(code)) {
       const start = i++;
       while (i < len && isJsIdentChar(raw.charCodeAt(i))) i++;
@@ -752,15 +804,42 @@ function tokenizeJs(raw: string): JsTok[] {
     }
     if (ch === "(") {
       const prev = tokens[tokens.length - 1];
-      parenControlStack.push(prev?.kind === "id" && CONTROL_PAREN_KEYWORDS.has(prev.value));
+      const prev2 = tokens[tokens.length - 2];
+      if (prev?.kind === "id" && CONTROL_PAREN_KEYWORDS.has(prev.value)) {
+        parenStack.push("ctrl");
+      } else if (
+        (prev?.kind === "id" && prev.value === "function")
+        || (prev?.kind === "id" && prev2?.kind === "id" && prev2.value === "function")
+      ) {
+        parenStack.push("fn");
+      } else {
+        parenStack.push("expr");
+      }
       tokens.push({ kind: "punct", value: "(" });
       i++;
       continue;
     }
     if (ch === ")") {
-      const isCtrl = parenControlStack.pop() ?? false;
-      tokens.push({ kind: "punct", value: isCtrl ? ")c" : ")" });
+      const kind = parenStack.pop() ?? "expr";
+      tokens.push({ kind: "punct", value: kind === "ctrl" ? ")c" : kind === "fn" ? ")f" : ")" });
       i++;
+      continue;
+    }
+    if (ch === "{") {
+      braceStack.push(isBlockOpeningBrace(tokens) ? "block" : "expr");
+      tokens.push({ kind: "punct", value: "{" });
+      i++;
+      continue;
+    }
+    if (ch === "}") {
+      const kind = braceStack.pop() ?? "expr";
+      if (kind === "tpl") {
+        tokens.push({ kind: "punct", value: "}" });
+        i = scanTemplateSegment(raw, i + 1, braceStack, tokens);
+      } else {
+        tokens.push({ kind: "punct", value: kind === "block" ? "}b" : "}" });
+        i++;
+      }
       continue;
     }
     tokens.push({ kind: "punct", value: ch });

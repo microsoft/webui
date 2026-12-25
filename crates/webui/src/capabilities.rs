@@ -1451,6 +1451,38 @@ mod tests {
             .iter()
             .any(|m| m.contains("streamingStaticHosts")));
 
+        // AOT runtime static-host verification: missing or interpreted-only staticHosts
+        // must fail with the defineAotStaticHosts remediation, while aot-static-hosts passes.
+        let aot_static_req = RequiredCapabilities {
+            static_hosts: true,
+            ..Default::default()
+        };
+        let aot_missing = verify_retained_client_modules(
+            &aot_static_req,
+            ["node_modules/@microsoft/webui-framework/dist/aot.js"],
+        );
+        assert_eq!(aot_missing.len(), 1);
+        assert!(aot_missing[0].contains("defineAotStaticHosts"));
+
+        let aot_wrong_installer = verify_retained_client_modules(
+            &aot_static_req,
+            [
+                "node_modules/@microsoft/webui-framework/dist/aot.js",
+                "node_modules/@microsoft/webui-framework/dist/static-hosts.js",
+            ],
+        );
+        assert_eq!(aot_wrong_installer.len(), 1);
+        assert!(aot_wrong_installer[0].contains("defineAotStaticHosts"));
+
+        let aot_ok = verify_retained_client_modules(
+            &aot_static_req,
+            [
+                "node_modules/@microsoft/webui-framework/dist/aot.js",
+                "node_modules/@microsoft/webui-framework/dist/aot-static-hosts.js",
+            ],
+        );
+        assert!(aot_ok.is_empty());
+
         // Full runtime + streaming modules pass cleanly.
         let complete = verify_retained_client_modules(
             &shadow_link_req,

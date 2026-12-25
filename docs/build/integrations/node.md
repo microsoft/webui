@@ -376,9 +376,16 @@ import {
 } from '@microsoft/webui-framework/aot.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { registerAotClient } from './aot/entry.client.mjs';
+// For routed apps (when built.jsClientRoutesEntry is emitted), also import:
+// import { loadRouteAotClient } from './aot/routes.client.mjs';
 import './my-app.ts';
 
 registerAotClient();
+// Routed apps: register the initially matched route (and its ancestor layouts)
+// before calling startRuntime(), then call `await loadRouteAotClient(nextPath)`
+// before mounting destination components on subsequent client navigations:
+// await loadRouteAotClient(location.pathname);
+
 // Pass the stylesheet installer matching your build's `css` strategy (`linkStyles` for the default `css: 'link'`).
 // Include `staticHosts: defineAotStaticHosts` (not the interpreted `staticHosts` installer) when `requiredCapabilities.staticHosts` is true.
 startRuntime({ styles: linkStyles, staticHosts: defineAotStaticHosts, renderCompletion });
