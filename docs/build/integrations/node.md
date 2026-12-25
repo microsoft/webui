@@ -358,11 +358,13 @@ from the AOT base class rather than the interpreted runtime:
 
 ```ts
 import { startRuntime, renderCompletion } from '@microsoft/webui-framework/aot.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { registerAotClient } from './protocol.client.mjs';
 import './my-app.ts';
 
 registerAotClient();
-startRuntime({ renderCompletion });
+// Pass the stylesheet installer matching your build's `css` strategy (`linkStyles` for the default `css: 'link'`).
+startRuntime({ styles: linkStyles, renderCompletion });
 ```
 
 Requires `plugin: 'webui'`. Protocols using `<if lazy>`, virtualized `<for>`

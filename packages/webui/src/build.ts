@@ -575,7 +575,8 @@ function scanCapabilityModulePath(raw: string, flags: ScannedCapabilities): void
   }
   if (
     hasMarker(text, "static-hosts.", "streaming/") ||
-    hasMarker(text, "static-host.")
+    hasMarker(text, "static-host.") ||
+    hasMarker(text, "aot-static-hosts.")
   ) {
     flags.hasStaticHosts = true;
   }
@@ -620,7 +621,10 @@ function scanCapabilitySource(raw: string, flags: ScannedCapabilities): void {
   if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}styles/module.`)) {
     flags.hasModuleStyles = true;
   }
-  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}static-hosts.`)) {
+  if (
+    hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}static-hosts.`) ||
+    (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}aot.`) && raw.includes("defineAotStaticHosts"))
+  ) {
     flags.hasStaticHosts = true;
   }
   if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}streaming-runtime.`)) {

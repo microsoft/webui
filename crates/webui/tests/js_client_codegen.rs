@@ -147,7 +147,7 @@ fn emits_monomorphic_zero_eval_client_module_for_keyed_and_recursive_templates()
     assert!(code.contains("export const templates={"));
     assert!(code.contains("export function registerAotClient()"));
 
-    let decl = emit_js_client_declaration();
+    let decl = emit_js_client_declaration(&JsClientOptions::default());
     assert!(decl.contains("export function registerAotClient(): void;"));
 }
 
@@ -415,4 +415,22 @@ NestedLink.define("nested-link");"#,
         nested_a_out.contains("_els(_r)"),
         "nested <a> must fall back to document-order _els(_r) walk, got:\n{nested_a_out}"
     );
+
+    // Custom runtime_specifier must flow into emit_js_client_declaration.
+    let custom_decl = emit_js_client_declaration(&JsClientOptions {
+        runtime_specifier: "./vendor/aot-rt.js".to_owned(),
+    });
+    assert!(
+        custom_decl.contains("from \"./vendor/aot-rt.js\";"),
+        "declaration must honor custom runtime_specifier, got:\n{custom_decl}"
+    );
+
+    // Out-of-range element ordinals against supplied layout must be rejected before emission.
+    let mut bad_ord = built.protocol.clone();
+    if let Some(comp) = bad_ord.components.get_mut("cond-box") {
+        comp.template_json =
+            r#"{"v":8,"h":"<div></div>","l":[3,1],"tx":[[[9,0],[0]]],"p":["x"]}"#.to_owned();
+    }
+    let ord_err = emit_js_client(&bad_ord, &JsClientOptions::default()).unwrap_err();
+    assert!(ord_err.to_string().contains("element ordinal"));
 }

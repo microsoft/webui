@@ -256,7 +256,10 @@ export function disposeView(host: AotHost, root: AotView, remove: boolean | 2): 
     const listeners = view.ls;
     if (listeners) {
       if (Array.isArray(listeners)) {
-        for (let i = 0; i < listeners.length; i++) listeners[i].t.removeEventListener(listeners[i].e, listeners[i], listeners[i].c);
+        for (let i = 0; i < listeners.length; i++) {
+          const l = listeners[i];
+          if (l) l.t.removeEventListener(l.e, l, l.c);
+        }
         listeners.length = 0;
       } else {
         listeners.t.removeEventListener(listeners.e, listeners, listeners.c);
@@ -372,14 +375,53 @@ export function _cond(
   }
 }
 
+const patchQueue: unknown[] = [];
+let patchCursor = 0;
+let drainingPatches = false;
+
+function runViewPatch(
+  host: AotHost,
+  view: AotView,
+  scope: AotScope | undefined,
+  k: string | undefined,
+  rk: boolean,
+  fl?: boolean,
+): void {
+  if (drainingPatches) {
+    patchQueue.push(host, view, scope, k, rk, fl);
+    return;
+  }
+  drainingPatches = true;
+  try {
+    view.up(host, view, scope, k, rk, fl);
+    while (patchCursor < patchQueue.length) {
+      const h = patchQueue[patchCursor++] as AotHost;
+      const v = patchQueue[patchCursor++] as AotView;
+      const s = patchQueue[patchCursor++] as AotScope | undefined;
+      const key = patchQueue[patchCursor++] as string | undefined;
+      const req = patchQueue[patchCursor++] as boolean;
+      const full = patchQueue[patchCursor++] as boolean | undefined;
+      v.up(h, v, s, key, req, full);
+    }
+  } finally {
+    patchQueue.length = patchCursor = 0;
+    drainingPatches = false;
+  }
+}
+
 export function _dc(host: AotHost, owner: AotView, idx: number, k: string, rk: boolean, fl?: boolean): void {
   const slot = owner.cd[idx];
-  if (slot && (slot as AotView).up) (slot as AotView).up(host, slot as AotView, (slot as AotView).s, k, rk, fl);
+  if (slot && (slot as AotView).up) runViewPatch(host, slot as AotView, (slot as AotView).s, k, rk, fl);
 }
 
 export function _dr(host: AotHost, owner: AotView, idx: number, k: string, rk: boolean, fl?: boolean): void {
   const rep = owner.rp[idx];
-  if (rep?.f === 1) for (let i = 0; i < rep.rs.length; i++) rep.rs[i].up(host, rep.rs[i], rep.rs[i].s, k, rk, fl);
+  if (rep?.f === 1) {
+    for (let i = 0; i < rep.rs.length; i++) {
+      const child = rep.rs[i];
+      runViewPatch(host, child, child.s, k, rk, fl);
+    }
+  }
 }
 
 // ── Shared Key & LIS Utilities ──────────────────────────────────────
@@ -668,8 +710,8 @@ function rebindEntry(rep: AotRepeat, entry: AotLeafRow | AotView, item: unknown,
 function flushGeneralEntry(host: AotHost, rep: AotGeneralRepeat, view: AotView): void {
   const s = view.s, mode = s ? s.u : 2;
   if (!mode) return;
-  view.up(host, view, s, mode < 2 ? rep.iv : void 0, !!rep.r, mode === 2);
   if (s) s.u = 0;
+  runViewPatch(host, view, s, mode < 2 ? rep.iv : void 0, !!rep.r, mode === 2);
 }
 
 function insertRange(
@@ -900,15 +942,67 @@ export function _forF(host: AotHost, rep: AotLeafRepeat | undefined, resolved: u
   syncRepeatCore(host, rep, resolved, full);
 }
 
-/** Reconcile a general structural `<for>` repeat. */
-export function _forG(host: AotHost, rep: AotGeneralRepeat | undefined, resolved: unknown, full?: boolean): void {
-  if (!rep) return;
+function hasAncestorItem(scope: AotScope | undefined, item: unknown): boolean {
+  if (!scope || typeof item !== 'object' || item === null) return false;
+  for (let cur: AotScope | undefined = scope; cur; cur = cur.p) {
+    if (cur.v === item) return true;
+  }
+  return false;
+}
+
+function filterAcyclicItems(resolved: unknown, scope: AotScope | undefined): unknown {
+  if (!scope || !Array.isArray(resolved) || !resolved.length) return resolved;
+  let filtered: unknown[] | undefined;
+  for (let i = 0; i < resolved.length; i++) {
+    const item = resolved[i];
+    if (hasAncestorItem(scope, item)) {
+      if (!filtered) filtered = resolved.slice(0, i);
+    } else if (filtered) {
+      filtered.push(item);
+    }
+  }
+  return filtered ?? resolved;
+}
+
+const repeatQueue: unknown[] = [];
+let repeatCursor = 0;
+let drainingRepeats = false;
+
+function runGeneralRepeat(
+  host: AotHost,
+  rep: AotGeneralRepeat,
+  resolved: unknown,
+  full?: boolean,
+): void {
   const prevRelaxed = host.$x;
   host.$x = false;
   rep.r = host.$i(rep.col, rep.s);
   try {
-    syncRepeatCore(host, rep, resolved, full);
+    syncRepeatCore(host, rep, filterAcyclicItems(resolved, rep.s), full);
   } finally {
     host.$x = prevRelaxed;
+  }
+}
+
+/** Reconcile a general structural `<for>` repeat iteratively with ancestor-cycle protection. */
+export function _forG(host: AotHost, rep: AotGeneralRepeat | undefined, resolved: unknown, full?: boolean): void {
+  if (!rep) return;
+  if (drainingRepeats) {
+    repeatQueue.push(host, rep, resolved, full);
+    return;
+  }
+  drainingRepeats = true;
+  try {
+    runGeneralRepeat(host, rep, resolved, full);
+    while (repeatCursor < repeatQueue.length) {
+      const h = repeatQueue[repeatCursor++] as AotHost;
+      const r = repeatQueue[repeatCursor++] as AotGeneralRepeat;
+      const items = repeatQueue[repeatCursor++];
+      const fl = repeatQueue[repeatCursor++] as boolean | undefined;
+      runGeneralRepeat(h, r, items, fl);
+    }
+  } finally {
+    repeatQueue.length = repeatCursor = 0;
+    drainingRepeats = false;
   }
 }

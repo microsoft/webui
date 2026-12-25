@@ -637,6 +637,37 @@ fn validate_block_refs(
     block: &BlockMeta,
     block_count: usize,
 ) -> Result<(), CodegenError> {
+    if !block.layout.is_empty() {
+        let max_el = block.layout.len();
+        let check_el = |idx: usize, kind: &str| -> Result<(), CodegenError> {
+            if idx >= max_el {
+                return Err(CodegenError::InvalidProtocol(format!(
+                    "{kind} element ordinal {idx} out of bounds ({max_el}) in <{tag}> ({label})"
+                )));
+            }
+            Ok(())
+        };
+        for tx in &block.texts {
+            check_el(tx.slot.parent, "text")?;
+        }
+        for g in &block.attr_groups {
+            check_el(g.target, "attr group")?;
+        }
+        for c in &block.conds {
+            check_el(c.slot.parent, "cond")?;
+        }
+        for r in &block.repeats {
+            check_el(r.slot.parent, "repeat")?;
+        }
+        for &(_, target) in &block.refs {
+            check_el(target, "ref")?;
+        }
+        for eg in &block.events {
+            for b in &eg.bindings {
+                check_el(b.target, "event")?;
+            }
+        }
+    }
     for c in &block.conds {
         if c.block_index >= block_count {
             return Err(CodegenError::InvalidProtocol(format!(

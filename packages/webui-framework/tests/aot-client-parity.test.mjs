@@ -896,3 +896,77 @@ test("AOT barrier isolation: throwing ancestor/sibling hydratedCallback never st
   }
 });
 
+test("AOT cyclic recursive <for> terminates safely without stack overflow and preserves inter-element whitespace", async () => {
+  const dual = await compileDualApp({
+    dom: "light",
+    css: "style",
+    initialState: {
+      nodes: [{ id: 1, label: "Root", children: [] }],
+      people: [{ id: 1, name: "Ada" }],
+    },
+    componentImports: ["cyc-box/cyc-box.ts"],
+    files: {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><cyc-box></cyc-box><script type="module" src="/app.js"></script></body></html>`,
+      "cyc-box/cyc-box.html": `<template>
+        <ul class="people"><for each="p in people" key="{{p.id}}"><li><b>Dr.</b>\n<span>{{p.name}}</span></li></for></ul>
+        <ul class="tree"><for each="node in nodes" key="{{node.id}}"><li><em>{{node.label}}</em><ul><for each="child in node.children" key="{{child.id}}"><li><if condition="child.label"><em>{{child.label}}</em></if></li></for></ul></li></for></ul>
+      </template>`,
+      "cyc-box/cyc-box.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class CycBox extends WebUIElement {
+          @observable nodes: Array<{ id: number; label: string; children: unknown[] }> = [];
+          @observable people: Array<{ id: number; name: string }> = [];
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__CYC_BOX__ = this;
+          }
+        }
+        CycBox.define("cyc-box");
+      `,
+    },
+  });
+
+  const server = await startFixtureServer(new Map([
+    ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+    ["/app.js", { type: "text/javascript; charset=utf-8", body: dual.aotJs }],
+  ]));
+
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+
+  try {
+    await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+    await page.waitForFunction(() => Boolean(window.__CYC_BOX__));
+
+    const res = await page.evaluate(async () => {
+      const box = window.__CYC_BOX__;
+      // Self-referential cyclic item must terminate without RangeError!
+      const cyc = { id: 10, label: "Self", children: [] };
+      cyc.children.push(cyc);
+      box.nodes = [cyc];
+      // Trigger leaf row mount with significant inter-element newline whitespace!
+      box.people = [{ id: 2, name: "Grace" }];
+      await box.$whenRendered();
+      const li = box.querySelector(".people li");
+      return {
+        treeText: box.querySelector(".tree")?.textContent?.trim(),
+        peopleHtml: li?.innerHTML,
+      };
+    });
+
+    assert.equal(res.treeText, "Self");
+    assert.ok(
+      res.peopleHtml && res.peopleHtml.includes("</b>\n<span>Grace</span>"),
+      `expected preserved newline between <b> and <span>, got: ${JSON.stringify(res.peopleHtml)}`,
+    );
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    await dual.cleanup();
+  }
+});
+

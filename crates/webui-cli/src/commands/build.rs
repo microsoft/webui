@@ -398,7 +398,7 @@ fn run(args: &BuildArgs) -> Result<()> {
         })?;
         fs::write(
             modules_out.join(decl_name),
-            webui::emit_js_client_declaration(),
+            webui::emit_js_client_declaration(&webui::JsClientOptions::default()),
         )
         .with_context(|| {
             format!(

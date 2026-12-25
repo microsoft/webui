@@ -356,11 +356,8 @@ fn emit_leaf_row_block(
         }
     }
 
-    // Strip inter-element whitespace-only runs containing line breaks in verified `bp` leaf rows,
-    // matching SSR's whitespace policy and avoiding cloning dead whitespace Text nodes per row.
-    let compact_html = strip_inter_tag_newline_ws(&block.html);
     let _ = write!(out, "const _lh{ci}_{bi}={{h:");
-    push_js_string(out, &compact_html);
+    push_js_string(out, &block.html);
     out.push_str("};\n");
     let _ = write!(
         out,
@@ -459,7 +456,7 @@ fn emit_leaf_row_block(
 
     // Emit patch function `_lp{ci}_{bi}(r, v)`
     let _ = writeln!(out, "function _lp{ci}_{bi}(r,v){{");
-    out.push_str("  r.v=v;\n  const _o=typeof v===\"object\"&&v;\n");
+    out.push_str("  const _o=typeof v===\"object\"&&v;\n");
     for (pi, name) in prop_names.iter().enumerate() {
         let _ = write!(out, "  const _v{pi}=_o?");
         push_prop_access(out, "_o", name);
@@ -536,7 +533,7 @@ fn emit_leaf_row_block(
             let _ = writeln!(out, "    r.pi{pi}=_bi{pi};\n  }}");
         }
     }
-    out.push_str("}\n");
+    out.push_str("  r.v=v;\n}\n");
 
     // Emit SSR hydrate function `_ly{ci}_{bi}(start, v, known)` with identical V8 object shape!
     ctx.imports.need("_wl");
@@ -1301,9 +1298,19 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
     }
 
     fn emit_wire_events_and_refs(&mut self, out: &mut String, unrolled: bool, root_var: &str) {
-        let has_events = !self.block.events.is_empty() || !self.root_events.is_empty();
-        if has_events {
+        let total_listeners: usize = self
+            .block
+            .events
+            .iter()
+            .map(|eg| eg.bindings.len())
+            .sum::<usize>()
+            + self.root_events.len();
+        if total_listeners > 0 {
             self.ctx.imports.need("_ev");
+            if total_listeners > 1 {
+                let _ = writeln!(out, "  v.ls=new Array({total_listeners});");
+            }
+            let mut ls_idx = 0usize;
             for eg in &self.block.events {
                 for EventBindingMeta {
                     handler,
@@ -1317,7 +1324,12 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                     push_js_string(out, &eg.name);
                     out.push(',');
                     push_js_string(out, handler);
-                    let _ = writeln!(out, ",{disp},{},s);", eg.flags);
+                    if total_listeners > 1 {
+                        let _ = writeln!(out, ",{disp},{},s,{ls_idx});", eg.flags);
+                    } else {
+                        let _ = writeln!(out, ",{disp},{},s);", eg.flags);
+                    }
+                    ls_idx += 1;
                 }
             }
             for re in self.root_events {
@@ -1326,23 +1338,38 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 push_js_string(out, &re.name);
                 out.push(',');
                 push_js_string(out, &re.handler);
-                let _ = writeln!(out, ",{disp},{},s);", re.flags);
+                if total_listeners > 1 {
+                    let _ = writeln!(out, ",{disp},{},s,{ls_idx});", re.flags);
+                } else {
+                    let _ = writeln!(out, ",{disp},{},s);", re.flags);
+                }
+                ls_idx += 1;
             }
         }
 
         if !self.block.refs.is_empty() {
             let removable = !self.is_root;
+            if removable {
+                let _ = writeln!(
+                    out,
+                    "  const _rf=new Array({});\n  let _rfi=0;",
+                    self.block.refs.len() * 2
+                );
+            }
             for (name, target) in &self.block.refs {
                 let el = el_ref(*target, unrolled, root_var, "_e");
                 let _ = write!(out, "  if({el}?.nodeType===1){{");
                 push_prop_access(out, "h", name);
                 let _ = write!(out, "={el};");
                 if removable {
-                    out.push_str("(v.rf||(v.rf=[])).push(");
+                    out.push_str("_rf[_rfi++]=");
                     push_js_string(out, name);
-                    let _ = write!(out, ",{el});");
+                    let _ = write!(out, ";_rf[_rfi++]={el};");
                 }
                 out.push_str("}\n");
+            }
+            if removable {
+                out.push_str("  if(_rfi){if(_rfi<_rf.length)_rf.length=_rfi;v.rf=_rf;}\n");
             }
         }
     }
@@ -1959,62 +1986,6 @@ fn emit_component_descriptor(
 
     out.push_str("};\n");
     Ok(())
-}
-
-/// Strip whitespace-only text runs containing a newline strictly between `>` and `<`
-/// inside verified `bp` leaf-row HTML (matching SSR whitespace elision and avoiding
-/// cloning dead whitespace Text nodes per row). Preserves multi-byte UTF-8 and quoted
-/// attribute values, and skips `<pre>` / `<textarea>` subtrees.
-fn strip_inter_tag_newline_ws(html: &str) -> String {
-    if !html.as_bytes().contains(&b'\n') {
-        return html.to_owned();
-    }
-    let lower = html.to_ascii_lowercase();
-    if lower.contains("<pre") || lower.contains("<textarea") {
-        return html.to_owned();
-    }
-    let bytes = html.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut chunk_start = 0usize;
-    let mut in_tag = false;
-    let mut quote: Option<u8> = None;
-    let mut i = 0usize;
-    while i < len {
-        let b = bytes[i];
-        if in_tag {
-            if let Some(q) = quote {
-                if b == q {
-                    quote = None;
-                }
-            } else if b == b'"' || b == b'\'' {
-                quote = Some(b);
-            } else if b == b'>' {
-                in_tag = false;
-                let mut j = i + 1;
-                let mut has_nl = false;
-                while j < len && bytes[j].is_ascii_whitespace() {
-                    if bytes[j] == b'\n' {
-                        has_nl = true;
-                    }
-                    j += 1;
-                }
-                if has_nl && j < len && bytes[j] == b'<' {
-                    out.push_str(&html[chunk_start..=i]);
-                    chunk_start = j;
-                    i = j;
-                    continue;
-                }
-            }
-        } else if b == b'<' {
-            in_tag = true;
-        }
-        i += 1;
-    }
-    if chunk_start < len {
-        out.push_str(&html[chunk_start..]);
-    }
-    out
 }
 
 fn html_contains_link_tag(html: &str) -> bool {

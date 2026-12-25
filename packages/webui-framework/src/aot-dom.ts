@@ -502,6 +502,7 @@ export function _ev(
   dispatcher: AotListener['d'],
   flags: number,
   scope: AotScope | undefined,
+  slot?: number,
 ): void {
   if (!target) return;
   if (target !== host && (target as Node).nodeType !== 1) return;
@@ -523,6 +524,10 @@ export function _ev(
     listener,
     flags & 2 ? { capture, passive: true } : capture || undefined,
   );
+  if (slot !== undefined) {
+    (view.ls as AotListener[])[slot] = listener;
+    return;
+  }
   const existing = view.ls;
   if (!existing) view.ls = listener;
   else if (Array.isArray(existing)) existing.push(listener);

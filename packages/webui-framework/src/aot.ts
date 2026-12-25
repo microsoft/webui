@@ -12,7 +12,6 @@
 
 export {
   AotElement,
-  defineAotStaticHosts,
   getAotTemplate,
   getSSRState,
   registerAotTemplates,
@@ -22,6 +21,7 @@ export {
   type AotRuntimeOptions,
   type StyleInstaller,
 } from './aot-element.js';
+export { defineAotStaticHosts } from './aot-static-hosts.js';
 export { attr, observable, type AttrOptions } from './decorators.js';
 export { hydrationEnd, hydrationStart } from './lifecycle.js';
 export { renderCompletion } from './render-completion-entry.js';

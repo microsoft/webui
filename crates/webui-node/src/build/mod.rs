@@ -59,14 +59,12 @@ pub fn emit_js_client(
     let runtime_specifier = options
         .and_then(|o| o.runtime_specifier)
         .unwrap_or_else(|| webui::DEFAULT_CLIENT_RUNTIME_SPECIFIER.to_string());
-    let code = webui::emit_js_client_from_protobuf(
-        &protocol,
-        &webui::JsClientOptions { runtime_specifier },
-    )
-    .map_err(|e| NapiError::from_reason(format!("JS client codegen error: {e}")))?;
+    let client_opts = webui::JsClientOptions { runtime_specifier };
+    let code = webui::emit_js_client_from_protobuf(&protocol, &client_opts)
+        .map_err(|e| NapiError::from_reason(format!("JS client codegen error: {e}")))?;
     Ok(JsClientOutput {
         code,
-        declaration: webui::emit_js_client_declaration().to_string(),
+        declaration: webui::emit_js_client_declaration(&client_opts),
     })
 }
 
@@ -243,14 +241,12 @@ pub(super) fn js_build_result(
             .client_runtime_specifier
             .clone()
             .unwrap_or_else(|| webui::DEFAULT_CLIENT_RUNTIME_SPECIFIER.to_string());
-        let code = webui::emit_js_client(
-            &result.protocol,
-            &webui::JsClientOptions { runtime_specifier },
-        )
-        .map_err(|e| NapiError::from_reason(format!("JS client codegen error: {e}")))?;
+        let client_opts = webui::JsClientOptions { runtime_specifier };
+        let code = webui::emit_js_client(&result.protocol, &client_opts)
+            .map_err(|e| NapiError::from_reason(format!("JS client codegen error: {e}")))?;
         (
             Some(code),
-            Some(webui::emit_js_client_declaration().to_string()),
+            Some(webui::emit_js_client_declaration(&client_opts)),
         )
     } else {
         (None, None)

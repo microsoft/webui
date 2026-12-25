@@ -759,8 +759,10 @@ fn record_runtime_module_flags(path: &str, flags: &mut RetainedCapabilityFlags) 
     if !matches_any_marker(
         path,
         &["streaming/static-hosts.", "streaming-template-hosts."],
-    ) && matches_any_marker(path, &["static-hosts.", "static-host."])
-    {
+    ) && matches_any_marker(
+        path,
+        &["static-hosts.", "static-host.", "aot-static-hosts."],
+    ) {
         flags.has_static_hosts = true;
     }
 }
@@ -902,6 +904,14 @@ fn matches_runtime_module(path: &str) -> bool {
         "template-registry.ts",
         "template-registry.mjs",
         "template-registry.mts",
+        "aot.js",
+        "aot.ts",
+        "aot.mjs",
+        "aot.mts",
+        "aot-element.js",
+        "aot-element.ts",
+        "aot-element.mjs",
+        "aot-element.mts",
     ];
     RUNTIME_MODULES
         .iter()
