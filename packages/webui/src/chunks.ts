@@ -1223,6 +1223,14 @@ export function createRolldownOptions(
  *
  * Pass `{ defines: false }` to opt out of automatic runtime defines, or
  * `{ defines: { ... } }` / `{ define: { ... } }` to override.
+ *
+ * When neither `defines.development` nor `define.__WEBUI_DEV__` is explicitly
+ * provided, the returned fragment includes a `webui:runtime-defines` plugin
+ * that sets `__WEBUI_DEV__` from Vite's command (`serve` => `"true"`,
+ * `build` => `"false"`). When composing with additional plugins, use Vite's
+ * `mergeConfig(createViteConfig(prepared), { plugins: [...] })` or concatenate
+ * `plugins: [...(fragment.plugins ?? []), ...myPlugins]` instead of replacing
+ * `plugins`.
  */
 export function createViteConfig(
   input: WebUIBundlerInput,

@@ -230,9 +230,31 @@ fn apply_tag_name_features(tag: &[u8], is_component: bool, mask: &mut u32) {
     }
 }
 
+fn is_raw_text_tag(tag: &[u8]) -> bool {
+    if tag.len() < 3 || tag.len() > 9 {
+        return false;
+    }
+    let mut buf = [0u8; 9];
+    let lower = &mut buf[..tag.len()];
+    lower.copy_from_slice(tag);
+    lower.make_ascii_lowercase();
+    matches!(
+        &*lower,
+        b"script"
+            | b"style"
+            | b"textarea"
+            | b"title"
+            | b"xmp"
+            | b"iframe"
+            | b"noembed"
+            | b"noframes"
+            | b"noscript"
+            | b"plaintext"
+    )
+}
+
 fn should_skip_tag_body(tag: &[u8], is_component: bool) -> bool {
-    tag.eq_ignore_ascii_case(b"script")
-        || tag.eq_ignore_ascii_case(b"style")
+    is_raw_text_tag(tag)
         || (!is_component
             && (tag.eq_ignore_ascii_case(b"pre") || tag.eq_ignore_ascii_case(b"code")))
 }
@@ -277,9 +299,9 @@ fn scan_press_html_features(text: &str, is_component: bool, mask: &mut u32) {
         let tag_start = i + 1;
         let mut tag_end = tag_start + 1;
         while tag_end < bytes.len()
-            && (bytes[tag_end].is_ascii_alphanumeric()
-                || bytes[tag_end] == b'-'
-                || bytes[tag_end] == b':')
+            && !bytes[tag_end].is_ascii_whitespace()
+            && bytes[tag_end] != b'/'
+            && bytes[tag_end] != b'>'
         {
             tag_end += 1;
         }
@@ -323,6 +345,22 @@ fn read_feature_scan_file(path: &Path, scanned: &mut usize) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
+fn apply_internal_specifier_features(specifier: &str, mask: &mut u32) {
+    if specifier == "@microsoft/webui-delivery"
+        || specifier.starts_with("@microsoft/webui-delivery/")
+        || specifier.starts_with("@microsoft/webui-framework/lazy")
+        || specifier.starts_with("@microsoft/webui-framework/virtual/")
+    {
+        *mask |= webui::FEATURE_CLIENT_MOUNT;
+    }
+    if specifier.starts_with("@microsoft/webui-framework/streaming") {
+        *mask |= webui::FEATURE_STREAMING;
+    }
+    if specifier.starts_with("@microsoft/webui-framework/form") {
+        *mask |= webui::FEATURE_FORMS;
+    }
+}
+
 /// Scan script text using `StaticImportScanner::scan_ownership()`, returning
 /// `false` when it must fail closed to `FEATURE_ALL` (dynamic template/asset
 /// registration, external npm component imports, parse errors, or computed
@@ -338,18 +376,10 @@ fn scan_press_script_text(
     if text.contains("registerTemplate") || text.contains("defineComponentAsset") {
         return false;
     }
-    if text.contains("createElement")
-        || text.contains("@microsoft/webui-delivery")
-        || text.contains("@microsoft/webui-framework/lazy")
-        || text.contains("@microsoft/webui-framework/virtual/")
-        || text.contains("lazy.webui")
-    {
+    if text.contains("createElement") || text.contains("lazy.webui") {
         *mask |= webui::FEATURE_CLIENT_MOUNT;
     }
-    if text.contains("@microsoft/webui-framework/streaming") {
-        *mask |= webui::FEATURE_STREAMING;
-    }
-    if text.contains("@microsoft/webui-framework/form") || text.contains("WebUIFormElement") {
+    if text.contains("WebUIFormElement") {
         *mask |= webui::FEATURE_FORMS;
     }
     let mut defined_tags = Vec::new();
@@ -366,7 +396,9 @@ fn scan_press_script_text(
                 return false;
             };
             pending_scripts.push(resolved);
-        } else if !is_known_internal_package(&specifier) {
+        } else if is_known_internal_package(&specifier) {
+            apply_internal_specifier_features(&specifier, mask);
+        } else {
             // External npm package or alias may register arbitrary WebUI components.
             return false;
         }
@@ -473,13 +505,17 @@ pub(crate) fn derive_press_runtime_features(
         for script in &page.explicit_scripts {
             match script {
                 ScriptSource::Inline(code) => {
-                    if !scan_press_script_text(
-                        &mut scanner,
-                        &inline_path,
-                        code,
-                        &mut mask,
-                        &mut pending_scripts,
-                    ) {
+                    scanned += 1;
+                    if scanned > MAX_FEATURE_SCAN_FILES
+                        || (code.len() as u64) > MAX_FEATURE_SCAN_BYTES
+                        || !scan_press_script_text(
+                            &mut scanner,
+                            &inline_path,
+                            code,
+                            &mut mask,
+                            &mut pending_scripts,
+                        )
+                    {
                         return webui::FEATURE_ALL;
                     }
                 }
@@ -865,6 +901,86 @@ mod tests {
                 "component template with style/link must retain FEATURE_CLIENT_MOUNT: {snippet}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn raw_text_elements_custom_tag_delimiters_escaped_specifiers_and_inline_limits() -> TestResult
+    {
+        // `<script>` inside `<textarea>` is RCDATA text and must not consume a following `<for>`.
+        let rcdata_mask = derive_press_runtime_features(
+            &[],
+            None,
+            &[],
+            &["<textarea><script></textarea><for each=\"x in xs\"><li>{{x}}</li></for>"],
+            Path::new("."),
+        );
+        assert_eq!(
+            rcdata_mask,
+            webui::FEATURE_HYDRATE
+                | webui::FEATURE_FORMS
+                | webui::FEATURE_FOR
+                | webui::FEATURE_CLIENT_MOUNT
+        );
+
+        // Custom elements starting with `script` or `style` (e.g. `_`/`.` in tag name) must not skip bodies.
+        let custom_tag_mask = derive_press_runtime_features(
+            &[],
+            None,
+            &[],
+            &[
+                "<script_box-widget></script_box-widget><for each=\"x in xs\"><li>{{x}}</li></for><style.box-widget></style.box-widget><if condition=\"ok\"><p>hi</p></if>",
+            ],
+            Path::new("."),
+        );
+        assert_eq!(
+            custom_tag_mask,
+            webui::FEATURE_HYDRATE
+                | webui::FEATURE_FOR
+                | webui::FEATURE_CONDITIONS
+                | webui::FEATURE_CLIENT_MOUNT
+        );
+
+        // Unicode-escaped internal package specifiers must still enable their feature bits.
+        let dir = tempfile::tempdir()?;
+        let escaped_mask = derive_press_runtime_features(
+            &[],
+            None,
+            &[PageBundleEntry {
+                id: 0,
+                page_path: "/".to_string(),
+                component_scripts: Vec::new(),
+                explicit_scripts: vec![ScriptSource::Inline(
+                    "import '@microsoft/webui-framework/\\u0073treaming-runtime.js';\nimport '@microsoft/webui-framework/\\u0066orm.js';\nimport '@microsoft/webui-\\u0064elivery/router.js';\n"
+                        .to_string(),
+                )],
+            }],
+            &[],
+            dir.path(),
+        );
+        assert_eq!(
+            escaped_mask,
+            webui::FEATURE_HYDRATE
+                | webui::FEATURE_STREAMING
+                | webui::FEATURE_FORMS
+                | webui::FEATURE_CLIENT_MOUNT
+        );
+
+        // Oversized inline scripts fail closed to FEATURE_ALL before parsing.
+        let oversized = "a".repeat((MAX_FEATURE_SCAN_BYTES as usize) + 1);
+        let oversized_mask = derive_press_runtime_features(
+            &[],
+            None,
+            &[PageBundleEntry {
+                id: 0,
+                page_path: "/".to_string(),
+                component_scripts: Vec::new(),
+                explicit_scripts: vec![ScriptSource::Inline(oversized)],
+            }],
+            &[],
+            dir.path(),
+        );
+        assert_eq!(oversized_mask, webui::FEATURE_ALL);
         Ok(())
     }
 }

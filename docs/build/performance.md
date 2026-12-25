@@ -133,7 +133,10 @@ import {
 const prepared = prepareBuild({ appDir: './src', plugin: 'webui', css: 'link', dom: 'light' });
 // Direct define map: { __WEBUI_DEV__: "false", __WEBUI_FEATURES__: "<bitmask>" }
 const define = createRuntimeDefines(prepared);
-// Or auto-wired Vite / esbuild config fragments (define + chunk grouping):
+// Or auto-wired Vite / esbuild config fragments (define + chunk grouping).
+// When adding extra Vite plugins, use Vite's `mergeConfig(viteFragment, ...)`
+// or concatenate `plugins: [...(viteFragment.plugins ?? []), ...myPlugins]` so
+// the `webui:runtime-defines` plugin keeps `__WEBUI_DEV__` aligned with `vite serve` / `vite build`.
 const viteFragment = createViteConfig(prepared);
 const esbuildFragment = createEsbuildOptions(prepared);
 ```
