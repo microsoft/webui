@@ -701,6 +701,11 @@ pub fn build_docs_with_cache(
     for custom_page in config.custom_pages.values() {
         extra_press_html.push(custom_page.html());
     }
+    for page in &pages {
+        if let Some(content) = page.state["page"]["content"].as_str() {
+            extra_press_html.push(content);
+        }
+    }
     let press_runtime_features = if config
         .bundler
         .as_ref()

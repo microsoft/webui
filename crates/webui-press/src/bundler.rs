@@ -472,7 +472,7 @@ fn contains_ascii_ci(text: &str, needle: &[u8]) -> bool {
 }
 
 const FEATURE_SCAN_SCRIPT_EXTENSIONS: &[&str] =
-    &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];
+    &["tsx", "ts", "mts", "cts", "jsx", "js", "mjs", "cjs"];
 const FEATURE_SCAN_NON_SCRIPT_EXTENSIONS: &[&str] = &[
     "css", "html", "json", "svg", "png", "jpg", "jpeg", "webp", "gif", "woff", "woff2", "txt",
 ];
@@ -494,7 +494,7 @@ fn resolve_press_script_specifier(dir: &Path, specifier: &str) -> Option<PathBuf
     }
     let ext = target.extension().and_then(|e| e.to_str());
     let fallbacks: &[&str] = match ext {
-        Some("js") => &["ts", "tsx"],
+        Some("js") => &["tsx", "ts"],
         Some("jsx") => &["tsx"],
         Some("mjs") => &["mts"],
         Some("cjs") => &["cts"],
@@ -510,24 +510,35 @@ fn resolve_press_script_specifier(dir: &Path, specifier: &str) -> Option<PathBuf
     }
     if ext.is_none() || !FEATURE_SCAN_SCRIPT_EXTENSIONS.contains(&ext.unwrap_or("")) {
         let base = target.as_os_str();
+        let mut matched: Option<PathBuf> = None;
         for suffix in FEATURE_SCAN_SCRIPT_EXTENSIONS {
             let mut candidate = base.to_os_string();
             candidate.push(".");
             candidate.push(suffix);
             if let Ok(resolved) = resolve_existing_path(Path::new(&candidate)) {
                 if resolved.is_file() {
-                    return Some(resolved);
+                    if matched.is_some() {
+                        return None;
+                    }
+                    matched = Some(resolved);
                 }
             }
+        }
+        if matched.is_some() {
+            return matched;
         }
         for suffix in FEATURE_SCAN_SCRIPT_EXTENSIONS {
             let candidate = target.join(format!("index.{suffix}"));
             if let Ok(resolved) = resolve_existing_path(&candidate) {
                 if resolved.is_file() {
-                    return Some(resolved);
+                    if matched.is_some() {
+                        return None;
+                    }
+                    matched = Some(resolved);
                 }
             }
         }
+        return matched;
     }
     None
 }
@@ -731,9 +742,11 @@ pub(crate) fn derive_press_runtime_features(
         if let Some(script) = &root.script_path {
             pending_scripts.push(script.clone());
         }
+        pending_scripts.extend(root.component_scripts.iter().cloned());
     }
 
     for page in page_bundles {
+        pending_scripts.extend(page.component_scripts.iter().cloned());
         for script in &page.explicit_scripts {
             match script {
                 ScriptSource::Inline(code) => {
@@ -1154,10 +1167,18 @@ fn skip_quoted_js(input: &str, mut cursor: usize, quote: u8) -> usize {
     cursor
 }
 
+fn is_js_line_terminator(bytes: &[u8], i: usize) -> bool {
+    matches!(bytes[i], b'\n' | b'\r')
+        || (i + 2 < bytes.len()
+            && bytes[i] == 0xE2
+            && bytes[i + 1] == 0x80
+            && matches!(bytes[i + 2], 0xA8 | 0xA9))
+}
+
 fn skip_line_comment(input: &str, mut cursor: usize) -> usize {
     let bytes = input.as_bytes();
     cursor += 2;
-    while cursor < bytes.len() && bytes[cursor] != b'\n' {
+    while cursor < bytes.len() && !is_js_line_terminator(bytes, cursor) {
         cursor += 1;
     }
     cursor
@@ -1301,55 +1322,15 @@ fn scan_template_chunk(bytes: &[u8], mut cursor: usize) -> (usize, bool) {
     (bytes.len(), false)
 }
 
-/// Return whether a `/` at `cursor` can begin a JS regex literal (rather than
-/// division), based on the preceding non-whitespace token.
-fn can_start_regex(input: &str, cursor: usize) -> bool {
-    let bytes = input.as_bytes();
-    let mut i = cursor;
-    while i > 0 {
-        i -= 1;
-        if bytes[i].is_ascii_whitespace() {
-            continue;
-        }
-        let b = bytes[i];
-        if matches!(b, b')' | b']' | b'"' | b'\'' | b'`') {
-            return false;
-        }
-        if !is_identifier_byte(b) {
-            return true;
-        }
-        let end = i + 1;
-        while i > 0 && is_identifier_byte(bytes[i - 1]) {
-            i -= 1;
-        }
-        return matches!(
-            &bytes[i..end],
-            b"return"
-                | b"case"
-                | b"throw"
-                | b"in"
-                | b"of"
-                | b"typeof"
-                | b"void"
-                | b"delete"
-                | b"new"
-                | b"yield"
-                | b"await"
-                | b"else"
-                | b"do"
-        );
-    }
-    true
-}
-
-/// Skip a regex literal starting at `cursor` (`bytes[cursor] == b'/'`), or
-/// return `None` if an unclosed `/` hits a newline/EOF.
-fn skip_regex_literal(bytes: &[u8], cursor: usize) -> Option<usize> {
+/// Return `true` when a `/` at `cursor` (not `//` or `/*`) starts a same-line
+/// `/.../` span containing a quote byte (`'`, `"`, or `` ` ``), which could
+/// indicate a regex literal like `/'/` whose quote would confuse string scanning.
+fn slash_span_has_quote(bytes: &[u8], cursor: usize) -> bool {
     let mut i = cursor + 1;
     let mut in_class = false;
-    while i < bytes.len() {
+    let mut saw_quote = false;
+    while i < bytes.len() && !is_js_line_terminator(bytes, i) {
         match bytes[i] {
-            b'\n' | b'\r' => return None,
             b'\\' => i = (i + 2).min(bytes.len()),
             b'[' => {
                 in_class = true;
@@ -1359,76 +1340,85 @@ fn skip_regex_literal(bytes: &[u8], cursor: usize) -> Option<usize> {
                 in_class = false;
                 i += 1;
             }
-            b'/' if !in_class => {
+            b'\'' | b'"' | b'`' => {
+                saw_quote = true;
                 i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-                    i += 1;
-                }
-                return Some(i);
             }
+            b'/' if !in_class => return saw_quote,
             _ => i += 1,
         }
     }
-    None
+    false
+}
+
+enum NonCodeAction {
+    Advance(usize),
+    FailClosed,
 }
 
 fn skip_dep_non_code(
     input: &str,
     cursor: usize,
     template_braces: &mut Vec<usize>,
-) -> Option<usize> {
+) -> Option<NonCodeAction> {
     let bytes = input.as_bytes();
     match bytes[cursor] {
-        b'\'' | b'"' => Some(skip_quoted_js(input, cursor, bytes[cursor])),
+        b'\'' | b'"' => Some(NonCodeAction::Advance(skip_quoted_js(
+            input,
+            cursor,
+            bytes[cursor],
+        ))),
         b'`' => {
             let (next, entered) = scan_template_chunk(bytes, cursor + 1);
             if entered {
                 template_braces.push(0);
             }
-            Some(next)
+            Some(NonCodeAction::Advance(next))
         }
         b'{' if !template_braces.is_empty() => {
             if let Some(depth) = template_braces.last_mut() {
                 *depth += 1;
             }
-            Some(cursor + 1)
+            Some(NonCodeAction::Advance(cursor + 1))
         }
         b'}' if !template_braces.is_empty() => {
             let depth = template_braces.pop().unwrap_or(0);
             if depth > 0 {
                 template_braces.push(depth - 1);
-                return Some(cursor + 1);
+                return Some(NonCodeAction::Advance(cursor + 1));
             }
             let (next, entered) = scan_template_chunk(bytes, cursor + 1);
             if entered {
                 template_braces.push(0);
             }
-            Some(next)
+            Some(NonCodeAction::Advance(next))
         }
         b'/' if cursor + 1 < bytes.len() && bytes[cursor + 1] == b'/' => {
-            Some(skip_line_comment(input, cursor))
+            Some(NonCodeAction::Advance(skip_line_comment(input, cursor)))
         }
         b'/' if cursor + 1 < bytes.len() && bytes[cursor + 1] == b'*' => {
-            Some(skip_block_comment(input, cursor))
+            Some(NonCodeAction::Advance(skip_block_comment(input, cursor)))
         }
-        b'/' if can_start_regex(input, cursor) => skip_regex_literal(bytes, cursor),
+        b'/' if slash_span_has_quote(bytes, cursor) => Some(NonCodeAction::FailClosed),
         _ => None,
     }
 }
 
 /// Extract all statically known `import`, `export ... from`, and `require()`
 /// module specifiers (byte-safe on arbitrary UTF-8 JS/TS), scanning inside
-/// template `${...}` expressions and skipping regex literals, and returning
-/// `None` to fail closed when a computed/non-literal `import(...)` or
-/// `require(...)` call cannot be statically resolved.
+/// template `${...}` expressions, failing closed on quote-bearing `/.../` regex
+/// spans or computed/non-literal `import(...)` / `require(...)` calls.
 fn module_dependency_specifiers(input: &str) -> Option<Vec<&str>> {
     let bytes = input.as_bytes();
     let mut specifiers = Vec::new();
     let mut template_braces: Vec<usize> = Vec::new();
     let mut cursor = 0;
     while cursor < bytes.len() {
-        if let Some(next) = skip_dep_non_code(input, cursor, &mut template_braces) {
-            cursor = next;
+        if let Some(action) = skip_dep_non_code(input, cursor, &mut template_braces) {
+            match action {
+                NonCodeAction::Advance(next) => cursor = next,
+                NonCodeAction::FailClosed => return None,
+            }
             continue;
         }
         if is_import_keyword_at(input, cursor) {
@@ -3539,6 +3529,11 @@ mod tests {
             "const concatReq = require('./my-card/my-card' + '.runtime.js');\n",
             "const tpl = `prefix ${await import('@vendor/widgets')} suffix`;\n",
             "const re = /'/; import '@vendor/widgets';\n",
+            "if (ready) /'/.test(label); import '@vendor/widgets';\n",
+            "n++ / 2; import '@vendor/widgets';\n",
+            "// comment\rimport '@vendor/widgets';\n",
+            "// comment\u{2028}import '@vendor/widgets';\n",
+            "// comment\u{2029}import '@vendor/widgets';\n",
         ] {
             assert_eq!(
                 derive_press_runtime_features(
@@ -3557,6 +3552,43 @@ mod tests {
                 "expected FEATURE_ALL fail-closed for script: {script}"
             );
         }
+
+        // Ambiguous extensionless candidates (both .ts and .js) fail closed, and
+        // actual bundled component_scripts (even named *.test.ts) are always seeded.
+        let ambig = tempfile::tempdir()?;
+        fs::write(ambig.path().join("entry.ts"), "import './dup';\n")?;
+        fs::write(ambig.path().join("dup.js"), "export const a = 1;\n")?;
+        fs::write(ambig.path().join("dup.ts"), "import '@vendor/widgets';\n")?;
+        assert_eq!(
+            derive_press_runtime_features(
+                &[],
+                Some(&RootBundleEntry {
+                    script_path: Some(ambig.path().join("entry.ts")),
+                    component_scripts: Vec::new(),
+                }),
+                &[],
+                &[],
+                ambig.path(),
+            ),
+            webui::FEATURE_ALL
+        );
+
+        let bundled_test = tempfile::tempdir()?;
+        let test_comp_script = bundled_test.path().join("my-card.test.ts");
+        fs::write(&test_comp_script, "import '@vendor/widgets';\n")?;
+        assert_eq!(
+            derive_press_runtime_features(
+                &[bundled_test.path().to_string_lossy().into_owned()],
+                Some(&RootBundleEntry {
+                    script_path: None,
+                    component_scripts: vec![test_comp_script],
+                }),
+                &[],
+                &[],
+                bundled_test.path(),
+            ),
+            webui::FEATURE_ALL
+        );
         Ok(())
     }
 
