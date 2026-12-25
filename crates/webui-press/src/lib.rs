@@ -10,6 +10,7 @@ mod appearance;
 mod appearance_css;
 pub mod build;
 mod bundler;
+mod bundler_features;
 pub mod content;
 pub mod error;
 pub mod markdown;

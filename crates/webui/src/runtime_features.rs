@@ -742,4 +742,48 @@ mod tests {
             Some("127")
         );
     }
+
+    #[test]
+    fn source_refinement_enables_hydrate_for_streaming_and_all_hydration_imports(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let protocol = WebUIProtocol::default();
+
+        let streaming_dir = tempfile::tempdir()?;
+        fs::write(
+            streaming_dir.path().join("stream.ts"),
+            "import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js';\nstartStreaming();\n",
+        )?;
+        assert_eq!(
+            refine_runtime_features_for_source(&protocol, 0, streaming_dir.path()),
+            FEATURE_STREAMING | FEATURE_HYDRATE
+        );
+
+        for (specifier, expected) in [
+            ("@microsoft/webui-framework/hydration", FEATURE_HYDRATE),
+            (
+                "@microsoft/webui-framework/lazy-hydration",
+                FEATURE_HYDRATE | FEATURE_CLIENT_MOUNT,
+            ),
+            (
+                "@microsoft/webui-framework/interaction-hydration",
+                FEATURE_HYDRATE,
+            ),
+            (
+                "@microsoft/webui-framework/island-delegation",
+                FEATURE_HYDRATE,
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            fs::write(
+                dir.path().join("entry.ts"),
+                format!("import '{specifier}';\n"),
+            )?;
+            assert_eq!(
+                refine_runtime_features_for_source(&protocol, 0, dir.path()),
+                expected,
+                "unexpected mask for {specifier}"
+            );
+        }
+        Ok(())
+    }
 }

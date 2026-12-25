@@ -766,7 +766,7 @@ export function verifyRuntimeCapabilities(
         importName: "RUNTIME_FEATURE_HYDRATE",
         importSpecifier: "@microsoft/webui/build.js",
         message:
-          "Missing SSR hydration engine: __WEBUI_FEATURES__ disabled FEATURE_HYDRATE, but this protocol renders SSR components. Pass createRuntimeDefines(prepared) (or { hydrate: true }) to your bundler.",
+          "Missing SSR hydration engine: __WEBUI_FEATURES__ disabled FEATURE_HYDRATE, while the compiled runtimeFeatures mask retains hydration. Pass createRuntimeDefines(prepared) (or { hydrate: true }) to your bundler, or pass { checkHydrate: false } for an intentional pure client-mount opt-out.",
       });
     }
   }

@@ -19,12 +19,12 @@ use webui_tokens::TokenFile;
 
 use crate::appearance::{PreparedAppearance, BOOTSTRAP_SCRIPT};
 use crate::bundler::{
-    bundle_assets, collect_component_scripts_for_html, derive_press_runtime_features,
-    discover_component_scripts, extract_bundle_scripts, inject_module_script_tags,
-    inject_script_tag, module_script_tag, page_bundle_signature, resolve_config_component_source,
-    resolve_node_modules, BundleOptions, BundleResult, BundleThread, PageBundleEntry,
-    RootBundleEntry, ScriptSource,
+    bundle_assets, collect_component_scripts_for_html, discover_component_scripts,
+    extract_bundle_scripts, inject_module_script_tags, inject_script_tag, module_script_tag,
+    page_bundle_signature, resolve_config_component_source, resolve_node_modules, BundleOptions,
+    BundleResult, BundleThread, PageBundleEntry, RootBundleEntry, ScriptSource,
 };
+use crate::bundler_features::derive_press_runtime_features;
 use crate::content::process_content_with_states;
 use crate::error::{Error, Result};
 use crate::markdown::Highlighter;
@@ -695,7 +695,7 @@ pub fn build_docs_with_cache(
     let generated_preloads = Arc::new(OnceLock::new());
     let generated_preloads_for_bundle = Arc::clone(&generated_preloads);
     let mut extra_press_html: Vec<&str> = vec![template_shell.as_str()];
-    for layout in ["doc", "home", "full"] {
+    for layout in ["doc", "page", "home", "full"] {
         extra_press_html.extend(regions.html_fragments(layout, None));
     }
     for custom_page in config.custom_pages.values() {
@@ -1900,6 +1900,38 @@ mod tests {
         pages[0].is_home = true;
         assert!(prepare_page_search(&mut pages).is_empty());
         assert_eq!(pages[0].state["page"]["headings"], headings);
+    }
+
+    #[test]
+    fn page_layout_region_html_contributes_press_runtime_features() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join("before.html"),
+            "<ul><for each=\"item in items\"><li>{{item}}</li></for></ul>",
+        )
+        .expect("write region html");
+        let template = r#"<html><body><webui-press-region name="page.beforeContent" layout="page"></webui-press-region></body></html>"#;
+        let mut region_configs = std::collections::BTreeMap::new();
+        region_configs.insert(
+            "page.beforeContent".to_string(),
+            crate::types::RegionConfig {
+                html: None,
+                html_file: Some("before.html".to_string()),
+                state: None,
+                state_file: None,
+                script_file: None,
+            },
+        );
+        let regions = RegionSet::load(&region_configs, dir.path(), template.to_string())
+            .expect("load regions");
+        let mut extra_html: Vec<&str> = Vec::new();
+        for layout in ["doc", "page", "home", "full"] {
+            extra_html.extend(regions.html_fragments(layout, None));
+        }
+        let features = derive_press_runtime_features(&[], None, &[], &extra_html, dir.path());
+        assert_ne!(features & webui::FEATURE_FOR, 0);
+        assert_ne!(features & webui::FEATURE_CLIENT_MOUNT, 0);
+        assert_ne!(features & webui::FEATURE_HYDRATE, 0);
     }
 
     // --- fxhash ----------------------------------------------------------

@@ -178,7 +178,7 @@ test("verifyRuntimeCapabilities / assertClientCapabilities fail loudly when FEAT
   assert.deepEqual(check.missing.map((m) => m.capability), ["hydrate"]);
   assert.throws(
     () => assertClientCapabilities(ssrTarget, { metafile: strippedMeta }),
-    /FEATURE_HYDRATE.*createRuntimeDefines/,
+    /FEATURE_HYDRATE.*createRuntimeDefines.*checkHydrate: false/,
   );
 
   // Explicit { checkHydrate: false } acknowledges an intentional { hydrate: false } opt-out

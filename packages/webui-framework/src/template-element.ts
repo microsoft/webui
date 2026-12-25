@@ -130,6 +130,11 @@ import {
   rangeChildAt,
   type SSRIndex,
 } from './element/markers.js';
+import {
+  MARKER_COND_START,
+  MARKER_RAW_END_PREFIX,
+  MARKER_RAW_START_PREFIX,
+} from './element/marker-names.js';
 import { isComponentStyleMarker } from './element/style-markers.js';
 import {
   componentStyleRuntime,
@@ -1389,8 +1394,8 @@ export class TemplateElement extends HTMLElement {
             if (!pending) continue;
             if (entry[2] === 1) {
               const index = rawIndex++;
-              const e = ownerDocument.createComment(`/w${index}`);
-              targets[i] = pending.n = ownerDocument.createComment(`w${index}`);
+              const e = ownerDocument.createComment(MARKER_RAW_END_PREFIX + index);
+              targets[i] = pending.n = ownerDocument.createComment(MARKER_RAW_START_PREFIX + index);
               (instance.raws ??= bindingArray(texts.length))[i] = { e };
               pending.e = e;
             } else {
@@ -1793,7 +1798,7 @@ export class TemplateElement extends HTMLElement {
         this.$removeInstance(active);
         owner.conds[index] = anchor;
         this.$changeStructure();
-      } else if (slot && (slot as Comment).data === 'wc') {
+      } else if (slot && (slot as Comment).data === MARKER_COND_START) {
         // Reconciled to known-inactive: end provisional empty-SSR body tracking.
         (slot as Comment).data = '';
       }
@@ -3019,7 +3024,7 @@ function updateRoot(
           if (slot) {
             if ((slot as TemplateInstance).meta) (stack ??= []).push(slot as TemplateInstance);
             else if (
-              (slot as Comment).data === 'wc'
+              (slot as Comment).data === MARKER_COND_START
               && host.$block(meta.c![k][1], instance.fragment)?.h === ''
             ) toggleCondIfKnown(host, instance, k, paths, requireKnown);
           }

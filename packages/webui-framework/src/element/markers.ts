@@ -21,11 +21,16 @@
  *   <!--/wN-->  raw HTML binding end
  */
 
+import {
+  MARKER_COND_START,
+  MARKER_RAW_END_PREFIX,
+  MARKER_RAW_START_PREFIX,
+} from './marker-names.js';
 import { isComponentStyleResourceMarker } from './style-markers.js';
 
 // Marker data constants matching the handler plugin output.
 export const MARKER_REPEAT_START = 'wr';
-export const MARKER_COND_START = 'wc';
+export { MARKER_COND_START, MARKER_RAW_END_PREFIX, MARKER_RAW_START_PREFIX };
 
 /** 3-bit marker collection flags for `buildSSRIndex`. */
 export const MARKER_NEED_COND = 1;
