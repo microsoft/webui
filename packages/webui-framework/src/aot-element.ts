@@ -797,6 +797,17 @@ export class AotElement extends HTMLElement implements AotHost {
     this.$ready = this.$us = this.$deferredSSR = this.$dm = this.$bp = false;
     this.$dr = this.$dw = undefined;
     detachBarrier(this);
+    const waitingChildren = deferredByAncestor.get(this);
+    if (waitingChildren) {
+      deferredByAncestor.delete(this);
+      for (let i = 0; i < waitingChildren.length; i++) {
+        const ch = waitingChildren[i];
+        if (deferredAncestorOf.get(ch) === this) {
+          deferredAncestorOf.delete(ch);
+          if (ch.isConnected && !ch['$h']) recheckDeferredBarrier(ch);
+        }
+      }
+    }
     if (!this.$r) return;
     disposeView(this, this.$r, false);
     this.$r = this.$dp = null;

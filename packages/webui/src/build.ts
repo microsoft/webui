@@ -614,27 +614,160 @@ function scanCapabilityModulePath(raw: string, flags: ScannedCapabilities): void
 
 const FRAMEWORK_SPECIFIER_PREFIX = "@microsoft/webui-framework/";
 
-function hasNamedImportFrom(raw: string, specifierPrefix: string, exportName: string): boolean {
+function isJsIdentChar(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 36
+  );
+}
+
+function stripJsComments(raw: string): string {
+  let out = "";
+  let i = 0;
+  const len = raw.length;
+  while (i < len) {
+    const ch = raw[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < len) {
+        const c = raw[i];
+        out += c;
+        i++;
+        if (c === "\\" && i < len) {
+          out += raw[i];
+          i++;
+        } else if (c === quote) {
+          break;
+        }
+      }
+      continue;
+    }
+    if (ch === "/" && i + 1 < len && raw[i + 1] === "/") {
+      i += 2;
+      while (i < len && raw[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && i + 1 < len && raw[i + 1] === "*") {
+      i += 2;
+      while (i + 1 < len && !(raw[i] === "*" && raw[i + 1] === "/")) i++;
+      i = Math.min(i + 2, len);
+      out += " ";
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function hasNamespaceAccess(code: string, ns: string, member: string): boolean {
+  const needle = `${ns}.${member}`;
   let offset = 0;
-  while (offset < raw.length) {
-    const specIdx = raw.indexOf(specifierPrefix, offset);
-    if (specIdx === -1) return false;
-    offset = specIdx + specifierPrefix.length;
-    // Walk back to the nearest `import` keyword before the specifier in the same statement.
-    const importIdx = raw.lastIndexOf("import", specIdx);
-    if (importIdx === -1) continue;
-    const stmt = raw.slice(importIdx, specIdx);
-    if (stmt.includes(";")) continue;
-    const openBrace = stmt.indexOf("{");
-    const closeBrace = stmt.lastIndexOf("}");
-    if (openBrace === -1 || closeBrace <= openBrace) continue;
-    const specifiers = stmt.slice(openBrace + 1, closeBrace).split(",");
-    for (const part of specifiers) {
-      const trimmed = part.trim();
-      if (!trimmed || trimmed.startsWith("type ")) continue;
-      let end = 0;
-      while (end < trimmed.length && trimmed.charCodeAt(end) > 32) end++;
-      if (trimmed.slice(0, end) === exportName) return true;
+  while (offset <= code.length - needle.length) {
+    const idx = code.indexOf(needle, offset);
+    if (idx === -1) return false;
+    const prevOk = idx === 0 || !isJsIdentChar(code.charCodeAt(idx - 1));
+    const end = idx + needle.length;
+    const nextOk = end >= code.length || !isJsIdentChar(code.charCodeAt(end));
+    if (prevOk && nextOk) return true;
+    offset = idx + 1;
+  }
+  return false;
+}
+
+function hasValueImportFrom(raw: string, specifierPrefix: string, exportName: string): boolean {
+  const code = stripJsComments(raw);
+  let i = 0;
+  const len = code.length;
+  while (i < len) {
+    const idx = code.indexOf("import", i);
+    if (idx === -1) return false;
+    i = idx + 6;
+    if (idx > 0 && isJsIdentChar(code.charCodeAt(idx - 1))) continue;
+    if (i < len && isJsIdentChar(code.charCodeAt(i))) continue;
+    while (i < len && code.charCodeAt(i) <= 32) i++;
+    if (i >= len || code[i] === "(" || code[i] === ".") continue;
+    // Skip `import type ...` declarations (erased at compile time).
+    if (
+      code.startsWith("type", i) &&
+      i + 4 < len &&
+      !isJsIdentChar(code.charCodeAt(i + 4)) &&
+      code[i + 4] !== "," &&
+      code[i + 4] !== "f"
+    ) {
+      let afterType = i + 4;
+      while (afterType < len && code.charCodeAt(afterType) <= 32) afterType++;
+      if (!code.startsWith("from", afterType) || (afterType + 4 < len && isJsIdentChar(code.charCodeAt(afterType + 4)))) {
+        continue;
+      }
+    }
+    // Locate `from` followed by quoted specifier within this import statement.
+    let fromIdx = -1;
+    let cursor = i;
+    while (cursor < len && code[cursor] !== ";") {
+      if (
+        code.startsWith("from", cursor) &&
+        (cursor === 0 || !isJsIdentChar(code.charCodeAt(cursor - 1))) &&
+        (cursor + 4 >= len || !isJsIdentChar(code.charCodeAt(cursor + 4)))
+      ) {
+        let q = cursor + 4;
+        while (q < len && code.charCodeAt(q) <= 32) q++;
+        if (q < len && (code[q] === "'" || code[q] === '"')) {
+          fromIdx = cursor;
+          break;
+        }
+      }
+      cursor++;
+    }
+    if (fromIdx === -1) continue;
+    let q = fromIdx + 4;
+    while (q < len && code.charCodeAt(q) <= 32) q++;
+    const quote = code[q];
+    const qEnd = code.indexOf(quote, q + 1);
+    if (qEnd === -1) continue;
+    const spec = code.slice(q + 1, qEnd);
+    const clause = code.slice(i, fromIdx).trim();
+    i = qEnd + 1;
+    if (!spec.startsWith(specifierPrefix)) continue;
+
+    // 1. Named value import: `import { defineAotStaticHosts [as alias] } from '...'`
+    const openBrace = clause.indexOf("{");
+    const closeBrace = clause.lastIndexOf("}");
+    if (openBrace !== -1 && closeBrace > openBrace) {
+      const parts = clause.slice(openBrace + 1, closeBrace).split(",");
+      for (const part of parts) {
+        const trimmed = part.trim();
+        if (!trimmed) continue;
+        let end = 0;
+        while (end < trimmed.length && isJsIdentChar(trimmed.charCodeAt(end))) end++;
+        const firstTok = trimmed.slice(0, end);
+        if (firstTok === "type") {
+          let after = end;
+          while (after < trimmed.length && trimmed.charCodeAt(after) <= 32) after++;
+          if (after < trimmed.length && !trimmed.startsWith("as", after)) continue;
+        }
+        if (firstTok === exportName) return true;
+      }
+    }
+
+    // 2. Namespace value import: `import * as ns from '...'` + `ns.defineAotStaticHosts`
+    const star = clause.indexOf("*");
+    if (star !== -1) {
+      let pos = star + 1;
+      while (pos < clause.length && clause.charCodeAt(pos) <= 32) pos++;
+      if (clause.startsWith("as", pos) && (pos + 2 >= clause.length || !isJsIdentChar(clause.charCodeAt(pos + 2)))) {
+        pos += 2;
+        while (pos < clause.length && clause.charCodeAt(pos) <= 32) pos++;
+        let nsEnd = pos;
+        while (nsEnd < clause.length && isJsIdentChar(clause.charCodeAt(nsEnd))) nsEnd++;
+        const ns = clause.slice(pos, nsEnd);
+        if (ns && hasNamespaceAccess(code, ns, exportName)) return true;
+      }
     }
   }
   return false;
@@ -659,7 +792,7 @@ function scanCapabilitySource(raw: string, flags: ScannedCapabilities): void {
   if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}static-hosts.`)) {
     flags.hasStaticHosts = true;
   }
-  if (hasNamedImportFrom(raw, `${FRAMEWORK_SPECIFIER_PREFIX}aot.`, "defineAotStaticHosts")) {
+  if (hasValueImportFrom(raw, `${FRAMEWORK_SPECIFIER_PREFIX}aot.`, "defineAotStaticHosts")) {
     flags.hasAotStaticHosts = true;
   }
   if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}streaming-runtime.`)) {
