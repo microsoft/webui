@@ -745,7 +745,7 @@ test("AOT runtime review regressions: bootstrap removal, Object.hasOwn getSSRSta
     initialState: { heading: "FromSSR", count: 7, items: [{ id: 1, label: "SSRItem" }] },
     componentImports: ["reg-box/reg-box.ts"],
     files: {
-      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><reg-box></reg-box><static-badge></static-badge><script type="module" src="/app.js"></script></body></html>`,
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><reg-box></reg-box><static-badge heading="FromAttr"></static-badge><script type="module" src="/app.js"></script></body></html>`,
       "reg-box/reg-box.html": `<template><p class="hdr">{{heading}}</p><span class="cnt">{{count}}</span></template>`,
       "reg-box/reg-box.ts": `
         import { WebUIElement, observable } from "@microsoft/webui-framework";

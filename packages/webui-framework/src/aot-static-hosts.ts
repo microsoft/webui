@@ -77,11 +77,7 @@ function defineStaticHostFor(tag: string, spec: AotComponentSpec): void {
     override connectedCallback(): void {
       const sp = this.$s ?? aotRegistry.get(this.localName);
       if (sp && !this.$h && !this.$mp && (this.shadowRoot || (!sp.sd && this.firstChild))) {
-        const hasPendingWrite = Boolean(
-          peekPendingParentState(this)
-          || this.$dr?.size
-          || (!this.$bp && (this.$ts || this.$ds)),
-        );
+        const hasPendingWrite = Boolean(peekPendingParentState(this) || this.$dr?.size);
         this.$s = sp;
         this.$sr = true;
         this.$st = 1;
@@ -97,11 +93,14 @@ function defineStaticHostFor(tag: string, spec: AotComponentSpec): void {
     }
     override [WEBUI_SET_STATE_KEY](key: string, value: unknown): boolean {
       const applied = super[WEBUI_SET_STATE_KEY](key, value);
-      if (applied && this.$st) this.$markWake(key);
+      if (applied && !this.$h) {
+        (this.$dr ??= new Set()).add(key);
+        if (this.$st) this.$markWake(key);
+      }
       return applied;
     }
     override setState(state: Record<string, unknown>): void {
-      if (this.$st) {
+      if (!this.$h) {
         for (const k of Object.keys(state)) (this.$dr ??= new Set()).add(k);
       }
       super.setState(state);
