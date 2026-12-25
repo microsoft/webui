@@ -260,6 +260,17 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
   });
   assert.equal(interpretedWithAotTypeImport.ok, true);
 
+  const namespaceWithRegexQuote = verifyRuntimeCapabilities(required, {
+    sources: `
+      import * as aot from '@microsoft/webui-framework/aot.js';
+      import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+      const quotePattern = /["']/g;
+      const division = 10 / 2;
+      aot.startRuntime({ styles: linkStyles, staticHosts: aot.defineAotStaticHosts });
+    `,
+  });
+  assert.equal(namespaceWithRegexQuote.ok, true);
+
   const okSource = verifyRuntimeCapabilities(required, {
     sources: `
       import { startRuntime, defineAotStaticHosts } from '@microsoft/webui-framework/aot.js';

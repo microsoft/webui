@@ -1019,12 +1019,15 @@ function reconcileByKey(host: AotHost, rep: AotRepeat, items: readonly unknown[]
       const spec = rep.b;
       const frag = midNewLen > 1 ? container.ownerDocument!.createDocumentFragment() : null;
       const staged = new Array<AotLeafRow>(midNewLen);
-      for (let i = 0; i < midNewLen; i++) {
-        const row = spec.m(items[start + i]);
-        staged[i] = row;
-        if (frag) frag.appendChild(row.n);
+      try {
+        for (let i = 0; i < midNewLen; i++) {
+          const row = spec.m(items[start + i]);
+          staged[i] = row;
+          if (frag) frag.appendChild(row.n);
+        }
+      } finally {
+        map.clear();
       }
-      map.clear();
       if (oldEnd > start) {
         if (oldEnd - start === oldLen && oldLen > 1 && clearRepeatBulk(host, rep, container)) ref = null;
         else for (let i = start; i < oldEnd; i++) removeLeafNode((arr[i] as AotLeafRow).n);
@@ -1044,20 +1047,30 @@ function reconcileByKey(host: AotHost, rep: AotRepeat, items: readonly unknown[]
 
   const mid = new Array<AotLeafRow | AotView>(midNewLen);
   const sources = new Int32Array(midNewLen);
-  let maxOld = -1, moved = false;
-  for (let i = 0; i < midNewLen; i++) {
-    const key = nextKeys[start + i], oldIdx = map.get(key);
-    if (oldIdx !== undefined) {
-      map.delete(key);
-      const entry = arr[oldIdx];
-      if (rebindEntry(rep, entry, items[start + i], full)) anyDirty = true;
-      if (oldIdx < maxOld) moved = true;
-      else maxOld = oldIdx;
-      sources[i] = oldIdx + 1;
-      mid[i] = entry;
-    } else {
-      mid[i] = createEntry(host, rep, items[start + i], container);
+  let maxOld = -1, moved = false, created = 0;
+  try {
+    for (; created < midNewLen; created++) {
+      const key = nextKeys[start + created], oldIdx = map.get(key);
+      if (oldIdx !== undefined) {
+        map.delete(key);
+        const entry = arr[oldIdx];
+        if (rebindEntry(rep, entry, items[start + created], full)) anyDirty = true;
+        if (oldIdx < maxOld) moved = true;
+        else maxOld = oldIdx;
+        sources[created] = oldIdx + 1;
+        mid[created] = entry;
+      } else {
+        mid[created] = createEntry(host, rep, items[start + created], container);
+      }
     }
+  } catch (error) {
+    if (rep.f === 1) {
+      for (let j = 0; j < created; j++) {
+        if (!sources[j]) disposeView(host, mid[j] as AotView, true);
+      }
+    }
+    map.clear();
+    throw error;
   }
   if (map.size) {
     if (map.size === oldLen && oldLen > 1 && clearRepeatBulk(host, rep, container)) ref = null;

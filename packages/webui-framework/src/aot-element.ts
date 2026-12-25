@@ -18,7 +18,9 @@ import {
 } from './decorators.js';
 import { dotWalk } from './element/path.js';
 import {
+  installedStyleCaps,
   queueCatalogStyles,
+  styleBags,
   styleCatalogBridge,
 } from './element/style-catalog-contract.js';
 import type { ComponentStyles } from './element/style-catalog.js';
@@ -29,6 +31,7 @@ import {
   styleTargetFor,
   type ComponentStyleRuntime,
 } from './element/style-runtime.js';
+import { fail } from './fail.js';
 import type { FormHydrationState } from './form-preservation.js';
 import { runHydrationBatch } from './hydration-batch.js';
 import {
@@ -1421,8 +1424,9 @@ function activateAotRuntime(staticHosts?: () => void): void {
   }
   if (aotRuntimeReady) return;
 
-  // Validate compiled stylesheet requirements before activating any definitions so
-  // a missing/mismatched `{ styles }` installer throws without consuming definitions.
+  // Validate compiled stylesheet requirements (including per-resource strategy bits)
+  // before activating any definitions so a missing/mismatched `{ styles }` installer
+  // throws without consuming definitions or marking the runtime ready.
   if (typeof document < 'u') {
     for (const [tag, spec] of aotRegistry) {
       const shim = styleMetaShim(spec);
@@ -1430,6 +1434,28 @@ function activateAotRuntime(staticHosts?: () => void): void {
         ? ({ v: 8, h: '<link>', sd: spec.sd } as TemplateMeta)
         : shim;
       requireComponentStyleRuntime(tag, checkMeta, document, !spec.sd && !spec.r.m);
+    }
+    const bags = styleBags(document);
+    for (const b of bags) {
+      const def = b?.strategy, cls = b?.closures;
+      if (!def || !cls) continue;
+      for (const tag of Object.keys(cls)) {
+        const spec = aotRegistry.get(tag);
+        if (!spec) continue;
+        const sd = spec.sd;
+        for (const id of cls[tag]) {
+          let k = styleCatalogBridge?.[5](id, document);
+          if (!k) for (const x of bags) if ((k = x?.resources?.[id]?.kind)) break;
+          const i = 'l_sm'.indexOf((k || def)[0]) || (sd ? 1 : 0);
+          if (i >= 0 && (i > 2 || sd || spec.r.h.h) && !(installedStyleCaps & (1 << i))) {
+            if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+              const [fn, sub] = [['lightLinkStyles', 'light-link'], ['linkStyles', 'link'], ['inlineStyles', 'style'], ['moduleStyles', 'module']][i];
+              fail(`Pass { styles } to startRuntime() before mounting styled <${tag}> (import { ${fn} } from '@microsoft/webui-framework/styles/${sub}.js').`);
+            }
+            fail('Missing.');
+          }
+        }
+      }
     }
   }
 

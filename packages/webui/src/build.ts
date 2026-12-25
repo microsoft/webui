@@ -630,6 +630,18 @@ interface JsTok {
   readonly value: string;
 }
 
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  "return", "case", "throw", "typeof", "void", "in", "of", "new",
+  "delete", "await", "yield", "else", "do", "instanceof", "export", "default",
+]);
+
+function canStartRegex(prev: JsTok | undefined): boolean {
+  if (!prev) return true;
+  if (prev.kind === "str") return false;
+  if (prev.kind === "id") return REGEX_PRECEDING_KEYWORDS.has(prev.value);
+  return prev.value !== ")" && prev.value !== "]" && prev.value !== "}";
+}
+
 function tokenizeJs(raw: string): JsTok[] {
   const tokens: JsTok[] = [];
   let i = 0;
@@ -650,6 +662,27 @@ function tokenizeJs(raw: string): JsTok[] {
       i += 2;
       while (i + 1 < len && !(raw[i] === "*" && raw[i + 1] === "/")) i++;
       i = Math.min(i + 2, len);
+      continue;
+    }
+    if (ch === "/" && canStartRegex(tokens[tokens.length - 1])) {
+      i++;
+      let inClass = false;
+      while (i < len) {
+        const c = raw[i++];
+        if (c === "\\" && i < len) {
+          i++;
+        } else if (c === "[") {
+          inClass = true;
+        } else if (c === "]") {
+          inClass = false;
+        } else if (c === "/" && !inClass) {
+          break;
+        } else if (c === "\n") {
+          break;
+        }
+      }
+      while (i < len && isJsIdentChar(raw.charCodeAt(i))) i++;
+      tokens.push({ kind: "str", value: "" });
       continue;
     }
     if (ch === "'" || ch === '"' || ch === "`") {
