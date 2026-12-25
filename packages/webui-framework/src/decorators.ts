@@ -86,7 +86,7 @@ const reflectingAttribute = Symbol();
 const detachedWritten = Symbol();
 type CapturedPreUpgrade = Record<string, unknown> & { [detachedWritten]?: Set<string> };
 
-const EMPTY_SET: Set<string> = Object.freeze(new Set<string>()) as Set<string>;
+const EMPTY_SET = new Set<string>();
 
 function parentConstructor(ctor: Function): Function | null {
   const parent = Object.getPrototypeOf(ctor);
@@ -241,8 +241,12 @@ function createReactiveProperty(
         (this[REQUEST_UPDATE] as ((path?: string) => void) | undefined)?.call(this, name);
       }
 
-      if (attrDefinition && (this['$ce'] as (() => boolean) | undefined)?.()) {
-        reflectPropertyToAttribute(this, attrDefinition, newValue);
+      if (attrDefinition) {
+        if ((this['$ce'] as (() => boolean) | undefined)?.()) {
+          reflectPropertyToAttribute(this, attrDefinition, newValue);
+        } else if (this['$dq'] === 1) {
+          this['$dq'] = 3;
+        }
       }
 
       const callback = this[changedKey];
@@ -323,14 +327,11 @@ function applyAttr(
 
   // 3. Accumulate observed attributes on the constructor.
   if (!Object.hasOwn(ctor, '_observedAttrs')) {
-    const inheritedAttrs = ctor._observedAttrs;
-    ctor._observedAttrs = inheritedAttrs ? inheritedAttrs.slice() : [];
+    const observed = ctor._observedAttrs = ctor._observedAttrs ? ctor._observedAttrs.slice() : [];
 
     // Define the static getter that `customElements.define` inspects.
     Object.defineProperty(ctor, 'observedAttributes', {
-      get() {
-        return ctor._observedAttrs ?? [];
-      },
+      get: () => observed,
       configurable: true,
     });
 
@@ -347,10 +348,7 @@ function applyAttr(
     ) {
       // Route the attribute change to the corresponding property.
       const definition = lookupRegistry(attrByAttribute, this.constructor as Function)?.get(attribute);
-      if (
-        definition !== undefined &&
-        (this as ReactiveInstance)[reflectingAttribute] !== attribute
-      ) {
+      if (definition && (this as ReactiveInstance)[reflectingAttribute] !== attribute) {
         // Initial attribute reactions must not replace pre-upgrade own properties.
         const p = definition.p;
         const captured = this['$pu'] as CapturedPreUpgrade | undefined;
@@ -367,9 +365,7 @@ function applyAttr(
       }
 
       // Preserve any pre-existing attributeChangedCallback.
-      if (origACB) {
-        origACB.call(this, attribute, oldVal, newVal);
-      }
+      origACB?.call(this, attribute, oldVal, newVal);
     };
   }
 

@@ -105,31 +105,52 @@ settles, times out, or a soft navigation replaces the page. Development-only
 hydration-mismatch checks snapshot state and DOM synchronously at hydration so
 asynchronous post-hydration updates never produce false positives.
 
-### Affected-render completion
+### Affected-render completion and synchronous flush
 
-`TemplateElement.$whenRendered(callback?)` is the only public rendering
-control (`Promise<void>` without a callback, or
+`TemplateElement.$whenRendered(callback?)` is the public asynchronous
+completion control (`Promise<void>` without a callback, or
 `Promise<Awaited<T> | undefined>` with a guarded post-render callback).
-Reactive update requests and synchronous host flushes use internal symbols,
-not public `$update` or `$flushUpdates` methods.
+`TemplateElement.$flush()` and the top-level `flush()` export from
+`@microsoft/webui-framework` provide the opt-in synchronous commit boundary
+without requiring `renderCompletion`. Legacy `$update` and `$flushUpdates`
+methods remain removed; internal reactive update requests and single-host
+flushes (`setState`, reconnect, and SSR replay) use internal symbols.
 
 A shared FIFO scheduler drains ready component updates and their synchronous
-consequences within one microtask. Later application microtasks do not
-interleave between these parent and descendant jobs. A failed job still throws
-to the host and schedules remaining jobs for a subsequent drain. A synchronous
-host flush cancels its old queue slot so a new generation keeps FIFO order.
-During a scheduled drain, parent complex-property bindings use this same queue
-instead of flushing a child after each property. State and authored callbacks
-remain synchronous; the child's bindings reconcile once after the parent has
-delivered its values. Explicit host flushes, including `setState`, retain their
-synchronous child propagation for navigation snapshots.
+consequences within one microtask, or immediately when `$flush()` / `flush()`
+is invoked. Later application microtasks do not interleave between parent and
+descendant jobs in a drain. A failed job still throws to the caller/host while
+restoring batching state and keeping remaining queued jobs scheduled (and
+synchronously flushable on a follow-up `flush()`). Active-job bookkeeping
+clears a host's queue slot before execution (including single-host `flushRender`
+and SSR hydration replay) and tracks nesting depth (`flushing`) so nested
+flushes never re-enter an active host or prematurely compact its slot; nested
+`flush()` calls drain other queued hosts immediately up to a bounded depth (32)
+and defer deeper calls to the enclosing iterative loop so large batches never
+overflow the call stack, while new writes to an actively rendering host commit
+before its in-flight render returns. Trailing microtasks are reused across
+repeated write+`flush()` cycles in the same turn. During a scheduled drain or
+`flush()`, parent complex-property bindings use this same queue instead of
+flushing a child after each property; explicit single-host flushes (`setState`)
+retain synchronous child propagation for navigation snapshots.
+
+Reactive property setters queue their update request immediately after storing
+the backing value — before `@attr` host attribute reflection and
+`<property>Changed` callbacks — so synchronous `$flush()` inside either
+`attributeChangedCallback` or `<property>Changed` observes and commits the
+triggering write alongside any derived writes. If a `<property>Changed`
+callback genuinely disconnects its host (`$dq === 1`), scheduled rendering skips
+binding updates and child callbacks on the removed subtree while retaining
+dirty paths so a same-turn reconnect replays them cleanly.
 
 Completion captures pending jobs, started staged mounts,
 and retained blocked writes in the root's rendered ancestry scope. Walk
 assigned slots, parent elements, and shadow hosts, not DOM subtrees. Keep
-enrollment open until one explicit microtask checkpoint so requests from a
-Changed callback include the setter's trailing update. Jobs that run before
-that checkpoint must still be accounted for.
+enrollment open until one explicit microtask checkpoint so same-turn writes
+made after opening a wait (including from a Changed callback) are captured.
+Jobs that run before that checkpoint (including via `$flush()`) must still be
+accounted for, and async work started during a synchronous flush remains
+observed by any open `$whenRendered()` wait.
 
 Each observation captures its root's visible ShadowRoot (or the root itself)
 as a positive containment hint. The hint never proves exclusion: live shadow

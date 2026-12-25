@@ -439,14 +439,9 @@ const styleGuarded = new WeakSet<Element>();
 const STATIC_META: TemplateBlockMeta = { h: '' };
 
 // Unlike a movable or style-gated view, a mounted static root owns no record.
-const STATIC_CLIENT_VIEW: TemplateInstance = Object.freeze({
-  meta: STATIC_META,
-  container: null,
-  nodes: EMPTY_ARR,
-  targets: EMPTY_ARR,
-  conds: EMPTY_ARR,
-  repeats: EMPTY_ARR,
-});
+const STATIC_CLIENT_VIEW: TemplateInstance = Object.freeze(
+  createTemplateInstance(null as unknown as Node, STATIC_META),
+);
 const OPEN_SHADOW: ShadowRootInit = { mode: 'open' };
 
 let observedStyleRuntime: ComponentStyleRuntime | undefined;
@@ -743,9 +738,8 @@ export class TemplateElement extends HTMLElement {
 
   /** Internal single-key state hook used by compiled parent-to-child bindings. */
   [WEBUI_SET_STATE_KEY](key: string, value: unknown): boolean {
-    const wasDeferred = this.$deferredSSR;
     const owned = setStateKey(this, key, value);
-    if (owned && wasDeferred) recordDeferredWrite(this, key);
+    if (owned && this.$deferredSSR) recordDeferredWrite(this, key);
     this.$ew(owned);
     return owned;
   }
@@ -779,12 +773,11 @@ export class TemplateElement extends HTMLElement {
         if (!this.hasAttribute(STREAMED_HOST_ATTR)) return ACTIVATION_ACTIVATED;
         this.$deferredSSR = this.$ready = true;
       }
-      const meta = templateMeta(this);
+      const meta = this.$meta = templateMeta(this);
       if (!meta) {
         blockRenderWork(this, MISSING_TEMPLATE);
         return ACTIVATION_MISSING_TEMPLATE;
       }
-      this.$meta = meta;
       if (!this.$sb()) {
         installStyles(this, meta, false, undefined, !this.shadowRoot);
         this.$pb(state, true);
@@ -838,7 +831,7 @@ export class TemplateElement extends HTMLElement {
   connectedCallback(): void {
     const dq = this.$dq;
     if (dq) { this.$dq = 0; if (dq === 2) return; }
-    if (this.$deferredSSR || (this.$hydrated && this.$root)) return restoreConnection(this);
+    if (this.$deferredSSR || (this.$hydrated && this.$root)) return restoreConnection(this, dq === 1);
 
     // Streamed SSR hosts carry an explicit `data-ws` marker emitted by the
     // server/parser on every streamed component host root (and only those). It
@@ -976,12 +969,11 @@ export class TemplateElement extends HTMLElement {
     newValue: string | null,
   ): void {
     if (Object.is(oldValue, newValue)) return;
-    const wasDeferred = this.$deferredSSR;
     const meta = templateMeta(this);
     const property = meta && templateRootForAttribute(meta, name);
     let changed = false;
     if (property && !hasAuthoredMember(this, property)) {
-      if (wasDeferred) recordDeferredWrite(this, property);
+      if (this.$deferredSSR) recordDeferredWrite(this, property);
       changed = this.$st(property, newValue);
     }
     this.$ew(changed);
@@ -994,12 +986,11 @@ export class TemplateElement extends HTMLElement {
    * `@observable` fields just to receive server state.
    */
   setState(state: Record<string, unknown>): void {
-    const wasDeferred = this.$deferredSSR;
     captureDescendantState(this, state, true);
     let owned = false;
     for (const key of Object.keys(state)) {
       if (setStateKey(this, key, state[key])) {
-        if (wasDeferred) recordDeferredWrite(this, key);
+        if (this.$deferredSSR) recordDeferredWrite(this, key);
         owned = true;
       }
     }
@@ -1267,10 +1258,12 @@ export class TemplateElement extends HTMLElement {
    * loads, stylesheet-gated mounts, or deferred hydration — use
    * `await this.$whenRendered()` when asynchronous completion is needed.
    *
-   * Safe to call re-entrantly from `<property>Changed` or
-   * `attributeChangedCallback`. If called while a host is already mid-render,
-   * other queued hosts drain immediately and any new writes on that active host
-   * commit before its in-flight render returns.
+   * Safe to call re-entrantly from `<property>Changed`,
+   * `attributeChangedCallback`, or a nested render. If called while a host is
+   * already mid-render, other queued hosts drain immediately up to a bounded
+   * nesting depth (32) and any new writes on that active host commit before its
+   * in-flight render returns; deeper nested calls defer to the enclosing
+   * iterative drain.
    */
   $flush(): void {
     flush();
@@ -1317,10 +1310,9 @@ export class TemplateElement extends HTMLElement {
     full?: boolean,
   ): void {
     if (!this[RENDER_PENDING]) return;
-    if (!this.$ready || !this.$root) {
-      this.$dp = null;
-      finishRender(this);
-      return;
+    if (!this.$ready || !this.$root || (this.$dq! & 1)) {
+      if (!this.$dq) this.$dp = null;
+      return finishRender(this);
     }
     const previousRelaxed = relaxedPartialHost;
     relaxedPartialHost = this;
@@ -2574,9 +2566,8 @@ function activateDeferredSSRWithState(
   state: Record<string, unknown> | undefined,
   hasBoundaryState: boolean,
 ): void {
-  if (!host['$deferredSSR']) return;
   const meta = host['$meta'];
-  if (!meta) return;
+  if (!host['$deferredSSR'] || !meta) return;
   host['$deferredSSR'] = host['$ready'] = false;
   host['$gu'] = true;
   // The boundary handoff has already been captured. Only the development
@@ -2677,14 +2668,13 @@ function mountTemplate(
     : null);
   const resetClientShadow = host['$rs'];
   if (resetClientShadow) host['$rs'] = false;
-  const remountStructuralTemplate = reconnecting && (meta.c?.length || meta.r?.length);
 
   let root: ShadowRoot | HTMLElement = host;
   let isSSR = false;
   let clientRoot: Element | DocumentFragment | null = null;
   let freshShadow = false;
 
-  if (remountStructuralTemplate) {
+  if (reconnecting && (meta.c?.length || meta.r?.length)) {
     root = renderShadow ?? host;
     const retained = [...root.children].filter(isComponentStyleMarker);
     componentStyleRuntime?.cb?.(root.children);
@@ -2792,8 +2782,8 @@ function mountTemplate(
           host['$dr'] = undefined;
           for (const path of writes) markDirty(host, path);
           enqueueRender(host);
-          host[RENDER](true, true);
-        } else if (host[RENDER_PENDING]) host[RENDER](true);
+        }
+        if (host[RENDER_PENDING]) flushRender(host, () => host[RENDER](true, !!writes));
         if (reconnecting) host.$updateInstance(host['$root'], true);
       }
       formOk = true;
@@ -2827,7 +2817,7 @@ function mountTemplate(
   }
 }
 
-function restoreConnection(host: TemplateElement): void {
+function restoreConnection(host: TemplateElement, skipAttrSync?: boolean): void {
   renderWork?.c(host);
   if (host['$deferredSSR']) {
     host['$ready'] = true;
@@ -2843,9 +2833,12 @@ function restoreConnection(host: TemplateElement): void {
   hydrationStart();
   try {
     host['$ready'] = true;
-    host['$sa']();
+    if (!skipAttrSync) host['$sa']();
     host['$nh']();
-    if (host[RENDER_PENDING]) flushRender(host);
+    if (host['$dp']) {
+      enqueueRender(host);
+      flushRender(host);
+    }
   } finally {
     hydrationEnd();
   }
@@ -3286,8 +3279,7 @@ function releaseDeferredDescendants(ancestor: TemplateElement): void {
       }
     }
   } finally {
-    ancestorReleaseQueue.length = 0;
-    ancestorReleaseIndex = 0;
+    ancestorReleaseQueue.length = ancestorReleaseIndex = 0;
     ancestorReleaseActive = false;
   }
   if (errors) {

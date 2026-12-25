@@ -1434,15 +1434,16 @@ test('$flush() and flush() synchronously commit multi-level descendants, refs, m
     } finally {
       leaf1.setAttribute = origSetAttr;
     }
+    // Synchronously flush and read the sibling BEFORE any `await` so the
+    // scheduled microtask drain cannot satisfy this assertion.
+    row2.$flush();
+    const siblingAfterRecovery = row2.shadowRoot!.querySelector('.action')!.textContent;
     let rejectedWaitError: string | null = null;
     try {
       await failedWait;
     } catch (err) {
       rejectedWaitError = (err as Error).message;
     }
-    // Follow-up $flush() commits the sibling that was queued behind the throwing host.
-    row2.$flush();
-    const siblingAfterRecovery = row2.shadowRoot!.querySelector('.action')!.textContent;
 
     // 4. Interaction with $whenRendered(): sync $flush() commits immediately and active wait still resolves.
     root.value = '77';
@@ -1482,6 +1483,125 @@ test('$flush() and flush() synchronously commit multi-level descendants, refs, m
     syncTextDuringWait: '78',
     awaitedText: '78',
     lazyOk: true,
+  });
+  expect(errors).toEqual([]);
+});
+
+test('Changed removing its host skips scheduled DOM/child updates while same-turn reconnect still commits', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await page.goto('/render-completion/fixture.html');
+
+  const result = await page.evaluate(async () => {
+    const root = document.querySelector<RenderHost & { valueChanged(): void }>('test-completion-root')!;
+    const child = root.shadowRoot!.querySelector<RenderHost & { valueChanged(o: unknown, n: string): void }>('test-completion-child')!;
+
+    // 1. Same-turn remove + reconnect inside Changed still commits the write.
+    root.valueChanged = function () {
+      const parent = this.parentNode!;
+      this.remove();
+      parent.appendChild(this);
+    };
+    root.value = '30';
+    await root.$whenRendered();
+    const afterSameTurnReconnect = child.shadowRoot!.querySelector('.action')!.textContent;
+
+    // 2. Permanent removal inside Changed must skip scheduled DOM/child updates before teardown.
+    let childCallbacksAfterRemove = 0;
+    const origChildChanged = Object.getPrototypeOf(child).valueChanged as (o: unknown, n: string) => void;
+    child.valueChanged = function (o, n) {
+      childCallbacksAfterRemove++;
+      return origChildChanged.call(this, o, n);
+    };
+    root.valueChanged = function () {
+      this.remove();
+    };
+    root.value = '99';
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const leafAfterPermanentRemove = child.shadowRoot!.querySelector('.action')!.textContent;
+
+    delete (root as Partial<typeof root>).valueChanged;
+    delete (child as Partial<typeof child>).valueChanged;
+    return {
+      afterSameTurnReconnect,
+      childCallbacksAfterRemove,
+      leafAfterPermanentRemove,
+    };
+  });
+
+  expect(result).toEqual({
+    afterSameTurnReconnect: '31',
+    childCallbacksAfterRemove: 0,
+    leafAfterPermanentRemove: '31',
+  });
+  expect(errors).toEqual([]);
+});
+
+test('re-entrant $flush() from a child callback during SSR replay does not re-enter the hydrating host', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await page.addInitScript(() => {
+    const win = window as unknown as {
+      __beforeEarlyParentDefine?: () => void;
+    };
+    win.__beforeEarlyParentDefine = () => {
+      const parent = document.querySelector<HTMLElement & { earlyLabel: string; $flush(): void }>('test-completion-early-parent')!;
+      const child = parent.shadowRoot!.querySelector<HTMLElement & {
+        label: string;
+        labelChanged(): void;
+        $flush(): void;
+      }>('test-completion-early-child')!;
+      const origLabelChanged = Object.getPrototypeOf(child).labelChanged as () => void;
+      let parentRenderCalls = 0;
+      const hookWin = window as unknown as { __ssrReplayCheck?: { parentRenders: number; childFlushed: boolean } };
+      hookWin.__ssrReplayCheck = { parentRenders: 0, childFlushed: false };
+      child.labelChanged = function () {
+        origLabelChanged.call(this);
+        hookWin.__ssrReplayCheck!.childFlushed = true;
+        this.$flush();
+      };
+      // Trigger a pre-upgrade write on parent so SSR mount replays dirty bindings into child.
+      parent.earlyLabel = 'replayed-from-parent';
+      // Child is already defined (extends WebUIElement -> TemplateElement), so locate [RENDER] on TemplateElement.prototype.
+      let proto: object | null = Object.getPrototypeOf(child);
+      let renderSym: symbol | undefined;
+      while (proto && !renderSym) {
+        renderSym = Object.getOwnPropertySymbols(proto).find(s => s.description === 'render');
+        if (!renderSym) proto = Object.getPrototypeOf(proto);
+      }
+      if (proto && renderSym) {
+        const rec = proto as Record<symbol, (...args: unknown[]) => void>;
+        const origRender = rec[renderSym];
+        rec[renderSym] = function (this: Element, ...args: unknown[]) {
+          if (this === parent) {
+            parentRenderCalls++;
+            hookWin.__ssrReplayCheck!.parentRenders = parentRenderCalls;
+          }
+          return origRender.apply(this, args);
+        };
+      }
+    };
+  });
+  await page.goto('/render-completion/fixture.html');
+
+  const result = await page.evaluate(async () => {
+    const parent = document.querySelector<HTMLElement & { $whenRendered(): Promise<void> }>('test-completion-early-parent')!;
+    const child = parent.shadowRoot!.querySelector<HTMLElement & { label: string }>('test-completion-early-child')!;
+    await parent.$whenRendered();
+    const check = (window as unknown as { __ssrReplayCheck?: { parentRenders: number; childFlushed: boolean } }).__ssrReplayCheck;
+    return {
+      label: child.label,
+      text: child.shadowRoot!.querySelector('span')!.textContent,
+      childFlushed: check?.childFlushed ?? false,
+      parentRenders: check?.parentRenders ?? 0,
+    };
+  });
+
+  expect(result).toEqual({
+    label: 'replayed-from-parent',
+    text: 'replayed-from-parent',
+    childFlushed: true,
+    parentRenders: 1,
   });
   expect(errors).toEqual([]);
 });

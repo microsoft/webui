@@ -48,7 +48,7 @@ export function finishRender(element: Element & { [RENDER_PENDING]?: number }): 
   observer?.[2](element);
 }
 
-export const flushRender: (element: RenderTarget) => void = drain;
+export const flushRender: (element: RenderTarget, invoke?: () => void) => void = drain;
 
 /**
  * Synchronously commit all pending batched template updates in enqueue order,
@@ -56,8 +56,10 @@ export const flushRender: (element: RenderTarget) => void = drain;
  *
  * Safe to call re-entrantly (for example from `<property>Changed`,
  * `attributeChangedCallback`, or a nested render). When called while a host is
- * already mid-render, other queued hosts drain immediately and any new writes
- * on that active host commit before its in-flight render returns. If a
+ * already mid-render, other queued hosts drain immediately up to a bounded
+ * nesting depth (32) and any new writes on that active host commit before its
+ * in-flight render returns; deeper nested calls defer to the enclosing
+ * iterative drain so large batches never overflow the call stack. If a
  * component throws during flush, the error propagates to the caller while
  * remaining queued components stay scheduled and still run.
  *
@@ -66,7 +68,8 @@ export const flushRender: (element: RenderTarget) => void = drain;
  * `$whenRendered()` when asynchronous completion is needed.
  */
 export function flush(): void {
-  if (cursor < pendingRenders.length) drain(0);
+  // Bound nested re-entrant flushes to 32 frames; deeper calls defer to the enclosing loop.
+  if (cursor < pendingRenders.length && flushing < 32) drain(0);
 }
 
 function render(element: RenderTarget): void {
@@ -74,7 +77,7 @@ function render(element: RenderTarget): void {
   else element[RENDER]();
 }
 
-function drain(single?: RenderTarget | 0): void {
+function drain(single?: RenderTarget | 0, invoke?: () => void): void {
   const previous = batchingRender;
   batchingRender = !single;
   flushing++;
@@ -82,7 +85,7 @@ function drain(single?: RenderTarget | 0): void {
     if (single) {
       const index = single[RENDER_PENDING];
       if (index) pendingRenders[index - 1] = undefined;
-      render(single);
+      invoke ? invoke() : render(single);
     } else {
       while (cursor < pendingRenders.length) {
         const element = pendingRenders[cursor];
@@ -92,12 +95,14 @@ function drain(single?: RenderTarget | 0): void {
     }
   } finally {
     batchingRender = previous;
-    if (single === undefined) scheduled = false;
-    if (!--flushing && cursor === pendingRenders.length) pendingRenders.length = cursor = 0;
-    else if (cursor < pendingRenders.length && !scheduled) {
-      // A failed job is still thrown to the host; other queued work must run.
-      scheduled = true;
-      queueMicrotask(drain);
-    }
+    if (single == null) scheduled = false;
+    flushing--;
+    if (cursor < pendingRenders.length) {
+      if (!scheduled) {
+        // A failed job is still thrown to the host; other queued work must run.
+        scheduled = true;
+        queueMicrotask(drain);
+      }
+    } else if (!flushing) pendingRenders.length = cursor = 0;
   }
 }

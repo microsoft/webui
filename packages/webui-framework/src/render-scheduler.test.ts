@@ -3,6 +3,7 @@
 
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
+import fc from 'fast-check';
 import {
   destroyRenderWork,
   finishRenderWork,
@@ -514,4 +515,158 @@ test('flush() settles synchronous work while preserving async whenRendered() wai
   assert.throws(() => flush(), error => error === failure);
   await assert.rejects(failedWait, error => error === failure);
 });
+
+test('flushRender(host, invoke) clears active queue slot and protects SSR replay from re-entrant flush()', () => {
+  withQueue(queued => {
+    const host = new Target();
+    const sibling = new Target();
+    let defaultRenderCalls = 0;
+    let replayCalls = 0;
+    const order: string[] = [];
+    host.run = () => { defaultRenderCalls++; };
+    sibling.run = () => { order.push('sibling'); };
+
+    enqueueRender(host);
+    enqueueRender(sibling);
+    flushRender(host, () => {
+      replayCalls++;
+      order.push('replay:start');
+      // Re-entrant flush() during replay must NOT re-enter host[RENDER]() with default flags.
+      flush();
+      finishRender(host);
+      order.push('replay:end');
+    });
+
+    assert.equal(replayCalls, 1);
+    assert.equal(defaultRenderCalls, 0);
+    assert.deepEqual(order, ['replay:start', 'sibling', 'replay:end']);
+    assert.equal(host[RENDER_PENDING], 0);
+    assert.equal(sibling[RENDER_PENDING], 0);
+    assert.equal(pendingRenders.length, 0);
+    queued.shift()?.();
+  });
+});
+
+test('large batch of 1,000 re-entrant flush() calls stays stack-bounded and commits every host', () => {
+  withQueue(queued => {
+    const total = 1000;
+    let rendered = 0;
+    let activeDepth = 0;
+    let maxDepth = 0;
+    for (let i = 0; i < total; i++) {
+      const target = new Target();
+      target.run = () => {
+        activeDepth++;
+        if (activeDepth > maxDepth) maxDepth = activeDepth;
+        try {
+          rendered++;
+          flush();
+        } finally {
+          activeDepth--;
+        }
+      };
+      enqueueRender(target);
+    }
+
+    flush();
+    assert.equal(rendered, total, 'every queued host must commit without RangeError');
+    assert.ok(maxDepth <= 33, `expected bounded re-entrant depth, observed ${maxDepth}`);
+    assert.equal(batchingRender, false);
+    assert.equal(pendingRenders.length, 0);
+    queued.shift()?.();
+  });
+});
+
+test('stateful fast-check model verifies scheduler invariants across nested flush, flushRender, and failures', () => {
+  type Action =
+    | { kind: 'enqueue'; id: number; reentrantFlush: boolean; reentrantEnqueue: number | null; fail: boolean; catchNested: boolean }
+    | { kind: 'flush' }
+    | { kind: 'flushRender'; id: number }
+    | { kind: 'tick' };
+
+  const arbAction: fc.Arbitrary<Action> = fc.oneof(
+    fc.record({
+      kind: fc.constant('enqueue' as const),
+      id: fc.integer({ min: 0, max: 3 }),
+      reentrantFlush: fc.boolean(),
+      reentrantEnqueue: fc.option(fc.integer({ min: 0, max: 3 }), { nil: null }),
+      fail: fc.boolean(),
+      catchNested: fc.boolean(),
+    }),
+    fc.constant({ kind: 'flush' as const }),
+    fc.record({ kind: fc.constant('flushRender' as const), id: fc.integer({ min: 0, max: 3 }) }),
+    fc.constant({ kind: 'tick' as const }),
+  );
+
+  fc.assert(
+    fc.property(fc.array(arbAction, { minLength: 1, maxLength: 35 }), actions => {
+      withQueue(queued => {
+        const targets = Array.from({ length: 4 }, () => new Target());
+        const checkInvariants = () => {
+          const seen = new Set<Element>();
+          let liveCount = 0;
+          for (let i = 0; i < pendingRenders.length; i++) {
+            const el = pendingRenders[i];
+            if (!el) continue;
+            assert.equal(seen.has(el), false, 'NoDuplicateSlots violated');
+            seen.add(el);
+            assert.equal(el[RENDER_PENDING], i + 1, 'slot index must match RENDER_PENDING');
+            liveCount++;
+          }
+          if (liveCount > 0) {
+            assert.ok(queued.length >= 1, 'DirtyImpliesScheduled violated');
+          }
+          assert.ok(queued.length <= 1, 'never schedule more than one pending drain microtask');
+        };
+
+        for (const action of actions) {
+          if (action.kind === 'enqueue') {
+            const target = targets[action.id];
+            const boom = new Error('fc render fail');
+            let ranOnce = false;
+            target.run = () => {
+              if (ranOnce) return;
+              ranOnce = true;
+              if (action.reentrantEnqueue !== null && action.reentrantEnqueue !== action.id) {
+                enqueueRender(targets[action.reentrantEnqueue]);
+              }
+              if (action.reentrantFlush) {
+                if (action.catchNested) {
+                  try { flush(); } catch { /* expected */ }
+                } else {
+                  flush();
+                }
+              }
+              if (action.fail) throw boom;
+            };
+            enqueueRender(target);
+          } else if (action.kind === 'flush') {
+            try { flush(); } catch { /* expected */ }
+          } else if (action.kind === 'flushRender') {
+            const target = targets[action.id];
+            if (target[RENDER_PENDING]) {
+              try { flushRender(target); } catch { /* expected */ }
+            }
+          } else if (queued.length) {
+            try { queued.shift()?.(); } catch { /* expected */ }
+          }
+          assert.equal(batchingRender, false, 'batchingRender must always restore after top-level op');
+          checkInvariants();
+        }
+
+        // Drain all remaining microtasks; every host must settle and compact cleanly.
+        let guard = 0;
+        while (queued.length) {
+          assert.ok(++guard < 200, 'drain must terminate');
+          try { queued.shift()?.(); } catch { /* expected */ }
+        }
+        assert.equal(pendingRenders.length, 0, 'IdleImpliesCompacted violated');
+        assert.equal(batchingRender, false);
+        for (const t of targets) assert.equal(t[RENDER_PENDING], 0);
+      });
+    }),
+    { numRuns: 250, seed: 0x0f10_5400 },
+  );
+});
+
 

@@ -470,10 +470,12 @@ revealActionSync(): void {
   not require `renderCompletion`.
 - **Re-entrancy and error isolation:** safe to call inside `<property>Changed`
   callbacks, `attributeChangedCallback`, or nested renders (when called while a
-  host is already mid-render, other queued hosts drain immediately and new
-  writes on that active host commit before its in-flight render returns). If a
-  component throws during flush, the error propagates to the caller while
-  remaining queued components stay scheduled and still run.
+  host is already mid-render, other queued hosts drain immediately up to a
+  bounded nesting depth of 32 while deeper calls defer to the enclosing
+  iterative drain, and new writes on that active host commit before its
+  in-flight render returns). If a component throws during flush, the error
+  propagates to the caller while remaining queued components stay scheduled and
+  still run.
 - **Synchronous boundary only:** does not force deferred hydration or wait for
   `<if lazy>` pack/script loads or stylesheet-gated mounts. Use
   `await this.$whenRendered()` whenever asynchronous completion is needed.
