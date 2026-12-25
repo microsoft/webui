@@ -33,7 +33,7 @@ comrak = { workspace = true }
 syntect = { workspace = true }
 
 # Config + frontmatter
-serde = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 

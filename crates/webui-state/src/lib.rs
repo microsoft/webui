@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 mod patched;
+mod small_sort;
 mod source;
 mod tape;
 mod typed;

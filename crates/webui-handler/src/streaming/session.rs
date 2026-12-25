@@ -710,6 +710,36 @@ impl SessionCore {
         instance_id: BoundaryInstanceId,
         patch: &Value,
     ) -> Result<()> {
+        self.update_state_ref(
+            call,
+            instance_id,
+            StateRef::from_json_value(patch),
+            Some(patch),
+        )
+    }
+
+    #[cfg(feature = "streaming-tape")]
+    pub(crate) fn update_borrowed_tape(
+        &mut self,
+        call: SessionCall<'_, '_>,
+        instance_id: BoundaryInstanceId,
+        patch: webui_state::JsonTape<'_>,
+    ) -> Result<()> {
+        self.update_state_ref(
+            call,
+            instance_id,
+            webui_state::StateSource::as_state_ref(&patch),
+            None,
+        )
+    }
+
+    fn update_state_ref(
+        &mut self,
+        call: SessionCall<'_, '_>,
+        instance_id: BoundaryInstanceId,
+        patch: StateRef<'_>,
+        json_patch: Option<&Value>,
+    ) -> Result<()> {
         self.require_usable("update")?;
         self.require_started("update")?;
         if self.done {
@@ -718,21 +748,16 @@ impl SessionCore {
                 "the streaming response has already completed",
             ));
         }
-        if !patch.is_object() {
+        if patch.as_object().is_none() {
             return Err(state_update_type_error());
         }
         let target = self.vm.validate_update(instance_id)?;
         let handler = call.handler;
-        let result = self.with_context(
-            call,
-            StateRef::from_json_value(patch),
-            Some(patch),
-            |_, context| {
-                let sequence = super::streaming_state(context)?.next_record_sequence;
-                handler.emit_streaming_state_update(sequence, target, context)?;
-                increment_streaming_record_sequence("update", super::streaming_state(context)?)
-            },
-        );
+        let result = self.with_context(call, patch, json_patch, |_, context| {
+            let sequence = super::streaming_state(context)?.next_record_sequence;
+            handler.emit_streaming_state_update(sequence, target, context)?;
+            increment_streaming_record_sequence("update", super::streaming_state(context)?)
+        });
         if result.is_err() {
             self.failed = true;
             self.frozen_state = SessionState::empty();
@@ -2041,6 +2066,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "fast-plugins")]
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn unmatched_route_callback_does_not_change_event_snapshot_or_state_ref() -> Result<()> {
@@ -2092,6 +2118,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "fast-plugins")]
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn matched_inline_route_content_can_call_a_nested_route_plugin() -> Result<()> {
@@ -2184,22 +2211,25 @@ mod tests {
         assert!(stream.advance()?.done);
         assert!(bytes.0.borrow().contains(r#""selection":{"id":"routed"}"#));
 
-        // FAST's route hook writes primitive state on the generated host.
-        // The checkpoint's selection.id cannot observe this primitive at all.
-        let handler = WebUIHandler::with_plugin(|| {
-            Box::new(crate::plugin::fast_v2::FastV2HydrationPlugin::new())
-        });
-        let mut sink = SharedSink::default();
-        let bytes = sink.clone();
-        let mut response = handler.stream_response(&protocol, &options, &mut sink)?;
-        assert!(response
-            .start(test_json!({"selection":"callback-visible"}))?
-            .boundary
-            .is_some());
-        assert!(bytes
-            .0
-            .borrow()
-            .contains(r#"<state-island selection="callback-visible""#));
+        #[cfg(feature = "fast-plugins")]
+        {
+            // FAST's route hook writes primitive state on the generated host.
+            // The checkpoint's selection.id cannot observe this primitive at all.
+            let handler = WebUIHandler::with_plugin(|| {
+                Box::new(crate::plugin::fast_v2::FastV2HydrationPlugin::new())
+            });
+            let mut sink = SharedSink::default();
+            let bytes = sink.clone();
+            let mut response = handler.stream_response(&protocol, &options, &mut sink)?;
+            assert!(response
+                .start(test_json!({"selection":"callback-visible"}))?
+                .boundary
+                .is_some());
+            assert!(bytes
+                .0
+                .borrow()
+                .contains(r#"<state-island selection="callback-visible""#));
+        }
         Ok(())
     }
 

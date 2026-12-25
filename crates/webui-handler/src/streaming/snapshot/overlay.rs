@@ -1071,8 +1071,9 @@ impl TapeSessionState {
         }
         if !serde_json_preserves_order() && self.extra_keys.len() > 1 {
             let overrides = &self.overrides;
-            self.extra_keys
-                .sort_unstable_by(|&a, &b| overrides[a].key.cmp(&overrides[b].key));
+            crate::small_sort::sort_by(&mut self.extra_keys, |&a, &b| {
+                overrides[a].key.cmp(&overrides[b].key)
+            });
         }
     }
 }

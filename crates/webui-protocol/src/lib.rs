@@ -4,15 +4,17 @@
 //! WebUI Protocol implementation.
 //!
 //! This crate defines the protocol used by the WebUI framework for cross-platform
-//! representation of UI components and templates. Types are generated directly
-//! from `proto/webui.proto` using prost for optimal runtime performance —
-//! no conversion layer between domain types and protobuf types.
+//! representation of UI components and templates. Types mirror `proto/webui.proto`
+//! with a zero-dependency Protobuf 3 wire codec for optimal runtime speed and
+//! minimal binary footprint across FFI, Node, and WASM hosts.
 
-use prost::Message;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
-use thiserror::Error;
+use wire::WireMessage;
+
+/// Zero-dependency Protobuf 3 wire encoder/decoder.
+pub(crate) mod wire;
 
 /// Shared zero-allocation HTML5 byte scanner primitives.
 pub mod html_scan;
@@ -41,8 +43,9 @@ mod build_hash;
 #[cfg(feature = "content-identity")]
 mod content_identity;
 
-/// Generated protobuf types from `proto/webui.proto`.
+/// Protobuf types mirroring `proto/webui.proto` with zero-dependency wire codecs.
 pub mod proto {
+    use crate::wire::WireMessage;
     include!("gen_webui.rs");
 }
 
@@ -50,6 +53,7 @@ pub mod proto {
 pub use plugin::FastElementData;
 pub use plugin::WebUIElementData;
 pub use proto::*;
+pub use wire::ProtobufMessage;
 
 /// Canonical static base stylesheet shared across compiler, SSR, and browser
 /// runtime for virtualized `<for>` loops.
@@ -157,13 +161,34 @@ impl WebUiProtocol {
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum ProtocolError {
-    #[error("IO error: {0}")]
-    Io(#[from] io::Error),
-
-    #[error("Protocol validation error: {0}")]
+    Io(io::Error),
     Validation(String),
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "IO error: {err}"),
+            Self::Validation(msg) => write!(f, "Protocol validation error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Validation(_) => None,
+        }
+    }
+}
+
+impl From<io::Error> for ProtocolError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ProtocolError>;
@@ -1348,16 +1373,15 @@ impl WebUiProtocol {
     }
 
     /// Serialize protocol to pretty JSON (for debug/inspect output only).
+    #[cfg(feature = "serde")]
     pub fn to_json_pretty(&self) -> std::result::Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)
     }
 
     /// Serialize protocol to protobuf binary format.
     pub fn to_protobuf(&self) -> Result<Vec<u8>> {
-        let len = self.encoded_len();
-        let mut buf = Vec::with_capacity(len);
-        self.encode(&mut buf)
-            .map_err(|e| ProtocolError::Validation(format!("Protobuf encode error: {e}")))?;
+        let mut buf = Vec::with_capacity(4096);
+        self.encode_wire(&mut buf);
         Ok(buf)
     }
 
@@ -1381,37 +1405,27 @@ impl WebUiProtocol {
             hydration_reads,
         } = self;
 
-        let mut buf = Vec::with_capacity(self.encoded_len());
-        encode_sorted_message_map(1, fragments, &mut buf);
-        prost::encoding::string::encode_repeated(2, tokens, &mut buf);
-        encode_sorted_message_map(3, components, &mut buf);
-        if *css_strategy != 0 {
-            prost::encoding::int32::encode(4, css_strategy, &mut buf);
-        }
-        if *initial_state_strategy != 0 {
-            prost::encoding::int32::encode(6, initial_state_strategy, &mut buf);
-        }
-        prost::encoding::string::encode_repeated(7, module_preloads, &mut buf);
-        if !component_render_css.is_empty() {
-            prost::encoding::string::encode(9, component_render_css, &mut buf);
-        }
-        encode_sorted_message_map(10, style_closures, &mut buf);
-        prost::encoding::message::encode_repeated(11, style_chunks, &mut buf);
-        prost::encoding::message::encode_repeated(12, component_asset_style_preloads, &mut buf);
-        if !build_id.is_empty() {
-            prost::encoding::string::encode(13, build_id, &mut buf);
-        }
-        encode_sorted_message_map(14, client_fragments, &mut buf);
-        if !asset_base.is_empty() {
-            prost::encoding::string::encode(15, asset_base, &mut buf);
-        }
-        encode_sorted_message_map(16, hydration_reads, &mut buf);
+        let mut buf = Vec::with_capacity(4096);
+        wire::encode_sorted_string_message_map(1, fragments, &mut buf);
+        wire::encode_string_repeated(2, tokens, &mut buf);
+        wire::encode_sorted_string_message_map(3, components, &mut buf);
+        wire::encode_i32(4, *css_strategy, &mut buf);
+        wire::encode_i32(6, *initial_state_strategy, &mut buf);
+        wire::encode_string_repeated(7, module_preloads, &mut buf);
+        wire::encode_string(9, component_render_css, &mut buf);
+        wire::encode_sorted_string_message_map(10, style_closures, &mut buf);
+        wire::encode_message_repeated(11, style_chunks, &mut buf);
+        wire::encode_message_repeated(12, component_asset_style_preloads, &mut buf);
+        wire::encode_string(13, build_id, &mut buf);
+        wire::encode_sorted_string_message_map(14, client_fragments, &mut buf);
+        wire::encode_string(15, asset_base, &mut buf);
+        wire::encode_sorted_string_message_map(16, hydration_reads, &mut buf);
         Ok(buf)
     }
 
     /// Deserialize protocol from protobuf binary bytes with validation.
     pub fn from_protobuf(bytes: &[u8]) -> Result<Self> {
-        let protocol = Self::decode(bytes)
+        let protocol = Self::decode_wire(bytes, 0)
             .map_err(|e| ProtocolError::Validation(format!("Protobuf decode error: {e}")))?;
         Self::validate_protocol(protocol)
     }
@@ -1430,33 +1444,11 @@ impl WebUiProtocol {
     }
 }
 
-fn encode_sorted_message_map<V: Message>(tag: u32, map: &HashMap<String, V>, buf: &mut Vec<u8>) {
-    if map.is_empty() {
-        return;
-    }
-    let mut entries: Vec<(&String, &V)> = map.iter().collect();
-    entries.sort_unstable_by_key(|(a, _)| *a);
-    for (key, value) in entries {
-        let key_len = if key.is_empty() {
-            0
-        } else {
-            prost::encoding::string::encoded_len(1, key)
-        };
-        let val_len = prost::encoding::message::encoded_len(2, value);
-        let entry_len = key_len + val_len;
-        prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, buf);
-        prost::encoding::encode_varint(entry_len as u64, buf);
-        if !key.is_empty() {
-            prost::encoding::string::encode(1, key, buf);
-        }
-        prost::encoding::message::encode(2, value, buf);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(feature = "serde")]
     #[test]
     fn lazy_is_an_extended_if_without_legacy_json_aliases() {
         let lazy = WebUIFragment::lazy_if(ConditionExpr::identifier("shown"), "body");
@@ -1981,6 +1973,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "serde")]
     #[test]
     fn current_json_requires_style_and_component_shadow_metadata() {
         let mut protocol = sample_protocol();
@@ -2313,6 +2306,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "serde")]
     #[test]
     fn test_protocol_has_no_fixed_streaming_boundary_table() {
         let json = sample_protocol().to_json_pretty().expect("serialize JSON");
@@ -2980,9 +2974,13 @@ mod tests {
         let decoded_pb = WebUIProtocol::from_protobuf(&bytes).expect("protobuf decode failed");
         assert_eq!(protocol, decoded_pb);
 
-        let json = protocol.to_json_pretty().expect("json encode failed");
-        let decoded_json: WebUIProtocol = serde_json::from_str(&json).expect("json decode failed");
-        assert_eq!(protocol, decoded_json);
+        #[cfg(feature = "serde")]
+        {
+            let json = protocol.to_json_pretty().expect("json encode failed");
+            let decoded_json: WebUIProtocol =
+                serde_json::from_str(&json).expect("json decode failed");
+            assert_eq!(protocol, decoded_json);
+        }
     }
 
     #[test]
@@ -3042,5 +3040,317 @@ mod tests {
         );
         assert!(protocol.uses_css_strategy(CssStrategy::Style));
         assert!(!protocol.uses_css_strategy(CssStrategy::Module));
+    }
+
+    #[test]
+    fn test_protobuf_32_nested_negations_and_40_operand_compound_roundtrip() {
+        let mut neg = ConditionExpr::identifier("flag");
+        for _ in 0..32 {
+            neg = ConditionExpr::negated(neg);
+        }
+        let mut compound = ConditionExpr::identifier("a0");
+        for i in 1..40 {
+            compound = ConditionExpr::compound(
+                ConditionExpr::identifier(format!("a{i}")),
+                LogicalOperator::And,
+                compound,
+            );
+        }
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![
+                    WebUIFragment::if_cond(neg, "body"),
+                    WebUIFragment::if_cond(compound, "body"),
+                ],
+            },
+        );
+        fragments.insert(
+            "body".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![WebUIFragment::raw("ok")],
+            },
+        );
+        let protocol = WebUIProtocol::new(fragments);
+        let bytes = protocol.to_protobuf().expect("encode deep conditions");
+        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode deep conditions cleanly");
+        assert_eq!(protocol, decoded);
+    }
+
+    #[test]
+    fn test_protobuf_independent_golden_wire_bytes() {
+        // Hand-encoded Protobuf 3 wire bytes for ComponentData:
+        // tag 1 (template) = "t" -> [0x0a, 0x01, b't']
+        // tag 9 (optional navigation_mode) = Some(0) -> [0x48, 0x00] (present zero!)
+        // tag 10 (uses_shadow_dom) = true -> [0x50, 0x01]
+        // tag 14 (optional css_strategy) = Some(2) -> [0x70, 0x02]
+        let golden_component: &[u8] = &[0x0a, 0x01, b't', 0x48, 0x00, 0x50, 0x01, 0x70, 0x02];
+        let decoded_comp =
+            ComponentData::decode_from_slice(golden_component).expect("decode golden component");
+        assert_eq!(decoded_comp.template, "t");
+        assert_eq!(decoded_comp.navigation_mode, Some(0));
+        assert!(decoded_comp.uses_shadow_dom);
+        assert_eq!(decoded_comp.css_strategy, Some(2));
+        assert_eq!(decoded_comp.encode_to_vec(), golden_component);
+
+        // Hand-encoded oneof message merging: two occurrences of WebUiFragment.signal (tag 4)
+        // first sets signal_name="a" (tag 1), second sets raw=true (tag 2) -> must merge!
+        let merged_oneof: &[u8] = &[
+            0x22, 0x03, 0x0a, 0x01, b'a', // field 4 (signal): { tag 1 = "a" }
+            0x22, 0x02, 0x10, 0x01, // field 4 (signal): { tag 2 = true }
+        ];
+        let frag = WebUIFragment::decode_from_slice(merged_oneof).expect("decode merged oneof");
+        assert_eq!(
+            frag.fragment,
+            Some(web_ui_fragment::Fragment::Signal(WebUiFragmentSignal {
+                value: "a".to_string(),
+                raw: true,
+                raw_text_context: false,
+            }))
+        );
+
+        // Hand-encoded map entry with value (tag 2) before key (tag 1) in WebUIProtocol.fragments (tag 1)
+        // FragmentList { fragments: [Raw { content: "hi" }] } = [0x0a, 0x06, 0x0a, 0x04, 0x0a, 0x02, b'h', b'i']
+        // map entry = tag 2 (len 8, value), tag 1 (len 1, "k")
+        let out_of_order_map: &[u8] = &[
+            0x0a, 0x0d, // WebUIProtocol.fragments (tag 1, len 13)
+            0x12, 0x08, 0x0a, 0x06, 0x0a, 0x04, 0x0a, 0x02, b'h', b'i', // value (tag 2)
+            0x0a, 0x01, b'k', // key (tag 1)
+        ];
+        let proto = WebUIProtocol::from_protobuf(out_of_order_map).expect("decode map value-first");
+        assert_eq!(proto.fragments["k"].fragments.len(), 1);
+
+        // Reject invalid 29-bit-overflow field number (2^29) and mismatched group tags at protocol level
+        assert!(WebUIProtocol::from_protobuf(&[0x80, 0x80, 0x80, 0x80, 0x10, 0x00]).is_err());
+        assert!(WebUIProtocol::from_protobuf(&[0x8b, 0x01, 0x94, 0x01]).is_err());
+    }
+
+    #[test]
+    fn test_gen_webui_matches_proto_schema_without_drift() {
+        use std::collections::BTreeMap;
+
+        fn normalize_proto_name(name: &str) -> String {
+            // Mirror prost's PascalCase normalization (`WebUI*` -> `WebUi*`).
+            name.replace("WebUI", "WebUi")
+        }
+
+        // 1. Parse canonical `proto/webui.proto` for all messages, field tags, and enum values.
+        let proto_src = include_str!("../proto/webui.proto");
+        let mut proto_messages: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        let mut proto_enums: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+
+        enum Block {
+            Message(String),
+            Oneof(String),
+            Enum(String),
+        }
+        let mut stack: Vec<Block> = Vec::new();
+        for raw_line in proto_src.lines() {
+            let line = raw_line.split("//").next().unwrap_or("").trim();
+            if line.is_empty()
+                || line.starts_with("reserved ")
+                || line.starts_with("syntax ")
+                || line.starts_with("package ")
+            {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("message ") {
+                let name = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches('{');
+                let norm = normalize_proto_name(name);
+                proto_messages.entry(norm.clone()).or_default();
+                stack.push(Block::Message(norm));
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("oneof ") {
+                let parent = stack
+                    .iter()
+                    .rev()
+                    .find_map(|b| match b {
+                        Block::Message(m) => Some(m.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let _ = rest;
+                stack.push(Block::Oneof(parent));
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("enum ") {
+                let name = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches('{');
+                let norm = normalize_proto_name(name);
+                proto_enums.entry(norm.clone()).or_default();
+                stack.push(Block::Enum(norm));
+                continue;
+            }
+            if line == "}" {
+                stack.pop();
+                continue;
+            }
+            if let Some((_, rhs)) = line.split_once('=') {
+                let num_str = rhs
+                    .trim()
+                    .trim_end_matches(';')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                match stack.last() {
+                    Some(Block::Message(m)) | Some(Block::Oneof(m)) => {
+                        if let Ok(tag) = num_str.parse::<u32>() {
+                            proto_messages.entry(m.clone()).or_default().push(tag);
+                        }
+                    }
+                    Some(Block::Enum(e)) => {
+                        if let Ok(val) = num_str.parse::<i32>() {
+                            proto_enums.entry(e.clone()).or_default().push(val);
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        // 2. Parse `src/gen_webui.rs` for WireMessage encode/decode tags and enum values.
+        let gen_src = include_str!("gen_webui.rs");
+        let mut gen_structs: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        let mut gen_oneofs: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        let mut gen_enums: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+
+        let mut lines = gen_src.lines().peekable();
+        while let Some(line) = lines.next() {
+            let trimmed = line.trim();
+            // Enum definitions (top-level `pub enum Name {` with `= N,`)
+            if let Some(rest) = line.strip_prefix("pub enum ") {
+                let name = rest.trim_end_matches('{').trim().to_string();
+                let mut vals = Vec::new();
+                for el in lines.by_ref() {
+                    if el == "}" {
+                        break;
+                    }
+                    if let Some((_, rhs)) = el.split_once('=') {
+                        if let Ok(v) = rhs.trim().trim_end_matches(',').parse::<i32>() {
+                            vals.push(v);
+                        }
+                    }
+                }
+                gen_enums.insert(name, vals);
+                continue;
+            }
+            // Oneof impls (`impl mod_name::EnumName {`)
+            if let Some(rest) = trimmed.strip_prefix("impl ") {
+                if let Some(target) = rest.strip_suffix(" {") {
+                    if let Some(struct_name) = target.strip_prefix("WireMessage for ") {
+                        let mut encode_tags = Vec::new();
+                        let mut decode_tags = Vec::new();
+                        let mut in_decode = false;
+                        for bl in lines.by_ref() {
+                            if bl == "}" {
+                                break;
+                            }
+                            let bt = bl.trim();
+                            if bt.starts_with("fn merge_field(") {
+                                in_decode = true;
+                                continue;
+                            }
+                            if !in_decode {
+                                if let Some(after) = bt.split("crate::wire::encode_").nth(1) {
+                                    if let Some((_, args)) = after.split_once('(') {
+                                        if let Ok(t) = args
+                                            .split(',')
+                                            .next()
+                                            .unwrap_or("")
+                                            .trim()
+                                            .parse::<u32>()
+                                        {
+                                            encode_tags.push(t);
+                                        }
+                                    }
+                                }
+                            } else if let Some((pat, rhs)) = bt.split_once("=>") {
+                                let pat = pat.trim();
+                                if let Ok(t) = pat.parse::<u32>() {
+                                    decode_tags.push(t);
+                                } else if let Some((a, b)) = pat.split_once("..=") {
+                                    if let (Ok(lo), Ok(hi)) =
+                                        (a.trim().parse::<u32>(), b.trim().parse::<u32>())
+                                    {
+                                        for t in lo..=hi {
+                                            decode_tags.push(t);
+                                        }
+                                    }
+                                }
+                                let _ = rhs;
+                            }
+                        }
+                        if !encode_tags.is_empty() {
+                            // Non-oneof fields must match between encode and decode.
+                            for t in &encode_tags {
+                                assert!(
+                                    decode_tags.contains(t),
+                                    "gen_webui.rs `{struct_name}` encodes tag {t} without decoding it"
+                                );
+                            }
+                        }
+                        gen_structs.insert(struct_name.to_string(), decode_tags);
+                    } else if target.contains("::") {
+                        let mut tags = Vec::new();
+                        let mut in_decode = false;
+                        for bl in lines.by_ref() {
+                            if bl == "}" {
+                                break;
+                            }
+                            let bt = bl.trim();
+                            if bt.starts_with("pub(crate) fn merge_field(") {
+                                in_decode = true;
+                                continue;
+                            }
+                            if in_decode {
+                                if let Some((pat, _)) = bt.split_once("=>") {
+                                    if let Ok(t) = pat.trim().parse::<u32>() {
+                                        tags.push(t);
+                                    }
+                                }
+                            }
+                        }
+                        gen_oneofs.insert(target.to_string(), tags);
+                    }
+                }
+            }
+        }
+
+        // 3. Assert 1-to-1 parity between proto/webui.proto and gen_webui.rs!
+        assert_eq!(
+            proto_enums, gen_enums,
+            "enum definitions in gen_webui.rs drifted from proto/webui.proto"
+        );
+        for (msg, mut expected_tags) in proto_messages {
+            expected_tags.sort_unstable();
+            let mut actual_tags = gen_structs.remove(&msg).unwrap_or_else(|| {
+                panic!("message `{msg}` missing WireMessage impl in gen_webui.rs")
+            });
+            actual_tags.sort_unstable();
+            assert_eq!(
+                actual_tags, expected_tags,
+                "field tags for `{msg}` in gen_webui.rs drifted from proto/webui.proto"
+            );
+        }
+        assert!(
+            gen_structs.is_empty(),
+            "unexpected extra WireMessage impls in gen_webui.rs: {gen_structs:?}"
+        );
+        assert_eq!(
+            gen_oneofs.len(),
+            2,
+            "expected 2 oneof codecs in gen_webui.rs"
+        );
     }
 }

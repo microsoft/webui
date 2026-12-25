@@ -80,21 +80,43 @@ impl VirtualItemSource<'_> {
 
 /// Additive SSR hydration seed emitted in `#webui-data` under `"virtualSeeds"`
 /// only when a response actually renders at least one virtualized `<for>`.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub(crate) struct VirtualSeedV1 {
     pub(crate) v: u8,
     pub(crate) id: u32,
     pub(crate) start: usize,
     pub(crate) count: usize,
     pub(crate) total: usize,
-    #[serde(rename = "topPx")]
     pub(crate) top_px: f64,
-    #[serde(rename = "bottomPx")]
     pub(crate) bottom_px: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) grid: Option<(usize, usize, usize, f64, f64)>,
-    #[serde(rename = "stickyIndex", skip_serializing_if = "Option::is_none")]
     pub(crate) sticky_index: Option<usize>,
+}
+
+impl Serialize for VirtualSeedV1 {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let field_count =
+            7 + usize::from(self.grid.is_some()) + usize::from(self.sticky_index.is_some());
+        let mut state = serializer.serialize_struct("VirtualSeedV1", field_count)?;
+        state.serialize_field("v", &self.v)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("start", &self.start)?;
+        state.serialize_field("count", &self.count)?;
+        state.serialize_field("total", &self.total)?;
+        state.serialize_field("topPx", &self.top_px)?;
+        state.serialize_field("bottomPx", &self.bottom_px)?;
+        if let Some(grid) = &self.grid {
+            state.serialize_field("grid", grid)?;
+        }
+        if let Some(sticky_index) = &self.sticky_index {
+            state.serialize_field("stickyIndex", sticky_index)?;
+        }
+        state.end()
+    }
 }
 
 /// Request-local virtualization SSR state on [`crate::WebUIProcessContext`].

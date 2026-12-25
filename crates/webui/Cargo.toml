@@ -27,7 +27,7 @@ microsoft-webui-discovery = { path = "../webui-discovery", version = "3.6.2" }
 microsoft-webui-tokens = { path = "../webui-tokens", version = "3.6.2" }
 microsoft-webui-projection = { path = "../webui-projection", version = "3.6.2" }
 thiserror = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 bytes = { workspace = true }

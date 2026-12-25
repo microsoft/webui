@@ -6,9 +6,9 @@
 //! This module handles the evaluation of condition expressions in WebUI templates.
 
 use std::borrow::Cow;
+use std::fmt;
 
 use serde_json::Value;
-use thiserror::Error;
 use webui_protocol::{
     condition_expr, ComparisonOperator, CompoundCondition, ConditionExpr, LogicalOperator,
     Predicate, PredicateOperand,
@@ -16,26 +16,37 @@ use webui_protocol::{
 use webui_state::{find_state_by_dotted_path, StateRef, StateSource};
 
 /// Error types for expression evaluation.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum ExpressionError {
-    #[error("Evaluation error: {0}")]
     Evaluation(String),
-
-    #[error("Missing value: {0}")]
     MissingValue(String),
-
-    #[error("Type error: {0}")]
     TypeError(String),
-
-    #[error("Mixed logical operators: Cannot mix AND and OR operators")]
     MixedOperators,
-
-    #[error("Too many logical operators: Maximum of 5 allowed, found {0}")]
     TooManyOperators(usize),
-
-    #[error("Value comparison error: {0}")]
     Comparison(String),
 }
+
+impl fmt::Display for ExpressionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Evaluation(msg) => write!(f, "Evaluation error: {msg}"),
+            Self::MissingValue(msg) => write!(f, "Missing value: {msg}"),
+            Self::TypeError(msg) => write!(f, "Type error: {msg}"),
+            Self::MixedOperators => {
+                f.write_str("Mixed logical operators: Cannot mix AND and OR operators")
+            }
+            Self::TooManyOperators(count) => {
+                write!(
+                    f,
+                    "Too many logical operators: Maximum of 5 allowed, found {count}"
+                )
+            }
+            Self::Comparison(msg) => write!(f, "Value comparison error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ExpressionError {}
 
 pub type Result<T> = std::result::Result<T, ExpressionError>;
 

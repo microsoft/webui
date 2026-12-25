@@ -76,7 +76,7 @@ impl Protocol {
                 comp.ssr_only_html,
             ));
         }
-        selected.sort_unstable_by_key(|&(tag, _, _)| tag);
+        crate::small_sort::sort_by_key(&mut selected, |&(tag, _, _)| tag);
         selected.dedup_by_key(|&mut (tag, _, _)| tag);
 
         let inventory = route_handler::encode_inventory(&bits);

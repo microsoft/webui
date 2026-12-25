@@ -208,7 +208,7 @@ impl Protocol {
             .keys()
             .map(|id| Arc::from(id.as_str()))
             .collect();
-        fragment_ids.sort_unstable();
+        crate::small_sort::sort(&mut fragment_ids);
         let mut fragment_slots = HashMap::with_capacity(fragment_ids.len());
         for (slot, id) in fragment_ids.iter().enumerate() {
             // Record counts are bounded by the compiled graph, well inside u32.
@@ -1082,8 +1082,8 @@ pub(crate) fn collect_borrowed_component_style_delta<'a>(
         });
     }
 
-    resources.sort_unstable_by_key(|resource| resource.name);
-    closures.sort_unstable_by_key(|closure| closure.root);
+    crate::small_sort::sort_by_key(&mut resources, |resource| resource.name);
+    crate::small_sort::sort_by_key(&mut closures, |closure| closure.root);
     Ok(BorrowedComponentStyleDelta {
         strategy: protocol.css_strategy(),
         resources,
@@ -1561,7 +1561,7 @@ pub(crate) fn build_component_index(protocol: &WebUIProtocol) -> HashMap<String,
         .filter(|key| key.contains('-'))
         .chain(protocol.client_fragments.keys())
         .collect();
-    sorted.sort_unstable();
+    crate::small_sort::sort(&mut sorted);
     sorted.dedup();
     let mut index = HashMap::with_capacity(sorted.len());
     for (i, name) in sorted.into_iter().enumerate() {
@@ -1612,7 +1612,7 @@ fn build_style_resource_index_with_inlined(
                 .map(|chunk| chunk.name.as_str()),
         )
         .collect();
-    sorted.sort_unstable();
+    crate::small_sort::sort(&mut sorted);
     sorted.dedup();
     let mut index = HashMap::with_capacity(sorted.len());
     for (position, name) in sorted.into_iter().enumerate() {
@@ -1875,7 +1875,7 @@ fn prepare_shadow_styles(
             style,
         });
     }
-    prepared.sort_unstable_by_key(|style| style.component_index);
+    crate::small_sort::sort_by_key(&mut prepared, |style| style.component_index);
     prepared.into_boxed_slice()
 }
 
@@ -1923,7 +1923,7 @@ impl HydrationRun {
 impl ComponentReachabilityIndex {
     fn new(protocol: &WebUIProtocol, component_index: &HashMap<String, u32>) -> Self {
         let mut names: Vec<String> = component_index.keys().cloned().collect();
-        names.sort_unstable();
+        crate::small_sort::sort(&mut names);
 
         let mut dependencies = Vec::with_capacity(names.len());
         let mut route_dependent = Vec::with_capacity(names.len());
@@ -2014,7 +2014,7 @@ fn intern_hydration_projections(
     for plan in protocol.hydration_reads.values() {
         distinct.extend(plan.roots.iter().map(|root| root.key.as_str()));
     }
-    distinct.sort_unstable();
+    crate::small_sort::sort(&mut distinct);
     distinct.dedup();
     let keys: Vec<Box<str>> = distinct.iter().map(|key| Box::from(*key)).collect();
 
@@ -2531,7 +2531,7 @@ fn select_raw_state<'de>(
     })
     .map_err(|error| invalid_state_json(&error.to_string()))?;
     if state_keys.is_some() {
-        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        crate::small_sort::sort_by(&mut entries, |left, right| left.0.cmp(&right.0));
     }
     Ok(SelectedRawState::Keys(entries))
 }
@@ -3846,15 +3846,17 @@ enum PartialAssetBase {
 ///
 /// Returned by [`Protocol::prepare_partial`]. Its JSON representation preserves
 /// the complete partial-navigation schema; the match status is not serialized.
-#[derive(serde::Serialize)]
-#[serde(transparent)]
 #[must_use]
 pub struct PartialNavigation {
     response: PartialResponseWithState<Value>,
-    #[serde(skip)]
     matched: bool,
-    #[serde(skip)]
     asset_base: PartialAssetBase,
+}
+
+impl serde::Serialize for PartialNavigation {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.response.serialize(serializer)
+    }
 }
 
 impl PartialNavigation {
@@ -4155,7 +4157,7 @@ fn collect_component_assets(
 
     // Sort for deterministic output (reproducible responses, cache keys)
     let mut sorted_tags: Vec<&str> = tags.to_vec();
-    sorted_tags.sort_unstable();
+    crate::small_sort::sort(&mut sorted_tags);
 
     for tag in sorted_tags {
         let Some(payload) = protocol.client_template(tag) else {
@@ -4316,7 +4318,7 @@ impl RouteChainEntry {
         }
         if !self.params.is_empty() {
             let mut pairs: Vec<(&String, &String)> = self.params.iter().collect();
-            pairs.sort_unstable_by_key(|(k, _)| k.as_str());
+            crate::small_sort::sort_by_key(&mut pairs, |(k, _)| k.as_str());
             let mut params_obj = serde_json::Map::with_capacity(pairs.len());
             for (k, v) in pairs {
                 params_obj.insert(k.clone(), Value::String(v.clone()));
@@ -4750,7 +4752,7 @@ mod tests {
             !index.extend_hydration_keys(component["keyed-card"], &mut ids),
             "a keyed surface projects keys"
         );
-        ids.sort_unstable();
+        crate::small_sort::sort(&mut ids);
         let keys: Vec<&str> = ids
             .iter()
             .filter_map(|id| index.hydration_key(*id))

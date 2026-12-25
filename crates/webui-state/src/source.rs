@@ -1697,7 +1697,7 @@ fn for_each_sorted_hashmap<'a, K, V, S>(
             }
         }
         let slice = &mut entries[..count];
-        slice.sort_unstable_by_key(|&(k, _)| k);
+        crate::small_sort::sort_unstable_by_key(slice, |&(k, _)| k);
         for &(k, v) in slice.iter() {
             visitor(k, v.as_state_ref());
         }
@@ -1708,7 +1708,7 @@ fn for_each_sorted_hashmap<'a, K, V, S>(
     for (k, v) in iter {
         entries.push((key_str(k), v));
     }
-    entries.sort_unstable_by_key(|&(k, _)| k);
+    crate::small_sort::sort_unstable_by_key(&mut entries, |&(k, _)| k);
     for (k, v) in entries {
         visitor(k, v.as_state_ref());
     }

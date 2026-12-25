@@ -16,8 +16,6 @@ use std::fmt;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use thiserror::Error;
-
 use crate::source::{StateRef, StateSource};
 
 /// Maximum JSON byte length representable with 31-bit offsets + 1 flag bit.
@@ -123,38 +121,63 @@ pub fn with_thread_local_tape<R>(
 }
 
 /// Error returned when parsing JSON into a [`JsonTape`].
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TapeError {
-    #[error("unexpected end of JSON input at byte {offset}")]
     UnexpectedEof { offset: usize },
-
-    #[error("unexpected token in JSON at byte {offset}: {detail}")]
     UnexpectedToken { offset: usize, detail: &'static str },
-
-    #[error("trailing characters after JSON value at byte {offset}")]
     TrailingCharacters { offset: usize },
-
-    #[error("unescaped control character in JSON string at byte {offset}")]
     ControlCharacterInString { offset: usize },
-
-    #[error("invalid escape sequence in JSON string at byte {offset}")]
     InvalidEscape { offset: usize },
-
-    #[error("invalid unicode escape or surrogate pair in JSON string at byte {offset}")]
     InvalidUnicodeEscape { offset: usize },
-
-    #[error("invalid JSON number at byte {offset}")]
     InvalidNumber { offset: usize },
-
-    #[error("JSON number out of finite range at byte {offset}")]
     NumberOutOfRange { offset: usize },
-
-    #[error("JSON nesting depth exceeded maximum limit of {limit}")]
     NestingLimitExceeded { limit: usize },
-
-    #[error("JSON input length {len} exceeds maximum supported tape size")]
     InputTooLarge { len: usize },
 }
+
+impl fmt::Display for TapeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnexpectedEof { offset } => {
+                write!(f, "unexpected end of JSON input at byte {offset}")
+            }
+            Self::UnexpectedToken { offset, detail } => {
+                write!(f, "unexpected token in JSON at byte {offset}: {detail}")
+            }
+            Self::TrailingCharacters { offset } => {
+                write!(f, "trailing characters after JSON value at byte {offset}")
+            }
+            Self::ControlCharacterInString { offset } => {
+                write!(
+                    f,
+                    "unescaped control character in JSON string at byte {offset}"
+                )
+            }
+            Self::InvalidEscape { offset } => {
+                write!(f, "invalid escape sequence in JSON string at byte {offset}")
+            }
+            Self::InvalidUnicodeEscape { offset } => write!(
+                f,
+                "invalid unicode escape or surrogate pair in JSON string at byte {offset}"
+            ),
+            Self::InvalidNumber { offset } => {
+                write!(f, "invalid JSON number at byte {offset}")
+            }
+            Self::NumberOutOfRange { offset } => {
+                write!(f, "JSON number out of finite range at byte {offset}")
+            }
+            Self::NestingLimitExceeded { limit } => {
+                write!(f, "JSON nesting depth exceeded maximum limit of {limit}")
+            }
+            Self::InputTooLarge { len } => write!(
+                f,
+                "JSON input length {len} exceeds maximum supported tape size"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TapeError {}
 
 #[derive(Clone, Copy)]
 pub(crate) struct TapeNode {

@@ -185,9 +185,20 @@ impl<'a> Read<'a> {
     }
 }
 
-#[derive(Serialize)]
 struct StringLength {
     length: usize,
+}
+
+impl Serialize for StringLength {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("StringLength", 1)?;
+        state.serialize_field("length", &self.length)?;
+        state.end()
+    }
 }
 
 struct Walk<'a, 's, 'o> {
@@ -295,7 +306,7 @@ impl<'a, 's> Walk<'a, 's, '_> {
         let reads = &mut self.todo[start..];
         let kind = match value.kind() {
             StateKind::Object(obj) => {
-                reads.sort_unstable_by_key(|read| read.head());
+                crate::small_sort::sort_by_key(reads, |read| read.head());
                 self.output.push(b'{');
                 FrameKind::Object {
                     obj,
@@ -316,7 +327,7 @@ impl<'a, 's> Walk<'a, 's, '_> {
                         },
                     );
                 }
-                reads.sort_unstable_by_key(|read| read.array_slot());
+                crate::small_sort::sort_by_key(reads, |read| read.array_slot());
                 let each_end = start + reads.partition_point(|read| read.path.is_empty());
                 self.output.push(b'[');
                 FrameKind::Array {

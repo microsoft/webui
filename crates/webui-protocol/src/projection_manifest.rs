@@ -11,7 +11,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
 use std::path::{Component, Path};
-use thiserror::Error;
 
 /// Stable manifest diagnostic codes shared by all hosts.
 pub mod codes {
@@ -34,12 +33,19 @@ pub const MAX_COMPONENT_COUNT: usize = 65_535;
 pub const MAX_ROOT_PARENTS: usize = 32;
 
 /// A structurally invalid projection manifest.
-#[derive(Debug, Error)]
-#[error("{message}")]
+#[derive(Debug)]
 pub struct ProjectionManifestError {
     code: &'static str,
     message: String,
 }
+
+impl fmt::Display for ProjectionManifestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ProjectionManifestError {}
 
 impl ProjectionManifestError {
     #[must_use]

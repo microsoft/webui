@@ -10,15 +10,15 @@
 
 mod error;
 
-#[cfg(all(not(feature = "handler"), not(feature = "parser")))]
-compile_error!("microsoft-webui-wasm requires at least one of the `handler` or `parser` features");
+#[cfg(all(not(feature = "handler-lite"), not(feature = "parser")))]
+compile_error!("microsoft-webui-wasm requires at least one of the `handler`, `handler-lite`, or `parser` features");
 
-#[cfg(feature = "handler")]
+#[cfg(feature = "handler-lite")]
 mod handler;
 #[cfg(feature = "parser")]
 mod parser;
 
-#[cfg(feature = "handler")]
+#[cfg(feature = "handler-lite")]
 pub use handler::Protocol;
 #[cfg(feature = "all")]
 pub use parser::build_app;
