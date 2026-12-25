@@ -90,6 +90,7 @@ declare const __WEBUI_DEV__: boolean;
 const pendingDefinitions = new Map<string, CustomElementConstructor>();
 let bootstrapKnownTags: Set<string> | undefined;
 let aotRuntimeReady = false;
+let aotStartQueued = false;
 let webuiDataParsed = false;
 let activeLeases: Set<() => void> | undefined;
 let staticHostHook: ((tag: string, spec: AotComponentSpec) => void) | undefined;
@@ -157,8 +158,10 @@ function loadBootstrapData(): void {
       const known = bootstrapKnownTags ??= new Set();
       for (const t in incomingTemplates) known.add(t);
       // AOT renders from `aotRegistry`; drop duplicate interpreted JSON TemplateMeta
-      // unless an interpreted registry was already present on `window.__webui`.
-      if (!prev?.templates) delete data.templates;
+      // on non-routed documents unless an interpreted registry or router chain is present.
+      if (!prev?.templates && data.chain === undefined && prev?.chain === undefined) {
+        delete data.templates;
+      }
     }
     if (prev) {
       const { templates: pt, inventory: pi, styleInventory: psi, componentStyles: ps } = prev;
@@ -1380,11 +1383,7 @@ export interface AotRuntimeOptions {
  * (without parsing JSON `TemplateMeta`), and activates all deferred component
  * definitions in one hydration batch.
  */
-export function startRuntime(options?: AotRuntimeOptions): void {
-  const s = options?.styles;
-  if (s) for (const f of typeof s === 'function' ? [s] : s) f();
-  options?.renderCompletion?.();
-  if (options?.templates) registerAotTemplates(options.templates, options.componentStyles, options.buildId);
+function activateAotRuntime(options?: AotRuntimeOptions): void {
   loadBootstrapData();
   installHydrationLifecycle();
   if (typeof window < 'u' && window.addEventListener) {
@@ -1447,4 +1446,26 @@ export function startRuntime(options?: AotRuntimeOptions): void {
       }
     }
   }
+}
+
+export function startRuntime(options?: AotRuntimeOptions): void {
+  const s = options?.styles;
+  if (s) for (const f of typeof s === 'function' ? [s] : s) f();
+  options?.renderCompletion?.();
+  if (options?.templates) registerAotTemplates(options.templates, options.componentStyles, options.buildId);
+  if (aotRuntimeReady) return;
+  if (typeof document < 'u' && document.readyState === 'loading') {
+    if (aotStartQueued) return;
+    aotStartQueued = true;
+    document.addEventListener(
+      'DOMContentLoaded',
+      () => {
+        aotStartQueued = false;
+        activateAotRuntime(options);
+      },
+      { once: true },
+    );
+    return;
+  }
+  activateAotRuntime(options);
 }

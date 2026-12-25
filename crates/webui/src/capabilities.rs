@@ -90,6 +90,7 @@ struct RetainedCapabilityFlags {
     has_inline_styles: bool,
     has_module_styles: bool,
     has_static_hosts: bool,
+    has_aot_static_hosts: bool,
     has_streaming_runtime: bool,
     has_streaming_spans: bool,
     has_streaming_styles: bool,
@@ -760,13 +761,13 @@ fn record_runtime_module_flags(path: &str, flags: &mut RetainedCapabilityFlags) 
     if matches_any_marker(path, &["styles/module.", "element/module-styles."]) {
         flags.has_module_styles = true;
     }
-    if !matches_any_marker(
+    if matches_any_marker(path, &["aot-static-hosts."]) {
+        flags.has_aot_static_hosts = true;
+    } else if !matches_any_marker(
         path,
         &["streaming/static-hosts.", "streaming-template-hosts."],
-    ) && matches_any_marker(
-        path,
-        &["static-hosts.", "static-host.", "aot-static-hosts."],
-    ) {
+    ) && matches_any_marker(path, &["static-hosts.", "static-host."])
+    {
         flags.has_static_hosts = true;
     }
 }
@@ -867,7 +868,12 @@ fn check_runtime_capabilities(
         }
     }
 
-    if required.static_hosts && !flags.has_static_hosts {
+    let has_matching_static = if flags.has_aot_runtime {
+        flags.has_aot_static_hosts
+    } else {
+        flags.has_static_hosts
+    };
+    if required.static_hosts && !has_matching_static {
         if flags.has_aot_runtime {
             missing.push(
                 "Missing dormant static-host capability: import { defineAotStaticHosts } from '@microsoft/webui-framework/aot.js' and pass startRuntime({ staticHosts: defineAotStaticHosts }).".to_string(),

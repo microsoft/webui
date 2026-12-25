@@ -156,6 +156,30 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
   assert.deepEqual(okMetafile.missing, []);
   assert.equal(okMetafile.ok, true);
 
+  // An AOT bundle retaining the interpreted staticHosts installer must still fail verification.
+  const wrongStatic = await bundleAotMetafile(`
+    import { startRuntime } from '@microsoft/webui-framework/aot.js';
+    import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+    import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+    startRuntime({ styles: linkStyles, staticHosts });
+  `);
+  const wrongCheck = verifyRuntimeCapabilities(required, { metafile: wrongStatic });
+  assert.equal(wrongCheck.ok, false);
+  const wrongMissing = wrongCheck.missing.find((m) => m.capability === 'staticHosts');
+  assert.equal(wrongMissing?.importName, 'defineAotStaticHosts');
+
+  // An interpreted bundle without staticHosts keeps the interpreted static-hosts.js remedy.
+  const interpMissing = verifyRuntimeCapabilities(required, {
+    sources: `
+      import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+      import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+      startRuntime({ styles: linkStyles });
+    `,
+  });
+  assert.equal(interpMissing.ok, false);
+  const interpHint = interpMissing.missing.find((m) => m.capability === 'staticHosts');
+  assert.equal(interpHint?.importSpecifier, '@microsoft/webui-framework/static-hosts.js');
+
   // Source scanning also recognizes AOT defineAotStaticHosts.
   const okSource = verifyRuntimeCapabilities(required, {
     sources: `

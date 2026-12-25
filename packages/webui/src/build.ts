@@ -540,6 +540,7 @@ interface ScannedCapabilities {
   hasInlineStyles: boolean;
   hasModuleStyles: boolean;
   hasStaticHosts: boolean;
+  hasAotStaticHosts: boolean;
   hasStreamingRuntime: boolean;
   hasStreamingSpans: boolean;
   hasStreamingStyles: boolean;
@@ -577,10 +578,11 @@ function scanCapabilityModulePath(raw: string, flags: ScannedCapabilities): void
   ) {
     flags.hasModuleStyles = true;
   }
-  if (
+  if (hasMarker(text, "aot-static-hosts.")) {
+    flags.hasAotStaticHosts = true;
+  } else if (
     hasMarker(text, "static-hosts.", "streaming/") ||
-    hasMarker(text, "static-host.") ||
-    hasMarker(text, "aot-static-hosts.")
+    hasMarker(text, "static-host.")
   ) {
     flags.hasStaticHosts = true;
   }
@@ -628,11 +630,11 @@ function scanCapabilitySource(raw: string, flags: ScannedCapabilities): void {
   if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}styles/module.`)) {
     flags.hasModuleStyles = true;
   }
-  if (
-    hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}static-hosts.`) ||
-    (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}aot.`) && raw.includes("defineAotStaticHosts"))
-  ) {
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}static-hosts.`)) {
     flags.hasStaticHosts = true;
+  }
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}aot.`) && raw.includes("defineAotStaticHosts")) {
+    flags.hasAotStaticHosts = true;
   }
   if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}streaming-runtime.`)) {
     flags.hasStreamingRuntime = true;
@@ -656,6 +658,7 @@ function scanClientCapabilities(input: ClientCapabilityInput): ScannedCapabiliti
     hasInlineStyles: false,
     hasModuleStyles: false,
     hasStaticHosts: false,
+    hasAotStaticHosts: false,
     hasStreamingRuntime: false,
     hasStreamingSpans: false,
     hasStreamingStyles: false,
@@ -751,7 +754,10 @@ export function verifyRuntimeCapabilities(
       }
     }
 
-    if (required.staticHosts && !flags.hasStaticHosts) {
+    const hasMatchingStaticHosts = flags.hasAotRuntime
+      ? flags.hasAotStaticHosts
+      : flags.hasStaticHosts;
+    if (required.staticHosts && !hasMatchingStaticHosts) {
       missing.push(
         flags.hasAotRuntime
           ? {
