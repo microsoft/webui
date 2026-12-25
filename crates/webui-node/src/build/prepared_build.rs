@@ -21,8 +21,9 @@ pub struct JsFinishBuildOptions {
     /// Emit an ahead-of-time JavaScript ESM SSR module (`jsSsr` and
     /// `jsSsrDeclaration`) directly from the finalized protocol in memory.
     pub emit_js_ssr: Option<bool>,
-    /// Emit an ahead-of-time JavaScript ESM client template module (`jsClient`
-    /// and `jsClientDeclaration`) directly from the finalized protocol in memory.
+    /// Emit split ahead-of-time JavaScript ESM client modules (`jsClientEntry`,
+    /// optional `jsClientRoutesEntry`, and `jsClientFiles`) directly from the
+    /// finalized protocol in memory.
     pub emit_js_client: Option<bool>,
     /// Optional runtime import specifier override for `emitJsClient`.
     pub js_client_runtime_specifier: Option<String>,

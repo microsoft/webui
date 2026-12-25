@@ -1072,12 +1072,18 @@ traversal, repeat reconciliation, styles, and binding types.
 
 Separately, applications that opt into build-time AOT client JS codegen
 (`--emit-js-client` / `emitJsClient`) compile component templates, `<if>`, and
-`<for>` blocks into static, zero-`eval` ES modules (`*.client.mjs`) backed by
-the thin, decoupled `@microsoft/webui-framework/aot.js` and
-`@microsoft/webui-framework/aot-runtime.js` entrypoints (`aot-element.ts`,
-`aot-diff.ts`, `aot-dom.ts`). The AOT path preserves identical SSR marker
-adoption, Trusted Types `'webui'` template policy, form-control preservation,
-CSS strategy installers, `$whenRendered()` observation, and keyed `<for>`
+`<for>` blocks into a split, zero-`eval` ES module graph (`aot/entry.client.mjs`,
+per-component `aot/components/<tag>.client.mjs`, per-style
+`aot/styles/<id>.client.mjs`, and per-route `aot/routes/<slug>.client.mjs` +
+`aot/routes.client.mjs`) backed by the thin, decoupled
+`@microsoft/webui-framework/aot.js` and `@microsoft/webui-framework/aot-runtime.js`
+entrypoints (`aot-element.ts`, `aot-diff.ts`, `aot-dom.ts`). Each component
+module imports only its own runtime helpers and CSS style closure, and
+`aot/entry.client.mjs` imports only entry-reachable components so bundlers
+deliver only the functions and styles actually used on each route. The AOT path
+preserves identical SSR marker adoption, Trusted Types `'webui'` template
+policy, form-control preservation, CSS strategy installers, `$whenRendered()`
+observation, and keyed `<for>`
 reconciliation (with `Object.is` skipping, LIS, and `moveBefore()`) without
 importing `template-element.ts` or interpreting runtime `#webui-data` JSON
 `TemplateMeta`. Default builds never import AOT modules.

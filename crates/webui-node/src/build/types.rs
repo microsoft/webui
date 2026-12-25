@@ -81,12 +81,15 @@ pub struct JsBuildResult {
     /// Static TypeScript declaration source (`*.ssr.d.mts`) accompanying
     /// `js_ssr` when `emitJsSsr: true` was requested.
     pub js_ssr_declaration: Option<String>,
-    /// Ahead-of-time JavaScript ESM client template module source
-    /// (`*.client.mjs`) when `emitJsClient: true` was requested.
-    pub js_client: Option<String>,
-    /// Static TypeScript declaration source (`*.client.d.mts`) accompanying
-    /// `js_client` when `emitJsClient: true` was requested.
-    pub js_client_declaration: Option<String>,
+    /// Startup entry module path (`"aot/entry.client.mjs"`) when
+    /// `emitJsClient: true` was requested.
+    pub js_client_entry: Option<String>,
+    /// Dynamic route-loader module path (`"aot/routes.client.mjs"`) when
+    /// `emitJsClient: true` was requested for a routed protocol.
+    pub js_client_routes_entry: Option<String>,
+    /// Split AOT client ESM files and declarations as alternating
+    /// `[path, content, path, content, ...]` when `emitJsClient: true` was requested.
+    pub js_client_files: Option<Vec<String>>,
     /// Non-fatal build advisories (plain text), e.g. CSS tokens used only with a
     /// literal `var()` fallback and absent from every theme.
     pub warnings: Vec<String>,
@@ -115,22 +118,27 @@ pub struct JsSsrOutput {
     pub declaration: String,
 }
 
-/// Options for standalone AOT JavaScript ESM client template emission from `protocol.bin`.
+/// Options for standalone split AOT JavaScript ESM client emission from `protocol.bin`.
 #[derive(Default)]
 #[napi(object)]
 pub struct JsClientOptions {
+    /// Entry HTML fragment name used to partition startup vs. per-route modules
+    /// (defaults to `"index.html"`).
+    pub entry: Option<String>,
     /// ESM import specifier for the thin AOT client runtime
     /// (defaults to `"@microsoft/webui-framework/aot-runtime.js"`).
     pub runtime_specifier: Option<String>,
 }
 
-/// Generated AOT JavaScript ESM client template module and its TypeScript declaration.
+/// Split AOT JavaScript ESM client module graph emitted from `protocol.bin`.
 #[napi(object)]
 pub struct JsClientOutput {
-    /// Generated ESM client module source (`*.client.mjs`).
-    pub code: String,
-    /// Static TypeScript declaration source (`*.client.d.mts`).
-    pub declaration: String,
+    /// Relative path of the startup entry module (`"aot/entry.client.mjs"`).
+    pub entry: String,
+    /// Optional relative path of the dynamic route-loader module (`"aot/routes.client.mjs"`).
+    pub routes_entry: Option<String>,
+    /// All emitted `.client.mjs` and `.client.d.mts` files as alternating `[path, content, ...]`.
+    pub files: Vec<String>,
 }
 
 /// One lazy-region template pack and its cost report.
@@ -287,8 +295,9 @@ pub struct JsBuildOptions {
     /// Emit an ahead-of-time JavaScript ESM SSR module (`jsSsr` and
     /// `jsSsrDeclaration`) directly from the compiled protocol in memory.
     pub emit_js_ssr: Option<bool>,
-    /// Emit an ahead-of-time JavaScript ESM client template module (`jsClient`
-    /// and `jsClientDeclaration`) directly from the compiled protocol in memory.
+    /// Emit split ahead-of-time JavaScript ESM client modules (`jsClientEntry`,
+    /// optional `jsClientRoutesEntry`, and `jsClientFiles`) directly from the
+    /// compiled protocol in memory.
     pub emit_js_client: Option<bool>,
     /// Optional runtime import specifier override for `emitJsClient`
     /// (defaults to `"@microsoft/webui-framework/aot-runtime.js"`).

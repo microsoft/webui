@@ -76,19 +76,6 @@ fn js_ssr_output_names(protocol_name: &std::ffi::OsStr) -> (OsString, OsString) 
     (module_name, decl_name)
 }
 
-/// Derive `(module_filename, declaration_filename)` for `--emit-js-client` from the
-/// protocol filename (e.g. `protocol.bin` -> `protocol.client.mjs` + `protocol.client.d.mts`).
-fn js_client_output_names(protocol_name: &std::ffi::OsStr) -> (OsString, OsString) {
-    let stem = Path::new(protocol_name)
-        .file_stem()
-        .unwrap_or_else(|| std::ffi::OsStr::new("protocol"));
-    let mut module_name = stem.to_os_string();
-    module_name.push(".client.mjs");
-    let mut decl_name = stem.to_os_string();
-    decl_name.push(".client.d.mts");
-    (module_name, decl_name)
-}
-
 fn resolve_js_client_plugin(plugin: Option<Plugin>) -> Result<()> {
     match plugin {
         Some(Plugin::WebUI) => Ok(()),
@@ -140,7 +127,7 @@ struct OutputValidation<'a> {
     modules_out: &'a Path,
     protocol_name: &'a std::ffi::OsStr,
     js_ssr_names: Option<&'a (OsString, OsString)>,
-    js_client_names: Option<&'a (OsString, OsString)>,
+    js_client_output: Option<&'a webui::JsClientOutput>,
     metafile: Option<&'a Path>,
 }
 
@@ -153,6 +140,7 @@ fn validate_output_file_names(
     let mut paths = OutputPathSet::with_capacity(
         6 + result.css_files.len()
             + result.component_asset_files.len()
+            + layout.js_client_output.map_or(0, |c| c.files.len())
             + usize::from(layout.metafile.is_some()),
     );
     paths.insert(&out_dir.join(layout.protocol_name))?;
@@ -166,12 +154,12 @@ fn validate_output_file_names(
             }
         }
     }
-    if let Some((module_name, decl_name)) = layout.js_client_names {
-        for name in [module_name, decl_name] {
-            if !paths.insert(&modules_out.join(name))? {
+    if let Some(client_out) = layout.js_client_output {
+        for file in &client_out.files {
+            if !paths.insert(&modules_out.join(&file.path))? {
                 anyhow::bail!(
                     "generated JS client output '{}' collides with another build output.",
-                    Path::new(name).display()
+                    file.path
                 );
             }
         }
@@ -322,9 +310,6 @@ fn run(args: &BuildArgs) -> Result<()> {
             );
         }
     }
-    let js_client_names = args
-        .emit_js_client
-        .then(|| js_client_output_names(&protocol_name));
 
     let mut build_options = args.app_args.to_build_options(&app)?;
     build_options.component_asset_roots = args.emit_component_assets.clone();
@@ -349,10 +334,16 @@ fn run(args: &BuildArgs) -> Result<()> {
         ),
         None => None,
     };
-    let js_client_source = if args.emit_js_client {
+    let js_client_output = if args.emit_js_client {
         Some(
-            webui::emit_js_client(&result.protocol, &webui::JsClientOptions::default())
-                .with_context(|| "Failed to emit AOT JS client module")?,
+            webui::emit_js_client(
+                &result.protocol,
+                &webui::JsClientOptions {
+                    entry: args.app_args.entry.clone(),
+                    ..webui::JsClientOptions::default()
+                },
+            )
+            .with_context(|| "Failed to emit split AOT JS client modules")?,
         )
     } else {
         None
@@ -363,7 +354,7 @@ fn run(args: &BuildArgs) -> Result<()> {
             modules_out,
             protocol_name: &protocol_name,
             js_ssr_names: js_ssr_names.as_ref(),
-            js_client_names: js_client_names.as_ref(),
+            js_client_output: js_client_output.as_ref(),
             metafile: metafile.as_deref(),
         },
         &result,
@@ -391,27 +382,16 @@ fn run(args: &BuildArgs) -> Result<()> {
             },
         )?;
     }
-    if let (Some((module_name, decl_name)), Some(source)) = (&js_client_names, &js_client_source) {
-        fs::create_dir_all(modules_out)
-            .with_context(|| format!("Failed to create {}", modules_out.display()))?;
-        fs::write(modules_out.join(module_name), source).with_context(|| {
-            format!(
-                "Failed to write {} to {}",
-                Path::new(module_name).display(),
-                modules_out.display()
-            )
-        })?;
-        fs::write(
-            modules_out.join(decl_name),
-            webui::emit_js_client_declaration(&webui::JsClientOptions::default()),
-        )
-        .with_context(|| {
-            format!(
-                "Failed to write {} to {}",
-                Path::new(decl_name).display(),
-                modules_out.display()
-            )
-        })?;
+    if let Some(client_out) = &js_client_output {
+        for file in &client_out.files {
+            let dest = modules_out.join(&file.path);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("Failed to create {}", parent.display()))?;
+            }
+            fs::write(&dest, &file.content)
+                .with_context(|| format!("Failed to write {}", dest.display()))?;
+        }
     }
     for (name, content) in &result.css_files {
         fs::write(out_dir.join(name), content)
@@ -509,7 +489,7 @@ fn run(args: &BuildArgs) -> Result<()> {
             .sum::<usize>()
         + usize::from(metafile_written)
         + if js_ssr_names.is_some() { 2 } else { 0 }
-        + if js_client_names.is_some() { 2 } else { 0 };
+        + js_client_output.as_ref().map_or(0, |c| c.files.len());
     output::success(&format!(
         "Wrote {}",
         console::style(Path::new(&protocol_name).display()).bold()
@@ -521,11 +501,12 @@ fn run(args: &BuildArgs) -> Result<()> {
             console::style(Path::new(decl_name).display()).bold()
         ));
     }
-    if let Some((module_name, decl_name)) = &js_client_names {
+    if let Some(client_out) = &js_client_output {
         output::success(&format!(
-            "Wrote {} and {}",
-            console::style(Path::new(module_name).display()).bold(),
-            console::style(Path::new(decl_name).display()).bold()
+            "Wrote {} ({} split AOT client files) to {}",
+            console::style(&client_out.entry).bold(),
+            console::style(client_out.files.len()).bold(),
+            console::style(modules_out.display()).bold()
         ));
     }
 
@@ -2293,21 +2274,33 @@ void [html, bytes, step, partial, tmpls, toks, customHtml];
         })
         .unwrap();
 
-        let client_mjs = modules_dir.join("app.client.mjs");
-        let client_dmts = modules_dir.join("app.client.d.mts");
+        let entry_mjs = modules_dir.join("aot/entry.client.mjs");
+        let entry_dmts = modules_dir.join("aot/entry.client.d.mts");
+        let comp_mjs = modules_dir.join("aot/components/my-card.client.mjs");
+        let comp_dmts = modules_dir.join("aot/components/my-card.client.d.mts");
         assert!(
-            client_mjs.exists(),
-            "expected app.client.mjs in --modules-out"
+            entry_mjs.exists(),
+            "expected aot/entry.client.mjs in --modules-out"
         );
         assert!(
-            client_dmts.exists(),
-            "expected app.client.d.mts in --modules-out"
+            entry_dmts.exists(),
+            "expected aot/entry.client.d.mts in --modules-out"
         );
-        let code = fs::read_to_string(&client_mjs).unwrap();
-        assert!(code.contains("export function registerAotClient()"));
-        assert!(code.contains("_o.name"));
-        assert!(!code.contains("eval("));
-        let decl = fs::read_to_string(&client_dmts).unwrap();
+        assert!(
+            comp_mjs.exists(),
+            "expected aot/components/my-card.client.mjs in --modules-out"
+        );
+        assert!(
+            comp_dmts.exists(),
+            "expected aot/components/my-card.client.d.mts in --modules-out"
+        );
+        let entry_code = fs::read_to_string(&entry_mjs).unwrap();
+        assert!(entry_code.contains("./components/my-card.client.mjs"));
+        assert!(entry_code.contains("export function registerAotClient()"));
+        let comp_code = fs::read_to_string(&comp_mjs).unwrap();
+        assert!(comp_code.contains("_o.name"));
+        assert!(!comp_code.contains("eval("));
+        let decl = fs::read_to_string(&entry_dmts).unwrap();
         assert!(decl.contains("export function registerAotClient(): void;"));
     }
 

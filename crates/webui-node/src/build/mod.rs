@@ -54,22 +54,36 @@ pub fn build(options: JsBuildOptions) -> napi::Result<JsBuildResult> {
     js_build_result(result, &emit_cfg, &entry, plugin)
 }
 
-/// Compile serialized `protocol.bin` bytes into an AOT JavaScript ESM client
-/// template module (`*.client.mjs`) and its TypeScript declaration (`*.client.d.mts`).
+/// Compile serialized `protocol.bin` bytes into a split AOT JavaScript ESM
+/// client module graph (`aot/entry.client.mjs`, `aot/components/*.client.mjs`,
+/// `aot/styles/*.client.mjs`, and optional `aot/routes/*.client.mjs`).
 #[napi]
 pub fn emit_js_client(
     protocol: Buffer,
     options: Option<JsClientOptions>,
 ) -> napi::Result<JsClientOutput> {
+    let entry = options
+        .as_ref()
+        .and_then(|o| o.entry.clone())
+        .unwrap_or_else(|| webui::DEFAULT_CLIENT_ENTRY.to_string());
     let runtime_specifier = options
         .and_then(|o| o.runtime_specifier)
         .unwrap_or_else(|| webui::DEFAULT_CLIENT_RUNTIME_SPECIFIER.to_string());
-    let client_opts = webui::JsClientOptions { runtime_specifier };
-    let code = webui::emit_js_client_from_protobuf(&protocol, &client_opts)
+    let client_opts = webui::JsClientOptions {
+        entry,
+        runtime_specifier,
+    };
+    let output = webui::emit_js_client_from_protobuf(&protocol, &client_opts)
         .map_err(|e| NapiError::from_reason(format!("JS client codegen error: {e}")))?;
+    let files: Vec<String> = output
+        .files
+        .into_iter()
+        .flat_map(|f| [f.path, f.content])
+        .collect();
     Ok(JsClientOutput {
-        code,
-        declaration: webui::emit_js_client_declaration(&client_opts),
+        entry: output.entry,
+        routes_entry: output.routes_entry,
+        files,
     })
 }
 
@@ -240,7 +254,7 @@ pub(super) fn js_build_result(
         (None, None)
     };
 
-    let (js_client, js_client_declaration) = if emit_cfg.emit_client {
+    let (js_client_entry, js_client_routes_entry, js_client_files) = if emit_cfg.emit_client {
         resolve_build_js_client_plugin(plugin)?;
         if !result.component_asset_files.is_empty() {
             return Err(NapiError::from_reason(
@@ -251,15 +265,20 @@ pub(super) fn js_build_result(
             .client_runtime_specifier
             .clone()
             .unwrap_or_else(|| webui::DEFAULT_CLIENT_RUNTIME_SPECIFIER.to_string());
-        let client_opts = webui::JsClientOptions { runtime_specifier };
-        let code = webui::emit_js_client(&result.protocol, &client_opts)
+        let client_opts = webui::JsClientOptions {
+            entry: default_entry.to_string(),
+            runtime_specifier,
+        };
+        let output = webui::emit_js_client(&result.protocol, &client_opts)
             .map_err(|e| NapiError::from_reason(format!("JS client codegen error: {e}")))?;
-        (
-            Some(code),
-            Some(webui::emit_js_client_declaration(&client_opts)),
-        )
+        let files: Vec<String> = output
+            .files
+            .into_iter()
+            .flat_map(|f| [f.path, f.content])
+            .collect();
+        (Some(output.entry), output.routes_entry, Some(files))
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     // Flatten css_files into alternating [filename, content, ...] for JS interop
@@ -298,8 +317,9 @@ pub(super) fn js_build_result(
         metafile: result.metafile,
         js_ssr,
         js_ssr_declaration,
-        js_client,
-        js_client_declaration,
+        js_client_entry,
+        js_client_routes_entry,
+        js_client_files,
         warnings,
         stats: JsBuildStats {
             duration_ms: result.stats.duration.as_secs_f64() * 1000.0,

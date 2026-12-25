@@ -120,10 +120,6 @@ connectAotRegistry(
     staticHostHook?.(tag, spec);
   },
   (styles) => {
-    if (typeof window < 'u') {
-      const bag = (window.__webui ??= {});
-      if (!bag.componentStyles) bag.componentStyles = styles;
-    }
     registerStyles(styles);
   },
 );

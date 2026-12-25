@@ -6,8 +6,8 @@
 use std::fs;
 use tempfile::TempDir;
 use webui::{
-    build, emit_js_client, emit_js_client_declaration, emit_js_client_from_protobuf, BuildOptions,
-    CssStrategy, DomStrategy, JsClientOptions, Plugin,
+    build, emit_js_client, emit_js_client_from_protobuf, BuildOptions, CssStrategy, DomStrategy,
+    JsClientOptions, Plugin, AOT_ENTRY_MODULE_PATH, AOT_ROUTES_MODULE_PATH,
 };
 
 fn write_files(files: &[(&str, &str)]) -> TempDir {
@@ -78,77 +78,76 @@ fn emits_monomorphic_zero_eval_client_module_for_keyed_and_recursive_templates()
     })
     .unwrap();
 
-    let code = emit_js_client(&result.protocol, &JsClientOptions::default()).unwrap();
-    let code_from_bytes =
+    let out = emit_js_client(&result.protocol, &JsClientOptions::default()).unwrap();
+    let out_from_bytes =
         emit_js_client_from_protobuf(&result.protocol_bytes, &JsClientOptions::default()).unwrap();
     assert_eq!(
-        code, code_from_bytes,
+        out, out_from_bytes,
         "in-memory and protobuf codegen must be byte-identical"
     );
+    assert_eq!(out.entry, AOT_ENTRY_MODULE_PATH);
+    assert_eq!(out.routes_entry, None);
 
-    // Zero eval / new Function
-    assert!(
-        !code.contains("eval("),
-        "generated client code must not use eval"
-    );
-    assert!(
-        !code.contains("new Function"),
-        "generated client code must not use new Function"
-    );
+    // Zero eval / new Function across every emitted split file
+    for file in &out.files {
+        assert!(
+            !file.content.contains("eval("),
+            "generated client file {} must not use eval",
+            file.path
+        );
+        assert!(
+            !file.content.contains("new Function"),
+            "generated client file {} must not use new Function",
+            file.path
+        );
+    }
 
-    // Monomorphic item.prop and host.prop access
+    let bench_code = out
+        .file("aot/components/bench-app.client.mjs")
+        .expect("bench-app component module");
+    let leaf_code = out
+        .file("aot/components/deep-leaf.client.mjs")
+        .expect("deep-leaf component module");
+    let entry_code = out.file("aot/entry.client.mjs").expect("entry module");
+    let entry_decl = out
+        .file("aot/entry.client.d.mts")
+        .expect("entry declaration");
+    let shared_code = out
+        .file("aot/_shared.client.mjs")
+        .expect("shared metadata module");
+
+    // Monomorphic item.prop and host.prop access in each component's own split module
     assert!(
-        code.contains("_o.id"),
-        "expected monomorphic _o.id access:\n{code}"
+        bench_code.contains("_o.id"),
+        "expected monomorphic _o.id access:\n{bench_code}"
     );
+    assert!(bench_code.contains("_o.label"));
+    assert!(bench_code.contains("_o.selected"));
+    assert!(bench_code.contains("h.headerText"));
+    assert!(leaf_code.contains("h.value"));
     assert!(
-        code.contains("_o.label"),
-        "expected monomorphic _o.label access"
-    );
-    assert!(
-        code.contains("_o.selected"),
-        "expected monomorphic _o.selected access"
-    );
-    assert!(
-        code.contains("h.headerText"),
-        "expected monomorphic h.headerText access"
-    );
-    assert!(
-        code.contains("h.value"),
-        "expected monomorphic h.value access"
+        !leaf_code.contains("h.headerText"),
+        "deep-leaf module must not contain bench-app code"
     );
 
     // Unrolled DOM slot walks
     assert!(
-        code.contains(".firstElementChild") && code.contains(".nextElementSibling"),
+        bench_code.contains(".firstElementChild") && bench_code.contains(".nextElementSibling"),
         "expected unrolled firstElementChild/nextElementSibling walks"
     );
 
     // Compiled reactive switch(k) dispatch
-    assert!(
-        code.contains("switch(k)"),
-        "expected compiled switch(k) reactive patcher"
-    );
-    assert!(
-        code.contains("case \"rows\":"),
-        "expected rows case in switch(k)"
-    );
-    assert!(
-        code.contains("_forF("),
-        "expected fast leaf row reconciler _forF for keyed rows"
-    );
-    assert!(
-        code.contains("_forG("),
-        "expected general reconciler _forG for recursive deepNodes"
-    );
+    assert!(bench_code.contains("switch(k)"));
+    assert!(bench_code.contains("case \"rows\":"));
+    assert!(bench_code.contains("_forF("));
+    assert!(bench_code.contains("_forG("));
 
-    // Static ES module exports
-    assert!(code.contains("export const buildId="));
-    assert!(code.contains("export const templates={"));
-    assert!(code.contains("export function registerAotClient()"));
-
-    let decl = emit_js_client_declaration(&JsClientOptions::default());
-    assert!(decl.contains("export function registerAotClient(): void;"));
+    // Split ES module exports
+    assert!(shared_code.contains("export const buildId="));
+    assert!(entry_code.contains("./components/bench-app.client.mjs"));
+    assert!(entry_code.contains("./components/deep-leaf.client.mjs"));
+    assert!(entry_code.contains("export function registerAotClient()"));
+    assert!(entry_decl.contains("export function registerAotClient(): void;"));
 }
 
 #[test]
@@ -176,15 +175,26 @@ fn emits_events_refs_forms_raw_html_and_styles_catalog() {
     })
     .unwrap();
 
-    let code = emit_js_client(
+    let out = emit_js_client(
         &result.protocol,
         &JsClientOptions {
             runtime_specifier: "./custom-aot.js".to_owned(),
+            ..JsClientOptions::default()
         },
     )
     .unwrap();
+    let code = out
+        .file("aot/components/todo-box.client.mjs")
+        .expect("todo-box component module");
+    let decl = out
+        .file("aot/components/todo-box.client.d.mts")
+        .expect("todo-box declaration");
+    let style_mod = out
+        .file("aot/styles/todo-box.client.mjs")
+        .expect("todo-box style module");
 
     assert!(code.contains("from \"./custom-aot.js\""));
+    assert!(decl.contains("from \"./custom-aot.js\";"));
     assert!(code.contains("_ev("), "expected event wiring");
     assert!(
         code.contains("_sp("),
@@ -197,8 +207,12 @@ fn emits_events_refs_forms_raw_html_and_styles_catalog() {
         "expected ShadowRootInit options"
     );
     assert!(
-        code.contains("export const componentStyles={version:1,strategy:\"style\""),
-        "expected compiled componentStyles catalog:\n{code}"
+        code.contains("export const componentStyles={version:1,strategy:cssStrategy"),
+        "expected per-component compiled componentStyles catalog:\n{code}"
+    );
+    assert!(
+        style_mod.contains("color: blue") || style_mod.contains("color:blue"),
+        "expected split style module:\n{style_mod}"
     );
 }
 
@@ -267,18 +281,24 @@ fn preserves_multibyte_utf8_in_leaf_rows_and_handles_css_bundle_and_malformed_bl
     })
     .unwrap();
 
-    let code = emit_js_client(&built.protocol, &JsClientOptions::default()).unwrap();
+    let out = emit_js_client(&built.protocol, &JsClientOptions::default()).unwrap();
+    let price_code = out
+        .file("aot/components/price-list.client.mjs")
+        .expect("price-list module");
+    let badge_code = out
+        .file("aot/components/sub-badge.client.mjs")
+        .expect("sub-badge module");
     assert!(
-        code.contains("€ — 日本語"),
-        "multi-byte UTF-8 must not be corrupted:\n{code}"
+        price_code.contains("€ — 日本語"),
+        "multi-byte UTF-8 must not be corrupted:\n{price_code}"
     );
     assert!(
-        code.contains("a>\\n<b"),
-        "quoted attribute containing >\\n< must be preserved:\n{code}"
+        price_code.contains("a>\\n<b"),
+        "quoted attribute containing >\\n< must be preserved:\n{price_code}"
     );
     assert!(
-        code.contains("\"sub-badge\":["),
-        "bundled CSS must keep closure for member component:\n{code}"
+        badge_code.contains("\"sub-badge\":["),
+        "bundled CSS must keep closure for member component:\n{badge_code}"
     );
 
     // Malformed protocol with out-of-bounds block_index must return Err, never panic.
@@ -312,12 +332,15 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
         ..BuildOptions::default()
     })
     .unwrap();
-    let code = emit_js_client(&built.protocol, &JsClientOptions::default()).unwrap();
+    let out = emit_js_client(&built.protocol, &JsClientOptions::default()).unwrap();
+    let code = out
+        .file("aot/components/cond-box.client.mjs")
+        .expect("cond-box module");
     assert!(
         !code.contains("}}})()"),
         "shared-node condition IIFE must not have an extra closing brace:\n{code}"
     );
-    assert!(code.contains("_reg(templates,componentStyles,buildId)"));
+    assert!(code.contains("_reg({\"cond-box\":_c0},componentStyles,buildId)"));
 
     // Explicit shared-node DAG condition plan (both branches of node 2 jump to node 0)
     // must emit syntactically balanced IIFE (`}})()`, never `}}})()`).
@@ -325,7 +348,10 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
     if let Some(comp) = dag_proto.components.get_mut("cond-box") {
         comp.template_json = r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0,2,true,-2,-1,0,1,true,0,-1,0,0,true,0,1],[0,1,2]],0,[1,0]]],"p":["a","b","c"],"b":[{"h":"<span></span>","l":[3,0]}]}"#.to_owned();
     }
-    let dag_code = emit_js_client(&dag_proto, &JsClientOptions::default()).unwrap();
+    let dag_out = emit_js_client(&dag_proto, &JsClientOptions::default()).unwrap();
+    let dag_code = dag_out
+        .file("aot/components/cond-box.client.mjs")
+        .expect("cond-box dag module");
     assert!(
         dag_code.contains("for(;;)switch(_n){"),
         "expected shared-DAG switch IIFE:\n{dag_code}"
@@ -411,15 +437,26 @@ NestedLink.define("nested-link");"#,
     .expect("nested-link build");
     let nested_a_out =
         emit_js_client(&nested_a_built.protocol, &JsClientOptions::default()).expect("emit");
+    let nested_a_code = nested_a_out
+        .file("aot/components/nested-link.client.mjs")
+        .expect("nested-link module");
     assert!(
-        nested_a_out.contains("_els(_r)"),
-        "nested <a> must fall back to document-order _els(_r) walk, got:\n{nested_a_out}"
+        nested_a_code.contains("_els(_r)"),
+        "nested <a> must fall back to document-order _els(_r) walk, got:\n{nested_a_code}"
     );
 
-    // Custom runtime_specifier must flow into emit_js_client_declaration.
-    let custom_decl = emit_js_client_declaration(&JsClientOptions {
-        runtime_specifier: "./vendor/aot-rt.js".to_owned(),
-    });
+    // Custom runtime_specifier must flow into component .client.d.mts declarations.
+    let custom_out = emit_js_client(
+        &nested_a_built.protocol,
+        &JsClientOptions {
+            runtime_specifier: "./vendor/aot-rt.js".to_owned(),
+            ..JsClientOptions::default()
+        },
+    )
+    .expect("custom emit");
+    let custom_decl = custom_out
+        .file("aot/components/nested-link.client.d.mts")
+        .expect("nested-link decl");
     assert!(
         custom_decl.contains("from \"./vendor/aot-rt.js\";"),
         "declaration must honor custom runtime_specifier, got:\n{custom_decl}"
@@ -507,11 +544,14 @@ RefLeaf.define("ref-leaf");"#,
     .expect("ref-leaf build");
     let ref_leaf_out =
         emit_js_client(&ref_leaf_built.protocol, &JsClientOptions::default()).expect("emit");
+    let ref_leaf_code = ref_leaf_out
+        .file("aot/components/ref-leaf.client.mjs")
+        .expect("ref-leaf module");
     assert!(
-        !ref_leaf_out.contains("const _rf="),
-        "ref-tracking array must not shadow imported `_rf` leaf repeat constructor:\n{ref_leaf_out}"
+        !ref_leaf_code.contains("const _rf="),
+        "ref-tracking array must not shadow imported `_rf` leaf repeat constructor:\n{ref_leaf_code}"
     );
-    assert!(ref_leaf_out.contains("_rf("));
+    assert!(ref_leaf_code.contains("_rf("));
 
     // Self-referential conditional-only block cycle must be rejected before emission.
     let mut cyclic_cond = built.protocol.clone();
@@ -563,9 +603,12 @@ RawStyle.define("raw-style");"#,
     .expect("raw-style build");
     let raw_style_out =
         emit_js_client(&raw_style_built.protocol, &JsClientOptions::default()).expect("emit");
+    let raw_style_code = raw_style_out
+        .file("aot/components/raw-style.client.mjs")
+        .expect("raw-style module");
     assert!(
-        raw_style_out.contains("parentNode==="),
-        "raw SSR ranges must match by parentNode so <style> doesn't steal <div>'s range:\n{raw_style_out}"
+        raw_style_code.contains("parentNode==="),
+        "raw SSR ranges must match by parentNode so <style> doesn't steal <div>'s range:\n{raw_style_code}"
     );
 
     // Recursive block entered with two conflicting repeat item variable names must terminate.
@@ -575,7 +618,9 @@ RawStyle.define("raw-style");"#,
     }
     let conflict_out =
         emit_js_client(&conflict_rec, &JsClientOptions::default()).expect("conflict rec emit");
-    assert!(conflict_out.contains("templates"));
+    assert!(conflict_out
+        .file("aot/components/cond-box.client.mjs")
+        .is_some());
 
     // Out-of-range 32-bit layout shape and incomplete layout trees must return InvalidProtocol.
     for bad_l in ["[2147483648,0]", "[5,0]"] {
@@ -589,4 +634,87 @@ RawStyle.define("raw-style");"#,
             "expected invalid SSR layout error for {bad_l}, got: {err}"
         );
     }
+}
+
+#[test]
+fn splits_entry_and_per_route_modules_so_unused_and_other_route_components_never_enter_entry() {
+    let app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body>
+  <app-shell></app-shell>
+  <route path="/" component="home-page"></route>
+  <route path="/admin" component="admin-page"></route>
+</body></html>"#,
+        ),
+        (
+            "app-shell.html",
+            r#"<template><header>{{siteTitle}}</header></template>"#,
+        ),
+        ("app-shell.css", "header { color: navy; }"),
+        ("app-shell.ts", "export class AppShell {}"),
+        (
+            "home-page.html",
+            r#"<template><main>{{welcome}}</main><shared-pill></shared-pill></template>"#,
+        ),
+        ("home-page.css", "main { padding: 8px; }"),
+        ("home-page.ts", "export class HomePage {}"),
+        (
+            "admin-page.html",
+            r#"<template><section class="admin-only">{{secretMetric}}</section><shared-pill></shared-pill></template>"#,
+        ),
+        ("admin-page.css", ".admin-only { color: crimson; }"),
+        ("admin-page.ts", "export class AdminPage {}"),
+        (
+            "shared-pill.html",
+            r#"<template><span class="pill">{{badge}}</span></template>"#,
+        ),
+        ("shared-pill.ts", "export class SharedPill {}"),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("routed app build");
+
+    let out = emit_js_client(&built.protocol, &JsClientOptions::default()).expect("split emit");
+    assert_eq!(out.entry, AOT_ENTRY_MODULE_PATH);
+    assert_eq!(out.routes_entry.as_deref(), Some(AOT_ROUTES_MODULE_PATH));
+
+    let entry = out.file("aot/entry.client.mjs").expect("entry module");
+    let routes_idx = out.file("aot/routes.client.mjs").expect("routes loader");
+    let home_route = out.file("aot/routes/index.client.mjs").expect("home route");
+    let admin_route = out
+        .file("aot/routes/admin.client.mjs")
+        .expect("admin route");
+
+    // Startup entry MUST import only app-shell — never home-page, admin-page, or shared-pill!
+    assert!(entry.contains("./components/app-shell.client.mjs"));
+    assert!(!entry.contains("home-page"));
+    assert!(!entry.contains("admin-page"));
+    assert!(!entry.contains("shared-pill"));
+
+    // Route modules import ONLY their own route components and never leak each other.
+    assert!(home_route.contains("../components/home-page.client.mjs"));
+    assert!(home_route.contains("../components/shared-pill.client.mjs"));
+    assert!(!home_route.contains("admin-page"));
+
+    assert!(admin_route.contains("../components/admin-page.client.mjs"));
+    assert!(admin_route.contains("../components/shared-pill.client.mjs"));
+    assert!(!admin_route.contains("home-page"));
+
+    // Style modules are split per resource so app-shell never imports admin-page's CSS.
+    let shell_mod = out
+        .file("aot/components/app-shell.client.mjs")
+        .expect("app-shell module");
+    assert!(shell_mod.contains("../styles/app-shell.client.mjs"));
+    assert!(!shell_mod.contains("admin-page"));
+
+    // Dynamic import() loader map covers both routes.
+    assert!(routes_idx.contains("\"/\":()=>import(\"./routes/index.client.mjs\")"));
+    assert!(routes_idx.contains("\"/admin\":()=>import(\"./routes/admin.client.mjs\")"));
 }

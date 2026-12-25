@@ -2,9 +2,9 @@
 // Licensed under the MIT license.
 
 import { strict as assert } from 'node:assert';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { build as bundle } from 'esbuild';
 import {
@@ -63,26 +63,32 @@ test('emitJsClient, build({ emitJsClient }), and prepareBuild().finish({ emitJsC
       emitJsClient: true,
       keepClientTemplates: true,
     });
-    assert.equal(typeof built.jsClient, 'string');
-    assert.equal(typeof built.jsClientDeclaration, 'string');
-    assert.ok(built.jsClient!.includes('@microsoft/webui-framework/aot-runtime.js'));
-    assert.ok(built.jsClientDeclaration!.includes('@microsoft/webui-framework/aot-runtime.js'));
+    assert.equal(built.jsClientEntry, 'aot/entry.client.mjs');
+    assert.ok(built.jsClientFiles);
+    const compJs = built.jsClientFiles!['aot/components/item-card.client.mjs'];
+    const compDecl = built.jsClientFiles!['aot/components/item-card.client.d.mts'];
+    assert.equal(typeof compJs, 'string');
+    assert.equal(typeof compDecl, 'string');
+    assert.ok(compJs.includes('@microsoft/webui-framework/aot-runtime.js'));
+    assert.ok(compDecl.includes('@microsoft/webui-framework/aot-runtime.js'));
+    assert.ok(built.jsClientFiles!['aot/entry.client.mjs']?.includes('./components/item-card.client.mjs'));
+    assert.ok(built.jsClientFiles!['aot/styles/item-card.client.mjs']?.includes('kind:"link"'));
 
     // Subarray Uint8Array and SharedArrayBuffer views work with standalone emitJsClient().
     const padded = new Uint8Array(built.protocol.length + 8);
     padded.set(built.protocol, 4);
     const subView = padded.subarray(4, 4 + built.protocol.length);
     const fromSub = emitJsClient(subView);
-    assert.equal(fromSub.code, built.jsClient);
-    assert.equal(fromSub.declaration, built.jsClientDeclaration);
+    assert.equal(fromSub.entry, built.jsClientEntry);
+    assert.deepEqual(fromSub.files, built.jsClientFiles);
 
     const sab = new SharedArrayBuffer(built.protocol.length);
     const sabView = new Uint8Array(sab);
     sabView.set(built.protocol);
     const fromSab = emitJsClient(sabView);
-    assert.equal(fromSab.code, built.jsClient);
+    assert.deepEqual(fromSab.files, built.jsClientFiles);
 
-    // Custom runtimeSpecifier flows into both code and TypeScript declaration across build, finish, and standalone.
+    // Custom runtimeSpecifier flows into both component code and .d.mts across build, finish, and standalone.
     const customSpec = './vendor/webui-aot-runtime.js';
     const customBuilt = build({
       appDir: dir,
@@ -93,12 +99,11 @@ test('emitJsClient, build({ emitJsClient }), and prepareBuild().finish({ emitJsC
       jsClientRuntimeSpecifier: customSpec,
       keepClientTemplates: true,
     });
-    assert.ok(customBuilt.jsClient!.includes(`from "${customSpec}";`));
-    assert.ok(customBuilt.jsClientDeclaration!.includes(`from "${customSpec}";`));
+    assert.ok(customBuilt.jsClientFiles!['aot/components/item-card.client.mjs'].includes(`from "${customSpec}";`));
+    assert.ok(customBuilt.jsClientFiles!['aot/components/item-card.client.d.mts'].includes(`from "${customSpec}";`));
 
     const customStandalone = emitJsClient(built.protocol, { runtimeSpecifier: customSpec });
-    assert.equal(customStandalone.code, customBuilt.jsClient);
-    assert.equal(customStandalone.declaration, customBuilt.jsClientDeclaration);
+    assert.deepEqual(customStandalone.files, customBuilt.jsClientFiles);
 
     const prepared = prepareBuild({
       appDir: dir,
@@ -111,12 +116,94 @@ test('emitJsClient, build({ emitJsClient }), and prepareBuild().finish({ emitJsC
       emitJsClient: true,
       jsClientRuntimeSpecifier: customSpec,
     });
-    assert.equal(finished.jsClient, customBuilt.jsClient);
-    assert.equal(finished.jsClientDeclaration, customBuilt.jsClientDeclaration);
+    assert.equal(finished.jsClientEntry, customBuilt.jsClientEntry);
+    assert.deepEqual(finished.jsClientFiles, customBuilt.jsClientFiles);
 
     // Invalid protocol bytes / non-buffer input fail explicitly.
     assert.throws(() => emitJsClient('not-a-buffer' as unknown as Uint8Array));
     assert.throws(() => emitJsClient(new Uint8Array([0xff, 0xff, 0xff])));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('split AOT client modules code-split by route: bundling entry.client.mjs ships zero bytes of other routes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'webui-aot-split-routes-'));
+  try {
+    writeFileSync(
+      join(dir, 'index.html'),
+      [
+        '<!DOCTYPE html><html><body>',
+        '<nav-shell></nav-shell>',
+        '<route path="/" component="home-view"></route>',
+        '<route path="/admin" component="admin-view"></route>',
+        '</body></html>',
+      ].join(''),
+    );
+    writeFileSync(join(dir, 'nav-shell.html'), '<template><nav>{{siteName}}</nav></template>');
+    writeFileSync(join(dir, 'nav-shell.css'), 'nav { color: navy; }');
+    writeFileSync(
+      join(dir, 'nav-shell.ts'),
+      `import { WebUIElement, observable } from '@microsoft/webui-framework/aot.js';
+       export class NavShell extends WebUIElement { @observable siteName = ''; }
+       NavShell.define('nav-shell');`,
+    );
+    writeFileSync(join(dir, 'home-view.html'), '<template><main>{{homeGreeting}}</main></template>');
+    writeFileSync(join(dir, 'home-view.ts'), 'export {};');
+    writeFileSync(
+      join(dir, 'admin-view.html'),
+      '<template><section class="secret-admin-only">{{adminAuditSecret}}</section></template>',
+    );
+    writeFileSync(join(dir, 'admin-view.css'), '.secret-admin-only { color: crimson; }');
+    writeFileSync(join(dir, 'admin-view.ts'), 'export {};');
+
+    const built = build({
+      appDir: dir,
+      plugin: 'webui',
+      css: 'style',
+      dom: 'light',
+      emitJsClient: true,
+    });
+    assert.equal(built.jsClientEntry, 'aot/entry.client.mjs');
+    assert.equal(built.jsClientRoutesEntry, 'aot/routes.client.mjs');
+    assert.ok(built.jsClientFiles);
+
+    for (const [relPath, content] of Object.entries(built.jsClientFiles!)) {
+      const dest = join(dir, relPath);
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, content, 'utf8');
+    }
+
+    // Bundle ONLY `aot/entry.client.mjs` with esbuild and prove `/admin` and `/` route functions & CSS are absent!
+    const bundledEntry = await bundle({
+      entryPoints: [join(dir, built.jsClientEntry!)],
+      bundle: true,
+      format: 'esm',
+      platform: 'browser',
+      treeShaking: true,
+      write: false,
+      external: ['@microsoft/webui-framework/aot-runtime.js'],
+    });
+    const entryText = bundledEntry.outputFiles[0].text;
+    assert.ok(entryText.includes('siteName'), 'entry bundle should include nav-shell');
+    assert.ok(!entryText.includes('adminAuditSecret'), 'entry bundle must NOT ship /admin component functions');
+    assert.ok(!entryText.includes('secret-admin-only'), 'entry bundle must NOT ship /admin HTML or CSS');
+    assert.ok(!entryText.includes('homeGreeting'), 'entry bundle must NOT ship / route component functions');
+
+    // Bundle `aot/routes.client.mjs` with `--splitting` and verify esbuild produces separate lazy chunks per route!
+    const splitOut = join(dir, 'dist-split');
+    await bundle({
+      entryPoints: [join(dir, built.jsClientEntry!), join(dir, built.jsClientRoutesEntry!)],
+      bundle: true,
+      splitting: true,
+      format: 'esm',
+      platform: 'browser',
+      outdir: splitOut,
+      external: ['@microsoft/webui-framework/aot-runtime.js'],
+    });
+    const adminRouteMod = built.jsClientFiles!['aot/routes/admin.client.mjs'];
+    assert.ok(adminRouteMod.includes('../components/admin-view.client.mjs'));
+    assert.ok(!adminRouteMod.includes('home-view'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

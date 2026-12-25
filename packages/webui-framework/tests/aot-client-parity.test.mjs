@@ -6,8 +6,8 @@
  * Build-time AOT Client JS Codegen (`emitJsClient` / `@microsoft/webui-framework/aot.js`).
  *
  * Compiles real WebUI apps with `@microsoft/webui`, renders SSR HTML, bundles
- * both the interpreted `@microsoft/webui-framework` runtime and the AOT client
- * runtime (`protocol.client.mjs` + `@microsoft/webui-framework/aot.js`), runs
+ * both the interpreted `@microsoft/webui-framework` runtime and the split AOT
+ * client modules (`aot/entry.client.mjs` + `@microsoft/webui-framework/aot.js`), runs
  * identical interaction scripts in headless Chromium (including strict CSP +
  * Trusted Types and CDP 3x-GC WeakRef leak checks), and asserts exact DOM and
  * behavioral parity.
@@ -24,6 +24,7 @@ import {
   CHROMIUM_BENCH_ARGS,
   bundleBrowserEntry,
   loadChromium,
+  loadEsbuild,
   loadWorkspaceWebui,
 } from "../benchmarks/lib/index.mjs";
 
@@ -37,7 +38,7 @@ function createAotAliasPlugin() {
     name: "webui-aot-test-alias",
     setup(build) {
       build.onResolve(
-        { filter: /^@microsoft\/webui-framework(\/runtime\.js)?$/ },
+        { filter: /^@microsoft\/webui-framework(\/(runtime|aot)\.js)?$/ },
         () => ({ path: aotEntryPath }),
       );
       build.onResolve(
@@ -105,13 +106,16 @@ async function compileDualApp({
     emitJsClient: true,
     keepClientTemplates,
   });
-  assert.ok(built.jsClient, "expected jsClient output");
-  assert.ok(built.jsClientDeclaration, "expected jsClientDeclaration output");
-  assert.ok(!built.jsClient.includes("eval("), "AOT output must not contain eval(");
-  assert.ok(!built.jsClient.includes("new Function"), "AOT output must not contain new Function");
-
-  const clientModPath = resolve(tmp, "protocol.client.mjs");
-  await writeFile(clientModPath, built.jsClient, "utf8");
+  assert.ok(built.jsClientFiles, "expected split jsClientFiles output");
+  assert.ok(built.jsClientEntry, "expected jsClientEntry path");
+  for (const [relPath, content] of Object.entries(built.jsClientFiles)) {
+    assert.ok(!content.includes("eval("), `AOT file ${relPath} must not contain eval(`);
+    assert.ok(!content.includes("new Function"), `AOT file ${relPath} must not contain new Function`);
+    const dest = resolve(tmp, relPath);
+    await mkdir(dirname(dest), { recursive: true });
+    await writeFile(dest, content, "utf8");
+  }
+  const clientModPath = resolve(tmp, built.jsClientEntry);
 
   const protocol = new Protocol(built.protocol, { plugin: "webui" });
   const ssrHtml = protocol.render(initialState, { requestPath: "/" }).toString("utf8");
@@ -1071,6 +1075,189 @@ test("AOT wrapperless SSR <if>/<for> hydration, keyed reorder without detached m
     await browser.close();
     await server.close();
     await dual.cleanup();
+  }
+});
+
+test("split AOT modules: multi-route code-splitting delivers only active route components & styles and loads /admin on demand", async () => {
+  const { Protocol, buildWebuiProtocol } = await loadWorkspaceWebui();
+  const { build: esbuild } = loadEsbuild();
+  const { readdir, readFile } = await import("node:fs/promises");
+  const tmp = await mkdtemp(resolve(os.tmpdir(), "webui-aot-split-"));
+  const srcDir = resolve(tmp, "src");
+  const distDir = resolve(tmp, "dist");
+  await mkdir(srcDir, { recursive: true });
+  await mkdir(distDir, { recursive: true });
+
+  const appFiles = {
+    "index.html": [
+      `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>`,
+      `<app-shell></app-shell>`,
+      `<route path="/" component="home-view"></route>`,
+      `<route path="/admin" component="admin-view"></route>`,
+      `<script type="module" src="/entry.js"></script>`,
+      `</body></html>`,
+    ].join(""),
+    "app-shell/app-shell.html": `<template><header class="hdr">{{siteTitle}}</header></template>`,
+    "app-shell/app-shell.css": `.hdr { color: rgb(1, 2, 3); }`,
+    "app-shell/app-shell.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class AppShell extends WebUIElement {
+        @observable siteTitle = "";
+        protected override hydratedCallback(): void {
+          (window as Record<string, unknown>).__SHELL__ = this;
+        }
+      }
+      AppShell.define("app-shell");
+    `,
+    "home-view/home-view.html": `<template><main class="home">{{welcome}}</main></template>`,
+    "home-view/home-view.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class HomeView extends WebUIElement {
+        @observable welcome = "";
+        protected override hydratedCallback(): void {
+          (window as Record<string, unknown>).__HOME__ = this;
+        }
+      }
+      HomeView.define("home-view");
+    `,
+    "admin-view/admin-view.html": `<template shadowrootmode="open"><section class="secret-admin" data-token="ADMIN_TEMPLATE_EXCLUSIVE_MARKER">{{secretMetric}}</section></template>`,
+    "admin-view/admin-view.css": `.secret-admin { color: rgb(220, 20, 60); /* ADMIN_CSS_EXCLUSIVE_MARKER */ }`,
+    "admin-view/admin-view.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class AdminView extends WebUIElement {
+        @observable secretMetric = "Loaded";
+      }
+      AdminView.define("admin-view");
+    `,
+  };
+
+  try {
+    for (const [rel, content] of Object.entries(appFiles)) {
+      const full = resolve(srcDir, rel);
+      await mkdir(dirname(full), { recursive: true });
+      await writeFile(full, content, "utf8");
+    }
+
+    const built = buildWebuiProtocol({
+      appDir: srcDir,
+      entry: "index.html",
+      css: "style",
+      dom: "light",
+      plugin: "webui",
+      emitJsClient: true,
+    });
+    assert.equal(built.jsClientEntry, "aot/entry.client.mjs");
+    assert.equal(built.jsClientRoutesEntry, "aot/routes.client.mjs");
+    for (const [rel, content] of Object.entries(built.jsClientFiles)) {
+      const dest = resolve(tmp, rel);
+      await mkdir(dirname(dest), { recursive: true });
+      await writeFile(dest, content, "utf8");
+    }
+
+    const protocol = new Protocol(built.protocol, { plugin: "webui" });
+    const ssrHtml = protocol
+      .render({ siteTitle: "Portal", welcome: "Hello Home", secretMetric: "42" }, { requestPath: "/" })
+      .toString("utf8");
+
+    const entrySource = [
+      `import { startRuntime, renderCompletion } from "@microsoft/webui-framework/aot.js";`,
+      `import { inlineStyles } from "${resolve(pkgRoot, "src", "styles", "style.ts").replaceAll("\\", "/")}";`,
+      `import { registerAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientEntry))};`,
+      `import { loadRouteAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientRoutesEntry))};`,
+      `import ${JSON.stringify(resolve(srcDir, "app-shell/app-shell.ts"))};`,
+      `import ${JSON.stringify(resolve(srcDir, "home-view/home-view.ts"))};`,
+      `registerAotClient();`,
+      `await loadRouteAotClient("/");`,
+      `startRuntime({ styles: inlineStyles, renderCompletion });`,
+      `(window as Record<string, unknown>).__LOAD_ADMIN__ = async () => {`,
+      `  await loadRouteAotClient("/admin");`,
+      `  await import(${JSON.stringify(resolve(srcDir, "admin-view/admin-view.ts"))});`,
+      `  const el = document.createElement("admin-view") as HTMLElement & { secretMetric: string; $whenRendered(): Promise<void> };`,
+      `  document.body.appendChild(el);`,
+      `  await el.$whenRendered();`,
+      `  el.secretMetric = "Audit-99";`,
+      `  await el.$whenRendered();`,
+      `  return {`,
+      `    text: el.shadowRoot?.querySelector(".secret-admin")?.textContent,`,
+      `    color: el.shadowRoot?.querySelector(".secret-admin") ? getComputedStyle(el.shadowRoot.querySelector(".secret-admin")!).color : null,`,
+      `  };`,
+      `};`,
+    ].join("\n");
+    const entryFile = resolve(tmp, "entry.ts");
+    await writeFile(entryFile, entrySource, "utf8");
+
+    await esbuild({
+      entryPoints: [entryFile],
+      bundle: true,
+      splitting: true,
+      format: "esm",
+      platform: "browser",
+      minify: true,
+      outdir: distDir,
+      tsconfig: resolve(pkgRoot, "tsconfig.test.json"),
+      plugins: [createAotAliasPlugin()],
+    });
+
+    const chunkNames = await readdir(distDir);
+    const routesMap = new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: ssrHtml }],
+    ]);
+    let entryBundleText = "";
+    for (const name of chunkNames) {
+      const body = await readFile(resolve(distDir, name), "utf8");
+      if (name === "entry.js") entryBundleText = body;
+      routesMap.set(`/${name}`, { type: "text/javascript; charset=utf-8", body });
+    }
+
+    // Startup entry chunk must NOT contain admin-view's template HTML or CSS!
+    assert.ok(!entryBundleText.includes("ADMIN_TEMPLATE_EXCLUSIVE_MARKER"), "entry.js must not ship /admin template HTML");
+    assert.ok(!entryBundleText.includes("rgb(220, 20, 60)"), "entry.js must not ship /admin CSS");
+
+    const requestedUrls = [];
+    const server = http.createServer((req, res) => {
+      const urlPath = (req.url || "/").split("?")[0];
+      requestedUrls.push(urlPath);
+      const hit = routesMap.get(urlPath);
+      if (!hit) {
+        res.writeHead(404);
+        res.end("not found");
+        return;
+      }
+      res.writeHead(200, { "content-type": hit.type });
+      res.end(hit.body);
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address();
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const chromium = loadChromium();
+    const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+
+    try {
+      await page.goto(`${baseUrl}/index.html`, { waitUntil: "load" });
+      await page.waitForFunction(() => Boolean(window.__SHELL__) && Boolean(window.__HOME__));
+      const initialRequests = [...requestedUrls];
+
+      const adminRes = await page.evaluate(() => window.__LOAD_ADMIN__());
+      const afterAdminRequests = [...requestedUrls];
+
+      assert.ok(
+        afterAdminRequests.length > initialRequests.length,
+        "loading /admin must fetch its lazy route/component chunk(s) on demand",
+      );
+      assert.equal(adminRes.text, "Audit-99");
+      assert.equal(adminRes.color, "rgb(220, 20, 60)", "lazy /admin component CSS must apply incrementally");
+      assert.deepEqual(errors, []);
+    } finally {
+      await browser.close();
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    await rm(tmp, { force: true, recursive: true });
   }
 });
 

@@ -118,11 +118,15 @@ async function buildWebuiLightAotApp({ distDir }) {
       plugin: "webui",
       emitJsClient: true,
     });
-    if (!built.jsClient) {
-      throw new Error("buildWebuiProtocol({ emitJsClient: true }) did not return jsClient");
+    if (!built.jsClientFiles || !built.jsClientEntry) {
+      throw new Error("buildWebuiProtocol({ emitJsClient: true }) did not return split jsClientFiles");
     }
-    const clientModulePath = resolve(stagingDir, "protocol.client.mjs");
-    await writeFile(clientModulePath, built.jsClient, "utf8");
+    for (const [relPath, content] of Object.entries(built.jsClientFiles)) {
+      const dest = resolve(stagingDir, relPath);
+      await mkdir(dirname(dest), { recursive: true });
+      await writeFile(dest, content, "utf8");
+    }
+    const clientModulePath = resolve(stagingDir, built.jsClientEntry);
 
     const protocol = new Protocol(built.protocol, { plugin: "webui" });
     const renderedHtml = protocol

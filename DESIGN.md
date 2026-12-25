@@ -61,10 +61,13 @@ know how to find source files. The optional **AOT JS emitter**
 (`webui-codegen-js`) compiles the finalized `protocol.bin` IR at build time
 into either a self-contained, zero-`eval` ESM SSR renderer (`*.ssr.mjs` +
 `*.ssr.d.mts`) for JavaScript and edge hosts without requiring a native runtime
-addon, or an opt-in static ESM client template module (`*.client.mjs` +
-`*.client.d.mts`) paired with the thin `@microsoft/webui-framework/aot.js`
-runtime that compiles mount, SSR hydration adoption, and reactive updates into
-monomorphic JavaScript without shipping the generic JSON template interpreter;
+addon, or an opt-in split ESM client module graph (`aot/entry.client.mjs`,
+per-component `aot/components/<tag>.client.mjs`, per-style
+`aot/styles/<id>.client.mjs`, and per-route `aot/routes/<slug>.client.mjs` +
+`aot/routes.client.mjs`, each with `.d.mts`) paired with the thin
+`@microsoft/webui-framework/aot.js` runtime that compiles mount, SSR hydration
+adoption, and reactive updates into monomorphic JavaScript while letting
+bundlers deliver only the entry/route components and styles actually used;
 both preserve the protocol's build identity, CSS/style closures, and
 hydration/Trusted Types contracts while remaining explicit build-time targets
 outside runtime handler binaries. The **browser**

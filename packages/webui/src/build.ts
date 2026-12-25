@@ -171,8 +171,8 @@ export interface BuildOptions {
    */
   emitJsSsr?: boolean;
   /**
-   * Emit an AOT JavaScript ESM client template module (`jsClient`) and its
-   * TypeScript declaration (`jsClientDeclaration`) directly from the compiled
+   * Emit split AOT JavaScript ESM client modules (`jsClientEntry`, optional
+   * `jsClientRoutesEntry`, and `jsClientFiles`) directly from the compiled
    * protocol in memory. Requires `plugin: "webui"`.
    */
   emitJsClient?: boolean;
@@ -202,18 +202,22 @@ export interface JsSsrOutput {
   declaration: string;
 }
 
-/** Options controlling standalone AOT JavaScript ESM client template code generation. */
+/** Options controlling standalone split AOT JavaScript ESM client code generation. */
 export interface JsClientOptions {
+  /** Entry HTML fragment name used to partition startup vs. per-route modules (default: `"index.html"`). */
+  entry?: string;
   /** ESM import specifier for the thin AOT client runtime (default: `"@microsoft/webui-framework/aot-runtime.js"`). */
   runtimeSpecifier?: string;
 }
 
-/** Generated AOT JavaScript ESM client template module and its TypeScript declaration. */
+/** Split AOT JavaScript ESM client module graph emitted from `protocol.bin`. */
 export interface JsClientOutput {
-  /** Generated ESM client module source (`*.client.mjs`). */
-  code: string;
-  /** Static TypeScript declaration source (`*.client.d.mts`). */
-  declaration: string;
+  /** Relative path of the startup entry module (`"aot/entry.client.mjs"`). */
+  entry: string;
+  /** Relative path of the dynamic route-loader module (`"aot/routes.client.mjs"`) for routed protocols. */
+  routesEntry?: string;
+  /** All emitted `.client.mjs` and `.client.d.mts` files keyed by portable relative path. */
+  files: Record<string, string>;
 }
 
 /** Native compilation statistics. */
@@ -360,10 +364,12 @@ export interface BuildResult {
   jsSsr?: string;
   /** TypeScript declaration source (`*.ssr.d.mts`), when `emitJsSsr` was enabled. */
   jsSsrDeclaration?: string;
-  /** AOT JS ESM client template module source (`*.client.mjs`), when `emitJsClient` was enabled. */
-  jsClient?: string;
-  /** TypeScript declaration source (`*.client.d.mts`), when `emitJsClient` was enabled. */
-  jsClientDeclaration?: string;
+  /** Startup entry path (`"aot/entry.client.mjs"`) for split AOT client modules, when `emitJsClient` was enabled. */
+  jsClientEntry?: string;
+  /** Dynamic route-loader path (`"aot/routes.client.mjs"`) for routed split AOT client modules, when `emitJsClient` was enabled. */
+  jsClientRoutesEntry?: string;
+  /** Split AOT JS client ES modules and `.d.mts` declarations keyed by relative path, when `emitJsClient` was enabled. */
+  jsClientFiles?: Record<string, string>;
   /** Nonfatal plain-text compiler advisories. */
   warnings: string[];
   /** Native build statistics. */
@@ -414,8 +420,19 @@ interface NativeRequiredCapabilities {
   streamingStaticHosts: boolean;
 }
 
-type NativeBuildResult = Omit<BuildResult, "requiredCapabilities"> & {
+type NativeJsClientOutput = {
+  entry: string;
+  routesEntry?: string | null;
+  files: string[];
+};
+
+type NativeBuildResult = Omit<
+  BuildResult,
+  "requiredCapabilities" | "jsClientFiles" | "jsClientRoutesEntry"
+> & {
   requiredCapabilities: NativeRequiredCapabilities;
+  jsClientRoutesEntry?: string | null;
+  jsClientFiles?: string[] | null;
 };
 
 interface NativePreparedBuild {
@@ -445,8 +462,8 @@ interface NativeBuildAddon {
   ): JsSsrOutput;
   emitJsClient(
     protocol: Buffer,
-    options?: { runtimeSpecifier?: string },
-  ): JsClientOutput;
+    options?: { entry?: string; runtimeSpecifier?: string },
+  ): NativeJsClientOutput;
 }
 
 function normalizeRequiredCapabilities(raw: NativeRequiredCapabilities): RequiredCapabilities {
@@ -467,9 +484,20 @@ function normalizeRequiredCapabilities(raw: NativeRequiredCapabilities): Require
   };
 }
 
+function pairsToRecord(pairs: readonly string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (let i = 0; i + 1 < pairs.length; i += 2) {
+    out[pairs[i]] = pairs[i + 1];
+  }
+  return out;
+}
+
 function normalizeBuildResult(raw: NativeBuildResult): BuildResult {
+  const { jsClientFiles, jsClientRoutesEntry, ...rest } = raw;
   return {
-    ...raw,
+    ...rest,
+    ...(jsClientRoutesEntry ? { jsClientRoutesEntry } : {}),
+    ...(jsClientFiles ? { jsClientFiles: pairsToRecord(jsClientFiles) } : {}),
     requiredCapabilities: normalizeRequiredCapabilities(raw.requiredCapabilities),
   };
 }
@@ -1123,8 +1151,8 @@ export function emitJsSsr(protocol: Uint8Array, options?: JsSsrOptions): JsSsrOu
 }
 
 /**
- * Compile serialized `protocol.bin` bytes into an AOT JavaScript ESM client
- * template module (`code`) and its TypeScript declaration (`declaration`).
+ * Compile serialized `protocol.bin` bytes into a split AOT JavaScript ESM
+ * client module graph (`entry`, optional `routesEntry`, and per-component/style/route `files`).
  */
 export function emitJsClient(protocol: Uint8Array, options?: JsClientOptions): JsClientOutput {
   const native = loadBinding<Partial<NativeBuildAddon>>("build-addon");
@@ -1133,10 +1161,19 @@ export function emitJsClient(protocol: Uint8Array, options?: JsClientOptions): J
       `[webui] Native build addon is incompatible: emitJsClient() is required. ${addonInstallHelp("build-addon")}`,
     );
   }
-  const nativeOptions = options?.runtimeSpecifier
-    ? { runtimeSpecifier: options.runtimeSpecifier }
-    : undefined;
-  return native.emitJsClient(toUnsharedBuffer(protocol, "emitJsClient"), nativeOptions);
+  const nativeOptions =
+    options?.entry || options?.runtimeSpecifier
+      ? {
+          ...(options.entry ? { entry: options.entry } : {}),
+          ...(options.runtimeSpecifier ? { runtimeSpecifier: options.runtimeSpecifier } : {}),
+        }
+      : undefined;
+  const raw = native.emitJsClient(toUnsharedBuffer(protocol, "emitJsClient"), nativeOptions);
+  return {
+    entry: raw.entry,
+    ...(raw.routesEntry ? { routesEntry: raw.routesEntry } : {}),
+    files: pairsToRecord(raw.files),
+  };
 }
 
 function nativeBuildOptions<T extends FinishBuildOptions>(options: T) {

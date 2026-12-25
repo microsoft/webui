@@ -22,7 +22,8 @@ mod js_str;
 mod runtime;
 
 pub use client::{
-    emit_client, emit_client_declaration, emit_client_from_protobuf, JsClientOptions,
+    emit_client, emit_client_from_protobuf, JsClientFile, JsClientOptions, JsClientOutput,
+    AOT_ENTRY_MODULE_PATH, AOT_ROUTES_MODULE_PATH, DEFAULT_CLIENT_ENTRY,
     DEFAULT_CLIENT_RUNTIME_SPECIFIER,
 };
 
