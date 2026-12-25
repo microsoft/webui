@@ -56,18 +56,14 @@ export function rawMarker(index: number, closing = false): string {
   return `${closing ? MARKER_RAW_END : MARKER_RAW_START}${index}`;
 }
 
-function isRawStartMarker(data: string): boolean {
+function isRangeStart(data: string): boolean {
+  if (data === MARKER_OUTLET_START || data === MARKER_COND_START || data === MARKER_REPEAT_START) return true;
   if (data.length < 2 || data.charCodeAt(0) !== 119 /* w */) return false;
   for (let i = 1; i < data.length; i++) {
     const code = data.charCodeAt(i);
     if (code < 48 /* 0 */ || code > 57 /* 9 */) return false;
   }
   return true;
-}
-
-function isRangeStart(data: string): boolean {
-  return data === MARKER_OUTLET_START || data === MARKER_COND_START ||
-    data === MARKER_REPEAT_START || isRawStartMarker(data);
 }
 
 /**
@@ -91,15 +87,13 @@ export function collectItemMarkers(repeatStart: Comment): SSRRepeatRange {
 export function findBlockEnd(start: Comment, data: string, items?: Comment[]): Comment | null {
   const endTag = `/${data}`;
   let depth = 1;
-  let node: ChildNode | null = start.nextSibling;
-  while (node) {
+  for (let node: ChildNode | null = start.nextSibling; node; node = node.nextSibling) {
     if (node.nodeType === 8 /* COMMENT_NODE */) {
       const d = (node as Comment).data;
       if (d === data) depth++;
-      else if (d === endTag && --depth === 0) return node as Comment;
+      else if (d === endTag && !--depth) return node as Comment;
       else if (items && depth === 1 && d === MARKER_REPEAT_ITEM) items.push(node as Comment);
     }
-    node = node.nextSibling;
   }
   return null;
 }
@@ -169,14 +163,6 @@ export interface SSRIndex {
   raws: Array<[Comment, Comment]>;
 }
 
-function isOrdinaryElement(node: Node | null): boolean {
-  return !!node && node.nodeType === 1 && !isComponentStyleResourceMarker(node as Element);
-}
-
-/**
- * Index a single wrapper and its leaf children without allocating traversal
- * frames. Non-text gaps (including outlet and style markers) use the full walk.
- */
 function indexFlatWrapper(
   shape: readonly number[],
   root: Node,
@@ -184,12 +170,12 @@ function indexFlatWrapper(
   end: Node | null,
 ): Array<Node | undefined> | undefined {
   if ((shape[0] >> 1) !== 1 || (shape[1] >> 1) !== shape.length - 2 ||
-    !first || first === end || !isOrdinaryElement(first)) return undefined;
+    !first || first === end || first.nodeType !== 1 || isComponentStyleResourceMarker(first as Element)) return undefined;
   const elements: Array<Node | undefined> = [root, first];
   let node = first.firstChild;
   for (let i = 2; i < shape.length; i++) {
     while (node?.nodeType === 3) node = node.nextSibling;
-    if (!node || !isOrdinaryElement(node)) return undefined;
+    if (!node || node.nodeType !== 1 || isComponentStyleResourceMarker(node as Element)) return undefined;
     elements[i] = node;
     node = node.nextSibling;
   }

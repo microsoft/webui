@@ -1,11 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '../../../src/runtime.js';
-import { linkStyles } from '../../../src/styles/link.js';
-import '../../../src/lazy-hydration-entry.js';
-import { attr } from '../../../src/index.js';
-import { WebUIFormElement } from '../../../src/form.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import '@microsoft/webui-framework/lazy-hydration.js';
+import { attr } from '@microsoft/webui-framework';
+import { WebUIFormElement } from '@microsoft/webui-framework/form.js';
 
 startRuntime({ styles: linkStyles });
 

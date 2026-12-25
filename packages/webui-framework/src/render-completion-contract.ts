@@ -41,9 +41,9 @@ export interface RenderObserverLike {
   /** Handle disconnect or connected DOM move (`disconnect`). */
   c(element: Element): void;
   /** Mark expected structural removal range (`remove`). */
-  m(start: Node, end?: Node | null): readonly Node[] | undefined;
+  m(start: Node, end?: Node | null): unknown;
   /** Restore prior structural removal range (`restoreRemoval`). */
-  u(previous: readonly Node[] | undefined): void;
+  u(previous: unknown): void;
 }
 
 export type RenderCompletionOps = readonly [

@@ -53,3 +53,37 @@ across:
 - `bulk-unmount-1000`: simultaneous disconnection and microtask `$destroy()`
   teardown of 1,000 custom elements.
 
+## DOM-Ops Hill-Climb Benchmark (`bench:dom-ops`)
+
+Run via `cargo xtask bench` (which automatically ensures local release Node
+addons and `@microsoft/webui` are built) or via pnpm scripts:
+
+```bash
+cargo xtask bench list                                           # list all Rust & browser benches
+cargo xtask bench dom-ops -- --fast                              # fast JS-only hill-climb loop (all 19 cases)
+cargo xtask bench dom-ops -- --quick                             # 1-round full paint + CDP heap check
+cargo xtask bench dom-ops --save-baseline before-fast -- --fast  # save a fast-mode baseline
+cargo xtask bench dom-ops --baseline before-fast -- --fast       # compare local edits in matching mode
+cargo xtask bench dom-ops --save-baseline before                 # 3-round interleaved fresh-browser baseline
+cargo xtask bench dom-ops --baseline before                      # full 3-round comparison
+```
+
+See [`dom-ops/README.md`](./dom-ops/README.md) for full options and metrics.
+
+## Authoring New Browser Benchmarks (`benchmarks/lib/`)
+
+Shared zero-dependency primitives live in [`lib/index.mjs`](./lib/index.mjs):
+
+- `lib/workspace.mjs` — `bundleBrowserEntry` (compiles directly against
+  `packages/webui-framework/src/*.ts` via `tsconfig.test.json`, with optional
+  `gitRef` snapshot bundling), `loadWorkspaceWebui`, `resolveLocalWorkspaceAddon`,
+  `loadChromium`, `readGitShortSha`.
+- `lib/browser.mjs` — `startStaticServer` (COOP/COEP for ~5µs timers),
+  `withIsolatedBenchPage` (fresh-browser or shared-browser fresh-context),
+  `collectForcedGcHeapMB` (CDP 3× forced GC), `roundOrder`.
+- `lib/stats.mjs` — `computeMedian`, `computeIqr`, `computePercentile`,
+  `safeOverhead`, `buildMetricDelta`, `renderAsciiTable`, `writeJsonReport`.
+
+To register a new suite with `cargo xtask bench <name>`, add one entry to
+`SUITES` in `xtask/src/bench_framework.rs`.
+

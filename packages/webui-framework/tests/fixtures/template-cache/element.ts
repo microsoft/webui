@@ -1,11 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '../../../src/runtime.js';
-import { staticHosts } from '../../../src/static-hosts.js';
-import { collectTemplates } from '../../../src/template-cache-entry.js';
-import { getTemplate, observable, WebUIElement } from '../../../src/index.js';
-import type { TemplateMeta } from '../../../src/template-types.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+import { collectTemplates } from '@microsoft/webui-framework/template-cache.js';
+import { getTemplate, observable, WebUIElement } from '@microsoft/webui-framework';
+import type { TemplateMeta } from '@microsoft/webui-framework';
 
 startRuntime({ staticHosts });
 

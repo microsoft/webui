@@ -54,7 +54,7 @@ test('hydration preserves omitted attributes, existing nodes, and sibling bindin
   });
   await page.goto('/nullish-attribute/fixture.html');
   const host = page.locator('test-nullish-attribute');
-  await expect.poll(() => host.evaluate(el => (el as unknown as { $ready: boolean }).$ready)).toBe(true);
+  await expect.poll(() => host.evaluate(el => el.matches(':defined'))).toBe(true);
   await expectCases(host);
   await expect(host.locator('#live')).not.toHaveAttribute('pattern');
   await expect(host.locator('#missing')).not.toHaveAttribute('pattern');
@@ -69,7 +69,7 @@ test('hydration preserves omitted attributes, existing nodes, and sibling bindin
 test('reactive updates remove nullish attributes and preserve falsy values', async ({ page }) => {
   await page.goto('/nullish-attribute/fixture.html');
   const host = page.locator('test-nullish-attribute');
-  await expect.poll(() => host.evaluate(el => (el as unknown as { $ready: boolean }).$ready)).toBe(true);
+  await expect.poll(() => host.evaluate(el => el.matches(':defined'))).toBe(true);
   const input = host.locator('#live');
   for (const value of ['[a-z]+', null, '', 0, false, undefined, '[0-9]+'] as const) {
     await host.evaluate((el, constraint) => {
@@ -97,7 +97,7 @@ test('client-created templates omit nullish attributes on their first binding pa
     document.body.appendChild(host);
   });
   const host = page.locator('#client-created');
-  await expect.poll(() => host.evaluate(el => (el as unknown as { $ready: boolean }).$ready)).toBe(true);
+  await expect.poll(() => host.evaluate(el => el.matches(':defined'))).toBe(true);
   await expect(host.locator('#live')).not.toHaveAttribute('pattern');
   await expect(host.locator('#missing')).not.toHaveAttribute('pattern');
   await expect(host.locator('#live')).toHaveValue('abc');

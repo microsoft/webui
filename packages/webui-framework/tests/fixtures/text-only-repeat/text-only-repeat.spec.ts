@@ -23,7 +23,7 @@ test.describe('text-only repeat fixture', () => {
     await page.waitForSelector('test-text-only-repeat');
     await page.waitForFunction(() => {
       const el = document.querySelector('test-text-only-repeat');
-      return el && (el as any).$ready === true;
+      return el && el.matches(':defined');
     });
   });
 

@@ -11,10 +11,10 @@ test.describe('unkeyed repeat reconciliation', () => {
       const children = parent?.shadowRoot?.querySelectorAll('test-repeat-child');
       return (
         parent
-        && (parent as unknown as { $ready?: boolean }).$ready === true
+        && parent.matches(':defined')
         && children?.length === 5
         && Array.from(children).every(
-          (child) => (child as unknown as { $ready?: boolean }).$ready === true,
+          (child) => child.matches(':defined'),
         )
       );
     });

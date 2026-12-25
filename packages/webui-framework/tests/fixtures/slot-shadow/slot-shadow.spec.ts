@@ -86,7 +86,7 @@ test.describe('slot-shadow: SPA partial regression', () => {
     await page.waitForSelector('test-slot-btn');
     await page.waitForFunction(() => {
       const el = document.querySelector('#empty-child') as any;
-      return el && el.$ready === true;
+      return el && el.matches(':defined');
     });
   });
 
@@ -94,7 +94,7 @@ test.describe('slot-shadow: SPA partial regression', () => {
     // Wait for the preloaded child to be ready
     await page.waitForFunction(() => {
       const el = document.querySelector('#preloaded-child') as any;
-      return el && el.$ready === true;
+      return el && el.matches(':defined');
     });
 
     const result = await page.evaluate(() => {
@@ -183,7 +183,7 @@ test.describe('slot-shadow: SPA partial regression', () => {
       const root = parent?.shadowRoot;
       if (!root) return false;
       const child = root.querySelector('test-slot-btn') as any;
-      return child && child.$ready === true;
+      return child && child.matches(':defined');
     });
 
     const result = await page.evaluate(() => {

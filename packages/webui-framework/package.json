@@ -1,12 +1,13 @@
 {
   "name": "@microsoft/webui-framework",
-  "version": "3.6.1",
+  "version": "3.6.2",
   "publishConfig": {
     "tag": "latest"
   },
   "type": "module",
   "sideEffects": [
     "./tests/**",
+    "./benchmarks/**",
     "./dist/lazy-entry.js",
     "./dist/template-cache-entry.js",
     "./dist/streaming-coordinator.js",
@@ -220,19 +221,25 @@
     "typecheck": "tsc --noEmit",
     "typecheck:e2e": "tsc -p tsconfig.test.json --noEmit",
     "bench:conditions": "node benchmarks/conditions.mjs",
+    "bench:dom-ops": "node benchmarks/dom-ops/cli.mjs",
+    "bench:dom-ops:fast": "node benchmarks/dom-ops/cli.mjs --fast --no-write",
+    "bench:dom-ops:quick": "node benchmarks/dom-ops/cli.mjs --quick",
     "bench:render": "node benchmarks/render-completion.mjs",
     "bench:runtime": "node benchmarks/runtime-microbench.mjs",
     "test": "pnpm test:unit && pnpm test:e2e",
+    "test:dom-ops": "node --test \"benchmarks/lib/lib.test.mjs\" \"benchmarks/dom-ops/tests/*.test.mjs\"",
     "test:leaks": "pnpm typecheck:e2e && playwright test tests/fixtures/memory-leak/",
-    "test:unit": "tsc -p tsconfig.unit-test.json --incremental false && node --test \"dist-test/**/*.test.js\"",
+    "test:unit": "tsc -p tsconfig.unit-test.json --incremental false && node --test \"dist-test/**/*.test.js\" \"benchmarks/lib/lib.test.mjs\" \"benchmarks/dom-ops/tests/cli.test.mjs\" \"benchmarks/dom-ops/tests/contract.test.mjs\"",
     "test:e2e": "pnpm typecheck:e2e && playwright test",
     "test:update-snapshots": "pnpm test:e2e:update-snapshots",
     "test:e2e:update-snapshots": "pnpm typecheck:e2e && playwright test --update-snapshots"
   },
   "devDependencies": {
+    "@microsoft/webui": "workspace:*",
     "@microsoft/webui-test-support": "workspace:*",
     "@playwright/test": "catalog:",
     "@types/node": "catalog:",
+    "fast-check": "catalog:",
     "typescript": "catalog:"
   }
 }

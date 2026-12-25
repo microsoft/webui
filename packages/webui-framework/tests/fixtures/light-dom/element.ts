@@ -1,10 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '../../../src/runtime.js';
-import { inlineStyles } from '../../../src/styles/style.js';
-import { renderCompletion } from '../../../src/render-completion-entry.js';
-import { WebUIElement, observable } from '../../../src/index.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
+import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
+import { WebUIElement, observable } from '@microsoft/webui-framework';
 
 startRuntime({ styles: inlineStyles, renderCompletion });
 

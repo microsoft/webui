@@ -710,8 +710,10 @@ engineering another; they are not public application-authoring guides.
 | Protobuf fields and fragment shapes | `crates/webui-protocol/proto/webui.proto` |
 | Projection boundary, manifest identity, and hash contract | [`specs/projection.md`](specs/projection.md); `crates/webui-{projection,client-build}/src/`, `crates/webui-protocol/src/projection_manifest.rs` |
 | Component asset ownership, registration, and publication | [`specs/component-assets.md`](specs/component-assets.md); `crates/webui/src/component_assets/`, `crates/webui/src/component_asset_output.rs`, `packages/webui-framework/src/component-asset/` |
-| Parser directives and build diagnostics | `crates/webui-parser/src/`, `docs/learn/directives/` |
-| State paths and expression semantics | `crates/webui-state/src/`, `crates/webui-expressions/src/`, `docs/learn/state-management/index.md`, `docs/learn/directives/if.md` |
+| Parser directives, inlining, and build diagnostics | [`specs/template-syntax-and-diagnostics.md`](specs/template-syntax-and-diagnostics.md); `crates/webui-parser/src/`, `docs/learn/directives/` |
+| State paths, expression coercion, and canonical JSON | [`specs/expressions-and-state.md`](specs/expressions-and-state.md); `crates/webui-state/src/`, `crates/webui-expressions/src/`, `docs/learn/state-management/index.md` |
+| CSS minification, style closures, bundling, and tokens | [`specs/css-and-tokens.md`](specs/css-and-tokens.md); `crates/webui-css/src/`, `crates/webui-tokens/src/` |
+| Routing specificity, partials, and C FFI ABI | [`specs/routing-and-ffi.md`](specs/routing-and-ffi.md); `crates/webui-handler/src/route_matcher.rs`, `crates/webui-ffi/src/lib.rs`, `packages/webui-delivery/` |
 | Rust render and streaming APIs | `crates/webui-handler/src/`, `crates/webui/src/streaming.rs` |
 | Progressive response wire and host-step invariants | [`specs/streaming.md`](specs/streaming.md); `crates/webui-handler/src/streaming/`, `packages/webui-framework/src/streaming-protocol.ts` |
 | Client template metadata, SSR markers, and hydration | [`specs/hydration.md`](specs/hydration.md); `crates/webui-handler/src/plugin/webui.rs`, `packages/webui-framework/src/element/markers.ts`, `docs/build/hydration.md` |
@@ -723,6 +725,7 @@ engineering another; they are not public application-authoring guides.
 | Native application tooling, resources, and checker distribution | [`specs/native-toolchain.md`](specs/native-toolchain.md), `crates/webui-cli/src/commands/app/` |
 | AI authoring reference and agent skill | [`docs/ai.md`](docs/ai.md), `ai/SKILL.md`, `webui-reference` skill |
 | Performance guidance and CI client bundle budgets | [`docs/build/performance.md`](docs/build/performance.md), `packages/webui-delivery/src/bundle-boundaries.test.ts` |
+| Formal verification, Outside Harness, and rewrite readiness | [`specs/verification.md`](specs/verification.md), `verification/README.md`, `.github/workflows/nightly-verification.yml` |
 | Official cross-framework benchmarks | [`docs/reference/benchmarks.md`](docs/reference/benchmarks.md), <https://github.com/microsoft/webui-benchmarks> |
 
 Tests at each boundary are the executable compatibility checks. Add focused

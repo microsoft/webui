@@ -38,7 +38,7 @@ test.describe('hydration-mismatch (#379)', () => {
     await page.goto('/hydration-mismatch/fixture.html');
 
     await page.waitForFunction((tags) => {
-      return tags.every((t) => (document.querySelector(t) as { $ready?: boolean } | null)?.$ready === true);
+      return tags.every((t) => (document.querySelector(t))?.matches(':defined') === true);
     }, ALL_TAGS as unknown as string[]);
 
     // The deferred component assigns in a post-ready task; wait for it to land.
@@ -98,7 +98,7 @@ test.describe('hydration-mismatch (#379)', () => {
     releaseScript();
     await navigation;
     await page.waitForFunction(() =>
-      (document.querySelector('mismatch-whitespace') as { $ready?: boolean } | null)?.$ready === true);
+      (document.querySelector('mismatch-whitespace'))?.matches(':defined') === true);
     // Wait for the existing genuine-mismatch diagnostic's asynchronous module.
     await expect.poll(() => warnings.filter((warning) => warning.includes(MISMATCH)).length).toBeGreaterThanOrEqual(3);
 
@@ -277,7 +277,7 @@ test.describe('hydration-mismatch (#379)', () => {
     try {
       await page.goto('/hydration-mismatch/fixture.html', { waitUntil: 'commit' });
       await page.waitForFunction(() =>
-        (document.querySelector('mismatch-after-super') as { $ready?: boolean } | null)?.$ready === true);
+        (document.querySelector('mismatch-after-super'))?.matches(':defined') === true);
       const lifecycle = await page.evaluate(() => {
         const el = document.querySelector('mismatch-after-super') as {
           readyStateAtConnect?: string;

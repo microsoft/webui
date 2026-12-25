@@ -1,10 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '../../../src/runtime.js';
-import { staticHosts } from '../../../src/static-hosts.js';
-import '../../../src/lazy-hydration-entry.js';
-import { WebUIElement } from '../../../src/index.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+import '@microsoft/webui-framework/lazy-hydration.js';
+import { WebUIElement } from '@microsoft/webui-framework';
 
 startRuntime({ staticHosts });
 

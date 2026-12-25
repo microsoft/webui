@@ -16,7 +16,7 @@ test.describe('basics: SSR hydration', () => {
     await page.goto('/basics/fixture.html');
     await page.waitForFunction(() => {
       const el = document.querySelector('test-basics');
-      return el && (el as any).$ready === true;
+      return el && el.matches(':defined');
     });
   });
 
@@ -34,7 +34,7 @@ test.describe('basics: reactive updates', () => {
     await page.goto('/basics/fixture.html');
     await page.waitForFunction(() => {
       const el = document.querySelector('test-basics');
-      return el && (el as any).$ready === true;
+      return el && el.matches(':defined');
     });
   });
 
@@ -51,7 +51,7 @@ test.describe('basics: click events', () => {
     await page.goto('/basics/fixture.html');
     await page.waitForFunction(() => {
       const el = document.querySelector('test-basics');
-      return el && (el as any).$ready === true;
+      return el && el.matches(':defined');
     });
   });
 
@@ -62,7 +62,7 @@ test.describe('basics: client-created component', () => {
     await page.goto('/basics/fixture.html');
     await page.waitForFunction(() => {
       const el = document.querySelector('test-basics');
-      return el && (el as any).$ready === true;
+      return el && el.matches(':defined');
     });
   });
 
@@ -73,7 +73,7 @@ test.describe('basics: client-created component', () => {
       document.body.appendChild(el);
     });
     await page.waitForFunction(() => {
-      return (document.querySelector('#dynamic') as any)?.$ready === true;
+      return (document.querySelector('#dynamic'))?.matches(':defined') === true;
     });
 
     await page.evaluate(() => {
@@ -88,7 +88,7 @@ test.describe('basics: @input and @keydown events', () => {
     await page.goto('/basics/fixture.html');
     await page.waitForFunction(() => {
       const el = document.querySelector('test-basics');
-      return el && (el as any).$ready === true;
+      return el && el.matches(':defined');
     });
   });
 
@@ -126,7 +126,7 @@ test.describe('browser parser quirks', () => {
     await page.goto('/basics/fixture.html');
     await page.waitForFunction(() => {
       const el = document.querySelector('test-parser-quirks');
-      return el && (el as unknown as { $ready?: boolean }).$ready === true;
+      return el && el.matches(':defined');
     });
   });
 

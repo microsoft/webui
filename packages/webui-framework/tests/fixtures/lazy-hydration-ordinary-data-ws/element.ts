@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '../../../src/runtime.js';
-import '../../../src/lazy-hydration-entry.js';
-import { attr, WebUIElement } from '../../../src/index.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import '@microsoft/webui-framework/lazy-hydration.js';
+import { attr, WebUIElement } from '@microsoft/webui-framework';
 
 startRuntime();
 

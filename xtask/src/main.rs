@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+mod bench_framework;
 mod build_examples;
 mod build_wasm;
 mod cargo_artifacts;
@@ -192,13 +193,15 @@ fn usage() -> ExitCode {
            build-wasm [--handler]  Build WASM playground modules (or only handler)\n  \
            docs    Build the documentation site\n  \
            bench <target> [-- <extra>] [--save-baseline NAME | --baseline NAME]\n  \
+                       List all: list\n  \
                        Criterion: parser, handler, protocol, expressions, state, contact-book, streaming, all\n  \
+                       Framework (browser): dom-ops, runtime, conditions, virtualization\n  \
                        Integration: node-addon, streaming-resource, streaming-e2e-ttfb, streaming-browser, lazy-hydration\n  \
                        Streaming suite: streaming-all/full\n  \
                        Baselines: --save-baseline NAME records, --baseline NAME compares\n  \
                        'all' runs each Criterion target separately so baselines are recorded per target\n  \
            dev <app>  Run example app in dev mode (server + client watch concurrently)\n  \
-           e2e [--update-snapshots]  Run Playwright E2E tests for all example apps\n  \
+           e2e [--update-snapshots] [--level1|--level2] [--browsers=chromium,firefox,webkit]  Run Playwright E2E tests for all example apps\n  \
            e2e-approve [run-id]  Download CI screenshot baselines and apply locally\n  \
            version (<semver> | --check)  Update or verify versions across workspace manifests and bindings\n  \
            hotfix <commit> <oldest-tag> [--dry-run] [--support-commit <commit>]  Backport a commit and publish incremented hotfix branches\n  \
@@ -247,6 +250,14 @@ fn bench(target: Option<&str>, extra_args: &[&str]) -> ExitCode {
     }
 
     match target {
+        Some("list") => bench_framework::print_list(),
+        Some(name) if bench_framework::find(name).is_some() => {
+            if let Some(suite) = bench_framework::find(name) {
+                bench_framework::run(suite, &criterion_args, save_baseline, compare_baseline)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Some("streaming-resource") => bench_resource(save_baseline, compare_baseline),
         Some("streaming-e2e-ttfb") => bench_e2e_ttfb(save_baseline, compare_baseline),
         Some("streaming-browser") => bench_browser(save_baseline, compare_baseline),

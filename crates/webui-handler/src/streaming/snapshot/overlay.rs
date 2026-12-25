@@ -93,6 +93,13 @@ struct OverrideBatch {
 }
 
 #[derive(Clone, Copy)]
+struct TapeDiffEntry<'a> {
+    object: StateObjectRef<'a>,
+    compact_raw: Option<&'a str>,
+    value: StateRef<'a>,
+}
+
+#[derive(Clone, Copy)]
 struct TapeKeySource<'a> {
     value: StateRef<'a>,
     object: StateObjectRef<'a>,
@@ -595,42 +602,148 @@ impl TapeSessionState {
         Ok(self.apply_selected_tape_changes(incoming_obj, None, plan))
     }
 
+    #[inline]
+    fn diff_whole_tape_key(
+        &self,
+        key: &str,
+        entry: TapeDiffEntry<'_>,
+        changed_keys: &mut ChangedStateKeys,
+    ) -> Option<usize> {
+        if self.current_matches(key, entry.value) {
+            return None;
+        }
+        changed_keys.record(key);
+        let raw_len = entry
+            .compact_raw
+            .or_else(|| entry.object.get_raw_json(key))
+            .map_or(0, str::len);
+        Some(raw_len)
+    }
+
+    #[inline]
+    fn diff_event_tape_root(
+        &self,
+        root: &FrozenEventRoot,
+        entry: TapeDiffEntry<'_>,
+        changed_keys: &mut ChangedStateKeys,
+    ) -> Option<usize> {
+        if self.current_event_unchanged(root, entry.value) {
+            return None;
+        }
+        let key = root.key.as_ref();
+        changed_keys.record(key);
+        let raw_len = if root.is_whole() {
+            entry
+                .compact_raw
+                .or_else(|| entry.object.get_raw_json(key))
+                .map_or(0, str::len)
+        } else {
+            0
+        };
+        Some(raw_len)
+    }
+
     fn selected_tape_diff_bytes(
         &self,
         incoming_obj: StateObjectRef<'_>,
         plan: &ContinuationStatePlan,
         changed_keys: &mut ChangedStateKeys,
     ) -> (bool, usize) {
+        let incoming_len = incoming_obj.len();
+        if incoming_len == 0 || plan.total_key_count() == 0 {
+            return (false, 0);
+        }
         let mut changed = false;
         let mut changed_raw_bytes = 0usize;
+        if plan.prefer_incoming_scan_for_tape(incoming_len) {
+            let mut visit = |key: &str, compact_raw: Option<&str>, incoming_val: StateRef<'_>| {
+                let entry = TapeDiffEntry {
+                    object: incoming_obj,
+                    compact_raw,
+                    value: incoming_val,
+                };
+                let delta = if plan.contains_key(key) {
+                    self.diff_whole_tape_key(key, entry, changed_keys)
+                } else if let Some(root) = plan.find_event(key) {
+                    self.diff_event_tape_root(root, entry, changed_keys)
+                } else {
+                    None
+                };
+                if let Some(raw_len) = delta {
+                    changed = true;
+                    changed_raw_bytes = changed_raw_bytes.saturating_add(raw_len);
+                }
+            };
+            if !incoming_obj.for_each_tape_entry(&mut visit) {
+                incoming_obj.for_each_entry(&mut |key, val| visit(key, None, val));
+            }
+            return (changed, changed_raw_bytes);
+        }
         for key in &plan.keys {
             let Some(incoming_val) = incoming_obj.get(key.as_ref()) else {
                 continue;
             };
-            if !self.current_matches(key.as_ref(), incoming_val) {
+            let entry = TapeDiffEntry {
+                object: incoming_obj,
+                compact_raw: None,
+                value: incoming_val,
+            };
+            if let Some(raw_len) = self.diff_whole_tape_key(key, entry, changed_keys) {
                 changed = true;
-                changed_keys.record(key);
-                changed_raw_bytes = changed_raw_bytes
-                    .saturating_add(incoming_obj.get_raw_json(key.as_ref()).map_or(0, str::len));
+                changed_raw_bytes = changed_raw_bytes.saturating_add(raw_len);
             }
         }
         for root in &plan.events {
             let Some(incoming_val) = incoming_obj.get(root.key.as_ref()) else {
                 continue;
             };
-            if !self.current_event_unchanged(root, incoming_val) {
+            let entry = TapeDiffEntry {
+                object: incoming_obj,
+                compact_raw: None,
+                value: incoming_val,
+            };
+            if let Some(raw_len) = self.diff_event_tape_root(root, entry, changed_keys) {
                 changed = true;
-                changed_keys.record(&root.key);
-                if root.is_whole() {
-                    changed_raw_bytes = changed_raw_bytes.saturating_add(
-                        incoming_obj
-                            .get_raw_json(root.key.as_ref())
-                            .map_or(0, str::len),
-                    );
-                }
+                changed_raw_bytes = changed_raw_bytes.saturating_add(raw_len);
             }
         }
         (changed, changed_raw_bytes)
+    }
+
+    #[inline]
+    fn apply_whole_tape_key(
+        &mut self,
+        key: &str,
+        source: TapeKeySource<'_>,
+        batch: &mut OverrideBatch,
+    ) -> bool {
+        let (existing_pos, matches) = self.probe_current_match(key, source.value);
+        if matches {
+            return false;
+        }
+        self.apply_tape_key(key, existing_pos, source, batch);
+        true
+    }
+
+    #[inline]
+    fn apply_event_tape_root(
+        &mut self,
+        root: &FrozenEventRoot,
+        source: TapeKeySource<'_>,
+        batch: &mut OverrideBatch,
+    ) -> bool {
+        let (existing_pos, unchanged) = self.probe_current_event_unchanged(root, source.value);
+        if unchanged {
+            return false;
+        }
+        let key = root.key.as_ref();
+        if root.is_whole() {
+            self.apply_tape_key(key, existing_pos, source, batch);
+        } else {
+            let projected = root.snapshot_state_ref(source.value);
+            self.apply_json_key(key, existing_pos, projected, batch);
+        }
+        true
     }
 
     fn apply_selected_tape_changes(
@@ -639,51 +752,57 @@ impl TapeSessionState {
         incoming_arc: Option<&Arc<OwnedJsonTape>>,
         plan: &ContinuationStatePlan,
     ) -> bool {
+        let incoming_len = incoming_obj.len();
+        if incoming_len == 0 || plan.total_key_count() == 0 {
+            return false;
+        }
         let mut changed = false;
         let mut batch = OverrideBatch::default();
+        if !serde_json_preserves_order() && plan.prefer_incoming_scan_for_tape(incoming_len) {
+            incoming_obj.for_each_entry(&mut |key, incoming_val| {
+                let source = TapeKeySource {
+                    value: incoming_val,
+                    object: incoming_obj,
+                    tape: incoming_arc,
+                };
+                let entry_changed = if plan.contains_key(key) {
+                    self.apply_whole_tape_key(key, source, &mut batch)
+                } else if let Some(root) = plan.find_event(key) {
+                    self.apply_event_tape_root(root, source, &mut batch)
+                } else {
+                    false
+                };
+                if entry_changed {
+                    changed = true;
+                }
+            });
+            self.finalize_batch(batch);
+            return changed;
+        }
         for key in &plan.keys {
             let Some(incoming_val) = incoming_obj.get(key.as_ref()) else {
                 continue;
             };
-            let (existing_pos, matches) = self.probe_current_match(key.as_ref(), incoming_val);
-            if matches {
-                continue;
+            let source = TapeKeySource {
+                value: incoming_val,
+                object: incoming_obj,
+                tape: incoming_arc,
+            };
+            if self.apply_whole_tape_key(key, source, &mut batch) {
+                changed = true;
             }
-            changed = true;
-            self.apply_tape_key(
-                key.as_ref(),
-                existing_pos,
-                TapeKeySource {
-                    value: incoming_val,
-                    object: incoming_obj,
-                    tape: incoming_arc,
-                },
-                &mut batch,
-            );
         }
         for root in &plan.events {
             let Some(incoming_val) = incoming_obj.get(root.key.as_ref()) else {
                 continue;
             };
-            let (existing_pos, unchanged) = self.probe_current_event_unchanged(root, incoming_val);
-            if unchanged {
-                continue;
-            }
-            changed = true;
-            if root.is_whole() {
-                self.apply_tape_key(
-                    root.key.as_ref(),
-                    existing_pos,
-                    TapeKeySource {
-                        value: incoming_val,
-                        object: incoming_obj,
-                        tape: incoming_arc,
-                    },
-                    &mut batch,
-                );
-            } else {
-                let projected = root.snapshot_state_ref(incoming_val);
-                self.apply_json_key(root.key.as_ref(), existing_pos, projected, &mut batch);
+            let source = TapeKeySource {
+                value: incoming_val,
+                object: incoming_obj,
+                tape: incoming_arc,
+            };
+            if self.apply_event_tape_root(root, source, &mut batch) {
+                changed = true;
             }
         }
         self.finalize_batch(batch);
@@ -718,50 +837,126 @@ impl TapeSessionState {
         self.push_override(key, value, batch);
     }
 
+    #[inline]
+    fn overlay_whole_json_key(
+        &mut self,
+        key: &str,
+        child: SnapshotInput<'_>,
+        changed_keys: &mut ChangedStateKeys,
+        batch: &mut OverrideBatch,
+    ) -> bool {
+        let incoming_ref = StateRef::from_json_value(child.value());
+        let (existing_pos, matches) = self.probe_current_match(key, incoming_ref);
+        if matches {
+            return false;
+        }
+        changed_keys.record(key);
+        self.apply_json_key(key, existing_pos, child.into_owned(), batch);
+        true
+    }
+
+    #[inline]
+    fn overlay_event_json_root(
+        &mut self,
+        root: &FrozenEventRoot,
+        child: SnapshotInput<'_>,
+        changed_keys: &mut ChangedStateKeys,
+        batch: &mut OverrideBatch,
+    ) -> bool {
+        let incoming_ref = StateRef::from_json_value(child.value());
+        let (existing_pos, unchanged) = self.probe_current_event_unchanged(root, incoming_ref);
+        if unchanged {
+            return false;
+        }
+        let key = root.key.as_ref();
+        changed_keys.record(key);
+        let value = if root.is_whole() {
+            child.into_owned()
+        } else {
+            root.snapshot(child)
+        };
+        self.apply_json_key(key, existing_pos, value, batch);
+        true
+    }
+
+    fn overlay_selected_json_entry(
+        &mut self,
+        key: &str,
+        child: SnapshotInput<'_>,
+        plan: &ContinuationStatePlan,
+        tracking: (&mut ChangedStateKeys, &mut OverrideBatch),
+    ) -> bool {
+        let (changed_keys, batch) = tracking;
+        if plan.contains_key(key) {
+            return self.overlay_whole_json_key(key, child, changed_keys, batch);
+        }
+        let Some(root) = plan.find_event(key) else {
+            return false;
+        };
+        self.overlay_event_json_root(root, child, changed_keys, batch)
+    }
+
     fn overlay_json(
         &mut self,
         mut input: SnapshotInput<'_>,
         plan: &ContinuationStatePlan,
         changed_keys: &mut ChangedStateKeys,
     ) -> bool {
-        if !input.value().is_object() {
+        let Some(source_len) = input.value().as_object().map(serde_json::Map::len) else {
             return false;
-        }
+        };
         if plan.requires_full_state {
             return self.overlay_full_json(input, changed_keys);
         }
+        if source_len == 0 || plan.total_key_count() == 0 {
+            return false;
+        }
         let mut changed = false;
         let mut batch = OverrideBatch::default();
-        for key in &plan.keys {
-            let Some(child) = input.reborrow().child(key.as_ref()) else {
-                continue;
-            };
-            let incoming_ref = StateRef::from_json_value(child.value());
-            let (existing_pos, matches) = self.probe_current_match(key.as_ref(), incoming_ref);
-            if matches {
-                continue;
+        if !serde_json_preserves_order() && plan.prefer_incoming_scan_for_json(source_len) {
+            match input {
+                SnapshotInput::Borrowed(Value::Object(source)) => {
+                    for (key, value) in source {
+                        if self.overlay_selected_json_entry(
+                            key,
+                            SnapshotInput::Borrowed(value),
+                            plan,
+                            (changed_keys, &mut batch),
+                        ) {
+                            changed = true;
+                        }
+                    }
+                }
+                SnapshotInput::Owned(Value::Object(source)) => {
+                    for (key, value) in source {
+                        if self.overlay_selected_json_entry(
+                            key,
+                            SnapshotInput::Owned(value),
+                            plan,
+                            (changed_keys, &mut batch),
+                        ) {
+                            changed = true;
+                        }
+                    }
+                }
+                _ => {}
             }
-            changed = true;
-            changed_keys.record(key);
-            self.apply_json_key(key.as_ref(), existing_pos, child.into_owned(), &mut batch);
+            self.finalize_batch(batch);
+            return changed;
+        }
+        for key in &plan.keys {
+            if let Some(child) = input.reborrow().child(key.as_ref()) {
+                if self.overlay_whole_json_key(key, child, changed_keys, &mut batch) {
+                    changed = true;
+                }
+            }
         }
         for root in &plan.events {
-            let Some(child) = input.reborrow().child(root.key.as_ref()) else {
-                continue;
-            };
-            let incoming_ref = StateRef::from_json_value(child.value());
-            let (existing_pos, unchanged) = self.probe_current_event_unchanged(root, incoming_ref);
-            if unchanged {
-                continue;
+            if let Some(child) = input.reborrow().child(root.key.as_ref()) {
+                if self.overlay_event_json_root(root, child, changed_keys, &mut batch) {
+                    changed = true;
+                }
             }
-            changed = true;
-            changed_keys.record(&root.key);
-            let value = if root.is_whole() {
-                child.into_owned()
-            } else {
-                root.snapshot(child)
-            };
-            self.apply_json_key(root.key.as_ref(), existing_pos, value, &mut batch);
         }
         self.finalize_batch(batch);
         changed
@@ -902,23 +1097,14 @@ fn base_revert_action(
     let Some(base_val) = base_obj.and_then(|obj| obj.get(&entry.key)) else {
         return RevertAction::Keep;
     };
-    if plan.requires_full_state
-        || plan
-            .keys
-            .binary_search_by(|k| k.as_ref().cmp(entry.key.as_ref()))
-            .is_ok()
-    {
+    if plan.requires_full_state || plan.contains_key(entry.key.as_ref()) {
         return if override_matches(entry, base_val) {
             RevertAction::RemoveUnchanged
         } else {
             RevertAction::RemoveChanged
         };
     }
-    if let Ok(event_idx) = plan
-        .events
-        .binary_search_by(|r| r.key.as_ref().cmp(entry.key.as_ref()))
-    {
-        let root = &plan.events[event_idx];
+    if let Some(root) = plan.find_event(entry.key.as_ref()) {
         return if override_event_unchanged(entry, root, base_val) {
             RevertAction::RemoveUnchanged
         } else {

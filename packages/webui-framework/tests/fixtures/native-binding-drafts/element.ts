@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { observable, WebUIElement } from '../../../src/index.js';
-import { startRuntime } from '../../../src/runtime.js';
+import { observable, WebUIElement } from '@microsoft/webui-framework';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 
 class TestNativeBindingDrafts extends WebUIElement {
   @observable selected = '';

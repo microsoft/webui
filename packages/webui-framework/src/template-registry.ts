@@ -126,8 +126,8 @@ export function installTemplateDefinitionPreparation(
   if (prepareDefinitions !== null) prepareDefinitions = prepare;
 }
 
-function registerStyles(value: unknown): void {
-  if (styleCatalogBridge) styleCatalogBridge[3](value);
+function registerStyles(value: unknown, idx: 2 | 3 = 3): void {
+  if (styleCatalogBridge) styleCatalogBridge[idx](value as ComponentStyles);
   else queueCatalogStyles(value);
 }
 
@@ -138,10 +138,7 @@ function acceptTemplateData(
   styleCatalogBridge?.[1](componentStyles);
   const names = prepareTemplateData(templates);
   templateCacheHooks?.accept(templates);
-  if (componentStyles) {
-    if (styleCatalogBridge) styleCatalogBridge[2](componentStyles);
-    else queueCatalogStyles(componentStyles);
-  }
+  if (componentStyles) registerStyles(componentStyles, 2);
   const registry = (window.__webui ??= {}).templates ??= {};
   for (const tag of names) {
     const next = templates[tag];

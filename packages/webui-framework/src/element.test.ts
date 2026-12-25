@@ -93,9 +93,9 @@ function fakeCoordinator(
 function shouldDefer(el: object, wp?: 1 | 2 | 3 | 4): boolean {
   return (
     el as unknown as {
-      $shouldDeferSSRHydration(meta: TemplateMeta): boolean;
+      $sd(meta: TemplateMeta): boolean;
     }
-  ).$shouldDeferSSRHydration({ v: 8, h: '', wp });
+  ).$sd({ v: 8, h: '', wp });
 }
 
 function withConsoleWarn<T>(run: (calls: unknown[][]) => T): T {

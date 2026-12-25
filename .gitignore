@@ -11,6 +11,8 @@ docs/.vitepress/cache/
 .turbo/
 .memory/
 test-results/
+packages/webui-framework/benchmarks/dom-ops/.dist/
+packages/webui-framework/benchmarks/dom-ops/results/
 .DS_Store
 
 # Staged native binaries (populated by cargo xtask publish-stage)

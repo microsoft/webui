@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { FLUSH_UPDATES } from '../../../src/render-scheduler.js';
 import { expect, test } from '@playwright/test';
 
 test.describe('attr fixture', () => {
@@ -123,13 +122,12 @@ test.describe('attr fixture', () => {
 
   test('retains unprocessed disconnected callbacks after an effect throws', async ({ page }) => {
     await page.goto('/attr/fixture.html');
-    const result = await page.locator('test-attr').first().evaluate((host) => {
+    const result = await page.locator('test-attr').first().evaluate(async (host) => {
       const el = host as HTMLElement & {
         label: string;
         displayValue: string;
         changeLog: { name: string; value: unknown }[];
         labelChanged(oldValue: unknown, value: string): void;
-        [FLUSH_UPDATES](): void;
       };
       const initialCount = el.changeLog.length;
       el.remove();
@@ -146,7 +144,11 @@ test.describe('attr fixture', () => {
       } finally {
         proto.labelChanged = original;
       }
-      el[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+      // Re-attach once the throwing callback is restored; the retained
+      // unprocessed `displayValue` callback must flush without re-firing `label`.
+      el.remove();
+      document.body.appendChild(el);
+      await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
       return {
         error,
         calls: el.changeLog.slice(initialCount).map(({ name, value }) => ({ name, value })),
@@ -182,7 +184,7 @@ test.describe('attr fixture', () => {
     await page.waitForSelector('test-attr');
     await page.waitForFunction(() => {
       const el = document.querySelector('test-attr');
-      return el && (el as any).$ready === true;
+      return el && el.matches(':defined');
     });
   });
 
@@ -237,7 +239,7 @@ test.describe('attr fixture', () => {
       document.body.appendChild(host);
     });
     await page.waitForFunction(() => {
-      return (document.querySelector('#dynamic-attr') as any)?.$ready === true;
+      return (document.querySelector('#dynamic-attr'))?.matches(':defined') === true;
     });
 
     await expect(page.locator('#dynamic-attr')).toHaveAttribute('label', 'Preconnect');

@@ -41,8 +41,7 @@ async function record(page: Page): Promise<Recorder> {
 async function open(page: Page): Promise<void> {
   await page.goto('/lazy-intent/fixture.html');
   await page.waitForFunction(() => ['test-intent-owner', 'test-intent-later'].every(tag =>
-    (document.querySelector('test-intent-app')?.shadowRoot?.querySelector(tag) as
-      { $ready?: boolean } | null)?.$ready === true));
+    document.querySelector('test-intent-app')?.shadowRoot?.querySelector(tag)?.matches(':defined') === true));
 }
 
 async function center(page: Page, selector: string): Promise<[number, number]> {

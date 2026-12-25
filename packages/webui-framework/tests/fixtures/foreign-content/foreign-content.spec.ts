@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { FLUSH_UPDATES } from '../../../src/render-scheduler.js';
 import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
 import type {} from './element.js';
@@ -52,12 +51,12 @@ for (const enforced of [false, true]) {
         expect(shape.width).toBeGreaterThan(0);
         expect(shape.height).toBeGreaterThan(0);
       }
-      const reuse = await page.evaluate(() => {
+      const reuse = await page.evaluate(async () => {
         const host = document.querySelector('test-foreign-content');
         if (!host?.shadowRoot) throw new Error('Missing test host');
         const before = [...host.shadowRoot.querySelectorAll('.point')];
         host.reverseItems();
-        host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+        await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
         const after = [...host.shadowRoot.querySelectorAll('.point')];
         return before[0] === after[1] && before[1] === after[0];
       });
@@ -115,14 +114,14 @@ test('foreign integration points retain HTML and MathML children through nested 
   for (const [encoding, expected] of [
     ['APPLICATION/XHTML+XML', HTML], ['text/plain', MATH], ['TEXT/HTML', HTML],
   ]) {
-    const namespace = await page.evaluate(next => {
+    const namespace = await page.evaluate(async next => {
       const host = document.querySelector('test-foreign-content');
       if (!host?.shadowRoot) throw new Error('Missing test host');
       host.show = false;
-      host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+      await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
       host.encoding = next;
       host.show = true;
-      host[Symbol.for('microsoft.webui.flushUpdates') as typeof FLUSH_UPDATES]();
+      await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
       return host.shadowRoot.querySelector('.annotation-link')?.namespaceURI;
     }, encoding);
     expect(namespace).toBe(expected);

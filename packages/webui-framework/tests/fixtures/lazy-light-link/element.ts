@@ -2,8 +2,8 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-import { linkStyles } from '../../../src/styles/link.js';
-import { staticHosts } from '../../../src/static-hosts.js';
+import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 import { registerGeneratedLazyScripts } from '@microsoft/webui-framework/lazy.js';
 import { observable, WebUIElement } from '@microsoft/webui-framework';
 

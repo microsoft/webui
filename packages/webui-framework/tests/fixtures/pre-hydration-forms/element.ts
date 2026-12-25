@@ -1,10 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { observable, WebUIElement } from '../../../src/index.js';
-import { startRuntime } from '../../../src/runtime.js';
-import '../../../src/lazy-hydration-entry.js';
-import { installInteractionHydration } from '../../../src/interaction-hydration.js';
+import { observable, WebUIElement } from '@microsoft/webui-framework';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import '@microsoft/webui-framework/lazy-hydration.js';
+import { installInteractionHydration } from '@microsoft/webui-framework/interaction-hydration.js';
 
 export class TestStaticCard extends WebUIElement {
   @observable title = '';

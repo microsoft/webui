@@ -9,7 +9,7 @@ test.describe('raw HTML in @attr inside <for> loop', () => {
     await page.waitForSelector('test-raw-for');
     await page.waitForFunction(() => {
       const el = document.querySelector('test-raw-for');
-      return el && (el as any).$ready === true;
+      return el && el.matches(':defined');
     });
   });
 

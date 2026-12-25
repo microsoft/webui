@@ -2904,10 +2904,10 @@ fn streaming_full_to_projected_reuses_state_ref_when_shared_dominates() {
 
 #[test]
 fn multi_route_entry_exceeding_union_key_cap_streams_matched_route() {
-    // 20 routes * 60 distinct top-level keys = 1,200 keys across the entry's
-    // static route union (> MAX_FROZEN_STATE_KEYS = 1,024), while each
+    // 70 routes * 60 distinct top-level keys = 4,200 keys across the entry's
+    // static route union (> MAX_FROZEN_STATE_KEYS = 4,096), while each
     // individual matched route uses only 60 keys.
-    const ROUTE_COUNT: usize = 20;
+    const ROUTE_COUNT: usize = 70;
     const KEYS_PER_ROUTE: usize = 60;
 
     let mut routes_html = String::new();
@@ -2963,8 +2963,54 @@ fn multi_route_entry_exceeding_union_key_cap_streams_matched_route() {
 }
 
 #[test]
+fn single_matched_route_between_1024_and_4096_keys_streams_cleanly() {
+    // A dense matched route with >1,024 and <=4,096 distinct top-level keys
+    // (such as many client-local `@observable` hydration keys) now succeeds.
+    const DENSE_KEYS: usize = 2_048;
+
+    let mut protocol = parsed_protocol_data(
+        &document(r#"<route path="/dense" component="dense-page"></route>"#),
+        &[(
+            "dense-page",
+            r#"<boundary name="ready"><p>{{dense_k0}}</p><p>{{dense_k2047}}</p></boundary>"#,
+        )],
+    );
+    protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
+    protocol.components.insert(
+        "dense-page".to_string(),
+        ComponentData {
+            hydration_mode: StateProjectionMode::Keys as i32,
+            hydration_keys: (0..DENSE_KEYS).map(|i| format!("dense_k{i}")).collect(),
+            uses_shadow_dom: true,
+            ..Default::default()
+        },
+    );
+    let protocol = Arc::new(Protocol::new(protocol));
+    let mut session = new_session(protocol, "/dense");
+    let start = session
+        .start(&test_json!({
+            "dense_k0": "shell-val",
+            "unprojected": "drop-me"
+        }))
+        .unwrap();
+    let boundary = start.boundary.expect("dense route boundary should suspend");
+    let committed = session
+        .resume(
+            boundary.instance_id,
+            &test_json!({ "dense_k2047": "resumed-val" }),
+            BoundaryMode::Final,
+        )
+        .unwrap();
+    let end = session.advance().unwrap();
+    assert!(end.done);
+    let html = String::from_utf8([committed.bytes, end.bytes].concat()).unwrap();
+    assert!(html.contains("<p>shell-val</p><p>resumed-val</p>"));
+    assert!(!html.contains("drop-me"));
+}
+
+#[test]
 fn single_matched_route_exceeding_key_cap_still_fails_with_limit_error() {
-    const OVER_CAP_KEYS: usize = 1_050;
+    const OVER_CAP_KEYS: usize = 4_100;
     let mut body = String::from(r#"<boundary name="ready"><section>"#);
     for key_idx in 0..OVER_CAP_KEYS {
         body.push_str(&format!("<span>{{{{wide_k{key_idx}}}}}</span>"));
@@ -3017,9 +3063,9 @@ fn single_matched_route_exceeding_key_cap_still_fails_with_limit_error() {
         SessionOptions::new("index.html", "/wide"),
     )
     .err()
-    .expect("a single route over 1,024 keys must still fail");
+    .expect("a single route over 4,096 keys must still fail");
     assert!(
-        err.to_string().contains("exceeds 1024 top-level keys"),
+        err.to_string().contains("exceeds 4096 top-level keys"),
         "unexpected error: {err}"
     );
 }

@@ -9,7 +9,7 @@ test.describe('sidebar repeat fixture', () => {
     await page.waitForSelector('test-sidebar-repeat');
     await page.waitForFunction(() => {
       const el = document.querySelector('test-sidebar-repeat');
-      return el && (el as any).$ready === true;
+      return el && el.matches(':defined');
     });
   });
 

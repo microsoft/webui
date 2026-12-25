@@ -1,10 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { FLUSH_UPDATES } from '../../../src/render-scheduler.js';
-import { observable, WebUIElement } from '../../../src/index.js';
-import { startRuntime } from '../../../src/runtime.js';
-import { renderCompletion } from '../../../src/render-completion-entry.js';
+import { observable, WebUIElement } from '@microsoft/webui-framework';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
 
 startRuntime({ renderCompletion });
 
@@ -34,7 +33,6 @@ export class TestDirectiveWhitespace extends WebUIElement {
       ...item,
       children: item.children.map(child => ({ ...child })),
     }));
-    this[FLUSH_UPDATES]();
   }
 }
 

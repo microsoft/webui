@@ -47,6 +47,9 @@ pub(crate) const MAX_CACHED_ROUTE_STATE_PLANS: usize = 256;
 
 /// Immutable continuation state projection surface shared by responses with the
 /// same entry and matched route chain.
+///
+/// Invariant: `keys` and `events` are each sorted in ascending lexicographic
+/// key order, deduplicated, and strictly disjoint.
 pub(crate) struct ContinuationStatePlan {
     pub(crate) keys: Box<[Box<str>]>,
     pub(super) events: Box<[crate::hydration_reads::FrozenEventRoot]>,
@@ -68,6 +71,57 @@ impl ContinuationStatePlan {
                 requires_full_state: true,
             })
         }))
+    }
+
+    #[inline]
+    pub(crate) fn contains_key(&self, key: &str) -> bool {
+        self.keys.binary_search_by(|k| k.as_ref().cmp(key)).is_ok()
+    }
+
+    #[inline]
+    pub(crate) fn find_event(&self, key: &str) -> Option<&crate::hydration_reads::FrozenEventRoot> {
+        if self.events.is_empty() {
+            return None;
+        }
+        self.events
+            .binary_search_by(|root| root.key.as_ref().cmp(key))
+            .ok()
+            .map(|idx| &self.events[idx])
+    }
+
+    #[inline]
+    pub(crate) fn total_key_count(&self) -> usize {
+        self.keys.len().saturating_add(self.events.len())
+    }
+
+    /// True when iterating `incoming_len` entries of a tape object and binary-
+    /// searching `self` beats probing `incoming` once per planned key.
+    ///
+    /// Small tape objects (`<= webui_state::TAPE_LINEAR_OBJECT_MAX` members)
+    /// scan linearly on `.get()`, so incoming-first wins whenever
+    /// `incoming_len < plan_len`. Larger tape objects use an O(1) hash or
+    /// binary-search index, so incoming-first is selected only when
+    /// `incoming_len * ceil(log2(plan_len)) < plan_len`.
+    #[inline]
+    #[cfg(feature = "streaming-tape")]
+    pub(crate) fn prefer_incoming_scan_for_tape(&self, incoming_len: usize) -> bool {
+        let plan_len = self.total_key_count();
+        if incoming_len == 0 || plan_len == 0 || incoming_len >= plan_len {
+            return false;
+        }
+        if incoming_len <= webui_state::TAPE_LINEAR_OBJECT_MAX {
+            return true;
+        }
+        let log2_plan = (usize::BITS - plan_len.leading_zeros()) as usize;
+        incoming_len.saturating_mul(log2_plan) < plan_len
+    }
+
+    /// True when iterating `incoming_len` entries of a `serde_json::Map`
+    /// (`BTreeMap`) and binary-searching `self` beats `plan_len` map lookups.
+    #[inline]
+    pub(crate) fn prefer_incoming_scan_for_json(&self, incoming_len: usize) -> bool {
+        let plan_len = self.total_key_count();
+        incoming_len > 0 && incoming_len < plan_len
     }
 }
 

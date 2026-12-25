@@ -45,7 +45,7 @@ pub(crate) const MAX_UPDATABLE_OCCURRENCES: usize = 128;
 /// Maximum keyed runtime occurrences tracked for uniqueness.
 pub const MAX_KEYED_INSTANCES: usize = 512;
 /// Maximum top-level state keys retained by a continuation snapshot.
-pub(crate) const MAX_FROZEN_STATE_KEYS: usize = 1_024;
+pub(crate) const MAX_FROZEN_STATE_KEYS: usize = 4_096;
 
 /// Response-local runtime boundary occurrence identity.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

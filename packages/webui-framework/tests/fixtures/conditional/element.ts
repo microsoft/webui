@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '../../../src/runtime.js';
-import { WebUIElement, observable } from '../../../src/index.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { WebUIElement, observable } from '@microsoft/webui-framework';
 
 startRuntime();
 
@@ -39,7 +39,7 @@ export class TestConditionalHydrationRanges extends WebUIElement {
   @observable snapshotOpen = false;
   @observable snapshotItems: string[] = [];
 
-  protected $shouldApplySSRBootstrapState(): boolean {
+  protected $su(): boolean {
     return false;
   }
 

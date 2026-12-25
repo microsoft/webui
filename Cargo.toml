@@ -7,11 +7,16 @@ members = [
     "examples/app/commerce/server",
     "examples/demo/server",
 ]
-exclude = ["examples/integration/tauri"]
+exclude = [
+    "examples/integration/tauri",
+    "fuzz",
+    "verification/rust",
+    "verification/verus",
+]
 resolver = "2"
 
 [workspace.package]
-version = "3.6.1"
+version = "3.6.2"
 edition = "2021"
 rust-version = "1.100.0"
 authors = ["Microsoft Edge"]

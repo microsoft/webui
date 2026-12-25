@@ -1,14 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { build } from '../../../../webui/dist/build.js';
-import { Protocol } from '../../../../webui/dist/index.js';
+import { build } from '@microsoft/webui/build.js';
+import { Protocol } from '@microsoft/webui';
 import { buildFixtureEntries } from '@microsoft/webui-test-support/fixture-build';
 import { expect, type Page } from '@playwright/test';
 import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { TemplateMeta } from '../../../src/template-types.js';
+import type { TemplateMeta } from '@microsoft/webui-framework';
 import type { DirectiveCase } from './sources.js';
 import type { WhitespaceItem } from './test-directive-whitespace.js';
 

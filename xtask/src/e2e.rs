@@ -68,6 +68,10 @@ struct PlaywrightSuite {
     pre_script: Option<&'static str>,
     test_script: &'static str,
     update_snapshots_script: &'static str,
+    /// Browsers declared in this suite's `playwright.config.ts`.
+    supported_browsers: &'static [&'static str],
+    /// Whether this suite's `playwright.config.ts` filters projects via `WEBUI_BROWSERS`.
+    reads_browsers_env: bool,
 }
 
 const SUITES: &[PlaywrightSuite] = &[
@@ -80,6 +84,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: None,
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "calculator",
@@ -90,6 +96,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: None,
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "contact-book-manager",
@@ -100,6 +108,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: None,
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "commerce",
@@ -110,6 +120,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: None,
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "routes",
@@ -120,6 +132,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: None,
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "todo-fast",
@@ -130,6 +144,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: None,
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "component-assets",
@@ -140,6 +156,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: Some("build"),
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "lazy-ui",
@@ -150,6 +168,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: Some("build"),
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "todo-webui",
@@ -160,6 +180,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: None,
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "streaming",
@@ -170,6 +192,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: None,
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
     PlaywrightSuite {
         name: "streaming-out-of-order",
@@ -180,6 +204,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: Some("build"),
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium", "firefox"],
+        reads_browsers_env: true,
     },
     PlaywrightSuite {
         name: "webui-framework",
@@ -190,6 +216,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: None,
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium", "firefox", "webkit"],
+        reads_browsers_env: true,
     },
     PlaywrightSuite {
         name: "webui-delivery",
@@ -200,6 +228,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: Some("build:e2e"),
         test_script: "test",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium", "firefox", "webkit"],
+        reads_browsers_env: true,
     },
     PlaywrightSuite {
         name: "webui-press",
@@ -210,6 +240,8 @@ const SUITES: &[PlaywrightSuite] = &[
         pre_script: Some("build:e2e"),
         test_script: "test:e2e",
         update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
     },
 ];
 
@@ -221,6 +253,46 @@ struct TestResult {
 
 pub fn run(args: &[String]) -> ExitCode {
     let update_snapshots = args.iter().any(|a| a == "--update-snapshots");
+    let level1 = args.iter().any(|a| a == "--level1");
+    let level2 = args.iter().any(|a| a == "--level2");
+    if level1 && level2 {
+        eprintln!("  xtask e2e: --level1 and --level2 are mutually exclusive");
+        return ExitCode::FAILURE;
+    }
+    if level1 {
+        set_env_var("WEBUI_CONFORMANCE_LEVEL", "level1");
+    } else if level2 {
+        set_env_var("WEBUI_CONFORMANCE_LEVEL", "level2");
+    }
+    let mut requested_browsers: Option<Vec<String>> = None;
+    if let Some(browsers_arg) = args.iter().find_map(|a| a.strip_prefix("--browsers=")) {
+        let mut parsed = Vec::new();
+        for raw in browsers_arg.split(',') {
+            let entry = raw.trim().to_ascii_lowercase();
+            if entry.is_empty() {
+                continue;
+            }
+            if !matches!(entry.as_str(), "chromium" | "firefox" | "webkit") {
+                eprintln!(
+                    "  xtask e2e: unsupported browser '{entry}' in --browsers (expected chromium, firefox, webkit)"
+                );
+                return ExitCode::FAILURE;
+            }
+            parsed.push(entry);
+        }
+        if parsed.is_empty() {
+            eprintln!(
+                "  xtask e2e: --browsers requires at least one browser (chromium, firefox, webkit)"
+            );
+            return ExitCode::FAILURE;
+        }
+        if level2 && !parsed.iter().any(|b| b == "chromium") {
+            eprintln!("  xtask e2e: --level2 requires chromium in --browsers");
+            return ExitCode::FAILURE;
+        }
+        set_env_var("WEBUI_BROWSERS", parsed.join(","));
+        requested_browsers = Some(parsed);
+    }
 
     eprintln!("\n{} E2E tests", console::style("▸").cyan().bold());
 
@@ -236,14 +308,65 @@ pub fn run(args: &[String]) -> ExitCode {
     // are not recompiled with differing incremental settings.
     set_env_var("CARGO_INCREMENTAL", "0");
 
-    // Filter to apps that exist on disk
-    let suites: Vec<&PlaywrightSuite> = SUITES
-        .iter()
-        .filter(|suite| Path::new(suite.dir).join("package.json").exists())
-        .collect();
+    // Filter to apps that exist on disk (and honor --level1 / --level2 suite classification
+    // and per-suite --browsers overlap so unsupported suites are skipped cleanly).
+    let mut suites: Vec<&PlaywrightSuite> = Vec::new();
+    let mut suite_project_args: HashMap<&'static str, Vec<String>> = HashMap::new();
+    for suite in SUITES.iter() {
+        if !Path::new(suite.dir).join("package.json").exists() {
+            continue;
+        }
+        let matches_level = if level1 {
+            matches!(
+                suite.name,
+                "webui-framework"
+                    | "todo-webui"
+                    | "hello-world"
+                    | "calculator"
+                    | "commerce"
+                    | "todo-fast"
+            )
+        } else if level2 {
+            matches!(
+                suite.name,
+                "webui-framework" | "todo-webui" | "webui-delivery"
+            )
+        } else {
+            true
+        };
+        if !matches_level {
+            continue;
+        }
+        if let Some(ref browsers) = requested_browsers {
+            let overlap: Vec<&str> = suite
+                .supported_browsers
+                .iter()
+                .copied()
+                .filter(|b| browsers.iter().any(|req| req == b))
+                .collect();
+            if overlap.is_empty() {
+                eprintln!(
+                    "  {} skipping suite '{}' (supports {}; requested --browsers={})",
+                    console::style("–").dim(),
+                    suite.name,
+                    suite.supported_browsers.join(","),
+                    browsers.join(","),
+                );
+                continue;
+            }
+            if !suite.reads_browsers_env && overlap.len() < suite.supported_browsers.len() {
+                let mut extra = Vec::with_capacity(overlap.len());
+                for b in overlap {
+                    extra.push(format!("--project={b}"));
+                }
+                suite_project_args.insert(suite.name, extra);
+            }
+        }
+        suites.push(suite);
+    }
 
     if suites.is_empty() {
-        eprintln!("  No test suites with package.json found");
+        eprintln!("  No matching test suites found for the selected options");
         return ExitCode::FAILURE;
     }
 
@@ -478,9 +601,13 @@ pub fn run(args: &[String]) -> ExitCode {
                 suite.test_script
             };
             let done = completed.clone();
+            let extra_args = suite_project_args
+                .get(suite.name)
+                .cloned()
+                .unwrap_or_default();
             Some(thread::spawn(move || {
                 let start = Instant::now();
-                let (success, output) = run_test(&name, &dir, test_script);
+                let (success, output) = run_test(&name, &dir, test_script, &extra_args);
                 let elapsed = start.elapsed().as_secs_f64();
                 let n = done.fetch_add(1, Ordering::SeqCst) + 1;
                 let icon = if success {
@@ -559,8 +686,13 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
-fn run_test(name: &str, dir: &Path, script: &str) -> (bool, String) {
-    let mut cmd = util::build_command("pnpm", &[script]);
+fn run_test(name: &str, dir: &Path, script: &str, extra_args: &[String]) -> (bool, String) {
+    let mut args: Vec<&str> = Vec::with_capacity(extra_args.len() + 1);
+    args.push(script);
+    for arg in extra_args {
+        args.push(arg.as_str());
+    }
+    let mut cmd = util::build_command("pnpm", &args);
     cmd.current_dir(dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

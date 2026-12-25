@@ -24,12 +24,10 @@ function invalidRoots(): Error {
 /** Reject malformed implicit attribute metadata before registration. */
 export function validateTemplateAttributeRoots(meta: TemplateMeta): void {
   const roots = meta.tr;
-  if (!Array.isArray(roots) || roots.length === 0 || meta.f) throw invalidRoots();
+  if (!Array.isArray(roots) || !roots.length || meta.f) throw invalidRoots();
   for (const root of roots) {
     if (typeof root !== 'string' || !root) throw invalidRoots();
-    for (let i = 0; i < root.length; i++) {
-      if (root.charCodeAt(i) > 127) throw invalidRoots();
-    }
+    for (let i = 0; i < root.length; i++) if (root.charCodeAt(i) > 127) throw invalidRoots();
   }
 }
 

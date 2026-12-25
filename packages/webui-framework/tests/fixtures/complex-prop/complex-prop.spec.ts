@@ -18,7 +18,7 @@ test.describe('complex-prop: parent array changes propagate to child for-loop', 
     await page.goto('/complex-prop/fixture.html');
     await page.waitForFunction(() => {
       const el = document.querySelector('#host') as any;
-      return el && el.$ready === true;
+      return el && el.matches(':defined');
     });
   });
 
@@ -50,7 +50,7 @@ test.describe('complex-prop: parent array changes propagate to child for-loop', 
       ) as any;
       return (
         customElements.get('test-delayed-prop-child') !== undefined &&
-        child?.$ready === true
+        child?.matches(':defined') === true
       );
     });
     const result = await page.evaluate(() => {
@@ -150,7 +150,7 @@ test.describe('complex-prop: parent-first SSR hydration', () => {
     await page.goto('/complex-prop/fixture.html?definitionOrder=parent-first');
     await page.waitForFunction(() => {
       const el = document.querySelector('#host') as any;
-      return el && el.$ready === true;
+      return el && el.matches(':defined');
     });
 
     const result = await page.evaluate(() => {
@@ -183,7 +183,7 @@ test.describe('complex-prop: parent-first SSR hydration', () => {
     await page.waitForFunction(() => {
       const host = document.querySelector('#host') as any;
       const list = host?.shadowRoot?.querySelector('test-item-list') as any;
-      return host?.$ready === true && list?.$ready === true;
+      return host?.matches(':defined') === true && list?.matches(':defined') === true;
     });
 
     const result = await page.evaluate(() => {
@@ -213,7 +213,7 @@ test.describe('complex-prop: SSR conditional blocks trust server-rendered conten
     await page.goto('/complex-prop/fixture.html');
     await page.waitForFunction(() => {
       const el = document.querySelector('#host') as any;
-      return el && el.$ready === true;
+      return el && el.matches(':defined');
     });
   });
 

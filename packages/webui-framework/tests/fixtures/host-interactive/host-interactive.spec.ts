@@ -13,7 +13,7 @@ test.describe('host-interactive fixture', () => {
     await page.waitForSelector('test-host-toggle');
     await page.waitForFunction(() => {
       const el = document.querySelector('test-host-toggle');
-      return el && (el as any).$ready === true;
+      return el && el.matches(':defined');
     });
   });
 

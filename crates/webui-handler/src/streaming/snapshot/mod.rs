@@ -332,6 +332,50 @@ impl SessionStateView<'_> {
 }
 
 #[cfg(feature = "streaming-tape")]
+#[inline]
+fn overlay_tape_whole_key_into_json(
+    target: &mut Map<String, Value>,
+    key: &str,
+    incoming: StateRef<'_>,
+    changed_keys: &mut ChangedStateKeys,
+) -> bool {
+    let same = target
+        .get(key)
+        .is_some_and(|slot| StateRef::from_json_value(slot).value_equals(incoming));
+    if !same {
+        target.insert(key.to_owned(), incoming.to_value());
+        changed_keys.record(key);
+        return true;
+    }
+    false
+}
+
+#[cfg(feature = "streaming-tape")]
+#[inline]
+fn overlay_tape_event_root_into_json(
+    target: &mut Map<String, Value>,
+    root: &crate::hydration_reads::FrozenEventRoot,
+    incoming: StateRef<'_>,
+    changed_keys: &mut ChangedStateKeys,
+) -> bool {
+    let key = root.key.as_ref();
+    let same = target
+        .get(key)
+        .is_some_and(|slot| event_root_unchanged(root, incoming, StateRef::from_json_value(slot)));
+    if !same {
+        let projected = if root.is_whole() {
+            incoming.to_value()
+        } else {
+            root.snapshot_state_ref(incoming)
+        };
+        target.insert(key.to_owned(), projected);
+        changed_keys.record(key);
+        return true;
+    }
+    false
+}
+
+#[cfg(feature = "streaming-tape")]
 fn overlay_tape_into_json(
     frozen: &mut Value,
     tape_view: JsonTape<'_>,
@@ -347,36 +391,38 @@ fn overlay_tape_into_json(
     let target = frozen
         .as_object_mut()
         .ok_or_else(non_object_snapshot_error)?;
+    let source_len = source.len();
+    if source_len == 0 || plan.total_key_count() == 0 {
+        return Ok(false);
+    }
     let mut changed = false;
+    if !crate::serde_json_preserves_order() && plan.prefer_incoming_scan_for_tape(source_len) {
+        source.for_each_entry(&mut |key, incoming| {
+            let entry_changed = if plan.contains_key(key) {
+                overlay_tape_whole_key_into_json(target, key, incoming, changed_keys)
+            } else if let Some(root) = plan.find_event(key) {
+                overlay_tape_event_root_into_json(target, root, incoming, changed_keys)
+            } else {
+                false
+            };
+            if entry_changed {
+                changed = true;
+            }
+        });
+        return Ok(changed);
+    }
     for key in &plan.keys {
-        let Some(incoming) = source.get(key.as_ref()) else {
-            continue;
-        };
-        let same = target
-            .get(key.as_ref())
-            .is_some_and(|slot| StateRef::from_json_value(slot).value_equals(incoming));
-        if !same {
-            target.insert(key.to_string(), incoming.to_value());
-            changed_keys.record(key);
-            changed = true;
+        if let Some(incoming) = source.get(key.as_ref()) {
+            if overlay_tape_whole_key_into_json(target, key, incoming, changed_keys) {
+                changed = true;
+            }
         }
     }
     for root in &plan.events {
-        let Some(incoming) = source.get(root.key.as_ref()) else {
-            continue;
-        };
-        let same = target.get(root.key.as_ref()).is_some_and(|slot| {
-            event_root_unchanged(root, incoming, StateRef::from_json_value(slot))
-        });
-        if !same {
-            let projected = if root.is_whole() {
-                incoming.to_value()
-            } else {
-                root.snapshot_state_ref(incoming)
-            };
-            target.insert(root.key.to_string(), projected);
-            changed_keys.record(&root.key);
-            changed = true;
+        if let Some(incoming) = source.get(root.key.as_ref()) {
+            if overlay_tape_event_root_into_json(target, root, incoming, changed_keys) {
+                changed = true;
+            }
         }
     }
     Ok(changed)

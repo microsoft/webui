@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '../../../src/runtime.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 /**
  * Hydration benchmark fixture.
  *
@@ -20,7 +20,7 @@ import { startRuntime } from '../../../src/runtime.js';
  * mean over many instances instead of a single noisy sample.
  */
 
-import { WebUIElement, observable } from '../../../src/index.js';
+import { WebUIElement, observable } from '@microsoft/webui-framework';
 
 startRuntime();
 
