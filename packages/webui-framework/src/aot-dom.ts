@@ -20,7 +20,7 @@ import {
   leaveFormHydration,
   shouldPreserveFormEdit,
 } from './form-preservation.js';
-import { blockRenderWork, observingRender, renderWork } from './render-completion-contract.js';
+import { blockRenderWork, renderWork } from './render-completion-contract.js';
 import { batchingRender, FLUSH_UPDATES } from './render-scheduler.js';
 import { isConditionTruthy } from './template-conditions.js';
 import { registerTrustedTemplateBlock, setTemplateContent } from './trusted-types-policy.js';
