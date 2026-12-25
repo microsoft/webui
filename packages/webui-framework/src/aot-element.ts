@@ -91,6 +91,7 @@ const pendingDefinitions = new Map<string, CustomElementConstructor>();
 let bootstrapKnownTags: Set<string> | undefined;
 let aotRuntimeReady = false;
 let aotStartQueued = false;
+let pendingStaticHosts: (() => void) | undefined;
 let webuiDataParsed = false;
 let activeLeases: Set<() => void> | undefined;
 let staticHostHook: ((tag: string, spec: AotComponentSpec) => void) | undefined;
@@ -847,7 +848,7 @@ export class AotElement extends HTMLElement implements AotHost {
     return requestWhenRendered(this, unavailable, callback);
   }
 
-  [RENDER](requireKnown = false): void {
+  [RENDER](requireKnown = false, full = false): void {
     if (!this[RENDER_PENDING]) return;
     if (!this.$ready || !this.$r) { this.$dp = null; finishRender(this); return; }
     const prevRelaxed = this.$x;
@@ -857,13 +858,13 @@ export class AotElement extends HTMLElement implements AotHost {
         const dirty = this.$dp;
         this.$dp = null;
         if (typeof dirty === 'string') {
-          this.$r.up(this, this.$r, void 0, dirty, requireKnown, false);
+          this.$r.up(this, this.$r, void 0, dirty, requireKnown, full);
         } else {
           const iter = dirty.values();
           let step = iter.next();
           try {
             while (!step.done) {
-              this.$r.up(this, this.$r, void 0, step.value, requireKnown, false);
+              this.$r.up(this, this.$r, void 0, step.value, requireKnown, full);
               step = iter.next();
             }
           } catch (error) {
@@ -876,7 +877,7 @@ export class AotElement extends HTMLElement implements AotHost {
           }
         }
         const wc = resolveWildcards(this);
-        if (wc) for (let i = 0; i < wc.length; i++) this.$r.up(this, this.$r, void 0, wc[i], requireKnown, false);
+        if (wc) for (let i = 0; i < wc.length; i++) this.$r.up(this, this.$r, void 0, wc[i], requireKnown, full);
       }
     } catch (error) {
       renderWork?.x(this, error);
@@ -1179,7 +1180,7 @@ function mountHost(
           host['$dr'] = undefined;
           for (const key of writes) markDirtyKey(host, key);
           enqueueRender(host);
-          host[RENDER](true);
+          host[RENDER](true, true);
         } else if (host[RENDER_PENDING]) {
           host[RENDER](true);
         }
@@ -1390,7 +1391,7 @@ export interface AotRuntimeOptions {
  * (without parsing JSON `TemplateMeta`), and activates all deferred component
  * definitions in one hydration batch.
  */
-function activateAotRuntime(options?: AotRuntimeOptions): void {
+function activateAotRuntime(staticHosts?: () => void): void {
   loadBootstrapData();
   installHydrationLifecycle();
   if (typeof window < 'u' && window.addEventListener) {
@@ -1399,7 +1400,7 @@ function activateAotRuntime(options?: AotRuntimeOptions): void {
   if (aotRuntimeReady) return;
 
   let deferredStaticBoot: Record<string, unknown> | undefined;
-  if (options?.staticHosts) {
+  if (staticHosts) {
     if (typeof window < 'u') {
       ((window.__webui ??= {}) as { __th?: number }).__th = 1;
       deferredStaticBoot = window.__webui?.state;
@@ -1439,11 +1440,11 @@ function activateAotRuntime(options?: AotRuntimeOptions): void {
       return true;
     });
   } finally {
-    if (options?.staticHosts) {
+    if (staticHosts) {
       if (started) {
         setTimeout(() => {
           try {
-            options.staticHosts!();
+            staticHosts();
           } finally {
             deferredStaticBoot = undefined;
           }
@@ -1460,6 +1461,7 @@ export function startRuntime(options?: AotRuntimeOptions): void {
   if (s) for (const f of typeof s === 'function' ? [s] : s) f();
   options?.renderCompletion?.();
   if (options?.templates) registerAotTemplates(options.templates, options.componentStyles, options.buildId);
+  if (options?.staticHosts) pendingStaticHosts = options.staticHosts;
   if (aotRuntimeReady) return;
   if (typeof document < 'u' && document.readyState === 'loading') {
     if (aotStartQueued) return;
@@ -1468,11 +1470,15 @@ export function startRuntime(options?: AotRuntimeOptions): void {
       'DOMContentLoaded',
       () => {
         aotStartQueued = false;
-        activateAotRuntime(options);
+        const sh = pendingStaticHosts;
+        pendingStaticHosts = undefined;
+        activateAotRuntime(sh);
       },
       { once: true },
     );
     return;
   }
-  activateAotRuntime(options);
+  const sh = pendingStaticHosts;
+  pendingStaticHosts = undefined;
+  activateAotRuntime(sh);
 }

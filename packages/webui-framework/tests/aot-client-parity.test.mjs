@@ -742,7 +742,7 @@ test("AOT runtime review regressions: bootstrap removal, Object.hasOwn getSSRSta
     css: "style",
     keepClientTemplates: true,
     staticHosts: true,
-    initialState: { heading: "FromSSR", count: 7 },
+    initialState: { heading: "FromSSR", count: 7, items: [{ id: 1, label: "SSRItem" }] },
     componentImports: ["reg-box/reg-box.ts"],
     files: {
       "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><reg-box></reg-box><static-badge></static-badge><script type="module" src="/app.js"></script></body></html>`,
@@ -757,7 +757,7 @@ test("AOT runtime review regressions: bootstrap removal, Object.hasOwn getSSRSta
         }
         RegBox.define("reg-box");
       `,
-      "static-badge/static-badge.html": `<template><em class="badge">{{heading}}</em></template>`,
+      "static-badge/static-badge.html": `<template><em class="badge">{{heading}}</em><ul><for each="it in items" key="{{it.id}}"><li class="st-it">{{it.label}}</li></for></ul></template>`,
     },
   });
 
@@ -783,7 +783,7 @@ test("AOT runtime review regressions: bootstrap removal, Object.hasOwn getSSRSta
       const badge = document.querySelector("static-badge");
       // Verify static-badge stayed dormant at startup (no AotView allocated before first write)
       const dormantBeforeWrite = badge.$r === null && badge.$hydratedFromSSR === true;
-      badge.setState({ heading: "BadgeUpdated" });
+      badge.setState({ heading: "BadgeUpdated", items: [{ id: 1, label: "WokenItem" }] });
       await badge.$whenRendered();
       const hydratedAfterWrite = badge.$r !== null;
 
@@ -802,6 +802,7 @@ test("AOT runtime review regressions: bootstrap removal, Object.hasOwn getSSRSta
         dormantBeforeWrite,
         hydratedAfterWrite,
         badgeText: badge.querySelector(".badge")?.textContent,
+        wokenItemText: badge.querySelector(".st-it")?.textContent,
         preHead,
         preCnt,
       };
@@ -812,6 +813,7 @@ test("AOT runtime review regressions: bootstrap removal, Object.hasOwn getSSRSta
     assert.equal(res.dormantBeforeWrite, true, "StaticAotHost must stay dormant on SSR startup");
     assert.equal(res.hydratedAfterWrite, true, "StaticAotHost must wake up on first client state write");
     assert.equal(res.badgeText, "BadgeUpdated", "staticHosts should hydrate on first write and accept updates");
+    assert.equal(res.wokenItemText, "WokenItem", "same-key collection write waking a dormant static host must patch SSR row text");
     assert.equal(res.preHead, "PreHead");
     assert.equal(res.preCnt, "42", "pre-connect setState() must persist template-only state before connectedCallback");
     assert.deepEqual(errors, []);
