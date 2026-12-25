@@ -436,14 +436,21 @@ export function _sc(
   el[name] = value;
 }
 
-/** Patch a raw HTML (`{{{...}}}`) comment-bounded range (Trusted Types enforced by browser). */
+/** Patch a raw HTML (`{{{...}}}`) comment-bounded range or raw-text element node (Trusted Types enforced by browser). */
 export function _raw(
   startNode: Node | undefined,
   state: AotRawState | undefined,
   value: string,
   ownerView: AotView,
 ): void {
-  if (!startNode || !state || state.v === value) return;
+  if (!startNode) return;
+  if (!state) {
+    if (startNode.nodeType === 3 && (startNode as CharacterData).data !== value) {
+      (startNode as CharacterData).data = value;
+    }
+    return;
+  }
+  if (state.v === value) return;
   const start = startNode as Comment;
   const end = state.e;
   const range = document.createRange();

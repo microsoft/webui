@@ -464,6 +464,26 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
         }),
         { numRuns: 150, seed: 0xa07_11fe },
       );
+
+      // Destroying an unhydrated host must restore captured pre-upgrade properties.
+      const preHost = Object.create(AotElement.prototype) as unknown as InstanceType<typeof AotElement> & MockEl & { label?: string };
+      preHost.nodeType = 1;
+      preHost.localName = 'fc-aot-box';
+      preHost.isConnected = true;
+      preHost.shadowRoot = null;
+      preHost.parentElement = null;
+      preHost.assignedSlot = null;
+      preHost._nodes = [];
+      preHost.$pu = { label: 'preserved-before-hydration' };
+      preHost.$pk = true;
+      Object.defineProperty(preHost, 'label', {
+        configurable: true,
+        get: () => preHost.$pu?.label,
+        set: (v: unknown) => { if (preHost.$pu) preHost.$pu.label = v; },
+      });
+      preHost.$destroy();
+      assert.equal(preHost.label, 'preserved-before-hydration');
+      assert.equal(Object.getOwnPropertyDescriptor(preHost, 'label')?.value, 'preserved-before-hydration');
     } finally {
       Object.assign(globalThis, prevGlobal);
     }

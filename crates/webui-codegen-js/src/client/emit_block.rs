@@ -124,60 +124,88 @@ pub(crate) fn emit_component(
     Ok(())
 }
 
-/// Iteratively analyze lexical scopes and leaf-row eligibility for all blocks in a component.
+/// Iteratively analyze lexical scopes and leaf-row eligibility for all blocks in a component
+/// using an O(V + E) monotone lattice (at most 3 state transitions per block, zero chain explosion).
 fn analyze_blocks(meta: &ComponentMeta) -> Vec<BlockAnalysis> {
     let count = meta.blocks.len();
     let mut used_by_cond = vec![false; count];
     let mut used_in_foreign = vec![false; count];
     let mut repeat_vars: Vec<Option<Option<String>>> = vec![None; count];
-    // For each block: None = unvisited, Some(Some(chain)) = unique outer chain, Some(None) = dynamic.
+    // Per-block merged outer scope chain (enclosing frames ABOVE block `bi`):
+    // None = unvisited, Some(Some(chain)) = unique outer chain, Some(None) = dynamic.
     let mut outer_chains: Vec<Option<Option<Vec<String>>>> = vec![None; count];
+    // Per-block merged body scope chain (frames VISIBLE INSIDE block `bi`).
+    let mut body_chains: Vec<Option<Option<Vec<String>>>> = vec![None; count];
 
-    // Worklist: (section_idx: None for root or Some(bi), enclosing_vars_outer_to_inner or None for dynamic, in_foreign_ns)
-    let mut queue: Vec<(Option<usize>, Option<Vec<String>>, bool)> =
-        vec![(None, Some(Vec::new()), false)];
-    let mut visited_states: HashSet<(Option<usize>, Option<Vec<String>>, bool)> = HashSet::new();
-    visited_states.insert((None, Some(Vec::new()), false));
+    let mut queue: Vec<Option<usize>> = vec![None];
+    let mut in_queue_root = true;
+    let mut in_queue = vec![false; count];
 
-    while let Some((sec, chain, parent_foreign)) = queue.pop() {
-        let block = match sec {
-            None => &meta.root,
-            Some(bi) => &meta.blocks[bi],
+    while let Some(sec) = queue.pop() {
+        let (block, cur_body_chain, parent_foreign) = match sec {
+            None => {
+                in_queue_root = false;
+                (&meta.root, Some(Vec::new()), false)
+            }
+            Some(bi) => {
+                in_queue[bi] = false;
+                (
+                    &meta.blocks[bi],
+                    body_chains[bi].clone().flatten(),
+                    used_in_foreign[bi],
+                )
+            }
         };
         let section_foreign = parent_foreign || html_has_foreign_container(&block.html);
+
         for c in &block.conds {
-            if c.block_index >= count {
+            let bi = c.block_index;
+            if bi >= count {
                 continue;
             }
-            used_by_cond[c.block_index] = true;
-            if section_foreign {
-                used_in_foreign[c.block_index] = true;
+            used_by_cond[bi] = true;
+            let mut changed = false;
+            if section_foreign && !used_in_foreign[bi] {
+                used_in_foreign[bi] = true;
+                changed = true;
             }
-            merge_outer_chain(&mut outer_chains[c.block_index], chain.as_deref());
-            if visited_states.insert((Some(c.block_index), chain.clone(), section_foreign)) {
-                queue.push((Some(c.block_index), chain.clone(), section_foreign));
+            if merge_outer_chain(&mut outer_chains[bi], cur_body_chain.as_deref()) {
+                changed = true;
+            }
+            if merge_outer_chain(&mut body_chains[bi], cur_body_chain.as_deref()) {
+                changed = true;
+            }
+            if changed && !in_queue[bi] {
+                in_queue[bi] = true;
+                queue.push(Some(bi));
             }
         }
+
         for r in &block.repeats {
-            if r.block_index >= count {
+            let bi = r.block_index;
+            if bi >= count {
                 continue;
             }
-            if section_foreign {
-                used_in_foreign[r.block_index] = true;
+            let mut changed = false;
+            if section_foreign && !used_in_foreign[bi] {
+                used_in_foreign[bi] = true;
+                changed = true;
             }
-            match &mut repeat_vars[r.block_index] {
-                slot @ None => *slot = Some(Some(r.item_var.clone())),
-                Some(Some(existing)) if existing != &r.item_var => *existing = String::new(),
+            match &mut repeat_vars[bi] {
+                slot @ None => {
+                    *slot = Some(Some(r.item_var.clone()));
+                    changed = true;
+                }
+                Some(Some(existing)) if existing != &r.item_var => {
+                    *existing = String::new();
+                    changed = true;
+                }
                 _ => {}
             }
-            // Keep the full runtime ScopeFrame stack (including shadowed frames) so
-            // static `.p` hop counts always match runtime `s.p` chains exactly.
-            merge_outer_chain(&mut outer_chains[r.block_index], chain.as_deref());
-
-            // Beyond tracked depth (8 frames), transition to a bounded dynamic-scope state (`None`)
-            // and continue traversing so shared descendant blocks still get analyzed for dynamic
-            // scope and foreign-namespace ancestry without losing cycle termination.
-            let next_chain = match &chain {
+            if merge_outer_chain(&mut outer_chains[bi], cur_body_chain.as_deref()) {
+                changed = true;
+            }
+            let next_body = match &cur_body_chain {
                 Some(c) if c.len() < 8 => {
                     let mut next = c.clone();
                     next.push(r.item_var.clone());
@@ -185,11 +213,16 @@ fn analyze_blocks(meta: &ComponentMeta) -> Vec<BlockAnalysis> {
                 }
                 _ => None,
             };
-            if visited_states.insert((Some(r.block_index), next_chain.clone(), section_foreign)) {
-                queue.push((Some(r.block_index), next_chain, section_foreign));
+            if merge_outer_chain(&mut body_chains[bi], next_body.as_deref()) {
+                changed = true;
+            }
+            if changed && !in_queue[bi] {
+                in_queue[bi] = true;
+                queue.push(Some(bi));
             }
         }
     }
+    let _ = in_queue_root;
 
     let mut out = Vec::with_capacity(count);
     for bi in 0..count {
@@ -277,14 +310,25 @@ fn html_has_foreign_container(html: &str) -> bool {
     false
 }
 
-fn merge_outer_chain(slot: &mut Option<Option<Vec<String>>>, incoming: Option<&[String]>) {
+fn merge_outer_chain(slot: &mut Option<Option<Vec<String>>>, incoming: Option<&[String]>) -> bool {
     match (slot, incoming) {
-        (s, None) => *s = Some(None),
-        (s @ None, Some(inc)) => *s = Some(Some(inc.to_vec())),
+        (s, None) => {
+            if matches!(s, Some(None)) {
+                false
+            } else {
+                *s = Some(None);
+                true
+            }
+        }
+        (s @ None, Some(inc)) => {
+            *s = Some(Some(inc.to_vec()));
+            true
+        }
         (s @ Some(Some(_)), Some(inc)) if s.as_ref().and_then(|v| v.as_deref()) != Some(inc) => {
             *s = Some(None);
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -1073,20 +1117,19 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             if tx_len > 0 {
                 let marker_bounds = compute_text_marker_boundaries(block);
                 if block.has_raw_text() {
-                    let _ = writeln!(&mut body, "  v.rw=new Array({tx_len});");
+                    let _ = writeln!(&mut body, "  v.rw=new Array({tx_len});\n  let _rwc=0;");
                 }
-                let mut raw_idx = 0usize;
                 for (i, t) in block.texts.iter().enumerate() {
                     let p_expr = el_ref(t.slot.parent, false, "rt", "_e");
                     if t.raw {
-                        let _ = writeln!(&mut body, "  const _rr{i}=_si.w[{raw_idx}];");
-                        let _ = write!(
+                        self.ctx.imports.need("_ft");
+                        let _ = writeln!(
                             &mut body,
-                            "  if(_rr{i}){{v.t[{i}]=_rr{i}[0];v.rw[{i}]={{e:_rr{i}[1],v:"
+                            "  const _rr{i}=_si.w[_rwc];\n  if(_rr{i}&&_rr{i}[0]?.parentNode==={p_expr}){{_rwc++;v.t[{i}]=_rr{i}[0];v.rw[{i}]={{e:_rr{i}[1],v:"
                         );
                         self.emit_parts_known_or_undef(&mut body, &t.parts, &mut uses_tmp)?;
-                        body.push_str("};}\n");
-                        raw_idx += 1;
+                        let _ =
+                            writeln!(&mut body, "}};}}else if({p_expr})v.t[{i}]=_ft({p_expr});");
                     } else {
                         self.ctx.imports.need("_ft");
                         let mb = marker_bounds[i];

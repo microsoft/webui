@@ -601,10 +601,20 @@ pub(crate) fn parse_component_meta(tag: &str, json: &str) -> Result<ComponentMet
         _ => false,
     };
 
-    let work_policy = obj
-        .get("wp")
-        .and_then(Value::as_u64)
-        .and_then(|v| u8::try_from(v).ok());
+    let work_policy = match obj.get("wp") {
+        None => None,
+        Some(v) => {
+            let raw = v
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or_else(|| {
+                    CodegenError::InvalidProtocol(format!(
+                        "invalid `wp` work policy for <{tag}>: expected u8 integer"
+                    ))
+                })?;
+            Some(raw)
+        }
+    };
 
     if let Some(wp) = work_policy.filter(|&w| w != 0) {
         return Err(unsupported_client_feature(format!(

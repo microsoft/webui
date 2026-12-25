@@ -520,4 +520,51 @@ RefLeaf.define("ref-leaf");"#,
     }
     let cyc_err = emit_js_client(&cyclic_cond, &JsClientOptions::default()).unwrap_err();
     assert!(cyc_err.to_string().contains("cyclic conditional"));
+
+    // Malformed `wp` values must return InvalidProtocol instead of silently becoming None.
+    for bad_wp in [r#""2""#, "1.5", "-1", "null", "300"] {
+        let mut bad_wp_proto = built.protocol.clone();
+        if let Some(comp) = bad_wp_proto.components.get_mut("cond-box") {
+            comp.template_json = format!(r#"{{"v":8,"h":"<div></div>","l":[3,1],"wp":{bad_wp}}}"#);
+        }
+        let err = emit_js_client(&bad_wp_proto, &JsClientOptions::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid `wp`"),
+            "expected invalid `wp` error for {bad_wp}, got: {err}"
+        );
+    }
+
+    // Raw text inside `<style>` alongside raw HTML inside `<div>` must match `_si.w` by parentNode.
+    let raw_style_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><raw-style></raw-style></body></html>"#,
+        ),
+        (
+            "raw-style/raw-style.html",
+            r#"<template><style>{{{css}}}</style><div>{{{html}}}</div></template>"#,
+        ),
+        (
+            "raw-style/raw-style.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework/aot.js";
+export class RawStyle extends WebUIElement {
+  @observable css = "";
+  @observable html = "";
+}
+RawStyle.define("raw-style");"#,
+        ),
+    ]);
+    let raw_style_built = build(BuildOptions {
+        app_dir: raw_style_app.path().to_path_buf(),
+        plugin: Some(Plugin::WebUI),
+        keep_client_templates: true,
+        ..BuildOptions::default()
+    })
+    .expect("raw-style build");
+    let raw_style_out =
+        emit_js_client(&raw_style_built.protocol, &JsClientOptions::default()).expect("emit");
+    assert!(
+        raw_style_out.contains("parentNode==="),
+        "raw SSR ranges must match by parentNode so <style> doesn't steal <div>'s range:\n{raw_style_out}"
+    );
 }

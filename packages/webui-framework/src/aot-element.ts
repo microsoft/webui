@@ -594,12 +594,23 @@ function finishHostHydration(host: AotElement): void {
 
 // ── Pre-upgrade Property Capture ────────────────────────────────────
 
-function definePreUpgrade(host: Element, pu: Record<string, unknown>, k: string): void {
-  Object.defineProperty(host, k, {
-    configurable: true,
-    get: () => pu[k],
-    set: (v: unknown) => { if (host.matches(':defined')) pu[k] = v; },
-  });
+function definePreUpgrade(
+  host: Element,
+  pu: Record<string, unknown>,
+  k: string,
+  mode?: 2,
+): void {
+  Object.defineProperty(
+    host,
+    k,
+    mode === 2
+      ? { configurable: true, enumerable: true, writable: true, value: pu[k] }
+      : {
+          configurable: true,
+          get: () => pu[k],
+          set: (v: unknown) => { if (host.matches(':defined')) pu[k] = v; },
+        },
+  );
 }
 
 function capturePreUpgrade(host: AotElement, observables: ReadonlySet<string>): void {
@@ -615,17 +626,24 @@ function capturePreUpgrade(host: AotElement, observables: ReadonlySet<string>): 
   }
 }
 
-function takePreUpgrade(host: AotElement): Record<string, unknown> | undefined {
+function takePreUpgrade(host: AotElement, mode?: 2): Record<string, unknown> | undefined {
   const pu = host.$pu;
   if (!pu) return undefined;
   const connected = host.$pk;
   host.$pk = undefined;
   host.$pu = undefined;
   const rec = host as unknown as Record<string, unknown>;
+  const dr = host['$dr'];
   for (const k in pu) {
     const d = Object.getOwnPropertyDescriptor(rec, k);
-    if (d && 'value' in d && !connected) pu[k] = d.value;
-    delete rec[k];
+    const data = d && 'value' in d;
+    if (data && !connected) pu[k] = d.value;
+    if (mode === 2) {
+      if (d) definePreUpgrade(host, pu, k, 2);
+      else if (!dr?.has(k)) rec[k] = pu[k];
+    } else {
+      delete rec[k];
+    }
   }
   return pu;
 }
@@ -768,7 +786,7 @@ export class AotElement extends HTMLElement implements AotHost {
   $destroy(): void {
     this.$dq = 0;
     const hasGuard = styleGuarded.delete(this);
-    takePreUpgrade(this);
+    takePreUpgrade(this, 2);
     destroyRenderWork(this);
     takePendingParentState(this);
     if (this.shadowRoot || hasGuard) {
