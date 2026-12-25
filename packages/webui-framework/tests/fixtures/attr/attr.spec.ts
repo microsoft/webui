@@ -317,4 +317,69 @@ test.describe('attr fixture', () => {
 
     await expect(page.locator('test-attr .mixed-class')).toHaveAttribute('data-tag', 'prefix-live-suffix');
   });
+
+  test('$flush() commits reactive DOM updates synchronously without renderCompletion, including from Changed callbacks', async ({ page }) => {
+    const result = await page.locator('test-attr').first().evaluate((host) => {
+      const el = host as HTMLElement & {
+        label: string;
+        displayValue: string;
+        $flush(): void;
+        labelChanged(oldValue: unknown, value: string): void;
+        onAttrChange?: (name: string) => void;
+      };
+      const labelEl = el.shadowRoot!.querySelector('.label')!;
+      const displayEl = el.shadowRoot!.querySelector('.display')!;
+
+      el.label = 'SyncLabel';
+      el.displayValue = 'SyncValue';
+      const beforeFlush = { label: labelEl.textContent, display: displayEl.textContent };
+      el.$flush();
+      const afterFlush = { label: labelEl.textContent, display: displayEl.textContent };
+
+      // Re-entrant $flush() inside a <property>Changed callback must commit both
+      // the triggering property and any derived property written by the callback.
+      const proto = Object.getPrototypeOf(el) as typeof el;
+      const original = proto.labelChanged;
+      let observedInsideChanged: { label: string | null; display: string | null } | undefined;
+      proto.labelChanged = function (oldValue, value) {
+        original.call(this, oldValue, value);
+        this.displayValue = `${value}:derived`;
+        this.$flush();
+        observedInsideChanged = {
+          label: labelEl.textContent,
+          display: displayEl.textContent,
+        };
+      };
+      try {
+        el.label = 'Reentrant';
+      } finally {
+        proto.labelChanged = original;
+      }
+
+      // Calling $flush() inside attributeChangedCallback triggered by @attr reflection
+      // must also observe the written property already queued and committed.
+      let observedInACB: string | null = null;
+      el.onAttrChange = (name: string) => {
+        if (name === 'label') {
+          el.$flush();
+          observedInACB = labelEl.textContent;
+        }
+      };
+      try {
+        el.label = 'ReflectedSync';
+      } finally {
+        el.onAttrChange = undefined;
+      }
+
+      return { beforeFlush, afterFlush, observedInsideChanged, observedInACB };
+    });
+
+    expect(result).toEqual({
+      beforeFlush: { label: 'Status', display: 'Ready' },
+      afterFlush: { label: 'SyncLabel', display: 'SyncValue' },
+      observedInsideChanged: { label: 'Reentrant', display: 'Reentrant:derived' },
+      observedInACB: 'ReflectedSync',
+    });
+  });
 });
+

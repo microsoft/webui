@@ -93,8 +93,8 @@ export function setRenderCompletionState(
   renderWork = ops?.[7]?.(work) ?? work;
 }
 
-export function queueRenderWork(element: WorkElement, kind: number, immediate = false): boolean {
-  return ops ? ops[0](element, kind, immediate) : false;
+export function queueRenderWork(element: WorkElement, kind: number, immediate?: boolean): boolean {
+  return !!ops?.[0](element, kind, immediate);
 }
 
 export function finishRenderWork(element: WorkElement, kind: number): void {

@@ -1355,3 +1355,579 @@ test('whenHydrated resolves across real browser late upgrades, lazy/interaction 
   expect(result.streamedResult).toBe('stream-committed');
   expect(errors).toEqual([]);
 });
+
+test('$flush() and flush() synchronously commit multi-level descendants, refs, multi-host FIFO order, errors, and $whenRendered() waits', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'IntersectionObserver', {
+      value: class {
+        observe(): void {}
+        unobserve(): void {}
+        disconnect(): void {}
+      },
+    });
+  });
+  await page.goto('/render-completion/fixture.html');
+
+  const result = await page.evaluate(async () => {
+    const { flush } = window.__hydrationFixture as { flush: () => void };
+    const root = document.querySelector<RenderHost & {
+      showAction: boolean;
+      actionButton?: HTMLButtonElement;
+      $flush(): void;
+    }>('test-completion-root')!;
+    const child = root.shadowRoot!.querySelector<RenderHost & { $flush(): void }>('test-completion-child')!;
+
+    // 1. Multi-level parent -> child (@attr + valueChanged -> derived) -> leaf commits synchronously,
+    // and <if> w-ref is immediately focusable without awaiting a microtask.
+    root.value = '41';
+    root.showAction = true;
+    root.$flush();
+    const leafAfterFlush = child.shadowRoot!.querySelector('.action')!.textContent;
+    root.actionButton!.focus();
+    const focusedImmediately = root.shadowRoot!.activeElement === root.actionButton;
+
+    // 2. Multi-host FIFO flush ordering across siblings via top-level flush().
+    root.rows = [
+      { id: 'r1', value: '1' },
+      { id: 'r2', value: '2' },
+    ];
+    flush();
+    const row1 = root.shadowRoot!.querySelector<RenderHost & { $flush(): void }>('[data-row="r1"]')!;
+    const row2 = root.shadowRoot!.querySelector<RenderHost & { $flush(): void }>('[data-row="r2"]')!;
+    const leaf1 = row1.shadowRoot!.querySelector('test-completion-leaf')!;
+    const leaf2 = row2.shadowRoot!.querySelector('test-completion-leaf')!;
+    const origSetAttr = Element.prototype.setAttribute;
+    const order: string[] = [];
+    leaf1.setAttribute = function (name: string, val: string) {
+      order.push('r1');
+      return origSetAttr.call(this, name, val);
+    };
+    leaf2.setAttribute = function (name: string, val: string) {
+      order.push('r2');
+      return origSetAttr.call(this, name, val);
+    };
+    row2.value = '20';
+    row1.value = '10';
+    flush();
+    leaf1.setAttribute = origSetAttr;
+    leaf2.setAttribute = origSetAttr;
+    const multiHostText = [
+      row1.shadowRoot!.querySelector('.action')!.textContent,
+      row2.shadowRoot!.querySelector('.action')!.textContent,
+    ];
+
+    // 3. Error isolation: a throwing target propagates out of $flush(), rejects an active
+    // $whenRendered() wait, and does not poison queued siblings.
+    leaf1.setAttribute = () => {
+      throw new Error('row1 render boom');
+    };
+    row1.value = '100';
+    row2.value = '200';
+    const failedWait = row1.$whenRendered();
+    let caughtError: string | null = null;
+    try {
+      row1.$flush();
+    } catch (err) {
+      caughtError = (err as Error).message;
+    } finally {
+      leaf1.setAttribute = origSetAttr;
+    }
+    // Synchronously flush and read the sibling BEFORE any `await` so the
+    // scheduled microtask drain cannot satisfy this assertion.
+    row2.$flush();
+    const siblingAfterRecovery = row2.shadowRoot!.querySelector('.action')!.textContent;
+    let rejectedWaitError: string | null = null;
+    try {
+      await failedWait;
+    } catch (err) {
+      rejectedWaitError = (err as Error).message;
+    }
+
+    // 4. Interaction with $whenRendered(): sync $flush() commits immediately and active wait still resolves.
+    root.value = '77';
+    const pendingWait = root.$whenRendered(() => child.shadowRoot!.querySelector('.action')!.textContent);
+    root.$flush();
+    const syncTextDuringWait = child.shadowRoot!.querySelector('.action')!.textContent;
+    const awaitedText = await pendingWait;
+
+    // 5. $flush() on a deferred lazy host neither throws nor forces deferred hydration.
+    const lazy = root.shadowRoot!.querySelector<HTMLElement & { note: string; $flush(): void }>('test-completion-lazy')!;
+    lazy.note = 'still-deferred';
+    lazy.$flush();
+    const lazyOk = lazy.shadowRoot!.querySelector('span')!.textContent !== 'still-deferred';
+
+    return {
+      leafAfterFlush,
+      focusedImmediately,
+      order,
+      multiHostText,
+      caughtError,
+      rejectedWaitError,
+      siblingAfterRecovery,
+      syncTextDuringWait,
+      awaitedText,
+      lazyOk,
+    };
+  });
+
+  expect(result).toEqual({
+    leafAfterFlush: '42',
+    focusedImmediately: true,
+    order: ['r2', 'r1'],
+    multiHostText: ['11', '21'],
+    caughtError: 'row1 render boom',
+    rejectedWaitError: 'row1 render boom',
+    siblingAfterRecovery: '201',
+    syncTextDuringWait: '78',
+    awaitedText: '78',
+    lazyOk: true,
+  });
+  expect(errors).toEqual([]);
+});
+
+test('Changed removing its host skips scheduled DOM/child updates while same-turn reconnect still commits', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await page.goto('/render-completion/fixture.html');
+
+  const result = await page.evaluate(async () => {
+    const root = document.querySelector<RenderHost & { valueChanged(): void }>('test-completion-root')!;
+    const child = root.shadowRoot!.querySelector<RenderHost & { valueChanged(o: unknown, n: string): void }>('test-completion-child')!;
+
+    // 1. Same-turn remove + reconnect inside Changed still commits the write.
+    root.valueChanged = function () {
+      const parent = this.parentNode!;
+      this.remove();
+      parent.appendChild(this);
+    };
+    root.value = '30';
+    await root.$whenRendered();
+    const afterSameTurnReconnect = child.shadowRoot!.querySelector('.action')!.textContent;
+
+    // 2. Permanent removal inside Changed must skip scheduled DOM/child updates before teardown.
+    let childCallbacksAfterRemove = 0;
+    const origChildChanged = Object.getPrototypeOf(child).valueChanged as (o: unknown, n: string) => void;
+    child.valueChanged = function (o, n) {
+      childCallbacksAfterRemove++;
+      return origChildChanged.call(this, o, n);
+    };
+    root.valueChanged = function () {
+      this.remove();
+    };
+    root.value = '99';
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const leafAfterPermanentRemove = child.shadowRoot!.querySelector('.action')!.textContent;
+
+    delete (root as Partial<typeof root>).valueChanged;
+    delete (child as Partial<typeof child>).valueChanged;
+    return {
+      afterSameTurnReconnect,
+      childCallbacksAfterRemove,
+      leafAfterPermanentRemove,
+    };
+  });
+
+  expect(result).toEqual({
+    afterSameTurnReconnect: '31',
+    childCallbacksAfterRemove: 0,
+    leafAfterPermanentRemove: '31',
+  });
+  expect(errors).toEqual([]);
+});
+
+test('re-entrant $flush() from a child callback during SSR replay does not re-enter the hydrating host', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await page.addInitScript(() => {
+    const win = window as unknown as {
+      __beforeEarlyParentDefine?: () => void;
+    };
+    win.__beforeEarlyParentDefine = () => {
+      const parent = document.querySelector<HTMLElement & { earlyLabel: string; $flush(): void }>('test-completion-early-parent')!;
+      const child = parent.shadowRoot!.querySelector<HTMLElement & {
+        label: string;
+        labelChanged(): void;
+        $flush(): void;
+      }>('test-completion-early-child')!;
+      const origLabelChanged = Object.getPrototypeOf(child).labelChanged as () => void;
+      let parentRenderCalls = 0;
+      const hookWin = window as unknown as { __ssrReplayCheck?: { parentRenders: number; childFlushed: boolean } };
+      hookWin.__ssrReplayCheck = { parentRenders: 0, childFlushed: false };
+      child.labelChanged = function () {
+        origLabelChanged.call(this);
+        hookWin.__ssrReplayCheck!.childFlushed = true;
+        this.$flush();
+      };
+      // Trigger a pre-upgrade write on parent so SSR mount replays dirty bindings into child.
+      parent.earlyLabel = 'replayed-from-parent';
+      // Child is already defined (extends WebUIElement -> TemplateElement), so locate [RENDER] on TemplateElement.prototype.
+      let proto: object | null = Object.getPrototypeOf(child);
+      let renderSym: symbol | undefined;
+      while (proto && !renderSym) {
+        renderSym = Object.getOwnPropertySymbols(proto).find(s => s.description === 'render');
+        if (!renderSym) proto = Object.getPrototypeOf(proto);
+      }
+      if (proto && renderSym) {
+        const rec = proto as Record<symbol, (...args: unknown[]) => void>;
+        const origRender = rec[renderSym];
+        rec[renderSym] = function (this: Element, ...args: unknown[]) {
+          if (this === parent) {
+            parentRenderCalls++;
+            hookWin.__ssrReplayCheck!.parentRenders = parentRenderCalls;
+          }
+          return origRender.apply(this, args);
+        };
+      }
+    };
+  });
+  await page.goto('/render-completion/fixture.html');
+
+  const result = await page.evaluate(async () => {
+    const parent = document.querySelector<HTMLElement & { $whenRendered(): Promise<void> }>('test-completion-early-parent')!;
+    const child = parent.shadowRoot!.querySelector<HTMLElement & { label: string }>('test-completion-early-child')!;
+    await parent.$whenRendered();
+    const check = (window as unknown as { __ssrReplayCheck?: { parentRenders: number; childFlushed: boolean } }).__ssrReplayCheck;
+    return {
+      label: child.label,
+      text: child.shadowRoot!.querySelector('span')!.textContent,
+      childFlushed: check?.childFlushed ?? false,
+      parentRenders: check?.parentRenders ?? 0,
+    };
+  });
+
+  expect(result).toEqual({
+    label: 'replayed-from-parent',
+    text: 'replayed-from-parent',
+    childFlushed: true,
+    parentRenders: 1,
+  });
+  expect(errors).toEqual([]);
+});
+
+test('detach -> @attr write -> $flush() -> same-turn reconnect converges attribute and DOM, including ancestor disconnectedCallback window', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await page.goto('/render-completion/fixture.html');
+
+  const result = await page.evaluate(async () => {
+    const root = document.querySelector<HTMLElement & {
+      count: number;
+      value: string;
+      $flush(): void;
+      $whenRendered(): Promise<void>;
+      disconnectedCallback(): void;
+    }>('test-completion-root')!;
+    const child = root.shadowRoot!.querySelector<HTMLElement & {
+      value: string;
+      valueChanged(o: unknown, n: string): void;
+      $flush(): void;
+    }>('test-completion-child')!;
+    const leaf = child.shadowRoot!.querySelector<HTMLElement>('test-completion-leaf')!;
+    const parent = root.parentElement!;
+
+    // 1. Detach -> @attr write -> $flush() -> same-turn reconnect, including calling
+    //    $flush() and reading the DOM inside the reconnect Changed callback.
+    child.value = '10';
+    child.$flush();
+    const beforeDetach = { attr: child.getAttribute('value'), leaf: leaf.textContent?.trim() };
+
+    root.remove();
+    child.value = '42';
+    child.$flush();
+    const whileDetached = { attr: child.getAttribute('value'), leaf: leaf.textContent?.trim() };
+
+    const origChildChanged = Object.getPrototypeOf(child).valueChanged as (o: unknown, n: string) => void;
+    let leafInsideReconnectChanged: string | undefined;
+    child.valueChanged = function (o, n) {
+      origChildChanged.call(this, o, n);
+      if (n === '42' && leafInsideReconnectChanged === undefined) {
+        this.$flush();
+        leafInsideReconnectChanged = leaf.textContent?.trim();
+      }
+    };
+
+    parent.appendChild(root);
+    child.$flush();
+    delete (child as Partial<typeof child>).valueChanged;
+    const afterReconnect = { attr: child.getAttribute('value'), leaf: leaf.textContent?.trim() };
+
+    // 2. Write child @attr and call $flush() inside ancestor's disconnectedCallback
+    //    (after isConnected becomes false, BEFORE child.disconnectedCallback runs).
+    let leafDuringAncestorDisconnect: string | undefined;
+    let ancestorDisconnectRan = false;
+    if (!customElements.get('test-ancestor-disconnect-wrapper')) {
+      customElements.define('test-ancestor-disconnect-wrapper', class extends HTMLElement {
+        onDisconnect?: () => void;
+        disconnectedCallback(): void {
+          this.onDisconnect?.();
+        }
+      });
+    }
+    const wrapper = document.createElement('test-ancestor-disconnect-wrapper') as HTMLElement & {
+      onDisconnect?: () => void;
+    };
+    parent.appendChild(wrapper);
+    wrapper.appendChild(root);
+    child.$flush();
+    wrapper.onDisconnect = () => {
+      ancestorDisconnectRan = true;
+      child.value = '77';
+      child.$flush();
+      leafDuringAncestorDisconnect = leaf.textContent?.trim();
+    };
+
+    wrapper.remove();
+    parent.appendChild(wrapper);
+    child.$flush();
+    const afterAncestorDisconnectReconnect = {
+      attr: child.getAttribute('value'),
+      leaf: leaf.textContent?.trim(),
+    };
+
+    // 3. Ancestor reattaches ITSELF inside its disconnectedCallback after writing and flushing child.
+    let reattachedInsideDisconnect = false;
+    wrapper.onDisconnect = () => {
+      if (reattachedInsideDisconnect) return;
+      reattachedInsideDisconnect = true;
+      child.value = '63';
+      child.$flush();
+      parent.appendChild(wrapper);
+    };
+    wrapper.remove();
+    child.$flush();
+    const afterSelfReattachInDisconnect = {
+      attr: child.getAttribute('value'),
+      leaf: leaf.textContent?.trim(),
+    };
+
+    // 4. Both parent AND child change while detached, then same-turn reconnect
+    //    (must not ping-pong / overflow when parent attribute reaction precedes child echo).
+    wrapper.onDisconnect = undefined;
+    wrapper.remove();
+    root.value = '88';
+    child.value = '44';
+    parent.appendChild(wrapper);
+    root.$flush();
+    const afterBothDetachedReconnect = {
+      attr: child.getAttribute('value'),
+      prop: child.value,
+      leaf: leaf.textContent?.trim(),
+    };
+
+    return {
+      beforeDetach,
+      whileDetached,
+      leafInsideReconnectChanged,
+      afterReconnect,
+      ancestorDisconnectRan,
+      leafDuringAncestorDisconnect,
+      afterAncestorDisconnectReconnect,
+      afterSelfReattachInDisconnect,
+      afterBothDetachedReconnect,
+    };
+  });
+
+  expect(result).toEqual({
+    beforeDetach: { attr: '10', leaf: '11' },
+    whileDetached: { attr: '10', leaf: '11' },
+    leafInsideReconnectChanged: '43',
+    afterReconnect: { attr: '42', leaf: '43' },
+    ancestorDisconnectRan: true,
+    leafDuringAncestorDisconnect: '43',
+    afterAncestorDisconnectReconnect: { attr: '77', leaf: '78' },
+    afterSelfReattachInDisconnect: { attr: '63', leaf: '64' },
+    afterBothDetachedReconnect: {
+      attr: result.afterBothDetachedReconnect.prop,
+      prop: result.afterBothDetachedReconnect.prop,
+      leaf: String(Number(result.afterBothDetachedReconnect.prop) + 1),
+    },
+  });
+  expect(['44', '88']).toContain(result.afterBothDetachedReconnect.prop);
+  expect(errors).toEqual([]);
+});
+
+test('re-entrant $flush() in @attr attributeChangedCallback does not swallow nested external setAttribute() for the same attribute', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await page.goto('/render-completion/fixture.html');
+
+  const result = await page.evaluate(() => {
+    const root = document.querySelector<HTMLElement & { value: string }>('test-completion-root')!;
+    const existingChild = root.shadowRoot!.querySelector<HTMLElement & {
+      value: string;
+      valueChanged(o: unknown, n: string): void;
+    }>('test-completion-child')!;
+    const ChildCtor = existingChild.constructor as {
+      new (): HTMLElement & {
+        value: string;
+        $flush(): void;
+        attributeChangedCallback(name: string, oldVal: string | null, newVal: string | null): void;
+      };
+      observedAttributes: string[];
+    };
+
+    // Subclass the real @attr component so Chromium invokes our attributeChangedCallback
+    // synchronously inside reflectPropertyToAttribute's setAttribute('value', '50').
+    if (!customElements.get('test-reentrant-attr-child')) {
+      class ReentrantAttrChild extends ChildCtor {
+        static override get observedAttributes(): string[] {
+          return ChildCtor.observedAttributes;
+        }
+        override attributeChangedCallback(name: string, oldVal: string | null, newVal: string | null): void {
+          super.attributeChangedCallback(name, oldVal, newVal);
+          if (name === 'value' && newVal === '50') {
+            this.$flush();
+          }
+        }
+      }
+      // Share test-completion-child's compiled template under the subclass tag.
+      const templates = (window as unknown as { __webui?: { templates?: Record<string, unknown> } }).__webui?.templates;
+      if (templates?.['test-completion-child']) {
+        templates['test-reentrant-attr-child'] = templates['test-completion-child'];
+      }
+      customElements.define('test-reentrant-attr-child', ReentrantAttrChild);
+    }
+
+    const child = document.createElement('test-reentrant-attr-child') as HTMLElement & {
+      value: string;
+      $flush(): void;
+    };
+    document.body.appendChild(child);
+    const leaf = child.shadowRoot!.querySelector<HTMLElement>('test-completion-leaf')!;
+
+    // Queue a sibling render on root; when child's attributeChangedCallback calls $flush()
+    // mid-reflection, existingChild.valueChanged externally calls child.setAttribute('value', '99').
+    let nestedTriggered = false;
+    const origExistingChanged = Object.getPrototypeOf(existingChild).valueChanged as (o: unknown, n: string) => void;
+    existingChild.valueChanged = function (o, n) {
+      origExistingChanged.call(this, o, n);
+      if (n === '12' && !nestedTriggered) {
+        nestedTriggered = true;
+        child.setAttribute('value', '99');
+      }
+    };
+
+    root.value = '12';
+    child.value = '50';
+    child.$flush();
+    return {
+      nestedTriggered,
+      prop: child.value,
+      attr: child.getAttribute('value'),
+      leaf: leaf.textContent?.trim(),
+    };
+  });
+
+  expect(result).toEqual({
+    nestedTriggered: true,
+    prop: '99',
+    attr: '99',
+    leaf: '100',
+  });
+  expect(errors).toEqual([]);
+});
+
+test('nested $flush() inside a child callback draining a sibling that removes the parent skips remaining parent paths until same-turn reconnect', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await page.goto('/render-completion/fixture.html');
+
+  const result = await page.evaluate(() => {
+    const root = document.querySelector<HTMLElement & {
+      value: string;
+      showAction: boolean;
+      html: string;
+      $flush(): void;
+    }>('test-completion-root')!;
+    const child = root.shadowRoot!.querySelector<HTMLElement & {
+      value: string;
+      valueChanged(o: unknown, n: string): void;
+      $flush(): void;
+    }>('test-completion-child')!;
+    const parent = root.parentElement!;
+
+    // Create a sibling <test-completion-root> whose nested child binding is
+    // written ONLY during siblingRoot's [RENDER]() (never synchronously inside
+    // `siblingRoot.value = '200'`).
+    const siblingRoot = document.createElement('test-completion-root') as HTMLElement & {
+      value: string;
+    };
+    parent.appendChild(siblingRoot);
+    const siblingChild = siblingRoot.shadowRoot!.querySelector<HTMLElement & {
+      value: string;
+      valueChanged(o: unknown, n: string): void;
+    }>('test-completion-child')!;
+    const origChildChanged = Object.getPrototypeOf(child).valueChanged as (o: unknown, n: string) => void;
+
+    let siblingDisconnectedRoot = false;
+    let nestedFlushEntered = false;
+    siblingChild.valueChanged = function (o, n) {
+      origChildChanged.call(this, o, n);
+      if (n === '200' && !siblingDisconnectedRoot) {
+        siblingDisconnectedRoot = true;
+        root.remove();
+      }
+    };
+    child.valueChanged = function (o, n) {
+      origChildChanged.call(this, o, n);
+      if (n === '55') {
+        nestedFlushEntered = true;
+        // Re-entrantly drain the queued siblingRoot while root's [RENDER]() still
+        // has `showAction` and `html` pending.
+        this.$flush();
+      }
+    };
+
+    // Dirty three paths on root (`value`, `showAction`, `html`) plus a queued siblingRoot update.
+    root.showAction = false;
+    root.html = '';
+    root.$flush();
+    root.value = '55';
+    root.showAction = true;
+    root.html = 'replayed';
+    siblingRoot.value = '200';
+    // Verify sibling setter did NOT disconnect root prematurely before outer $flush().
+    const connectedBeforeOuterFlush = root.isConnected;
+    const disconnectedBeforeOuterFlush = siblingDisconnectedRoot;
+    root.$flush();
+
+    const buttonsWhileDisconnected = root.shadowRoot!.querySelectorAll('button').length;
+    const rawWhileDisconnected = root.shadowRoot!.querySelector('.raw')!.textContent;
+    const isConnectedAfterFlush = root.isConnected;
+
+    // Same-turn reconnect must replay both retained paths (`showAction` and `html`).
+    parent.appendChild(root);
+    root.$flush();
+    const buttonsAfterReconnect = root.shadowRoot!.querySelectorAll('button').length;
+    const rawAfterReconnect = root.shadowRoot!.querySelector('.raw')!.textContent;
+
+    siblingRoot.remove();
+    return {
+      connectedBeforeOuterFlush,
+      disconnectedBeforeOuterFlush,
+      nestedFlushEntered,
+      siblingDisconnectedRoot,
+      isConnectedAfterFlush,
+      buttonsWhileDisconnected,
+      rawWhileDisconnected,
+      buttonsAfterReconnect,
+      rawAfterReconnect,
+    };
+  });
+
+  expect(result).toEqual({
+    connectedBeforeOuterFlush: true,
+    disconnectedBeforeOuterFlush: false,
+    nestedFlushEntered: true,
+    siblingDisconnectedRoot: true,
+    isConnectedAfterFlush: false,
+    buttonsWhileDisconnected: 1,
+    rawWhileDisconnected: '',
+    buttonsAfterReconnect: 2,
+    rawAfterReconnect: 'replayed',
+  });
+  expect(errors).toEqual([]);
+});
+

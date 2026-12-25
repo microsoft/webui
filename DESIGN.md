@@ -517,13 +517,16 @@ an open Shadow root or a top-level Light DOM `<template>` wrapper provide an
 opt-in single-listener path across large repeated lists.
 
 One browser render scheduler owns the queue of ready component updates and
-drains their synchronous consequences in the same microtask. Resource-gated
-mounts retain explicit pending work without blocking unrelated ready updates.
-Completion observes this scheduler's work rather than maintaining a second
-index of queued updates; ordinary scheduling creates no per-component
-microtask closures or completion promises. Requested observation owns its
-transient indexes and callbacks; idle observation machinery is weakly cached,
-separately from pending ready and resource-gated work.
+drains their synchronous consequences in the same microtask, or on demand
+through an opt-in synchronous flush boundary (`$flush()` / `flush()`) that
+drains the same FIFO queue with bounded re-entrancy and error isolation without
+requiring completion observation. Resource-gated mounts retain explicit pending
+work without blocking unrelated ready updates. Completion observes this
+scheduler's work rather than maintaining a second index of queued updates;
+ordinary scheduling creates no per-component microtask closures or completion
+promises. Requested observation owns its transient indexes and callbacks; idle
+observation machinery is weakly cached, separately from pending ready and
+resource-gated work.
 
 Applications can observe completion of a finite, scoped batch of browser
 render work and its affected descendants through one author-facing completion

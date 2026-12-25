@@ -16,6 +16,16 @@ export class TestAttr extends WebUIElement {
   @attr({ mode: 'boolean', attribute: 'is-active' }) isActive = false;
   @observable itemId = '42';
   @observable tag = 'demo';
+  onAttrChange?: (name: string) => void;
+
+  override attributeChangedCallback(
+    name: string,
+    oldValue: string | null,
+    newValue: string | null,
+  ): void {
+    super.attributeChangedCallback(name, oldValue, newValue);
+    this.onAttrChange?.(name);
+  }
 
   private recordChange(name: string, oldValue: unknown, value: unknown): void {
     this.changeLog.push({
