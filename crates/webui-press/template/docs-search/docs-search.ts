@@ -29,6 +29,7 @@ interface HighlightSegment {
   text: string;
   code: boolean;
   mark: boolean;
+  separator: boolean;
   className: string;
 }
 
@@ -408,6 +409,7 @@ export class DocsSearch extends WebUIElement {
         text,
         code,
         mark,
+        separator: false,
         className: mark ? "result-segment result-highlight" : "result-segment",
       });
     }
@@ -418,6 +420,7 @@ export class DocsSearch extends WebUIElement {
       text: ">",
       code: false,
       mark: false,
+      separator: true,
       className: "result-segment result-separator",
     });
   }

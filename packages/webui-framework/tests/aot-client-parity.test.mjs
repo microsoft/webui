@@ -917,7 +917,7 @@ test("AOT cyclic recursive <for> terminates safely without stack overflow and pr
     files: {
       "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><cyc-box></cyc-box><script type="module" src="/app.js"></script></body></html>`,
       "cyc-box/cyc-box.html": `<template>
-        <ul class="people"><for each="p in people" key="{{p.id}}"><li><b>Dr.</b>\n<span>{{p.name}}</span></li></for></ul>
+        <ul class="people"><for each="p in people" key="{{p.id}}"><li><pre><b>Dr.</b>\n<span>{{p.name}}</span></pre><em>Hi</em> <span>{{p.name}}</span></li></for></ul>
         <ul class="pairs"><for each="a in people" key="{{a.id}}"><li><for each="b in people" key="{{b.id}}"><if condition="b.name"><span>{{a.name}}-{{b.name}}</span></if></for></li></for></ul>
         <ul class="tree"><for id="rec-node" each="node in nodes"><li><em>{{node.label}}</em><ul><for id="rec-node" each="node in node.children" /></ul></li></for></ul>
       </template>`,
@@ -976,8 +976,10 @@ test("AOT cyclic recursive <for> terminates safely without stack overflow and pr
       "non-recursive nested <for> loops over the same objects must render all Cartesian pairs",
     );
     assert.ok(
-      res.peopleHtml && res.peopleHtml.includes("</b>\n<span>Grace</span>"),
-      `expected preserved newline between <b> and <span>, got: ${JSON.stringify(res.peopleHtml)}`,
+      res.peopleHtml
+        && res.peopleHtml.includes("<pre><b>Dr.</b>\n<span>Grace</span></pre>")
+        && res.peopleHtml.includes("<em>Hi</em> <span>Grace</span>"),
+      `expected preserved <pre> newline and inline space, got: ${JSON.stringify(res.peopleHtml)}`,
     );
     assert.deepEqual(errors, []);
   } finally {
