@@ -609,6 +609,87 @@ test('AOT JS streaming review regressions: normalization, mutable onChunk, zero-
     assert.ok(!mutHtml.includes('MUTATED'), `onChunk mutation leaked into later HTML or state: ${mutHtml}`);
     assert.ok(mutHtml.includes('original / keep'));
 
+    // (c2) Array item accessor with subsequent object property must be read once (no speculative double-read)
+    const makeGetterState = () => {
+      let reads = 0;
+      const item = {
+        get label() {
+          return ++reads;
+        },
+        child: {},
+      };
+      return {
+        state: { title: 'Getter', heading: 'ok', meta: { label: 'g' }, rows: [item] },
+        getReads: () => reads,
+      };
+    };
+    const gsNative = makeGetterState();
+    const gsAotStream = makeGetterState();
+    const gsAotOneShot = makeGetterState();
+    const natGetBufs: Buffer[] = [];
+    native.renderStreaming(gsNative.state, (c) => natGetBufs.push(c), { nonce: 'n1' });
+    const aotGetBufs: Uint8Array[] = [];
+    aot.renderStreaming(gsAotOneShot.state, (c) => aotGetBufs.push(c), { nonce: 'n1' });
+    assert.equal(gsAotOneShot.getReads(), 1, 'renderStreaming must evaluate array item getter exactly once');
+    assert.equal(Buffer.concat(aotGetBufs).toString('utf8'), Buffer.concat(natGetBufs).toString('utf8'));
+    const jsGetSess = aot.streamResponse({ nonce: 'n1' });
+    const natGetSess = native.streamResponse({ nonce: 'n1' });
+    const jgs0 = jsGetSess.start(gsAotStream.state);
+    const ngs0 = natGetSess.start(makeGetterState().state);
+    assert.equal(gsAotStream.getReads(), 1, 'streamResponse().start() must evaluate array item getter exactly once');
+    assert.equal(Buffer.from(jgs0.bytes).toString('utf8'), ngs0.bytes.toString('utf8'));
+    const jgs1 = jsGetSess.resumeCurrent(jgs0.boundary!.instanceId, 'final');
+    const ngs1 = natGetSess.resumeCurrent(ngs0.boundary!.instanceId, 'final');
+    assert.equal(Buffer.from(jgs1.bytes).toString('utf8'), ngs1.bytes.toString('utf8'));
+
+    // (c3) Full-state buffered render (mode === 0) must invoke self-returning root toJSON() once while still invoking nested toJSON()
+    const fullDir = mkdtempSync(join(tmpdir(), 'webui-full-tojson-'));
+    try {
+      writeFileSync(
+        join(fullDir, 'index.html'),
+        '<!DOCTYPE html><html><head><title>{{title}}</title></head><body><full-box></full-box></body></html>',
+      );
+      writeFileSync(join(fullDir, 'full-box.html'), '<template><p>{{heading}}</p></template>');
+      writeFileSync(
+        join(fullDir, 'full-box.ts'),
+        `import { UnknownBase } from 'unproven-external-pkg';
+         export class FullBox extends UnknownBase {}
+         FullBox.define('full-box');`,
+      );
+      const fullBuilt = build({ appDir: fullDir, plugin: 'webui', emitJsSsr: true });
+      const fullSsrPath = join(fullDir, 'full.ssr.mjs');
+      writeFileSync(fullSsrPath, fullBuilt.jsSsr!);
+      const fullAot = (await import(pathToFileURL(fullSsrPath).href)) as EmittedSsrModule;
+      const fullNat = new Protocol(fullBuilt.protocol, { plugin: 'webui' });
+
+      const makeSelfToJson = () => {
+        let calls = 0;
+        const obj = {
+          title: 'SelfToJson',
+          heading: 'before',
+          extra: { raw: 'x', toJSON: () => ({ normalized: 'nested-serialized' }) },
+          toJSON() {
+            calls++;
+            this.heading = `call-${calls}`;
+            return this;
+          },
+        };
+        return { obj, getCalls: () => calls };
+      };
+      const stjAot = makeSelfToJson();
+      const stjNat = makeSelfToJson();
+      const aotSelfHtml = fullAot.render(stjAot.obj, { nonce: 'n1' });
+      const natSelfHtml = fullNat.render(stjNat.obj, { nonce: 'n1' }).toString('utf8');
+      assert.equal(stjAot.getCalls(), 1, 'full-state buffered render must invoke root toJSON() exactly once');
+      assert.equal(aotSelfHtml, natSelfHtml);
+      assert.ok(aotSelfHtml.includes('<p>call-1</p>'));
+      assert.ok(aotSelfHtml.includes('"heading":"call-1"'));
+      assert.ok(!aotSelfHtml.includes('call-2'));
+      assert.ok(aotSelfHtml.includes('"normalized":"nested-serialized"'));
+    } finally {
+      rmSync(fullDir, { recursive: true, force: true });
+    }
+
     // (d) Medium-chunk (10 KiB) after 256 KiB outlier AND tiny tail after huge boundary must not pin oversized slabs
     const big = 'Z'.repeat(256 * 1024);
     const bigChunks: Uint8Array[] = [];

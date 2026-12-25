@@ -2186,30 +2186,6 @@ function _cloneUnwrapped(root, allow, outer) {{
         if (t === "string" || t === "boolean" || v === null || t === "bigint") {{ dst[idx] = v; continue; }}
         if (t === "number") {{ dst[idx] = Number.isFinite(v) ? v : null; continue; }}
         if (t === "object" || t === "function") {{
-          if (t === "object" && !Array.isArray(v)) {{
-            const p = Object.getPrototypeOf(v);
-            if ((p === Object.prototype || p === null) && typeof v.toJSON !== "function") {{
-              let leaf = true;
-              const lc = {{}};
-              for (const k in v) {{
-                if (!_h(v, k)) continue;
-                const fv = v[k];
-                const ft = typeof fv;
-                if (ft === "string" || ft === "boolean" || fv === null || ft === "bigint") {{
-                  if (k === "__proto__") _setOwn(lc, k, fv);
-                  else lc[k] = fv;
-                }} else if (ft === "number") {{
-                  const nv = Number.isFinite(fv) ? fv : null;
-                  if (k === "__proto__") _setOwn(lc, k, nv);
-                  else lc[k] = nv;
-                }} else if (ft === "object" || ft === "function") {{
-                  leaf = false;
-                  break;
-                }}
-              }}
-              if (leaf) {{ dst[idx] = lc; continue; }}
-            }}
-          }}
           v = _unwrapClone(v, "" + idx);
           if (v !== null && typeof v === "object") {{
             if (v === outer) throw new TypeError("Converting circular structure to JSON");

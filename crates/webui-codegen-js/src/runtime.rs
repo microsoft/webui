@@ -1402,9 +1402,20 @@ fn emit_bootstrap_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
 }
 function _writeSelectedState(s, mode, keys, reads, keyJson = null, keyPrefixes = null) {
   if (mode === 0) {
-    // Full state minus $webui
-    if (!_isObj(s)) return _json(s);
-    if (!_h(s, "$webui") && keyJson === null) return _json(s);
+    // Full state minus $webui (root s was already toJSON-normalized by _parseState)
+    if (!_isObj(s)) {
+      if (Array.isArray(s) && typeof s.toJSON === "function") {
+        let out = "[";
+        for (let i = 0; i < s.length; i++) {
+          if (i > 0) out += ",";
+          const j = _json(s[i]);
+          out += j === undefined ? "null" : j;
+        }
+        return out + "]";
+      }
+      return _json(s);
+    }
+    if (!_h(s, "$webui") && keyJson === null && typeof s.toJSON !== "function") return _json(s);
     const ks = _sortKeys(Object.keys(s));
     let out = "{", first = true;
     for (let i = 0; i < ks.length; i++) {
