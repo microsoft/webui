@@ -265,6 +265,9 @@ test("differential parity: SSR hydration, client mount, keyed <for>, <if>, forms
         <if condition="showDetails && note != ''">
           <p data-detail w-ref={detailEl}>Detail: {{note}}</p>
         </if>
+        <if condition="showDetails">
+          <span data-live-note>{{note}}</span>
+        </if>
         <ul data-list>
           <li class="static-head">Header</li>
           <for each="row in rows" key="{{row.id}}">
@@ -424,7 +427,10 @@ test("differential parity: SSR hydration, client mount, keyed <for>, <if>, forms
         await app.$whenRendered();
         out.afterNullishSnap = window.__snap(app);
 
-        // 6. <if> toggle off (clears w-ref!) and back on
+        // 6. <if> live inner-text update WITHOUT toggling condition, then toggle off (clears w-ref!) and back on
+        app.note = "live-without-toggle";
+        await app.$whenRendered();
+        out.noteWithoutToggle = app.querySelector("[data-live-note]")?.textContent;
         app.showDetails = false;
         await app.$whenRendered();
         out.detailRefAfterHide = app.detailEl === undefined;
@@ -493,6 +499,7 @@ test("differential parity: SSR hydration, client mount, keyed <for>, <if>, forms
     assert.equal(aot.focusPreserved, true);
     assert.equal(aot.utf8Len, "8");
     assert.equal(aot.childStyleColor, "rgb(1, 2, 3)");
+    assert.equal(aot.noteWithoutToggle, "live-without-toggle");
     assert.equal(aot.detailRefAfterHide, true);
     assert.deepEqual(aot, interp, "AOT client runtime must match interpreted runtime across every assertion");
   } finally {

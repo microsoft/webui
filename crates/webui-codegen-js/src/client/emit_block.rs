@@ -1510,8 +1510,6 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             }
         } else if self.is_root {
             body.push_str("  if(k!==void 0)return;\n");
-        } else {
-            body.push_str("  if(k!==void 0&&(!s||k!==s.n))return;\n");
         }
 
         if !can_delegate_full {

@@ -98,7 +98,7 @@ function lastRepeatNode(rep: AotRepeat, count = rep.rs.length): Node | null {
   return v ? lastViewNode(v) : rep.a;
 }
 
-/** Snapshot live siblings strictly between `start` and `end`, skipping descendant repeat items and stale markers. */
+/** Snapshot live siblings strictly between `start` and `end`, skipping descendant repeat items and stale markers with exact-sized arrays. */
 export function _rn(
   start: Node,
   end: Node | null,
@@ -109,16 +109,29 @@ export function _rn(
   const first = start.nextSibling;
   if (!first || first === end) return [];
   const skip = !!owner && (owner.rp.length > 0 || owner.cd.length > 0);
-  if (!stale) {
-    const second = first.nextSibling;
-    if (second === end) return [first];
-    if ((!skip || first.nodeType !== 8) && second?.nextSibling === end) return [first, second];
-  }
   const parent = start.parentNode;
-  const out: Node[] = [];
+  let count = 0;
+  let n0: Node | undefined;
+  let n1: Node | undefined;
   for (let node: Node | null = first; node && node !== end; node = node.nextSibling) {
     if (stale?.has(node)) continue;
-    out.push(node);
+    if (count === 0) n0 = node;
+    else if (count === 1) n1 = node;
+    count++;
+    if (skip && node.nodeType === 8) {
+      const rep = findRootRepeat(owner!, node);
+      const tail = rep && lastRepeatNode(rep);
+      if (tail && tail.parentNode === parent) node = tail;
+    }
+  }
+  if (!count) return [];
+  if (count === 1) return [n0!];
+  if (count === 2) return [n0!, n1!];
+  const out = new Array<Node>(count);
+  let i = 0;
+  for (let node: Node | null = first; node && node !== end; node = node.nextSibling) {
+    if (stale?.has(node)) continue;
+    out[i++] = node;
     if (skip && node.nodeType === 8) {
       const rep = findRootRepeat(owner!, node);
       const tail = rep && lastRepeatNode(rep);
@@ -1104,9 +1117,9 @@ export function _forF(host: AotHost, rep: AotLeafRepeat | undefined, resolved: u
 }
 
 function hasAncestorItem(scope: AotScope | undefined, item: unknown, block: AotBlockSpec): boolean {
-  if (!scope || typeof item !== 'object' || item === null) return false;
+  if (!scope) return false;
   for (let cur: AotScope | undefined = scope; cur; cur = cur.p) {
-    if (cur.b === block && cur.v === item) return true;
+    if (cur.b === block && Object.is(cur.v, item)) return true;
   }
   return false;
 }

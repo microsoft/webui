@@ -1087,7 +1087,7 @@ function mountHost(
     const shadow = host.shadowRoot, shadowInit = spec.sd;
     const renderShadow = shadow ?? (shadowInit ? host.attachShadow(shadowInit === 1 ? OPEN_SHADOW : shadowInit) : null);
     let root: ShadowRoot | HTMLElement = host, isSSR = false, freshShadow = false;
-    const resetRoot = reconnecting && (spec.st || host['$mr']);
+    const resetRoot = (reconnecting && !!spec.st) || !!host['$mr'];
     if (host['$mr']) host['$mr'] = false;
 
     if (resetRoot) {
@@ -1195,7 +1195,14 @@ function mountHost(
       const meta = styleMetaShim(spec);
       const hasLinks = !!(spec.hl && componentStyleRuntime?.hl?.(meta));
       if (hasLinks) view.n = _cn(staging);
-      withIsolatedStructuralQueues(() => view.up(host, view, void 0, void 0, false, true));
+      try {
+        withIsolatedStructuralQueues(() => view.up(host, view, void 0, void 0, false, true));
+      } catch (error) {
+        disposeView(host, view, false);
+        host['$r'] = null;
+        host['$h'] = host['$ready'] = false;
+        throw error;
+      }
       if (hasLinks && deferClientTemplate(host, meta, root, staging, view)) {
         host['$dm'] = true;
         host['$ready'] = false;

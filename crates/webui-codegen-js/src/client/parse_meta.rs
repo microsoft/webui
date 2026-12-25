@@ -734,9 +734,10 @@ fn validate_block_refs(
     if let Some(bp) = &block.blueprint {
         let slot_count = bp.ops.len() + 1;
         if bp.tx_s.len() != bp.tk.len()
+            || bp.tx_s.len() != block.texts.len()
             || bp.a_s.len() != bp.ak.len()
             || bp.a_s.len() != bp.am.len()
-            || bp.a_s.len() > block.attrs.len()
+            || bp.a_s.len() != block.attrs.len()
         {
             return Err(CodegenError::InvalidProtocol(format!(
                 "mismatched blueprint tuple lengths in <{tag}> ({label})"
