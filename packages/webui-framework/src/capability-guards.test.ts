@@ -642,39 +642,51 @@ test('startRuntime() fails loudly in dev when FEATURE_HYDRATE is disabled on an 
   }
 });
 
-test('TemplateElement fails loudly when hydrating SSR DOM with FEATURE_HYDRATE disabled (dev and prod)', async () => {
+test('TemplateElement fails loudly when hydrating SSR DOM or empty SSR-only host with FEATURE_HYDRATE disabled (dev and prod)', async () => {
   for (const dev of [true, false]) {
-    const env = installBrowserMocks({
-      state: {},
-      templates: { 'ssr-box': { v: 8, h: '<p></p>', l: [3, 1] } },
-    });
-    try {
-      const mod = await loadIsolated(
-        `export { TemplateElement } from './template-element.js'; export { startRuntime } from './runtime.js';`,
-        dev,
-        4,
-      );
-      (mod.startRuntime as () => void)();
-      const Ctor = mod.TemplateElement as new () => {
-        localName: string;
-        firstChild: unknown;
-        shadowRoot: unknown;
-        ownerDocument: unknown;
-        isConnected: boolean;
-        connectedCallback(): void;
-      };
-      const el = new Ctor();
-      el.localName = 'ssr-box';
-      el.firstChild = { nodeType: 1 };
-      el.shadowRoot = null;
-      el.ownerDocument = globalThis.document;
-      el.isConnected = true;
-      assert.throws(
-        () => el.connectedCallback(),
-        dev ? /ssr-box.*FEATURE_HYDRATE.*createRuntimeDefines/ : /\[WebUI\] Missing\./,
-      );
-    } finally {
-      env.restore();
+    for (const [tag, meta, firstChild] of [
+      ['ssr-box', { v: 8, h: '<p></p>', l: [3, 1] }, { nodeType: 1 }],
+      ['ssr-empty', { v: 8, h: '', se: 1, l: [1] }, null],
+    ] as const) {
+      const env = installBrowserMocks({
+        state: {},
+        templates: { [tag]: meta },
+      });
+      try {
+        const mod = await loadIsolated(
+          `export { TemplateElement } from './template-element.js'; export { startRuntime } from './runtime.js';`,
+          dev,
+          4,
+        );
+        if (!dev || !('se' in meta)) {
+          (mod.startRuntime as () => void)();
+        }
+        const Ctor = mod.TemplateElement as new () => {
+          localName: string;
+          firstChild: unknown;
+          shadowRoot: unknown;
+          ownerDocument: unknown;
+          isConnected: boolean;
+          connectedCallback(): void;
+        };
+        const el = new Ctor();
+        el.localName = tag;
+        el.firstChild = firstChild;
+        el.shadowRoot = null;
+        el.ownerDocument = globalThis.document;
+        el.isConnected = true;
+        if (dev && 'se' in meta) {
+          (globalThis.window as unknown as { __webui: unknown }).__webui = {
+            templates: { [tag]: meta },
+          };
+        }
+        assert.throws(
+          () => el.connectedCallback(),
+          dev ? new RegExp(`${tag}.*FEATURE_HYDRATE.*createRuntimeDefines`) : /\[WebUI\] Missing\./,
+        );
+      } finally {
+        env.restore();
+      }
     }
   }
 });

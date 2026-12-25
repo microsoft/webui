@@ -142,16 +142,20 @@ pub fn derive_runtime_features_for_entry(
 }
 
 /// Return `true` when `html` contains an opening tag for a hyphenated custom
-/// element (`<[a-zA-Z][a-zA-Z0-9]*-`), deterministically without regex.
+/// element (`<[a-zA-Z][^ \t\r\n/>=]*-`), deterministically without regex.
 fn raw_html_may_contain_custom_element(html: &str) -> bool {
     let bytes = html.as_bytes();
     let mut i = 0;
     while i + 2 < bytes.len() {
         if bytes[i] == b'<' && bytes[i + 1].is_ascii_alphabetic() {
             let mut j = i + 2;
-            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
-                if bytes[j] == b'-' {
+            while j < bytes.len() {
+                let b = bytes[j];
+                if b == b'-' {
                     return true;
+                }
+                if b.is_ascii_whitespace() || b == b'>' || b == b'/' || b == b'=' || b == b'<' {
+                    break;
                 }
                 j += 1;
             }
@@ -576,26 +580,34 @@ mod tests {
             0
         );
 
-        let mut ext_ce = WebUIProtocol::default();
-        ext_ce.fragments.insert(
-            "index.html".into(),
-            FragmentList {
-                contains_boundary: false,
-                fragments: vec![WebUIFragment::raw("<div><ext-widget>Hi</ext-widget></div>")],
-            },
-        );
-        ext_ce.components.insert(
-            "my-widget".into(),
-            ComponentData {
-                template_json: r#"{"v":8,"h":"<p></p>"}"#.into(),
-                ..Default::default()
-            },
-        );
-        assert_ne!(
-            derive_runtime_features_for_entry(&ext_ce, Some("index.html"), &[], true)
-                & FEATURE_HYDRATE,
-            0
-        );
+        for snippet in [
+            "<div><ext-widget>Hi</ext-widget></div>",
+            "<div><foo_bar-baz>Hi</foo_bar-baz></div>",
+            "<div><foo.bar-baz>Hi</foo.bar-baz></div>",
+            "<div><café-card>Hi</café-card></div>",
+        ] {
+            let mut ext_ce = WebUIProtocol::default();
+            ext_ce.fragments.insert(
+                "index.html".into(),
+                FragmentList {
+                    contains_boundary: false,
+                    fragments: vec![WebUIFragment::raw(snippet)],
+                },
+            );
+            ext_ce.components.insert(
+                "my-widget".into(),
+                ComponentData {
+                    template_json: r#"{"v":8,"h":"<p></p>"}"#.into(),
+                    ..Default::default()
+                },
+            );
+            assert_ne!(
+                derive_runtime_features_for_entry(&ext_ce, Some("index.html"), &[], true)
+                    & FEATURE_HYDRATE,
+                0,
+                "expected FEATURE_HYDRATE for raw snippet {snippet}"
+            );
+        }
     }
 
     #[test]

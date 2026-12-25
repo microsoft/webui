@@ -229,12 +229,12 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 | `build(options)` | Build templates into a protocol. Returns `{ protocol, cssFiles, componentAssetFiles, lazyPackFiles, lazyScriptsModule?, chunkGroups, runtimeFeatures, requiredCapabilities, jsSsr?, jsSsrDeclaration?, metafile?, warnings, stats }` |
 | `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `chunkGroups`, `runtimeFeatures`, `requiredCapabilities`, `lazyScriptsModule`, and pre-projection `lazyPackFiles` (publish final pack files from `finish().lazyPackFiles`) |
 | `emitJsSsr(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into `{ code, declaration }` (`.ssr.mjs` and `.ssr.d.mts`) |
-| `verifyRuntimeCapabilities(built, options)` | Verify client bundle evidence (`{ metafile }`, `{ modules }`, or `{ sources }`) against `built.requiredCapabilities` without throwing |
-| `assertClientCapabilities(built, options)` | Verify client bundle evidence against `built.requiredCapabilities` and throw an actionable error if any required capability import is missing |
+| `verifyRuntimeCapabilities(built, options)` | Verify client bundle evidence (`{ metafile }`, `{ modules }`, or `{ sources }`; `FEATURE_HYDRATE` retention requires `{ metafile }` or `{ modules }`) against `built.requiredCapabilities` without throwing |
+| `assertClientCapabilities(built, options)` | Verify client bundle evidence against `built.requiredCapabilities` and throw an actionable error if any required capability import or `FEATURE_HYDRATE` engine is missing |
 | `compileProjection(input)` | Generate a validated manifest from captured external bundle evidence |
 | `createRuntimeDefines(input?, overrides?)` | Build 7-bit `__WEBUI_DEV__` and `__WEBUI_FEATURES__` bundler defines (`FOR`, `RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`, `FORMS`, `HYDRATE`) from a `PreparedBuild`, `BuildResult`, or metafile |
 | `createEsbuildOptions(input?, options?)` | Build an esbuild options fragment with auto-wired `createRuntimeDefines()` (`{ defines: false }` opts out) |
-| `createRolldownOptions(input, options?)` | Build a Rolldown options fragment combining auto-wired `createRuntimeDefines()` and `createAdvancedChunks()` |
+| `createRolldownOptions(input, options?)` | Build a Rolldown options fragment combining auto-wired `transform.define` (`createRuntimeDefines()`) and `output.codeSplitting` (`createAdvancedChunks()`) |
 | `createViteConfig(input, options?)` | Build a Vite config fragment combining auto-wired `createRuntimeDefines()` with Rollup `manualChunks` (or Rolldown `codeSplitting` when `bundler: "rolldown"`) |
 | `createManualChunks(input, options?)` | Create a Rollup / Vite `output.manualChunks` function from WebUI `chunkGroups` without crossing `<if lazy>` boundaries |
 | `createAdvancedChunks(input, options?)` | Create a Rolldown / Vite 8 `output.codeSplitting` (or `output.advancedChunks`) config from WebUI `chunkGroups` |

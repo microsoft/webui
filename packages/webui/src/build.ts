@@ -671,6 +671,10 @@ function scanClientCapabilities(input: ClientCapabilityInput): ScannedCapabiliti
 /**
  * Verify that a client bundle (`metafile`, `modules`, or `sources`) wires every
  * opt-in runtime capability required by a compiled WebUI protocol.
+ *
+ * Verifying that `FEATURE_HYDRATE` was not stripped by `__WEBUI_FEATURES__`
+ * requires post-bundling `{ metafile }` or `{ modules }` evidence; `{ sources }`
+ * inspects raw source import specifiers only.
  */
 export function verifyRuntimeCapabilities(
   target: CapabilityTarget,

@@ -2710,7 +2710,7 @@ function mountTemplate(
         return;
       }
     }
-  } else if (isSSR) {
+  } else if (isSSR || meta.se) {
     fail(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? `<${host.localName}> has server-rendered DOM to hydrate, but FEATURE_HYDRATE is disabled in __WEBUI_FEATURES__. Enable hydrate (RUNTIME_FEATURE_HYDRATE) in createRuntimeDefines().`

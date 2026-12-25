@@ -94,8 +94,9 @@ export async function runWebUIClientBuild(options = {}) {
   const { esbuild, compileProjection, createRuntimeDefines } = await loadBuildTools();
   const watch = process.argv.includes("--watch");
   const { runtimeFeatures, defines, ...rest } = options;
+  const development = rest.development ?? watch;
   const mergedDefines = runtimeFeatures !== undefined
-    ? { ...createRuntimeDefines(runtimeFeatures, { development: watch }), ...defines }
+    ? { ...createRuntimeDefines(runtimeFeatures, { development }), ...defines }
     : defines;
   return buildExampleClient(esbuild, compileProjection, {
     project: workspaceRoot,

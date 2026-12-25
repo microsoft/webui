@@ -1112,7 +1112,9 @@ export interface RolldownOptionsConfig extends AdvancedChunksOptions {
 
 /** Rolldown configuration fragment returned by {@link createRolldownOptions}. */
 export interface WebUIRolldownOptions {
-  define?: Record<string, string>;
+  transform?: {
+    define: Record<string, string>;
+  };
   output: {
     codeSplitting: AdvancedChunksConfig;
   };
@@ -1199,7 +1201,7 @@ export function createRolldownOptions(
   const define = buildAutoDefines(input, defines, extraDefine);
   const codeSplitting = createAdvancedChunks(input, chunkOptions);
   return define
-    ? { define, output: { codeSplitting } }
+    ? { transform: { define }, output: { codeSplitting } }
     : { output: { codeSplitting } };
 }
 

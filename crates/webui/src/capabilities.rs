@@ -1394,6 +1394,55 @@ mod tests {
     }
 
     #[test]
+    fn verify_retained_runtime_features_validates_hydration_retention() {
+        let needs_hydrate = crate::runtime_features::FEATURE_HYDRATE;
+        let client_only = crate::runtime_features::FEATURE_CLIENT_MOUNT;
+
+        // Disabled hydration requirement never reports missing hydration.
+        assert!(verify_retained_runtime_features(
+            client_only,
+            ["node_modules/@microsoft/webui-framework/dist/template-element.js"],
+        )
+        .is_empty());
+
+        // App-owned lookalike filenames must not trigger or satisfy framework checks.
+        assert!(verify_retained_runtime_features(
+            needs_hydrate,
+            ["src/template-element.ts", "src/template-layout.ts"],
+        )
+        .is_empty());
+
+        // Missing template-layout.js alongside framework template-element.js fails,
+        // even when an app-owned src/template-layout.ts is present.
+        let missing = verify_retained_runtime_features(
+            needs_hydrate,
+            [
+                "node_modules/@microsoft/webui-framework/dist/template-element.js",
+                "src/template-layout.ts",
+            ],
+        );
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].contains("FEATURE_HYDRATE"));
+
+        // Windows backslash paths and materialized toolchain paths pass when layout is retained.
+        assert!(verify_retained_runtime_features(
+            needs_hydrate,
+            [
+                ".webui\\toolchain\\3.6.2\\framework\\dist\\template-element.js",
+                ".webui\\toolchain\\3.6.2\\framework\\dist\\template-layout.js",
+            ],
+        )
+        .is_empty());
+
+        // Bare startRuntime() without TemplateElement reports no hydration error.
+        assert!(verify_retained_runtime_features(
+            needs_hydrate,
+            ["node_modules/@microsoft/webui-framework/dist/runtime.js"],
+        )
+        .is_empty());
+    }
+
+    #[test]
     fn verify_retained_client_modules_catches_missing_and_underpowered_capabilities() {
         let shadow_link_req = RequiredCapabilities {
             styles: Some(RequiredStyleCapability::Link),

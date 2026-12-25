@@ -147,11 +147,15 @@ Native `webui app build` and `webui-press` automatically inject compiler-derived
 `__WEBUI_FEATURES__` defines (keeping `FEATURE_HYDRATE` enabled whenever SSR
 hydration is possible, while allowing pure client-mounted apps to drop SSR
 hydration with `{ hydrate: false }` and SSR-only islands to drop client-mount
-cloning with `{ clientMount: false }`). Custom Node pipelines can auto-wire
-defines and chunk grouping with `createRuntimeDefines()`, `createViteConfig()`,
-`createRolldownOptions()`, or `createEsbuildOptions()` and verify bundles ahead
-of deployment with `built.requiredCapabilities`, `verifyRuntimeCapabilities()`,
-and `assertClientCapabilities()` from `@microsoft/webui/build.js`; see
+cloning with `{ clientMount: false }`). Note that disabling `FEATURE_HYDRATE`
+remounts disconnected client views fresh via `$wire` on reconnect after teardown
+rather than re-adopting DOM nodes in place; keep `FEATURE_HYDRATE` enabled if an
+app relies on in-place node preservation across teardown/reconnect. Custom Node
+pipelines can auto-wire defines and chunk grouping with `createRuntimeDefines()`,
+`createViteConfig()`, `createRolldownOptions()`, or `createEsbuildOptions()` and
+verify bundles ahead of deployment with `built.requiredCapabilities`,
+`verifyRuntimeCapabilities()`, and `assertClientCapabilities()` from
+`@microsoft/webui/build.js`; see
 [Build-time capability verification](/build/integrations/node#build-time-capability-verification).
 
 <a id="lazy-hydration"></a>

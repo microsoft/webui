@@ -129,13 +129,17 @@ test("createViteConfig, createEsbuildOptions, and createRolldownOptions auto-wir
   });
 
   const rolldown = createRolldownOptions(built, { defines: { hydrate: true } });
-  assert.deepEqual(rolldown.define, {
+  assert.deepEqual(rolldown.transform?.define, {
     __WEBUI_DEV__: "false",
     __WEBUI_FEATURES__: String(
       RUNTIME_FEATURE_FOR | RUNTIME_FEATURE_CLIENT_MOUNT | RUNTIME_FEATURE_HYDRATE,
     ),
   });
   assert.deepEqual(rolldown.output.codeSplitting, { groups: [] });
+
+  const rolldownOptOut = createRolldownOptions(built, { defines: false });
+  assert.equal(rolldownOptOut.transform, undefined);
+  assert.deepEqual(rolldownOptOut.output.codeSplitting, { groups: [] });
 });
 
 test("verifyRuntimeCapabilities / assertClientCapabilities fail loudly when FEATURE_HYDRATE is stripped from an SSR build", async () => {

@@ -471,6 +471,67 @@ fn contains_ascii_ci(text: &str, needle: &[u8]) -> bool {
     false
 }
 
+const FEATURE_SCAN_SCRIPT_EXTENSIONS: &[&str] =
+    &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];
+const FEATURE_SCAN_NON_SCRIPT_EXTENSIONS: &[&str] = &[
+    "css", "html", "json", "svg", "png", "jpg", "jpeg", "webp", "gif", "woff", "woff2", "txt",
+];
+
+fn is_non_runtime_script_name(name: &str) -> bool {
+    name.ends_with(".d.ts")
+        || name.ends_with(".d.mts")
+        || name.ends_with(".d.cts")
+        || name.contains(".test.")
+        || name.contains(".spec.")
+}
+
+fn resolve_press_script_specifier(dir: &Path, specifier: &str) -> Option<PathBuf> {
+    let target = dir.join(specifier);
+    if let Ok(resolved) = resolve_existing_path(&target) {
+        if resolved.is_file() {
+            return Some(resolved);
+        }
+    }
+    let ext = target.extension().and_then(|e| e.to_str());
+    let fallbacks: &[&str] = match ext {
+        Some("js") => &["ts", "tsx"],
+        Some("jsx") => &["tsx"],
+        Some("mjs") => &["mts"],
+        Some("cjs") => &["cts"],
+        _ => &[],
+    };
+    for replacement in fallbacks {
+        let candidate = target.with_extension(replacement);
+        if let Ok(resolved) = resolve_existing_path(&candidate) {
+            if resolved.is_file() {
+                return Some(resolved);
+            }
+        }
+    }
+    if ext.is_none() || !FEATURE_SCAN_SCRIPT_EXTENSIONS.contains(&ext.unwrap_or("")) {
+        let base = target.as_os_str();
+        for suffix in FEATURE_SCAN_SCRIPT_EXTENSIONS {
+            let mut candidate = base.to_os_string();
+            candidate.push(".");
+            candidate.push(suffix);
+            if let Ok(resolved) = resolve_existing_path(Path::new(&candidate)) {
+                if resolved.is_file() {
+                    return Some(resolved);
+                }
+            }
+        }
+        for suffix in FEATURE_SCAN_SCRIPT_EXTENSIONS {
+            let candidate = target.join(format!("index.{suffix}"));
+            if let Ok(resolved) = resolve_existing_path(&candidate) {
+                if resolved.is_file() {
+                    return Some(resolved);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn scan_press_html_features(text: &str, mask: &mut u32) {
     if contains_ascii_tag(text, b"for") {
         *mask |= webui::FEATURE_FOR | webui::FEATURE_CLIENT_MOUNT;
@@ -482,6 +543,13 @@ fn scan_press_html_features(text: &str, mask: &mut u32) {
         || text.contains(" ?")
         || text.contains("\n?")
         || text.contains("\t?")
+        || contains_ascii_ci(text, b":checked")
+        || contains_ascii_ci(text, b":indeterminate")
+        || contains_ascii_ci(text, b":selected")
+        || contains_ascii_ci(text, b":disabled")
+        || contains_ascii_ci(text, b":readonly")
+        || contains_ascii_ci(text, b":read-only")
+        || contains_ascii_ci(text, b":multiple")
     {
         *mask |= webui::FEATURE_CONDITIONS | webui::FEATURE_CLIENT_MOUNT;
     }
@@ -523,19 +591,18 @@ fn read_feature_scan_file(path: &Path, scanned: &mut usize) -> Option<String> {
 }
 
 /// Scan script text, returning `false` when it must fail closed to `FEATURE_ALL`
-/// (dynamic template registration or external npm component imports) and queuing
-/// relative imports for bounded transitive inspection.
+/// (dynamic template/asset registration or external npm component imports) and
+/// queuing relative import/re-export edges for bounded transitive inspection.
 fn scan_press_script_text(
     text: &str,
     owner_dir: Option<&Path>,
     mask: &mut u32,
     pending_scripts: &mut Vec<PathBuf>,
 ) -> bool {
-    if text.contains("registerTemplate") {
+    if text.contains("registerTemplate") || text.contains("defineComponentAsset") {
         return false;
     }
     if text.contains("createElement")
-        || text.contains("defineComponentAsset")
         || text.contains("@microsoft/webui-delivery")
         || text.contains("@microsoft/webui-framework/lazy")
         || text.contains("@microsoft/webui-framework/virtual/")
@@ -549,12 +616,12 @@ fn scan_press_script_text(
     if text.contains("@microsoft/webui-framework/form") || text.contains("WebUIFormElement") {
         *mask |= webui::FEATURE_FORMS;
     }
-    for specifier in import_specifiers(text) {
+    for specifier in module_dependency_specifiers(text) {
         if specifier.starts_with('.') {
             let Some(dir) = owner_dir else {
                 return false;
             };
-            let Ok(resolved) = resolve_existing_path(&dir.join(specifier)) else {
+            let Some(resolved) = resolve_press_script_specifier(dir, specifier) else {
                 return false;
             };
             pending_scripts.push(resolved);
@@ -605,8 +672,11 @@ fn scan_press_dir_features(
                     return false;
                 };
                 scan_press_html_features(&text, mask);
-            } else if matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "mts") {
-                pending_scripts.push(path);
+            } else if FEATURE_SCAN_SCRIPT_EXTENSIONS.contains(&ext) {
+                let name = entry.file_name();
+                if !is_non_runtime_script_name(&name.to_string_lossy()) {
+                    pending_scripts.push(path);
+                }
             }
         }
     }
@@ -616,10 +686,10 @@ fn scan_press_dir_features(
 /// Conservatively derive `__WEBUI_FEATURES__` for a Press site build.
 ///
 /// Always retains [`webui::FEATURE_HYDRATE`], walks transitive relative script
-/// imports within file-count and byte limits, fails closed to
-/// [`webui::FEATURE_ALL`] when external npm component packages or unreadable /
-/// oversized scripts are present, and still allows explicit `bundler.define`
-/// overrides in `config.json`.
+/// import and re-export graphs within file-count and byte limits, fails closed
+/// to [`webui::FEATURE_ALL`] when external npm component packages, dynamic
+/// template/asset registration, or unreadable/oversized scripts are present,
+/// and still allows explicit `bundler.define` overrides in `config.json`.
 pub(crate) fn derive_press_runtime_features(
     component_sources: &[String],
     root_bundle: Option<&RootBundleEntry>,
@@ -678,8 +748,11 @@ pub(crate) fn derive_press_runtime_features(
         if !visited_scripts.insert(resolved.clone()) {
             continue;
         }
-        if !has_allowed_extension(&resolved, SCRIPT_GRAPH_EXTENSIONS) {
+        if has_allowed_extension(&resolved, FEATURE_SCAN_NON_SCRIPT_EXTENSIONS) {
             continue;
+        }
+        if !has_allowed_extension(&resolved, FEATURE_SCAN_SCRIPT_EXTENSIONS) {
+            return webui::FEATURE_ALL;
         }
         let Some(text) = read_feature_scan_file(&resolved, &mut scanned) else {
             return webui::FEATURE_ALL;
@@ -980,11 +1053,8 @@ fn skip_js_trivia(input: &str, mut cursor: usize) -> usize {
         }
 
         if bytes[cursor + 1] == b'*' {
-            if let Some(end_rel) = input[cursor + 2..].find("*/") {
-                cursor += end_rel + 4;
-                continue;
-            }
-            return input.len();
+            cursor = skip_block_comment(input, cursor);
+            continue;
         }
 
         return cursor;
@@ -1038,18 +1108,22 @@ fn is_identifier_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
 }
 
-fn is_import_keyword_at(input: &str, cursor: usize) -> bool {
-    if !input[cursor..].starts_with("import") {
+fn is_keyword_at(input: &str, cursor: usize, keyword: &[u8]) -> bool {
+    let bytes = input.as_bytes();
+    if cursor > bytes.len() || !bytes[cursor..].starts_with(keyword) {
         return false;
     }
-    let bytes = input.as_bytes();
     if cursor > 0 && is_identifier_byte(bytes[cursor - 1]) {
         return false;
     }
-    let after = cursor + "import".len();
+    let after = cursor + keyword.len();
     !bytes
         .get(after)
         .is_some_and(|byte| is_identifier_byte(*byte))
+}
+
+fn is_import_keyword_at(input: &str, cursor: usize) -> bool {
+    is_keyword_at(input, cursor, b"import")
 }
 
 fn skip_quoted_js(input: &str, mut cursor: usize, quote: u8) -> usize {
@@ -1057,7 +1131,7 @@ fn skip_quoted_js(input: &str, mut cursor: usize, quote: u8) -> usize {
     cursor += 1;
     while cursor < bytes.len() {
         if bytes[cursor] == b'\\' {
-            cursor += 2;
+            cursor = (cursor + 2).min(bytes.len());
         } else if bytes[cursor] == quote {
             return cursor + 1;
         } else {
@@ -1077,11 +1151,15 @@ fn skip_line_comment(input: &str, mut cursor: usize) -> usize {
 }
 
 fn skip_block_comment(input: &str, cursor: usize) -> usize {
-    if let Some(end_rel) = input[cursor + 2..].find("*/") {
-        cursor + end_rel + 4
-    } else {
-        input.len()
+    let bytes = input.as_bytes();
+    let mut i = cursor + 2;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            return i + 2;
+        }
+        i += 1;
     }
+    bytes.len()
 }
 
 fn skip_js_non_code(input: &str, cursor: usize) -> Option<usize> {
@@ -1148,6 +1226,47 @@ fn import_specifiers(input: &str) -> Vec<&str> {
             specifiers.push(specifier);
         }
         cursor = statement_end.max(cursor + "import".len());
+    }
+    specifiers
+}
+
+/// Extract both `import` and `export ... from` module specifiers (byte-safe on
+/// arbitrary UTF-8 JavaScript/TypeScript source).
+fn module_dependency_specifiers(input: &str) -> Vec<&str> {
+    let mut specifiers = import_specifiers(input);
+    let bytes = input.as_bytes();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if let Some(next) = skip_js_non_code(input, cursor) {
+            cursor = next;
+            continue;
+        }
+        if !is_keyword_at(input, cursor, b"export") {
+            cursor += 1;
+            continue;
+        }
+        let mut pos = skip_js_whitespace(input, cursor + "export".len());
+        if !matches!(bytes.get(pos), Some(b'*' | b'{' | b't')) {
+            cursor = pos;
+            continue;
+        }
+        let end = js_statement_end(input, pos);
+        while pos < end {
+            if let Some(next) = skip_js_non_code(input, pos) {
+                pos = next;
+                continue;
+            }
+            if is_keyword_at(input, pos, b"from") {
+                let spec_start = skip_js_whitespace(input, pos + "from".len());
+                if let Some((specifier, spec_end)) = quoted_js_string_at(input, spec_start) {
+                    specifiers.push(specifier);
+                    pos = spec_end;
+                    break;
+                }
+            }
+            pos += 1;
+        }
+        cursor = pos.max(cursor + "export".len());
     }
     specifiers
 }
@@ -3087,6 +3206,80 @@ mod tests {
             dir.path(),
         );
         assert_eq!(with_npm_script, webui::FEATURE_ALL);
+
+        // Non-ASCII JS, sibling .js -> .ts imports, unbundled .test.ts files, and boolean :prop bindings.
+        let rich = tempfile::tempdir()?;
+        fs::create_dir_all(rich.path().join("my-btn"))?;
+        fs::create_dir_all(rich.path().join("helper"))?;
+        fs::write(
+            rich.path().join("my-btn/my-btn.html"),
+            "<button :disabled=\"{{busy}}\">Go</button>",
+        )?;
+        fs::write(
+            rich.path().join("my-btn/my-btn.ts"),
+            "const café = 1;\nimport '../helper/util.js';\nexport { café };\n",
+        )?;
+        fs::write(
+            rich.path().join("helper/util.ts"),
+            "export const ok = true;",
+        )?;
+        fs::write(
+            rich.path().join("my-btn/my-btn.test.ts"),
+            "import { test } from '@playwright/test';\nexport { test };\n",
+        )?;
+        let rich_mask = derive_press_runtime_features(
+            &[rich.path().to_string_lossy().into_owned()],
+            None,
+            &[],
+            &[],
+            rich.path(),
+        );
+        assert_eq!(
+            rich_mask,
+            webui::FEATURE_HYDRATE | webui::FEATURE_CONDITIONS | webui::FEATURE_CLIENT_MOUNT
+        );
+
+        // Re-export barrels, defineComponentAsset, and .mts/.cjs dependencies fail closed appropriately.
+        let barrel = tempfile::tempdir()?;
+        fs::write(
+            barrel.path().join("entry.ts"),
+            "export { Widget } from './reexport.mts';\n",
+        )?;
+        fs::write(
+            barrel.path().join("reexport.mts"),
+            "export * from '@vendor/widgets';\n",
+        )?;
+        assert_eq!(
+            derive_press_runtime_features(
+                &[],
+                Some(&RootBundleEntry {
+                    script_path: Some(barrel.path().join("entry.ts")),
+                    component_scripts: Vec::new(),
+                }),
+                &[],
+                &[],
+                barrel.path(),
+            ),
+            webui::FEATURE_ALL
+        );
+
+        assert_eq!(
+            derive_press_runtime_features(
+                &[dir.path().to_string_lossy().into_owned()],
+                None,
+                &[PageBundleEntry {
+                    id: 0,
+                    page_path: "/".to_string(),
+                    component_scripts: Vec::new(),
+                    explicit_scripts: vec![ScriptSource::Inline(
+                        "import { defineComponentAsset } from '@microsoft/webui-framework/component-asset-runtime.js'; defineComponentAsset(a);".to_string(),
+                    )],
+                }],
+                &[],
+                dir.path(),
+            ),
+            webui::FEATURE_ALL
+        );
         Ok(())
     }
 
