@@ -21,13 +21,60 @@ pub(crate) const WIRE_START_GROUP: u8 = 3;
 pub(crate) const WIRE_END_GROUP: u8 = 4;
 pub(crate) const WIRE_32BIT: u8 = 5;
 
-/// Wire-level decoding error.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WireError(pub(crate) &'static str);
+/// Compact 1-byte wire-level decoding error so `Result<T, WireError>` stays
+/// register-sized across every hot decode helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum WireError {
+    RecursionLimit,
+    GroupRecursionLimit,
+    UnexpectedEofVarint,
+    VarintOverflow,
+    VarintTooLong,
+    InvalidTag,
+    ExpectedLenDelimited,
+    LengthOverflow,
+    UnexpectedEofLen,
+    InvalidUtf8,
+    ExpectedVarintBool,
+    ExpectedVarintU32,
+    ExpectedVarintI32,
+    ExpectedFixed64,
+    UnexpectedEofDouble,
+    ExpectedPackedOrVarintU32,
+    UnexpectedEofFixed64Skip,
+    UnexpectedEofFixed32Skip,
+    UnexpectedEndGroup,
+    InvalidWireType,
+}
 
 impl fmt::Display for WireError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        let msg = match self {
+            Self::RecursionLimit => "protobuf recursion limit exceeded",
+            Self::GroupRecursionLimit => "protobuf group recursion limit exceeded",
+            Self::UnexpectedEofVarint => "unexpected EOF reading varint",
+            Self::VarintOverflow => "varint overflow",
+            Self::VarintTooLong => "varint exceeds 10 bytes",
+            Self::InvalidTag => "invalid protobuf field tag",
+            Self::ExpectedLenDelimited => "expected length-delimited wire type",
+            Self::LengthOverflow => "length exceeds address space",
+            Self::UnexpectedEofLen => "unexpected EOF reading length-delimited field",
+            Self::InvalidUtf8 => "invalid UTF-8 in string field",
+            Self::ExpectedVarintBool => "expected varint wire type for bool",
+            Self::ExpectedVarintU32 => "expected varint wire type for uint32",
+            Self::ExpectedVarintI32 => "expected varint wire type for enum/int32",
+            Self::ExpectedFixed64 => "expected 64-bit wire type for double",
+            Self::UnexpectedEofDouble => "unexpected EOF reading double",
+            Self::ExpectedPackedOrVarintU32 => {
+                "expected packed or varint wire type for repeated uint32"
+            }
+            Self::UnexpectedEofFixed64Skip => "unexpected EOF skipping 64-bit field",
+            Self::UnexpectedEofFixed32Skip => "unexpected EOF skipping 32-bit field",
+            Self::UnexpectedEndGroup => "unexpected end-group wire type",
+            Self::InvalidWireType => "invalid protobuf wire type",
+        };
+        f.write_str(msg)
     }
 }
 
@@ -46,6 +93,7 @@ pub(crate) trait WireMessage: Default {
     ) -> Result<(), WireError>;
 
     /// Decode a complete message from `input`.
+    #[inline]
     fn decode_wire(mut input: &[u8], depth: u8) -> Result<Self, WireError> {
         let mut msg = Self::default();
         msg.merge_wire(&mut input, depth)?;
@@ -53,9 +101,10 @@ pub(crate) trait WireMessage: Default {
     }
 
     /// Merge all fields remaining in `input` into `self`.
+    #[inline]
     fn merge_wire(&mut self, input: &mut &[u8], depth: u8) -> Result<(), WireError> {
         if depth > MAX_RECURSION_DEPTH {
-            return Err(WireError("protobuf recursion limit exceeded"));
+            return Err(WireError::RecursionLimit);
         }
         while !input.is_empty() {
             let (tag, wire_type) = read_tag(input)?;
@@ -278,24 +327,35 @@ fn encode_map_entry<V: WireMessage>(tag: u32, key: &str, value: &V, buf: &mut Ve
 
 // ── Decoding primitives ────────────────────────────────────────────
 
-#[inline]
+#[inline(always)]
 pub(crate) fn read_varint(input: &mut &[u8]) -> Result<u64, WireError> {
     let bytes = *input;
-    if bytes.is_empty() {
-        return Err(WireError("unexpected EOF reading varint"));
-    }
-    // Fast path for 1-byte varints (< 128): covers almost all tags, bools, and small lengths.
-    let b0 = bytes[0];
+    let Some(&b0) = bytes.first() else {
+        return Err(WireError::UnexpectedEofVarint);
+    };
     if b0 < 0x80 {
         *input = &bytes[1..];
         return Ok(u64::from(b0));
     }
-    let mut value = u64::from(b0 & 0x7f);
-    let mut shift = 7u32;
+    if let Some(&b1) = bytes.get(1) {
+        if b1 < 0x80 {
+            *input = &bytes[2..];
+            return Ok(u64::from(b0 & 0x7f) | (u64::from(b1) << 7));
+        }
+    }
+    read_varint_slow(input)
+}
+
+#[cold]
+#[inline(never)]
+fn read_varint_slow(input: &mut &[u8]) -> Result<u64, WireError> {
+    let bytes = *input;
+    let mut value = 0u64;
+    let mut shift = 0u32;
     let max = bytes.len().min(10);
-    for (i, &b) in bytes.iter().enumerate().take(max).skip(1) {
+    for (i, &b) in bytes[..max].iter().enumerate() {
         if i == 9 && b > 1 {
-            return Err(WireError("varint overflow"));
+            return Err(WireError::VarintOverflow);
         }
         value |= u64::from(b & 0x7f) << shift;
         if b < 0x80 {
@@ -304,91 +364,96 @@ pub(crate) fn read_varint(input: &mut &[u8]) -> Result<u64, WireError> {
         }
         shift += 7;
     }
-    Err(WireError(if bytes.len() < 10 {
-        "unexpected EOF reading varint"
+    Err(if bytes.len() < 10 {
+        WireError::UnexpectedEofVarint
     } else {
-        "varint exceeds 10 bytes"
-    }))
+        WireError::VarintTooLong
+    })
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn read_tag(input: &mut &[u8]) -> Result<(u32, u8), WireError> {
     let key = read_varint(input)?;
     let wire_type = (key & 0x07) as u8;
     let tag = key >> 3;
     if tag == 0 || tag > u64::from(u32::MAX) {
-        return Err(WireError("invalid protobuf field tag"));
+        return Err(WireError::InvalidTag);
     }
     #[allow(clippy::cast_possible_truncation)]
     Ok((tag as u32, wire_type))
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn read_len_slice<'a>(
     wire_type: u8,
     input: &mut &'a [u8],
 ) -> Result<&'a [u8], WireError> {
     if wire_type != WIRE_LEN {
-        return Err(WireError("expected length-delimited wire type"));
+        return Err(WireError::ExpectedLenDelimited);
     }
     let len_u64 = read_varint(input)?;
-    let len = usize::try_from(len_u64).map_err(|_| WireError("length exceeds address space"))?;
-    if len > input.len() {
-        return Err(WireError("unexpected EOF reading length-delimited field"));
-    }
-    let (head, tail) = input.split_at(len);
+    let len = usize::try_from(len_u64).map_err(|_| WireError::LengthOverflow)?;
+    let Some((head, tail)) = input.split_at_checked(len) else {
+        return Err(WireError::UnexpectedEofLen);
+    };
     *input = tail;
     Ok(head)
 }
 
+#[inline]
 pub(crate) fn read_string(wire_type: u8, input: &mut &[u8]) -> Result<String, WireError> {
     let slice = read_len_slice(wire_type, input)?;
-    let s = std::str::from_utf8(slice).map_err(|_| WireError("invalid UTF-8 in string field"))?;
+    let s = std::str::from_utf8(slice).map_err(|_| WireError::InvalidUtf8)?;
     Ok(s.to_owned())
 }
 
+#[inline]
 pub(crate) fn read_bytes(wire_type: u8, input: &mut &[u8]) -> Result<Vec<u8>, WireError> {
     let slice = read_len_slice(wire_type, input)?;
     Ok(slice.to_vec())
 }
 
+#[inline(always)]
 pub(crate) fn read_bool(wire_type: u8, input: &mut &[u8]) -> Result<bool, WireError> {
     if wire_type != WIRE_VARINT {
-        return Err(WireError("expected varint wire type for bool"));
+        return Err(WireError::ExpectedVarintBool);
     }
     Ok(read_varint(input)? != 0)
 }
 
+#[inline(always)]
 pub(crate) fn read_u32(wire_type: u8, input: &mut &[u8]) -> Result<u32, WireError> {
     if wire_type != WIRE_VARINT {
-        return Err(WireError("expected varint wire type for uint32"));
+        return Err(WireError::ExpectedVarintU32);
     }
     #[allow(clippy::cast_possible_truncation)]
     Ok(read_varint(input)? as u32)
 }
 
+#[inline(always)]
 pub(crate) fn read_i32(wire_type: u8, input: &mut &[u8]) -> Result<i32, WireError> {
     if wire_type != WIRE_VARINT {
-        return Err(WireError("expected varint wire type for enum/int32"));
+        return Err(WireError::ExpectedVarintI32);
     }
     #[allow(clippy::cast_possible_truncation)]
     Ok(read_varint(input)? as i32)
 }
 
+#[inline]
 pub(crate) fn read_f64(wire_type: u8, input: &mut &[u8]) -> Result<f64, WireError> {
     if wire_type != WIRE_64BIT {
-        return Err(WireError("expected 64-bit wire type for double"));
+        return Err(WireError::ExpectedFixed64);
     }
-    if input.len() < 8 {
-        return Err(WireError("unexpected EOF reading double"));
-    }
-    let (head, tail) = input.split_at(8);
+    let Some((head, tail)) = input.split_at_checked(8) else {
+        return Err(WireError::UnexpectedEofDouble);
+    };
     *input = tail;
     let mut arr = [0u8; 8];
     arr.copy_from_slice(head);
     Ok(f64::from_le_bytes(arr))
 }
 
+#[inline]
 pub(crate) fn merge_u32_repeated(
     wire_type: u8,
     input: &mut &[u8],
@@ -405,12 +470,11 @@ pub(crate) fn merge_u32_repeated(
         out.push(read_u32(wire_type, input)?);
         Ok(())
     } else {
-        Err(WireError(
-            "expected packed or varint wire type for repeated uint32",
-        ))
+        Err(WireError::ExpectedPackedOrVarintU32)
     }
 }
 
+#[inline]
 pub(crate) fn merge_message_field<M: WireMessage>(
     wire_type: u8,
     input: &mut &[u8],
@@ -422,6 +486,7 @@ pub(crate) fn merge_message_field<M: WireMessage>(
         .merge_wire(&mut sub, depth + 1)
 }
 
+#[inline]
 pub(crate) fn merge_message_boxed_field<M: WireMessage>(
     wire_type: u8,
     input: &mut &[u8],
@@ -433,17 +498,22 @@ pub(crate) fn merge_message_boxed_field<M: WireMessage>(
         .merge_wire(&mut sub, depth + 1)
 }
 
+#[inline]
 pub(crate) fn merge_message_repeated<M: WireMessage>(
     wire_type: u8,
     input: &mut &[u8],
     out: &mut Vec<M>,
     depth: u8,
 ) -> Result<(), WireError> {
-    let sub = read_len_slice(wire_type, input)?;
-    out.push(M::decode_wire(sub, depth + 1)?);
+    let mut sub = read_len_slice(wire_type, input)?;
+    out.push(M::default());
+    if let Some(slot) = out.last_mut() {
+        slot.merge_wire(&mut sub, depth + 1)?;
+    }
     Ok(())
 }
 
+#[inline]
 pub(crate) fn merge_string_message_map<V: WireMessage>(
     wire_type: u8,
     input: &mut &[u8],
@@ -452,8 +522,36 @@ pub(crate) fn merge_string_message_map<V: WireMessage>(
 ) -> Result<(), WireError> {
     let mut sub = read_len_slice(wire_type, input)?;
     if depth + 1 > MAX_RECURSION_DEPTH {
-        return Err(WireError("protobuf recursion limit exceeded"));
+        return Err(WireError::RecursionLimit);
     }
+    // Fast path: standard protobuf writes key (tag 1) followed by value (tag 2).
+    // Decode `V` directly in place inside the HashMap entry to avoid stack moves.
+    let saved = sub;
+    if let Ok((1, wt1)) = read_tag(&mut sub) {
+        let key = read_string(wt1, &mut sub)?;
+        if sub.is_empty() {
+            map.insert(key, V::default());
+            return Ok(());
+        }
+        if let Ok((2, wt2)) = read_tag(&mut sub) {
+            let mut vsub = read_len_slice(wt2, &mut sub)?;
+            if sub.is_empty() {
+                let entry = map.entry(key).or_default();
+                *entry = V::default();
+                return entry.merge_wire(&mut vsub, depth + 2);
+            }
+        }
+    }
+    merge_string_message_map_slow(saved, map, depth)
+}
+
+#[cold]
+#[inline(never)]
+fn merge_string_message_map_slow<V: WireMessage>(
+    mut sub: &[u8],
+    map: &mut HashMap<String, V>,
+    depth: u8,
+) -> Result<(), WireError> {
     let mut key = String::new();
     let mut value = V::default();
     while !sub.is_empty() {
@@ -472,6 +570,8 @@ pub(crate) fn merge_string_message_map<V: WireMessage>(
 }
 
 /// Skip an unknown protobuf field iteratively (zero recursion; bounded group nesting).
+#[cold]
+#[inline(never)]
 pub(crate) fn skip_field(wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), WireError> {
     let mut group_depth = 0u8;
     let mut current_wt = wire_type;
@@ -482,7 +582,7 @@ pub(crate) fn skip_field(wire_type: u8, input: &mut &[u8], depth: u8) -> Result<
             }
             WIRE_64BIT => {
                 if input.len() < 8 {
-                    return Err(WireError("unexpected EOF skipping 64-bit field"));
+                    return Err(WireError::UnexpectedEofFixed64Skip);
                 }
                 *input = &input[8..];
             }
@@ -491,23 +591,23 @@ pub(crate) fn skip_field(wire_type: u8, input: &mut &[u8], depth: u8) -> Result<
             }
             WIRE_32BIT => {
                 if input.len() < 4 {
-                    return Err(WireError("unexpected EOF skipping 32-bit field"));
+                    return Err(WireError::UnexpectedEofFixed32Skip);
                 }
                 *input = &input[4..];
             }
             WIRE_START_GROUP => {
                 group_depth = group_depth.saturating_add(1);
                 if depth.saturating_add(group_depth) > MAX_RECURSION_DEPTH {
-                    return Err(WireError("protobuf group recursion limit exceeded"));
+                    return Err(WireError::GroupRecursionLimit);
                 }
             }
             WIRE_END_GROUP => {
                 if group_depth == 0 {
-                    return Err(WireError("unexpected end-group wire type"));
+                    return Err(WireError::UnexpectedEndGroup);
                 }
                 group_depth -= 1;
             }
-            _ => return Err(WireError("invalid protobuf wire type")),
+            _ => return Err(WireError::InvalidWireType),
         }
         if group_depth == 0 {
             return Ok(());

@@ -153,5 +153,13 @@ panic = "abort"
 strip = true
 debug = false
 
+# Keep hot JSON-tape & SIMD scanning loops fast (~15 KiB cost) while the rest
+# of the WASM module optimizes aggressively for size.
+[profile.wasm-release.package.microsoft-webui-state]
+opt-level = 3
+
+[profile.wasm-release.package.memchr]
+opt-level = 3
+
 [profile.dev]
 opt-level = 0
