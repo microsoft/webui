@@ -56,6 +56,7 @@ import {
 import {
   enqueueRender,
   finishRender,
+  flush,
   FLUSH_UPDATES,
   flushRender,
   RENDER,
@@ -900,6 +901,10 @@ export class AotElement extends HTMLElement implements AotHost {
   [FLUSH_UPDATES](): void {
     if (this.$mp === MOUNTED) this.$nh();
     if (this[RENDER_PENDING]) flushRender(this);
+  }
+
+  $flush(): void {
+    flush();
   }
 
   $whenRendered(): Promise<void>;

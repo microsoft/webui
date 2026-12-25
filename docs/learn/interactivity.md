@@ -436,6 +436,50 @@ Stylesheet waits have no deadline. Once a promise has settled, later teardown
 cannot cancel its continuation. The DOM can change again before your code
 resumes; focus selection and avoiding focus theft remain application policy.
 
+### Synchronous DOM commit (`$flush()` / `flush()`)
+
+Default microtask batching plus `await this.$whenRendered()` is the right
+choice for most interactions, and is required whenever a change can trigger
+asynchronous work such as `<if lazy>` template packs, component script imports,
+or stylesheet-gated mounts.
+
+When a caller must read layout or invoke an imperative DOM API in the same
+synchronous turn without awaiting a microtask - for example measuring a
+revealed element, calling `focus()` / `showModal()` synchronously during a user
+gesture, or committing updates from an external synchronous store - call
+`this.$flush()` on any WebUI element or the top-level `flush()` helper exported
+from `@microsoft/webui-framework`:
+
+```typescript
+import { WebUIElement, flush, observable } from '@microsoft/webui-framework';
+
+@observable showAction = false;
+declare actionButton: HTMLButtonElement;
+
+revealActionSync(): void {
+  this.showAction = true;
+  this.$flush();
+  this.actionButton.focus();
+}
+```
+
+- **Full synchronous cascade:** `this.$flush()` and `flush()` commit all
+  pending batched updates in FIFO enqueue order, including cascading attribute
+  and property updates across affected WebUI descendants.
+- **Zero extra runtime required:** works with bare `startRuntime()`; it does
+  not require `renderCompletion`.
+- **Re-entrancy and error isolation:** safe to call inside `<property>Changed`
+  callbacks, `attributeChangedCallback`, or nested renders (when called while a
+  host is already mid-render, other queued hosts drain immediately up to a
+  bounded nesting depth of 32 while deeper calls defer to the enclosing
+  iterative drain, and new writes on that active host commit before its
+  in-flight render returns). If a component throws during flush, the error
+  propagates to the caller while remaining queued components stay scheduled and
+  still run.
+- **Synchronous boundary only:** does not force deferred hydration or wait for
+  `<if lazy>` pack/script loads or stylesheet-gated mounts. Use
+  `await this.$whenRendered()` whenever asynchronous completion is needed.
+
 ### Wait for Hydration or Upgrade (`$whenHydrated()` / `whenHydrated()`)
 
 `$whenRendered()` observes reactive updates on an already-mounted component and
@@ -480,7 +524,7 @@ assignments and asynchronous render completion.
 | Previous API | Migration |
 |---|---|
 | `$update(path?)` | Assign an `@observable` or `@attr` property to request rendering. For an in-place object or array mutation, replace the observable root instead; awaiting completion does not notify an unobserved mutation. |
-| `$flushUpdates()` | Make DOM-dependent code asynchronous and await `$whenRendered()` after changing state. There is no public synchronous-flush replacement. |
+| `$flushUpdates()` | Prefer making DOM-dependent code asynchronous and awaiting `$whenRendered()` after changing state. When a caller genuinely needs an immediate synchronous commit in the same turn (without `<if lazy>` or stylesheet waits), use `this.$flush()` or top-level `flush()` from `@microsoft/webui-framework`, which also commits cascading updates to affected WebUI descendants. |
 | Lazy `$rendered()` | Await `$whenRendered()` on the connected, mounted owner. It includes activated lazy regions and affected descendants, rather than preserving the old owner-only wait. |
 
 For example, replace mutating `settings.theme` followed by
@@ -492,9 +536,9 @@ this.settings = { ...this.settings, theme: 'dark' };
 await this.$whenRendered();
 ```
 
-`$whenRendered()` is an asynchronous completion boundary, not a compatibility
-alias for requesting updates or flushing them synchronously. Callers that
-require synchronous DOM changes must be redesigned before upgrading.
+`$whenRendered()` is an asynchronous completion boundary, not an update request.
+For synchronous DOM measurement or imperative APIs that cannot await a
+microtask, use `this.$flush()` or `flush()`.
 
 ### React to Property Changes
 

@@ -105,31 +105,52 @@ settles, times out, or a soft navigation replaces the page. Development-only
 hydration-mismatch checks snapshot state and DOM synchronously at hydration so
 asynchronous post-hydration updates never produce false positives.
 
-### Affected-render completion
+### Affected-render completion and synchronous flush
 
-`TemplateElement.$whenRendered(callback?)` is the only public rendering
-control (`Promise<void>` without a callback, or
+`TemplateElement.$whenRendered(callback?)` is the public asynchronous
+completion control (`Promise<void>` without a callback, or
 `Promise<Awaited<T> | undefined>` with a guarded post-render callback).
-Reactive update requests and synchronous host flushes use internal symbols,
-not public `$update` or `$flushUpdates` methods.
+`TemplateElement.$flush()` and the top-level `flush()` export from
+`@microsoft/webui-framework` provide the opt-in synchronous commit boundary
+without requiring `renderCompletion`. Legacy `$update` and `$flushUpdates`
+methods remain removed; internal reactive update requests and single-host
+flushes (`setState`, reconnect, and SSR replay) use internal symbols.
 
 A shared FIFO scheduler drains ready component updates and their synchronous
-consequences within one microtask. Later application microtasks do not
-interleave between these parent and descendant jobs. A failed job still throws
-to the host and schedules remaining jobs for a subsequent drain. A synchronous
-host flush cancels its old queue slot so a new generation keeps FIFO order.
-During a scheduled drain, parent complex-property bindings use this same queue
-instead of flushing a child after each property. State and authored callbacks
-remain synchronous; the child's bindings reconcile once after the parent has
-delivered its values. Explicit host flushes, including `setState`, retain their
-synchronous child propagation for navigation snapshots.
+consequences within one microtask, or immediately when `$flush()` / `flush()`
+is invoked. Later application microtasks do not interleave between parent and
+descendant jobs in a drain. A failed job still throws to the caller/host while
+restoring batching state and keeping remaining queued jobs scheduled (and
+synchronously flushable on a follow-up `flush()`). Active-job bookkeeping
+clears a host's queue slot before execution (including single-host `flushRender`
+and SSR hydration replay) and tracks nesting depth (`flushing`) so nested
+flushes never re-enter an active host or prematurely compact its slot; nested
+`flush()` calls drain other queued hosts immediately up to a bounded depth (32)
+and defer deeper calls to the enclosing iterative loop so large batches never
+overflow the call stack, while new writes to an actively rendering host commit
+before its in-flight render returns. Trailing microtasks are reused across
+repeated write+`flush()` cycles in the same turn. During a scheduled drain or
+`flush()`, parent complex-property bindings use this same queue instead of
+flushing a child after each property; explicit single-host flushes (`setState`)
+retain synchronous child propagation for navigation snapshots.
+
+Reactive property setters queue their update request immediately after storing
+the backing value — before `@attr` host attribute reflection and
+`<property>Changed` callbacks — so synchronous `$flush()` inside either
+`attributeChangedCallback` or `<property>Changed` observes and commits the
+triggering write alongside any derived writes. If a `<property>Changed`
+callback genuinely disconnects its host (`$dq === 1`), scheduled rendering skips
+binding updates and child callbacks on the removed subtree while retaining
+dirty paths so a same-turn reconnect replays them cleanly.
 
 Completion captures pending jobs, started staged mounts,
 and retained blocked writes in the root's rendered ancestry scope. Walk
 assigned slots, parent elements, and shadow hosts, not DOM subtrees. Keep
-enrollment open until one explicit microtask checkpoint so requests from a
-Changed callback include the setter's trailing update. Jobs that run before
-that checkpoint must still be accounted for.
+enrollment open until one explicit microtask checkpoint so same-turn writes
+made after opening a wait (including from a Changed callback) are captured.
+Jobs that run before that checkpoint (including via `$flush()`) must still be
+accounted for, and async work started during a synchronous flush remains
+observed by any open `$whenRendered()` wait.
 
 Each observation captures its root's visible ShadowRoot (or the root itself)
 as a positive containment hint. The hint never proves exclusion: live shadow
@@ -456,6 +477,12 @@ The removed closing markers make structural SSR hydration intentionally
 one-shot. If delayed disconnect cleanup destroys a hydrated binding graph,
 reconnect remounts templates containing conditions or repeats from current
 component state rather than trying to claim the marker-stripped DOM again.
+When `__WEBUI_FEATURES__` compiles out `FEATURE_HYDRATE` (bit 6, `64`) for pure
+client-mounted apps, reconnect after delayed teardown remounts all views fresh
+via `$wire` rather than re-adopting DOM nodes in place; attempting to hydrate
+server-rendered DOM (or mount an elided `se: 1` SSR-only template) fails loudly
+at mount time (and `startRuntime()` additionally checks active `se: 1` registry
+entries at startup in development).
 Reconnecting before cleanup retains the graph and flushes only pending writes,
 including those made while detached. A move alone does not reevaluate bindings.
 
@@ -776,7 +803,7 @@ new writes, not an automatic retry of the failing path.
 - Structural changes (`<if>` toggle, `<for>` insert/remove) never invalidate or rebuild any per-instance dependency index (`$changeStructure()` is O(1)).
 - Flat `instance.targets[slot]` eliminates per-binding JS wrapper objects, cutting JS heap and GC work on large lists and wide component trees.
 - Pre-split `meta.p` path arrays and a dotless compiled-string fast path let hot bindings resolve single-segment roots without `indexOf('.')` scanning and traverse multi-segment paths without string slicing.
-- Collection-only `<for>` updates rebind reused row scopes before DOM placement, dispatch through `row.meta.dp[itemVar]` when present (skipping outer-scope bindings while falling back to full updates on legacy v8 blocks omitting `dp[itemVar]`), and skip any reused row satisfying `Object.is(prevItem, nextItem)` (`fs: 3`, for primitives and objects alike, including deep paths, `:prop`, and nested `<for>`) in O(1). Replace the changed item object when a row's bound values change. Legacy v8 blocks carrying `fs: 1 | 2` or omitting `fs` (e.g., rows whose subtree binds a native live form-control property to `itemVar` or a derived nested loop alias), unknown-to-known SSR transitions, partial-scope transitions, retries after a failed update, deferred-write SSR replays, full refreshes, shared collection-root descents, and virtualized `<for>` visible windows always reconcile.
+- Collection-only `<for>` updates rebind reused row scopes before DOM placement, dispatch through `row.meta.dp[itemVar]` when present (skipping outer-scope bindings while falling back to full updates on legacy v8 blocks omitting `dp[itemVar]`), and skip any reused row satisfying `Object.is(prevItem, nextItem)` (`fs: 3`, for primitives and objects alike, including deep paths, `:prop`, and nested `<for>`) in O(1) — including reusing cached keys on keyed `fs: 3` repeats without re-extracting the key property on verified unchanged rows or prefix/suffix slices. Replace the changed item object when a row's bound values or key property change. Legacy v8 blocks carrying `fs: 1 | 2` or omitting `fs` (e.g., rows whose subtree binds a native live form-control property to `itemVar` or a derived nested loop alias), unknown-to-known SSR transitions, partial-scope transitions, retries after a failed update, deferred-write SSR replays, full refreshes, shared collection-root descents, and virtualized `<for>` visible windows always reconcile.
 - Contiguous newly created `<for>` rows (`>= 2` rows in positional mount/append or keyed middle/prepend runs) are coalesced into a single `DocumentFragment` insertion in forward document order, issuing one live `insertBefore` and preserving forward `connectedCallback()` ordering.
 - Single-path dirty tracking needs no collection allocation.
 
@@ -824,9 +851,17 @@ the minimum out-of-order subset moves, coalesces each contiguous run of newly
 created middle/prepended rows into a single forward `DocumentFragment`
 insertion (preserving forward `connectedCallback()` order), and clears the map
 and scratch arrays afterward.
-Every key is read on every reconciliation, including in-place mutations.
-An unchanged prefix inherits its prior uniqueness proof without populating the
-scratch map.
+Eligible `fs: 3` rows whose item reference satisfies `Object.is(prevItem, nextItem)`
+(with a known, settled scope and matching metadata) reuse their previously
+verified cached keys without re-extracting the key path — both in the fused
+same-length/deletion/swap fast path and in verified unchanged prefix/suffix
+slices during key collection (including full refreshes, where bindings still
+reconcile). Treat keyed `fs: 3` items and their key property as immutable
+snapshots and replace the item object when its key changes; non-`fs: 3` rows
+(such as live form-control rows or legacy v8 blocks) continue reading every key
+on every reconciliation, including in-place mutations.
+An unchanged prefix (or disjoint verified prefix/suffix subsequence) inherits
+its prior uniqueness proof without populating the scratch map.
 Connected DOM moves use atomic `ParentNode.prototype.moveBefore()` when
 supported (with `TemplateElement.connectedMoveCallback()` preventing
 `disconnectedCallback()`/`connectedCallback()` churn on moved WebUI elements),

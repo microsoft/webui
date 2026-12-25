@@ -89,7 +89,9 @@ pub(super) async fn build_frontend(
         let prepared = webui::prepare_build(options)?;
         native::ensure_directory(&project.root, Path::new(".webui/modules"))?;
         prepared.write_modules()?;
-        let defines = prepared.runtime_defines_for_source_with_mode(&project.source(), development);
+        let refined_features = prepared.runtime_features_for_source(&project.source());
+        let defines =
+            webui::runtime_features::runtime_defines_with_mode(refined_features, development);
         let client = tokio::select! {
             reason = stop.requested() => {
                 reason?;
@@ -107,7 +109,7 @@ pub(super) async fn build_frontend(
                 ..Default::default()
             }) => result.map_err(NativeError::Build)?,
         };
-        verify_client_capabilities(&prepared, &client.membership)?;
+        verify_client_capabilities(&prepared, refined_features, &client.membership)?;
         let manifest_path = Path::new(STAGE).join("projection.json");
         for warning in &client.warnings {
             output::native_build_warning(&warning.code, &warning.message);
@@ -174,6 +176,7 @@ pub(super) async fn build_frontend(
 
 fn verify_client_capabilities(
     prepared: &webui::PreparedBuild,
+    refined_features: u32,
     membership: &BTreeMap<PathBuf, Vec<String>>,
 ) -> Result<()> {
     let mut required = prepared.required_capabilities().clone();
@@ -192,10 +195,14 @@ fn verify_client_capabilities(
             required.static_hosts = prepared.has_non_route_static_hosts();
         }
     }
-    let missing = webui::verify_retained_client_modules(
+    let mut missing = webui::verify_retained_client_modules(
         &required,
         membership.values().flatten().map(String::as_str),
     );
+    missing.extend(webui::verify_retained_runtime_features(
+        refined_features,
+        membership.values().flatten().map(String::as_str),
+    ));
     if !missing.is_empty() {
         return Err(NativeError::Assets(missing.join("\n")).into());
     }

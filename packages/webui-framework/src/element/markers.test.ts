@@ -13,8 +13,8 @@ import {
   rangeChildAt,
   skipBlockRange,
   buildSSRIndex,
-  collectTemplateElements,
 } from './markers.js';
+import { collectTemplateElements } from '../template-content.js';
 
 // ── Mock helpers ────────────────────────────────────────────────
 // markers.ts only reads nodeType, data, and nextSibling — lightweight

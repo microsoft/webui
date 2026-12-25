@@ -8,7 +8,6 @@
 
 import {
   buildSSRIndex,
-  collectTemplateElements,
   findByOrdinal,
   rangeChildAt,
 } from './element/markers.js';
@@ -23,6 +22,7 @@ import {
 import { blockRenderWork, renderWork } from './render-completion-contract.js';
 import { batchingRender, FLUSH_UPDATES } from './render-scheduler.js';
 import { isConditionTruthy } from './template-conditions.js';
+import { collectTemplateElements } from './template-content.js';
 import { registerTrustedTemplateBlock, setTemplateContent } from './trusted-types-policy.js';
 import type {
   AotComponentSpec,

@@ -10,7 +10,7 @@
  *
  * `__WEBUI_FEATURES__` additionally dead-code-eliminates unused template-engine
  * subsystems inside `template-element.ts` when supplied by `webui app build` or
- * `createRuntimeDefines()`. When undefined, all 5 template features are enabled.
+ * `createRuntimeDefines()`. When undefined, all 7 template features are enabled.
  */
 
 /** `<for>` repeat hydration, updates, and keyed/positional reconciliation (`element/diff.ts`). */
@@ -25,6 +25,8 @@ export const FEATURE_STREAMING = 1 << 3;
 export const FEATURE_CONDITIONS = 1 << 4;
 /** Build-time flagged pre-hydration form edit and caret selection preservation. */
 export const FEATURE_FORMS = 1 << 5;
+/** SSR markup hydration and marker-based DOM adoption (`$hydrate`, `element/markers.ts`, `template-layout.ts`). */
+export const FEATURE_HYDRATE = 1 << 6;
 
 /** Bitmask with every built-in template feature enabled (matches undefined `__WEBUI_FEATURES__`). */
 export const FEATURE_ALL =
@@ -33,4 +35,5 @@ export const FEATURE_ALL =
   FEATURE_CLIENT_MOUNT |
   FEATURE_STREAMING |
   FEATURE_CONDITIONS |
-  FEATURE_FORMS;
+  FEATURE_FORMS |
+  FEATURE_HYDRATE;

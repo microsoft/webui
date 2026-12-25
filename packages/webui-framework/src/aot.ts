@@ -25,4 +25,5 @@ export { defineAotStaticHosts } from './aot-static-hosts.js';
 export { attr, observable, type AttrOptions } from './decorators.js';
 export { hydrationEnd, hydrationStart } from './lifecycle.js';
 export { renderCompletion } from './render-completion-entry.js';
+export { flush } from './render-scheduler.js';
 export type { AotComponentSpec, ComponentStyles } from './aot-types.js';

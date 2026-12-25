@@ -79,14 +79,16 @@ interface AttrDefinition {
   b: boolean;
 }
 
-/** Marks the attribute currently being reflected so the reverse
- *  attributeChangedCallback path does not echo it back into the property. */
-const reflectingAttribute = Symbol('webui.reflectingAttribute');
+/** Marks the active reflection `(attribute, value)` token so the reverse
+ *  attributeChangedCallback path suppresses only our own synchronous echo,
+ *  without swallowing nested external `setAttribute` writes during re-entrant
+ *  `$flush()` callbacks. */
+const reflectingAttribute = Symbol();
 /** Tracks captured `$pu` keys superseded by an explicit detached post-upgrade write. */
 const detachedWritten = Symbol();
 type CapturedPreUpgrade = Record<string, unknown> & { [detachedWritten]?: Set<string> };
 
-const EMPTY_SET: Set<string> = Object.freeze(new Set<string>()) as Set<string>;
+const EMPTY_SET = new Set<string>();
 
 function parentConstructor(ctor: Function): Function | null {
   const parent = Object.getPrototypeOf(ctor);
@@ -172,12 +174,12 @@ function reflectPropertyToAttribute(
     ? (value ? '' : null)
     : value == null ? null : String(value);
   if (definition.b ? element.hasAttribute(attrName) === !!value : element.getAttribute(attrName) === attrValue) return;
-  instance[reflectingAttribute] = attrName;
+  const token = instance[reflectingAttribute] = attrValue === null ? attrName : `${attrName}=${attrValue}`;
   try {
     if (attrValue === null) element.removeAttribute(attrName);
     else element.setAttribute(attrName, attrValue);
   } finally {
-    instance[reflectingAttribute] = undefined;
+    if (instance[reflectingAttribute] === token) instance[reflectingAttribute] = undefined;
   }
 }
 
@@ -230,22 +232,29 @@ function createReactiveProperty(
       }
       const oldValue = this[backingKey];
       if (Object.is(oldValue, newValue)) {
-        if (this['$deferredSSR'] === true) {
-          (this[REQUEST_UPDATE] as ((path?: string) => void) | undefined)?.call(this, name);
+        if (this['$deferredSSR']) {
+          (this as { [REQUEST_UPDATE]?: (path?: string) => void })[REQUEST_UPDATE]?.(name);
         }
         return;
       }
       this[backingKey] = newValue;
 
-      if (attrDefinition && (this['$ce'] as (() => boolean) | undefined)?.()) {
-        reflectPropertyToAttribute(this, attrDefinition, newValue);
+      if (this['$ready'] || (this as unknown as HTMLElement).isConnected) {
+        (this as { [REQUEST_UPDATE]?: (path?: string) => void })[REQUEST_UPDATE]?.(name);
+      }
+
+      if (attrDefinition) {
+        if ((this as { $ce?: () => boolean }).$ce?.()) {
+          reflectPropertyToAttribute(this, attrDefinition, newValue);
+        } else if (this['$hydrated']) {
+          this['$dq'] = (this['$dq'] as number) | 4;
+        }
       }
 
       const callback = this[changedKey];
       if (typeof callback === 'function') {
-        const record = this['$rc'];
-        if (typeof record === 'function') {
-          (record as (name: string, old: unknown) => void).call(this, name, oldValue);
+        if (typeof this['$rc'] === 'function') {
+          (this as { $rc(name: string, old: unknown): void }).$rc(name, oldValue);
         } else {
           invokeRenderCallback(
             this as unknown as HTMLElement,
@@ -254,10 +263,6 @@ function createReactiveProperty(
             newValue,
           );
         }
-      }
-
-      if (this['$ready'] === true || (this as unknown as HTMLElement).isConnected) {
-        (this[REQUEST_UPDATE] as ((path?: string) => void) | undefined)?.call(this, name);
       }
     },
     enumerable: true,
@@ -323,14 +328,11 @@ function applyAttr(
 
   // 3. Accumulate observed attributes on the constructor.
   if (!Object.hasOwn(ctor, '_observedAttrs')) {
-    const inheritedAttrs = ctor._observedAttrs;
-    ctor._observedAttrs = inheritedAttrs ? inheritedAttrs.slice() : [];
+    const observed = ctor._observedAttrs = ctor._observedAttrs ? ctor._observedAttrs.slice() : [];
 
     // Define the static getter that `customElements.define` inspects.
     Object.defineProperty(ctor, 'observedAttributes', {
-      get() {
-        return ctor._observedAttrs ?? [];
-      },
+      get: () => observed,
       configurable: true,
     });
 
@@ -348,9 +350,11 @@ function applyAttr(
       // Route the attribute change to the corresponding property.
       const definition = lookupRegistry(attrByAttribute, this.constructor as Function)?.get(attribute);
       if (
-        definition !== undefined &&
-        (this as ReactiveInstance)[reflectingAttribute] !== attribute
+        definition &&
+        (this as unknown as Element).getAttribute(attribute) === newVal &&
+        (this as ReactiveInstance)[reflectingAttribute] !== (newVal === null ? attribute : `${attribute}=${newVal}`)
       ) {
+        (this as ReactiveInstance)[reflectingAttribute] = undefined;
         // Initial attribute reactions must not replace pre-upgrade own properties.
         const p = definition.p;
         const captured = this['$pu'] as CapturedPreUpgrade | undefined;
@@ -367,9 +371,7 @@ function applyAttr(
       }
 
       // Preserve any pre-existing attributeChangedCallback.
-      if (origACB) {
-        origACB.call(this, attribute, oldVal, newVal);
-      }
+      origACB?.call(this, attribute, oldVal, newVal);
     };
   }
 

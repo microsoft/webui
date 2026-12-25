@@ -16,7 +16,13 @@ const { build } = require('esbuild') as {
 
 let isolatedSeq = 0;
 
-async function loadIsolated(entryCode: string, dev = true): Promise<Record<string, unknown>> {
+async function loadIsolated(
+  entryCode: string,
+  dev = true,
+  features?: number,
+): Promise<Record<string, unknown>> {
+  const define: Record<string, string> = { __WEBUI_DEV__: String(dev) };
+  if (features !== undefined) define.__WEBUI_FEATURES__ = String(features);
   const result = await build({
     absWorkingDir: root,
     stdin: {
@@ -29,7 +35,7 @@ async function loadIsolated(entryCode: string, dev = true): Promise<Record<strin
     write: false,
     platform: 'browser',
     target: 'es2022',
-    define: { __WEBUI_DEV__: String(dev) },
+    define,
   });
   const encoded = Buffer.from(result.outputFiles[0].text).toString('base64');
   return import(`data:text/javascript;base64,${encoded}`);
@@ -616,6 +622,98 @@ test('composed [lightLinkStyles, inlineStyles/moduleStyles] allows Shadow author
       );
     } finally {
       env.restore();
+    }
+  }
+});
+
+test('startRuntime() fails loudly in dev when FEATURE_HYDRATE is disabled on an active SSR-only template, while ignoring dormant th:1 hosts without staticHosts', async () => {
+  const env = installBrowserMocks({
+    state: {},
+    templates: { 'ssr-island': { v: 8, h: '', se: 1 } },
+  });
+  try {
+    const mod = await loadIsolated(`export { startRuntime } from './runtime.js';`, true, 4);
+    assert.throws(
+      () => (mod.startRuntime as () => void)(),
+      /ssr-island.*FEATURE_HYDRATE.*RUNTIME_FEATURE_HYDRATE/,
+    );
+  } finally {
+    env.restore();
+  }
+
+  // Dormant HTML-only host (`th: 1`) without `staticHosts` is never activated and must not fail startup.
+  const dormantEnv = installBrowserMocks({
+    state: {},
+    templates: { 'dormant-banner': { v: 8, h: '', se: 1, th: 1 } },
+  });
+  try {
+    const mod = await loadIsolated(`export { startRuntime } from './runtime.js';`, true, 4);
+    assert.doesNotThrow(() => (mod.startRuntime as () => void)());
+  } finally {
+    dormantEnv.restore();
+  }
+
+  // When `staticHosts` IS enabled, the `th: 1, se: 1` host is scheduled for activation and fails startup.
+  const activeStaticEnv = installBrowserMocks({
+    state: {},
+    templates: { 'active-banner': { v: 8, h: '', se: 1, th: 1 } },
+  });
+  try {
+    const mod = await loadIsolated(`export { startRuntime } from './runtime.js';`, true, 4);
+    assert.throws(
+      () => (mod.startRuntime as (o: unknown) => void)({ staticHosts: () => {} }),
+      /active-banner.*FEATURE_HYDRATE.*RUNTIME_FEATURE_HYDRATE/,
+    );
+  } finally {
+    activeStaticEnv.restore();
+  }
+});
+
+test('TemplateElement fails loudly when hydrating SSR DOM or empty SSR-only host with FEATURE_HYDRATE disabled (dev and prod)', async () => {
+  for (const dev of [true, false]) {
+    for (const [tag, meta, firstChild, devPattern] of [
+      ['ssr-box', { v: 8, h: '<p></p>', l: [3, 1] }, { nodeType: 1 }, /ssr-box.*FEATURE_HYDRATE.*createRuntimeDefines/],
+      ['ssr-empty', { v: 8, h: '', se: 1, l: [1] }, null, /ssr-empty.*keepClientTemplates.*FEATURE_CLIENT_MOUNT/],
+    ] as const) {
+      const env = installBrowserMocks({
+        state: {},
+        templates: { [tag]: meta },
+      });
+      try {
+        const mod = await loadIsolated(
+          `export { TemplateElement } from './template-element.js'; export { startRuntime } from './runtime.js';`,
+          dev,
+          4,
+        );
+        if (!dev || !('se' in meta)) {
+          (mod.startRuntime as () => void)();
+        }
+        const Ctor = mod.TemplateElement as new () => {
+          localName: string;
+          firstChild: unknown;
+          shadowRoot: unknown;
+          ownerDocument: unknown;
+          isConnected: boolean;
+          connectedCallback(): void;
+        };
+        const el = new Ctor();
+        el.localName = tag;
+        el.firstChild = firstChild;
+        el.shadowRoot = null;
+        el.ownerDocument = globalThis.document;
+        el.isConnected = true;
+        if (dev && 'se' in meta) {
+          (globalThis.window as unknown as { __webui: unknown }).__webui = {
+            templates: { [tag]: meta },
+          };
+        }
+        assert.throws(
+          () => el.connectedCallback(),
+          dev ? devPattern : /\[WebUI\] Missing\./,
+        );
+      } finally {
+        env.restore();
+      }
     }
   }
 });

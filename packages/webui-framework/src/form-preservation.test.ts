@@ -410,6 +410,20 @@ test('TemplateElement skips activeElement inspection entirely when TemplateMeta.
     formEl.lastChild = inp as unknown as Node;
     formEl.connectedCallback();
     assert.equal(activeElementReads, 1, 'flagged form template inspects activeElement once');
+
+    // enterFormHydration() returned null (no focused control), so leaveFormHydration()
+    // must still have unwound preservingHost instead of leaking it past SSR mount.
+    const editedInput = {
+      localName: 'input',
+      type: 'text',
+      value: 'typed',
+      defaultValue: 'initial',
+    } as unknown as Element;
+    assert.equal(
+      shouldPreserveFormEdit(formEl as unknown as HTMLElement, editedInput, 'value'),
+      false,
+      'preservingHost must unwind after SSR hydration even when enterFormHydration() returns null',
+    );
   } finally {
     for (const [name, desc] of [
       ['window', savedWindow],

@@ -3,17 +3,21 @@
 
 import { types } from "node:util";
 import { addonInstallHelp, loadBinding } from "./binding.js";
-import type { ChunkGroup } from "./chunks.js";
+import { RUNTIME_FEATURE_HYDRATE, type ChunkGroup } from "./chunks.js";
 
 export {
   createAdvancedChunks,
+  createEsbuildOptions,
   createManualChunks,
+  createRolldownOptions,
   createRuntimeDefines,
+  createViteConfig,
   RUNTIME_FEATURE_ALL,
   RUNTIME_FEATURE_CLIENT_MOUNT,
   RUNTIME_FEATURE_CONDITIONS,
   RUNTIME_FEATURE_FOR,
   RUNTIME_FEATURE_FORMS,
+  RUNTIME_FEATURE_HYDRATE,
   RUNTIME_FEATURE_RAW_HTML,
   RUNTIME_FEATURE_STREAMING,
   type AdvancedChunkGroup,
@@ -24,10 +28,18 @@ export {
   type ChunkGroupKind,
   type ChunkGroupingOptions,
   type ChunkGroupsInput,
+  type EsbuildOptionsConfig,
   type ManualChunkMeta,
   type ManualChunksFunction,
+  type RolldownOptionsConfig,
   type RuntimeDefinesOptions,
   type RuntimeFeaturesInput,
+  type ViteConfigOptions,
+  type WebUIBundlerInput,
+  type WebUIEsbuildOptions,
+  type WebUIRolldownOptions,
+  type WebUIViteConfig,
+  type WebUIVitePlugin,
 } from "./chunks.js";
 
 /** Exact source/output proof produced by the projection compiler. */
@@ -317,6 +329,13 @@ export interface ClientCapabilityInput {
   };
   sources?: string | Iterable<string>;
   checkRuntime?: boolean;
+  /**
+   * Verify that `FEATURE_HYDRATE` (`template-layout.js`) was retained when the
+   * protocol's `runtimeFeatures` includes `RUNTIME_FEATURE_HYDRATE`
+   * (default: `true` when `checkRuntime` is enabled). Pass `false` when
+   * intentionally opting out via `createRuntimeDefines(built, { hydrate: false })`.
+   */
+  checkHydrate?: boolean;
   checkStreaming?: boolean;
 }
 
@@ -325,6 +344,7 @@ export interface MissingCapability {
   capability:
     | "styles"
     | "staticHosts"
+    | "hydrate"
     | "streaming"
     | "streamingSpans"
     | "streamingStyles"
@@ -504,7 +524,10 @@ function normalizeBuildResult(raw: NativeBuildResult): BuildResult {
 
 export type CapabilityTarget =
   | RequiredCapabilities
-  | { requiredCapabilities: RequiredCapabilities | (() => RequiredCapabilities) };
+  | {
+      requiredCapabilities: RequiredCapabilities | (() => RequiredCapabilities);
+      runtimeFeatures?: number;
+    };
 
 function unwrapRequiredCapabilities(target: CapabilityTarget): RequiredCapabilities {
   if (!target || typeof target !== "object") {
@@ -569,6 +592,8 @@ interface ScannedCapabilities {
   hasModuleStyles: boolean;
   hasStaticHosts: boolean;
   hasAotStaticHosts: boolean;
+  hasTemplateElement: boolean;
+  hasTemplateLayout: boolean;
   hasStreamingRuntime: boolean;
   hasStreamingSpans: boolean;
   hasStreamingStyles: boolean;
@@ -613,6 +638,12 @@ function scanCapabilityModulePath(raw: string, flags: ScannedCapabilities): void
     hasMarker(text, "static-host.")
   ) {
     flags.hasStaticHosts = true;
+  }
+  if (hasMarker(text, "template-element.")) {
+    flags.hasTemplateElement = true;
+  }
+  if (hasMarker(text, "template-layout.")) {
+    flags.hasTemplateLayout = true;
   }
   if (
     hasMarker(text, "streaming-runtime.") ||
@@ -1118,6 +1149,8 @@ function scanClientCapabilities(input: ClientCapabilityInput): ScannedCapabiliti
     hasModuleStyles: false,
     hasStaticHosts: false,
     hasAotStaticHosts: false,
+    hasTemplateElement: false,
+    hasTemplateLayout: false,
     hasStreamingRuntime: false,
     hasStreamingSpans: false,
     hasStreamingStyles: false,
@@ -1133,7 +1166,15 @@ function scanClientCapabilities(input: ClientCapabilityInput): ScannedCapabiliti
     const outputInputs = outputs.filter((output) => output?.inputs);
     if (outputInputs.length > 0) {
       for (const output of outputInputs) {
-        for (const key of Object.keys(output.inputs!)) {
+        for (const [key, contribution] of Object.entries(output.inputs!)) {
+          if (
+            contribution &&
+            typeof contribution === "object" &&
+            "bytesInOutput" in contribution &&
+            (contribution as { bytesInOutput?: unknown }).bytesInOutput === 0
+          ) {
+            continue;
+          }
           scanCapabilityModulePath(key, flags);
         }
       }
@@ -1156,6 +1197,10 @@ function scanClientCapabilities(input: ClientCapabilityInput): ScannedCapabiliti
 /**
  * Verify that a client bundle (`metafile`, `modules`, or `sources`) wires every
  * opt-in runtime capability required by a compiled WebUI protocol.
+ *
+ * Verifying that `FEATURE_HYDRATE` was not stripped by `__WEBUI_FEATURES__`
+ * requires post-bundling `{ metafile }` or `{ modules }` evidence; `{ sources }`
+ * inspects raw source import specifiers only.
  */
 export function verifyRuntimeCapabilities(
   target: CapabilityTarget,
@@ -1234,6 +1279,27 @@ export function verifyRuntimeCapabilities(
                 "Missing dormant static-host capability: import { staticHosts } from '@microsoft/webui-framework/static-hosts.js' and pass startRuntime({ staticHosts }).",
             },
       );
+    }
+
+    const checkHydrate = input.checkHydrate ?? true;
+    const runtimeFeatures =
+      "runtimeFeatures" in target && typeof (target as { runtimeFeatures?: unknown }).runtimeFeatures === "number"
+        ? (target as { runtimeFeatures: number }).runtimeFeatures
+        : undefined;
+    if (
+      checkHydrate &&
+      runtimeFeatures !== undefined &&
+      (runtimeFeatures & RUNTIME_FEATURE_HYDRATE) !== 0 &&
+      flags.hasTemplateElement &&
+      !flags.hasTemplateLayout
+    ) {
+      missing.push({
+        capability: "hydrate",
+        importName: "RUNTIME_FEATURE_HYDRATE",
+        importSpecifier: "@microsoft/webui/build.js",
+        message:
+          "Missing SSR hydration engine: __WEBUI_FEATURES__ disabled FEATURE_HYDRATE, while the compiled runtimeFeatures mask retains hydration. Pass createRuntimeDefines(prepared) (or { hydrate: true }) to your bundler, or pass { checkHydrate: false } for an intentional pure client-mount opt-out.",
+      });
     }
   }
 

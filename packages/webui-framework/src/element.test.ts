@@ -56,7 +56,7 @@ Object.defineProperty(globalThis, 'window', {
   configurable: true,
 });
 
-const { WebUIElement } = await import('./element.js');
+const { WebUIElement, flush } = await import('./index.js');
 const {
   registerLazyHydrationCoordinator,
   __resetLazyHydrationContractForTests,
@@ -440,3 +440,22 @@ describe('WebUIElement — event listener modifiers and Light DOM root events', 
     assert.equal(removed[4].options, true);
   });
 });
+
+describe('WebUIElement.$flush and top-level flush()', () => {
+  test('exposes $flush as an overridable prototype method and no-ops cleanly on unmounted elements', () => {
+    let overrideCalls = 0;
+    class FlushHost extends WebUIElement {
+      override $flush(): void {
+        overrideCalls++;
+        super.$flush();
+      }
+    }
+    const host = new FlushHost();
+    assert.equal(typeof WebUIElement.prototype.$flush, 'function');
+    assert.equal(Object.hasOwn(host, '$flush'), false, '$flush must live on prototype, not per instance');
+    assert.doesNotThrow(() => host.$flush());
+    assert.equal(overrideCalls, 1);
+    assert.doesNotThrow(() => flush());
+  });
+});
+
