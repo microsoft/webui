@@ -485,9 +485,10 @@ setup, module mapping, prefetch behavior, and error handling.
   reconcile). Always replace the changed item object when updating a row
   (`this.items = this.items.map(i => i.id === id ? { ...i, done: true } : i)`)
   and keep unchanged item references intact when appending or editing so
-  untouched rows skip in O(1). Never mutate an item in place and shallow-copy
-  the array (`item.done = true; this.items = [...this.items]`) — unchanged
-  references will be skipped.
+  untouched rows skip binding updates and key re-reads in O(1). Never mutate an
+  item (or its `key` property) in place and shallow-copy the array
+  (`item.done = true; this.items = [...this.items]`) — unchanged references
+  will be skipped.
 - `key="{{item}}"` supports arrays of unique string or finite-number primitives.
   Key paths must be rooted at the loop variable or the build fails with
   `invalid-for-key`. Duplicate or invalid runtime keys warn once and fall back
