@@ -47,6 +47,7 @@ jobs:
           cargo test --manifest-path verification/rust/Cargo.toml --release --test proptest_tape
           cargo test --manifest-path verification/rust/Cargo.toml --release --test proptest_expressions
           cargo test --manifest-path verification/rust/Cargo.toml --release --test proptest_css
+          cargo test --manifest-path verification/rust/Cargo.toml --release --test proptest_parser_whitespace
           cargo test --manifest-path verification/rust/Cargo.toml --release --test proptest_handler_kernels
           cargo test --manifest-path verification/rust/Cargo.toml --release --test differential_oracle
           cargo test --manifest-path verification/rust/Cargo.toml --release --test fuzz_corpus_replay

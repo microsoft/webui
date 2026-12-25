@@ -28,6 +28,11 @@ produces compatible artifacts and actionable errors.
 - Whitespace-only text nodes containing a line break (`\n`) between structural
   elements/directives are dropped identically in SSR and compiled client `h`;
   inline spaces and tabs are preserved.
+- Inside whitespace-preserving elements (`<pre>`, `<textarea>`, `<listing>`,
+  `<script>`, `<style>`, inert `<template>` without `shadowrootmode`, `<xmp>`,
+  `<plaintext>`) and all of their descendants — including extracted `<if>`,
+  `<for>`, and shared named `<for id>` bodies — formatting whitespace is
+  preserved identically in both SSR and compiled client `h`.
 - Formatting indentation surrounding bindings inside a single text run is
   preserved verbatim in both SSR fragments and client `tx` static parts; state
   values are never trimmed.
