@@ -214,6 +214,12 @@ export function _clf(
   return staging;
 }
 
+let hydrateViewHook: ((view: AotView) => void) | undefined;
+
+export function setHydrateViewHook(fn: ((view: AotView) => void) | undefined): void {
+  hydrateViewHook = fn;
+}
+
 /** Create a fixed-shape `AotView` with exact-sized arrays (no V8 push over-allocation). */
 export function _vw(
   container: (ParentNode & Node) | null,
@@ -224,7 +230,7 @@ export function _vw(
   repeatCount: number,
   up: AotPatchFn,
 ): AotView {
-  return {
+  const view: AotView = {
     p: parent,
     c: container,
     n: EMPTY,
@@ -234,6 +240,8 @@ export function _vw(
     rp: repeatCount ? new Array<AotRepeat>(repeatCount) : EMPTY,
     up,
   };
+  if (hydrateViewHook) hydrateViewHook(view);
+  return view;
 }
 
 /** WebUI condition truthiness (shared with `template-conditions.ts`). */

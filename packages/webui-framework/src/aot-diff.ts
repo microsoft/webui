@@ -19,6 +19,7 @@ import {
   hydrateFallbackAnchor,
   removeNodes,
   setDeferStaleHook,
+  setHydrateViewHook,
   withRenderRemoval,
 } from './aot-dom.js';
 import type {
@@ -303,12 +304,13 @@ export function disposeView(host: AotHost, root: AotView, remove: boolean | 2): 
     }
     for (let i = 0; i < view.rp.length; i++) {
       const rep = view.rp[i];
+      if (!rep) continue;
       if (rep.f === 0) {
         if (remove === true && rep.rs.length && (!rep.c || rep.rs.length < 2 || !clearRepeatBulk(host, rep, rep.c, true))) {
-          for (let j = 0; j < rep.rs.length; j++) removeLeafNode(rep.rs[j].n);
+          for (let j = 0; j < rep.rs.length; j++) if (rep.rs[j]) removeLeafNode(rep.rs[j].n);
         }
       } else if (remove !== true || rep.rs.length < 2 || !rep.c || rep.c !== view.c || !clearRepeatBulk(host, rep, rep.c, true)) {
-        for (let j = 0; j < rep.rs.length; j++) (stack ??= []).push(rep.rs[j]);
+        for (let j = 0; j < rep.rs.length; j++) if (rep.rs[j]) (stack ??= []).push(rep.rs[j]);
       }
       rep.rs.length = 0;
       clearKeys(rep);
@@ -336,6 +338,7 @@ let hydrateCursor = 0;
 const hydrateRanges: unknown[] = [];
 const hydrateStale: Node[] = [];
 let drainingHydrate = false;
+let activeHydrateViewHook: ((view: AotView) => void) | undefined;
 
 function bufferHydrateStale(nodes: Node[]): void {
   for (let i = 0; i < nodes.length; i++) hydrateStale.push(nodes[i]);
@@ -343,8 +346,26 @@ function bufferHydrateStale(nodes: Node[]): void {
 
 /** Iteratively adopt a component's SSR tree and remove stale markers only after full success. */
 export function hydrateRoot(host: AotHost, spec: AotRootBlockSpec, root: Node): AotView {
-  if (drainingHydrate) return spec.y(host, root, void 0);
+  const created: AotView[] = [];
+  if (drainingHydrate) {
+    const prevHook = activeHydrateViewHook;
+    const nestedHook = (v: AotView): void => { created.push(v); };
+    activeHydrateViewHook = nestedHook;
+    setHydrateViewHook(nestedHook);
+    try {
+      return spec.y(host, root, void 0);
+    } catch (error) {
+      for (let i = created.length - 1; i >= 0; i--) disposeView(host, created[i], 2);
+      throw error;
+    } finally {
+      activeHydrateViewHook = prevHook;
+      setHydrateViewHook(prevHook);
+    }
+  }
   drainingHydrate = true;
+  const rootHook = (v: AotView): void => { created.push(v); };
+  activeHydrateViewHook = rootHook;
+  setHydrateViewHook(rootHook);
   setDeferStaleHook(bufferHydrateStale);
   try {
     const top = spec.y(host, root, void 0);
@@ -401,7 +422,12 @@ export function hydrateRoot(host: AotHost, spec: AotRootBlockSpec, root: Node): 
       hydrateStale[i].parentNode?.removeChild(hydrateStale[i]);
     }
     return top;
+  } catch (error) {
+    for (let i = created.length - 1; i >= 0; i--) disposeView(host, created[i], 2);
+    throw error;
   } finally {
+    activeHydrateViewHook = undefined;
+    setHydrateViewHook(undefined);
     setDeferStaleHook(undefined);
     hydrateQueue.length = hydrateCursor = 0;
     hydrateRanges.length = 0;

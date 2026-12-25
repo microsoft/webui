@@ -656,6 +656,7 @@ type JsTokKind = "id" | "str" | "punct";
 interface JsTok {
   readonly kind: JsTokKind;
   readonly value: string;
+  readonly line: number;
 }
 
 const REGEX_PRECEDING_KEYWORDS = new Set([
@@ -697,30 +698,35 @@ function isBlockOpeningBrace(tokens: readonly JsTok[]): boolean {
 function scanTemplateSegment(
   raw: string,
   start: number,
+  state: { line: number },
   braceStack: Array<"block" | "expr" | "tpl">,
   tokens: JsTok[],
 ): number {
   let i = start;
   const len = raw.length;
   let val = "";
+  const startLine = state.line;
   while (i < len) {
     const c = raw[i++];
+    if (c === "\n") state.line++;
     if (c === "\\" && i < len) {
-      val += raw[i++];
+      const next = raw[i++];
+      if (next === "\n") state.line++;
+      val += next;
     } else if (c === "`") {
-      tokens.push({ kind: "str", value: val });
+      tokens.push({ kind: "str", value: val, line: startLine });
       return i;
     } else if (c === "$" && i < len && raw[i] === "{") {
       i++;
-      tokens.push({ kind: "str", value: val });
-      tokens.push({ kind: "punct", value: "${" });
+      tokens.push({ kind: "str", value: val, line: startLine });
+      tokens.push({ kind: "punct", value: "${", line: state.line });
       braceStack.push("tpl");
       return i;
     } else {
       val += c;
     }
   }
-  tokens.push({ kind: "str", value: val });
+  tokens.push({ kind: "str", value: val, line: startLine });
   return i;
 }
 
@@ -728,11 +734,13 @@ function tokenizeJs(raw: string): JsTok[] {
   const tokens: JsTok[] = [];
   const parenStack: Array<"ctrl" | "fn" | "expr"> = [];
   const braceStack: Array<"block" | "expr" | "tpl"> = [];
+  const state = { line: 1 };
   let i = 0;
   const len = raw.length;
   while (i < len) {
     const code = raw.charCodeAt(i);
     if (code <= 32) {
+      if (code === 10) state.line++;
       i++;
       continue;
     }
@@ -744,16 +752,21 @@ function tokenizeJs(raw: string): JsTok[] {
     }
     if (ch === "/" && i + 1 < len && raw[i + 1] === "*") {
       i += 2;
-      while (i + 1 < len && !(raw[i] === "*" && raw[i + 1] === "/")) i++;
+      while (i + 1 < len && !(raw[i] === "*" && raw[i + 1] === "/")) {
+        if (raw[i] === "\n") state.line++;
+        i++;
+      }
       i = Math.min(i + 2, len);
       continue;
     }
     if (ch === "/" && canStartRegex(tokens[tokens.length - 1])) {
+      const startLine = state.line;
       i++;
       let inClass = false;
       while (i < len) {
         const c = raw[i++];
         if (c === "\\" && i < len) {
+          if (raw[i] === "\n") state.line++;
           i++;
         } else if (c === "[") {
           inClass = true;
@@ -762,43 +775,48 @@ function tokenizeJs(raw: string): JsTok[] {
         } else if (c === "/" && !inClass) {
           break;
         } else if (c === "\n") {
+          state.line++;
           break;
         }
       }
       while (i < len && isJsIdentChar(raw.charCodeAt(i))) i++;
-      tokens.push({ kind: "str", value: "" });
+      tokens.push({ kind: "str", value: "", line: startLine });
       continue;
     }
     if (ch === "'" || ch === '"') {
+      const startLine = state.line;
       const quote = ch;
       let val = "";
       i++;
       while (i < len) {
         const c = raw[i++];
+        if (c === "\n") state.line++;
         if (c === "\\" && i < len) {
-          val += raw[i++];
+          const next = raw[i++];
+          if (next === "\n") state.line++;
+          val += next;
         } else if (c === quote) {
           break;
         } else {
           val += c;
         }
       }
-      tokens.push({ kind: "str", value: val });
+      tokens.push({ kind: "str", value: val, line: startLine });
       continue;
     }
     if (ch === "`") {
-      i = scanTemplateSegment(raw, i + 1, braceStack, tokens);
+      i = scanTemplateSegment(raw, i + 1, state, braceStack, tokens);
       continue;
     }
     if (isJsIdentChar(code)) {
       const start = i++;
       while (i < len && isJsIdentChar(raw.charCodeAt(i))) i++;
-      tokens.push({ kind: "id", value: raw.slice(start, i) });
+      tokens.push({ kind: "id", value: raw.slice(start, i), line: state.line });
       continue;
     }
     if ((ch === "+" || ch === "-") && i + 1 < len && raw[i + 1] === ch) {
       const postfix = isExprEnd(tokens[tokens.length - 1]);
-      tokens.push({ kind: "punct", value: postfix ? `${ch}${ch}p` : `${ch}${ch}` });
+      tokens.push({ kind: "punct", value: postfix ? `${ch}${ch}p` : `${ch}${ch}`, line: state.line });
       i += 2;
       continue;
     }
@@ -815,49 +833,133 @@ function tokenizeJs(raw: string): JsTok[] {
       } else {
         parenStack.push("expr");
       }
-      tokens.push({ kind: "punct", value: "(" });
+      tokens.push({ kind: "punct", value: "(", line: state.line });
       i++;
       continue;
     }
     if (ch === ")") {
       const kind = parenStack.pop() ?? "expr";
-      tokens.push({ kind: "punct", value: kind === "ctrl" ? ")c" : kind === "fn" ? ")f" : ")" });
+      tokens.push({ kind: "punct", value: kind === "ctrl" ? ")c" : kind === "fn" ? ")f" : ")", line: state.line });
       i++;
       continue;
     }
     if (ch === "{") {
       braceStack.push(isBlockOpeningBrace(tokens) ? "block" : "expr");
-      tokens.push({ kind: "punct", value: "{" });
+      tokens.push({ kind: "punct", value: "{", line: state.line });
       i++;
       continue;
     }
     if (ch === "}") {
       const kind = braceStack.pop() ?? "expr";
       if (kind === "tpl") {
-        tokens.push({ kind: "punct", value: "}" });
-        i = scanTemplateSegment(raw, i + 1, braceStack, tokens);
+        tokens.push({ kind: "punct", value: "}", line: state.line });
+        i = scanTemplateSegment(raw, i + 1, state, braceStack, tokens);
       } else {
-        tokens.push({ kind: "punct", value: kind === "block" ? "}b" : "}" });
+        tokens.push({ kind: "punct", value: kind === "block" ? "}b" : "}", line: state.line });
         i++;
       }
       continue;
     }
-    tokens.push({ kind: "punct", value: ch });
+    tokens.push({ kind: "punct", value: ch, line: state.line });
     i++;
   }
   return tokens;
 }
 
+function isStmtBoundary(prev: JsTok | undefined): boolean {
+  if (!prev) return true;
+  if (prev.kind === "punct") {
+    return prev.value === ";" || prev.value === "{" || prev.value === "}b" || prev.value === "}";
+  }
+  return prev.kind === "id" && (prev.value === "export" || prev.value === "declare");
+}
+
+function isTypeContinuation(tok: JsTok): boolean {
+  if (tok.kind === "punct") {
+    return tok.value === "|" || tok.value === "&" || tok.value === "." || tok.value === "?" || tok.value === ":" || tok.value === "=";
+  }
+  return tok.kind === "id" && (tok.value === "extends" || tok.value === "infer" || tok.value === "is" || tok.value === "keyof" || tok.value === "typeof");
+}
+
 function hasNamespaceAccessTok(tokens: readonly JsTok[], ns: string, member: string): boolean {
-  for (let i = 0; i + 2 < tokens.length; i++) {
+  const n = tokens.length;
+  for (let i = 0; i + 2 < n; i++) {
+    const tok = tokens[i];
+    // Skip erased TypeScript `type Name = ...` and `interface Name { ... }` declarations.
     if (
-      tokens[i].kind === "id" &&
-      tokens[i].value === ns &&
+      tok.kind === "id"
+      && (tok.value === "type" || tok.value === "interface")
+      && (isStmtBoundary(tokens[i - 1]) || (i > 0 && tokens[i - 1].line < tok.line))
+      && tokens[i + 1]?.kind === "id"
+    ) {
+      let j = i + 2;
+      if (tok.value === "interface") {
+        let depth = 0;
+        let sawBody = false;
+        while (j < n) {
+          const v = tokens[j].value;
+          if (tokens[j].kind === "punct" && v === "{") { depth++; sawBody = true; }
+          else if (tokens[j].kind === "punct" && (v === "}" || v === "}b")) {
+            depth--;
+            if (sawBody && depth <= 0) { j++; break; }
+          }
+          j++;
+        }
+        i = j - 1;
+        continue;
+      }
+      // `type Name<...> = ...` (only skip if `=` appears before `;` / newline)
+      let look = j;
+      let angle = 0;
+      while (look < n && look < j + 32) {
+        const lt = tokens[look];
+        if (lt.kind === "punct" && lt.value === "<") angle++;
+        else if (lt.kind === "punct" && lt.value === ">") angle = Math.max(0, angle - 1);
+        else if (angle === 0 && lt.kind === "punct" && lt.value === "=") break;
+        else if (angle === 0 && lt.kind === "punct" && lt.value === ";") { look = n; break; }
+        look++;
+      }
+      if (look < n && tokens[look].kind === "punct" && tokens[look].value === "=") {
+        j = look + 1;
+        let depth = 0;
+        while (j < n) {
+          const cur = tokens[j];
+          const v = cur.value;
+          if (cur.kind === "punct" && (v === "{" || v === "(" || v === "[" || v === "<")) depth++;
+          else if (cur.kind === "punct" && (v === "}" || v === "}b" || v === ")" || v === ")c" || v === ")f" || v === "]" || v === ">")) {
+            depth = Math.max(0, depth - 1);
+          } else if (depth === 0 && cur.kind === "punct" && v === ";") {
+            j++;
+            break;
+          } else if (
+            depth === 0
+            && j > look + 1
+            && cur.line > tokens[j - 1].line
+            && !isTypeContinuation(cur)
+            && !isTypeContinuation(tokens[j - 1])
+          ) {
+            break;
+          }
+          j++;
+        }
+        i = j - 1;
+        continue;
+      }
+    }
+
+    if (
+      tok.kind === "id" &&
+      tok.value === ns &&
       tokens[i + 1].kind === "punct" &&
       tokens[i + 1].value === "." &&
       tokens[i + 2].kind === "id" &&
       tokens[i + 2].value === member
     ) {
+      // Ignore erased TypeScript type queries / casts (`typeof ns.member`, `as ns.member`, `satisfies ns.member`).
+      const prev = tokens[i - 1];
+      if (prev?.kind === "id" && (prev.value === "typeof" || prev.value === "as" || prev.value === "satisfies")) {
+        continue;
+      }
       return true;
     }
   }

@@ -206,9 +206,9 @@ test('split AOT client modules code-split by route: bundling entry.client.mjs sh
     assert.ok(adminRouteMod.includes('../components/admin-view.client.mjs'));
     assert.ok(!adminRouteMod.includes('home-view'));
 
-    // Prototype keys like "constructor" must safely return false (never throw) from loadRouteAotClient.
+    // Hierarchical _matchLoader never indexes Object.prototype keys.
     const routesSrc = built.jsClientFiles!['aot/routes.client.mjs'];
-    assert.ok(routesSrc.includes('Object.hasOwn(routeLoaders,p)'));
+    assert.ok(routesSrc.includes('_matchLoader(p)'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -228,6 +228,10 @@ test('loadRouteAotClient matches SSR priority: literal-only specificity, declara
         '<route path="/search/:query?" component="search-view" exact></route>',
         '<route path="/docs" component="docs-view"></route>',
         '<route path="/about" component="about-view" exact></route>',
+        '<route path="/:section" component="section-shell"><route path="details" component="section-details"></route></route>',
+        '<route path="/admin" component="admin-view"></route>',
+        '<route path="/locked" component="locked-shell" exact><route path="sub" component="locked-sub"></route></route>',
+        '<route path="/acct" component="acct-shell"><route path="/abs-only" component="abs-view"></route></route>',
         '</body></html>',
       ].join(''),
     );
@@ -239,6 +243,13 @@ test('loadRouteAotClient matches SSR priority: literal-only specificity, declara
       'search-view',
       'docs-view',
       'about-view',
+      'section-shell',
+      'section-details',
+      'admin-view',
+      'locked-shell',
+      'locked-sub',
+      'acct-shell',
+      'abs-view',
     ]) {
       writeFileSync(join(dir, `${tag}.html`), `<template><p>{{val}}</p></template>`);
       writeFileSync(join(dir, `${tag}.ts`), 'export {};');
@@ -291,12 +302,19 @@ test('loadRouteAotClient matches SSR priority: literal-only specificity, declara
     assert.deepEqual(await pick('/search'), { ok: true, tags: ['search-view'] });
     // Non-exact /docs matches /docs/guide
     assert.deepEqual(await pick('/docs/guide'), { ok: true, tags: ['docs-view'] });
-    // Exact /about rejects /about/extra (falls through to no match because /:first/:second/:third needs 3 segments)
-    assert.equal((await pick('/about/extra')).ok, false);
+    // Sibling-first hierarchy: /admin beats /:section at level 0, so /admin/details loads admin-view (NOT section-details)!
+    assert.deepEqual(await pick('/admin/details'), { ok: true, tags: ['admin-view'] });
+    // Ancestor `exact` on /locked prevents entering child `sub` on /locked/sub (falls back to /:section -> section-shell only).
+    assert.deepEqual(await pick('/locked/sub'), { ok: true, tags: ['section-shell'] });
+    // While /blog/details enters /:section -> details and registers section-details (section-shell already idempotently registered)!
+    assert.deepEqual(await pick('/blog/details'), { ok: true, tags: ['section-details'] });
+    // Absolute child `/abs-only` under `/acct` is unreachable on `/abs-only` because parent `/acct` did not match.
+    const absRes = await pick('/abs-only');
+    assert.ok(!absRes.tags.includes('abs-view'), 'absolute child must not match when ancestor /acct does not match');
     // Prototype key never throws and returns false
     assert.equal((await pick('constructor')).ok, false);
     // Path traversal segment rejected
-    assert.equal((await pick('/tie/..')).ok, false);
+    assert.equal((await pick('/..')).ok, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -454,6 +472,28 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
     `,
   });
   assert.equal(nestedTemplateFakeImport.ok, false);
+
+  const erasedTypeQueryNamespace = verifyRuntimeCapabilities(required, {
+    sources: `
+      import * as aot from '@microsoft/webui-framework/aot.js';
+      import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+      type Installer = typeof aot.defineAotStaticHosts;
+      interface Config { staticHosts?: aot.defineAotStaticHosts; }
+      let ref: typeof aot.defineAotStaticHosts | undefined;
+      aot.startRuntime({ styles: linkStyles });
+    `,
+  });
+  assert.equal(erasedTypeQueryNamespace.ok, false);
+
+  const typeAliasFollowedByRuntimeAccess = verifyRuntimeCapabilities(required, {
+    sources: `
+      import * as aot from '@microsoft/webui-framework/aot.js'
+      import { linkStyles } from '@microsoft/webui-framework/styles/link.js'
+      type Installer = typeof aot.defineAotStaticHosts
+      aot.startRuntime({ styles: linkStyles, staticHosts: aot.defineAotStaticHosts })
+    `,
+  });
+  assert.equal(typeAliasFollowedByRuntimeAccess.ok, true);
 
   const okSource = verifyRuntimeCapabilities(required, {
     sources: `

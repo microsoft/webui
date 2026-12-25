@@ -8,7 +8,7 @@
 //! imports only startup-reachable components and each `aot/routes/<slug>.client.mjs`
 //! imports only the non-entry components reachable from that route.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
 use webui_protocol::{web_ui_fragment::Fragment, WebUIFragmentRoute, WebUIProtocol};
 
@@ -21,17 +21,21 @@ pub(crate) struct ClientModuleGraph {
     pub(crate) entry_components: Vec<String>,
     /// Per-route non-entry component modules in exact declaration priority order.
     pub(crate) routes: Vec<RouteModulePlan>,
+    /// Indices into `routes` for top-level routes in declaration order.
+    pub(crate) root_routes: Vec<usize>,
 }
 
 /// One route's split AOT client module plan.
 #[derive(Debug, Clone)]
 pub(crate) struct RouteModulePlan {
-    /// Normalized route path (e.g. `"/"`, `"/about"`, `"/users/:id"`).
+    /// Authored route pattern (e.g. `"/"`, `"./profile"`, `"/settings"`, `":id"`).
+    pub(crate) raw_path: String,
+    /// Normalized full route path (e.g. `"/"`, `"/account/profile"`, `"/users/:id"`).
     pub(crate) path: String,
     /// Whether this route requires an exact full-path match (mirrors `WebUIFragmentRoute.exact`).
     pub(crate) exact: bool,
-    /// Nesting depth (0 for top-level routes) for parent-vs-child tie breaking.
-    pub(crate) depth: usize,
+    /// Child route indices in `ClientModuleGraph::routes` (exact declaration order).
+    pub(crate) children: Vec<usize>,
     /// Unique filesystem-safe slug for `aot/routes/<slug>.client.mjs`.
     pub(crate) slug: String,
     /// Sorted non-entry component tags reachable from this route (including
@@ -41,14 +45,22 @@ pub(crate) struct RouteModulePlan {
 
 struct RouteParentCtx<'a> {
     base_path: &'a str,
-    depth: usize,
+    parent_idx: Option<usize>,
     expanded_fragments: &'a [String],
     ancestor_tags: &'a BTreeSet<String>,
 }
 
+struct RawRoute {
+    raw_path: String,
+    path: String,
+    exact: bool,
+    tags: BTreeSet<String>,
+    children: Vec<usize>,
+}
+
 struct PendingRoute<'a> {
     parent_path: String,
-    depth: usize,
+    parent_idx: Option<usize>,
     route: &'a WebUIFragmentRoute,
     /// Fragment IDs actually expanded via `protocol.fragments` along this ancestry.
     /// Explicit `route.children` form a finite protobuf tree and inherit this list
@@ -69,6 +81,7 @@ pub(crate) fn plan_client_module_graph(
         return Ok(ClientModuleGraph {
             entry_components: known_components.iter().map(|&t| t.to_owned()).collect(),
             routes: Vec::new(),
+            root_routes: Vec::new(),
         });
     }
 
@@ -85,19 +98,20 @@ pub(crate) fn plan_client_module_graph(
         entry,
         &RouteParentCtx {
             base_path: "",
-            depth: 0,
+            parent_idx: None,
             expanded_fragments: &root_expanded,
             ancestor_tags: &empty_tags,
         },
         &mut pending_routes,
     );
 
-    let mut raw_routes: Vec<(String, bool, usize, BTreeSet<String>)> = Vec::new();
+    let mut raw_routes: Vec<RawRoute> = Vec::new();
+    let mut root_routes: Vec<usize> = Vec::new();
 
     while let Some(item) = pending_routes.pop() {
         let PendingRoute {
             parent_path,
-            depth,
+            parent_idx,
             route,
             expanded_fragments,
             ancestor_tags,
@@ -131,7 +145,20 @@ pub(crate) fn plan_client_module_graph(
             seeds.push(route.content_fragment_id.as_str());
         }
         collect_non_route_closure(protocol, &seeds, known_components, &mut route_tags);
-        raw_routes.push((full_path.clone(), route.exact, depth, route_tags.clone()));
+
+        let my_idx = raw_routes.len();
+        raw_routes.push(RawRoute {
+            raw_path: route.path.clone(),
+            path: full_path.clone(),
+            exact: route.exact,
+            tags: route_tags.clone(),
+            children: Vec::new(),
+        });
+        if let Some(p) = parent_idx {
+            raw_routes[p].children.push(my_idx);
+        } else {
+            root_routes.push(my_idx);
+        }
 
         // Push fragment-expanded routes first (so explicit `route.children` pop first
         // in declaration order), checking fragment-reference cycles only when expanding
@@ -152,7 +179,7 @@ pub(crate) fn plan_client_module_graph(
             next_expanded.push(frag_id.to_owned());
             let child_ctx = RouteParentCtx {
                 base_path: &full_path,
-                depth: depth + 1,
+                parent_idx: Some(my_idx),
                 expanded_fragments: &next_expanded,
                 ancestor_tags: &route_tags,
             };
@@ -164,7 +191,7 @@ pub(crate) fn plan_client_module_graph(
         for child in route.children.iter().rev() {
             pending_routes.push(PendingRoute {
                 parent_path: full_path.clone(),
-                depth: depth + 1,
+                parent_idx: Some(my_idx),
                 route: child,
                 expanded_fragments: expanded_fragments.clone(),
                 ancestor_tags: route_tags.clone(),
@@ -172,34 +199,20 @@ pub(crate) fn plan_client_module_graph(
         }
     }
 
-    // Deduplicate identical `(path, exact, depth)` entries while preserving exact
-    // declaration priority order (never sorting routes alphabetically).
-    let mut index_by_key: HashMap<(String, bool, usize), usize> =
-        HashMap::with_capacity(raw_routes.len());
-    let mut merged: Vec<(String, bool, usize, BTreeSet<String>)> =
-        Vec::with_capacity(raw_routes.len());
-    for (path, exact, depth, tags) in raw_routes {
-        let key = (path.clone(), exact, depth);
-        if let Some(&idx) = index_by_key.get(&key) {
-            merged[idx].3.extend(tags);
-        } else {
-            index_by_key.insert(key, merged.len());
-            merged.push((path, exact, depth, tags));
-        }
-    }
-
     let mut used_slugs: HashSet<String> = HashSet::new();
-    let mut routes: Vec<RouteModulePlan> = Vec::with_capacity(merged.len());
-    for (path, exact, depth, tags) in merged {
-        let components: Vec<String> = tags
+    let mut routes: Vec<RouteModulePlan> = Vec::with_capacity(raw_routes.len());
+    for raw in raw_routes {
+        let components: Vec<String> = raw
+            .tags
             .into_iter()
             .filter(|tag| !entry_set.contains(tag))
             .collect();
-        let slug = unique_slug(&route_path_slug(&path), &mut used_slugs);
+        let slug = unique_slug(&route_path_slug(&raw.path), &mut used_slugs);
         routes.push(RouteModulePlan {
-            path,
-            exact,
-            depth,
+            raw_path: raw.raw_path,
+            path: raw.path,
+            exact: raw.exact,
+            children: raw.children,
             slug,
             components,
         });
@@ -208,6 +221,7 @@ pub(crate) fn plan_client_module_graph(
     Ok(ClientModuleGraph {
         entry_components: entry_set.into_iter().collect(),
         routes,
+        root_routes,
     })
 }
 
@@ -291,7 +305,7 @@ fn collect_direct_routes<'a>(
     for route in found.into_iter().rev() {
         out.push(PendingRoute {
             parent_path: ctx.base_path.to_owned(),
-            depth: ctx.depth,
+            parent_idx: ctx.parent_idx,
             route,
             expanded_fragments: ctx.expanded_fragments.to_vec(),
             ancestor_tags: ctx.ancestor_tags.clone(),

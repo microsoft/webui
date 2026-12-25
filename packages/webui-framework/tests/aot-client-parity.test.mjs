@@ -1508,3 +1508,107 @@ test("AOT regressions: projected-SSR leaf repeat same-identity patch and pre-upg
   }
 });
 
+test("AOT hydration failure rollback: throwing nested block disposes root listeners so retry does not double-bind", async () => {
+  const { Protocol, buildWebuiProtocol } = await loadWorkspaceWebui();
+  const tmp = await mkdtemp(resolve(os.tmpdir(), "webui-aot-rollback-"));
+  const srcDir = resolve(tmp, "src");
+  await mkdir(srcDir, { recursive: true });
+
+  const files = {
+    "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><rb-box></rb-box><script type="module" src="/app.js"></script></body></html>`,
+    "rb-box/rb-box.html": `<template><button class="btn" @click="onClick()">Go</button><if condition="open"><ul><for each="it in items" key="{{it.id}}"><li>{{it.name}}</li></for></ul></if></template>`,
+    "rb-box/rb-box.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class RbBox extends WebUIElement {
+        @observable open = true;
+        clicks = 0;
+        failOnce = true;
+        get items(): Array<{ id: number; name: string }> {
+          if (this.failOnce) {
+            this.failOnce = false;
+            throw new Error("boom-during-nested-hydrate");
+          }
+          return [{ id: 1, name: "Recovered" }];
+        }
+        onClick(): void {
+          this.clicks++;
+        }
+      }
+      RbBox.define("rb-box");
+    `,
+  };
+
+  try {
+    for (const [rel, content] of Object.entries(files)) {
+      const full = resolve(srcDir, rel);
+      await mkdir(dirname(full), { recursive: true });
+      await writeFile(full, content, "utf8");
+    }
+    const built = buildWebuiProtocol({
+      appDir: srcDir,
+      entry: "index.html",
+      css: "style",
+      dom: "light",
+      plugin: "webui",
+      emitJsClient: true,
+    });
+    for (const [rel, content] of Object.entries(built.jsClientFiles)) {
+      const dest = resolve(tmp, rel);
+      await mkdir(dirname(dest), { recursive: true });
+      await writeFile(dest, content, "utf8");
+    }
+
+    const protocol = new Protocol(built.protocol, { plugin: "webui" });
+    const ssrHtml = protocol
+      .render({ open: true, items: [{ id: 1, name: "SSR" }] }, { requestPath: "/" })
+      .toString("utf8");
+
+    const aotBundle = await bundleBrowserEntry({
+      stdin: {
+        contents: [
+          `import { startRuntime, renderCompletion } from "@microsoft/webui-framework/aot.js";`,
+          `import { registerAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientEntry))};`,
+          `import ${JSON.stringify(resolve(srcDir, "rb-box/rb-box.ts"))};`,
+          `registerAotClient();`,
+          `startRuntime({ renderCompletion });`,
+        ].join("\n"),
+        resolveDir: srcDir,
+        sourcefile: "rb-entry.ts",
+        loader: "ts",
+      },
+      plugins: [createAotAliasPlugin()],
+      useWorkspaceSrc: true,
+      minify: true,
+    });
+
+    const server = await startFixtureServer(new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: ssrHtml }],
+      ["/app.js", { type: "text/javascript; charset=utf-8", body: aotBundle.outputText }],
+    ]));
+    const chromium = loadChromium();
+    const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+      await page.waitForFunction(() => Boolean(document.querySelector("rb-box")?.failOnce === false));
+
+      const clicks = await page.evaluate(() => {
+        const el = document.querySelector("rb-box");
+        // Reconnect to retry hydration now that failOnce is false.
+        el.remove();
+        document.body.appendChild(el);
+        el.querySelector(".btn").click();
+        return el.clicks;
+      });
+
+      assert.equal(clicks, 1, "failed initial hydration must dispose root listener so reconnect retry binds exactly once");
+    } finally {
+      await browser.close();
+      await server.close();
+    }
+  } finally {
+    await rm(tmp, { force: true, recursive: true });
+  }
+});
+

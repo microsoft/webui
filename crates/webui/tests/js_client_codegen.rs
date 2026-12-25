@@ -714,12 +714,12 @@ fn splits_entry_and_per_route_modules_so_unused_and_other_route_components_never
     assert!(shell_mod.contains("../styles/app-shell.client.mjs"));
     assert!(!shell_mod.contains("admin-page"));
 
-    // Dynamic import() loader map covers both routes in declaration order and guards lookup.
+    // Dynamic import() loader map covers both routes in declaration order via hierarchical _matchLoader.
     assert!(routes_idx.contains("()=>import(\"./routes/index.client.mjs\")"));
     assert!(routes_idx.contains("()=>import(\"./routes/admin.client.mjs\")"));
     assert!(routes_idx.contains("\"/\":_l[0]"));
     assert!(routes_idx.contains("\"/admin\":_l[1]"));
-    assert!(routes_idx.contains("Object.hasOwn(routeLoaders,p)"));
+    assert!(routes_idx.contains("_matchLoader(p)"));
 }
 
 #[test]
@@ -870,6 +870,6 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
     let reused_routes = reused_out
         .file("aot/routes.client.mjs")
         .expect("reused routes.client.mjs");
-    assert!(reused_routes.contains("[\"/a\",0,0,"));
-    assert!(reused_routes.contains("[\"/a/b\",1,1,"));
+    assert!(reused_routes.contains("[\"/a\",0,_l[0],[1]]"));
+    assert!(reused_routes.contains("[\"b\",1,_l[1],[]]"));
 }
