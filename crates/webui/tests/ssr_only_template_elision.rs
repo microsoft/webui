@@ -310,3 +310,47 @@ fn completely_inert_ssr_only_scriptless_component_is_omitted_from_initial_webui_
     assert!(data["templates"].get("live-counter").is_some());
     Ok(())
 }
+
+#[test]
+fn component_assets_only_entry_without_ssr_components_omits_feature_hydrate() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::create_dir_all(root.join("client-card"))?;
+
+    fs::write(
+        root.join("index.html"),
+        "<!doctype html><html><body><div id=\"app\"></div></body></html>",
+    )?;
+    fs::write(
+        root.join("client-card/client-card.html"),
+        "<section><if condition=\"open\"><p>{{title}}</p></if></section>",
+    )?;
+    fs::write(
+        root.join("client-card/client-card.ts"),
+        "import { WebUIElement, observable } from '@microsoft/webui-framework';\n\
+         export class ClientCard extends WebUIElement {\n\
+           @observable open = true;\n\
+           @observable title = 'Hi';\n\
+         }\n\
+         ClientCard.define('client-card');\n",
+    )?;
+
+    let built = build(BuildOptions {
+        app_dir: root.to_path_buf(),
+        entry: "index.html".into(),
+        plugin: Some(Plugin::WebUI),
+        dom: webui::DomStrategy::Light,
+        component_asset_roots: vec!["client-card".into()],
+        ..Default::default()
+    })?;
+
+    assert_eq!(
+        built.runtime_features & webui::FEATURE_HYDRATE,
+        0,
+        "pure client-mount component-assets entry must omit FEATURE_HYDRATE (got {})",
+        built.runtime_features
+    );
+    assert_ne!(built.runtime_features & webui::FEATURE_CLIENT_MOUNT, 0);
+    assert_ne!(built.runtime_features & webui::FEATURE_CONDITIONS, 0);
+    Ok(())
+}

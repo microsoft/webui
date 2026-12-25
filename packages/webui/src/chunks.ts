@@ -1246,23 +1246,31 @@ export function createViteConfig(
   const explicitDev =
     (defines !== false && defines?.development !== undefined) ||
     (extraDefine !== undefined && "__WEBUI_DEV__" in extraDefine);
-  let define = buildAutoDefines(input, defines, extraDefine);
+  const define = buildAutoDefines(input, defines, extraDefine);
   let plugins: WebUIVitePlugin[] | undefined;
   if (define && !explicitDev && defines !== false) {
-    // Derive `__WEBUI_DEV__` from Vite's command (`serve` => true, `build` => false)
-    // so `vite serve` keeps dev diagnostics and capability messages intact.
-    const { __WEBUI_DEV__: _omitted, ...rest } = define;
-    define = rest;
+    // Keep `__WEBUI_DEV__: "false"` in `define` as a production-safe fallback
+    // (even if a caller spreads `{ ...createViteConfig(prepared), plugins: [...] }`),
+    // and let the plugin flip `__WEBUI_DEV__` to `"true"` during `vite serve`
+    // unless the user supplied an explicit `define.__WEBUI_DEV__` override.
+    const defaultDefine = define;
     plugins = [
       {
         name: "webui:runtime-defines",
         config(userConfig, env) {
-          if (userConfig.define && "__WEBUI_DEV__" in userConfig.define) {
+          if (env.command !== "serve") {
+            return undefined;
+          }
+          if (
+            userConfig.define &&
+            userConfig.define !== defaultDefine &&
+            "__WEBUI_DEV__" in userConfig.define
+          ) {
             return undefined;
           }
           return {
             define: {
-              __WEBUI_DEV__: String(env.command === "serve"),
+              __WEBUI_DEV__: "true",
             },
           };
         },

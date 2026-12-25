@@ -2729,7 +2729,9 @@ function mountTemplate(
   } else if (isSSR || forceSSR || meta.se) {
     fail(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-        ? `<${host.localName}> has server-rendered DOM to hydrate, but FEATURE_HYDRATE is disabled in __WEBUI_FEATURES__. Enable hydrate (RUNTIME_FEATURE_HYDRATE) in createRuntimeDefines().`
+        ? ((h: TemplateElement) => `<${h.localName}> ${h['$sr']
+          ? 'has server-rendered DOM to hydrate, but FEATURE_HYDRATE is disabled in __WEBUI_FEATURES__. Enable hydrate (RUNTIME_FEATURE_HYDRATE) in createRuntimeDefines().'
+          : 'was compiled as SSR-only (TemplateMeta.h elided) and cannot mount client-side while FEATURE_HYDRATE is disabled. Pass keepClientTemplates: true (--keep-client-templates) with FEATURE_CLIENT_MOUNT enabled.'}`)(host)
         : 'Missing.',
     );
   }

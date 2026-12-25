@@ -85,8 +85,8 @@ export function startRuntime(options?: RuntimeOptions): void {
     if (hasWin) {
       const t = getTemplateRegistry();
       if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && typeof __WEBUI_FEATURES__ !== 'undefined' && !(__WEBUI_FEATURES__ & 64) && t) {
-        for (const tag of Object.keys(t)) {
-          if (t[tag]?.se) {
+        for (const [tag, m] of Object.entries(t)) {
+          if (m?.se && (!m.th || (window.__webui as { __th?: number } | undefined)?.__th)) {
             fail(
               `<${tag}> was compiled as SSR-only (TemplateMeta.h elided), but FEATURE_HYDRATE is disabled in __WEBUI_FEATURES__. Enable hydrate (RUNTIME_FEATURE_HYDRATE) in createRuntimeDefines().`,
             );

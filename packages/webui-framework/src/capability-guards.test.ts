@@ -626,7 +626,7 @@ test('composed [lightLinkStyles, inlineStyles/moduleStyles] allows Shadow author
   }
 });
 
-test('startRuntime() fails loudly in dev when FEATURE_HYDRATE is disabled on an SSR-only elided template', async () => {
+test('startRuntime() fails loudly in dev when FEATURE_HYDRATE is disabled on an active SSR-only template, while ignoring dormant th:1 hosts without staticHosts', async () => {
   const env = installBrowserMocks({
     state: {},
     templates: { 'ssr-island': { v: 8, h: '', se: 1 } },
@@ -640,13 +640,40 @@ test('startRuntime() fails loudly in dev when FEATURE_HYDRATE is disabled on an 
   } finally {
     env.restore();
   }
+
+  // Dormant HTML-only host (`th: 1`) without `staticHosts` is never activated and must not fail startup.
+  const dormantEnv = installBrowserMocks({
+    state: {},
+    templates: { 'dormant-banner': { v: 8, h: '', se: 1, th: 1 } },
+  });
+  try {
+    const mod = await loadIsolated(`export { startRuntime } from './runtime.js';`, true, 4);
+    assert.doesNotThrow(() => (mod.startRuntime as () => void)());
+  } finally {
+    dormantEnv.restore();
+  }
+
+  // When `staticHosts` IS enabled, the `th: 1, se: 1` host is scheduled for activation and fails startup.
+  const activeStaticEnv = installBrowserMocks({
+    state: {},
+    templates: { 'active-banner': { v: 8, h: '', se: 1, th: 1 } },
+  });
+  try {
+    const mod = await loadIsolated(`export { startRuntime } from './runtime.js';`, true, 4);
+    assert.throws(
+      () => (mod.startRuntime as (o: unknown) => void)({ staticHosts: () => {} }),
+      /active-banner.*FEATURE_HYDRATE.*RUNTIME_FEATURE_HYDRATE/,
+    );
+  } finally {
+    activeStaticEnv.restore();
+  }
 });
 
 test('TemplateElement fails loudly when hydrating SSR DOM or empty SSR-only host with FEATURE_HYDRATE disabled (dev and prod)', async () => {
   for (const dev of [true, false]) {
-    for (const [tag, meta, firstChild] of [
-      ['ssr-box', { v: 8, h: '<p></p>', l: [3, 1] }, { nodeType: 1 }],
-      ['ssr-empty', { v: 8, h: '', se: 1, l: [1] }, null],
+    for (const [tag, meta, firstChild, devPattern] of [
+      ['ssr-box', { v: 8, h: '<p></p>', l: [3, 1] }, { nodeType: 1 }, /ssr-box.*FEATURE_HYDRATE.*createRuntimeDefines/],
+      ['ssr-empty', { v: 8, h: '', se: 1, l: [1] }, null, /ssr-empty.*keepClientTemplates.*FEATURE_CLIENT_MOUNT/],
     ] as const) {
       const env = installBrowserMocks({
         state: {},
@@ -682,7 +709,7 @@ test('TemplateElement fails loudly when hydrating SSR DOM or empty SSR-only host
         }
         assert.throws(
           () => el.connectedCallback(),
-          dev ? new RegExp(`${tag}.*FEATURE_HYDRATE.*createRuntimeDefines`) : /\[WebUI\] Missing\./,
+          dev ? devPattern : /\[WebUI\] Missing\./,
         );
       } finally {
         env.restore();

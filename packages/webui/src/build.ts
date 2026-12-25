@@ -455,7 +455,10 @@ function normalizeBuildResult(raw: NativeBuildResult): BuildResult {
 
 export type CapabilityTarget =
   | RequiredCapabilities
-  | { requiredCapabilities: RequiredCapabilities | (() => RequiredCapabilities) };
+  | {
+      requiredCapabilities: RequiredCapabilities | (() => RequiredCapabilities);
+      runtimeFeatures?: number;
+    };
 
 function unwrapRequiredCapabilities(target: CapabilityTarget): RequiredCapabilities {
   if (!target || typeof target !== "object") {

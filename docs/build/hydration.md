@@ -150,8 +150,12 @@ startRuntime({
 
 `startRuntime()` validates `#webui-data` capabilities immediately at startup and
 throws an actionable error naming the exact missing import if a required style
-strategy (or routed scriptless `staticHosts` in development, or SSR hydration
-when `FEATURE_HYDRATE` was compiled out via `__WEBUI_FEATURES__`) is omitted.
+strategy (or routed scriptless `staticHosts` in development, or an active
+SSR-only elided template in development when `FEATURE_HYDRATE` was compiled out
+via `__WEBUI_FEATURES__`) is omitted. In both development and production, any
+element that attempts to hydrate server-rendered DOM (or mount an elided
+SSR-only template) when `FEATURE_HYDRATE` is disabled also fails loudly at mount
+time.
 Native `webui app build` and `webui-press` automatically inject compiler-derived
 `__WEBUI_FEATURES__` defines (keeping `FEATURE_HYDRATE` enabled whenever SSR
 hydration is possible, while allowing pure client-mounted apps to drop SSR

@@ -272,7 +272,8 @@ fn has_escaped_identifier(text: &str) -> bool {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'\'' | b'"' | b'`' => {
+            b'`' => return true,
+            b'\'' | b'"' => {
                 let q = bytes[i];
                 i += 1;
                 while i < bytes.len() {
@@ -721,6 +722,7 @@ mod tests {
             "export\u{00A0}*\u{00A0}from\u{00A0}'@vendor/widgets';\n",
             "export\u{2028}{ A }\u{2028}from\u{2028}'@vendor/widgets';\n",
             "import * as runtime from '@microsoft/webui-framework'; runtime.regis\\u0074erTemplateData({});\n",
+            "import * as runtime from '@microsoft/webui-framework'; const s = `${runtime.regis\\u0074erTemplateData({})}`;\n",
             "import '@microsoft/webui-framework/template-registry.js';\n",
         ] {
             assert_eq!(

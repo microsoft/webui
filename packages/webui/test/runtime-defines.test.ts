@@ -114,16 +114,17 @@ test("createViteConfig, createEsbuildOptions, and createRolldownOptions auto-wir
 
   const viteRollup = createViteConfig(built);
   assert.deepEqual(viteRollup.define, {
+    __WEBUI_DEV__: "false",
     __WEBUI_FEATURES__: String(RUNTIME_FEATURE_FOR | RUNTIME_FEATURE_CLIENT_MOUNT),
   });
   assert.equal(viteRollup.plugins?.length, 1);
   assert.deepEqual(
-    viteRollup.plugins![0].config({}, { command: "serve" }),
+    viteRollup.plugins![0].config({ define: viteRollup.define }, { command: "serve" }),
     { define: { __WEBUI_DEV__: "true" } },
   );
-  assert.deepEqual(
-    viteRollup.plugins![0].config({}, { command: "build" }),
-    { define: { __WEBUI_DEV__: "false" } },
+  assert.equal(
+    viteRollup.plugins![0].config({ define: viteRollup.define }, { command: "build" }),
+    undefined,
   );
   assert.equal(
     viteRollup.plugins![0].config({ define: { __WEBUI_DEV__: "false" } }, { command: "serve" }),
@@ -194,7 +195,13 @@ test("verifyRuntimeCapabilities / assertClientCapabilities fail loudly when FEAT
       },
     },
   };
-  const check = verifyRuntimeCapabilities(ssrTarget, { metafile: strippedMeta });
+  const check = verifyRuntimeCapabilities(
+    {
+      runtimeFeatures: RUNTIME_FEATURE_HYDRATE,
+      requiredCapabilities: ssrTarget.requiredCapabilities,
+    },
+    { metafile: strippedMeta },
+  );
   assert.equal(check.ok, false);
   assert.deepEqual(check.missing.map((m) => m.capability), ["hydrate"]);
   assert.throws(
