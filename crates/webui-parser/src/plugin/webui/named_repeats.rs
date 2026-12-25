@@ -2,8 +2,8 @@
 // Licensed under the MIT license.
 
 use super::{
-    contains_noscript_tag, CompiledRepeat, LazyDefinition, MarkupNamespace, ParsedForBlock,
-    RootScope, TemplateSectionMeta, TemplateSource, MARKUP_NAMESPACE_COUNT,
+    is_namespace_sensitive_markup, CompiledRepeat, LazyDefinition, MarkupNamespace, ParsedForBlock,
+    RootScope, SectionCompileContext, TemplateSectionMeta, TemplateSource, MARKUP_NAMESPACE_COUNT,
 };
 use crate::scoped_visits::ScopedVisits;
 use crate::{NamedForLoops, Result};
@@ -48,8 +48,10 @@ struct NamedBlock<'a> {
     key_path: Option<String>,
     body: Option<TemplateSource<'a>>,
     def_namespace: MarkupNamespace,
-    variants: [Option<usize>; MARKUP_NAMESPACE_COUNT],
-    used_namespaces: u8,
+    def_preserve_whitespace: bool,
+    variants: [[Option<usize>; 2]; MARKUP_NAMESPACE_COUNT],
+    /// Exact `(namespace, preserve_whitespace)` pairs observed at callsites (5 namespaces × 2 modes = 10 bits).
+    used_contexts: u16,
 }
 
 impl<'a> CompileBlocks<'a> {
@@ -69,7 +71,7 @@ impl<'a> CompileBlocks<'a> {
         &mut self,
         component: &str,
         repeat: &ParsedForBlock<'a>,
-        namespace: MarkupNamespace,
+        context: SectionCompileContext,
     ) -> Result<RepeatSite> {
         let Some(id) = &repeat.id else {
             return Ok(RepeatSite {
@@ -79,25 +81,29 @@ impl<'a> CompileBlocks<'a> {
             });
         };
         if self.specializing {
-            return Ok(self.specialized_repeat_site(repeat, id, namespace));
+            return Ok(self.specialized_repeat_site(repeat, id, context));
         }
-        self.named_repeat_site(component, repeat, id, namespace)
+        self.named_repeat_site(component, repeat, id, context)
     }
 
     fn specialized_repeat_site(
         &mut self,
         repeat: &ParsedForBlock<'a>,
         id: &str,
-        namespace: MarkupNamespace,
+        context: SectionCompileContext,
     ) -> RepeatSite {
         if let Some((named_id, named)) = self
             .named
-            .iter()
+            .iter_mut()
             .enumerate()
             .find(|(_, named)| named.id == id)
         {
-            let block_index =
-                named.variants[namespace.index()].unwrap_or(named.primary_block_index);
+            named.used_contexts |= context
+                .initial_namespace
+                .context_bit(context.preserve_whitespace);
+            let block_index = named.variants[context.initial_namespace.index()]
+                [usize::from(context.preserve_whitespace)]
+            .unwrap_or(named.primary_block_index);
             return RepeatSite {
                 block_index,
                 named_id: Some(named_id),
@@ -116,8 +122,10 @@ impl<'a> CompileBlocks<'a> {
         component: &str,
         repeat: &ParsedForBlock<'a>,
         id: &str,
-        namespace: MarkupNamespace,
+        context: SectionCompileContext,
     ) -> Result<RepeatSite> {
+        let namespace = context.initial_namespace;
+        let preserve_whitespace = context.preserve_whitespace;
         self.validation
             .register(
                 component,
@@ -136,19 +144,21 @@ impl<'a> CompileBlocks<'a> {
                 };
                 source.locate_error(error)
             })?;
-        let ns_bit = namespace.bit();
+        let ctx_bit = namespace.context_bit(preserve_whitespace);
         if let Some((named_id, named)) = self
             .named
             .iter_mut()
             .enumerate()
             .find(|(_, named)| named.id == id)
         {
-            named.used_namespaces |= ns_bit;
+            named.used_contexts |= ctx_bit;
             if repeat.definition {
                 named.key_path.clone_from(&repeat.key_path);
                 named.body = Some(repeat.body.clone());
                 named.def_namespace = namespace;
-                named.variants[namespace.index()] = Some(named.primary_block_index);
+                named.def_preserve_whitespace = preserve_whitespace;
+                named.variants[namespace.index()][usize::from(preserve_whitespace)] =
+                    Some(named.primary_block_index);
             }
             return Ok(RepeatSite {
                 block_index: named.primary_block_index,
@@ -158,9 +168,9 @@ impl<'a> CompileBlocks<'a> {
         }
         let block_index = self.reserve();
         let named_id = self.named.len();
-        let mut variants = [None; MARKUP_NAMESPACE_COUNT];
+        let mut variants = [[None; 2]; MARKUP_NAMESPACE_COUNT];
         let body = if repeat.definition {
-            variants[namespace.index()] = Some(block_index);
+            variants[namespace.index()][usize::from(preserve_whitespace)] = Some(block_index);
             Some(repeat.body.clone())
         } else {
             None
@@ -171,8 +181,9 @@ impl<'a> CompileBlocks<'a> {
             key_path: repeat.key_path.clone(),
             body,
             def_namespace: namespace,
+            def_preserve_whitespace: preserve_whitespace,
             variants,
-            used_namespaces: ns_bit,
+            used_contexts: ctx_bit,
         });
         Ok(RepeatSite {
             block_index,
@@ -191,7 +202,7 @@ impl<'a> CompileBlocks<'a> {
             return Ok(());
         }
         self.validation.validate(component, source)?;
-        self.specialize_namespaces(component, root)?;
+        self.specialize_variants(component, root)?;
         inherit_keys(&mut root.repeats, &self.named);
         for block in &mut self.blocks {
             inherit_keys(&mut block.repeats, &self.named);
@@ -199,41 +210,54 @@ impl<'a> CompileBlocks<'a> {
         Ok(())
     }
 
-    fn specialize_namespaces(
+    fn specialize_variants(
         &mut self,
         component: &str,
         root: &mut TemplateSectionMeta,
     ) -> Result<()> {
-        let has_cross_namespace = self
-            .named
-            .iter()
-            .any(|named| named.used_namespaces != named.def_namespace.bit());
-        if !has_cross_namespace {
+        let has_cross_namespace = self.named.iter().any(|named| {
+            let def_ns_mask = 0b11u16 << (named.def_namespace.index() * 2);
+            (named.used_contexts & !def_ns_mask) != 0
+        });
+        let has_cross_whitespace = self.named.iter().any(|named| {
+            let def_ws_mask = if named.def_preserve_whitespace {
+                0b10_10_10_10_10u16
+            } else {
+                0b01_01_01_01_01u16
+            };
+            (named.used_contexts & !def_ws_mask) != 0
+        });
+        if !has_cross_namespace && !has_cross_whitespace {
             return Ok(());
         }
 
-        let sensitive = self.compute_namespace_sensitivity();
-        if !sensitive.iter().any(|&flag| flag) {
+        let ns_sensitive = if has_cross_namespace {
+            self.compute_sensitivity(|body| is_namespace_sensitive_markup(body.html()))
+        } else {
+            vec![false; self.named.len()]
+        };
+        let ws_sensitive = if has_cross_whitespace {
+            self.compute_sensitivity(|body| crate::contains_line_break(body.html()))
+        } else {
+            vec![false; self.named.len()]
+        };
+        if !ns_sensitive.iter().any(|&flag| flag) && !ws_sensitive.iter().any(|&flag| flag) {
             return Ok(());
         }
 
         self.specializing = true;
-        let result = self.rewrite_specialized_repeats(component, root, &sensitive);
+        let result =
+            self.rewrite_specialized_repeats(component, root, &ns_sensitive, &ws_sensitive);
         self.specializing = false;
         result
     }
 
-    fn compute_namespace_sensitivity(&self) -> Vec<bool> {
+    fn compute_sensitivity(&self, predicate: impl Fn(&TemplateSource<'a>) -> bool) -> Vec<bool> {
         let count = self.named.len();
         let mut sensitive: Vec<bool> = self
             .named
             .iter()
-            .map(|named| {
-                named
-                    .body
-                    .as_ref()
-                    .is_some_and(|body| contains_noscript_tag(body.html()))
-            })
+            .map(|named| named.body.as_ref().is_some_and(&predicate))
             .collect();
         let mut calls: Vec<Vec<usize>> = Vec::with_capacity(count);
         for (idx, named) in self.named.iter().enumerate() {
@@ -243,18 +267,7 @@ impl<'a> CompileBlocks<'a> {
             }
             calls.push(callees);
         }
-        loop {
-            let mut changed = false;
-            for i in 0..count {
-                if !sensitive[i] && calls[i].iter().any(|&callee| sensitive[callee]) {
-                    sensitive[i] = true;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
+        crate::propagate_callee_sensitivity(&mut sensitive, &calls);
         sensitive
     }
 
@@ -262,25 +275,95 @@ impl<'a> CompileBlocks<'a> {
         &mut self,
         component: &str,
         root: &mut TemplateSectionMeta,
-        sensitive: &[bool],
+        ns_sensitive: &[bool],
+        ws_sensitive: &[bool],
     ) -> Result<()> {
+        // Materialize only actually observed `(namespace, preserve_whitespace)`
+        // contexts in canonical `named_id` (first-encounter) order so nested
+        // `<if lazy>` ordinals stay aligned with `HtmlParser::build_missing_named_for_ws_variants`.
+        let mut idx = 0usize;
+        while idx < self.named.len() {
+            let mut built_any = false;
+            let used_contexts = self.named[idx].used_contexts;
+            let def_ns = self.named[idx].def_namespace;
+            let def_ws = self.named[idx].def_preserve_whitespace;
+            for ns in MarkupNamespace::ALL {
+                let target_ns = if ns_sensitive[idx] { ns } else { def_ns };
+                for preserve_ws in [false, true] {
+                    if (used_contexts & ns.context_bit(preserve_ws)) == 0 {
+                        continue;
+                    }
+                    let target_ws = if ws_sensitive[idx] {
+                        preserve_ws
+                    } else {
+                        def_ws
+                    };
+                    if target_ns != def_ns || target_ws != def_ws {
+                        let ws_idx = usize::from(target_ws);
+                        if self.named[idx].variants[target_ns.index()][ws_idx].is_none() {
+                            self.ensure_variant(component, idx, target_ns, target_ws)?;
+                            built_any = true;
+                        }
+                    }
+                }
+            }
+            if built_any {
+                idx = 0;
+            } else {
+                idx += 1;
+            }
+        }
+
         for repeat in &mut root.repeats {
-            if let Some(named_id) = repeat.named_id.filter(|&id| sensitive[id]) {
-                repeat.block_index =
-                    self.ensure_variant(component, named_id, repeat.callsite_namespace)?;
+            if let Some(named_id) = repeat.named_id {
+                let target_ns = if ns_sensitive[named_id] {
+                    repeat.callsite_namespace
+                } else {
+                    self.named[named_id].def_namespace
+                };
+                let target_ws = if ws_sensitive[named_id] {
+                    repeat.callsite_preserve_whitespace
+                } else {
+                    self.named[named_id].def_preserve_whitespace
+                };
+                if target_ns != self.named[named_id].def_namespace
+                    || target_ws != self.named[named_id].def_preserve_whitespace
+                {
+                    repeat.block_index =
+                        self.ensure_variant(component, named_id, target_ns, target_ws)?;
+                }
             }
         }
         let mut block_idx = 0;
         while block_idx < self.blocks.len() {
             let repeat_count = self.blocks[block_idx].repeats.len();
             for repeat_pos in 0..repeat_count {
-                let (named_id, namespace) = {
+                let (named_id, namespace, preserve_ws) = {
                     let repeat = &self.blocks[block_idx].repeats[repeat_pos];
-                    (repeat.named_id, repeat.callsite_namespace)
+                    (
+                        repeat.named_id,
+                        repeat.callsite_namespace,
+                        repeat.callsite_preserve_whitespace,
+                    )
                 };
-                if let Some(named_id) = named_id.filter(|&id| sensitive[id]) {
-                    let variant = self.ensure_variant(component, named_id, namespace)?;
-                    self.blocks[block_idx].repeats[repeat_pos].block_index = variant;
+                if let Some(named_id) = named_id {
+                    let target_ns = if ns_sensitive[named_id] {
+                        namespace
+                    } else {
+                        self.named[named_id].def_namespace
+                    };
+                    let target_ws = if ws_sensitive[named_id] {
+                        preserve_ws
+                    } else {
+                        self.named[named_id].def_preserve_whitespace
+                    };
+                    if target_ns != self.named[named_id].def_namespace
+                        || target_ws != self.named[named_id].def_preserve_whitespace
+                    {
+                        let variant =
+                            self.ensure_variant(component, named_id, target_ns, target_ws)?;
+                        self.blocks[block_idx].repeats[repeat_pos].block_index = variant;
+                    }
                 }
             }
             block_idx += 1;
@@ -293,16 +376,27 @@ impl<'a> CompileBlocks<'a> {
         component: &str,
         named_id: usize,
         namespace: MarkupNamespace,
+        preserve_whitespace: bool,
     ) -> Result<usize> {
-        if let Some(existing) = self.named[named_id].variants[namespace.index()] {
+        let ws_idx = usize::from(preserve_whitespace);
+        if let Some(existing) = self.named[named_id].variants[namespace.index()][ws_idx] {
             return Ok(existing);
         }
         let Some(body) = self.named[named_id].body.clone() else {
             return Ok(self.named[named_id].primary_block_index);
         };
         let block_index = self.reserve();
-        self.named[named_id].variants[namespace.index()] = Some(block_index);
-        let block = super::compile_section(component, body, self, namespace, false)?;
+        self.named[named_id].variants[namespace.index()][ws_idx] = Some(block_index);
+        let block = super::compile_section(
+            component,
+            body,
+            self,
+            SectionCompileContext {
+                initial_namespace: namespace,
+                in_inert_template: false,
+                preserve_whitespace,
+            },
+        )?;
         self.blocks[block_index] = block;
         Ok(block_index)
     }
