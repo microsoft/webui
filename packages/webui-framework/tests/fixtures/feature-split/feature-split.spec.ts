@@ -116,7 +116,19 @@ test('pure client-mount bundle with FEATURE_HYDRATE=0 drops SSR hydration and ru
   try {
     writeFileSync(
       join(dir, 'index.html'),
-      '<!doctype html><html><body><split-client-app></split-client-app></body></html>',
+      '<!doctype html><html><body><split-client-app></split-client-app><split-label></split-label></body></html>',
+    );
+    writeFileSync(
+      join(dir, 'split-label.html'),
+      '<template><span class="lbl">{{label}}</span></template>',
+    );
+    writeFileSync(
+      join(dir, 'split-label.ts'),
+      `import { WebUIElement, observable } from '@microsoft/webui-framework';
+       export class SplitLabel extends WebUIElement {
+         @observable label = 'Plain';
+       }
+       SplitLabel.define('split-label');`,
     );
     writeFileSync(
       join(dir, 'split-client-app.html'),
@@ -186,12 +198,20 @@ test('pure client-mount bundle with FEATURE_HYDRATE=0 drops SSR hydration and ru
         increment() { this.clicks += 1; }
         toggle() { this.open = !this.open; }
       }
+      class SplitLabel extends WebUIElement {
+        @observable label = 'Plain';
+      }
+      SplitLabel.define('split-label');
       SplitClientApp.define('split-client-app');
       startRuntime({ renderCompletion });
 
+      const mount = document.getElementById('mount')!;
       const app = document.createElement('split-client-app') as SplitClientApp;
-      document.getElementById('mount')!.appendChild(app);
-      (window as unknown as { __app: SplitClientApp }).__app = app;
+      const lbl = document.createElement('split-label') as SplitLabel;
+      mount.appendChild(app);
+      mount.appendChild(lbl);
+      (window as unknown as { __app: SplitClientApp; __lbl: SplitLabel }).__app = app;
+      (window as unknown as { __app: SplitClientApp; __lbl: SplitLabel }).__lbl = lbl;
       `,
       defines,
     );
@@ -253,20 +273,30 @@ test('pure client-mount bundle with FEATURE_HYDRATE=0 drops SSR hydration and ru
       const refTag = app.heading?.tagName ?? null;
       const fromSSR = app.$hydratedFromSSR;
 
-      // Disconnect, let microtask teardown run, then reconnect cleanly without FEATURE_HYDRATE.
+      // Disconnect both structural and non-structural binding-only components, let microtask
+      // teardown run, then reconnect cleanly without FEATURE_HYDRATE.
+      const lbl = (window as unknown as {
+        __lbl: HTMLElement & { label: string; $whenRendered(): Promise<void> };
+      }).__lbl;
       const mount = document.getElementById('mount')!;
       app.remove();
+      lbl.remove();
       await Promise.resolve();
       mount.appendChild(app);
+      mount.appendChild(lbl);
       await app.$whenRendered();
+      await lbl.$whenRendered();
       app.title = 'Reconnected';
+      lbl.label = 'Reconnected Plain';
       await app.$whenRendered();
+      await lbl.$whenRendered();
       return {
         preservedKey,
         labelsAfter,
         refTag,
         fromSSR,
         afterReconnectHeading: app.querySelector('h2')?.textContent ?? null,
+        afterReconnectLabel: lbl.querySelector('.lbl')?.textContent ?? null,
       };
     });
 
@@ -276,6 +306,7 @@ test('pure client-mount bundle with FEATURE_HYDRATE=0 drops SSR hydration and ru
       refTag: 'H2',
       fromSSR: false,
       afterReconnectHeading: 'Reconnected (1)',
+      afterReconnectLabel: 'Reconnected Plain',
     });
     expect(errors).toEqual([]);
 

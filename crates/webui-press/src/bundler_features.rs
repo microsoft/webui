@@ -236,7 +236,11 @@ fn scan_press_html_features(text: &str, kind: HtmlScanKind, mask: &mut u32) {
         }
         if !tag.self_closing && in_html {
             if is_raw_text_element(tag.name) {
-                i = find_raw_text_close(bytes, i, tag.name);
+                let close_end = find_raw_text_close(bytes, i, tag.name);
+                if (*mask & webui::FEATURE_RAW_HTML) == 0 && text[i..close_end].contains("{{{") {
+                    *mask |= webui::FEATURE_RAW_HTML;
+                }
+                i = close_end;
                 continue;
             }
             // Match `build.rs::protect_pre_blocks` exactly: only lowercase
@@ -1042,6 +1046,19 @@ mod tests {
         assert_eq!(
             double_escaped_script,
             webui::FEATURE_HYDRATE | webui::FEATURE_FOR | webui::FEATURE_CLIENT_MOUNT
+        );
+
+        // Raw bindings (`{{{...}}}`) inside raw-text elements like `<style>` must still set FEATURE_RAW_HTML.
+        let raw_in_style = derive_press_runtime_features(
+            &[],
+            None,
+            &[],
+            html(&["<style>.x { color: {{{color}}} }</style>"]),
+            Path::new("."),
+        );
+        assert_eq!(
+            raw_in_style,
+            webui::FEATURE_HYDRATE | webui::FEATURE_RAW_HTML
         );
 
         // Foreign SVG/MathML `<textarea>` and `<noscript>` are not HTML raw-text elements,

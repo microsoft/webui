@@ -503,7 +503,7 @@ Every entry in `head[]` is rendered into `<head>` with attributes sorted alphabe
 | `alias`    | object           | Module ID aliases. Relative targets are resolved from `config.json`'s directory. Configuring aliases conservatively falls back to enabling all `__WEBUI_FEATURES__` unless `define.__WEBUI_FEATURES__` overrides it. |
 | `projectionManifests` | string array | Projection manifests for separately built bundles, resolved from `config.json` and watched by `serve`. |
 
-By default, `webui-press` derives a conservative `__WEBUI_FEATURES__` define from local templates, page content, and scripts so unused `TemplateElement` subsystems are tree-shaken automatically (failing closed to all features when external component packages, aliases, or uninspectable imports are present). Explicit `bundler.define` entries always take precedence.
+By default, `webui-press` derives a conservative `__WEBUI_FEATURES__` define from local templates, page content, and scripts so unused `TemplateElement` subsystems are tree-shaken automatically (failing closed to all features when external component packages, aliases, or uninspectable imports are present). Explicit `bundler.define` entries always take precedence; if you supply an explicit numeric `__WEBUI_FEATURES__` mask on a Press site, include bit `64` (`FEATURE_HYDRATE`, e.g. `127` for all features instead of legacy 6-bit `63`) so server-rendered components can hydrate.
 
 You usually do not need a `bundler` section. Add one only when you need a package externalized to a CDN, a compile-time define, or a local alias.
 Configured projection manifests are validated and merged even when the site has no local JavaScript entries.

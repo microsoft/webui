@@ -142,7 +142,8 @@ pub fn derive_runtime_features_for_entry(
 }
 
 /// Return `true` when `html` contains an opening tag for a hyphenated custom
-/// element (`<[a-zA-Z][^ \t\r\n/>=]*-`), deterministically without regex.
+/// element (`<` followed by an ASCII letter and `-` before any ASCII whitespace
+/// or `>`, `/`, `=`, `<` delimiter), deterministically without regex.
 fn raw_html_may_contain_custom_element(html: &str) -> bool {
     let bytes = html.as_bytes();
     let mut i = 0;
@@ -177,7 +178,11 @@ fn protocol_may_hydrate_ssr(
     if protocol.fragments.is_empty() || protocol.components.is_empty() {
         return true;
     }
-    if protocol.components.values().any(|c| c.ssr_only_html) {
+    if protocol
+        .components
+        .values()
+        .any(|c| c.ssr_only_html || c.template_json.contains(r#""clonable":true"#))
+    {
         return true;
     }
     // Non-asset builds with registered components always retain FEATURE_HYDRATE.
@@ -245,9 +250,9 @@ fn protocol_may_hydrate_ssr(
         }
     }
 
-    // Fail closed if non-asset components exist outside the entry graph without
-    // component-asset roots proving they are client-only.
-    !has_assets
+    // Component-asset build whose compiled entry graph renders no custom
+    // elements, routes, streaming boundaries, or raw custom-element markup.
+    false
 }
 
 /// Conservatively report whether authored browser scripts under `source_dir`
@@ -256,7 +261,7 @@ fn protocol_may_hydrate_ssr(
 /// client template HTML (`keep_client_templates = true`) before compilation.
 #[must_use]
 pub fn source_may_create_client_elements(source_dir: &Path) -> bool {
-    scan_source_scripts(source_dir).is_none_or(|summary| summary.has_client_create)
+    scan_source_scripts(source_dir, false).is_none_or(|summary| summary.has_client_create)
 }
 
 /// Narrow a protocol-derived bitmask using bounded static inspection of authored
@@ -276,7 +281,7 @@ pub fn refine_runtime_features_for_source(
     const FALLBACK_BITS: u32 =
         FEATURE_CLIENT_MOUNT | FEATURE_STREAMING | FEATURE_FORMS | FEATURE_HYDRATE;
     let mut mask = features;
-    let Some(summary) = scan_source_scripts(source_dir) else {
+    let Some(summary) = scan_source_scripts(source_dir, true) else {
         return mask | FALLBACK_BITS;
     };
 
@@ -394,11 +399,11 @@ struct SourceScanSummary {
     has_uninspectable_imports: bool,
 }
 
-fn scan_source_scripts(root: &Path) -> Option<SourceScanSummary> {
+fn scan_source_scripts(root: &Path, parse_imports: bool) -> Option<SourceScanSummary> {
     let mut summary = SourceScanSummary::default();
     let mut dirs = vec![root.to_path_buf()];
     let mut scanned_files = 0_usize;
-    let mut scanner = webui_projection::StaticImportScanner::new();
+    let mut scanner = parse_imports.then(webui_projection::StaticImportScanner::new);
 
     while let Some(dir) = dirs.pop() {
         let entries = fs::read_dir(&dir).ok()?;
@@ -429,7 +434,7 @@ fn scan_source_scripts(root: &Path) -> Option<SourceScanSummary> {
                 return None;
             }
             let text = fs::read_to_string(&path).ok()?;
-            inspect_script_text(&mut scanner, &path, &text, &mut summary);
+            inspect_script_text(scanner.as_mut(), &path, &text, &mut summary);
         }
     }
 
@@ -470,7 +475,7 @@ fn apply_source_specifier(specifier: &str, summary: &mut SourceScanSummary) {
 }
 
 fn inspect_script_text(
-    scanner: &mut webui_projection::StaticImportScanner,
+    scanner: Option<&mut webui_projection::StaticImportScanner>,
     path: &Path,
     text: &str,
     summary: &mut SourceScanSummary,
@@ -481,6 +486,9 @@ fn inspect_script_text(
     if text.contains("lazy.webui") {
         summary.has_lazy_or_virtual_import = true;
     }
+    let Some(scanner) = scanner else {
+        return;
+    };
     let mut defined_tags = Vec::new();
     match scanner.scan_ownership(path, text, &mut defined_tags) {
         Some(specifiers) => {
@@ -852,5 +860,45 @@ mod tests {
         );
         assert!(!source_may_create_client_elements(mixed_dir.path()));
         Ok(())
+    }
+
+    #[test]
+    fn clonable_shadow_component_retains_feature_hydrate() {
+        let mut protocol = WebUIProtocol::default();
+        protocol.fragments.insert(
+            "index.html".into(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(Fragment::Raw(webui_protocol::WebUIFragmentRaw {
+                        value: "<div id=\"app\"></div>".into(),
+                    })),
+                }],
+                contains_boundary: false,
+            },
+        );
+        protocol.components.insert(
+            "clonable-card".into(),
+            ComponentData {
+                template_json: r#"{"v":8,"h":"<p></p>","sd":{"mode":"open","clonable":true}}"#
+                    .into(),
+                ..Default::default()
+            },
+        );
+        let components = vec![ComponentTemplateArtifact {
+            tag_name: "clonable-card".into(),
+            template: String::new(),
+            template_json: r#"{"v":8,"h":"<p></p>","sd":{"mode":"open","clonable":true}}"#.into(),
+            hydration: webui_parser::plugin::StateSurface::None,
+            navigation: webui_parser::plugin::StateSurface::None,
+            template_roots: Vec::new(),
+            hydration_reads: None,
+            reactive_read_triggers: None,
+            is_scripted: true,
+            uses_shadow_dom: true,
+            lazy_templates: Vec::new(),
+        }];
+        let features =
+            derive_runtime_features_for_entry(&protocol, Some("index.html"), &components, true);
+        assert_ne!(features & FEATURE_HYDRATE, 0);
     }
 }
