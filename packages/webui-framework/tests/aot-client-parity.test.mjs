@@ -1315,18 +1315,28 @@ test("AOT late registration: pending parent acts as hydration barrier so child r
       .render({ parentLabel: "BoundByParent" }, { requestPath: "/" })
       .toString("utf8");
 
-    // Register CHILD's AOT spec FIRST while PARENT is still in pendingDefinitions!
+    // Register CHILD's AOT spec AND class FIRST while PARENT has NEITHER its class
+    // (`LateParent.define`) NOR its AOT module registered yet (known only via #webui-data)!
     const aotBundle = await bundleBrowserEntry({
       stdin: {
         contents: [
-          `import { startRuntime, renderCompletion } from "@microsoft/webui-framework/aot.js";`,
+          `import { startRuntime, renderCompletion, retainSSRState } from "@microsoft/webui-framework/aot.js";`,
           `import { register as registerChild } from ${JSON.stringify(resolve(tmp, "aot/components/late-child.client.mjs"))};`,
-          `import { register as registerParent } from ${JSON.stringify(resolve(tmp, "aot/components/late-parent.client.mjs"))};`,
-          `import ${JSON.stringify(resolve(srcDir, "late-parent/late-parent.ts"))};`,
           `import ${JSON.stringify(resolve(srcDir, "late-child/late-child.ts"))};`,
+          `const release = retainSSRState();`,
           `startRuntime({ renderCompletion });`,
           `registerChild();`,
-          `registerParent();`,
+          `(window as Record<string, unknown>).__CHILD_BEFORE_PARENT__ = (window as Record<string, unknown>).__CHILD_SEEN_LABEL__;`,
+          `const parentSpecUrl = ${JSON.stringify(resolve(tmp, "aot/components/late-parent.client.mjs"))};`,
+          `void parentSpecUrl;`,
+          `(window as Record<string, unknown>).__LOAD_PARENT__ = async () => {`,
+          `  const [{ register: registerParent }] = await Promise.all([`,
+          `    import(${JSON.stringify(resolve(tmp, "aot/components/late-parent.client.mjs"))}),`,
+          `    import(${JSON.stringify(resolve(srcDir, "late-parent/late-parent.ts"))}),`,
+          `  ]);`,
+          `  registerParent();`,
+          `  release();`,
+          `};`,
         ].join("\n"),
         resolveDir: srcDir,
         sourcefile: "late-entry.ts",
@@ -1347,9 +1357,14 @@ test("AOT late registration: pending parent acts as hydration barrier so child r
     const page = await context.newPage();
     try {
       await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+      await page.waitForFunction(() => typeof window.__LOAD_PARENT__ === "function");
+      const beforeParent = await page.evaluate(() => window.__CHILD_BEFORE_PARENT__);
+      assert.equal(beforeParent, undefined, "child must NOT run hydratedCallback before unloaded parent defines and hydrates");
+
+      await page.evaluate(() => window.__LOAD_PARENT__());
       await page.waitForFunction(() => window.__CHILD_SEEN_LABEL__ !== undefined);
       const seen = await page.evaluate(() => window.__CHILD_SEEN_LABEL__);
-      assert.equal(seen, "BoundByParent", "child must wait for pending parent to hydrate and pass :label before hydratedCallback()");
+      assert.equal(seen, "BoundByParent", "child must wait for unloaded parent to load, hydrate, and pass :label before hydratedCallback()");
     } finally {
       await browser.close();
       await server.close();

@@ -91,7 +91,7 @@ declare const __WEBUI_DEV__: boolean;
 // ── AOT Template Registry & SSR Bootstrap State ─────────────────────
 
 const pendingDefinitions = new Map<string, CustomElementConstructor>();
-let bootstrapKnownTags: Set<string> | undefined;
+let bootstrapKnownTags: Map<string, boolean> | undefined;
 let aotRuntimeReady = false;
 let aotStartQueued = false;
 let pendingStaticHosts: (() => void) | undefined;
@@ -148,8 +148,11 @@ function loadBootstrapData(): void {
     }
     const incomingTemplates = data.templates;
     if (incomingTemplates) {
-      const known = bootstrapKnownTags ??= new Set();
-      for (const t in incomingTemplates) known.add(t);
+      const known = bootstrapKnownTags ??= new Map();
+      for (const t in incomingTemplates) {
+        const authored = !incomingTemplates[t]?.th;
+        if (authored || !known.has(t)) known.set(t, authored);
+      }
       // AOT renders from `aotRegistry`; drop duplicate interpreted JSON TemplateMeta
       // on non-routed documents unless an interpreted registry or router chain is present.
       if (!prev?.templates && data.chain === undefined && prev?.chain === undefined) {
@@ -487,7 +490,11 @@ function nearestBarrier(start: Element): Element | undefined {
       if (!sp?.th && (parent.$deferredSSR || !parent['$h'])) return parent;
     } else {
       const sp = aotRegistry.get(parent.localName);
-      if ((sp && !sp.th) || pendingDefinitions.has(parent.localName)) return parent;
+      if (
+        (sp && !sp.th)
+        || pendingDefinitions.has(parent.localName)
+        || (!sp && bootstrapKnownTags?.get(parent.localName) === true)
+      ) return parent;
     }
   }
 }
