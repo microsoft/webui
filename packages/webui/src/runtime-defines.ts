@@ -13,7 +13,13 @@ export const RUNTIME_FEATURE_STREAMING = 1 << 3;
 export const RUNTIME_FEATURE_CONDITIONS = 1 << 4;
 /** Build-time flagged pre-hydration form edit and caret selection preservation. */
 export const RUNTIME_FEATURE_FORMS = 1 << 5;
-/** SSR markup hydration and marker-based DOM adoption (`$hydrate`, `element/markers.ts`, `template-layout.ts`). */
+/**
+ * SSR markup hydration and marker-based DOM adoption (`$hydrate`, `element/markers.ts`, `template-layout.ts`).
+ *
+ * Note: callers passing hand-coded 6-bit numeric masks (or persisted masks from
+ * older builds) must include `RUNTIME_FEATURE_HYDRATE` (`64`) when hydrating
+ * server-rendered components, or regenerate metadata via `createRuntimeDefines(prepared)`.
+ */
 export const RUNTIME_FEATURE_HYDRATE = 1 << 6;
 
 /** Bitmask enabling every built-in template-engine feature. */

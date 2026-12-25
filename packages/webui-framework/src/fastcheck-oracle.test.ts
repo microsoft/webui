@@ -85,7 +85,8 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
     );
 
     fc.assert(
-      fc.property(fc.array(arbOp, { minLength: 1, maxLength: 40 }), ops => {
+      fc.property(fc.boolean(), fc.array(arbOp, { minLength: 1, maxLength: 40 }), (useFs3, ops) => {
+        const rowMeta = useFs3 ? { h: '', fs: 3 as const, dp: { item: [0] } } : { h: '' };
         // Minimal in-memory DOM container to verify exact node sequence & zero leaks.
         interface FakeNode {
           parentNode: FakeContainer | null;
@@ -140,7 +141,7 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
           $createBlockInstance: (_blockIndex: number, scope?: ScopeFrame) => {
             const node: FakeNode = { parentNode: null, nextSibling: null, id: nextNodeId++ };
             const inst: TemplateInstance = {
-              meta: { h: '' },
+              meta: rowMeta,
               container: container as unknown as ParentNode & Node,
               nodes: [node as unknown as Node],
               targets: [],

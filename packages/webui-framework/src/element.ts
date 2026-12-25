@@ -128,7 +128,7 @@ export class WebUIElement extends TemplateElement {
   }
 
   $rc(name: string, oldValue: unknown): void {
-    if (this.$ap === undefined) return;
+    if (this.$ap == null) return;
     const changes = this.$pc;
     if ((this.$ap & AUTHORED_LIVE) && this.$ce()) {
       if (changes?.has(name)) {
@@ -138,7 +138,7 @@ export class WebUIElement extends TemplateElement {
       try {
         invokePropertyChange(this, name, oldValue);
       } finally {
-        if (!this.$pc?.size && !((this.$ap ?? 0) & AUTHORED_FLUSHING)) this.$pc = undefined;
+        if (!this.$pc?.size && !(this.$ap! & AUTHORED_FLUSHING)) this.$pc = undefined;
       }
     } else if (!(this.$pc ??= new Map()).has(name)) {
       this.$pc.set(name, oldValue);
@@ -147,7 +147,7 @@ export class WebUIElement extends TemplateElement {
 
   protected override $ra(): boolean {
     if (!this.$ce()) return !this.$pc;
-    if (this.$ap === undefined) {
+    if (this.$ap == null) {
       for (const name of this.$on()) {
         if (typeof (this as Record<string, unknown>)[`${name}Changed`] !== 'function') continue;
         this.$ap = AUTHORED_LIVE;
@@ -155,8 +155,8 @@ export class WebUIElement extends TemplateElement {
           (this.$pc ??= new Map()).set(name, undefined);
         }
       }
+      if (this.$ap == null) return true;
     }
-    if (this.$ap === undefined) return true;
     this.$ap |= AUTHORED_LIVE;
     if (this.$ap & AUTHORED_FLUSHING) return false;
     if (this.$pc) flushAuthoredChanges(this);
@@ -195,19 +195,15 @@ export class WebUIElement extends TemplateElement {
   protected override $activateDeferredSSR(
     state?: Record<string, unknown>,
   ): void {
-    if (isStreamedLazyActivation(this)) {
-      this.$lm = undefined;
-      return super.$adb(state);
-    }
-    const mode = this.$lm ??
-      resolveLazyHydrationMode(this, this.$cm());
-    if (
-      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) &&
-      isStreamingHydrationMode() &&
-      this.hasAttribute(STREAMED_HOST_ATTR) &&
-      mode
-    ) {
-      return observeStreamedLazyHydration(this, state, this.$lm = mode);
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
+      if (isStreamedLazyActivation(this)) {
+        this.$lm = undefined;
+        return super.$adb(state);
+      }
+      if (isStreamingHydrationMode() && this.hasAttribute(STREAMED_HOST_ATTR)) {
+        const mode = this.$lm ?? resolveLazyHydrationMode(this, this.$cm());
+        if (mode) return observeStreamedLazyHydration(this, state, this.$lm = mode);
+      }
     }
     this.$lm = undefined;
     super.$activateDeferredSSR(state);
@@ -266,7 +262,7 @@ export class WebUIElement extends TemplateElement {
     if (meta.eg || (meta as TemplateMeta).re) wireEvents(this, instance, meta, elements);
     if (meta.rf) {
       const owner = this as Record<string, unknown>;
-      const removable = !(meta as TemplateMeta).v || !!meta.f;
+      const removable = !(meta as TemplateMeta).v || meta.f;
       let tracked: (string | Node)[] | undefined;
       for (const [name, target] of meta.rf) {
         const node = elements[target];
@@ -324,12 +320,12 @@ function resolveLazyHydrationMode(
     (policy !== LAZY_HYDRATION_VIEWPORT && policy !== LAZY_HYDRATION_CONTENT_VISIBILITY) ||
     (policy === LAZY_HYDRATION_CONTENT_VISIBILITY && host.getAttribute(RENDER_ATTR) === HYDRATE_EAGER) ||
     host.getAttribute(HYDRATE_ATTR) === HYDRATE_EAGER
-  ) return undefined;
+  ) return;
   if (!isLazyHydrationCoordinatorInstalled()) {
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
       warnMissingLazyHydrationEntry(host.tagName, policy);
     }
-    return undefined;
+    return;
   }
   return supportsLazyHydration() ? policy : undefined;
 }

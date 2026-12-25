@@ -1247,26 +1247,19 @@ export function createViteConfig(
   const explicitDev =
     (defines !== false && defines?.development !== undefined) ||
     (extraDefine !== undefined && "__WEBUI_DEV__" in extraDefine);
-  const explicitFeatures =
-    (defines !== false &&
-      defines !== undefined &&
-      (defines.for !== undefined ||
-        defines.rawHtml !== undefined ||
-        defines.clientMount !== undefined ||
-        defines.streaming !== undefined ||
-        defines.conditions !== undefined ||
-        defines.forms !== undefined ||
-        defines.hydrate !== undefined)) ||
-    (extraDefine !== undefined && "__WEBUI_FEATURES__" in extraDefine);
+  const explicitWholeMask =
+    extraDefine !== undefined && "__WEBUI_FEATURES__" in extraDefine;
   const define = buildAutoDefines(input, defines, extraDefine);
   let plugins: WebUIVitePlugin[] | undefined;
-  if (define && (!explicitDev || !explicitFeatures) && defines !== false) {
+  if (define && (!explicitDev || !explicitWholeMask) && defines !== false) {
     // Keep production-safe `define` values (`__WEBUI_DEV__: "false"` and the
     // compiler-derived `__WEBUI_FEATURES__` mask) as static fallbacks even if a
     // caller overwrites `plugins`. During `vite serve`, enable dev diagnostics
-    // and `RUNTIME_FEATURE_ALL` so live template edits (adding `<if>`/`<for>`)
-    // work without restarting Vite, while preserving any explicit overrides.
+    // and derive features from `RUNTIME_FEATURE_ALL` with any partial `defines`
+    // overrides applied so live template edits (adding `<if>`/`<for>`) work
+    // without restarting Vite, while honoring explicit whole-mask overrides.
     const defaultFeatures = define.__WEBUI_FEATURES__;
+    const serveFeatures = createRuntimeDefines(RUNTIME_FEATURE_ALL, defines).__WEBUI_FEATURES__;
     plugins = [
       {
         name: "webui:runtime-defines",
@@ -1281,10 +1274,10 @@ export function createViteConfig(
               next.__WEBUI_DEV__ = "true";
             }
           }
-          if (!explicitFeatures) {
+          if (!explicitWholeMask && serveFeatures !== defaultFeatures) {
             const existingFeatures = userConfig.define?.__WEBUI_FEATURES__;
             if (existingFeatures === undefined || existingFeatures === defaultFeatures) {
-              next.__WEBUI_FEATURES__ = String(RUNTIME_FEATURE_ALL);
+              next.__WEBUI_FEATURES__ = serveFeatures;
             }
           }
           return Object.keys(next).length > 0 ? { define: next } : undefined;

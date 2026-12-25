@@ -55,12 +55,9 @@ export interface SSRRepeatRange {
 }
 
 function isRangeStart(data: string): boolean {
+  if (data.charCodeAt(0) !== 119 /* w */ || data.length < 2) return false;
   if (data === MARKER_OUTLET_START || data === MARKER_COND_START || data === MARKER_REPEAT_START) return true;
-  if (data.length < 2 || data.charCodeAt(0) !== 119 /* w */) return false;
-  for (let i = 1; i < data.length; i++) {
-    const code = data.charCodeAt(i);
-    if (code < 48 /* 0 */ || code > 57 /* 9 */) return false;
-  }
+  for (let i = 1; i < data.length; i++) if ((data.charCodeAt(i) - 48) >>> 0 > 9) return false;
   return true;
 }
 
@@ -256,7 +253,7 @@ export function buildSSRIndex(
       }
       if (s === frameEnd) s = null;
 
-      if (ssrStackRem[frame] === 0) {
+      if (!ssrStackRem[frame]) {
         ssrStackCur[frame] = null;
         ssrStackTop = frame;
         continue;
@@ -286,9 +283,9 @@ export function buildSSRIndex(
       // belongs to that component, not to this one.
       const childShape = shape[index];
       const childCount = childShape >> 1;
-      if (childCount > 0 || (needMarkers && (childShape & 1) && s?.firstChild)) {
+      if (childCount || (needMarkers && (childShape & 1) && s?.firstChild)) {
         ssrStackRem[ssrStackTop] = childCount;
-        ssrStackCur[ssrStackTop++] = s ? s.firstChild : null;
+        ssrStackCur[ssrStackTop++] = s?.firstChild ?? null;
       }
     }
   } finally {
@@ -334,22 +331,20 @@ export function findByOrdinal(
   end: Node | null = null,
 ): Node | null {
   let count = 0;
-  let child = first;
-  while (child && child !== end) {
-    // Detect a structural block opening marker and skip the entire range.
-    if (child.nodeType === 8 /* COMMENT_NODE */) {
+  for (let child = first; child && child !== end; child = child.nextSibling) {
+    const t = child.nodeType;
+    if (t === 8 /* COMMENT_NODE */) {
       const data = (child as Comment).data;
       if (isRangeStart(data)) {
         // A text binding before an outlet inserts before its range, not a route.
         if (data === MARKER_OUTLET_START && nodeType === 1 && count++ === ordinal) return child;
-        child = skipBlockRange(child as Comment, data);
+        if (!(child = findBlockEnd(child as Comment, data))) break;
         continue;
       }
     }
-    if (child.nodeType === nodeType && (nodeType !== 1 || !isComponentStyleResourceMarker(child as Element)) && count++ === ordinal) {
+    if (t === nodeType && (nodeType !== 1 || !isComponentStyleResourceMarker(child as Element)) && count++ === ordinal) {
       return child;
     }
-    child = child.nextSibling;
   }
   return null;
 }

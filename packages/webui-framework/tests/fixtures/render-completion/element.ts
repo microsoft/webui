@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 import '@microsoft/webui-framework/lazy-hydration.js';
-import { WebUIElement, attr, observable } from '@microsoft/webui-framework';
+import { WebUIElement, attr, flush, observable } from '@microsoft/webui-framework';
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
@@ -148,6 +148,7 @@ declare global {
     __onEarlyParentHydrated?: (parent: CompletionEarlyParent) => Promise<void>;
     __afterStartRuntime?: () => void;
     __hydrationFixture?: {
+      flush: typeof flush;
       whenHydrated: typeof whenHydrated;
       installInteractionHydration: typeof installInteractionHydration;
       wakeInteractionHydration: typeof wakeInteractionHydration;
@@ -158,6 +159,7 @@ declare global {
 }
 
 window.__hydrationFixture = {
+  flush,
   whenHydrated,
   installInteractionHydration,
   wakeInteractionHydration,

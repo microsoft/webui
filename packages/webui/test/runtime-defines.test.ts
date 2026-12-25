@@ -153,14 +153,36 @@ test("createViteConfig, createEsbuildOptions, and createRolldownOptions auto-wir
   });
   assert.equal(viteExplicitDev.plugins, undefined);
 
-  // Explicit feature override keeps `__WEBUI_FEATURES__` fixed in `vite serve` while still flipping `__WEBUI_DEV__`.
+  // Partial override keeps `{ hydrate: false }` while still enabling all other features in `vite serve`.
   const viteExplicitFeature = createViteConfig(built, { defines: { hydrate: false } });
   assert.deepEqual(
     viteExplicitFeature.plugins![0].config(
       { define: viteExplicitFeature.define },
       { command: "serve" },
     ),
-    { define: { __WEBUI_DEV__: "true" } },
+    {
+      define: {
+        __WEBUI_DEV__: "true",
+        __WEBUI_FEATURES__: String(RUNTIME_FEATURE_ALL & ~RUNTIME_FEATURE_HYDRATE),
+      },
+    },
+  );
+
+  // Partial override with explicit `development: false` preserves `__WEBUI_DEV__: "false"` while
+  // still widening non-overridden features during `vite serve`.
+  const vitePartialWithExplicitDev = createViteConfig(built, {
+    defines: { hydrate: false, development: false },
+  });
+  assert.deepEqual(
+    vitePartialWithExplicitDev.plugins![0].config(
+      { define: vitePartialWithExplicitDev.define },
+      { command: "serve" },
+    ),
+    {
+      define: {
+        __WEBUI_FEATURES__: String(RUNTIME_FEATURE_ALL & ~RUNTIME_FEATURE_HYDRATE),
+      },
+    },
   );
 
   const viteRolldown = createViteConfig(built, { bundler: "rolldown", defines: false });
@@ -177,7 +199,10 @@ test("createViteConfig, createEsbuildOptions, and createRolldownOptions auto-wir
     __WEBUI_DEV__: "true",
     __WEBUI_FEATURES__: String(RUNTIME_FEATURE_ALL & ~RUNTIME_FEATURE_HYDRATE),
   });
-  assert.equal(withoutFeatures.plugins, undefined);
+  assert.equal(
+    withoutFeatures.plugins?.[0].config({ define: withoutFeatures.define }, { command: "serve" }),
+    undefined,
+  );
 
   const rolldown = createRolldownOptions(built, { defines: { hydrate: true } });
   assert.deepEqual(rolldown.transform?.define, {

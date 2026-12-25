@@ -171,7 +171,14 @@ fn apply_tag_name_features(tag: &str, kind: HtmlScanKind, mask: &mut u32) {
     {
         *mask |= webui::FEATURE_FORMS;
     } else if kind == HtmlScanKind::Component
-        && (tag.eq_ignore_ascii_case("style") || tag.eq_ignore_ascii_case("link"))
+        && (tag
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"link"))
+            || tag
+                .as_bytes()
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"style")))
     {
         *mask |= webui::FEATURE_CLIENT_MOUNT;
     }
@@ -973,10 +980,11 @@ mod tests {
             webui::FEATURE_HYDRATE | webui::FEATURE_FOR | webui::FEATURE_CLIENT_MOUNT
         );
 
-        // Component templates with <style> or <link> keep client HTML for constructor mounting (`new StyledCard()`).
+        // Component templates with <style>, <link>, or <link-*> / <style-*> prefix tags keep client HTML.
         for snippet in [
             "<style>.card { color: red; }</style><div class=\"card\">{{title}}</div>",
             "<link rel=\"stylesheet\" href=\"./card.css\"><div>{{title}}</div>",
+            "<link-button>{{title}}</link-button>",
         ] {
             let dir = tempfile::tempdir()?;
             fs::create_dir_all(dir.path().join("styled-card"))?;

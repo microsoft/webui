@@ -95,6 +95,141 @@ test.describe('for Object.is row skipping, direct key, DocumentFragment batching
     await expect(page.locator('test-for-immutable-stream .turn[data-id="t2"] .author')).toHaveText('Robert');
   });
 
+  test('keyed fs:3 rows short-circuit key extraction on Object.is-identical items while reconciling outer activeId state and handling swaps, deletes, prepends, appends, and duplicates', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const host = document.querySelector('test-for-immutable-stream') as HTMLElement & {
+        turns: Array<{ id: string; author: { name: string }; content: string }>;
+        activeId: string;
+      };
+      const reads: Record<string, number> = {};
+      const mkTurn = (id: string, name: string, content: string) => ({
+        author: { name },
+        content,
+        get id() {
+          reads[id] = (reads[id] ?? 0) + 1;
+          return id;
+        },
+      });
+      const resetReads = () => {
+        for (const k of Object.keys(reads)) delete reads[k];
+      };
+      const idsInDom = () => Array.from(host.shadowRoot!.querySelectorAll('.turn')).map((el) => el.getAttribute('data-id'));
+      const activeInDom = () => host.shadowRoot!.querySelector('.turn[data-active]')?.getAttribute('data-id') ?? null;
+
+      // Seed 5 keyed fs:3 rows.
+      const base = [
+        mkTurn('r1', 'A', '1'),
+        mkTurn('r2', 'B', '2'),
+        mkTurn('r3', 'C', '3'),
+        mkTurn('r4', 'D', '4'),
+        mkTurn('r5', 'E', '5'),
+      ];
+      host.turns = base;
+      host.activeId = 'r2';
+      await Promise.resolve();
+      const beforeNodes = Array.from(host.shadowRoot!.querySelectorAll('.turn'));
+
+      // 1. Replace only r3: r1, r2, r4, r5 must have 0 key getter reads; DOM nodes keep identity.
+      resetReads();
+      const r3Next = mkTurn('r3', 'C-updated', '3!');
+      host.turns = [base[0], base[1], r3Next, base[3], base[4]];
+      await Promise.resolve();
+      const afterSingleReplaceReads = { ...reads };
+      const afterNodes = Array.from(host.shadowRoot!.querySelectorAll('.turn'));
+      const sameDomNodes = beforeNodes.every((n, i) => n === afterNodes[i]);
+
+      // 2. Outer-scope activeId change batched with shallow-copied turns (all refs unchanged):
+      //    [data-active] MUST move from r2 -> r4, and each row reads `turn.id` only once (for `?data-active`),
+      //    not a second time for key extraction!
+      resetReads();
+      host.activeId = 'r4';
+      host.turns = [...host.turns];
+      await Promise.resolve();
+      const afterOuterReads = { ...reads };
+      const activeAfterBatched = activeInDom();
+
+      // 3. Swap r2 and r5: untouched r1, r3Next, r4 have 0 key reads and DOM identity moves with r2/r5.
+      resetReads();
+      const cur = host.turns;
+      host.turns = [cur[0], cur[4], cur[2], cur[3], cur[1]];
+      await Promise.resolve();
+      const afterSwapUntouchedReads = (reads.r1 ?? 0) + (reads.r3 ?? 0) + (reads.r4 ?? 0);
+      const swapDomIds = idsInDom();
+      const swapMovedR5Node = host.shadowRoot!.querySelectorAll('.turn')[1] === beforeNodes[4];
+
+      // 4. Delete middle row r3Next: surviving prefix/suffix keep 0 key reads except boundary.
+      resetReads();
+      const cur2 = host.turns;
+      host.turns = [cur2[0], cur2[1], cur2[3], cur2[4]];
+      await Promise.resolve();
+      const deleteDomIds = idsInDom();
+      const afterDeleteTailReads = (reads.r1 ?? 0) + (reads.r5 ?? 0) + (reads.r2 ?? 0);
+
+      // 5. Append + Prepend: untouched existing rows have 0 key reads.
+      resetReads();
+      const r6 = mkTurn('r6', 'F', '6');
+      host.turns = [...host.turns, r6];
+      await Promise.resolve();
+      const appendExistingReads = (reads.r1 ?? 0) + (reads.r5 ?? 0) + (reads.r4 ?? 0) + (reads.r2 ?? 0);
+
+      resetReads();
+      const r0 = mkTurn('r0', 'Z', '0');
+      host.turns = [r0, ...host.turns];
+      await Promise.resolve();
+      const prependExistingReads = (reads.r1 ?? 0) + (reads.r5 ?? 0) + (reads.r4 ?? 0) + (reads.r2 ?? 0) + (reads.r6 ?? 0);
+      const finalDomIds = idsInDom();
+
+      // 6. Duplicate key colliding with an untouched prefix item falls back cleanly to positional reconciliation.
+      const origWarn = console.warn;
+      let dupWarned = 0;
+      console.warn = () => { dupWarned++; };
+      try {
+        host.turns = [...host.turns, mkTurn('r0', 'Dup', 'dup')];
+        await Promise.resolve();
+      } finally {
+        console.warn = origWarn;
+      }
+      const dupDomIds = idsInDom();
+
+      return {
+        afterSingleReplaceReads,
+        sameDomNodes,
+        afterOuterReads,
+        activeAfterBatched,
+        afterSwapUntouchedReads,
+        swapDomIds,
+        swapMovedR5Node,
+        deleteDomIds,
+        afterDeleteTailReads,
+        appendExistingReads,
+        prependExistingReads,
+        finalDomIds,
+        dupWarned,
+        dupDomIds,
+      };
+    });
+
+    expect(result.sameDomNodes).toBe(true);
+    expect(result.afterSingleReplaceReads.r1 ?? 0).toBe(0);
+    expect(result.afterSingleReplaceReads.r2 ?? 0).toBe(0);
+    expect(result.afterSingleReplaceReads.r4 ?? 0).toBe(0);
+    expect(result.afterSingleReplaceReads.r5 ?? 0).toBe(0);
+    expect(result.afterOuterReads).toEqual({ r1: 1, r2: 1, r3: 1, r4: 1, r5: 1 });
+    expect(result.activeAfterBatched).toBe('r4');
+    expect(result.afterSwapUntouchedReads).toBe(0);
+    expect(result.swapDomIds).toEqual(['r1', 'r5', 'r3', 'r4', 'r2']);
+    expect(result.swapMovedR5Node).toBe(true);
+    expect(result.deleteDomIds).toEqual(['r1', 'r5', 'r4', 'r2']);
+    expect(result.afterDeleteTailReads).toBe(0);
+    expect(result.appendExistingReads).toBe(0);
+    expect(result.prependExistingReads).toBe(0);
+    expect(result.finalDomIds).toEqual(['r0', 'r1', 'r5', 'r4', 'r2', 'r6']);
+    expect(result.dupWarned).toBe(1);
+    expect(result.dupDomIds).toEqual(['r0', 'r1', 'r5', 'r4', 'r2', 'r6', 'r0']);
+    await expect(page.locator('test-for-immutable-stream .turn[data-id="r3"]')).toHaveCount(0);
+    await expect(page.locator('test-for-immutable-stream .turn[data-id="r4"]')).toHaveAttribute('data-active', '');
+  });
+
   test('coalesces multi-node <for key> appends and keyed prepends into 1 live insertBefore with forward connectedCallback order', async ({ page }) => {
     const result = await page.evaluate(async () => {
       const host = document.querySelector('test-for-immutable-stream') as HTMLElement & {

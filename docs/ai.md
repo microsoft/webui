@@ -485,9 +485,10 @@ setup, module mapping, prefetch behavior, and error handling.
   reconcile). Always replace the changed item object when updating a row
   (`this.items = this.items.map(i => i.id === id ? { ...i, done: true } : i)`)
   and keep unchanged item references intact when appending or editing so
-  untouched rows skip in O(1). Never mutate an item in place and shallow-copy
-  the array (`item.done = true; this.items = [...this.items]`) — unchanged
-  references will be skipped.
+  untouched rows skip binding updates and key re-reads in O(1). Never mutate an
+  item (or its `key` property) in place and shallow-copy the array
+  (`item.done = true; this.items = [...this.items]`) — unchanged references
+  will be skipped.
 - `key="{{item}}"` supports arrays of unique string or finite-number primitives.
   Key paths must be rooted at the loop variable or the build fails with
   `invalid-for-key`. Duplicate or invalid runtime keys warn once and fall back
@@ -1110,6 +1111,7 @@ Deferred hydration does not defer image fetching; use native `loading="lazy"`.
 | Method / property | Description |
 |---|---|
 | `this.$emit(name, detail?)` | Dispatch a bubbling CustomEvent |
+| `this.$flush()` / `flush()` | Synchronously commit pending batched template updates in enqueue order, including cascading updates to affected WebUI descendants; use when immediate post-update DOM measurement or imperative APIs cannot await a microtask (no `renderCompletion` required; does not wait for `<if lazy>`, stylesheets, or deferred hydration) |
 | `await this.$whenRendered(callback?)` | Wait for pending rendering, activated lazy regions, and affected WebUI descendants before using the updated DOM (survives synchronous connected DOM moves); pass a callback to run DOM work only while the same connection stays active and settle `undefined` on teardown |
 | `await this.$whenHydrated(callback?)` | Opt-in (`@microsoft/webui-framework/hydration.js`): passively await custom-element upgrade and initial hydration or mount without forcing deferred hydration (also exported as standalone `whenHydrated(element, callback?)`) |
 | `<property>Changed(oldValue, newValue)` | For `@attr` and `@observable`, run once after the component mounts with `oldValue` undefined, then synchronously on each live assignment |
@@ -1150,11 +1152,34 @@ retroactively, and focus intent remains application policy. See
 for the complete contract. Do not count microtasks or use timers to guess when
 rendering has finished.
 
+**Synchronous commit (`this.$flush()` / `flush()`):** Prefer default microtask
+batching plus `await this.$whenRendered()` for general UI flows, especially
+when `<if lazy>` bodies, stylesheet-gated mounts, or asynchronous descendants
+are involved. When a caller needs immediate post-update DOM measurement,
+focus, or imperative browser APIs in the same turn without awaiting a
+microtask (for example inside a synchronous handler, `<property>Changed`
+callback, or external store driver), call `this.$flush()` or the top-level
+`flush()` export from `@microsoft/webui-framework`:
+
+```typescript
+this.showAction = true;
+this.$flush();
+this.actionButton.focus(); // committed synchronously; no renderCompletion needed
+```
+
+`$flush()` and `flush()` drain all pending synchronous template updates in
+FIFO enqueue order, including cascading updates to affected WebUI descendants,
+are safe to call re-entrantly, and propagate any target's render error while
+keeping remaining queued components scheduled. They do not force deferred
+hydration or wait for asynchronous `<if lazy>` packs or stylesheets - use
+`await this.$whenRendered()` whenever asynchronous completion is required.
+
 **Render API migration:** `$update(path?)`, `$flushUpdates()`, and lazy
 `$rendered()` were intentionally removed. Use reactive assignments to request
 rendering; replace observable objects or arrays instead of mutating them in
-place. Await `$whenRendered()` before dependent DOM work; it is not a
-synchronous flush or an update request.
+place. Use `await this.$whenRendered()` for asynchronous completion (including
+lazy regions and stylesheets), or `this.$flush()` / `flush()` when you need an
+immediate synchronous DOM commit of pending batched updates.
 See [migration guidance](/learn/interactivity#migrating-render-calls).
 
 ### Custom events
