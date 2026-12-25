@@ -797,7 +797,7 @@ new writes, not an automatic retry of the failing path.
 - Structural changes (`<if>` toggle, `<for>` insert/remove) never invalidate or rebuild any per-instance dependency index (`$changeStructure()` is O(1)).
 - Flat `instance.targets[slot]` eliminates per-binding JS wrapper objects, cutting JS heap and GC work on large lists and wide component trees.
 - Pre-split `meta.p` path arrays and a dotless compiled-string fast path let hot bindings resolve single-segment roots without `indexOf('.')` scanning and traverse multi-segment paths without string slicing.
-- Collection-only `<for>` updates rebind reused row scopes before DOM placement, dispatch through `row.meta.dp[itemVar]` when present (skipping outer-scope bindings while falling back to full updates on legacy v8 blocks omitting `dp[itemVar]`), and skip any reused row satisfying `Object.is(prevItem, nextItem)` (`fs: 3`, for primitives and objects alike, including deep paths, `:prop`, and nested `<for>`) in O(1). Replace the changed item object when a row's bound values change. Legacy v8 blocks carrying `fs: 1 | 2` or omitting `fs` (e.g., rows whose subtree binds a native live form-control property to `itemVar` or a derived nested loop alias), unknown-to-known SSR transitions, partial-scope transitions, retries after a failed update, deferred-write SSR replays, full refreshes, shared collection-root descents, and virtualized `<for>` visible windows always reconcile.
+- Collection-only `<for>` updates rebind reused row scopes before DOM placement, dispatch through `row.meta.dp[itemVar]` when present (skipping outer-scope bindings while falling back to full updates on legacy v8 blocks omitting `dp[itemVar]`), and skip any reused row satisfying `Object.is(prevItem, nextItem)` (`fs: 3`, for primitives and objects alike, including deep paths, `:prop`, and nested `<for>`) in O(1) — including reusing cached keys on keyed `fs: 3` repeats without re-extracting the key property on verified unchanged rows or prefix/suffix slices. Replace the changed item object when a row's bound values or key property change. Legacy v8 blocks carrying `fs: 1 | 2` or omitting `fs` (e.g., rows whose subtree binds a native live form-control property to `itemVar` or a derived nested loop alias), unknown-to-known SSR transitions, partial-scope transitions, retries after a failed update, deferred-write SSR replays, full refreshes, shared collection-root descents, and virtualized `<for>` visible windows always reconcile.
 - Contiguous newly created `<for>` rows (`>= 2` rows in positional mount/append or keyed middle/prepend runs) are coalesced into a single `DocumentFragment` insertion in forward document order, issuing one live `insertBefore` and preserving forward `connectedCallback()` ordering.
 - Single-path dirty tracking needs no collection allocation.
 
@@ -845,9 +845,17 @@ the minimum out-of-order subset moves, coalesces each contiguous run of newly
 created middle/prepended rows into a single forward `DocumentFragment`
 insertion (preserving forward `connectedCallback()` order), and clears the map
 and scratch arrays afterward.
-Every key is read on every reconciliation, including in-place mutations.
-An unchanged prefix inherits its prior uniqueness proof without populating the
-scratch map.
+Eligible `fs: 3` rows whose item reference satisfies `Object.is(prevItem, nextItem)`
+(with a known, settled scope and matching metadata) reuse their previously
+verified cached keys without re-extracting the key path — both in the fused
+same-length/deletion/swap fast path and in verified unchanged prefix/suffix
+slices during key collection (including full refreshes, where bindings still
+reconcile). Treat keyed `fs: 3` items and their key property as immutable
+snapshots and replace the item object when its key changes; non-`fs: 3` rows
+(such as live form-control rows or legacy v8 blocks) continue reading every key
+on every reconciliation, including in-place mutations.
+An unchanged prefix (or disjoint verified prefix/suffix subsequence) inherits
+its prior uniqueness proof without populating the scratch map.
 Connected DOM moves use atomic `ParentNode.prototype.moveBefore()` when
 supported (with `TemplateElement.connectedMoveCallback()` preventing
 `disconnectedCallback()`/`connectedCallback()` churn on moved WebUI elements),

@@ -1916,30 +1916,24 @@ export class TemplateElement extends HTMLElement {
       const bm = this.$block(rep.blockIndex, rep.owner.fragment);
       const plan = getBpPlan(bm, container, this.ownerDocument);
       if (!plan) return -1;
-      const count = end - start;
       const directFrag = !beforeInsert && !ref && container.nodeType === 11 && !(container as ShadowRoot).host;
-      const frag = directFrag ? container : (count > 1 ? document.createDocumentFragment() : null);
+      const frag = directFrag ? container : (end - start > 1 ? document.createDocumentFragment() : null);
       const itemVar = rep.itemVar;
       const parentScope = rep.scope;
       const owner = rep.owner;
-      // When replacing existing rows (`beforeInsert`), stage instances separately
-      // until all items mount cleanly so exceptions never leave disposed zombies.
-      const staged = beforeInsert ? new Array<TemplateInstance>(count) : null;
+      // When replacing existing rows (`beforeInsert`), the caller passes a
+      // detached staging array as `out` so exceptions never leave detached rows in `rep.instances`.
       let cursor = outStart;
       try {
         for (let idx = start; idx < end; idx++) {
           const inst = mountBpRow(bm!, plan, items[idx], itemVar, parentScope, owner, container);
           if (frag) frag.appendChild(inst.nodes[0]);
-          if (staged) staged[idx - start] = inst;
-          else out[cursor++] = inst;
+          out[cursor++] = inst;
         }
       } finally {
         bpSlots.length = 0;
       }
-      if (staged) {
-        ref = beforeInsert!();
-        for (let i = 0; i < count; i++) out[cursor++] = staged[i];
-      }
+      if (beforeInsert) ref = beforeInsert();
       if (!directFrag && cursor > outStart) container.insertBefore(frag ?? out[outStart].nodes[0], ref);
       return cursor;
     }

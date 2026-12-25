@@ -24,6 +24,7 @@ import type {
 
 test('repeat identity cleanup reuses its arrays and map without changing key policy', () => {
   const state = createRepeatKeyState('id');
+  assert.equal(state.d, false);
   const keys = state.keys;
   const next = state.nextKeys;
   const map = state.map;
@@ -31,6 +32,7 @@ test('repeat identity cleanup reuses its arrays and map without changing key pol
   next.push('next');
   map.set('old', 0);
   state.warned = true;
+  state.d = true;
   clearRepeatKeyState(state);
   assert.equal(state.keys, keys);
   assert.equal(state.nextKeys, next);
@@ -40,6 +42,7 @@ test('repeat identity cleanup reuses its arrays and map without changing key pol
   assert.equal(map.size, 0);
   assert.equal(state.path, 'id');
   assert.equal(state.warned, true);
+  assert.equal(state.d, false);
 });
 
 describe('dotWalk (allocation-free dotted path)', () => {
@@ -1877,9 +1880,791 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
     keyReads = 0;
     appendItems = [appendItems[0], appendItems[1], mkKeyed(3), mkKeyed(4, true), mkKeyed(5)];
     assert.throws(() => syncRepeat(aHost, aRep), /mount failed/);
-    assert.equal(keyReads, 6, 'keyed append must read keys once in collectRepeatKeys (5) plus 1 for mounted row 3');
+    assert.equal(keyReads, 4, 'keyed fs:3 append skips untouched prefix key reads (3 new in collectRepeatKeys + 1 for mounted row 3)');
     assert.equal(aRep.instances.length, 3, 'throwing append must leave rep.instances dense with zero holes');
     assert.equal(aRep.instances.every(Boolean), true);
+  });
+
+  test('keyed fs:3 Object.is short-circuit skips key extraction on untouched rows across replace, swap, delete, append, prepend, full refresh, and dotted paths', (t) => {
+    interface NodeStub { nodeType: number; id: string; parentNode: BoxStub | null; nextSibling: NodeStub | null; }
+    interface BoxStub {
+      nodeType: number;
+      children: NodeStub[];
+      readonly firstChild: NodeStub | null;
+      insertBefore(n: NodeStub, ref: NodeStub | null): NodeStub;
+      removeChild(n: NodeStub): NodeStub;
+    }
+    const relink = (b: BoxStub) => {
+      for (let i = 0; i < b.children.length; i++) {
+        b.children[i].parentNode = b;
+        b.children[i].nextSibling = b.children[i + 1] ?? null;
+      }
+    };
+    const mk = (id: string, nodeType = 1): NodeStub => ({ nodeType, id, parentNode: null, nextSibling: null });
+    const makeBox = (): BoxStub => ({
+      nodeType: 1,
+      children: [],
+      get firstChild() { return this.children[0] ?? null; },
+      insertBefore(n, ref) {
+        if (n.parentNode === this) {
+          const old = this.children.indexOf(n);
+          if (old >= 0) this.children.splice(old, 1);
+        }
+        const i = ref ? this.children.indexOf(ref) : this.children.length;
+        this.children.splice(i < 0 ? this.children.length : i, 0, n);
+        relink(this);
+        return n;
+      },
+      removeChild(n) {
+        const i = this.children.indexOf(n);
+        if (i >= 0) this.children.splice(i, 1);
+        n.parentNode = null;
+        n.nextSibling = null;
+        relink(this);
+        return n;
+      },
+    });
+
+    const box = makeBox();
+    const anchor = mk('anchor', 8);
+    box.insertBefore(anchor, null);
+    const rowMeta = { h: '<tr></tr>', fs: 3 as const, dp: { item: [0], selectedId: [1] } };
+    const reads = new Map<number, number>();
+    const makeRow = (id: number, label: string) => ({
+      label,
+      get id() {
+        reads.set(id, (reads.get(id) ?? 0) + 1);
+        return id;
+      },
+    });
+    const totalReads = () => [...reads.values()].reduce((a, b) => a + b, 0);
+
+    let items = Array.from({ length: 10 }, (_, i) => makeRow(i + 1, `R${i + 1}`));
+    const flushed: Array<{ label: string; root: string | undefined }> = [];
+    const host: RepeatHost = {
+      $resolveValue: () => items,
+      $hasStateRoot: () => true,
+      $createBlockInstance: (_b, scope, parent, cont) => {
+        const row = scope!.value as { label: string };
+        return {
+          meta: rowMeta, scope, parent, container: cont,
+          nodes: [mk(row.label) as unknown as Node],
+          targets: [], conds: [], repeats: [],
+        };
+      },
+      $updateInstance: (inst, _partial, root) => {
+        flushed.push({ label: (inst.scope!.value as { label: string }).label, root });
+      },
+      $removeInstance: (inst) => { for (const n of inst.nodes) n.parentNode?.removeChild(n); },
+      $changeStructure: () => {},
+      $insertInstanceBefore: (ref, cont, inst) => { moveInstanceBefore(ref, cont, inst); },
+    };
+
+    const rep: RepeatBinding = {
+      collection: 'items', itemVar: 'item', blockIndex: 0,
+      container: box as unknown as ParentNode & Node,
+      start: anchor as unknown as Comment,
+      owner: emptyInstance(), instances: [], synced: true,
+      keyState: createRepeatKeyState('id'),
+    };
+    const mapWrites = t.mock.method(rep.keyState!.map, 'set');
+    const domLabels = () => box.children.slice(1).map((n) => n.id);
+
+    syncRepeat(host, rep);
+    const initialNodes = rep.instances.map((inst) => inst.nodes[0]);
+    reads.clear();
+    flushed.length = 0;
+    mapWrites.mock.resetCalls();
+
+    // 1. update1RowOf10k-style 1-row replacement: 0 key reads on all 9 untouched rows, 1 read on replaced row, 0 Map writes.
+    const next5 = makeRow(5, 'R5*');
+    items = items.slice();
+    items[4] = next5;
+    syncRepeat(host, rep);
+    assert.equal(totalReads(), 1, 'only the single replaced row should extract its key');
+    assert.equal(reads.get(5), 1);
+    assert.equal(mapWrites.mock.callCount(), 0);
+    assert.deepEqual(flushed, [{ label: 'R5*', root: 'item' }]);
+    for (let i = 0; i < 10; i++) assert.equal(rep.instances[i].nodes[0], initialNodes[i]);
+
+    // 2. Identical shallow copy with 0 changed rows: 0 key reads, 0 flushes, 0 Map writes.
+    reads.clear();
+    flushed.length = 0;
+    items = items.slice();
+    syncRepeat(host, rep);
+    assert.equal(totalReads(), 0);
+    assert.equal(flushed.length, 0);
+    assert.equal(mapWrites.mock.callCount(), 0);
+
+    // 3. Explicit full refresh (full = true, e.g. outer-scope refresh): 0 key reads, 0 Map writes, ALL 10 rows flush with root=undefined.
+    reads.clear();
+    flushed.length = 0;
+    syncRepeat(host, rep, true);
+    assert.equal(totalReads(), 0, 'full refresh of unchanged fs:3 refs still skips key extraction');
+    assert.equal(mapWrites.mock.callCount(), 0);
+    assert.equal(flushed.length, 10, 'full refresh must still reconcile every row including outer bindings');
+    assert.ok(flushed.every((f) => f.root === undefined));
+
+    // 4. Keyed 2-row swap (indices 1 and 8): 0 key reads on all 8 untouched rows and only 1 read at the first swapped endpoint.
+    reads.clear();
+    flushed.length = 0;
+    items = items.slice();
+    [items[1], items[8]] = [items[8], items[1]];
+    syncRepeat(host, rep);
+    assert.equal(totalReads(), 1, 'swap reads key only once at the first mismatch boundary');
+    assert.equal(flushed.length, 0);
+    assert.equal(mapWrites.mock.callCount(), 0);
+    assert.equal(rep.instances[1].nodes[0], initialNodes[8]);
+    assert.equal(rep.instances[8].nodes[0], initialNodes[1]);
+    // Swap back to restore 1..10 order.
+    items = items.slice();
+    [items[1], items[8]] = [items[8], items[1]];
+    syncRepeat(host, rep);
+
+    // 5. Pure middle deletion (remove index 5): 1 key read at mismatch boundary, 0 on all 9 surviving rows, 0 Map writes.
+    reads.clear();
+    flushed.length = 0;
+    mapWrites.mock.resetCalls();
+    items = [...items.slice(0, 5), ...items.slice(6)];
+    syncRepeat(host, rep);
+    assert.equal(totalReads(), 1, 'middle delete extracts key only once at the gap boundary');
+    assert.equal(flushed.length, 0);
+    assert.equal(mapWrites.mock.callCount(), 0);
+    assert.equal(rep.instances.length, 9);
+    assert.equal(rep.instances[4].nodes[0], initialNodes[4]);
+    assert.equal(rep.instances[5].nodes[0], initialNodes[6]);
+
+    // 6. Append 2 rows: 0 key reads on all 9 untouched prefix rows, 2 reads for the 2 new rows.
+    reads.clear();
+    flushed.length = 0;
+    items = [...items, makeRow(11, 'R11'), makeRow(12, 'R12')];
+    syncRepeat(host, rep);
+    assert.equal(totalReads(), 2, 'append extracts keys only for the 2 newly appended rows');
+    assert.equal(reads.get(11), 1);
+    assert.equal(reads.get(12), 1);
+    assert.equal(flushed.length, 0);
+
+    // 7. Prepend 2 rows: 0 key reads on all 11 untouched suffix rows, 2 reads for the 2 prepended rows.
+    reads.clear();
+    flushed.length = 0;
+    items = [makeRow(100, 'P1'), makeRow(101, 'P2'), ...items];
+    syncRepeat(host, rep);
+    assert.equal(totalReads(), 2, 'prepend extracts keys only for the 2 newly prepended rows');
+    assert.equal(reads.get(100), 1);
+    assert.equal(reads.get(101), 1);
+    assert.equal(flushed.length, 0);
+    assert.equal(domLabels()[0], 'P1');
+    assert.equal(domLabels()[1], 'P2');
+    assert.equal(domLabels()[2], 'R1');
+
+    // 8. Dotted pre-split key path (`['meta', 'id']`) also short-circuits untouched fs:3 rows.
+    const dBox = makeBox();
+    const dAnchor = mk('da', 8);
+    dBox.insertBefore(dAnchor, null);
+    let dottedReads = 0;
+    const mkDotted = (id: string, label: string) => ({
+      label,
+      meta: { get id() { dottedReads++; return id; } },
+    });
+    let dottedItems = [mkDotted('a', 'A'), mkDotted('b', 'B'), mkDotted('c', 'C')];
+    const dHost: RepeatHost = {
+      ...host,
+      $resolveValue: () => dottedItems,
+    };
+    const dRep: RepeatBinding = {
+      collection: 'items', itemVar: 'item', blockIndex: 0,
+      container: dBox as unknown as ParentNode & Node,
+      start: dAnchor as unknown as Comment,
+      owner: emptyInstance(), instances: [], synced: true,
+      keyState: createRepeatKeyState(['meta', 'id']),
+    };
+    syncRepeat(dHost, dRep);
+    dottedReads = 0;
+    dottedItems = [dottedItems[0], mkDotted('b', 'B!'), dottedItems[2]];
+    syncRepeat(dHost, dRep);
+    assert.equal(dottedReads, 1, 'dotted fs:3 key path skips untouched rows and reads only the replaced row');
+    assert.deepEqual(dRep.keyState!.keys, ['a', 'b', 'c']);
+  });
+
+  test('keyed fs:3 short-circuit catches duplicate keys against skipped prefix/suffix, handles NaN/-0/+0 primitives, respects non-fs:3 form controls, and commits keys on throw', () => {
+    const rowMeta = { h: '<li></li>', fs: 3 as const, dp: { item: [0] } };
+    const origWarn = console.warn;
+    let warns = 0;
+    console.warn = () => { warns++; };
+
+    try {
+      // 1. Duplicate key colliding with skipped Object.is prefix (append), skipped suffix (prepend), and deletion.
+      const r1 = { id: 1, v: '1' };
+      const r2 = { id: 2, v: '2' };
+      const r3 = { id: 3, v: '3' };
+      const mkHostAndRep = () => {
+        let list = [r1, r2, r3];
+        const instances = list.map((v) => {
+          const inst = itemInstance(v);
+          inst.meta = rowMeta;
+          return inst;
+        });
+        const rep = keyedRepeatBinding(list, instances, 'id', [1, 2, 3]);
+        const host = repeatHost(list, [], [], [], []);
+        host.$resolveValue = () => list;
+        return { host, rep, set: (next: typeof list) => { list = next; } };
+      };
+
+      // Append duplicate of skipped prefix key `1`.
+      const case1 = mkHostAndRep();
+      case1.set([r1, r2, r3, { id: 1, v: 'dup' }]);
+      syncRepeat(case1.host, case1.rep);
+      assert.deepEqual(case1.rep.keyState!.keys, [], 'append colliding with skipped prefix must fall back');
+
+      // Prepend duplicate of skipped suffix key `3`.
+      const case2 = mkHostAndRep();
+      case2.set([{ id: 3, v: 'dup' }, r1, r2, r3]);
+      syncRepeat(case2.host, case2.rep);
+      assert.deepEqual(case2.rep.keyState!.keys, [], 'prepend colliding with skipped suffix must fall back');
+
+      // Delete + duplicate key (`[r1, { id: 1 }]`).
+      const case3 = mkHostAndRep();
+      case3.set([r1, { id: 1, v: 'dup' }]);
+      syncRepeat(case3.host, case3.rep);
+      assert.deepEqual(case3.rep.keyState!.keys, [], 'delete with duplicate of prefix key must fall back');
+      assert.equal(warns, 3);
+
+      // 2. Primitive keys (`key="{{item}}"`): +0 vs -0 updates without skipping; [+0, -0] is a duplicate; NaN is invalid.
+      let prims: number[] = [+0, 1, 2];
+      const primInsts = prims.map((v) => {
+        const inst = itemInstance(v);
+        inst.meta = rowMeta;
+        return inst;
+      });
+      const primUpdated: number[] = [];
+      const primHost = repeatHost(prims, [], [], [], []);
+      primHost.$resolveValue = () => prims;
+      primHost.$updateInstance = (inst) => { primUpdated.push(inst.scope!.value as number); };
+      const primRep = keyedRepeatBinding(prims, primInsts, '', [+0, 1, 2]);
+
+      // +0 -> -0 in place: Object.is(+0, -0) is false -> must flush row 0, skip rows 1 & 2!
+      prims = [-0, 1, 2];
+      syncRepeat(primHost, primRep);
+      assert.equal(primUpdated.length, 1);
+      assert.ok(Object.is(primUpdated[0], -0));
+      assert.ok(Object.is(primInsts[0].scope!.value, -0));
+
+      // Identical [-0, 1, 2]: Object.is(-0, -0) is true -> 0 flushes!
+      primUpdated.length = 0;
+      syncRepeat(primHost, primRep);
+      assert.equal(primUpdated.length, 0);
+
+      // Duplicate zero [+0, -0, 2]: caught as duplicate key!
+      prims = [+0, -0, 2];
+      syncRepeat(primHost, primRep);
+      assert.deepEqual(primRep.keyState!.keys, [], '[+0, -0] must fall back as duplicate keys');
+
+      // Re-establish valid keys, then introduce NaN -> invalid key fallback!
+      prims = [10, 20, 30];
+      syncRepeat(primHost, primRep);
+      assert.deepEqual(primRep.keyState!.keys, [10, 20, 30]);
+      prims = [10, NaN, 30];
+      syncRepeat(primHost, primRep);
+      assert.deepEqual(primRep.keyState!.keys, [], 'NaN primitive key must fall back to positional');
+
+      // 3. Non-fs:3 rows (form-control `:value`/`:checked` rows with absent `fs`, or legacy `fs: 1 | 2`)
+      //    NEVER skip key extraction or row updates even when references are Object.is-identical.
+      for (const nonFs of [undefined, 1 as const, 2 as const]) {
+        let reads = 0;
+        const a = { get id() { reads++; return 'a'; }, val: '1' };
+        const b = { get id() { reads++; return 'b'; }, val: '2' };
+        const list = [a, b];
+        const insts = list.map((v) => {
+          const inst = itemInstance(v);
+          inst.meta = { h: '<input>', ...(nonFs ? { fs: nonFs } : {}), dp: { item: [0] } };
+          return inst;
+        });
+        const flushed: TemplateInstance[] = [];
+        const h = repeatHost(list, [], flushed, [], []);
+        const r = keyedRepeatBinding(list, insts, 'id', ['a', 'b']);
+        syncRepeat(h, r);
+        assert.equal(reads, 2, `fs=${String(nonFs)} must still read all keys`);
+        assert.deepEqual(flushed, insts, `fs=${String(nonFs)} must still reconcile all rows`);
+      }
+
+      // 4. Throwing flushRow inside reconcileByKey commits state.keys in lockstep with rep.instances
+      //    and keeps the failed row's scope.u pending so retrying with the same item still flushes.
+      const x1 = { id: 'x1', v: 1 };
+      const x2 = { id: 'x2', v: 2 };
+      const x3 = { id: 'x3', v: 3 };
+      const x1Next = { id: 'x1', v: 10 };
+      const x2Next = { id: 'x2', v: 20 };
+      const x3Next = { id: 'x3', v: 30 };
+      let throwList = [x1, x2, x3];
+      const throwInsts = throwList.map((v) => {
+        const inst = itemInstance(v);
+        inst.meta = rowMeta;
+        return inst;
+      });
+      let failOnce = true;
+      const retried: unknown[] = [];
+      const throwHost = repeatHost(throwList, [], [], [], []);
+      throwHost.$resolveValue = () => throwList;
+      throwHost.$updateInstance = (inst) => {
+        const val = inst.scope!.value;
+        retried.push(val);
+        if (failOnce && val === x2Next) {
+          failOnce = false;
+          throw new Error('flush failed');
+        }
+      };
+      const throwRep = keyedRepeatBinding(throwList, throwInsts, 'id', ['x1', 'x2', 'x3']);
+      // 3-way rotation (goes through reconcileByKey) with all items replaced.
+      throwList = [x3Next, x2Next, x1Next];
+      assert.throws(() => syncRepeat(throwHost, throwRep), /flush failed/);
+      assert.deepEqual(throwRep.keyState!.keys, ['x3', 'x2', 'x1'], 'keys must stay committed in lockstep with reordered instances');
+      assert.equal(throwRep.instances[0].scope!.u, 0, 'row 0 already flushed');
+      assert.equal(throwRep.instances[1].scope!.u, 1, 'failed row 1 remains pending');
+      assert.equal(throwRep.instances[2].scope!.u, 1, 'unflushed row 2 remains pending');
+
+      // Retry with identical references must flush rows 1 and 2 (and skip already-flushed row 0).
+      retried.length = 0;
+      syncRepeat(throwHost, throwRep);
+      assert.deepEqual(retried, [x2Next, x1Next]);
+
+      // 5. Throwing DOM move inside reconcileByKey keeps instances/keys untouched so retry
+      //    actually repairs the live DOM order (not merely committing keys positionally).
+      const moveBox = new LinkedContainer();
+      const moveAnchor = makeLinkedNode(8, 'anchor');
+      moveBox.insertBefore(moveAnchor, null);
+      const m1 = { id: 'm1', v: 1 };
+      const m2 = { id: 'm2', v: 2 };
+      const m3 = { id: 'm3', v: 3 };
+      let moveList = [m1, m2, m3];
+      const moveInsts = moveList.map((v) => {
+        const el = makeLinkedNode(1, v.id);
+        moveBox.insertBefore(el, null);
+        const inst = itemInstance(v);
+        inst.meta = rowMeta;
+        inst.container = moveBox as unknown as ParentNode & Node;
+        inst.nodes = [el as unknown as Node];
+        return inst;
+      });
+      let failMove = true;
+      const moveHost = repeatHost(moveList, [], [], [], []);
+      moveHost.$resolveValue = () => moveList;
+      moveHost.$insertInstanceBefore = (ref, cont, inst) => {
+        if (failMove) {
+          failMove = false;
+          throw new Error('move failed');
+        }
+        insertLinkedInstanceBefore(ref, cont, inst);
+      };
+      const moveRep = keyedRepeatBinding(moveList, moveInsts, 'id', ['m1', 'm2', 'm3']);
+      moveRep.container = moveBox as unknown as ParentNode & Node;
+      moveRep.start = moveAnchor as unknown as Comment;
+      moveList = [m3, m1, m2];
+      assert.throws(() => syncRepeat(moveHost, moveRep), /move failed/);
+      assert.deepEqual(moveBox.labels(), ['m1', 'm2', 'm3'], 'DOM unchanged after failed first move');
+      assert.deepEqual(moveRep.keyState!.keys, ['m1', 'm2', 'm3'], 'key identity remains aligned with unmoved DOM');
+      syncRepeat(moveHost, moveRep);
+      assert.deepEqual(moveRep.keyState!.keys, ['m3', 'm1', 'm2']);
+      assert.deepEqual(moveBox.labels(), ['m3', 'm1', 'm2'], 'retry repairs actual DOM order');
+
+      // 6. Throwing insertion in pureBatch ($mb) on replacement and prepend leaves zero detached
+      //    rows or stale keys in rep.instances/keyState so retry inserts into exact DOM order.
+      const bpMeta = { h: '<li></li>', fs: 3 as const, dp: { item: [0] }, bp: [[], [], [], [], [], []] as unknown as TemplateInstance['meta']['bp'] };
+      const bpBox = new LinkedContainer();
+      const bpAnchor = makeLinkedNode(8, 'bp-anchor');
+      bpBox.insertBefore(bpAnchor, null);
+      const b1 = { id: 'b1' }, b2 = { id: 'b2' };
+      const b3 = { id: 'b3' }, b4 = { id: 'b4' };
+      const b0 = { id: 'b0' };
+      let bpList = [b1, b2];
+      const mkBpInst = (val: { id: string }) => {
+        const el = makeLinkedNode(1, val.id);
+        const inst = itemInstance(val);
+        inst.meta = bpMeta;
+        inst.container = bpBox as unknown as ParentNode & Node;
+        inst.nodes = [el as unknown as Node];
+        return inst;
+      };
+      const bpInsts = bpList.map((v) => {
+        const inst = mkBpInst(v);
+        bpBox.insertBefore(inst.nodes[0] as unknown as LinkedNode, null);
+        return inst;
+      });
+      let failBatchInsert = false;
+      const bpHost: RepeatHost = {
+        ...repeatHost(bpList, [], [], [], []),
+        $resolveValue: () => bpList,
+        $removeInstance: (inst) => {
+          for (const n of inst.nodes) {
+            const ln = n as unknown as LinkedNode;
+            ln.parentNode?.removeChild(ln);
+          }
+        },
+        $insertInstanceBefore: insertLinkedInstanceBefore,
+        $mb: (_rep, items, start, end, cont, out, outStart, ref, beforeInsert) => {
+          let cursor = outStart;
+          for (let i = start; i < end; i++) out[cursor++] = mkBpInst(items[i] as { id: string });
+          if (beforeInsert) ref = beforeInsert();
+          if (failBatchInsert) {
+            failBatchInsert = false;
+            throw new Error('batch insert failed');
+          }
+          for (let i = outStart; i < cursor; i++) insertLinkedInstanceBefore(ref, cont, out[i]);
+          return cursor;
+        },
+      };
+      const bpRep = keyedRepeatBinding(bpList, bpInsts, 'id', ['b1', 'b2']);
+      bpRep.container = bpBox as unknown as ParentNode & Node;
+      bpRep.start = bpAnchor as unknown as Comment;
+
+      // 6a. Same-length full replacement throws during insertBefore: must not leave detached rows paired with stale keys.
+      bpList = [b3, b4];
+      failBatchInsert = true;
+      assert.throws(() => syncRepeat(bpHost, bpRep), /batch insert failed/);
+      assert.deepEqual(bpBox.labels(), []);
+      assert.equal(bpRep.instances.length, 0);
+      assert.deepEqual(bpRep.keyState!.keys, []);
+      syncRepeat(bpHost, bpRep);
+      assert.deepEqual(bpBox.labels(), ['b3', 'b4'], 'retry after failed pureBatch replacement populates DOM');
+      assert.deepEqual(bpRep.keyState!.keys, ['b3', 'b4']);
+
+      // 6b. Prepend throws during insertBefore: existing connected rows and keys stay intact and retry prepends cleanly.
+      bpList = [b0, b3, b4];
+      failBatchInsert = true;
+      assert.throws(() => syncRepeat(bpHost, bpRep), /batch insert failed/);
+      assert.deepEqual(bpBox.labels(), ['b3', 'b4']);
+      assert.deepEqual(bpRep.keyState!.keys, ['b3', 'b4']);
+      syncRepeat(bpHost, bpRep);
+      assert.deepEqual(bpBox.labels(), ['b0', 'b3', 'b4'], 'retry after failed pureBatch prepend inserts in exact order');
+      assert.deepEqual(bpRep.keyState!.keys, ['b0', 'b3', 'b4']);
+
+      // 7. Failed move during [a,b,c] -> [c,a] must not leak `b` in state.map into a
+      //    subsequent deletion-only full reconciliation to [b,c].
+      const leakBox = new LinkedContainer();
+      const leakAnchor = makeLinkedNode(8, 'leak-anchor');
+      leakBox.insertBefore(leakAnchor, null);
+      const la = { id: 'a' }, lb = { id: 'b' }, lc = { id: 'c' };
+      let leakList = [la, lb, lc];
+      const leakInsts = leakList.map((v) => {
+        const el = makeLinkedNode(1, v.id);
+        leakBox.insertBefore(el, null);
+        const inst = itemInstance(v);
+        inst.meta = rowMeta;
+        inst.container = leakBox as unknown as ParentNode & Node;
+        inst.nodes = [el as unknown as Node];
+        return inst;
+      });
+      let failLeakMove = true;
+      const leakHost: RepeatHost = {
+        ...repeatHost(leakList, [], [], [], []),
+        $resolveValue: () => leakList,
+        $removeInstance: (inst) => {
+          for (const n of inst.nodes) {
+            const ln = n as unknown as LinkedNode;
+            ln.parentNode?.removeChild(ln);
+          }
+        },
+        $insertInstanceBefore: (ref, cont, inst) => {
+          if (failLeakMove) {
+            failLeakMove = false;
+            throw new Error('leak move failed');
+          }
+          insertLinkedInstanceBefore(ref, cont, inst);
+        },
+      };
+      const leakRep = keyedRepeatBinding(leakList, leakInsts, 'id', ['a', 'b', 'c']);
+      leakRep.container = leakBox as unknown as ParentNode & Node;
+      leakRep.start = leakAnchor as unknown as Comment;
+      leakList = [lc, la];
+      assert.throws(() => syncRepeat(leakHost, leakRep), /leak move failed/);
+      assert.equal(leakRep.keyState!.map.size, 0, 'failed placement must clear scratch map');
+      leakList = [lb, lc];
+      syncRepeat(leakHost, leakRep, true);
+      assert.deepEqual(leakBox.labels(), ['b', 'c'], 'surviving row b must not be deleted by stale map entry');
+      assert.deepEqual(leakRep.keyState!.keys, ['b', 'c']);
+
+      // 8. Throwing insertion after an earlier new run succeeded ([a,b,c] -> [x,a,y,b,c]:
+      //    `y` inserts cleanly, then `x` throws) must roll back `y` so retry never duplicates it.
+      const rbBox = new LinkedContainer();
+      const rbAnchor = makeLinkedNode(8, 'rb-anchor');
+      rbBox.insertBefore(rbAnchor, null);
+      const ra = { id: 'a' }, rb = { id: 'b' }, rc = { id: 'c' };
+      const rx = { id: 'x' }, ry = { id: 'y' };
+      let rbList = [ra, rb, rc];
+      const rbInsts = rbList.map((v) => {
+        const el = makeLinkedNode(1, v.id);
+        rbBox.insertBefore(el, null);
+        const inst = itemInstance(v);
+        inst.meta = rowMeta;
+        inst.container = rbBox as unknown as ParentNode & Node;
+        inst.nodes = [el as unknown as Node];
+        return inst;
+      });
+      let failXInsert = true;
+      const rbHost: RepeatHost = {
+        ...repeatHost(rbList, [], [], [], []),
+        $resolveValue: () => rbList,
+        $createBlockInstance: (_b, scope, parent, cont) => {
+          const id = (scope!.value as { id: string }).id;
+          const el = makeLinkedNode(1, id);
+          return {
+            meta: rowMeta, scope, parent, container: cont,
+            nodes: [el as unknown as Node],
+            targets: [], conds: [], repeats: [],
+          };
+        },
+        $removeInstance: (inst) => {
+          for (const n of inst.nodes) {
+            const ln = n as unknown as LinkedNode;
+            ln.parentNode?.removeChild(ln);
+          }
+        },
+        $insertInstanceBefore: (ref, cont, inst) => {
+          const id = (inst.scope!.value as { id: string }).id;
+          if (failXInsert && id === 'x') {
+            failXInsert = false;
+            throw new Error('x insert failed');
+          }
+          insertLinkedInstanceBefore(ref, cont, inst);
+        },
+      };
+      const rbRep = keyedRepeatBinding(rbList, rbInsts, 'id', ['a', 'b', 'c']);
+      rbRep.container = rbBox as unknown as ParentNode & Node;
+      rbRep.start = rbAnchor as unknown as Comment;
+      rbList = [rx, ra, ry, rb, rc];
+      assert.throws(() => syncRepeat(rbHost, rbRep), /x insert failed/);
+      assert.deepEqual(rbBox.labels(), ['a', 'b', 'c'], 'inserted y must be rolled back when x insertion throws');
+      assert.deepEqual(rbRep.keyState!.keys, ['a', 'b', 'c']);
+      syncRepeat(rbHost, rbRep);
+      assert.deepEqual(rbBox.labels(), ['x', 'a', 'y', 'b', 'c'], 'retry inserts x and y exactly once without duplicating y');
+      assert.deepEqual(rbRep.keyState!.keys, ['x', 'a', 'y', 'b', 'c']);
+
+      // 9. Throwing fast-swap on nested key (`item.meta.id`): [a,b,c] -> [c,b,a] throws on first move;
+      //    retrying the same collection must repair the DOM to [c,b,a] instead of short-circuiting.
+      const fsBox = new LinkedContainer();
+      const fsAnchor = makeLinkedNode(8, 'fs-anchor');
+      fsBox.insertBefore(fsAnchor, null);
+      const fa = { meta: { id: 'a' } }, fb = { meta: { id: 'b' } }, fc = { meta: { id: 'c' } };
+      let fsList = [fa, fb, fc];
+      const fsInsts = fsList.map((v) => {
+        const el = makeLinkedNode(1, v.meta.id);
+        fsBox.insertBefore(el, null);
+        const inst = itemInstance(v);
+        inst.meta = rowMeta;
+        inst.container = fsBox as unknown as ParentNode & Node;
+        inst.nodes = [el as unknown as Node];
+        return inst;
+      });
+      let failFastSwap = true;
+      const fsHost: RepeatHost = {
+        ...repeatHost(fsList, [], [], [], []),
+        $resolveValue: () => fsList,
+        $insertInstanceBefore: (ref, cont, inst) => {
+          if (failFastSwap) {
+            failFastSwap = false;
+            throw new Error('fast swap failed');
+          }
+          insertLinkedInstanceBefore(ref, cont, inst);
+        },
+      };
+      const fsRep = keyedRepeatBinding(fsList, fsInsts, 'meta.id', ['a', 'b', 'c']);
+      fsRep.container = fsBox as unknown as ParentNode & Node;
+      fsRep.start = fsAnchor as unknown as Comment;
+      fsList = [fc, fb, fa];
+      assert.throws(() => syncRepeat(fsHost, fsRep), /fast swap failed/);
+      assert.deepEqual(fsBox.labels(), ['a', 'b', 'c']);
+      syncRepeat(fsHost, fsRep);
+      assert.deepEqual(fsBox.labels(), ['c', 'b', 'a'], 'retry after throwing fast-swap repairs DOM order');
+      assert.deepEqual(fsRep.keyState!.keys, ['c', 'b', 'a']);
+
+      // 10. Partial multi-move failure ([a,b,c,d] -> [d,c,a,b] where moving `c` succeeds and `d` throws):
+      //     restoring the original [a,b,c,d] references must repair the DOM back to [a,b,c,d].
+      const pmBox = new LinkedContainer();
+      const pmAnchor = makeLinkedNode(8, 'pm-anchor');
+      pmBox.insertBefore(pmAnchor, null);
+      const pa = { id: 'a' }, pb = { id: 'b' }, pc = { id: 'c' }, pd = { id: 'd' };
+      let pmList = [pa, pb, pc, pd];
+      const pmInsts = pmList.map((v) => {
+        const el = makeLinkedNode(1, v.id);
+        pmBox.insertBefore(el, null);
+        const inst = itemInstance(v);
+        inst.meta = rowMeta;
+        inst.container = pmBox as unknown as ParentNode & Node;
+        inst.nodes = [el as unknown as Node];
+        return inst;
+      });
+      let failSecondMove = true;
+      const pmHost: RepeatHost = {
+        ...repeatHost(pmList, [], [], [], []),
+        $resolveValue: () => pmList,
+        $insertInstanceBefore: (ref, cont, inst) => {
+          const id = (inst.scope!.value as { id: string }).id;
+          if (failSecondMove && id === 'd') {
+            failSecondMove = false;
+            throw new Error('second move failed');
+          }
+          insertLinkedInstanceBefore(ref, cont, inst);
+        },
+      };
+      const pmRep = keyedRepeatBinding(pmList, pmInsts, 'id', ['a', 'b', 'c', 'd']);
+      pmRep.container = pmBox as unknown as ParentNode & Node;
+      pmRep.start = pmAnchor as unknown as Comment;
+      pmList = [pd, pc, pa, pb];
+      assert.throws(() => syncRepeat(pmHost, pmRep), /second move failed/);
+      assert.deepEqual(pmBox.labels(), ['c', 'a', 'b', 'd'], 'c already moved before d threw');
+      pmList = [pa, pb, pc, pd];
+      syncRepeat(pmHost, pmRep);
+      assert.deepEqual(pmBox.labels(), ['a', 'b', 'c', 'd'], 'restoring original refs repairs DOM order after partial move throw');
+      assert.deepEqual(pmRep.keyState!.keys, ['a', 'b', 'c', 'd']);
+
+      // 11. Failed fast-swap followed by duplicate/invalid keys must restore DOM/instance
+      //     alignment before positional fallback so rendered labels match item order [X1, X2, X3].
+      const dSwapBox = new LinkedContainer();
+      const dSwapAnchor = makeLinkedNode(8, 'ds-anchor');
+      dSwapBox.insertBefore(dSwapAnchor, null);
+      type LabeledRow = { id: string | number; label: string };
+      let dSwapList: LabeledRow[] = [
+        { id: 'a', label: 'A' },
+        { id: 'b', label: 'B' },
+        { id: 'c', label: 'C' },
+      ];
+      const dSwapInsts = dSwapList.map((v) => {
+        const el = makeLinkedNode(1, v.label);
+        dSwapBox.insertBefore(el, null);
+        const inst = itemInstance(v);
+        inst.meta = rowMeta;
+        inst.container = dSwapBox as unknown as ParentNode & Node;
+        inst.nodes = [el as unknown as Node];
+        return inst;
+      });
+      let failDSwap = true;
+      const dSwapHost: RepeatHost = {
+        ...repeatHost(dSwapList, [], [], [], []),
+        $resolveValue: () => dSwapList,
+        $updateInstance: (inst) => {
+          (inst.nodes[0] as unknown as LinkedNode).label = (inst.scope!.value as LabeledRow).label;
+        },
+        $insertInstanceBefore: (ref, cont, inst) => {
+          if (failDSwap) {
+            failDSwap = false;
+            throw new Error('dswap failed');
+          }
+          insertLinkedInstanceBefore(ref, cont, inst);
+        },
+      };
+      const dSwapRep = keyedRepeatBinding(dSwapList, dSwapInsts, 'id', ['a', 'b', 'c']);
+      dSwapRep.container = dSwapBox as unknown as ParentNode & Node;
+      dSwapRep.start = dSwapAnchor as unknown as Comment;
+      dSwapList = [dSwapList[2], dSwapList[1], dSwapList[0]];
+      assert.throws(() => syncRepeat(dSwapHost, dSwapRep), /dswap failed/);
+      assert.deepEqual(dSwapBox.labels(), ['A', 'B', 'C']);
+      // Retry with duplicate keys -> positional fallback must repair DOM alignment first.
+      dSwapList = [
+        { id: 'dup', label: 'X1' },
+        { id: 'dup', label: 'X2' },
+        { id: 'dup', label: 'X3' },
+      ];
+      syncRepeat(dSwapHost, dSwapRep);
+      assert.deepEqual(dSwapBox.labels(), ['X1', 'X2', 'X3'], 'duplicate-key fallback after failed fast-swap displays items in order');
+      assert.deepEqual(dSwapRep.keyState!.keys, []);
+
+      // 12. Partially completed multi-move ([a,b,c,d] -> [d,c,a,b] failing on `d`) followed by
+      //     invalid keys (NaN) must also restore DOM/instance alignment before positional fallback.
+      const dMoveBox = new LinkedContainer();
+      const dMoveAnchor = makeLinkedNode(8, 'dm-anchor');
+      dMoveBox.insertBefore(dMoveAnchor, null);
+      let dMoveList: LabeledRow[] = [
+        { id: 'a', label: 'A' },
+        { id: 'b', label: 'B' },
+        { id: 'c', label: 'C' },
+        { id: 'd', label: 'D' },
+      ];
+      const dMoveInsts = dMoveList.map((v) => {
+        const el = makeLinkedNode(1, v.label);
+        dMoveBox.insertBefore(el, null);
+        const inst = itemInstance(v);
+        inst.meta = rowMeta;
+        inst.container = dMoveBox as unknown as ParentNode & Node;
+        inst.nodes = [el as unknown as Node];
+        return inst;
+      });
+      let failDMove = true;
+      const dMoveHost: RepeatHost = {
+        ...repeatHost(dMoveList, [], [], [], []),
+        $resolveValue: () => dMoveList,
+        $updateInstance: (inst) => {
+          (inst.nodes[0] as unknown as LinkedNode).label = (inst.scope!.value as LabeledRow).label;
+        },
+        $insertInstanceBefore: (ref, cont, inst) => {
+          if (failDMove && (inst.scope!.value as LabeledRow).id === 'd') {
+            failDMove = false;
+            throw new Error('dmove failed');
+          }
+          insertLinkedInstanceBefore(ref, cont, inst);
+        },
+      };
+      const dMoveRep = keyedRepeatBinding(dMoveList, dMoveInsts, 'id', ['a', 'b', 'c', 'd']);
+      dMoveRep.container = dMoveBox as unknown as ParentNode & Node;
+      dMoveRep.start = dMoveAnchor as unknown as Comment;
+      dMoveList = [dMoveList[3], dMoveList[2], dMoveList[0], dMoveList[1]];
+      assert.throws(() => syncRepeat(dMoveHost, dMoveRep), /dmove failed/);
+      assert.deepEqual(dMoveBox.labels(), ['C', 'A', 'B', 'D']);
+      dMoveList = [
+        { id: NaN, label: 'Y1' },
+        { id: NaN, label: 'Y2' },
+        { id: NaN, label: 'Y3' },
+        { id: NaN, label: 'Y4' },
+      ];
+      syncRepeat(dMoveHost, dMoveRep);
+      assert.deepEqual(dMoveBox.labels(), ['Y1', 'Y2', 'Y3', 'Y4'], 'invalid-key fallback after partial move displays items in order');
+      assert.deepEqual(dMoveRep.keyState!.keys, []);
+
+      // 13. Disposal failure ($removeInstance throws, e.g. author w-ref setter) after a successful
+      //     move ([a,b,c,d] -> [b,c,a] moves `a`, then disposing `d` throws): state.d must stay true
+      //     so restoring [a,b,c,d] repairs DOM order back to [a,b,c,d] instead of short-circuiting.
+      const dispBox = new LinkedContainer();
+      const dispAnchor = makeLinkedNode(8, 'disp-anchor');
+      dispBox.insertBefore(dispAnchor, null);
+      const da = { id: 'a' }, db = { id: 'b' }, dc = { id: 'c' }, dd = { id: 'd' };
+      let dispList = [da, db, dc, dd];
+      const dispInsts = dispList.map((v) => {
+        const el = makeLinkedNode(1, v.id);
+        dispBox.insertBefore(el, null);
+        const inst = itemInstance(v);
+        inst.meta = rowMeta;
+        inst.container = dispBox as unknown as ParentNode & Node;
+        inst.nodes = [el as unknown as Node];
+        return inst;
+      });
+      let failDispose = true;
+      const dispHost: RepeatHost = {
+        ...repeatHost(dispList, [], [], [], []),
+        $resolveValue: () => dispList,
+        $insertInstanceBefore: insertLinkedInstanceBefore,
+        $removeInstance: (inst) => {
+          if (failDispose && (inst.scope!.value as { id: string }).id === 'd') {
+            failDispose = false;
+            throw new Error('dispose failed');
+          }
+          for (const n of inst.nodes) {
+            const ln = n as unknown as LinkedNode;
+            ln.parentNode?.removeChild(ln);
+          }
+        },
+      };
+      const dispRep = keyedRepeatBinding(dispList, dispInsts, 'id', ['a', 'b', 'c', 'd']);
+      dispRep.container = dispBox as unknown as ParentNode & Node;
+      dispRep.start = dispAnchor as unknown as Comment;
+      dispList = [db, dc, da];
+      assert.throws(() => syncRepeat(dispHost, dispRep), /dispose failed/);
+      assert.deepEqual(dispBox.labels(), ['b', 'c', 'd', 'a'], 'a moved before disposing d threw');
+      assert.equal(dispRep.keyState!.d, true, 'state.d stays pending when disposal fails after move');
+      dispList = [da, db, dc, dd];
+      syncRepeat(dispHost, dispRep);
+      assert.deepEqual(dispBox.labels(), ['a', 'b', 'c', 'd'], 'restoring original refs repairs DOM order after disposal throw');
+      assert.equal(dispRep.keyState!.d, false);
+    } finally {
+      console.warn = origWarn;
+    }
   });
 
   test('failed keyed mount clears state.map so an increasing-key retry never removes live prefix or suffix rows', () => {
