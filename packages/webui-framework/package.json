@@ -54,6 +54,18 @@
         "default": "./dist/runtime.js"
       }
     },
+    "./aot.js": {
+      "import": {
+        "types": "./dist/aot.d.ts",
+        "default": "./dist/aot.js"
+      }
+    },
+    "./aot-runtime.js": {
+      "import": {
+        "types": "./dist/aot-runtime.d.ts",
+        "default": "./dist/aot-runtime.js"
+      }
+    },
     "./static-hosts.js": {
       "import": {
         "types": "./dist/static-hosts.d.ts",

@@ -170,6 +170,17 @@ export interface BuildOptions {
    * protocol in memory without re-decoding protobuf bytes.
    */
   emitJsSsr?: boolean;
+  /**
+   * Emit an AOT JavaScript ESM client template module (`jsClient`) and its
+   * TypeScript declaration (`jsClientDeclaration`) directly from the compiled
+   * protocol in memory. Requires `plugin: "webui"`.
+   */
+  emitJsClient?: boolean;
+  /**
+   * Optional runtime import specifier override for `emitJsClient`
+   * (default: `"@microsoft/webui-framework/aot-runtime.js"`).
+   */
+  jsClientRuntimeSpecifier?: string;
 }
 
 /** Handler plugin semantics compiled into an AOT JavaScript ESM SSR module. */
@@ -188,6 +199,20 @@ export interface JsSsrOutput {
   /** Generated ESM SSR module source (`*.ssr.mjs`). */
   code: string;
   /** Static TypeScript declaration source (`*.ssr.d.mts`). */
+  declaration: string;
+}
+
+/** Options controlling standalone AOT JavaScript ESM client template code generation. */
+export interface JsClientOptions {
+  /** ESM import specifier for the thin AOT client runtime (default: `"@microsoft/webui-framework/aot-runtime.js"`). */
+  runtimeSpecifier?: string;
+}
+
+/** Generated AOT JavaScript ESM client template module and its TypeScript declaration. */
+export interface JsClientOutput {
+  /** Generated ESM client module source (`*.client.mjs`). */
+  code: string;
+  /** Static TypeScript declaration source (`*.client.d.mts`). */
   declaration: string;
 }
 
@@ -335,16 +360,24 @@ export interface BuildResult {
   jsSsr?: string;
   /** TypeScript declaration source (`*.ssr.d.mts`), when `emitJsSsr` was enabled. */
   jsSsrDeclaration?: string;
+  /** AOT JS ESM client template module source (`*.client.mjs`), when `emitJsClient` was enabled. */
+  jsClient?: string;
+  /** TypeScript declaration source (`*.client.d.mts`), when `emitJsClient` was enabled. */
+  jsClientDeclaration?: string;
   /** Nonfatal plain-text compiler advisories. */
   warnings: string[];
   /** Native build statistics. */
   stats: BuildStats;
 }
 
-/** Optional v1 projection proof and AOT JS SSR settings used to finalize retained templates. */
+/** Optional v1 projection proof and AOT JS SSR/client settings used to finalize retained templates. */
 export type FinishBuildOptions = Pick<
   BuildOptions,
-  "projectionManifests" | "projectionManifestObjects" | "emitJsSsr"
+  | "projectionManifests"
+  | "projectionManifestObjects"
+  | "emitJsSsr"
+  | "emitJsClient"
+  | "jsClientRuntimeSpecifier"
 >;
 
 /** Single-use compilation retained while its generated modules are bundled. */
@@ -395,7 +428,11 @@ interface NativePreparedBuild {
   writeModules(): void;
   finish(options: Pick<
     NativeBuildOptions,
-    "projectionManifests" | "projectionManifestObjects" | "emitJsSsr"
+    | "projectionManifests"
+    | "projectionManifestObjects"
+    | "emitJsSsr"
+    | "emitJsClient"
+    | "jsClientRuntimeSpecifier"
   >): NativeBuildResult;
 }
 
@@ -406,6 +443,10 @@ interface NativeBuildAddon {
     protocol: Buffer,
     options?: { defaultEntry?: string; plugin?: string },
   ): JsSsrOutput;
+  emitJsClient(
+    protocol: Buffer,
+    options?: { runtimeSpecifier?: string },
+  ): JsClientOutput;
 }
 
 function normalizeRequiredCapabilities(raw: NativeRequiredCapabilities): RequiredCapabilities {
@@ -770,9 +811,9 @@ export function assertClientCapabilities(
   }
 }
 
-function toUnsharedBuffer(bytes: Uint8Array): Buffer {
+function toUnsharedBuffer(bytes: Uint8Array, fnName = "emitJsSsr"): Buffer {
   if (!types.isUint8Array(bytes)) {
-    throw new TypeError("[webui] emitJsSsr() expects a Uint8Array or Buffer of compiled protocol bytes.");
+    throw new TypeError(`[webui] ${fnName}() expects a Uint8Array or Buffer of compiled protocol bytes.`);
   }
   if (types.isSharedArrayBuffer(bytes.buffer)) {
     return Buffer.from(Uint8Array.prototype.slice.call(bytes));
@@ -800,7 +841,24 @@ export function emitJsSsr(protocol: Uint8Array, options?: JsSsrOptions): JsSsrOu
         plugin: options.plugin === null ? "none" : options.plugin,
       }
     : undefined;
-  return native.emitJsSsr(toUnsharedBuffer(protocol), nativeOptions);
+  return native.emitJsSsr(toUnsharedBuffer(protocol, "emitJsSsr"), nativeOptions);
+}
+
+/**
+ * Compile serialized `protocol.bin` bytes into an AOT JavaScript ESM client
+ * template module (`code`) and its TypeScript declaration (`declaration`).
+ */
+export function emitJsClient(protocol: Uint8Array, options?: JsClientOptions): JsClientOutput {
+  const native = loadBinding<Partial<NativeBuildAddon>>("build-addon");
+  if (typeof native.emitJsClient !== "function") {
+    throw new Error(
+      `[webui] Native build addon is incompatible: emitJsClient() is required. ${addonInstallHelp("build-addon")}`,
+    );
+  }
+  const nativeOptions = options?.runtimeSpecifier
+    ? { runtimeSpecifier: options.runtimeSpecifier }
+    : undefined;
+  return native.emitJsClient(toUnsharedBuffer(protocol, "emitJsClient"), nativeOptions);
 }
 
 function nativeBuildOptions<T extends FinishBuildOptions>(options: T) {

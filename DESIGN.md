@@ -57,13 +57,17 @@ The **compiler** (`webui`, `webui-discovery`, `webui-parser`,
 `webui-protocol`, `webui-tokens`) owns source interpretation and the serialized
 artifact. The **handler** (`webui-handler`, `webui-state`,
 `webui-expressions`) owns request-scoped evaluation and output; it does not
-know how to find source files. The optional **AOT JS SSR emitter**
+know how to find source files. The optional **AOT JS emitter**
 (`webui-codegen-js`) compiles the finalized `protocol.bin` IR at build time
-into a self-contained, zero-`eval` ESM renderer (`*.ssr.mjs` + `*.ssr.d.mts`)
-for JavaScript and edge hosts without requiring a native runtime addon; it
-preserves the protocol's build identity, CSS/style closures, state projection,
-and hydration/streaming wire contract while remaining an explicit build-time
-target outside runtime handler binaries. The **browser**
+into either a self-contained, zero-`eval` ESM SSR renderer (`*.ssr.mjs` +
+`*.ssr.d.mts`) for JavaScript and edge hosts without requiring a native runtime
+addon, or an opt-in static ESM client template module (`*.client.mjs` +
+`*.client.d.mts`) paired with the thin `@microsoft/webui-framework/aot.js`
+runtime that compiles mount, SSR hydration adoption, and reactive updates into
+monomorphic JavaScript without shipping the generic JSON template interpreter;
+both preserve the protocol's build identity, CSS/style closures, and
+hydration/Trusted Types contracts while remaining explicit build-time targets
+outside runtime handler binaries. The **browser**
 (`@microsoft/webui-framework` and, independently, `@microsoft/webui-delivery`)
 consumes compiler output and server HTML rather than compiling templates again.
 CLI and language bindings are hosts around the same protocol and handler.

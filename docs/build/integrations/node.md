@@ -224,9 +224,10 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 
 | API | Description |
 |----------|-------------|
-| `build(options)` | Build templates into a protocol. Returns `{ protocol, cssFiles, componentAssetFiles, lazyPackFiles, lazyScriptsModule?, chunkGroups, runtimeFeatures, requiredCapabilities, jsSsr?, jsSsrDeclaration?, metafile?, warnings, stats }` |
+| `build(options)` | Build templates into a protocol. Returns `{ protocol, cssFiles, componentAssetFiles, lazyPackFiles, lazyScriptsModule?, chunkGroups, runtimeFeatures, requiredCapabilities, jsSsr?, jsSsrDeclaration?, jsClient?, jsClientDeclaration?, metafile?, warnings, stats }` |
 | `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `chunkGroups`, `runtimeFeatures`, `requiredCapabilities`, `lazyScriptsModule`, and pre-projection `lazyPackFiles` (publish final pack files from `finish().lazyPackFiles`) |
 | `emitJsSsr(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into `{ code, declaration }` (`.ssr.mjs` and `.ssr.d.mts`) |
+| `emitJsClient(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into `{ code, declaration }` (`.client.mjs` and `.client.d.mts`) for the thin `@microsoft/webui-framework/aot.js` runtime |
 | `verifyRuntimeCapabilities(built, options)` | Verify client bundle evidence (`{ metafile }`, `{ modules }`, or `{ sources }`) against `built.requiredCapabilities` without throwing |
 | `assertClientCapabilities(built, options)` | Verify client bundle evidence against `built.requiredCapabilities` and throw an actionable error if any required capability import is missing |
 | `compileProjection(input)` | Generate a validated manifest from captured external bundle evidence |
@@ -330,6 +331,41 @@ const { code, declaration } = emitJsSsr(built.protocol, {
 - Supported for plain SSR (`plugin: 'none'` / `null`) and `plugin: 'webui'`.
   Protocols using `<if lazy>` or virtualized `<for>` repeats are rejected; use
   native `Protocol` SSR for those templates.
+
+## Programmatic AOT JS client codegen
+
+Custom Node build pipelines can also compile component client templates, `<if>`,
+and `<for>` blocks ahead of time into static, zero-`eval`, strict CSP and
+Trusted Types compliant ES modules (`.client.mjs` + `.client.d.mts`):
+
+```ts
+import { build, emitJsClient } from '@microsoft/webui/build.js';
+
+// Option A: emit directly during build() without re-decoding protocol.bin
+const built = build({ appDir: './src', plugin: 'webui', emitJsClient: true });
+// built.jsClient, built.jsClientDeclaration
+
+// Option B: emit from existing protocol.bin bytes
+const { code, declaration } = emitJsClient(built.protocol);
+```
+
+In your browser entry, register the generated module alongside the thin
+`@microsoft/webui-framework/aot.js` entrypoint (or alias
+`@microsoft/webui-framework` to `@microsoft/webui-framework/aot.js` in your
+bundler):
+
+```ts
+import { startRuntime, renderCompletion } from '@microsoft/webui-framework/aot.js';
+import { registerAotClient } from './protocol.client.mjs';
+import './my-app.ts';
+
+registerAotClient();
+startRuntime({ renderCompletion });
+```
+
+Requires `plugin: 'webui'`. Protocols using `<if lazy>` or virtualized `<for>`
+repeats are rejected; omit `emitJsClient` and use the standard
+`@microsoft/webui-framework` runtime for those templates.
 
 ## Build-time capability verification
 
@@ -1043,6 +1079,8 @@ Import this type from `@microsoft/webui/build.js`.
 | `minify` | `boolean` | `false` | Minify component `.css` files and inline `<style>` tags during build |
 | `theme` | `string` | - | Design token theme JSON path or npm package name. Missing required CSS tokens fail the build (literal `var()` fallbacks are exempt) |
 | `emitJsSsr` | `boolean` | `false` | Also emit `result.jsSsr` (`.ssr.mjs`) and `result.jsSsrDeclaration` (`.ssr.d.mts`) from the compiled protocol in memory without re-decoding `protocol.bin` |
+| `emitJsClient` | `boolean` | `false` | Also emit `result.jsClient` (`.client.mjs`) and `result.jsClientDeclaration` (`.client.d.mts`) for the thin `@microsoft/webui-framework/aot.js` runtime (requires `plugin: "webui"`) |
+| `jsClientRuntimeSpecifier` | `string` | `"@microsoft/webui-framework/aot-runtime.js"` | Optional runtime ESM import specifier written into generated `jsClient` modules |
 
 Unwrapped components default to generated open Shadow roots. Set `dom: "light"`
 to make them global Light DOM; authored sole open Shadow roots remain Shadow.

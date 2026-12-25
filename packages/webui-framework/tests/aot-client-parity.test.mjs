@@ -1,0 +1,718 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+/**
+ * Real-Chromium differential parity & adversarial test suite for
+ * Build-time AOT Client JS Codegen (`emitJsClient` / `@microsoft/webui-framework/aot.js`).
+ *
+ * Compiles real WebUI apps with `@microsoft/webui`, renders SSR HTML, bundles
+ * both the interpreted `@microsoft/webui-framework` runtime and the AOT client
+ * runtime (`protocol.client.mjs` + `@microsoft/webui-framework/aot.js`), runs
+ * identical interaction scripts in headless Chromium (including strict CSP +
+ * Trusted Types and CDP 3x-GC WeakRef leak checks), and asserts exact DOM and
+ * behavioral parity.
+ */
+
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import { dirname, resolve } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  CHROMIUM_BENCH_ARGS,
+  bundleBrowserEntry,
+  loadChromium,
+  loadWorkspaceWebui,
+} from "../benchmarks/lib/index.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const pkgRoot = resolve(here, "..");
+const aotEntryPath = resolve(pkgRoot, "src", "aot.ts");
+const aotRuntimePath = resolve(pkgRoot, "src", "aot-runtime.ts");
+
+function createAotAliasPlugin() {
+  return {
+    name: "webui-aot-test-alias",
+    setup(build) {
+      build.onResolve(
+        { filter: /^@microsoft\/webui-framework(\/runtime\.js)?$/ },
+        () => ({ path: aotEntryPath }),
+      );
+      build.onResolve(
+        { filter: /^@microsoft\/webui-framework\/aot-runtime\.js$/ },
+        () => ({ path: aotRuntimePath }),
+      );
+    },
+  };
+}
+
+async function startFixtureServer(files, headers = {}) {
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url, "http://127.0.0.1").pathname;
+    const entry = files.get(pathname);
+    if (!entry) {
+      res.writeHead(404);
+      res.end("Not found");
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": entry.type,
+      "Cache-Control": "no-store",
+      ...headers,
+    });
+    res.end(entry.body);
+  });
+  await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+  const { port } = server.address();
+  return {
+    url: `http://127.0.0.1:${port}`,
+    close: () => new Promise((r) => server.close(r)),
+  };
+}
+
+/**
+ * Compile one WebUI app into BOTH interpreted and AOT client bundles + SSR HTML.
+ */
+async function compileDualApp({
+  files,
+  initialState,
+  componentImports,
+  css = "style",
+  dom = "light",
+  stylesImport = null,
+}) {
+  const { Protocol, buildWebuiProtocol } = await loadWorkspaceWebui();
+  const tmp = await mkdtemp(resolve(os.tmpdir(), "webui-aot-parity-"));
+  const srcDir = resolve(tmp, "src");
+  await mkdir(srcDir, { recursive: true });
+
+  for (const [rel, content] of Object.entries(files)) {
+    const full = resolve(srcDir, rel);
+    await mkdir(dirname(full), { recursive: true });
+    await writeFile(full, content, "utf8");
+  }
+
+  const built = buildWebuiProtocol({
+    appDir: srcDir,
+    entry: "index.html",
+    css,
+    dom,
+    plugin: "webui",
+    emitJsClient: true,
+  });
+  assert.ok(built.jsClient, "expected jsClient output");
+  assert.ok(built.jsClientDeclaration, "expected jsClientDeclaration output");
+  assert.ok(!built.jsClient.includes("eval("), "AOT output must not contain eval(");
+  assert.ok(!built.jsClient.includes("new Function"), "AOT output must not contain new Function");
+
+  const clientModPath = resolve(tmp, "protocol.client.mjs");
+  await writeFile(clientModPath, built.jsClient, "utf8");
+
+  const protocol = new Protocol(built.protocol, { plugin: "webui" });
+  const ssrHtml = protocol.render(initialState, { requestPath: "/" }).toString("utf8");
+
+  const styleLine = stylesImport
+    ? `import { ${stylesImport.name} } from "${stylesImport.specifier}";`
+    : "";
+  const styleOpt = stylesImport ? `, styles: ${stylesImport.name}` : "";
+  const compLines = componentImports
+    .map((rel) => `import ${JSON.stringify(resolve(srcDir, rel))};`)
+    .join("\n");
+
+  const interpBundle = await bundleBrowserEntry({
+    stdin: {
+      contents: [
+        `import { startRuntime } from "@microsoft/webui-framework/runtime.js";`,
+        `import { renderCompletion } from "@microsoft/webui-framework/render-completion.js";`,
+        styleLine,
+        compLines,
+        `startRuntime({ renderCompletion${styleOpt} });`,
+      ].join("\n"),
+      resolveDir: srcDir,
+      sourcefile: "entry-interp.ts",
+      loader: "ts",
+    },
+    useWorkspaceSrc: true,
+    minify: true,
+  });
+
+  const aotBundle = await bundleBrowserEntry({
+    stdin: {
+      contents: [
+        `import { startRuntime, renderCompletion } from "@microsoft/webui-framework/aot.js";`,
+        `import { registerAotClient } from ${JSON.stringify(clientModPath)};`,
+        styleLine,
+        compLines,
+        `registerAotClient();`,
+        `startRuntime({ renderCompletion${styleOpt} });`,
+      ].join("\n"),
+      resolveDir: srcDir,
+      sourcefile: "entry-aot.ts",
+      loader: "ts",
+    },
+    plugins: [createAotAliasPlugin()],
+    useWorkspaceSrc: true,
+    minify: true,
+  });
+
+  return {
+    tmp,
+    ssrHtml,
+    interpJs: interpBundle.outputText,
+    aotJs: aotBundle.outputText,
+    cleanup: () => rm(tmp, { force: true, recursive: true }),
+  };
+}
+
+/** Normalize dynamic comment anchors so structural HTML comparison checks rendered elements/text/attrs. */
+function normalizeDomScript() {
+  return `
+    window.__snap = (el) => {
+      const root = el.shadowRoot || el;
+      const walk = (node) => {
+        if (node.nodeType === 3) return node.data;
+        if (node.nodeType === 8) return '';
+        if (node.nodeType === 1) {
+          const e = node;
+          if (e.localName === 'style' && e.hasAttribute('data-webui-resource')) return '';
+          const attrs = [...e.attributes]
+            .map((a) => a.name + '=' + JSON.stringify(a.value))
+            .sort()
+            .join(' ');
+          const extra = [];
+          if ('value' in e && (e.localName === 'input' || e.localName === 'textarea' || e.localName === 'select')) {
+            extra.push('[val=' + JSON.stringify(e.value) + ']');
+          }
+          if (e.localName === 'input' && (e.type === 'checkbox' || e.type === 'radio')) {
+            extra.push('[chk=' + e.checked + ']');
+          }
+          const inner = [...e.childNodes].map(walk).join('');
+          const shadow = e.shadowRoot ? '<#shadow>' + [...e.shadowRoot.childNodes].map(walk).join('') + '</#shadow>' : '';
+          return '<' + e.localName + (attrs ? ' ' + attrs : '') + extra.join('') + '>' + shadow + inner + '</' + e.localName + '>';
+        }
+        return '';
+      };
+      return [...root.childNodes].map(walk).join('').replace(/\\s+/g, ' ').trim();
+    };
+  `;
+}
+
+test("differential parity: SSR hydration, client mount, keyed <for>, <if>, forms, events, refs, Shadow/Light DOM, adversarial edge cases", async () => {
+  const dual = await compileDualApp({
+    dom: "light",
+    css: "style",
+    stylesImport: { name: "inlineStyles", specifier: "@microsoft/webui-framework/styles/style.js" },
+    initialState: {
+      title: "Hello",
+      showDetails: true,
+      note: "initial",
+      draft: "ssr-draft",
+      done: true,
+      richHtml: "<em>bold</em>",
+      rows: [
+        { id: 1, label: "Alpha", selected: false },
+        { id: 2, label: "Beta", selected: true },
+        { id: 3, label: "Gamma", selected: false },
+      ],
+      tree: [
+        { id: 10, leaf: false, children: [{ id: 11, leaf: true, children: [] }] },
+      ],
+      childData: { count: 7, tag: "from-parent" },
+      strItem: "🚀ab",
+      deepObj: "alice",
+      leafRows: [
+        { id: 1, label: "Euro" },
+        { id: 2, label: "Yen" },
+      ],
+    },
+    componentImports: ["shadow-child/shadow-child.ts", "parity-app/parity-app.ts"],
+    files: {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><parity-app></parity-app><script type="module" src="/app.js"></script></body></html>`,
+      "shadow-child/shadow-child.html": `<template shadowrootmode="open" shadowrootdelegatesfocus>
+        <div class="child-box" data-tag="{{payload.tag}}">{{payload.count}}:{{extra}}</div>
+      </template>`,
+      "shadow-child/shadow-child.css": `.child-box { color: rgb(1, 2, 3); }`,
+      "shadow-child/shadow-child.ts": `
+        import { WebUIElement, observable, attr } from "@microsoft/webui-framework";
+        export class ShadowChild extends WebUIElement {
+          @observable payload: { count?: number; tag?: string } = {};
+          @attr extra = "def";
+          changes: Array<[unknown, unknown]> = [];
+          payloadChanged(oldVal: unknown, newVal: unknown) { this.changes.push([oldVal, newVal]); }
+        }
+        ShadowChild.define("shadow-child");
+      `,
+      "parity-app/parity-app.html": `<template @custom-ping="onRootPing($event)">
+        <h1 w-ref={headingEl}>{{title}} ({{computedBanner}})</h1>
+        <span data-utf8-len>{{strItem.length}}</span>
+        <span data-deep-len>{{deepObj.name.length}}</span>
+        <input data-text-input :value="{{draft}}" @input.passive="onInput($event)" />
+        <input data-check-input type="checkbox" :checked="{{done}}" />
+        <div data-raw>{{{richHtml}}}</div>
+        <if condition="showDetails && note != ''">
+          <p data-detail w-ref={detailEl}>Detail: {{note}}</p>
+        </if>
+        <ul data-list>
+          <li class="static-head">Header</li>
+          <for each="row in rows" key="{{row.id}}">
+            <li data-id="{{row.id}}" ?data-sel="{{row.selected}}">
+              <span class="lbl">{{row.label}}</span>
+              <button class="act" @click.capture="onRowClick(row.id, 'btn', 42, true, null, $event)">Go</button>
+            </li>
+          </for>
+        </ul>
+        <ul data-leaf-list>
+          <li class="leaf-head">Prices</li>
+          <for each="lr in leafRows" key="{{lr.id}}">
+            <li data-lid="{{lr.id}}">{{lr.label}}<span class="cur">€ — 日本語</span></li>
+          </for>
+        </ul>
+        <div data-tree>
+          <for id="rec-tree" each="n in tree">
+            <div class="tnode" data-nid="{{n.id}}">
+              <if condition="n.leaf"><span class="leaf">LEAF</span></if>
+              <for id="rec-tree" each="n in n.children" />
+            </div>
+          </for>
+        </div>
+        <shadow-child :payload="{{childData}}" extra="wired"></shadow-child>
+      </template>`,
+      "parity-app/parity-app.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class ParityApp extends WebUIElement {
+          @observable title = "Hello";
+          @observable showDetails = true;
+          @observable note = "initial";
+          @observable draft = "ssr-draft";
+          @observable done = true;
+          @observable richHtml = "<em>bold</em>";
+          @observable rows: Array<Record<string, unknown>> = [];
+          @observable tree: Array<Record<string, unknown>> = [];
+          @observable childData: Record<string, unknown> = {};
+          @observable strItem = "";
+          @observable deepObj: unknown = "";
+          @observable leafRows: Array<{ id: number; label: string }> = [];
+          headingEl?: HTMLElement;
+          detailEl?: HTMLElement;
+          events: unknown[] = [];
+          hydratedCount = 0;
+
+          get computedBanner(): string {
+            return this.title.toUpperCase() + ":" + this.rows.length;
+          }
+
+          protected override hydratedCallback(): void {
+            this.hydratedCount++;
+            (window as Record<string, unknown>).__APP__ = this;
+          }
+          onInput(ev: Event) {
+            this.events.push(["input", (ev.target as HTMLInputElement).value]);
+          }
+          onRowClick(id: unknown, tag: unknown, num: unknown, flag: unknown, nul: unknown, ev: Event) {
+            this.events.push(["click", id, tag, num, flag, nul, ev.type]);
+          }
+          onRootPing(ev: CustomEvent) {
+            this.events.push(["root-ping", ev.detail]);
+          }
+        }
+        ParityApp.define("parity-app");
+      `,
+    },
+  });
+
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+
+  const runScenario = async (mode, jsBody) => {
+    const server = await startFixtureServer(new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+      ["/app.js", { type: "text/javascript; charset=utf-8", body: jsBody }],
+    ]));
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    try {
+      await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+      await page.waitForFunction(() => Boolean(window.__APP__));
+      await page.addScriptTag({ content: normalizeDomScript() });
+
+      const result = await page.evaluate(async () => {
+        const app = window.__APP__;
+        const out = {};
+        out.hydratedFromSSR = app.$hydratedFromSSR;
+        out.hydratedCount = app.hydratedCount;
+        out.headingRefTag = app.headingEl?.localName;
+        out.detailRefTag = app.detailEl?.localName;
+        out.initialSnap = window.__snap(app);
+
+        // Verify SSR in-place adoption (first dynamic <li> stays same DOM node after update!)
+        const firstLiBefore = app.querySelector("ul[data-list] li[data-id]");
+        const secondLiBefore = app.querySelectorAll("ul[data-list] li[data-id]")[1];
+
+        // 1. Update text + computed wildcard getter + emoji UTF-8 .length + lone UTF-16 surrogate
+        app.title = "Updated\uD800";
+        app.strItem = "🚀🌍"; // 8 UTF-8 bytes
+        app.leafRows = [{ id: 2, label: "YenUpdated" }, { id: 3, label: "Pound" }];
+        await app.$whenRendered();
+        out.afterTextSnap = window.__snap(app);
+        out.utf8Len = app.querySelector("[data-utf8-len]")?.textContent;
+        out.deepLen = app.querySelector("[data-deep-len]")?.textContent;
+        out.leafHeadFirst = app.querySelector("ul[data-leaf-list] li")?.className === "leaf-head";
+
+        // 2. Keyed swap with focus preservation + class instance + cross-realm object + missing/null fields
+        class RowItem {
+          constructor(id, label, selected) { this._id = id; this._label = label; this.selected = selected; }
+          get id() { return this._id; }
+          get label() { return this._label; }
+        }
+        const iframe = document.createElement("iframe");
+        document.body.appendChild(iframe);
+        const crossObj = iframe.contentWindow.Object.assign(
+          new iframe.contentWindow.Object(),
+          { id: 2, label: "CrossRealmBeta", selected: [] }, // empty [] is falsy in WebUI!
+        );
+        const btnToFocus = secondLiBefore.querySelector("button");
+        btnToFocus.focus();
+        app.rows = [
+          { id: 3, label: "Gamma", selected: { nonEmpty: 1 } }, // non-empty {} is truthy!
+          crossObj,
+          new RowItem(1, "ClassAlpha", {}), // empty {} is falsy!
+        ];
+        await app.$whenRendered();
+        out.swapSameNode = app.querySelectorAll("ul[data-list] li[data-id]")[2] === firstLiBefore
+          && app.querySelectorAll("ul[data-list] li[data-id]")[1] === secondLiBefore;
+        out.staticHeadFirst = app.querySelector("ul[data-list] li")?.className === "static-head";
+        out.focusPreserved = document.activeElement === btnToFocus;
+        out.afterSwapSnap = window.__snap(app);
+        iframe.remove();
+
+        // 3. Events (direct capture + root event + passive input)
+        app.querySelector("ul[data-list] li button").click();
+        app.dispatchEvent(new CustomEvent("custom-ping", { detail: "pong", bubbles: true }));
+        const inp = app.querySelector("[data-text-input]");
+        inp.value = "typed";
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+
+        // 4. Duplicate & numeric-vs-string key adversarial fallback
+        app.rows = [
+          { id: 1, label: "Num1", selected: false },
+          { id: "1", label: "Str1", selected: true },
+          { id: 1, label: "Dup1", selected: false }, // duplicate -> positional fallback
+        ];
+        await app.$whenRendered();
+        out.afterDupKeySnap = window.__snap(app);
+
+        // 5. Missing/nullish row fields & primitive item in <for>
+        app.rows = [
+          { id: 10, label: null, selected: undefined },
+          { id: 11 },
+        ];
+        await app.$whenRendered();
+        out.afterNullishSnap = window.__snap(app);
+
+        // 6. <if> toggle off (clears w-ref!) and back on
+        app.showDetails = false;
+        await app.$whenRendered();
+        out.detailRefAfterHide = app.detailEl === undefined;
+        out.afterHideSnap = window.__snap(app);
+        app.note = "reopened";
+        app.showDetails = true;
+        await app.$whenRendered();
+        out.detailRefAfterShow = app.detailEl?.localName;
+        out.afterReopenSnap = window.__snap(app);
+
+        // 7. Form controls, raw HTML, complex :prop to Shadow DOM child + CSS style check
+        app.draft = "next-draft";
+        app.done = false;
+        app.richHtml = "<strong>new</strong><span>html</span>";
+        app.childData = { count: 99, tag: "updated" };
+        app.tree = [{ id: 20, leaf: false, children: [{ id: 21, leaf: false, children: [{ id: 22, leaf: true, children: [] }] }] }];
+        await app.$whenRendered();
+        const child = app.querySelector("shadow-child");
+        const childBox = child.shadowRoot.querySelector(".child-box");
+        out.childStyleColor = getComputedStyle(childBox).color;
+        out.childChangedCount = child.changes.length;
+        out.afterAllUpdatesSnap = window.__snap(app);
+
+        // 8. Client-created mount (document.createElement) + reactive raw HTML replacement
+        const fresh = document.createElement("parity-app");
+        fresh.title = "ClientOnly";
+        fresh.rows = [{ id: 50, label: "FreshRow", selected: true }];
+        fresh.showDetails = false;
+        fresh.richHtml = "<i>one</i>";
+        document.body.appendChild(fresh);
+        await fresh.$whenRendered();
+        fresh.richHtml = "<b>two</b>";
+        await fresh.$whenRendered();
+        out.freshHydratedFromSSR = fresh.$hydratedFromSSR;
+        out.freshSnap = window.__snap(fresh);
+        fresh.remove();
+
+        // 9. Guarded $whenRendered callback
+        app.title = "Guarded";
+        out.guardedResult = await app.$whenRendered(() => app.querySelector("h1").textContent);
+
+        out.events = app.events;
+        return out;
+      });
+
+      assert.deepEqual(errors, [], `${mode} had page errors: ${errors.join("; ")}`);
+      return result;
+    } finally {
+      await context.close();
+      await server.close();
+    }
+  };
+
+  try {
+    const [interp, aot] = await Promise.all([
+      runScenario("interpreted", dual.interpJs),
+      runScenario("aot", dual.aotJs),
+    ]);
+
+    assert.equal(aot.hydratedFromSSR, true);
+    assert.equal(aot.freshHydratedFromSSR, false);
+    assert.equal(aot.swapSameNode, true);
+    assert.equal(aot.staticHeadFirst, true);
+    assert.equal(aot.leafHeadFirst, true);
+    assert.equal(aot.deepLen, "");
+    assert.equal(aot.focusPreserved, true);
+    assert.equal(aot.utf8Len, "8");
+    assert.equal(aot.childStyleColor, "rgb(1, 2, 3)");
+    assert.equal(aot.detailRefAfterHide, true);
+    assert.deepEqual(aot, interp, "AOT client runtime must match interpreted runtime across every assertion");
+  } finally {
+    await browser.close();
+    await dual.cleanup();
+  }
+});
+
+test("strict CSP + Trusted Types compliance and WeakRef zero-leak GC verification", async () => {
+  const dual = await compileDualApp({
+    dom: "light",
+    css: "style",
+    initialState: {
+      open: true,
+      rows: [
+        { id: 1, label: "One", selected: false },
+        { id: 2, label: "Two", selected: true },
+      ],
+    },
+    componentImports: ["tt-app/tt-app.ts"],
+    files: {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><tt-app></tt-app><script type="module" src="/app.js"></script></body></html>`,
+      "tt-app/tt-app.html": `<template>
+        <if condition="open"><div class="panel">Panel</div></if>
+        <ul><for each="row in rows" key="{{row.id}}"><li data-id="{{row.id}}">{{row.label}}</li></for></ul>
+        <div class="raw-slot">{{{rawVal}}}</div>
+      </template>`,
+      "tt-app/tt-app.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class TtApp extends WebUIElement {
+          @observable open = true;
+          @observable rows: Array<{ id: number; label: string; selected: boolean }> = [];
+          @observable rawVal = "";
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__TT_APP__ ??= this;
+          }
+        }
+        TtApp.define("tt-app");
+      `,
+    },
+  });
+
+  const server = await startFixtureServer(
+    new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+      ["/app.js", { type: "text/javascript; charset=utf-8", body: dual.aotJs }],
+    ]),
+    {
+      "Content-Security-Policy":
+        "default-src 'self'; script-src 'self'; require-trusted-types-for 'script'; trusted-types webui;",
+    },
+  );
+
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  await cdp.send("HeapProfiler.enable");
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+
+  try {
+    await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+    await page.waitForFunction(() => Boolean(window.__TT_APP__));
+
+    // Verify client-side creation, <for> mount, and <if> toggle all work under strict CSP + Trusted Types!
+    const ttResult = await page.evaluate(async () => {
+      const app = window.__TT_APP__;
+      const refs = [];
+      const makeItems = (n) => Array.from({ length: n }, (_, i) => ({
+        id: i + 100,
+        label: `Item ${i}`,
+        selected: i % 2 === 0,
+      }));
+      const batch = makeItems(50);
+      app.rows = batch;
+      await app.$whenRendered();
+      const lis = [...app.querySelectorAll("li")];
+      refs.push(
+        ["li0", new WeakRef(lis[0])],
+        ["li49", new WeakRef(lis[49])],
+        ["item0", new WeakRef(batch[0])],
+        ["item49", new WeakRef(batch[49])],
+      );
+
+      const panel = app.querySelector(".panel");
+      refs.push(["panel", new WeakRef(panel)]);
+
+      // Clear <for> and toggle <if> off
+      app.rows = [];
+      app.open = false;
+      await app.$whenRendered();
+
+      // Client-created instance under strict Trusted Types
+      const created = document.createElement("tt-app");
+      created.rows = [{ id: 1, label: "CreatedUnderTT", selected: false }];
+      document.body.appendChild(created);
+      await created.$whenRendered();
+      const createdText = created.querySelector("li")?.textContent;
+      refs.push(["created", new WeakRef(created)]);
+      created.remove();
+      created.$destroy();
+
+      window.__LEAK_REFS__ = refs;
+      return { createdText, remainingRows: app.querySelectorAll("li").length };
+    });
+
+    assert.equal(ttResult.createdText, "CreatedUnderTT");
+    assert.equal(ttResult.remainingRows, 0);
+    assert.deepEqual(errors, [], `Expected zero CSP/Trusted Types errors during AOT mount/hydrate/for/if, got: ${errors.join("; ")}`);
+
+    // Raw {{{...}}} HTML with plain string MUST throw under strict Trusted Types (never wrapped in compiler policy)
+    const rawRejected = await page.evaluate(async () => {
+      try {
+        window.__TT_APP__.rawVal = "<b>untrusted</b>";
+        await window.__TT_APP__.$whenRendered();
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    assert.equal(rawRejected, true, "raw HTML binding must enforce Trusted Types");
+    assert.ok(
+      errors.every((msg) => msg.includes("TrustedHTML")),
+      `Unexpected non-TrustedHTML page errors: ${errors.join("; ")}`,
+    );
+
+    // Force 4x CDP GC + settle microtasks/timers and verify EVERY WeakRef collected!
+    for (let i = 0; i < 4; i++) {
+      await cdp.send("HeapProfiler.collectGarbage");
+      await page.waitForTimeout(30);
+    }
+    const alive = await page.evaluate(() =>
+      window.__LEAK_REFS__.filter(([, r]) => r.deref() !== undefined).map(([label]) => label),
+    );
+    assert.deepEqual(alive, [], `Expected 0 retained DOM nodes or row objects after clear + GC, still alive: ${alive.join(", ")}`);
+  } finally {
+    await browser.close();
+    await server.close();
+    await dual.cleanup();
+  }
+});
+
+test("differential parity: pre-hydration native form-control edit preservation during SSR hydration", async () => {
+  const dual = await compileDualApp({
+    dom: "light",
+    css: "style",
+    initialState: { draft: "ssr-value", agreed: false },
+    componentImports: ["form-box/form-box.ts"],
+    files: {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><form-box></form-box></body></html>`,
+      "form-box/form-box.html": `<template><input data-txt :value="{{draft}}" /><input data-chk type="checkbox" :checked="{{agreed}}" /></template>`,
+      "form-box/form-box.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class FormBox extends WebUIElement {
+          @observable draft = "ssr-value";
+          @observable agreed = false;
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__FORM_APP__ = this;
+          }
+        }
+        FormBox.define("form-box");
+      `,
+    },
+  });
+
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+
+  const runFormCase = async (jsBody) => {
+    const server = await startFixtureServer(new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+      ["/app.js", { type: "text/javascript; charset=utf-8", body: jsBody }],
+    ]));
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+      // User edits form controls BEFORE JS hydrates!
+      await page.evaluate(() => {
+        const txt = document.querySelector("[data-txt]");
+        const chk = document.querySelector("[data-chk]");
+        txt.value = "user-typed-before-js";
+        txt.focus();
+        txt.setSelectionRange(4, 10);
+        chk.checked = true;
+      });
+      await page.addScriptTag({ url: "/app.js", type: "module" });
+      await page.waitForFunction(() => Boolean(window.__FORM_APP__));
+      return await page.evaluate(async () => {
+        const app = window.__FORM_APP__;
+        const txt = document.querySelector("[data-txt]");
+        const chk = document.querySelector("[data-chk]");
+        const beforeReactive = {
+          txtVal: txt.value,
+          chkVal: chk.checked,
+          selStart: txt.selectionStart,
+          selEnd: txt.selectionEnd,
+          focused: document.activeElement === txt,
+        };
+        app.draft = "reactive-override";
+        app.agreed = true;
+        await app.$whenRendered();
+        app.agreed = false;
+        await app.$whenRendered();
+        return {
+          beforeReactive,
+          afterReactive: { txtVal: txt.value, chkVal: chk.checked },
+        };
+      });
+    } finally {
+      await context.close();
+      await server.close();
+    }
+  };
+
+  try {
+    const [interp, aot] = await Promise.all([
+      runFormCase(dual.interpJs),
+      runFormCase(dual.aotJs),
+    ]);
+    assert.equal(aot.beforeReactive.txtVal, "user-typed-before-js");
+    assert.equal(aot.beforeReactive.chkVal, true);
+    assert.equal(aot.beforeReactive.selStart, 4);
+    assert.equal(aot.beforeReactive.selEnd, 10);
+    assert.equal(aot.afterReactive.txtVal, "reactive-override");
+    assert.equal(aot.afterReactive.chkVal, false);
+    assert.deepEqual(aot, interp);
+  } finally {
+    await browser.close();
+    await dual.cleanup();
+  }
+});

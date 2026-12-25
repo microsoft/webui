@@ -81,6 +81,12 @@ pub struct JsBuildResult {
     /// Static TypeScript declaration source (`*.ssr.d.mts`) accompanying
     /// `js_ssr` when `emitJsSsr: true` was requested.
     pub js_ssr_declaration: Option<String>,
+    /// Ahead-of-time JavaScript ESM client template module source
+    /// (`*.client.mjs`) when `emitJsClient: true` was requested.
+    pub js_client: Option<String>,
+    /// Static TypeScript declaration source (`*.client.d.mts`) accompanying
+    /// `js_client` when `emitJsClient: true` was requested.
+    pub js_client_declaration: Option<String>,
     /// Non-fatal build advisories (plain text), e.g. CSS tokens used only with a
     /// literal `var()` fallback and absent from every theme.
     pub warnings: Vec<String>,
@@ -106,6 +112,24 @@ pub struct JsSsrOutput {
     /// Generated ESM SSR module source (`*.ssr.mjs`).
     pub code: String,
     /// Static TypeScript declaration source (`*.ssr.d.mts`).
+    pub declaration: String,
+}
+
+/// Options for standalone AOT JavaScript ESM client template emission from `protocol.bin`.
+#[derive(Default)]
+#[napi(object)]
+pub struct JsClientOptions {
+    /// ESM import specifier for the thin AOT client runtime
+    /// (defaults to `"@microsoft/webui-framework/aot-runtime.js"`).
+    pub runtime_specifier: Option<String>,
+}
+
+/// Generated AOT JavaScript ESM client template module and its TypeScript declaration.
+#[napi(object)]
+pub struct JsClientOutput {
+    /// Generated ESM client module source (`*.client.mjs`).
+    pub code: String,
+    /// Static TypeScript declaration source (`*.client.d.mts`).
     pub declaration: String,
 }
 
@@ -263,4 +287,10 @@ pub struct JsBuildOptions {
     /// Emit an ahead-of-time JavaScript ESM SSR module (`jsSsr` and
     /// `jsSsrDeclaration`) directly from the compiled protocol in memory.
     pub emit_js_ssr: Option<bool>,
+    /// Emit an ahead-of-time JavaScript ESM client template module (`jsClient`
+    /// and `jsClientDeclaration`) directly from the compiled protocol in memory.
+    pub emit_js_client: Option<bool>,
+    /// Optional runtime import specifier override for `emitJsClient`
+    /// (defaults to `"@microsoft/webui-framework/aot-runtime.js"`).
+    pub js_client_runtime_specifier: Option<String>,
 }

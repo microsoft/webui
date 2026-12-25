@@ -177,6 +177,7 @@ test("runtime and compiler imports load only their own native binaries", t => {
       'createAdvancedChunks',
       'createManualChunks',
       'createRuntimeDefines',
+      'emitJsClient',
       'emitJsSsr',
       'prepareBuild',
       'verifyRuntimeCapabilities',

@@ -1,0 +1,296 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+#![allow(clippy::disallowed_methods)]
+
+use std::fs;
+use tempfile::TempDir;
+use webui::{
+    build, emit_js_client, emit_js_client_declaration, emit_js_client_from_protobuf, BuildOptions,
+    CssStrategy, DomStrategy, JsClientOptions, Plugin,
+};
+
+fn write_files(files: &[(&str, &str)]) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    for (name, content) in files {
+        let path = dir.path().join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn emits_monomorphic_zero_eval_client_module_for_keyed_and_recursive_templates() {
+    let app = write_files(&[
+        ("index.html", "<bench-app></bench-app>"),
+        (
+            "bench-app.html",
+            r#"<div class="surface">
+  <h1>{{headerText}}</h1>
+  <table>
+    <tbody>
+      <for each="row in rows" key="{{row.id}}">
+        <tr data-row-id="{{row.id}}" ?data-selected="{{row.selected}}">
+          <td>{{row.id}}</td>
+          <td><a>{{row.label}}</a></td>
+          <td><button data-remove-id="{{row.id}}">x</button></td>
+        </tr>
+      </for>
+    </tbody>
+  </table>
+  <section>
+    <for id="deep-chain" each="node in deepNodes">
+      <div class="deep-node">
+        <if condition="node.isLeaf">
+          <deep-leaf></deep-leaf>
+        </if>
+        <for id="deep-chain" each="node in node.children" />
+      </div>
+    </for>
+  </section>
+  <section>
+    <if condition="richOpen">
+      <for each="item in richItems" key="{{item.id}}">
+        <article data-rich-id="{{item.id}}"><h3>{{item.title}}</h3></article>
+      </for>
+    </if>
+  </section>
+</div>"#,
+        ),
+        ("bench-app.ts", "export class BenchApp {}"),
+        (
+            "deep-leaf.html",
+            "<template><span>{{value}}</span></template>",
+        ),
+        ("deep-leaf.ts", "export class DeepLeaf {}"),
+    ]);
+
+    let result = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        minify: true,
+        ..BuildOptions::default()
+    })
+    .unwrap();
+
+    let code = emit_js_client(&result.protocol, &JsClientOptions::default()).unwrap();
+    let code_from_bytes =
+        emit_js_client_from_protobuf(&result.protocol_bytes, &JsClientOptions::default()).unwrap();
+    assert_eq!(
+        code, code_from_bytes,
+        "in-memory and protobuf codegen must be byte-identical"
+    );
+
+    // Zero eval / new Function
+    assert!(
+        !code.contains("eval("),
+        "generated client code must not use eval"
+    );
+    assert!(
+        !code.contains("new Function"),
+        "generated client code must not use new Function"
+    );
+
+    // Monomorphic item.prop and host.prop access
+    assert!(
+        code.contains("_o.id"),
+        "expected monomorphic _o.id access:\n{code}"
+    );
+    assert!(
+        code.contains("_o.label"),
+        "expected monomorphic _o.label access"
+    );
+    assert!(
+        code.contains("_o.selected"),
+        "expected monomorphic _o.selected access"
+    );
+    assert!(
+        code.contains("h.headerText"),
+        "expected monomorphic h.headerText access"
+    );
+    assert!(
+        code.contains("h.value"),
+        "expected monomorphic h.value access"
+    );
+
+    // Unrolled DOM slot walks
+    assert!(
+        code.contains(".firstElementChild") && code.contains(".nextElementSibling"),
+        "expected unrolled firstElementChild/nextElementSibling walks"
+    );
+
+    // Compiled reactive switch(k) dispatch
+    assert!(
+        code.contains("switch(k)"),
+        "expected compiled switch(k) reactive patcher"
+    );
+    assert!(
+        code.contains("case \"rows\":"),
+        "expected rows case in switch(k)"
+    );
+    assert!(
+        code.contains("_forF("),
+        "expected fast leaf row reconciler _forF for keyed rows"
+    );
+    assert!(
+        code.contains("_forG("),
+        "expected general reconciler _forG for recursive deepNodes"
+    );
+
+    // Static ES module exports
+    assert!(code.contains("export const buildId="));
+    assert!(code.contains("export const templates={"));
+    assert!(code.contains("export function registerAotClient()"));
+
+    let decl = emit_js_client_declaration();
+    assert!(decl.contains("export function registerAotClient(): void;"));
+}
+
+#[test]
+fn emits_events_refs_forms_raw_html_and_styles_catalog() {
+    let app = write_files(&[
+        ("index.html", "<todo-box></todo-box>"),
+        (
+            "todo-box.html",
+            r#"<template shadowrootmode="open" shadowrootdelegatesfocus @submit="onRootSubmit($event)">
+  <input w-ref={inputEl} :value="{{draft}}" :checked="{{done}}" @input.passive="onInput($event)" />
+  <button @click.capture="onAdd(draft, 'now', 1, true, null)">Add</button>
+  <div>{{{richHtml}}}</div>
+</template>"#,
+        ),
+        ("todo-box.css", ".box { color: blue; }"),
+        ("todo-box.ts", "export class TodoBox {}"),
+    ]);
+
+    let result = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Shadow,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .unwrap();
+
+    let code = emit_js_client(
+        &result.protocol,
+        &JsClientOptions {
+            runtime_specifier: "./custom-aot.js".to_owned(),
+        },
+    )
+    .unwrap();
+
+    assert!(code.contains("from \"./custom-aot.js\""));
+    assert!(code.contains("_ev("), "expected event wiring");
+    assert!(
+        code.contains("_sp("),
+        "expected native form property patching"
+    );
+    assert!(code.contains("_raw("), "expected raw HTML patching");
+    assert!(code.contains("h.inputEl="), "expected w-ref assignment");
+    assert!(
+        code.contains("\"delegatesFocus\":true"),
+        "expected ShadowRootInit options"
+    );
+    assert!(
+        code.contains("export const componentStyles={version:1,strategy:\"style\""),
+        "expected compiled componentStyles catalog:\n{code}"
+    );
+}
+
+#[test]
+fn rejects_unsupported_lazy_and_virtual_features_explicitly() {
+    let lazy_app = write_files(&[
+        ("index.html", "<lazy-host></lazy-host>"),
+        (
+            "lazy-host.html",
+            r#"<template><if condition="open" lazy><p>Deferred</p></if></template>"#,
+        ),
+        ("lazy-host.ts", "export class LazyHost {}"),
+    ]);
+    let lazy_built = build(BuildOptions {
+        app_dir: lazy_app.path().to_path_buf(),
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .unwrap();
+    let err = emit_js_client(&lazy_built.protocol, &JsClientOptions::default()).unwrap_err();
+    assert!(
+        err.to_string().contains("lazy <if>"),
+        "expected actionable lazy error, got: {err}"
+    );
+
+    let fast_app = write_files(&[
+        ("index.html", "<fast-box></fast-box>"),
+        ("fast-box.html", "<div>{{title}}</div>"),
+    ]);
+    let fast_built = build(BuildOptions {
+        app_dir: fast_app.path().to_path_buf(),
+        plugin: Some(Plugin::FastV3),
+        ..BuildOptions::default()
+    })
+    .unwrap();
+    let err = emit_js_client(&fast_built.protocol, &JsClientOptions::default()).unwrap_err();
+    assert!(
+        err.to_string().contains("--plugin webui"),
+        "expected actionable plugin error, got: {err}"
+    );
+}
+
+#[test]
+fn preserves_multibyte_utf8_in_leaf_rows_and_handles_css_bundle_and_malformed_blocks() {
+    let app = write_files(&[
+        ("index.html", "<price-list></price-list>"),
+        (
+            "price-list.html",
+            "<template shadowrootmode=\"open\"><ul><for each=\"row in rows\" key=\"{{row.id}}\">\n  <li title=\"a>\n<b\">{{row.label}}<span>€ — 日本語</span></li>\n</for></ul><sub-badge></sub-badge></template>",
+        ),
+        ("price-list.css", ".price { color: green; }"),
+        ("price-list.ts", "export class PriceList {}"),
+        (
+            "sub-badge.html",
+            "<template shadowrootmode=\"open\"><span class=\"badge\">{{text}}</span></template>",
+        ),
+        ("sub-badge.css", ".badge { font-weight: bold; }"),
+        ("sub-badge.ts", "export class SubBadge {}"),
+    ]);
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Style,
+        css_bundle: true,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .unwrap();
+
+    let code = emit_js_client(&built.protocol, &JsClientOptions::default()).unwrap();
+    assert!(
+        code.contains("€ — 日本語"),
+        "multi-byte UTF-8 must not be corrupted:\n{code}"
+    );
+    assert!(
+        code.contains("a>\\n<b"),
+        "quoted attribute containing >\\n< must be preserved:\n{code}"
+    );
+    assert!(
+        code.contains("\"sub-badge\":["),
+        "bundled CSS must keep closure for member component:\n{code}"
+    );
+
+    // Malformed protocol with out-of-bounds block_index must return Err, never panic.
+    let mut bad_proto = built.protocol.clone();
+    if let Some(comp) = bad_proto.components.get_mut("price-list") {
+        comp.template_json =
+            r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0],[0]],99,[1,0]]],"p":["x"]}"#
+                .to_owned();
+    }
+    let err = emit_js_client(&bad_proto, &JsClientOptions::default()).unwrap_err();
+    assert!(
+        err.to_string().contains("out of bounds"),
+        "expected InvalidProtocol bounds error, got: {err}"
+    );
+}

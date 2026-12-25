@@ -1,0 +1,542 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Monomorphic JS expression, path, condition, and event-argument codegen
+//! for the AOT client backend.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
+use crate::client::parse_meta::{AttrPart, EventArg, PathSpec, PlanAtom, PlannedCond};
+use crate::js_str::{push_js_string, push_prop_access};
+use crate::CodegenError;
+
+/// Shared emission context passed to expression/condition codegen helpers.
+pub(crate) struct ExprCtx<'a> {
+    pub(crate) paths: &'a [PathSpec],
+    pub(crate) scope: &'a ScopeCtx,
+    pub(crate) imports: &'a mut RuntimeImports,
+    pub(crate) uses_tmp: &'a mut bool,
+}
+
+/// Tracks which runtime helpers are imported from `@microsoft/webui-framework/aot-runtime.js`.
+#[derive(Default)]
+pub(crate) struct RuntimeImports {
+    names: BTreeSet<&'static str>,
+}
+
+impl RuntimeImports {
+    pub(crate) fn need(&mut self, sym: &'static str) {
+        self.names.insert(sym);
+    }
+
+    pub(crate) fn emit_import(&self, out: &mut String, specifier: &str) {
+        if self.names.is_empty() {
+            return;
+        }
+        out.push_str("import { ");
+        for (i, sym) in self.names.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(sym);
+        }
+        out.push_str(" } from ");
+        push_js_string(out, specifier);
+        out.push_str(";\n\n");
+    }
+}
+
+/// Static lexical scope context at a client codegen site.
+#[derive(Debug, Clone)]
+pub(crate) enum ScopeCtx {
+    /// Component root template (no enclosing `<for>` scope; host is `h`).
+    Root,
+    /// General `<if>` or `<for>` block with host `h` and `ScopeFrame | undefined` `s`.
+    Block {
+        /// When this block is directly mounted by a `<for>`, its own `itemVar` is always `s.v`.
+        own_item_var: Option<String>,
+        /// Statically known enclosing `<for>` variables from innermost (`hops = 1`) outwards
+        /// when the block has a single unambiguous nesting chain.
+        known_outer: Vec<(String, usize)>,
+        /// True when the block can be reached with dynamic outer `<for>` frames not in `known_outer`.
+        has_dynamic_outer: bool,
+    },
+    /// Fast leaf `<for>` row where the item value is bound directly to JS local `v` (no `h`, no `s`).
+    LeafRow { item_var: String },
+}
+
+impl ScopeCtx {
+    #[must_use]
+    pub(crate) fn has_scope_var(&self, root: &str) -> ScopeLookup {
+        match self {
+            Self::Root => ScopeLookup::Host,
+            Self::LeafRow { item_var } => {
+                if item_var == root {
+                    ScopeLookup::DirectItem
+                } else {
+                    ScopeLookup::Host
+                }
+            }
+            Self::Block {
+                own_item_var,
+                known_outer,
+                has_dynamic_outer,
+            } => {
+                if own_item_var.as_deref() == Some(root) {
+                    return ScopeLookup::OwnFrame;
+                }
+                for (name, hops) in known_outer {
+                    if name == root {
+                        return ScopeLookup::OuterFrame(*hops);
+                    }
+                }
+                if *has_dynamic_outer {
+                    ScopeLookup::Dynamic
+                } else {
+                    ScopeLookup::Host
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScopeLookup {
+    Host,
+    DirectItem,
+    OwnFrame,
+    OuterFrame(usize),
+    Dynamic,
+}
+
+/// Emit a monomorphic host-root read: `(h.$ts ? _r(h, "key") : h.key)`.
+pub(crate) fn emit_host_root(out: &mut String, root: &str, imports: &mut RuntimeImports) {
+    imports.need("_r");
+    out.push_str("(h.$ts?_r(h,");
+    push_js_string(out, root);
+    out.push_str("):");
+    push_prop_access(out, "h", root);
+    out.push(')');
+}
+
+/// Emit a monomorphic JS expression evaluating `path` in `scope`.
+/// Sets `*uses_tmp = true` if the emitted expression assigns to local `_a`.
+pub(crate) fn emit_path_expr(
+    out: &mut String,
+    path: &PathSpec,
+    scope: &ScopeCtx,
+    imports: &mut RuntimeImports,
+    uses_tmp: &mut bool,
+) {
+    let segs = path.segments();
+    let root = segs.first().copied().unwrap_or("");
+    let rest = if segs.len() > 1 { &segs[1..] } else { &[] };
+
+    let mut base = String::new();
+    let simple_base = match scope.has_scope_var(root) {
+        ScopeLookup::DirectItem => {
+            base.push('v');
+            true
+        }
+        ScopeLookup::OwnFrame => {
+            base.push_str("s.v");
+            true
+        }
+        ScopeLookup::OuterFrame(hops) => {
+            base.push('s');
+            for _ in 0..hops {
+                base.push_str(".p");
+            }
+            base.push_str(".v");
+            false
+        }
+        ScopeLookup::Host => {
+            emit_host_root(&mut base, root, imports);
+            false
+        }
+        ScopeLookup::Dynamic => {
+            imports.need("_rs");
+            base.push_str("_rs(h,s,");
+            push_js_string(&mut base, root);
+            base.push(')');
+            false
+        }
+    };
+
+    if rest.is_empty() {
+        out.push_str(&base);
+        return;
+    }
+
+    // 2-segment path on a cheap base (`v` or `s.v`) without `_a` temp when non-`length`.
+    if rest.len() == 1 && simple_base && rest[0] != "length" {
+        out.push('(');
+        out.push_str(&base);
+        out.push_str("!=null&&typeof ");
+        out.push_str(&base);
+        out.push_str("===\"object\"?");
+        push_prop_access(out, &base, rest[0]);
+        out.push_str(":void 0)");
+        return;
+    }
+
+    // General unrolled monomorphic chain using function-local `_a`.
+    *uses_tmp = true;
+    out.push_str("((_a=");
+    out.push_str(&base);
+    out.push(')');
+    let last_idx = rest.len() - 1;
+    for (idx, &seg) in rest.iter().enumerate() {
+        if idx < last_idx {
+            out.push_str("!=null&&typeof _a===\"object\"&&(_a=");
+            push_prop_access(out, "_a", seg);
+            out.push(')');
+        } else if seg == "length" {
+            imports.need("_ul");
+            out.push_str(
+                "!=null?(typeof _a===\"object\"?_a.length:typeof _a===\"string\"?_ul(_a):void 0):void 0)",
+            );
+        } else {
+            out.push_str("!=null&&typeof _a===\"object\"?");
+            push_prop_access(out, "_a", seg);
+            out.push_str(":void 0)");
+        }
+    }
+}
+
+/// Emit a monomorphic JS expression evaluating `parts` as a concatenated string.
+pub(crate) fn emit_parts_expr(
+    out: &mut String,
+    parts: &[AttrPart],
+    ec: &mut ExprCtx<'_>,
+) -> Result<(), CodegenError> {
+    if parts.is_empty() {
+        out.push_str("\"\"");
+        return Ok(());
+    }
+    if parts.len() == 1 {
+        match &parts[0] {
+            AttrPart::Static(s) => push_js_string(out, s),
+            AttrPart::Path(idx) => {
+                let path = ec.paths.get(*idx).ok_or_else(|| {
+                    CodegenError::InvalidProtocol(format!("path index {idx} out of bounds"))
+                })?;
+                ec.imports.need("_s");
+                out.push_str("_s(");
+                emit_path_expr(out, path, ec.scope, ec.imports, ec.uses_tmp);
+                out.push(')');
+            }
+        }
+        return Ok(());
+    }
+
+    out.push('(');
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push('+');
+        }
+        match part {
+            AttrPart::Static(s) => push_js_string(out, s),
+            AttrPart::Path(idx) => {
+                let path = ec.paths.get(*idx).ok_or_else(|| {
+                    CodegenError::InvalidProtocol(format!("path index {idx} out of bounds"))
+                })?;
+                ec.imports.need("_s");
+                out.push_str("_s(");
+                emit_path_expr(out, path, ec.scope, ec.imports, ec.uses_tmp);
+                out.push(')');
+            }
+        }
+    }
+    out.push(')');
+    Ok(())
+}
+
+/// Emit a compiled `PlannedCond` as a monomorphic short-circuiting JS boolean expression.
+pub(crate) fn emit_condition_expr(
+    out: &mut String,
+    cond: &PlannedCond,
+    ec: &mut ExprCtx<'_>,
+) -> Result<(), CodegenError> {
+    let plan = &cond.plan;
+    if plan.len() == 1 {
+        let op = atom_as_i64(&plan[0])?;
+        if op != 0 && op != 1 {
+            return Err(CodegenError::InvalidProtocol(format!(
+                "invalid unary condition op {op}"
+            )));
+        }
+        let path_ref = *cond.paths.first().ok_or_else(|| {
+            CodegenError::InvalidProtocol("unary condition missing path ref".to_owned())
+        })?;
+        let path = resolve_path(ec.paths, path_ref)?;
+        ec.imports.need("_t");
+        if op == 1 {
+            out.push('!');
+        }
+        out.push_str("_t(");
+        emit_path_expr(out, path, ec.scope, ec.imports, ec.uses_tmp);
+        out.push(')');
+        return Ok(());
+    }
+
+    if plan.len() == 3 {
+        return emit_single_test(out, plan, 0, &cond.paths, ec);
+    }
+
+    if plan.len() < 5 || !plan.len().is_multiple_of(5) {
+        return Err(CodegenError::InvalidProtocol(format!(
+            "invalid condition plan length {}",
+            plan.len()
+        )));
+    }
+
+    let node_count = plan.len() / 5;
+    let mut in_degree = vec![0usize; node_count];
+    for node in 0..node_count {
+        let offset = node * 5;
+        let yes = atom_as_i64(&plan[offset + 3])?;
+        let no = atom_as_i64(&plan[offset + 4])?;
+        for target in [yes, no] {
+            if target >= 0 {
+                let t = usize::try_from(target).map_err(|_| {
+                    CodegenError::InvalidProtocol("invalid condition jump target".to_owned())
+                })?;
+                if t >= node {
+                    return Err(CodegenError::InvalidProtocol(
+                        "non-acyclic condition jump target".to_owned(),
+                    ));
+                }
+                in_degree[t] += 1;
+            } else if target != -1 && target != -2 {
+                return Err(CodegenError::InvalidProtocol(format!(
+                    "invalid terminal condition jump {target}"
+                )));
+            }
+        }
+    }
+
+    if in_degree.iter().all(|&d| d <= 1) {
+        let mut exprs: Vec<String> = Vec::with_capacity(node_count);
+        for node in 0..node_count {
+            let offset = node * 5;
+            let mut test = String::new();
+            emit_single_test(&mut test, plan, offset, &cond.paths, ec)?;
+            let yes = atom_as_i64(&plan[offset + 3])?;
+            let no = atom_as_i64(&plan[offset + 4])?;
+            let combined = combine_branch(&test, yes, no, &exprs);
+            exprs.push(combined);
+        }
+        if let Some(root_expr) = exprs.last() {
+            out.push_str(root_expr);
+        }
+        return Ok(());
+    }
+
+    // Shared-node DAG fallback: compact iterative switch loop (O(N) code size).
+    let entry = node_count - 1;
+    let _ = write!(out, "(()=>{{let _n={entry};for(;;)switch(_n){{");
+    for node in 0..node_count {
+        let offset = node * 5;
+        let _ = write!(out, "case {node}:_n=(");
+        emit_single_test(out, plan, offset, &cond.paths, ec)?;
+        let yes = atom_as_i64(&plan[offset + 3])?;
+        let no = atom_as_i64(&plan[offset + 4])?;
+        let _ = write!(out, ")?{yes}:{no};if(_n<0)return _n===-2;break;");
+    }
+    out.push_str("}}})()");
+    Ok(())
+}
+
+fn combine_branch(test: &str, yes: i64, no: i64, exprs: &[String]) -> String {
+    match (yes, no) {
+        (-2, -1) => test.to_owned(),
+        (-1, -2) => format!("!({test})"),
+        (-2, -2) => format!("(({test}),true)"),
+        (-1, -1) => format!("(({test}),false)"),
+        (-2, n) if n >= 0 => format!("({test}||{})", exprs[usize::try_from(n).unwrap_or(0)]),
+        (y, -1) if y >= 0 => format!("({test}&&{})", exprs[usize::try_from(y).unwrap_or(0)]),
+        (-1, n) if n >= 0 => format!("(!({test})&&{})", exprs[usize::try_from(n).unwrap_or(0)]),
+        (y, -2) if y >= 0 => format!("(!({test})||{})", exprs[usize::try_from(y).unwrap_or(0)]),
+        (y, n) => format!(
+            "({test}?{}:{})",
+            exprs[usize::try_from(y).unwrap_or(0)],
+            exprs[usize::try_from(n).unwrap_or(0)]
+        ),
+    }
+}
+
+fn emit_single_test(
+    out: &mut String,
+    plan: &[PlanAtom],
+    offset: usize,
+    cond_paths: &[usize],
+    ec: &mut ExprCtx<'_>,
+) -> Result<(), CodegenError> {
+    let op = atom_as_i64(&plan[offset])?;
+    if !(0..15).contains(&op) || op == 8 {
+        return Err(CodegenError::InvalidProtocol(format!(
+            "invalid condition test op {op}"
+        )));
+    }
+    if op == 7 {
+        let b = matches!(plan[offset + 2], PlanAtom::Bool(true));
+        out.push_str(if b { "true" } else { "false" });
+        return Ok(());
+    }
+    let left_slot = usize::try_from(atom_as_i64(&plan[offset + 1])?)
+        .map_err(|_| CodegenError::InvalidProtocol("invalid condition left slot".to_owned()))?;
+    let left_ref = *cond_paths.get(left_slot).ok_or_else(|| {
+        CodegenError::InvalidProtocol("condition left path ref out of bounds".to_owned())
+    })?;
+    let left_path = resolve_path(ec.paths, left_ref)?;
+
+    let cmp = op & 7;
+    if cmp == 0 {
+        ec.imports.need("_t");
+        out.push_str("_t(");
+        emit_path_expr(out, left_path, ec.scope, ec.imports, ec.uses_tmp);
+        out.push(')');
+        return Ok(());
+    }
+
+    let op_str = match cmp {
+        1 => ">",
+        2 => "<",
+        3 => "==",
+        4 => "!=",
+        5 => ">=",
+        6 => "<=",
+        _ => unreachable!(),
+    };
+
+    out.push('(');
+    emit_path_expr(out, left_path, ec.scope, ec.imports, ec.uses_tmp);
+    out.push_str(op_str);
+    if (op & 8) != 0 {
+        let right_slot = usize::try_from(atom_as_i64(&plan[offset + 2])?).map_err(|_| {
+            CodegenError::InvalidProtocol("invalid condition right slot".to_owned())
+        })?;
+        let right_ref = *cond_paths.get(right_slot).ok_or_else(|| {
+            CodegenError::InvalidProtocol("condition right path ref out of bounds".to_owned())
+        })?;
+        let right_path = resolve_path(ec.paths, right_ref)?;
+        emit_path_expr(out, right_path, ec.scope, ec.imports, ec.uses_tmp);
+    } else {
+        emit_plan_literal(out, &plan[offset + 2]);
+    }
+    out.push(')');
+    Ok(())
+}
+
+fn emit_plan_literal(out: &mut String, atom: &PlanAtom) {
+    match atom {
+        PlanAtom::Int(n) => {
+            let _ = write!(out, "{n}");
+        }
+        PlanAtom::Float(f) => {
+            let _ = write!(out, "{f}");
+        }
+        PlanAtom::Str(s) => push_js_string(out, s),
+        PlanAtom::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+    }
+}
+
+fn atom_as_i64(atom: &PlanAtom) -> Result<i64, CodegenError> {
+    match atom {
+        PlanAtom::Int(n) => Ok(*n),
+        _ => Err(CodegenError::InvalidProtocol(
+            "expected integer atom in condition plan".to_owned(),
+        )),
+    }
+}
+
+fn resolve_path(paths: &[PathSpec], idx: usize) -> Result<&PathSpec, CodegenError> {
+    paths
+        .get(idx)
+        .ok_or_else(|| CodegenError::InvalidProtocol(format!("path index {idx} out of bounds")))
+}
+
+/// Emit a runtime `hasStateRoot` guard expression for a list of path refs when `rk` is true.
+pub(crate) fn emit_paths_known_guard(
+    out: &mut String,
+    path_refs: &[usize],
+    paths: &[PathSpec],
+    imports: &mut RuntimeImports,
+) -> Result<(), CodegenError> {
+    if path_refs.is_empty() {
+        out.push_str("true");
+        return Ok(());
+    }
+    imports.need("_hs");
+    out.push_str("!rk||");
+    let mut seen: BTreeSet<usize> = BTreeSet::new();
+    let mut unique: Vec<usize> = Vec::with_capacity(path_refs.len());
+    for &idx in path_refs {
+        if seen.insert(idx) {
+            unique.push(idx);
+        }
+    }
+    if unique.len() > 1 {
+        out.push('(');
+    }
+    for (i, idx) in unique.iter().enumerate() {
+        let path = resolve_path(paths, *idx)?;
+        if i > 0 {
+            out.push_str("&&");
+        }
+        out.push_str("_hs(h,s,");
+        emit_path_spec_literal(out, path);
+        out.push(')');
+    }
+    if unique.len() > 1 {
+        out.push(')');
+    }
+    Ok(())
+}
+
+/// Emit a `PathSpec` literal (`"foo"` or `["a","b"]`).
+pub(crate) fn emit_path_spec_literal(out: &mut String, path: &PathSpec) {
+    match path {
+        PathSpec::Single(s) => push_js_string(out, s),
+        PathSpec::Multi(segs) => {
+            out.push('[');
+            for (i, seg) in segs.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_js_string(out, seg);
+            }
+            out.push(']');
+        }
+    }
+}
+
+/// Emit an event argument expression inside a static module-level event dispatcher
+/// `(h, m, ev, s) => m.call(h, ...)`.
+pub(crate) fn emit_event_arg_expr(
+    out: &mut String,
+    arg: &EventArg,
+    scope: &ScopeCtx,
+    imports: &mut RuntimeImports,
+    uses_tmp: &mut bool,
+) {
+    match arg {
+        EventArg::Event => out.push_str("ev"),
+        EventArg::Null => out.push_str("null"),
+        EventArg::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        EventArg::Num(n) => {
+            let _ = write!(out, "{n}");
+        }
+        EventArg::Str(s) => push_js_string(out, s),
+        EventArg::Path(raw) => {
+            let spec = if raw.contains('.') {
+                PathSpec::Multi(raw.split('.').map(str::to_owned).collect())
+            } else {
+                PathSpec::Single(raw.clone())
+            };
+            emit_path_expr(out, &spec, scope, imports, uses_tmp);
+        }
+    }
+}

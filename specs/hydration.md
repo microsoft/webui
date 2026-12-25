@@ -1067,6 +1067,18 @@ and `element.ts` adds authored events, refs, and reactive effects.
 `lifecycle.ts` owns timing and completion. The `element/` modules own marker
 traversal, repeat reconciliation, styles, and binding types.
 
+Separately, applications that opt into build-time AOT client JS codegen
+(`--emit-js-client` / `emitJsClient`) compile component templates, `<if>`, and
+`<for>` blocks into static, zero-`eval` ES modules (`*.client.mjs`) backed by
+the thin, decoupled `@microsoft/webui-framework/aot.js` and
+`@microsoft/webui-framework/aot-runtime.js` entrypoints (`aot-element.ts`,
+`aot-diff.ts`, `aot-dom.ts`). The AOT path preserves identical SSR marker
+adoption, Trusted Types `'webui'` template policy, form-control preservation,
+CSS strategy installers, `$whenRendered()` observation, and keyed `<for>`
+reconciliation (with `Object.is` skipping, LIS, and `moveBefore()`) without
+importing `template-element.ts` or interpreting runtime `#webui-data` JSON
+`TemplateMeta`. Default builds never import AOT modules.
+
 Installation is idempotent. A pure API import cannot seal parser startup or
 consume the one-shot SSR state. Package side-effect declarations must retain
 the selected installer graph, while helper-only bundles omit renderer code.

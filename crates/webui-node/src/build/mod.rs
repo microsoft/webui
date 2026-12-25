@@ -18,22 +18,68 @@ pub use external_projection::compile_projection;
 pub use prepared_build::{prepare_build, JsFinishBuildOptions, JsPreparedBuild};
 pub use types::{
     JsBuildOptions, JsBuildResult, JsBuildStats, JsChunkGroup, JsChunkGroupComponent,
-    JsGeneratedDeclaration, JsGeneratedModule, JsLazyPackFile, JsProjectionManifest,
-    JsRequiredCapabilities, JsSsrOptions, JsSsrOutput,
+    JsClientOptions, JsClientOutput, JsGeneratedDeclaration, JsGeneratedModule, JsLazyPackFile,
+    JsProjectionManifest, JsRequiredCapabilities, JsSsrOptions, JsSsrOutput,
 };
+
+pub(super) struct JsEmitConfig {
+    pub(super) emit_ssr: bool,
+    pub(super) emit_client: bool,
+    pub(super) client_runtime_specifier: Option<String>,
+}
 
 /// Build a WebUI application from an app directory.
 ///
 /// Returns the compiled protocol bytes, CSS files, and build statistics.
 #[napi]
 pub fn build(options: JsBuildOptions) -> napi::Result<JsBuildResult> {
-    let emit_ssr = options.emit_js_ssr.unwrap_or(false);
+    let emit_cfg = JsEmitConfig {
+        emit_ssr: options.emit_js_ssr.unwrap_or(false),
+        emit_client: options.emit_js_client.unwrap_or(false),
+        client_runtime_specifier: options.js_client_runtime_specifier.clone(),
+    };
     let opts = build_options(options)?;
+    if emit_cfg.emit_client {
+        resolve_build_js_client_plugin(opts.plugin)?;
+    }
     let entry = opts.entry.clone();
     let plugin = opts.plugin;
     let result = webui::build(opts)
         .map_err(|e| NapiError::from_reason(format!("Build error: {}", e.chain_message())))?;
-    js_build_result(result, emit_ssr, &entry, plugin)
+    js_build_result(result, &emit_cfg, &entry, plugin)
+}
+
+/// Compile serialized `protocol.bin` bytes into an AOT JavaScript ESM client
+/// template module (`*.client.mjs`) and its TypeScript declaration (`*.client.d.mts`).
+#[napi]
+pub fn emit_js_client(
+    protocol: Buffer,
+    options: Option<JsClientOptions>,
+) -> napi::Result<JsClientOutput> {
+    let runtime_specifier = options
+        .and_then(|o| o.runtime_specifier)
+        .unwrap_or_else(|| webui::DEFAULT_CLIENT_RUNTIME_SPECIFIER.to_string());
+    let code = webui::emit_js_client_from_protobuf(
+        &protocol,
+        &webui::JsClientOptions { runtime_specifier },
+    )
+    .map_err(|e| NapiError::from_reason(format!("JS client codegen error: {e}")))?;
+    Ok(JsClientOutput {
+        code,
+        declaration: webui::emit_js_client_declaration().to_string(),
+    })
+}
+
+pub(super) fn resolve_build_js_client_plugin(plugin: Option<webui::Plugin>) -> napi::Result<()> {
+    match plugin {
+        Some(webui::Plugin::WebUI) => Ok(()),
+        Some(other) => Err(NapiError::from_reason(format!(
+            "Build error: emitJsClient requires plugin: \"webui\", not plugin: \"{other}\"."
+        ))),
+        None => Err(NapiError::from_reason(
+            "Build error: emitJsClient requires plugin: \"webui\".",
+        )),
+    }
 }
 
 /// Compile serialized `protocol.bin` bytes into a self-contained AOT JavaScript
@@ -169,11 +215,11 @@ fn projection_sources(
 #[allow(clippy::cast_possible_truncation)] // stats are bounded by component/file counts
 pub(super) fn js_build_result(
     result: webui::BuildResult,
-    emit_ssr: bool,
+    emit_cfg: &JsEmitConfig,
     default_entry: &str,
     plugin: Option<webui::Plugin>,
 ) -> napi::Result<JsBuildResult> {
-    let (js_ssr, js_ssr_declaration) = if emit_ssr {
+    let (js_ssr, js_ssr_declaration) = if emit_cfg.emit_ssr {
         let ssr_plugin = resolve_build_js_ssr_plugin(plugin)?;
         let code = webui::emit_js_ssr(
             &result.protocol,
@@ -186,6 +232,25 @@ pub(super) fn js_build_result(
         (
             Some(code),
             Some(webui::emit_js_ssr_declaration().to_string()),
+        )
+    } else {
+        (None, None)
+    };
+
+    let (js_client, js_client_declaration) = if emit_cfg.emit_client {
+        resolve_build_js_client_plugin(plugin)?;
+        let runtime_specifier = emit_cfg
+            .client_runtime_specifier
+            .clone()
+            .unwrap_or_else(|| webui::DEFAULT_CLIENT_RUNTIME_SPECIFIER.to_string());
+        let code = webui::emit_js_client(
+            &result.protocol,
+            &webui::JsClientOptions { runtime_specifier },
+        )
+        .map_err(|e| NapiError::from_reason(format!("JS client codegen error: {e}")))?;
+        (
+            Some(code),
+            Some(webui::emit_js_client_declaration().to_string()),
         )
     } else {
         (None, None)
@@ -227,6 +292,8 @@ pub(super) fn js_build_result(
         metafile: result.metafile,
         js_ssr,
         js_ssr_declaration,
+        js_client,
+        js_client_declaration,
         warnings,
         stats: JsBuildStats {
             duration_ms: result.stats.duration.as_secs_f64() * 1000.0,

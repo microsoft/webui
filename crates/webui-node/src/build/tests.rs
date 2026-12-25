@@ -765,3 +765,49 @@ fn build_and_prepared_build_expose_required_capabilities() -> Result<(), Box<dyn
     assert!(stream_res.required_capabilities.streaming_static_hosts);
     Ok(())
 }
+
+#[test]
+fn build_and_standalone_emit_js_client_match_and_validate_plugin(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::TempDir::new()?;
+    std::fs::write(dir.path().join("index.html"), "<item-list></item-list>")?;
+    std::fs::write(
+        dir.path().join("item-list.html"),
+        "<template><for each=\"row in rows\" key=\"{{row.id}}\"><li>{{row.label}}</li></for></template>",
+    )?;
+    std::fs::write(dir.path().join("item-list.ts"), "export {};")?;
+
+    let mut opts = projection_build_options(dir.path());
+    opts.emit_js_client = Some(true);
+    let built = build(opts)?;
+    let in_memory = built
+        .js_client
+        .as_deref()
+        .ok_or("missing js_client from build({ emitJsClient: true })")?;
+    let decl = built
+        .js_client_declaration
+        .as_deref()
+        .ok_or("missing js_client_declaration")?;
+    assert!(in_memory.contains("_o.label"));
+    assert!(in_memory.contains("export function registerAotClient()"));
+    assert!(decl.contains("registerAotClient"));
+
+    let standalone = emit_js_client(built.protocol, None)?;
+    assert_eq!(standalone.code, in_memory);
+    assert_eq!(standalone.declaration, decl);
+
+    // PreparedBuild finish({ emitJsClient: true }) also emits identical output.
+    let mut prepared = prepare_build(projection_build_options(dir.path()))?;
+    let finished = prepared.finish(JsFinishBuildOptions {
+        emit_js_client: Some(true),
+        ..Default::default()
+    })?;
+    assert_eq!(finished.js_client.as_deref(), Some(in_memory));
+
+    // Rejects non-webui plugin.
+    let mut bad_opts = projection_build_options(dir.path());
+    bad_opts.plugin = None;
+    bad_opts.emit_js_client = Some(true);
+    assert!(build(bad_opts).is_err());
+    Ok(())
+}

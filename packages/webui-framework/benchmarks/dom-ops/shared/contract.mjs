@@ -17,6 +17,13 @@ export const BUILTIN_FRAMEWORKS = Object.freeze([
     concurrencyModel: "microtask-batched",
   }),
   Object.freeze({
+    id: "webui-light-aot",
+    label: "WebUI AOT (Light DOM)",
+    packageName: "@microsoft/webui-framework",
+    defaultEnabled: false,
+    concurrencyModel: "microtask-batched",
+  }),
+  Object.freeze({
     id: "vanilla",
     label: "Vanilla DOM",
     packageName: null,

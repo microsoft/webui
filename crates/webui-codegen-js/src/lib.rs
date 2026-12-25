@@ -13,12 +13,18 @@
 //! byte lengths or continuation-plan dirty filtering).
 
 mod analyze;
+pub mod client;
 mod emit_metadata;
 mod emit_render;
 mod emit_streaming;
 mod expr;
 mod js_str;
 mod runtime;
+
+pub use client::{
+    emit_client, emit_client_declaration, emit_client_from_protobuf, JsClientOptions,
+    DEFAULT_CLIENT_RUNTIME_SPECIFIER,
+};
 
 use thiserror::Error;
 use webui_protocol::WebUIProtocol;
