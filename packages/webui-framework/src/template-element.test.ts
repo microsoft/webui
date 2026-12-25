@@ -930,12 +930,15 @@ test('a rejected binding releases the flush gate and preserves re-entrant update
   }
 });
 
-test('single dirty paths allocate no collection and promotion preserves reentrant writes', () => {
+test('single and paired dirty paths allocate no collection and promotion preserves reentrant writes', () => {
   const applied: string[] = [];
   const meta: TemplateMeta = {
-    v: 8, h: '', tx: [[[0, 0], [0]], [[0, 1], [1]]], dp: { first: [0], second: [1] }, p: ['first', 'second'],
+    v: 8, h: '',
+    tx: [[[0, 0], [0]], [[0, 1], [1]], [[0, 2], [2]]],
+    dp: { first: [0], second: [1], third: [2] },
+    p: ['first', 'second', 'third'],
   };
-  const element = Object.assign(new TemplateElement(), { first: '1', second: '2' });
+  const element = Object.assign(new TemplateElement(), { first: '1', second: '2', third: '3' });
   const makeNode = (name: string) => {
     const node = { data: '' } as CharacterData;
     Object.defineProperty(node, 'data', {
@@ -950,17 +953,24 @@ test('single dirty paths allocate no collection and promotion preserves reentran
   Object.defineProperties(element, {
     $ready: { value: true },
     $meta: { value: meta },
-    $on: { value: () => new Set(['first', 'second']) },
-    $root: { value: { meta, container: null, nodes: [], targets: [makeNode('first'), makeNode('second')], conds: [], repeats: [] } },
+    $on: { value: () => new Set(['first', 'second', 'third']) },
+    $root: { value: { meta, container: null, nodes: [], targets: [makeNode('first'), makeNode('second'), makeNode('third')], conds: [], repeats: [] } },
   });
   element[REQUEST_UPDATE]('first');
   element[REQUEST_UPDATE]('first');
   assert.equal(element['$dp'], 'first');
+  assert.equal(element['$dp2'], undefined);
   element[REQUEST_UPDATE]('second');
-  assert.deepEqual(element['$dp'], new Set(['first', 'second']));
+  element[REQUEST_UPDATE]('second');
+  assert.equal(element['$dp'], 'first');
+  assert.equal(element['$dp2'], 'second');
+  element[REQUEST_UPDATE]('third');
+  assert.deepEqual(element['$dp'], new Set(['first', 'second', 'third']));
+  assert.equal(element['$dp2'], undefined);
   element[FLUSH_UPDATES]();
-  assert.deepEqual(applied, ['first', 'second', 'first']);
+  assert.deepEqual(applied, ['first', 'second', 'third', 'first']);
   assert.equal(element['$dp'], null);
+  assert.equal(element['$dp2'], undefined);
 });
 
 test('flat reactive plans are shared without allocating instance indexes', () => {
@@ -5376,8 +5386,20 @@ test('build-time meta.bp ($mb and $bp) patches primitives, null/undefined, NaN, 
     assert.equal((rep.instances[0].targets[1] as unknown as BpNode).data, 'v1', 'returning to pre-fallback value must not hit stale cache');
     assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.has('data-active'), false);
 
+    // The text placeholder inserted before <a> changes firstChild, but not firstElementChild.
+    const mixedMeta: TemplateBlockMeta = {
+      h: '<tr><td></td><td><a></a></td></tr>',
+      tx: [[[3, 0], [0]], [[4, 0], [1]]],
+      bp: [[0, -2, 2], [2, 3], [], ['id', 'label'], [], []],
+    };
+    Object.defineProperty(host, '$meta', { value: { v: 8, h: '', b: [mixedMeta] } });
+    const mixed = host.$createBlockInstance(0, { name: 'row', value: initial[0], known: true }, owner, rep.container!)!;
+    const cell = (mixed.nodes[0] as unknown as BpNode).childNodes[1];
+    assert.equal(cell.firstChild?.data, '10');
+    assert.equal(cell.firstElementChild?.firstChild?.data, 'Alpha');
+
     // Dropped-element fallback (e.g. nested <form> or stray <tr>/<td> dropped by browser HTML parser):
-    // getBpEl caches null and falls back to $wire, leaving missing ordinals unwired.
+    // getBpPlan caches null and falls back to $wire, leaving missing ordinals unwired.
     // wireAttrs must truncate targets.length to tc so $updateInstance and $bp never dereference undefined in patchBpRow.
     const droppedMeta: TemplateBlockMeta = {
       h: '<form><form><span></span></form></form>',

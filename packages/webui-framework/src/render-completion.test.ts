@@ -141,6 +141,20 @@ test('idle completion is asynchronous and rejects an unavailable root', async ()
   await assert.rejects(whenRendered(root, 'hydration is deferred'), { name: 'InvalidStateError' });
 });
 
+test('a wait opened before work survives overlapping same-root gates', async () => {
+  const root = new Host();
+  let settled = false;
+  const waiting = whenRendered(root).then(() => { settled = true; });
+  queueRenderWork(root, MOUNT_WORK);
+  queueRenderWork(root, STYLE_WORK);
+  finishRenderWork(root, MOUNT_WORK);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(settled, false);
+  finishRenderWork(root, STYLE_WORK);
+  await waiting;
+});
+
 test('captures already-pending descendants but not unrelated work', async () => {
   const root = new Host();
   const child = new Host();

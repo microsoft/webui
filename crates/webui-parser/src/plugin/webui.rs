@@ -2936,6 +2936,7 @@ fn finalize_template_section(
         &nodes,
         0,
         false,
+        false,
         &text_bindings,
         &mut finalized_html,
         &mut text_runs,
@@ -2966,6 +2967,7 @@ fn process_fragment_children(
     nodes: &[FragmentNode],
     parent_index: usize,
     ignore_initial_lf: bool,
+    preserve_whitespace: bool,
     text_bindings: &[(String, bool)],
     out: &mut String,
     text_runs: &mut Vec<(SlotLocator, Vec<CompiledAttrPart>, bool)>,
@@ -3014,7 +3016,9 @@ fn process_fragment_children(
                 ssr_children.text(ssr_layout, text_runs.len() - 1);
             } else {
                 let static_text = collect_static_text(&parts);
-                if !static_text.is_empty() {
+                if !static_text.is_empty()
+                    && (preserve_whitespace || !crate::is_formatting_whitespace(&static_text))
+                {
                     out.push_str(&static_text);
                     if !previous_emitted_text {
                         child_index += 1;
@@ -3062,8 +3066,10 @@ fn process_fragment_children(
                 }
             }
             FragmentNode::Text(text) => {
-                out.push_str(text);
-                if !text.is_empty() {
+                if !text.is_empty()
+                    && (preserve_whitespace || !crate::is_formatting_whitespace(text))
+                {
+                    out.push_str(text);
                     if !previous_emitted_text {
                         child_index += 1;
                         ssr_children.node(ssr_layout, 3);
@@ -3079,6 +3085,7 @@ fn process_fragment_children(
                 serialize_fragment_element(
                     element,
                     element_index,
+                    preserve_whitespace,
                     text_bindings,
                     out,
                     text_runs,
@@ -3151,6 +3158,7 @@ fn normalize_text_newlines(text: &mut String) {
 fn serialize_fragment_element(
     element: &FragmentElement,
     element_index: usize,
+    parent_preserve_whitespace: bool,
     text_bindings: &[(String, bool)],
     out: &mut String,
     text_runs: &mut Vec<(SlotLocator, Vec<CompiledAttrPart>, bool)>,
@@ -3216,12 +3224,21 @@ fn serialize_fragment_element(
     } else {
         ssr_layout
     };
+    let ignore_initial_lf = element.tag_name.eq_ignore_ascii_case("pre")
+        || element.tag_name.eq_ignore_ascii_case("textarea")
+        || element.tag_name.eq_ignore_ascii_case("listing");
+    let preserve_whitespace = parent_preserve_whitespace
+        || ignore_initial_lf
+        || element.tag_name.eq_ignore_ascii_case("script")
+        || element.tag_name.eq_ignore_ascii_case("style")
+        || element.tag_name.eq_ignore_ascii_case("template")
+        || element.tag_name.eq_ignore_ascii_case("xmp")
+        || element.tag_name.eq_ignore_ascii_case("plaintext");
     process_fragment_children(
         &element.children,
         element_index,
-        element.tag_name.eq_ignore_ascii_case("pre")
-            || element.tag_name.eq_ignore_ascii_case("textarea")
-            || element.tag_name.eq_ignore_ascii_case("listing"),
+        ignore_initial_lf,
+        preserve_whitespace,
         text_bindings,
         out,
         text_runs,

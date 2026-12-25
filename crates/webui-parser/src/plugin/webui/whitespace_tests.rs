@@ -75,10 +75,22 @@ fn crlf_between_complete_tags_control() -> Result<()> {
     let source =
         "<article>\r\n<if condition=\"enabled\"><button>{{label}}</button></if>\r\n</article>";
     let meta = compile_to_metadata("test-whitespace", source.into(), Vec::new())?;
-    assert_eq!(meta.root.html, "<article>\r\n\r\n</article>");
+    assert_eq!(meta.root.html, "<article></article>");
     assert_eq!(meta.root.conditionals.len(), 1);
     assert_eq!(meta.blocks.len(), 1);
     assert_eq!(meta.blocks[0].html, "<button></button>");
+    Ok(())
+}
+
+#[test]
+fn inner_formatting_whitespace_matches_ssr_and_preserves_pre() -> Result<()> {
+    let row = "<for each=\"row in rows\">\n  <tr>\n    <td>{{row.id}}</td>\n    <td>{{row.label}}</td>\n  </tr>\n</for>";
+    let meta = compile_to_metadata("test-whitespace", row.into(), Vec::new())?;
+    assert_eq!(meta.blocks[0].html, "<tr><td></td><td></td></tr>");
+
+    let pre = "<pre>\n  <span>a</span>\n  <span>b</span>\n</pre>";
+    let pre_meta = compile_to_metadata("test-whitespace", pre.into(), Vec::new())?;
+    assert_eq!(pre_meta.root.html, pre);
     Ok(())
 }
 

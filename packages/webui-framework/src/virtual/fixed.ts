@@ -8,7 +8,7 @@
  * mangle every internal symbol and minimize parsed/compiled JS memory in V8.
  */
 
-import { createRepeatKeyState } from '../element/diff.js';
+import { createRepeatBinding } from '../element/diff.js';
 import { installRenderCompletionRuntime } from '../render-completion.js';
 import type {
   RepeatBinding,
@@ -1301,7 +1301,6 @@ function installVirtualRuntime(): void {
     disconnectedCallback: origDisconnected,
   } = proto;
 
-  const metaStack: TemplateBlockMeta[] = [];
   const snap = (h: VirtualHostElement): void => snapshotSeeds(h.shadowRoot ?? h, h.ownerDocument);
 
   proto.$primeSSRStateForDeferral = function (this: VirtualHostElement) {
@@ -1313,13 +1312,12 @@ function installVirtualRuntime(): void {
     Array.isArray(plan.sr) ? ((elements[plan.sr[0]] as HTMLElement | undefined) ?? null) : null;
 
   proto.$hydrate = function (this: VirtualHostElement, ssrRoot, meta, scope, rs, re) {
-    metaStack.push(meta);
     try { return origHydrate.call(this, ssrRoot, meta, scope, rs, re); }
-    finally { metaStack.pop(); snap(this); }
+    finally { snap(this); }
   };
 
   proto.$hydrateRepeats = function (this: VirtualHostElement, instance, repeats, context) {
-    const plans = metaStack[metaStack.length - 1]?.vp;
+    const plans = instance.meta.vp;
     if (!plans?.length) { origHydrateRepeats.call(this, instance, repeats, context); return; }
 
     const [ctxRoot, ctxIndex, ctxStart, ctxEnd, ctxStale] = context as readonly [
@@ -1346,19 +1344,11 @@ function installVirtualRuntime(): void {
         instance.repeats[i] = tmp.repeats[0];
         continue;
       }
-      const [collectionRef, itemVar, blockIndex, , keyPathRef] = repeats[i];
-      const collection = paths![collectionRef];
       const marker = markers?.[i] ?? null;
-      const bm = this.$block(blockIndex, instance.fragment);
+      const bm = this.$block(repeats[i][2], instance.fragment);
       const anchor = marker?.start ?? this.ownerDocument.createComment('');
       const el = (anchor.parentNode ?? ctxRoot) as HTMLElement;
-      const binding: RepeatBinding = {
-        collection, itemVar, blockIndex, container: el, start: anchor,
-        scope: instance.scope, owner: instance, instances: [], synced: true,
-      };
-      if (keyPathRef !== undefined) {
-        binding.keyState = createRepeatKeyState(paths![keyPathRef]);
-      }
+      const binding = createRepeatBinding(instance, repeats[i], paths!, el, anchor, true);
       instance.repeats[i] = binding;
 
       if (bm && el.nodeType === 1) {

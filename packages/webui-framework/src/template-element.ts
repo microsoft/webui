@@ -108,7 +108,7 @@ import {
 import type { ActivationOutcome } from './streaming-mode.js';
 import {
   clearRepeatKeyState,
-  createRepeatKeyState,
+  createRepeatBinding,
   findRootRepeat,
   lastInstanceNode,
   lastRepeatNode,
@@ -147,7 +147,7 @@ import {
 import { fail } from './fail.js';
 import { templateHasRoot } from './template-roots.js';
 import { templateAttributes, templateRootForAttribute } from './attribute-name.js';
-import { evaluateCondition } from './template-conditions.js';
+import { evaluateCondition, isConditionTruthy } from './template-conditions.js';
 import type {
   RawTextState,
   RepeatBinding,
@@ -190,52 +190,62 @@ const textMarkerBoundaryCache = new WeakMap<TemplateBlockMeta, ArrayLike<number>
 const RAW_MARKER_BOUNDARY_BASE = 0x40000000;
 // Bitmask per block: 1=hasCE, 2=hasCE known, 4=directText, 8=directText known.
 const blockFlagsCache = new WeakMap<TemplateBlockMeta, number>();
-/** Pre-wired single-root Element clones keyed by compiled block metadata (`meta.bp`), or `null` if DOM reshaped. */
-const bpElCache = /* @__PURE__ */ new WeakMap<TemplateBlockMeta, Element | null>();
+/** Pre-wired clone and whether node navigation gives the same slots as element navigation. */
+type BpPlan = readonly [el: Element, childNav: boolean];
+
+const bpPlanCache = /* @__PURE__ */ new WeakMap<TemplateBlockMeta, BpPlan | null>();
 const bpSlots: Element[] = [];
 
-function walkBpSlots(el: Element, ops: readonly number[]): boolean {
+function walkBpSlots(el: Element, ops: readonly number[], childNav?: boolean): boolean {
   bpSlots[0] = el;
   for (let s = 0; s < ops.length; s++) {
-    const o = ops[s];
-    if (!(bpSlots[s + 1] = (o < 0 ? bpSlots[~o].nextElementSibling : bpSlots[o].firstElementChild)!)) return false;
+    const o = ops[s], base = bpSlots[o < 0 ? ~o : o];
+    const next = childNav
+      ? (o < 0 ? base.nextSibling : base.firstChild)
+      : (o < 0 ? base.nextElementSibling : base.firstElementChild);
+    if (!next) return false;
+    bpSlots[s + 1] = next as Element;
   }
   return true;
 }
 
-function getBpEl(meta: TemplateBlockMeta | undefined, container: Node, doc: Document): Element | null {
+function getBpPlan(meta: TemplateBlockMeta | undefined, container: Node, doc: Document): BpPlan | null {
   const bp = meta?.bp;
   if (!bp || doc !== document || (container.nodeType === 1 && !(container instanceof HTMLElement))) return null;
-  let el = bpElCache.get(meta);
-  if (el === undefined) {
+  let plan = bpPlanCache.get(meta);
+  if (plan === undefined) {
+    const [ops, txS] = bp;
     const first = cloneTemplateContent(meta, document).firstElementChild;
-    el = first && !first.nextSibling && walkBpSlots(first, bp[0]) ? first : null;
-    if (el) for (const slot of bp[1]) bpSlots[slot].insertBefore(document.createTextNode(''), bpSlots[slot].firstChild);
+    if (first && !first.nextSibling && walkBpSlots(first, ops)) {
+      // A leading binding can itself precede a nested target after wiring.
+      for (const slot of txS) bpSlots[slot].insertBefore(document.createTextNode(''), bpSlots[slot].firstChild);
+      const childNav = ops.every((o, s) =>
+        (o < 0 ? bpSlots[~o].nextSibling : bpSlots[o].firstChild) === bpSlots[s + 1]);
+      plan = [first, childNav];
+    } else plan = null;
     bpSlots.length = 0;
-    bpElCache.set(meta, el);
+    bpPlanCache.set(meta, plan);
   }
-  return el;
+  return plan;
 }
 
-function mountBpOne(
+function mountBpRow(
   meta: TemplateBlockMeta,
-  bp: NonNullable<TemplateBlockMeta['bp']>,
-  bpEl: Element,
+  plan: BpPlan,
   item: unknown,
   itemVar: string,
   parentScope: ScopeFrame | undefined,
   parent: TemplateInstance,
   container: ParentNode & Node,
 ): TemplateInstance {
-  const [ops, txS, aS] = bp;
-  const el = bpEl.cloneNode(true) as Element;
-  const inst = createTemplateInstance(container, meta, { name: itemVar, value: item, parent: parentScope, known: true });
+  const bp = meta.bp!, [ops, txS, aS] = bp;
+  const el = plan[0].cloneNode(true) as Element;
+  const inst = createTemplateInstance(container, meta, { name: itemVar, value: item, parent: parentScope, known: true, u: 0 });
   const targets = inst.targets;
   const txLen = txS.length;
-  walkBpSlots(el, ops);
+  walkBpSlots(el, ops, plan[1]);
   for (let i = 0; i < txLen; i++) targets[i] = bpSlots[txS[i]].firstChild!;
   for (let j = 0; j < aS.length; j++) targets[txLen + j] = bpSlots[aS[j]];
-  bpSlots.length = 0;
   inst.parent = parent;
   inst.nodes = [el];
   patchBpRow(inst, bp, item, 1);
@@ -274,7 +284,7 @@ function patchBpRow(
     const vIdx = tc + i;
     const prev = targets[vIdx];
     const prim = typeof raw !== 'object';
-    if (!fresh && prev !== undefined && prim && Object.is(prev, raw)) continue;
+    if (!fresh && prim && Object.is(prev, raw)) continue;
     const val = String(raw);
     const node = targets[i] as CharacterData;
     if (fresh ? val : ((prev !== undefined && prim && typeof prev === typeof raw) || node.data !== val)) {
@@ -291,10 +301,7 @@ function patchBpRow(
     const el = targets[txLen + j] as Element;
     const rawVal = obj ? obj[ak[j]] : undefined;
     if (mode) {
-      const truthy = rawVal && typeof rawVal === 'object'
-        ? (Array.isArray(rawVal) ? rawVal.length : Object.keys(rawVal).length) > 0
-        : Boolean(rawVal);
-      const bool = (mode === 2) !== truthy;
+      const bool = (mode === 2) !== isConditionTruthy(rawVal);
       if (!fresh && prev === bool) continue;
       targets[vIdx] = bool;
       if (fresh ? bool : (prev !== undefined || el.hasAttribute(name) !== bool)) {
@@ -304,7 +311,7 @@ function patchBpRow(
     } else {
       const raw = rawVal ?? null;
       const prim = raw === null || typeof raw !== 'object';
-      if (!fresh && prev !== undefined && prim && Object.is(prev, raw)) continue;
+      if (!fresh && prim && Object.is(prev, raw)) continue;
       const text = raw === null ? null : String(raw);
       if (
         fresh
@@ -689,6 +696,7 @@ export class TemplateElement extends HTMLElement {
   declare private $ds: Record<string, unknown> | undefined;
   declare private $dw: Set<string> | undefined;
   declare private $dp: string | Set<string> | null | undefined;
+  declare private $dp2: string | undefined;
   declare [RENDER_PENDING]?: number;
   /** 1-based slot in `pendingDestroy` while disconnected teardown is queued (`0` = none). */
   declare private $dq: number | undefined;
@@ -964,6 +972,7 @@ export class TemplateElement extends HTMLElement {
     }
     if (this.$root !== STATIC_CLIENT_VIEW) this.$disposeInstance(this.$root, false, true);
     this.$root = this.$dp = null;
+    this.$dp2 = undefined;
     this.$wc = undefined;
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) this.$pw = undefined;
     this.$hydrated = this.$dm = false;
@@ -1235,6 +1244,7 @@ export class TemplateElement extends HTMLElement {
 
     // Explicit full refresh, not a reactive write.
     this.$dp = null;
+    this.$dp2 = undefined;
     const tracked = queueRenderWork(this, UPDATE_WORK, true);
     const previous = tracked ? renderWork?.n(this) : undefined;
     try {
@@ -1298,6 +1308,7 @@ export class TemplateElement extends HTMLElement {
     if (!this[RENDER_PENDING]) return;
     if (!this.$ready || !this.$root) {
       this.$dp = null;
+      this.$dp2 = undefined;
       finishRender(this);
       return;
     }
@@ -1307,18 +1318,22 @@ export class TemplateElement extends HTMLElement {
       while (this.$dp) {
         // Detach the current batch so re-entrant writes are not consumed by it.
         const dirty = this.$dp;
+        let dirty2 = this.$dp2;
         this.$dp = null;
+        this.$dp2 = undefined;
 
         const paths = typeof dirty === 'string' ? undefined : dirty.values();
-        let path = typeof dirty === 'string' ? dirty : paths!.next().value;
+        let path = paths ? paths.next().value : dirty as string;
         try {
           while (path !== undefined) {
             updateRoot(this, this.$root, path, requireKnownState, full);
-            path = paths?.next().value;
+            path = paths ? paths.next().value : dirty2;
+            dirty2 = undefined;
           }
         } catch (error) {
           // The iterator has passed the failed path; retain only its pending tail.
           if (paths) for (const remaining of paths) markDirty(this, remaining);
+          else if (dirty2 !== undefined) markDirty(this, dirty2);
           throw error;
         }
         // Update wildcard roots once per flush (not per dirty path)
@@ -1410,7 +1425,6 @@ export class TemplateElement extends HTMLElement {
   ): number {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 4)) {
       const ownerDocument = this.ownerDocument;
-      const scope = instance.scope;
       const paths = pathsOf(this, instance);
       const queueAnchor = (slotMeta: TemplateSlot): PendingSlot | undefined => {
         const pending = pendingSlot(elements, slotMeta);
@@ -1429,18 +1443,10 @@ export class TemplateElement extends HTMLElement {
 
       let repeatCount = 0;
       if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) && meta.r) {
-        for (const [collectionRef, itemVar, blockIndex, slotMeta, keyPathRef] of meta.r) {
-          const pending = queueAnchor(slotMeta);
+        for (const entry of meta.r) {
+          const pending = queueAnchor(entry[3]);
           if (!pending) continue;
-          instance.repeats[repeatCount++] = {
-            collection: paths![collectionRef],
-            itemVar, blockIndex,
-            container: pending.p as ParentNode & Node, start: pending.n as Comment,
-            scope, owner: instance, instances: [],
-            keyState: keyPathRef !== undefined
-              ? createRepeatKeyState(paths![keyPathRef])
-              : undefined,
-          };
+          instance.repeats[repeatCount++] = createRepeatBinding(instance, entry, paths!, pending.p, pending.n as Comment);
         }
       }
 
@@ -1610,7 +1616,7 @@ export class TemplateElement extends HTMLElement {
       const paths = pathsOf(this, instance);
       const repMarkers = ssrIndex.repeats.length === repeats.length ? ssrIndex.repeats : null;
       for (let i = 0; i < repeats.length; i++) {
-        const [collectionRef, itemVar, blockIndex, slotMeta, keyPathRef] = repeats[i];
+        const [collectionRef, itemVar, blockIndex, slotMeta] = repeats[i];
         const collection = paths![collectionRef];
         const marker = repMarkers?.[i];
         const blockMeta = this.$block(blockIndex, instance.fragment);
@@ -1639,17 +1645,8 @@ export class TemplateElement extends HTMLElement {
         }
 
         const count = blockMeta && parent ? itemMarkers.length : 0;
-        const instances = new Array<TemplateInstance>(count);
-        const keyState = keyPathRef !== undefined
-          ? createRepeatKeyState(paths![keyPathRef])
-          : undefined;
-        const binding: RepeatBinding = {
-          collection, itemVar, blockIndex,
-          container: (parent ?? ssrRoot) as ParentNode & Node,
-          start: anchor,
-          scope, owner: instance, instances, keyState,
-          synced: hasCollectionState,
-        };
+        const binding = createRepeatBinding(instance, repeats[i], paths!, parent ?? ssrRoot, anchor, hasCollectionState, count);
+        const { instances, keyState } = binding;
         if (count) {
           if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && !this.$ad && hasCollectionState && count !== items.length) {
             console.warn(
@@ -1716,7 +1713,8 @@ export class TemplateElement extends HTMLElement {
     const meta = instance.meta;
     const bp = meta.bp;
     if (
-      bp && !requireKnownState && scope && !scope.partial
+      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1))
+      && bp && !requireKnownState && scope && !scope.partial
       && (!root || root === scope.name)
       && (!this.$us || scopeIsKnown(scope))
       && instance.targets.length === (bp[3].length + bp[4].length) * 2
@@ -1863,8 +1861,15 @@ export class TemplateElement extends HTMLElement {
         return null;
       }
       const doc = this.ownerDocument;
-      const bpEl = scope && !scope.partial && !this.$us ? getBpEl(bm, container, doc) : null;
-      if (bpEl) return mountBpOne(bm, bm.bp!, bpEl, scope!.value, scope!.name, scope!.parent, parent, container);
+      const plan = (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1))
+        && scope && !scope.partial && !this.$us && getBpPlan(bm, container, doc);
+      if (plan) {
+        try {
+          return mountBpRow(bm, plan, scope!.value, scope!.name, scope!.parent, parent, container);
+        } finally {
+          bpSlots.length = 0;
+        }
+      }
       const staging = createStagingRoot(doc, bm, container.nodeType === 1 ? container as Element : undefined);
       const inst = this.$wire(staging, bm, scope);
       // Snapshot own root nodes before initial updates expand nested repeats.
@@ -1897,26 +1902,33 @@ export class TemplateElement extends HTMLElement {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 5) === 5) {
       if (rep.partial || this.$us) return -1;
       const bm = this.$block(rep.blockIndex, rep.owner.fragment);
-      const bpEl = getBpEl(bm, container, this.ownerDocument);
-      if (!bpEl) return -1;
-      const bp = bm!.bp!;
+      const plan = getBpPlan(bm, container, this.ownerDocument);
+      if (!plan) return -1;
       const count = end - start;
-      const frag = count > 1 ? document.createDocumentFragment() : null;
+      const directFrag = !beforeInsert && !ref && container.nodeType === 11 && !(container as ShadowRoot).host;
+      const frag = directFrag ? container : (count > 1 ? document.createDocumentFragment() : null);
+      const itemVar = rep.itemVar;
+      const parentScope = rep.scope;
+      const owner = rep.owner;
       // When replacing existing rows (`beforeInsert`), stage instances separately
       // until all items mount cleanly so exceptions never leave disposed zombies.
       const staged = beforeInsert ? new Array<TemplateInstance>(count) : null;
       let cursor = outStart;
-      for (let idx = start; idx < end; idx++) {
-        const inst = mountBpOne(bm!, bp, bpEl, items[idx], rep.itemVar, rep.scope, rep.owner, container);
-        if (frag) frag.appendChild(inst.nodes[0]);
-        if (staged) staged[idx - start] = inst;
-        else out[cursor++] = inst;
+      try {
+        for (let idx = start; idx < end; idx++) {
+          const inst = mountBpRow(bm!, plan, items[idx], itemVar, parentScope, owner, container);
+          if (frag) frag.appendChild(inst.nodes[0]);
+          if (staged) staged[idx - start] = inst;
+          else out[cursor++] = inst;
+        }
+      } finally {
+        bpSlots.length = 0;
       }
       if (staged) {
         ref = beforeInsert!();
         for (let i = 0; i < count; i++) out[cursor++] = staged[i];
       }
-      if (cursor > outStart) container.insertBefore(frag ?? out[outStart].nodes[0], ref);
+      if (!directFrag && cursor > outStart) container.insertBefore(frag ?? out[outStart].nodes[0], ref);
       return cursor;
     }
     return -1;
@@ -1937,10 +1949,9 @@ export class TemplateElement extends HTMLElement {
       const bp = instances[0]?.meta.bp;
       if (!bp) return false;
       const expectedLen = (bp[3].length + bp[4].length) * 2;
-      if (count === 1) return applyBpRow(instances[d0], bp, items[d0], expectedLen);
-      if (count === 2) {
+      if (count <= 2) {
         return applyBpRow(instances[d0], bp, items[d0], expectedLen)
-          && applyBpRow(instances[d1], bp, items[d1], expectedLen);
+          && (count === 1 || applyBpRow(instances[d1], bp, items[d1], expectedLen));
       }
       for (let i = lo; i <= hi; i++) {
         const s = instances[i].scope!;
@@ -1960,8 +1971,10 @@ export class TemplateElement extends HTMLElement {
       const keepLead = !!(noFallback && lead && lead !== a && lead.nodeType === 8 && lead.nextSibling === a);
       if (container.nodeType === 1 && a && (a === lead || keepLead)
         && a.nextSibling === insts[0]?.nodes[0] && lastInstanceNode(insts[insts.length - 1]) === container.lastChild) {
-        const m0 = insts[0]?.meta, bpOnly = !!m0?.bp && insts.every(i => i.meta === m0);
-        for (const inst of insts) this.$disposeInstance(inst, 2);
+        const m0 = insts[0]?.meta;
+        const bpOnly = !!m0?.bp && (!!rep.bpUniform || insts.every(i => i.meta === m0));
+        if (!bpOnly) for (const inst of insts) this.$disposeInstance(inst, 2);
+        rep.bpUniform = undefined;
         componentStyleRuntime?.cb?.([container]);
         const wipe = () => {
           container.textContent = '';
@@ -1972,6 +1985,7 @@ export class TemplateElement extends HTMLElement {
         return true;
       }
       if (noFallback) return false;
+      rep.bpUniform = undefined;
       for (const inst of insts) this.$removeInstance(inst);
     }
     return true;
@@ -1998,9 +2012,7 @@ export class TemplateElement extends HTMLElement {
           if (repeat.keyState) clearRepeatKeyState(repeat.keyState);
         }
       }
-      if (removeNodes === true) {
-        removeInstanceNodes(instance.nodes);
-      }
+      if (removeNodes === true) removeInstanceNodes(instance);
       for (const slot of instance.conds) {
         if (slot && (slot as TemplateInstance).meta) (stack ??= []).push(slot as TemplateInstance);
       }
@@ -2076,14 +2088,15 @@ function withRenderRemoval(start: Node, end: Node | null | undefined, fn: () => 
   }
 }
 
-function removeInstanceNodes(nodes: readonly Node[]): void {
+function removeInstanceNodes({ nodes, meta }: TemplateInstance): void {
   componentStyleRuntime?.cb?.(nodes);
+  const work = meta.bp ? undefined : renderWork;
   for (const node of nodes) {
-    const prev = renderWork?.m(node, undefined);
+    const prev = work?.m(node);
     try {
       node.parentNode?.removeChild(node);
     } finally {
-      renderWork?.u(prev);
+      work?.u(prev);
     }
   }
 }
@@ -2886,8 +2899,14 @@ function recordDeferredWrite(host: TemplateElement, path: string): void {
 function markDirty(host: TemplateElement, path: string): void {
   const dirty = host['$dp'];
   if (!dirty || dirty === path) host['$dp'] = path;
-  else if (typeof dirty === 'string') host['$dp'] = new Set<string>().add(dirty).add(path);
-  else dirty.add(path);
+  else if (typeof dirty === 'string') {
+    const dirty2 = host['$dp2'];
+    if (!dirty2 || dirty2 === path) host['$dp2'] = path;
+    else {
+      host['$dp'] = new Set<string>().add(dirty).add(dirty2).add(path);
+      host['$dp2'] = undefined;
+    }
+  } else dirty.add(path);
 }
 
 function toggleCondIfKnown(
@@ -3111,6 +3130,10 @@ function resolveParts(
   paths: readonly PathSpec[] | undefined,
   scope?: ScopeFrame,
 ): string {
+  const first = parts[0];
+  if (parts.length === 1 && typeof first === 'number') {
+    return String(host.$resolveValue(paths![first], scope, 1) ?? '');
+  }
   let result = '';
   for (const p of parts) {
     result += typeof p === 'string' ? p : String(host.$resolveValue(paths![p], scope, 1) ?? '');
@@ -3307,7 +3330,7 @@ function drainDestroy(): void {
   }
 }
 
-function walkInstances(root: TemplateInstance, visit: (current: TemplateInstance) => void): void {
+function walkInstances(root: TemplateInstance, visit: (current: TemplateInstance) => void, skipBp?: boolean): void {
   const stack: TemplateInstance[] = [root];
   while (stack.length > 0) {
     const current = stack.pop()!;
@@ -3316,7 +3339,9 @@ function walkInstances(root: TemplateInstance, visit: (current: TemplateInstance
       if (slot && (slot as TemplateInstance).meta) stack.push(slot as TemplateInstance);
     }
     for (const repeat of current.repeats) {
-      for (const child of repeat.instances) stack.push(child);
+      if (!skipBp || !repeat.bpUniform) {
+        for (const child of repeat.instances) stack.push(child);
+      }
     }
   }
 }
@@ -3332,7 +3357,7 @@ function replaceInstanceContainer(
     for (const repeat of current.repeats) {
       if (repeat.container === previous) repeat.container = next;
     }
-  });
+  }, true);
 }
 
 function pathRoot(path: PathSpec): string {
