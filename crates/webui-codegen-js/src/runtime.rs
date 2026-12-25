@@ -292,14 +292,41 @@ function _parseJsonStr(text) {
   JSON.parse(text);
   return _parseJsonFallback(text);
 }
-function _parseState(v) {
-  if (typeof v === "object" && v !== null && !(v instanceof Uint8Array)) return v;
-  if (typeof v === "string") return _parseJsonStr(v);
-  if (v instanceof Uint8Array) {
-    if (_td === null) _td = new TextDecoder("utf-8", { fatal: true });
-    return _parseJsonStr(_td.decode(v));
-  }
+const _toStr = Object.prototype.toString;
+function _unboxObj(v) {
+  const tag = _toStr.call(v);
+  if (tag === "[object Number]") { const n = Number(v); return Number.isFinite(n) ? n : null; }
+  if (tag === "[object String]") return String(v);
+  if (tag === "[object Boolean]") return Boolean.prototype.valueOf.call(v);
+  if (tag === "[object BigInt]") return BigInt.prototype.valueOf.call(v);
   return v;
+}
+function _parseState(v) {
+  if (typeof v === "object" && v !== null) {
+    if (v instanceof Uint8Array) {
+      if (_td === null) _td = new TextDecoder("utf-8", { fatal: true });
+      return _parseJsonStr(_td.decode(v));
+    }
+    if (typeof v.toJSON === "function") v = v.toJSON("");
+    if (v !== null && typeof v === "object" && !Array.isArray(v)) {
+      const p = Object.getPrototypeOf(v);
+      if (p !== Object.prototype && p !== null) v = _unboxObj(v);
+    }
+    return typeof v === "number" && !Number.isFinite(v) ? null : v;
+  }
+  if (typeof v === "string") return _parseJsonStr(v);
+  if (typeof v === "function") {
+    if (typeof v.toJSON === "function") {
+      v = v.toJSON("");
+      if (v !== null && typeof v === "object" && !Array.isArray(v)) {
+        const p = Object.getPrototypeOf(v);
+        if (p !== Object.prototype && p !== null) v = _unboxObj(v);
+      }
+      return typeof v === "number" && !Number.isFinite(v) ? null : v;
+    }
+    return undefined;
+  }
+  return typeof v === "number" && !Number.isFinite(v) ? null : v;
 }
 function _unwrapJson(v, key) {
   return v !== null && typeof v === "object" && typeof v.toJSON === "function" ? v.toJSON(key) : v;
@@ -1375,9 +1402,20 @@ fn emit_bootstrap_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
 }
 function _writeSelectedState(s, mode, keys, reads, keyJson = null, keyPrefixes = null) {
   if (mode === 0) {
-    // Full state minus $webui
-    if (!_isObj(s)) return _json(s);
-    if (!_h(s, "$webui") && keyJson === null) return _json(s);
+    // Full state minus $webui (root s was already toJSON-normalized by _parseState)
+    if (!_isObj(s)) {
+      if (Array.isArray(s) && typeof s.toJSON === "function") {
+        let out = "[";
+        for (let i = 0; i < s.length; i++) {
+          if (i > 0) out += ",";
+          const j = _json(s[i]);
+          out += j === undefined ? "null" : j;
+        }
+        return out + "]";
+      }
+      return _json(s);
+    }
+    if (!_h(s, "$webui") && keyJson === null && typeof s.toJSON !== "function") return _json(s);
     const ks = _sortKeys(Object.keys(s));
     let out = "{", first = true;
     for (let i = 0; i < ks.length; i++) {
@@ -1621,8 +1659,8 @@ function _writeBootstrapJson(b) {
   let out = "{", w = false;
   const f = (name, val) => { out += (w ? "," : "") + '"' + name + '":' + val; w = true; };
   if (_BUILD_ID) {
-    f("buildId", _jstr(_BUILD_ID));
-    f("styleInventory", _jstr(b.styleInv));
+    if (b.sendBuildId !== false) f("buildId", _jstr(_BUILD_ID));
+    if (b.sendBuildId !== false || b.styleInv) f("styleInventory", _jstr(b.styleInv));
   }
   if (b.ab !== null) f("assetBase", _jstr(b.ab));
   if (b.docLinkRoot !== null) f("documentLinkRoot", _jstr(b.docLinkRoot));

@@ -43,7 +43,7 @@ use webui_handler::plugin::fast_v3::FastV3HydrationPlugin;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
     with_thread_local_tape, BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode,
-    HandlerError, OwnedJsonTape, PatchedStateObject, Protocol as HandlerProtocol,
+    FlushWriter, HandlerError, OwnedJsonTape, PatchedStateObject, Protocol as HandlerProtocol,
     RenderCapacityHints, RenderOptions, ResponseWriter, SessionOptions, StateSource,
     StreamStep as HandlerStreamStep, StreamingSession as HandlerStreamingSession, WebUIHandler,
     MAX_RETAINED_TAPE_BYTES,
@@ -216,14 +216,6 @@ impl ThreadJsonGuard {
     fn as_str(&self) -> &str {
         self.buf.as_str()
     }
-
-    fn into_string(mut self) -> String {
-        // Copy into an exact-sized String so the thread-local scratch retains
-        // its warmed capacity for the next call.
-        let text = self.buf.clone();
-        self.buf.clear();
-        text
-    }
 }
 
 impl Drop for ThreadJsonGuard {
@@ -259,6 +251,22 @@ pub enum StateJsonInput<'env> {
     Borrowed(&'env [u8]),
 }
 
+/// Rust-owned UTF-8 JSON buffer safe to hold across re-entrant JS callbacks
+/// without cloning an already-owned [`ThreadJsonGuard`] scratch buffer.
+enum OwnedStateJson {
+    Owned(String),
+    Scratch(ThreadJsonGuard),
+}
+
+impl OwnedStateJson {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Owned(text) => text.as_str(),
+            Self::Scratch(guard) => guard.as_str(),
+        }
+    }
+}
+
 impl StateJsonInput<'_> {
     fn as_bytes(&self) -> &[u8] {
         match self {
@@ -276,12 +284,12 @@ impl StateJsonInput<'_> {
         }
     }
 
-    fn into_owned_utf8(self) -> napi::Result<String> {
+    fn into_owned_state_json(self) -> napi::Result<OwnedStateJson> {
         match self {
-            Self::Owned(text) => Ok(text),
-            Self::Scratch(guard) => Ok(guard.into_string()),
+            Self::Owned(text) => Ok(OwnedStateJson::Owned(text)),
+            Self::Scratch(guard) => Ok(OwnedStateJson::Scratch(guard)),
             Self::Borrowed(bytes) => std::str::from_utf8(bytes)
-                .map(str::to_owned)
+                .map(|text| OwnedStateJson::Owned(text.to_owned()))
                 .map_err(invalid_utf8_error),
         }
     }
@@ -718,9 +726,9 @@ impl Protocol {
         request_path: SmallUtf8Input,
         on_chunk: Function<String>,
     ) -> napi::Result<()> {
-        let owned_json = state_json.into_owned_utf8()?;
+        let owned_json = state_json.into_owned_state_json()?;
         let render_opts = build_render_options(entry.as_str(), request_path.as_str(), None);
-        with_parsed_tape(&owned_json, |tape| {
+        with_parsed_tape(owned_json.as_str(), |tape| {
             render_to_callback(&self.handler, &self.inner, tape, &render_opts, &on_chunk)
         })
     }
@@ -734,11 +742,33 @@ impl Protocol {
         on_chunk: Function<String>,
         options: JsRenderExtraOptions,
     ) -> napi::Result<()> {
-        let owned_json = state_json.into_owned_utf8()?;
+        let owned_json = state_json.into_owned_state_json()?;
         let req_path = options.request_path.as_deref().unwrap_or("/");
         let render_opts = build_render_options(entry.as_str(), req_path, Some(&options));
-        with_parsed_tape(&owned_json, |tape| {
+        with_parsed_tape(owned_json.as_str(), |tape| {
             render_to_callback(&self.handler, &self.inner, tape, &render_opts, &on_chunk)
+        })
+    }
+
+    /// Render a progressive boundary-streaming HTML response in one synchronous
+    /// call without cloning state, invoking `on_chunk` with UTF-8 `Buffer` chunks
+    /// at every semantic boundary flush.
+    #[napi]
+    pub fn render_streaming(
+        &self,
+        state_json: StateJsonInput<'_>,
+        entry: SmallUtf8Input,
+        on_chunk: Function<Buffer>,
+        options: Option<JsRenderExtraOptions>,
+    ) -> napi::Result<()> {
+        let owned_json = state_json.into_owned_state_json()?;
+        let req_path = options
+            .as_ref()
+            .and_then(|o| o.request_path.as_deref())
+            .unwrap_or("/");
+        let render_opts = build_render_options(entry.as_str(), req_path, options.as_ref());
+        with_parsed_tape(owned_json.as_str(), |tape| {
+            render_streaming_to_callback(&self.handler, &self.inner, tape, &render_opts, &on_chunk)
         })
     }
 
@@ -1321,6 +1351,173 @@ fn render_to_callback(
         return Err(error);
     }
     render_result.map_err(|e| NapiError::from_reason(format!("Render error: {e}")))
+}
+
+/// A `FlushWriter` that accumulates UTF-8 bytes per semantic boundary step and
+/// hands owned `Buffer` chunks to JavaScript only on `FlushWriter::flush()`.
+struct FlushBufferWriter<F> {
+    callback: F,
+    buffer: Vec<u8>,
+    error: Option<NapiError>,
+}
+
+impl<F> FlushBufferWriter<F>
+where
+    F: FnMut(Buffer) -> napi::Result<()>,
+{
+    fn new(callback: F) -> Self {
+        Self {
+            callback,
+            buffer: Vec::with_capacity(STREAM_CHUNK_SIZE),
+            error: None,
+        }
+    }
+
+    fn flush_chunk(&mut self) -> webui_handler::Result<()> {
+        if self.error.is_some() {
+            return Err(callback_writer_error());
+        }
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::replace(&mut self.buffer, Vec::with_capacity(STREAM_CHUNK_SIZE));
+        if let Err(error) = (self.callback)(into_bounded_buffer(chunk)) {
+            self.error = Some(error);
+            return Err(callback_writer_error());
+        }
+        Ok(())
+    }
+}
+
+impl<F> ResponseWriter for FlushBufferWriter<F>
+where
+    F: FnMut(Buffer) -> napi::Result<()>,
+{
+    #[inline]
+    fn reserve(&mut self, additional: usize) {
+        self.buffer.reserve(additional);
+    }
+
+    fn write(&mut self, content: &str) -> webui_handler::Result<()> {
+        if self.error.is_some() {
+            return Err(callback_writer_error());
+        }
+        self.buffer.extend_from_slice(content.as_bytes());
+        Ok(())
+    }
+
+    #[inline]
+    fn write_escaped(&mut self, content: &str) -> webui_handler::Result<()> {
+        if self.error.is_some() {
+            return Err(callback_writer_error());
+        }
+        webui_handler::append_escaped_to_bytes(&mut self.buffer, content);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_escaped_attribute(&mut self, name: &str, value: &str) -> webui_handler::Result<()> {
+        if self.error.is_some() {
+            return Err(callback_writer_error());
+        }
+        self.buffer.reserve(name.len() + value.len() + 4);
+        self.buffer.push(b' ');
+        self.buffer.extend_from_slice(name.as_bytes());
+        self.buffer.extend_from_slice(b"=\"");
+        webui_handler::append_escaped_to_bytes(&mut self.buffer, value);
+        self.buffer.push(b'"');
+        Ok(())
+    }
+
+    fn write_attribute(&mut self, name: &str, value: &str) -> webui_handler::Result<()> {
+        if self.error.is_some() {
+            return Err(callback_writer_error());
+        }
+        self.buffer.push(b' ');
+        self.buffer.extend_from_slice(name.as_bytes());
+        self.buffer.extend_from_slice(b"=\"");
+        self.buffer.extend_from_slice(value.as_bytes());
+        self.buffer.push(b'"');
+        Ok(())
+    }
+
+    #[inline]
+    fn write_prefixed_escaped_attribute(
+        &mut self,
+        prefix: &str,
+        value: &str,
+    ) -> webui_handler::Result<()> {
+        if self.error.is_some() {
+            return Err(callback_writer_error());
+        }
+        self.buffer.reserve(prefix.len() + value.len() + 1);
+        self.buffer.extend_from_slice(prefix.as_bytes());
+        webui_handler::append_escaped_to_bytes(&mut self.buffer, value);
+        self.buffer.push(b'"');
+        Ok(())
+    }
+
+    #[inline]
+    fn write_prefixed_attribute(&mut self, prefix: &str, value: &str) -> webui_handler::Result<()> {
+        if self.error.is_some() {
+            return Err(callback_writer_error());
+        }
+        self.buffer.reserve(prefix.len() + value.len() + 1);
+        self.buffer.extend_from_slice(prefix.as_bytes());
+        self.buffer.extend_from_slice(value.as_bytes());
+        self.buffer.push(b'"');
+        Ok(())
+    }
+
+    fn write_boolean_attribute(&mut self, name: &str) -> webui_handler::Result<()> {
+        if self.error.is_some() {
+            return Err(callback_writer_error());
+        }
+        self.buffer.push(b' ');
+        self.buffer.extend_from_slice(name.as_bytes());
+        Ok(())
+    }
+
+    fn write_raw_utf8_bytes(&mut self, bytes: &[u8]) -> Option<webui_handler::Result<()>> {
+        if self.error.is_some() {
+            return Some(Err(callback_writer_error()));
+        }
+        self.buffer.extend_from_slice(bytes);
+        Some(Ok(()))
+    }
+
+    #[inline]
+    fn as_byte_buf_mut(&mut self) -> Option<&mut Vec<u8>> {
+        self.error.is_none().then_some(&mut self.buffer)
+    }
+
+    fn end(&mut self) -> webui_handler::Result<()> {
+        self.flush_chunk()
+    }
+}
+
+impl<F> FlushWriter for FlushBufferWriter<F>
+where
+    F: FnMut(Buffer) -> napi::Result<()>,
+{
+    fn flush(&mut self) -> webui_handler::Result<()> {
+        self.flush_chunk()
+    }
+}
+
+fn render_streaming_to_callback(
+    handler: &WebUIHandler,
+    protocol: &HandlerProtocol,
+    state: &dyn StateSource,
+    options: &RenderOptions<'_>,
+    on_chunk: &Function<Buffer>,
+) -> napi::Result<()> {
+    let mut writer = FlushBufferWriter::new(|chunk| on_chunk.call(chunk).map(drop));
+    let render_result = handler.render_streaming(protocol, state, options, &mut writer);
+    if let Some(error) = writer.error {
+        return Err(error);
+    }
+    render_result.map_err(streaming_error)
 }
 
 #[cfg(test)]

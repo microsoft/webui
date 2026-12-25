@@ -209,6 +209,12 @@ interface NativeProtocol {
     onChunk: (html: string) => void,
     options: NativeRenderExtraOptions,
   ): void;
+  renderStreaming(
+    stateJson: NativeStateJson,
+    entry: string,
+    onChunk: (chunk: Buffer) => void,
+    options?: NativeRenderExtraOptions,
+  ): void;
   streamResponse(
     entry: string,
     requestPath: string,
@@ -492,6 +498,29 @@ export class Protocol {
   /** Return CSS token names in build order. */
   tokens(): string[] {
     return this.#native.tokens();
+  }
+
+  /**
+   * Render a progressive streaming HTML response in one synchronous call,
+   * committing every `<boundary>` inline as `"final"` without cloning state and
+   * invoking `onChunk` with UTF-8 `Buffer` chunks at boundary flushes.
+   */
+  renderStreaming(
+    state: object | string | Uint8Array,
+    onChunk: (chunk: Buffer) => void,
+    options?: StreamOptions,
+  ): void {
+    const extra = extractExtraRenderOptions(options);
+    const nativeOptions =
+      extra !== undefined || options?.requestPath !== undefined
+        ? { ...extra, requestPath: options?.requestPath }
+        : undefined;
+    this.#native.renderStreaming(
+      encodeStateInput(state),
+      options?.entry ?? "index.html",
+      onChunk,
+      nativeOptions,
+    );
   }
 
   /**

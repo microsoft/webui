@@ -342,14 +342,12 @@ fn verify_streaming_case(boundaries: usize) -> StreamingCase {
         legacy.flushes.is_empty(),
         "legacy rendering must not request streaming flushes"
     );
-    // Every boundary commits a checkpoint that flushes, plus the terminal
-    // record. A semantic step that returns without producing bytes since the
-    // checkpoint (adjacent boundaries) collapses into the checkpoint flush, so
-    // only steps that actually emit a prefix add one.
+    // One-shot `render_streaming` coalesces flushes to committed `<boundary>`
+    // checkpoints plus the terminal record.
     assert_eq!(
         streaming.flushes.len(),
-        boundaries + 2,
-        "each checkpoint flushes, plus the shell prefix and the terminal"
+        boundaries + 1,
+        "one-shot render_streaming flushes once per committed boundary plus the terminal"
     );
     assert!(
         streaming.flushes.windows(2).all(|pair| pair[0] < pair[1]),

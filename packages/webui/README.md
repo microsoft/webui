@@ -245,9 +245,9 @@ Prepare a new snapshot whenever request state changes, and continue to use
 
 ### `protocol.renderStream(state, onChunk, options?): void`
 
-Renders with streaming output. Internal handler writes are coalesced around a
-16 KiB target before the callback crosses into JavaScript. The callback runs
-synchronously and its return value is ignored. In particular,
+Renders buffered-mode HTML with streaming output. Internal handler writes are
+coalesced around a 16 KiB target before the callback crosses into JavaScript.
+The callback runs synchronously and its return value is ignored. In particular,
 `response.write()` returning `false` does not pause native rendering, so this
 API does not provide transport backpressure. A thrown callback error aborts
 rendering immediately and is rethrown to the caller.
@@ -258,10 +258,33 @@ protocol.renderStream(state, (chunk) => {
 });
 ```
 
+### `protocol.renderStreaming(state, onChunk, options?): void`
+
+Renders a progressive `<boundary>` HTML response in one synchronous call when
+all request state is already available. Every `<boundary>` commits inline in
+document order as `"final"`, invoking `onChunk` with UTF-8 `Buffer` chunks at
+committed boundary checkpoints and the terminal record. Like `renderStream()`,
+the callback runs synchronously and ignores its return value, so it cannot await
+socket backpressure (`drain`) or perform async work between boundaries; thrown
+callback errors abort rendering immediately and rethrow. Emitted AOT JS modules
+(`.ssr.mjs`) export a matching `renderStreaming(state, onChunk, options?)`
+delivering UTF-8 `Uint8Array` / `Buffer` chunks. See
+[Progressive Streaming](https://microsoft.github.io/webui/build/integrations/node#progressive-streaming)
+to compare `renderStream()`, `renderStreaming()`, and host-driven
+`streamResponse()`.
+
+```js
+protocol.renderStreaming(state, (chunk) => {
+  response.write(chunk);
+}, { entry: "index.html", requestPath: "/" });
+```
+
 ### `protocol.streamResponse(options?): StreamingSession`
 
-Opens a runtime-discovered progressive session. Unlike `renderStream`, each
-session call returns bytes so your server keeps the socket and backpressure.
+Opens a host-driven progressive session. Unlike `renderStream` and
+`renderStreaming`, each session call returns bytes so your server keeps the
+socket, async boundary pacing, out-of-order deferral, and backpressure. See
+[Progressive Streaming](https://microsoft.github.io/webui/build/integrations/node#progressive-streaming).
 
 ```js
 const session = protocol.streamResponse({

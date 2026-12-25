@@ -135,6 +135,11 @@ macro_rules! string_response_writer_methods {
             $crate::append_component_style_link_to_string(&mut self.$field, base, href, resource);
             Ok(())
         }
+
+        #[inline]
+        fn as_string_mut(&mut self) -> Option<&mut String> {
+            Some(&mut self.$field)
+        }
     };
 }
 
@@ -218,6 +223,11 @@ macro_rules! bytes_response_writer_methods {
         fn write_raw_utf8_bytes(&mut self, bytes: &[u8]) -> Option<$crate::Result<()>> {
             self.$field.extend_from_slice(bytes);
             Some(Ok(()))
+        }
+
+        #[inline]
+        fn as_byte_buf_mut(&mut self) -> Option<&mut Vec<u8>> {
+            Some(&mut self.$field)
         }
 
         #[inline]

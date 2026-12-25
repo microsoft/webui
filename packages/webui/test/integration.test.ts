@@ -594,6 +594,75 @@ describe('renderStream', () => {
   });
 });
 
+describe('renderStreaming', () => {
+  test('streams semantic boundary chunks matching streamResponse and survives Buffer mutation and re-entrancy', () => {
+    const protocol = new Protocol(
+      build({ appDir, entry: 'index-stream.html', plugin: 'webui' }).protocol,
+    );
+    const state = {
+      name: 'StreamPush',
+      firstLabel: 'alpha',
+      secondLabel: 'beta',
+      items: ['alpha', 'beta'],
+      show: true,
+    };
+    const json = JSON.stringify(state);
+    const session = protocol.streamResponse({ entry: 'index-stream.html', requestPath: '/' });
+    const expectedChunks: Buffer[] = [];
+    let step = session.start(state);
+    if (step.bytes.byteLength > 0) expectedChunks.push(step.bytes);
+    while (!step.done) {
+      step = step.boundary
+        ? session.resume(step.boundary.instanceId, {})
+        : session.advance();
+      if (step.bytes.byteLength > 0) expectedChunks.push(step.bytes);
+    }
+    const expectedHtml = Buffer.concat(expectedChunks).toString('utf8');
+
+    const inputBuffer = Buffer.from(json, 'utf8');
+    const chunks: Buffer[] = [];
+    let nestedHtml = '';
+    protocol.renderStreaming(
+      inputBuffer,
+      (chunk) => {
+        if (chunks.length === 0) {
+          inputBuffer.fill(0x21);
+          const innerChunks: Buffer[] = [];
+          protocol.renderStreaming(
+            { name: 'Inner', items: ['nested'], show: false },
+            (inner) => innerChunks.push(inner),
+            { entry: 'index-stream.html', requestPath: '/' },
+          );
+          nestedHtml = Buffer.concat(innerChunks).toString('utf8');
+        }
+        chunks.push(chunk);
+      },
+      { entry: 'index-stream.html', requestPath: '/' },
+    );
+
+    assert.ok(chunks.length >= 2, `expected semantic boundary flushes, got ${chunks.length}`);
+    assert.equal(Buffer.concat(chunks).toString('utf8'), expectedHtml);
+    assert.ok(nestedHtml.includes('Inner'));
+  });
+
+  test('propagates callback exceptions', () => {
+    const protocol = new Protocol(
+      build({ appDir, entry: 'index-stream.html', plugin: 'webui' }).protocol,
+    );
+    assert.throws(
+      () =>
+        protocol.renderStreaming(
+          { name: 'Boom', items: [], show: false },
+          () => {
+            throw new Error('streaming push callback failed');
+          },
+          { entry: 'index-stream.html', requestPath: '/' },
+        ),
+      /streaming push callback failed/,
+    );
+  });
+});
+
 describe('streamResponse', () => {
   const streamOptions = { entry: 'index-stream.html', requestPath: '/' };
 

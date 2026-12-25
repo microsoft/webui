@@ -298,6 +298,30 @@ impl<W: FlushWriter + ?Sized> ResponseWriter for StreamingSink<'_, W> {
         self.transport.write_raw_utf8_bytes(bytes)
     }
 
+    #[inline]
+    fn as_byte_buf_mut(&mut self) -> Option<&mut Vec<u8>> {
+        if self.opening_active {
+            return None;
+        }
+        if let Some(buf) = self.transport.as_byte_buf_mut() {
+            self.written |= 1;
+            return Some(buf);
+        }
+        None
+    }
+
+    #[inline]
+    fn as_string_mut(&mut self) -> Option<&mut String> {
+        if self.opening_active {
+            return None;
+        }
+        if let Some(out) = self.transport.as_string_mut() {
+            self.written |= 1;
+            return Some(out);
+        }
+        None
+    }
+
     fn write_boolean_attribute(&mut self, name: &str) -> Result<()> {
         if self.opening_active {
             crate::response_writer::append_boolean_attribute_to_string(&mut self.opening_buf, name);
@@ -545,11 +569,13 @@ impl WebUIHandler {
     /// Render every runtime boundary in document order as final.
     ///
     /// Uses one prepared render context and borrows the caller's state for the
-    /// complete traversal. Every compiler-selected flush still reaches the
-    /// transport, but the synchronous convenience path does not clone the state
-    /// or rebuild the continuation context at each boundary. Hosts that need
-    /// asynchronous work between occurrences should use
-    /// [`Self::stream_response`] or [`StreamingSession`].
+    /// complete traversal, avoiding state cloning and per-boundary context
+    /// teardown while coalescing transport flushes to committed `<boundary>`
+    /// checkpoints and the terminal record (omitting pre-boundary shell and
+    /// non-boundary component-span flushes). Hosts that need shell-first
+    /// delivery, asynchronous work between occurrences, out-of-order deferral,
+    /// or state updates should use [`Self::stream_response`] or
+    /// [`StreamingSession`].
     pub fn render_streaming<'a, S: crate::StateSource + ?Sized, W: FlushWriter + ?Sized>(
         &self,
         protocol: &'a Protocol,
@@ -557,7 +583,7 @@ impl WebUIHandler {
         options: &RenderOptions<'a>,
         writer: &'a mut W,
     ) -> Result<()> {
-        self.stream_response(protocol, options, writer)?
+        self.stream_response_one_shot(protocol, options, writer)?
             .render_all(state)
     }
 }

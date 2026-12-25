@@ -336,7 +336,8 @@ impl WebUIHandler {
                 (pending_deferred > 0).then_some(pending_deferred),
             ),
         };
-        if context.protocol.build_id.is_empty() {
+        let has_style_resources = component_styles.has_resources();
+        if context.protocol.build_id.is_empty() || (!first_checkpoint && !has_style_resources) {
             streaming_state(context)?.style_inventory_hex.clear();
         } else {
             let style_resource_index = context.style_resource_index;
@@ -416,12 +417,20 @@ impl WebUIHandler {
             context.writer,
             &mut context.json_scratch,
             WebUiBootstrap {
-                build_id: &context.protocol.build_id,
+                build_id: if first_checkpoint {
+                    &context.protocol.build_id
+                } else {
+                    ""
+                },
                 document_link_root: (first_checkpoint
                     && context.route_index.has_routes()
                     && has_link_strategy)
                     .then_some(context.entry_id),
-                style_inventory,
+                style_inventory: if first_checkpoint || has_style_resources {
+                    style_inventory
+                } else {
+                    ""
+                },
                 // Response-wide, like the route chain: the first record
                 // carries it to the browser before any range activates.
                 asset_base: first_checkpoint
@@ -473,7 +482,11 @@ impl WebUIHandler {
             // `</template>` so non-DPU browsers detect closure in O(1) on open streams.
             context.writer.write("</template>\n")?;
         }
-        flush_streaming_transport(context)?;
+        let should_flush =
+            !streaming_state(context)?.one_shot || matches!(record, RangeRecord::Boundary { .. });
+        if should_flush {
+            flush_streaming_transport(context)?;
+        }
         let target = usize::try_from(record.target())
             .map_err(|_| invalid_record_target_error(record.target()))?;
         if let RangeRecord::Boundary {

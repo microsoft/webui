@@ -395,6 +395,24 @@ pub trait ResponseWriter {
         None
     }
 
+    /// Borrow an underlying contiguous UTF-8 byte buffer when the writer
+    /// appends directly into a `Vec<u8>`, allowing AOT streaming components to
+    /// monomorphize writes without virtual dispatch.
+    #[doc(hidden)]
+    #[inline]
+    fn as_byte_buf_mut(&mut self) -> Option<&mut Vec<u8>> {
+        None
+    }
+
+    /// Borrow an underlying contiguous `String` buffer when the writer appends
+    /// directly into a `String`, allowing AOT streaming components to
+    /// monomorphize writes without virtual dispatch.
+    #[doc(hidden)]
+    #[inline]
+    fn as_string_mut(&mut self) -> Option<&mut String> {
+        None
+    }
+
     /// Finalize the output
     fn end(&mut self) -> Result<()>;
 
@@ -2228,6 +2246,44 @@ impl std::io::Write for ScriptSafeIoWriter<'_> {
     }
 }
 
+/// Escape any `</` byte pair inside `buf[start..]` to `<\/` in place.
+///
+/// The common case (no `</` in serialized state JSON) runs one SIMD `memchr`
+/// scan and returns immediately with zero allocation and zero shifting.
+#[inline]
+fn escape_script_close_in_place(buf: &mut Vec<u8>, start: usize) {
+    let slice = &buf[start..];
+    let Some(first_lt) = memchr::memchr(b'<', slice) else {
+        return;
+    };
+    // Count `</` occurrences inside `slice[first_lt..]`; exit early if none.
+    let mut extra = 0usize;
+    let mut scan = first_lt;
+    while let Some(rel) = END_TAG_OPENER.find(&slice[scan..]) {
+        extra += 1;
+        scan += rel + 2;
+    }
+    if extra == 0 {
+        return;
+    }
+    let old_len = buf.len();
+    buf.resize(old_len + extra, 0);
+    // Shift backward in-place from `old_len` down to `start + first_lt`, inserting `\` before `/`.
+    let mut read = old_len;
+    let mut write = old_len + extra;
+    let stop = start + first_lt;
+    while read > stop {
+        read -= 1;
+        let byte = buf[read];
+        write -= 1;
+        buf[write] = byte;
+        if byte == b'/' && read > stop && buf[read - 1] == b'<' {
+            write -= 1;
+            buf[write] = b'\\';
+        }
+    }
+}
+
 pub(crate) fn write_script_safe_json<T>(
     writer: &mut dyn ResponseWriter,
     scratch: &mut Vec<u8>,
@@ -2236,11 +2292,19 @@ pub(crate) fn write_script_safe_json<T>(
 where
     T: Serialize + ?Sized,
 {
-    // Byte-backed writers (e.g. AOT `BytesSink`) accept raw UTF-8 JSON bytes
-    // directly with zero scratch buffer allocation, zero duplicate memcpy, and
-    // zero redundant UTF-8 scan. Non-byte / chunked writers (e.g. `ChannelWriter`)
-    // batch through the request-local `scratch` buffer to avoid per-token
-    // virtual `write()` calls.
+    // Concrete byte-buffer writers (BytesSink, StreamingSink<Vec<u8>>, FlushBufferWriter)
+    // serialize directly into their Vec<u8> at full serde_json speed, then run one
+    // SIMD memchr scan over the appended slice — zero virtual calls, zero scratch
+    // allocation, and zero second memcpy.
+    if let Some(buf) = writer.as_byte_buf_mut() {
+        let start = buf.len();
+        serde_json::to_writer(&mut *buf, value).map_err(|error| {
+            buf.truncate(start);
+            HandlerError::Rendering(format!("failed to serialize JSON: {error}"))
+        })?;
+        escape_script_close_in_place(buf, start);
+        return Ok(());
+    }
     if writer.write_raw_utf8_bytes(&[]).is_some() {
         let mut adapter = ScriptSafeIoWriter::new(writer);
         let ser_res = serde_json::to_writer(&mut adapter, value);
@@ -2955,6 +3019,8 @@ pub(crate) fn write_webui_bootstrap<ComponentStyles: Serialize + ?Sized>(
             "buildId",
             bootstrap.build_id,
         )?;
+    }
+    if !bootstrap.build_id.is_empty() || !bootstrap.style_inventory.is_empty() {
         write_json_field(
             writer,
             scratch,
@@ -17330,10 +17396,10 @@ mod tests {
         assert!(writer.ended);
         assert_eq!(
             writer.flushes.len(),
-            3,
-            "bootstrap, boundary commit, and one coalesced terminal-tail flush"
+            2,
+            "coalesced head+boundary commit and one terminal-tail flush"
         );
-        let boundary_flush = &writer.output[writer.flushes[0]..writer.flushes[1]];
+        let boundary_flush = &writer.output[..writer.flushes[0]];
         assert!(boundary_flush.contains("<!--wb:0-->"));
         assert!(boundary_flush.contains("<!--/wb:0-->"));
         assert!(
@@ -17346,7 +17412,7 @@ mod tests {
         assert!(!writer.output.contains("id=\"webui-data\""));
         // The terminal flush commits the scriptless tail without manufacturing
         // another state/template projection.
-        let terminal_flush = &writer.output[writer.flushes[1]..writer.flushes[2]];
+        let terminal_flush = &writer.output[writer.flushes[0]..writer.flushes[1]];
         assert!(terminal_flush.contains("slow tail"));
         assert!(writer.output.contains("[1,4,0,{}]"));
         assert!(!writer.output.contains("[1,0,1,"));
@@ -18566,7 +18632,7 @@ mod tests {
             )
             .unwrap();
 
-        let first = &writer.output[writer.flushes[0]..writer.flushes[1]];
+        let first = &writer.output[..writer.flushes[0]];
         assert!(
             first.contains(r#""details-loading":"#),
             "relative-route pending metadata missing: {first}"
@@ -18704,7 +18770,7 @@ mod tests {
             )
             .unwrap();
 
-        let checkpoint = &writer.output[writer.flushes[0]..writer.flushes[1]];
+        let checkpoint = &writer.output[..writer.flushes[0]];
         for template in ["static-shell", "static-hidden", "route-shell", "route-page"] {
             assert!(
                 checkpoint.contains(&format!(r#""{template}":"#)),
@@ -18774,11 +18840,16 @@ mod tests {
 
         assert_eq!(
             writer.flushes.len(),
-            5,
-            "bootstrap, three boundary commits, and one terminal"
+            4,
+            "three boundary commits and one terminal flush"
         );
         let segment = |index: usize| -> &str {
-            &writer.output[writer.flushes[index]..writer.flushes[index + 1]]
+            let start = if index == 0 {
+                0
+            } else {
+                writer.flushes[index - 1]
+            };
+            &writer.output[start..writer.flushes[index]]
         };
         let b0 = segment(0);
         let b1 = segment(1);
@@ -18842,7 +18913,12 @@ mod tests {
             .unwrap();
 
         let segment = |index: usize| -> &str {
-            &writer.output[writer.flushes[index]..writer.flushes[index + 1]]
+            let start = if index == 0 {
+                0
+            } else {
+                writer.flushes[index - 1]
+            };
+            &writer.output[start..writer.flushes[index]]
         };
         let checkpoint_styles = |checkpoint: &str| -> Value {
             let script = checkpoint
@@ -18993,7 +19069,12 @@ mod tests {
         let writer = render_checkpoints_with_deferred_style(webui_protocol::CssStrategy::Module);
 
         let boundary = |index: usize| -> &str {
-            &writer.output[writer.flushes[index]..writer.flushes[index + 1]]
+            let start = if index == 0 {
+                0
+            } else {
+                writer.flushes[index - 1]
+            };
+            &writer.output[start..writer.flushes[index]]
         };
         let first = boundary(0);
         let second = boundary(1);
@@ -19042,7 +19123,7 @@ mod tests {
     #[test]
     fn streaming_checkpoint_style_catalog_keeps_deferred_css_without_an_import_map() {
         let writer = render_checkpoints_with_deferred_style(webui_protocol::CssStrategy::Style);
-        let first = &writer.output[writer.flushes[0]..writer.flushes[1]];
+        let first = &writer.output[..writer.flushes[0]];
         let (_, payload) = first
             .split_once(r#"<script type="application/json" data-webui-boundary nonce="css-nonce">"#)
             .unwrap();
@@ -19076,9 +19157,31 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 writer.flushes.len(),
-                count + 2,
-                "expected bootstrap + boundaries + terminal flushes for {count} boundaries"
+                count + 1,
+                "expected boundaries + terminal flushes for {count} boundaries"
             );
+        }
+    }
+
+    #[test]
+    fn escape_script_close_in_place_handles_edge_cases() {
+        for (input, expected) in [
+            ("", ""),
+            (r#"{"a":1,"b":"plain"}"#, r#"{"a":1,"b":"plain"}"#),
+            (r#"{"a":"1 < 2 > 0"}"#, r#"{"a":"1 < 2 > 0"}"#),
+            (r#"{"a":"</script>"}"#, r#"{"a":"<\/script>"}"#),
+            (
+                r#"{"a":"</script></style><//"}"#,
+                r#"{"a":"<\/script><\/style><\//"}"#,
+            ),
+            (r#"{"a":"trailing <"}"#, r#"{"a":"trailing <"}"#),
+        ] {
+            let mut buf = b"prefix:".to_vec();
+            let start = buf.len();
+            buf.extend_from_slice(input.as_bytes());
+            escape_script_close_in_place(&mut buf, start);
+            assert_eq!(std::str::from_utf8(&buf[start..]).unwrap(), expected);
+            assert_eq!(&buf[..start], b"prefix:");
         }
     }
 

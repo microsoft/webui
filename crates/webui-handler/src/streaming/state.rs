@@ -81,6 +81,7 @@ pub(super) struct StateUpdatePlan {
 /// Owned state retained between calls by borrowed and host-owned sessions.
 pub(crate) struct StreamingProgress {
     pub(crate) check_root_openings: bool,
+    pub(super) one_shot: bool,
     pub(super) head_marker_emitted: bool,
     pub(super) active_boundary: Option<u32>,
     pub(super) current_span: Option<u32>,
@@ -124,6 +125,7 @@ impl StreamingProgress {
         let style_inventory_bytes = style_resource_count.div_ceil(8);
         Self {
             check_root_openings,
+            one_shot: false,
             head_marker_emitted: false,
             active_boundary: None,
             current_span: None,
