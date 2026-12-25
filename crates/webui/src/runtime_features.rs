@@ -391,6 +391,7 @@ fn scan_source_scripts(root: &Path) -> Option<SourceScanSummary> {
     let mut summary = SourceScanSummary::default();
     let mut dirs = vec![root.to_path_buf()];
     let mut scanned_files = 0_usize;
+    let mut scanner = webui_projection::StaticImportScanner::new();
 
     while let Some(dir) = dirs.pop() {
         let entries = fs::read_dir(&dir).ok()?;
@@ -421,7 +422,9 @@ fn scan_source_scripts(root: &Path) -> Option<SourceScanSummary> {
                 return None;
             }
             let text = fs::read_to_string(&path).ok()?;
-            inspect_script_text(&text, &mut summary);
+            if !inspect_script_text(&mut scanner, &path, &text, &mut summary) {
+                return None;
+            }
         }
     }
 
@@ -435,32 +438,52 @@ fn is_script_path(path: &Path) -> bool {
     )
 }
 
-fn inspect_script_text(text: &str, summary: &mut SourceScanSummary) {
-    if text.contains("createElement") || text.contains("defineComponentAsset") {
-        summary.has_client_create = true;
-    }
-    if text.contains("@microsoft/webui-framework/streaming") {
+fn apply_source_specifier(specifier: &str, summary: &mut SourceScanSummary) {
+    if specifier.starts_with("@microsoft/webui-framework/streaming") {
         summary.has_streaming_import = true;
     }
-    if text.contains("@microsoft/webui-framework/hydration")
-        || text.contains("@microsoft/webui-framework/lazy-hydration")
-        || text.contains("@microsoft/webui-framework/interaction-hydration")
-        || text.contains("@microsoft/webui-framework/island-delegation")
+    if specifier.starts_with("@microsoft/webui-framework/hydration")
+        || specifier.starts_with("@microsoft/webui-framework/lazy-hydration")
+        || specifier.starts_with("@microsoft/webui-framework/interaction-hydration")
+        || specifier.starts_with("@microsoft/webui-framework/island-delegation")
     {
         summary.has_hydration_import = true;
     }
-    if text.contains("@microsoft/webui-delivery") {
+    if specifier == "@microsoft/webui-delivery"
+        || specifier.starts_with("@microsoft/webui-delivery/")
+    {
         summary.has_router_import = true;
     }
-    if text.contains("@microsoft/webui-framework/lazy")
-        || text.contains("@microsoft/webui-framework/virtual/")
-        || text.contains("lazy.webui")
+    if specifier.starts_with("@microsoft/webui-framework/lazy")
+        || specifier.starts_with("@microsoft/webui-framework/virtual/")
     {
         summary.has_lazy_or_virtual_import = true;
     }
-    if text.contains("@microsoft/webui-framework/form") {
+    if specifier.starts_with("@microsoft/webui-framework/form") {
         summary.has_form_import = true;
     }
+}
+
+fn inspect_script_text(
+    scanner: &mut webui_projection::StaticImportScanner,
+    path: &Path,
+    text: &str,
+    summary: &mut SourceScanSummary,
+) -> bool {
+    if text.contains("createElement") || text.contains("defineComponentAsset") {
+        summary.has_client_create = true;
+    }
+    if text.contains("lazy.webui") {
+        summary.has_lazy_or_virtual_import = true;
+    }
+    let mut defined_tags = Vec::new();
+    let Some(specifiers) = scanner.scan_ownership(path, text, &mut defined_tags) else {
+        return false;
+    };
+    for specifier in &specifiers {
+        apply_source_specifier(specifier, summary);
+    }
+    true
 }
 
 #[cfg(test)]
@@ -796,6 +819,17 @@ mod tests {
                 "expected FEATURE_HYDRATE for .{ext} CommonJS hydration require"
             );
         }
+
+        // Unicode-escaped hydration specifier is decoded by StaticImportScanner.
+        let escaped_dir = tempfile::tempdir()?;
+        fs::write(
+            escaped_dir.path().join("escaped.ts"),
+            "import '@microsoft/webui-framework/\\u0068ydration.js';\n",
+        )?;
+        assert_eq!(
+            refine_runtime_features_for_source(&protocol, 0, escaped_dir.path()),
+            FEATURE_HYDRATE
+        );
         Ok(())
     }
 }

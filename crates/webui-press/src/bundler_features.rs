@@ -131,7 +131,7 @@ fn find_closing_tag_end(bytes: &[u8], mut i: usize, tag: &[u8]) -> usize {
             && bytes[i + 2..i + 2 + tag.len()].eq_ignore_ascii_case(tag)
         {
             let next = bytes[i + 2 + tag.len()];
-            if next.is_ascii_whitespace() || next == b'>' {
+            if next.is_ascii_whitespace() || next == b'>' || next == b'/' {
                 return (find_tag_close(bytes, i + 2 + tag.len()) + 1).min(bytes.len());
             }
         }
@@ -259,6 +259,10 @@ fn should_skip_tag_body(tag: &[u8], is_component: bool) -> bool {
             && (tag.eq_ignore_ascii_case(b"pre") || tag.eq_ignore_ascii_case(b"code")))
 }
 
+fn is_foreign_root_tag(tag: &[u8]) -> bool {
+    tag.eq_ignore_ascii_case(b"svg") || tag.eq_ignore_ascii_case(b"math")
+}
+
 /// Single-pass HTML scanner that checks opening tags and their attributes (and
 /// `{{{` raw interpolations outside protected blocks), exiting immediately once
 /// all HTML-derivable feature bits are already set.
@@ -268,6 +272,7 @@ fn scan_press_html_features(text: &str, is_component: bool, mask: &mut u32) {
     }
     let bytes = text.as_bytes();
     let mut i = 0;
+    let mut foreign_depth = 0_usize;
     while i < bytes.len() {
         if (*mask & ALL_HTML_FEATURE_BITS) == ALL_HTML_FEATURE_BITS {
             return;
@@ -290,6 +295,22 @@ fn scan_press_html_features(text: &str, is_component: bool, mask: &mut u32) {
                 .windows(3)
                 .position(|w| w == b"-->")
                 .map_or(bytes.len(), |pos| start + pos + 3);
+            continue;
+        }
+        if foreign_depth > 0 && bytes.get(i + 1) == Some(&b'/') {
+            let tag_start = i + 2;
+            let mut tag_end = tag_start;
+            while tag_end < bytes.len()
+                && !bytes[tag_end].is_ascii_whitespace()
+                && bytes[tag_end] != b'/'
+                && bytes[tag_end] != b'>'
+            {
+                tag_end += 1;
+            }
+            if is_foreign_root_tag(&bytes[tag_start..tag_end]) {
+                foreign_depth -= 1;
+            }
+            i = (find_tag_close(bytes, tag_end) + 1).min(bytes.len());
             continue;
         }
         if i + 1 >= bytes.len() || !bytes[i + 1].is_ascii_alphabetic() {
@@ -318,8 +339,12 @@ fn scan_press_html_features(text: &str, is_component: bool, mask: &mut u32) {
             .find(|b| !b.is_ascii_whitespace())
             .is_some_and(|&b| b == b'/');
         i = (tag_close + 1).min(bytes.len());
-        if !self_closing && should_skip_tag_body(tag, is_component) {
-            i = find_closing_tag_end(bytes, i, tag);
+        if !self_closing {
+            if is_foreign_root_tag(tag) {
+                foreign_depth += 1;
+            } else if foreign_depth == 0 && should_skip_tag_body(tag, is_component) {
+                i = find_closing_tag_end(bytes, i, tag);
+            }
         }
     }
 }
@@ -908,20 +933,44 @@ mod tests {
     fn raw_text_elements_custom_tag_delimiters_escaped_specifiers_and_inline_limits() -> TestResult
     {
         // `<script>` inside `<textarea>` is RCDATA text and must not consume a following `<for>`.
-        let rcdata_mask = derive_press_runtime_features(
+        // Also verify `/` after a raw-text closing tag name (`</textarea/>`) terminates raw text.
+        for snippet in [
+            "<textarea><script></textarea><for each=\"x in xs\"><li>{{x}}</li></for>",
+            "<textarea></textarea/><for each=\"x in xs\"><li>{{x}}</li></for>",
+        ] {
+            let rcdata_mask =
+                derive_press_runtime_features(&[], None, &[], &[snippet], Path::new("."));
+            assert_eq!(
+                rcdata_mask,
+                webui::FEATURE_HYDRATE
+                    | webui::FEATURE_FORMS
+                    | webui::FEATURE_FOR
+                    | webui::FEATURE_CLIENT_MOUNT,
+                "unexpected mask for {snippet}"
+            );
+        }
+
+        // Foreign SVG/MathML `<textarea>` and `<noscript>` are not HTML raw-text elements,
+        // so live directives inside them must still be scanned.
+        let svg_mask = derive_press_runtime_features(
             &[],
             None,
             &[],
-            &["<textarea><script></textarea><for each=\"x in xs\"><li>{{x}}</li></for>"],
+            &["<svg><textarea><if condition=\"show\"><g /></if></textarea></svg>"],
             Path::new("."),
         );
-        assert_eq!(
-            rcdata_mask,
-            webui::FEATURE_HYDRATE
-                | webui::FEATURE_FORMS
-                | webui::FEATURE_FOR
-                | webui::FEATURE_CLIENT_MOUNT
+        assert_ne!(svg_mask & webui::FEATURE_CONDITIONS, 0);
+        assert_ne!(svg_mask & webui::FEATURE_CLIENT_MOUNT, 0);
+
+        let math_mask = derive_press_runtime_features(
+            &[],
+            None,
+            &[],
+            &["<math><noscript><for each=\"x in xs\"><mi>{{x}}</mi></for></noscript></math>"],
+            Path::new("."),
         );
+        assert_ne!(math_mask & webui::FEATURE_FOR, 0);
+        assert_ne!(math_mask & webui::FEATURE_CLIENT_MOUNT, 0);
 
         // Custom elements starting with `script` or `style` (e.g. `_`/`.` in tag name) must not skip bodies.
         let custom_tag_mask = derive_press_runtime_features(
