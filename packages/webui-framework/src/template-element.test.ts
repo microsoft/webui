@@ -2015,6 +2015,54 @@ describe('TemplateElement — hydration lifecycle exceptions', () => {
     const threeReconn = runScenario(['a', 'b', 'c'], true);
     assert.deepEqual(threeReconn.afterDisconnect, ['a=1', 'sib=s'], 'neither b nor c may run while disconnected');
     assert.deepEqual(threeReconn.finalLog, ['a=1', 'sib=s', 'b=2', 'c=3'], 'all unprocessed Set paths must replay on reconnect');
+
+    // Single dirty path + computed getters (wildcards) interrupted by disconnect:
+    // wildcards must skip while disconnected and replay once on same-turn reconnect.
+    class WildcardHost extends TemplateElement {
+      a = 'init';
+      get doubled(): string { return `${this.a}!`; }
+      get tripled(): string { return `${this.a}?`; }
+      protected override $on(): ReadonlySet<string> { return new Set(['a']); }
+    }
+    const wcMeta: TemplateMeta = {
+      v: 8,
+      h: '',
+      tx: [[[0, 0], [0]], [[0, 1], [1]], [[0, 2], [2]]],
+      dp: { a: [0], doubled: [1], tripled: [2] },
+      p: ['a', 'doubled', 'tripled'],
+    };
+    const wcLog: string[] = [];
+    const makeWcNode = (label: string, onWrite?: () => void) => {
+      const node = { data: '' } as CharacterData;
+      Object.defineProperty(node, 'data', {
+        get: () => '',
+        set(val: string) { wcLog.push(`${label}=${val}`); onWrite?.(); },
+      });
+      return node;
+    };
+    const wcHost = new WildcardHost();
+    const wcNodeA = makeWcNode('a', () => {
+      (wcHost as unknown as { isConnected: boolean }).isConnected = false;
+      wcHost.disconnectedCallback();
+    });
+    const wcNodeD = makeWcNode('doubled');
+    const wcNodeT = makeWcNode('tripled');
+    Object.assign(wcHost, {
+      tagName: 'test-wildcard-disconnected-mid-render',
+      isConnected: true,
+      $meta: wcMeta,
+      $hydrated: true,
+      $ready: true,
+      $mp: 2,
+      $root: { meta: wcMeta, container: null, nodes: [], targets: [wcNodeA, wcNodeD, wcNodeT], conds: [], repeats: [] },
+    });
+    wcHost.a = 'live';
+    wcHost[REQUEST_UPDATE]('a');
+    wcHost.$flush();
+    assert.deepEqual(wcLog, ['a=live'], 'computed getters must not update after disconnect during the only dirty path');
+    (wcHost as unknown as { isConnected: boolean }).isConnected = true;
+    wcHost.connectedCallback();
+    assert.deepEqual(wcLog, ['a=live', 'doubled=live!', 'tripled=live?'], 'same-turn reconnect must refresh all pending computed getters once');
   });
 });
 

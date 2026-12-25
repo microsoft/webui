@@ -964,8 +964,8 @@ export class TemplateElement extends HTMLElement {
       return;
     }
     if (this.$root !== STATIC_CLIENT_VIEW) this.$disposeInstance(this.$root, false, true);
-    this.$root = this.$dp = null;
-    this.$dp2 = undefined;
+    this.$root = null;
+    clearDirty(this);
     this.$wc = undefined;
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) this.$pw = undefined;
     this.$hydrated = this.$dm = false;
@@ -1235,8 +1235,7 @@ export class TemplateElement extends HTMLElement {
     }
 
     // Explicit full refresh, not a reactive write.
-    this.$dp = null;
-    this.$dp2 = undefined;
+    clearDirty(this);
     const tracked = queueRenderWork(this, UPDATE_WORK, true);
     const previous = tracked ? renderWork?.n(this) : undefined;
     try {
@@ -1320,10 +1319,7 @@ export class TemplateElement extends HTMLElement {
   ): void {
     if (!this[RENDER_PENDING]) return;
     const root = this.$root;
-    if (!this.$ready || !root) {
-      this.$dp = null;
-      this.$dp2 = undefined;
-    }
+    if (!this.$ready || !root) clearDirty(this);
     if (!this.$dp || isDisconnected(this)) return finishRender(this);
     const previousRelaxed = relaxedPartialHost;
     relaxedPartialHost = this;
@@ -1332,8 +1328,7 @@ export class TemplateElement extends HTMLElement {
         // Detach the current batch so re-entrant writes are not consumed by it.
         const dirty = this.$dp;
         let dirty2 = this.$dp2;
-        this.$dp = null;
-        this.$dp2 = undefined;
+        clearDirty(this);
 
         const paths = typeof dirty === 'string' ? undefined : dirty.values();
         let path = paths ? paths.next().value : dirty as string;
@@ -1345,10 +1340,12 @@ export class TemplateElement extends HTMLElement {
             dirty2 = undefined;
           }
         } finally {
-          // Retain only the unprocessed tail after a mid-render disconnect or throw.
+          // Retain only the unprocessed tail (and pending wildcard refresh on
+          // disconnect) after a mid-render disconnect or throw.
           if (path && this.$root === root) {
             if (paths) for (const remaining of paths) markDirty(this, remaining);
             else if (dirty2) markDirty(this, dirty2);
+            if (!this.$dp && isDisconnected(this) && resolveWildcards(this)) this.$dp = '*';
           }
         }
         // Update wildcard roots once per flush when the batch completed on the live root.
@@ -2532,7 +2529,7 @@ function installStyles(
 }
 
 function deliverHydration(this: TemplateElement): void {
-  if (!this['$mp']) this['$mp'] = MOUNTED;
+  this['$mp'] ||= MOUNTED;
   if (!this['$ra']()) return;
   if (this['$mp'] === MOUNTED) {
     this['$mp'] = HYDRATION_NOTIFIED;
@@ -2685,7 +2682,7 @@ function mountTemplate(
   } else if (!shadowInit && host.firstChild) {
     isSSR = true;
   } else if (renderShadow) {
-    freshShadow = shadow === null;
+    freshShadow = !shadow;
     if (resetClientShadow) {
       componentStyleRuntime?.cb?.(renderShadow.children);
       renderShadow.replaceChildren();
@@ -2896,6 +2893,11 @@ function isDisconnected(host: TemplateElement): unknown {
   return (host['$dq']! & 1) || (host['$mp'] && !host.isConnected);
 }
 
+function clearDirty(host: TemplateElement): void {
+  host['$dp'] = null;
+  host['$dp2'] = undefined;
+}
+
 function markDirty(host: TemplateElement, path: string): void {
   const dirty = host['$dp'];
   if (!dirty || dirty === path) host['$dp'] = path;
@@ -2903,7 +2905,7 @@ function markDirty(host: TemplateElement, path: string): void {
     const dirty2 = host['$dp2'];
     if (!dirty2 || dirty2 === path) host['$dp2'] = path;
     else {
-      host['$dp'] = new Set<string>().add(dirty).add(dirty2).add(path);
+      host['$dp'] = new Set([dirty, dirty2, path]);
       host['$dp2'] = undefined;
     }
   } else dirty.add(path);

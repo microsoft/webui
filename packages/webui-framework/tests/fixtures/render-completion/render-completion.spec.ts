@@ -1848,16 +1848,22 @@ test('nested $flush() inside a child callback draining a sibling that removes th
     }>('test-completion-child')!;
     const parent = root.parentElement!;
 
-    // Create a sibling WebUI host whose render callback removes `root`.
-    const sibling = document.createElement('test-completion-child') as HTMLElement & {
+    // Create a sibling <test-completion-root> whose nested child binding is
+    // written ONLY during siblingRoot's [RENDER]() (never synchronously inside
+    // `siblingRoot.value = '200'`).
+    const siblingRoot = document.createElement('test-completion-root') as HTMLElement & {
+      value: string;
+    };
+    parent.appendChild(siblingRoot);
+    const siblingChild = siblingRoot.shadowRoot!.querySelector<HTMLElement & {
       value: string;
       valueChanged(o: unknown, n: string): void;
-    };
-    parent.appendChild(sibling);
+    }>('test-completion-child')!;
     const origChildChanged = Object.getPrototypeOf(child).valueChanged as (o: unknown, n: string) => void;
 
     let siblingDisconnectedRoot = false;
-    sibling.valueChanged = function (o, n) {
+    let nestedFlushEntered = false;
+    siblingChild.valueChanged = function (o, n) {
       origChildChanged.call(this, o, n);
       if (n === '200' && !siblingDisconnectedRoot) {
         siblingDisconnectedRoot = true;
@@ -1867,20 +1873,24 @@ test('nested $flush() inside a child callback draining a sibling that removes th
     child.valueChanged = function (o, n) {
       origChildChanged.call(this, o, n);
       if (n === '55') {
-        // Re-entrantly drain the queued sibling while root's [RENDER]() still has
-        // `showAction` and `html` pending.
+        nestedFlushEntered = true;
+        // Re-entrantly drain the queued siblingRoot while root's [RENDER]() still
+        // has `showAction` and `html` pending.
         this.$flush();
       }
     };
 
-    // Dirty three paths on root (`value`, `showAction`, `html`) plus a queued sibling update.
+    // Dirty three paths on root (`value`, `showAction`, `html`) plus a queued siblingRoot update.
     root.showAction = false;
     root.html = '';
     root.$flush();
     root.value = '55';
     root.showAction = true;
     root.html = 'replayed';
-    sibling.value = '200';
+    siblingRoot.value = '200';
+    // Verify sibling setter did NOT disconnect root prematurely before outer $flush().
+    const connectedBeforeOuterFlush = root.isConnected;
+    const disconnectedBeforeOuterFlush = siblingDisconnectedRoot;
     root.$flush();
 
     const buttonsWhileDisconnected = root.shadowRoot!.querySelectorAll('button').length;
@@ -1893,8 +1903,11 @@ test('nested $flush() inside a child callback draining a sibling that removes th
     const buttonsAfterReconnect = root.shadowRoot!.querySelectorAll('button').length;
     const rawAfterReconnect = root.shadowRoot!.querySelector('.raw')!.textContent;
 
-    sibling.remove();
+    siblingRoot.remove();
     return {
+      connectedBeforeOuterFlush,
+      disconnectedBeforeOuterFlush,
+      nestedFlushEntered,
       siblingDisconnectedRoot,
       isConnectedAfterFlush,
       buttonsWhileDisconnected,
@@ -1905,6 +1918,9 @@ test('nested $flush() inside a child callback draining a sibling that removes th
   });
 
   expect(result).toEqual({
+    connectedBeforeOuterFlush: true,
+    disconnectedBeforeOuterFlush: false,
+    nestedFlushEntered: true,
     siblingDisconnectedRoot: true,
     isConnectedAfterFlush: false,
     buttonsWhileDisconnected: 1,
