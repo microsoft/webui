@@ -1903,24 +1903,24 @@ export class TemplateElement extends HTMLElement {
       const count = end - start;
       const frag = count > 1 ? document.createDocumentFragment() : null;
       // When replacing existing rows (`beforeInsert`), stage instances separately
-      // until all items mount cleanly so exceptions never leave disposed zombies.
-      const staged = beforeInsert ? new Array<TemplateInstance>(count) : null;
-      let cursor = outStart;
+      // until all items mount and insert cleanly so exceptions never leave detached zombies.
+      const dst = beforeInsert ? new Array<TemplateInstance>(count) : out;
+      let cursor = beforeInsert ? 0 : outStart;
       for (let idx = start; idx < end; idx++) {
         const inst = mountBpOne(bm!, bp, bpEl, items[idx], rep.itemVar, rep.scope, rep.owner, container);
         if (frag) frag.appendChild(inst.nodes[0]);
-        if (staged) staged[idx - start] = inst;
-        else out[cursor++] = inst;
+        dst[cursor++] = inst;
       }
-      if (staged) ref = beforeInsert!();
-      if (count > 0) container.insertBefore(frag ?? (staged ? staged[0] : out[outStart]).nodes[0], ref);
-      if (staged) {
+      if (beforeInsert) ref = beforeInsert();
+      if (count > 0) container.insertBefore(frag ?? dst[cursor - count].nodes[0], ref);
+      if (beforeInsert) {
         const n = out.length;
         if (n > outStart) {
           out.length = n + count;
           out.copyWithin(outStart + count, outStart, n);
         }
-        for (let i = 0; i < count; i++) out[cursor++] = staged[i];
+        for (let i = 0; i < count; i++) out[outStart + i] = dst[i];
+        cursor = outStart + count;
       }
       return cursor;
     }

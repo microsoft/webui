@@ -2349,6 +2349,107 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
       syncRepeat(bpHost, bpRep);
       assert.deepEqual(bpBox.labels(), ['b0', 'b3', 'b4'], 'retry after failed pureBatch prepend inserts in exact order');
       assert.deepEqual(bpRep.keyState!.keys, ['b0', 'b3', 'b4']);
+
+      // 7. Failed move during [a,b,c] -> [c,a] must not leak `b` in state.map into a
+      //    subsequent deletion-only full reconciliation to [b,c].
+      const leakBox = new LinkedContainer();
+      const leakAnchor = makeLinkedNode(8, 'leak-anchor');
+      leakBox.insertBefore(leakAnchor, null);
+      const la = { id: 'a' }, lb = { id: 'b' }, lc = { id: 'c' };
+      let leakList = [la, lb, lc];
+      const leakInsts = leakList.map((v) => {
+        const el = makeLinkedNode(1, v.id);
+        leakBox.insertBefore(el, null);
+        const inst = itemInstance(v);
+        inst.meta = rowMeta;
+        inst.container = leakBox as unknown as ParentNode & Node;
+        inst.nodes = [el as unknown as Node];
+        return inst;
+      });
+      let failLeakMove = true;
+      const leakHost: RepeatHost = {
+        ...repeatHost(leakList, [], [], [], []),
+        $resolveValue: () => leakList,
+        $removeInstance: (inst) => {
+          for (const n of inst.nodes) {
+            const ln = n as unknown as LinkedNode;
+            ln.parentNode?.removeChild(ln);
+          }
+        },
+        $insertInstanceBefore: (ref, cont, inst) => {
+          if (failLeakMove) {
+            failLeakMove = false;
+            throw new Error('leak move failed');
+          }
+          insertLinkedInstanceBefore(ref, cont, inst);
+        },
+      };
+      const leakRep = keyedRepeatBinding(leakList, leakInsts, 'id', ['a', 'b', 'c']);
+      leakRep.container = leakBox as unknown as ParentNode & Node;
+      leakRep.start = leakAnchor as unknown as Comment;
+      leakList = [lc, la];
+      assert.throws(() => syncRepeat(leakHost, leakRep), /leak move failed/);
+      assert.equal(leakRep.keyState!.map.size, 0, 'failed placement must clear scratch map');
+      leakList = [lb, lc];
+      syncRepeat(leakHost, leakRep, true);
+      assert.deepEqual(leakBox.labels(), ['b', 'c'], 'surviving row b must not be deleted by stale map entry');
+      assert.deepEqual(leakRep.keyState!.keys, ['b', 'c']);
+
+      // 8. Throwing insertion after an earlier new run succeeded ([a,b,c] -> [x,a,y,b,c]:
+      //    `y` inserts cleanly, then `x` throws) must roll back `y` so retry never duplicates it.
+      const rbBox = new LinkedContainer();
+      const rbAnchor = makeLinkedNode(8, 'rb-anchor');
+      rbBox.insertBefore(rbAnchor, null);
+      const ra = { id: 'a' }, rb = { id: 'b' }, rc = { id: 'c' };
+      const rx = { id: 'x' }, ry = { id: 'y' };
+      let rbList = [ra, rb, rc];
+      const rbInsts = rbList.map((v) => {
+        const el = makeLinkedNode(1, v.id);
+        rbBox.insertBefore(el, null);
+        const inst = itemInstance(v);
+        inst.meta = rowMeta;
+        inst.container = rbBox as unknown as ParentNode & Node;
+        inst.nodes = [el as unknown as Node];
+        return inst;
+      });
+      let failXInsert = true;
+      const rbHost: RepeatHost = {
+        ...repeatHost(rbList, [], [], [], []),
+        $resolveValue: () => rbList,
+        $createBlockInstance: (_b, scope, parent, cont) => {
+          const id = (scope!.value as { id: string }).id;
+          const el = makeLinkedNode(1, id);
+          return {
+            meta: rowMeta, scope, parent, container: cont,
+            nodes: [el as unknown as Node],
+            targets: [], conds: [], repeats: [],
+          };
+        },
+        $removeInstance: (inst) => {
+          for (const n of inst.nodes) {
+            const ln = n as unknown as LinkedNode;
+            ln.parentNode?.removeChild(ln);
+          }
+        },
+        $insertInstanceBefore: (ref, cont, inst) => {
+          const id = (inst.scope!.value as { id: string }).id;
+          if (failXInsert && id === 'x') {
+            failXInsert = false;
+            throw new Error('x insert failed');
+          }
+          insertLinkedInstanceBefore(ref, cont, inst);
+        },
+      };
+      const rbRep = keyedRepeatBinding(rbList, rbInsts, 'id', ['a', 'b', 'c']);
+      rbRep.container = rbBox as unknown as ParentNode & Node;
+      rbRep.start = rbAnchor as unknown as Comment;
+      rbList = [rx, ra, ry, rb, rc];
+      assert.throws(() => syncRepeat(rbHost, rbRep), /x insert failed/);
+      assert.deepEqual(rbBox.labels(), ['a', 'b', 'c'], 'inserted y must be rolled back when x insertion throws');
+      assert.deepEqual(rbRep.keyState!.keys, ['a', 'b', 'c']);
+      syncRepeat(rbHost, rbRep);
+      assert.deepEqual(rbBox.labels(), ['x', 'a', 'y', 'b', 'c'], 'retry inserts x and y exactly once without duplicating y');
+      assert.deepEqual(rbRep.keyState!.keys, ['x', 'a', 'y', 'b', 'c']);
     } finally {
       console.warn = origWarn;
     }
