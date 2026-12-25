@@ -434,7 +434,7 @@ fn scan_source_scripts(root: &Path, parse_imports: bool) -> Option<SourceScanSum
                 return None;
             }
             let text = fs::read_to_string(&path).ok()?;
-            inspect_script_text(scanner.as_mut(), &path, &text, &mut summary);
+            inspect_script_text(root, scanner.as_mut(), &path, &text, &mut summary);
         }
     }
 
@@ -446,6 +446,26 @@ fn is_script_path(path: &Path) -> bool {
         path.extension().and_then(|ext| ext.to_str()),
         Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "mts" | "cjs" | "cts")
     )
+}
+
+fn relative_specifier_escapes_root(root: &Path, owner_dir: Option<&Path>, specifier: &str) -> bool {
+    let Some(rel_dir) = owner_dir.and_then(|dir| dir.strip_prefix(root).ok()) else {
+        return true;
+    };
+    let mut depth = rel_dir.components().count();
+    for segment in specifier.split(['/', '\\']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            _ => depth += 1,
+        }
+    }
+    false
 }
 
 fn apply_source_specifier(specifier: &str, summary: &mut SourceScanSummary) {
@@ -475,6 +495,7 @@ fn apply_source_specifier(specifier: &str, summary: &mut SourceScanSummary) {
 }
 
 fn inspect_script_text(
+    root: &Path,
     scanner: Option<&mut webui_projection::StaticImportScanner>,
     path: &Path,
     text: &str,
@@ -492,8 +513,15 @@ fn inspect_script_text(
     let mut defined_tags = Vec::new();
     match scanner.scan_ownership(path, text, &mut defined_tags) {
         Some(specifiers) => {
+            let owner_dir = path.parent();
             for specifier in &specifiers {
-                apply_source_specifier(specifier, summary);
+                if specifier.starts_with('.') {
+                    if relative_specifier_escapes_root(root, owner_dir, specifier) {
+                        summary.has_uninspectable_imports = true;
+                    }
+                } else {
+                    apply_source_specifier(specifier, summary);
+                }
             }
         }
         None => {
@@ -859,6 +887,34 @@ mod tests {
             FEATURE_CLIENT_MOUNT | FEATURE_STREAMING | FEATURE_FORMS | FEATURE_HYDRATE
         );
         assert!(!source_may_create_client_elements(mixed_dir.path()));
+
+        // Relative imports staying inside `source_dir` keep mask narrow, while
+        // relative imports escaping `source_dir` (`../shared/boot.ts`) retain fallback bits.
+        let nested_dir = tempfile::tempdir()?;
+        fs::create_dir_all(nested_dir.path().join("pages"))?;
+        fs::create_dir_all(nested_dir.path().join("utils"))?;
+        fs::write(
+            nested_dir.path().join("utils/helper.ts"),
+            "export const x = 1;\n",
+        )?;
+        fs::write(
+            nested_dir.path().join("pages/home.ts"),
+            "import { x } from '../utils/helper.ts';\nexport const y = x;\n",
+        )?;
+        assert_eq!(
+            refine_runtime_features_for_source(&protocol, 0, nested_dir.path()),
+            0
+        );
+
+        let escape_dir = tempfile::tempdir()?;
+        fs::write(
+            escape_dir.path().join("index.ts"),
+            "import '../shared/boot.ts';\n",
+        )?;
+        assert_eq!(
+            refine_runtime_features_for_source(&protocol, 0, escape_dir.path()),
+            FEATURE_CLIENT_MOUNT | FEATURE_STREAMING | FEATURE_FORMS | FEATURE_HYDRATE
+        );
         Ok(())
     }
 
