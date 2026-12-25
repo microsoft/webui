@@ -18,10 +18,10 @@ type StreamedState = Record<string, unknown> | undefined;
  * prior non-empty snapshot in O(1) retained memory.
  */
 let lastRangeSequence: number | undefined;
-let lastRangeState: StreamedState;
+let lastRangeState: Record<string, unknown> | undefined;
 
 function cloneState(s: Record<string, unknown>): Record<string, unknown> {
-  for (const v of Object.values(s)) if (v && typeof v === 'object') return structuredClone(s);
+  for (const k in s) if (s[k] && typeof s[k] === 'object') return structuredClone(s);
   return { ...s };
 }
 
@@ -42,51 +42,50 @@ export function resolveRangeState(
 ): StreamedState {
   const { stateRef: reference, stateDelta: delta, state: incoming } = payload;
   if (reference === undefined) {
-    if (delta !== undefined) {
-      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) bad('streaming state delta is missing its stateRef');
+    if (delta !== undefined || (incoming !== undefined && !isObj(incoming))) {
+      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+        bad(
+          delta !== undefined
+            ? 'streaming state delta is missing its stateRef'
+            : 'streaming range state must be an object',
+        );
+      }
       badState();
     }
-    if (incoming !== undefined && !isObj(incoming)) {
-      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) bad('streaming range state must be an object');
-      badState();
-    }
-    if (incoming && Object.keys(incoming).length) {
-      lastRangeSequence = sequence;
-      lastRangeState = cloneState(incoming);
+    if (incoming) {
+      for (const _ in incoming) {
+        lastRangeSequence = sequence;
+        lastRangeState = cloneState(incoming);
+        break;
+      }
     }
     return incoming;
   }
 
-  if ((reference >>> 0) !== reference || reference >= sequence) {
-    if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) bad(`invalid streaming state reference ${String(reference)}`);
-    badState();
-  }
-  if (incoming !== undefined) {
-    if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) bad('referenced streaming state must not include complete state');
-    badState();
-  }
-  if (reference !== lastRangeSequence) {
+  if (
+    (reference >>> 0) !== reference
+    || reference >= sequence
+    || incoming !== undefined
+    || reference !== lastRangeSequence
+    || (delta !== undefined && !isObj(delta))
+  ) {
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-      bad(`streaming state reference ${reference} has no prior range record`);
+      bad(
+        (reference >>> 0) !== reference || reference >= sequence
+          ? `invalid streaming state reference ${String(reference)}`
+          : incoming !== undefined
+            ? 'referenced streaming state must not include complete state'
+            : reference !== lastRangeSequence
+              ? `streaming state reference ${reference} has no prior range record`
+              : 'streaming state delta must be an object',
+      );
     }
     badState();
   }
-
-  if (delta !== undefined && !isObj(delta)) {
-    if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) bad('streaming state delta must be an object');
-    badState();
-  }
-  let state = lastRangeState;
-  if (delta !== undefined && Object.keys(delta).length > 0) {
-    if (state === undefined) {
-      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) bad('streaming state delta references missing base state');
-      badState();
-    }
-    state = { ...state, ...delta };
-  }
+  const state = delta ? { ...lastRangeState!, ...delta } : lastRangeState!;
   lastRangeSequence = sequence;
   lastRangeState = state;
-  return state && cloneState(state);
+  return cloneState(state);
 }
 
 export function clearRangeState(): void {
