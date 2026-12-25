@@ -754,7 +754,6 @@ export class TemplateElement extends HTMLElement {
   /** Internal single-key state hook used by compiled parent-to-child bindings. */
   [WEBUI_SET_STATE_KEY](key: string, value: unknown): boolean {
     const owned = setStateKey(this, key, value);
-    if (owned && this.$deferredSSR) recordDeferredWrite(this, key);
     this.$ew(owned);
     return owned;
   }
@@ -1004,10 +1003,7 @@ export class TemplateElement extends HTMLElement {
     captureDescendantState(this, state, true);
     let owned = false;
     for (const key of Object.keys(state)) {
-      if (setStateKey(this, key, state[key])) {
-        if (this.$deferredSSR) recordDeferredWrite(this, key);
-        owned = true;
-      }
+      if (setStateKey(this, key, state[key])) owned = true;
     }
     this.$ew(owned);
     this[FLUSH_UPDATES]();
@@ -1589,8 +1585,7 @@ export class TemplateElement extends HTMLElement {
                 if (marker) {
                   const endMarker = condMarkers![i * 2 + 1];
                   if (marker.nextSibling !== endMarker) {
-                    const blockMeta = this.$block(blockIndex, instance.fragment)
-                      ?? (typeof blockIndex === 'string' ? requireLazyFragment(blockIndex, this.localName) : undefined);
+                    const blockMeta = this.$block(blockIndex, instance.fragment, true);
                     if (blockMeta) {
                       (condInst = this.$hydrate(condAnchor.parentNode ?? ssrRoot, blockMeta, scope, marker, endMarker)).parent = instance;
                     }
@@ -1856,8 +1851,8 @@ export class TemplateElement extends HTMLElement {
 
   // ── Block instance management ─────────────────────────────────
 
-  $block(blockIndex: TemplateBlockReference, fragment?: TemplateMeta): TemplateBlockMeta | undefined {
-    if (typeof blockIndex === 'string') return findLazyFragment(blockIndex, this.localName);
+  $block(blockIndex: TemplateBlockReference, fragment?: TemplateMeta, required?: boolean): TemplateBlockMeta | undefined {
+    if (typeof blockIndex === 'string') return (required ? requireLazyFragment : findLazyFragment)(blockIndex, this.localName);
     return blockIndex < 0 ? fragment?.b?.[-blockIndex - 1] : this.$meta?.b?.[blockIndex];
   }
 
@@ -1868,9 +1863,7 @@ export class TemplateElement extends HTMLElement {
     container: ParentNode & Node,
   ): TemplateInstance | null {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 4)) {
-      const bm = typeof blockIndex === 'number'
-        ? this.$block(blockIndex, parent.fragment)
-        : requireLazyFragment(blockIndex, this.localName);
+      const bm = this.$block(blockIndex, parent.fragment, true);
       if (!bm) {
         if (typeof blockIndex === 'number' && blockIndex < 0) {
           fail(
@@ -1897,9 +1890,7 @@ export class TemplateElement extends HTMLElement {
       // Snapshot own root nodes before initial updates expand nested repeats.
       inst.nodes = childNodesArray(staging);
       this.$updateInstance(inst, false);
-      inst.repeats.length || inst.conds.length
-        ? replaceInstanceContainer(inst, staging, container)
-        : (inst.container = container);
+      replaceInstanceContainer(inst, staging, container);
       inst.parent = parent;
       return inst;
     }
@@ -1955,8 +1946,6 @@ export class TemplateElement extends HTMLElement {
     instances: readonly TemplateInstance[],
     items: readonly unknown[],
     count: number,
-    d0: number,
-    d1: number,
     lo: number,
     hi: number,
   ): boolean {
@@ -1965,13 +1954,10 @@ export class TemplateElement extends HTMLElement {
       const bp = instances[0]?.meta.bp;
       if (!bp) return false;
       const expectedLen = (bp[3].length + bp[4].length) * 2;
-      if (count <= 2) {
-        return applyBpRow(instances[d0], bp, items[d0], expectedLen)
-          && (count === 1 || applyBpRow(instances[d1], bp, items[d1], expectedLen));
-      }
-      for (let i = lo; i <= hi; i++) {
+      const step = count === 2 && hi > lo ? hi - lo : 1;
+      for (let i = lo; i <= hi; i += step) {
         const s = instances[i].scope!;
-        if ((s.u || !Object.is(s.value, items[i])) && !applyBpRow(instances[i], bp, items[i], expectedLen)) {
+        if ((count <= 2 || s.u || !Object.is(s.value, items[i])) && !applyBpRow(instances[i], bp, items[i], expectedLen)) {
           return false;
         }
       }
@@ -2202,13 +2188,15 @@ function usesTemplateState(host: TemplateElement, key: string): boolean {
 function setStateKey(host: TemplateElement, key: string, value: unknown, own?: boolean): boolean {
   const rec = host as unknown as Record<string, unknown>;
   const isObs = host['$on']().has(key);
-  if (isObs && key in host) return (rec[key] = value, true);
-  if (isObs || own) {
+  let owned: boolean;
+  if (isObs && key in host) owned = (rec[key] = value, true);
+  else if (isObs || own) {
     rec[isObs ? `_${key}` : key] = value;
     host[REQUEST_UPDATE](key);
-    return true;
-  }
-  return usesTemplateState(host, key) && (host['$st'](key, value), true);
+    owned = true;
+  } else owned = usesTemplateState(host, key) && (host['$st'](key, value), true);
+  if (owned && host['$deferredSSR']) recordDeferredWrite(host, key);
+  return owned;
 }
 
 function wireAttrs(
@@ -2817,9 +2805,8 @@ function mountTemplate(
         host['$dm'] = true;
         host['$ready'] = false;
       } else {
-        if (instance.repeats.length || instance.conds.length) replaceInstanceContainer(instance, clientRoot, root);
+        replaceInstanceContainer(instance, clientRoot, root);
         if (clientRoot.firstChild) withBootstrap(host['$ds'], () => { root.appendChild(clientRoot!); });
-        if (instance !== STATIC_CLIENT_VIEW) instance.container = root;
       }
     }
     if (!host['$dm']) finishHydration(host);
@@ -2884,7 +2871,6 @@ function deferClientTemplate(
       () => {
         if (!ok()) return;
         replaceInstanceContainer(instance, stagingRoot, root);
-        instance.container = root;
         host['$dm'] = false;
         host['$ready'] = true;
         finishHydration(host);
@@ -3050,6 +3036,12 @@ function updateRoot(
   }
 }
 
+function clearBpCache(instance: TemplateInstance, offset: number): void {
+  const m = instance.meta;
+  const vIdx = (m.tx?.length ?? 0) + (m.a?.length ?? 0) + offset;
+  if (vIdx < instance.targets.length) instance.targets[vIdx] = undefined;
+}
+
 function patchTextAt(
   host: TemplateElement,
   instance: TemplateInstance,
@@ -3069,8 +3061,7 @@ function patchTextAt(
     if (rawState) patchRawText(node as Comment, rawState, val, instance);
   } else {
     if (instance.meta.bp) {
-      const vIdx = instance.meta.tx!.length + (instance.meta.a?.length ?? 0) + index;
-      if (vIdx < instance.targets.length) instance.targets[vIdx] = undefined;
+      clearBpCache(instance, index);
     }
     if (node.data !== val) node.data = val;
   }
@@ -3115,8 +3106,7 @@ function patchAttrAt(
   }
   const text = isCond ? value ? '' : null : value == null ? null : String(value);
   if (meta.bp) {
-    const vIdx = txLen + meta.a!.length + txLen + attrIndex;
-    if (vIdx < instance.targets.length) instance.targets[vIdx] = undefined;
+    clearBpCache(instance, txLen + attrIndex);
   }
   if (isCond ? el.hasAttribute(name) === value : el.getAttribute(name) === text) return;
   if (!(el instanceof TemplateElement) && isUnupgradedWebUITarget(el)) {
@@ -3373,6 +3363,10 @@ function replaceInstanceContainer(
   next: (ParentNode & Node) | null,
 ): void {
   if (previous === next) return;
+  if (!instance.repeats.length && !instance.conds.length) {
+    if (instance.container === previous) instance.container = next;
+    return;
+  }
   walkInstances(instance, current => {
     if (current.container === previous) current.container = next;
     for (const repeat of current.repeats) {

@@ -5527,7 +5527,7 @@ test('build-time meta.bp ($mb and $bp) patches primitives, null/undefined, NaN, 
       { id: 10, label: 'Alpha!', active: true, visible: true },
       { id: Number.NaN, label: dynObj, active: false, visible: true },
     ];
-    assert.equal(host.$bp(rep, rep.instances, next, 2, 0, 1, 0, 1), true);
+    assert.equal(host.$bp(rep, rep.instances, next, 2, 0, 1), true);
     assert.equal(attrReads, 0, 'cached primitive/boolean attrs must skip DOM reads on steady-state $bp');
     assert.equal((rep.instances[0].targets[1] as unknown as BpNode).data, 'Alpha!');
     assert.equal((rep.instances[1].targets[1] as unknown as BpNode).data, 'obj-2', 'mutable object must never skip toString re-evaluation');
@@ -5535,7 +5535,7 @@ test('build-time meta.bp ($mb and $bp) patches primitives, null/undefined, NaN, 
 
     // Null/undefined removes string attribute and clears text to ''.
     const cleared = [{ id: null, label: undefined, active: false, visible: false }, next[1]];
-    assert.equal(host.$bp(rep, rep.instances, cleared, 1, 0, -1, 0, 0), true);
+    assert.equal(host.$bp(rep, rep.instances, cleared, 1, 0, 0), true);
     assert.equal((rep.instances[0].targets[0] as unknown as BpNode).data, '');
     assert.equal((rep.instances[0].targets[1] as unknown as BpNode).data, '');
     assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.has('data-id'), false);
@@ -5544,19 +5544,19 @@ test('build-time meta.bp ($mb and $bp) patches primitives, null/undefined, NaN, 
 
     // Empty arrays and empty objects must evaluate falsy in boolean attributes (SSR parity with isConditionTruthy).
     const emptyCollections = [{ id: 1, label: 'x', active: [], visible: {} }, next[1]];
-    assert.equal(host.$bp(rep, rep.instances, emptyCollections, 1, 0, -1, 0, 0), true);
+    assert.equal(host.$bp(rep, rep.instances, emptyCollections, 1, 0, 0), true);
     assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.has('data-active'), false, '[] must be falsy');
     assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.has('data-hidden'), true, '!{} must be true');
 
     // Non-blueprint $updateInstance (requireKnownState=true) must invalidate cached values so returning to an earlier value writes DOM.
     const backToV1 = { id: 1, label: 'v1', active: false, visible: true };
     const toV2 = { id: 1, label: 'v2', active: true, visible: false };
-    assert.equal(host.$bp(rep, rep.instances, [backToV1, next[1]], 1, 0, -1, 0, 0), true);
+    assert.equal(host.$bp(rep, rep.instances, [backToV1, next[1]], 1, 0, 0), true);
     rep.instances[0].scope!.value = toV2;
     host.$updateInstance(rep.instances[0], true);
     assert.equal((rep.instances[0].targets[1] as unknown as BpNode).data, 'v2');
     assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.has('data-active'), true);
-    assert.equal(host.$bp(rep, rep.instances, [backToV1, next[1]], 1, 0, -1, 0, 0), true);
+    assert.equal(host.$bp(rep, rep.instances, [backToV1, next[1]], 1, 0, 0), true);
     assert.equal((rep.instances[0].targets[1] as unknown as BpNode).data, 'v1', 'returning to pre-fallback value must not hit stale cache');
     assert.equal((rep.instances[0].nodes[0] as unknown as BpNode).attrs.has('data-active'), false);
 
@@ -5642,7 +5642,7 @@ test('build-time meta.bp ($mb and $bp) patches primitives, null/undefined, NaN, 
       owner: owner2, instances: [instDropped],
     };
     const nextDropped = [{ id: 1, name: 'Grace', cls: 'ok' }];
-    assert.equal(host2.$bp(repDropped, repDropped.instances, nextDropped, 1, 0, -1, 0, 0), false);
+    assert.equal(host2.$bp(repDropped, repDropped.instances, nextDropped, 1, 0, 0), false);
     scope0.value = nextDropped[0];
     host2.$updateInstance(instDropped, false, 'row');
 
@@ -5656,7 +5656,7 @@ test('build-time meta.bp ($mb and $bp) patches primitives, null/undefined, NaN, 
       owner: owner2, instances: [instPartial],
     };
     const nextPartial = [{ id: 2, a: 'updated', b: 'still-missing' }];
-    assert.equal(host2.$bp(repPartial, repPartial.instances, nextPartial, 1, 0, -1, 0, 0), false);
+    assert.equal(host2.$bp(repPartial, repPartial.instances, nextPartial, 1, 0, 0), false);
     scope1.value = nextPartial[0];
     host2.$updateInstance(instPartial, false, 'row');
     assert.equal((instPartial.targets[0] as unknown as BpNode).data, 'updated');

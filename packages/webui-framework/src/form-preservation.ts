@@ -135,13 +135,12 @@ export function isUserEditedControl(el: Element, name: string): boolean {
     let def: HTMLOptionElement | undefined;
     let cur: HTMLOptionElement | undefined;
     for (const o of sel.options) {
-      let dis = false;
-      if (!o.defaultSelected && !def && sel.size <= 1) {
-        for (let n: Element | null = o; n && n !== sel; n = n.parentElement) {
-          if ((n === o || n.localName === 'optgroup') && (n as HTMLOptionElement).disabled) { dis = true; break; }
-        }
+      if (o.defaultSelected) def = o;
+      else if (!def && sel.size <= 1) {
+        let n: Element | null = o;
+        while (n && n !== sel && !((n === o || n.localName === 'optgroup') && (n as HTMLOptionElement).disabled)) n = n.parentElement;
+        if (!n || n === sel) def = o;
       }
-      if (o.defaultSelected || (!def && sel.size <= 1 && !dis)) def = o;
       if (o.selected) cur = o;
     }
     const edited = cur !== def;

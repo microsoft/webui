@@ -59,7 +59,6 @@ import {
   installComponentStyleRuntime,
   lazyComponentStylesRequested,
   type ComponentStyleRuntime,
-  type LazyLinkWaiter,
 } from './style-runtime.js';
 
 declare const __WEBUI_DEV__: boolean;
@@ -132,7 +131,7 @@ const sharedStyleRuntime: ComponentStyleRuntime = {
       | (freshShadow ? COMPONENT_ROOT_FRESH : 0)
       | ((opShadow || opStyle) && (!freshShadow || checkAuthorStyles?.(meta)) ? COMPONENT_LINKS_EAGER : 0),
   ),
-  lz: (rootId, target, host, waitLinks) => installStyles(rootId, target, host, 0, false, waitLinks),
+  lz: installLazyComponentStyles,
 };
 
 function registerStyleBridge(
@@ -214,7 +213,6 @@ function finalizeLazyStyles(
   closure: readonly string[],
   state: TargetStyleState,
   host: HTMLElement,
-  waitLinks: LazyLinkWaiter,
   linkElements: HTMLLinkElement[] | undefined,
   lazyFlags: number,
   ready?: Promise<void>,
@@ -234,37 +232,31 @@ function finalizeLazyStyles(
     if (!ready) markClosureComplete(state, rootId);
   };
   const p = links
-    ? waitLinks(links, (link) => {
-      link.remove();
-      const index = state.dl?.byId;
-      if (index) for (const [key, element] of index) if (element === link) index.delete(key);
-      state.m = state.c = undefined;
-      const id = link.getAttribute('data-webui-resource')!;
-      const installed = state.i;
-      if (typeof installed === 'string') state.i = undefined;
-      else if (installed) {
-        installed.delete(id);
-        catalog.resources.get(id)?.members?.forEach(m => installed.delete(m));
-      }
-    }, done)
+    ? Promise.all(links.map(link => new Promise<void>((resolve, reject) => {
+      const settled: EventListener = event => {
+        listenLink(link, settled, true);
+        if (event.type === 'load') return resolve();
+        link.remove();
+        const index = state.dl?.byId;
+        if (index) for (const [key, element] of index) if (element === link) index.delete(key);
+        state.m = state.c = undefined;
+        const id = link.getAttribute('data-webui-resource')!;
+        const installed = state.i;
+        if (typeof installed === 'string') state.i = undefined;
+        else if (installed) {
+          installed.delete(id);
+          catalog.resources.get(id)?.members?.forEach(m => installed.delete(m));
+        }
+        reject(new Error(
+          typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+            ? `[WebUI] Stylesheet failed to load: ${link.href}`
+            : link.href,
+        ));
+      };
+      listenLink(link, settled);
+    }))).then(done)
     : (done(), undefined);
   return ready ? Promise.all([ready, p]).then(() => { markClosureComplete(state, rootId); }) : p;
-}
-
-function defaultWaitLazyLinks(
-  links: readonly HTMLLinkElement[],
-  onError: (link: HTMLLinkElement) => void,
-  done: () => void,
-): Promise<void> {
-  return Promise.all(links.map(link => new Promise<void>((resolve, reject) => {
-    const settled: EventListener = event => {
-      listenLink(link, settled, true);
-      if (event.type === 'load') return resolve();
-      onError(link);
-      reject(new Error(`[WebUI] Stylesheet failed to load: ${link.href}`));
-    };
-    listenLink(link, settled);
-  }))).then(done);
 }
 
 /** Install one root's ordered style closure into a Document or ShadowRoot. */
@@ -289,13 +281,13 @@ export function installMountedComponentStyles(
   return installStyles(rootId, target, host, flags, true);
 }
 
-/** Kept outside the general runtime adapter so non-lazy pages omit readiness code. */
+/** Install a lazy region's style closure and await any unsettled stylesheet links. */
 export function installLazyComponentStyles(
   rootId: string,
   target: StyleTarget,
   host: HTMLElement,
 ): Promise<void> | undefined {
-  return installStyles(rootId, target, host, 0, false, defaultWaitLazyLinks);
+  return installStyles(rootId, target, host, 0, false, true);
 }
 
 const multi = (n: number): boolean => (n & (n - 1)) !== 0;
@@ -367,7 +359,7 @@ function installStyles(
   host: HTMLElement | undefined,
   flags: number,
   mounting = false,
-  waitLinks?: LazyLinkWaiter,
+  lazy = false,
 ): Promise<void> | undefined {
   const catalog = catalogFor(owningDocument(target));
   const closure = catalog.closures.get(rootId);
@@ -441,7 +433,7 @@ function installStyles(
   // Monotonic mixed-tree invariant: keep mixed CSS trees in DOM element order
   // from the start so adoptedStyleSheets never overrides later <link>/<style> nodes.
   const domOnly = isShadow
-    ? multi(cMask) || (mixedEngines && !!((flags & COMPONENT_LAZY_OWNER) || waitLinks))
+    ? multi(cMask) || (mixedEngines && !!((flags & COMPONENT_LAZY_OWNER) || lazy))
     : multi(catalog.k) || (mixedEngines && (lazyComponentStylesRequested || !!styleGlobal(target)?.componentStyles || !!styleGlobal(target)?.documentLinkRoot));
   const noShare = domOnly ? COMPONENT_LINKS_NO_SHARE : 0;
 
@@ -453,8 +445,8 @@ function installStyles(
 
   let linkElements: HTMLLinkElement[] | undefined;
   if (hasElementWork) {
-    const markers = waitLinks ? undefined : directResourceMarkers(target, state, catalog);
-    const isShadowMount = !waitLinks && host !== undefined && isShadow;
+    const markers = lazy ? undefined : directResourceMarkers(target, state, catalog);
+    const isShadowMount = !lazy && host !== undefined && isShadow;
     const adopted =
       isShadowMount &&
       !domOnly &&
@@ -480,11 +472,11 @@ function installStyles(
   state.dl?.record(host, closure);
 
   const ready = !domOnly && (hasModWork || state.me?.size) && opMod
-    ? opMod[0](target, catalog, closure, waitLinks ? undefined : rootId, state)
+    ? opMod[0](target, catalog, closure, lazy ? undefined : rootId, state)
     : undefined;
-  if (waitLinks) {
+  if (lazy) {
     return finalizeLazyStyles(
-      rootId, target, catalog, closure, state, host!, waitLinks, linkElements, noShare, ready,
+      rootId, target, catalog, closure, state, host!, linkElements, noShare, ready,
     );
   }
   if (!ready) markClosureComplete(state, rootId);

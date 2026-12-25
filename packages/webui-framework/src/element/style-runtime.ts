@@ -13,12 +13,6 @@ import {
 
 declare const __WEBUI_DEV__: boolean;
 
-export type LazyLinkWaiter = (
-  links: readonly HTMLLinkElement[],
-  onError: (link: HTMLLinkElement) => void,
-  done: () => void,
-) => Promise<void> | undefined;
-
 export interface ComponentStyleRuntime {
   /**
    * Claim SSR styles and install a mounting component's closure into `target`.
@@ -35,7 +29,6 @@ export interface ComponentStyleRuntime {
     rootId: string,
     target: Document | ShadowRoot,
     host: HTMLElement,
-    waitLinks: LazyLinkWaiter,
   ) => Promise<void> | undefined;
   pt?: typeof import('./link-styles.js').prepareTemplateLinkStyles;
   pr?: typeof import('./link-styles.js').prepareRegisteredLinkStyles;
