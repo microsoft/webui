@@ -15,6 +15,7 @@ mod appearance;
 mod appearance_css;
 mod build;
 mod bundler;
+mod bundler_features;
 mod content;
 mod error;
 #[cfg(test)]

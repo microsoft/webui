@@ -477,6 +477,12 @@ The removed closing markers make structural SSR hydration intentionally
 one-shot. If delayed disconnect cleanup destroys a hydrated binding graph,
 reconnect remounts templates containing conditions or repeats from current
 component state rather than trying to claim the marker-stripped DOM again.
+When `__WEBUI_FEATURES__` compiles out `FEATURE_HYDRATE` (bit 6, `64`) for pure
+client-mounted apps, reconnect after delayed teardown remounts all views fresh
+via `$wire` rather than re-adopting DOM nodes in place; attempting to hydrate
+server-rendered DOM (or mount an elided `se: 1` SSR-only template) fails loudly
+at mount time (and `startRuntime()` additionally checks active `se: 1` registry
+entries at startup in development).
 Reconnecting before cleanup retains the graph and flushes only pending writes,
 including those made while detached. A move alone does not reevaluate bindings.
 

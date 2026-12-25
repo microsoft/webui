@@ -410,15 +410,19 @@ function createRenderObserver() {
     completion.s = next;
   }
 
+  function setObserving(on: boolean): void {
+    observingRender = on;
+    observeRender(on ? schedulerHooks : undefined);
+    syncContract();
+  }
+
   function release(completion: Completion, error?: { readonly value: unknown } | null): void {
     if (!completion.s) return;
     closeOpening(completion, 0);
     deleteByKey(completionsByRoot, completion.r, completion);
     if (!completionsByRoot.size) {
-      observingRender = false;
-      observeRender(undefined);
       expectedRemovals = snapshot = undefined;
-      syncContract();
+      setObserving(false);
     }
     for (const work of completion.j) {
       deleteByKey(observersByWork, work, completion);
@@ -680,10 +684,8 @@ function createRenderObserver() {
       if (!root[RENDER_PENDING] && !gated?.has(root)) {
         solo = undefined;
         spareJ = completion.j;
-        observingRender = false;
-        observeRender(undefined);
         if (!pendingCallbacks?.size) renderState = undefined;
-        syncContract();
+        setObserving(false);
         completion.y();
         return;
       }
@@ -741,9 +743,7 @@ function createRenderObserver() {
       && (!pendingRenders.length || (pendingRenders.length === 1 && pendingRenders[0] === element))
     ) solo = completion;
     else index(completion);
-    observingRender = true;
-    syncContract();
-    observeRender(schedulerHooks);
+    setObserving(true);
     try {
       // Only a positive containment shortcut; live ancestry remains authoritative.
       completion.q = element.shadowRoot ?? element;

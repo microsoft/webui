@@ -488,7 +488,7 @@ function syncKeyedFast(
     state.d = false;
   }
   if (count) {
-    if (!host.$bp?.(rep, instances, items, count, lo, hi, lo, hi)) {
+    if (!host.$bp?.(rep, instances, items, count, lo, hi)) {
       for (let i = lo; i <= hi; i += step) flushRow(host, instances[i], rep);
     }
     rep.bpUniform = wasUniform;

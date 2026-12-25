@@ -2662,6 +2662,7 @@ fn streaming_boundary_free_missing_host_binding_parity() {
     );
 }
 
+#[cfg(feature = "streaming-tape")]
 #[test]
 fn streaming_boundary_and_span_with_narrow_event_reads_dedup_shared_state() {
     use webui_parser::plugin::{webui::WebUIParserPlugin, ParserPluginArtifacts};
@@ -2962,38 +2963,40 @@ fn streaming_partial_resume_emits_only_changed_key_delta_and_reuses_unchanged_st
         });
         let patch = test_json!({ "phase": "below" });
 
-        let run = |use_tape: bool| {
+        let run_value = || {
             let mut session = new_session(Arc::clone(&protocol), "/");
-            let b0 = if use_tape {
-                let tape = Arc::new(
-                    webui_handler::OwnedJsonTape::from_string(initial.to_string()).unwrap(),
-                );
-                session.start_tape(tape).unwrap().boundary.unwrap()
-            } else {
-                session.start(&initial).unwrap().boundary.unwrap()
-            };
+            let b0 = session.start(&initial).unwrap().boundary.unwrap();
             let c0 = session
                 .resume_current(b0.instance_id, BoundaryMode::Final)
                 .unwrap();
             let b1 = session.advance().unwrap().boundary.unwrap();
-            let c1 = if use_tape {
-                let tape =
-                    Arc::new(webui_handler::OwnedJsonTape::from_string(patch.to_string()).unwrap());
-                session
-                    .resume_tape(b1.instance_id, tape, BoundaryMode::Final)
-                    .unwrap()
-            } else {
-                session
-                    .resume(b1.instance_id, &patch, BoundaryMode::Final)
-                    .unwrap()
-            };
+            let c1 = session
+                .resume(b1.instance_id, &patch, BoundaryMode::Final)
+                .unwrap();
             assert!(session.advance().unwrap().done);
             String::from_utf8([c0.bytes, c1.bytes].concat()).unwrap()
         };
 
-        let html_val = run(false);
-        let html_tape = run(true);
-        assert_eq!(html_val, html_tape);
+        let html_val = run_value();
+        #[cfg(feature = "streaming-tape")]
+        {
+            let mut session = new_session(Arc::clone(&protocol), "/");
+            let tape0 =
+                Arc::new(webui_handler::OwnedJsonTape::from_string(initial.to_string()).unwrap());
+            let b0 = session.start_tape(tape0).unwrap().boundary.unwrap();
+            let c0 = session
+                .resume_current(b0.instance_id, BoundaryMode::Final)
+                .unwrap();
+            let b1 = session.advance().unwrap().boundary.unwrap();
+            let tape1 =
+                Arc::new(webui_handler::OwnedJsonTape::from_string(patch.to_string()).unwrap());
+            let c1 = session
+                .resume_tape(b1.instance_id, tape1, BoundaryMode::Final)
+                .unwrap();
+            assert!(session.advance().unwrap().done);
+            let html_tape = String::from_utf8([c0.bytes, c1.bytes].concat()).unwrap();
+            assert_eq!(html_val, html_tape);
+        }
         assert_eq!(
             html_val.matches("payload-").count(),
             10_000,
@@ -3224,6 +3227,7 @@ fn single_matched_route_exceeding_key_cap_still_fails_with_limit_error() {
     );
 }
 
+#[cfg(feature = "fast-plugins")]
 #[test]
 fn state_reading_route_plugin_preserves_unmatched_sibling_scalars_on_matched_host() {
     let mut protocol = parsed_protocol_data(

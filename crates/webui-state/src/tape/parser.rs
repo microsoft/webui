@@ -503,7 +503,9 @@ impl Parser<'_> {
         } else {
             let slice = &mut self.scratch.members[members_mark..];
             // Stable sort preserves input order for duplicate keys so the last occurrence wins.
-            slice.sort_by(|a, b| a.key_str(input, unescaped).cmp(b.key_str(input, unescaped)));
+            crate::small_sort::sort_by(slice, |a, b| {
+                a.key_str(input, unescaped).cmp(b.key_str(input, unescaped))
+            });
             for &candidate in slice.iter() {
                 if let Some(last) = self.arena.members[members_start..].last_mut() {
                     if last.key_len() == candidate.key_len()
@@ -602,7 +604,7 @@ impl Parser<'_> {
         let unescaped = self.arena.unescaped.as_str();
         let raw = &self.scratch.members[members_mark..];
         let mut order: Vec<usize> = (0..raw.len()).collect();
-        order.sort_by(|&a, &b| {
+        crate::small_sort::sort_by(&mut order, |&a, &b| {
             raw[a]
                 .key_str(input, unescaped)
                 .cmp(raw[b].key_str(input, unescaped))
@@ -626,7 +628,7 @@ impl Parser<'_> {
         }
 
         // Restore original first-occurrence insertion order in `arena.members`.
-        deduped.sort_unstable_by_key(|&(first_pos, _)| first_pos);
+        crate::small_sort::sort_unstable_by_key(&mut deduped, |&(first_pos, _)| first_pos);
         for (_, member) in &deduped {
             self.arena.members.push(*member);
         }
@@ -638,11 +640,14 @@ impl Parser<'_> {
             self.arena.index_slots.push(to_u32(i));
         }
         let members = &self.arena.members[members_start..members_start + final_len];
-        self.arena.index_slots[index_start..index_start + final_len].sort_unstable_by(|&a, &b| {
-            members[a as usize]
-                .key_str(input, unescaped)
-                .cmp(members[b as usize].key_str(input, unescaped))
-        });
+        crate::small_sort::sort_unstable_by(
+            &mut self.arena.index_slots[index_start..index_start + final_len],
+            |&a, &b| {
+                members[a as usize]
+                    .key_str(input, unescaped)
+                    .cmp(members[b as usize].key_str(input, unescaped))
+            },
+        );
 
         (
             to_u32(final_len),

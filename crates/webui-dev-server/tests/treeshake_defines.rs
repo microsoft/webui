@@ -100,16 +100,36 @@ async fn rolldown_dead_code_eliminates_unused_runtime_features_via_define() -> T
         development: false,
         minify: true,
         sourcemap: SourceMap::None,
-        defines: BTreeMap::from([("__WEBUI_FEATURES__".into(), "0".into())]),
+        // SSR-only island: FEATURE_HYDRATE (64) only, no client-mount / for / if / raw / streaming / forms.
+        defines: BTreeMap::from([("__WEBUI_FEATURES__".into(), "64".into())]),
+        ..Default::default()
+    })
+    .await?;
+
+    let client_only = build(ClientBuildOptions {
+        project: root.clone(),
+        entries: BTreeMap::from([("index".into(), "index.ts".into())]),
+        out_dir: ".webui/stage-client-only".into(),
+        framework: Some("framework".into()),
+        development: false,
+        minify: true,
+        sourcemap: SourceMap::None,
+        // Pure client-mount: FEATURE_CLIENT_MOUNT (4) only, FEATURE_HYDRATE = 0.
+        defines: BTreeMap::from([("__WEBUI_FEATURES__".into(), "4".into())]),
         ..Default::default()
     })
     .await?;
 
     let full_bytes: usize = full.files.values().map(Vec::len).sum();
     let island_bytes: usize = island.files.values().map(Vec::len).sum();
+    let client_only_bytes: usize = client_only.files.values().map(Vec::len).sum();
     assert!(
         island_bytes * 100 < full_bytes * 80,
-        "expected __WEBUI_FEATURES__=0 ({island_bytes} B) to cut >20% from default bare startRuntime ({full_bytes} B)"
+        "expected SSR-only __WEBUI_FEATURES__=64 ({island_bytes} B) to cut >20% from default bare startRuntime ({full_bytes} B)"
+    );
+    assert!(
+        client_only_bytes * 100 < full_bytes * 80,
+        "expected pure client-mount __WEBUI_FEATURES__=4 ({client_only_bytes} B) to cut >20% from default bare startRuntime ({full_bytes} B)"
     );
 
     let full_js: String = full
@@ -135,6 +155,52 @@ async fn rolldown_dead_code_eliminates_unused_runtime_features_via_define() -> T
         .join("\n");
     assert!(
         !island_js.contains("moveBefore"),
+        "repeat LIS reconciliation must be tree-shaken out when FEATURE_FOR is cleared"
+    );
+
+    let retained_modules = |membership: &BTreeMap<PathBuf, Vec<String>>| -> Vec<String> {
+        membership
+            .values()
+            .flatten()
+            .map(|p| p.replace('\\', "/"))
+            .collect()
+    };
+    let island_modules = retained_modules(&island.membership);
+    assert!(
+        island_modules
+            .iter()
+            .any(|p| p.ends_with("template-layout.ts") || p.ends_with("template-layout.js")),
+        "positive control: SSR-only island (FEATURE_HYDRATE=64) must retain template-layout"
+    );
+    assert!(
+        island_modules
+            .iter()
+            .any(|p| p.ends_with("element/markers.ts") || p.ends_with("element/markers.js")),
+        "positive control: SSR-only island (FEATURE_HYDRATE=64) must retain element/markers"
+    );
+
+    let client_only_modules = retained_modules(&client_only.membership);
+    assert!(
+        !client_only_modules
+            .iter()
+            .any(|p| p.ends_with("template-layout.ts") || p.ends_with("template-layout.js")),
+        "SSR layout validator (template-layout) must be tree-shaken out when FEATURE_HYDRATE is cleared"
+    );
+    assert!(
+        !client_only_modules
+            .iter()
+            .any(|p| p.ends_with("element/markers.ts") || p.ends_with("element/markers.js")),
+        "SSR marker scanner (element/markers) must be tree-shaken out when FEATURE_HYDRATE is cleared"
+    );
+
+    let client_only_js: String = client_only
+        .files
+        .values()
+        .map(|bytes| String::from_utf8_lossy(bytes))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !client_only_js.contains("moveBefore"),
         "repeat LIS reconciliation must be tree-shaken out when FEATURE_FOR is cleared"
     );
     Ok(())

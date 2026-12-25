@@ -88,8 +88,6 @@ interface Host extends HTMLElement {
   $prefetch(path?: string): void;
 }
 
-declare const __WEBUI_DEV__: boolean;
-
 const element = TemplateElement.prototype as unknown as Host;
 const {
   $toggleCond: toggle,
@@ -116,7 +114,7 @@ Object.assign(element, {
     const url = c?.lp?.[region];
     if (activate(this, handle, url, c?.lc?.[region], pm => (
       requireComponentStyleRuntime(region, pm, this.ownerDocument)
-        ?.lz?.(region, styleTargetFor(this), this, waitLazyLinks)
+        ?.lz?.(region, styleTargetFor(this), this)
     ))) return;
     toggle.call(this, owner, index, rk, cs);
     if ((owner.conds[index] as TemplateInstance | undefined)?.meta) opened(region, handle, this, url);
@@ -157,31 +155,6 @@ Object.assign(element, {
     prefetchRegions(this.$meta, path);
   },
 });
-
-function waitLazyLinks(
-  links: readonly HTMLLinkElement[],
-  onError: (link: HTMLLinkElement) => void,
-  done: () => void,
-): Promise<void> {
-  return Promise.all(links.map(link => new Promise<void>((resolve, reject) => {
-    const settled: EventListener = event => {
-      const ok = event.type === 'load';
-      link.removeEventListener(ok ? 'error' : 'load', settled);
-      if (ok) resolve();
-      else {
-        onError(link);
-        reject(new Error(
-          typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-            ? `[WebUI] Stylesheet failed to load: ${link.href}`
-            : link.href,
-        ));
-      }
-    };
-    const o = { once: true };
-    link.addEventListener('load', settled, o);
-    link.addEventListener('error', settled, o);
-  }))).then(done);
-}
 
 installRenderCompletionRuntime();
 ((window.__webui ??= {}) as HydrationBridge)._ls = lazyScriptState;

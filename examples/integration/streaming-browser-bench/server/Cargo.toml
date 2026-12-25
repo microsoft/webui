@@ -10,7 +10,7 @@ name = "streaming-browser-bench-server"
 path = "src/main.rs"
 
 [dependencies]
-serde = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 microsoft-webui = { path = "../../../../crates/webui" }
 microsoft-webui-handler = { path = "../../../../crates/webui-handler" }
 actix-web = { workspace = true }

@@ -190,7 +190,7 @@ assertClientCapabilities(built, { metafile: clientBundle.metafile });
 
 `verifyRuntimeCapabilities(built, options)` and `assertClientCapabilities(built, options)`
 accept `{ metafile }`, `{ modules }`, or `{ sources }` (plus optional
-`{ checkRuntime, checkStreaming }`) and verify that bundled
+`{ checkRuntime, checkHydrate, checkStreaming }`) and verify that bundled
 `@microsoft/webui-framework` `startRuntime()` / `startStreaming()` imports match
 `built.requiredCapabilities`. See
 [Programmatic AOT JS SSR codegen](https://microsoft.github.io/webui/build/integrations/node#programmatic-aot-js-ssr-codegen),

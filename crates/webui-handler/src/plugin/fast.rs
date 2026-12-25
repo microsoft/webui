@@ -238,6 +238,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "derive")]
     #[test]
     fn fast_route_component_state_key_order_matches_across_value_tape_and_derive() {
         #[derive(crate::WebUIState)]

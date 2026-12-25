@@ -158,19 +158,6 @@ fn main() -> ExitCode {
                 run_steps(&[Step::LICENSE_HEADERS])
             }
         }
-        Some("proto") => match proto_regenerate() {
-            Ok(()) => {
-                eprintln!(
-                    "  {} proto regenerated (crates/webui-protocol/src/gen_webui.rs)",
-                    console::style("✔").green(),
-                );
-                ExitCode::SUCCESS
-            }
-            Err(msg) => {
-                eprintln!("proto regeneration failed: {msg}");
-                ExitCode::FAILURE
-            }
-        },
         _ => usage(),
     }
 }
@@ -211,8 +198,7 @@ fn usage() -> ExitCode {
            toolchain-stage --validate-release  Validate all six standalone toolchain archive/checksum pairs without executing target binaries\n  \
            publish-stage [--target <triple|all>] [--profile release] [--native-only|--pack-only] [--prebuilt-wasm]  Stage release artifacts into publish/\n  \
            build-windows-local [--target all|x64|arm64|<triple>]  Build and stage Windows MSVC artifacts locally with cargo-xwin\n  \
-           license-headers [--fix]  Check (or fix) license headers in source files\n  \
-           proto  Regenerate src/gen_webui.rs from proto/webui.proto"
+           license-headers [--fix]  Check (or fix) license headers in source files"
     );
     ExitCode::SUCCESS
 }
@@ -699,7 +685,6 @@ fn check() -> ExitCode {
         Step::VERSION_CHECK,
         Step::FMT,
         Step::CLIPPY,
-        Step::PROTO_CHECK,
     ]) != ExitCode::SUCCESS
     {
         return ExitCode::FAILURE;
@@ -728,49 +713,6 @@ fn check() -> ExitCode {
         console::style(format!("({total:.1}s)")).dim(),
     );
     ExitCode::SUCCESS
-}
-
-// ── Proto generation ────────────────────────────────────────────────────
-
-/// Regenerate `crates/webui-protocol/src/gen_webui.rs` from `proto/webui.proto`.
-fn proto_regenerate() -> Result<(), String> {
-    run_command(
-        "cargo",
-        &[
-            "build",
-            "-p",
-            "microsoft-webui-protocol",
-            "--features",
-            "regenerate-proto",
-        ],
-        None,
-    )
-}
-
-/// Check that the committed `gen_webui.rs` matches what prost-build would generate.
-fn proto_check() -> Result<(), String> {
-    use std::fs;
-    use std::path::PathBuf;
-
-    let gen_path = PathBuf::from("crates/webui-protocol/src/gen_webui.rs");
-    let before =
-        fs::read_to_string(&gen_path).map_err(|e| format!("failed to read gen_webui.rs: {e}"))?;
-
-    proto_regenerate()?;
-
-    let after = fs::read_to_string(&gen_path)
-        .map_err(|e| format!("failed to read gen_webui.rs after regeneration: {e}"))?;
-
-    if before != after {
-        // Restore the original so the working tree isn't modified by the check.
-        let _ = fs::write(&gen_path, &before);
-        return Err(
-            "gen_webui.rs is out of date with proto/webui.proto. Run: cargo xtask proto"
-                .to_string(),
-        );
-    }
-
-    Ok(())
 }
 
 // ── Step runner ─────────────────────────────────────────────────────────
@@ -820,10 +762,6 @@ impl Step {
             ensure_cargo_install("cargo-deny", "cargo-deny")?;
             run_command_quiet("cargo", &["deny", "check"], None)
         },
-    };
-    const PROTO_CHECK: Self = Self {
-        name: "proto (drift check)",
-        run: proto_check,
     };
     const TEST: Self = Self {
         name: "test",

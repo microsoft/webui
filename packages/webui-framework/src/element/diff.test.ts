@@ -1630,7 +1630,7 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
         repeats: [],
       }),
       $updateInstance: (inst) => { patched.push(inst.scope!.value as { id: number; v: string }); },
-      $bp: (_rep, instances, list, count, d0, d1, lo, hi) => {
+      $bp: (_rep, instances, list, count, lo, hi) => {
         bpCalls++;
         const visit = (idx: number) => {
           const s = instances[idx].scope!;
@@ -1638,11 +1638,10 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
           s.u = 0;
           patched.push(list[idx] as { id: number; v: string });
         };
-        if (count === 1) visit(d0);
-        else if (count === 2) { visit(d0); visit(d1); }
-        else for (let i = lo; i <= hi; i++) {
+        const step = count === 2 && hi > lo ? hi - lo : 1;
+        for (let i = lo; i <= hi; i += step) {
           const s = instances[i].scope!;
-          if (s.u || !Object.is(s.value, list[i])) visit(i);
+          if (count <= 2 || s.u || !Object.is(s.value, list[i])) visit(i);
         }
         return true;
       },
@@ -2768,8 +2767,8 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
         }
         return outStart + staged.length;
       },
-      $bp: (_rep, instances, list, count, d0, d1, lo, hi) => {
-        const step = count === 2 ? d1 - d0 : 1;
+      $bp: (_rep, instances, list, count, lo, hi) => {
+        const step = count === 2 ? hi - lo : 1;
         for (let i = lo; i <= hi; i += step) {
           const row = list[i] as Row;
           if (row.failPatch) throw new Error('patch-failed');

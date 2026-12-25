@@ -181,8 +181,6 @@ export interface RepeatHost {
     instances: readonly TemplateInstance[],
     items: readonly unknown[],
     count: number,
-    d0: number,
-    d1: number,
     lo: number,
     hi: number,
   ): boolean;

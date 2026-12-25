@@ -40,7 +40,7 @@ either = { workspace = true, optional = true }
 oxc = { workspace = true, features = ["transformer"], optional = true }
 string_wizard = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
-serde = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 actix-web = { workspace = true }

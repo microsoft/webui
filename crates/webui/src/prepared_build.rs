@@ -209,6 +209,17 @@ impl PreparedBuild {
         self.runtime_defines_for_source_with_mode(source_dir, false)
     }
 
+    /// Derived browser runtime feature bitmask (`__WEBUI_FEATURES__`) narrowed
+    /// by bounded static inspection of authored browser scripts under `source_dir`.
+    #[must_use]
+    pub fn runtime_features_for_source(&self, source_dir: &Path) -> u32 {
+        runtime_features::refine_runtime_features_for_source(
+            &self.raw.protocol,
+            self.runtime_features,
+            source_dir,
+        )
+    }
+
     /// Compile-time bundler defines narrowed by `source_dir` with explicit dev mode.
     #[must_use]
     pub fn runtime_defines_for_source_with_mode(
@@ -216,11 +227,7 @@ impl PreparedBuild {
         source_dir: &Path,
         development: bool,
     ) -> BTreeMap<String, String> {
-        let features = runtime_features::refine_runtime_features_for_source(
-            &self.raw.protocol,
-            self.runtime_features,
-            source_dir,
-        );
+        let features = self.runtime_features_for_source(source_dir);
         runtime_features::runtime_defines_with_mode(features, development)
     }
 

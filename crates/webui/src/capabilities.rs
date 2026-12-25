@@ -84,6 +84,8 @@ struct StreamingCapabilities {
 #[derive(Default)]
 struct RetainedCapabilityFlags {
     has_runtime: bool,
+    has_template_element: bool,
+    has_template_layout: bool,
     has_link_styles: bool,
     has_light_link_styles: bool,
     has_inline_styles: bool,
@@ -128,6 +130,30 @@ pub(crate) fn has_non_route_static_hosts(
     keep_client_templates: bool,
 ) -> bool {
     derive_static_hosts_inner(protocol, keep_client_templates, false)
+}
+
+/// Verify that a set of retained client module paths retains the SSR hydration
+/// engine (`template-layout.js`) whenever `required_features` requires
+/// [`crate::FEATURE_HYDRATE`] and `template-element.js` is bundled.
+#[must_use]
+pub fn verify_retained_runtime_features<'a, I>(
+    required_features: u32,
+    retained_modules: I,
+) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut missing = Vec::new();
+    if (required_features & crate::runtime_features::FEATURE_HYDRATE) != 0 {
+        let flags = scan_retained_modules(retained_modules);
+        if flags.has_template_element && !flags.has_template_layout {
+            missing.push(
+                "Missing SSR hydration engine: __WEBUI_FEATURES__ disabled FEATURE_HYDRATE, but this protocol renders SSR components. Pass createRuntimeDefines(prepared) (or { hydrate: true }) to your bundler."
+                    .to_string(),
+            );
+        }
+    }
+    missing
 }
 
 /// Verify that a set of retained client module paths (after bundler
@@ -736,6 +762,12 @@ fn record_runtime_module_flags(path: &str, flags: &mut RetainedCapabilityFlags) 
     }
     if matches_runtime_module(path) {
         flags.has_runtime = true;
+    }
+    if matches_module_marker(path, "template-element.") {
+        flags.has_template_element = true;
+    }
+    if matches_module_marker(path, "template-layout.") {
+        flags.has_template_layout = true;
     }
     if matches_any_marker(
         path,
@@ -1359,6 +1391,55 @@ mod tests {
         assert!(full_caps.streaming_spans);
         assert!(full_caps.streaming_styles);
         assert!(full_caps.streaming_static_hosts);
+    }
+
+    #[test]
+    fn verify_retained_runtime_features_validates_hydration_retention() {
+        let needs_hydrate = crate::runtime_features::FEATURE_HYDRATE;
+        let client_only = crate::runtime_features::FEATURE_CLIENT_MOUNT;
+
+        // Disabled hydration requirement never reports missing hydration.
+        assert!(verify_retained_runtime_features(
+            client_only,
+            ["node_modules/@microsoft/webui-framework/dist/template-element.js"],
+        )
+        .is_empty());
+
+        // App-owned lookalike filenames must not trigger or satisfy framework checks.
+        assert!(verify_retained_runtime_features(
+            needs_hydrate,
+            ["src/template-element.ts", "src/template-layout.ts"],
+        )
+        .is_empty());
+
+        // Missing template-layout.js alongside framework template-element.js fails,
+        // even when an app-owned src/template-layout.ts is present.
+        let missing = verify_retained_runtime_features(
+            needs_hydrate,
+            [
+                "node_modules/@microsoft/webui-framework/dist/template-element.js",
+                "src/template-layout.ts",
+            ],
+        );
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].contains("FEATURE_HYDRATE"));
+
+        // Windows backslash paths and materialized toolchain paths pass when layout is retained.
+        assert!(verify_retained_runtime_features(
+            needs_hydrate,
+            [
+                ".webui\\toolchain\\3.6.2\\framework\\dist\\template-element.js",
+                ".webui\\toolchain\\3.6.2\\framework\\dist\\template-layout.js",
+            ],
+        )
+        .is_empty());
+
+        // Bare startRuntime() without TemplateElement reports no hydration error.
+        assert!(verify_retained_runtime_features(
+            needs_hydrate,
+            ["node_modules/@microsoft/webui-framework/dist/runtime.js"],
+        )
+        .is_empty());
     }
 
     #[test]

@@ -68,6 +68,36 @@ pub fn run() -> Result<(), String> {
         build_variant(crate_dir, out_dir, variant)?;
     }
 
+    // Verify independently selectable handler feature subsets compile for wasm32.
+    for subset in ["handler-lite", "handler-streaming", "handler-partial"] {
+        check_wasm_subset(subset)?;
+    }
+
+    Ok(())
+}
+
+fn check_wasm_subset(features: &str) -> Result<(), String> {
+    let output = Command::new("cargo")
+        .args([
+            "check",
+            "-p",
+            "microsoft-webui-wasm",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--no-default-features",
+            "--features",
+            features,
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|e| format!("cargo check failed to start for {features}: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "wasm32 feature-subset check failed for `{features}`:\n{stderr}"
+        ));
+    }
     Ok(())
 }
 
@@ -100,6 +130,9 @@ fn build_variant(crate_dir: &Path, out_root: &Path, variant: &WasmVariant) -> Re
     cmd.args([
         "build",
         &crate_dir.display().to_string(),
+        "--profile",
+        "wasm-release",
+        "--no-opt",
         "--target",
         "web",
         "--out-dir",

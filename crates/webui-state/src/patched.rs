@@ -44,7 +44,7 @@ impl<'a> PatchedStateObject<'a> {
 
         let merged_order = if !extra_patch_indices.is_empty() && !serde_json_preserves_order() {
             if extra_patch_indices.len() > 1 {
-                extra_patch_indices.sort_unstable_by(|&a, &b| {
+                crate::small_sort::sort_unstable_by(&mut extra_patch_indices, |&a, &b| {
                     let ka = patch.entry_at(a).map_or("", |(k, _)| k);
                     let kb = patch.entry_at(b).map_or("", |(k, _)| k);
                     ka.cmp(kb)

@@ -703,7 +703,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         }
 
         let mut keys: Vec<Box<str>> = self.keys.into_iter().map(String::into_boxed_str).collect();
-        keys.sort_unstable();
+        crate::small_sort::sort(&mut keys);
         let mut events = Box::default();
         if !self.protocol.hydration_reads.is_empty() {
             let whole = keys.iter().map(Box::as_ref).collect::<Vec<_>>();

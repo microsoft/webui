@@ -83,7 +83,9 @@ fn event_paths<'a>(
             );
         }
     }
-    paths.sort_unstable_by(|a, b| a.iter().map(|f| &f.key).cmp(b.iter().map(|f| &f.key)));
+    crate::small_sort::sort_by(&mut paths, |a, b| {
+        a.iter().map(|f| &f.key).cmp(b.iter().map(|f| &f.key))
+    });
     // Compare each candidate with the last retained prefix. An owned
     // argument must be moved just once even if a descendant is also read.
     paths.dedup_by(|candidate, prefix| {
