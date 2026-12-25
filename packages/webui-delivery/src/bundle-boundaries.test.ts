@@ -81,13 +81,23 @@ const entries = {
   bufferedHydration: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { hydrationCompletion } from '@microsoft/webui-framework/hydration.js'; ${component} startRuntime({ renderCompletion: hydrationCompletion });`,
   simpleIslandLightLink: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js'; ${component} startRuntime({ styles: lightLinkStyles });`,
   simpleIslandNoCss: renderer,
+  pureClientMount: renderer,
+  pureClientMountMinimal: renderer,
+  ssrOnlyFull: renderer,
   islandDelegation: `import { installIslandDelegation } from '@microsoft/webui-framework/island-delegation.js'; installIslandDelegation({ 'like-button': () => import('@microsoft/webui-framework/runtime.js') });`,
 };
 type Profile = keyof typeof entries;
 
 const profileDefines: Partial<Record<Profile, Record<string, string>>> = {
-  simpleIslandLightLink: { __WEBUI_FEATURES__: '0' },
-  simpleIslandNoCss: { __WEBUI_FEATURES__: '0' },
+  // Real runnable SSR-only island (FEATURE_HYDRATE = 64, all other 6 bits off).
+  simpleIslandLightLink: { __WEBUI_FEATURES__: '64' },
+  simpleIslandNoCss: { __WEBUI_FEATURES__: '64' },
+  // Pure client-mounted SPA with <for>, <if>, and $wire (FEATURE_HYDRATE = 0).
+  pureClientMount: { __WEBUI_FEATURES__: '21' },
+  // Pure minimal client-mounted component (FEATURE_CLIENT_MOUNT = 4, FEATURE_HYDRATE = 0).
+  pureClientMountMinimal: { __WEBUI_FEATURES__: '4' },
+  // Full SSR-only runtime without client-mount (FEATURE_ALL & ~FEATURE_CLIENT_MOUNT = 123).
+  ssrOnlyFull: { __WEBUI_FEATURES__: '123' },
 };
 const bundles = new Map<Profile, Promise<Bundle>>();
 
@@ -416,7 +426,7 @@ test('early progressive HTML remains separate from network partial decoding and 
   assert.ok(fallback.initialBrotli <= 1_500, `dpuFallback brotli ${fallback.initialBrotli} > 1500`);
 });
 
-test('pure-ESM strategy subpaths and 6-bit __WEBUI_FEATURES__ tree-shake unused engines and template subsystems', async () => {
+test('pure-ESM strategy subpaths and 7-bit __WEBUI_FEATURES__ tree-shake unused engines and template subsystems', async () => {
   const [
     core,
     lightLink,
@@ -426,6 +436,9 @@ test('pure-ESM strategy subpaths and 6-bit __WEBUI_FEATURES__ tree-shake unused 
     withCompletion,
     islandLight,
     islandNoCss,
+    pureClient,
+    pureClientMin,
+    ssrOnlyFull,
   ] = await Promise.all([
     bundle('buffered'),
     bundle('bufferedLightLink'),
@@ -435,6 +448,9 @@ test('pure-ESM strategy subpaths and 6-bit __WEBUI_FEATURES__ tree-shake unused 
     bundle('bufferedRenderCompletion'),
     bundle('simpleIslandLightLink'),
     bundle('simpleIslandNoCss'),
+    bundle('pureClientMount'),
+    bundle('pureClientMountMinimal'),
+    bundle('ssrOnlyFull'),
   ]);
 
   // Gap 1: Pure-ESM CSS strategy tree-shaking (zero defines required)
@@ -466,7 +482,8 @@ test('pure-ESM strategy subpaths and 6-bit __WEBUI_FEATURES__ tree-shake unused 
   const hydrationDelta = withHydration.initialBrotli - withCompletion.initialBrotli;
   assert.ok(hydrationDelta <= 2_330, `hydration.js adds ${hydrationDelta} brotli bytes`);
 
-  // Gap 3: 6-bit __WEBUI_FEATURES__=0 eliminates diff.js / template-conditions.js / template-content.js / form-preservation.js
+  // Gap 3: 7-bit __WEBUI_FEATURES__ splits SSR hydration (FEATURE_HYDRATE) from client mount (FEATURE_CLIENT_MOUNT)
+  // SSR-only island (FEATURE_HYDRATE = 64) drops diff.js, template-conditions.js, form-preservation.js, and $wire cloning
   excludes(islandLight.inputs, [
     'element/link-styles.js', 'element/inline-styles.js', 'element/module-styles.js',
     'element/diff.js', 'static-host.js', 'template-conditions.js', 'render-completion.js',
@@ -479,8 +496,20 @@ test('pure-ESM strategy subpaths and 6-bit __WEBUI_FEATURES__ tree-shake unused 
     'element/module-styles.js', 'element/diff.js', 'static-host.js',
     'template-conditions.js', 'render-completion.js', 'form-preservation.js',
   ]);
+  // Full SSR-only runtime (FEATURE_CLIENT_MOUNT = 0) drops client template cloning ($wire / cloneTemplateContent)
+  assert.ok(bytesOf(ssrOnlyFull, 'template-content.js') <= 600);
+  // Pure client-mounted SPA (FEATURE_HYDRATE = 0) drops SSR hydration completely (element/markers.js, template-layout.js, form-preservation.js)
+  excludes(pureClient.inputs, [
+    'element/markers.js', 'template-layout.js', 'form-preservation.js', 'hydration-mismatch.js',
+    'element/styles.js', 'static-host.js', 'render-completion.js',
+  ]);
+  excludes(pureClientMin.inputs, [
+    'element/markers.js', 'template-layout.js', 'form-preservation.js', 'hydration-mismatch.js',
+    'element/diff.js', 'template-conditions.js',
+    'element/styles.js', 'static-host.js', 'render-completion.js',
+  ]);
 
-  // Tight gzip ceilings protecting the pure-ESM and 6-bit DCE reductions
+  // Tight gzip ceilings protecting the pure-ESM and 7-bit DCE reductions
   assert.ok(core.initialGzip <= 22_800, `bare buffered gzip ${core.initialGzip} > 22800`);
   assert.ok(lightLink.initialGzip <= 27_000, `lightLink gzip ${lightLink.initialGzip} > 27000`);
   assert.ok(shadowLink.initialGzip <= 31_500, `shadowLink gzip ${shadowLink.initialGzip} > 31500`);
@@ -488,6 +517,9 @@ test('pure-ESM strategy subpaths and 6-bit __WEBUI_FEATURES__ tree-shake unused 
   assert.ok(moduleOnly.initialGzip <= 27_100, `moduleOnly gzip ${moduleOnly.initialGzip} > 27100`);
   assert.ok(islandLight.initialGzip <= 17_800, `islandLight gzip ${islandLight.initialGzip} > 17800`);
   assert.ok(islandNoCss.initialGzip <= 13_800, `islandNoCss gzip ${islandNoCss.initialGzip} > 13800`);
+  assert.ok(ssrOnlyFull.initialGzip <= 20_800, `ssrOnlyFull gzip ${ssrOnlyFull.initialGzip} > 20800`);
+  assert.ok(pureClient.initialGzip <= 18_800, `pureClient gzip ${pureClient.initialGzip} > 18800`);
+  assert.ok(pureClientMin.initialGzip <= 13_600, `pureClientMin gzip ${pureClientMin.initialGzip} > 13600`);
 
   // Per-island event-delegated resumability startup stays tiny (~1.7 KB gz)
   // and pulls in zero core rendering, styling, or registry modules at initial load.

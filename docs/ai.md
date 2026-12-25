@@ -1323,12 +1323,13 @@ startRuntime({
 
 Streaming and visibility coordinators remain explicit opt-ins.
 
-On top of pure-ESM capability selection, `webui app build` automatically injects
-a compiler-derived 6-bit `__WEBUI_FEATURES__` template-engine bitmask (`FOR`,
-`RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`, `FORMS`) so Rolldown
-dead-code-eliminates unused `TemplateElement` subsystems (`element/diff.ts`, raw
-HTML patching, `$wire` cloning, streaming hooks, `<if>` conditions, pre-hydration
-form preservation) with zero
+On top of pure-ESM capability selection, `webui app build` and `webui-press`
+automatically inject a compiler-derived 7-bit `__WEBUI_FEATURES__`
+template-engine bitmask (`FOR`, `RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`,
+`CONDITIONS`, `FORMS`, `HYDRATE`) so Rolldown dead-code-eliminates unused
+`TemplateElement` subsystems (`element/diff.ts`, raw HTML patching, `$wire`
+cloning, streaming hooks, `<if>` conditions, pre-hydration form preservation,
+and SSR hydration adoption when an app mounts purely client-side) with zero
 application changes. Proven SSR-only components (never inside `<for>`, `<if>`,
 `<route>`, lazy fragments, or `--emit-component-assets`, and owning no
 `<if>`/`<for>` structural blocks) also elide their root `TemplateMeta.h` static
@@ -1346,13 +1347,16 @@ configuration, keeping the outer `<leaf-tag>`, parent bindings, and CSS cascade
 intact without `customElements.define()` upgrades (split builds pre-scan local
 registrations and dematerialize any tag claimed by a late projection manifest).
 For O(interacted) startup on multi-island pages, `installIslandDelegation()`
-from `@microsoft/webui-framework/island-delegation.js` (~1.8 KB gzip) defers
-loading and hydrating each island until first interaction (with ancestor-first
-nested hydration, click and coalesced `input`/`change` replay, and optional
-`visible`/`idle` triggers). Custom
-Vite/Rollup/Rolldown/esbuild builds get the same 6-bit template pruning via
-`createRuntimeDefines(prepared)` from `@microsoft/webui/build.js` (or
-`@microsoft/webui/chunks.js`).
+from `@microsoft/webui-framework/island-delegation.js` defers loading and
+hydrating each island until first interaction (with ancestor-first nested
+hydration, click and coalesced `input`/`change` replay, and optional
+`visible`/`idle` triggers). Custom Vite, Rollup, Rolldown, and esbuild builds
+get the same 7-bit template pruning via `createRuntimeDefines(prepared)` — or
+auto-wired bundler helpers `createViteConfig(prepared)`,
+`createRolldownOptions(prepared)`, and `createEsbuildOptions(prepared)` — from
+`@microsoft/webui/build.js` (or `@microsoft/webui/chunks.js`). Attempting to
+hydrate SSR markup when `FEATURE_HYDRATE` was compiled out fails loudly at
+startup/mount and in `assertClientCapabilities()`.
 
 Optional template collection requires
 `@microsoft/webui-framework/template-cache.js` before `startRuntime()` or template lookups and a
@@ -2058,7 +2062,7 @@ not the root:
   Verify client bundles with `verifyRuntimeCapabilities(built, { metafile })` or
   `assertClientCapabilities(built, { metafile })` (accepting `{ metafile }`,
   `{ modules }`, or `{ sources }`, plus optional
-  `{ checkRuntime?: boolean, checkStreaming?: boolean }`). `webui app build`
+  `{ checkRuntime?: boolean, checkHydrate?: boolean, checkStreaming?: boolean }`). `webui app build`
   runs this check automatically. See
   [Build-time capability verification](/build/integrations/node#build-time-capability-verification).
 

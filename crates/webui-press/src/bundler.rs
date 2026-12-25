@@ -423,6 +423,7 @@ pub(crate) struct BundleOptions<'a> {
     pub(crate) dev_mode: bool,
     pub(crate) config_dir: &'a Path,
     pub(crate) content_dir: &'a Path,
+    pub(crate) runtime_features: Option<u32>,
 }
 
 /// Convert a filesystem path to a forward-slash string for use as an ES module
@@ -480,7 +481,7 @@ fn served_asset_path(base_path: &str, rel_path: &str) -> String {
     served
 }
 
-fn has_allowed_extension(path: &Path, allowed: &[&str]) -> bool {
+pub(crate) fn has_allowed_extension(path: &Path, allowed: &[&str]) -> bool {
     let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
         return false;
     };
@@ -489,7 +490,7 @@ fn has_allowed_extension(path: &Path, allowed: &[&str]) -> bool {
         .any(|allowed_ext| ext.eq_ignore_ascii_case(allowed_ext))
 }
 
-fn resolve_existing_path(path: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_existing_path(path: &Path) -> Result<PathBuf> {
     path.canonicalize().map_err(|e| {
         Error::Build(format!(
             "Cannot resolve script path {}: {e}",
@@ -1213,6 +1214,9 @@ fn native_build_options(
     let mut define = BTreeMap::new();
     if !opts.dev_mode {
         define.insert("__WEBUI_DEV__".to_string(), "false".to_string());
+    }
+    if let Some(features) = opts.runtime_features {
+        define.insert("__WEBUI_FEATURES__".to_string(), features.to_string());
     }
     if let Some(cfg) = opts.bundler_config {
         for (key, value) in &cfg.define {
@@ -1964,6 +1968,7 @@ mod tests {
             dev_mode: false,
             config_dir: &config,
             content_dir: fixture.path(),
+            runtime_features: None,
         })?;
         assert_eq!(result.page_entry_count, 1);
         assert_eq!(result.component_count, 0);
@@ -2059,6 +2064,7 @@ mod tests {
             dev_mode: false,
             config_dir: &config,
             content_dir: fixture.path(),
+            runtime_features: None,
         };
         let first = bundle_assets(&opts)?;
         let bytes = fs::read(site.join("assets/page-0.js"))?;
@@ -2119,6 +2125,7 @@ mod tests {
             dev_mode: false,
             config_dir: &config_dir,
             content_dir: fixture.path(),
+            runtime_features: None,
         };
         let entries = [("assets/page-2".to_string(), config_dir.join("alias.ts"))];
         let tsconfig = config_dir.join("tsconfig.json");
@@ -2181,6 +2188,7 @@ mod tests {
             dev_mode: false,
             config_dir: fixture.path(),
             content_dir: fixture.path(),
+            runtime_features: None,
         };
         let tsconfig = fixture.path().join("tsconfig.json");
         let prod = native_build_options(&opts, &[], &tsconfig)?;
@@ -2224,6 +2232,7 @@ mod tests {
             dev_mode: false,
             config_dir: fixture.path(),
             content_dir: fixture.path(),
+            runtime_features: None,
         })?;
         assert_eq!(result.page_entry_count, 1);
         let source = fs::read_to_string(site.join("assets/page-0.js"))?;
@@ -2260,6 +2269,7 @@ mod tests {
             dev_mode: false,
             config_dir: fixture.path(),
             content_dir: fixture.path(),
+            runtime_features: None,
         })?;
         let source = fs::read_to_string(site.join("assets/page-0.js"))?;
         assert!(source.contains("nativeDevOverride"));
@@ -2288,6 +2298,7 @@ mod tests {
             dev_mode: false,
             config_dir: fixture.path(),
             content_dir: fixture.path(),
+            runtime_features: None,
         });
         assert!(result.is_err());
         assert!(!site.join("assets/page-0.js").exists());
@@ -2441,6 +2452,7 @@ mod tests {
             dev_mode: false,
             config_dir: &root,
             content_dir: &root,
+            runtime_features: None,
         });
 
         fs::remove_dir_all(&root)?;
@@ -2753,6 +2765,57 @@ mod tests {
             module_script_tag("/", "assets/page-0.js"),
             "\n<script type=\"module\" src=\"/assets/page-0.js\"></script>"
         );
+    }
+
+    #[test]
+    fn native_options_emit_derived_features_and_honor_explicit_define_override() -> TestResult {
+        let fixture = tempfile::tempdir()?;
+        let site = fixture.path().join("site");
+        fs::create_dir_all(&site)?;
+        let entry = fixture.path().join("entry.ts");
+        let tsconfig = fixture.path().join("tsconfig.json");
+        fs::write(&entry, "export const x = 1;")?;
+        fs::write(&tsconfig, WEBUI_TSCONFIG)?;
+
+        let opts = BundleOptions {
+            site_dir: &site,
+            base_path: "/",
+            node_modules: None,
+            root_bundle: None,
+            page_bundles: &[],
+            bundler_config: None,
+            dev_mode: false,
+            config_dir: fixture.path(),
+            content_dir: fixture.path(),
+            runtime_features: Some(webui::FEATURE_HYDRATE | webui::FEATURE_CONDITIONS),
+        };
+        let derived = native_build_options(&opts, &[("root".into(), entry.clone())], &tsconfig)?;
+        assert_eq!(
+            derived
+                .defines
+                .get("__WEBUI_FEATURES__")
+                .map(String::as_str),
+            Some("80")
+        );
+
+        let override_cfg = BundlerConfig {
+            define: HashMap::from([("__WEBUI_FEATURES__".to_string(), "127".to_string())]),
+            ..BundlerConfig::default()
+        };
+        let overridden_opts = BundleOptions {
+            bundler_config: Some(&override_cfg),
+            ..opts
+        };
+        let overridden =
+            native_build_options(&overridden_opts, &[("root".into(), entry)], &tsconfig)?;
+        assert_eq!(
+            overridden
+                .defines
+                .get("__WEBUI_FEATURES__")
+                .map(String::as_str),
+            Some("127")
+        );
+        Ok(())
     }
 
     #[test]

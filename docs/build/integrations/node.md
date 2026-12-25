@@ -83,10 +83,12 @@ One npm package ships both native addons. Import runtime APIs (`Protocol`,
 streaming, and `inspect`) from `@microsoft/webui`. Import compiler and
 verification APIs (`build`, `prepareBuild`, `emitJsSsr`, `compileProjection`,
 `verifyRuntimeCapabilities`, `assertClientCapabilities`, `createRuntimeDefines`,
-`createManualChunks`, and `createAdvancedChunks`) from
+`createManualChunks`, `createAdvancedChunks`, `createViteConfig`,
+`createRolldownOptions`, and `createEsbuildOptions`) from
 `@microsoft/webui/build.js`; the root does not export them. Bundler configs that
 consume a pre-generated `--metafile` JSON can import `createManualChunks`,
-`createAdvancedChunks`, and `createRuntimeDefines` directly from
+`createAdvancedChunks`, `createRuntimeDefines`, `createViteConfig`,
+`createRolldownOptions`, and `createEsbuildOptions` directly from
 `@microsoft/webui/chunks.js` without loading any native addon.
 
 ```typescript
@@ -227,10 +229,13 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 | `build(options)` | Build templates into a protocol. Returns `{ protocol, cssFiles, componentAssetFiles, lazyPackFiles, lazyScriptsModule?, chunkGroups, runtimeFeatures, requiredCapabilities, jsSsr?, jsSsrDeclaration?, metafile?, warnings, stats }` |
 | `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `chunkGroups`, `runtimeFeatures`, `requiredCapabilities`, `lazyScriptsModule`, and pre-projection `lazyPackFiles` (publish final pack files from `finish().lazyPackFiles`) |
 | `emitJsSsr(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into `{ code, declaration }` (`.ssr.mjs` and `.ssr.d.mts`) |
-| `verifyRuntimeCapabilities(built, options)` | Verify client bundle evidence (`{ metafile }`, `{ modules }`, or `{ sources }`) against `built.requiredCapabilities` without throwing |
-| `assertClientCapabilities(built, options)` | Verify client bundle evidence against `built.requiredCapabilities` and throw an actionable error if any required capability import is missing |
+| `verifyRuntimeCapabilities(built, options)` | Verify client bundle evidence (`{ metafile }`, `{ modules }`, or `{ sources }`, plus optional `{ checkRuntime, checkHydrate, checkStreaming }`; `FEATURE_HYDRATE` retention requires `{ metafile }` or `{ modules }`, and `{ checkHydrate: false }` opts out when using `{ hydrate: false }`) against `built.requiredCapabilities` without throwing |
+| `assertClientCapabilities(built, options)` | Verify client bundle evidence against `built.requiredCapabilities` (accepting the same options including `{ checkHydrate: false }`) and throw an actionable error if any required capability import or `FEATURE_HYDRATE` engine is missing |
 | `compileProjection(input)` | Generate a validated manifest from captured external bundle evidence |
-| `createRuntimeDefines(input?, overrides?)` | Build `__WEBUI_DEV__` and `__WEBUI_FEATURES__` bundler defines from a `PreparedBuild`, `BuildResult`, or metafile |
+| `createRuntimeDefines(input?, overrides?)` | Build 7-bit `__WEBUI_DEV__` and `__WEBUI_FEATURES__` bundler defines (`FOR`, `RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`, `FORMS`, `HYDRATE`) from a `PreparedBuild`, `BuildResult`, or metafile |
+| `createEsbuildOptions(input?, options?)` | Build an esbuild options fragment with auto-wired `createRuntimeDefines()` (`{ defines: false }` opts out) |
+| `createRolldownOptions(input, options?)` | Build a Rolldown options fragment combining auto-wired `transform.define` (`createRuntimeDefines()`) and `output.codeSplitting` (`createAdvancedChunks()`) |
+| `createViteConfig(input, options?)` | Build a Vite config fragment combining auto-wired `createRuntimeDefines()` with Rollup `manualChunks` (or Rolldown `codeSplitting` when `bundler: "rolldown"`) |
 | `createManualChunks(input, options?)` | Create a Rollup / Vite `output.manualChunks` function from WebUI `chunkGroups` without crossing `<if lazy>` boundaries |
 | `createAdvancedChunks(input, options?)` | Create a Rolldown / Vite 8 `output.codeSplitting` (or `output.advancedChunks`) config from WebUI `chunkGroups` |
 
@@ -366,7 +371,7 @@ import {
 const built = build({ appDir: './src', plugin: 'webui' });
 
 // Accepts { metafile }, { modules }, or { sources }, plus optional
-// { checkRuntime?: boolean, checkStreaming?: boolean }:
+// { checkRuntime?: boolean, checkHydrate?: boolean, checkStreaming?: boolean }:
 assertClientCapabilities(built, { metafile: clientBundle.metafile });
 
 // When bundling a separate early streaming coordinator entry:

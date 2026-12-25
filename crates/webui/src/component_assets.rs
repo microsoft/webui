@@ -146,7 +146,12 @@ pub fn render_component_assets(
     let (mut graph, metafile) = render_graph(protocol, entry, roots, emit_metafile)?;
     graph.metafile = metafile
         .map(|metafile| {
-            let features = crate::runtime_features::derive_runtime_features(protocol, &[], true);
+            let features = crate::runtime_features::derive_runtime_features_for_entry(
+                protocol,
+                Some(entry),
+                &[],
+                true,
+            );
             metafile::render_metafile(Some(&metafile), &[], &[], features)
         })
         .transpose()?;
