@@ -1734,3 +1734,149 @@ test("AOT direct customElements.define() before registerAotClient() and startRun
   }
 });
 
+test("differential parity: nested $flush() inside parent <if>/<for> commits child <if>, general <for>, w-ref focus, and <prop>Changed synchronously", async () => {
+  const dual = await compileDualApp({
+    dom: "light",
+    css: "style",
+    keepClientTemplates: true,
+    initialState: { showChild: false, groups: [], propTrigger: "" },
+    componentImports: [
+      "flush-if-child/flush-if-child.ts",
+      "flush-for-child/flush-for-child.ts",
+      "flush-parent/flush-parent.ts",
+    ],
+    files: {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><flush-parent></flush-parent><script type="module" src="/app.js"></script></body></html>`,
+      "flush-if-child/flush-if-child.html": `<template><if condition="open"><input class="focus-me" w-ref={inputEl} :value="{{tag}}" /></if></template>`,
+      "flush-if-child/flush-if-child.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class FlushIfChild extends WebUIElement {
+          @observable open = false;
+          @observable tag = "initial";
+          @observable trigger = "";
+          inputEl?: HTMLInputElement;
+          protected override hydratedCallback(): void {
+            this.open = true;
+            this.$flush();
+            this.inputEl?.focus();
+            (window as Record<string, unknown>).__IF_SYNC__ = {
+              hasInput: Boolean(this.querySelector(".focus-me")),
+              refWired: this.inputEl === this.querySelector(".focus-me"),
+              focused: document.activeElement === this.inputEl,
+              value: this.inputEl?.value ?? null,
+            };
+          }
+          triggerChanged(_prev: string, next: string): void {
+            if (!next) return;
+            this.open = false;
+            this.$flush();
+            const closedCount = this.querySelectorAll(".focus-me").length;
+            this.tag = next;
+            this.open = true;
+            this.$flush();
+            (window as Record<string, unknown>).__PROP_CHANGED_SYNC__ = {
+              closedCount,
+              reopenedValue: (this.querySelector(".focus-me") as HTMLInputElement | null)?.value ?? null,
+            };
+          }
+        }
+        FlushIfChild.define("flush-if-child");
+      `,
+      "flush-for-child/flush-for-child.html": `<template><ul><for each="entry in entries" key="{{entry.id}}"><li><if condition="entry.active"><span class="active-entry">{{entry.label}}</span></if></li></for></ul></template>`,
+      "flush-for-child/flush-for-child.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class FlushForChild extends WebUIElement {
+          @observable entries: Array<{ id: number; active: boolean; label: string }> = [];
+          protected override hydratedCallback(): void {
+            this.entries = [
+              { id: 1, active: true, label: "Alpha" },
+              { id: 2, active: false, label: "Hidden" },
+              { id: 3, active: true, label: "Beta" },
+            ];
+            this.$flush();
+            (window as Record<string, unknown>).__FOR_SYNC__ = [...this.querySelectorAll(".active-entry")].map((n) => n.textContent);
+          }
+        }
+        FlushForChild.define("flush-for-child");
+      `,
+      "flush-parent/flush-parent.html": `<template>
+        <if condition="showChild"><flush-if-child :trigger="{{propTrigger}}"></flush-if-child></if>
+        <div class="groups"><for each="g in groups" key="{{g.id}}"><if condition="g.show"><flush-for-child></flush-for-child></if></for></div>
+      </template>`,
+      "flush-parent/flush-parent.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class FlushParent extends WebUIElement {
+          @observable showChild = false;
+          @observable groups: Array<{ id: number; show: boolean }> = [];
+          @observable propTrigger = "";
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__FLUSH_PARENT__ = this;
+          }
+        }
+        FlushParent.define("flush-parent");
+      `,
+    },
+  });
+
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+
+  const runCase = async (jsBody) => {
+    const server = await startFixtureServer(new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+      ["/app.js", { type: "text/javascript; charset=utf-8", body: jsBody }],
+    ]));
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    try {
+      await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+      await page.waitForFunction(() => Boolean(window.__FLUSH_PARENT__));
+      const res = await page.evaluate(() => {
+        const parent = window.__FLUSH_PARENT__;
+        parent.showChild = true;
+        parent.groups = [{ id: 1, show: true }];
+        parent.$flush();
+        const afterMount = {
+          ifSync: window.__IF_SYNC__,
+          forSync: window.__FOR_SYNC__,
+        };
+        parent.propTrigger = "updated-via-prop-changed";
+        parent.$flush();
+        return {
+          afterMount,
+          propChangedSync: window.__PROP_CHANGED_SYNC__,
+        };
+      });
+      assert.deepEqual(errors, []);
+      return res;
+    } finally {
+      await context.close();
+      await server.close();
+    }
+  };
+
+  try {
+    const [interp, aot] = await Promise.all([
+      runCase(dual.interpJs),
+      runCase(dual.aotJs),
+    ]);
+    assert.deepEqual(aot.afterMount.ifSync, {
+      hasInput: true,
+      refWired: true,
+      focused: true,
+      value: "initial",
+    });
+    assert.deepEqual(aot.afterMount.forSync, ["Alpha", "Beta"]);
+    assert.deepEqual(aot.propChangedSync, {
+      closedCount: 0,
+      reopenedValue: "updated-via-prop-changed",
+    });
+    assert.deepEqual(aot, interp);
+  } finally {
+    await browser.close();
+    await dual.cleanup();
+  }
+});
+

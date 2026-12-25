@@ -920,35 +920,40 @@ export class AotElement extends HTMLElement implements AotHost {
 
   [RENDER](requireKnown = false, full = false): void {
     if (!this[RENDER_PENDING]) return;
-    if (!this.$ready || !this.$r) { this.$dp = null; finishRender(this); return; }
+    const root = this.$r;
+    if (!this.$ready || !root) { this.$dp = null; finishRender(this); return; }
     const prevRelaxed = this.$x;
     this.$x = true;
     try {
-      while (this.$dp) {
-        const dirty = this.$dp;
-        this.$dp = null;
-        if (typeof dirty === 'string') {
-          this.$r.up(this, this.$r, void 0, dirty, requireKnown, full);
-        } else {
-          const iter = dirty.values();
-          let step = iter.next();
-          try {
-            while (!step.done) {
-              this.$r.up(this, this.$r, void 0, step.value, requireKnown, full);
-              step = iter.next();
+      withIsolatedStructuralQueues(() => {
+        while (this.$dp && this.$r === root && this.$ready) {
+          const dirty = this.$dp;
+          this.$dp = null;
+          if (typeof dirty === 'string') {
+            root.up(this, root, void 0, dirty, requireKnown, full);
+          } else {
+            const iter = dirty.values();
+            let step = iter.next();
+            try {
+              while (!step.done) {
+                root.up(this, root, void 0, step.value, requireKnown, full);
+                if (this.$r !== root || !this.$ready) break;
+                step = iter.next();
+              }
+            } catch (error) {
+              for (const rem of iter) {
+                if (!this.$dp) this.$dp = rem;
+                else if (typeof this.$dp === 'string') this.$dp = new Set([this.$dp, rem]);
+                else this.$dp.add(rem);
+              }
+              throw error;
             }
-          } catch (error) {
-            for (const rem of iter) {
-              if (!this.$dp) this.$dp = rem;
-              else if (typeof this.$dp === 'string') this.$dp = new Set([this.$dp, rem]);
-              else this.$dp.add(rem);
-            }
-            throw error;
           }
+          if (this.$r !== root || !this.$ready) break;
+          const wc = resolveWildcards(this);
+          if (wc) for (let i = 0; i < wc.length; i++) root.up(this, root, void 0, wc[i], requireKnown, full);
         }
-        const wc = resolveWildcards(this);
-        if (wc) for (let i = 0; i < wc.length; i++) this.$r.up(this, this.$r, void 0, wc[i], requireKnown, full);
-      }
+      });
     } catch (error) {
       renderWork?.x(this, error);
       throw error;
@@ -1250,11 +1255,11 @@ function mountHost(
           host['$dr'] = undefined;
           for (const key of writes) markDirtyKey(host, key);
           enqueueRender(host);
-          host[RENDER](true, true);
-        } else if (host[RENDER_PENDING]) {
-          host[RENDER](true);
         }
-        if (reconnecting) rootView.up(host, rootView, void 0, void 0, true, true);
+        if (host[RENDER_PENDING]) flushRender(host, () => host[RENDER](true, !!writes));
+        if (reconnecting) {
+          withIsolatedStructuralQueues(() => rootView.up(host, rootView, void 0, void 0, true, true));
+        }
       }
       formOk = true;
     } finally {
