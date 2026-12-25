@@ -128,7 +128,7 @@ export class WebUIElement extends TemplateElement {
   }
 
   $rc(name: string, oldValue: unknown): void {
-    if (this.$ap === undefined) return;
+    if (this.$ap == null) return;
     const changes = this.$pc;
     if ((this.$ap & AUTHORED_LIVE) && this.$ce()) {
       if (changes?.has(name)) {
@@ -147,7 +147,7 @@ export class WebUIElement extends TemplateElement {
 
   protected override $ra(): boolean {
     if (!this.$ce()) return !this.$pc;
-    if (this.$ap === undefined) {
+    if (this.$ap == null) {
       for (const name of this.$on()) {
         if (typeof (this as Record<string, unknown>)[`${name}Changed`] !== 'function') continue;
         this.$ap = AUTHORED_LIVE;
@@ -155,7 +155,7 @@ export class WebUIElement extends TemplateElement {
           (this.$pc ??= new Map()).set(name, undefined);
         }
       }
-      if (this.$ap === undefined) return true;
+      if (this.$ap == null) return true;
     }
     this.$ap |= AUTHORED_LIVE;
     if (this.$ap & AUTHORED_FLUSHING) return false;

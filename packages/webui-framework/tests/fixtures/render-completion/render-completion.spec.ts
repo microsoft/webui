@@ -1829,3 +1829,89 @@ test('re-entrant $flush() in @attr attributeChangedCallback does not swallow nes
   expect(errors).toEqual([]);
 });
 
+test('nested $flush() inside a child callback draining a sibling that removes the parent skips remaining parent paths until same-turn reconnect', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await page.goto('/render-completion/fixture.html');
+
+  const result = await page.evaluate(() => {
+    const root = document.querySelector<HTMLElement & {
+      value: string;
+      showAction: boolean;
+      html: string;
+      $flush(): void;
+    }>('test-completion-root')!;
+    const child = root.shadowRoot!.querySelector<HTMLElement & {
+      value: string;
+      valueChanged(o: unknown, n: string): void;
+      $flush(): void;
+    }>('test-completion-child')!;
+    const parent = root.parentElement!;
+
+    // Create a sibling WebUI host whose render callback removes `root`.
+    const sibling = document.createElement('test-completion-child') as HTMLElement & {
+      value: string;
+      valueChanged(o: unknown, n: string): void;
+    };
+    parent.appendChild(sibling);
+    const origChildChanged = Object.getPrototypeOf(child).valueChanged as (o: unknown, n: string) => void;
+
+    let siblingDisconnectedRoot = false;
+    sibling.valueChanged = function (o, n) {
+      origChildChanged.call(this, o, n);
+      if (n === '200' && !siblingDisconnectedRoot) {
+        siblingDisconnectedRoot = true;
+        root.remove();
+      }
+    };
+    child.valueChanged = function (o, n) {
+      origChildChanged.call(this, o, n);
+      if (n === '55') {
+        // Re-entrantly drain the queued sibling while root's [RENDER]() still has
+        // `showAction` and `html` pending.
+        this.$flush();
+      }
+    };
+
+    // Dirty three paths on root (`value`, `showAction`, `html`) plus a queued sibling update.
+    root.showAction = false;
+    root.html = '';
+    root.$flush();
+    root.value = '55';
+    root.showAction = true;
+    root.html = 'replayed';
+    sibling.value = '200';
+    root.$flush();
+
+    const buttonsWhileDisconnected = root.shadowRoot!.querySelectorAll('button').length;
+    const rawWhileDisconnected = root.shadowRoot!.querySelector('.raw')!.textContent;
+    const isConnectedAfterFlush = root.isConnected;
+
+    // Same-turn reconnect must replay both retained paths (`showAction` and `html`).
+    parent.appendChild(root);
+    root.$flush();
+    const buttonsAfterReconnect = root.shadowRoot!.querySelectorAll('button').length;
+    const rawAfterReconnect = root.shadowRoot!.querySelector('.raw')!.textContent;
+
+    sibling.remove();
+    return {
+      siblingDisconnectedRoot,
+      isConnectedAfterFlush,
+      buttonsWhileDisconnected,
+      rawWhileDisconnected,
+      buttonsAfterReconnect,
+      rawAfterReconnect,
+    };
+  });
+
+  expect(result).toEqual({
+    siblingDisconnectedRoot: true,
+    isConnectedAfterFlush: false,
+    buttonsWhileDisconnected: 1,
+    rawWhileDisconnected: '',
+    buttonsAfterReconnect: 2,
+    rawAfterReconnect: 'replayed',
+  });
+  expect(errors).toEqual([]);
+});
+

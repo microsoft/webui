@@ -583,7 +583,7 @@ function rangeNodesArray(start: Node, end: Node | null, owner?: TemplateInstance
   if (!first || first === end) return [];
   const second = first.nextSibling;
   if (second === end) return [first];
-  const skip = !!owner && (owner.repeats.length > 0 || owner.conds.length > 0);
+  const skip = !!owner && (owner.repeats.length || owner.conds.length);
   if ((!skip || first.nodeType !== 8 /* COMMENT_NODE */) && second?.nextSibling === end) {
     return [first, second];
   }
@@ -1310,8 +1310,7 @@ export class TemplateElement extends HTMLElement {
 
   /** True only when this instance's own DOM has completed mounting. */
   protected $ce(): boolean {
-    return this.$hydrated && this.$root !== null && this.$ready &&
-      !this.$dm && this.isConnected;
+    return !!(this.$hydrated && this.$root && this.$ready && !this.$dm && this.isConnected);
   }
 
   /** Flush all queued path updates. Handles re-entrant setter calls. */
@@ -1325,11 +1324,11 @@ export class TemplateElement extends HTMLElement {
       this.$dp = null;
       this.$dp2 = undefined;
     }
-    if (!this.$dp || (this.$dq! & 1) || (this.$mp && !this.isConnected)) return finishRender(this);
+    if (!this.$dp || isDisconnected(this)) return finishRender(this);
     const previousRelaxed = relaxedPartialHost;
     relaxedPartialHost = this;
     try {
-      while (this.$dp && this.$root === root) {
+      while (this.$dp && this.$root === root && !isDisconnected(this)) {
         // Detach the current batch so re-entrant writes are not consumed by it.
         const dirty = this.$dp;
         let dirty2 = this.$dp2;
@@ -1339,21 +1338,21 @@ export class TemplateElement extends HTMLElement {
         const paths = typeof dirty === 'string' ? undefined : dirty.values();
         let path = paths ? paths.next().value : dirty as string;
         try {
-          while (path && this.$root === root) {
+          while (path) {
             updateRoot(this, root!, path, requireKnownState, full);
+            if (this.$root !== root || isDisconnected(this)) break;
             path = paths ? paths.next().value : dirty2;
             dirty2 = undefined;
           }
-        } catch (error) {
-          // The iterator has passed the failed path; retain only its pending tail.
-          if (this.$root === root) {
+        } finally {
+          // Retain only the unprocessed tail after a mid-render disconnect or throw.
+          if (path && this.$root === root) {
             if (paths) for (const remaining of paths) markDirty(this, remaining);
             else if (dirty2) markDirty(this, dirty2);
           }
-          throw error;
         }
-        // Update wildcard roots once per flush (not per dirty path)
-        const wildcards = this.$root === root && resolveWildcards(this);
+        // Update wildcard roots once per flush when the batch completed on the live root.
+        const wildcards = !path && resolveWildcards(this);
         if (wildcards) updateRoot(this, root!, wildcards, requireKnownState, full);
       }
     } catch (error) {
@@ -1364,7 +1363,7 @@ export class TemplateElement extends HTMLElement {
       // A rejected sink still propagates its error. Release scheduling and keep
       // unprocessed and re-entrant writes, without retrying the failed path.
       finishRender(this);
-      if (this.$dp) {
+      if (this.$dp && !isDisconnected(this)) {
         enqueueRender(this);
       }
     }
@@ -1787,7 +1786,7 @@ export class TemplateElement extends HTMLElement {
         owner.conds[index] = instance;
         const nodes = instance.nodes;
         this.$insertInstanceBefore(anchor.nextSibling, container, instance);
-        if (nodes.length > 0) {
+        if (nodes.length) {
           swapOwnedRange(owner, anchor, nodes);
           anchor.remove();
         } else {
@@ -2314,7 +2313,7 @@ function snapshotHydrationMismatch(
   const reachable = new Set<TemplateInstance>([root]);
   const stack: TemplateInstance[] = [root];
   const postOrder: TemplateInstance[] = [];
-  while (stack.length > 0) {
+  while (stack.length) {
     const inst = stack.pop()!;
     postOrder.push(inst);
     const im = inst.meta;
@@ -2893,6 +2892,10 @@ function recordDeferredWrite(host: TemplateElement, path: string): void {
   (host['$dr'] ??= new Set()).add(pathRoot(path));
 }
 
+function isDisconnected(host: TemplateElement): unknown {
+  return (host['$dq']! & 1) || (host['$mp'] && !host.isConnected);
+}
+
 function markDirty(host: TemplateElement, path: string): void {
   const dirty = host['$dp'];
   if (!dirty || dirty === path) host['$dp'] = path;
@@ -3328,7 +3331,7 @@ function drainDestroy(): void {
 
 function walkInstances(root: TemplateInstance, visit: (current: TemplateInstance) => void, skipBp?: boolean): void {
   const stack: TemplateInstance[] = [root];
-  while (stack.length > 0) {
+  while (stack.length) {
     const current = stack.pop()!;
     visit(current);
     for (const slot of current.conds) {

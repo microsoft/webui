@@ -1933,6 +1933,89 @@ describe('TemplateElement — hydration lifecycle exceptions', () => {
     assert.deepEqual(oldWrites, ['1'], 'disposed root must never receive writes made after remount');
     assert.equal(newNode.data, '2', 'remounted root must commit the new write');
   });
+
+  test('nested $flush() disconnecting the rendering host mid-[RENDER]() stops further paths and replays them on same-turn reconnect', () => {
+    const meta: TemplateMeta = {
+      v: 8,
+      h: '',
+      tx: [[[0, 0], [0]], [[0, 1], [1]], [[0, 2], [2]]],
+      dp: { a: [0], b: [1], c: [2] },
+      p: ['a', 'b', 'c'],
+    };
+
+    const runScenario = (pathsToDirty: readonly ('a' | 'b' | 'c')[], reconnect: boolean) => {
+      const log: string[] = [];
+      const makeNode = (label: string, onWrite?: () => void) => {
+        const node = { data: '' } as CharacterData;
+        Object.defineProperty(node, 'data', {
+          get: () => '',
+          set(val: string) {
+            log.push(`${label}=${val}`);
+            onWrite?.();
+          },
+        });
+        return node;
+      };
+
+      const parent = Object.assign(new TemplateElement(), { a: '1', b: '2', c: '3' });
+      const sibling = Object.assign(new TemplateElement(), { a: 's' });
+      const siblingNode = makeNode('sib', () => {
+        // Queued sibling disconnects parent while parent is mid-[RENDER]().
+        (parent as unknown as { isConnected: boolean }).isConnected = false;
+        parent.disconnectedCallback();
+      });
+      Object.assign(sibling, {
+        tagName: 'test-disconnecting-sibling',
+        isConnected: true,
+        $meta: meta,
+        $hydrated: true,
+        $ready: true,
+        $mp: 2,
+        $root: { meta, container: null, nodes: [], targets: [siblingNode], conds: [], repeats: [] },
+      });
+      Object.defineProperty(sibling, '$on', { value: () => new Set(['a']) });
+
+      const nodeA = makeNode('a', () => {
+        // Child callback during path 'a' triggers re-entrant $flush(), draining sibling.
+        parent.$flush();
+      });
+      const nodeB = makeNode('b');
+      const nodeC = makeNode('c');
+      Object.assign(parent, {
+        tagName: 'test-disconnected-mid-render',
+        isConnected: true,
+        $meta: meta,
+        $hydrated: true,
+        $ready: true,
+        $mp: 2,
+        $root: { meta, container: null, nodes: [], targets: [nodeA, nodeB, nodeC], conds: [], repeats: [] },
+      });
+      Object.defineProperty(parent, '$on', { value: () => new Set(['a', 'b', 'c']) });
+
+      for (const p of pathsToDirty) parent[REQUEST_UPDATE](p);
+      sibling[REQUEST_UPDATE]('a');
+      parent.$flush();
+      const afterDisconnect = log.slice();
+
+      if (reconnect) {
+        (parent as unknown as { isConnected: boolean }).isConnected = true;
+        parent.connectedCallback();
+      }
+      return { afterDisconnect, finalLog: log };
+    };
+
+    // 2-path ($dp + $dp2) permanent disconnect vs same-turn reconnect
+    const twoPerm = runScenario(['a', 'b'], false);
+    assert.deepEqual(twoPerm.afterDisconnect, ['a=1', 'sib=s'], 'path b must not run after mid-render disconnect');
+    const twoReconn = runScenario(['a', 'b'], true);
+    assert.deepEqual(twoReconn.afterDisconnect, ['a=1', 'sib=s']);
+    assert.deepEqual(twoReconn.finalLog, ['a=1', 'sib=s', 'b=2'], 'retained $dp2 path must replay on reconnect');
+
+    // 3-path (Set iterator) same-turn reconnect
+    const threeReconn = runScenario(['a', 'b', 'c'], true);
+    assert.deepEqual(threeReconn.afterDisconnect, ['a=1', 'sib=s'], 'neither b nor c may run while disconnected');
+    assert.deepEqual(threeReconn.finalLog, ['a=1', 'sib=s', 'b=2', 'c=3'], 'all unprocessed Set paths must replay on reconnect');
+  });
 });
 
 describe('TemplateElement — deferred SSR seeding and hydration unblock ordering', () => {
