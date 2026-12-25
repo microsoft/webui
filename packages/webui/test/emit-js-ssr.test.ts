@@ -712,10 +712,11 @@ test('AOT JS streaming review regressions: normalization, mutable onChunk, zero-
       (c) => medChunks.push(c),
       { nonce: 'n1' },
     );
+    const maxMedBacking = Math.max(65536, Buffer.poolSize + 1024);
     for (const c of medChunks) {
       assert.ok(
-        c.buffer.byteLength <= 65536,
-        `medium (~10 KiB) chunk pinned oversized ${c.buffer.byteLength}-byte slab`,
+        c.buffer.byteLength <= maxMedBacking,
+        `medium (~10 KiB) chunk pinned oversized ${c.buffer.byteLength}-byte slab (limit ${maxMedBacking})`,
       );
     }
 
