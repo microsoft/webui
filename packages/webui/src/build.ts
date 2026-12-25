@@ -624,29 +624,23 @@ function isJsIdentChar(code: number): boolean {
   );
 }
 
-function stripJsComments(raw: string): string {
-  let out = "";
+type JsTokKind = "id" | "str" | "punct";
+interface JsTok {
+  readonly kind: JsTokKind;
+  readonly value: string;
+}
+
+function tokenizeJs(raw: string): JsTok[] {
+  const tokens: JsTok[] = [];
   let i = 0;
   const len = raw.length;
   while (i < len) {
-    const ch = raw[i];
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const quote = ch;
-      out += ch;
+    const code = raw.charCodeAt(i);
+    if (code <= 32) {
       i++;
-      while (i < len) {
-        const c = raw[i];
-        out += c;
-        i++;
-        if (c === "\\" && i < len) {
-          out += raw[i];
-          i++;
-        } else if (c === quote) {
-          break;
-        }
-      }
       continue;
     }
+    const ch = raw[i];
     if (ch === "/" && i + 1 < len && raw[i + 1] === "/") {
       i += 2;
       while (i < len && raw[i] !== "\n") i++;
@@ -656,127 +650,167 @@ function stripJsComments(raw: string): string {
       i += 2;
       while (i + 1 < len && !(raw[i] === "*" && raw[i + 1] === "/")) i++;
       i = Math.min(i + 2, len);
-      out += " ";
       continue;
     }
-    out += ch;
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      let val = "";
+      i++;
+      while (i < len) {
+        const c = raw[i++];
+        if (c === "\\" && i < len) {
+          val += raw[i++];
+        } else if (c === quote) {
+          break;
+        } else {
+          val += c;
+        }
+      }
+      tokens.push({ kind: "str", value: val });
+      continue;
+    }
+    if (isJsIdentChar(code)) {
+      const start = i++;
+      while (i < len && isJsIdentChar(raw.charCodeAt(i))) i++;
+      tokens.push({ kind: "id", value: raw.slice(start, i) });
+      continue;
+    }
+    tokens.push({ kind: "punct", value: ch });
     i++;
   }
-  return out;
+  return tokens;
 }
 
-function hasNamespaceAccess(code: string, ns: string, member: string): boolean {
-  const needle = `${ns}.${member}`;
-  let offset = 0;
-  while (offset <= code.length - needle.length) {
-    const idx = code.indexOf(needle, offset);
-    if (idx === -1) return false;
-    const prevOk = idx === 0 || !isJsIdentChar(code.charCodeAt(idx - 1));
-    const end = idx + needle.length;
-    const nextOk = end >= code.length || !isJsIdentChar(code.charCodeAt(end));
-    if (prevOk && nextOk) return true;
-    offset = idx + 1;
+function hasNamespaceAccessTok(tokens: readonly JsTok[], ns: string, member: string): boolean {
+  for (let i = 0; i + 2 < tokens.length; i++) {
+    if (
+      tokens[i].kind === "id" &&
+      tokens[i].value === ns &&
+      tokens[i + 1].kind === "punct" &&
+      tokens[i + 1].value === "." &&
+      tokens[i + 2].kind === "id" &&
+      tokens[i + 2].value === member
+    ) {
+      return true;
+    }
   }
   return false;
 }
 
-function hasValueImportFrom(raw: string, specifierPrefix: string, exportName: string): boolean {
-  const code = stripJsComments(raw);
-  let i = 0;
-  const len = code.length;
-  while (i < len) {
-    const idx = code.indexOf("import", i);
-    if (idx === -1) return false;
-    i = idx + 6;
-    if (idx > 0 && isJsIdentChar(code.charCodeAt(idx - 1))) continue;
-    if (i < len && isJsIdentChar(code.charCodeAt(i))) continue;
-    while (i < len && code.charCodeAt(i) <= 32) i++;
-    if (i >= len || code[i] === "(" || code[i] === ".") continue;
-    // Skip `import type ...` declarations (erased at compile time).
-    if (
-      code.startsWith("type", i) &&
-      i + 4 < len &&
-      !isJsIdentChar(code.charCodeAt(i + 4)) &&
-      code[i + 4] !== "," &&
-      code[i + 4] !== "f"
-    ) {
-      let afterType = i + 4;
-      while (afterType < len && code.charCodeAt(afterType) <= 32) afterType++;
-      if (!code.startsWith("from", afterType) || (afterType + 4 < len && isJsIdentChar(code.charCodeAt(afterType + 4)))) {
-        continue;
-      }
+function scanAotSourceImports(raw: string, flags: ScannedCapabilities): void {
+  const aotPrefix = `${FRAMEWORK_SPECIFIER_PREFIX}aot.`;
+  if (!raw.includes(aotPrefix)) return;
+  const tokens = tokenizeJs(raw);
+  const n = tokens.length;
+  for (let i = 0; i < n; i++) {
+    const tok = tokens[i];
+    if (tok.kind !== "id" || tok.value !== "import") continue;
+    if (i > 0 && tokens[i - 1].kind === "punct" && tokens[i - 1].value === ".") continue;
+    let p = i + 1;
+    if (p >= n) break;
+    // Dynamic `import(...)` or `import.meta`
+    if (tokens[p].kind === "punct" && (tokens[p].value === "(" || tokens[p].value === ".")) {
+      continue;
     }
-    // Locate `from` followed by quoted specifier within this import statement.
-    let fromIdx = -1;
-    let cursor = i;
-    while (cursor < len && code[cursor] !== ";") {
-      if (
-        code.startsWith("from", cursor) &&
-        (cursor === 0 || !isJsIdentChar(code.charCodeAt(cursor - 1))) &&
-        (cursor + 4 >= len || !isJsIdentChar(code.charCodeAt(cursor + 4)))
-      ) {
-        let q = cursor + 4;
-        while (q < len && code.charCodeAt(q) <= 32) q++;
-        if (q < len && (code[q] === "'" || code[q] === '"')) {
-          fromIdx = cursor;
-          break;
-        }
+    // Side-effect import: `import './mod.js'`
+    if (tokens[p].kind === "str") {
+      if (tokens[p].value.startsWith(aotPrefix)) flags.hasAotRuntime = true;
+      i = p;
+      continue;
+    }
+    // Erased type-only import: `import type { ... } from '...'` / `import type * as ns from '...'`
+    if (
+      tokens[p].kind === "id" &&
+      tokens[p].value === "type" &&
+      p + 1 < n &&
+      !(tokens[p + 1].kind === "id" && tokens[p + 1].value === "from") &&
+      !(tokens[p + 1].kind === "punct" && tokens[p + 1].value === ",")
+    ) {
+      // Advance to the end of this `import type ... from '...'` declaration cleanly.
+      while (p < n && !(tokens[p].kind === "id" && tokens[p].value === "from" && p + 1 < n && tokens[p + 1].kind === "str")) {
+        if (tokens[p].kind === "punct" && tokens[p].value === ";") break;
+        p++;
       }
-      cursor++;
+      i = p + 1 < n && tokens[p].kind === "id" && tokens[p].value === "from" ? p + 1 : p;
+      continue;
+    }
+    // Value import declaration: scan clause up to `from '<specifier>'`.
+    const clauseStart = p;
+    let fromIdx = -1;
+    while (p < n) {
+      if (tokens[p].kind === "punct" && tokens[p].value === ";") break;
+      if (
+        tokens[p].kind === "id" &&
+        tokens[p].value === "from" &&
+        p + 1 < n &&
+        tokens[p + 1].kind === "str"
+      ) {
+        fromIdx = p;
+        break;
+      }
+      p++;
     }
     if (fromIdx === -1) continue;
-    let q = fromIdx + 4;
-    while (q < len && code.charCodeAt(q) <= 32) q++;
-    const quote = code[q];
-    const qEnd = code.indexOf(quote, q + 1);
-    if (qEnd === -1) continue;
-    const spec = code.slice(q + 1, qEnd);
-    const clause = code.slice(i, fromIdx).trim();
-    i = qEnd + 1;
-    if (!spec.startsWith(specifierPrefix)) continue;
+    const spec = tokens[fromIdx + 1].value;
+    i = fromIdx + 1;
+    if (!spec.startsWith(aotPrefix)) continue;
 
-    // 1. Named value import: `import { defineAotStaticHosts [as alias] } from '...'`
-    const openBrace = clause.indexOf("{");
-    const closeBrace = clause.lastIndexOf("}");
-    if (openBrace !== -1 && closeBrace > openBrace) {
-      const parts = clause.slice(openBrace + 1, closeBrace).split(",");
-      for (const part of parts) {
-        const trimmed = part.trim();
-        if (!trimmed) continue;
-        let end = 0;
-        while (end < trimmed.length && isJsIdentChar(trimmed.charCodeAt(end))) end++;
-        const firstTok = trimmed.slice(0, end);
-        if (firstTok === "type") {
-          let after = end;
-          while (after < trimmed.length && trimmed.charCodeAt(after) <= 32) after++;
-          if (after < trimmed.length && !trimmed.startsWith("as", after)) continue;
+    // Count value bindings in `{ ... }` so `import { type X } from '.../aot.js'` stays type-only.
+    let hasValueBinding = false;
+    let j = clauseStart;
+    while (j < fromIdx) {
+      const t = tokens[j];
+      if (t.kind === "punct" && t.value === "{") {
+        j++;
+        while (j < fromIdx && !(tokens[j].kind === "punct" && tokens[j].value === "}")) {
+          if (tokens[j].kind === "punct" && tokens[j].value === ",") {
+            j++;
+            continue;
+          }
+          if (
+            tokens[j].kind === "id" &&
+            tokens[j].value === "type" &&
+            j + 1 < fromIdx &&
+            tokens[j + 1].kind === "id" &&
+            tokens[j + 1].value !== "as"
+          ) {
+            // Skip type-only specifier until `,` or `}`.
+            while (j < fromIdx && !(tokens[j].kind === "punct" && (tokens[j].value === "," || tokens[j].value === "}"))) j++;
+            continue;
+          }
+          if (tokens[j].kind === "id") {
+            hasValueBinding = true;
+            if (tokens[j].value === "defineAotStaticHosts") flags.hasAotStaticHosts = true;
+          }
+          while (j < fromIdx && !(tokens[j].kind === "punct" && (tokens[j].value === "," || tokens[j].value === "}"))) j++;
         }
-        if (firstTok === exportName) return true;
+        j++;
+        continue;
       }
-    }
-
-    // 2. Namespace value import: `import * as ns from '...'` + `ns.defineAotStaticHosts`
-    const star = clause.indexOf("*");
-    if (star !== -1) {
-      let pos = star + 1;
-      while (pos < clause.length && clause.charCodeAt(pos) <= 32) pos++;
-      if (clause.startsWith("as", pos) && (pos + 2 >= clause.length || !isJsIdentChar(clause.charCodeAt(pos + 2)))) {
-        pos += 2;
-        while (pos < clause.length && clause.charCodeAt(pos) <= 32) pos++;
-        let nsEnd = pos;
-        while (nsEnd < clause.length && isJsIdentChar(clause.charCodeAt(nsEnd))) nsEnd++;
-        const ns = clause.slice(pos, nsEnd);
-        if (ns && hasNamespaceAccess(code, ns, exportName)) return true;
+      if (
+        t.kind === "punct" &&
+        t.value === "*" &&
+        j + 2 < fromIdx &&
+        tokens[j + 1].kind === "id" &&
+        tokens[j + 1].value === "as" &&
+        tokens[j + 2].kind === "id"
+      ) {
+        hasValueBinding = true;
+        if (hasNamespaceAccessTok(tokens, tokens[j + 2].value, "defineAotStaticHosts")) {
+          flags.hasAotStaticHosts = true;
+        }
+        j += 3;
+        continue;
       }
+      if (t.kind === "id") hasValueBinding = true;
+      j++;
     }
+    if (hasValueBinding) flags.hasAotRuntime = true;
   }
-  return false;
 }
 
 function scanCapabilitySource(raw: string, flags: ScannedCapabilities): void {
-  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}aot.`)) {
-    flags.hasAotRuntime = true;
-  }
+  scanAotSourceImports(raw, flags);
   if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}styles/link.`)) {
     flags.hasLinkStyles = true;
   }
@@ -791,9 +825,6 @@ function scanCapabilitySource(raw: string, flags: ScannedCapabilities): void {
   }
   if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}static-hosts.`)) {
     flags.hasStaticHosts = true;
-  }
-  if (hasValueImportFrom(raw, `${FRAMEWORK_SPECIFIER_PREFIX}aot.`, "defineAotStaticHosts")) {
-    flags.hasAotStaticHosts = true;
   }
   if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}streaming-runtime.`)) {
     flags.hasStreamingRuntime = true;

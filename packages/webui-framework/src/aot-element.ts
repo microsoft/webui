@@ -140,14 +140,7 @@ function loadBootstrapData(): void {
   const el = document.getElementById('webui-data');
   if (!el && document.readyState === 'loading') return;
   const text = el?.textContent;
-  let data: NonNullable<Window['__webui']> | undefined;
-  if (text) {
-    try {
-      data = JSON.parse(text) as NonNullable<Window['__webui']>;
-    } catch {
-      // Ignore malformed bootstrap JSON
-    }
-  }
+  const data = text ? (JSON.parse(text) as NonNullable<Window['__webui']>) : undefined;
   let incomingStyles: ComponentStyles | undefined;
   if (data) {
     const prev = window.__webui;
