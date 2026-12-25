@@ -18,6 +18,7 @@ import {
 import { TEMPLATES_REGISTERED_EVENT } from './template-events.js';
 import { fail } from './fail.js';
 import { resolveAsset } from './asset-base.js';
+import { pathString } from './element/path.js';
 import {
   loadScripts,
   warnUnscriptedComponents,
@@ -132,10 +133,10 @@ const pending = new WeakMap<Element, Map<ActivationKey, Activation>>();
 const hydrating = new Set<Activation>();
 
 function releaseLease(entry: Activation): void {
-  const b = window.__webui as ({ _sl?: number; _rb?: () => void } | undefined);
   if (entry.l) {
     clearTimeout(entry.l);
     entry.l = undefined;
+    const b = window.__webui as ({ _sl?: number; _rb?: () => void } | undefined);
     if (b?._sl && !--b._sl) { delete b._sl; b._rb?.(); }
   }
 }
@@ -448,8 +449,7 @@ export function regions(
       const id = cond[1];
       const url = packs[id];
       if (url && (path === undefined || cond[0][1].some(ref => {
-        const s = template.p![ref];
-        const r = typeof s === 'string' ? s : s.join('.');
+        const r = pathString(template.p![ref]);
         return r === path || r.startsWith(path + '.');
       }))) visit(block, cond, url, template.lc?.[id]);
     }
@@ -497,9 +497,9 @@ export const watch = (host: Element): void => {
 };
 
 const listen = (target: EventTarget): void => {
-  'pointerover,focusin,touchstart,pointerdown'.split(',').map(
-    t => target.addEventListener(t, onIntent, { capture: true, passive: true }),
-  );
+  for (const t of 'pointerover,focusin,touchstart,pointerdown'.split(',')) {
+    target.addEventListener(t, onIntent, { capture: true, passive: true });
+  }
 };
 
 const onIntent = (event: Event): void => {
