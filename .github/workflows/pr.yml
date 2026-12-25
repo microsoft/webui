@@ -188,6 +188,11 @@ jobs:
       - name: Run E2E tests
         run: cargo xtask e2e
 
+      - name: Run AOT client parity tests
+        run: |
+          cargo xtask build-node-addons
+          pnpm --filter @microsoft/webui-framework test:aot
+
       - name: Regenerate baselines (on failure)
         if: failure()
         run: cargo xtask e2e --update-snapshots

@@ -457,6 +457,15 @@ pub(crate) fn can_unroll_mount_html(html: &str, layout: &[usize]) -> bool {
     start_tags == layout.len() - 1
 }
 
+const CLIENT_UNSUPPORTED_HELP: &str =
+    "help: Omit --emit-js-client / emitJsClient and use the standard @microsoft/webui-framework browser runtime for this template.";
+
+#[cold]
+#[inline(never)]
+pub(crate) fn unsupported_client_feature(msg: String) -> CodegenError {
+    CodegenError::UnsupportedFeature(format!("{msg}\n{CLIENT_UNSUPPORTED_HELP}"))
+}
+
 /// Parse one component's `template_json` string into a validated [`ComponentMeta`].
 pub(crate) fn parse_component_meta(tag: &str, json: &str) -> Result<ComponentMeta, CodegenError> {
     let value: Value = serde_json::from_str(json).map_err(|err| {
@@ -478,7 +487,7 @@ pub(crate) fn parse_component_meta(tag: &str, json: &str) -> Result<ComponentMet
         .and_then(Value::as_object)
         .is_some_and(|m| !m.is_empty())
     {
-        return Err(CodegenError::UnsupportedFeature(format!(
+        return Err(unsupported_client_feature(format!(
             "component <{tag}> uses lazy <if> packs (`lp`), which are not yet supported by AOT client codegen"
         )));
     }
@@ -538,6 +547,12 @@ pub(crate) fn parse_component_meta(tag: &str, json: &str) -> Result<ComponentMet
         .get("wp")
         .and_then(Value::as_u64)
         .and_then(|v| u8::try_from(v).ok());
+
+    if let Some(wp) = work_policy.filter(|&w| w != 0) {
+        return Err(unsupported_client_feature(format!(
+            "component <{tag}> uses deferred hydration/render work policy (`wp: {wp}`), which is not yet supported by AOT client codegen"
+        )));
+    }
 
     validate_block_refs(tag, "root", &root, blocks.len())?;
     for (bi, block) in blocks.iter().enumerate() {
@@ -615,6 +630,32 @@ fn validate_block_refs(
             )));
         }
     }
+    let direct_limit = block
+        .texts
+        .len()
+        .saturating_add(block.attrs.len())
+        .saturating_add(block.conds.len().saturating_mul(2))
+        .saturating_add(block.repeats.len());
+    let descent_limit = block.conds.len().saturating_add(block.repeats.len());
+    for (root_key, slots) in &block.deps {
+        for &slot in slots {
+            if slot < 0 {
+                let k = usize::try_from(!slot).unwrap_or(usize::MAX);
+                if k >= descent_limit {
+                    return Err(CodegenError::InvalidProtocol(format!(
+                        "dp[{root_key}] descent slot {slot} out of bounds ({descent_limit}) in <{tag}> ({label})"
+                    )));
+                }
+            } else {
+                let s = usize::try_from(slot).unwrap_or(usize::MAX);
+                if s >= direct_limit {
+                    return Err(CodegenError::InvalidProtocol(format!(
+                        "dp[{root_key}] direct slot {slot} out of bounds ({direct_limit}) in <{tag}> ({label})"
+                    )));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -628,12 +669,12 @@ fn parse_block(
         .and_then(Value::as_array)
         .is_some_and(|a| !a.is_empty())
     {
-        return Err(CodegenError::UnsupportedFeature(format!(
+        return Err(unsupported_client_feature(format!(
             "component <{tag}> ({label}) uses virtualized <for> (`vp`), which is not yet supported by AOT client codegen"
         )));
     }
     if obj.get("f").is_some() {
-        return Err(CodegenError::UnsupportedFeature(format!(
+        return Err(unsupported_client_feature(format!(
             "component <{tag}> ({label}) references an external lazy fragment (`f`), which is not yet supported by AOT client codegen"
         )));
     }
@@ -1021,7 +1062,7 @@ fn parse_conds(tag: &str, label: &str, val: Option<&Value>) -> Result<Vec<CondMe
             )));
         }
         if tuple[1].is_string() {
-            return Err(CodegenError::UnsupportedFeature(format!(
+            return Err(unsupported_client_feature(format!(
                 "component <{tag}> ({label}) uses lazy <if> region, which is not yet supported by AOT client codegen"
             )));
         }

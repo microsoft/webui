@@ -82,6 +82,8 @@ async function compileDualApp({
   css = "style",
   dom = "light",
   stylesImport = null,
+  keepClientTemplates = false,
+  staticHosts = false,
 }) {
   const { Protocol, buildWebuiProtocol } = await loadWorkspaceWebui();
   const tmp = await mkdtemp(resolve(os.tmpdir(), "webui-aot-parity-"));
@@ -101,6 +103,7 @@ async function compileDualApp({
     dom,
     plugin: "webui",
     emitJsClient: true,
+    keepClientTemplates,
   });
   assert.ok(built.jsClient, "expected jsClient output");
   assert.ok(built.jsClientDeclaration, "expected jsClientDeclaration output");
@@ -117,6 +120,11 @@ async function compileDualApp({
     ? `import { ${stylesImport.name} } from "${stylesImport.specifier}";`
     : "";
   const styleOpt = stylesImport ? `, styles: ${stylesImport.name}` : "";
+  const interpStaticLine = staticHosts
+    ? `import { staticHosts } from "@microsoft/webui-framework/static-hosts.js";`
+    : "";
+  const interpStaticOpt = staticHosts ? `, staticHosts` : "";
+  const aotStaticOpt = staticHosts ? `, staticHosts: defineAotStaticHosts` : "";
   const compLines = componentImports
     .map((rel) => `import ${JSON.stringify(resolve(srcDir, rel))};`)
     .join("\n");
@@ -126,9 +134,10 @@ async function compileDualApp({
       contents: [
         `import { startRuntime } from "@microsoft/webui-framework/runtime.js";`,
         `import { renderCompletion } from "@microsoft/webui-framework/render-completion.js";`,
+        interpStaticLine,
         styleLine,
         compLines,
-        `startRuntime({ renderCompletion${styleOpt} });`,
+        `startRuntime({ renderCompletion${styleOpt}${interpStaticOpt} });`,
       ].join("\n"),
       resolveDir: srcDir,
       sourcefile: "entry-interp.ts",
@@ -141,12 +150,13 @@ async function compileDualApp({
   const aotBundle = await bundleBrowserEntry({
     stdin: {
       contents: [
-        `import { startRuntime, renderCompletion } from "@microsoft/webui-framework/aot.js";`,
+        `import { startRuntime, renderCompletion, defineAotStaticHosts, getSSRState, retainSSRState } from "@microsoft/webui-framework/aot.js";`,
         `import { registerAotClient } from ${JSON.stringify(clientModPath)};`,
         styleLine,
         compLines,
+        `(window as Record<string, unknown>).__AOT_API__ = { getSSRState, retainSSRState };`,
         `registerAotClient();`,
-        `startRuntime({ renderCompletion${styleOpt} });`,
+        `startRuntime({ renderCompletion${styleOpt}${aotStaticOpt} });`,
       ].join("\n"),
       resolveDir: srcDir,
       sourcefile: "entry-aot.ts",
@@ -203,6 +213,7 @@ test("differential parity: SSR hydration, client mount, keyed <for>, <if>, forms
   const dual = await compileDualApp({
     dom: "light",
     css: "style",
+    keepClientTemplates: true,
     stylesImport: { name: "inlineStyles", specifier: "@microsoft/webui-framework/styles/style.js" },
     initialState: {
       title: "Hello",
@@ -494,6 +505,7 @@ test("strict CSP + Trusted Types compliance and WeakRef zero-leak GC verificatio
   const dual = await compileDualApp({
     dom: "light",
     css: "style",
+    keepClientTemplates: true,
     initialState: {
       open: true,
       rows: [
@@ -716,3 +728,83 @@ test("differential parity: pre-hydration native form-control edit preservation d
     await dual.cleanup();
   }
 });
+
+test("AOT runtime review regressions: bootstrap removal, Object.hasOwn getSSRState, buildId validation, pre-connect setState, staticHosts & retainSSRState", async () => {
+  const dual = await compileDualApp({
+    dom: "light",
+    css: "style",
+    keepClientTemplates: true,
+    staticHosts: true,
+    initialState: { heading: "FromSSR", count: 7 },
+    componentImports: ["reg-box/reg-box.ts"],
+    files: {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><reg-box></reg-box><static-badge></static-badge><script type="module" src="/app.js"></script></body></html>`,
+      "reg-box/reg-box.html": `<template><p class="hdr">{{heading}}</p><span class="cnt">{{count}}</span></template>`,
+      "reg-box/reg-box.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class RegBox extends WebUIElement {
+          @observable heading = "";
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__REG_BOX__ ??= this;
+          }
+        }
+        RegBox.define("reg-box");
+      `,
+      "static-badge/static-badge.html": `<template><em class="badge">{{heading}}</em></template>`,
+    },
+  });
+
+  const server = await startFixtureServer(new Map([
+    ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+    ["/app.js", { type: "text/javascript; charset=utf-8", body: dual.aotJs }],
+  ]));
+
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+
+  try {
+    await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+    await page.waitForFunction(() => Boolean(window.__REG_BOX__));
+
+    const res = await page.evaluate(async () => {
+      const dataElGone = document.getElementById("webui-data") === null;
+      const protoLeak = window.__AOT_API__.getSSRState("toString");
+      const badge = document.querySelector("static-badge");
+      badge.setState({ heading: "BadgeUpdated" });
+      await badge.$whenRendered();
+
+      // Pre-connect setState() on a template-only property (`count`) before appendChild
+      const pre = document.createElement("reg-box");
+      pre.setState({ heading: "PreHead", count: 42 });
+      document.body.appendChild(pre);
+      await pre.$whenRendered();
+      const preHead = pre.querySelector(".hdr")?.textContent;
+      const preCnt = pre.querySelector(".cnt")?.textContent;
+      pre.remove();
+
+      return {
+        dataElGone,
+        protoLeak,
+        badgeText: badge.querySelector(".badge")?.textContent,
+        preHead,
+        preCnt,
+      };
+    });
+
+    assert.equal(res.dataElGone, true, "#webui-data script tag should be removed after parsing");
+    assert.equal(res.protoLeak, undefined, "getSSRState must guard keyed lookup with Object.hasOwn");
+    assert.equal(res.badgeText, "BadgeUpdated", "staticHosts should hydrate inside runHydrationBatch and accept updates");
+    assert.equal(res.preHead, "PreHead");
+    assert.equal(res.preCnt, "42", "pre-connect setState() must persist template-only state before connectedCallback");
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    await dual.cleanup();
+  }
+});
+

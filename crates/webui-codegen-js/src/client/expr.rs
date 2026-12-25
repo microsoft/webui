@@ -345,7 +345,7 @@ pub(crate) fn emit_condition_expr(
         let no = atom_as_i64(&plan[offset + 4])?;
         let _ = write!(out, ")?{yes}:{no};if(_n<0)return _n===-2;break;");
     }
-    out.push_str("}}})()");
+    out.push_str("}})()");
     Ok(())
 }
 

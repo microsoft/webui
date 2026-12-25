@@ -4,6 +4,7 @@
 import { strict as assert } from 'node:assert';
 import { describe, test } from 'node:test';
 import fc from 'fast-check';
+import type { AotComponentSpec, AotHost, AotView } from './aot-types.js';
 import { createRepeatKeyState, dotWalk, syncRepeat } from './element/diff.js';
 import type { RepeatBinding, RepeatHost, ScopeFrame, TemplateInstance } from './element/types.js';
 
@@ -257,5 +258,192 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
       }),
       { numRuns: 150, seed: 0x0f01_2345 },
     );
+  });
+
+  test('AotElement lifecycle model preserves state, hydratedCallback once-per-element, and clean teardown across random sequences', async () => {
+    type LifecycleOp =
+      | { kind: 'connect' }
+      | { kind: 'disconnect' }
+      | { kind: 'destroy' }
+      | { kind: 'setState'; value: string };
+
+    const arbOp: fc.Arbitrary<LifecycleOp> = fc.oneof(
+      fc.constant({ kind: 'connect' as const }),
+      fc.constant({ kind: 'disconnect' as const }),
+      fc.constant({ kind: 'destroy' as const }),
+      fc.record({ kind: fc.constant('setState' as const), value: fc.string({ maxLength: 12 }) }),
+    );
+
+    const prevGlobal = {
+      HTMLElement: globalThis.HTMLElement,
+      window: globalThis.window,
+      document: globalThis.document,
+      customElements: globalThis.customElements,
+    };
+
+    class MockText {
+      nodeType = 3;
+      data = '';
+      parentNode: MockEl | null = null;
+      nextSibling: MockText | null = null;
+      remove(): void {
+        if (!this.parentNode) return;
+        const idx = this.parentNode._nodes.indexOf(this);
+        if (idx >= 0) this.parentNode._nodes.splice(idx, 1);
+        this.parentNode = null;
+      }
+    }
+
+    class MockEl {
+      nodeType = 1;
+      localName = 'fc-aot-box';
+      isConnected = false;
+      shadowRoot: null = null;
+      parentElement: MockEl | null = null;
+      assignedSlot: null = null;
+      _nodes: MockText[] = [];
+      get firstChild(): MockText | null { return this._nodes[0] ?? null; }
+      get ownerDocument(): unknown { return globalThis.document; }
+      getRootNode(): MockEl { return this; }
+      hasAttribute(): boolean { return false; }
+      appendChild(node: MockText | { _nodes: MockText[] }): unknown {
+        if ('_nodes' in node) {
+          for (const ch of node._nodes.splice(0)) {
+            ch.parentNode = this;
+            this._nodes.push(ch);
+          }
+          return node;
+        }
+        node.parentNode = this;
+        this._nodes.push(node);
+        return node;
+      }
+      removeChild(node: MockText): MockText {
+        node.remove();
+        return node;
+      }
+      replaceChildren(): void {
+        for (const ch of this._nodes.splice(0)) ch.parentNode = null;
+      }
+    }
+
+    try {
+      const defined = new Map<string, CustomElementConstructor>();
+      (globalThis as Record<string, unknown>).HTMLElement = MockEl;
+      (globalThis as Record<string, unknown>).window = {
+        __webui: {},
+        addEventListener() {},
+        dispatchEvent() { return true; },
+      };
+      (globalThis as Record<string, unknown>).document = {
+        readyState: 'complete',
+        getElementById() { return null; },
+        createElement() { return new MockEl(); },
+        createTextNode(t: string) { const n = new MockText(); n.data = t; return n; },
+      };
+      (globalThis as Record<string, unknown>).customElements = {
+        get(tag: string) { return defined.get(tag); },
+        define(tag: string, ctor: CustomElementConstructor) { defined.set(tag, ctor); },
+      };
+
+      const { AotElement, registerAotTemplates, startRuntime } = await import('./aot-element.js');
+      const { _pt, _vw } = await import('./aot-dom.js');
+
+      const patch = (host: AotHost, view: AotView): void => {
+        const val = host.$ts && Object.hasOwn(host.$ts, 'label') ? host.$ts.label : '';
+        _pt(view.t[0], val == null ? '' : String(val));
+      };
+      const spec: AotComponentSpec = {
+        tr: ['label'],
+        dk: ['label'],
+        r: {
+          h: { h: '' },
+          m(_host, scope, parent) {
+            const frag = { _nodes: [] as MockText[], get firstChild() { return this._nodes[0] ?? null; } };
+            const txt = new MockText();
+            frag._nodes.push(txt);
+            const v = _vw(frag as unknown as ParentNode & Node, scope, parent, 1, 0, 0, patch);
+            v.t[0] = txt as unknown as Node;
+            v.n = [txt as unknown as Node];
+            return v;
+          },
+          y(_host, root, scope) {
+            const el = root as unknown as MockEl;
+            const txt = el.firstChild ?? (() => { const n = new MockText(); el.appendChild(n); return n; })();
+            const v = _vw(root as ParentNode & Node, scope, undefined, 1, 0, 0, patch);
+            v.t[0] = txt as unknown as Node;
+            v.n = [txt as unknown as Node];
+            return v;
+          },
+          p: patch,
+        },
+      };
+
+      registerAotTemplates({ 'fc-aot-box': spec });
+      startRuntime();
+
+      fc.assert(
+        fc.property(fc.array(arbOp, { minLength: 1, maxLength: 30 }), ops => {
+          let hydratedCount = 0;
+          const host = Object.create(AotElement.prototype) as unknown as InstanceType<typeof AotElement> & MockEl;
+          host.nodeType = 1;
+          host.localName = 'fc-aot-box';
+          host.isConnected = false;
+          host.shadowRoot = null;
+          host.parentElement = null;
+          host.assignedSlot = null;
+          host._nodes = [];
+          (host as unknown as { hydratedCallback: () => void }).hydratedCallback = () => {
+            hydratedCount++;
+          };
+
+          let expectedLabel = '';
+          let mountedEver = false;
+          let connected = false;
+
+          for (const op of ops) {
+            switch (op.kind) {
+              case 'setState':
+                expectedLabel = op.value;
+                host.setState({ label: op.value });
+                break;
+              case 'connect':
+                if (!connected) {
+                  connected = true;
+                  mountedEver = true;
+                  host.isConnected = true;
+                  host.connectedCallback();
+                }
+                break;
+              case 'disconnect':
+                if (connected) {
+                  connected = false;
+                  host.isConnected = false;
+                  host.disconnectedCallback();
+                }
+                break;
+              case 'destroy':
+                connected = false;
+                host.isConnected = false;
+                host.$destroy();
+                break;
+            }
+
+            // Invariant 1: hydratedCallback fires at most once across reconnects & $destroy().
+            assert.equal(hydratedCount, mountedEver ? 1 : 0);
+
+            // Invariant 2: while connected, rendered DOM text always equals latest label.
+            if (connected) {
+              assert.equal(host.firstChild?.data, expectedLabel);
+            }
+          }
+
+          host.$destroy();
+        }),
+        { numRuns: 150, seed: 0xa07_11fe },
+      );
+    } finally {
+      Object.assign(globalThis, prevGlobal);
+    }
   });
 });

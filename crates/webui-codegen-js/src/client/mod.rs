@@ -59,8 +59,17 @@ pub fn emit_client(
     protocol: &WebUIProtocol,
     options: &JsClientOptions,
 ) -> Result<String, CodegenError> {
+    if protocol.fragments.values().any(|f| f.contains_boundary) {
+        return Err(parse_meta::unsupported_client_feature(
+            "protocol uses progressive streaming `<boundary>` declarations, which are not yet supported by AOT client codegen".to_owned(),
+        ));
+    }
+
     let mut components: BTreeMap<&str, &ComponentData> = BTreeMap::new();
     for (tag, data) in &protocol.components {
+        if data.inert_ssr_only {
+            continue;
+        }
         if data.template_json.is_empty() {
             if !data.template.is_empty() {
                 return Err(CodegenError::UnsupportedPlugin(format!(
@@ -80,7 +89,7 @@ pub fn emit_client(
 
     for (ci, (tag, data)) in components.into_iter().enumerate() {
         let meta = parse_meta::parse_component_meta(tag, &data.template_json)?;
-        emit_block::emit_component(&mut body, ci, &meta, &mut imports)?;
+        emit_block::emit_component(&mut body, ci, &meta, data.ssr_only_html, &mut imports)?;
         tag_indices.push((tag, ci));
     }
 
@@ -118,7 +127,7 @@ pub fn emit_client(
         out.push_str(";\n");
     }
 
-    out.push_str("export function registerAotClient(){_reg(templates,componentStyles);}\n");
+    out.push_str("export function registerAotClient(){_reg(templates,componentStyles,buildId);}\n");
 
     Ok(out)
 }

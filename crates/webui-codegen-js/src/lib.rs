@@ -70,12 +70,12 @@ pub enum CodegenError {
     #[error("invalid protocol metadata: {0}")]
     InvalidProtocol(String),
 
-    /// The requested plugin is not supported by the AOT JS SSR backend.
-    #[error("unsupported JS SSR plugin: {0}")]
+    /// The requested plugin is not supported by the AOT JS backend.
+    #[error("unsupported JS codegen plugin: {0}")]
     UnsupportedPlugin(String),
 
-    /// The protocol uses a compiled feature not yet supported by the AOT JS SSR backend.
-    #[error("unsupported protocol feature for JS SSR backend: {0}")]
+    /// The protocol uses a compiled feature not yet supported by the AOT JS backend.
+    #[error("unsupported protocol feature for JS codegen: {0}")]
     UnsupportedFeature(String),
 
     /// A protocol payload could not be serialized into generated JavaScript.

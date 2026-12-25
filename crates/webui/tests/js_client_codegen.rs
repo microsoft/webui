@@ -294,3 +294,93 @@ fn preserves_multibyte_utf8_in_leaf_rows_and_handles_css_bundle_and_malformed_bl
         "expected InvalidProtocol bounds error, got: {err}"
     );
 }
+
+#[test]
+fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_bad_dp() {
+    let app = write_files(&[
+        ("index.html", "<cond-box></cond-box>"),
+        (
+            "cond-box.html",
+            r#"<template><if condition="a && b || c"><span>ok</span></if></template>"#,
+        ),
+        ("cond-box.ts", "export class CondBox {}"),
+    ]);
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        plugin: Some(Plugin::WebUI),
+        keep_client_templates: true,
+        ..BuildOptions::default()
+    })
+    .unwrap();
+    let code = emit_js_client(&built.protocol, &JsClientOptions::default()).unwrap();
+    assert!(
+        !code.contains("}}})()"),
+        "shared-node condition IIFE must not have an extra closing brace:\n{code}"
+    );
+    assert!(code.contains("_reg(templates,componentStyles,buildId)"));
+
+    // Explicit shared-node DAG condition plan (both branches of node 2 jump to node 0)
+    // must emit syntactically balanced IIFE (`}})()`, never `}}})()`).
+    let mut dag_proto = built.protocol.clone();
+    if let Some(comp) = dag_proto.components.get_mut("cond-box") {
+        comp.template_json = r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0,2,true,-2,-1,0,1,true,0,-1,0,0,true,0,1],[0,1,2]],0,[1,0]]],"p":["a","b","c"],"b":[{"h":"<span></span>","l":[3,0]}]}"#.to_owned();
+    }
+    let dag_code = emit_js_client(&dag_proto, &JsClientOptions::default()).unwrap();
+    assert!(
+        dag_code.contains("for(;;)switch(_n){"),
+        "expected shared-DAG switch IIFE:\n{dag_code}"
+    );
+    assert!(
+        !dag_code.contains("}}})()"),
+        "unexpected extra brace in IIFE:\n{dag_code}"
+    );
+    assert!(
+        dag_code.contains("}})()"),
+        "expected balanced IIFE close:\n{dag_code}"
+    );
+
+    // Streaming protocol must be rejected with actionable help.
+    let stream_app = write_files(&[(
+        "index.html",
+        r#"<!DOCTYPE html><html><body><boundary name="s"><p>{{x}}</p></boundary></body></html>"#,
+    )]);
+    let stream_built = build(BuildOptions {
+        app_dir: stream_app.path().to_path_buf(),
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .unwrap();
+    let stream_err =
+        emit_js_client(&stream_built.protocol, &JsClientOptions::default()).unwrap_err();
+    assert!(stream_err.to_string().contains("streaming"));
+    assert!(stream_err.to_string().contains("help:"));
+
+    // Nonzero work_policy (`w-hydrate="lazy"`) must be rejected with actionable help.
+    let lazy_wp_app = write_files(&[
+        ("index.html", "<wp-box></wp-box>"),
+        (
+            "wp-box.html",
+            r#"<template w-hydrate="lazy"><p>{{x}}</p></template>"#,
+        ),
+        ("wp-box.ts", "export class WpBox {}"),
+    ]);
+    let wp_built = build(BuildOptions {
+        app_dir: lazy_wp_app.path().to_path_buf(),
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .unwrap();
+    let wp_err = emit_js_client(&wp_built.protocol, &JsClientOptions::default()).unwrap_err();
+    assert!(wp_err.to_string().contains("work policy"));
+    assert!(wp_err.to_string().contains("help:"));
+
+    // Malformed `dp` direct slot out of bounds must return Err, never panic.
+    let mut bad_dp = built.protocol.clone();
+    if let Some(comp) = bad_dp.components.get_mut("cond-box") {
+        comp.template_json =
+            r#"{"v":8,"h":"<div></div>","l":[3,1],"tx":[[[1,0],[0]]],"p":["x"],"dp":{"x":[1]}}"#
+                .to_owned();
+    }
+    let dp_err = emit_js_client(&bad_dp, &JsClientOptions::default()).unwrap_err();
+    assert!(dp_err.to_string().contains("out of bounds"));
+}

@@ -1,0 +1,112 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Property tests and malformed-metadata fuzz-seed replay for the AOT JS client
+//! codegen parser, HTML scanners, layout reconstruction, and condition compiler
+//! (`specs/verification.md`).
+
+#![allow(clippy::disallowed_methods)]
+
+use proptest::prelude::*;
+use std::collections::HashMap;
+use webui::{emit_js_client, JsClientOptions, WebUIProtocol};
+use webui_protocol::ComponentData;
+
+fn protocol_with_template_json(tag: &str, template_json: String) -> WebUIProtocol {
+    let mut components = HashMap::new();
+    components.insert(
+        tag.to_owned(),
+        ComponentData {
+            template_json,
+            ..Default::default()
+        },
+    );
+    WebUIProtocol {
+        components,
+        build_id: "sha256:proptest".to_owned(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn malformed_metadata_fuzz_seeds_never_panic() {
+    // Regression seeds covering out-of-range block_index, dp direct/descent slots,
+    // blueprint length mismatches, negative nav ops, non-acyclic condition jumps,
+    // self-closing non-void HTML, raw-text tags, and multi-byte UTF-8.
+    let seeds = [
+        "",
+        "{}",
+        r#"{"v":7,"h":"<div></div>"}"#,
+        r#"{"v":8,"h":"<div></div>","l":[3,1],"dp":{"x":[1]}}"#,
+        r#"{"v":8,"h":"<div></div>","l":[3,1],"dp":{"x":[-1]}}"#,
+        r#"{"v":8,"h":"<div></div>","l":[3,1],"tx":[[[1,0],[0]]],"p":["x"],"dp":{"x":[1]}}"#,
+        r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0],[0]],99,[1,0]]],"p":["x"]}"#,
+        r#"{"v":8,"h":"<div></div>","l":[3,1],"r":[[0,"r",42,[1,0]]],"p":["rows"]}"#,
+        r#"{"v":8,"h":"<div></div>","l":[3,1],"a":[["id",0,0]],"ag":[[1,0,5]],"p":["x"]}"#,
+        r#"{"v":8,"h":"<div></div>","l":[3,1],"b":[{"h":"<li></li>","l":[3,1],"fs":3,"bp":[[0,-9],[0,1],[0],["a"],["b"],[0,1]]}]}"#,
+        r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0,0,true,0,-1],[0,0,true,0,-1]],0,[1,0]]],"p":["x"],"b":[{"h":""}]}"#,
+        r#"{"v":8,"h":"<div /><span></span>","l":[3,0,0],"tx":[[[2,0],[0]]],"p":["x"]}"#,
+        r#"{"v":8,"h":"<textarea><b></textarea>","l":[3,0],"wp":1}"#,
+        r#"{"v":8,"h":"<li><span>€ — 日本語</span></li>","l":[3,3,0]}"#,
+    ];
+
+    let opts = JsClientOptions::default();
+    for seed in seeds {
+        let proto = protocol_with_template_json("fuzz-box", seed.to_owned());
+        let _ = emit_js_client(&proto, &opts);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// Arbitrary UTF-8 HTML fragments inside valid v8 `template_json` must never
+    /// panic, must never emit `eval(` or `new Function`, and must preserve valid
+    /// UTF-8 output.
+    #[test]
+    fn arbitrary_html_and_layout_never_panics_or_emits_eval(
+        html in "[a-zA-Z0-9 <>/=\"'\\n\\t€—🚀-]{0,120}",
+        child_count in 0usize..6,
+    ) {
+        let mut layout = vec![(child_count << 1) | 1];
+        layout.resize(1 + child_count, 0);
+        let json = serde_json::json!({
+            "v": 8,
+            "h": html,
+            "l": layout,
+        }).to_string();
+        let proto = protocol_with_template_json("prop-box", json);
+        if let Ok(code) = emit_js_client(&proto, &JsClientOptions::default()) {
+            prop_assert!(!code.contains("eval("));
+            prop_assert!(!code.contains("new Function"));
+        }
+    }
+
+    /// Out-of-range `dp` direct and negative descendant slots must always be
+    /// rejected with `Err`, never panicking during emission.
+    #[test]
+    fn out_of_range_dp_slots_always_rejected(
+        direct_slot in 1isize..64,
+        neg_slot in -64isize..-1,
+    ) {
+        let json_direct = serde_json::json!({
+            "v": 8,
+            "h": "<div></div>",
+            "l": [3, 1],
+            "tx": [[[1, 0], [0]]],
+            "p": ["x"],
+            "dp": { "x": [direct_slot] },
+        }).to_string();
+        let proto_direct = protocol_with_template_json("dp-box", json_direct);
+        prop_assert!(emit_js_client(&proto_direct, &JsClientOptions::default()).is_err());
+
+        let json_neg = serde_json::json!({
+            "v": 8,
+            "h": "<div></div>",
+            "l": [3, 1],
+            "dp": { "x": [neg_slot] },
+        }).to_string();
+        let proto_neg = protocol_with_template_json("dp-box", json_neg);
+        prop_assert!(emit_js_client(&proto_neg, &JsClientOptions::default()).is_err());
+    }
+}

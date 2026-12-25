@@ -349,10 +349,12 @@ const built = build({ appDir: './src', plugin: 'webui', emitJsClient: true });
 const { code, declaration } = emitJsClient(built.protocol);
 ```
 
-In your browser entry, register the generated module alongside the thin
-`@microsoft/webui-framework/aot.js` entrypoint (or alias
-`@microsoft/webui-framework` to `@microsoft/webui-framework/aot.js` in your
-bundler):
+In your browser bundle, **all** component modules (as well as your browser entry)
+must use `@microsoft/webui-framework/aot.js` — either by importing `WebUIElement`
+directly from `@microsoft/webui-framework/aot.js`, or by aliasing
+`@microsoft/webui-framework` (and `@microsoft/webui-framework/runtime.js`) to
+`@microsoft/webui-framework/aot.js` in your bundler so component classes inherit
+from the AOT base class rather than the interpreted runtime:
 
 ```ts
 import { startRuntime, renderCompletion } from '@microsoft/webui-framework/aot.js';
@@ -363,9 +365,10 @@ registerAotClient();
 startRuntime({ renderCompletion });
 ```
 
-Requires `plugin: 'webui'`. Protocols using `<if lazy>` or virtualized `<for>`
-repeats are rejected; omit `emitJsClient` and use the standard
-`@microsoft/webui-framework` runtime for those templates.
+Requires `plugin: 'webui'`. Protocols using `<if lazy>`, virtualized `<for>`
+repeats, streaming `<boundary>` fragments, or non-default work policies are
+rejected; omit `emitJsClient` and use the standard `@microsoft/webui-framework`
+runtime for those templates.
 
 ## Build-time capability verification
 

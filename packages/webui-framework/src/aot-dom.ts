@@ -14,6 +14,7 @@ import {
 } from './element/markers.js';
 import { dotWalk } from './element/path.js';
 import { isComponentStyleMarker } from './element/style-markers.js';
+import { fail } from './fail.js';
 import {
   enterFormHydration,
   leaveFormHydration,
@@ -61,11 +62,25 @@ export function connectAotRegistry(
   }
 }
 
-/** Register compiled AOT component specs and optional stylesheet catalog. */
+export function buildMismatch(): never {
+  fail(
+    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? 'Resources use different builds. Reload the document.'
+      : 'Invalid.',
+  );
+}
+
+/** Register compiled AOT component specs, optional stylesheet catalog, and optional buildId. */
 export function registerAotTemplates(
   templates: Readonly<Record<string, AotComponentSpec>>,
   componentStyles?: ComponentStyles,
+  buildId?: string,
 ): void {
+  if (typeof buildId === 'string' && buildId && typeof window < 'u') {
+    const prev = window.__webui?.buildId;
+    if (prev && prev !== buildId) buildMismatch();
+    if (!prev) (window.__webui ??= {}).buildId = buildId;
+  }
   if (componentStyles) {
     if (onAotStyles) onAotStyles(componentStyles);
     else (pendingAotStyles ??= []).push(componentStyles);
@@ -89,16 +104,26 @@ export const WEBUI_SET_STATE_KEY = Symbol.for('microsoft.webui.setStateKey');
 
 const registeredBoxes = new WeakSet<AotHtmlBox>();
 const HTML_NS = 'http://www.w3.org/1999/xhtml';
+const MATH_NS = 'http://www.w3.org/1998/Math/MathML';
+const HTML_ENC = 'text/html';
+const XHTML_ENC = 'application/xhtml+xml';
 const tplCache = new WeakMap<AotHtmlBox, DocumentFragment>();
-let foreignCache: WeakMap<AotHtmlBox, [string, string, DocumentFragment][]> | undefined;
+let foreignCache: WeakMap<AotHtmlBox, [string, string, boolean, DocumentFragment][]> | undefined;
 
 /** Freeze and register a compiler-emitted static HTML box with the `'webui'` Trusted Types policy. */
-function registerTrustedBox(box: AotHtmlBox): void {
+export function registerTrustedBox(box: AotHtmlBox): void {
   if (!registeredBoxes.has(box)) {
     registeredBoxes.add(box);
     Object.freeze(box);
     if (typeof window < 'u') registerTrustedTemplateBlock(box);
   }
+}
+
+function hasHtmlEncoding(ctx: Element): boolean {
+  const e = ctx.namespaceURI === MATH_NS && ctx.localName === 'annotation-xml'
+    ? ctx.getAttribute('encoding')?.toLowerCase()
+    : '';
+  return e === HTML_ENC || e === XHTML_ENC;
 }
 
 function getTplFrag(box: AotHtmlBox, ctx?: Element): DocumentFragment {
@@ -113,15 +138,17 @@ function getTplFrag(box: AotHtmlBox, ctx?: Element): DocumentFragment {
     return frag;
   }
   const tag = ctx!.localName;
+  const htmlEnc = hasHtmlEncoding(ctx!);
   const list = foreignCache?.get(box);
-  const hit = list?.find((e) => e[0] === ns && e[1] === tag);
-  if (hit) return hit[2];
+  const hit = list?.find((e) => e[0] === ns && e[1] === tag && e[2] === htmlEnc);
+  if (hit) return hit[3];
   const tpl = document.createElement('template');
   const frag = tpl.content;
   const wrap = frag.ownerDocument.createElementNS(ns, tag);
+  if (htmlEnc) wrap.setAttribute('encoding', HTML_ENC);
   setTemplateContent(wrap, box);
   while (wrap.firstChild) frag.appendChild(wrap.firstChild);
-  const entry: [string, string, DocumentFragment] = [ns, tag, frag];
+  const entry: [string, string, boolean, DocumentFragment] = [ns, tag, htmlEnc, frag];
   if (list) list.push(entry);
   else (foreignCache ??= new WeakMap()).set(box, [entry]);
   return frag;
@@ -178,6 +205,7 @@ export function _clf(
     staging = doc.importNode(getTplFrag(box), true);
   } else {
     const wrap = doc.createElementNS(ns, ctx!.localName);
+    if (hasHtmlEncoding(ctx!)) wrap.setAttribute('encoding', HTML_ENC);
     wrap.appendChild(doc.importNode(getTplFrag(box, ctx), true));
     staging = wrap;
   }
@@ -319,6 +347,14 @@ export function _sa(node: Node | undefined, name: string, value: unknown): void 
 export function _sb(node: Node | undefined, name: string, value: boolean): void {
   const el = node as Element | undefined;
   if (!el || el.hasAttribute(name) === value) return;
+  if (observingRender && isUnupgradedCustomElement(el)) {
+    blockRenderWork(
+      el,
+      typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? 'the component has not upgraded'
+        : 'blocked',
+    );
+  }
   if (value) el.setAttribute(name, '');
   else el.removeAttribute(name);
 }

@@ -85,6 +85,11 @@ export interface AotBlockSpec {
   readonly fs?: 3;
 }
 
+/** Root section descriptor (`m` may be `0` when the compiler elided an SSR-only root). */
+export type AotRootBlockSpec = Omit<AotBlockSpec, 'm'> & {
+  readonly m: 0 | AotBlockSpec['m'];
+};
+
 /** Single-object monomorphic leaf `<for>` row (`n` = live root Element, `v` = last item). */
 export interface AotLeafRow {
   n: Element;
@@ -167,7 +172,7 @@ export type AotFormHooks = () => readonly [
 
 /** Top-level compiled AOT descriptor for one custom-element tag. */
 export interface AotComponentSpec {
-  readonly r: AotBlockSpec;
+  readonly r: AotRootBlockSpec;
   readonly sd?: 1 | CompiledShadowRootInit;
   readonly tr?: readonly string[];
   readonly ta?: readonly string[];
@@ -177,6 +182,7 @@ export interface AotComponentSpec {
   readonly st?: 1;
   readonly nb?: 1;
   readonly hl?: 1;
+  readonly se?: 1;
   readonly wp?: 1 | 2 | 3 | 4;
   readonly dk?: readonly string[];
   /** Static HTML boxes owned by this component, frozen and registered at `registerAotTemplates` time. */

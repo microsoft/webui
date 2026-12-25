@@ -239,6 +239,7 @@
     "bench:render": "node benchmarks/render-completion.mjs",
     "bench:runtime": "node benchmarks/runtime-microbench.mjs",
     "test": "pnpm test:unit && pnpm test:e2e",
+    "test:aot": "node --test tests/aot-client-parity.test.mjs",
     "test:dom-ops": "node --test \"benchmarks/lib/lib.test.mjs\" \"benchmarks/dom-ops/tests/*.test.mjs\"",
     "test:leaks": "pnpm typecheck:e2e && playwright test tests/fixtures/memory-leak/",
     "test:unit": "tsc -p tsconfig.unit-test.json --incremental false && node --test \"dist-test/**/*.test.js\" \"benchmarks/lib/lib.test.mjs\" \"benchmarks/dom-ops/tests/cli.test.mjs\" \"benchmarks/dom-ops/tests/contract.test.mjs\"",

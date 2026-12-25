@@ -31,6 +31,7 @@ struct BlockAnalysis {
 struct CompEmitCtx<'a> {
     ci: usize,
     meta: &'a ComponentMeta,
+    ssr_only_html: bool,
     analysis: Vec<BlockAnalysis>,
     imports: &'a mut RuntimeImports,
     /// Deduplicated static event dispatcher functions emitted before the component.
@@ -75,12 +76,14 @@ pub(crate) fn emit_component(
     out: &mut String,
     ci: usize,
     meta: &ComponentMeta,
+    ssr_only_html: bool,
     imports: &mut RuntimeImports,
 ) -> Result<(), CodegenError> {
     let analysis = analyze_blocks(meta);
     let mut ctx = CompEmitCtx {
         ci,
         meta,
+        ssr_only_html,
         analysis,
         imports,
         event_dispatchers: Vec::new(),
@@ -117,7 +120,7 @@ pub(crate) fn emit_component(
     out.push_str(&body);
 
     // Emit component descriptor `_c{ci}`.
-    emit_component_descriptor(out, &mut ctx)?;
+    emit_component_descriptor(out, &mut ctx, ssr_only_html)?;
     Ok(())
 }
 
@@ -125,33 +128,41 @@ pub(crate) fn emit_component(
 fn analyze_blocks(meta: &ComponentMeta) -> Vec<BlockAnalysis> {
     let count = meta.blocks.len();
     let mut used_by_cond = vec![false; count];
+    let mut used_in_foreign = vec![false; count];
     let mut repeat_vars: Vec<Option<Option<String>>> = vec![None; count];
     // For each block: None = unvisited, Some(Some(chain)) = unique outer chain, Some(None) = dynamic.
     let mut outer_chains: Vec<Option<Option<Vec<String>>>> = vec![None; count];
 
-    // Worklist: (section_idx: None for root or Some(bi), enclosing_vars_outer_to_inner)
-    let mut queue: Vec<(Option<usize>, Vec<String>)> = vec![(None, Vec::new())];
-    let mut visited_states: HashSet<(Option<usize>, Vec<String>)> = HashSet::new();
-    visited_states.insert((None, Vec::new()));
+    // Worklist: (section_idx: None for root or Some(bi), enclosing_vars_outer_to_inner, in_foreign_ns)
+    let mut queue: Vec<(Option<usize>, Vec<String>, bool)> = vec![(None, Vec::new(), false)];
+    let mut visited_states: HashSet<(Option<usize>, Vec<String>, bool)> = HashSet::new();
+    visited_states.insert((None, Vec::new(), false));
 
-    while let Some((sec, chain)) = queue.pop() {
+    while let Some((sec, chain, parent_foreign)) = queue.pop() {
         let block = match sec {
             None => &meta.root,
             Some(bi) => &meta.blocks[bi],
         };
+        let section_foreign = parent_foreign || html_has_foreign_container(&block.html);
         for c in &block.conds {
             if c.block_index >= count {
                 continue;
             }
             used_by_cond[c.block_index] = true;
+            if section_foreign {
+                used_in_foreign[c.block_index] = true;
+            }
             merge_outer_chain(&mut outer_chains[c.block_index], &chain);
-            if visited_states.insert((Some(c.block_index), chain.clone())) {
-                queue.push((Some(c.block_index), chain.clone()));
+            if visited_states.insert((Some(c.block_index), chain.clone(), section_foreign)) {
+                queue.push((Some(c.block_index), chain.clone(), section_foreign));
             }
         }
         for r in &block.repeats {
             if r.block_index >= count {
                 continue;
+            }
+            if section_foreign {
+                used_in_foreign[r.block_index] = true;
             }
             match &mut repeat_vars[r.block_index] {
                 slot @ None => *slot = Some(Some(r.item_var.clone())),
@@ -167,8 +178,12 @@ fn analyze_blocks(meta: &ComponentMeta) -> Vec<BlockAnalysis> {
             if next_chain.len() > 8 {
                 // Beyond tracked depth: mark callee dynamic so it resolves via `_rs(h, s, ...)`.
                 outer_chains[r.block_index] = Some(None);
-            } else if visited_states.insert((Some(r.block_index), next_chain.clone())) {
-                queue.push((Some(r.block_index), next_chain));
+            } else if visited_states.insert((
+                Some(r.block_index),
+                next_chain.clone(),
+                section_foreign,
+            )) {
+                queue.push((Some(r.block_index), next_chain, section_foreign));
             }
         }
     }
@@ -208,8 +223,10 @@ fn analyze_blocks(meta: &ComponentMeta) -> Vec<BlockAnalysis> {
                 }
             }
         };
-        let is_leaf_row =
-            block.blueprint.is_some() && block.skip_mode == 3 && repeat_vars[bi].is_some();
+        let is_leaf_row = block.blueprint.is_some()
+            && block.skip_mode == 3
+            && repeat_vars[bi].is_some()
+            && !used_in_foreign[bi];
         let leaf_only = is_leaf_row && !used_by_cond[bi];
 
         out.push(BlockAnalysis {
@@ -223,6 +240,37 @@ fn analyze_blocks(meta: &ComponentMeta) -> Vec<BlockAnalysis> {
         });
     }
     out
+}
+
+fn html_has_foreign_container(html: &str) -> bool {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        if bytes[i] == b'<' {
+            let is_svg = bytes[i + 1].eq_ignore_ascii_case(&b's')
+                && bytes[i + 2].eq_ignore_ascii_case(&b'v')
+                && bytes[i + 3].eq_ignore_ascii_case(&b'g')
+                && (i + 4 == len
+                    || bytes[i + 4].is_ascii_whitespace()
+                    || bytes[i + 4] == b'>'
+                    || bytes[i + 4] == b'/');
+            let is_math = i + 5 <= len
+                && bytes[i + 1].eq_ignore_ascii_case(&b'm')
+                && bytes[i + 2].eq_ignore_ascii_case(&b'a')
+                && bytes[i + 3].eq_ignore_ascii_case(&b't')
+                && bytes[i + 4].eq_ignore_ascii_case(&b'h')
+                && (i + 5 == len
+                    || bytes[i + 5].is_ascii_whitespace()
+                    || bytes[i + 5] == b'>'
+                    || bytes[i + 5] == b'/');
+            if is_svg || is_math {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn merge_outer_chain(slot: &mut Option<Option<Vec<String>>>, incoming: &[String]) {
@@ -607,15 +655,16 @@ fn emit_general_block(
         Some(bi) => bi.to_string(),
     };
     let is_root = block_idx.is_none();
+    let ssr_only_html = is_root && ctx.ssr_only_html;
     let root_events = if is_root {
         ctx.meta.root_events.as_slice()
     } else {
         &[]
     };
 
-    // Emit static template HTML object.
+    // Emit static template HTML object (elided to `""` for proven SSR-only roots).
     let _ = write!(out, "const _h{ci}_{suffix}={{h:");
-    push_js_string(out, &block.html);
+    push_js_string(out, if ssr_only_html { "" } else { &block.html });
     out.push_str("};\n");
 
     // Emit SSR layout array if needed for general SSR hydration.
@@ -645,15 +694,24 @@ fn emit_general_block(
         root_events,
     };
 
-    se.emit_mount(out)?;
+    if !ssr_only_html {
+        se.emit_mount(out)?;
+    }
     se.emit_hydrate(out, use_simple_ssr)?;
     se.emit_patch(out)?;
 
     // Emit section descriptor object
-    let _ = write!(
-        out,
-        "const _b{ci}_{suffix}={{h:_h{ci}_{suffix},m:_m{ci}_{suffix},y:_y{ci}_{suffix},p:_p{ci}_{suffix}"
-    );
+    if ssr_only_html {
+        let _ = write!(
+            out,
+            "const _b{ci}_{suffix}={{h:_h{ci}_{suffix},m:0,y:_y{ci}_{suffix},p:_p{ci}_{suffix}"
+        );
+    } else {
+        let _ = write!(
+            out,
+            "const _b{ci}_{suffix}={{h:_h{ci}_{suffix},m:_m{ci}_{suffix},y:_y{ci}_{suffix},p:_p{ci}_{suffix}"
+        );
+    }
     if block.html.is_empty() {
         out.push_str(",e:1");
     }
@@ -785,7 +843,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         );
         let _ = writeln!(
             out,
-            "  const v=_vw(ct||_r,s,pr,{tc},{c_len},{r_len},_p{ci}_{suffix});"
+            "  const v=_vw(_r,s,pr,{tc},{c_len},{r_len},_p{ci}_{suffix});"
         );
 
         if block.has_inner_bindings() {
@@ -1799,6 +1857,7 @@ fn emit_repeat_key_fn(
 fn emit_component_descriptor(
     out: &mut String,
     ctx: &mut CompEmitCtx<'_>,
+    ssr_only_html: bool,
 ) -> Result<(), CodegenError> {
     let ci = ctx.ci;
     let meta = ctx.meta;
@@ -1851,6 +1910,9 @@ fn emit_component_descriptor(
     }
     if meta.static_host {
         out.push_str(",th:1");
+    }
+    if ssr_only_html {
+        out.push_str(",se:1");
     }
     if meta.root.has_form_controls {
         ctx.imports.need("_fh");
