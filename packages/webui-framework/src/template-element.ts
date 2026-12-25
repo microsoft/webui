@@ -439,9 +439,7 @@ const styleGuarded = new WeakSet<Element>();
 const STATIC_META: TemplateBlockMeta = { h: '' };
 
 // Unlike a movable or style-gated view, a mounted static root owns no record.
-const STATIC_CLIENT_VIEW: TemplateInstance = Object.freeze(
-  createTemplateInstance(null as unknown as Node, STATIC_META),
-);
+const STATIC_CLIENT_VIEW: TemplateInstance = createTemplateInstance(null as unknown as Node, STATIC_META);
 const OPEN_SHADOW: ShadowRootInit = { mode: 'open' };
 
 let observedStyleRuntime: ComponentStyleRuntime | undefined;
@@ -1320,7 +1318,7 @@ export class TemplateElement extends HTMLElement {
     const previousRelaxed = relaxedPartialHost;
     relaxedPartialHost = this;
     try {
-      while (this.$dp) {
+      while (this.$dp && this.$root === root) {
         // Detach the current batch so re-entrant writes are not consumed by it.
         const dirty = this.$dp;
         this.$dp = null;
@@ -1328,15 +1326,16 @@ export class TemplateElement extends HTMLElement {
         const paths = typeof dirty === 'string' ? undefined : dirty.values();
         let path = paths ? paths.next().value : dirty as string;
         try {
-          while (path !== undefined) {
+          while (path !== undefined && this.$root === root) {
             updateRoot(this, root!, path, requireKnownState, full);
             path = paths?.next().value;
           }
         } catch (error) {
           // The iterator has passed the failed path; retain only its pending tail.
-          if (paths) for (const remaining of paths) markDirty(this, remaining);
+          if (paths && this.$root === root) for (const remaining of paths) markDirty(this, remaining);
           throw error;
         }
+        if (this.$root !== root) break;
         // Update wildcard roots once per flush (not per dirty path)
         const wildcards = resolveWildcards(this);
         if (wildcards) updateRoot(this, root!, wildcards, requireKnownState, full);
@@ -2661,8 +2660,8 @@ function mountTemplate(
 
   let root: ShadowRoot | HTMLElement = host;
   let isSSR = false;
-  let clientRoot: Element | DocumentFragment | null = null;
-  let freshShadow = false;
+  let clientRoot: Element | DocumentFragment | undefined;
+  let freshShadow: boolean | undefined;
 
   if (reconnecting && (meta.c?.length || meta.r?.length)) {
     root = renderShadow ?? host;
@@ -2683,15 +2682,15 @@ function mountTemplate(
     root = renderShadow;
   }
 
-  if ((isSSR || forceSSR) && !reconnecting) host['$sr'] = true;
+  const ssr = isSSR || forceSSR;
+  if (ssr && !reconnecting) host['$sr'] = true;
 
-  installStyles(host, meta, freshShadow, root, (isSSR || forceSSR) && !renderShadow);
+  installStyles(host, meta, freshShadow, root, ssr && !renderShadow);
 
   if (isSSR && !forceSSR && !reconnecting) {
     const ancestor = nearestHydrationBarrier(host);
     if (ancestor || host['$sd'](meta)) {
       takePreUpgrade(host, 1);
-      host['$meta'] = meta;
       host['$deferredSSR'] = host['$ready'] = true;
       if (ancestor) {
         host['$primeSSRStateForDeferral']();
@@ -2703,7 +2702,6 @@ function mountTemplate(
     }
   }
 
-  let deferredHydrationFinish = false;
   let formState: FormHydrationState | undefined;
   let formOk = false;
   if (
@@ -2746,7 +2744,6 @@ function mountTemplate(
         host['$root'] = STATIC_CLIENT_VIEW;
       }
 
-      host['$meta'] = meta;
       if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
         if (hasVirtualPlans(meta) && !(host as { $virtualInstalled?: 1 }).$virtualInstalled) {
           warnMissingVirtualRuntime(host.localName);
@@ -2794,14 +2791,13 @@ function mountTemplate(
       if (hasLinks && deferClientTemplate(host, meta, root, clientRoot, instance)) {
         host['$dm'] = true;
         host['$ready'] = false;
-        deferredHydrationFinish = true;
       } else {
         if (instance.repeats.length || instance.conds.length) replaceInstanceContainer(instance, clientRoot, root);
         if (clientRoot.firstChild) withBootstrap(host['$ds'], () => { root.appendChild(clientRoot!); });
         if (instance !== STATIC_CLIENT_VIEW) instance.container = root;
       }
     }
-    if (!deferredHydrationFinish) finishHydration(host);
+    if (!host['$dm']) finishHydration(host);
   } finally {
     hydrationEnd();
   }
@@ -2823,12 +2819,10 @@ function restoreConnection(host: TemplateElement, skipAttrSync?: boolean): void 
   hydrationStart();
   try {
     host['$ready'] = true;
+    if (host['$dp']) enqueueRender(host);
     if (!skipAttrSync) host['$sa']();
     host['$nh']();
-    if (host['$dp']) {
-      enqueueRender(host);
-      flushRender(host);
-    }
+    if (host[RENDER_PENDING]) flushRender(host);
   } finally {
     hydrationEnd();
   }

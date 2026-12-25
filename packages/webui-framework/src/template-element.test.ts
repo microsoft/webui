@@ -1882,6 +1882,47 @@ describe('TemplateElement — hydration lifecycle exceptions', () => {
     assert.equal(state.pendingCount, 0);
     assert.equal(state.completed, true);
   });
+
+  test('re-entrant $destroy() and remount during [RENDER]() routes new writes to the new root, not the disposed one', () => {
+    const meta: TemplateMeta = {
+      v: 8, h: '', tx: [[[0, 0], [0]]], dp: { count: [0] }, p: ['count'],
+    };
+    const oldWrites: string[] = [];
+    const newNode = { data: '' } as CharacterData;
+    const newRoot = { meta, container: null, nodes: [], targets: [newNode], conds: [], repeats: [] };
+
+    const el = Object.assign(new TemplateElement(), { count: '1' });
+    let remounted = false;
+    const oldNode = { data: '' } as CharacterData;
+    Object.defineProperty(oldNode, 'data', {
+      get: () => '',
+      set(val: string) {
+        oldWrites.push(val);
+        if (!remounted) {
+          remounted = true;
+          // Re-entrantly tear down and remount with a fresh root, then write a new value.
+          el.$destroy();
+          Object.assign(el, { $hydrated: true, $ready: true, $root: newRoot, count: '2' });
+          el[REQUEST_UPDATE]('count');
+        }
+      },
+    });
+    Object.assign(el, {
+      tagName: 'test-remount-during-render',
+      isConnected: true,
+      $meta: meta,
+      $hydrated: true,
+      $ready: true,
+      $root: { meta, container: null, nodes: [], targets: [oldNode], conds: [], repeats: [] },
+    });
+    Object.defineProperty(el, '$on', { value: () => new Set(['count']) });
+
+    el[REQUEST_UPDATE]('count');
+    el.$flush();
+
+    assert.deepEqual(oldWrites, ['1'], 'disposed root must never receive writes made after remount');
+    assert.equal(newNode.data, '2', 'remounted root must commit the new write');
+  });
 });
 
 describe('TemplateElement — deferred SSR seeding and hydration unblock ordering', () => {

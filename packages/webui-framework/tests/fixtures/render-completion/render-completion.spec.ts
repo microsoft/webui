@@ -1621,12 +1621,14 @@ test('detach -> @attr write -> $flush() -> same-turn reconnect converges attribu
     }>('test-completion-root')!;
     const child = root.shadowRoot!.querySelector<HTMLElement & {
       value: string;
+      valueChanged(o: unknown, n: string): void;
       $flush(): void;
     }>('test-completion-child')!;
     const leaf = child.shadowRoot!.querySelector<HTMLElement>('test-completion-leaf')!;
     const parent = root.parentElement!;
 
-    // 1. Detach -> @attr write -> $flush() -> same-turn reconnect.
+    // 1. Detach -> @attr write -> $flush() -> same-turn reconnect, including calling
+    //    $flush() and reading the DOM inside the reconnect Changed callback.
     child.value = '10';
     child.$flush();
     const beforeDetach = { attr: child.getAttribute('value'), leaf: leaf.textContent?.trim() };
@@ -1636,8 +1638,19 @@ test('detach -> @attr write -> $flush() -> same-turn reconnect converges attribu
     child.$flush();
     const whileDetached = { attr: child.getAttribute('value'), leaf: leaf.textContent?.trim() };
 
+    const origChildChanged = Object.getPrototypeOf(child).valueChanged as (o: unknown, n: string) => void;
+    let leafInsideReconnectChanged: string | undefined;
+    child.valueChanged = function (o, n) {
+      origChildChanged.call(this, o, n);
+      if (n === '42' && leafInsideReconnectChanged === undefined) {
+        this.$flush();
+        leafInsideReconnectChanged = leaf.textContent?.trim();
+      }
+    };
+
     parent.appendChild(root);
     child.$flush();
+    delete (child as Partial<typeof child>).valueChanged;
     const afterReconnect = { attr: child.getAttribute('value'), leaf: leaf.textContent?.trim() };
 
     // 2. Write child @attr and call $flush() inside ancestor's disconnectedCallback
@@ -1706,6 +1719,7 @@ test('detach -> @attr write -> $flush() -> same-turn reconnect converges attribu
     return {
       beforeDetach,
       whileDetached,
+      leafInsideReconnectChanged,
       afterReconnect,
       ancestorDisconnectRan,
       leafDuringAncestorDisconnect,
@@ -1718,6 +1732,7 @@ test('detach -> @attr write -> $flush() -> same-turn reconnect converges attribu
   expect(result).toEqual({
     beforeDetach: { attr: '10', leaf: '11' },
     whileDetached: { attr: '10', leaf: '11' },
+    leafInsideReconnectChanged: '43',
     afterReconnect: { attr: '42', leaf: '43' },
     ancestorDisconnectRan: true,
     leafDuringAncestorDisconnect: '43',
