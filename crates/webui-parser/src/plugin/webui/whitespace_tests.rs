@@ -459,6 +459,29 @@ fn initial_lf_before_directive_inside_pre_and_listing_preserves_client_slot_orde
     let double_lf = "<pre>\n\n<if condition=\"show\"><span>A</span></if><b>B</b></pre>";
     let double_meta = compile_to_metadata("test-whitespace", double_lf.into(), Vec::new())?;
     assert_eq!(double_meta.root.condition_slots[0].before_index, 1);
+
+    // Numeric CR (`&#13;`) decodes after source-newline normalization, so it remains a real
+    // Text node in the DOM and the following conditional mounts AFTER it (`before_index == 1`).
+    let numeric_cr = "<pre>&#13;<if condition=\"show\"><span>A</span></if><b>B</b></pre>";
+    let cr_meta = compile_to_metadata("test-whitespace", numeric_cr.into(), Vec::new())?;
+    assert_eq!(cr_meta.root.html, "<pre>&#13;<b>B</b></pre>");
+    assert_eq!(
+        cr_meta.root.condition_slots[0].before_index, 1,
+        "numeric CR stays a real text node before the conditional"
+    );
+
+    // A directive at the start of `<pre>` followed by a newline: stripping the directive marker
+    // would make `\n` the first byte of compiled HTML and let the browser drop it unless we
+    // emit a protective leading `\n` so the real `\n` survives between the two directives.
+    let leading_dir =
+        "<pre><if condition=\"a\"><span>A</span></if>\n<if condition=\"b\"><span>B</span></if><b>C</b></pre>";
+    let leading_meta = compile_to_metadata("test-whitespace", leading_dir.into(), Vec::new())?;
+    assert_eq!(
+        leading_meta.root.html, "<pre>\n\n<b>C</b></pre>",
+        "protective leading LF preserves the real newline after the first directive"
+    );
+    assert_eq!(leading_meta.root.condition_slots[0].before_index, 0);
+    assert_eq!(leading_meta.root.condition_slots[1].before_index, 1);
     Ok(())
 }
 
@@ -542,6 +565,42 @@ fn named_for_with_lazy_if_keeps_ssr_and_client_lazy_ids_aligned_across_pre() -> 
     let mut sens_client_lazy: Vec<&str> = sens_client.lazy.iter().map(|d| d.id.as_str()).collect();
     sens_client_lazy.sort_unstable();
     assert_eq!(sens_ssr_lazy, sens_client_lazy);
+
+    // Reversed-callsite ordering: definitions `a` then `b`, preserving callsites `b` then `a`.
+    // Each `::lazy:@k` ID must map to the EXACT same body in both SSR and client metadata!
+    let reversed = concat!(
+        "<div>",
+        "<for id=\"a\" each=\"x in xs\">\n  <if condition=\"x.ok\" lazy>\n    <span class=\"body-a\">{{x.v}}</span>\n  </if>\n</for>",
+        "<for id=\"b\" each=\"x in xs\">\n  <if condition=\"x.ok\" lazy>\n    <span class=\"body-b\">{{x.v}}</span>\n  </if>\n</for>",
+        "</div>",
+        "<pre><for id=\"b\" each=\"x in ys\" /><for id=\"a\" each=\"x in ys\" /></pre>",
+    );
+    let rev_client = compile_to_metadata("rev-host", reversed.into(), Vec::new())?;
+    assert_eq!(rev_client.lazy.len(), 4);
+    let mut rev_parser = crate::HtmlParser::with_plugin(Box::new(super::WebUIParserPlugin::new()));
+    rev_parser
+        .component_registry_mut()
+        .register_component(crate::ComponentRegistration::new(
+            "rev-host", reversed, None, true,
+        ))?;
+    rev_parser.parse("entry", "<rev-host></rev-host>")?;
+    let rev_records = rev_parser.into_fragment_records();
+    for def in &rev_client.lazy {
+        let client_html = &rev_client.blocks[def.block_index].html;
+        let ssr_raw: String = rev_records[&def.id]
+            .fragments
+            .iter()
+            .filter_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::Raw(r)) => Some(r.value.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            client_html, &ssr_raw,
+            "reversed-callsite lazy ID {} diverged between SSR and client",
+            def.id
+        );
+    }
     Ok(())
 }
 

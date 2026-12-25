@@ -3060,6 +3060,9 @@ fn finalize_template_section(
 
 /// Returns true when HTML5 parsing removes this leading text node completely
 /// (a lone initial line break immediately after `<pre>`, `<textarea>`, or `<listing>`).
+///
+/// Numeric CR (`&#13;`) decodes after HTML5 source-newline preprocessing and
+/// therefore stays a real Text node rather than an ignored initial LF.
 #[inline]
 fn is_ignored_initial_lf(text: &str, text_mode: FragmentTextMode, index: usize) -> bool {
     if index != 0 || !text_mode.ignore_initial_lf {
@@ -3068,11 +3071,17 @@ fn is_ignored_initial_lf(text: &str, text_mode: FragmentTextMode, index: usize) 
     if matches!(text, "\n" | "\r\n" | "\r") {
         return true;
     }
-    text.contains('&')
-        && matches!(
-            html_escape::decode_html_entities(text).as_ref(),
-            "\n" | "\r\n" | "\r"
-        )
+    text.contains('&') && html_escape::decode_html_entities(text).as_ref() == "\n"
+}
+
+/// Returns true when HTML5 parsing would strip the first character of `text` if
+/// it became the very first serialized bytes after `<pre>`, `<textarea>`, or `<listing>`.
+#[inline]
+fn starts_with_html5_initial_lf(text: &str) -> bool {
+    if text.starts_with(['\n', '\r']) {
+        return true;
+    }
+    text.starts_with('&') && html_escape::decode_html_entities(text).starts_with('\n')
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3096,6 +3105,10 @@ fn process_fragment_children(
     // Browser HTML parsing merges adjacent emitted text into a single Text node.
     // Track that here so marker-free locator paths match the real client DOM.
     let mut previous_emitted_text = false;
+    // True once any bytes have been written to `out` for this parent's children.
+    // Used to protect a newline that becomes newly leading in `meta.h` after
+    // stripped directives inside `<pre>`/`<textarea>`/`<listing>`.
+    let mut emitted_any_html = false;
     let mut slot_orders = std::collections::BTreeMap::<usize, usize>::new();
     let mut ssr_children = SsrChildren::default();
 
@@ -3133,7 +3146,15 @@ fn process_fragment_children(
                     && (text_mode.preserve_whitespace
                         || !crate::is_formatting_whitespace(&static_text))
                 {
+                    if text_mode.ignore_initial_lf
+                        && !emitted_any_html
+                        && index > 0
+                        && starts_with_html5_initial_lf(&static_text)
+                    {
+                        out.push('\n');
+                    }
                     out.push_str(&static_text);
+                    emitted_any_html = true;
                     if !is_ignored_initial_lf(&static_text, text_mode, index)
                         && !previous_emitted_text
                     {
@@ -3176,6 +3197,7 @@ fn process_fragment_children(
                     out.push_str("<!--");
                     out.push_str(data);
                     out.push_str("-->");
+                    emitted_any_html = true;
                     child_index += 1;
                     ssr_children.node(ssr_layout, 8);
                     previous_emitted_text = false;
@@ -3185,7 +3207,15 @@ fn process_fragment_children(
                 if !text.is_empty()
                     && (text_mode.preserve_whitespace || !crate::is_formatting_whitespace(text))
                 {
+                    if text_mode.ignore_initial_lf
+                        && !emitted_any_html
+                        && index > 0
+                        && starts_with_html5_initial_lf(text)
+                    {
+                        out.push('\n');
+                    }
                     out.push_str(text);
+                    emitted_any_html = true;
                     if !is_ignored_initial_lf(text, text_mode, index) && !previous_emitted_text {
                         child_index += 1;
                         ssr_children.node(ssr_layout, 3);
@@ -3213,6 +3243,7 @@ fn process_fragment_children(
                     element_cursor,
                     ssr_layout,
                 );
+                emitted_any_html = true;
                 child_index += 1;
                 previous_emitted_text = false;
             }

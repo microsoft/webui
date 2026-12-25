@@ -110,6 +110,8 @@ test('whitespace-preserving elements, initial-LF directives, and shared named re
     source: [
       '<article>',
       '<pre id="init-lf">\n<if condition="enabled"><span class="first">A</span></if><b class="second">B</b></pre>',
+      '<pre id="lead-dir"><if condition="enabled"><span class="d1">A</span></if>\n<if condition="ready"><span class="d2">B</span></if><b class="tail">C</b></pre>',
+      '<pre id="num-cr">&#13;<if condition="enabled"><span class="after-cr">A</span></if><b class="cr-tail">B</b></pre>',
       '<pre id="nested-if"><if condition="enabled"><span>X</span>\n<span>Y</span></if></pre>',
       '<div id="normal-for"><for id="shared" each="item in items">\n  <span>{{item.label}}</span>\n  <i>!</i>\n</for></div>',
       '<pre id="pre-for"><for id="shared" each="item in items" /></pre>',
@@ -122,8 +124,15 @@ test('whitespace-preserving elements, initial-LF directives, and shared named re
   const snapshotDom = () => page.evaluate(() => {
     const sr = document.querySelector('test-directive-whitespace')!.shadowRoot!;
     const init = sr.querySelector('#init-lf')!;
+    const lead = sr.querySelector('#lead-dir')!;
+    const cr = sr.querySelector('#num-cr')!;
     return {
       initOrder: [...init.children].map(el => el.className),
+      leadOrder: [...lead.children].map(el => el.className),
+      leadText: lead.textContent,
+      crNodes: [...cr.childNodes]
+        .filter(n => n.nodeType === 1 || n.nodeType === 3)
+        .map(n => n.nodeType === 3 ? `T:${JSON.stringify(n.nodeValue)}` : `E:${(n as Element).className}`),
       nestedText: sr.querySelector('#nested-if')!.textContent,
       normalText: sr.querySelector('#normal-for')!.textContent,
       preText: sr.querySelector('#pre-for')!.textContent,
@@ -132,6 +141,9 @@ test('whitespace-preserving elements, initial-LF directives, and shared named re
 
   const ssrSnap = await snapshotDom();
   expect(ssrSnap.initOrder).toEqual(['first', 'second']);
+  expect(ssrSnap.leadOrder).toEqual(['d1', 'd2', 'tail']);
+  expect(ssrSnap.leadText).toBe('A\nBC');
+  expect(ssrSnap.crNodes).toEqual(['T:"\\r"', 'E:after-cr', 'E:cr-tail']);
   expect(ssrSnap.nestedText).toBe('X\nY');
   expect(ssrSnap.normalText).toBe('Alpha!Beta!');
   expect(ssrSnap.preText).toBe('\n  Alpha\n  !\n\n  Beta\n  !\n');
@@ -144,6 +156,7 @@ test('whitespace-preserving elements, initial-LF directives, and shared named re
   await page.evaluate(async () => {
     const host = document.querySelector('test-directive-whitespace')!;
     host.enabled = false;
+    host.ready = false;
     host.items = [];
     await host.$whenRendered();
   });
@@ -153,6 +166,7 @@ test('whitespace-preserving elements, initial-LF directives, and shared named re
   await page.evaluate(async () => {
     const host = document.querySelector('test-directive-whitespace')!;
     host.enabled = true;
+    host.ready = true;
     host.items = [
       { id: 'a', label: 'Alpha', visible: true, detail: false, children: [] },
       { id: 'b', label: 'Beta', visible: true, detail: false, children: [] },

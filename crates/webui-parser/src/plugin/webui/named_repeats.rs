@@ -286,6 +286,50 @@ impl<'a> CompileBlocks<'a> {
         ns_sensitive: &[bool],
         ws_sensitive: &[bool],
     ) -> Result<()> {
+        // Materialize variants in canonical `named_id` (first-encounter) order so
+        // nested `<if lazy>` ordinals match `HtmlParser::build_missing_named_for_ws_variants`
+        // regardless of callsite ordering.
+        let mut idx = 0usize;
+        while idx < self.named.len() {
+            let mut built_any = false;
+            let used_ns = self.named[idx].used_namespaces;
+            let used_ws = self.named[idx].used_preserve_whitespace;
+            let def_ns = self.named[idx].def_namespace;
+            let def_ws = self.named[idx].def_preserve_whitespace;
+            for ns in [
+                MarkupNamespace::Html,
+                MarkupNamespace::Svg,
+                MarkupNamespace::MathMl,
+            ] {
+                if (used_ns & ns.bit()) == 0 {
+                    continue;
+                }
+                let target_ns = if ns_sensitive[idx] { ns } else { def_ns };
+                for preserve_ws in [false, true] {
+                    if (used_ws & (1u8 << u8::from(preserve_ws))) == 0 {
+                        continue;
+                    }
+                    let target_ws = if ws_sensitive[idx] {
+                        preserve_ws
+                    } else {
+                        def_ws
+                    };
+                    if target_ns != def_ns || target_ws != def_ws {
+                        let ws_idx = usize::from(target_ws);
+                        if self.named[idx].variants[target_ns.index()][ws_idx].is_none() {
+                            self.ensure_variant(component, idx, target_ns, target_ws)?;
+                            built_any = true;
+                        }
+                    }
+                }
+            }
+            if built_any {
+                idx = 0;
+            } else {
+                idx += 1;
+            }
+        }
+
         for repeat in &mut root.repeats {
             if let Some(named_id) = repeat.named_id {
                 let target_ns = if ns_sensitive[named_id] {

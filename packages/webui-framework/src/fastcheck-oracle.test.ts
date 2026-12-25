@@ -305,7 +305,8 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
       | { op: 'flush'; who: 0 | 1; fail: boolean }
       | { op: 'finishGate'; who: 0 | 1 }
       | { op: 'disconnect'; who: 0 | 1; reconnect: boolean }
-      | { op: 'destroy'; who: 0 | 1 };
+      | { op: 'destroy'; who: 0 | 1 }
+      | { op: 'tick' };
 
     const arbStep: fc.Arbitrary<Step> = fc.oneof(
       fc.record({ op: fc.constant('queue' as const), who: fc.constantFrom(0 as const, 1 as const), mode: fc.constantFrom('sched' as const, 'gate' as const) }),
@@ -314,7 +315,22 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
       fc.record({ op: fc.constant('finishGate' as const), who: fc.constantFrom(0 as const, 1 as const) }),
       fc.record({ op: fc.constant('disconnect' as const), who: fc.constantFrom(0 as const, 1 as const), reconnect: fc.boolean() }),
       fc.record({ op: fc.constant('destroy' as const), who: fc.constantFrom(0 as const, 1 as const) }),
+      fc.constant({ op: 'tick' as const }),
     );
+
+    interface WaitModel {
+      root: 0 | 1;
+      cb: boolean;
+      open: boolean;
+      jobs: Set<0 | 1>;
+      expected: 'pending' | 'resolved' | 'cancelled' | 'rejected';
+      state: 'pending' | 'ok' | 'err';
+      value?: unknown;
+    }
+
+    const flushMicrotasks = async (): Promise<void> => {
+      for (let i = 0; i < 4; i++) await Promise.resolve();
+    };
 
     await fc.assert(
       fc.asyncProperty(fc.array(arbStep, { minLength: 1, maxLength: 18 }), async steps => {
@@ -322,22 +338,93 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
         const child = new ModelHost();
         child.parent = parent;
         const hosts: [ModelHost, ModelHost] = [parent, child];
-        const settled: Array<{ cb: boolean; state: 'pending' | 'ok' | 'err'; value?: unknown }> = [];
+        const schedPending: [boolean, boolean] = [false, false];
+        const gatePending: [boolean, boolean] = [false, false];
+        const waits: WaitModel[] = [];
+
+        const hasWork = (who: 0 | 1): boolean => schedPending[who] || gatePending[who];
+        const inModelScope = (who: 0 | 1, root: 0 | 1): boolean =>
+          who === root || (root === 0 && who === 1 && child.parent === parent);
+
+        const settleReady = (): void => {
+          for (const w of waits) {
+            if (w.expected === 'pending' && !w.open && w.jobs.size === 0) {
+              w.expected = 'resolved';
+            }
+          }
+        };
+
+        const assertModelParity = (phase: string): void => {
+          for (const w of waits) {
+            if (w.expected === 'pending') {
+              assert.equal(w.state, 'pending', `${phase}: wait settled prematurely (cb=${w.cb}, jobs=${w.jobs.size})`);
+            } else if (w.expected === 'resolved') {
+              assert.equal(w.state, 'ok', `${phase}: wait should have resolved (got ${w.state})`);
+              assert.equal(w.value, w.cb ? 'cb-ok' : undefined);
+            } else if (w.expected === 'cancelled') {
+              if (w.cb) {
+                assert.equal(w.state, 'ok', `${phase}: cancelled callback wait must resolve undefined`);
+                assert.equal(w.value, undefined);
+              } else {
+                assert.equal(w.state, 'pending', `${phase}: cancelled plain wait must stay abandoned`);
+              }
+            } else if (w.expected === 'rejected') {
+              assert.equal(w.state, 'err', `${phase}: failed wait must reject`);
+            }
+          }
+        };
 
         for (const step of steps) {
-          const h = hosts[step.who];
+          if (step.op === 'tick') {
+            // Scheduler microtasks flush any queued `schedPending` targets during the tick!
+            for (const who of [0, 1] as const) {
+              if (schedPending[who]) {
+                schedPending[who] = false;
+                if (!hasWork(who)) {
+                  for (const w of waits) if (w.expected === 'pending') w.jobs.delete(who);
+                }
+              }
+            }
+            for (const w of waits) w.open = false;
+            settleReady();
+            await flushMicrotasks();
+            assertModelParity('tick');
+            continue;
+          }
+
+          const who = step.who;
+          const h = hosts[who];
           switch (step.op) {
             case 'queue':
               if (!h.connected) break;
-              if (step.mode === 'sched') enqueueRender(h);
-              else queueRenderWork(h, UPDATE_WORK);
+              if (step.mode === 'sched') {
+                schedPending[who] = true;
+                enqueueRender(h);
+              } else {
+                gatePending[who] = true;
+                queueRenderWork(h, UPDATE_WORK);
+              }
+              for (const w of waits) {
+                if (w.expected === 'pending' && w.open && inModelScope(who, w.root)) {
+                  w.jobs.add(who);
+                }
+              }
               break;
             case 'wait': {
-              const rec: { cb: boolean; state: 'pending' | 'ok' | 'err'; value?: unknown } = {
+              const rec: WaitModel = {
+                root: who,
                 cb: step.cb,
+                open: h.connected,
+                jobs: new Set(),
+                expected: h.connected ? 'pending' : 'cancelled',
                 state: 'pending',
               };
-              settled.push(rec);
+              if (h.connected) {
+                for (const candidate of [0, 1] as const) {
+                  if (hasWork(candidate) && inModelScope(candidate, who)) rec.jobs.add(candidate);
+                }
+              }
+              waits.push(rec);
               const p = step.cb ? whenRendered(h, undefined, () => 'cb-ok') : whenRendered(h);
               void p.then(
                 v => { rec.state = 'ok'; rec.value = v; },
@@ -345,48 +432,81 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
               );
               break;
             }
-            case 'flush':
+            case 'flush': {
+              if (!schedPending[who]) break;
               h.shouldThrow = step.fail;
               try { flushRender(h); } catch { /* expected when step.fail */ }
               h.shouldThrow = false;
+              schedPending[who] = false;
+              if (step.fail) {
+                for (const w of waits) {
+                  if (w.expected === 'pending' && (w.jobs.has(who) || (w.open && inModelScope(who, w.root)))) {
+                    w.jobs.clear();
+                    w.open = false;
+                    w.expected = 'rejected';
+                  }
+                }
+              } else if (!hasWork(who)) {
+                for (const w of waits) if (w.expected === 'pending') w.jobs.delete(who);
+                settleReady();
+              }
               break;
+            }
             case 'finishGate':
+              gatePending[who] = false;
               finishRenderWork(h, UPDATE_WORK);
+              if (!hasWork(who)) {
+                for (const w of waits) if (w.expected === 'pending') w.jobs.delete(who);
+                settleReady();
+              }
               break;
             case 'disconnect':
               h.connected = step.reconnect;
               renderWork?.c(h);
+              if (!step.reconnect) {
+                for (const w of waits) {
+                  if (w.expected === 'pending' && (w.root === who || w.jobs.has(who))) {
+                    w.jobs.clear();
+                    w.open = false;
+                    w.expected = 'cancelled';
+                  }
+                }
+              }
               break;
             case 'destroy':
               h.connected = false;
+              schedPending[who] = false;
+              gatePending[who] = false;
               destroyRenderWork(h);
+              for (const w of waits) {
+                if (w.expected === 'pending' && (w.root === who || w.jobs.has(who))) {
+                  w.jobs.clear();
+                  w.open = false;
+                  w.expected = 'cancelled';
+                }
+              }
               break;
           }
         }
 
         // Drain all remaining work on both hosts so every non-abandoned wait settles.
-        for (const h of hosts) {
-          h.shouldThrow = false;
-          try { flushRender(h); } catch { /* ignore */ }
-          finishRenderWork(h, UPDATE_WORK);
+        for (const who of [0, 1] as const) {
+          hosts[who].shouldThrow = false;
+          try { flushRender(hosts[who]); } catch { /* ignore */ }
+          finishRenderWork(hosts[who], UPDATE_WORK);
+          schedPending[who] = false;
+          gatePending[who] = false;
+          for (const w of waits) if (w.expected === 'pending') w.jobs.delete(who);
         }
-        await Promise.resolve();
-        await Promise.resolve();
+        for (const w of waits) w.open = false;
+        settleReady();
+        await flushMicrotasks();
         await new Promise(resolve => setTimeout(resolve, 0));
 
-        // Callback waits must ALWAYS settle (either 'cb-ok', undefined on cancellation, or rejected on throw).
-        for (const rec of settled) {
-          if (rec.cb) {
-            assert.notEqual(rec.state, 'pending', 'callback wait must never hang after work drains');
-            if (rec.state === 'ok') {
-              assert.ok(rec.value === 'cb-ok' || rec.value === undefined);
-            }
-          }
-        }
-        // Observer must retire cleanly once all work has drained.
+        assertModelParity('final');
         assert.equal(observingRender, false, 'observer must retire with zero leaked state');
       }),
-      { numRuns: 100, seed: 0x7e57_5010 },
+      { numRuns: 120, seed: 0x7e57_5010 },
     );
   });
 });
