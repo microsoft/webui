@@ -616,6 +616,7 @@ pub(crate) fn parse_component_meta(tag: &str, json: &str) -> Result<ComponentMet
     for (bi, block) in blocks.iter().enumerate() {
         validate_block_refs(tag, &format!("b[{bi}]"), block, blocks.len())?;
     }
+    validate_cond_cycles(tag, &blocks)?;
 
     Ok(ComponentMeta {
         root,
@@ -629,6 +630,42 @@ pub(crate) fn parse_component_meta(tag: &str, json: &str) -> Result<ComponentMet
         static_host,
         work_policy,
     })
+}
+
+fn validate_cond_cycles(tag: &str, blocks: &[BlockMeta]) -> Result<(), CodegenError> {
+    let n = blocks.len();
+    // 0 = unvisited, 1 = on current DFS stack, 2 = fully checked (acyclic).
+    let mut color = vec![0u8; n];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for start in 0..n {
+        if color[start] != 0 {
+            continue;
+        }
+        color[start] = 1;
+        stack.push((start, 0));
+        while let Some((bi, next_edge)) = stack.last_mut() {
+            let cur = *bi;
+            if *next_edge < blocks[cur].conds.len() {
+                let target = blocks[cur].conds[*next_edge].block_index;
+                *next_edge += 1;
+                if target < n {
+                    if color[target] == 1 {
+                        return Err(CodegenError::InvalidProtocol(format!(
+                            "cyclic conditional block reference involving b[{target}] in <{tag}>"
+                        )));
+                    }
+                    if color[target] == 0 {
+                        color[target] = 1;
+                        stack.push((target, 0));
+                    }
+                }
+            } else {
+                color[cur] = 2;
+                stack.pop();
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_block_refs(

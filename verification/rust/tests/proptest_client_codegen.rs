@@ -48,7 +48,10 @@ fn malformed_metadata_fuzz_seeds_never_panic() {
         r#"{"v":8,"h":"<div /><span></span>","l":[3,0,0],"tx":[[[2,0],[0]]],"p":["x"]}"#,
         r#"{"v":8,"h":"<textarea><b></textarea>","l":[3,0],"wp":1}"#,
         r#"{"v":8,"h":"<li><span>€ — 日本語</span></li>","l":[3,3,0]}"#,
+        // Overflowing 64-bit slot order (`u64::MAX`)
         r#"{"v":8,"h":"<div></div>","l":[3,1],"tx":[[[1,0,18446744073709551615],[0]]],"p":["x"]}"#,
+        // Self-referential conditional-only cycle (`b[0]` -> `b[0]`)
+        r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0],[0]],0,[1,0]]],"p":["x"],"b":[{"h":"<span></span>","l":[3,1],"c":[[[[0],[0]],0,[1,0]]]}]}"#,
     ];
 
     let opts = JsClientOptions::default();

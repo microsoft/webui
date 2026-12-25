@@ -72,7 +72,7 @@ import {
   takePendingParentState,
   WEBUI_SET_STATE_KEY,
 } from './aot-dom.js';
-import { _rc, disposeView, hydrateRoot } from './aot-diff.js';
+import { _rc, disposeView, hydrateRoot, withIsolatedStructuralQueues } from './aot-diff.js';
 import { bindAotStaticHostBridge } from './aot-static-hosts-contract.js';
 import type {
   AotComponentSpec,
@@ -1142,26 +1142,28 @@ function mountHost(
       }
       if (!isSSR && preUpgrade) applyMap(host, preUpgrade, true);
 
+      let rootView: AotView;
       if (isSSR) {
-        host['$r'] = hydrateRoot(host, spec.r, root);
+        rootView = withIsolatedStructuralQueues(() => hydrateRoot(host, spec.r, root));
       } else if (!spec.se && spec.r.m) {
-        const tmp = spec.r.m(host, void 0, void 0, null);
-        staging = tmp.c as DocumentFragment | Element;
-        host['$r'] = tmp;
+        const mountFn = spec.r.m;
+        rootView = withIsolatedStructuralQueues(() => mountFn(host, void 0, void 0, null));
+        staging = rootView.c as DocumentFragment | Element;
       } else {
         if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
           console.warn(
             `[WebUI] <${host.localName}> was compiled as SSR-only so its client HTML was elided. Pass --keep-client-templates if you instantiate <${host.localName}> imperatively on the client.`,
           );
         }
-        host['$r'] = _vw(root, void 0, void 0, 0, 0, 0, noopPatch);
+        rootView = _vw(root, void 0, void 0, 0, 0, 0, noopPatch);
       }
+      host['$r'] = rootView;
 
       host['$h'] = host['$ready'] = true;
       unblockRenderWork(host);
 
       if (isSSR && (liveDelta || preUpgrade || reconnecting)) {
-        clearRawCaches(host['$r']);
+        clearRawCaches(rootView);
         const deferred = host['$dr'];
         applyMap(host, liveDelta, false, deferred);
         applyMap(host, preUpgrade, true, deferred);
@@ -1178,7 +1180,7 @@ function mountHost(
         } else if (host[RENDER_PENDING]) {
           host[RENDER](true);
         }
-        if (reconnecting) host['$r'].up(host, host['$r'], void 0, void 0, true, true);
+        if (reconnecting) rootView.up(host, rootView, void 0, void 0, true, true);
       }
       formOk = true;
     } finally {
@@ -1190,7 +1192,7 @@ function mountHost(
       const meta = styleMetaShim(spec);
       const hasLinks = !!(spec.hl && componentStyleRuntime?.hl?.(meta));
       if (hasLinks) view.n = _cn(staging);
-      view.up(host, view, void 0, void 0, false, true);
+      withIsolatedStructuralQueues(() => view.up(host, view, void 0, void 0, false, true));
       if (hasLinks && deferClientTemplate(host, meta, root, staging, view)) {
         host['$dm'] = true;
         host['$ready'] = false;
@@ -1390,37 +1392,59 @@ export function startRuntime(options?: AotRuntimeOptions): void {
   }
   if (aotRuntimeReady) return;
 
-  runHydrationBatch(() => {
-    if (aotRuntimeReady) return false;
-    aotRuntimeReady = true;
-    for (const [tag, ctor] of [...pendingDefinitions]) {
-      const spec = aotRegistry.get(tag);
-      if (spec) {
-        pendingDefinitions.delete(tag);
-        defineAotConstructor(ctor, tag, spec);
+  let deferredStaticBoot: Record<string, unknown> | undefined;
+  if (options?.staticHosts) {
+    if (typeof window < 'u') {
+      ((window.__webui ??= {}) as { __th?: number }).__th = 1;
+      deferredStaticBoot = window.__webui?.state;
+    }
+    bindAotStaticHostBridge({
+      Base: AotElement,
+      define: defineAotConstructor,
+      mount: (h, sp, f, r) => mountHost(h as AotElement, sp, f, r),
+      prime: (h, sp) => {
+        const el = h as AotElement;
+        if (el['$bp']) return;
+        el['$s'] = sp;
+        const boot = getSSRState<Record<string, unknown>>() ?? deferredStaticBoot;
+        if (boot) {
+          seedState(el, boot, false);
+          el['$bp'] = true;
+        }
+      },
+      attrRoot: specRootForAttribute,
+      hasPending: (tag) => pendingDefinitions.has(tag),
+      setHook: (fn) => { staticHostHook = fn; },
+    });
+  }
+
+  let started = false;
+  try {
+    started = runHydrationBatch(() => {
+      if (aotRuntimeReady) return false;
+      aotRuntimeReady = true;
+      for (const [tag, ctor] of [...pendingDefinitions]) {
+        const spec = aotRegistry.get(tag);
+        if (spec) {
+          pendingDefinitions.delete(tag);
+          defineAotConstructor(ctor, tag, spec);
+        }
+      }
+      return true;
+    });
+  } finally {
+    if (options?.staticHosts) {
+      if (started) {
+        setTimeout(() => {
+          try {
+            options.staticHosts!();
+          } finally {
+            deferredStaticBoot = undefined;
+          }
+        }, 0);
+      } else {
+        deferredStaticBoot = undefined;
       }
     }
-    if (options?.staticHosts) {
-      bindAotStaticHostBridge({
-        Base: AotElement,
-        define: defineAotConstructor,
-        mount: (h, sp, f, r) => mountHost(h as AotElement, sp, f, r),
-        prime: (h, sp) => {
-          const el = h as AotElement;
-          if (el['$bp']) return;
-          el['$s'] = sp;
-          const boot = getSSRState<Record<string, unknown>>();
-          if (boot) {
-            seedState(el, boot, false);
-            el['$bp'] = true;
-          }
-        },
-        attrRoot: specRootForAttribute,
-        hasPending: (tag) => pendingDefinitions.has(tag),
-        setHook: (fn) => { staticHostHook = fn; },
-      });
-      options.staticHosts();
-    }
-    return true;
-  });
+  }
 }

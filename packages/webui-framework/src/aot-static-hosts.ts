@@ -47,7 +47,13 @@ interface StaticHostInstance extends AotHost {
 
 function defineStaticHostFor(tag: string, spec: AotComponentSpec): void {
   const bridge = aotStaticHostBridge;
-  if (!bridge || !spec.th || customElements.get(tag) || bridge.hasPending(tag)) return;
+  if (
+    !bridge
+    || !spec.th
+    || (typeof window < 'u' && window.__webui?.templateHostExclusions?.has(tag))
+    || customElements.get(tag)
+    || bridge.hasPending(tag)
+  ) return;
   const hasWork = Boolean(
     spec.r.h.h
     || spec.dk?.length

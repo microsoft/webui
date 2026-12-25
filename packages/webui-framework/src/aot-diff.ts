@@ -49,7 +49,7 @@ function lastNonEmptyView(
 ): AotView | undefined {
   while (count--) {
     const v = views[count];
-    if (v.n.length && (parent === undefined || v.n[0].parentNode === parent)) return v;
+    if (v?.n.length && (parent === undefined || v.n[0].parentNode === parent)) return v;
   }
 }
 
@@ -98,17 +98,26 @@ function lastRepeatNode(rep: AotRepeat, count = rep.rs.length): Node | null {
   return v ? lastViewNode(v) : rep.a;
 }
 
-/** Snapshot live siblings strictly between `start` and `end`, skipping descendant repeat items. */
-export function _rn(start: Node, end: Node | null, owner?: AotView): Node[] {
+/** Snapshot live siblings strictly between `start` and `end`, skipping descendant repeat items and stale markers. */
+export function _rn(
+  start: Node,
+  end: Node | null,
+  owner?: AotView,
+  stale?: ReadonlySet<Node>,
+): Node[] {
+  if (drainingHydrate && !stale) return EMPTY;
   const first = start.nextSibling;
   if (!first || first === end) return [];
-  const second = first.nextSibling;
-  if (second === end) return [first];
   const skip = !!owner && (owner.rp.length > 0 || owner.cd.length > 0);
-  if ((!skip || first.nodeType !== 8) && second?.nextSibling === end) return [first, second];
+  if (!stale) {
+    const second = first.nextSibling;
+    if (second === end) return [first];
+    if ((!skip || first.nodeType !== 8) && second?.nextSibling === end) return [first, second];
+  }
   const parent = start.parentNode;
   const out: Node[] = [];
   for (let node: Node | null = first; node && node !== end; node = node.nextSibling) {
+    if (stale?.has(node)) continue;
     out.push(node);
     if (skip && node.nodeType === 8) {
       const rep = findRootRepeat(owner!, node);
@@ -346,16 +355,22 @@ export function hydrateRoot(host: AotHost, spec: AotRootBlockSpec, root: Node): 
       }
     }
     // Bottom-up post-order range capture now that every nested repeat/cond view is attached.
+    // Pass `staleSet` so soon-to-be-removed descendant SSR markers are excluded from `child.n`.
+    const staleSet = new Set<Node>(hydrateStale);
     for (let i = hydrateRanges.length - 5; i >= 0; i -= 5) {
       const kind = hydrateRanges[i] as number;
       const child = hydrateRanges[i + 1] as AotView;
       const start = hydrateRanges[i + 2] as Node;
       const end = hydrateRanges[i + 3] as Node | null;
       const anchor = hydrateRanges[i + 4] as Comment | null;
-      child.n = _rn(start, end, child);
+      child.n = _rn(start, end, child, staleSet);
       if (kind === 0 && anchor) {
-        if (child.n.length) hydrateStale.push(anchor);
-        else child.an = anchor;
+        if (child.n.length) {
+          staleSet.add(anchor);
+          hydrateStale.push(anchor);
+        } else {
+          child.an = anchor;
+        }
       }
     }
     for (let i = 0; i < hydrateStale.length; i++) {
@@ -411,6 +426,7 @@ export function _hc(
 }
 
 const condQueue: unknown[] = [];
+let condBase = 0;
 let condCursor = 0;
 let drainingConds = false;
 
@@ -491,12 +507,13 @@ export function _cond(
       runCondStep(h, o, i, t, sp, rk, cas, dk, fl);
     }
   } finally {
-    condQueue.length = condCursor = 0;
+    condQueue.length = condCursor = condBase;
     drainingConds = false;
   }
 }
 
 const patchQueue: unknown[] = [];
+let patchBase = 0;
 let patchCursor = 0;
 let drainingPatches = false;
 
@@ -529,7 +546,7 @@ function runViewPatch(
       if (clr && s) s.u = 0;
     }
   } finally {
-    patchQueue.length = patchCursor = 0;
+    patchQueue.length = patchCursor = patchBase;
     drainingPatches = false;
   }
 }
@@ -1109,8 +1126,35 @@ function filterAcyclicItems(resolved: unknown, scope: AotScope | undefined, bloc
 }
 
 const repeatQueue: unknown[] = [];
+let repeatBase = 0;
 let repeatCursor = 0;
 let drainingRepeats = false;
+
+/**
+ * Isolate a nested custom-element mount from any enclosing parent's active
+ * structural queues so the child drains all of its own `<for>`/`<if>`/patch
+ * work before `hydratedCallback()` and `$whenRendered()` observe completion.
+ */
+export function withIsolatedStructuralQueues<T>(fn: () => T): T {
+  if (!drainingRepeats && !drainingConds && !drainingPatches) return fn();
+  const prevDR = drainingRepeats, prevRB = repeatBase, prevRC = repeatCursor, prevRL = repeatQueue.length;
+  const prevDC = drainingConds, prevCB = condBase, prevCC = condCursor, prevCL = condQueue.length;
+  const prevDP = drainingPatches, prevPB = patchBase, prevPC = patchCursor, prevPL = patchQueue.length;
+  drainingRepeats = drainingConds = drainingPatches = false;
+  repeatBase = repeatCursor = prevRL;
+  condBase = condCursor = prevCL;
+  patchBase = patchCursor = prevPL;
+  try {
+    return fn();
+  } finally {
+    repeatQueue.length = prevRL;
+    drainingRepeats = prevDR; repeatBase = prevRB; repeatCursor = prevRC;
+    condQueue.length = prevCL;
+    drainingConds = prevDC; condBase = prevCB; condCursor = prevCC;
+    patchQueue.length = prevPL;
+    drainingPatches = prevDP; patchBase = prevPB; patchCursor = prevPC;
+  }
+}
 
 function runGeneralRepeat(
   host: AotHost,
@@ -1146,7 +1190,7 @@ export function _forG(host: AotHost, rep: AotGeneralRepeat | undefined, resolved
       runGeneralRepeat(h, r, items, fl);
     }
   } finally {
-    repeatQueue.length = repeatCursor = 0;
+    repeatQueue.length = repeatCursor = repeatBase;
     drainingRepeats = false;
   }
 }

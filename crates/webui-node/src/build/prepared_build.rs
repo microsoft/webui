@@ -51,6 +51,11 @@ pub fn prepare_build(options: JsBuildOptions) -> napi::Result<JsPreparedBuild> {
     }
     if emit_client {
         super::resolve_build_js_client_plugin(opts.plugin)?;
+        if !opts.component_asset_roots.is_empty() {
+            return Err(Error::from_reason(
+                "Build error: emitJsClient cannot be combined with componentAssetRoots because emitted component assets use interpreted metadata. Omit emitJsClient when emitting component assets.",
+            ));
+        }
     }
     let entry = opts.entry.clone();
     let plugin = opts.plugin;

@@ -512,4 +512,12 @@ RefLeaf.define("ref-leaf");"#,
         "ref-tracking array must not shadow imported `_rf` leaf repeat constructor:\n{ref_leaf_out}"
     );
     assert!(ref_leaf_out.contains("_rf("));
+
+    // Self-referential conditional-only block cycle must be rejected before emission.
+    let mut cyclic_cond = built.protocol.clone();
+    if let Some(comp) = cyclic_cond.components.get_mut("cond-box") {
+        comp.template_json = r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0],[0]],0,[1,0]]],"p":["x"],"b":[{"h":"<span></span>","l":[3,1],"c":[[[[0],[0]],0,[1,0]]]}]}"#.to_owned();
+    }
+    let cyc_err = emit_js_client(&cyclic_cond, &JsClientOptions::default()).unwrap_err();
+    assert!(cyc_err.to_string().contains("cyclic conditional"));
 }

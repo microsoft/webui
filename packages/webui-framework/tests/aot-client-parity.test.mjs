@@ -768,7 +768,7 @@ test("AOT runtime review regressions: bootstrap removal, Object.hasOwn getSSRSta
 
   try {
     await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
-    await page.waitForFunction(() => Boolean(window.__REG_BOX__));
+    await page.waitForFunction(() => Boolean(window.__REG_BOX__) && Boolean(customElements.get("static-badge")));
 
     const res = await page.evaluate(async () => {
       const dataElGone = document.getElementById("webui-data") === null;
@@ -970,6 +970,85 @@ test("AOT cyclic recursive <for> terminates safely without stack overflow and pr
       res.peopleHtml && res.peopleHtml.includes("</b>\n<span>Grace</span>"),
       `expected preserved newline between <b> and <span>, got: ${JSON.stringify(res.peopleHtml)}`,
     );
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    await dual.cleanup();
+  }
+});
+
+test("AOT wrapperless SSR <if>/<for> hydration, keyed reorder without detached markers, and nested <if> off/on toggle", async () => {
+  const dual = await compileDualApp({
+    dom: "light",
+    css: "style",
+    initialState: {
+      show: true,
+      items: [
+        { id: 1, ok: true, label: "First" },
+        { id: 2, ok: true, label: "Second" },
+      ],
+    },
+    componentImports: ["wrap-box/wrap-box.ts"],
+    files: {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><wrap-box></wrap-box><script type="module" src="/app.js"></script></body></html>`,
+      "wrap-box/wrap-box.html": `<template><div class="host"><if condition="show"><for each="r in items" key="{{r.id}}"><if condition="r.ok"><span data-k="{{r.id}}">{{r.label}}</span></if></for></if></div></template>`,
+      "wrap-box/wrap-box.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class WrapBox extends WebUIElement {
+          @observable show = true;
+          @observable items: Array<{ id: number; ok: boolean; label: string }> = [];
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__WRAP_BOX__ = this;
+          }
+        }
+        WrapBox.define("wrap-box");
+      `,
+    },
+  });
+
+  const server = await startFixtureServer(new Map([
+    ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+    ["/app.js", { type: "text/javascript; charset=utf-8", body: dual.aotJs }],
+  ]));
+
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+
+  try {
+    await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+    await page.waitForFunction(() => Boolean(window.__WRAP_BOX__));
+
+    const res = await page.evaluate(async () => {
+      const box = window.__WRAP_BOX__;
+      const initial = [...box.querySelectorAll("span")].map((s) => s.textContent);
+      // Keyed SSR reorder where each row contains only an active <if>
+      box.items = [
+        { id: 2, ok: true, label: "Second" },
+        { id: 1, ok: true, label: "First" },
+      ];
+      await box.$whenRendered();
+      const reordered = [...box.querySelectorAll("span")].map((s) => s.textContent);
+
+      // Toggle outer <if> off and back on
+      box.show = false;
+      await box.$whenRendered();
+      const hiddenCount = box.querySelectorAll("span").length;
+      box.show = true;
+      await box.$whenRendered();
+      const reopened = [...box.querySelectorAll("span")].map((s) => s.textContent);
+
+      return { initial, reordered, hiddenCount, reopened };
+    });
+
+    assert.deepEqual(res.initial, ["First", "Second"]);
+    assert.deepEqual(res.reordered, ["Second", "First"]);
+    assert.equal(res.hiddenCount, 0);
+    assert.deepEqual(res.reopened, ["Second", "First"]);
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();
