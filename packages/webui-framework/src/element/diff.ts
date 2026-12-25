@@ -416,7 +416,7 @@ function syncKeyedFast(
   const path = state.path, prop = keyPropOf(path);
   const instances = rep.instances, oldKeys = state.keys;
   const oldLen = instances.length, newLen = items.length;
-  if (state.d || !newLen || newLen > oldLen || oldKeys.length !== oldLen) return false;
+  if (!newLen || newLen > oldLen || oldKeys.length !== oldLen) return false;
   const m0 = instances[0].meta;
   if (m0.fs !== 3 || (dpKind(m0, rep.itemVar) & 1) === 0) return false;
   const partial = !!rep.partial;
@@ -574,16 +574,13 @@ function reconcileByKey(
   const m0 = instances[0]?.meta;
   const k0 = dpKind(m0, rep.itemVar);
 
-  const dirty = !!state.d;
   let start = 0, oldEnd = oldLen, newEnd = newLen, anyDirty = false;
-  if (!dirty) {
-    while (start < oldEnd && start < newEnd && oldKeys[start] === nextKeys[start]) {
-      if (rebindRow(instances[start], items[start], rep, full, m0, k0)) anyDirty = true;
-      start++;
-    }
-    while (oldEnd > start && newEnd > start && oldKeys[oldEnd - 1] === nextKeys[newEnd - 1]) {
-      if (rebindRow(instances[--oldEnd], items[--newEnd], rep, full, m0, k0)) anyDirty = true;
-    }
+  while (start < oldEnd && start < newEnd && oldKeys[start] === nextKeys[start]) {
+    if (rebindRow(instances[start], items[start], rep, full, m0, k0)) anyDirty = true;
+    start++;
+  }
+  while (oldEnd > start && newEnd > start && oldKeys[oldEnd - 1] === nextKeys[newEnd - 1]) {
+    if (rebindRow(instances[--oldEnd], items[--newEnd], rep, full, m0, k0)) anyDirty = true;
   }
 
   const suffixLen = oldLen - oldEnd;
@@ -592,7 +589,7 @@ function reconcileByKey(
   let midCount = 0;
   let midInstances: TemplateInstance[] | undefined;
   let sources: Int32Array | undefined;
-  let moved = dirty;
+  let moved = false;
   let ref: Node | null = null;
 
   const map = state.map;
@@ -606,7 +603,7 @@ function reconcileByKey(
     for (let i = start; i < oldEnd; i++) map.set(oldKeys[i], i);
     // Pure insertion (`start === oldEnd`, e.g. prepend) or pure replacement (0 reused keys in middle)
     // on blueprint-eligible rows: mount detached first, then remove old rows & insert in one pass.
-    let pureBatch = !dirty && !!host.$mb && !!m0?.bp && (start === oldEnd || midNewLen > 1);
+    let pureBatch = !!host.$mb && !!m0?.bp && (start === oldEnd || midNewLen > 1);
     if (pureBatch && oldEnd > start) {
       for (let i = start; i < newEnd; i++) if (map.has(nextKeys[i])) { pureBatch = false; break; }
     }
@@ -670,7 +667,7 @@ function reconcileByKey(
     if (midCount) {
       state.d = true;
       try {
-        const lis = moved && !dirty ? computeLis(sources!, midCount) : undefined;
+        const lis = moved ? computeLis(sources!, midCount) : undefined;
         let lisIdx = lis ? lis.length - 1 : -1;
         for (let i = midCount - 1; i >= 0; i--) {
           const instance = midInstances![i];
@@ -691,8 +688,8 @@ function reconcileByKey(
         }
         throw err;
       }
+      state.d = false;
     }
-    state.d = false;
     if (map.size) {
       changed = true;
       for (const oldIdx of map.values()) host.$removeInstance(instances[oldIdx]);
@@ -750,10 +747,19 @@ export function syncRepeat(
   ) return;
   rep.synced = true;
 
-  const state = rep.keyState;
+  const state = rep.keyState, instances = rep.instances;
+  if (state?.d && items.length) {
+    let ref = repeatEndRef(rep, container);
+    for (let i = instances.length; i--;) {
+      const inst = instances[i];
+      host.$insertInstanceBefore(ref, container, inst);
+      if (inst.nodes.length) ref = inst.nodes[0];
+    }
+    state.d = false;
+  }
   if (!full && state && syncKeyedFast(host, rep, items, container, state)) return;
-  const order = state && items.length ? collectRepeatKeys(items, state, rep.instances) : 0;
-  if (order && (order === 2 || state!.d) && state!.keys.length === rep.instances.length) {
+  const order = state && items.length ? collectRepeatKeys(items, state, instances) : 0;
+  if (order === 2 && state!.keys.length === instances.length) {
     reconcileByKey(host, rep, items, container, state!, full);
     return;
   }
@@ -765,7 +771,7 @@ export function syncRepeat(
   }
   syncPositional(host, rep, items, container, full);
   if (state && order) {
-    if (rep.instances.length === items.length) commitKeyIdentity(state);
+    if (instances.length === items.length) commitKeyIdentity(state);
     else clearRepeatKeyState(state);
   }
 }

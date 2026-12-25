@@ -2528,6 +2528,108 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
       syncRepeat(pmHost, pmRep);
       assert.deepEqual(pmBox.labels(), ['a', 'b', 'c', 'd'], 'restoring original refs repairs DOM order after partial move throw');
       assert.deepEqual(pmRep.keyState!.keys, ['a', 'b', 'c', 'd']);
+
+      // 11. Failed fast-swap followed by duplicate/invalid keys must restore DOM/instance
+      //     alignment before positional fallback so rendered labels match item order [X1, X2, X3].
+      const dSwapBox = new LinkedContainer();
+      const dSwapAnchor = makeLinkedNode(8, 'ds-anchor');
+      dSwapBox.insertBefore(dSwapAnchor, null);
+      type LabeledRow = { id: string | number; label: string };
+      let dSwapList: LabeledRow[] = [
+        { id: 'a', label: 'A' },
+        { id: 'b', label: 'B' },
+        { id: 'c', label: 'C' },
+      ];
+      const dSwapInsts = dSwapList.map((v) => {
+        const el = makeLinkedNode(1, v.label);
+        dSwapBox.insertBefore(el, null);
+        const inst = itemInstance(v);
+        inst.meta = rowMeta;
+        inst.container = dSwapBox as unknown as ParentNode & Node;
+        inst.nodes = [el as unknown as Node];
+        return inst;
+      });
+      let failDSwap = true;
+      const dSwapHost: RepeatHost = {
+        ...repeatHost(dSwapList, [], [], [], []),
+        $resolveValue: () => dSwapList,
+        $updateInstance: (inst) => {
+          (inst.nodes[0] as unknown as LinkedNode).label = (inst.scope!.value as LabeledRow).label;
+        },
+        $insertInstanceBefore: (ref, cont, inst) => {
+          if (failDSwap) {
+            failDSwap = false;
+            throw new Error('dswap failed');
+          }
+          insertLinkedInstanceBefore(ref, cont, inst);
+        },
+      };
+      const dSwapRep = keyedRepeatBinding(dSwapList, dSwapInsts, 'id', ['a', 'b', 'c']);
+      dSwapRep.container = dSwapBox as unknown as ParentNode & Node;
+      dSwapRep.start = dSwapAnchor as unknown as Comment;
+      dSwapList = [dSwapList[2], dSwapList[1], dSwapList[0]];
+      assert.throws(() => syncRepeat(dSwapHost, dSwapRep), /dswap failed/);
+      assert.deepEqual(dSwapBox.labels(), ['A', 'B', 'C']);
+      // Retry with duplicate keys -> positional fallback must repair DOM alignment first.
+      dSwapList = [
+        { id: 'dup', label: 'X1' },
+        { id: 'dup', label: 'X2' },
+        { id: 'dup', label: 'X3' },
+      ];
+      syncRepeat(dSwapHost, dSwapRep);
+      assert.deepEqual(dSwapBox.labels(), ['X1', 'X2', 'X3'], 'duplicate-key fallback after failed fast-swap displays items in order');
+      assert.deepEqual(dSwapRep.keyState!.keys, []);
+
+      // 12. Partially completed multi-move ([a,b,c,d] -> [d,c,a,b] failing on `d`) followed by
+      //     invalid keys (NaN) must also restore DOM/instance alignment before positional fallback.
+      const dMoveBox = new LinkedContainer();
+      const dMoveAnchor = makeLinkedNode(8, 'dm-anchor');
+      dMoveBox.insertBefore(dMoveAnchor, null);
+      let dMoveList: LabeledRow[] = [
+        { id: 'a', label: 'A' },
+        { id: 'b', label: 'B' },
+        { id: 'c', label: 'C' },
+        { id: 'd', label: 'D' },
+      ];
+      const dMoveInsts = dMoveList.map((v) => {
+        const el = makeLinkedNode(1, v.label);
+        dMoveBox.insertBefore(el, null);
+        const inst = itemInstance(v);
+        inst.meta = rowMeta;
+        inst.container = dMoveBox as unknown as ParentNode & Node;
+        inst.nodes = [el as unknown as Node];
+        return inst;
+      });
+      let failDMove = true;
+      const dMoveHost: RepeatHost = {
+        ...repeatHost(dMoveList, [], [], [], []),
+        $resolveValue: () => dMoveList,
+        $updateInstance: (inst) => {
+          (inst.nodes[0] as unknown as LinkedNode).label = (inst.scope!.value as LabeledRow).label;
+        },
+        $insertInstanceBefore: (ref, cont, inst) => {
+          if (failDMove && (inst.scope!.value as LabeledRow).id === 'd') {
+            failDMove = false;
+            throw new Error('dmove failed');
+          }
+          insertLinkedInstanceBefore(ref, cont, inst);
+        },
+      };
+      const dMoveRep = keyedRepeatBinding(dMoveList, dMoveInsts, 'id', ['a', 'b', 'c', 'd']);
+      dMoveRep.container = dMoveBox as unknown as ParentNode & Node;
+      dMoveRep.start = dMoveAnchor as unknown as Comment;
+      dMoveList = [dMoveList[3], dMoveList[2], dMoveList[0], dMoveList[1]];
+      assert.throws(() => syncRepeat(dMoveHost, dMoveRep), /dmove failed/);
+      assert.deepEqual(dMoveBox.labels(), ['C', 'A', 'B', 'D']);
+      dMoveList = [
+        { id: NaN, label: 'Y1' },
+        { id: NaN, label: 'Y2' },
+        { id: NaN, label: 'Y3' },
+        { id: NaN, label: 'Y4' },
+      ];
+      syncRepeat(dMoveHost, dMoveRep);
+      assert.deepEqual(dMoveBox.labels(), ['Y1', 'Y2', 'Y3', 'Y4'], 'invalid-key fallback after partial move displays items in order');
+      assert.deepEqual(dMoveRep.keyState!.keys, []);
     } finally {
       console.warn = origWarn;
     }
