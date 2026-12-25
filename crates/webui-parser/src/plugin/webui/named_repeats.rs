@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 use super::{
-    contains_noscript_tag, CompiledRepeat, LazyDefinition, MarkupNamespace, ParsedForBlock,
+    is_namespace_sensitive_markup, CompiledRepeat, LazyDefinition, MarkupNamespace, ParsedForBlock,
     RootScope, SectionCompileContext, TemplateSectionMeta, TemplateSource, MARKUP_NAMESPACE_COUNT,
 };
 use crate::scoped_visits::ScopedVisits;
@@ -232,7 +232,7 @@ impl<'a> CompileBlocks<'a> {
         }
 
         let ns_sensitive = if has_cross_namespace {
-            self.compute_sensitivity(|body| contains_noscript_tag(body.html()))
+            self.compute_sensitivity(|body| is_namespace_sensitive_markup(body.html()))
         } else {
             vec![false; self.named.len()]
         };

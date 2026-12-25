@@ -955,20 +955,39 @@ struct FragmentTextMode {
 
 /// Fast ASCII case-insensitive check for whether template markup contains any
 /// `<noscript` opening tag.
-pub(crate) fn contains_noscript_tag(html: &str) -> bool {
+fn contains_noscript_tag(html: &str) -> bool {
+    contains_opening_tag_ascii(html, b"noscript")
+}
+
+/// Fast ASCII case-insensitive check for whether template markup contains a
+/// `<pre>`, `<textarea>`, or `<listing>` opening tag whose initial-LF parsing
+/// depends on whether the enclosing namespace is HTML or foreign (SVG/MathML).
+fn contains_initial_lf_tag(html: &str) -> bool {
+    contains_opening_tag_ascii(html, b"pre")
+        || contains_opening_tag_ascii(html, b"textarea")
+        || contains_opening_tag_ascii(html, b"listing")
+}
+
+/// Returns true when a named `<for>` body can compile differently across HTML
+/// and foreign (SVG/MathML) namespaces (`<noscript>` fallback stripping or
+/// HTML-only initial-LF handling on `<pre>`/`<textarea>`/`<listing>`).
+pub(crate) fn is_namespace_sensitive_markup(html: &str) -> bool {
+    contains_noscript_tag(html) || contains_initial_lf_tag(html)
+}
+
+fn contains_opening_tag_ascii(html: &str, needle: &[u8]) -> bool {
     let bytes = html.as_bytes();
-    const NEEDLE: &[u8] = b"noscript";
     let mut i = 0;
-    while i + 1 + NEEDLE.len() <= bytes.len() {
+    while i + 1 + needle.len() <= bytes.len() {
         let Some(offset) = html[i..].find('<') else {
             return false;
         };
         i += offset + 1;
-        let end = i + NEEDLE.len();
+        let end = i + needle.len();
         if end > bytes.len() {
             return false;
         }
-        if bytes[i..end].eq_ignore_ascii_case(NEEDLE)
+        if bytes[i..end].eq_ignore_ascii_case(needle)
             && bytes
                 .get(end)
                 .is_none_or(|&b| b.is_ascii_whitespace() || b == b'/' || b == b'>')
@@ -2396,6 +2415,25 @@ fn compile_to_metadata_with_dom(
     })
 }
 
+#[inline]
+fn strip_pending_formatting(
+    input: &str,
+    last_markup_end: usize,
+    i: usize,
+    preserve_ws: bool,
+    out: &mut String,
+) {
+    if !preserve_ws
+        && i > last_markup_end
+        && crate::is_formatting_whitespace(&input[last_markup_end..i])
+    {
+        let len = i - last_markup_end;
+        if out.len() >= len {
+            out.truncate(out.len() - len);
+        }
+    }
+}
+
 fn compile_section<'a>(
     component: &str,
     source: TemplateSource<'a>,
@@ -2458,6 +2496,13 @@ fn compile_section<'a>(
             let remaining = &input[i..];
             if remaining.starts_with("<!--") {
                 if let Some(close) = remaining.find("-->") {
+                    strip_pending_formatting(
+                        input,
+                        last_markup_end,
+                        i,
+                        preserve_ws.active(),
+                        &mut meta.html,
+                    );
                     i += close + 3;
                     last_markup_end = i;
                     continue;
@@ -2475,6 +2520,13 @@ fn compile_section<'a>(
                         .locate_error(error.component(component).into()));
                 }
                 if let Some((cond, body, consumed)) = parse_if_block(source.slice(i..len)) {
+                    strip_pending_formatting(
+                        input,
+                        last_markup_end,
+                        i,
+                        preserve_ws.active(),
+                        &mut meta.html,
+                    );
                     let trigger = match opening_tag.filter(|tag| tag.has_attr("lazy")) {
                         Some(tag) => Some(lazy_trigger(component, tag, &source.slice(i..len))?),
                         None => None,
@@ -2518,6 +2570,13 @@ fn compile_section<'a>(
                 if let Some(repeat) = parse_for_block(component, tag_source.clone())
                     .map_err(|error| tag_source.locate_error(error))?
                 {
+                    strip_pending_formatting(
+                        input,
+                        last_markup_end,
+                        i,
+                        preserve_ws.active(),
+                        &mut meta.html,
+                    );
                     let callsite_namespace = namespaces.current();
                     let callsite_preserve_whitespace = preserve_ws.active();
                     let callsite_context = SectionCompileContext {
@@ -2568,6 +2627,13 @@ fn compile_section<'a>(
             }
 
             if let Some((open_end, close_start, close_end)) = find_style_element_bounds(input, i) {
+                strip_pending_formatting(
+                    input,
+                    last_markup_end,
+                    i,
+                    preserve_ws.active(),
+                    &mut meta.html,
+                );
                 meta.html.push_str(&input[i..open_end]);
                 compile_style_content(&input[open_end..close_start], &mut meta);
                 meta.html.push_str(&input[close_start..close_end]);
@@ -2580,6 +2646,13 @@ fn compile_section<'a>(
             // cannot be mistaken for an ancestor close during finalization.
             if remaining.starts_with("<outlet") {
                 if let Some(consumed) = find_element_end(remaining, "outlet") {
+                    strip_pending_formatting(
+                        input,
+                        last_markup_end,
+                        i,
+                        preserve_ws.active(),
+                        &mut meta.html,
+                    );
                     meta.html.push_str("<outlet></outlet>");
                     i += consumed;
                     last_markup_end = i;
@@ -2595,6 +2668,13 @@ fn compile_section<'a>(
                     .get(2)
                     .is_some_and(u8::is_ascii_alphabetic)
                 {
+                    strip_pending_formatting(
+                        input,
+                        last_markup_end,
+                        i,
+                        preserve_ws.active(),
+                        &mut meta.html,
+                    );
                     exit_template_depth(end_tag.name, &mut template_depth);
                     namespaces.exit_tag(end_tag.name);
                     preserve_ws.exit_tag(end_tag.name);
@@ -2611,6 +2691,13 @@ fn compile_section<'a>(
             if let Some((tag_html, consumed)) =
                 parse_regular_tag(component, remaining, &mut meta, &source, tag_abs_start)?
             {
+                strip_pending_formatting(
+                    input,
+                    last_markup_end,
+                    i,
+                    preserve_ws.active(),
+                    &mut meta.html,
+                );
                 record_live_form_control(
                     &mut meta,
                     opening_tag,

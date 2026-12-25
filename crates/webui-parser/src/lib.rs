@@ -1220,6 +1220,8 @@ pub struct HtmlParser {
     markup_namespace: plugin::webui::MarkupNamespace,
     /// Named `<for>` definitions and requested `(namespace, whitespace)` contexts.
     named_for_ws_variants: Vec<NamedForWsVariant>,
+    /// O(1) lookup from `base_scoped_id` into `named_for_ws_variants`.
+    named_for_ws_index: HashMap<String, usize>,
     /// True while compiling a secondary whitespace variant of a shared named `<for>`.
     specializing_named_for_ws: bool,
     /// Incremental forward `(line, column)` cursor for non-fatal warnings in the
@@ -2548,6 +2550,7 @@ impl HtmlParser {
             preserve_whitespace: false,
             markup_namespace: plugin::webui::MarkupNamespace::Html,
             named_for_ws_variants: Vec::new(),
+            named_for_ws_index: HashMap::new(),
             specializing_named_for_ws: false,
             warning_line_cursor: diagnostic::LineCursor::new(),
             parsing_transformed_component: false,
@@ -4109,6 +4112,7 @@ impl HtmlParser {
             plugin::webui::MarkupNamespace::Html,
         );
         let previous_named_for_ws_variants = std::mem::take(&mut self.named_for_ws_variants);
+        let previous_named_for_ws_index = std::mem::take(&mut self.named_for_ws_index);
         let previous_specializing_named_for_ws =
             std::mem::replace(&mut self.specializing_named_for_ws, false);
         let previous_warning_cursor = std::mem::take(&mut self.warning_line_cursor);
@@ -4157,6 +4161,7 @@ impl HtmlParser {
         self.preserve_whitespace = previous_preserve_whitespace;
         self.markup_namespace = previous_markup_namespace;
         self.named_for_ws_variants = previous_named_for_ws_variants;
+        self.named_for_ws_index = previous_named_for_ws_index;
         self.specializing_named_for_ws = previous_specializing_named_for_ws;
         self.warning_line_cursor = previous_warning_cursor;
         self.parsing_transformed_component = previous_parsing_transformed;
@@ -4328,11 +4333,7 @@ impl HtmlParser {
                                         .fragment_id
                                         .split_once("~c")
                                         .map_or(repeat.fragment_id.as_str(), |(b, _)| b);
-                                    if let Some(callee) = self
-                                        .named_for_ws_variants
-                                        .iter()
-                                        .position(|entry| entry.base_scoped_id == base)
-                                    {
+                                    if let Some(&callee) = self.named_for_ws_index.get(base) {
                                         if !callees.contains(&callee) {
                                             callees.push(callee);
                                         }
@@ -4386,7 +4387,10 @@ impl HtmlParser {
                 })
         });
         let ns_sensitive = if has_cross_namespace {
-            self.compute_named_for_sensitivity(html_content, plugin::webui::contains_noscript_tag)
+            self.compute_named_for_sensitivity(
+                html_content,
+                plugin::webui::is_namespace_sensitive_markup,
+            )
         } else {
             vec![false; self.named_for_ws_variants.len()]
         };
@@ -5509,14 +5513,11 @@ impl HtmlParser {
                 self.named_for_fragment_ids.insert(scoped_id.clone());
             }
             let ctx_bit = self.markup_namespace.context_bit(self.preserve_whitespace);
-            let variant_idx = if let Some(idx) = self
-                .named_for_ws_variants
-                .iter()
-                .position(|entry| entry.base_scoped_id == scoped_id)
-            {
+            let variant_idx = if let Some(&idx) = self.named_for_ws_index.get(&scoped_id) {
                 idx
             } else {
                 let idx = self.named_for_ws_variants.len();
+                self.named_for_ws_index.insert(scoped_id.clone(), idx);
                 self.named_for_ws_variants.push(NamedForWsVariant {
                     base_scoped_id: scoped_id.clone(),
                     def_range: None,

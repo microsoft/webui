@@ -77,8 +77,6 @@ fn compiled_json(
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(128))]
-
     #[test]
     fn ssr_and_client_agree_on_preserving_vs_ordinary_elements(
         pres in arb_preserving_tag(),

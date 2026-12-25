@@ -772,7 +772,7 @@ fn named_for_with_lazy_if_keeps_ssr_and_client_lazy_ids_aligned_across_pre() -> 
 fn named_for_whitespace_variants_preserve_inlined_light_dom_style_deps() -> Result<()> {
     use webui_protocol::web_ui_fragment::Fragment;
 
-    // 1. Preserve-only named repeat (`used_modes == 2`) renamed from `~ws` to base ID
+    // 1. Preserve-only named repeat renamed from its `~c<N>` context ID to the base ID
     // must carry its `inlined_style_deps` under the rewritten base ID.
     let mut parser = crate::HtmlParser::with_plugin(Box::new(super::WebUIParserPlugin::new()));
     parser.set_inline_scriptless_light_dom(true);
@@ -804,8 +804,8 @@ fn named_for_whitespace_variants_preserve_inlined_light_dom_style_deps() -> Resu
         })
         .expect("preserve-only named loop");
     assert!(
-        !loop_id.ends_with("~ws"),
-        "preserve-only ID must rename to base"
+        !loop_id.contains('~'),
+        "preserve-only ID must rename to base without any context suffix, got {loop_id:?}"
     );
     assert!(
         style_deps
@@ -815,7 +815,7 @@ fn named_for_whitespace_variants_preserve_inlined_light_dom_style_deps() -> Resu
     );
 
     // 2. Cross-mode named repeat defined inside `<if lazy>` and reused eagerly under `<pre>`:
-    // the rebuilt `~ws` variant must also publish `inlined_style_deps` for `leaf-pill`.
+    // the rebuilt `~c<N>` context variant must also publish `inlined_style_deps` for `leaf-pill`.
     let mut parser2 = crate::HtmlParser::with_plugin(Box::new(super::WebUIParserPlugin::new()));
     parser2.set_inline_scriptless_light_dom(true);
     parser2
@@ -855,6 +855,87 @@ fn named_for_whitespace_variants_preserve_inlined_light_dom_style_deps() -> Resu
             .get(eager_pre_loop_id)
             .is_some_and(|deps| deps.iter().any(|(_, tag)| tag == "leaf-pill")),
         "rebuilt whitespace variant {eager_pre_loop_id:?} must preserve leaf-pill inlined_style_deps: {deps2:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn comment_boundaries_preserve_inline_spaces_across_ssr_and_client() -> Result<()> {
+    for source in [
+        "<div><b>A</b>\n<!--gap--> <b>B</b></div>",
+        "<div><b>A</b> <!--gap-->\n<b>B</b></div>",
+    ] {
+        let ssr = ssr_raw_text(source)?;
+        let meta = compile_to_metadata("test-whitespace", source.into(), Vec::new())?;
+        assert_eq!(ssr, "<div><b>A</b> <b>B</b></div>", "SSR for {source:?}");
+        assert_eq!(
+            meta.root.html, ssr,
+            "client `h` must match SSR for comment-separated whitespace {source:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn named_for_with_textarea_specializes_bidirectionally_across_html_and_svg() -> Result<()> {
+    use super::CompiledAttrPart;
+
+    // 1. Defined in `<svg>`, reused in HTML `<div>` (including via a transitive named wrapper).
+    let svg_to_html = concat!(
+        "<svg>",
+        "<for id=\"leaf\" each=\"item in items\"><textarea>\n{{item.label}}</textarea></for>",
+        "<for id=\"wrap\" each=\"g in groups\"><for id=\"leaf\" each=\"item in g.items\" /></for>",
+        "</svg>",
+        "<div><for id=\"wrap\" each=\"g in htmlGroups\" /></div>",
+    );
+    let m1 = compile_to_metadata("svg-to-html", svg_to_html.into(), Vec::new())?;
+    let svg_wrap = m1.root.repeats[1].block_index;
+    let html_wrap = m1.root.repeats[2].block_index;
+    assert_ne!(
+        svg_wrap, html_wrap,
+        "transitive wrapper must specialize across SVG and HTML"
+    );
+    let svg_leaf = m1.blocks[svg_wrap].repeats[0].block_index;
+    let html_leaf = m1.blocks[html_wrap].repeats[0].block_index;
+    assert_ne!(svg_leaf, html_leaf);
+    // SVG `<textarea>` retains the leading LF; HTML `<textarea>` strips it!
+    assert!(
+        matches!(
+            m1.blocks[svg_leaf].text_runs[0].1.first(),
+            Some(CompiledAttrPart::Static(s)) if s == "\n"
+        ),
+        "SVG <textarea> must keep initial LF"
+    );
+    assert!(
+        matches!(
+            m1.blocks[html_leaf].text_runs[0].1.first(),
+            Some(CompiledAttrPart::Static(s)) if s.is_empty()
+        ),
+        "HTML <textarea> must strip initial LF"
+    );
+
+    // 2. Defined in HTML `<div>`, reused in `<svg>`.
+    let html_to_svg = concat!(
+        "<div><for id=\"ta\" each=\"item in items\"><textarea>\n{{item.label}}</textarea></for></div>",
+        "<svg><for id=\"ta\" each=\"item in svgItems\" /></svg>",
+    );
+    let m2 = compile_to_metadata("html-to-svg", html_to_svg.into(), Vec::new())?;
+    let html_blk = m2.root.repeats[0].block_index;
+    let svg_blk = m2.root.repeats[1].block_index;
+    assert_ne!(html_blk, svg_blk);
+    assert!(
+        matches!(
+            m2.blocks[html_blk].text_runs[0].1.first(),
+            Some(CompiledAttrPart::Static(s)) if s.is_empty()
+        ),
+        "HTML <textarea> must strip initial LF"
+    );
+    assert!(
+        matches!(
+            m2.blocks[svg_blk].text_runs[0].1.first(),
+            Some(CompiledAttrPart::Static(s)) if s == "\n"
+        ),
+        "SVG <textarea> must keep initial LF"
     );
     Ok(())
 }
