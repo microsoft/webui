@@ -132,7 +132,7 @@ pub fn derive_runtime_features_for_entry(
     if scan.has_conditions {
         mask |= FEATURE_CONDITIONS;
     }
-    if has_forms && needs_hydrate {
+    if has_forms {
         mask |= FEATURE_FORMS;
     }
     if needs_hydrate {
@@ -513,6 +513,17 @@ mod tests {
         let features = derive_runtime_features_for_entry(&protocol, Some("index.html"), &[], true);
         assert_eq!(features, FEATURE_CLIENT_MOUNT);
         assert_eq!(features & FEATURE_HYDRATE, 0);
+
+        // Client-only asset with fc:1 retains FEATURE_FORMS so later { hydrate: true } preserves it.
+        protocol.components.insert(
+            "my-form-asset".into(),
+            ComponentData {
+                template_json: r#"{"v":8,"h":"<input>","fc":1}"#.into(),
+                ..Default::default()
+            },
+        );
+        let with_form = derive_runtime_features_for_entry(&protocol, Some("index.html"), &[], true);
+        assert_eq!(with_form, FEATURE_CLIENT_MOUNT | FEATURE_FORMS);
     }
 
     #[test]

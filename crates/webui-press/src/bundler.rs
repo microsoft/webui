@@ -1230,24 +1230,40 @@ fn skip_js_ws_and_comments(input: &str, mut cursor: usize) -> usize {
 }
 
 /// Scan forward from after an `import` or `export` clause for its own
-/// `from <string>` specifier, stopping at `;` or a subsequent `import`/`export`.
+/// `from <string>` specifier, tracking `{ ... }` depth so identifiers like
+/// `import { export as x, from as y } from '...'` are never treated as
+/// statement boundaries.
 fn scan_from_specifier(input: &str, mut pos: usize) -> Option<(&str, usize)> {
     let bytes = input.as_bytes();
+    let mut brace_depth = 0_usize;
     while pos < bytes.len() {
         if let Some(next) = skip_js_non_code(input, pos) {
             pos = next;
             continue;
         }
-        if bytes[pos] == b';'
-            || is_keyword_at(input, pos, b"import")
-            || is_keyword_at(input, pos, b"export")
-        {
-            return None;
+        match bytes[pos] {
+            b'{' => {
+                brace_depth += 1;
+                pos += 1;
+                continue;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                pos += 1;
+                continue;
+            }
+            b';' if brace_depth == 0 => return None,
+            _ => {}
         }
-        if is_keyword_at(input, pos, b"from") {
-            let spec_start = skip_js_ws_and_comments(input, pos + "from".len());
-            if let Some((specifier, spec_end)) = quoted_js_string_at(input, spec_start) {
-                return Some((specifier, spec_end));
+        if brace_depth == 0 {
+            if is_keyword_at(input, pos, b"import") || is_keyword_at(input, pos, b"export") {
+                return None;
+            }
+            if is_keyword_at(input, pos, b"from") {
+                let spec_start = skip_js_ws_and_comments(input, pos + "from".len());
+                if let Some((specifier, spec_end)) = quoted_js_string_at(input, spec_start) {
+                    return Some((specifier, spec_end));
+                }
             }
         }
         pos += 1;
@@ -1322,16 +1338,25 @@ fn scan_template_chunk(bytes: &[u8], mut cursor: usize) -> (usize, bool) {
     (bytes.len(), false)
 }
 
-/// Return `true` when a `/` at `cursor` (not `//` or `/*`) starts a same-line
-/// `/.../` span containing a quote byte (`'`, `"`, or `` ` ``), which could
-/// indicate a regex literal like `/'/` whose quote would confuse string scanning.
-fn slash_span_has_quote(bytes: &[u8], cursor: usize) -> bool {
+/// Scan the rest of the current line once (guaranteeing O(n) total work) from a
+/// non-comment `/` to detect regex constructs that could confuse string/comment
+/// scanning: quotes (`'`, `"`, `` ` ``), escaped quotes or slashes (`\'`, `\"`,
+/// `` \` ``, `\/`), or slashes inside character classes (`/[/*]/`).
+/// Returns `(line_end, ambiguous)`.
+fn scan_slash_line_for_ambiguity(bytes: &[u8], cursor: usize) -> (usize, bool) {
     let mut i = cursor + 1;
     let mut in_class = false;
-    let mut saw_quote = false;
+    let mut saw_tricky = false;
     while i < bytes.len() && !is_js_line_terminator(bytes, i) {
         match bytes[i] {
-            b'\\' => i = (i + 2).min(bytes.len()),
+            b'\\' => {
+                if let Some(&esc) = bytes.get(i + 1) {
+                    if matches!(esc, b'\'' | b'"' | b'`' | b'/') {
+                        saw_tricky = true;
+                    }
+                }
+                i = (i + 2).min(bytes.len());
+            }
             b'[' => {
                 in_class = true;
                 i += 1;
@@ -1341,14 +1366,23 @@ fn slash_span_has_quote(bytes: &[u8], cursor: usize) -> bool {
                 i += 1;
             }
             b'\'' | b'"' | b'`' => {
-                saw_quote = true;
+                saw_tricky = true;
                 i += 1;
             }
-            b'/' if !in_class => return saw_quote,
+            b'/' if in_class => {
+                saw_tricky = true;
+                i += 1;
+            }
+            b'/' => {
+                if saw_tricky {
+                    return (i + 1, true);
+                }
+                i += 1;
+            }
             _ => i += 1,
         }
     }
-    false
+    (i, false)
 }
 
 enum NonCodeAction {
@@ -1360,6 +1394,7 @@ fn skip_dep_non_code(
     input: &str,
     cursor: usize,
     template_braces: &mut Vec<usize>,
+    checked_slash_until: &mut usize,
 ) -> Option<NonCodeAction> {
     let bytes = input.as_bytes();
     match bytes[cursor] {
@@ -1399,22 +1434,32 @@ fn skip_dep_non_code(
         b'/' if cursor + 1 < bytes.len() && bytes[cursor + 1] == b'*' => {
             Some(NonCodeAction::Advance(skip_block_comment(input, cursor)))
         }
-        b'/' if slash_span_has_quote(bytes, cursor) => Some(NonCodeAction::FailClosed),
+        b'/' if cursor >= *checked_slash_until => {
+            let (line_end, ambiguous) = scan_slash_line_for_ambiguity(bytes, cursor);
+            *checked_slash_until = line_end;
+            ambiguous.then_some(NonCodeAction::FailClosed)
+        }
         _ => None,
     }
 }
 
 /// Extract all statically known `import`, `export ... from`, and `require()`
 /// module specifiers (byte-safe on arbitrary UTF-8 JS/TS), scanning inside
-/// template `${...}` expressions, failing closed on quote-bearing `/.../` regex
+/// template `${...}` expressions, failing closed on ambiguous `/.../` regex
 /// spans or computed/non-literal `import(...)` / `require(...)` calls.
 fn module_dependency_specifiers(input: &str) -> Option<Vec<&str>> {
     let bytes = input.as_bytes();
     let mut specifiers = Vec::new();
     let mut template_braces: Vec<usize> = Vec::new();
+    let mut checked_slash_until = 0_usize;
     let mut cursor = 0;
     while cursor < bytes.len() {
-        if let Some(action) = skip_dep_non_code(input, cursor, &mut template_braces) {
+        if let Some(action) = skip_dep_non_code(
+            input,
+            cursor,
+            &mut template_braces,
+            &mut checked_slash_until,
+        ) {
             match action {
                 NonCodeAction::Advance(next) => cursor = next,
                 NonCodeAction::FailClosed => return None,
@@ -3529,6 +3574,9 @@ mod tests {
             "const concatReq = require('./my-card/my-card' + '.runtime.js');\n",
             "const tpl = `prefix ${await import('@vendor/widgets')} suffix`;\n",
             "const re = /'/; import '@vendor/widgets';\n",
+            "const re2 = /[/*]/; import '@vendor/widgets';\n",
+            "const re3 = /\\'/; import '@vendor/widgets';\n",
+            "import { export as x, from as y } from '@vendor/widgets';\n",
             "if (ready) /'/.test(label); import '@vendor/widgets';\n",
             "n++ / 2; import '@vendor/widgets';\n",
             "// comment\rimport '@vendor/widgets';\n",
