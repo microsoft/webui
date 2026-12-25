@@ -771,18 +771,29 @@ pub(crate) fn contains_line_break(html: &str) -> bool {
 }
 
 /// Propagate per-block sensitivity flags transitively across a callee adjacency
-/// list until a fixed point is reached (iterative, cycle-safe).
+/// list in O(V + E) time using a reverse caller graph and worklist (iterative,
+/// cycle-safe).
 pub(crate) fn propagate_callee_sensitivity(sensitive: &mut [bool], calls: &[Vec<usize>]) {
-    loop {
-        let mut changed = false;
-        for i in 0..sensitive.len() {
-            if !sensitive[i] && calls[i].iter().any(|&callee| sensitive[callee]) {
-                sensitive[i] = true;
-                changed = true;
+    let n = sensitive.len();
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut worklist = Vec::new();
+    for (caller, callees) in calls.iter().enumerate() {
+        if sensitive[caller] {
+            worklist.push(caller);
+        } else {
+            for &callee in callees {
+                if callee < n {
+                    callers[callee].push(caller);
+                }
             }
         }
-        if !changed {
-            break;
+    }
+    while let Some(node) = worklist.pop() {
+        for &caller in &callers[node] {
+            if !sensitive[caller] {
+                sensitive[caller] = true;
+                worklist.push(caller);
+            }
         }
     }
 }
@@ -4354,6 +4365,35 @@ impl HtmlParser {
         sensitive
     }
 
+    fn reserve_named_for_fragment_id(
+        &mut self,
+        id: &str,
+        element: Option<&Element<'_>>,
+    ) -> Result<()> {
+        if !self.named_for_fragment_ids.contains(id) {
+            if self.id_counter.has_generated(id)
+                || self.fragment_records.contains_key(id)
+                || self.component_registry.contains(id)
+                || self.in_progress_fragments.contains(id)
+            {
+                return Err(if let Some(el) = element {
+                    self.for_id_collision_error(el, id)
+                } else {
+                    Diagnostic::error("named <for> id conflicts with an existing fragment")
+                        .code(codes::INVALID_FOR_ID)
+                        .component(&self.current_fragment_id)
+                        .element("for")
+                        .help(format!(
+                            "choose a different id; the fragment name '{id}' is already in use"
+                        ))
+                        .into()
+                });
+            }
+            self.named_for_fragment_ids.insert(id.to_owned());
+        }
+        Ok(())
+    }
+
     fn build_missing_named_for_ws_variants(
         &mut self,
         html_content: &str,
@@ -4445,6 +4485,10 @@ impl HtmlParser {
                             target_ns,
                             target_ws,
                         );
+                        if let Err(err) = self.reserve_named_for_fragment_id(&variant_id, None) {
+                            result = Err(err);
+                            break;
+                        }
                         self.markup_namespace = target_ns;
                         self.preserve_whitespace = target_ws;
                         self.opaque_style_source_scope = true;
@@ -5493,6 +5537,8 @@ impl HtmlParser {
                 "{id}-{}",
                 self.loop_owner_indices[&self.current_fragment_id]
             );
+            let variant_id =
+                named_for_variant_id(&scoped_id, self.markup_namespace, self.preserve_whitespace);
             if !self.specializing_named_for_ws {
                 self.named_for_loops
                     .register(
@@ -5502,15 +5548,10 @@ impl HtmlParser {
                         (!element.self_closing(), element.start),
                     )
                     .map_err(|error| locate_for_error(error, element))?;
-                if !self.named_for_fragment_ids.contains(&scoped_id)
-                    && (self.id_counter.has_generated(&scoped_id)
-                        || self.fragment_records.contains_key(&scoped_id)
-                        || self.component_registry.contains(&scoped_id)
-                        || self.in_progress_fragments.contains(&scoped_id))
-                {
-                    return Err(self.for_id_collision_error(element, &scoped_id));
+                self.reserve_named_for_fragment_id(&scoped_id, Some(element))?;
+                if variant_id != scoped_id {
+                    self.reserve_named_for_fragment_id(&variant_id, Some(element))?;
                 }
-                self.named_for_fragment_ids.insert(scoped_id.clone());
             }
             let ctx_bit = self.markup_namespace.context_bit(self.preserve_whitespace);
             let variant_idx = if let Some(&idx) = self.named_for_ws_index.get(&scoped_id) {
@@ -5537,7 +5578,7 @@ impl HtmlParser {
                 ));
                 variant.built_contexts |= ctx_bit;
             }
-            named_for_variant_id(&scoped_id, self.markup_namespace, self.preserve_whitespace)
+            variant_id
         } else {
             self.next_fragment_id("for")
         };

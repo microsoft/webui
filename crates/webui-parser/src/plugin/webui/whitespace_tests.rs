@@ -939,3 +939,44 @@ fn named_for_with_textarea_specializes_bidirectionally_across_html_and_svg() -> 
     );
     Ok(())
 }
+
+#[test]
+fn named_for_context_variant_id_rejects_collision_with_existing_entry() -> Result<()> {
+    let mut parser = crate::HtmlParser::new();
+    // Owner index 1: an already-parsed entry whose ID matches the preserving context ID
+    // `rows-2~c1` that owner index 2 would generate for `<pre><for id="rows">`.
+    parser.parse("rows-2~c1", "<p>original-entry</p>")?;
+    let err = parser
+        .parse(
+            "second.html",
+            "<pre><for id=\"rows\" each=\"x in xs\">\n<span>{{x}}</span>\n</for></pre>",
+        )
+        .expect_err("colliding context variant ID must fail instead of overwriting entry");
+    match err {
+        crate::ParserError::Template(diag) => {
+            assert_eq!(
+                diag.error_code(),
+                Some(crate::diagnostic::codes::INVALID_FOR_ID)
+            );
+        }
+        other => panic!("expected INVALID_FOR_ID diagnostic, got {other:?}"),
+    }
+    let records = parser.into_fragment_records();
+    assert!(
+        records.contains_key("rows-2~c1"),
+        "existing entry record must remain intact after rejected collision"
+    );
+    Ok(())
+}
+
+#[test]
+fn callee_sensitivity_propagates_linearly_across_deep_caller_before_callee_chain() {
+    const N: usize = 1024;
+    let mut sensitive = vec![false; N];
+    sensitive[N - 1] = true;
+    let calls: Vec<Vec<usize>> = (0..N)
+        .map(|i| if i + 1 < N { vec![i + 1] } else { vec![0] }) // includes cycle back to 0
+        .collect();
+    crate::propagate_callee_sensitivity(&mut sensitive, &calls);
+    assert!(sensitive.iter().all(|&flag| flag));
+}
