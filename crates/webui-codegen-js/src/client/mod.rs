@@ -16,7 +16,7 @@ mod parse_meta;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use webui_protocol::{ComponentData, CssStrategy, StyleChunk, WebUIProtocol};
+use webui_protocol::{ComponentData, CssStrategy, WebUIProtocol};
 
 use crate::js_str::push_js_string;
 use crate::CodegenError;
@@ -175,27 +175,11 @@ fn css_strategy_str(strategy: CssStrategy) -> &'static str {
     }
 }
 
-fn effective_component_strategy(protocol: &WebUIProtocol, comp: &ComponentData) -> CssStrategy {
-    comp.css_strategy
-        .and_then(|raw| CssStrategy::try_from(raw).ok())
-        .or_else(|| CssStrategy::try_from(protocol.css_strategy).ok())
-        .unwrap_or(CssStrategy::Link)
-}
-
-fn effective_chunk_strategy(protocol: &WebUIProtocol, chunk: &StyleChunk) -> CssStrategy {
-    chunk
-        .css_strategy
-        .and_then(|raw| CssStrategy::try_from(raw).ok())
-        .or_else(|| CssStrategy::try_from(protocol.css_strategy).ok())
-        .unwrap_or(CssStrategy::Link)
-}
-
 /// Build the compact `{version:1,strategy,resources,closures}` JS object literal
 /// matching `@microsoft/webui-framework`'s `ComponentStyles` catalog, or an empty
 /// string when the protocol defines no component stylesheets.
 fn build_component_styles_js(protocol: &WebUIProtocol) -> String {
-    let default_strategy =
-        CssStrategy::try_from(protocol.css_strategy).unwrap_or(CssStrategy::Link);
+    let default_strategy = protocol.css_strategy();
 
     let chunk_index = protocol.style_chunk_index();
     let mut resources: BTreeMap<String, String> = BTreeMap::new();
@@ -215,30 +199,11 @@ fn build_component_styles_js(protocol: &WebUIProtocol) -> String {
                 continue;
             }
             if !resources.contains_key(unit.name) {
-                let entry = match unit.chunk {
-                    Some(chunk_idx) => usize::try_from(chunk_idx)
-                        .ok()
-                        .and_then(|idx| protocol.style_chunks.get(idx))
-                        .and_then(|chunk| {
-                            format_style_resource(
-                                &chunk.name,
-                                effective_chunk_strategy(protocol, chunk),
-                                &chunk.css,
-                                &chunk.css_href,
-                                Some(&chunk.component_tags),
-                            )
-                        }),
-                    None => protocol.components.get(unit.name).and_then(|comp| {
-                        format_style_resource(
-                            unit.name,
-                            effective_component_strategy(protocol, comp),
-                            &comp.css,
-                            &comp.css_href,
-                            None,
-                        )
-                    }),
-                };
-                if let Some(entry) = entry {
+                let members = unit.chunk.and_then(|idx| protocol.style_chunk_members(idx));
+                if let Some(entry) = unit
+                    .resource
+                    .and_then(|res| format_style_resource(unit.name, unit.strategy, res, members))
+                {
                     resources.insert(unit.name.to_owned(), entry);
                 }
             }
@@ -256,8 +221,10 @@ fn build_component_styles_js(protocol: &WebUIProtocol) -> String {
         if resources.contains_key(tag.as_str()) || chunk_index.contains_key(tag.as_str()) {
             continue;
         }
-        let strat = effective_component_strategy(protocol, comp);
-        if let Some(entry) = format_style_resource(tag, strat, &comp.css, &comp.css_href, None) {
+        let (Some(resource), strategy) = protocol.component_data_style_resource(comp) else {
+            continue;
+        };
+        if let Some(entry) = format_style_resource(tag, strategy, resource, None) {
             resources.insert(tag.clone(), entry);
         }
     }
@@ -300,34 +267,27 @@ fn build_component_styles_js(protocol: &WebUIProtocol) -> String {
 fn format_style_resource(
     id: &str,
     strategy: CssStrategy,
-    css: &str,
-    css_href: &str,
+    resource: &str,
     members: Option<&[String]>,
 ) -> Option<String> {
+    if resource.is_empty() {
+        return None;
+    }
     let mut out = String::new();
     match strategy {
         CssStrategy::Link => {
-            if css_href.is_empty() {
-                return None;
-            }
             out.push_str("{kind:\"link\",href:");
-            push_js_string(&mut out, css_href);
+            push_js_string(&mut out, resource);
         }
         CssStrategy::Style => {
-            if css.is_empty() {
-                return None;
-            }
             out.push_str("{kind:\"style\",css:");
-            push_js_string(&mut out, css);
+            push_js_string(&mut out, resource);
         }
         CssStrategy::Module => {
-            if css.is_empty() {
-                return None;
-            }
             out.push_str("{kind:\"module\",specifier:");
             push_js_string(&mut out, id);
             out.push_str(",css:");
-            push_js_string(&mut out, css);
+            push_js_string(&mut out, resource);
         }
     }
     if let Some(m) = members {

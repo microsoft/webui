@@ -534,6 +534,7 @@ function isFrameworkModulePath(path: string): boolean {
 }
 
 interface ScannedCapabilities {
+  hasAotRuntime: boolean;
   hasLinkStyles: boolean;
   hasLightLinkStyles: boolean;
   hasInlineStyles: boolean;
@@ -548,6 +549,9 @@ interface ScannedCapabilities {
 function scanCapabilityModulePath(raw: string, flags: ScannedCapabilities): void {
   const text = raw.includes("\\") ? raw.replaceAll("\\", "/") : raw;
   if (!isFrameworkModulePath(text)) return;
+  if (hasMarker(text, "aot.") || hasMarker(text, "aot-element.")) {
+    flags.hasAotRuntime = true;
+  }
   if (
     hasMarker(text, "styles/link.") ||
     hasMarker(text, "element/link-only-styles.") ||
@@ -609,6 +613,9 @@ function scanCapabilityModulePath(raw: string, flags: ScannedCapabilities): void
 const FRAMEWORK_SPECIFIER_PREFIX = "@microsoft/webui-framework/";
 
 function scanCapabilitySource(raw: string, flags: ScannedCapabilities): void {
+  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}aot.`)) {
+    flags.hasAotRuntime = true;
+  }
   if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}styles/link.`)) {
     flags.hasLinkStyles = true;
   }
@@ -643,6 +650,7 @@ function scanCapabilitySource(raw: string, flags: ScannedCapabilities): void {
 
 function scanClientCapabilities(input: ClientCapabilityInput): ScannedCapabilities {
   const flags: ScannedCapabilities = {
+    hasAotRuntime: false,
     hasLinkStyles: false,
     hasLightLinkStyles: false,
     hasInlineStyles: false,
@@ -744,13 +752,23 @@ export function verifyRuntimeCapabilities(
     }
 
     if (required.staticHosts && !flags.hasStaticHosts) {
-      missing.push({
-        capability: "staticHosts",
-        importName: "staticHosts",
-        importSpecifier: "@microsoft/webui-framework/static-hosts.js",
-        message:
-          "Missing dormant static-host capability: import { staticHosts } from '@microsoft/webui-framework/static-hosts.js' and pass startRuntime({ staticHosts }).",
-      });
+      missing.push(
+        flags.hasAotRuntime
+          ? {
+              capability: "staticHosts",
+              importName: "defineAotStaticHosts",
+              importSpecifier: "@microsoft/webui-framework/aot.js",
+              message:
+                "Missing dormant static-host capability: import { defineAotStaticHosts } from '@microsoft/webui-framework/aot.js' and pass startRuntime({ staticHosts: defineAotStaticHosts }).",
+            }
+          : {
+              capability: "staticHosts",
+              importName: "staticHosts",
+              importSpecifier: "@microsoft/webui-framework/static-hosts.js",
+              message:
+                "Missing dormant static-host capability: import { staticHosts } from '@microsoft/webui-framework/static-hosts.js' and pass startRuntime({ staticHosts }).",
+            },
+      );
     }
   }
 

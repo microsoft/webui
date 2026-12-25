@@ -204,7 +204,9 @@ impl<'a> Compiler<'a> {
                 return Err(Identity::Invalid("PROJ-C002"));
             };
             let resolved = match specifier {
-                "@microsoft/webui-framework" => FRAMEWORK.to_owned(),
+                "@microsoft/webui-framework"
+                | "@microsoft/webui-framework/aot.js"
+                | "@microsoft/webui-framework/aot" => FRAMEWORK.to_owned(),
                 "@microsoft/webui-framework/form.js" => FRAMEWORK_FORM.to_owned(),
                 _ => evidence
                     .relative_import(module, specifier)
@@ -224,7 +226,9 @@ impl<'a> Compiler<'a> {
             .ok_or(Identity::Invalid("PROJ-C002"))?;
         if graph::package_name(graph, edge) == Some("@microsoft/webui-framework") {
             let target = match edge.specifier.as_str() {
-                "@microsoft/webui-framework" => FRAMEWORK,
+                "@microsoft/webui-framework"
+                | "@microsoft/webui-framework/aot.js"
+                | "@microsoft/webui-framework/aot" => FRAMEWORK,
                 "@microsoft/webui-framework/form.js" => FRAMEWORK_FORM,
                 _ => FRAMEWORK_PACKAGE,
             };

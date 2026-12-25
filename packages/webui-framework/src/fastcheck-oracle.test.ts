@@ -260,17 +260,19 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
     );
   });
 
-  test('AotElement lifecycle model preserves state, hydratedCallback once-per-element, and clean teardown across random sequences', async () => {
+  test('AotElement async lifecycle model preserves state, coalesced teardown, and once-only hydratedCallback across interleaved microtasks', async () => {
     type LifecycleOp =
       | { kind: 'connect' }
       | { kind: 'disconnect' }
       | { kind: 'destroy' }
+      | { kind: 'drainMicrotasks' }
       | { kind: 'setState'; value: string };
 
     const arbOp: fc.Arbitrary<LifecycleOp> = fc.oneof(
       fc.constant({ kind: 'connect' as const }),
       fc.constant({ kind: 'disconnect' as const }),
       fc.constant({ kind: 'destroy' as const }),
+      fc.constant({ kind: 'drainMicrotasks' as const }),
       fc.record({ kind: fc.constant('setState' as const), value: fc.string({ maxLength: 12 }) }),
     );
 
@@ -382,8 +384,8 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
       registerAotTemplates({ 'fc-aot-box': spec });
       startRuntime();
 
-      fc.assert(
-        fc.property(fc.array(arbOp, { minLength: 1, maxLength: 30 }), ops => {
+      await fc.assert(
+        fc.asyncProperty(fc.array(arbOp, { minLength: 1, maxLength: 30 }), async ops => {
           let hydratedCount = 0;
           const host = Object.create(AotElement.prototype) as unknown as InstanceType<typeof AotElement> & MockEl;
           host.nodeType = 1;
@@ -422,6 +424,10 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
                   host.disconnectedCallback();
                 }
                 break;
+              case 'drainMicrotasks':
+                await Promise.resolve();
+                await Promise.resolve();
+                break;
               case 'destroy':
                 connected = false;
                 host.isConnected = false;
@@ -429,7 +435,7 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
                 break;
             }
 
-            // Invariant 1: hydratedCallback fires at most once across reconnects & $destroy().
+            // Invariant 1: hydratedCallback fires at most once across async teardowns, reconnects & $destroy().
             assert.equal(hydratedCount, mountedEver ? 1 : 0);
 
             // Invariant 2: while connected, rendered DOM text always equals latest label.
@@ -439,6 +445,7 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
           }
 
           host.$destroy();
+          await Promise.resolve();
         }),
         { numRuns: 150, seed: 0xa07_11fe },
       );

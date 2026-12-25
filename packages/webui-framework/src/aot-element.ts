@@ -72,7 +72,7 @@ import {
   takePendingParentState,
   WEBUI_SET_STATE_KEY,
 } from './aot-dom.js';
-import { _rc, disposeView } from './aot-diff.js';
+import { _rc, disposeView, hydrateRoot } from './aot-diff.js';
 import { bindAotStaticHostBridge } from './aot-static-hosts-contract.js';
 import type {
   AotComponentSpec,
@@ -405,7 +405,7 @@ function installStyles(
   isSSR: boolean,
 ): void {
   const shim = styleMetaShim(spec);
-  const checkMeta = spec.hl && !shim.h && !shim.b?.length
+  const checkMeta = spec.hl && !shim.h
     ? ({ v: 8, h: '<link>', sd: spec.sd } as TemplateMeta)
     : shim;
   const ssrLight = isSSR && root === host;
@@ -1134,7 +1134,7 @@ function mountHost(
       if (!isSSR && preUpgrade) applyMap(host, preUpgrade, true);
 
       if (isSSR) {
-        host['$r'] = spec.r.y(host, root, void 0);
+        host['$r'] = hydrateRoot(host, spec.r, root);
       } else if (!spec.se && spec.r.m) {
         const tmp = spec.r.m(host, void 0, void 0, null);
         staging = tmp.c as DocumentFragment | Element;

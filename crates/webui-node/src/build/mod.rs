@@ -41,6 +41,11 @@ pub fn build(options: JsBuildOptions) -> napi::Result<JsBuildResult> {
     let opts = build_options(options)?;
     if emit_cfg.emit_client {
         resolve_build_js_client_plugin(opts.plugin)?;
+        if !opts.component_asset_roots.is_empty() {
+            return Err(NapiError::from_reason(
+                "Build error: emitJsClient cannot be combined with componentAssetRoots because emitted component assets use interpreted metadata. Omit emitJsClient when emitting component assets.",
+            ));
+        }
     }
     let entry = opts.entry.clone();
     let plugin = opts.plugin;
@@ -237,6 +242,11 @@ pub(super) fn js_build_result(
 
     let (js_client, js_client_declaration) = if emit_cfg.emit_client {
         resolve_build_js_client_plugin(plugin)?;
+        if !result.component_asset_files.is_empty() {
+            return Err(NapiError::from_reason(
+                "Build error: emitJsClient cannot be combined with componentAssetRoots because emitted component assets use interpreted metadata. Omit emitJsClient when emitting component assets.",
+            ));
+        }
         let runtime_specifier = emit_cfg
             .client_runtime_specifier
             .clone()

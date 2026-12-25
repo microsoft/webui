@@ -26,6 +26,8 @@ export interface AotScope {
   v: unknown;
   /** Enclosing `<for>` scope frame, if any. */
   p?: AotScope;
+  /** Originating general `<for>` block spec (used for recursive cycle detection). */
+  b?: AotBlockSpec;
   /** False while an SSR repeat item is preserved without its collection state. */
   k?: boolean;
   /** True when hydrated from partial projected SSR state. */

@@ -12,7 +12,7 @@ import {
   findByOrdinal,
   rangeChildAt,
 } from './element/markers.js';
-import { dotWalk } from './element/path.js';
+import { dotWalk, utf8Length } from './element/path.js';
 import { isComponentStyleResourceMarker } from './element/style-markers.js';
 import { fail } from './fail.js';
 import {
@@ -22,6 +22,7 @@ import {
 } from './form-preservation.js';
 import { blockRenderWork, observingRender, renderWork } from './render-completion-contract.js';
 import { batchingRender, FLUSH_UPDATES } from './render-scheduler.js';
+import { isConditionTruthy } from './template-conditions.js';
 import { registerTrustedTemplateBlock, setTemplateContent } from './trusted-types-policy.js';
 import type {
   AotComponentSpec,
@@ -235,22 +236,8 @@ export function _vw(
   };
 }
 
-/** WebUI condition truthiness: empty arrays/objects are falsy; non-empty collections are truthy. */
-export function _t(value: unknown): boolean {
-  if (typeof value !== 'object' || value === null) return !!value;
-  return (Array.isArray(value) ? value.length : Object.keys(value).length) > 0;
-}
-
-/** UTF-8 byte length of a JS string (matches server & interpreted `dotWalk` `.length` semantics). */
-export function _ul(value: string): number {
-  let bytes = value.length;
-  let point: number | undefined;
-  for (let i = 0; (point = value.codePointAt(i)) !== undefined; i++) {
-    if (point >= 0x80) bytes += point < 0x800 ? 1 : 2;
-    if (point >= 0x10000) i++;
-  }
-  return bytes;
-}
+/** WebUI condition truthiness (shared with `template-conditions.ts`). */
+export { isConditionTruthy as _t, utf8Length as _ul };
 
 /** Coerce a binding value to text (`null`/`undefined` -> `""`). */
 export function _s(value: unknown): string {
@@ -663,8 +650,18 @@ export function _cn(parent: Node): Node[] {
   return out;
 }
 
-/** Remove all collected stale SSR markers. */
+let deferStaleHook: ((stale: Node[]) => void) | undefined;
+
+export function setDeferStaleHook(fn: ((stale: Node[]) => void) | undefined): void {
+  deferStaleHook = fn;
+}
+
+/** Remove all collected stale SSR markers (deferred until iterative root hydration succeeds). */
 export function _rm(stale: Node[]): void {
+  if (deferStaleHook) {
+    deferStaleHook(stale);
+    return;
+  }
   for (let i = 0; i < stale.length; i++) {
     stale[i].parentNode?.removeChild(stale[i]);
   }

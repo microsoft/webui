@@ -316,6 +316,11 @@ fn run(args: &BuildArgs) -> Result<()> {
         .then(|| js_ssr_output_names(&protocol_name));
     if args.emit_js_client {
         resolve_js_client_plugin(args.app_args.plugin)?;
+        if !args.emit_component_assets.is_empty() {
+            anyhow::bail!(
+                "--emit-js-client cannot be combined with --emit-component-assets: emitted component assets carry interpreted runtime metadata. Omit --emit-js-client when emitting component assets."
+            );
+        }
     }
     let js_client_names = args
         .emit_js_client

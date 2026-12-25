@@ -17,6 +17,7 @@ import {
   EMPTY,
   hydrateFallbackAnchor,
   removeNodes,
+  setDeferStaleHook,
   withRenderRemoval,
 } from './aot-dom.js';
 import type {
@@ -29,6 +30,7 @@ import type {
   AotLeafRow,
   AotLeafSpec,
   AotRepeat,
+  AotRootBlockSpec,
   AotScope,
   AotView,
 } from './aot-types.js';
@@ -296,6 +298,79 @@ export function disposeView(host: AotHost, root: AotView, remove: boolean | 2): 
 
 // ── Conditional `<if>` Helpers ──────────────────────────────────────
 
+const hydrateQueue: unknown[] = [];
+let hydrateCursor = 0;
+const hydrateRanges: unknown[] = [];
+const hydrateStale: Node[] = [];
+let drainingHydrate = false;
+
+function bufferHydrateStale(nodes: Node[]): void {
+  for (let i = 0; i < nodes.length; i++) hydrateStale.push(nodes[i]);
+}
+
+/** Iteratively adopt a component's SSR tree and remove stale markers only after full success. */
+export function hydrateRoot(host: AotHost, spec: AotRootBlockSpec, root: Node): AotView {
+  if (drainingHydrate) return spec.y(host, root, void 0);
+  drainingHydrate = true;
+  setDeferStaleHook(bufferHydrateStale);
+  try {
+    const top = spec.y(host, root, void 0);
+    while (hydrateCursor < hydrateQueue.length) {
+      const kind = hydrateQueue[hydrateCursor++] as number;
+      if (kind === 0) {
+        const owner = hydrateQueue[hydrateCursor++] as AotView;
+        const idx = hydrateQueue[hydrateCursor++] as number;
+        const childSpec = hydrateQueue[hydrateCursor++] as AotBlockSpec;
+        const h = hydrateQueue[hydrateCursor++] as AotHost;
+        const parent = hydrateQueue[hydrateCursor++] as Node;
+        const scope = hydrateQueue[hydrateCursor++] as AotScope | undefined;
+        const marker = hydrateQueue[hydrateCursor++] as Comment;
+        const endMarker = hydrateQueue[hydrateCursor++] as Comment | null;
+        const anchor = hydrateQueue[hydrateCursor++] as Comment;
+        const child = childSpec.y(h, parent, scope, marker, endMarker);
+        child.p = owner;
+        owner.cd[idx] = child;
+        hydrateRanges.push(0, child, marker, endMarker, anchor);
+      } else {
+        const rep = hydrateQueue[hydrateCursor++] as AotGeneralRepeat;
+        const j = hydrateQueue[hydrateCursor++] as number;
+        const h = hydrateQueue[hydrateCursor++] as AotHost;
+        const parent = hydrateQueue[hydrateCursor++] as Node;
+        const scope = hydrateQueue[hydrateCursor++] as AotScope;
+        const start = hydrateQueue[hydrateCursor++] as Node;
+        const end = hydrateQueue[hydrateCursor++] as Node | null;
+        const child = rep.b.y(h, parent, scope, start, end);
+        child.p = rep.o;
+        rep.rs[j] = child;
+        hydrateRanges.push(1, child, start, end, null);
+      }
+    }
+    // Bottom-up post-order range capture now that every nested repeat/cond view is attached.
+    for (let i = hydrateRanges.length - 5; i >= 0; i -= 5) {
+      const kind = hydrateRanges[i] as number;
+      const child = hydrateRanges[i + 1] as AotView;
+      const start = hydrateRanges[i + 2] as Node;
+      const end = hydrateRanges[i + 3] as Node | null;
+      const anchor = hydrateRanges[i + 4] as Comment | null;
+      child.n = _rn(start, end, child);
+      if (kind === 0 && anchor) {
+        if (child.n.length) hydrateStale.push(anchor);
+        else child.an = anchor;
+      }
+    }
+    for (let i = 0; i < hydrateStale.length; i++) {
+      hydrateStale[i].parentNode?.removeChild(hydrateStale[i]);
+    }
+    return top;
+  } finally {
+    setDeferStaleHook(undefined);
+    hydrateQueue.length = hydrateCursor = 0;
+    hydrateRanges.length = 0;
+    hydrateStale.length = 0;
+    drainingHydrate = false;
+  }
+}
+
 export function _hc(
   host: AotHost,
   owner: AotView,
@@ -315,21 +390,31 @@ export function _hc(
   const anchor = marker ?? hydrateFallbackAnchor(
     host.ownerDocument, elements, ssrRoot, rangeStart, rangeEnd, parentIdx, beforeIdx,
   );
-  let child: AotView | undefined;
   if (marker) {
     const endMarker = condMarkers![idx * 2 + 1];
     if (marker.nextSibling !== endMarker) {
-      child = spec.y(host, anchor.parentNode ?? ssrRoot, scope, marker, endMarker);
+      if (drainingHydrate) {
+        owner.cd[idx] = anchor;
+        hydrateQueue.push(0, owner, idx, spec, host, anchor.parentNode ?? ssrRoot, scope, marker, endMarker, anchor);
+        if (endMarker) stale.push(endMarker);
+        return;
+      }
+      const child = spec.y(host, anchor.parentNode ?? ssrRoot, scope, marker, endMarker);
       child.p = owner;
+      if (endMarker) stale.push(endMarker);
+      owner.cd[idx] = (child.n.length ? stale.push(anchor) : (child.an = anchor), child);
+      return;
     }
     if (endMarker) stale.push(endMarker);
   }
-  owner.cd[idx] = child
-    ? (child.n.length ? stale.push(anchor) : (child.an = anchor), child)
-    : anchor;
+  owner.cd[idx] = anchor;
 }
 
-export function _cond(
+const condQueue: unknown[] = [];
+let condCursor = 0;
+let drainingConds = false;
+
+function runCondStep(
   host: AotHost,
   owner: AotView,
   idx: number,
@@ -344,8 +429,8 @@ export function _cond(
   const active = slot && (slot as AotView).up ? (slot as AotView) : undefined;
   if (truthy) {
     if (active) {
-      if (cascade) active.up(host, active, active.s, void 0, requireKnown, true);
-      else if (descendKey !== void 0) active.up(host, active, active.s, descendKey, requireKnown, full);
+      if (cascade) runViewPatch(host, active, active.s, void 0, requireKnown, true);
+      else if (descendKey !== void 0) runViewPatch(host, active, active.s, descendKey, requireKnown, full);
       return;
     }
     const anchor = slot as Comment | undefined;
@@ -375,6 +460,42 @@ export function _cond(
   }
 }
 
+export function _cond(
+  host: AotHost,
+  owner: AotView,
+  idx: number,
+  truthy: boolean,
+  spec: AotBlockSpec,
+  requireKnown: boolean,
+  cascade: number,
+  descendKey: string | undefined,
+  full?: boolean,
+): void {
+  if (drainingConds) {
+    condQueue.push(host, owner, idx, truthy, spec, requireKnown, cascade, descendKey, full);
+    return;
+  }
+  drainingConds = true;
+  try {
+    runCondStep(host, owner, idx, truthy, spec, requireKnown, cascade, descendKey, full);
+    while (condCursor < condQueue.length) {
+      const h = condQueue[condCursor++] as AotHost;
+      const o = condQueue[condCursor++] as AotView;
+      const i = condQueue[condCursor++] as number;
+      const t = condQueue[condCursor++] as boolean;
+      const sp = condQueue[condCursor++] as AotBlockSpec;
+      const rk = condQueue[condCursor++] as boolean;
+      const cas = condQueue[condCursor++] as number;
+      const dk = condQueue[condCursor++] as string | undefined;
+      const fl = condQueue[condCursor++] as boolean | undefined;
+      runCondStep(h, o, i, t, sp, rk, cas, dk, fl);
+    }
+  } finally {
+    condQueue.length = condCursor = 0;
+    drainingConds = false;
+  }
+}
+
 const patchQueue: unknown[] = [];
 let patchCursor = 0;
 let drainingPatches = false;
@@ -386,14 +507,16 @@ function runViewPatch(
   k: string | undefined,
   rk: boolean,
   fl?: boolean,
+  clearMode?: boolean,
 ): void {
   if (drainingPatches) {
-    patchQueue.push(host, view, scope, k, rk, fl);
+    patchQueue.push(host, view, scope, k, rk, fl, clearMode);
     return;
   }
   drainingPatches = true;
   try {
     view.up(host, view, scope, k, rk, fl);
+    if (clearMode && scope) scope.u = 0;
     while (patchCursor < patchQueue.length) {
       const h = patchQueue[patchCursor++] as AotHost;
       const v = patchQueue[patchCursor++] as AotView;
@@ -401,7 +524,9 @@ function runViewPatch(
       const key = patchQueue[patchCursor++] as string | undefined;
       const req = patchQueue[patchCursor++] as boolean;
       const full = patchQueue[patchCursor++] as boolean | undefined;
+      const clr = patchQueue[patchCursor++] as boolean | undefined;
       v.up(h, v, s, key, req, full);
+      if (clr && s) s.u = 0;
     }
   } finally {
     patchQueue.length = patchCursor = 0;
@@ -544,9 +669,14 @@ function hydrateRepeatCommon(
     for (let j = 0; j < count; j++) {
       const known = hasCol && j < items.length;
       if (!known) host.$us = true;
-      const child = rep.b.y(host, parent, { n: rep.iv, v: items[j], p: rep.s, k: known, pr: partial }, itemMarkers[j], itemMarkers[j + 1] ?? endMarker);
-      child.p = rep.o;
-      views[j] = child;
+      const childScope: AotScope = { n: rep.iv, v: items[j], p: rep.s, b: rep.b, k: known, pr: partial };
+      if (drainingHydrate) {
+        hydrateQueue.push(1, rep, j, host, parent, childScope, itemMarkers[j], itemMarkers[j + 1] ?? endMarker);
+      } else {
+        const child = rep.b.y(host, parent, childScope, itemMarkers[j], itemMarkers[j + 1] ?? endMarker);
+        child.p = rep.o;
+        views[j] = child;
+      }
       stale.push(itemMarkers[j]);
     }
   }
@@ -686,7 +816,7 @@ function syncLeafFastKeyed(rep: AotLeafRepeat, items: readonly unknown[], contai
 
 function createEntry(host: AotHost, rep: AotRepeat, item: unknown, container: ParentNode & Node): AotLeafRow | AotView {
   if (rep.f === 0) return rep.b.m(item);
-  return rep.b.m(host, { n: rep.iv, v: item, p: rep.s, k: true, pr: rep.r }, rep.o, container);
+  return rep.b.m(host, { n: rep.iv, v: item, p: rep.s, b: rep.b, k: true, pr: rep.r }, rep.o, container);
 }
 
 function rebindEntry(rep: AotRepeat, entry: AotLeafRow | AotView, item: unknown, full?: boolean): boolean {
@@ -710,8 +840,7 @@ function rebindEntry(rep: AotRepeat, entry: AotLeafRow | AotView, item: unknown,
 function flushGeneralEntry(host: AotHost, rep: AotGeneralRepeat, view: AotView): void {
   const s = view.s, mode = s ? s.u : 2;
   if (!mode) return;
-  if (s) s.u = 0;
-  runViewPatch(host, view, s, mode < 2 ? rep.iv : void 0, !!rep.r, mode === 2);
+  runViewPatch(host, view, s, mode < 2 ? rep.iv : void 0, !!rep.r, mode === 2, true);
 }
 
 function insertRange(
@@ -761,13 +890,15 @@ function syncPositional(host: AotHost, rep: AotRepeat, items: readonly unknown[]
   if (!oldLen && rep.f === 0) {
     const spec = rep.b;
     const frag = newLen > 1 ? container.ownerDocument!.createDocumentFragment() : null;
-    arr.length = newLen;
+    const staged = new Array<AotLeafRow>(newLen);
     for (let i = 0; i < newLen; i++) {
       const row = spec.m(items[i]);
-      arr[i] = row;
+      staged[i] = row;
       if (frag) frag.appendChild(row.n);
     }
-    container.insertBefore(frag ?? (arr[0] as AotLeafRow).n, rep.a ? rep.a.nextSibling : container.firstChild);
+    arr.length = newLen;
+    for (let i = 0; i < newLen; i++) arr[i] = staged[i];
+    container.insertBefore(frag ?? staged[0].n, rep.a ? rep.a.nextSibling : container.firstChild);
     return;
   }
   const reuse = Math.min(oldLen, newLen);
@@ -779,8 +910,21 @@ function syncPositional(host: AotHost, rep: AotRepeat, items: readonly unknown[]
     }
   }
   if (newLen > reuse) {
+    const addCount = newLen - reuse;
+    const staged = new Array<AotLeafRow | AotView>(addCount);
+    let created = 0;
+    try {
+      for (; created < addCount; created++) {
+        staged[created] = createEntry(host, rep, items[reuse + created], container);
+      }
+    } catch (error) {
+      if (rep.f === 1) {
+        for (let j = 0; j < created; j++) disposeView(host, staged[j] as AotView, false);
+      }
+      throw error;
+    }
     arr.length = newLen;
-    for (let i = reuse; i < newLen; i++) arr[i] = createEntry(host, rep, items[i], container);
+    for (let i = 0; i < addCount; i++) arr[reuse + i] = staged[i];
   } else if (oldLen > reuse) {
     for (let i = reuse; i < oldLen; i++) removeEntry(host, rep, arr[i]);
     arr.length = reuse;
@@ -942,20 +1086,20 @@ export function _forF(host: AotHost, rep: AotLeafRepeat | undefined, resolved: u
   syncRepeatCore(host, rep, resolved, full);
 }
 
-function hasAncestorItem(scope: AotScope | undefined, item: unknown): boolean {
+function hasAncestorItem(scope: AotScope | undefined, item: unknown, block: AotBlockSpec): boolean {
   if (!scope || typeof item !== 'object' || item === null) return false;
   for (let cur: AotScope | undefined = scope; cur; cur = cur.p) {
-    if (cur.v === item) return true;
+    if (cur.b === block && cur.v === item) return true;
   }
   return false;
 }
 
-function filterAcyclicItems(resolved: unknown, scope: AotScope | undefined): unknown {
+function filterAcyclicItems(resolved: unknown, scope: AotScope | undefined, block: AotBlockSpec): unknown {
   if (!scope || !Array.isArray(resolved) || !resolved.length) return resolved;
   let filtered: unknown[] | undefined;
   for (let i = 0; i < resolved.length; i++) {
     const item = resolved[i];
-    if (hasAncestorItem(scope, item)) {
+    if (hasAncestorItem(scope, item, block)) {
       if (!filtered) filtered = resolved.slice(0, i);
     } else if (filtered) {
       filtered.push(item);
@@ -978,7 +1122,7 @@ function runGeneralRepeat(
   host.$x = false;
   rep.r = host.$i(rep.col, rep.s);
   try {
-    syncRepeatCore(host, rep, filterAcyclicItems(resolved, rep.s), full);
+    syncRepeatCore(host, rep, filterAcyclicItems(resolved, rep.s, rep.b), full);
   } finally {
     host.$x = prevRelaxed;
   }

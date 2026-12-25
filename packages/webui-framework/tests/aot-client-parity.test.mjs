@@ -909,7 +909,8 @@ test("AOT cyclic recursive <for> terminates safely without stack overflow and pr
       "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><cyc-box></cyc-box><script type="module" src="/app.js"></script></body></html>`,
       "cyc-box/cyc-box.html": `<template>
         <ul class="people"><for each="p in people" key="{{p.id}}"><li><b>Dr.</b>\n<span>{{p.name}}</span></li></for></ul>
-        <ul class="tree"><for each="node in nodes" key="{{node.id}}"><li><em>{{node.label}}</em><ul><for each="child in node.children" key="{{child.id}}"><li><if condition="child.label"><em>{{child.label}}</em></if></li></for></ul></li></for></ul>
+        <ul class="pairs"><for each="a in people" key="{{a.id}}"><li><for each="b in people" key="{{b.id}}"><if condition="b.name"><span>{{a.name}}-{{b.name}}</span></if></for></li></for></ul>
+        <ul class="tree"><for id="rec-node" each="node in nodes"><li><em>{{node.label}}</em><ul><for id="rec-node" each="node in node.children" /></ul></li></for></ul>
       </template>`,
       "cyc-box/cyc-box.ts": `
         import { WebUIElement, observable } from "@microsoft/webui-framework";
@@ -947,17 +948,24 @@ test("AOT cyclic recursive <for> terminates safely without stack overflow and pr
       const cyc = { id: 10, label: "Self", children: [] };
       cyc.children.push(cyc);
       box.nodes = [cyc];
-      // Trigger leaf row mount with significant inter-element newline whitespace!
-      box.people = [{ id: 2, name: "Grace" }];
+      // Trigger leaf row mount with significant inter-element newline whitespace
+      // AND a 2x2 Cartesian product over the same two objects!
+      box.people = [{ id: 2, name: "Grace" }, { id: 3, name: "Alan" }];
       await box.$whenRendered();
       const li = box.querySelector(".people li");
       return {
         treeText: box.querySelector(".tree")?.textContent?.trim(),
         peopleHtml: li?.innerHTML,
+        pairTexts: [...box.querySelectorAll(".pairs span")].map((el) => el.textContent),
       };
     });
 
     assert.equal(res.treeText, "Self");
+    assert.deepEqual(
+      res.pairTexts,
+      ["Grace-Grace", "Grace-Alan", "Alan-Grace", "Alan-Alan"],
+      "non-recursive nested <for> loops over the same objects must render all Cartesian pairs",
+    );
     assert.ok(
       res.peopleHtml && res.peopleHtml.includes("</b>\n<span>Grace</span>"),
       `expected preserved newline between <b> and <span>, got: ${JSON.stringify(res.peopleHtml)}`,

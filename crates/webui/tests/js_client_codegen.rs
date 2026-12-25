@@ -433,4 +433,47 @@ NestedLink.define("nested-link");"#,
     }
     let ord_err = emit_js_client(&bad_ord, &JsClientOptions::default()).unwrap_err();
     assert!(ord_err.to_string().contains("element ordinal"));
+
+    // Overflowing slot order (`usize::MAX` / `>= RAW_MARKER_BOUNDARY_BASE`) must be rejected.
+    let mut bad_order = built.protocol.clone();
+    if let Some(comp) = bad_order.components.get_mut("cond-box") {
+        comp.template_json =
+            r#"{"v":8,"h":"<div></div>","l":[3,1],"tx":[[[1,0,1073741824],[0]]],"p":["x"]}"#
+                .to_owned();
+    }
+    let order_err = emit_js_client(&bad_order, &JsClientOptions::default()).unwrap_err();
+    assert!(order_err.to_string().contains("slot order"));
+
+    // Direct imports from `@microsoft/webui-framework/aot.js` must achieve exact SSR state
+    // projection without falling back to full-state projection (`PROJ-B003`).
+    let aot_proj_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><aot-proj></aot-proj></body></html>"#,
+        ),
+        (
+            "aot-proj/aot-proj.html",
+            r#"<template><p>{{needed}}</p></template>"#,
+        ),
+        (
+            "aot-proj/aot-proj.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework/aot.js";
+export class AotProj extends WebUIElement { @observable needed = ""; }
+AotProj.define("aot-proj");"#,
+        ),
+    ]);
+    let aot_proj_built = build(BuildOptions {
+        app_dir: aot_proj_app.path().to_path_buf(),
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("aot projection build");
+    assert!(
+        !aot_proj_built
+            .warnings
+            .iter()
+            .any(|w| w.to_string().contains("PROJ-B003")),
+        "direct @microsoft/webui-framework/aot.js import must not emit PROJ-B003 fallback: {:?}",
+        aot_proj_built.warnings
+    );
 }

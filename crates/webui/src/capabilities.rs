@@ -84,6 +84,7 @@ struct StreamingCapabilities {
 #[derive(Default)]
 struct RetainedCapabilityFlags {
     has_runtime: bool,
+    has_aot_runtime: bool,
     has_link_styles: bool,
     has_light_link_styles: bool,
     has_inline_styles: bool,
@@ -737,6 +738,9 @@ fn record_runtime_module_flags(path: &str, flags: &mut RetainedCapabilityFlags) 
     if matches_runtime_module(path) {
         flags.has_runtime = true;
     }
+    if matches_aot_runtime_module(path) {
+        flags.has_aot_runtime = true;
+    }
     if matches_any_marker(
         path,
         &[
@@ -864,9 +868,15 @@ fn check_runtime_capabilities(
     }
 
     if required.static_hosts && !flags.has_static_hosts {
-        missing.push(
-            "Missing dormant static-host capability: import { staticHosts } from '@microsoft/webui-framework/static-hosts.js' and pass startRuntime({ staticHosts }).".to_string(),
-        );
+        if flags.has_aot_runtime {
+            missing.push(
+                "Missing dormant static-host capability: import { defineAotStaticHosts } from '@microsoft/webui-framework/aot.js' and pass startRuntime({ staticHosts: defineAotStaticHosts }).".to_string(),
+            );
+        } else {
+            missing.push(
+                "Missing dormant static-host capability: import { staticHosts } from '@microsoft/webui-framework/static-hosts.js' and pass startRuntime({ staticHosts }).".to_string(),
+            );
+        }
     }
 }
 
@@ -914,6 +924,22 @@ fn matches_runtime_module(path: &str) -> bool {
         "aot-element.mts",
     ];
     RUNTIME_MODULES
+        .iter()
+        .any(|name| matches_exact_module(path, name))
+}
+
+fn matches_aot_runtime_module(path: &str) -> bool {
+    const AOT_MODULES: &[&str] = &[
+        "aot.js",
+        "aot.ts",
+        "aot.mjs",
+        "aot.mts",
+        "aot-element.js",
+        "aot-element.ts",
+        "aot-element.mjs",
+        "aot-element.mts",
+    ];
+    AOT_MODULES
         .iter()
         .any(|name| matches_exact_module(path, name))
 }

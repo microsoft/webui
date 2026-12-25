@@ -368,9 +368,11 @@ startRuntime({ styles: linkStyles, renderCompletion });
 ```
 
 Requires `plugin: 'webui'`. Protocols using `<if lazy>`, virtualized `<for>`
-repeats, streaming `<boundary>` fragments, or non-default work policies are
-rejected; omit `emitJsClient` and use the standard `@microsoft/webui-framework`
-runtime for those templates.
+repeats, streaming `<boundary>` fragments, `--emit-component-assets` /
+`componentAssetRoots`, non-default work policies, or form-associated
+`WebUIFormElement` subclasses (`@microsoft/webui-framework/form.js`) are not
+yet supported by AOT client codegen; omit `emitJsClient` and use the standard
+`@microsoft/webui-framework` runtime for those apps.
 
 ## Build-time capability verification
 

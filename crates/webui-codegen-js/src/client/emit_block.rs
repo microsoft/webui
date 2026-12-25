@@ -1140,7 +1140,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
 
             if c_len > 0 || r_len > 0 {
                 self.ctx.imports.need("_rm");
-                body.push_str("  const _st=[];\n  try{\n");
+                body.push_str("  const _st=[];\n");
                 if c_len > 0 {
                     self.ctx.imports.need("_hc");
                     let _ = writeln!(
@@ -1201,7 +1201,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                     }
                 }
                 self.emit_wire_events_and_refs(&mut body, false, "rt");
-                body.push_str("  }finally{_rm(_st);}\n");
+                body.push_str("  _rm(_st);\n");
             } else {
                 self.emit_wire_events_and_refs(&mut body, false, "rt");
             }

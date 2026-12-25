@@ -58,8 +58,6 @@ fn malformed_metadata_fuzz_seeds_never_panic() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(128))]
-
     /// Arbitrary UTF-8 HTML fragments inside valid v8 `template_json` must never
     /// panic, must never emit `eval(` or `new Function`, and must preserve valid
     /// UTF-8 output.

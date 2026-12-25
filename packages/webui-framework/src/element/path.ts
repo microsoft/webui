@@ -28,7 +28,7 @@ export function dotWalk(cursor: unknown, path: PathSpec, from: number, own?: boo
   return own || cursor;
 }
 
-function utf8Length(value: string): number {
+export function utf8Length(value: string): number {
   let bytes = value.length;
   let point: number | undefined;
   for (let i = 0; (point = value.codePointAt(i)) !== undefined; i++) {

@@ -897,6 +897,8 @@ fn parse_path_table(tag: &str, val: Option<&Value>) -> Result<Vec<PathSpec>, Cod
     Ok(out)
 }
 
+const MAX_SLOT_ORDER: usize = 0x3FFF_FFFE;
+
 fn parse_slot(val: &Value, ctx: &str) -> Result<TemplateSlot, CodegenError> {
     let arr = val
         .as_array()
@@ -906,14 +908,20 @@ fn parse_slot(val: &Value, ctx: &str) -> Result<TemplateSlot, CodegenError> {
             "slot tuple too short in {ctx}"
         )));
     }
+    let order = arr
+        .get(2)
+        .map(|v| as_usize(v, ctx))
+        .transpose()?
+        .unwrap_or(0);
+    if order > MAX_SLOT_ORDER {
+        return Err(CodegenError::InvalidProtocol(format!(
+            "slot order {order} exceeds maximum {MAX_SLOT_ORDER} in {ctx}"
+        )));
+    }
     Ok(TemplateSlot {
         parent: as_usize(&arr[0], ctx)?,
         before: as_usize(&arr[1], ctx)?,
-        order: arr
-            .get(2)
-            .map(|v| as_usize(v, ctx))
-            .transpose()?
-            .unwrap_or(0),
+        order,
     })
 }
 

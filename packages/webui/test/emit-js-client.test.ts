@@ -141,7 +141,10 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
   `);
   const missingCheck = verifyRuntimeCapabilities(required, { metafile: withoutStatic });
   assert.equal(missingCheck.ok, false);
-  assert.ok(missingCheck.missing.some((m) => m.capability === 'staticHosts'));
+  const missingStatic = missingCheck.missing.find((m) => m.capability === 'staticHosts');
+  assert.ok(missingStatic);
+  assert.equal(missingStatic.importName, 'defineAotStaticHosts');
+  assert.equal(missingStatic.importSpecifier, '@microsoft/webui-framework/aot.js');
 
   // With defineAotStaticHosts, esbuild retains aot-static-hosts.js and verification passes.
   const withStatic = await bundleAotMetafile(`
