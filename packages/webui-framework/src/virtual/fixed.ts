@@ -8,7 +8,7 @@
  * mangle every internal symbol and minimize parsed/compiled JS memory in V8.
  */
 
-import { createRepeatKeyState } from '../element/diff.js';
+import { createRepeatBinding } from '../element/diff.js';
 import { installRenderCompletionRuntime } from '../render-completion.js';
 import type {
   RepeatBinding,
@@ -125,7 +125,6 @@ const hostStates = new WeakMap<VirtualHostElement, Set<VState>>();
 const bindingStates = new WeakMap<RepeatBinding, VState | null>();
 
 function warnOnce(id: string, msg: string): void {
-  if (typeof __WEBUI_DEV__ !== 'undefined' && !__WEBUI_DEV__) return;
   if ((warned ??= new Set()).has(id)) return;
   warned.add(id);
   console.warn(msg);
@@ -217,8 +216,7 @@ const UNIT_PX: Record<string, number> = {
 
 function estimateUnitPx(val: number, unit: string | undefined, vh: number, vw: number): number {
   if (!unit) return val;
-  const fixed = UNIT_PX[unit];
-  if (fixed) return val * fixed;
+  if (UNIT_PX[unit]) return val * UNIT_PX[unit];
   const basis = unit === 'vmin' ? min(vh, vw)
     : unit === 'vmax' ? max(vh, vw)
     : unit.endsWith('vh') || unit === 'vb' ? vh
@@ -230,6 +228,7 @@ function initPitch(s: VState): void {
   s.rs = max(1, estimateUnitPx(s.p.rs, s.p.ru, s.vh, s.vw));
   s.cs = max(1, estimateUnitPx(s.p.cs ?? s.p.rs, s.p.cu ?? s.p.ru, s.vh, s.vw));
 }
+
 function isOnVerticalScrollbar(s: VState, e: PointerEvent): boolean {
   const r = s.sr;
   if (!r) return false;
@@ -340,9 +339,7 @@ function createState(
   if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && plan.m === MODE_GRID && !gridStrategy) {
     warnOnce('g', `[WebUI] <${host.localName}> uses virtual-column-size without '@microsoft/webui-framework/virtual/grid.js'.`);
   }
-  let set = hostStates.get(host);
-  if (!set) hostStates.set(host, set = new Set());
-  set.add(s);
+  hostStates.get(host)?.add(s) ?? hostStates.set(host, new Set([s]));
   bindingStates.set(binding, s);
   return s;
 }
@@ -430,11 +427,10 @@ function writeTop(s: VState, val: number, behavior: ScrollBehavior = 'instant', 
   return smooth;
 }
 
-const rAF: (fn: FrameRequestCallback) => number = typeof requestAnimationFrame === 'function'
-  ? requestAnimationFrame
-  : (fn) => setTimeout(() => fn(Date.now()), 0) as unknown as number;
+const rAF: (fn: FrameRequestCallback) => number = globalThis.requestAnimationFrame
+  ?? ((fn) => setTimeout(() => fn(Date.now()), 0) as unknown as number);
 
-const cAF: (id: number) => void = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout;
+const cAF: (id: number) => void = globalThis.cancelAnimationFrame ?? clearTimeout;
 
 function waitSmoothScroll(
   s: VState,
@@ -486,23 +482,19 @@ function totalCols(s: VState): number {
 }
 
 function offOf(s: VState, i: number): number {
-  return s.me ? s.me.offsetOf(i) : i * s.rs;
+  return s.me?.offsetOf(i) ?? i * s.rs;
 }
 
 function sizeOf(s: VState, i: number): number {
-  return s.me ? s.me.sizeOf(i) : s.rs;
+  return s.me?.sizeOf(i) ?? s.rs;
 }
 
 function totalPx(s: VState): number {
-  if (s.gr) return ceil(s.tt / totalCols(s)) * s.rs;
-  return s.me ? s.me.totalSize() : s.tt * s.rs;
+  return s.gr ? ceil(s.tt / totalCols(s)) * s.rs : (s.me?.totalSize() ?? s.tt * s.rs);
 }
 
 function idxAt(s: VState, y: number): number {
-  if (s.tt <= 0) return 0;
-  if (s.me) return s.me.indexAtOffset(y);
-  const i = floor(max(0, y) / s.rs);
-  return i >= s.tt ? s.tt - 1 : i;
+  return s.tt <= 0 ? 0 : s.me ? s.me.indexAtOffset(y) : min(s.tt - 1, floor(max(0, y) / s.rs));
 }
 
 function activeRail(s: VState, tot = totalPx(s)): RailState | null {
@@ -521,24 +513,6 @@ function scrollToBottom(s: VState): void {
   writeTop(s, rl
     ? rl.scrollToLogical(maxL, s.vh, tot, maxL, tot).physicalScrollTop
     : max(0, min(tot, SAFE_NATIVE_EXTENT_PX) - s.vh));
-}
-
-function ensureProbe(s: VState): HTMLElement | null {
-  if (!s.p.ru && !s.p.cu) return null;
-  let pr = s.pr;
-  if (!pr) {
-    pr = s.d.createElement('span');
-    pr.setAttribute('aria-hidden', 'true');
-    pr.setAttribute('role', 'presentation');
-    pr.setAttribute('data-wv-probe', '');
-    // Measure 10x the authored CSS length via ResizeObserver for sub-pixel precision.
-    pr.style.blockSize = s.p.ru ? `${s.p.rs * 10}${s.p.ru}` : '0px';
-    pr.style.inlineSize = s.p.cu ? `${(s.p.cs ?? s.p.rs) * 10}${s.p.cu}` : '0px';
-    s.pr = pr;
-  }
-  const host = s.p.ck === CONTAINER_TABLE_BODY ? s.ss.firstElementChild : s.ss;
-  if (host && pr.parentNode !== host) host.appendChild(pr);
-  return pr;
 }
 
 const PASSIVE = { passive: true } as const;
@@ -580,7 +554,21 @@ function attach(s: VState): void {
   refreshOrigin(s);
   bindListeners(s, r, true);
 
-  const probe = ensureProbe(s);
+  let probe: HTMLElement | null = null;
+  if (s.p.ru || s.p.cu) {
+    probe = s.pr ?? null;
+    if (!probe) {
+      probe = s.d.createElement('span');
+      probe.setAttribute('aria-hidden', 'true');
+      probe.setAttribute('role', 'presentation');
+      probe.setAttribute('data-wv-probe', '');
+      probe.style.blockSize = s.p.ru ? `${s.p.rs * 10}${s.p.ru}` : '0px';
+      probe.style.inlineSize = s.p.cu ? `${(s.p.cs ?? s.p.rs) * 10}${s.p.cu}` : '0px';
+      s.pr = probe;
+    }
+    const host = s.p.ck === CONTAINER_TABLE_BODY ? s.ss.firstElementChild : s.ss;
+    if (host && probe.parentNode !== host) host.appendChild(probe);
+  }
   const t = isWin(r) ? s.d.body : r;
   if (typeof ResizeObserver === 'function') {
     s.so = new ResizeObserver((entries) => {
@@ -702,9 +690,8 @@ function loadData(s: VState, seed?: VirtualSeedV1): void {
 }
 
 function hasItem(s: VState, g: number): boolean {
-  if (g < 0 || g >= s.tt) return false;
   const l = s.sp ? g - s.ds : g;
-  return l >= 0 && l < s.it.length;
+  return g >= 0 && g < s.tt && l >= 0 && l < s.it.length;
 }
 
 function itemAt(s: VState, g: number): unknown {
@@ -1276,7 +1263,7 @@ async function scrollToIdx(s: VState, index: number, opts: VirtualScrollToOption
 
   const row = s.rm.get(ci);
   if (opts.focus && row) focusRowElement(row.element, s.el);
-  return Boolean(row);
+  return !!row;
 }
 
 function disposeState(s: VState): void {
@@ -1314,7 +1301,6 @@ function installVirtualRuntime(): void {
     disconnectedCallback: origDisconnected,
   } = proto;
 
-  const metaStack: TemplateBlockMeta[] = [];
   const snap = (h: VirtualHostElement): void => snapshotSeeds(h.shadowRoot ?? h, h.ownerDocument);
 
   proto.$primeSSRStateForDeferral = function (this: VirtualHostElement) {
@@ -1326,13 +1312,12 @@ function installVirtualRuntime(): void {
     Array.isArray(plan.sr) ? ((elements[plan.sr[0]] as HTMLElement | undefined) ?? null) : null;
 
   proto.$hydrate = function (this: VirtualHostElement, ssrRoot, meta, scope, rs, re) {
-    metaStack.push(meta);
     try { return origHydrate.call(this, ssrRoot, meta, scope, rs, re); }
-    finally { metaStack.pop(); snap(this); }
+    finally { snap(this); }
   };
 
   proto.$hydrateRepeats = function (this: VirtualHostElement, instance, repeats, context) {
-    const plans = metaStack[metaStack.length - 1]?.vp;
+    const plans = instance.meta.vp;
     if (!plans?.length) { origHydrateRepeats.call(this, instance, repeats, context); return; }
 
     const [ctxRoot, ctxIndex, ctxStart, ctxEnd, ctxStale] = context as readonly [
@@ -1359,19 +1344,11 @@ function installVirtualRuntime(): void {
         instance.repeats[i] = tmp.repeats[0];
         continue;
       }
-      const [collectionRef, itemVar, blockIndex, , keyPathRef] = repeats[i];
-      const collection = paths![collectionRef];
       const marker = markers?.[i] ?? null;
-      const bm = this.$block(blockIndex, instance.fragment);
+      const bm = this.$block(repeats[i][2], instance.fragment);
       const anchor = marker?.start ?? this.ownerDocument.createComment('');
       const el = (anchor.parentNode ?? ctxRoot) as HTMLElement;
-      const binding: RepeatBinding = {
-        collection, itemVar, blockIndex, container: el, start: anchor,
-        scope: instance.scope, owner: instance, instances: [], synced: true,
-      };
-      if (keyPathRef !== undefined) {
-        binding.keyState = createRepeatKeyState(paths![keyPathRef]);
-      }
+      const binding = createRepeatBinding(instance, repeats[i], paths!, el, anchor, true);
       instance.repeats[i] = binding;
 
       if (bm && el.nodeType === 1) {
@@ -1439,7 +1416,7 @@ function installVirtualRuntime(): void {
     origDisconnected.call(this);
   };
 
-  const jump = (host: VirtualHostElement, val: RepeatKey, byKey: boolean, opts?: VirtualScrollToOptions): Promise<boolean> => {
+  const jump = async (host: VirtualHostElement, val: RepeatKey, byKey: boolean, opts?: VirtualScrollToOptions): Promise<boolean> => {
     const states = hostStates.get(host);
     if (states) {
       let i = 0;
@@ -1450,12 +1427,12 @@ function installVirtualRuntime(): void {
           if (s.di) break;
           for (const r of s.rm.values()) if (r.key === val) return scrollToIdx(s, r.index, opts);
           const g = findKey(s, val);
-          return g >= 0 ? scrollToIdx(s, g, opts) : Promise.resolve(false);
+          return g >= 0 && scrollToIdx(s, g, opts);
         }
         i++;
       }
     }
-    return Promise.resolve(false);
+    return false;
   };
 
   proto.$scrollToIndex = function (this: VirtualHostElement, index, opts) { return jump(this, index, false, opts); };

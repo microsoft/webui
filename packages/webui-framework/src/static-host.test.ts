@@ -139,15 +139,15 @@ describe('dormant template host runtime', () => {
     const ctor = registry.get(tag);
     assert.ok(ctor);
     const instance = new ctor() as HTMLElement & {
-      $shouldDeferSSRHydration(): boolean;
-      $shouldApplySSRBootstrapState(): boolean;
-      $shouldActivateOnBoundaryCommit(): boolean;
+      $sd(): boolean;
+      $su(): boolean;
+      $sb(): boolean;
       setState(state: Record<string, unknown>): void;
     };
-    assert.equal(instance.$shouldDeferSSRHydration(), true);
-    assert.equal(instance.$shouldApplySSRBootstrapState(), false);
+    assert.equal(instance.$sd(), true);
+    assert.equal(instance.$su(), false);
     assert.equal(
-      instance.$shouldActivateOnBoundaryCommit(),
+      instance.$sb(),
       false,
       'a compiler-owned host must stay dormant on a streaming boundary commit; only a client state write wakes it',
     );
@@ -395,25 +395,25 @@ describe('dormant template host runtime', () => {
     Object.setPrototypeOf(seeded, SeededCtor.prototype);
     const seededHost = seeded as unknown as {
       $dd(): void;
-      $shouldActivateOnBoundaryCommit(): boolean;
+      $sb(): boolean;
       $activateDeferredSSR(): void;
     };
     let seededActivations = 0;
     seededHost.$activateDeferredSSR = () => { seededActivations++; };
     seededHost.$dd();
     assert.equal(seededActivations, 0, 'SSR seeding must keep the static host dormant');
-    assert.equal(seededHost.$shouldActivateOnBoundaryCommit(), false);
+    assert.equal(seededHost.$sb(), false);
 
     const LiveCtor = registry.get(liveTag)!;
     Object.setPrototypeOf(live, LiveCtor.prototype);
     const liveHost = live as unknown as {
       $dd(): void;
-      $shouldActivateOnBoundaryCommit(): boolean;
+      $sb(): boolean;
       $activateDeferredSSR(): void;
     };
     let liveActivations = 0;
     liveHost.$activateDeferredSSR = () => { liveActivations++; };
-    assert.equal(liveHost.$shouldActivateOnBoundaryCommit(), true);
+    assert.equal(liveHost.$sb(), true);
     liveHost.$dd();
     assert.equal(liveActivations, 1, 'a pre-upgrade live write must wake the static host on upgrade');
   });

@@ -33,9 +33,8 @@ const savedSeeds = new WeakMap<Element, VirtualSeedV1>();
 const SEMANTIC_POS_ROLES = new Set(['option', 'listitem', 'article']);
 
 function rootNodeFor(node: Node): Node {
-  let cur: Node = node;
-  while (cur.parentNode) cur = cur.parentNode;
-  return cur;
+  for (; node.parentNode; node = node.parentNode);
+  return node;
 }
 
 /** Ensure static virtualizer base CSS exists in the element's Document or ShadowRoot. */
@@ -80,10 +79,8 @@ export function ensureVirtualBaseCss(node: Node): void {
 
 /** Cross-ShadowRoot ancestor lookup by static element `id`. */
 export function findEnclosingById(el: HTMLElement, id: string): HTMLElement | null {
-  let cur = parentAcrossShadow(el);
-  while (cur) {
+  for (let cur = parentAcrossShadow(el); cur; cur = parentAcrossShadow(cur)) {
     if (cur.nodeType === 1 && (cur as HTMLElement).id === id) return cur as HTMLElement;
-    cur = parentAcrossShadow(cur);
   }
   return null;
 }
@@ -108,13 +105,11 @@ export function createSpacerElement(
 
 /** Write spacer block-size via CSSOM (strict CSP safe, skips no-op writes). */
 export function setSpacerHeight(spacer: Element, plan: VirtualPlanV1, px: number): void {
-  const target = (plan.ck === CONTAINER_TABLE_BODY
-    ? spacer.firstElementChild
-    : spacer) as HTMLElement | null;
+  const target = (plan.ck === CONTAINER_TABLE_BODY ? spacer.firstElementChild : spacer) as HTMLElement | null;
   if (!target) return;
   const value = `${px > 0 ? Math.round(px * 100) / 100 : 0}px`;
   if (target.style.blockSize !== value) target.style.blockSize = value;
-  if (spacer.hasAttribute('data-wv-s')) spacer.removeAttribute('data-wv-s');
+  spacer.removeAttribute('data-wv-s');
 }
 
 /** Move all top-level nodes of a `TemplateInstance` immediately after `cursor`. */
@@ -140,9 +135,7 @@ export function extractItemKey(
 ): RepeatKey {
   if (keyPath !== undefined) {
     const value = keyPath ? dotWalk(item, keyPath, 0) : item;
-    if (typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value))) {
-      return value;
-    }
+    if (typeof value === 'string' || Number.isFinite(value)) return value as RepeatKey;
   }
   return fallbackIndex;
 }
@@ -202,14 +195,11 @@ export function resolveInstanceAriaPosMask(
   fallbackFragment?: TemplateMeta,
 ): number {
   if (blockMask >= 0) return blockMask;
-  const conds = instance.conds;
-  const entries = instance.meta.c;
+  const conds = instance.conds, entries = instance.meta.c;
   for (let i = 0; i < conds.length; i++) {
     const slot = conds[i];
     if (slot && 'meta' in slot && entries?.[i]) {
-      return detectAuthoredAriaPosMask(
-        host.$block(entries[i][1], slot.fragment ?? instance.fragment ?? fallbackFragment),
-      );
+      return detectAuthoredAriaPosMask(host.$block(entries[i][1], slot.fragment ?? instance.fragment ?? fallbackFragment));
     }
   }
   return 0;
@@ -294,7 +284,7 @@ export function consumeSeedById(seedId: number | null): VirtualSeedV1 | undefine
 export function announcePolite(doc: Document, message: string): void {
   if (!doc.body) return;
   let region = politeRegions.get(doc);
-  if (!region || !region.isConnected) {
+  if (!region?.isConnected) {
     region = doc.createElement('div');
     region.setAttribute('role', 'status');
     region.setAttribute('aria-live', 'polite');

@@ -27,17 +27,17 @@ derive = ["microsoft-webui-state/derive"]
 packs = ["dep:sha2"]
 
 [dependencies]
-microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.1", default-features = false }
-microsoft-webui-expressions = { path = "../webui-expressions", version = "3.6.1" }
-microsoft-webui-state = { path = "../webui-state", version = "3.6.1", default-features = false }
+microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", default-features = false }
+microsoft-webui-expressions = { path = "../webui-expressions", version = "3.6.2" }
+microsoft-webui-state = { path = "../webui-state", version = "3.6.2", default-features = false }
 memchr = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true, optional = true }
 
 [dev-dependencies]
-microsoft-webui-test-utils = { path = "../webui-test-utils", version = "3.6.1" }
-microsoft-webui-parser = { path = "../webui-parser", version = "3.6.1" }
+microsoft-webui-test-utils = { path = "../webui-test-utils", version = "3.6.2" }
+microsoft-webui-parser = { path = "../webui-parser", version = "3.6.2" }
 criterion = { workspace = true }
 
 [[bench]]

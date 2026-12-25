@@ -126,9 +126,7 @@ function htmlMayContainStartTag(html: string, name: string): boolean {
   for (let i = html.indexOf('<'); i >= 0; i = html.indexOf('<', i + 1)) {
     if (!matchesAsciiLower(html, i + 1, name)) continue;
     const next = html.charCodeAt(i + 1 + len);
-    if (isNaN(next) || isAsciiWhitespace(next) || next === 47 || next === 62) {
-      return true;
-    }
+    if (next !== next || isAsciiWhitespace(next) || next === 47 || next === 62) return true;
   }
   return false;
 }
@@ -141,11 +139,10 @@ function foreignNamespace(context?: Element): string | undefined {
 }
 
 function hasHtmlEncoding(context: Element): boolean {
-  if (context.namespaceURI !== MATH_NAMESPACE || context.localName !== 'annotation-xml') return false;
-  const encoding = context.getAttribute('encoding');
-  if (!encoding || (encoding.length !== HTML_ENCODING.length && encoding.length !== XHTML_ENCODING.length)) return false;
-  const normalized = encoding.toLowerCase();
-  return normalized === HTML_ENCODING || normalized === XHTML_ENCODING;
+  const e = context.namespaceURI === MATH_NAMESPACE && context.localName === 'annotation-xml'
+    ? context.getAttribute('encoding')?.toLowerCase()
+    : '';
+  return e === HTML_ENCODING || e === XHTML_ENCODING;
 }
 
 function getForeignTemplateFragment(
@@ -156,13 +153,8 @@ function getForeignTemplateFragment(
   const localName = context.localName;
   const htmlEncoding = hasHtmlEncoding(context);
   const entries = foreignTemplateContentCache?.get(meta);
-  if (entries) {
-    for (const entry of entries) {
-      if (entry[0] === namespace && entry[1] === localName && entry[2] === htmlEncoding) {
-        return entry[3];
-      }
-    }
-  }
+  const hit = entries?.find(e => e[0] === namespace && e[1] === localName && e[2] === htmlEncoding);
+  if (hit) return hit[3];
 
   // Cached HTML-integration children must remain inert until imported into a live document.
   const template = document.createElement('template');

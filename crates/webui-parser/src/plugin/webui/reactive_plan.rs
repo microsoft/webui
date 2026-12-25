@@ -2,8 +2,8 @@
 // Licensed under the MIT license.
 
 use super::{
-    condition_plan, emit_js_string, path_root, CompiledAttrBinding, CompiledAttrPart,
-    ConditionExpr, TemplateMeta, TemplateSectionMeta,
+    blueprint_plan, condition_plan, emit_js_string, path_root, CompiledAttrBinding,
+    CompiledAttrPart, ConditionExpr, TemplateMeta, TemplateSectionMeta,
 };
 use crate::virtual_repeat::VirtualColumns;
 use std::collections::HashMap;
@@ -100,6 +100,7 @@ pub(super) struct SectionDepMap {
     ///   `Object.is(prevItem, nextItem)` (distinct from legacy v8 `1` / `2`
     ///   which did not check nested derived-alias live-input bindings)
     skip_mode: u8,
+    blueprint: Option<blueprint_plan::CompiledBlueprint>,
 }
 
 impl SectionDepMap {
@@ -107,19 +108,21 @@ impl SectionDepMap {
         if self.skip_mode != SKIP_NONE {
             let _ = write!(out, ",\"fs\":{}", self.skip_mode);
         }
-        if self.entries.is_empty() {
-            return;
-        }
-        out.push_str(",\"dp\":{");
-        for (index, (root, entry)) in self.entries.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
+        if !self.entries.is_empty() {
+            out.push_str(",\"dp\":{");
+            for (index, (root, entry)) in self.entries.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                emit_js_string(root, out);
+                out.push(':');
+                entry.emit(out);
             }
-            emit_js_string(root, out);
-            out.push(':');
-            entry.emit(out);
+            out.push('}');
         }
-        out.push('}');
+        if let Some(bp) = &self.blueprint {
+            bp.emit(out);
+        }
     }
 }
 
@@ -191,6 +194,12 @@ impl DepPlan {
                 SectionDepMap::default()
             };
             map.skip_mode = skip_mode;
+            if skip_mode == SKIP_BY_IDENTITY {
+                if let Some(item_var) = repeat_item_var[s_idx] {
+                    map.blueprint =
+                        blueprint_plan::CompiledBlueprint::build(&meta.blocks[i], item_var);
+                }
+            }
             blocks.push(map);
         }
         Self { root, blocks }
@@ -472,6 +481,7 @@ fn build_section_map(
     SectionDepMap {
         entries,
         skip_mode: SKIP_NONE,
+        blueprint: None,
     }
 }
 

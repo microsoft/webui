@@ -38,8 +38,8 @@ const leaveRenderWork = (element: Element, previous: ReturnType<typeof enterRend
   renderWork?.l(element, previous);
 const failRenderWork = (element: Element, error: unknown) => renderWork?.x(element, error);
 const disconnectRenderWork = (element: Element) => renderWork?.c(element);
-const expectRenderRemoval = (node: Node, end?: Node) => renderWork?.m(node, end);
-const finishRenderRemoval = (previous: readonly Node[] | undefined) => renderWork?.u(previous);
+const expectRenderRemoval = (node: Node, end?: Node | null) => renderWork?.m(node, end);
+const finishRenderRemoval = (previous: unknown) => renderWork?.u(previous);
 
 Object.defineProperty(globalThis, 'HTMLElement', {
   value: class {},
@@ -139,6 +139,20 @@ test('idle completion is asynchronous and rejects an unavailable root', async ()
   await waiting;
   assert.equal(complete, true);
   await assert.rejects(whenRendered(root, 'hydration is deferred'), { name: 'InvalidStateError' });
+});
+
+test('a wait opened before work survives overlapping same-root gates', async () => {
+  const root = new Host();
+  let settled = false;
+  const waiting = whenRendered(root).then(() => { settled = true; });
+  queueRenderWork(root, MOUNT_WORK);
+  queueRenderWork(root, STYLE_WORK);
+  finishRenderWork(root, MOUNT_WORK);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(settled, false);
+  finishRenderWork(root, STYLE_WORK);
+  await waiting;
 });
 
 test('captures already-pending descendants but not unrelated work', async () => {
@@ -1912,6 +1926,164 @@ test('synchronously flushed unobserved enqueueRender work is skipped in turn sna
 
   const parentWait = whenRendered(parent, undefined, () => 'parent-settled');
   assert.deepEqual(await Promise.all([waitA, waitB, parentWait]), ['a', 'b', 'parent-settled']);
+  assert.equal(observingRender, false);
+});
+
+test('expectRenderRemoval handles range removal with null end and skips self-only waits', async () => {
+  // 1. Bulk removal with `(anchor, null)` marks pending child as expected so parent settles.
+  const parent = new Host();
+  const child = new Host();
+  child.parent = parent;
+  const anchor = { nodeType: 8, nextSibling: child } as unknown as Node;
+  Object.defineProperty(child, 'nextSibling', { value: null, configurable: true });
+
+  queueRenderWork(parent, UPDATE_WORK);
+  queueRenderWork(child, UPDATE_WORK);
+  const parentWait = whenRendered(parent, undefined, () => 'settled-child-removed');
+  await Promise.resolve();
+
+  const prevExec = enterRenderWork(parent);
+  const prev = expectRenderRemoval(anchor, null);
+  child.connected = false;
+  disconnectRenderWork(child);
+  destroyRenderWork(child);
+  finishRenderRemoval(prev);
+  finishRenderWork(parent, UPDATE_WORK);
+  leaveRenderWork(parent, prevExec);
+
+  assert.equal(await parentWait, 'settled-child-removed');
+  assert.equal(observingRender, false);
+
+  // 2. Sibling enrolled mid-bulk-clear (when only parent was initially in `c.j`) must still be recognized as an expected removal.
+  const sib1 = new Host();
+  const sib2 = new Host();
+  sib1.parent = parent;
+  sib2.parent = parent;
+  Object.defineProperty(sib1, 'nextSibling', { value: sib2, configurable: true });
+  Object.defineProperty(sib2, 'nextSibling', { value: null, configurable: true });
+  const bulkAnchor = { nodeType: 8, nextSibling: sib1 } as unknown as Node;
+
+  queueRenderWork(parent, UPDATE_WORK);
+  const midWait = whenRendered(parent, undefined, () => 'mid-clear-enrolled');
+  await Promise.resolve();
+
+  const prevExec2 = enterRenderWork(parent);
+  const prev2 = expectRenderRemoval(bulkAnchor, null);
+  sib1.connected = false;
+  disconnectRenderWork(sib1);
+  // sib1's disconnect synchronously enqueues render work on sib2 right before sib2 disconnects.
+  queueRenderWork(sib2, UPDATE_WORK);
+  sib2.connected = false;
+  disconnectRenderWork(sib2);
+  destroyRenderWork(sib2);
+  finishRenderRemoval(prev2);
+  finishRenderWork(parent, UPDATE_WORK);
+  leaveRenderWork(parent, prevExec2);
+  assert.equal(await midWait, 'mid-clear-enrolled');
+  assert.equal(observingRender, false);
+});
+
+test('scheduler-driven target calling finishRender() then throwing rejects identically in solo and indexed modes', async () => {
+  class ThrowingTarget extends Host {
+    boom = new Error('render-after-finish-boom');
+    [RENDER](): void {
+      finishRender(this);
+      throw this.boom;
+    }
+  }
+
+  // 1. Solo mode (single plain waiter, no callback).
+  const soloHost = new ThrowingTarget();
+  enqueueRender(soloHost);
+  const soloWait = whenRendered(soloHost);
+  assert.throws(() => flushRender(soloHost), /render-after-finish-boom/);
+  await assert.rejects(soloWait, /render-after-finish-boom/);
+  assert.equal(observingRender, false);
+
+  // 2. Indexed mode (two overlapping waiters / callback waiter).
+  const indexedHost = new ThrowingTarget();
+  enqueueRender(indexedHost);
+  const indexedWait1 = whenRendered(indexedHost);
+  const indexedWait2 = whenRendered(indexedHost, undefined, () => 'should-not-run');
+  assert.throws(() => flushRender(indexedHost), /render-after-finish-boom/);
+  await assert.rejects(indexedWait1, /render-after-finish-boom/);
+  await assert.rejects(indexedWait2, /render-after-finish-boom/);
+  assert.equal(observingRender, false);
+});
+
+test('solo mode promotes cleanly on descendant work, disconnect, and destroy', async () => {
+  // 1. Promotion on descendant work: solo parent wait must stay open until child finishes.
+  const parent = new Host();
+  const child = new Host();
+  child.parent = parent;
+  queueRenderWork(parent, UPDATE_WORK);
+  const parentWait = whenRendered(parent);
+  queueRenderWork(child, UPDATE_WORK);
+  finish(parent);
+
+  let settled = false;
+  void parentWait.then(() => { settled = true; });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(settled, false, 'promoted solo wait must still wait for enrolled descendant');
+  finish(child);
+  await parentWait;
+  assert.equal(observingRender, false);
+
+  // 2. Promotion on root disconnect abandons solo wait and retires observer.
+  const discHost = new Host();
+  queueRenderWork(discHost, UPDATE_WORK);
+  const discWait = assertAbandoned(whenRendered(discHost));
+  discHost.connected = false;
+  disconnectRenderWork(discHost);
+  finish(discHost);
+  await discWait;
+  assert.equal(observingRender, false);
+
+  // 3. Promotion on root destroy abandons solo wait and cleans up observer.
+  const destHost = new Host();
+  queueRenderWork(destHost, UPDATE_WORK);
+  const destWait = assertAbandoned(whenRendered(destHost));
+  destroyRenderWork(destHost);
+  await destWait;
+  assert.equal(observingRender, false);
+});
+
+test('plain solo wait survives sibling late-enrollment during scheduler-driven bulk removal', async () => {
+  const sib1 = new Host();
+  const sib2 = new Host();
+  Object.defineProperty(sib1, 'nextSibling', { value: sib2, configurable: true });
+  Object.defineProperty(sib2, 'nextSibling', { value: null, configurable: true });
+  const bulkAnchor = { nodeType: 8, nextSibling: sib1 } as unknown as Node;
+
+  class BulkRemovingHost extends Host {
+    [RENDER](): void {
+      const prev = expectRenderRemoval(bulkAnchor, null);
+      try {
+        sib1.connected = false;
+        disconnectRenderWork(sib1);
+        // sib1's disconnect callback synchronously queues render work on sib2
+        // right before sib2 is torn down in the same bulk removal.
+        queueRenderWork(sib2, UPDATE_WORK);
+        sib2.connected = false;
+        disconnectRenderWork(sib2);
+        destroyRenderWork(sib2);
+      } finally {
+        finishRenderRemoval(prev);
+        finishRender(this);
+      }
+    }
+  }
+
+  const parent = new BulkRemovingHost();
+  sib1.parent = parent;
+  sib2.parent = parent;
+
+  enqueueRender(parent);
+  // Plain waiter (no callback) enters `solo` mode before scheduler flushes `parent`.
+  const plainWait = whenRendered(parent);
+  flushRender(parent);
+  await plainWait;
   assert.equal(observingRender, false);
 });
 

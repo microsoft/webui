@@ -94,16 +94,18 @@ function syncContract(): void {
   setRenderCompletionState(observingRender, renderState);
 }
 
+function retireObserver(): void {
+  retiring = false;
+  if (!observingRender && !renderState?.g) {
+    renderState = undefined;
+    syncContract();
+  }
+}
+
 function scheduleRetire(): void {
   if (observingRender || retiring || renderState?.g) return;
   retiring = true;
-  queueMicrotask(() => {
-    retiring = false;
-    if (!observingRender && !renderState?.g) {
-      renderState = undefined;
-      syncContract();
-    }
-  });
+  queueMicrotask(retireObserver);
 }
 
 function shadowHost(node: Node): Element | null {
@@ -298,10 +300,8 @@ export function whenRendered<T>(
     return callback ? Promise.resolve(undefined) : new Promise<void>(() => {});
   }
   if (unavailable) return Promise.reject(invalidState(element, unavailable));
-  if (!renderState) {
-    if (!(renderState = cachedState?.deref())) cachedState = new WeakRef(renderState = createRenderObserver());
-    syncContract();
-  }
+  renderState ??= cachedState?.deref();
+  if (!renderState) cachedState = new WeakRef(renderState = createRenderObserver());
   return renderState.w(element, callback) as Promise<Awaited<T> | undefined | void>;
 }
 
@@ -327,7 +327,27 @@ function createRenderObserver() {
   // Execution is LIFO; destruction tombstones only the old generation's frames.
   const executing: Array<WorkElement | undefined> = [];
   let expectedRemovals: WeakMap<Work, Set<Completion>> | undefined;
-  let removing: readonly Node[] | undefined;
+  let removing: Set<Node> | undefined;
+  let spareJ: Set<Work> | undefined;
+  const resolved = Promise.resolve();
+  // A lone root needs no membership indexes until another observer or
+  // descendant joins it. Keep the same opening microtask across promotion.
+  let solo: Completion | undefined;
+
+  function index(completion: Completion): void {
+    openingCount++;
+    addByKey(completionsByRoot, completion.r, completion);
+  }
+
+  function promoteSolo(): void {
+    const c = solo;
+    if (!c) return;
+    solo = undefined;
+    index(c);
+    const el = c.r as WorkElement;
+    if (executing.length || el[RENDER_PENDING] || gated?.has(el)) include(el, c, el, true);
+    if (executing.length) active = observersByWork.get(el);
+  }
 
   function forOpeningAt(
     element: Element,
@@ -463,6 +483,7 @@ function createRenderObserver() {
   }
 
   function enroll(element: WorkElement, work?: Work, queued = false): void {
+    promoteSolo();
     if (active) for (const completion of active) include(element, completion, work);
     if (openingCount) {
       forOpeningAt(
@@ -510,6 +531,11 @@ function createRenderObserver() {
     element: WorkElement,
     queued = false,
   ): Set<Completion> | undefined {
+    if (solo && queued && element === solo.r && element.isConnected) {
+      executing.push(element);
+      return active;
+    }
+    promoteSolo();
     const previous = active;
     executing.push(element);
     if (!observingRender) return previous;
@@ -527,6 +553,11 @@ function createRenderObserver() {
   }
 
   function finishIfIdle(target: WorkElement): void {
+    if (solo) {
+      if (target !== solo.r || target.isConnected) return;
+      promoteSolo();
+      cancelRoot(target);
+    }
     if (!executing.includes(target) && !gated?.has(target)) detach(target);
   }
 
@@ -539,6 +570,7 @@ function createRenderObserver() {
   }
 
   function failRenderWork(element: Element, error: unknown, observedOnly?: boolean): void {
+    promoteSolo();
     const box = { value: error };
     const work = observersByWork.get(element);
     if (work) for (const completion of work) release(completion, box);
@@ -546,6 +578,7 @@ function createRenderObserver() {
   }
 
   function disconnectRenderWork(element: Element): void {
+    promoteSolo();
     snapshot = undefined;
     const tasks = pendingTasks?.get(element);
     if (element.isConnected) {
@@ -555,10 +588,12 @@ function createRenderObserver() {
     }
     cancelRoot(element);
     const work = observersByWork.get(element);
-    if (active && removing?.some(root => inScope(element, root))) {
+    let cur: Node | null = active && removing ? element : null;
+    while (cur && !removing!.has(cur)) cur = nextScopeNode(cur);
+    if (cur) {
       if (work) {
         for (const completion of work) {
-          if (active.has(completion)) {
+          if (active!.has(completion)) {
             addByKey(expectedRemovals ??= new WeakMap(), element, completion);
           }
         }
@@ -568,7 +603,7 @@ function createRenderObserver() {
           const observers = observersByWork.get(task);
           if (!observers) continue;
           for (const completion of observers) {
-            if (!active.has(completion)) continue;
+            if (!active!.has(completion)) continue;
             deleteByKey(observersByWork, task, completion);
             completion.j.delete(task);
             completion.t--;
@@ -592,6 +627,7 @@ function createRenderObserver() {
   }
 
   function destroyRenderWork(element: WorkElement): void {
+    promoteSolo();
     snapshot = undefined;
     cancelRoot(element);
     const expected = expectedRemovals?.get(element);
@@ -612,12 +648,14 @@ function createRenderObserver() {
 
   function expectRenderRemoval(
     node: Node,
-    end?: Node,
-  ): readonly Node[] | undefined {
+    end?: Node | null,
+  ): Set<Node> | undefined {
+    if (executing.length) promoteSolo();
     const previous = removing;
-    if (observingRender) {
-      removing = end ? [] : [node];
-      if (end) for (let c = node.nextSibling; c && c !== end; c = c.nextSibling) (removing as Node[]).push(c);
+    if (observingRender && active) {
+      const s = removing = new Set<Node>();
+      if (end === undefined) s.add(node);
+      else for (let n = node.nextSibling; n && n !== end; n = n.nextSibling) s.add(n);
     }
     return previous;
   }
@@ -636,13 +674,60 @@ function createRenderObserver() {
     }
   }
 
+  function close(completion: Completion): void {
+    if (solo === completion) {
+      const root = completion.r as WorkElement;
+      if (!root[RENDER_PENDING] && !gated?.has(root)) {
+        solo = undefined;
+        spareJ = completion.j;
+        observingRender = false;
+        observeRender(undefined);
+        if (!pendingCallbacks?.size) renderState = undefined;
+        syncContract();
+        completion.y();
+        return;
+      }
+      promoteSolo();
+    }
+    if (completion.s === 2) closeOpening(completion, 1);
+    if (completion.t || !rejectBlocked(completion)) settle(completion);
+  }
+
+  function discoverPending(completion: Completion): void {
+    const element = completion.r;
+    if (openingCount > 1 && !snapshot) {
+      snapshot = new Map();
+      forEachPending((el, work) => { forOpeningAt(el, undefined, work ?? el); });
+    }
+    if (openingCount > 1 && snapshot) {
+      scanSnapshot(completion, element, true);
+      // Catch light children newly slotted by a late attachShadow() after snapshot build.
+      for (let node: Node | null = element, host: Element | null; (host = shadowHost(node)); node = host) {
+        if (!snapshot.has(node.getRootNode())) scanSnapshot(completion, host);
+      }
+      scanSnapshot(completion, snapshot);
+    } else {
+      forEachPending((el, work) => { include(el, completion, work); });
+    }
+    if (blocked) {
+      for (const reference of blocked[0]) {
+        const target = reference.deref();
+        if (!target) blocked[0].delete(reference);
+        else if (within(target, completion)) addBlocked(completion, reference);
+      }
+    }
+  }
+
   function whenRendered(element: Element, callback?: () => unknown): Promise<unknown> {
+    promoteSolo();
     let completion!: Completion;
+    const j = spareJ ?? new Set<Work>();
+    spareJ = undefined;
     const promise = new Promise<unknown>((y, n) => {
       completion = {
         r: element,
         q: element,
-        j: new Set(),
+        j,
         y,
         n,
         c: callback,
@@ -650,40 +735,26 @@ function createRenderObserver() {
         s: 2,
       };
     });
-    openingCount++;
-    addByKey(completionsByRoot, element, completion);
+    if (
+      !observingRender && !executing.length && !callback && !gated?.size
+      && !pendingTasks?.size && !blocked?.[0].size
+      && (!pendingRenders.length || (pendingRenders.length === 1 && pendingRenders[0] === element))
+    ) solo = completion;
+    else index(completion);
     observingRender = true;
     syncContract();
     observeRender(schedulerHooks);
     try {
       // Only a positive containment shortcut; live ancestry remains authoritative.
       completion.q = element.shadowRoot ?? element;
-      if (openingCount > 1 && !snapshot) {
-        snapshot = new Map();
-        forEachPending((el, work) => { forOpeningAt(el, undefined, work ?? el); });
-      }
-      if (openingCount > 1 && snapshot) {
-        scanSnapshot(completion, element, true);
-        // Catch light children newly slotted by a late attachShadow() after snapshot build.
-        for (let node: Node | null = element, host: Element | null; (host = shadowHost(node)); node = host) {
-          if (!snapshot.has(node.getRootNode())) scanSnapshot(completion, host);
-        }
-        scanSnapshot(completion, snapshot);
+      if (solo === completion) {
+        void resolved.then(() => close(completion));
       } else {
-        forEachPending((el, work) => { include(el, completion, work); });
+        discoverPending(completion);
+        queueMicrotask(() => close(completion));
       }
-      if (blocked) {
-        for (const reference of blocked[0]) {
-          const target = reference.deref();
-          if (!target) blocked[0].delete(reference);
-          else if (within(target, completion)) addBlocked(completion, reference);
-        }
-      }
-      queueMicrotask(() => {
-        if (completion.s === 2) closeOpening(completion, 1);
-        if (completion.t || !rejectBlocked(completion)) settle(completion);
-      });
     } catch (error) {
+      if (solo === completion) promoteSolo();
       snapshot = undefined;
       release(completion, { value: error });
     }
@@ -692,6 +763,7 @@ function createRenderObserver() {
 
   const schedulerHooks = [
     (target: Element): void => {
+      if (solo && target === solo.r) return;
       if (observingRender) {
         if (target.isConnected) expectedRemovals?.delete(target);
         enroll(target, undefined, true);
@@ -708,11 +780,15 @@ function createRenderObserver() {
       }
       try {
         target[RENDER]();
+      } catch (error) {
+        failRenderWork(target, error, true);
+        throw error;
       } finally {
         leaveRenderWork(target, previous);
       }
     },
     (target: WorkElement): void => {
+      if (solo && executing.length) return;
       snapshot = undefined;
       finishIfIdle(target);
     },
@@ -730,7 +806,7 @@ function createRenderObserver() {
     get g() { return !!pendingCallbacks?.size; },
     n: enterRenderWork, l: leaveRenderWork, x: failRenderWork,
     c: disconnectRenderWork, d: destroyRenderWork,
-    m: expectRenderRemoval, u(p: readonly Node[] | undefined) { removing = p; }, w: whenRendered,
+    m: expectRenderRemoval, u(p: unknown) { removing = p as Set<Node> | undefined; }, w: whenRendered,
     b: observeBlocked,
   };
 
@@ -739,6 +815,7 @@ function createRenderObserver() {
   }
 
   function observeBlocked(element: Element, state: BlockedTarget): void {
+    promoteSolo();
     // A write in a captured render or while enrollment is open can unblock synchronously.
     if (active) for (const c of active) addBlocked(c, state);
     forOpeningAt(element, c => addBlocked(c, state));

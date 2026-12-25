@@ -116,6 +116,8 @@ export interface RepeatKeyState {
   keys: RepeatKey[];
   nextKeys: RepeatKey[];
   map: Map<RepeatKey, number>;
+  /** Set while DOM moves are in flight so a thrown move forces DOM repair on the next sync. */
+  d: boolean;
 }
 
 /** Repeat block tracking. */
@@ -133,6 +135,8 @@ export interface RepeatBinding {
   synced?: boolean;
   /** True while reconciling a partial SSR bootstrap collection. */
   partial?: boolean;
+  /** True when every live row in `instances` is a known, non-partial uniform blueprint row. */
+  bpUniform?: boolean;
 }
 
 /**
@@ -154,6 +158,34 @@ export interface RepeatHost {
   ): TemplateInstance | null;
   $updateInstance(instance: TemplateInstance, requireKnownState?: boolean, root?: string): void;
   $removeInstance(instance: TemplateInstance): void;
+  $rr?(
+    rep: RepeatBinding,
+    container: ParentNode & Node,
+    noFallback?: boolean,
+  ): boolean | void;
+  /** Batch-mount & insert build-time blueprint rows `[start..end)` into `out[outStart..]` before `ref`. Returns new end or `-1`. */
+  $mb?(
+    rep: RepeatBinding,
+    items: readonly unknown[],
+    start: number,
+    end: number,
+    container: ParentNode & Node,
+    out: TemplateInstance[],
+    outStart: number,
+    ref: Node | null,
+    beforeInsert?: () => Node | null,
+  ): number;
+  /** Batch-patch dirty build-time blueprint rows in one hoisted pass. Returns `true` if handled. */
+  $bp?(
+    rep: RepeatBinding,
+    instances: readonly TemplateInstance[],
+    items: readonly unknown[],
+    count: number,
+    d0: number,
+    d1: number,
+    lo: number,
+    hi: number,
+  ): boolean;
   $changeStructure(): void;
   $insertInstanceBefore(ref: Node | null, container: ParentNode & Node, instance: TemplateInstance): void;
 }

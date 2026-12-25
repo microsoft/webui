@@ -81,6 +81,7 @@ use std::fmt::Write;
 use std::ops::Range;
 use webui_protocol::{ConditionExpr, WebUIElementData};
 
+mod blueprint_plan;
 mod condition_plan;
 mod hydration_reads;
 mod lazy_templates;
@@ -552,7 +553,7 @@ const TEXT_MARKER_INDEX_RADIX: usize = 10;
 const MARKUP_NAMESPACE_COUNT: usize = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum MarkupNamespace {
+pub(crate) enum MarkupNamespace {
     #[default]
     Html,
     Svg,
@@ -566,13 +567,21 @@ enum MarkupNamespace {
 }
 
 impl MarkupNamespace {
+    pub(crate) const ALL: [Self; MARKUP_NAMESPACE_COUNT] = [
+        Self::Html,
+        Self::Svg,
+        Self::MathMl,
+        Self::MathMlTextIntegration,
+        Self::MathMlDynamicAnnotationXml,
+    ];
+
     #[inline]
-    fn is_html_context(self) -> bool {
+    pub(crate) fn is_html_context(self) -> bool {
         matches!(self, Self::Html | Self::MathMlTextIntegration)
     }
 
     #[inline]
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         match self {
             Self::Html => 0,
             Self::Svg => 1,
@@ -582,9 +591,19 @@ impl MarkupNamespace {
         }
     }
 
+    /// Single-bit key for an exact `(namespace, preserve_whitespace)` context pair.
     #[inline]
-    fn bit(self) -> u8 {
-        1u8 << self.index()
+    pub(crate) fn context_bit(self, preserve_whitespace: bool) -> u16 {
+        1u16 << (self.index() * 2 + usize::from(preserve_whitespace))
+    }
+
+    /// Compute the child markup namespace for `tag_name` with `attrs`.
+    pub(crate) fn child_for_element<'a>(
+        self,
+        tag_name: &str,
+        attrs: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+    ) -> Self {
+        child_namespace_for_tag(self, tag_name, || classify_annotation_encoding(attrs))
     }
 }
 
@@ -860,22 +879,115 @@ impl<'a> ForeignNamespaceStack<'a> {
     }
 }
 
+struct PreserveWhitespaceStack<'a> {
+    initial: bool,
+    /// `(tag_name, preserves_whitespace)` — tracks active preserving tags plus
+    /// nested `<template shadowrootmode=...>` while already active so closing
+    /// the shadow template pops itself rather than an enclosing inert `<template>`.
+    frames: Vec<(&'a str, bool)>,
+    preserving_depth: usize,
+}
+
+impl<'a> PreserveWhitespaceStack<'a> {
+    #[inline]
+    fn new(initial: bool) -> Self {
+        Self {
+            initial,
+            frames: Vec::new(),
+            preserving_depth: 0,
+        }
+    }
+
+    #[inline]
+    fn active(&self) -> bool {
+        self.initial || self.preserving_depth > 0
+    }
+
+    #[inline]
+    fn enter_tag(&mut self, tag: &crate::html_parser::Tag<'a>) {
+        if tag.self_closing || is_void_element(tag.name) {
+            return;
+        }
+        let is_shadow_template = tag.name.eq_ignore_ascii_case("template")
+            && tag
+                .attrs()
+                .any(|attr| attr.name.eq_ignore_ascii_case("shadowrootmode"));
+        if crate::preserves_whitespace_tag(tag.name) && !is_shadow_template {
+            self.frames.push((tag.name, true));
+            self.preserving_depth += 1;
+        } else if is_shadow_template && !self.frames.is_empty() {
+            self.frames.push((tag.name, false));
+        }
+    }
+
+    #[inline]
+    fn exit_tag(&mut self, tag_name: &str) {
+        if !self.frames.is_empty() {
+            if let Some(pos) = self
+                .frames
+                .iter()
+                .rposition(|&(open, _)| open.eq_ignore_ascii_case(tag_name))
+            {
+                for &(_, preserves) in &self.frames[pos..] {
+                    if preserves {
+                        self.preserving_depth -= 1;
+                    }
+                }
+                self.frames.truncate(pos);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SectionCompileContext {
+    initial_namespace: MarkupNamespace,
+    in_inert_template: bool,
+    preserve_whitespace: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FragmentTextMode {
+    namespace: MarkupNamespace,
+    ignore_initial_lf: bool,
+    preserve_whitespace: bool,
+}
+
 /// Fast ASCII case-insensitive check for whether template markup contains any
 /// `<noscript` opening tag.
-pub(super) fn contains_noscript_tag(html: &str) -> bool {
+fn contains_noscript_tag(html: &str) -> bool {
+    contains_opening_tag_ascii(html, b"noscript")
+}
+
+/// Fast ASCII case-insensitive check for whether template markup contains a
+/// `<pre>`, `<textarea>`, or `<listing>` opening tag whose initial-LF parsing
+/// depends on whether the enclosing namespace is HTML or foreign (SVG/MathML).
+fn contains_initial_lf_tag(html: &str) -> bool {
+    contains_opening_tag_ascii(html, b"pre")
+        || contains_opening_tag_ascii(html, b"textarea")
+        || contains_opening_tag_ascii(html, b"listing")
+}
+
+/// Returns true when a named `<for>` body can compile differently across HTML
+/// and foreign (SVG/MathML) namespaces (`<noscript>` fallback stripping or
+/// HTML-only initial-LF handling on `<pre>`/`<textarea>`/`<listing>`).
+pub(crate) fn is_namespace_sensitive_markup(html: &str) -> bool {
+    contains_noscript_tag(html) || contains_initial_lf_tag(html)
+}
+
+fn contains_opening_tag_ascii(html: &str, needle: &[u8]) -> bool {
     let bytes = html.as_bytes();
-    const NEEDLE: &[u8] = b"noscript";
     let mut i = 0;
-    while i + 1 + NEEDLE.len() <= bytes.len() {
+    while i + 1 + needle.len() <= bytes.len() {
         let Some(offset) = html[i..].find('<') else {
             return false;
         };
         i += offset + 1;
-        let end = i + NEEDLE.len();
+        let end = i + needle.len();
         if end > bytes.len() {
             return false;
         }
-        if bytes[i..end].eq_ignore_ascii_case(NEEDLE)
+        if bytes[i..end].eq_ignore_ascii_case(needle)
             && bytes
                 .get(end)
                 .is_none_or(|&b| b.is_ascii_whitespace() || b == b'/' || b == b'>')
@@ -899,6 +1011,8 @@ struct TemplateSectionMeta {
     html: String,
     /// Authoring markup namespace inherited from the enclosing section.
     initial_namespace: MarkupNamespace,
+    /// True when extracted inside a whitespace-preserving element.
+    initial_preserve_whitespace: bool,
     /// Intermediate text binding paths collected during compilation.
     /// These are resolved into `text_runs` during finalization.
     /// Each entry is `(path, raw)` where raw indicates triple-brace `{{{...}}}`.
@@ -937,6 +1051,8 @@ struct TemplateSectionMeta {
     has_form_controls: bool,
     /// Indices into `conditionals` authored inside an inert `<template>`.
     inert_conditionals: Vec<usize>,
+    /// Minimal DOM topology for build-time fast-row blueprint generation.
+    blueprint_dom: Option<Box<blueprint_plan::BlueprintDom>>,
 }
 
 /// Build-time record of a custom-element instantiation inside one template
@@ -976,6 +1092,7 @@ struct CompiledRepeat {
     key_path: Option<String>,
     named_id: Option<usize>,
     callsite_namespace: MarkupNamespace,
+    callsite_preserve_whitespace: bool,
     inert: bool,
 }
 
@@ -1019,19 +1136,22 @@ impl<'a> TemplateSource<'a> {
         }
     }
 
-    /// Trim formatting at both edges of a block or component body the way SSR
-    /// drops it: only whitespace runs with a line break. Inline spaces and
-    /// tabs at an edge are content and stay in `h`.
+    /// Mark this block or component body for edge formatting trimming unless
+    /// compiled inside a whitespace-preserving context.
     fn trim_boundary_formatting(mut self) -> Self {
+        self.trim_boundary_formatting = true;
+        self
+    }
+
+    fn with_trimmed_leading_boundary(mut self) -> Self {
         let html = self.html();
-        let trimmed = html.trim_start();
+        let trimmed = html.trim_start_matches(crate::is_html_ascii_whitespace);
         let leading = html.len() - trimmed.len();
         if (trimmed.is_empty() || trimmed.starts_with('<'))
             && crate::is_formatting_whitespace(&html[..leading])
         {
             self.range.start += leading;
         }
-        self.trim_boundary_formatting = true;
         self
     }
 
@@ -2235,7 +2355,12 @@ fn compile_to_metadata_with_dom(
 ) -> Result<TemplateMeta> {
     let mut blocks = CompileBlocks::default();
     let source = input.source;
-    let mut root = compile_section(component, input, &mut blocks, MarkupNamespace::Html, false)?;
+    let mut root = compile_section(
+        component,
+        input,
+        &mut blocks,
+        SectionCompileContext::default(),
+    )?;
     blocks.resolve(component, source, &mut root)?;
     propagate_form_controls(&mut root, &mut blocks.blocks);
     let has_any_virtual =
@@ -2290,17 +2415,41 @@ fn compile_to_metadata_with_dom(
     })
 }
 
+#[inline]
+fn strip_pending_formatting(
+    input: &str,
+    last_markup_end: usize,
+    i: usize,
+    preserve_ws: bool,
+    out: &mut String,
+) {
+    if !preserve_ws
+        && i > last_markup_end
+        && crate::is_formatting_whitespace(&input[last_markup_end..i])
+    {
+        let len = i - last_markup_end;
+        if out.len() >= len {
+            out.truncate(out.len() - len);
+        }
+    }
+}
+
 fn compile_section<'a>(
     component: &str,
     source: TemplateSource<'a>,
     blocks: &mut CompileBlocks<'a>,
-    initial_namespace: MarkupNamespace,
-    in_inert_template: bool,
+    context: SectionCompileContext,
 ) -> Result<TemplateSectionMeta> {
+    let source = if source.trim_boundary_formatting && !context.preserve_whitespace {
+        source.with_trimmed_leading_boundary()
+    } else {
+        source
+    };
     let input = source.html();
     let mut meta = TemplateSectionMeta {
         html: String::with_capacity(input.len()),
-        initial_namespace,
+        initial_namespace: context.initial_namespace,
+        initial_preserve_whitespace: context.preserve_whitespace,
         text_bindings: Vec::new(),
         text_marker_offsets: Vec::new(),
         text_runs: Vec::new(),
@@ -2319,13 +2468,15 @@ fn compile_section<'a>(
         ssr_layout: SsrLayout::default(),
         has_form_controls: false,
         inert_conditionals: Vec::new(),
+        blueprint_dom: None,
     };
 
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0;
     let mut last_markup_end = 0;
-    let mut namespaces = ForeignNamespaceStack::new(initial_namespace);
+    let mut namespaces = ForeignNamespaceStack::new(context.initial_namespace);
+    let mut preserve_ws = PreserveWhitespaceStack::new(context.preserve_whitespace);
     let mut template_depth = 0usize;
 
     while i < len {
@@ -2345,6 +2496,13 @@ fn compile_section<'a>(
             let remaining = &input[i..];
             if remaining.starts_with("<!--") {
                 if let Some(close) = remaining.find("-->") {
+                    strip_pending_formatting(
+                        input,
+                        last_markup_end,
+                        i,
+                        preserve_ws.active(),
+                        &mut meta.html,
+                    );
                     i += close + 3;
                     last_markup_end = i;
                     continue;
@@ -2354,7 +2512,7 @@ fn compile_section<'a>(
             let tag = parse_tag(remaining);
             let opening_tag = tag.as_ref().filter(|tag| !tag.closing);
             let opening_name = opening_tag.map(|tag| tag.name);
-            let is_inert = in_inert_template || template_depth > 0;
+            let is_inert = context.in_inert_template || template_depth > 0;
             if opening_name == Some("if") {
                 if let Some(error) = opening_tag.and_then(crate::lazy::if_attribute_error) {
                     return Err(source
@@ -2362,6 +2520,13 @@ fn compile_section<'a>(
                         .locate_error(error.component(component).into()));
                 }
                 if let Some((cond, body, consumed)) = parse_if_block(source.slice(i..len)) {
+                    strip_pending_formatting(
+                        input,
+                        last_markup_end,
+                        i,
+                        preserve_ws.active(),
+                        &mut meta.html,
+                    );
                     let trigger = match opening_tag.filter(|tag| tag.has_attr("lazy")) {
                         Some(tag) => Some(lazy_trigger(component, tag, &source.slice(i..len))?),
                         None => None,
@@ -2373,8 +2538,16 @@ fn compile_section<'a>(
                             id: crate::lazy::fragment_id(component, blocks.lazy.len()),
                         });
                     }
-                    let block =
-                        compile_section(component, body, blocks, namespaces.current(), is_inert)?;
+                    let block = compile_section(
+                        component,
+                        body,
+                        blocks,
+                        SectionCompileContext {
+                            initial_namespace: namespaces.current(),
+                            in_inert_template: is_inert,
+                            preserve_whitespace: preserve_ws.active(),
+                        },
+                    )?;
                     blocks.blocks[block_index] = block;
                     let idx = meta.conditionals.len();
                     if let Some(trigger) = trigger {
@@ -2397,8 +2570,21 @@ fn compile_section<'a>(
                 if let Some(repeat) = parse_for_block(component, tag_source.clone())
                     .map_err(|error| tag_source.locate_error(error))?
                 {
+                    strip_pending_formatting(
+                        input,
+                        last_markup_end,
+                        i,
+                        preserve_ws.active(),
+                        &mut meta.html,
+                    );
                     let callsite_namespace = namespaces.current();
-                    let site = blocks.repeat_site(component, &repeat, callsite_namespace)?;
+                    let callsite_preserve_whitespace = preserve_ws.active();
+                    let callsite_context = SectionCompileContext {
+                        initial_namespace: callsite_namespace,
+                        in_inert_template: is_inert,
+                        preserve_whitespace: callsite_preserve_whitespace,
+                    };
+                    let site = blocks.repeat_site(component, &repeat, callsite_context)?;
                     if site.compile_body {
                         // Named repeat bodies may be shared across inert and live callsites;
                         // compile them as live and let live-edge propagation exclude inert-only uses.
@@ -2411,8 +2597,10 @@ fn compile_section<'a>(
                             component,
                             repeat.body,
                             blocks,
-                            callsite_namespace,
-                            body_inert,
+                            SectionCompileContext {
+                                in_inert_template: body_inert,
+                                ..callsite_context
+                            },
                         )?;
                         blocks.blocks[site.block_index] = block;
                     }
@@ -2424,6 +2612,7 @@ fn compile_section<'a>(
                         key_path: repeat.key_path,
                         named_id: site.named_id,
                         callsite_namespace,
+                        callsite_preserve_whitespace,
                         inert: is_inert,
                     });
                     if let Some(mut vplan) = repeat.virtual_plan {
@@ -2438,6 +2627,13 @@ fn compile_section<'a>(
             }
 
             if let Some((open_end, close_start, close_end)) = find_style_element_bounds(input, i) {
+                strip_pending_formatting(
+                    input,
+                    last_markup_end,
+                    i,
+                    preserve_ws.active(),
+                    &mut meta.html,
+                );
                 meta.html.push_str(&input[i..open_end]);
                 compile_style_content(&input[open_end..close_start], &mut meta);
                 meta.html.push_str(&input[close_start..close_end]);
@@ -2450,6 +2646,13 @@ fn compile_section<'a>(
             // cannot be mistaken for an ancestor close during finalization.
             if remaining.starts_with("<outlet") {
                 if let Some(consumed) = find_element_end(remaining, "outlet") {
+                    strip_pending_formatting(
+                        input,
+                        last_markup_end,
+                        i,
+                        preserve_ws.active(),
+                        &mut meta.html,
+                    );
                     meta.html.push_str("<outlet></outlet>");
                     i += consumed;
                     last_markup_end = i;
@@ -2465,8 +2668,16 @@ fn compile_section<'a>(
                     .get(2)
                     .is_some_and(u8::is_ascii_alphabetic)
                 {
+                    strip_pending_formatting(
+                        input,
+                        last_markup_end,
+                        i,
+                        preserve_ws.active(),
+                        &mut meta.html,
+                    );
                     exit_template_depth(end_tag.name, &mut template_depth);
                     namespaces.exit_tag(end_tag.name);
+                    preserve_ws.exit_tag(end_tag.name);
                     meta.html.push_str(&remaining[..=end_tag.close]);
                     i += end_tag.close + 1;
                     last_markup_end = i;
@@ -2480,6 +2691,13 @@ fn compile_section<'a>(
             if let Some((tag_html, consumed)) =
                 parse_regular_tag(component, remaining, &mut meta, &source, tag_abs_start)?
             {
+                strip_pending_formatting(
+                    input,
+                    last_markup_end,
+                    i,
+                    preserve_ws.active(),
+                    &mut meta.html,
+                );
                 record_live_form_control(
                     &mut meta,
                     opening_tag,
@@ -2491,6 +2709,7 @@ fn compile_section<'a>(
                     if !tag.self_closing && tag.name.eq_ignore_ascii_case("template") {
                         template_depth += 1;
                     }
+                    preserve_ws.enter_tag(tag);
                 }
                 meta.html.push_str(&tag_html);
                 let end = advance_compiled_tag(
@@ -2528,7 +2747,9 @@ fn compile_section<'a>(
         }
     }
 
-    if source.trim_boundary_formatting && crate::is_formatting_whitespace(&input[last_markup_end..])
+    if source.trim_boundary_formatting
+        && !context.preserve_whitespace
+        && crate::is_formatting_whitespace(&input[last_markup_end..])
     {
         let trailing = len - last_markup_end;
         meta.html.truncate(meta.html.len() - trailing);
@@ -2931,7 +3152,11 @@ fn finalize_template_section(
     process_fragment_children(
         &nodes,
         0,
-        false,
+        FragmentTextMode {
+            namespace: meta.initial_namespace,
+            ignore_initial_lf: false,
+            preserve_whitespace: meta.initial_preserve_whitespace,
+        },
         &text_bindings,
         &mut finalized_html,
         &mut text_runs,
@@ -2952,14 +3177,42 @@ fn finalize_template_section(
     meta.repeat_slots = repeat_slots.into_iter().flatten().collect();
     meta.event_targets = event_targets.into_iter().flatten().collect();
     meta.ssr_layout = ssr_layout;
+    meta.blueprint_dom =
+        blueprint_plan::BlueprintDom::capture(&nodes, meta.initial_namespace).map(Box::new);
     Ok(cond_contexts)
+}
+
+/// Returns true when HTML5 parsing removes this leading text node completely
+/// (a lone initial line break immediately after `<pre>`, `<textarea>`, or `<listing>`).
+///
+/// Numeric CR (`&#13;`) decodes after HTML5 source-newline preprocessing and
+/// therefore stays a real Text node rather than an ignored initial LF.
+#[inline]
+fn is_ignored_initial_lf(text: &str, text_mode: FragmentTextMode, index: usize) -> bool {
+    if index != 0 || !text_mode.ignore_initial_lf {
+        return false;
+    }
+    if matches!(text, "\n" | "\r\n" | "\r") {
+        return true;
+    }
+    text.contains('&') && html_escape::decode_html_entities(text).as_ref() == "\n"
+}
+
+/// Returns true when HTML5 parsing would strip the first character of `text` if
+/// it became the very first serialized bytes after `<pre>`, `<textarea>`, or `<listing>`.
+#[inline]
+fn starts_with_html5_initial_lf(text: &str) -> bool {
+    if text.starts_with(['\n', '\r']) {
+        return true;
+    }
+    text.starts_with('&') && html_escape::decode_html_entities(text).starts_with('\n')
 }
 
 #[allow(clippy::too_many_arguments)]
 fn process_fragment_children(
     nodes: &[FragmentNode],
     parent_index: usize,
-    ignore_initial_lf: bool,
+    text_mode: FragmentTextMode,
     text_bindings: &[(String, bool)],
     out: &mut String,
     text_runs: &mut Vec<(SlotLocator, Vec<CompiledAttrPart>, bool)>,
@@ -2976,6 +3229,15 @@ fn process_fragment_children(
     // Browser HTML parsing merges adjacent emitted text into a single Text node.
     // Track that here so marker-free locator paths match the real client DOM.
     let mut previous_emitted_text = false;
+    // True when a stripped `<if>`/`<for>` directive marker appeared after the
+    // most recent emitted static text node. Any subsequent static text run is
+    // routed to `text_runs` so browser parsing does not merge the two runs across
+    // the stripped directive boundary.
+    let mut directive_since_last_text = false;
+    // True once any bytes have been written to `out` for this parent's children.
+    // Used to protect a newline that becomes newly leading in `meta.h` after
+    // stripped directives inside HTML `<pre>`/`<textarea>`/`<listing>`.
+    let mut emitted_any_html = false;
     let mut slot_orders = std::collections::BTreeMap::<usize, usize>::new();
     let mut ssr_children = SsrChildren::default();
 
@@ -2987,13 +3249,26 @@ fn process_fragment_children(
                 && ((index > 0 && is_raw_text_marker(&nodes[index - 1], text_bindings))
                     || (index + consumed < nodes.len()
                         && is_raw_text_marker(&nodes[index + consumed], text_bindings)));
-            if has_dynamic || adjacent_to_raw {
+            let static_text = if has_dynamic || adjacent_to_raw {
+                String::new()
+            } else {
+                collect_static_text(&parts)
+            };
+            let should_emit_static = !has_dynamic
+                && !adjacent_to_raw
+                && !static_text.is_empty()
+                && (text_mode.preserve_whitespace
+                    || !crate::is_formatting_whitespace(&static_text));
+            let split_after_directive =
+                should_emit_static && previous_emitted_text && directive_since_last_text;
+            if has_dynamic || adjacent_to_raw || split_after_directive {
                 // Decode HTML entities in static parts so that runtime
                 // textContent assignment renders decoded characters
                 // (e.g. `&gt;` → `>`).  Static-only text runs are
                 // baked into `meta.h` and parsed via innerHTML which
                 // handles entity decoding natively.
-                let decoded_parts = decode_text_parts(parts, ignore_initial_lf && index == 0);
+                let decoded_parts =
+                    decode_text_parts(parts, text_mode.ignore_initial_lf && index == 0);
                 let order = slot_orders.get(&child_index).copied().unwrap_or(0);
                 slot_orders.insert(child_index, order + 1);
                 text_runs.push((
@@ -3006,15 +3281,22 @@ fn process_fragment_children(
                     is_raw,
                 ));
                 ssr_children.text(ssr_layout, text_runs.len() - 1);
-            } else {
-                let static_text = collect_static_text(&parts);
-                if !static_text.is_empty() {
-                    out.push_str(&static_text);
-                    if !previous_emitted_text {
-                        child_index += 1;
-                        ssr_children.node(ssr_layout, 3);
-                    }
+            } else if should_emit_static {
+                if text_mode.ignore_initial_lf
+                    && !emitted_any_html
+                    && index > 0
+                    && starts_with_html5_initial_lf(&static_text)
+                {
+                    out.push('\n');
+                }
+                out.push_str(&static_text);
+                emitted_any_html = true;
+                if !is_ignored_initial_lf(&static_text, text_mode, index) && !previous_emitted_text
+                {
+                    child_index += 1;
+                    ssr_children.node(ssr_layout, 3);
                     previous_emitted_text = true;
+                    directive_since_last_text = false;
                 }
             }
             index += consumed;
@@ -3034,6 +3316,7 @@ fn process_fragment_children(
                             before_index: child_index,
                             order,
                         });
+                        directive_since_last_text = true;
                     }
                 } else if let Some(idx) = parse_marker_index(data, "r:") {
                     if let Some(slot) = repeat_slots.get_mut(idx) {
@@ -3045,24 +3328,38 @@ fn process_fragment_children(
                             before_index: child_index,
                             order,
                         });
+                        directive_since_last_text = true;
                     }
                 } else {
                     out.push_str("<!--");
                     out.push_str(data);
                     out.push_str("-->");
+                    emitted_any_html = true;
                     child_index += 1;
                     ssr_children.node(ssr_layout, 8);
                     previous_emitted_text = false;
+                    directive_since_last_text = false;
                 }
             }
             FragmentNode::Text(text) => {
-                out.push_str(text);
-                if !text.is_empty() {
-                    if !previous_emitted_text {
+                if !text.is_empty()
+                    && (text_mode.preserve_whitespace || !crate::is_formatting_whitespace(text))
+                {
+                    if text_mode.ignore_initial_lf
+                        && !emitted_any_html
+                        && index > 0
+                        && starts_with_html5_initial_lf(text)
+                    {
+                        out.push('\n');
+                    }
+                    out.push_str(text);
+                    emitted_any_html = true;
+                    if !is_ignored_initial_lf(text, text_mode, index) && !previous_emitted_text {
                         child_index += 1;
                         ssr_children.node(ssr_layout, 3);
+                        previous_emitted_text = true;
+                        directive_since_last_text = false;
                     }
-                    previous_emitted_text = true;
                 }
             }
             FragmentNode::Element(element) => {
@@ -3073,6 +3370,7 @@ fn process_fragment_children(
                 serialize_fragment_element(
                     element,
                     element_index,
+                    text_mode,
                     text_bindings,
                     out,
                     text_runs,
@@ -3084,8 +3382,10 @@ fn process_fragment_children(
                     element_cursor,
                     ssr_layout,
                 );
+                emitted_any_html = true;
                 child_index += 1;
                 previous_emitted_text = false;
+                directive_since_last_text = false;
             }
         }
 
@@ -3145,6 +3445,7 @@ fn normalize_text_newlines(text: &mut String) {
 fn serialize_fragment_element(
     element: &FragmentElement,
     element_index: usize,
+    parent_text_mode: FragmentTextMode,
     text_bindings: &[(String, bool)],
     out: &mut String,
     text_runs: &mut Vec<(SlotLocator, Vec<CompiledAttrPart>, bool)>,
@@ -3210,12 +3511,29 @@ fn serialize_fragment_element(
     } else {
         ssr_layout
     };
+    let child_namespace = parent_text_mode.namespace.child_for_element(
+        &element.tag_name,
+        element
+            .attrs
+            .iter()
+            .map(|attr| (attr.name.as_str(), attr.value.as_deref())),
+    );
+    let is_shadow_template = element.tag_name.eq_ignore_ascii_case("template")
+        && element
+            .attrs
+            .iter()
+            .any(|attr| attr.name.eq_ignore_ascii_case("shadowrootmode"));
+    let child_text_mode = FragmentTextMode {
+        namespace: child_namespace,
+        ignore_initial_lf: parent_text_mode.namespace.is_html_context()
+            && crate::ignores_initial_lf_tag(&element.tag_name),
+        preserve_whitespace: parent_text_mode.preserve_whitespace
+            || (crate::preserves_whitespace_tag(&element.tag_name) && !is_shadow_template),
+    };
     process_fragment_children(
         &element.children,
         element_index,
-        element.tag_name.eq_ignore_ascii_case("pre")
-            || element.tag_name.eq_ignore_ascii_case("textarea")
-            || element.tag_name.eq_ignore_ascii_case("listing"),
+        child_text_mode,
         text_bindings,
         out,
         text_runs,
@@ -5734,7 +6052,7 @@ mod tests {
     /// exercise valid templates; tests that assert on authoring errors call
     /// [`super::generate_compiled_template`] directly and inspect the `Result`.
     #[allow(clippy::disallowed_methods)]
-    fn generate_compiled_template(tag_name: &str, html_content: &str) -> String {
+    pub(super) fn generate_compiled_template(tag_name: &str, html_content: &str) -> String {
         super::generate_compiled_template(tag_name, html_content).expect("valid template compiles")
     }
 

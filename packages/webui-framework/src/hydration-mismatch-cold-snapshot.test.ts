@@ -124,7 +124,7 @@ test('cold mismatch snapshot separates numeric 0 plain-attr vs <if> condition an
 
   class ZeroSharedHost extends TemplateElement {
     count = 0;
-    protected override $observableNames(): Set<string> {
+    protected override $on(): Set<string> {
       return new Set(['count']);
     }
   }
@@ -192,7 +192,7 @@ test('cold mismatch snapshot separates numeric 0 plain-attr vs <if> condition an
         },
         enumerable: true,
       });
-      protected override $observableNames(): Set<string> {
+      protected override $on(): Set<string> {
         return new Set(['ready']);
       }
     }
@@ -225,7 +225,7 @@ test('cold mismatch snapshot separates numeric 0 plain-attr vs <if> condition an
     });
     class ThrowingDiagnosticHost extends TemplateElement {
       get broken(): string { throw new Error('diagnostic boom'); }
-      protected override $observableNames(): Set<string> {
+      protected override $on(): Set<string> {
         return new Set(['broken']);
       }
     }
@@ -273,7 +273,7 @@ test('cold mismatch snapshot separates numeric 0 plain-attr vs <if> condition an
         unrelatedReads++;
         throw new Error('unrelated getter must not be read when only count changed');
       }
-      protected override $observableNames(): Set<string> {
+      protected override $on(): Set<string> {
         return new Set(['count']);
       }
     }
@@ -327,7 +327,7 @@ test('cold mismatch snapshot separates numeric 0 plain-attr vs <if> condition an
         childGetterReads++;
         throw new Error('unreachable child getter must not run when only count changed');
       }
-      protected override $observableNames(): Set<string> {
+      protected override $on(): Set<string> {
         return new Set(['count', 'show']);
       }
     }

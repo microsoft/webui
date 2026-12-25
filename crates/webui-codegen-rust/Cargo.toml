@@ -17,8 +17,8 @@ exclude = ["tests/**"]
 name = "webui_codegen_rust"
 
 [dependencies]
-microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.1" }
-microsoft-webui-handler = { path = "../webui-handler", version = "3.6.1" }
+microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2" }
+microsoft-webui-handler = { path = "../webui-handler", version = "3.6.2" }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 

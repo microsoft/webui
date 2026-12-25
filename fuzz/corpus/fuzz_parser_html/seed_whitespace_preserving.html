@@ -1,0 +1,22 @@
+<article>
+  <pre>
+<if condition="show">
+  <span>{{first}}</span>
+  <for each="item in items">
+    <code>{{item}}</code>
+  </for>
+</if><b>tail</b></pre>
+  <listing>
+    <for id="shared" each="x in xs">
+      <em>{{x}}</em>
+      <i>!</i>
+    </for>
+  </listing>
+  <div><for id="shared" each="x in ys" /></div>
+  <textarea>
+    {{note}}
+  </textarea>
+  <template>
+    <span>inert</span>
+  </template>
+</article>

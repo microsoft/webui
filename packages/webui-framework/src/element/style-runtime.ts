@@ -7,7 +7,7 @@ import { fail } from '../fail.js';
 import type { ComponentStyles } from './style-catalog.js';
 import {
   installedStyleCaps,
-  pendingCatalogStyles,
+  styleBags,
   styleCatalogBridge,
 } from './style-catalog-contract.js';
 
@@ -75,8 +75,7 @@ export function hasCatalogStyleWork(
   onlyModule?: boolean,
 ): boolean {
   if (styleCatalogBridge) return styleCatalogBridge[4](rootId, doc, onlyModule);
-  const bags = [(doc?.defaultView ?? globalThis.window)?.__webui?.componentStyles as ComponentStyles | undefined];
-  if (pendingCatalogStyles) for (const e of pendingCatalogStyles) if (!e[1] || e[1] === doc) bags.push(e[0] as ComponentStyles);
+  const bags = styleBags(doc);
   for (const s of bags) {
     const c = s?.closures?.[rootId];
     if (c) for (const id of c) if (!onlyModule || bags.some(x => x?.resources?.[id]?.kind === 'module')) return true;
@@ -91,7 +90,8 @@ export function requireComponentStyleRuntime(
   ssrLight?: boolean,
 ): ComponentStyleRuntime | undefined {
   if (componentStyleRuntime && (!meta.sd || installedStyleCaps !== 1)) return componentStyleRuntime;
-  const links = containsTemplateLinks(meta);
+  const links = !templatesWithoutLinks.has(meta) &&
+    (templateHasMarkup(meta, templateHtmlMayContainLink) || (templatesWithoutLinks.add(meta), false));
   if (links || (!componentStyleRuntime && hasCatalogStyleWork(tag, ownerDocument, ssrLight))) {
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
       const s = (ownerDocument?.defaultView ?? globalThis.window)?.__webui?.componentStyles;
@@ -117,9 +117,4 @@ export function requireComponentStyleRuntime(
 export function styleTargetFor(host: HTMLElement): Document | ShadowRoot {
   const root = host.shadowRoot ?? host.getRootNode();
   return root.nodeType === 11 && 'host' in root ? root as ShadowRoot : host.ownerDocument;
-}
-
-function containsTemplateLinks(meta: TemplateMeta): boolean {
-  return !templatesWithoutLinks.has(meta) &&
-    (templateHasMarkup(meta, templateHtmlMayContainLink) || (templatesWithoutLinks.add(meta), false));
 }
