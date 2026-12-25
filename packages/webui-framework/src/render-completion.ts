@@ -650,8 +650,7 @@ function createRenderObserver() {
     node: Node,
     end?: Node | null,
   ): Set<Node> | undefined {
-    // While solo is active, no descendant has enrolled render work to protect.
-    if (solo) return removing;
+    if (executing.length) promoteSolo();
     const previous = removing;
     if (observingRender && active) {
       const s = removing = new Set<Node>();

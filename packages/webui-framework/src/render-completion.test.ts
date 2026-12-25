@@ -2049,3 +2049,41 @@ test('solo mode promotes cleanly on descendant work, disconnect, and destroy', a
   assert.equal(observingRender, false);
 });
 
+test('plain solo wait survives sibling late-enrollment during scheduler-driven bulk removal', async () => {
+  const sib1 = new Host();
+  const sib2 = new Host();
+  Object.defineProperty(sib1, 'nextSibling', { value: sib2, configurable: true });
+  Object.defineProperty(sib2, 'nextSibling', { value: null, configurable: true });
+  const bulkAnchor = { nodeType: 8, nextSibling: sib1 } as unknown as Node;
+
+  class BulkRemovingHost extends Host {
+    [RENDER](): void {
+      const prev = expectRenderRemoval(bulkAnchor, null);
+      try {
+        sib1.connected = false;
+        disconnectRenderWork(sib1);
+        // sib1's disconnect callback synchronously queues render work on sib2
+        // right before sib2 is torn down in the same bulk removal.
+        queueRenderWork(sib2, UPDATE_WORK);
+        sib2.connected = false;
+        disconnectRenderWork(sib2);
+        destroyRenderWork(sib2);
+      } finally {
+        finishRenderRemoval(prev);
+        finishRender(this);
+      }
+    }
+  }
+
+  const parent = new BulkRemovingHost();
+  sib1.parent = parent;
+  sib2.parent = parent;
+
+  enqueueRender(parent);
+  // Plain waiter (no callback) enters `solo` mode before scheduler flushes `parent`.
+  const plainWait = whenRendered(parent);
+  flushRender(parent);
+  await plainWait;
+  assert.equal(observingRender, false);
+});
+

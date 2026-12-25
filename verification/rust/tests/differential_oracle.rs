@@ -546,3 +546,98 @@ process.stdout.write(JSON.stringify(out));
         }
     }
 }
+
+#[test]
+fn differential_oracle_whitespace_preserving_elements_and_shared_named_repeats() {
+    let dir = TempDir::new().expect("tempdir");
+    let app_dir = dir.path().join("app");
+    fs::create_dir_all(&app_dir).expect("mkdir");
+    fs::write(
+        app_dir.join("index.html"),
+        concat!(
+            "<!doctype html><html><body>",
+            "<div id=\"ord\">\n  <for id=\"shared\" each=\"item in items\">\n    <span>{{item.label}}</span>\n    <i>!</i>\n  </for>\n</div>",
+            "<pre id=\"pre\">\n<if condition=\"show\">\n  <span>{{title}}</span>\n</if><b>tail</b><for id=\"shared\" each=\"item in items\" /></pre>",
+            "<listing id=\"lst\">\n  <code>\n    <span>{{title}}</span>\n  </code>\n</listing>",
+            "</body></html>",
+        ),
+    )
+    .expect("write index");
+
+    let built = build(BuildOptions {
+        app_dir,
+        entry: "index.html".to_owned(),
+        plugin: Some(Plugin::WebUI),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Light,
+        ..BuildOptions::default()
+    })
+    .expect("build whitespace protocol");
+
+    let proto_bytes = built.protocol.to_protobuf().expect("to_protobuf");
+    let protocol = Protocol::from_protobuf(&proto_bytes).expect("load protocol");
+    let js_src = emit_js_ssr_from_protobuf(
+        &proto_bytes,
+        &JsSsrOptions {
+            plugin: JsSsrPlugin::WebUI,
+            ..JsSsrOptions::default()
+        },
+    )
+    .expect("emit js ssr");
+    let js_path = dir.path().join("ws.ssr.mjs");
+    fs::write(&js_path, &js_src).expect("write js");
+
+    let states = vec![
+        json!({ "title": "hi", "show": true, "items": [{ "label": "A" }, { "label": "B" }] }),
+        json!({ "title": "x\ny", "show": false, "items": [] }),
+    ];
+    let raw_states: Vec<String> = states
+        .iter()
+        .map(|v| serde_json::to_string(v).expect("json"))
+        .collect();
+    let nonce = test_nonce();
+    let js_outputs = run_node_batch(&js_path, &raw_states, &nonce);
+    let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+    let mut tape_buf = JsonTapeBuf::new();
+
+    for (idx, (state, raw)) in states.iter().zip(raw_states.iter()).enumerate() {
+        let opts = RenderOptions::new("index.html", "/").with_nonce(&nonce);
+
+        let mut val_w = StringWriter::default();
+        handler
+            .render(&protocol, state, &opts, &mut val_w)
+            .expect("rust value render");
+
+        let tape = tape_buf.parse(raw).expect("parse tape");
+        let mut tape_w = StringWriter::default();
+        handler
+            .render(&protocol, &tape, &opts, &mut tape_w)
+            .expect("rust tape render");
+
+        assert_eq!(
+            val_w.0, tape_w.0,
+            "Value vs JsonTape mismatch at state {idx}"
+        );
+        assert_eq!(
+            val_w.0, js_outputs[idx],
+            "Rust vs AOT-JS mismatch at state {idx}"
+        );
+        // Ordinary `<div>` strips formatting newlines; `<pre>` preserves them!
+        if idx == 0 {
+            assert!(
+                val_w.0.contains("<span>A</span><i>!</i>"),
+                "ordinary div strips newlines"
+            );
+            assert!(
+                val_w.0.contains("\n    <span>A</span>\n    <i>!</i>\n  "),
+                "<pre> shared named repeat preserves newlines"
+            );
+            assert!(
+                val_w.0.contains(
+                    "<listing id=\"lst\">\n  <code>\n    <span>hi</span>\n  </code>\n</listing>"
+                ),
+                "<listing> preserves nested formatting newlines"
+            );
+        }
+    }
+}

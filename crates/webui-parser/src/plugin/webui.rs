@@ -3058,6 +3058,23 @@ fn finalize_template_section(
     Ok(cond_contexts)
 }
 
+/// Returns true when HTML5 parsing removes this leading text node completely
+/// (a lone initial line break immediately after `<pre>`, `<textarea>`, or `<listing>`).
+#[inline]
+fn is_ignored_initial_lf(text: &str, text_mode: FragmentTextMode, index: usize) -> bool {
+    if index != 0 || !text_mode.ignore_initial_lf {
+        return false;
+    }
+    if matches!(text, "\n" | "\r\n" | "\r") {
+        return true;
+    }
+    text.contains('&')
+        && matches!(
+            html_escape::decode_html_entities(text).as_ref(),
+            "\n" | "\r\n" | "\r"
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_fragment_children(
     nodes: &[FragmentNode],
@@ -3117,11 +3134,13 @@ fn process_fragment_children(
                         || !crate::is_formatting_whitespace(&static_text))
                 {
                     out.push_str(&static_text);
-                    if !previous_emitted_text {
+                    if !is_ignored_initial_lf(&static_text, text_mode, index)
+                        && !previous_emitted_text
+                    {
                         child_index += 1;
                         ssr_children.node(ssr_layout, 3);
+                        previous_emitted_text = true;
                     }
-                    previous_emitted_text = true;
                 }
             }
             index += consumed;
@@ -3167,11 +3186,11 @@ fn process_fragment_children(
                     && (text_mode.preserve_whitespace || !crate::is_formatting_whitespace(text))
                 {
                     out.push_str(text);
-                    if !previous_emitted_text {
+                    if !is_ignored_initial_lf(text, text_mode, index) && !previous_emitted_text {
                         child_index += 1;
                         ssr_children.node(ssr_layout, 3);
+                        previous_emitted_text = true;
                     }
-                    previous_emitted_text = true;
                 }
             }
             FragmentNode::Element(element) => {

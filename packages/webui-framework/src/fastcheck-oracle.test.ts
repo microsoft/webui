@@ -6,6 +6,21 @@ import { describe, test } from 'node:test';
 import fc from 'fast-check';
 import { createRepeatKeyState, dotWalk, syncRepeat } from './element/diff.js';
 import type { RepeatBinding, RepeatHost, ScopeFrame, TemplateInstance } from './element/types.js';
+import {
+  enqueueRender,
+  finishRender,
+  flushRender,
+  RENDER,
+} from './render-scheduler.js';
+import {
+  destroyRenderWork,
+  finishRenderWork,
+  observingRender,
+  queueRenderWork,
+  renderWork,
+  UPDATE_WORK,
+  whenRendered,
+} from './render-completion.js';
 
 const utf8 = new TextEncoder();
 
@@ -256,6 +271,122 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
         }
       }),
       { numRuns: 150, seed: 0x0f01_2345 },
+    );
+  });
+
+  test('render-completion solo, promotion, overlapping waits, throws, and disconnect/destroy settle cleanly without observer leaks', async () => {
+    if (typeof globalThis.HTMLElement === 'undefined') {
+      Object.defineProperty(globalThis, 'HTMLElement', { value: class {}, configurable: true });
+    }
+    class ModelHost extends HTMLElement {
+      override readonly nodeType = 1;
+      parent: ModelHost | null = null;
+      connected = true;
+      shouldThrow = false;
+      override get parentElement(): ModelHost | null { return this.parent; }
+      override get parentNode(): ParentNode | null { return this.parent; }
+      override get assignedSlot(): HTMLSlotElement | null { return null; }
+      override get localName(): string { return 'model-host'; }
+      override get isConnected(): boolean { return this.connected; }
+      override getRootNode(): Node { return this; }
+      override contains(other: Node | null): boolean { return other === this; }
+      [RENDER](): void {
+        finishRender(this);
+        if (this.shouldThrow) {
+          this.shouldThrow = false;
+          throw new Error('model-render-boom');
+        }
+      }
+    }
+
+    type Step =
+      | { op: 'queue'; who: 0 | 1; mode: 'sched' | 'gate' }
+      | { op: 'wait'; who: 0 | 1; cb: boolean }
+      | { op: 'flush'; who: 0 | 1; fail: boolean }
+      | { op: 'finishGate'; who: 0 | 1 }
+      | { op: 'disconnect'; who: 0 | 1; reconnect: boolean }
+      | { op: 'destroy'; who: 0 | 1 };
+
+    const arbStep: fc.Arbitrary<Step> = fc.oneof(
+      fc.record({ op: fc.constant('queue' as const), who: fc.constantFrom(0 as const, 1 as const), mode: fc.constantFrom('sched' as const, 'gate' as const) }),
+      fc.record({ op: fc.constant('wait' as const), who: fc.constantFrom(0 as const, 1 as const), cb: fc.boolean() }),
+      fc.record({ op: fc.constant('flush' as const), who: fc.constantFrom(0 as const, 1 as const), fail: fc.boolean() }),
+      fc.record({ op: fc.constant('finishGate' as const), who: fc.constantFrom(0 as const, 1 as const) }),
+      fc.record({ op: fc.constant('disconnect' as const), who: fc.constantFrom(0 as const, 1 as const), reconnect: fc.boolean() }),
+      fc.record({ op: fc.constant('destroy' as const), who: fc.constantFrom(0 as const, 1 as const) }),
+    );
+
+    await fc.assert(
+      fc.asyncProperty(fc.array(arbStep, { minLength: 1, maxLength: 18 }), async steps => {
+        const parent = new ModelHost();
+        const child = new ModelHost();
+        child.parent = parent;
+        const hosts: [ModelHost, ModelHost] = [parent, child];
+        const settled: Array<{ cb: boolean; state: 'pending' | 'ok' | 'err'; value?: unknown }> = [];
+
+        for (const step of steps) {
+          const h = hosts[step.who];
+          switch (step.op) {
+            case 'queue':
+              if (!h.connected) break;
+              if (step.mode === 'sched') enqueueRender(h);
+              else queueRenderWork(h, UPDATE_WORK);
+              break;
+            case 'wait': {
+              const rec: { cb: boolean; state: 'pending' | 'ok' | 'err'; value?: unknown } = {
+                cb: step.cb,
+                state: 'pending',
+              };
+              settled.push(rec);
+              const p = step.cb ? whenRendered(h, undefined, () => 'cb-ok') : whenRendered(h);
+              void p.then(
+                v => { rec.state = 'ok'; rec.value = v; },
+                e => { rec.state = 'err'; rec.value = e; },
+              );
+              break;
+            }
+            case 'flush':
+              h.shouldThrow = step.fail;
+              try { flushRender(h); } catch { /* expected when step.fail */ }
+              h.shouldThrow = false;
+              break;
+            case 'finishGate':
+              finishRenderWork(h, UPDATE_WORK);
+              break;
+            case 'disconnect':
+              h.connected = step.reconnect;
+              renderWork?.c(h);
+              break;
+            case 'destroy':
+              h.connected = false;
+              destroyRenderWork(h);
+              break;
+          }
+        }
+
+        // Drain all remaining work on both hosts so every non-abandoned wait settles.
+        for (const h of hosts) {
+          h.shouldThrow = false;
+          try { flushRender(h); } catch { /* ignore */ }
+          finishRenderWork(h, UPDATE_WORK);
+        }
+        await Promise.resolve();
+        await Promise.resolve();
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        // Callback waits must ALWAYS settle (either 'cb-ok', undefined on cancellation, or rejected on throw).
+        for (const rec of settled) {
+          if (rec.cb) {
+            assert.notEqual(rec.state, 'pending', 'callback wait must never hang after work drains');
+            if (rec.state === 'ok') {
+              assert.ok(rec.value === 'cb-ok' || rec.value === undefined);
+            }
+          }
+        }
+        // Observer must retire cleanly once all work has drained.
+        assert.equal(observingRender, false, 'observer must retire with zero leaked state');
+      }),
+      { numRuns: 100, seed: 0x7e57_5010 },
     );
   });
 });

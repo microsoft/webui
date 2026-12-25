@@ -432,3 +432,206 @@ fn extracted_directives_and_shared_named_repeats_preserve_enclosing_pre_whitespa
     assert_eq!(collect_raw(loop_ids[1]), "\n  <span></span>\n  <b>!</b>\n");
     Ok(())
 }
+
+#[test]
+fn initial_lf_before_directive_inside_pre_and_listing_preserves_client_slot_order() -> Result<()> {
+    for (tag, newline) in [("pre", "\n"), ("listing", "\r\n"), ("pre", "&#10;")] {
+        let source =
+            format!("<{tag}>{newline}<if condition=\"show\"><span>A</span></if><b>B</b></{tag}>");
+        let meta = compile_to_metadata("test-whitespace", source.as_str().into(), Vec::new())?;
+        assert_eq!(
+            meta.root.html,
+            format!("<{tag}>{newline}<b>B</b></{tag}>"),
+            "serialized HTML for <{tag}> must keep the raw initial LF"
+        );
+        assert_eq!(meta.root.condition_slots.len(), 1);
+        assert_eq!(
+            meta.root.condition_slots[0].parent_index, 1,
+            "conditional must be a direct child of <{tag}>"
+        );
+        assert_eq!(
+            meta.root.condition_slots[0].before_index, 0,
+            "ignored initial LF after <{tag}> must not shift conditional past <b>"
+        );
+    }
+
+    // Two newlines after `<pre>`: HTML5 strips only the first, leaving one real Text node.
+    let double_lf = "<pre>\n\n<if condition=\"show\"><span>A</span></if><b>B</b></pre>";
+    let double_meta = compile_to_metadata("test-whitespace", double_lf.into(), Vec::new())?;
+    assert_eq!(double_meta.root.condition_slots[0].before_index, 1);
+    Ok(())
+}
+
+#[test]
+fn named_for_with_lazy_if_keeps_ssr_and_client_lazy_ids_aligned_across_pre() -> Result<()> {
+    use webui_protocol::web_ui_fragment::Fragment;
+
+    // Whitespace-insensitive named loop containing `<if lazy>` used normally and under `<pre>`:
+    // neither SSR nor client should recompile it or mint a second lazy ID.
+    let insensitive = concat!(
+        "<div><for id=\"items\" each=\"x in xs\"><if condition=\"x.ok\" lazy><span>{{x.v}}</span></if></for></div>",
+        "<pre><for id=\"items\" each=\"x in ys\" /></pre>",
+    );
+    let client_meta = compile_to_metadata("lazy-host", insensitive.into(), Vec::new())?;
+    assert_eq!(client_meta.lazy.len(), 1, "client must emit only ::lazy:@0");
+    assert_eq!(
+        client_meta.root.repeats[0].block_index, client_meta.root.repeats[1].block_index,
+        "client must share block index for whitespace-insensitive named repeat"
+    );
+
+    let mut parser = crate::HtmlParser::with_plugin(Box::new(super::WebUIParserPlugin::new()));
+    parser
+        .component_registry_mut()
+        .register_component(crate::ComponentRegistration::new(
+            "lazy-host",
+            insensitive,
+            None,
+            true,
+        ))?;
+    parser.parse("entry", "<lazy-host></lazy-host>")?;
+    let records = parser.into_fragment_records();
+    let host_loops: Vec<&str> = records["lazy-host"]
+        .fragments
+        .iter()
+        .filter_map(|f| match f.fragment.as_ref() {
+            Some(Fragment::ForLoop(r)) => Some(r.fragment_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(host_loops.len(), 2);
+    assert_eq!(
+        host_loops[0], host_loops[1],
+        "SSR must share the single fragment ID for whitespace-insensitive named repeat"
+    );
+    let ssr_lazy_ids: Vec<&str> = records
+        .keys()
+        .filter(|id| id.contains("::lazy:"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        ssr_lazy_ids,
+        vec![client_meta.lazy[0].id.as_str()],
+        "SSR and client lazy IDs must stay 1:1 aligned"
+    );
+
+    // Whitespace-sensitive named loop containing `<if lazy>` used in both modes:
+    // both SSR and client mint matching lazy IDs for both variants.
+    let sensitive = concat!(
+        "<div><for id=\"rows\" each=\"x in xs\">\n  <if condition=\"x.ok\" lazy>\n    <span>{{x.v}}</span>\n  </if>\n</for></div>",
+        "<pre><for id=\"rows\" each=\"x in ys\" /></pre>",
+    );
+    let sens_client = compile_to_metadata("sens-host", sensitive.into(), Vec::new())?;
+    assert_eq!(sens_client.lazy.len(), 2);
+    let mut sens_parser = crate::HtmlParser::with_plugin(Box::new(super::WebUIParserPlugin::new()));
+    sens_parser
+        .component_registry_mut()
+        .register_component(crate::ComponentRegistration::new(
+            "sens-host",
+            sensitive,
+            None,
+            true,
+        ))?;
+    sens_parser.parse("entry", "<sens-host></sens-host>")?;
+    let sens_records = sens_parser.into_fragment_records();
+    let mut sens_ssr_lazy: Vec<&str> = sens_records
+        .keys()
+        .filter(|id| id.contains("::lazy:"))
+        .map(String::as_str)
+        .collect();
+    sens_ssr_lazy.sort_unstable();
+    let mut sens_client_lazy: Vec<&str> = sens_client.lazy.iter().map(|d| d.id.as_str()).collect();
+    sens_client_lazy.sort_unstable();
+    assert_eq!(sens_ssr_lazy, sens_client_lazy);
+    Ok(())
+}
+
+#[test]
+fn named_for_whitespace_variants_preserve_inlined_light_dom_style_deps() -> Result<()> {
+    use webui_protocol::web_ui_fragment::Fragment;
+
+    // 1. Preserve-only named repeat (`used_modes == 2`) renamed from `~ws` to base ID
+    // must carry its `inlined_style_deps` under the rewritten base ID.
+    let mut parser = crate::HtmlParser::with_plugin(Box::new(super::WebUIParserPlugin::new()));
+    parser.set_inline_scriptless_light_dom(true);
+    parser
+        .component_registry_mut()
+        .register_component(crate::ComponentRegistration::new(
+            "leaf-pill",
+            "<template><span class=\"pill\">{{label}}</span></template>",
+            Some(".pill { color: red; }"),
+            false,
+        ))?;
+    parser
+        .component_registry_mut()
+        .register_component(crate::ComponentRegistration::new(
+            "pre-owner",
+            "<template><pre><for id=\"pills\" each=\"p in items\">\n  <leaf-pill label=\"{{p}}\"></leaf-pill>\n</for></pre></template>",
+            None,
+            true,
+        ))?;
+    parser.parse("entry", "<pre-owner></pre-owner>")?;
+    let style_deps = parser.inlined_style_deps().clone();
+    let records = parser.into_fragment_records();
+    let loop_id = records["pre-owner"]
+        .fragments
+        .iter()
+        .find_map(|f| match f.fragment.as_ref() {
+            Some(Fragment::ForLoop(r)) => Some(r.fragment_id.as_str()),
+            _ => None,
+        })
+        .expect("preserve-only named loop");
+    assert!(
+        !loop_id.ends_with("~ws"),
+        "preserve-only ID must rename to base"
+    );
+    assert!(
+        style_deps
+            .get(loop_id)
+            .is_some_and(|deps| deps.iter().any(|(_, tag)| tag == "leaf-pill")),
+        "renamed preserve-only loop must retain leaf-pill inlined_style_deps: {style_deps:?}"
+    );
+
+    // 2. Cross-mode named repeat defined inside `<if lazy>` and reused eagerly under `<pre>`:
+    // the rebuilt `~ws` variant must also publish `inlined_style_deps` for `leaf-pill`.
+    let mut parser2 = crate::HtmlParser::with_plugin(Box::new(super::WebUIParserPlugin::new()));
+    parser2.set_inline_scriptless_light_dom(true);
+    parser2
+        .component_registry_mut()
+        .register_component(crate::ComponentRegistration::new(
+            "leaf-pill",
+            "<template><span class=\"pill\">{{label}}</span></template>",
+            Some(".pill { color: red; }"),
+            false,
+        ))?;
+    parser2
+        .component_registry_mut()
+        .register_component(crate::ComponentRegistration::new(
+            "cross-owner",
+            concat!(
+                "<template>",
+                "<if condition=\"lazyOpen\" lazy><for id=\"pills\" each=\"p in a\">\n  <leaf-pill label=\"{{p}}\"></leaf-pill>\n</for></if>",
+                "<pre><for id=\"pills\" each=\"p in b\" /></pre>",
+                "</template>",
+            ),
+            None,
+            true,
+        ))?;
+    parser2.parse("entry", "<cross-owner></cross-owner>")?;
+    let deps2 = parser2.inlined_style_deps().clone();
+    let records2 = parser2.into_fragment_records();
+    let eager_pre_loop_id = records2["cross-owner"]
+        .fragments
+        .iter()
+        .find_map(|f| match f.fragment.as_ref() {
+            Some(Fragment::ForLoop(r)) => Some(r.fragment_id.as_str()),
+            _ => None,
+        })
+        .expect("eager <pre> named loop reference");
+    assert!(
+        deps2
+            .get(eager_pre_loop_id)
+            .is_some_and(|deps| deps.iter().any(|(_, tag)| tag == "leaf-pill")),
+        "rebuilt whitespace variant {eager_pre_loop_id:?} must preserve leaf-pill inlined_style_deps: {deps2:?}"
+    );
+    Ok(())
+}
