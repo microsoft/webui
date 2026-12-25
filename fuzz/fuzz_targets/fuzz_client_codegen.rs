@@ -5,12 +5,12 @@
 
 use libfuzzer_sys::fuzz_target;
 use std::collections::HashMap;
-use webui_codegen_js::{emit_js_client, emit_js_client_from_protobuf, JsClientOptions};
+use webui_codegen_js::{emit_client, emit_client_from_protobuf, JsClientOptions};
 use webui_protocol::{ComponentData, WebUIProtocol};
 
 fuzz_target!(|data: &[u8]| {
     let opts = JsClientOptions::default();
-    let _ = emit_js_client_from_protobuf(data, &opts);
+    let _ = emit_client_from_protobuf(data, &opts);
 
     if let Ok(template_json) = std::str::from_utf8(data) {
         let mut components = HashMap::new();
@@ -26,6 +26,6 @@ fuzz_target!(|data: &[u8]| {
             build_id: "sha256:fuzz".to_owned(),
             ..Default::default()
         };
-        let _ = emit_js_client(&proto, &opts);
+        let _ = emit_client(&proto, &opts);
     }
 });
