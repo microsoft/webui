@@ -1976,12 +1976,11 @@ export class TemplateElement extends HTMLElement {
         if (!bpOnly) for (const inst of insts) this.$disposeInstance(inst, 2);
         rep.bpUniform = undefined;
         componentStyleRuntime?.cb?.([container]);
-        const wipe = () => {
+        withRenderRemoval(a, null, () => {
           container.textContent = '';
           if (keepLead) container.appendChild(lead!);
           container.appendChild(a);
-        };
-        bpOnly ? wipe() : withRenderRemoval(a, null, wipe);
+        });
         return true;
       }
       if (noFallback) return false;
@@ -2012,7 +2011,7 @@ export class TemplateElement extends HTMLElement {
           if (repeat.keyState) clearRepeatKeyState(repeat.keyState);
         }
       }
-      if (removeNodes === true) removeInstanceNodes(instance);
+      if (removeNodes === true) removeInstanceNodes(instance.nodes);
       for (const slot of instance.conds) {
         if (slot && (slot as TemplateInstance).meta) (stack ??= []).push(slot as TemplateInstance);
       }
@@ -2088,15 +2087,14 @@ function withRenderRemoval(start: Node, end: Node | null | undefined, fn: () => 
   }
 }
 
-function removeInstanceNodes({ nodes, meta }: TemplateInstance): void {
+function removeInstanceNodes(nodes: readonly Node[]): void {
   componentStyleRuntime?.cb?.(nodes);
-  const work = meta.bp ? undefined : renderWork;
   for (const node of nodes) {
-    const prev = work?.m(node);
+    const prev = renderWork?.m(node);
     try {
       node.parentNode?.removeChild(node);
     } finally {
-      work?.u(prev);
+      renderWork?.u(prev);
     }
   }
 }
@@ -3355,7 +3353,14 @@ function replaceInstanceContainer(
   walkInstances(instance, current => {
     if (current.container === previous) current.container = next;
     for (const repeat of current.repeats) {
-      if (repeat.container === previous) repeat.container = next;
+      if (repeat.container === previous) {
+        repeat.container = next;
+        if (repeat.bpUniform) {
+          for (const child of repeat.instances) {
+            if (child.container === previous) child.container = next;
+          }
+        }
+      }
     }
   }, true);
 }

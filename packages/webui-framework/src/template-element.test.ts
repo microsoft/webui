@@ -5493,3 +5493,226 @@ test('build-time meta.bp ($mb and $bp) patches primitives, null/undefined, NaN, 
     fakeDoc.importNode = origIN;
   }
 });
+
+test('blueprint row removal and bulk clear track dynamically appended WebUI descendants for $whenRendered', async () => {
+  const rc = await import('./render-completion.js');
+
+  for (const mode of ['single', 'bulk'] as const) {
+    const parent = new TemplateElement();
+    Object.defineProperty(parent, 'isConnected', { value: true, writable: true, configurable: true });
+
+    const child = new TemplateElement();
+    let childConnected = true;
+    Object.defineProperty(child, 'isConnected', { get: () => childConnected, configurable: true });
+
+    type FakeNode = {
+      nodeType: number;
+      parentNode: FakeNode | null;
+      childNodes: FakeNode[];
+      readonly firstChild: FakeNode | null;
+      readonly lastChild: FakeNode | null;
+      readonly nextSibling: FakeNode | null;
+      textContent: string;
+      appendChild(n: FakeNode): FakeNode;
+      removeChild(n: FakeNode): FakeNode;
+    };
+
+    const disconnectSubtree = (node: FakeNode): void => {
+      if ((node as unknown) === child) {
+        childConnected = false;
+        rc.renderWork?.c(child);
+      }
+      for (const c of node.childNodes) disconnectSubtree(c);
+    };
+
+    const makeNode = (nodeType: number): FakeNode => {
+      const n: FakeNode = {
+        nodeType,
+        parentNode: null,
+        childNodes: [],
+        get firstChild() { return this.childNodes[0] ?? null; },
+        get lastChild() { return this.childNodes[this.childNodes.length - 1] ?? null; },
+        get nextSibling() {
+          const p = this.parentNode;
+          if (!p) return null;
+          const i = p.childNodes.indexOf(this);
+          return i >= 0 ? (p.childNodes[i + 1] ?? null) : null;
+        },
+        get textContent() { return ''; },
+        set textContent(v: string) {
+          if (v === '') {
+            const removed = this.childNodes.splice(0);
+            for (const c of removed) {
+              c.parentNode = null;
+              disconnectSubtree(c);
+            }
+          }
+        },
+        appendChild(c: FakeNode) {
+          c.parentNode = this;
+          this.childNodes.push(c);
+          return c;
+        },
+        removeChild(c: FakeNode) {
+          const i = this.childNodes.indexOf(c);
+          if (i >= 0) this.childNodes.splice(i, 1);
+          c.parentNode = null;
+          disconnectSubtree(c);
+          return c;
+        },
+      };
+      return n;
+    };
+
+    const container = makeNode(1);
+    container.parentNode = parent as unknown as FakeNode;
+    const anchor = makeNode(8);
+    const row1 = makeNode(1);
+    const row2 = makeNode(1);
+    container.appendChild(anchor);
+    container.appendChild(row1);
+    container.appendChild(row2);
+
+    // Application code dynamically appends a WebUI descendant inside blueprint row1.
+    row1.appendChild(child as unknown as FakeNode);
+    Object.defineProperty(child, 'parentNode', { value: row1, configurable: true });
+    Object.defineProperty(child, 'parentElement', { value: row1, configurable: true });
+
+    const bpMeta: TemplateBlockMeta = {
+      h: '<tr><td></td></tr>',
+      fs: 3,
+      bp: [[0], [1], [], ['label'], [], []],
+    };
+    const inst1: TemplateInstance = {
+      meta: bpMeta,
+      container: container as unknown as ParentNode & Node,
+      nodes: [row1 as unknown as Node],
+      targets: [], conds: [], repeats: [],
+    };
+    const inst2: TemplateInstance = {
+      meta: bpMeta,
+      container: container as unknown as ParentNode & Node,
+      nodes: [row2 as unknown as Node],
+      targets: [], conds: [], repeats: [],
+    };
+    const rep: RepeatBinding = {
+      collection: 'rows', itemVar: 'row', blockIndex: 0,
+      container: container as unknown as ParentNode & Node,
+      start: anchor as unknown as Comment,
+      owner: { meta: { h: '' }, container: container as unknown as ParentNode & Node, nodes: [], targets: [], conds: [], repeats: [] },
+      instances: [inst1, inst2],
+      bpUniform: true,
+    };
+
+    rc.queueRenderWork(parent, rc.UPDATE_WORK);
+    rc.queueRenderWork(child, rc.UPDATE_WORK);
+    const waited = rc.whenRendered(parent, undefined, () => `done-${mode}`);
+    await Promise.resolve();
+
+    const prev = rc.renderWork?.n(parent);
+    if (mode === 'single') {
+      parent.$removeInstance(inst1);
+    } else {
+      assert.equal(parent.$rr(rep, container as unknown as ParentNode & Node), true);
+    }
+    rc.finishRenderWork(child, rc.UPDATE_WORK);
+    rc.finishRenderWork(parent, rc.UPDATE_WORK);
+    rc.renderWork?.l(parent, prev);
+
+    assert.equal(
+      await waited,
+      `done-${mode}`,
+      `parent $whenRendered() must resolve instead of abandoning on blueprint ${mode} removal`,
+    );
+    assert.equal(rc.observingRender, false);
+  }
+});
+
+test('relocating a parent block with a top-level bpUniform repeat updates every row container off the staging fragment', () => {
+  type RelocNode = {
+    nodeType: number;
+    parentNode: RelocNode | null;
+    childNodes: RelocNode[];
+    readonly firstChild: RelocNode | null;
+    readonly lastChild: RelocNode | null;
+    readonly nextSibling: RelocNode | null;
+    insertBefore(c: RelocNode, ref: RelocNode | null): RelocNode;
+  };
+  const makeReloc = (nodeType: number): RelocNode => ({
+    nodeType,
+    parentNode: null,
+    childNodes: [],
+    get firstChild() { return this.childNodes[0] ?? null; },
+    get lastChild() { return this.childNodes[this.childNodes.length - 1] ?? null; },
+    get nextSibling() {
+      const p = this.parentNode;
+      if (!p) return null;
+      const i = p.childNodes.indexOf(this);
+      return i >= 0 ? (p.childNodes[i + 1] ?? null) : null;
+    },
+    insertBefore(c: RelocNode, ref: RelocNode | null) {
+      if (c.nodeType === 11) {
+        for (const sub of c.childNodes.splice(0)) this.insertBefore(sub, ref);
+        return c;
+      }
+      if (c.parentNode) {
+        const old = c.parentNode.childNodes.indexOf(c);
+        if (old >= 0) c.parentNode.childNodes.splice(old, 1);
+      }
+      const idx = ref ? this.childNodes.indexOf(ref) : this.childNodes.length;
+      c.parentNode = this;
+      this.childNodes.splice(idx < 0 ? this.childNodes.length : idx, 0, c);
+      return c;
+    },
+  });
+
+  const staging = makeReloc(11);
+  const liveContainer = makeReloc(1);
+  const anchor = makeReloc(8);
+  const r0 = makeReloc(1);
+  const r1 = makeReloc(1);
+  staging.insertBefore(anchor, null);
+  staging.insertBefore(r0, null);
+  staging.insertBefore(r1, null);
+
+  const bpMeta: TemplateBlockMeta = {
+    h: '<div></div>', fs: 3, bp: [[], [0], [], ['label'], [], []],
+  };
+  const host = new TemplateElement();
+  const condInst: TemplateInstance = {
+    meta: { h: '' },
+    container: staging as unknown as ParentNode & Node,
+    nodes: [anchor as unknown as Node],
+    targets: [], conds: [], repeats: [],
+  };
+  const rowInst0: TemplateInstance = {
+    meta: bpMeta,
+    container: staging as unknown as ParentNode & Node,
+    parent: condInst,
+    nodes: [r0 as unknown as Node],
+    targets: [], conds: [], repeats: [],
+  };
+  const rowInst1: TemplateInstance = {
+    meta: bpMeta,
+    container: staging as unknown as ParentNode & Node,
+    parent: condInst,
+    nodes: [r1 as unknown as Node],
+    targets: [], conds: [], repeats: [],
+  };
+  const rep: RepeatBinding = {
+    collection: 'rows', itemVar: 'row', blockIndex: 0,
+    container: staging as unknown as ParentNode & Node,
+    start: anchor as unknown as Comment,
+    owner: condInst,
+    instances: [rowInst0, rowInst1],
+    bpUniform: true,
+  };
+  condInst.repeats.push(rep);
+
+  host.$insertInstanceBefore(null, liveContainer as unknown as ParentNode & Node, condInst);
+  assert.equal(condInst.container, liveContainer as unknown as ParentNode & Node);
+  assert.equal(rep.container, liveContainer as unknown as ParentNode & Node);
+  assert.equal(rowInst0.container, liveContainer as unknown as ParentNode & Node);
+  assert.equal(rowInst1.container, liveContainer as unknown as ParentNode & Node);
+  assert.equal(staging.childNodes.length, 0);
+});

@@ -650,7 +650,8 @@ function createRenderObserver() {
     node: Node,
     end?: Node | null,
   ): Set<Node> | undefined {
-    if (executing.length) promoteSolo();
+    // While solo is active, no descendant has enrolled render work to protect.
+    if (solo) return removing;
     const previous = removing;
     if (observingRender && active) {
       const s = removing = new Set<Node>();
@@ -781,7 +782,7 @@ function createRenderObserver() {
       try {
         target[RENDER]();
       } catch (error) {
-        if (solo) failRenderWork(target, error, true);
+        failRenderWork(target, error, true);
         throw error;
       } finally {
         leaveRenderWork(target, previous);

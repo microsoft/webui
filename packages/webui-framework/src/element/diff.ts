@@ -557,77 +557,81 @@ function reconcileByKey(
       ref = tail ? tail.nextSibling : container.firstChild;
     }
     const map = state.map;
-    for (let i = start; i < oldEnd; i++) map.set(oldKeys[i], i);
-    // Pure insertion (`start === oldEnd`, e.g. prepend) or pure replacement (0 reused keys in middle)
-    // on blueprint-eligible rows: mount detached first, then remove old rows & insert in one pass.
-    let pureBatch = !!host.$mb && !!m0?.bp && (start === oldEnd || midNewLen > 1);
-    if (pureBatch && oldEnd > start) {
-      for (let i = start; i < newEnd; i++) if (map.has(nextKeys[i])) { pureBatch = false; break; }
-    }
-    if (pureBatch) {
-      const nextCount = start + midNewLen + suffixLen;
-      const done = host.$mb!(
-        rep, items, start, newEnd, container, instances, start, ref,
-        () => {
-          map.clear();
-          if (oldEnd > start) {
-            if (oldEnd - start === oldLen && oldLen > 1 && host.$rr) host.$rr(rep, container);
-            else for (let i = start; i < oldEnd; i++) host.$removeInstance(instances[i]);
-            if (!ref) {
-              const tail = lastRepeatNode(rep, start);
-              ref = tail ? tail.nextSibling : container.firstChild;
-            }
-          }
-          if (nextCount > oldLen) instances.length = nextCount;
-          if (suffixLen && start + midNewLen !== oldEnd) instances.copyWithin(start + midNewLen, oldEnd, oldLen);
-          return ref;
-        },
-      );
-      if (done >= 0) {
-        if (done !== start + midNewLen) {
-          if (suffixLen) instances.copyWithin(done, start + midNewLen, nextCount);
-          nextKeys.copyWithin(done, newEnd, newLen);
-        }
-        instances.length = nextKeys.length = done + suffixLen;
-        if (oldEnd - start === oldLen && !rep.partial) rep.bpUniform = true;
-        if (anyDirty) {
-          for (let i = 0; i < start; i++) flushRow(host, instances[i], rep);
-          for (let i = done; i < instances.length; i++) flushRow(host, instances[i], rep);
-        }
-        commitKeyIdentity(state);
-        host.$changeStructure();
-        return;
-      }
-    }
-    rep.bpUniform = undefined;
-    midInstances = new Array<TemplateInstance>(midNewLen);
-    sources = new Int32Array(midNewLen);
-    let maxOld = -1;
-    for (let i = start; i < newEnd; i++) {
-      const key = nextKeys[i];
-      const oldIdx = map.get(key);
-      let instance: TemplateInstance | null;
-      if (oldIdx !== undefined) {
-        map.delete(key);
-        instance = instances[oldIdx];
-        if (rebindRow(instance, items[i], rep, full, m0, k0)) anyDirty = true;
-        if (oldIdx < maxOld) moved = true;
-        else maxOld = oldIdx;
-        sources[midCount] = oldIdx + 1;
-      } else {
-        instance = host.$createBlockInstance(rep.blockIndex, itemScope(rep, items[i]), rep.owner, container);
-        if (!instance) continue;
-        changed = true;
-      }
-      midInstances[midCount] = instance;
-      nextKeys[start + midCount++] = key;
-    }
-    if (map.size) {
-      changed = true;
-      if (map.size === oldLen && oldLen > 1 && host.$rr) host.$rr(rep, container);
-      else for (const oldIdx of map.values()) host.$removeInstance(instances[oldIdx]);
-    }
     map.clear();
+    try {
+      for (let i = start; i < oldEnd; i++) map.set(oldKeys[i], i);
+      // Pure insertion (`start === oldEnd`, e.g. prepend) or pure replacement (0 reused keys in middle)
+      // on blueprint-eligible rows: mount detached first, then remove old rows & insert in one pass.
+      let pureBatch = !!host.$mb && !!m0?.bp && (start === oldEnd || midNewLen > 1);
+      if (pureBatch && oldEnd > start) {
+        for (let i = start; i < newEnd; i++) if (map.has(nextKeys[i])) { pureBatch = false; break; }
+      }
+      if (pureBatch) {
+        const nextCount = start + midNewLen + suffixLen;
+        const done = host.$mb!(
+          rep, items, start, newEnd, container, instances, start, ref,
+          () => {
+            map.clear();
+            if (oldEnd > start) {
+              if (oldEnd - start === oldLen && oldLen > 1 && host.$rr) host.$rr(rep, container);
+              else for (let i = start; i < oldEnd; i++) host.$removeInstance(instances[i]);
+              if (!ref) {
+                const tail = lastRepeatNode(rep, start);
+                ref = tail ? tail.nextSibling : container.firstChild;
+              }
+            }
+            if (nextCount > oldLen) instances.length = nextCount;
+            if (suffixLen && start + midNewLen !== oldEnd) instances.copyWithin(start + midNewLen, oldEnd, oldLen);
+            return ref;
+          },
+        );
+        if (done >= 0) {
+          if (done !== start + midNewLen) {
+            if (suffixLen) instances.copyWithin(done, start + midNewLen, nextCount);
+            nextKeys.copyWithin(done, newEnd, newLen);
+          }
+          instances.length = nextKeys.length = done + suffixLen;
+          if (oldEnd - start === oldLen && !rep.partial) rep.bpUniform = true;
+          if (anyDirty) {
+            for (let i = 0; i < start; i++) flushRow(host, instances[i], rep);
+            for (let i = done; i < instances.length; i++) flushRow(host, instances[i], rep);
+          }
+          commitKeyIdentity(state);
+          host.$changeStructure();
+          return;
+        }
+      }
+      rep.bpUniform = undefined;
+      midInstances = new Array<TemplateInstance>(midNewLen);
+      sources = new Int32Array(midNewLen);
+      let maxOld = -1;
+      for (let i = start; i < newEnd; i++) {
+        const key = nextKeys[i];
+        const oldIdx = map.get(key);
+        let instance: TemplateInstance | null;
+        if (oldIdx !== undefined) {
+          map.delete(key);
+          instance = instances[oldIdx];
+          if (rebindRow(instance, items[i], rep, full, m0, k0)) anyDirty = true;
+          if (oldIdx < maxOld) moved = true;
+          else maxOld = oldIdx;
+          sources[midCount] = oldIdx + 1;
+        } else {
+          instance = host.$createBlockInstance(rep.blockIndex, itemScope(rep, items[i]), rep.owner, container);
+          if (!instance) continue;
+          changed = true;
+        }
+        midInstances[midCount] = instance;
+        nextKeys[start + midCount++] = key;
+      }
+      if (map.size) {
+        changed = true;
+        if (map.size === oldLen && oldLen > 1 && host.$rr) host.$rr(rep, container);
+        else for (const oldIdx of map.values()) host.$removeInstance(instances[oldIdx]);
+      }
+    } finally {
+      map.clear();
+    }
   }
 
   const nextCount = start + midCount + suffixLen;

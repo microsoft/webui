@@ -253,3 +253,182 @@ fn boundary_formatting_follows_ssr_whitespace_rules() -> Result<()> {
     assert_eq!(meta.blocks[0].html, "<b></b> tail\n");
     Ok(())
 }
+
+fn ssr_raw_text(html: &str) -> Result<String> {
+    use webui_protocol::web_ui_fragment::Fragment;
+    let mut parser = crate::HtmlParser::new();
+    parser.parse("entry", html)?;
+    let records = parser.into_fragment_records();
+    let mut out = String::new();
+    for frag in &records["entry"].fragments {
+        if let Some(Fragment::Raw(raw)) = frag.fragment.as_ref() {
+            out.push_str(&raw.value);
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn ssr_and_client_preserve_whitespace_across_all_exempted_tags_and_descendants() -> Result<()> {
+    // Table-driven parity across every whitespace-preserving element:
+    // newline-only formatting runs stay intact in both SSR and compiled `h`.
+    for tag in [
+        "pre",
+        "textarea",
+        "listing",
+        "script",
+        "style",
+        "template",
+        "xmp",
+        "plaintext",
+    ] {
+        let source = format!("<{tag}>\n  <span>a</span>\n  <span>b</span>\n</{tag}>");
+        let meta = compile_to_metadata("test-whitespace", source.as_str().into(), Vec::new())?;
+        assert_eq!(meta.root.html, source, "client `h` for <{tag}>");
+        if tag != "style" {
+            let ssr = ssr_raw_text(&source)?;
+            assert_eq!(ssr, source, "SSR raw output for <{tag}>");
+        }
+    }
+
+    // Nested descendants inherit preservation from enclosing `<pre>`.
+    let nested = "<pre><code>\n  <span>a</span>\n  <span>b</span>\n</code></pre>";
+    let nested_meta = compile_to_metadata("test-whitespace", nested.into(), Vec::new())?;
+    assert_eq!(nested_meta.root.html, nested);
+    assert_eq!(ssr_raw_text(nested)?, nested);
+
+    // Surrounding binding whitespace stays identical in both SSR and compiled client text runs.
+    let bound_pre = "<pre>\n  {{first}}\n  {{second}}\n</pre>";
+    let bound_meta = compile_to_metadata("test-whitespace", bound_pre.into(), Vec::new())?;
+    assert_eq!(bound_meta.root.html, "<pre></pre>");
+    assert_eq!(bound_meta.root.text_runs.len(), 1);
+    let mut parser = crate::HtmlParser::new();
+    parser.parse("entry", bound_pre)?;
+    let entry_frags = &parser.into_fragment_records()["entry"].fragments;
+    let ssr_pieces: Vec<String> = entry_frags
+        .iter()
+        .filter_map(|f| match f.fragment.as_ref() {
+            Some(webui_protocol::web_ui_fragment::Fragment::Raw(r)) => Some(r.value.clone()),
+            Some(webui_protocol::web_ui_fragment::Fragment::Signal(s)) => {
+                Some(format!("{{{{{}}}}}", s.value))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ssr_pieces.concat(), bound_pre);
+
+    // Declarative shadow-root `<template shadowrootmode="open">` must NOT preserve
+    // formatting whitespace in SSR (only inert `<template>` without `shadowrootmode` does).
+    let shadow =
+        "<template shadowrootmode=\"open\">\n  <div>\n    <span>a</span>\n  </div>\n</template>";
+    let ssr_shadow = ssr_raw_text(shadow)?;
+    assert_eq!(
+        ssr_shadow,
+        "<template shadowrootmode=\"open\"><div><span>a</span></div></template>"
+    );
+    Ok(())
+}
+
+#[test]
+fn extracted_directives_and_shared_named_repeats_preserve_enclosing_pre_whitespace() -> Result<()> {
+    use webui_protocol::web_ui_fragment::Fragment;
+
+    // Extracted `<if>` and nested `<for>` inside `<pre>` and `<listing>`.
+    for tag in ["pre", "listing"] {
+        let source = format!(
+            "<{tag}><if condition=\"show\">\n<span>A</span>\n<for each=\"x in xs\">\n<em>{{{{x}}}}</em>\n</for>\n<span>B</span>\n</if></{tag}>"
+        );
+        let meta = compile_to_metadata("test-whitespace", source.as_str().into(), Vec::new())?;
+        assert_eq!(meta.blocks.len(), 2, "expected if + for blocks for <{tag}>");
+        assert_eq!(
+            meta.blocks[0].html, "\n<span>A</span>\n\n<span>B</span>\n",
+            "client <if> block inside <{tag}>"
+        );
+        assert_eq!(
+            meta.blocks[1].html, "\n<em></em>\n",
+            "client nested <for> block inside <{tag}>"
+        );
+
+        let mut parser = crate::HtmlParser::new();
+        parser.parse("entry", &source)?;
+        let records = parser.into_fragment_records();
+        let if_id = records["entry"]
+            .fragments
+            .iter()
+            .find_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::IfCond(c)) => Some(c.fragment_id.as_str()),
+                _ => None,
+            })
+            .expect("if fragment");
+        let if_raw: String = records[if_id]
+            .fragments
+            .iter()
+            .filter_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::Raw(r)) => Some(r.value.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(if_raw, "\n<span>A</span>\n\n<span>B</span>\n");
+        let for_id = records[if_id]
+            .fragments
+            .iter()
+            .find_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::ForLoop(r)) => Some(r.fragment_id.as_str()),
+                _ => None,
+            })
+            .expect("nested for fragment");
+        let for_raw: String = records[for_id]
+            .fragments
+            .iter()
+            .filter_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::Raw(r)) => Some(r.value.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(for_raw, "\n<em></em>\n");
+    }
+
+    // Shared named `<for id="row">` defined outside `<pre>` and referenced inside `<pre>`
+    // specializes cleanly in BOTH client metadata and SSR fragment records.
+    let shared = concat!(
+        "<div><for id=\"row\" each=\"x in xs\">\n  <span>{{x}}</span>\n  <b>!</b>\n</for></div>",
+        "<pre><for id=\"row\" each=\"x in ys\" /></pre>",
+    );
+    let shared_meta = compile_to_metadata("test-whitespace", shared.into(), Vec::new())?;
+    assert_eq!(shared_meta.root.repeats.len(), 2);
+    let div_block = shared_meta.root.repeats[0].block_index;
+    let pre_block = shared_meta.root.repeats[1].block_index;
+    assert_ne!(div_block, pre_block);
+    assert_eq!(shared_meta.blocks[div_block].html, "<span></span><b>!</b>");
+    assert_eq!(
+        shared_meta.blocks[pre_block].html,
+        "\n  <span></span>\n  <b>!</b>\n"
+    );
+
+    let mut parser = crate::HtmlParser::new();
+    parser.parse("entry", shared)?;
+    let records = parser.into_fragment_records();
+    let loop_ids: Vec<&str> = records["entry"]
+        .fragments
+        .iter()
+        .filter_map(|f| match f.fragment.as_ref() {
+            Some(Fragment::ForLoop(r)) => Some(r.fragment_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(loop_ids.len(), 2);
+    assert_ne!(loop_ids[0], loop_ids[1]);
+    let collect_raw = |id: &str| -> String {
+        records[id]
+            .fragments
+            .iter()
+            .filter_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::Raw(r)) => Some(r.value.as_str()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(collect_raw(loop_ids[0]), "<span></span><b>!</b>");
+    assert_eq!(collect_raw(loop_ids[1]), "\n  <span></span>\n  <b>!</b>\n");
+    Ok(())
+}

@@ -18,13 +18,16 @@
           <a class="{{result.className}}" href="{{result.path}}">
             <div class="result-title">
               <for each="segment in result.titleSegments">
-                <if condition="segment.code">
-                  <if condition="segment.mark"><code class="result-segment"><mark>{{segment.text}}</mark></code></if>
-                  <if condition="!segment.mark"><code class="result-segment">{{segment.text}}</code></if>
-                </if>
-                <if condition="!segment.code">
-                  <if condition="segment.mark"><mark class="{{segment.className}}">{{segment.text}}</mark></if>
-                  <if condition="!segment.mark"><span class="{{segment.className}}">{{segment.text}}</span></if>
+                <if condition="segment.separator"> <span class="result-segment result-separator">{{segment.text}}</span> </if>
+                <if condition="!segment.separator">
+                  <if condition="segment.code">
+                    <if condition="segment.mark"><code class="result-segment"><mark>{{segment.text}}</mark></code></if>
+                    <if condition="!segment.mark"><code class="result-segment">{{segment.text}}</code></if>
+                  </if>
+                  <if condition="!segment.code">
+                    <if condition="segment.mark"><mark class="{{segment.className}}">{{segment.text}}</mark></if>
+                    <if condition="!segment.mark"><span class="{{segment.className}}">{{segment.text}}</span></if>
+                  </if>
                 </if>
               </for>
             </div>

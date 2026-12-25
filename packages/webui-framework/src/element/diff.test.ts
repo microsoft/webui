@@ -1881,4 +1881,213 @@ describe('syncRepeat scoped dp updates and default Object.is row skips', () => {
     assert.equal(aRep.instances.length, 3, 'throwing append must leave rep.instances dense with zero holes');
     assert.equal(aRep.instances.every(Boolean), true);
   });
+
+  test('failed keyed mount clears state.map so an increasing-key retry never removes live prefix or suffix rows', () => {
+    const container = new LinkedContainer();
+    const start = makeLinkedNode(8, 'wr');
+    container.insertBefore(start, null);
+    const rowMeta: TemplateInstance['meta'] = { h: '<li></li>', fs: 3, dp: { row: [1] } };
+    type Item = { id: number; explode?: boolean };
+    let items: Item[] = [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }];
+    const removed: number[] = [];
+
+    const host: RepeatHost = {
+      $resolveValue: () => items,
+      $hasStateRoot: () => true,
+      $createBlockInstance: (_b, scope, parent, cont) => {
+        const item = scope!.value as Item;
+        if (item.explode) throw new Error('boom-mid-mount');
+        return {
+          meta: rowMeta, scope, parent, container: cont,
+          nodes: [makeLinkedNode(1, `r-${item.id}`) as unknown as Node],
+          targets: [], conds: [], repeats: [],
+        };
+      },
+      $updateInstance: () => {},
+      $removeInstance: (inst) => {
+        removed.push((inst.scope!.value as Item).id);
+        for (const n of inst.nodes) (n as unknown as LinkedNode).parentNode?.removeChild(n as unknown as LinkedNode);
+      },
+      $changeStructure: () => {},
+      $insertInstanceBefore: insertLinkedInstanceBefore,
+    };
+    const owner: TemplateInstance = {
+      meta: { h: '' }, container: container as unknown as ParentNode & Node,
+      nodes: [], targets: [], conds: [], repeats: [],
+    };
+    const rep: RepeatBinding = {
+      collection: 'rows', itemVar: 'row', blockIndex: 0,
+      container: container as unknown as ParentNode & Node,
+      start: start as unknown as Comment, owner, instances: [],
+      keyState: createRepeatKeyState('id'), synced: true,
+    };
+
+    syncRepeat(host, rep);
+    assert.deepEqual(container.labels(), ['r-1', 'r-2', 'r-3', 'r-4']);
+
+    // Middle replacement throws during mount, after populating state.map with keys 2 and 3.
+    items = [items[0], { id: 99, explode: true }, items[3]];
+    assert.throws(() => syncRepeat(host, rep), /boom-mid-mount/);
+    assert.equal(rep.keyState!.map.size, 0, 'failed keyed mount must not retain stale map entries');
+
+    // Retry with strictly increasing numeric keys (hits the increasing-key shortcut in collectRepeatKeys):
+    // keys 1 and 2 are in the reused prefix and must NOT be removed as stale leftovers!
+    removed.length = 0;
+    items = [{ id: 1 }, { id: 2 }, { id: 5 }, { id: 6 }];
+    syncRepeat(host, rep);
+    assert.deepEqual(removed, [3, 4], 'only replaced keys 3 and 4 should be removed');
+    assert.deepEqual(container.labels(), ['r-1', 'r-2', 'r-5', 'r-6']);
+    assert.deepEqual(rep.keyState!.keys, [1, 2, 5, 6]);
+  });
+
+  test('bpUniform invariants across fresh batch mount, replacement, swap/delete, partial/fallback, clear/remount, and throwing patch retry', () => {
+    const container = new LinkedContainer();
+    const start = makeLinkedNode(8, 'wr');
+    container.insertBefore(start, null);
+    const bpMeta: TemplateInstance['meta'] = {
+      h: '<li></li>', fs: 3, dp: { row: [1] },
+      bp: [[], [0], [], ['label'], [], []],
+    };
+    type Row = { id: number; label: string; failPatch?: boolean };
+    let items: Row[] = [{ id: 1, label: 'a' }, { id: 2, label: 'b' }, { id: 3, label: 'c' }];
+    let forceMbFallback = false;
+    let patchCalls = 0;
+    const patchedLabels = new Map<TemplateInstance, string>();
+
+    const makeRow = (item: Row, parent: TemplateInstance, cont: ParentNode & Node): TemplateInstance => {
+      const node = makeLinkedNode(1, `${item.id}:${item.label}`);
+      const inst: TemplateInstance = {
+        meta: bpMeta,
+        scope: { name: 'row', value: item, known: true, u: 0 },
+        parent,
+        container: cont,
+        nodes: [node as unknown as Node],
+        targets: [], conds: [], repeats: [],
+      };
+      patchedLabels.set(inst, item.label);
+      return inst;
+    };
+
+    const host: RepeatHost = {
+      $resolveValue: () => items,
+      $hasStateRoot: () => true,
+      $createBlockInstance: (_b, scope, parent, cont) => makeRow(scope!.value as Row, parent, cont),
+      $mb: (rep, list, from, to, cont, out, outStart, ref, beforeInsert) => {
+        if (forceMbFallback) return -1;
+        const staged: TemplateInstance[] = [];
+        for (let i = from; i < to; i++) staged.push(makeRow(list[i] as Row, rep.owner, cont));
+        const insertRef = beforeInsert ? beforeInsert() : ref;
+        for (let i = 0; i < staged.length; i++) {
+          out[outStart + i] = staged[i];
+          insertLinkedInstanceBefore(insertRef, cont, staged[i]);
+        }
+        return outStart + staged.length;
+      },
+      $bp: (_rep, instances, list, count, d0, d1, lo, hi) => {
+        const step = count === 2 ? d1 - d0 : 1;
+        for (let i = lo; i <= hi; i += step) {
+          const row = list[i] as Row;
+          if (row.failPatch) throw new Error('patch-failed');
+          const inst = instances[i];
+          patchCalls++;
+          (inst.nodes[0] as unknown as LinkedNode).label = `${row.id}:${row.label}`;
+          patchedLabels.set(inst, row.label);
+          inst.scope!.u = 0;
+        }
+        return true;
+      },
+      $rr: (rep) => {
+        for (const inst of rep.instances) {
+          for (const n of inst.nodes) (n as unknown as LinkedNode).parentNode?.removeChild(n as unknown as LinkedNode);
+        }
+        rep.bpUniform = undefined;
+        return true;
+      },
+      $updateInstance: (inst) => {
+        const row = inst.scope!.value as Row;
+        if (row.failPatch) throw new Error('patch-failed');
+        patchCalls++;
+        (inst.nodes[0] as unknown as LinkedNode).label = `${row.id}:${row.label}`;
+        patchedLabels.set(inst, row.label);
+      },
+      $removeInstance: (inst) => {
+        for (const n of inst.nodes) (n as unknown as LinkedNode).parentNode?.removeChild(n as unknown as LinkedNode);
+      },
+      $changeStructure: () => {},
+      $insertInstanceBefore: insertLinkedInstanceBefore,
+    };
+
+    const owner: TemplateInstance = {
+      meta: { h: '' }, container: container as unknown as ParentNode & Node,
+      nodes: [], targets: [], conds: [], repeats: [],
+    };
+    const rep: RepeatBinding = {
+      collection: 'rows', itemVar: 'row', blockIndex: 0,
+      container: container as unknown as ParentNode & Node,
+      start: start as unknown as Comment, owner, instances: [],
+      keyState: createRepeatKeyState('id'), synced: true,
+    };
+
+    // 1. Fresh batch mount sets bpUniform = true.
+    syncRepeat(host, rep);
+    assert.equal(rep.bpUniform, true);
+    assert.deepEqual(container.labels(), ['1:a', '2:b', '3:c']);
+
+    // 2. Full keyed replacement preserves bpUniform = true.
+    items = [{ id: 10, label: 'x' }, { id: 20, label: 'y' }, { id: 30, label: 'z' }];
+    syncRepeat(host, rep);
+    assert.equal(rep.bpUniform, true);
+    assert.deepEqual(container.labels(), ['10:x', '20:y', '30:z']);
+
+    // 3. Keyed swap and delete via syncKeyedFast keep bpUniform = true.
+    items = [items[2], items[1], items[0]];
+    syncRepeat(host, rep);
+    assert.equal(rep.bpUniform, true);
+    assert.deepEqual(container.labels(), ['30:z', '20:y', '10:x']);
+
+    items = [items[0], items[2]];
+    syncRepeat(host, rep);
+    assert.equal(rep.bpUniform, true);
+    assert.deepEqual(container.labels(), ['30:z', '10:x']);
+
+    // 4. Throwing patch clears bpUniform and leaves scope.u dirty so next sync retries pending row work!
+    const failingRow: Row = { id: 10, label: 'x2', failPatch: true };
+    items = [items[0], failingRow];
+    assert.throws(() => syncRepeat(host, rep), /patch-failed/);
+    assert.equal(rep.bpUniform, undefined, 'throwing patch must leave bpUniform cleared');
+    assert.equal(rep.instances[1].scope!.u, 1, 'unpatched row must retain pending scope.u');
+
+    // Fix the same item reference in place: next sync must NOT skip row 1 via uniform fast-path!
+    failingRow.failPatch = false;
+    patchCalls = 0;
+    syncRepeat(host, rep);
+    assert.equal(patchCalls, 1, 'next sync must retry the pending dirty row');
+    assert.deepEqual(container.labels(), ['30:z', '10:x2']);
+
+    // 5. Clear clears bpUniform; remount restores it.
+    items = [];
+    syncRepeat(host, rep);
+    assert.equal(rep.bpUniform, undefined);
+    assert.deepEqual(container.labels(), []);
+
+    items = [{ id: 1, label: 'm1' }, { id: 2, label: 'm2' }];
+    syncRepeat(host, rep);
+    assert.equal(rep.bpUniform, true);
+
+    // 6. Partial mount clears bpUniform.
+    rep.partial = true;
+    items = [{ id: 3, label: 'p3' }, { id: 4, label: 'p4' }];
+    syncRepeat(host, rep);
+    assert.equal(rep.bpUniform, undefined);
+    rep.partial = undefined;
+
+    // 7. Fallback mount ($mb returning -1) leaves bpUniform cleared.
+    items = [];
+    syncRepeat(host, rep);
+    forceMbFallback = true;
+    items = [{ id: 5, label: 'f5' }, { id: 6, label: 'f6' }];
+    syncRepeat(host, rep);
+    assert.equal(rep.bpUniform, undefined);
+    assert.deepEqual(container.labels(), ['5:f5', '6:f6']);
+  });
 });

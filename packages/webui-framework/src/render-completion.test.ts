@@ -1983,3 +1983,69 @@ test('expectRenderRemoval handles range removal with null end and skips self-onl
   assert.equal(observingRender, false);
 });
 
+test('scheduler-driven target calling finishRender() then throwing rejects identically in solo and indexed modes', async () => {
+  class ThrowingTarget extends Host {
+    boom = new Error('render-after-finish-boom');
+    [RENDER](): void {
+      finishRender(this);
+      throw this.boom;
+    }
+  }
+
+  // 1. Solo mode (single plain waiter, no callback).
+  const soloHost = new ThrowingTarget();
+  enqueueRender(soloHost);
+  const soloWait = whenRendered(soloHost);
+  assert.throws(() => flushRender(soloHost), /render-after-finish-boom/);
+  await assert.rejects(soloWait, /render-after-finish-boom/);
+  assert.equal(observingRender, false);
+
+  // 2. Indexed mode (two overlapping waiters / callback waiter).
+  const indexedHost = new ThrowingTarget();
+  enqueueRender(indexedHost);
+  const indexedWait1 = whenRendered(indexedHost);
+  const indexedWait2 = whenRendered(indexedHost, undefined, () => 'should-not-run');
+  assert.throws(() => flushRender(indexedHost), /render-after-finish-boom/);
+  await assert.rejects(indexedWait1, /render-after-finish-boom/);
+  await assert.rejects(indexedWait2, /render-after-finish-boom/);
+  assert.equal(observingRender, false);
+});
+
+test('solo mode promotes cleanly on descendant work, disconnect, and destroy', async () => {
+  // 1. Promotion on descendant work: solo parent wait must stay open until child finishes.
+  const parent = new Host();
+  const child = new Host();
+  child.parent = parent;
+  queueRenderWork(parent, UPDATE_WORK);
+  const parentWait = whenRendered(parent);
+  queueRenderWork(child, UPDATE_WORK);
+  finish(parent);
+
+  let settled = false;
+  void parentWait.then(() => { settled = true; });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(settled, false, 'promoted solo wait must still wait for enrolled descendant');
+  finish(child);
+  await parentWait;
+  assert.equal(observingRender, false);
+
+  // 2. Promotion on root disconnect abandons solo wait and retires observer.
+  const discHost = new Host();
+  queueRenderWork(discHost, UPDATE_WORK);
+  const discWait = assertAbandoned(whenRendered(discHost));
+  discHost.connected = false;
+  disconnectRenderWork(discHost);
+  finish(discHost);
+  await discWait;
+  assert.equal(observingRender, false);
+
+  // 3. Promotion on root destroy abandons solo wait and cleans up observer.
+  const destHost = new Host();
+  queueRenderWork(destHost, UPDATE_WORK);
+  const destWait = assertAbandoned(whenRendered(destHost));
+  destroyRenderWork(destHost);
+  await destWait;
+  assert.equal(observingRender, false);
+});
+
