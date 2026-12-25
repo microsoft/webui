@@ -774,8 +774,11 @@ test("AOT runtime review regressions: bootstrap removal, Object.hasOwn getSSRSta
       const dataElGone = document.getElementById("webui-data") === null;
       const protoLeak = window.__AOT_API__.getSSRState("toString");
       const badge = document.querySelector("static-badge");
+      // Verify static-badge stayed dormant at startup (no AotView allocated before first write)
+      const dormantBeforeWrite = badge.$r === null && badge.$hydratedFromSSR === true;
       badge.setState({ heading: "BadgeUpdated" });
       await badge.$whenRendered();
+      const hydratedAfterWrite = badge.$r !== null;
 
       // Pre-connect setState() on a template-only property (`count`) before appendChild
       const pre = document.createElement("reg-box");
@@ -789,6 +792,8 @@ test("AOT runtime review regressions: bootstrap removal, Object.hasOwn getSSRSta
       return {
         dataElGone,
         protoLeak,
+        dormantBeforeWrite,
+        hydratedAfterWrite,
         badgeText: badge.querySelector(".badge")?.textContent,
         preHead,
         preCnt,
@@ -797,10 +802,93 @@ test("AOT runtime review regressions: bootstrap removal, Object.hasOwn getSSRSta
 
     assert.equal(res.dataElGone, true, "#webui-data script tag should be removed after parsing");
     assert.equal(res.protoLeak, undefined, "getSSRState must guard keyed lookup with Object.hasOwn");
-    assert.equal(res.badgeText, "BadgeUpdated", "staticHosts should hydrate inside runHydrationBatch and accept updates");
+    assert.equal(res.dormantBeforeWrite, true, "StaticAotHost must stay dormant on SSR startup");
+    assert.equal(res.hydratedAfterWrite, true, "StaticAotHost must wake up on first client state write");
+    assert.equal(res.badgeText, "BadgeUpdated", "staticHosts should hydrate on first write and accept updates");
     assert.equal(res.preHead, "PreHead");
     assert.equal(res.preCnt, "42", "pre-connect setState() must persist template-only state before connectedCallback");
     assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    await dual.cleanup();
+  }
+});
+
+test("AOT barrier isolation: throwing ancestor/sibling hydratedCallback never strands deferred SSR descendants", async () => {
+  const dual = await compileDualApp({
+    dom: "light",
+    css: "style",
+    initialState: { msg: "Alive" },
+    componentImports: [
+      "bad-child/bad-child.ts",
+      "good-child/good-child.ts",
+      "barrier-parent/barrier-parent.ts",
+    ],
+    files: {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><barrier-parent><bad-child></bad-child><good-child></good-child></barrier-parent><script type="module" src="/app.js"></script></body></html>`,
+      "barrier-parent/barrier-parent.html": `<template shadowrootmode="open"><div class="wrap"><slot></slot></div></template>`,
+      "barrier-parent/barrier-parent.ts": `
+        import { WebUIElement } from "@microsoft/webui-framework";
+        export class BarrierParent extends WebUIElement {
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__PARENT_OK__ = true;
+            throw new Error("parent-hydrated-boom");
+          }
+        }
+        BarrierParent.define("barrier-parent");
+      `,
+      "bad-child/bad-child.html": `<template><span>{{msg}}</span></template>`,
+      "bad-child/bad-child.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class BadChild extends WebUIElement {
+          @observable msg = "";
+          protected override hydratedCallback(): void {
+            throw new Error("bad-child-boom");
+          }
+        }
+        BadChild.define("bad-child");
+      `,
+      "good-child/good-child.html": `<template><em class="ok">{{msg}}</em></template>`,
+      "good-child/good-child.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class GoodChild extends WebUIElement {
+          @observable msg = "";
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__GOOD_CHILD__ = this;
+          }
+        }
+        GoodChild.define("good-child");
+      `,
+    },
+  });
+
+  const server = await startFixtureServer(new Map([
+    ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+    ["/app.js", { type: "text/javascript; charset=utf-8", body: dual.aotJs }],
+  ]));
+
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+
+  try {
+    await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+    await page.waitForFunction(() => Boolean(window.__GOOD_CHILD__));
+
+    const res = await page.evaluate(async () => {
+      const good = window.__GOOD_CHILD__;
+      good.msg = "StillReactive";
+      await good.$whenRendered();
+      return {
+        parentRan: Boolean(window.__PARENT_OK__),
+        goodText: good.querySelector(".ok")?.textContent,
+      };
+    });
+
+    assert.equal(res.parentRan, true);
+    assert.equal(res.goodText, "StillReactive", "healthy deferred sibling must still hydrate and react despite throwing parent and sibling");
   } finally {
     await browser.close();
     await server.close();

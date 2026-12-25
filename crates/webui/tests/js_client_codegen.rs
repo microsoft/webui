@@ -383,4 +383,36 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
     }
     let dp_err = emit_js_client(&bad_dp, &JsClientOptions::default()).unwrap_err();
     assert!(dp_err.to_string().contains("out of bounds"));
+
+    // Nested auto-closing HTML elements (`<a>` inside `<a>`) must fall back to `_els(_r)`
+    // rather than unrolling `firstElementChild`/`nextElementSibling` against a re-nested DOM.
+    let nested_a_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><nested-link></nested-link></body></html>"#,
+        ),
+        (
+            "nested-link/nested-link.html",
+            r#"<template><a href="/c"><span></span><a href="/u">{{author}}</a></a></template>"#,
+        ),
+        (
+            "nested-link/nested-link.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class NestedLink extends WebUIElement { @observable author = ""; }
+NestedLink.define("nested-link");"#,
+        ),
+    ]);
+    let nested_a_built = build(BuildOptions {
+        app_dir: nested_a_app.path().to_path_buf(),
+        plugin: Some(Plugin::WebUI),
+        keep_client_templates: true,
+        ..BuildOptions::default()
+    })
+    .expect("nested-link build");
+    let nested_a_out =
+        emit_js_client(&nested_a_built.protocol, &JsClientOptions::default()).expect("emit");
+    assert!(
+        nested_a_out.contains("_els(_r)"),
+        "nested <a> must fall back to document-order _els(_r) walk, got:\n{nested_a_out}"
+    );
 }

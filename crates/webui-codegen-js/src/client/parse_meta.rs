@@ -371,6 +371,29 @@ fn is_html_void_tag(tag: &str) -> bool {
     )
 }
 
+fn auto_close_class(tag: &str) -> u8 {
+    if tag.eq_ignore_ascii_case("a") {
+        1
+    } else if tag.eq_ignore_ascii_case("button") {
+        2
+    } else if tag.eq_ignore_ascii_case("li") {
+        3
+    } else if tag.eq_ignore_ascii_case("dd") || tag.eq_ignore_ascii_case("dt") {
+        4
+    } else if tag.len() == 2
+        && tag.as_bytes()[0].eq_ignore_ascii_case(&b'h')
+        && matches!(tag.as_bytes()[1], b'1'..=b'6')
+    {
+        5
+    } else if tag.eq_ignore_ascii_case("form") {
+        6
+    } else if tag.eq_ignore_ascii_case("nobr") {
+        7
+    } else {
+        0
+    }
+}
+
 /// Deterministic ASCII check: whether `html` parses into the exact element tree
 /// described by `layout` without HTML parser foster-parenting, auto-closing,
 /// self-closing non-void ambiguity, or foreign namespaces.
@@ -383,6 +406,8 @@ pub(crate) fn can_unroll_mount_html(html: &str, layout: &[usize]) -> bool {
     let len = bytes.len();
     let mut i = 0usize;
     let mut start_tags = 0usize;
+    let mut open_tags: Vec<(&str, u8)> = Vec::new();
+    let mut open_mask: u8 = 0;
     while i < len {
         if bytes[i] != b'<' {
             i += 1;
@@ -394,6 +419,29 @@ pub(crate) fn can_unroll_mount_html(html: &str, layout: &[usize]) -> bool {
                 i += 1;
             }
             i = (i + 3).min(len);
+            continue;
+        }
+        if i + 1 < len && bytes[i + 1] == b'/' {
+            let start = i + 2;
+            let mut end = start;
+            while end < len && !bytes[end].is_ascii_whitespace() && bytes[end] != b'>' {
+                end += 1;
+            }
+            let close_tag = &html[start..end];
+            if let Some(pos) = open_tags
+                .iter()
+                .rposition(|(name, _)| name.eq_ignore_ascii_case(close_tag))
+            {
+                for (_, cls) in open_tags.drain(pos..) {
+                    if cls != 0 {
+                        open_mask &= !(1u8 << cls);
+                    }
+                }
+            }
+            while end < len && bytes[end] != b'>' {
+                end += 1;
+            }
+            i = (end + 1).min(len);
             continue;
         }
         let start = i + 1;
@@ -428,6 +476,10 @@ pub(crate) fn can_unroll_mount_html(html: &str, layout: &[usize]) -> bool {
         {
             return false;
         }
+        let cls = auto_close_class(tag);
+        if cls != 0 && (open_mask & (1u8 << cls)) != 0 {
+            return false;
+        }
         start_tags += 1;
         let mut cursor = end;
         let mut quote: Option<u8> = None;
@@ -451,6 +503,12 @@ pub(crate) fn can_unroll_mount_html(html: &str, layout: &[usize]) -> bool {
                 last_non_ws = b;
             }
             cursor += 1;
+        }
+        if !is_html_void_tag(tag) {
+            if cls != 0 {
+                open_mask |= 1u8 << cls;
+            }
+            open_tags.push((tag, cls));
         }
         i = cursor;
     }
