@@ -10,6 +10,7 @@
  */
 
 import { hasCatalogStyleWork } from './element/style-runtime.js';
+import { unblockRenderWork } from './render-completion-contract.js';
 import {
   aotRegistry,
   peekPendingParentState,
@@ -21,11 +22,13 @@ import type { AotComponentSpec, AotHost } from './aot-types.js';
 
 function applyNoopPending(host: HTMLElement): void {
   const pending = takePendingParentState(host);
-  if (!pending) return;
-  const target = host as unknown as Record<string, unknown>;
-  const { d, s } = pending;
-  if (d) for (const k of Object.keys(d)) if (!Object.hasOwn(target, k)) target[k] = d[k];
-  if (s) for (const k of Object.keys(s)) if (!(d && Object.hasOwn(d, k)) && !Object.hasOwn(target, k)) target[k] = s[k];
+  if (pending) {
+    const target = host as unknown as Record<string, unknown>;
+    const { d, s } = pending;
+    if (d) for (const k of Object.keys(d)) if (!Object.hasOwn(target, k)) target[k] = d[k];
+    if (s) for (const k of Object.keys(s)) if (!(d && Object.hasOwn(d, k)) && !Object.hasOwn(target, k)) target[k] = s[k];
+  }
+  unblockRenderWork(host);
 }
 
 class NoopAotHost extends HTMLElement {
