@@ -90,8 +90,8 @@ export function createRuntimeDefines(
     if (typeof derived === "number" && Number.isInteger(derived) && derived >= 0) {
       mask = derived & RUNTIME_FEATURE_ALL;
     }
-  } else if (input !== undefined && input !== null && overrides === undefined) {
-    options = input;
+  } else if (input !== undefined && input !== null) {
+    options = overrides ? { ...input, ...overrides } : input;
   }
 
   if (options) {

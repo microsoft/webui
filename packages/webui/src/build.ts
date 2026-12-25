@@ -299,6 +299,13 @@ export interface ClientCapabilityInput {
   };
   sources?: string | Iterable<string>;
   checkRuntime?: boolean;
+  /**
+   * Verify that `FEATURE_HYDRATE` (`template-layout.js`) was retained when the
+   * protocol's `runtimeFeatures` includes `RUNTIME_FEATURE_HYDRATE`
+   * (default: `true` when `checkRuntime` is enabled). Pass `false` when
+   * intentionally opting out via `createRuntimeDefines(built, { hydrate: false })`.
+   */
+  checkHydrate?: boolean;
   checkStreaming?: boolean;
 }
 
@@ -742,11 +749,13 @@ export function verifyRuntimeCapabilities(
       });
     }
 
+    const checkHydrate = input.checkHydrate ?? true;
     const runtimeFeatures =
       "runtimeFeatures" in target && typeof (target as { runtimeFeatures?: unknown }).runtimeFeatures === "number"
         ? (target as { runtimeFeatures: number }).runtimeFeatures
         : undefined;
     if (
+      checkHydrate &&
       runtimeFeatures !== undefined &&
       (runtimeFeatures & RUNTIME_FEATURE_HYDRATE) !== 0 &&
       flags.hasTemplateElement &&

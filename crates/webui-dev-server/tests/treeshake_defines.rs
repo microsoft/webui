@@ -158,16 +158,47 @@ async fn rolldown_dead_code_eliminates_unused_runtime_features_via_define() -> T
         "repeat LIS reconciliation must be tree-shaken out when FEATURE_FOR is cleared"
     );
 
+    let retained_modules = |membership: &BTreeMap<PathBuf, Vec<String>>| -> Vec<String> {
+        membership
+            .values()
+            .flatten()
+            .map(|p| p.replace('\\', "/"))
+            .collect()
+    };
+    let island_modules = retained_modules(&island.membership);
+    assert!(
+        island_modules
+            .iter()
+            .any(|p| p.ends_with("template-layout.ts") || p.ends_with("template-layout.js")),
+        "positive control: SSR-only island (FEATURE_HYDRATE=64) must retain template-layout"
+    );
+    assert!(
+        island_modules
+            .iter()
+            .any(|p| p.ends_with("element/markers.ts") || p.ends_with("element/markers.js")),
+        "positive control: SSR-only island (FEATURE_HYDRATE=64) must retain element/markers"
+    );
+
+    let client_only_modules = retained_modules(&client_only.membership);
+    assert!(
+        !client_only_modules
+            .iter()
+            .any(|p| p.ends_with("template-layout.ts") || p.ends_with("template-layout.js")),
+        "SSR layout validator (template-layout) must be tree-shaken out when FEATURE_HYDRATE is cleared"
+    );
+    assert!(
+        !client_only_modules
+            .iter()
+            .any(|p| p.ends_with("element/markers.ts") || p.ends_with("element/markers.js")),
+        "SSR marker scanner (element/markers) must be tree-shaken out when FEATURE_HYDRATE is cleared"
+    );
+
     let client_only_js: String = client_only
         .files
         .values()
         .map(|bytes| String::from_utf8_lossy(bytes))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(
-        !client_only_js.contains("Invalid compiled SSR layout"),
-        "SSR layout validator must be tree-shaken out when FEATURE_HYDRATE is cleared"
-    );
     assert!(
         !client_only_js.contains("moveBefore"),
         "repeat LIS reconciliation must be tree-shaken out when FEATURE_FOR is cleared"

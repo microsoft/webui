@@ -547,6 +547,13 @@ mod tests {
                 }],
             },
         );
+        protocol.components.insert(
+            "my-widget".into(),
+            ComponentData {
+                template_json: r#"{"v":8,"h":"<p></p>"}"#.into(),
+                ..Default::default()
+            },
+        );
         let features = derive_runtime_features_for_entry(&protocol, Some("index.html"), &[], true);
         assert_ne!(features & FEATURE_HYDRATE, 0);
     }

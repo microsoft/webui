@@ -532,6 +532,18 @@ fn resolve_press_script_specifier(dir: &Path, specifier: &str) -> Option<PathBuf
     None
 }
 
+fn contains_ascii_ws_prefix(text: &str, ch: u8) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i].is_ascii_whitespace() && bytes[i + 1] == ch {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn scan_press_html_features(text: &str, mask: &mut u32) {
     if contains_ascii_tag(text, b"for") {
         *mask |= webui::FEATURE_FOR | webui::FEATURE_CLIENT_MOUNT;
@@ -540,9 +552,7 @@ fn scan_press_html_features(text: &str, mask: &mut u32) {
         *mask |= webui::FEATURE_RAW_HTML;
     }
     if contains_ascii_tag(text, b"if")
-        || text.contains(" ?")
-        || text.contains("\n?")
-        || text.contains("\t?")
+        || contains_ascii_ws_prefix(text, b'?')
         || contains_ascii_ci(text, b":checked")
         || contains_ascii_ci(text, b":indeterminate")
         || contains_ascii_ci(text, b":selected")
@@ -616,7 +626,10 @@ fn scan_press_script_text(
     if text.contains("@microsoft/webui-framework/form") || text.contains("WebUIFormElement") {
         *mask |= webui::FEATURE_FORMS;
     }
-    for specifier in module_dependency_specifiers(text) {
+    let Some(specifiers) = module_dependency_specifiers(text) else {
+        return false;
+    };
+    for specifier in specifiers {
         if specifier.starts_with('.') {
             let Some(dir) = owner_dir else {
                 return false;
@@ -656,7 +669,7 @@ fn scan_press_dir_features(
             if ft.is_dir() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if !name.starts_with('.') && name != "node_modules" && name != "dist" {
+                if !name.starts_with('.') && name != "node_modules" {
                     dirs.push(path);
                 }
                 continue;
@@ -1176,18 +1189,61 @@ fn skip_js_non_code(input: &str, cursor: usize) -> Option<usize> {
     }
 }
 
-fn js_statement_end(input: &str, mut cursor: usize) -> usize {
+fn skip_js_ws_and_comments(input: &str, mut cursor: usize) -> usize {
     let bytes = input.as_bytes();
-    while cursor < bytes.len() {
-        if let Some(next) = skip_js_non_code(input, cursor) {
-            cursor = next;
-        } else if bytes[cursor] == b';' {
-            return cursor + 1;
-        } else {
+    loop {
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
             cursor += 1;
         }
+        if cursor + 1 >= bytes.len() || bytes[cursor] != b'/' {
+            return cursor;
+        }
+        if bytes[cursor + 1] == b'/' {
+            cursor = skip_line_comment(input, cursor);
+        } else if bytes[cursor + 1] == b'*' {
+            cursor = skip_block_comment(input, cursor);
+        } else {
+            return cursor;
+        }
     }
-    cursor
+}
+
+/// Scan forward from after an `import` or `export` clause for its own
+/// `from <string>` specifier, stopping at `;` or a subsequent `import`/`export`.
+fn scan_from_specifier(input: &str, mut pos: usize) -> Option<(&str, usize)> {
+    let bytes = input.as_bytes();
+    while pos < bytes.len() {
+        if let Some(next) = skip_js_non_code(input, pos) {
+            pos = next;
+            continue;
+        }
+        if bytes[pos] == b';'
+            || is_keyword_at(input, pos, b"import")
+            || is_keyword_at(input, pos, b"export")
+        {
+            return None;
+        }
+        if is_keyword_at(input, pos, b"from") {
+            let spec_start = skip_js_ws_and_comments(input, pos + "from".len());
+            if let Some((specifier, spec_end)) = quoted_js_string_at(input, spec_start) {
+                return Some((specifier, spec_end));
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn is_preceded_by_dot(input: &str, cursor: usize) -> bool {
+    let bytes = input.as_bytes();
+    let mut i = cursor;
+    while i > 0 {
+        i -= 1;
+        if !bytes[i].is_ascii_whitespace() {
+            return bytes[i] == b'.';
+        }
+    }
+    false
 }
 
 fn import_specifiers(input: &str) -> Vec<&str> {
@@ -1199,76 +1255,106 @@ fn import_specifiers(input: &str) -> Vec<&str> {
             cursor = next;
             continue;
         }
-
         if !is_import_keyword_at(input, cursor) {
             cursor += 1;
             continue;
         }
-
-        let mut after_import = skip_js_whitespace(input, cursor + "import".len());
+        let after_import = skip_js_ws_and_comments(input, cursor + "import".len());
         if let Some((specifier, end)) = quoted_js_string_at(input, after_import) {
             specifiers.push(specifier);
             cursor = end;
             continue;
         }
-
         if bytes.get(after_import) == Some(&b'(') {
-            after_import = skip_js_whitespace(input, after_import + 1);
-            if let Some((specifier, end)) = quoted_js_string_at(input, after_import) {
+            let arg = skip_js_ws_and_comments(input, after_import + 1);
+            if let Some((specifier, end)) = quoted_js_string_at(input, arg) {
                 specifiers.push(specifier);
                 cursor = end;
                 continue;
             }
+            cursor = after_import + 1;
+            continue;
         }
-
-        let statement_end = js_statement_end(input, after_import);
-        if let Some(specifier) = static_import_specifier(&input[cursor..statement_end]) {
+        if let Some((specifier, end)) = scan_from_specifier(input, after_import) {
             specifiers.push(specifier);
+            cursor = end;
+        } else {
+            cursor = after_import.max(cursor + "import".len());
         }
-        cursor = statement_end.max(cursor + "import".len());
     }
     specifiers
 }
 
-/// Extract both `import` and `export ... from` module specifiers (byte-safe on
-/// arbitrary UTF-8 JavaScript/TypeScript source).
-fn module_dependency_specifiers(input: &str) -> Vec<&str> {
-    let mut specifiers = import_specifiers(input);
+/// Extract all statically known `import`, `export ... from`, and `require()`
+/// module specifiers (byte-safe on arbitrary UTF-8 JS/TS), returning `None` to
+/// fail closed when a computed/non-literal `import(...)` or `require(...)` call
+/// cannot be statically resolved.
+fn module_dependency_specifiers(input: &str) -> Option<Vec<&str>> {
     let bytes = input.as_bytes();
+    let mut specifiers = Vec::new();
     let mut cursor = 0;
     while cursor < bytes.len() {
         if let Some(next) = skip_js_non_code(input, cursor) {
             cursor = next;
             continue;
         }
-        if !is_keyword_at(input, cursor, b"export") {
-            cursor += 1;
+        if is_import_keyword_at(input, cursor) {
+            cursor = scan_import_dependency(input, cursor, &mut specifiers)?;
             continue;
         }
-        let mut pos = skip_js_whitespace(input, cursor + "export".len());
-        if !matches!(bytes.get(pos), Some(b'*' | b'{' | b't')) {
-            cursor = pos;
-            continue;
-        }
-        let end = js_statement_end(input, pos);
-        while pos < end {
-            if let Some(next) = skip_js_non_code(input, pos) {
-                pos = next;
-                continue;
-            }
-            if is_keyword_at(input, pos, b"from") {
-                let spec_start = skip_js_whitespace(input, pos + "from".len());
-                if let Some((specifier, spec_end)) = quoted_js_string_at(input, spec_start) {
+        if is_keyword_at(input, cursor, b"export") {
+            let pos = skip_js_ws_and_comments(input, cursor + "export".len());
+            if matches!(bytes.get(pos), Some(b'*' | b'{' | b't')) {
+                if let Some((specifier, end)) = scan_from_specifier(input, pos) {
                     specifiers.push(specifier);
-                    pos = spec_end;
-                    break;
+                    cursor = end;
+                    continue;
                 }
             }
-            pos += 1;
+            cursor = pos.max(cursor + "export".len());
+            continue;
         }
-        cursor = pos.max(cursor + "export".len());
+        if is_keyword_at(input, cursor, b"require") && !is_preceded_by_dot(input, cursor) {
+            let after = skip_js_ws_and_comments(input, cursor + "require".len());
+            if bytes.get(after) == Some(&b'(') {
+                let arg = skip_js_ws_and_comments(input, after + 1);
+                let (specifier, end) = quoted_js_string_at(input, arg)?;
+                specifiers.push(specifier);
+                cursor = end;
+                continue;
+            }
+        }
+        cursor += 1;
     }
-    specifiers
+    Some(specifiers)
+}
+
+fn scan_import_dependency<'a>(
+    input: &'a str,
+    cursor: usize,
+    specifiers: &mut Vec<&'a str>,
+) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let after = skip_js_ws_and_comments(input, cursor + "import".len());
+    if let Some((specifier, end)) = quoted_js_string_at(input, after) {
+        specifiers.push(specifier);
+        return Some(end);
+    }
+    if bytes.get(after) == Some(&b'(') {
+        let arg = skip_js_ws_and_comments(input, after + 1);
+        let (specifier, end) = quoted_js_string_at(input, arg)?;
+        specifiers.push(specifier);
+        return Some(end);
+    }
+    if bytes.get(after) == Some(&b'.') {
+        // `import.meta`
+        return Some(after + 1);
+    }
+    if let Some((specifier, end)) = scan_from_specifier(input, after) {
+        specifiers.push(specifier);
+        return Some(end);
+    }
+    Some(after.max(cursor + "import".len()))
 }
 
 fn side_effect_import_specifier(statement: &str) -> Option<&str> {
@@ -3280,6 +3366,51 @@ mod tests {
             ),
             webui::FEATURE_ALL
         );
+
+        // Carriage-return/form-feed before `?attr` and components inside `dist/` are scanned.
+        let cr_dist = tempfile::tempdir()?;
+        fs::create_dir_all(cr_dist.path().join("dist/cr-btn"))?;
+        fs::write(
+            cr_dist.path().join("dist/cr-btn/cr-btn.html"),
+            "<button\r?disabled=\"{{busy}}\">Go</button>",
+        )?;
+        assert_eq!(
+            derive_press_runtime_features(
+                &[cr_dist.path().to_string_lossy().into_owned()],
+                None,
+                &[],
+                &[],
+                cr_dist.path(),
+            ),
+            webui::FEATURE_HYDRATE | webui::FEATURE_CONDITIONS | webui::FEATURE_CLIENT_MOUNT
+        );
+
+        // Semicolonless consecutive imports, commented `from` / `export /* ... */`,
+        // CommonJS `require(...)`, and computed/template dynamic `import(...)` all fail closed.
+        for script in [
+            "import { A } from '@vendor/a'\nimport { B } from '@microsoft/webui-framework'\n",
+            "import { A } from /* vendor */ '@vendor/a';\n",
+            "export /* shared */ { Widget } from /* vendor */ '@vendor/widgets';\n",
+            "const w = require('@vendor/widgets');\n",
+            "const dyn = import(`./chunks/${name}.js`);\n",
+        ] {
+            assert_eq!(
+                derive_press_runtime_features(
+                    &[dir.path().to_string_lossy().into_owned()],
+                    None,
+                    &[PageBundleEntry {
+                        id: 0,
+                        page_path: "/".to_string(),
+                        component_scripts: Vec::new(),
+                        explicit_scripts: vec![ScriptSource::Inline(script.to_string())],
+                    }],
+                    &[],
+                    dir.path(),
+                ),
+                webui::FEATURE_ALL,
+                "expected FEATURE_ALL fail-closed for script: {script}"
+            );
+        }
         Ok(())
     }
 

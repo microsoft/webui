@@ -56,6 +56,12 @@ test("createRuntimeDefines derives defines from PreparedBuild/metafile or standa
     __WEBUI_FEATURES__: String(RUNTIME_FEATURE_FOR),
   });
 
+  const mergedTwoOptions = createRuntimeDefines({ hydrate: false }, { development: true });
+  assert.deepEqual(mergedTwoOptions, {
+    __WEBUI_DEV__: "true",
+    __WEBUI_FEATURES__: String(RUNTIME_FEATURE_ALL & ~RUNTIME_FEATURE_HYDRATE),
+  });
+
   const standalone = createRuntimeDefines({
     for: false,
     rawHtml: false,
@@ -173,6 +179,12 @@ test("verifyRuntimeCapabilities / assertClientCapabilities fail loudly when FEAT
   assert.throws(
     () => assertClientCapabilities(ssrTarget, { metafile: strippedMeta }),
     /FEATURE_HYDRATE.*createRuntimeDefines/,
+  );
+
+  // Explicit { checkHydrate: false } acknowledges an intentional { hydrate: false } opt-out
+  // without disabling style/staticHosts verification.
+  assert.doesNotThrow(() =>
+    assertClientCapabilities(ssrTarget, { metafile: strippedMeta, checkHydrate: false }),
   );
 
   // When template-layout.js is retained, verification succeeds.
