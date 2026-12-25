@@ -75,6 +75,7 @@ import {
   batchingRender,
   enqueueRender,
   finishRender,
+  flush,
   flushRender,
   FLUSH_UPDATES,
   RENDER,
@@ -1256,6 +1257,26 @@ export class TemplateElement extends HTMLElement {
   }
 
   /**
+   * Synchronously commit pending batched template updates in enqueue order,
+   * including cascading updates to affected WebUI descendants.
+   *
+   * Use when subsequent code needs immediate post-update DOM measurement or
+   * imperative browser APIs (such as `focus()`, `showModal()`, or layout
+   * reads) without awaiting a microtask. Does not require `renderCompletion`
+   * and does not wait for asynchronous work such as `<if lazy>` pack/script
+   * loads, stylesheet-gated mounts, or deferred hydration — use
+   * `await this.$whenRendered()` when asynchronous completion is needed.
+   *
+   * Safe to call re-entrantly from `<property>Changed` or
+   * `attributeChangedCallback`. If called while a host is already mid-render,
+   * other queued hosts drain immediately and any new writes on that active host
+   * commit before its in-flight render returns.
+   */
+  $flush(): void {
+    flush();
+  }
+
+  /**
    * Await pending rendering in this component and its affected descendants.
    *
    * Includes synchronous render consequences, activated lazy regions, and
@@ -1271,11 +1292,11 @@ export class TemplateElement extends HTMLElement {
   $whenRendered(): Promise<void>;
   $whenRendered<T>(callback: () => T): Promise<Awaited<T> | undefined>;
   $whenRendered<T>(callback?: () => T): Promise<Awaited<T> | undefined | void> {
-    const unavailable = this.$deferredSSR
-      ? DEFERRED_REASON
-      : !this.$hydrated || !this.$root
-        ? (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'the component has not mounted' : 'blocked')
-        : undefined;
+    const unavailable = this.$deferredSSR || !this.$hydrated || !this.$root
+      ? (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+        ? (this.$deferredSSR ? DEFERRED_REASON : 'the component has not mounted')
+        : 'blocked')
+      : undefined;
     return requestWhenRendered(this, unavailable, callback);
   }
 
@@ -1310,7 +1331,7 @@ export class TemplateElement extends HTMLElement {
         this.$dp = null;
 
         const paths = typeof dirty === 'string' ? undefined : dirty.values();
-        let path = typeof dirty === 'string' ? dirty : paths!.next().value;
+        let path = paths ? paths.next().value : dirty as string;
         try {
           while (path !== undefined) {
             updateRoot(this, this.$root, path, requireKnownState, full);
@@ -2529,7 +2550,7 @@ function deliverHydration(this: TemplateElement): void {
 
 function throwHydrationErrors(errors: unknown[], devMessage?: string): never {
   if (errors.length === 1) throw errors[0];
-  throw new AggregateError(errors, devMessage ?? '');
+  throw new AggregateError(errors, devMessage);
 }
 
 function finishHydration(host: TemplateElement): void {

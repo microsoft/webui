@@ -1355,3 +1355,134 @@ test('whenHydrated resolves across real browser late upgrades, lazy/interaction 
   expect(result.streamedResult).toBe('stream-committed');
   expect(errors).toEqual([]);
 });
+
+test('$flush() and flush() synchronously commit multi-level descendants, refs, multi-host FIFO order, errors, and $whenRendered() waits', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => { errors.push(error.message); });
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'IntersectionObserver', {
+      value: class {
+        observe(): void {}
+        unobserve(): void {}
+        disconnect(): void {}
+      },
+    });
+  });
+  await page.goto('/render-completion/fixture.html');
+
+  const result = await page.evaluate(async () => {
+    const { flush } = window.__hydrationFixture as { flush: () => void };
+    const root = document.querySelector<RenderHost & {
+      showAction: boolean;
+      actionButton?: HTMLButtonElement;
+      $flush(): void;
+    }>('test-completion-root')!;
+    const child = root.shadowRoot!.querySelector<RenderHost & { $flush(): void }>('test-completion-child')!;
+
+    // 1. Multi-level parent -> child (@attr + valueChanged -> derived) -> leaf commits synchronously,
+    // and <if> w-ref is immediately focusable without awaiting a microtask.
+    root.value = '41';
+    root.showAction = true;
+    root.$flush();
+    const leafAfterFlush = child.shadowRoot!.querySelector('.action')!.textContent;
+    root.actionButton!.focus();
+    const focusedImmediately = root.shadowRoot!.activeElement === root.actionButton;
+
+    // 2. Multi-host FIFO flush ordering across siblings via top-level flush().
+    root.rows = [
+      { id: 'r1', value: '1' },
+      { id: 'r2', value: '2' },
+    ];
+    flush();
+    const row1 = root.shadowRoot!.querySelector<RenderHost & { $flush(): void }>('[data-row="r1"]')!;
+    const row2 = root.shadowRoot!.querySelector<RenderHost & { $flush(): void }>('[data-row="r2"]')!;
+    const leaf1 = row1.shadowRoot!.querySelector('test-completion-leaf')!;
+    const leaf2 = row2.shadowRoot!.querySelector('test-completion-leaf')!;
+    const origSetAttr = Element.prototype.setAttribute;
+    const order: string[] = [];
+    leaf1.setAttribute = function (name: string, val: string) {
+      order.push('r1');
+      return origSetAttr.call(this, name, val);
+    };
+    leaf2.setAttribute = function (name: string, val: string) {
+      order.push('r2');
+      return origSetAttr.call(this, name, val);
+    };
+    row2.value = '20';
+    row1.value = '10';
+    flush();
+    leaf1.setAttribute = origSetAttr;
+    leaf2.setAttribute = origSetAttr;
+    const multiHostText = [
+      row1.shadowRoot!.querySelector('.action')!.textContent,
+      row2.shadowRoot!.querySelector('.action')!.textContent,
+    ];
+
+    // 3. Error isolation: a throwing target propagates out of $flush(), rejects an active
+    // $whenRendered() wait, and does not poison queued siblings.
+    leaf1.setAttribute = () => {
+      throw new Error('row1 render boom');
+    };
+    row1.value = '100';
+    row2.value = '200';
+    const failedWait = row1.$whenRendered();
+    let caughtError: string | null = null;
+    try {
+      row1.$flush();
+    } catch (err) {
+      caughtError = (err as Error).message;
+    } finally {
+      leaf1.setAttribute = origSetAttr;
+    }
+    let rejectedWaitError: string | null = null;
+    try {
+      await failedWait;
+    } catch (err) {
+      rejectedWaitError = (err as Error).message;
+    }
+    // Follow-up $flush() commits the sibling that was queued behind the throwing host.
+    row2.$flush();
+    const siblingAfterRecovery = row2.shadowRoot!.querySelector('.action')!.textContent;
+
+    // 4. Interaction with $whenRendered(): sync $flush() commits immediately and active wait still resolves.
+    root.value = '77';
+    const pendingWait = root.$whenRendered(() => child.shadowRoot!.querySelector('.action')!.textContent);
+    root.$flush();
+    const syncTextDuringWait = child.shadowRoot!.querySelector('.action')!.textContent;
+    const awaitedText = await pendingWait;
+
+    // 5. $flush() on a deferred lazy host neither throws nor forces deferred hydration.
+    const lazy = root.shadowRoot!.querySelector<HTMLElement & { note: string; $flush(): void }>('test-completion-lazy')!;
+    lazy.note = 'still-deferred';
+    lazy.$flush();
+    const lazyOk = lazy.shadowRoot!.querySelector('span')!.textContent !== 'still-deferred';
+
+    return {
+      leafAfterFlush,
+      focusedImmediately,
+      order,
+      multiHostText,
+      caughtError,
+      rejectedWaitError,
+      siblingAfterRecovery,
+      syncTextDuringWait,
+      awaitedText,
+      lazyOk,
+    };
+  });
+
+  expect(result).toEqual({
+    leafAfterFlush: '42',
+    focusedImmediately: true,
+    order: ['r2', 'r1'],
+    multiHostText: ['11', '21'],
+    caughtError: 'row1 render boom',
+    rejectedWaitError: 'row1 render boom',
+    siblingAfterRecovery: '201',
+    syncTextDuringWait: '78',
+    awaitedText: '78',
+    lazyOk: true,
+  });
+  expect(errors).toEqual([]);
+});
+

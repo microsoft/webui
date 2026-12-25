@@ -81,7 +81,7 @@ interface AttrDefinition {
 
 /** Marks the attribute currently being reflected so the reverse
  *  attributeChangedCallback path does not echo it back into the property. */
-const reflectingAttribute = Symbol('webui.reflectingAttribute');
+const reflectingAttribute = Symbol();
 /** Tracks captured `$pu` keys superseded by an explicit detached post-upgrade write. */
 const detachedWritten = Symbol();
 type CapturedPreUpgrade = Record<string, unknown> & { [detachedWritten]?: Set<string> };
@@ -237,6 +237,10 @@ function createReactiveProperty(
       }
       this[backingKey] = newValue;
 
+      if (this['$ready'] === true || (this as unknown as HTMLElement).isConnected) {
+        (this[REQUEST_UPDATE] as ((path?: string) => void) | undefined)?.call(this, name);
+      }
+
       if (attrDefinition && (this['$ce'] as (() => boolean) | undefined)?.()) {
         reflectPropertyToAttribute(this, attrDefinition, newValue);
       }
@@ -254,10 +258,6 @@ function createReactiveProperty(
             newValue,
           );
         }
-      }
-
-      if (this['$ready'] === true || (this as unknown as HTMLElement).isConnected) {
-        (this[REQUEST_UPDATE] as ((path?: string) => void) | undefined)?.call(this, name);
       }
     },
     enumerable: true,

@@ -15,6 +15,7 @@ import {
   batchingRender,
   enqueueRender,
   finishRender,
+  flush,
   flushRender,
   pendingRenders,
   RENDER,
@@ -292,3 +293,225 @@ test('a boundary opened within a render captures subsequent coalesced child work
   await Promise.all([outer, inner]);
   assert.equal(finished, 2);
 });
+
+test('flush() is a no-op when empty and drains cascading FIFO work synchronously', () => {
+  withQueue(queued => {
+    flush();
+    assert.equal(queued.length, 0);
+    assert.equal(batchingRender, false);
+
+    const root = new Target();
+    const sibling = new Target();
+    const child = new Target();
+    const order: string[] = [];
+    root.run = () => {
+      assert.equal(batchingRender, true);
+      order.push('root');
+      enqueueRender(child);
+    };
+    sibling.run = () => { order.push('sibling'); };
+    child.run = () => { order.push('child'); };
+
+    enqueueRender(root);
+    enqueueRender(sibling);
+    assert.equal(queued.length, 1);
+
+    flush();
+    assert.deepEqual(order, ['root', 'sibling', 'child']);
+    assert.equal(batchingRender, false);
+    assert.equal(pendingRenders.length, 0);
+    assert.equal(root[RENDER_PENDING], 0);
+    assert.equal(sibling[RENDER_PENDING], 0);
+    assert.equal(child[RENDER_PENDING], 0);
+
+    // Subsequent enqueue + flush in the same turn reuses the single microtask.
+    enqueueRender(root);
+    assert.equal(queued.length, 1);
+    flush();
+    assert.deepEqual(order, ['root', 'sibling', 'child', 'root', 'child']);
+
+    // An un-flushed write still drains when the trailing microtask runs.
+    enqueueRender(sibling);
+    assert.equal(queued.length, 1);
+    queued.shift()?.();
+    assert.deepEqual(order, ['root', 'sibling', 'child', 'root', 'child', 'sibling']);
+
+    // After the microtask completes, scheduled is reset for future turns.
+    enqueueRender(child);
+    assert.equal(queued.length, 1);
+    queued.shift()?.();
+    assert.deepEqual(order, ['root', 'sibling', 'child', 'root', 'child', 'sibling', 'child']);
+  });
+});
+
+test('re-entrant flush() inside an active drain preserves active RENDER_PENDING slots', () => {
+  withQueue(queued => {
+    const first = new Target();
+    const second = new Target();
+    const late = new Target();
+    const order: string[] = [];
+    first.run = () => {
+      order.push('first:start');
+      // Drain `second` re-entrantly while `first` still holds slot 1.
+      flush();
+      // Enqueue `late` before `first` calls finishRender(first): slot 1 must not be reused.
+      enqueueRender(late);
+      order.push('first:end');
+    };
+    second.run = () => { order.push('second'); };
+    late.run = () => { order.push('late'); };
+
+    enqueueRender(first);
+    enqueueRender(second);
+    flush();
+    assert.deepEqual(order, ['first:start', 'second', 'first:end', 'late']);
+    assert.equal(first[RENDER_PENDING], 0);
+    assert.equal(second[RENDER_PENDING], 0);
+    assert.equal(late[RENDER_PENDING], 0);
+    assert.equal(pendingRenders.length, 0);
+    queued.shift()?.();
+  });
+});
+
+test('re-entrant flush() inside flushRender() skips the executing host and drains siblings', () => {
+  withQueue(queued => {
+    const host = new Target();
+    const sibling = new Target();
+    let hostRuns = 0;
+    const order: string[] = [];
+    host.run = () => {
+      hostRuns++;
+      order.push('host:start');
+      assert.equal(batchingRender, false);
+      flush();
+      assert.equal(batchingRender, false);
+      order.push('host:end');
+    };
+    sibling.run = () => {
+      assert.equal(batchingRender, true);
+      order.push('sibling');
+    };
+
+    enqueueRender(host);
+    enqueueRender(sibling);
+    flushRender(host);
+    assert.equal(hostRuns, 1);
+    assert.deepEqual(order, ['host:start', 'sibling', 'host:end']);
+    assert.equal(batchingRender, false);
+    assert.equal(pendingRenders.length, 0);
+    queued.shift()?.();
+  });
+});
+
+test('flush() isolates throwing targets and keeps remaining work runnable via flush() or microtask', () => {
+  withQueue(queued => {
+    const failed = new Target();
+    const sibling = new Target();
+    const child = new Target();
+    const boom = new Error('sync flush failed');
+    const order: string[] = [];
+    failed.run = () => {
+      enqueueRender(child);
+      throw boom;
+    };
+    sibling.run = () => { order.push('sibling'); };
+    child.run = () => { order.push('child'); };
+
+    enqueueRender(failed);
+    enqueueRender(sibling);
+    assert.throws(() => flush(), error => error === boom);
+    assert.equal(batchingRender, false);
+    assert.equal(failed[RENDER_PENDING], 0);
+    assert.equal(queued.length, 1);
+
+    // A follow-up synchronous flush drains remaining work cleanly.
+    flush();
+    assert.deepEqual(order, ['sibling', 'child']);
+    assert.equal(pendingRenders.length, 0);
+    queued.shift()?.();
+
+    // And if the caller does not call flush() again, the microtask still drains remaining work.
+    order.length = 0;
+    enqueueRender(failed);
+    enqueueRender(sibling);
+    assert.throws(() => flush(), error => error === boom);
+    queued.shift()?.();
+    assert.deepEqual(order, ['sibling', 'child']);
+  });
+});
+
+test('error thrown inside re-entrant flush() recovers whether caught or uncaught', () => {
+  withQueue(queued => {
+    const outer = new Target();
+    const failing = new Target();
+    const tail = new Target();
+    const boom = new Error('nested flush error');
+    const order: string[] = [];
+
+    failing.run = () => { throw boom; };
+    tail.run = () => { order.push('tail'); };
+
+    // Case 1: outer catches the error from re-entrant flush(); outer drain finishes `tail`.
+    outer.run = () => {
+      order.push('outer');
+      assert.throws(() => flush(), error => error === boom);
+    };
+    enqueueRender(outer);
+    enqueueRender(failing);
+    enqueueRender(tail);
+    flush();
+    assert.deepEqual(order, ['outer', 'tail']);
+    queued.shift()?.();
+
+    // Case 2: outer lets the error propagate; trailing microtask still runs `tail`.
+    order.length = 0;
+    outer.run = () => {
+      order.push('outer');
+      flush();
+    };
+    enqueueRender(outer);
+    enqueueRender(failing);
+    enqueueRender(tail);
+    assert.throws(() => queued.shift()?.(), error => error === boom);
+    assert.equal(queued.length, 1);
+    queued.shift()?.();
+    assert.deepEqual(order, ['outer', 'tail']);
+  });
+});
+
+test('flush() settles synchronous work while preserving async whenRendered() waits and error propagation', async () => {
+  const root = new Target();
+  const child = new Target();
+  child.parent = root;
+  let rendered = 0;
+  root.run = () => {
+    rendered++;
+    queueRenderWork(child, MOUNT_WORK);
+  };
+
+  enqueueRender(root);
+  const wait = whenRendered(root);
+  let resolved = false;
+  void wait.then(() => { resolved = true; });
+  flush();
+  assert.equal(rendered, 1);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(resolved, false, 'whenRendered must still wait for async MOUNT_WORK started during flush()');
+  finishRenderWork(child, MOUNT_WORK);
+  await wait;
+  assert.equal(resolved, true);
+
+  // A failure inside flush() propagates synchronously AND rejects an active whenRendered().
+  const failure = new Error('flush render error');
+  root.run = () => {
+    renderWork?.x(root, failure);
+    throw failure;
+  };
+  enqueueRender(root);
+  const failedWait = whenRendered(root);
+  void failedWait.catch(() => {});
+  assert.throws(() => flush(), error => error === failure);
+  await assert.rejects(failedWait, error => error === failure);
+});
+

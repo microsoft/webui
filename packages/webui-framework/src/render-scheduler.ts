@@ -4,7 +4,7 @@
 export const REQUEST_UPDATE = Symbol.for('microsoft.webui.requestUpdate');
 export const FLUSH_UPDATES = Symbol.for('microsoft.webui.flushUpdates');
 export const RENDER = Symbol('render');
-export const RENDER_PENDING = Symbol('render.pending');
+export const RENDER_PENDING = Symbol();
 
 export interface RenderTarget extends Element {
   [RENDER_PENDING]?: number;
@@ -22,6 +22,7 @@ export let batchingRender = false;
 let observer: RenderObserver | undefined;
 let scheduled = false;
 let cursor = 0;
+let flushing = 0;
 
 export function observeRender(observerOrUndefined: RenderObserver | undefined): void {
   observer = observerOrUndefined;
@@ -29,8 +30,7 @@ export function observeRender(observerOrUndefined: RenderObserver | undefined): 
 
 export function enqueueRender(element: RenderTarget): void {
   if (!element[RENDER_PENDING]) {
-    pendingRenders.push(element);
-    element[RENDER_PENDING] = pendingRenders.length;
+    element[RENDER_PENDING] = pendingRenders.push(element);
     if (!scheduled) {
       scheduled = true;
       queueMicrotask(drain);
@@ -48,14 +48,25 @@ export function finishRender(element: Element & { [RENDER_PENDING]?: number }): 
   observer?.[2](element);
 }
 
-export function flushRender(element: RenderTarget): void {
-  const previous = batchingRender;
-  batchingRender = false;
-  try {
-    render(element);
-  } finally {
-    batchingRender = previous;
-  }
+export const flushRender: (element: RenderTarget) => void = drain;
+
+/**
+ * Synchronously commit all pending batched template updates in enqueue order,
+ * including cascading updates to affected WebUI descendants.
+ *
+ * Safe to call re-entrantly (for example from `<property>Changed`,
+ * `attributeChangedCallback`, or a nested render). When called while a host is
+ * already mid-render, other queued hosts drain immediately and any new writes
+ * on that active host commit before its in-flight render returns. If a
+ * component throws during flush, the error propagates to the caller while
+ * remaining queued components stay scheduled and still run.
+ *
+ * Synchronous commits do not wait for asynchronous work such as `<if lazy>`
+ * pack/script loads, stylesheet-gated mounts, or deferred hydration; use
+ * `$whenRendered()` when asynchronous completion is needed.
+ */
+export function flush(): void {
+  if (cursor < pendingRenders.length) drain(0);
 }
 
 function render(element: RenderTarget): void {
@@ -63,23 +74,27 @@ function render(element: RenderTarget): void {
   else element[RENDER]();
 }
 
-function drain(): void {
+function drain(single?: RenderTarget | 0): void {
   const previous = batchingRender;
-  batchingRender = true;
+  batchingRender = !single;
+  flushing++;
   try {
-    while (cursor < pendingRenders.length) {
-      const element = pendingRenders[cursor];
-      pendingRenders[cursor++] = undefined;
-      if (!element) continue;
-      render(element);
+    if (single) {
+      const index = single[RENDER_PENDING];
+      if (index) pendingRenders[index - 1] = undefined;
+      render(single);
+    } else {
+      while (cursor < pendingRenders.length) {
+        const element = pendingRenders[cursor];
+        pendingRenders[cursor++] = undefined;
+        if (element) render(element);
+      }
     }
   } finally {
     batchingRender = previous;
-    scheduled = false;
-    if (cursor === pendingRenders.length) {
-      pendingRenders.length = 0;
-      cursor = 0;
-    } else {
+    if (single === undefined) scheduled = false;
+    if (!--flushing && cursor === pendingRenders.length) pendingRenders.length = cursor = 0;
+    else if (cursor < pendingRenders.length && !scheduled) {
       // A failed job is still thrown to the host; other queued work must run.
       scheduled = true;
       queueMicrotask(drain);

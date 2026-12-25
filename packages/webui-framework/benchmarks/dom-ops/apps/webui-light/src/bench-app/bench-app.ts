@@ -43,20 +43,20 @@ export class BenchApp extends WebUIElement {
       getRoot: () => this.shadowRoot ?? document,
       setRows: (nextRows: BenchRow[]) => {
         this.rows = nextRows;
-        return this.$whenRendered();
+        this.$flush();
       },
       setParentTick: (tick: number, headerText: string) => {
         this.parentTick = tick;
         this.headerText = headerText;
-        return this.$whenRendered();
+        this.$flush();
       },
       setUrgentInput: (text: string) => {
         this.urgentInput = text;
-        return this.$whenRendered();
+        this.$flush();
       },
       mountDeepTree: (depth: number) => {
         this.deepNodes = buildDeepChain(depth) as DeepNode[];
-        return this.$whenRendered();
+        this.$flush();
       },
       updateDeepLeaf: (value: number) => {
         const leaf = getActiveDeepLeaf();
@@ -64,22 +64,22 @@ export class BenchApp extends WebUIElement {
           throw new Error("WebUI deep-leaf is not mounted");
         }
         leaf.value = value;
-        return leaf.$whenRendered();
+        leaf.$flush();
       },
       unmountDeepTree: () => {
         this.deepNodes = [];
-        return this.$whenRendered();
+        this.$flush();
       },
-      openRichView: async (items: RichItem[]) => {
+      openRichView: (items: RichItem[]) => {
         this.richItems = items;
         this.richOpen = true;
-        await this.$whenRendered();
-        return performance.now();
+        this.$flush();
+        return Promise.resolve(performance.now());
       },
       closeRichView: () => {
         this.richOpen = false;
         this.richItems = [];
-        return this.$whenRendered();
+        this.$flush();
       },
     });
 
