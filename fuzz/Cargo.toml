@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+microsoft-webui-codegen-js = { path = "../crates/webui-codegen-js" }
 microsoft-webui-css = { path = "../crates/webui-css" }
 microsoft-webui-handler = { path = "../crates/webui-handler" }
 microsoft-webui-parser = { path = "../crates/webui-parser" }
@@ -44,4 +45,9 @@ doc = false
 [[bin]]
 name = "fuzz_preload_hoist"
 path = "fuzz_targets/fuzz_preload_hoist.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_client_codegen"
+path = "fuzz_targets/fuzz_client_codegen.rs"
 doc = false

@@ -84,6 +84,7 @@ jobs:
           - fuzz_json_tape
           - fuzz_html_scan
           - fuzz_preload_hoist
+          - fuzz_client_codegen
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install nightly & cargo-fuzz
