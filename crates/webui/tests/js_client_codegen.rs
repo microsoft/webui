@@ -714,9 +714,11 @@ fn splits_entry_and_per_route_modules_so_unused_and_other_route_components_never
     assert!(shell_mod.contains("../styles/app-shell.client.mjs"));
     assert!(!shell_mod.contains("admin-page"));
 
-    // Dynamic import() loader map covers both routes and guards lookup with Object.hasOwn.
-    assert!(routes_idx.contains("\"/\":()=>import(\"./routes/index.client.mjs\")"));
-    assert!(routes_idx.contains("\"/admin\":()=>import(\"./routes/admin.client.mjs\")"));
+    // Dynamic import() loader map covers both routes in declaration order and guards lookup.
+    assert!(routes_idx.contains("()=>import(\"./routes/index.client.mjs\")"));
+    assert!(routes_idx.contains("()=>import(\"./routes/admin.client.mjs\")"));
+    assert!(routes_idx.contains("\"/\":_l[0]"));
+    assert!(routes_idx.contains("\"/admin\":_l[1]"));
     assert!(routes_idx.contains("Object.hasOwn(routeLoaders,p)"));
 }
 
@@ -837,4 +839,37 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
         cyc_err.to_string().contains("cyclic route"),
         "expected cyclic route error, got: {cyc_err}"
     );
+
+    // Finite nested `route.children` reusing the same layout component (`shell-view`
+    // on both `/a` and child `b`) MUST succeed rather than false-positive as a cycle.
+    let reused_layout_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body>
+  <route path="/a" component="shell-view">
+    <route path="b" component="shell-view" exact></route>
+  </route>
+</body></html>"#,
+        ),
+        (
+            "shell-view.html",
+            r#"<template><div class="sh">{{title}}<outlet></outlet></div></template>"#,
+        ),
+        ("shell-view.ts", "export class ShellView {}"),
+    ]);
+    let reused_built = build(BuildOptions {
+        app_dir: reused_layout_app.path().to_path_buf(),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("reused layout build");
+    let reused_out =
+        emit_js_client(&reused_built.protocol, &JsClientOptions::default()).expect("reused emit");
+    let reused_routes = reused_out
+        .file("aot/routes.client.mjs")
+        .expect("reused routes.client.mjs");
+    assert!(reused_routes.contains("[\"/a\",0,0,"));
+    assert!(reused_routes.contains("[\"/a/b\",1,1,"));
 }

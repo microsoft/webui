@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { build as bundle } from 'esbuild';
 import {
   build,
@@ -208,6 +209,94 @@ test('split AOT client modules code-split by route: bundling entry.client.mjs sh
     // Prototype keys like "constructor" must safely return false (never throw) from loadRouteAotClient.
     const routesSrc = built.jsClientFiles!['aot/routes.client.mjs'];
     assert.ok(routesSrc.includes('Object.hasOwn(routeLoaders,p)'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('loadRouteAotClient matches SSR priority: literal-only specificity, declaration ties, optional params, splats, and exact vs prefix', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'webui-aot-route-match-'));
+  try {
+    writeFileSync(
+      join(dir, 'index.html'),
+      [
+        '<!DOCTYPE html><html><body>',
+        '<route path="/:first/:second/:third" component="triple-param"></route>',
+        '<route path="/files/*rest" component="files-splat"></route>',
+        '<route path="/tie/:a" component="tie-first" exact></route>',
+        '<route path="/tie/:b" component="tie-second" exact></route>',
+        '<route path="/search/:query?" component="search-view" exact></route>',
+        '<route path="/docs" component="docs-view"></route>',
+        '<route path="/about" component="about-view" exact></route>',
+        '</body></html>',
+      ].join(''),
+    );
+    for (const tag of [
+      'triple-param',
+      'files-splat',
+      'tie-first',
+      'tie-second',
+      'search-view',
+      'docs-view',
+      'about-view',
+    ]) {
+      writeFileSync(join(dir, `${tag}.html`), `<template><p>{{val}}</p></template>`);
+      writeFileSync(join(dir, `${tag}.ts`), 'export {};');
+    }
+
+    const mockRtUrl = pathToFileURL(join(dir, 'mock-rt.mjs')).href;
+    const built = build({
+      appDir: dir,
+      plugin: 'webui',
+      css: 'style',
+      dom: 'light',
+      emitJsClient: true,
+      jsClientRuntimeSpecifier: mockRtUrl,
+    });
+    writeFileSync(
+      join(dir, 'mock-rt.mjs'),
+      `export const registered = [];
+       export function _reg(map) { registered.push(...Object.keys(map)); }
+       export function _clf() { return {}; }
+       export function _els() { return []; }
+       export function _ft() {}
+       export function _hs() { return {}; }
+       export function _pt() {}
+       export function _r() { return {}; }
+       export function _s(v) { return String(v ?? ""); }
+       export function _ssi() { return {}; }
+       export function _vw() { return {}; }`,
+      'utf8',
+    );
+    for (const [relPath, content] of Object.entries(built.jsClientFiles!)) {
+      const dest = join(dir, relPath);
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, content, 'utf8');
+    }
+
+    const rtMod = await import(mockRtUrl);
+    const routesMod = await import(pathToFileURL(join(dir, built.jsClientRoutesEntry!)).href);
+
+    const pick = async (path: string) => {
+      rtMod.registered.length = 0;
+      const ok = await routesMod.loadRouteAotClient(path);
+      return { ok, tags: [...rtMod.registered] };
+    };
+
+    // Literal-only specificity: /files/*rest (1 literal) beats /:first/:second/:third (0 literals)
+    assert.deepEqual(await pick('/files/a/b'), { ok: true, tags: ['files-splat'] });
+    // Declaration order preserved on equal specificity tie (/tie/:a declared before /tie/:b)
+    assert.deepEqual(await pick('/tie/42'), { ok: true, tags: ['tie-first'] });
+    // Optional :query? matches both /search and /search/rust
+    assert.deepEqual(await pick('/search'), { ok: true, tags: ['search-view'] });
+    // Non-exact /docs matches /docs/guide
+    assert.deepEqual(await pick('/docs/guide'), { ok: true, tags: ['docs-view'] });
+    // Exact /about rejects /about/extra (falls through to no match because /:first/:second/:third needs 3 segments)
+    assert.equal((await pick('/about/extra')).ok, false);
+    // Prototype key never throws and returns false
+    assert.equal((await pick('constructor')).ok, false);
+    // Path traversal segment rejected
+    assert.equal((await pick('/tie/..')).ok, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
