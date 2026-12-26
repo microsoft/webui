@@ -623,7 +623,6 @@ fn emit_static_body_end_bootstrap(
                 chunk.push_str(",\"css\":");
                 chunk.push_str(&sb.css_hrefs_json);
             }
-            chunk.push_str(",\"inventory\":\"");
             let _ = writeln!(out, "{cold_indent}out.write({})?;", rust_str_lit(&chunk));
         } else {
             let _ = writeln!(
@@ -631,13 +630,10 @@ fn emit_static_body_end_bootstrap(
                 "{cold_indent}out.write(\",\\\"componentStyles\\\":\")?;"
             );
             emit_style_component_styles_with_inline_check(out, &cold_indent, sb, analyzed);
-            let mut mid = String::new();
             if !sb.css_hrefs_json.is_empty() {
-                mid.push_str(",\"css\":");
-                mid.push_str(&sb.css_hrefs_json);
+                let mid = format!(",\"css\":{}", sb.css_hrefs_json);
+                let _ = writeln!(out, "{cold_indent}out.write({})?;", rust_str_lit(&mid));
             }
-            mid.push_str(",\"inventory\":\"");
-            let _ = writeln!(out, "{cold_indent}out.write({})?;", rust_str_lit(&mid));
         }
     } else {
         let _ = writeln!(out, "{cold_indent}if __wf {{ out.write(\",\")?; }}");
@@ -647,7 +643,6 @@ fn emit_static_body_end_bootstrap(
                 chunk.push_str(",\"css\":");
                 chunk.push_str(&sb.css_hrefs_json);
             }
-            chunk.push_str(",\"inventory\":\"");
             let _ = writeln!(out, "{cold_indent}out.write({})?;", rust_str_lit(&chunk));
         } else {
             let _ = writeln!(
@@ -655,25 +650,15 @@ fn emit_static_body_end_bootstrap(
                 "{cold_indent}out.write(\"\\\"componentStyles\\\":\")?;"
             );
             emit_style_component_styles_with_inline_check(out, &cold_indent, sb, analyzed);
-            let mut mid = String::new();
             if !sb.css_hrefs_json.is_empty() {
-                mid.push_str(",\"css\":");
-                mid.push_str(&sb.css_hrefs_json);
+                let mid = format!(",\"css\":{}", sb.css_hrefs_json);
+                let _ = writeln!(out, "{cold_indent}out.write({})?;", rust_str_lit(&mid));
             }
-            mid.push_str(",\"inventory\":\"");
-            let _ = writeln!(out, "{cold_indent}out.write({})?;", rust_str_lit(&mid));
         }
     }
     let _ = writeln!(out, "{indent}}} else {{");
     emit_static_filtered_style_prefix(out, &cold_indent, entry_id, protocol, analyzed, sb);
     let _ = writeln!(out, "{indent}}}");
-
-    // `inventory` hex directly from stack bitset (ZERO allocation on cold path!)
-    let _ = writeln!(
-        out,
-        "{indent}aot::routes::write_merged_inventory_hex(out, &ctx.rendered_bits, &ctx.known_inventory)?;"
-    );
-    let _ = writeln!(out, "{indent}out.write(\"\\\"\")?;");
 
     // Optional `nonce`
     let _ = writeln!(
@@ -681,75 +666,21 @@ fn emit_static_body_end_bootstrap(
         "{indent}if let Some(__n) = ctx.nonce {{ out.write(\",\\\"nonce\\\":\")?; aot::write_script_safe_json(out, &mut ctx.scratch, __n)?; }}"
     );
 
-    // `state` + trailing `styles` + `templates` + closing `}</script>\n`
+    // `state` + trailing `styles` + `staticHosts` + closing `}</script>\n`
+    let static_hosts_json = build_static_hosts_json(&sb.reachable_components, analyzed);
     let mut suffix = String::new();
     if !sb.style_specs_json.is_empty() {
         suffix.push_str(",\"styles\":");
         suffix.push_str(&sb.style_specs_json);
     }
-    if !sb.templates_json.is_empty() {
-        suffix.push_str(",\"templates\":");
-        suffix.push_str(&sb.templates_json);
+    if !static_hosts_json.is_empty() {
+        suffix.push_str(",\"staticHosts\":");
+        suffix.push_str(&static_hosts_json);
     }
     suffix.push_str("}</script>\n");
 
-    let mut style_specs_only_suffix = String::new();
-    if !sb.style_specs_json.is_empty() {
-        style_specs_only_suffix.push_str(",\"styles\":");
-        style_specs_only_suffix.push_str(&sb.style_specs_json);
-    }
-    let reach_indices: Vec<usize> = sb
-        .reachable_components
-        .iter()
-        .filter_map(|t| analyzed.component_by_name.get(t).copied())
-        .collect();
     let emit_tail = |out: &mut String, indent: &str| {
-        let _ = writeln!(out, "{indent}if ctx.known_inventory.is_empty() {{");
-        let _ = writeln!(out, "{indent}    out.write({})?;", rust_str_lit(&suffix));
-        let _ = writeln!(out, "{indent}}} else {{");
-        if !style_specs_only_suffix.is_empty() {
-            let _ = writeln!(
-                out,
-                "{indent}    out.write({})?;",
-                rust_str_lit(&style_specs_only_suffix)
-            );
-        }
-        if !reach_indices.is_empty() {
-            let _ = writeln!(out, "{indent}    let mut __wt = false;");
-            let idx_lits: Vec<String> = reach_indices.iter().map(|i| format!("{i}usize")).collect();
-            let _ = writeln!(
-                out,
-                "{indent}    for __cidx in [{}] {{",
-                idx_lits.join(", ")
-            );
-            let _ = writeln!(
-                out,
-                "{indent}        if let Some(__comp) = COMPONENTS.get(__cidx) {{"
-            );
-            let _ = writeln!(
-                out,
-                "{indent}            if !__comp.ssr_template_json.is_empty() && !aot::routes::has_inventory_bit(&ctx.known_inventory, __comp.component_bit) {{"
-            );
-            let _ = writeln!(
-                out,
-                "{indent}                if !__wt {{ out.write(\",\\\"templates\\\":{{\")?; __wt = true; }} else {{ out.write(\",\")?; }}"
-            );
-            let _ = writeln!(
-                out,
-                "{indent}                aot::write_script_safe_json(out, &mut ctx.scratch, __comp.name)?;"
-            );
-            let _ = writeln!(out, "{indent}                out.write(\":\")?;");
-            let _ = writeln!(
-                out,
-                "{indent}                out.write(__comp.ssr_template_json)?;"
-            );
-            let _ = writeln!(out, "{indent}            }}");
-            let _ = writeln!(out, "{indent}        }}");
-            let _ = writeln!(out, "{indent}    }}");
-            let _ = writeln!(out, "{indent}    if __wt {{ out.write(\"}}\")?; }}");
-        }
-        let _ = writeln!(out, "{indent}    out.write(\"}}</script>\\n\")?;");
-        let _ = writeln!(out, "{indent}}}");
+        let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&suffix));
     };
 
     if sb.full_state {
@@ -891,13 +822,35 @@ fn emit_static_filtered_style_prefix(
         let _ = writeln!(out, "{indent}out.write(\"\\\"componentStyles\\\":\")?;");
     }
     let _ = writeln!(out, "{indent}out.write(&__comp_styles_buf)?;");
-    let mut mid = String::new();
     if !sb.css_hrefs_json.is_empty() {
-        mid.push_str(",\"css\":");
-        mid.push_str(&sb.css_hrefs_json);
+        let mid = format!(",\"css\":{}", sb.css_hrefs_json);
+        let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&mid));
     }
-    mid.push_str(",\"inventory\":\"");
-    let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&mid));
+}
+
+fn build_static_hosts_json(tags: &[String], analyzed: &AnalyzedProtocol) -> String {
+    let mut out = String::new();
+    for tag in tags {
+        let Some(&idx) = analyzed.component_by_name.get(tag) else {
+            continue;
+        };
+        let Some(comp) = analyzed.components.get(idx) else {
+            continue;
+        };
+        if !comp.ssr_template_json.contains(r#""th":1"#) {
+            continue;
+        }
+        if out.is_empty() {
+            out.push('[');
+        } else {
+            out.push(',');
+        }
+        out.push_str(&crate::analyze::script_safe_json_string(&comp.name));
+    }
+    if !out.is_empty() {
+        out.push(']');
+    }
+    out
 }
 
 fn emit_style_component_styles_with_inline_check(
@@ -2018,27 +1971,6 @@ fn emit_dynamic_body_end_fn(
         let _ = writeln!(out, "    if __wrote_css {{ out.write(\"]\")?; }}");
     }
 
-    // Inventory bits (rendered components + reachable client_fragments).
-    let _ = writeln!(out, "    let mut __inv_bits = ctx.rendered_bits;");
-    if analyzed.has_lazy {
-        let _ = writeln!(out, "    for &__cidx in &__reachable {{");
-        let _ = writeln!(
-            out,
-            "        if let Some(__comp) = COMPONENTS.get(__cidx as usize) {{"
-        );
-        let _ = writeln!(out, "            if __comp.is_client_fragment {{");
-        let _ = writeln!(out, "                __inv_bits[(__comp.component_bit / 64) as usize] |= 1u64 << (__comp.component_bit % 64);");
-        let _ = writeln!(out, "            }}");
-        let _ = writeln!(out, "        }}");
-        let _ = writeln!(out, "    }}");
-    }
-    let _ = writeln!(out, "    out.write(\",\\\"inventory\\\":\\\"\")?;");
-    let _ = writeln!(
-        out,
-        "    aot::routes::write_merged_inventory_hex(out, &__inv_bits, &ctx.known_inventory)?;"
-    );
-    let _ = writeln!(out, "    out.write(\"\\\"\")?;");
-
     let _ = writeln!(out, "    if let Some(__n) = ctx.nonce {{ out.write(\",\\\"nonce\\\":\")?; aot::write_script_safe_json(out, &mut ctx.scratch, __n)?; }}");
 
     // Projected or full `state`
@@ -2133,8 +2065,8 @@ fn emit_dynamic_body_end_fn(
         let _ = writeln!(out, "    if __wrote_specs {{ out.write(\"]\")?; }}");
     }
 
-    // `templates`
-    let _ = writeln!(out, "    let mut __wrote_tmpls = false;");
+    // `staticHosts`
+    let _ = writeln!(out, "    let mut __wrote_sh = false;");
     let _ = writeln!(out, "    for &__cidx in &__reachable {{");
     let _ = writeln!(
         out,
@@ -2142,19 +2074,17 @@ fn emit_dynamic_body_end_fn(
     );
     let _ = writeln!(
         out,
-        "            if !__comp.ssr_template_json.is_empty() && !aot::routes::has_inventory_bit(&ctx.known_inventory, __comp.component_bit) {{"
+        "            if __comp.ssr_template_json.contains(\"\\\"th\\\":1\") {{"
     );
-    let _ = writeln!(out, "                if !__wrote_tmpls {{ out.write(\",\\\"templates\\\":{{\")?; __wrote_tmpls = true; }} else {{ out.write(\",\")?; }}");
+    let _ = writeln!(out, "                if !__wrote_sh {{ out.write(\",\\\"staticHosts\\\":[\")?; __wrote_sh = true; }} else {{ out.write(\",\")?; }}");
     let _ = writeln!(
         out,
         "                aot::write_script_safe_json(out, &mut ctx.scratch, __comp.name)?;"
     );
-    let _ = writeln!(out, "                out.write(\":\")?;");
-    let _ = writeln!(out, "                out.write(__comp.ssr_template_json)?;");
     let _ = writeln!(out, "            }}");
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
-    let _ = writeln!(out, "    if __wrote_tmpls {{ out.write(\"}}\")?; }}");
+    let _ = writeln!(out, "    if __wrote_sh {{ out.write(\"]\")?; }}");
 
     let _ = writeln!(out, "    out.write(\"}}</script>\\n\")?;");
     let _ = writeln!(out, "    Ok(())");
@@ -2263,38 +2193,30 @@ fn emit_prebaked_static_route_body_end(
             mid_head.push_str(",\"css\":");
             mid_head.push_str(&sb.css_hrefs_json);
         }
-        mid_head.push_str(",\"inventory\":\"");
         let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&mid_head));
     } else {
         let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&mid_head));
         emit_style_component_styles_with_inline_check(out, indent, sb, analyzed);
-        let mut after_styles = String::new();
         if !sb.css_hrefs_json.is_empty() {
-            after_styles.push_str(",\"css\":");
-            after_styles.push_str(&sb.css_hrefs_json);
+            let after_styles = format!(",\"css\":{}", sb.css_hrefs_json);
+            let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&after_styles));
         }
-        after_styles.push_str(",\"inventory\":\"");
-        let _ = writeln!(out, "{indent}out.write({})?;", rust_str_lit(&after_styles));
     }
 
-    let _ = writeln!(
-        out,
-        "{indent}aot::write_inventory_hex(out, &ctx.rendered_bits)?;"
-    );
-    let _ = writeln!(out, "{indent}out.write(\"\\\"\")?;");
     let _ = writeln!(
         out,
         "{indent}if let Some(__n) = ctx.nonce {{ out.write(\",\\\"nonce\\\":\")?; aot::write_script_safe_json(out, &mut ctx.scratch, __n)?; }}"
     );
 
+    let static_hosts_json = build_static_hosts_json(&sb.reachable_components, analyzed);
     let mut suffix = String::new();
     if !sb.style_specs_json.is_empty() {
         suffix.push_str(",\"styles\":");
         suffix.push_str(&sb.style_specs_json);
     }
-    if !sb.templates_json.is_empty() {
-        suffix.push_str(",\"templates\":");
-        suffix.push_str(&sb.templates_json);
+    if !static_hosts_json.is_empty() {
+        suffix.push_str(",\"staticHosts\":");
+        suffix.push_str(&static_hosts_json);
     }
     suffix.push_str("}</script>\n");
 

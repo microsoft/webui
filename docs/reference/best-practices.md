@@ -203,13 +203,13 @@ separated from mount-time code. Avoid these common mistakes:
 1. **Micro-splitting small fragments:** Wrapping `< 1-2 KiB` gzipped markup,
    individual `<svg>` icons, short error `<p>` tags, empty states, loading
    skeletons, or individual sibling notice bars in separate `<if lazy>` blocks
-   costs more in pack metadata, manifest overhead, and async fetches than
-   inlining. Place **one** `<if lazy>` around an entire secondary section,
-   dialog host, drawer, or popover with non-lazy inner `<if>` branches. When
-   consolidating sibling conditions into `a || b || c`, stay within the
-   5-logical-operator `<if>` limit (never mixing `&&` and `||`), or expose a
-   single derived boolean when combining more than 6 branches.
-2. **Same-action `<if lazy>` waterfalls and tiny nested packs:** Do not nest
+   costs more in chunk overhead and async fetches than inlining. Place **one**
+   `<if lazy>` around an entire secondary section, dialog host, drawer, or
+   popover with non-lazy inner `<if>` branches. When consolidating sibling
+   conditions into `a || b || c`, stay within the 5-logical-operator `<if>`
+   limit (never mixing `&&` and `||`), or expose a single derived boolean when
+   combining more than 6 branches.
+2. **Same-action `<if lazy>` waterfalls and tiny nested regions:** Do not nest
    `<if lazy>` (intra-template or across components) when the inner branch
    activates on the **same render or click** as the outer branch (turning one
    action into a 2-3x serial round-trip waterfall), or for tiny sub-UI
@@ -217,11 +217,8 @@ separated from mount-time code. Avoid these common mistakes:
    component. Nested `<if lazy>` is appropriate when a **distinct secondary user
    interaction** inside an already-lazy surface opens a genuinely heavy
    sub-surface (such as a code editor/workspace or rich picker inside a lazy
-   drawer or modal), paired with `@pointerenter` / `@focus` prefetching: use
-   `prefetchLazy(this, { path, mode: 'ready' })` after the outer body loads for
-   same-template nesting (since `$prefetch(path)` only scans the owner's root
-   template), or the child component's own `$prefetch(path)` when a separate
-   component owns the inner region.
+   drawer or modal), paired with `@pointerenter` / `@focus` prefetching via
+   `$prefetch(path)`.
 3. **Marking SSR-initial or feedback states `lazy`:** Keep SSR-initially-`true`
    regions, default-open tabs, sign-in/landing views, SSR-rendered notices,
    loading skeletons, and error/empty fallbacks inline so FCP, hydration, and
@@ -231,9 +228,9 @@ separated from mount-time code. Avoid these common mistakes:
    menus, or pickers inside `hydratedCallback()` / `connectedCallback()`, and
    do not list `<if lazy>`-only components in eager route preload lists or
    static imports (`lazy-static-import-defeat`). Keep post-hydration boot in a
-   tiny isolated module, let `lazy.webui.js` load lazy-only components on
-   demand, pair intent triggers with `@pointerenter`/`@focus` `$prefetch()` or
-   `prefetchLazy()`, and remove stale prefetch calls whenever `lazy` is removed
+   tiny isolated module, let WebUI's generated lazy loaders load lazy-only
+   components on demand, pair intent triggers with `@pointerenter`/`@focus`
+   `$prefetch()`, and remove stale prefetch calls whenever `lazy` is removed
    from a branch.
 
 See [Designing lazy boundaries](/learn/lazy#designing-lazy-boundaries) for

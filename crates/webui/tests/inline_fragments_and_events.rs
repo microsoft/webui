@@ -96,6 +96,10 @@ fn extract_webui_data_json(html: &str) -> Value {
     serde_json::from_str(&html[start..end]).unwrap()
 }
 
+fn component_meta(built: &webui::BuildResult, tag: &str) -> Value {
+    serde_json::from_str(&built.protocol.components[tag].template_json).unwrap()
+}
+
 #[test]
 fn hostless_w_inline_fragment_projects_slots_isolates_scope_and_merges_attrs() {
     let app = create_app(&[
@@ -204,11 +208,11 @@ fn hostless_w_inline_fragment_projects_slots_isolates_scope_and_merges_attrs() {
     assert!(!body_html.contains("LEAKED_CALLER_PROP"), "{body_html}");
     assert!(!body_html.contains("data-badge="), "{body_html}");
 
-    // 6. `#webui-data` carries 0 `ui-button` template entries and wires `w-ref` + `@click($event)` on `<button>`!
+    // 6. `#webui-data` carries 0 interpreted `templates`, and `toolbar-view` protocol metadata wires `w-ref` + `@click($event)` on `<button>`!
     let data = extract_webui_data_json(&html);
-    assert!(data["templates"].get("ui-button").is_none());
-    let toolbar_meta = &data["templates"]["toolbar-view"];
-    let toolbar_json = serde_json::to_string(toolbar_meta).unwrap();
+    assert!(data.get("templates").is_none());
+    let toolbar_meta = component_meta(&built, "toolbar-view");
+    let toolbar_json = serde_json::to_string(&toolbar_meta).unwrap();
     assert!(
         toolbar_json.contains(r#""rf":[["saveBtn","#),
         "{toolbar_json}"
@@ -298,7 +302,10 @@ fn w_inline_multi_root_explicit_w_attrs_and_host_mode_slots() {
     assert!(!body.contains("w-attrs"), "{body}");
 
     let data = extract_webui_data_json(&html);
-    let meta_str = serde_json::to_string(&data["templates"]["form-shell"]).unwrap();
+    assert!(data.get("templates").is_none());
+    let meta_str = built.protocol.components["form-shell"]
+        .template_json
+        .as_str();
     // `@input.passive` emitted flag `2` on `eg`!
     assert!(
         meta_str.contains(r#""eg":[["input",[["onInput",[["e"]],"#) && meta_str.contains("]],2]]"),
@@ -355,7 +362,9 @@ fn light_dom_root_template_events_unwrap_into_host_re_with_modifiers() {
     // 2. `TemplateMeta.re` carries all 4 host-root listeners with 0 extra bytes when flags == 0,
     //    and exact bitflags 1 (.capture), 2 (.passive), 3 (.capture.passive)!
     let data = extract_webui_data_json(&html);
-    let re = &data["templates"]["row-list"]["re"];
+    assert!(data.get("templates").is_none());
+    let row_list_meta = component_meta(&built, "row-list");
+    let re = &row_list_meta["re"];
     assert_eq!(
         *re,
         json!([
@@ -366,7 +375,7 @@ fn light_dom_root_template_events_unwrap_into_host_re_with_modifiers() {
         ])
     );
     // Zero element-level `eg` groups!
-    assert!(data["templates"]["row-list"].get("eg").is_none());
+    assert!(row_list_meta.get("eg").is_none());
 }
 
 #[test]
@@ -642,7 +651,8 @@ fn review_regressions_escaping_conditions_events_capture_and_budgets() {
         "\"20\" != 20 must be true per json_equals: {body}"
     );
     let data = extract_webui_data_json(&html);
-    let eg = serde_json::to_string(&data["templates"]["test-host"]["eg"]).unwrap();
+    assert!(data.get("templates").is_none());
+    let eg = serde_json::to_string(&component_meta(&built, "test-host")["eg"]).unwrap();
     assert!(
         eg.contains(r#"["select",[["p","row.id"],["z"]],"#),
         "inner @event args must rewrite itemid->row.id and isolate omitted secret->null: {eg}"
@@ -812,7 +822,9 @@ fn review_regressions_css_cascade_event_order_and_ownership() {
     let ev_built = build(light_options(ev_app.path())).unwrap();
     let ev_html = render_rust_ssr(&ev_built.protocol_bytes, &json!({}));
     let ev_data = extract_webui_data_json(&ev_html);
-    let groups = ev_data["templates"]["ev-order"]["eg"].as_array().unwrap();
+    assert!(ev_data.get("templates").is_none());
+    let ev_order_meta = component_meta(&ev_built, "ev-order");
+    let groups = ev_order_meta["eg"].as_array().unwrap();
     let first_pos = groups
         .iter()
         .position(|g| serde_json::to_string(g).unwrap().contains("first"))
@@ -1015,7 +1027,8 @@ fn round2_regressions_fragments_slots_events_styles_and_ownership() {
         "{nested_body}"
     );
     let nested_data = extract_webui_data_json(&nested_html);
-    let nest_meta = &nested_data["templates"]["nest-host"];
+    assert!(nested_data.get("templates").is_none());
+    let nest_meta = component_meta(&nested_built, "nest-host");
     assert_eq!(
         nest_meta["h"].as_str(),
         Some("<template><span>inert</span></template>")
@@ -1104,7 +1117,9 @@ fn round2_regressions_fragments_slots_events_styles_and_ownership() {
         "empty-body CSS fragment inside <if> must keep its stylesheet: {combo_html}"
     );
     let combo_data = extract_webui_data_json(&combo_html);
-    let combo_eg = &combo_data["templates"]["combo-host"]["eg"];
+    assert!(combo_data.get("templates").is_none());
+    let combo_meta = component_meta(&combo_built, "combo-host");
+    let combo_eg = &combo_meta["eg"];
     assert_eq!(
         combo_eg[0][1][0][1][0],
         json!(["s", r#"Say "Hi" & \bye"#]),
@@ -1663,7 +1678,8 @@ fn round4_regressions_mixed_braces_inline_style_missing_preds_events_and_split_d
     let ev_built = build(light_options(ev_app.path())).unwrap();
     let ev_html = render_rust_ssr(&ev_built.protocol_bytes, &json!({}));
     let ev_data = extract_webui_data_json(&ev_html);
-    let ev_meta = &ev_data["templates"]["ev4-host"];
+    assert!(ev_data.get("templates").is_none());
+    let ev_meta = component_meta(&ev_built, "ev4-host");
     assert_eq!(
         ev_meta["re"].as_array().map(Vec::len),
         Some(1),
@@ -1774,9 +1790,10 @@ fn round4_regressions_mixed_braces_inline_style_missing_preds_events_and_split_d
         "empty-body CSS fragment inside <if lazy> must NOT emit eager <link> when open=false: {le_closed_html}"
     );
     let le_data = extract_webui_data_json(&le_closed_html);
+    assert!(le_data.get("templates").is_none());
     assert_eq!(le_data["componentStyles"]["closures"]["le-host"], json!([]));
     assert_eq!(
-        le_data["templates"]["le-host"]["lc"]["le-host::lazy:@0"],
+        component_meta(&le_built, "le-host")["lc"]["le-host::lazy:@0"],
         json!(["empty-lazy.css"])
     );
 

@@ -180,10 +180,9 @@ hydration controls:
 - **Progressive streaming hydration (`<boundary>`):** flushes independently
   paced server regions and activates completed children while slower parent
   regions are still streaming.
-- **Lazy conditional template packs (`<if condition="..." lazy>`):** compiles
-  inactive conditional UI and its exclusive CSS into static content-addressed
-  template packs fetched on demand (or warmed via `intent`, `idle`, `eager`, or
-  `$prefetch()`) alongside bundler-split component scripts.
+- **Lazy conditional regions (`<if condition="..." lazy>`):** compiles
+  inactive conditional UI and its exclusive CSS into code-split ES modules
+  loaded on demand (or warmed via `intent`, `idle`, `eager`, or `$prefetch()`).
 - **Standalone component assets (`--emit-component-assets`):** compiles
   non-routed deferred root components into static ESM inputs for your
   application bundler without keeping them in `protocol.bin`.
@@ -277,10 +276,10 @@ and the browser:
   per-component Shadow root markup and repeated style ownership on large lists.
   Scriptless components require no browser JavaScript, automatic build-time
   state projection narrows initial JSON state, deferred hydration and
-  `<if lazy>` packs keep offscreen or inactive work out of startup, and
-  hydration adopts live SSR DOM with shared `EventListenerObject` listeners and
-  exact-capacity tracking arrays instead of rebuilding first paint or
-  allocating per-binding closures. Client runtime bundle budgets are enforced
+  `<if lazy>` code-split ES modules keep offscreen or inactive work out of
+  startup, and hydration adopts live SSR DOM with shared `EventListenerObject`
+  listeners and exact-capacity tracking arrays instead of rebuilding first paint
+  or allocating per-binding closures. Client runtime bundle budgets are enforced
   in CI (see
   [client runtime bundle budgets](/build/performance#client-runtime-bundle-budgets)).
 

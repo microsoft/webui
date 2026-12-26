@@ -145,7 +145,7 @@ window.__lazyFixture = {
   collect: () => 0,
   registered: (owner, ordinal = 0) => aotRuntime._glz(`${owner}::lazy:@${ordinal}`) !== undefined,
   packUrl: () => '',
-  inventory: () => window.__webui?.inventory ?? '',
+  inventory: () => window.__webui?.styleInventory ?? '',
   track(owner) {
     const host = document.querySelector(owner);
     const body = (host?.shadowRoot ?? host)?.querySelector('.lazy-body');

@@ -333,18 +333,6 @@ char *webui_protocol_render_partial(const webui_protocol_t *protocol_ptr,
                                     const char *inventory_hex);
 
 /**
- * Render component templates using a loaded protocol handle.
- *
- * # Safety
- *
- * * `protocol_ptr` must be a valid pointer returned by [`webui_protocol_create`].
- * * String arguments must be valid, non-null, null-terminated UTF-8.
- */
-char *webui_protocol_render_component_templates(const webui_protocol_t *protocol_ptr,
-                                                const char *component_tags_json,
-                                                const char *inventory_hex);
-
-/**
  * Free a string returned by a WebUI FFI function.
  *
  * Only strings belong here. Opaque handles have their own release

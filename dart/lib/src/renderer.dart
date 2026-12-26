@@ -149,14 +149,6 @@ abstract interface class WebUIRenderer implements Finalizable {
     String inventoryHex = '',
   });
 
-  /// Encodes custom-element [componentTags] (for example `['greeting-card']`)
-  /// as a UTF-8 JSON array and renders `<template>` definitions missing from
-  /// [inventoryHex].
-  Uint8List renderComponentTemplatesBytes(
-    List<String> componentTags, {
-    String inventoryHex = '',
-  });
-
   /// Opens a pull-based progressive `<boundary>` streaming session for
   /// [options].
   WebUIStreamingSession openStream({
@@ -547,54 +539,6 @@ final class _NativeWebUIRenderer implements WebUIRenderer {
           entryId: entryId,
           requestPath: requestPath,
         );
-      }
-      try {
-        return copyNulTerminatedBytes(outPtr);
-      } finally {
-        webui_free(outPtr);
-      }
-    } finally {
-      _scratch.releaseIfTemporary(base);
-    }
-  }
-
-  @override
-  Uint8List renderComponentTemplatesBytes(
-    List<String> componentTags, {
-    String inventoryHex = '',
-  }) {
-    _ensureOpen();
-    for (var i = 0; i < componentTags.length; i++) {
-      validateNoInteriorNul(componentTags[i], 'componentTags[$i]');
-    }
-    final tagsBytes = encodeJsonToUtf8(componentTags);
-    _ensureOpen();
-
-    final maxBytes =
-        (tagsBytes.length + 1) + maxNulTerminatedUtf8Bytes(inventoryHex);
-    final base = _scratch.acquire(maxBytes);
-    try {
-      final (tagsPtr, nextOffset) = writeNulTerminatedSlice(
-        base,
-        maxBytes,
-        0,
-        tagsBytes,
-      );
-      final (inventoryPtr, _) = writeValidatedCStringSlice(
-        base,
-        maxBytes,
-        nextOffset,
-        inventoryHex,
-        'inventoryHex',
-      );
-
-      final outPtr = webui_protocol_render_component_templates(
-        _protocol,
-        tagsPtr,
-        inventoryPtr,
-      );
-      if (outPtr == nullptr) {
-        throwLastWebUIError('webui_protocol_render_component_templates');
       }
       try {
         return copyNulTerminatedBytes(outPtr);

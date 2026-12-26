@@ -614,104 +614,6 @@ test.describe('query parameter passing', () => {
   });
 });
 
-test.describe('ensureLoaded — non-route components', () => {
-  test('waits for Link stylesheet readiness before resolving', async ({ page }) => {
-    let releaseCss!: () => void;
-    let cssRequested!: () => void;
-    const cssGate = new Promise<void>(resolve => {
-      releaseCss = resolve;
-    });
-    const requestSeen = new Promise<void>(resolve => {
-      cssRequested = resolve;
-    });
-    await page.route('**/test-dialog.css', async route => {
-      cssRequested();
-      await cssGate;
-      await route.continue();
-    });
-    await page.goto('/');
-    await page.waitForFunction(() => {
-      const el = document.querySelector('route-shell');
-      return el && (el as any).$ready === true;
-    });
-
-    await page.evaluate(() => {
-      const target = window as typeof window & { __ensureLoadedResolved?: boolean };
-      target.__ensureLoadedResolved = false;
-      const router = (window as any).__testRouter;
-      void router.ensureLoaded('test-dialog').then(() => {
-        target.__ensureLoadedResolved = true;
-      });
-    });
-    await requestSeen;
-    await page.evaluate(async () => {
-      await new Promise<void>(resolve =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
-      );
-    });
-    expect(await page.evaluate(() => {
-      const target = window as typeof window & { __ensureLoadedResolved?: boolean };
-      return {
-        registered: !!window.__webui?.templates?.['test-dialog'],
-        resolved: target.__ensureLoadedResolved,
-      };
-    })).toEqual({ registered: true, resolved: false });
-
-    releaseCss();
-    await page.waitForFunction(() => {
-      return (window as typeof window & {
-        __ensureLoadedResolved?: boolean;
-      }).__ensureLoadedResolved === true;
-    });
-  });
-
-  test('ensureLoaded is idempotent — second call is instant', async ({ page }) => {
-    await page.goto('/');
-    await page.waitForFunction(() => {
-      const el = document.querySelector('route-shell');
-      return el && (el as any).$ready === true;
-    });
-
-    // First call
-    await page.evaluate(async () => {
-      const router = (window as any).__testRouter;
-      await router.ensureLoaded('test-dialog');
-    });
-
-    // Second call should return instantly (no network)
-    const start = await page.evaluate(async () => {
-      const t0 = performance.now();
-      const router = (window as any).__testRouter;
-      await router.ensureLoaded('test-dialog');
-      return performance.now() - t0;
-    });
-
-    // Should complete quickly — no network round-trip (< 50ms on CI)
-    expect(start).toBeLessThan(50);
-  });
-
-  test('ensureLoaded supports batch loading multiple components', async ({ page }) => {
-    await page.goto('/');
-    await page.waitForFunction(() => {
-      const el = document.querySelector('route-shell');
-      return el && (el as any).$ready === true;
-    });
-
-    // Batch-load (test-dialog is the only non-route component, but the
-    // call should handle it alongside already-loaded route components)
-    const result = await page.evaluate(async () => {
-      const router = (window as any).__testRouter;
-      await router.ensureLoaded('test-dialog', 'page-alpha');
-      return {
-        dialog: !!window.__webui?.templates?.['test-dialog'],
-        alpha: !!window.__webui?.templates?.['page-alpha'],
-      };
-    });
-    expect(result.dialog).toBe(true);
-    expect(result.alpha).toBe(true);
-  });
-});
-
 test.describe('keep-alive state preservation', () => {
   test.beforeEach(async ({ page }) => {
     await page.goto('/');
@@ -798,10 +700,12 @@ test.describe('route loaders', () => {
     const response = await partialBody;
     const body = await response.json();
 
-    // chain + templates should be present
+    // AOT-only partial: chain, componentStyles, styleInventory, path present; no templates or template inventory.
     expect(body.chain).toBeDefined();
-    expect(body.templates).toBeDefined();
-    expect(body.inventory).toBeDefined();
+    expect(body.componentStyles).toBeDefined();
+    expect(body.styleInventory).toBeDefined();
+    expect(body.templates).toBeUndefined();
+    expect(body.inventory).toBeUndefined();
     expect(body.path).toBeDefined();
 
     // State is added by the caller (the dev server adds it at the top level)

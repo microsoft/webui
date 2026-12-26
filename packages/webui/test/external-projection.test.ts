@@ -359,11 +359,9 @@ RowList.define('row-list');`;
 
   // 1. Exact state projection preserved
   assert.deepEqual(data.state, { status: "Ready" });
-  // 2. Both `#762` `status-leaf` AND `<template w-inline>` `ui-btn` omitted from client templates!
-  assert.equal(data.templates["status-leaf"], undefined);
-  assert.equal(data.templates["ui-btn"], undefined);
-  // 3. Root `<template @click>` unwrapped into `re` on `row-list`!
-  assert.deepEqual(data.templates["row-list"].re, [["click", "onRowClick", [["e"]]]]);
+  // 2. AOT-only SSR omits legacy interpreted template JSON and template inventory
+  assert.equal(data.templates, undefined);
+  assert.equal(data.inventory, undefined);
   assert.ok(!html.replace(dataMatch[0], "").includes("<template"));
   assert.ok(!html.includes("<ui-btn"));
   assert.match(html, /<button type="button" class="btn btn--primary extra">Run<\/button>/);

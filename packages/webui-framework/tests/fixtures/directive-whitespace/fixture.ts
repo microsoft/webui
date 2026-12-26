@@ -1,10 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-type TemplateMeta = Record<string, unknown>;
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
 import { build } from '@microsoft/webui/build.js';
 import { Protocol } from '@microsoft/webui';
 import { buildFixtureEntries } from '@microsoft/webui-test-support/fixture-build';
@@ -65,16 +61,11 @@ export function compileFixture(fixture: DirectiveCase, workspace: string) {
     jsClientRuntimeSpecifier: '/directive-whitespace/bundle/aot-runtime.js',
   });
   const protocol = new Protocol(built.protocol, { plugin: 'webui' });
-  const published = JSON.parse(protocol.renderComponentTemplates([tag], '')) as {
-    templates: Record<string, TemplateMeta>;
-  };
-  const meta = published.templates[tag];
-  expect(meta).toBeDefined();
   const html = protocol.render({
     enabled: true, ready: true, label: 'Action', selected: '', items,
     message: { enabled: true, ready: true, label: 'Action' },
   }).toString('utf8');
-  return { meta, html, aotFiles: built.jsClientFiles ?? {} };
+  return { html, aotFiles: built.jsClientFiles ?? {} };
 }
 
 export function createWorkspace(): string {

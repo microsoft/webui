@@ -196,8 +196,10 @@ completed span can activate eligible children before its enclosing component has
 finished, without relaxing the usual parent hydration barrier for unrelated
 roots.
 
-Each checkpoint carries the boundary-local state and the additive template,
-inventory, style, and route information required after earlier records.
+Each checkpoint carries the boundary-local state and the additive style,
+style inventory, route, and compact `staticHosts` information required after
+earlier records (never interpreted `"templates"` JSON or template `"inventory"`
+bitstrings for `--plugin webui`; FAST plugins retain `<f-template>` strings).
 Already-published global metadata is not overwritten. The range end comment
 must immediately precede the JSON script. Only Module CSS emits a batched
 import map for newly available, unrendered components, after the JSON and
@@ -217,7 +219,7 @@ throughout their enclosing component scopes qualify. Generated hosts and
 shared named repeat bodies lack that proof. Styles from outside the current
 range, styles the browser cannot be guaranteed to see, and text changed by
 HTML escaping or normalization retain their full definitions.
-Before template registration, activation, or inventory publication, the
+Before style registration, activation, or style-inventory publication, the
 coordinator resolves these promises with one bounded forward range-local walk
 and removes the source marker once it copies the text. Missing sources fail the
 stream with the unresolved keys; exhausting the scan budget is reported

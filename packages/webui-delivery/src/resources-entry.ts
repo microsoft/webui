@@ -2,7 +2,6 @@
 // Licensed under the MIT license.
 
 export {
-  fetchComponentTemplates,
   registerTemplatesAndStyles,
   waitForTemplateReadiness,
 } from './templates.js';

@@ -20,7 +20,7 @@ mod raw_json;
 use crate::hydration_reads::{self, ReadSelection};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 use webui_protocol::{
     web_ui_fragment::Fragment, ComponentAssetStylePreload, CssStrategy, StateProjectionMode,
     WebUIFragmentRoute, WebUIProtocol,
@@ -89,7 +89,6 @@ pub struct Protocol {
     // Validate static opening placement once, only when this artifact streams.
     // A suspect artifact still checks each opening at its original render step.
     misplaced_streaming_root_openings: OnceLock<bool>,
-    template_metadata_cache: RwLock<HashMap<String, Value>>,
 }
 
 /// Compile-time hydration classification for a streaming boundary body.
@@ -250,7 +249,6 @@ impl Protocol {
             continuation_state_plans: OnceLock::new(),
             mpa_route_patterns: OnceLock::new(),
             misplaced_streaming_root_openings: OnceLock::new(),
-            template_metadata_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -572,22 +570,6 @@ impl Protocol {
         route_chain_matches(&chain.entries, request_path)
     }
 
-    /// Render component template payloads for requested component tags.
-    pub fn render_component_templates(
-        &self,
-        component_tags: &[&str],
-        inventory_hex: &str,
-    ) -> Result<Value, HandlerError> {
-        self.ensure_style_metadata()?;
-        let mut index = self.request_index();
-        render_component_templates_indexed(
-            self.protocol(),
-            component_tags,
-            inventory_hex,
-            &mut index,
-        )
-    }
-
     fn validate_component_style_metadata(protocol: &WebUIProtocol) -> Option<String> {
         if protocol.style_closures.is_empty() {
             let requires_closures = protocol.components.values().any(|component| {
@@ -705,7 +687,6 @@ impl Protocol {
             component_index: &self.component_index,
             style_resource_index: self.style_resource_index(),
             route_index: &self.route_index,
-            template_metadata_cache: TemplateMetadataCache::Shared(&self.template_metadata_cache),
             active_lazy: None,
         }
     }
@@ -723,13 +704,12 @@ struct ProtocolIndex {
     /// Authored route template patterns compiled once.
     pub route_index: CompiledRouteIndex,
     style_resource_index: HashMap<String, u32>,
-    /// Parsed WebUI template metadata keyed by component tag.
-    template_metadata_cache: HashMap<String, Value>,
 }
 
 struct ComponentAssets {
     component_styles: Value,
     templates: serde_json::Map<String, Value>,
+    static_hosts: Vec<String>,
 }
 
 /// Build the versioned, tree-local component style metadata for the requested
@@ -1107,6 +1087,7 @@ pub(crate) fn is_style_root(protocol: &WebUIProtocol, root: &str) -> bool {
     })
 }
 
+#[cfg(test)]
 fn collect_component_styles_for_inventory<'a>(
     protocol: &WebUIProtocol,
     roots: impl IntoIterator<Item = &'a str>,
@@ -1308,7 +1289,6 @@ impl ProtocolIndex {
             component_index: build_component_index(protocol),
             style_resource_index: build_style_resource_index(protocol),
             route_index: CompiledRouteIndex::new(protocol),
-            template_metadata_cache: HashMap::new(),
         }
     }
 
@@ -1321,25 +1301,16 @@ impl ProtocolIndex {
                 &self.style_resource_index
             },
             route_index: &self.route_index,
-            template_metadata_cache: TemplateMetadataCache::Exclusive(
-                &mut self.template_metadata_cache,
-            ),
             active_lazy: None,
         }
     }
 }
 
-enum TemplateMetadataCache<'a> {
-    #[cfg(test)]
-    Exclusive(&'a mut HashMap<String, Value>),
-    Shared(&'a RwLock<HashMap<String, Value>>),
-}
-
 struct RequestProtocolIndex<'a> {
+    #[allow(dead_code)]
     component_index: &'a HashMap<String, u32>,
     style_resource_index: &'a HashMap<String, u32>,
     route_index: &'a CompiledRouteIndex,
-    template_metadata_cache: TemplateMetadataCache<'a>,
     active_lazy: Option<&'a crate::lazy::LazySelection<'a>>,
 }
 
@@ -2384,20 +2355,6 @@ pub(crate) fn borrowed_style_inventory(
     Ok(hex)
 }
 
-/// Encode the inventory bitfield for a known set of rendered components.
-pub(crate) fn encode_component_inventory(
-    component_names: &HashSet<String>,
-    index: &HashMap<String, u32>,
-) -> String {
-    let mut inventory = Vec::new();
-    for name in component_names {
-        if let Some(&idx) = index.get(name.as_str()) {
-            set_component(&mut inventory, idx);
-        }
-    }
-    encode_inventory(&inventory)
-}
-
 /// Walk the protocol fragment graph from `entry_id` and return the names of
 /// all components the route needs that are NOT in the client's inventory.
 ///
@@ -2729,7 +2686,6 @@ pub fn filter_needed_components(
 struct FilteredComponents {
     needed: Vec<String>,
     updated_inventory: String,
-    client_inventory: Vec<u8>,
 }
 
 fn filter_components_with_inventory(
@@ -2758,7 +2714,6 @@ fn filter_components_with_inventory(
     Ok(FilteredComponents {
         needed,
         updated_inventory: encode_inventory(&updated_inv),
-        client_inventory: client_inv,
     })
 }
 
@@ -3784,8 +3739,14 @@ fn render_partial_indexed_with_state<'a>(
     };
     let state_selection = NavigationState { whole, events };
 
-    let filtered =
-        filter_components_with_inventory(&component_ids, inventory_hex, index.component_index)?;
+    let client_style_inventory = resolve_client_inventory(
+        &protocol.build_id,
+        if inventory_hex.is_empty() {
+            None
+        } else {
+            Some(inventory_hex)
+        },
+    )?;
 
     // Resolve cache tags and invalidation templates with accumulated params.
     let mut accumulated_params: HashMap<String, String> = HashMap::new();
@@ -3800,28 +3761,29 @@ fn render_partial_indexed_with_state<'a>(
         all_resolved_tags.extend(entry.cache_tags.iter().cloned());
     }
 
-    let tag_refs: Vec<&str> = filtered.needed.iter().map(String::as_str).collect();
-    let assets = collect_component_assets(protocol, &tag_refs, &filtered.client_inventory, index)?;
+    let tag_refs: Vec<&str> = component_ids.iter().map(String::as_str).collect();
+    let assets = collect_component_assets(protocol, &tag_refs, &client_style_inventory, index)?;
 
     let chain_array = Value::Array(chain.iter().map(RouteChainEntry::to_json).collect());
 
     let mut result = serde_json::Map::with_capacity(7);
+    let style_inv = style_inventory(&assets.component_styles, index.style_resource_index)?;
     if !protocol.build_id.is_empty() {
         result.insert("buildId".into(), Value::String(protocol.build_id.clone()));
-        result.insert(
-            "styleInventory".into(),
-            Value::String(style_inventory(
-                &assets.component_styles,
-                index.style_resource_index,
-            )?),
-        );
+    }
+    if !protocol.build_id.is_empty() || !style_inv.is_empty() {
+        result.insert("styleInventory".into(), Value::String(style_inv));
     }
     result.insert("componentStyles".into(), assets.component_styles);
-    result.insert("templates".into(), Value::Object(assets.templates));
-    result.insert(
-        "inventory".into(),
-        Value::String(filtered.updated_inventory),
-    );
+    if !assets.templates.is_empty() {
+        result.insert("templates".into(), Value::Object(assets.templates));
+    }
+    if !assets.static_hosts.is_empty() {
+        result.insert(
+            "staticHosts".into(),
+            Value::Array(assets.static_hosts.into_iter().map(Value::String).collect()),
+        );
+    }
     result.insert("path".into(), Value::String(request_path.to_string()));
     result.insert("chain".into(), chain_array);
     if !all_resolved_tags.is_empty() {
@@ -4085,80 +4047,26 @@ fn render_action_response_indexed(
     Value::Object(result)
 }
 
-/// Return compiled templates and CSS for specific components by tag name.
-///
-/// This supports on-demand loading of components that aren't part of the
-/// route tree (e.g., dialogs, popovers) — the client calls this before
-/// creating the element so templates + styles are registered without FOUC.
-///
-/// Uses the same inventory bitfield as partial navigation to avoid sending
-/// templates the client already has.
-#[cfg(test)]
-fn render_component_templates(
-    protocol: &WebUIProtocol,
-    component_tags: &[&str],
-    inventory_hex: &str,
-    index: &mut ProtocolIndex,
-) -> Result<Value, HandlerError> {
-    let mut request_index = index.request_index();
-    render_component_templates_indexed(protocol, component_tags, inventory_hex, &mut request_index)
-}
-
-fn render_component_templates_indexed(
-    protocol: &WebUIProtocol,
-    component_tags: &[&str],
-    inventory_hex: &str,
-    index: &mut RequestProtocolIndex<'_>,
-) -> Result<Value, HandlerError> {
-    // Deduplicate preserving caller order; filter expects unique names.
-    let mut seen: HashSet<&str> = HashSet::new();
-    let requested: Vec<String> = component_tags
-        .iter()
-        .filter(|s| seen.insert(**s))
-        .map(|s| (*s).to_string())
-        .collect();
-    let filtered =
-        filter_components_with_inventory(&requested, inventory_hex, index.component_index)?;
-
-    let tag_refs: Vec<&str> = filtered.needed.iter().map(String::as_str).collect();
-    let assets = collect_component_assets(protocol, &tag_refs, &filtered.client_inventory, index)?;
-
-    let mut result = serde_json::Map::with_capacity(4);
-    if !protocol.build_id.is_empty() {
-        result.insert("buildId".into(), Value::String(protocol.build_id.clone()));
-        result.insert(
-            "styleInventory".into(),
-            Value::String(style_inventory(
-                &assets.component_styles,
-                index.style_resource_index,
-            )?),
-        );
-    }
-    result.insert("componentStyles".into(), assets.component_styles);
-    result.insert("templates".into(), Value::Object(assets.templates));
-    result.insert(
-        "inventory".into(),
-        Value::String(filtered.updated_inventory),
-    );
-    Ok(Value::Object(result))
-}
-
-/// Shared helper: collect templates and style metadata for component tags.
+/// Shared helper: collect style metadata, FAST legacy templates, and scriptless static-host tags.
 fn collect_component_assets(
     protocol: &WebUIProtocol,
     tags: &[&str],
-    client_inventory: &[u8],
+    client_style_inventory: &[u8],
     index: &mut RequestProtocolIndex<'_>,
 ) -> Result<ComponentAssets, HandlerError> {
-    let component_styles = collect_component_styles_for_inventory(
+    let component_styles = collect_component_styles_inner(
         protocol,
         tags.iter()
             .copied()
             .filter(|tag| is_style_root(protocol, tag)),
-        client_inventory,
-        index.component_index,
+        Some(StyleInventoryView {
+            bits: client_style_inventory,
+            index: index.style_resource_index,
+            chunks_are_indexed: true,
+        }),
     )?;
     let mut tmpl_map = serde_json::Map::new();
+    let mut static_hosts = Vec::new();
 
     // Sort for deterministic output (reproducible responses, cache keys)
     let mut sorted_tags: Vec<&str> = tags.to_vec();
@@ -4168,17 +4076,13 @@ fn collect_component_assets(
         let Some(payload) = protocol.client_template(tag) else {
             continue;
         };
-        if payload.metadata.is_empty() && payload.legacy_html.is_empty() {
+        if !payload.metadata.is_empty() {
+            if payload.metadata.contains(r#""th":1"#) {
+                static_hosts.push(tag.to_string());
+            }
             continue;
         }
-        if !payload.metadata.is_empty() {
-            let template_value = cached_template_metadata(
-                &mut index.template_metadata_cache,
-                tag,
-                payload.metadata,
-            )?;
-            tmpl_map.insert(tag.to_string(), template_value);
-        } else {
+        if !payload.legacy_html.is_empty() {
             tmpl_map.insert(
                 tag.to_string(),
                 Value::String(payload.legacy_html.to_owned()),
@@ -4189,67 +4093,8 @@ fn collect_component_assets(
     Ok(ComponentAssets {
         component_styles,
         templates: tmpl_map,
+        static_hosts,
     })
-}
-
-fn cached_template_metadata(
-    cache: &mut TemplateMetadataCache<'_>,
-    tag: &str,
-    template_json: &str,
-) -> Result<Value, HandlerError> {
-    match cache {
-        #[cfg(test)]
-        TemplateMetadataCache::Exclusive(cache) => {
-            cached_template_metadata_exclusive(cache, tag, template_json)
-        }
-        TemplateMetadataCache::Shared(cache) => {
-            if let Some(value) = cache
-                .read()
-                .map_err(|_| protocol_metadata_cache_poisoned())?
-                .get(tag)
-                .cloned()
-            {
-                return Ok(value);
-            }
-
-            let value = parse_template_metadata(tag, template_json)?;
-            let mut cache = cache
-                .write()
-                .map_err(|_| protocol_metadata_cache_poisoned())?;
-            Ok(cache.entry(tag.to_string()).or_insert(value).clone())
-        }
-    }
-}
-
-#[cfg(test)]
-fn cached_template_metadata_exclusive(
-    cache: &mut HashMap<String, Value>,
-    tag: &str,
-    template_json: &str,
-) -> Result<Value, HandlerError> {
-    if let Some(value) = cache.get(tag) {
-        return Ok(value.clone());
-    }
-
-    let value = parse_template_metadata(tag, template_json)?;
-    cache.insert(tag.to_string(), value.clone());
-    Ok(value)
-}
-
-fn parse_template_metadata(tag: &str, template_json: &str) -> Result<Value, HandlerError> {
-    serde_json::from_str(template_json).map_err(|error| {
-        HandlerError::Rendering(format!(
-            "failed to parse template metadata for {tag}: {error}"
-        ))
-    })
-}
-
-#[cold]
-#[inline(never)]
-fn protocol_metadata_cache_poisoned() -> HandlerError {
-    HandlerError::Invariant(
-        "protocol metadata cache is unavailable after a previous panic".to_string(),
-    )
 }
 
 // ── Route Chain ─────────────────────────────────────────────────────
@@ -4641,10 +4486,6 @@ mod tests {
 
         let prepared = Protocol::new(document);
         assert!(prepared.ensure_style_metadata().is_ok());
-        assert!(prepared
-            .template_metadata_cache
-            .read()
-            .is_ok_and(|cache| cache.is_empty()));
     }
 
     #[test]
@@ -4898,7 +4739,8 @@ mod tests {
                         let response = prepared
                             .render_partial_metadata("index.html", "/", "")
                             .unwrap();
-                        assert_eq!(response["templates"]["home-page"]["h"], "<p>Home</p>");
+                        assert_eq!(response["chain"][0]["component"], "home-page");
+                        assert!(response.get("templates").is_none());
                     }
                 })
             })
@@ -6055,27 +5897,28 @@ mod tests {
             serde_json::json!(["my-page"])
         );
 
-        // templates should contain only JSON-safe metadata
-        let templates = partial["templates"]
-            .as_object()
-            .expect("templates should be an object");
-        assert_eq!(templates.len(), 1);
-        let template = templates.get("my-page").expect("my-page template");
-        assert_eq!(template["h"], "<p>page</p>");
+        assert!(
+            partial.get("templates").is_none(),
+            "AOT-only partials must not emit interpreted template JSON"
+        );
+        assert!(
+            partial.get("inventory").is_none(),
+            "AOT-only partials must not emit legacy template inventory"
+        );
 
-        let inventory = partial["inventory"].as_str().expect("inventory");
+        let style_inv = partial["styleInventory"].as_str().expect("styleInventory");
         let repeated =
-            render_partial_metadata(&protocol, "index.html", "/", inventory, &mut index).unwrap();
-        assert!(repeated["templates"].as_object().unwrap().is_empty());
+            render_partial_metadata(&protocol, "index.html", "/", style_inv, &mut index).unwrap();
+        assert!(repeated.get("templates").is_none());
         assert_eq!(
             repeated["componentStyles"]["resources"],
             serde_json::json!({}),
             "inventoried style definitions must not be retransmitted"
         );
         assert_eq!(
-            repeated["componentStyles"]["closures"],
-            serde_json::json!({}),
-            "inventoried style closures must not be retransmitted"
+            repeated["componentStyles"]["closures"]["my-page"],
+            serde_json::json!(["my-page"]),
+            "closure mapping is retained so components attach already-loaded resources"
         );
     }
 
@@ -6148,11 +5991,7 @@ mod tests {
         let mut index = ProtocolIndex::new(&protocol);
         let partial =
             render_partial_metadata(&protocol, "index.html", "/", "", &mut index).unwrap();
-        let templates = partial["templates"]
-            .as_object()
-            .expect("templates should be an object");
-
-        assert_eq!(templates.len(), 1, "should include template metadata");
+        assert!(partial.get("templates").is_none());
         assert_eq!(
             partial["componentStyles"]["resources"]["my-page"],
             serde_json::json!({"kind": "link", "href": "my-page.css"})
@@ -6190,11 +6029,7 @@ mod tests {
         let mut index = ProtocolIndex::new(&protocol);
         let partial =
             render_partial_metadata(&protocol, "index.html", "/", "", &mut index).unwrap();
-        let templates = partial["templates"]
-            .as_object()
-            .expect("templates should be an object");
-
-        assert_eq!(templates.len(), 1, "should include template metadata");
+        assert!(partial.get("templates").is_none());
         assert_eq!(
             partial["componentStyles"]["resources"]["my-page"],
             serde_json::json!({"kind": "style", "css": ".p{color:red}"})
@@ -6269,29 +6104,22 @@ mod tests {
         protocol.populate_style_closures(&["index.html"]);
 
         let mut index = ProtocolIndex::new(&protocol);
-        // First call to establish inventory
+        // First call to establish styleInventory
         let partial1 =
             render_partial_metadata(&protocol, "index.html", "/", "", &mut index).unwrap();
-        let inv = partial1["inventory"].as_str().unwrap_or_default();
+        let inv = partial1["styleInventory"].as_str().unwrap_or_default();
         assert!(!inv.is_empty());
 
         let partial2 =
             render_partial_metadata(&protocol, "index.html", "/", inv, &mut index).unwrap();
-        let templates = partial2["templates"]
-            .as_object()
-            .expect("templates should be an object");
-
-        assert!(
-            templates.is_empty(),
-            "templates should be empty when inventory is full"
-        );
+        assert!(partial2.get("templates").is_none());
         assert_eq!(
             partial2["componentStyles"]["resources"],
             serde_json::json!({})
         );
         assert_eq!(
-            partial2["componentStyles"]["closures"],
-            serde_json::json!({})
+            partial2["componentStyles"]["closures"]["my-page"],
+            serde_json::json!(["my-page"])
         );
     }
 
@@ -6329,30 +6157,37 @@ mod tests {
                 style_chunks: Vec::new(),
             },
         );
-        let mut index = ProtocolIndex::new(&protocol);
+        let index = ProtocolIndex::new(&protocol);
 
-        let first_page =
-            render_component_templates(&protocol, &["page-b"], "", &mut index).unwrap();
-        assert!(first_page["componentStyles"]["resources"]["page-b"].is_object());
+        let first_styles = collect_component_styles_for_inventory(
+            &protocol,
+            ["page-b"],
+            &[],
+            &index.component_index,
+        )
+        .unwrap();
+        assert!(first_styles["resources"]["page-b"].is_object());
         assert!(
-            first_page["componentStyles"]["resources"]["shared-card"].is_object(),
+            first_styles["resources"]["shared-card"].is_object(),
             "a missing closure dependency must be sent with its new root"
         );
 
-        let shared =
-            render_component_templates(&protocol, &["shared-card"], "", &mut index).unwrap();
-        let shared_inventory = shared["inventory"].as_str().unwrap_or_default();
-        let page = render_component_templates(&protocol, &["page-b"], shared_inventory, &mut index)
-            .unwrap();
+        let mut shared_inv = Vec::new();
+        set_component(&mut shared_inv, index.component_index["shared-card"]);
+        let page_styles = collect_component_styles_for_inventory(
+            &protocol,
+            ["page-b"],
+            &shared_inv,
+            &index.component_index,
+        )
+        .unwrap();
         assert_eq!(
-            page["componentStyles"]["closures"]["page-b"],
+            page_styles["closures"]["page-b"],
             serde_json::json!(["page-b", "shared-card"])
         );
-        assert!(page["componentStyles"]["resources"]["page-b"].is_object());
+        assert!(page_styles["resources"]["page-b"].is_object());
         assert!(
-            page["componentStyles"]["resources"]
-                .get("shared-card")
-                .is_none(),
+            page_styles["resources"].get("shared-card").is_none(),
             "a resource already covered by inventory must not be retransmitted"
         );
     }
@@ -7239,7 +7074,7 @@ mod tests {
         );
 
         let cold_json = serde_json::to_value(&cold).unwrap();
-        let inv = cold_json["inventory"].as_str().unwrap();
+        let inv = cold_json["styleInventory"].as_str().unwrap();
         let warm = protocol
             .prepare_partial(serde_json::json!({}), "index.html", "/items", inv)
             .unwrap();
@@ -7312,11 +7147,14 @@ mod tests {
                 serde_json::json!({"value": "updated", "unused": "drop"}),
                 "index.html",
                 "/",
-                first["inventory"].as_str().unwrap(),
+                first
+                    .get("styleInventory")
+                    .and_then(Value::as_str)
+                    .unwrap_or("01"),
             )
             .unwrap();
         let wire = serde_json::to_value(response).unwrap();
-        assert!(wire["templates"].as_object().unwrap().is_empty());
+        assert!(wire.get("templates").is_none());
         assert_eq!(wire["state"], serde_json::json!({"value": "updated"}));
     }
 
@@ -7357,104 +7195,6 @@ mod tests {
         .unwrap();
 
         assert_eq!(partial["state"], serde_json::json!({}));
-    }
-
-    #[test]
-    fn test_render_component_templates_returns_template_and_css() {
-        let mut fragments = HashMap::new();
-        fragments.insert(
-            "settings-dialog".to_string(),
-            FragmentList {
-                fragments: vec![WebUIFragment::raw("<div class='dialog'>Settings</div>")],
-                contains_boundary: false,
-            },
-        );
-        let mut protocol = WebUIProtocol::with_tokens(fragments, Vec::new());
-        protocol.set_css_strategy(webui_protocol::CssStrategy::Module);
-        let comp = protocol
-            .components
-            .entry("settings-dialog".to_string())
-            .or_default();
-        comp.template_json = r#"{"h":"<div>Settings</div>"}"#.to_string();
-        comp.css = ".dialog{position:fixed}".to_string();
-        protocol.populate_style_closures(&["settings-dialog"]);
-
-        let mut index = ProtocolIndex::new(&protocol);
-        let result =
-            render_component_templates(&protocol, &["settings-dialog"], "", &mut index).unwrap();
-        let templates = result["templates"].as_object().expect("templates object");
-        assert_eq!(templates.len(), 1);
-        assert_eq!(templates["settings-dialog"]["h"], "<div>Settings</div>");
-        assert_eq!(
-            result["componentStyles"]["resources"]["settings-dialog"],
-            serde_json::json!({
-                "kind": "module",
-                "specifier": "settings-dialog",
-                "css": ".dialog{position:fixed}"
-            })
-        );
-        assert!(
-            index
-                .template_metadata_cache
-                .contains_key("settings-dialog"),
-            "parsed static template metadata should be cached in ProtocolIndex"
-        );
-    }
-
-    #[test]
-    fn test_render_component_templates_respects_inventory() {
-        let mut fragments = HashMap::new();
-        fragments.insert(
-            "my-dialog".to_string(),
-            FragmentList {
-                fragments: vec![WebUIFragment::raw("<div>Dialog</div>")],
-                contains_boundary: false,
-            },
-        );
-        let mut protocol = WebUIProtocol::with_tokens(fragments, Vec::new());
-        protocol.set_css_strategy(webui_protocol::CssStrategy::Module);
-        let comp = protocol
-            .components
-            .entry("my-dialog".to_string())
-            .or_default();
-        comp.template_json = r#"{"h":"<div>Dialog</div>"}"#.to_string();
-        comp.css = ".d{color:red}".to_string();
-        protocol.populate_style_closures(&["my-dialog"]);
-
-        let mut index = ProtocolIndex::new(&protocol);
-        // First call: no inventory → should return the component
-        let result1 =
-            render_component_templates(&protocol, &["my-dialog"], "", &mut index).unwrap();
-        let inv = result1["inventory"].as_str().expect("inventory string");
-        assert_eq!(result1["templates"].as_object().unwrap().len(), 1);
-
-        // Second call with inventory → component already loaded, should skip
-        let result2 =
-            render_component_templates(&protocol, &["my-dialog"], inv, &mut index).unwrap();
-        assert_eq!(result2["templates"].as_object().unwrap().len(), 0);
-        assert_eq!(
-            result2["componentStyles"]["closures"],
-            serde_json::json!({})
-        );
-        assert_eq!(
-            result2["componentStyles"]["resources"],
-            serde_json::json!({})
-        );
-    }
-
-    #[test]
-    fn test_render_component_templates_unknown_component_returns_empty() {
-        let fragments = HashMap::new();
-        let protocol = WebUIProtocol::with_tokens(fragments, Vec::new());
-
-        let mut index = ProtocolIndex::new(&protocol);
-        let result =
-            render_component_templates(&protocol, &["nonexistent-widget"], "", &mut index).unwrap();
-        assert_eq!(result["templates"].as_object().unwrap().len(), 0);
-        assert_eq!(
-            result["componentStyles"]["resources"],
-            serde_json::json!({})
-        );
     }
 
     #[test]
@@ -7521,21 +7261,22 @@ mod tests {
                 .components
                 .entry(name.to_string())
                 .or_default()
-                .template_json = format!(r#"{{"h":"<p>{name}</p>"}}"#);
+                .template_json = format!(r#"{{"h":"<p>{name}</p>","th":1}}"#);
         }
 
         let mut index = ProtocolIndex::new(&protocol);
         let partial =
             render_partial_metadata(&protocol, "index.html", "/inbox", "", &mut index).unwrap();
-        let templates = partial["templates"].as_object().unwrap();
+        assert!(partial.get("templates").is_none());
+        let static_hosts = partial["staticHosts"].as_array().unwrap();
 
         assert!(
-            templates.contains_key("settings-loading"),
-            "sibling pending template should be preloaded for route transitions: {partial}"
+            static_hosts.iter().any(|v| v == "settings-loading"),
+            "sibling pending staticHost should be included for route transitions: {partial}"
         );
         assert!(
-            templates.contains_key("settings-error"),
-            "sibling error template should be preloaded for failed route transitions: {partial}"
+            static_hosts.iter().any(|v| v == "settings-error"),
+            "sibling error staticHost should be included for failed route transitions: {partial}"
         );
         let chain = partial["chain"].as_array().unwrap();
         assert_eq!(chain.len(), 2);

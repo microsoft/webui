@@ -9,10 +9,12 @@ let generation = 0;
 let installed = false;
 let pending: Promise<void> | undefined;
 
-function needsAotStaticHost(tag: string, map?: Record<string, { th?: unknown }>): boolean {
+function needsAotStaticHost(tag: string, staticHosts?: readonly string[]): boolean {
   if (typeof window < 'u' && window.__webui?.templateHostExclusions?.has(tag)) return false;
   const spec = aotRegistry.get(tag);
-  return spec ? !!spec.th : !!(map?.[tag]?.th ?? (typeof window < 'u' && window.__webui?.templates?.[tag]?.th));
+  return spec
+    ? !!spec.th
+    : !!(staticHosts?.includes(tag) || (typeof window < 'u' && window.__webui?.staticHosts?.includes(tag)));
 }
 
 export function streamingStaticHosts(
@@ -31,14 +33,18 @@ export function streamingStaticHosts(
       }));
     };
     const onReg = (ev: Event): void => {
-      const d = (ev as CustomEvent<{ templates?: Record<string, { th?: unknown }>; waitUntil?: (p: PromiseLike<unknown>) => void }>).detail;
-      for (const k in d?.templates) if (needsAotStaticHost(k, d.templates) && !customElements.get(k)) {
-        const w = load();
-        if (w) d.waitUntil?.(w);
-        return;
+      const d = (ev as CustomEvent<{ staticHosts?: readonly string[]; waitUntil?: (p: PromiseLike<unknown>) => void }>).detail;
+      const hosts = d?.staticHosts;
+      if (hosts) for (let i = 0; i < hosts.length; i++) {
+        const k = hosts[i];
+        if (needsAotStaticHost(k, hosts) && !customElements.get(k)) {
+          const w = load();
+          if (w) d.waitUntil?.(w);
+          return;
+        }
       }
     };
-    const evName = 'webui:templates-registered';
+    const evName = 'webui:static-hosts-registered';
     globalThis.addEventListener?.(evName, onReg);
     streamingHooks.h = [
       (tag, onFailure) => {

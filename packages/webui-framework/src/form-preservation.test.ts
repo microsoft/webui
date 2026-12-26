@@ -355,22 +355,6 @@ test('TemplateElement skips activeElement inspection entirely when TemplateMeta.
       value: Object.assign(new EventTarget(), {
         __webui: {
           state: { title: 'Hello' },
-          templates: {
-            'non-form-card': {
-              v: 8,
-              h: '<h1></h1>',
-              l: [3, 1],
-              p: ['title'],
-              tx: [[[1, 0], [0]]],
-              dp: { title: [0] },
-            },
-            'form-card': {
-              v: 8,
-              h: '<input>',
-              l: [3, 1],
-              fc: 1,
-            },
-          },
         },
       }),
     },

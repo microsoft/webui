@@ -210,27 +210,21 @@ test.describe('WeakRef memory-leak gate (--expose-gc)', () => {
     const closed = await page.evaluate(() => window.__leakHarness.closeSingleLazy());
     expect(closed.inputCleared).toBe(true);
 
-    // Wait for lazy-runtime's idle releaseInactive() callback to evict the pack template.
-    await page.waitForFunction(() => !window.__leakHarness.isLazyRegistered());
-
     const singleGc = await waitForCollection(page, cdp, 'lazy-single');
     expect(
       singleGc.alive,
-      `lazy region close/releaseAtIdle retained ${singleGc.alive}/${singleGc.total} WeakRefs`,
+      `lazy region close retained ${singleGc.alive}/${singleGc.total} WeakRefs`,
     ).toBe(0);
 
-    // Verify reopening reloads the released pack cleanly, then closes again.
+    // Verify reopening reuses the compiled lazy module cleanly, then closes again.
     const reopened = await page.evaluate(() => window.__leakHarness.reopenAndCloseSingleLazy());
     expect(reopened.reopened).toBe(true);
     expect(reopened.closedAgain).toBe(true);
-    await page.waitForFunction(() => !window.__leakHarness.isLazyRegistered());
 
     // Bulk unmount 250 active lazy hosts simultaneously.
     const bulk = await page.evaluate(() => window.__leakHarness.runBulkLazyUnmountScenario(250));
     expect(bulk.mounted).toBe(250);
     expect(bulk.tracked).toBe(1_000);
-
-    await page.waitForFunction(() => !window.__leakHarness.isLazyRegistered());
 
     const bulkGc = await waitForCollection(page, cdp, 'lazy-bulk-unmount');
     expect(

@@ -669,7 +669,7 @@ fn emit_static_bootstrap_cache(out: &mut String, analyzed: &AnalyzedProtocol<'_>
 function _getTemplatesSuffixBytes(sh) {
   if (sh.templatesSuffixBytes === null) {
     const tj = _getTemplatesJson(sh);
-    sh.templatesSuffixBytes = tj !== null ? _enc(',"templates":' + tj + "}</script>\n") : _enc("}</script>\n");
+    sh.templatesSuffixBytes = tj !== null ? _enc(',"staticHosts":' + tj + "}</script>\n") : _enc("}</script>\n");
   }
   return sh.templatesSuffixBytes;
 }
@@ -876,10 +876,9 @@ function _getRoutePlan(entryId, reqPath) {
     }
 }
 
-/// Emit `renderPartial`, `renderComponentTemplates`, `tokens`, and ESM exports.
+/// Emit `renderPartial`, `tokens`, and ESM exports.
 pub(crate) fn emit_exports(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     emit_render_partial(out, analyzed);
-    emit_render_component_templates(out);
     out.push_str("export function tokens() { return _TOKENS.slice(); }\n");
 }
 
@@ -887,8 +886,7 @@ fn emit_render_partial(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     out.push_str(
         r#"export function renderPartial(state, entryId = _DEF_ENTRY, requestPath = "/", inventoryHex = "") {
   const s = _parseState(state);
-  const clientInv = _parseInv(inventoryHex);
-  const updatedInv = clientInv.slice();
+  const clientStyleInv = inventoryHex ? _resolveClientInv(inventoryHex) : [];
   const activeLazy = null;
   const ic = _collectInvAndChain(entryId, requestPath, activeLazy);
   const comps = ic.comps, chain = ic.chain;
@@ -902,19 +900,7 @@ fn emit_render_partial(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     } else {
         out.push_str("  const events = null;\n");
     }
-    out.push_str(
-        r#"  const needed = [];
-  for (let i = 0; i < comps.length; i++) {
-    const name = comps[i], idx = _CIDX[name];
-    if (idx !== undefined) {
-      if (!_hasBit(clientInv, idx)) needed.push(name);
-      _setBit(updatedInv, idx);
-    } else {
-      needed.push(name);
-    }
-  }
-"#,
-    );
+    out.push_str("  const needed = comps;\n");
 
     if analyzed.flags.has_routes {
         out.push_str(
@@ -943,21 +929,27 @@ fn emit_render_partial(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     }
 
     out.push_str(
-        r#"  const styles = _collectStyleDelta(needed, clientInv, null, false);
+        r#"  const styles = _collectStyleDelta(needed, clientStyleInv, null, true);
   const sortedNeeded = _sortKeys(needed.slice());
   let tmplJson = "{", tw = false;
+  const staticHosts = [];
   for (let i = 0; i < sortedNeeded.length; i++) {
     const tag = sortedNeeded[i];
     const c = _COMP[tag], cf = c ? null : _CFRAG[tag];
     const tj = c ? c.tj : (cf ? cf.tj : "");
     const lt = c ? c.lt : "";
-    if (!tj && !lt) continue;
+    if (tj) {
+      if (tj.includes('"th":1')) staticHosts.push(tag);
+      continue;
+    }
+    if (!lt) continue;
     if (tw) tmplJson += ",";
     tw = true;
-    tmplJson += JSON.stringify(tag) + ":" + (tj ? tj : JSON.stringify(lt));
+    tmplJson += JSON.stringify(tag) + ":" + JSON.stringify(lt);
   }
   tmplJson += "}";
   const stateJson = _writeSelectedState(s, surf.mode, surf.keys, events);
+  const styleInv = _styleInvHex(styles.resNames);
   // Emit fields in exact alphabetical order matching serde_json::Map, with "state" last.
   let out = "{", w = false;
   const f = (k, v) => { out += (w ? "," : "") + '"' + k + '":' + v; w = true; };
@@ -965,57 +957,11 @@ fn emit_render_partial(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
   if (dedupTags.length > 0) f("cacheTags", JSON.stringify(dedupTags));
   f("chain", _json(chainArr));
   f("componentStyles", styles.json);
-  f("inventory", JSON.stringify(_encInv(updatedInv)));
   f("path", JSON.stringify(requestPath));
-  if (_BUILD_ID) f("styleInventory", JSON.stringify(_styleInvHex(styles.resNames)));
-  f("templates", tmplJson);
+  if (staticHosts.length > 0) f("staticHosts", JSON.stringify(staticHosts));
+  if (_BUILD_ID || styleInv) f("styleInventory", JSON.stringify(styleInv));
+  if (tw) f("templates", tmplJson);
   f("state", stateJson);
-  return out + "}";
-}
-"#,
-    );
-}
-
-fn emit_render_component_templates(out: &mut String) {
-    out.push_str(
-        r#"export function renderComponentTemplates(componentTags, inventoryHex = "") {
-  const clientInv = _parseInv(inventoryHex);
-  const updatedInv = clientInv.slice();
-  const seen = new Set();
-  const needed = [];
-  for (let i = 0; i < componentTags.length; i++) {
-    const tag = componentTags[i];
-    if (seen.has(tag)) continue;
-    seen.add(tag);
-    const idx = _CIDX[tag];
-    if (idx !== undefined) {
-      if (!_hasBit(clientInv, idx)) needed.push(tag);
-      _setBit(updatedInv, idx);
-    } else {
-      needed.push(tag);
-    }
-  }
-  const styles = _collectStyleDelta(needed, clientInv, null, false);
-  const sorted = needed.slice().sort();
-  let tmplJson = "{", tw = false;
-  for (let i = 0; i < sorted.length; i++) {
-    const tag = sorted[i];
-    const c = _COMP[tag], cf = c ? null : _CFRAG[tag];
-    const tj = c ? c.tj : (cf ? cf.tj : "");
-    const lt = c ? c.lt : "";
-    if (!tj && !lt) continue;
-    if (tw) tmplJson += ",";
-    tw = true;
-    tmplJson += JSON.stringify(tag) + ":" + (tj ? tj : JSON.stringify(lt));
-  }
-  tmplJson += "}";
-  let out = "{", w = false;
-  const f = (k, v) => { out += (w ? "," : "") + '"' + k + '":' + v; w = true; };
-  if (_BUILD_ID) f("buildId", JSON.stringify(_BUILD_ID));
-  f("componentStyles", styles.json);
-  f("inventory", JSON.stringify(_encInv(updatedInv)));
-  if (_BUILD_ID) f("styleInventory", JSON.stringify(_styleInvHex(styles.resNames)));
-  f("templates", tmplJson);
   return out + "}";
 }
 "#,

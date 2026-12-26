@@ -5,19 +5,13 @@ export function inventoryEpoch(): number {
   return window.__webui?.inventoryEpoch ?? 0;
 }
 
-export function clearInventory(): void {
+export function clearStyleInventory(): void {
   const runtime = window.__webui ??= {};
-  runtime.inventory = '';
+  runtime.styleInventory = '';
   runtime.inventoryEpoch = (runtime.inventoryEpoch ?? 0) + 1;
 }
 
-/** Merge same-epoch responses; an old request cannot resurrect an evicted bit. */
-export function acceptInventory(inventory: string, epoch: number): void {
-  if (epoch !== inventoryEpoch()) return;
-  const runtime = window.__webui ??= {};
-  runtime.inventory = mergeInventory(runtime.inventory ?? '', inventory);
-}
-
+/** Merge same-epoch style-inventory responses; an old request cannot resurrect an evicted bit. */
 export function acceptStyleInventory(inventory: string, epoch: number): void {
   if (epoch !== inventoryEpoch()) return;
   const runtime = window.__webui ??= {};
@@ -39,5 +33,5 @@ function hexDigit(code: number): number {
   if (code >= 48 && code <= 57) return code - 48;
   if (code >= 97 && code <= 102) return code - 87;
   if (code >= 65 && code <= 70) return code - 55;
-  throw new Error('[WebUI] Invalid component inventory. Use the hexadecimal inventory from the matching protocol.');
+  throw new Error('[WebUI] Invalid style inventory. Use the hexadecimal inventory from the matching protocol.');
 }

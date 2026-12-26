@@ -54,7 +54,7 @@ const entries = {
     preload.prepare();`,
   ndjsonRouter: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; import { ndjson } from '@microsoft/webui-delivery/resources.js'; new WebUIRouter().start({ transport: ndjson() });`,
   fullRouter: `import { WebUIRouter, navigationCache, routeActions, routePreload, routeBoundaries, viewTransitions, routeDiagnostics } from '@microsoft/webui-delivery/router.js'; import { ndjson } from '@microsoft/webui-delivery/resources.js'; new WebUIRouter().start({ transport: ndjson(), cache: navigationCache(), actions: routeActions(), preload: routePreload(), boundaries: routeBoundaries, transitions: viewTransitions, diagnostics: routeDiagnostics });`,
-  resources: `export { fetchComponentTemplates, readJsonPartial } from '@microsoft/webui-delivery/resources.js';`,
+  resources: `export { readJsonPartial, registerTemplatesAndStyles } from '@microsoft/webui-delivery/resources.js';`,
   records: `export { ndjson } from '@microsoft/webui-delivery/resources.js';`,
   formElement: `import { WebUIFormElement } from '@microsoft/webui-framework/form.js'; ${renderer} window.FormWidget = class extends WebUIFormElement {};`,
   combined: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; ${renderer} new WebUIRouter().start();`,
@@ -212,7 +212,7 @@ test('default startRuntime excludes CSS engines, static hosts, render completion
   for (const [encoding, bytes, limit] of [
     // Lean pure-ESM promoted AOT default (all 9 feature bits enabled, zero
     // bundler defines; excludes all CSS engines, static-hosts, and render-completion).
-    ['raw', core.initialBytes, 33_100], ['gzip', core.initialGzip, 12_250],
+    ['raw', core.initialBytes, 32_950], ['gzip', core.initialGzip, 12_150],
   ] as const) {
     assert.ok(bytes <= limit, `default startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
@@ -221,7 +221,7 @@ test('default startRuntime excludes CSS engines, static hosts, render completion
   // and keeps unused inline/module CSS engines out of the bundle.
   excludes(full.inputs, ['element/inline-styles.js', 'element/module-styles.js']);
   for (const [encoding, bytes, limit] of [
-    ['raw', full.initialBytes, 66_000], ['gzip', full.initialGzip, 24_600],
+    ['raw', full.initialBytes, 65_800], ['gzip', full.initialGzip, 24_500],
   ] as const) {
     assert.ok(bytes <= limit, `full opt-in startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
@@ -255,7 +255,7 @@ test('virtual.js is strictly opt-in and compact', async () => {
   // Keep the full-parity unified opt-in virtual.js runtime compact (measured above renderCompletion;
   // ~1 KB smaller than the pre-AOT 15,200 B 4-module virtualizer combination).
   const virtualDelta = virt.initialBrotli - withCompletion.initialBrotli;
-  assert.ok(virtualDelta <= 14_500, `virtual.js adds ${virtualDelta} brotli bytes`);
+  assert.ok(virtualDelta <= 14_250, `virtual.js adds ${virtualDelta} brotli bytes`);
 });
 
 test('JSON-only routing excludes streaming and unselected policies from all emitted chunks', async () => {
@@ -276,7 +276,7 @@ test('preparing intent before hydration keeps navigation out of the initial grap
   ]);
   assert.ok([...app.initialInputs].some(input => input.endsWith('/prepared-preload.js')));
   assert.ok([...app.inputs].some(input => input.endsWith('/router-core.js')));
-  assert.ok(app.initialGzip <= 5_200, `intent startup: ${app.initialGzip} bytes gzip`);
+  assert.ok(app.initialGzip <= 4_700, `intent startup: ${app.initialGzip} bytes gzip`);
 });
 
 test('NDJSON routing adds only the partial reader, not unrelated router policies', async () => {
@@ -330,13 +330,13 @@ test('early progressive HTML remains separate from network partial decoding and 
     'element.js', 'router-core.js', 'ndjson-reader.js',
   ]);
   excludes(lite.initialInputs, ['streaming-dpu-fallback.js']);
-  assert.ok(lite.initialGzip <= 7_350, `progressiveLite initialGzip ${lite.initialGzip} > 7350`);
-  assert.ok(lite.totalBytes <= 20_100, `progressiveLite totalBytes ${lite.totalBytes} > 20100`);
+  assert.ok(lite.initialGzip <= 7_200, `progressiveLite initialGzip ${lite.initialGzip} > 7200`);
+  assert.ok(lite.totalBytes <= 19_900, `progressiveLite totalBytes ${lite.totalBytes} > 19900`);
 
   excludes(withStyles.inputs, [
     'streaming-spans.js', 'streaming-template-hosts.js', 'streaming-host-runtime.js',
   ]);
-  assert.ok(withStyles.initialGzip <= 8_500, `progressiveWithStyles initialGzip ${withStyles.initialGzip} > 8500`);
+  assert.ok(withStyles.initialGzip <= 8_350, `progressiveWithStyles initialGzip ${withStyles.initialGzip} > 8350`);
 
   // Standalone scriptless DPU fallback stays a tiny zero-import leaf (~1.4 KB brotli).
   excludes(fallback.inputs, [
@@ -404,7 +404,7 @@ test('pure-ESM strategy subpaths and 9-bit __WEBUI_FEATURES__ tree-shake unused 
   const withHydration = await bundle('bufferedHydration');
   assert.ok([...withHydration.inputs].some(input => input.endsWith('/hydration-completion.js')));
   const hydrationDelta = withHydration.initialBrotli - withCompletion.initialBrotli;
-  assert.ok(hydrationDelta <= 2_550, `hydration.js adds ${hydrationDelta} brotli bytes`);
+  assert.ok(hydrationDelta <= 2_400, `hydration.js adds ${hydrationDelta} brotli bytes`);
 
   // Gap 3: 9-bit __WEBUI_FEATURES__ splits SSR hydration, client mount, forms, streaming, lazy, and work-policy
   // SSR-only island (FEATURE_HYDRATE = 64) drops form-preservation.js, lazy-hydration-contract.js,
@@ -448,17 +448,17 @@ test('pure-ESM strategy subpaths and 9-bit __WEBUI_FEATURES__ tree-shake unused 
   assert.ok(ssrOnlyFull.initialBytes < core.initialBytes, 'ssrOnlyFull must eliminate client-mount bytes');
 
   // Tight gzip ceilings protecting the pure-ESM and 9-bit DCE reductions
-  assert.ok(core.initialGzip <= 12_250, `bare buffered gzip ${core.initialGzip} > 12250`);
-  assert.ok(lightLink.initialGzip <= 16_450, `lightLink gzip ${lightLink.initialGzip} > 16450`);
-  assert.ok(shadowLink.initialGzip <= 21_250, `shadowLink gzip ${shadowLink.initialGzip} > 21250`);
-  assert.ok(styleOnly.initialGzip <= 16_050, `styleOnly gzip ${styleOnly.initialGzip} > 16050`);
-  assert.ok(moduleOnly.initialGzip <= 16_400, `moduleOnly gzip ${moduleOnly.initialGzip} > 16400`);
-  assert.ok(islandLight.initialGzip <= 15_550, `islandLight gzip ${islandLight.initialGzip} > 15550`);
-  assert.ok(islandNoCss.initialGzip <= 11_350, `islandNoCss gzip ${islandNoCss.initialGzip} > 11350`);
-  assert.ok(ssrOnlyFull.initialGzip <= 12_050, `ssrOnlyFull gzip ${ssrOnlyFull.initialGzip} > 12050`);
-  assert.ok(pureClient.initialGzip <= 10_200, `pureClient gzip ${pureClient.initialGzip} > 10200`);
-  assert.ok(pureClientMin.initialGzip <= 10_200, `pureClientMin gzip ${pureClientMin.initialGzip} > 10200`);
-  assert.ok(noLazyOrWorkPolicy.initialGzip <= 11_400, `noLazyOrWorkPolicy gzip ${noLazyOrWorkPolicy.initialGzip} > 11400`);
+  assert.ok(core.initialGzip <= 12_150, `bare buffered gzip ${core.initialGzip} > 12150`);
+  assert.ok(lightLink.initialGzip <= 16_350, `lightLink gzip ${lightLink.initialGzip} > 16350`);
+  assert.ok(shadowLink.initialGzip <= 21_050, `shadowLink gzip ${shadowLink.initialGzip} > 21050`);
+  assert.ok(styleOnly.initialGzip <= 16_000, `styleOnly gzip ${styleOnly.initialGzip} > 16000`);
+  assert.ok(moduleOnly.initialGzip <= 16_250, `moduleOnly gzip ${moduleOnly.initialGzip} > 16250`);
+  assert.ok(islandLight.initialGzip <= 15_250, `islandLight gzip ${islandLight.initialGzip} > 15250`);
+  assert.ok(islandNoCss.initialGzip <= 11_050, `islandNoCss gzip ${islandNoCss.initialGzip} > 11050`);
+  assert.ok(ssrOnlyFull.initialGzip <= 11_900, `ssrOnlyFull gzip ${ssrOnlyFull.initialGzip} > 11900`);
+  assert.ok(pureClient.initialGzip <= 9_950, `pureClient gzip ${pureClient.initialGzip} > 9950`);
+  assert.ok(pureClientMin.initialGzip <= 9_950, `pureClientMin gzip ${pureClientMin.initialGzip} > 9950`);
+  assert.ok(noLazyOrWorkPolicy.initialGzip <= 11_100, `noLazyOrWorkPolicy gzip ${noLazyOrWorkPolicy.initialGzip} > 11100`);
 
   // Per-island event-delegated resumability startup stays tiny (~1.7 KB gz)
   // and pulls in zero core rendering, styling, or registry modules at initial load.

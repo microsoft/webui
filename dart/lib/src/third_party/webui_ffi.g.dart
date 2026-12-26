@@ -191,25 +191,6 @@ external void webui_protocol_destroy(
   ffi.Pointer<webui_protocol_t> protocol_ptr,
 );
 
-/// Render component templates using a loaded protocol handle.
-///
-/// # Safety
-///
-/// * `protocol_ptr` must be a valid pointer returned by [`webui_protocol_create`].
-/// * String arguments must be valid, non-null, null-terminated UTF-8.
-@ffi.Native<
-  ffi.Pointer<ffi.Char> Function(
-    ffi.Pointer<webui_protocol_t>,
-    ffi.Pointer<ffi.Char>,
-    ffi.Pointer<ffi.Char>,
-  )
->()
-external ffi.Pointer<ffi.Char> webui_protocol_render_component_templates(
-  ffi.Pointer<webui_protocol_t> protocol_ptr,
-  ffi.Pointer<ffi.Char> component_tags_json,
-  ffi.Pointer<ffi.Char> inventory_hex,
-);
-
 /// Produce a complete partial response using a loaded protocol handle.
 ///
 /// # Safety

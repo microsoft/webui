@@ -47,7 +47,7 @@ as part of path segment matching).
 
 ## C FFI ABI contract (`webui-ffi` / `webui_ffi.h`)
 
-All 23 exported `extern "C"` symbols must uphold strict C ABI safety (verified
+All exported `extern "C"` symbols must uphold strict C ABI safety (verified
 under Miri and cross-language Python/Go/C#/Dart test suites):
 
 ### Opaque handles & ownership
@@ -56,7 +56,7 @@ under Miri and cross-language Python/Go/C#/Dart test suites):
 | `webui_handler_t` (`*mut c_void`) | `webui_handler_create`, `webui_handler_create_with_plugin` | `webui_handler_destroy` (NULL-safe) | Immutable after setup; safe for concurrent renders once `webui_handler_set_nonce` is not mutating concurrently. |
 | `webui_protocol_t` | `webui_protocol_create(bytes, len)` | `webui_protocol_destroy` (NULL-safe) | Immutable `Arc<Protocol>`; safe to share across concurrent OS threads while alive; caller must join active renders before destroy. |
 | `webui_render_t` | `webui_handler_render`, `webui_handler_render_with_options` | `webui_render_free` (NULL-safe) | Owned by caller; `webui_render_bytes` borrows UTF-8 bytes (preserving interior NULs) valid until `webui_render_free`. |
-| Returned `*mut c_char` | `webui_protocol_render_partial`, `webui_protocol_render_component_templates`, `webui_protocol_tokens` | `webui_free` (NULL-safe) | Owned NUL-terminated UTF-8 C string; caller must free with `webui_free` (never host `free()`). |
+| Returned `*mut c_char` | `webui_protocol_render_partial`, `webui_protocol_tokens` | `webui_free` (NULL-safe) | Owned NUL-terminated UTF-8 C string; caller must free with `webui_free` (never host `free()`). |
 | `webui_streaming_session_t` | `webui_streaming_session_create` | `webui_streaming_session_destroy` (NULL-safe) | **Single-driver** per session; step byte buffers are owned/freed per header contract. |
 
 ### Error reporting & panic-freedom

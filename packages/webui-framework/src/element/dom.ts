@@ -423,7 +423,7 @@ function isUnupgradedCustomElement(el: Element): boolean {
   const ctor = customElements.get(tag);
   return ctor
     ? WEBUI_SET_STATE_KEY in (ctor.prototype as object)
-    : !!(isKnownWebUITag?.(tag) || window.__webui?.templates?.[tag]);
+    : !!(isKnownWebUITag?.(tag) || window.__webui?.staticHosts?.includes(tag));
 }
 
 function queuePendingParentAttr(el: Element, name: string): void {

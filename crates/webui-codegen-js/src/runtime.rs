@@ -1670,7 +1670,6 @@ function _writeBootstrapJson(b) {
   if (b.chain.length > 0) f("chain", _jstr(b.chain));
   f("componentStyles", _sj(b.stylesJson));
   if (b.cssHrefs.length > 0) f("css", _jstr(b.cssHrefs));
-  f("inventory", _jstr(b.inv));
   if (b.nonce !== null) f("nonce", _jstr(b.nonce));
   if (b.stateRef !== null) {
     f("stateRef", "" + b.stateRef);
@@ -1679,33 +1678,29 @@ function _writeBootstrapJson(b) {
     f("state", _sj(b.stateJson));
   }
   if (b.styleSpecs.length > 0) f("styles", _jstr(b.styleSpecs));
-  if (b.templatesJson !== null) f("templates", b.templatesJson);
+  if (b.templatesJson !== null) f("staticHosts", b.templatesJson);
   if (b.virtualSeeds && b.virtualSeeds.length > 0) f("virtualSeeds", _jstr(b.virtualSeeds));
   return out + "}";
 }
-function _buildBootstrapTemplatesJson(tags, knownInv) {
-  let out = "{", wrote = false;
+function _buildBootstrapTemplatesJson(tags, _knownInv) {
+  let out = "[", wrote = false;
   for (let i = 0; i < tags.length; i++) {
     const tag = tags[i];
-    if (knownInv && knownInv.length > 0) {
-      const idx = _CIDX[tag];
-      if (idx !== undefined && _hasBit(knownInv, idx)) continue;
-    }
     const c = _COMP[tag];
     if (c) {
-      if (!c.btj || c.inert) continue;
+      if (!c.btj || c.inert || !c.btj.includes('"th":1')) continue;
       if (wrote) out += ",";
       wrote = true;
-      out += _jstr(tag) + ":" + c.btj;
+      out += _jstr(tag);
     } else {
       const cf = _CFRAG[tag];
-      if (!cf || !cf.btj) continue;
+      if (!cf || !cf.btj || !cf.btj.includes('"th":1')) continue;
       if (wrote) out += ",";
       wrote = true;
-      out += _jstr(tag) + ":" + cf.btj;
+      out += _jstr(tag);
     }
   }
-  return wrote ? out + "}" : null;
+  return wrote ? out + "]" : null;
 }
 "#,
     );

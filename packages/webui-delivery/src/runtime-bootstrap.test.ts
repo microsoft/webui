@@ -32,16 +32,11 @@ function installDataElement(json: unknown): { textContent: string; removed: bool
   return el;
 }
 
-test('loadRuntimeBootstrap losslessly merges pre-registered templates, inventory, and styles', () => {
+test('loadRuntimeBootstrap losslessly merges pre-registered staticHosts, styleInventory, and styles', () => {
   window.__webui = {
     buildId: 'b-1',
-    inventory: '01',
     styleInventory: '04',
-    templates: {
-      'preloaded-card': { v: 8, h: '<article>Full</article>' },
-      'preloaded-elided': { v: 8, h: '', se: 1 },
-      'cached-only': { v: 8, h: '<aside></aside>' },
-    },
+    staticHosts: ['preloaded-host', 'shared-host'],
     componentStyles: {
       version: 1,
       strategy: 'style',
@@ -52,14 +47,9 @@ test('loadRuntimeBootstrap losslessly merges pre-registered templates, inventory
 
   const el = installDataElement({
     buildId: 'b-1',
-    inventory: '02',
     styleInventory: '08',
     state: { page: 'home' },
-    templates: {
-      'preloaded-card': { v: 8, h: '', se: 1 },
-      'preloaded-elided': { v: 8, h: '<main>Upgraded</main>' },
-      'ssr-card': { v: 8, h: '<p></p>' },
-    },
+    staticHosts: ['shared-host', 'ssr-host'],
     componentStyles: {
       version: 1,
       strategy: 'style',
@@ -72,62 +62,40 @@ test('loadRuntimeBootstrap losslessly merges pre-registered templates, inventory
 
   assert.equal(el.removed, true);
   assert.deepEqual(window.__webui?.state, { page: 'home' });
-  const templates = (window.__webui as { templates?: Record<string, { h?: string; se?: number }> })?.templates;
-  assert.equal(templates?.['cached-only']?.h, '<aside></aside>');
-  assert.equal(templates?.['ssr-card']?.h, '<p></p>');
-  assert.equal(templates?.['preloaded-card']?.h, '<article>Full</article>');
-  assert.equal(templates?.['preloaded-card']?.se, undefined);
-  assert.equal(templates?.['preloaded-elided']?.h, '<main>Upgraded</main>');
-  assert.equal(window.__webui?.inventory, '03');
+  assert.deepEqual(window.__webui?.staticHosts, ['preloaded-host', 'shared-host', 'ssr-host']);
   assert.equal(window.__webui?.styleInventory, '0c');
   assert.ok(window.__webui?.componentStyles?.resources['cached-only']);
   assert.ok(window.__webui?.componentStyles?.resources['ssr-card']);
 });
 
-test('loadRuntimeBootstrap merges pre-registered shared-module templates and preserves buildId', () => {
-  const preRegisteredHome = { v: 8 as const, h: '<main>Cached</main>' };
+test('loadRuntimeBootstrap merges pre-registered staticHosts and preserves buildId', () => {
   window.__webui = {
     buildId: 'sha256:warm-build',
-    templates: {
-      'shell-header': { v: 8, h: '<header>Warm</header>' },
-      'route-home': preRegisteredHome,
-    },
+    staticHosts: ['shell-header'],
   };
   const el = installDataElement({
     state: { user: 'Ada' },
     chain: [{ component: 'route-home', path: '/', params: {} }],
-    inventory: '03',
-    templates: {
-      'route-home': { v: 8, h: '<main>Cached</main>' },
-      'uncached-leaf': { v: 8, h: '<span>Fresh</span>' },
-    },
+    styleInventory: '03',
+    staticHosts: ['shell-header', 'uncached-leaf'],
   });
 
   loadRuntimeBootstrap();
 
   assert.equal(window.__webui?.buildId, 'sha256:warm-build');
-  assert.equal(
-    window.__webui?.templates?.['route-home'],
-    preRegisteredHome,
-    'pre-registered TemplateMeta identity must win over duplicate #webui-data entry',
-  );
-  assert.deepEqual(Object.keys(window.__webui?.templates ?? {}).sort(), [
-    'route-home',
-    'shell-header',
-    'uncached-leaf',
-  ]);
+  assert.deepEqual(window.__webui?.staticHosts, ['shell-header', 'uncached-leaf']);
+  assert.equal(window.__webui?.styleInventory, '03');
   assert.equal(el.removed, true);
 });
 
-test('loadRuntimeBootstrap rejects mismatched buildId between shared module and #webui-data', () => {
+test('loadRuntimeBootstrap rejects mismatched buildId between pre-registered metadata and #webui-data', () => {
   window.__webui = {
     buildId: 'sha256:old-build',
-    templates: { 'shell-header': { v: 8, h: '<header></header>' } },
+    staticHosts: ['shell-header'],
   };
   installDataElement({
     buildId: 'sha256:new-build',
     state: {},
-    templates: {},
   });
 
   assert.throws(() => loadRuntimeBootstrap(), /Resources use different builds/);

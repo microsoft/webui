@@ -102,38 +102,40 @@ bindings or routing work.
 ## Starting the Runtime
 
 `@microsoft/webui-framework` is side-effect-free at the package root. Import
-your authored component modules, then call `startRuntime(options?)` from
+your authored component modules and the compiler-generated `registerAotClient`
+from `aot/entry.client.mjs`, then call `startRuntime(options?)` from
 `@microsoft/webui-framework/runtime.js` with only the capabilities your
 application needs so standard ES module bundlers tree-shake unused subsystems:
 
 ```ts
 // Minimal tree-shaken entry for Shadow + Light `--css link`
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { registerAotClient } from './aot/entry.client.mjs';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import './user-card.js';
 
-startRuntime({ styles: linkStyles });
+startRuntime({ client: registerAotClient, styles: linkStyles });
 ```
 
-Choose or omit each option to tree-shake unused bytes:
+Choose or omit each option to tree-shake unused subsystems:
 
+- `client: registerAotClient` from generated `aot/entry.client.mjs`.
 - `styles: linkStyles` (`@microsoft/webui-framework/styles/link.js`) for Shadow + Light `--css link` builds.
 - `styles: lightLinkStyles` (`@microsoft/webui-framework/styles/light-link.js`) for Light-only `--dom light --css link` builds.
 - `styles: inlineStyles` (`@microsoft/webui-framework/styles/style.js`) for `--css style` builds.
 - `styles: moduleStyles` (`@microsoft/webui-framework/styles/module.js`) for `--css module` builds.
-- Bare `startRuntime()` (omit `styles`) for styleless apps or Light DOM SSR-only Link/Style pages where `<head>` owns CSS.
+- Omit `styles` for styleless apps or Light DOM SSR-only Link/Style pages where `<head>` owns CSS.
 - `staticHosts` (`@microsoft/webui-framework/static-hosts.js`) only when scriptless components mount dynamically in routes, `<if>`, or `<for>` (or via imperative client creation or browser-applied state updates).
-- `renderCompletion` (`@microsoft/webui-framework/render-completion.js`) only when application code calls `$whenRendered()` directly (auto-enabled when `@microsoft/webui-framework/lazy.js` or `@microsoft/webui-framework/virtual/*` is imported). Pass `renderCompletion: hydrationCompletion` from `@microsoft/webui-framework/hydration.js` instead when you also need `$whenHydrated()` / `whenHydrated()`.
+- `renderCompletion` (`@microsoft/webui-framework/render-completion.js`) only when application code calls `$whenRendered()` directly (auto-enabled when `@microsoft/webui-framework/virtual.js` is imported). Pass `renderCompletion: hydrationCompletion` from `@microsoft/webui-framework/hydration.js` instead when you also need `$whenHydrated()` / `whenHydrated()`.
 
-If you are migrating from the removed side-effect `import '@microsoft/webui-framework'`
-and want all runtime features enabled before trimming unused imports, pass the
-CSS strategy matching your build's `--css` flag (or an array of the matching
-installers when per-component `.link.css`, `.style.css`, or `.module.css`
-overrides mix strategies in one build - pass only the strategies listed in
-`requiredCapabilities.styleStrategies` so unused engines tree-shake):
+Full-featured startup entry (pass only the CSS strategy matching your build's
+`--css` flag, or an array of the matching installers listed in
+`requiredCapabilities.styleStrategies` when per-component `.link.css` /
+`.style.css` / `.module.css` overrides mix strategies in one build):
 
 ```ts
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { registerAotClient } from './aot/entry.client.mjs';
 // Match your build's --css flag: linkStyles (styles/link.js),
 // lightLinkStyles (styles/light-link.js), inlineStyles (styles/style.js),
 // or moduleStyles (styles/module.js).
@@ -142,31 +144,27 @@ import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
 
 startRuntime({
+  client: registerAotClient,
   styles: linkStyles,
   staticHosts,
   renderCompletion,
 });
 ```
 
-`startRuntime()` validates `#webui-data` capabilities immediately at startup and
-throws an actionable error naming the exact missing import if a required style
-strategy (or routed scriptless `staticHosts` in development, or an active
-SSR-only elided template in development when `FEATURE_HYDRATE` was compiled out
-via `__WEBUI_FEATURES__`) is omitted. In both development and production, any
-element that attempts to hydrate server-rendered DOM (or mount an elided
-SSR-only template) when `FEATURE_HYDRATE` is disabled also fails loudly at mount
-time.
-Native `webui app build` and `webui-press` automatically inject compiler-derived
-`__WEBUI_FEATURES__` defines (keeping `FEATURE_HYDRATE` enabled whenever SSR
-hydration is possible, while allowing pure client-mounted apps to drop SSR
-hydration with `{ hydrate: false }` and SSR-only islands to drop client-mount
-cloning with `{ clientMount: false }`). Note that disabling `FEATURE_HYDRATE`
-remounts disconnected client views fresh via `$wire` on reconnect after teardown
-rather than re-adopting DOM nodes in place; keep `FEATURE_HYDRATE` enabled if an
-app relies on in-place node preservation across teardown/reconnect. Custom Node
-pipelines can auto-wire defines and chunk grouping with `createRuntimeDefines()`,
-`createViteConfig()`, `createRolldownOptions()`, or `createEsbuildOptions()` and
-verify bundles ahead of deployment with `built.requiredCapabilities`,
+`startRuntime()` validates required runtime and style capabilities immediately
+at startup and throws an actionable error naming the exact missing import if a
+required style strategy or capability is omitted.
+Native `webui app build` and `webui-press` automatically inject build-derived
+bundler defines so unused runtime subsystems (such as `<if lazy>`, deferred
+hydration, forms, streaming, or client mounting) are tree-shaken away. Pure
+client-mounted apps can also opt out of SSR hydration with `{ hydrate: false }`
+in `createRuntimeDefines()` (note that disabling SSR hydration remounts
+disconnected client views fresh on reconnect after teardown rather than
+re-adopting DOM nodes in place; attempting to hydrate SSR markup when hydration
+is disabled fails loudly at startup and mount). Custom Node pipelines can
+auto-wire defines and chunk grouping with `createRuntimeDefines()`,
+`createViteConfig()`, `createRolldownOptions()`, or `createEsbuildOptions()`
+and verify bundles ahead of deployment with `built.requiredCapabilities`,
 `verifyRuntimeCapabilities()`, and `assertClientCapabilities()` from
 `@microsoft/webui/build.js`; see
 [Build-time capability verification](/build/integrations/node#build-time-capability-verification).
@@ -198,14 +196,14 @@ discovery.
   `static loader()` + `ssrFresh` for route-level data, and check
   `this.$hydratedFromSSR` in component-level islands that fetch data on mount.
 - Missing optional coordinator/browser support falls back to eager hydration.
-- SSR bootstrap state (`#webui-data.state`) remains available while active
-  SSR-open `<if lazy>` scripts and interaction boundaries settle (up to a
-  15-second safety timeout), and is released automatically afterwards or on
-  soft navigation so startup payloads are never retained indefinitely.
-  Applications can read initial server-projected state before release via
-  `getSSRState(key?)` (from `@microsoft/webui-framework`, `runtime.js`, or
-  `templates.js`) and hold the bootstrap window across custom asynchronous
-  component-module imports via `retainSSRState(promise?, timeoutMs?)`.
+- Initial SSR bootstrap state remains available while active SSR-open
+  `<if lazy>` scripts and interaction boundaries settle (up to a 15-second
+  safety timeout), and is released automatically afterwards or on soft
+  navigation so startup payloads are never retained indefinitely. Applications
+  can read initial server-projected state before release via `getSSRState(key?)`
+  (from `@microsoft/webui-framework` or `runtime.js`) and hold the bootstrap
+  window across custom asynchronous component-module imports via
+  `retainSSRState(promise?, timeoutMs?)`.
 
 See the [Lazy Component Policy](/learn/directives/lazy) reference for
 the complete policy matrix, required reservation syntax, combinations, and
@@ -390,18 +388,16 @@ Deferred boundaries stream as HTML Declarative Partial Updates
 - **Chrome and Edge 150+**: patched natively in the HTML parser with zero
   fallback JS downloaded, zero allocations, and zero `MutationObserver`s.
 - **Firefox, Safari, and older browsers**: the coordinator detects the absence
-  of `HTMLTemplateElement.prototype.htmlFor`, lazily loads a ~1.5 KB brotli
-  fallback chunk only when a `<template for="wb...">` patch arrives, swaps
-  patches into their placeholder ranges (including attaching Declarative Shadow
-  DOM), and hydrates through the exact same coordinator.
+  of `HTMLTemplateElement.prototype.htmlFor`, lazily loads a small fallback
+  chunk only when a deferred patch arrives, swaps patches into their
+  placeholder ranges (including attaching Declarative Shadow DOM), and hydrates
+  through the exact same coordinator.
 - **Preload scanner hoisting**: WebUI automatically hoists `<link rel="preload">`,
-  `<link rel="modulepreload">`, and CSS `<link>` hints immediately ahead of
-  each `<template for="wb{id}">` (preserving CSP nonces) so browsers begin
-  fetching boundary assets immediately instead of waiting for patch adoption.
-- **Scriptless deferred boundaries (0 B JS on Chrome/Edge 150+)**: `Final`
-  deferred boundaries containing pure HTML (no WebUI component hosts) omit
-  `<script>` and `<webui-hydrate>` scaffolding completely. A page with only
-  scriptless out-of-order boundaries needs no streaming coordinator at all -
+  `<link rel="modulepreload">`, and CSS `<link>` hints ahead of each deferred
+  boundary patch (preserving CSP nonces) so browsers begin fetching boundary
+  assets immediately instead of waiting for patch adoption.
+- **Scriptless deferred boundaries**: `Final` deferred boundaries containing
+  pure HTML (no WebUI component hosts) need no streaming coordinator at all -
   feature-detect native support and lazily import the standalone fallback only
   for browsers that lack `htmlFor`:
 
@@ -414,9 +410,9 @@ Deferred boundaries stream as HTML Declarative Partial Updates
 </script>
 ```
 
-On Chrome/Edge 150+, that downloads **0 B** of external JavaScript. On Firefox
-and Safari, it loads only the standalone `@microsoft/webui-framework/dpu-fallback.js`
-module (~1.5 KB brotli).
+Browsers with native `<template for>` support download no external JavaScript
+for scriptless deferred boundaries; other browsers load only the standalone
+`@microsoft/webui-framework/dpu-fallback.js` fallback.
 
 Boundaries can also occur in true conditions and selected route content. A
 boundary-bearing subtree reached from a `<for>` body fails the build with
@@ -430,7 +426,7 @@ application code out of `<head>`, author a small pure-ESM entry using
 `startStreaming(options?)` from `@microsoft/webui-framework/streaming-runtime.js`:
 
 ```typescript
-// src/streaming.ts - lean pure-ESM entry (~8 KB gzip, zero defines)
+// src/streaming.ts
 // Ideal for entry-document streaming and out-of-order Declarative Partial Updates
 import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js';
 
@@ -442,12 +438,10 @@ capabilities are tree-shaken automatically by standard ES module bundlers:
 
 - Bare `startStreaming()` when `<boundary>` is only in the entry document with external `<link>` or no CSS and scripted or native elements.
 - `spans: streamingSpans` (`@microsoft/webui-framework/streaming/spans.js`) when `<boundary>` lives inside reusable component templates.
-- `styles: streamingStyles` (`@microsoft/webui-framework/streaming/styles.js`) when streaming `--css style` inline stylesheets (or Shadow DOM checkpoints with inline `<style data-ws-style>`).
-- `staticHosts: streamingStaticHosts(...)` (`@microsoft/webui-framework/streaming/static-hosts.js`) when boundaries stream scriptless `th: 1` custom-element hosts.
+- `styles: streamingStyles` (`@microsoft/webui-framework/streaming/styles.js`) when streaming `--css style` inline stylesheets (or Shadow DOM checkpoints with inline styles).
+- `staticHosts: streamingStaticHosts(...)` (`@microsoft/webui-framework/streaming/static-hosts.js`) when boundaries stream scriptless custom-element hosts.
 
-For applications that use all three capabilities - or as a drop-in **full 1:1
-equivalent** when migrating from the removed side-effect
-`import '@microsoft/webui-framework/streaming.js'`:
+For applications that use all three streaming capabilities:
 
 ```ts
 import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js';
@@ -464,12 +458,12 @@ startStreaming({
 });
 ```
 
-`startStreaming()` validates pre-existing DOM markers at startup and streamed
-records on arrival, failing immediately and loudly with exact import
-instructions if span markers/records, inline style markers/records, or
-scriptless `th: 1` custom-element hosts are encountered without the matching
-capability. You can also verify streaming coordinator bundles at build time via
-`webui app build` or `assertClientCapabilities()` in
+`startStreaming()` validates required streaming capabilities at startup and as
+chunks arrive, failing immediately and loudly with exact import instructions if
+component-scoped spans, inline styles, or scriptless custom-element hosts are
+encountered without the matching capability. You can also verify streaming
+coordinator bundles at build time via `webui app build` or
+`assertClientCapabilities()` in
 [`@microsoft/webui/build.js`](/build/integrations/node#build-time-capability-verification).
 
 Register this file as a normal entry in your bundler, alongside the application

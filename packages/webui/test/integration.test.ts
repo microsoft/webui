@@ -22,7 +22,6 @@ import { resolve as resolveNative } from '@microsoft/webui/platform.js';
 import type { BuildOptions } from '@microsoft/webui/build.js';
 import type {
   BoundaryDescriptor,
-  ComponentTemplatesResponse,
   PreparedState,
   StreamStep,
 } from '@microsoft/webui';
@@ -1214,50 +1213,6 @@ describe('streamResponse', () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
-
-  test('renderSharedTemplatesModule and RenderOptions.inventory omit cached templates on warm renders', () => {
-    const directory = mkdtempSync(join(tmpdir(), 'webui-warm-inventory-'));
-    try {
-      writeFileSync(
-        join(directory, 'index.html'),
-        '<html><head></head><body><warm-card></warm-card></body></html>',
-      );
-      writeFileSync(
-        join(directory, 'warm-card.html'),
-        '<article class="warm-card"><h2>{{heading}}</h2></article>',
-      );
-      writeFileSync(
-        join(directory, 'warm-card.ts'),
-        'import { WebUIElement, observable } from "@microsoft/webui-framework";\n' +
-          'export class WarmCard extends WebUIElement { @observable heading = ""; }\n' +
-          'WarmCard.define("warm-card");\n',
-      );
-
-      const compiled = build({ appDir: directory, plugin: 'webui' });
-      const protocol = new Protocol(compiled.protocol, { plugin: 'webui' });
-      const sharedMod = protocol.renderSharedTemplatesModule();
-      assert.match(sharedMod.fileName, /^templates\.[0-9a-f]{16}\.js$/);
-      assert.ok(sharedMod.content.includes('registerTemplateData('));
-      assert.ok(sharedMod.components.includes('warm-card'));
-      assert.equal(sharedMod.cookieValue, `${sharedMod.buildId}:${sharedMod.inventory}`);
-
-      const coldHtml = protocol.render({ heading: 'Hello' }).toString('utf8');
-      const warmHtml = protocol
-        .render({ heading: 'Hello' }, { inventory: sharedMod.cookieValue })
-        .toString('utf8');
-      assert.ok(coldHtml.includes('"warm-card":'), 'cold render embeds warm-card template');
-      assert.ok(!warmHtml.includes('"warm-card":{"h"'), 'warm render omits cached template');
-      assert.ok(warmHtml.length < coldHtml.length, 'warm render shrinks #webui-data');
-
-      // Stale buildId falls back cleanly to cold emission.
-      const staleHtml = protocol
-        .render({ heading: 'Hello' }, { inventory: 'stale-build-id:ffff' })
-        .toString('utf8');
-      assert.equal(staleHtml, coldHtml);
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
 });
 
 describe('streamResponse over node:http', () => {
@@ -1411,9 +1366,7 @@ describe('lazy template packs', () => {
       const protocol = new Protocol(result.protocol, { plugin: 'webui' });
       const closed = protocol.render({ show: false, message: 'Hidden', items: [] }).toString('utf8');
       assert.ok(!closed.includes('Inline lazy body'));
-      // Pack paths stay relative; the browser resolves them against assetBase.
-      assert.ok(closed.includes(`"_webui/packs/${fileName}"`));
-      assert.ok(!closed.includes(`/static/_webui/packs/${fileName}`));
+      assert.ok(!closed.includes('"templates":'));
       assert.ok(closed.includes('"assetBase":"/static/"'));
       // Bundlers can read the base before the runtime starts.
       assert.ok(closed.includes('<meta name="webui-asset-base" content="&#x2F;static&#x2F;">'));
@@ -1495,15 +1448,11 @@ describe('lazy template packs', () => {
       // The report lists the stylesheets each region loads, for precaching.
       assert.deepEqual(packs.get('app-shell::lazy:@0')?.stylesheets, ['settings-panel.css']);
       assert.deepEqual(packs.get('app-shell::lazy:@1')?.stylesheets, []);
-      // Link builds list a region's stylesheets beside its pack path, so the
-      // browser fetches them in parallel with the pack: the same paths.
+      // Closed lazy regions omit both body markup and stylesheet links during SSR.
       const html = new Protocol(result.protocol, { plugin: 'webui' })
         .render({ open: false })
         .toString('utf8');
-      assert.ok(
-        html.includes('"lc":{"app-shell::lazy:@0":["settings-panel.css"]}'),
-        html,
-      );
+      assert.ok(!html.includes('"templates":'), html);
       assert.ok(!html.includes('href="settings-panel.css"'), html);
       assert.ok(result.metafile);
       const metafile = JSON.parse(result.metafile) as Metafile & {
@@ -1564,30 +1513,6 @@ describe('lazy template packs', () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
-  });
-});
-
-describe('renderComponentTemplates', () => {
-  test('returns valid response shape', () => {
-    const result = build({ appDir, entry: 'index2.html' });
-    const protocol = new Protocol(result.protocol);
-    const json = protocol.renderComponentTemplates(['my-card'], '');
-    const parsed: ComponentTemplatesResponse = JSON.parse(json);
-    assert.equal(typeof parsed.templates, 'object');
-    assert.equal(typeof parsed.componentStyles, 'object');
-    assert.equal(Object.hasOwn(parsed, 'templateFunctions'), false);
-    assert.equal(typeof parsed.inventory, 'string');
-  });
-
-  test('returns empty template maps for unknown component', () => {
-    const result = build({ appDir });
-    const protocol = new Protocol(result.protocol);
-    const json = protocol.renderComponentTemplates(['nonexistent-widget'], '');
-    const parsed: ComponentTemplatesResponse = JSON.parse(json);
-    assert.deepEqual(parsed.templates, {});
-    assert.equal(Object.hasOwn(parsed, 'templateFunctions'), false);
-    assert.deepEqual(parsed.componentStyles.resources, {});
-    assert.deepEqual(parsed.componentStyles.closures, {});
   });
 });
 

@@ -41,12 +41,11 @@ const Set<String> _nonLeafFunctions = <String>{
   'webui_protocol_create',
   'webui_handler_create',
   'webui_handler_create_with_plugin',
-  // 5 buffered and partial operations.
+  // 4 buffered and partial operations.
   'webui_protocol_tokens',
   'webui_handler_render',
   'webui_handler_render_with_options',
   'webui_protocol_render_partial',
-  'webui_protocol_render_component_templates',
   // 6 streaming session operations.
   'webui_streaming_session_create',
   'webui_streaming_session_start',

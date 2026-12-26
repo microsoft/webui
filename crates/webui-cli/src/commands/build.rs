@@ -2093,7 +2093,6 @@ mod tests {
   renderToBytes,
   streamResponse,
   renderPartial,
-  renderComponentTemplates,
   tokens,
   type RenderOptions,
   type StreamOptions,
@@ -2109,10 +2108,9 @@ const streamOpts: StreamOptions = { entry: "index.html" };
 const session: StreamingSession = streamResponse(streamOpts);
 const step: StreamStep = session.start({ msg: "hi" });
 const partial: string = renderPartial({ msg: "hi" }, "index.html", "/", "");
-const tmpls: string = renderComponentTemplates(["my-card"], "");
 const toks: string[] = tokens();
 const customHtml: string = renderCustom({ msg: "hi" });
-void [html, bytes, step, partial, tmpls, toks, customHtml];
+void [html, bytes, step, partial, toks, customHtml];
 "#,
         )
         .unwrap();

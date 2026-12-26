@@ -14,7 +14,7 @@ import {
 declare const __WEBUI_DEV__: boolean;
 
 const SKIP_BOOTSTRAP_KEYS = new Set(
-  'templates,state,stateRef,stateDelta,componentStyles,declarationId,enclosingSpanInstanceId,pendingDeferred'.split(','),
+  'state,stateRef,stateDelta,componentStyles,declarationId,enclosingSpanInstanceId,pendingDeferred'.split(','),
 );
 
 const isEmptyObj = (v: unknown): boolean => isPlainObject(v) && !Object.keys(v).length;
@@ -81,15 +81,13 @@ export function applyBoundaryBootstrap(
   }
 
   const runtime = window.__webui ??= {};
-  const tpl = (bootstrap as { templates?: Record<string, { th?: unknown }> }).templates;
-  if (tpl) for (const k in tpl) if (tpl[k]?.th) (runtime.templates ??= {})[k] = tpl[k] as never;
   for (const key of Object.keys(bootstrap)) {
     if (SKIP_BOOTSTRAP_KEYS.has(key)) continue;
     const val = (bootstrap as Record<string, unknown>)[key];
     const cur = runtime[key];
-    if (key === 'inventory' || key === 'styleInventory') {
+    if (key === 'styleInventory') {
       runtime[key] = mergeInventoryBits(typeof cur === 'string' ? cur : '', (val as string) ?? '');
-    } else if (key === 'css' || key === 'styles') {
+    } else if (key === 'css' || key === 'styles' || key === 'staticHosts') {
       if (Array.isArray(val)) {
         const list = Array.isArray(cur) ? (cur as string[]) : (runtime[key] = []);
         for (const item of val) if (!list.includes(item)) list.push(item);

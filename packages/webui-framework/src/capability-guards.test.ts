@@ -162,7 +162,6 @@ test('startRuntime({ styles: lightLinkStyles }) fails immediately when AOT compo
 test('bare startRuntime() succeeds on Light DOM SSR-only Link/Style pages (0 B CSS runtime)', async () => {
   const env = installBrowserMocks({
     state: {},
-    templates: { 'ssr-island': { v: 8, h: '' } },
     componentStyles: {
       version: 1,
       strategy: 'link',
@@ -182,7 +181,7 @@ test('bare startRuntime() succeeds on server-routed MPA pages with scriptless ro
   const env = installBrowserMocks({
     state: {},
     chain: [{ component: 'route-shell' }],
-    templates: { 'route-shell': { v: 8, h: '<slot></slot>', th: 1 } },
+    staticHosts: ['route-shell'],
   });
   try {
     const mod = await loadIsolated(`export { startRuntime } from './runtime.js';`);
@@ -258,11 +257,11 @@ function makeStreamedHostRange(tag: string) {
 test('scriptless th:1 streamed checkpoint defers before startRuntime() and succeeds when startRuntime({ staticHosts }) runs', async () => {
   const env = installBrowserMocks({
     state: {},
-    templates: { 'static-shell': { v: 8, h: '<div></div>', th: 1 } },
+    staticHosts: ['static-shell'],
   });
   try {
     (globalThis.window as unknown as { __webui: unknown }).__webui = {
-      templates: { 'static-shell': { v: 8, h: '<div></div>', th: 1 } },
+      staticHosts: ['static-shell'],
     };
     const { start, end } = makeStreamedHostRange('static-shell');
     const mod = await loadIsolated(`
@@ -373,7 +372,6 @@ test('applyBoundaryBootstrap fails on pending .style.css override under strategy
 test('startRuntime validates every resource kind in a mixed-strategy closure and accepts an array of installers', async () => {
   const mixedBootstrap = {
     state: {},
-    templates: { 'mixed-shell': { v: 8, h: '<p></p>', sd: 1 } },
     componentStyles: {
       version: 1,
       strategy: 'link',
@@ -426,7 +424,7 @@ test('dynamic mixed-strategy closures fail fast when a resource strategy engine 
   const docTarget = () => ({ nodeType: 9, head: { children: [] }, querySelectorAll: () => [] });
 
   // Missing inlineStyles for a dynamic .style.css override under linkStyles.
-  const styleEnv = installBrowserMocks({ state: {}, templates: {} });
+  const styleEnv = installBrowserMocks({ state: {} });
   try {
     const doc = docTarget();
     const mod = await loadIsolated(`
@@ -457,7 +455,7 @@ test('dynamic mixed-strategy closures fail fast when a resource strategy engine 
   }
 
   // Missing moduleStyles for a dynamic .module.css override under linkStyles.
-  const moduleEnv = installBrowserMocks({ state: {}, templates: {} });
+  const moduleEnv = installBrowserMocks({ state: {} });
   try {
     const doc = docTarget();
     const mod = await loadIsolated(`
@@ -487,7 +485,7 @@ test('dynamic mixed-strategy closures fail fast when a resource strategy engine 
   }
 
   // Missing Shadow linkStyles for a dynamic Shadow root under lightLinkStyles.
-  const shadowEnv = installBrowserMocks({ state: {}, templates: {} });
+  const shadowEnv = installBrowserMocks({ state: {} });
   try {
     const doc = docTarget();
     const mod = await loadIsolated(`
@@ -524,7 +522,6 @@ test('dynamic mixed-strategy closures fail fast when a resource strategy engine 
   // Dev hint in requireComponentStyleRuntime names the actual closure resource kind.
   const hintEnv = installBrowserMocks({
     state: {},
-    templates: {},
     componentStyles: {
       version: 1,
       strategy: 'link',
@@ -559,7 +556,6 @@ test('dynamic mixed-strategy closures fail fast when a resource strategy engine 
 test('lightLinkStyles rejects dynamically registered Shadow template containing authored <link rel="stylesheet">', async () => {
   const shadowLinkEnv = installBrowserMocks({
     state: {},
-    templates: {},
   });
   try {
     const mod = await loadIsolated(`
@@ -592,7 +588,6 @@ test('inlineStyles and moduleStyles allow Shadow templates containing authored <
   for (const [fn, sub] of [['inlineStyles', 'style'], ['moduleStyles', 'module']] as const) {
     const env = installBrowserMocks({
       state: {},
-      templates: {},
     });
     try {
       const mod = await loadIsolated(`
@@ -618,7 +613,7 @@ test('inlineStyles and moduleStyles allow Shadow templates containing authored <
 
 test('composed [lightLinkStyles, inlineStyles/moduleStyles] allows Shadow authored <link>, matching standalone inlineStyles/moduleStyles', async () => {
   for (const [fn, sub] of [['inlineStyles', 'style'], ['moduleStyles', 'module']] as const) {
-    const env = installBrowserMocks({ state: {}, templates: {} });
+    const env = installBrowserMocks({ state: {} });
     try {
       const mod = await loadIsolated(`
         export { startRuntime } from './runtime.js';

@@ -565,7 +565,7 @@ describe("end-to-end HTTP compression wire-byte verification", () => {
 
     const server = createServer((req, res) => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
-      const inv = String(req.headers["x-webui-inventory"] ?? "");
+      const inv = String(req.headers["x-webui-style-inventory"] ?? "");
       const partial = protocol.renderPartial(routeState, "index.html", "/catalog/keyboards", inv);
 
       if (url.pathname === "/before-trap") {

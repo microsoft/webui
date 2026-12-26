@@ -278,9 +278,7 @@ export async function prepareStreamingFixture({
   };
   const pending = new Map<string, () => void>();
   const dpuControllers = new Map<string, (action: string) => void>();
-  const staticProtocol = protocols.get('static.html');
-  if (!staticProtocol) throw new Error('Streaming fixture has no static component protocol.');
-  const staticTemplates = staticProtocol.renderComponentTemplates(['test-stream-static'], '');
+  const staticTemplates = JSON.stringify({ staticHosts: ['test-stream-static'] });
 
   return ({ req, res, url, send }): boolean => {
     if (url.pathname === '/streaming-bootstrap/assets') {
@@ -341,7 +339,9 @@ export async function prepareStreamingFixture({
               noteText: 'Soft Note C',
               tailText: 'After slots',
             };
-        const inv = typeof req.headers['x-webui-inventory'] === 'string' ? req.headers['x-webui-inventory'] : '';
+        const inv = typeof req.headers['x-webui-style-inventory'] === 'string'
+          ? req.headers['x-webui-style-inventory']
+          : '';
         const partialJson = lightRoutedProtocol.renderPartial(
           routeState,
           'light-routed.html',

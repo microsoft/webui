@@ -134,7 +134,6 @@ pub(crate) struct StaticEntryBootstrap {
     pub(crate) reachable_shadow_preload_units: Vec<usize>,
     pub(crate) full_state: bool,
     pub(crate) hydration_keys: Vec<String>,
-    pub(crate) templates_json: String,
     pub(crate) css_hrefs_json: String,
     pub(crate) style_specs_json: String,
     pub(crate) style_inventory_hex: String,
@@ -1648,43 +1647,6 @@ fn build_static_entry_bootstrap_from_plan(
         }
     }
 
-    // Pre-baked templates map JSON.
-    let mut templates_json = String::new();
-    let mut wrote_template = false;
-    for name in &reachable {
-        let payload = if let Some(comp) = protocol.components.get(name) {
-            if comp.template_json.is_empty() || comp.inert_ssr_only {
-                None
-            } else if comp.ssr_only_html {
-                Some(codegen::elide_and_escape_template_json(&comp.template_json))
-            } else {
-                Some(codegen::escape_script_safe_json(&comp.template_json))
-            }
-        } else if let Some(frag) = protocol.client_fragments.get(name) {
-            if frag.template_json.is_empty() {
-                None
-            } else {
-                Some(codegen::escape_script_safe_json(&frag.template_json))
-            }
-        } else {
-            None
-        };
-        if let Some(json_body) = payload {
-            if !wrote_template {
-                templates_json.push('{');
-                wrote_template = true;
-            } else {
-                templates_json.push(',');
-            }
-            templates_json.push_str(&script_safe_json_string(name));
-            templates_json.push(':');
-            templates_json.push_str(&json_body);
-        }
-    }
-    if wrote_template {
-        templates_json.push('}');
-    }
-
     // Pre-baked css hrefs and module style specs (completed after componentStyles
     // so style-only compile-time inlined Light-DOM leaf CSS resources are included).
     let mut css_hrefs: Vec<&str> = if protocol.uses_css_strategy(CssStrategy::Link) {
@@ -1855,7 +1817,6 @@ fn build_static_entry_bootstrap_from_plan(
         reachable_shadow_preload_units,
         full_state,
         hydration_keys,
-        templates_json,
         css_hrefs_json,
         style_specs_json,
         style_inventory_hex,

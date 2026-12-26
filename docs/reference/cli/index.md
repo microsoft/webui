@@ -391,7 +391,7 @@ hosts use their matching NuGet runtime packages.
 Build a WebUI application from an app folder.
 
 ```bash
-webui build [APP] --out <OUT> [--entry <FILE>] [--css <MODE>] [--dom <MODE>] [--css-bundle] [--minify] [--plugin <NAME>] [--components <SOURCE>]... [--projection-manifest <PATH>]... [--emit-component-assets <TAGS>] [--emit-js-ssr] [--emit-js-client] [--modules-out <DIR>] [--component-module <TAG=SPECIFIER>]... [--metafile <PATH>] [--theme <VALUE>] [--asset-file-name-template <TEMPLATE>] [--asset-base <BASE>] [--legal-comments <MODE>]
+webui build [APP] --out <OUT> [--entry <FILE>] [--css <MODE>] [--dom <MODE>] [--css-bundle] [--minify] [--plugin <NAME>] [--components <SOURCE>]... [--projection-manifest <PATH>]... [--emit-component-assets <TAGS>] [--emit-js-ssr] [--modules-out <DIR>] [--component-module <TAG=SPECIFIER>]... [--metafile <PATH>] [--theme <VALUE>] [--asset-file-name-template <TEMPLATE>] [--asset-base <BASE>] [--legal-comments <MODE>]
 ```
 
 **Arguments:**
@@ -408,14 +408,13 @@ webui build [APP] --out <OUT> [--entry <FILE>] [--css <MODE>] [--dom <MODE>] [--
 | `--components <SOURCE>` | Additional component sources (npm packages or local paths). Repeatable. | *(none)* |
 | `--projection-manifest <PATH>` | Optional proof from a completed browser build, repeatable and WebUI plugin only. | derive state from component source |
 | `--emit-component-assets <TAGS>` | Comma-separated root component tags to compile as stable ESM inputs for the application bundler | *(none)* |
-| `--emit-js-ssr` | Emit a self-contained AOT JavaScript ESM SSR module (`<protocol>.ssr.mjs` and `<protocol>.ssr.d.mts`) compiled from the protocol IR. Works on Node, Bun, Deno, and edge runtimes with zero `eval` and no native addon. Supported for plain SSR and `--plugin webui`; aborts the build before writing outputs if the protocol contains `<if lazy>` or a virtualized `<for>` repeat (omit `--emit-js-ssr` and use native SSR for those templates). | *(off)* |
-| `--emit-js-client` | Emit a split, tree-shakeable, zero-`eval`, Trusted Types compliant AOT JavaScript ESM client module graph under `--modules-out` (defaulting to `--out`): `aot/entry.client.mjs`, per-component `aot/components/<tag>.client.mjs`, per-style `aot/styles/<id>.client.mjs`, per-lazy-region `aot/lazy/<slug>.client.mjs` + `aot/lazy.client.mjs`, and (for routed apps) per-route `aot/routes/<slug>.client.mjs` + `aot/routes.client.mjs` (plus `.d.mts` declarations) for use with `@microsoft/webui-framework/aot.js` (and opt-in `aot-form.js` / `aot-virtual.js`). Each component imports only its own runtime helpers and style closure, and `aot/entry.client.mjs` imports only startup-reachable components so bundlers ship only used functions per route. Supports `w-hydrate`/`w-render`, streaming `<boundary>`, `<if lazy>`, virtualized `<for>`, `WebUIFormElement` (`aot-form.js`), and `WebUIRouter` `aotRoutes`. Requires `--plugin webui`; cannot be combined with `--emit-component-assets`. | *(off)* |
-| `--modules-out <DIR>` | Directory for generated bundler inputs: component assets, `lazy.webui.js`, and its declaration | `--out` |
-| `--component-module <TAG=SPECIFIER>` | Module that defines the custom element `TAG`, for components without a usable `.ts` or `.js` sibling. `lazy.webui.js` imports `SPECIFIER` verbatim, overriding a discovered sibling. Repeatable. | *(none)* |
-| `--metafile <PATH>` | Write the build metafile: the component asset graph in esbuild's format, a `lazyPacks` cost report, and bundler-agnostic `chunkGroups`. Written when the build emits component assets, lazy packs, or chunk groups. | *(none)* |
+| `--emit-js-ssr` | Emit a self-contained JavaScript ESM SSR module (`<protocol>.ssr.mjs` and `<protocol>.ssr.d.mts`) for Node, Bun, Deno, and edge runtimes with no native addon. Supported for plain SSR and `--plugin webui`; aborts the build before writing outputs if the protocol contains `<if lazy>` or a virtualized `<for>` repeat (omit `--emit-js-ssr` and use native SSR for those templates). | *(off)* |
+| `--modules-out <DIR>` | Directory for generated bundler inputs (compiled client ES modules for `--plugin webui` and component assets) | `--out` |
+| `--component-module <TAG=SPECIFIER>` | Module that defines the custom element `TAG`, for components without a usable `.ts` or `.js` sibling. Generated client modules import `SPECIFIER` verbatim, overriding a discovered sibling. Repeatable. | *(none)* |
+| `--metafile <PATH>` | Write the build metafile: the component asset graph in esbuild's format and bundler-agnostic `chunkGroups`. | *(none)* |
 | `--theme <VALUE>` | Design token theme to validate against: a JSON file path or npm package name. Missing required tokens fail the build. | *(none)* |
 | `--asset-file-name-template <TEMPLATE>` | Emitted filename template for Link-mode CSS files. Tokens: `[name]`, `[hash]`, `[ext]` | `[name].[ext]` |
-| `--asset-base <BASE>` | Public URL or path ending in `/` that maps to `--out`. WebUI writes base-relative paths into the protocol, packs and payloads; the handler prefixes SSR stylesheet links with it and passes it to the browser, which resolves pack and stylesheet paths against it. Module preload hints keep their paths. Hosts override it per request with the reserved state key `$webui.assetBase`, for example when the CDN host or build ID is only known at runtime. | *(none)* |
+| `--asset-base <BASE>` | Public URL or path ending in `/` that maps to `--out`. WebUI writes base-relative stylesheet paths into the protocol and payloads; the handler prefixes SSR stylesheet links with it and passes it to the browser, which resolves stylesheet paths against it. Module preload hints and bundler-split ES modules follow the bundler's public path. Hosts override it per request with the reserved state key `$webui.assetBase`, for example when the CDN host or build ID is only known at runtime. | *(none)* |
 | `--legal-comments <MODE>` | Legal comment handling: `inline` preserves legal CSS comments, `none` strips all comments | `inline` |
 | `--minify` | Minify component `.css` files and inline `<style>` tags during build (respects `--legal-comments` and preserves CSS signal comments) | *(off)* |
 
@@ -450,46 +449,19 @@ truncated to 8 hex characters. Templates must be ASCII filenames. URL delimiters
 (`#`, `%`, and `?`), path separators, whitespace, control characters, and
 Windows-reserved filename characters are rejected.
 
-`webui build` writes the template pack of each `<if lazy>` region to
-`<out>/_webui/packs/<owner>.<hash>.json`. Pack names are content hashes; serve
-them with long-lived immutable caching.
+**Generated client ES modules (`--plugin webui`):**
 
-**Lazy region scripts:**
+For `--plugin webui`, `webui build` compiles templates, styles, routes, and
+`<if lazy>` regions into CSP- and Trusted Types-compatible ES modules under
+`--modules-out` (defaulting to `--out`):
 
-Packs carry templates and styles, not JavaScript. When a build has lazy
-regions, `webui build` also writes `lazy.webui.js` to `--modules-out`. For each
-region it lists the scripted components the region introduces that neither its
-owner nor the page at startup already loads. Import that generated module from
-your application entry:
+- Import `registerAotClient` from `aot/entry.client.mjs` in your browser entry
+  and pass it to `startRuntime({ client: registerAotClient, ... })`.
+- For routed apps, import `loadRouteAotClient` from `aot/routes.client.mjs` and
+  pass it to `router.start({ aotRoutes: loadRouteAotClient })`.
 
-```js
-import '../dist/lazy.webui.js';
-```
-
-The page at startup is every component your entry page reaches outside lazy
-regions and routes; your entry already loads their code, so regions leave them
-out even when they use them. Components that only routes reach stay listed,
-because they load with route partials.
-
-Import `lazy.webui.js` before `startRuntime()`. Your bundler
-then splits, fingerprints, and loads each component's code the way it loads
-any other dynamic import, using its own public path and caching. A region loads
-its scripts in parallel with its pack and renders once both are ready. Builds
-whose regions list no scripts still get the module, with empty maps; builds
-without lazy regions get none.
-Control splitting with your bundler and select preload timing with `lazy="idle"`
-or `$prefetch(path)`. Bare `lazy` is activation-only. See [lazy integration](/learn/lazy).
-
-Next to it, WebUI writes `lazy.webui.d.ts`, which is always:
-
-```ts
-// Generated by WebUI. Do not edit.
-import '@microsoft/webui-framework/lazy.js';
-```
-
-TypeScript reads it for imports from `./lazy.webui.js` without `allowJs`.
-Declaration files are exempt from `rootDir`, so `--modules-out` can
-sit outside it. WebUI rewrites these files only when their content changes.
+Your bundler splits, fingerprints, and serves route and `<if lazy>` chunks
+using its own public path and caching. See [lazy template bodies](/learn/lazy).
 
 A component's module is its `.ts` sibling, or its `.js` sibling when there is no
 `.ts` file, written as a path relative to `--modules-out` with `/`
@@ -513,68 +485,33 @@ or map the component.
 
 **Build metafile:**
 
-`--metafile <PATH>` writes one JSON file when the build emits component assets,
-lazy packs, or scripted component `chunkGroups`. `inputs` and `outputs` describe
-component assets in esbuild's metafile format (empty objects without component
-assets), so bundle analyzers can read the file. `lazyPacks` lists every pack,
-sorted by path, for upload, service worker precaching, and size budgets in CI,
-and `chunkGroups` lists route and lazy-pack component groups consumable by
-`@microsoft/webui/chunks.js`:
-
-```json
-{
-  "inputs": {},
-  "outputs": {},
-  "lazyPacks": [
-    {
-      "path": "_webui/packs/app-shell.3f9a1c0d2b4e6f70.json",
-      "region": "app-shell::lazy:@0",
-      "owner": "app-shell",
-      "trigger": "intent",
-      "bytes": 2481,
-      "brotliBytes": 742,
-      "hash": "3f9a1c0d2b4e6f70",
-      "scripts": ["../src/settings-panel/settings-panel.ts"],
-      "stylesheets": ["settings-panel-36c58ce5.css"]
-    }
-  ]
-}
-```
-
-`path` is relative to the asset base, `trigger` is the region's `lazy` value,
-`bytes` is the raw pack size, `brotliBytes` is the brotli size at quality 11,
-`hash` is the content hash in the file name, and `scripts` are the module
-specifiers `lazy.webui.js` loads with the region. `stylesheets` are the effective Link stylesheets the region loads with its pack
-(either under `--css link` or via per-component `.link.css` overrides): paths
-relative to the asset base, such as the emitted file names or bundled chunk
-files, which WebUI also wrote to `--out`. The rendered page gives the lazy
-runtime the same paths, so it fetches them in parallel with the pack. The
-field is always present, like `scripts`, and empty when the region registers
-only `style` or `module` resources (whose packs carry the CSS) or no stylesheets.
-To precache a region, take its `path`, its `stylesheets`, and the output files
-your bundler produced for its `scripts`. The metafile path is collision-checked
-with the other outputs before any file is written.
+`--metafile <PATH>` writes one JSON file when the build emits component assets
+or scripted component `chunkGroups`. `inputs` and `outputs` describe component
+assets in esbuild's metafile format (empty objects without component assets),
+so bundle analyzers can read the file, and `chunkGroups` lists route and
+lazy-region component groups consumable by `@microsoft/webui/chunks.js`.
+The metafile path is collision-checked with the other outputs before any file
+is written.
 
 **Asset base:**
 
 Every asset path WebUI writes is relative to the asset base, which maps to
 `--out`. A Link-mode stylesheet href is the emitted file name, such as
-`my-card-36c58ce5.css`, and a lazy pack path is
-`_webui/packs/<owner>.<hash>.json`. Without an asset base, the browser resolves
-these paths against the document's base URL. With
+`my-card-36c58ce5.css`. Without an asset base, the browser resolves these paths
+against the document's base URL. With
 `--asset-base https://cdn.example.com/app/`:
 
 - Server-rendered stylesheet links point at
   `https://cdn.example.com/app/my-card-36c58ce5.css`. Hrefs you author in
   templates are not changed, and neither are module preload hints: they name
   the static imports of your own entry scripts, which stay where you put them.
-- The browser receives the base and resolves stylesheet and lazy pack paths
-  against it.
+- The browser receives the base and resolves runtime stylesheet paths against
+  it.
 - The document head carries the base as
   `<meta name="webui-asset-base" content="https://cdn.example.com/app/">`, so
   your code can read it before the WebUI runtime starts.
-- `protocol.bin`, packs, and partial-navigation responses keep base-relative
-  paths, so the same build output can be published under any base.
+- `protocol.bin` and partial-navigation responses keep base-relative paths, so
+  the same build output can be published under any base.
 
 When the base is only known per request, such as a market-specific CDN host or
 a build ID in the path, set it in the render state. The request value overrides
@@ -588,20 +525,19 @@ A base must end with `/` and be an `http://` or `https://` URL, an absolute path
 such as `/static/`, or a relative path such as `static/`. It cannot contain
 whitespace, control characters, quotes, `<`, `>`, `\`, `?`, or `#`. An invalid
 `--asset-base` fails the build; an invalid `$webui.assetBase` fails the render
-before any output is written. Publish the packs and stylesheets where the base
-points; a base on another origin needs CORS for pack requests. These checks cover
-basic form and character safety, not complete HTTP hostname or port validation.
-Hosts must supply a valid deployment URL; browser asset resolution can reject
-malformed URLs. FAST 2/3 Link-mode
-CSS uses the same base for SSR, client-created components, and templates loaded
-through WebUI delivery. Authored stylesheet links keep their authored URLs.
+before any output is written. Publish the stylesheets where the base points.
+These checks cover basic form and character safety, not complete HTTP hostname
+or port validation. Hosts must supply a valid deployment URL; browser asset
+resolution can reject malformed URLs. FAST 2/3 Link-mode CSS uses the same base
+for SSR, client-created components, and templates loaded through WebUI
+delivery. Authored stylesheet links keep their authored URLs.
 
 **Bundler public path:**
 
-Your bundler decides where your own scripts load from, including the region
-scripts that `lazy.webui.js` imports. To load them from the same per-request
-base, set the bundler's runtime public path from the meta tag first thing in
-your entry module. With rspack or webpack:
+Your bundler decides where your scripts and code-split route or lazy chunks
+load from. To load them from the same per-request base, set the bundler's
+runtime public path from the meta tag first thing in your entry module. With
+rspack or webpack:
 
 ```ts
 __webpack_public_path__ =
@@ -881,7 +817,7 @@ webui serve [APP] --state <FILE> [--servedir <DIR>] [--watch] [--port <PORT>] [-
 | `--projection-manifest <PATH>` | Optional proof from a completed browser build, repeatable and WebUI plugin only. | derive state from component source |
 | `--api-port <PORT>` | Proxy route requests to your API server. JSON responses provide buffered state; `application/x-webui-stream` responses drive progressive boundary rendering. Encoded paths and queries are forwarded unchanged. | *(none)* |
 | `--emit-component-assets <TAGS>` | Comma-separated root component tags to compile as static WebUI component assets, matching `webui build`. Their templates and CSS are parsed and validated on every build. Roots are served from memory and immutable dependencies from disk. | *(none)* |
-| `--modules-out <DIR>` | Directory refreshed after each successful build with generated bundler inputs: component assets, `lazy.webui.js`, and its declaration. With `--watch`, it cannot equal or contain the app or another watched source path. | *(none)* |
+| `--modules-out <DIR>` | Directory refreshed after each successful build with generated bundler inputs (compiled client ES modules and component assets). With `--watch`, it cannot equal or contain the app or another watched source path. | *(none)* |
 | `--component-module <TAG=SPECIFIER>` | Module that defines the custom element `TAG`, as for `webui build`. Repeatable. | *(none)* |
 | `--metafile <PATH>` | Atomically replace the build metafile after each successful build, as for `webui build`. | *(none)* |
 | `--theme <VALUE>` | Design token theme: a path to a JSON file or an npm package name. Missing required tokens fail the build; resolved tokens are injected into the render state. | *(none)* |
@@ -1084,10 +1020,9 @@ rebuild atomically replaces the metafile; a failed rebuild leaves the last valid
 metafile and generated inputs untouched. The metafile itself is ignored by the
 watcher to prevent rebuild loops.
 
-For apps with lazy regions, pass `--modules-out` so every successful rebuild
-writes `lazy.webui.js` and its declaration where your bundler's watcher
-imports them. Without `--modules-out`, `webui serve` does not write them and
-prints a hint.
+For `--plugin webui` apps with a separate bundler watcher, pass `--modules-out`
+so every successful rebuild refreshes the generated client ES modules where
+your bundler's watcher imports them.
 
 Unchanged graph inputs keep their modification times. Older generated payloads
 remain in persistent output directories; WebUI does not delete files from a
@@ -1107,19 +1042,16 @@ successful rebuild clears the error and reloads connected browsers.
 | Path | Description |
 |------|-------------|
 | `/` or `/index.html` | Rendered HTML with live-reload script |
-| `/_webui/packs/*.json` | Template packs for `<if lazy>` regions from the current build |
 | `/*.webui.js` | In-memory generated root and component modules emitted by `--emit-component-assets` |
 | `/*` | Static files from `--servedir` (when provided) |
 | `/*` with `Accept: text/html`, `application/xhtml+xml`, or `application/json` at q > 0 after asset misses | SPA route fallback (highest q wins; JSON wins exact ties) |
 | Missing JS, CSS, image, and wildcard-only asset requests | 404 |
 | `/hmr` | HMR version endpoint (polling backend, only when `--watch`) |
 
-Packs are served with `Cache-Control: no-cache` so rebuilds are picked up
-immediately. When `--asset-base` is a path such as `/static/`, stylesheets,
-packs, generated modules, and `--servedir` files are also served under that
-prefix, so `/static/my-card.css` and `/static/_webui/packs/<file>` work
-locally. See [lazy template bodies](/learn/lazy) for authoring and hosting packs
-in production.
+When `--asset-base` is a path such as `/static/`, stylesheets, generated
+modules, and `--servedir` files are also served under that prefix, so
+`/static/my-card.css` works locally. See [lazy template bodies](/learn/lazy)
+for authoring lazy regions.
 
 ## Error output and exit codes
 

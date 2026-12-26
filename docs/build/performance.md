@@ -52,35 +52,34 @@ memory costs.
 
 ## Client runtime bundle budgets
 
-WebUI separates optional browser capabilities into distinct entry points and
-enforces production bundle ceilings in CI (minified ESM with
-`__WEBUI_DEV__ = false`) so runtime growth is caught before release:
+WebUI separates optional browser capabilities into distinct ES module entry
+points so bundlers include only the subsystems your application uses:
 
-| Entry / mode | Runtime scope | CI enforcement |
-| --- | --- | --- |
-| Scriptless SSR page | No browser runtime required | Omit `@microsoft/webui-framework` on static pages |
-| Default buffered runtime (`startRuntime()` + `WebUIElement`) | Pure-ESM minimal core (~54.7 KB raw / ~19.9 KB gzip) with **0 B** CSS strategy runtime, **0 B** `static-host`, and **0 B** `render-completion` - sufficient out of the box for styleless apps and Light DOM SSR-only Link/Style pages | Tight raw (55 KB) and gzip (20 KB) startup ceilings and module exclusions enforced in `packages/webui-delivery/src/bundle-boundaries.test.ts` |
-| Opt-in capability composition (`startRuntime({ styles, staticHosts, renderCompletion })`) | Pure-ESM opt-in for only the CSS strategy your build uses (`lightLinkStyles`, `linkStyles`, `inlineStyles`, `moduleStyles`), dormant `staticHosts`, and `$whenRendered()` `renderCompletion` - tree-shakes in every bundler with zero defines | Per-strategy module exclusions and gzip ceilings enforced in `bundle-boundaries.test.ts` |
-| Template-pruned runtime (`__WEBUI_FEATURES__` / `createRuntimeDefines()`) | 7-bit protocol-derived bitmask (`FOR`, `RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`, `FORMS`, `HYDRATE`) dropping unused `TemplateElement` subsystems automatically in `webui app build` and `webui-press`, or via `createRuntimeDefines()` / `createViteConfig()` / `createRolldownOptions()` / `createEsbuildOptions()` in custom bundlers | Per-profile exclusions (including pure client-mount without `FEATURE_HYDRATE` and SSR-only without `FEATURE_CLIENT_MOUNT`), gzip ceilings, and Rolldown DCE tests enforced in `bundle-boundaries.test.ts` and `treeshake_defines.rs` |
-| Per-island event delegation (`island-delegation.js`) | ~1.8 KB gzip global document-level event delegator (`installIslandDelegation()`) with zero framework core imports, zero `customElements.define()`, and zero `#webui-data` parse at page load; loads and replays clicks and coalesced `input`/`change` edits per interacted island | Raw/gzip ceilings and core-exclusion assertions enforced in `bundle-boundaries.test.ts` and `island-delegation.spec.ts` |
-| Opt-in streaming text (`stream-text.js`) | ~630 B gzip standalone `createStreamText()` rAF-coalesced `Text.appendData()` sink with zero framework core imports and 0 B impact on `startRuntime()` when unused | Core-exclusion and single-module depth-1 ESM ceiling enforced in `bundle-boundaries.test.ts` and `index-decoupling.test.ts` |
-| Progressive streaming early bootstrap (`streaming-runtime.js`) | Streams and gates checkpoints before the application bundle loads, without pulling in authored rendering or routing | Raw and gzip bootstrap ceilings enforced in `bundle-boundaries.test.ts` and `streaming-bootstrap.spec.ts` |
-| Optional `<if lazy>` runtime (`lazy.js`) | Added over the buffered runtime only when lazy template packs are used (automatically enabling `renderCompletion`), with no routing or unselected CSS dependency | Incremental and total Brotli ceilings enforced in `bundle-boundaries.test.ts` |
-| Component-assets startup (`--emit-component-assets`) | Startup graph for non-routed deferred UI; deferred component chunks load on demand | Startup and cold-chunk ceilings enforced in `examples/app/component-assets/tests/performance-budget.mjs` |
-| Optional client router (`@microsoft/webui-delivery/router.js`) | Tree-shakeable by policy; JSON-only excludes NDJSON decoding, cache, actions, preloading, boundaries, and transitions, and shares template/style code once with the framework | Tree-shaking and shared-code boundaries enforced in `bundle-boundaries.test.ts` |
+| Entry / mode | Runtime scope |
+| --- | --- |
+| Scriptless SSR page | No browser runtime required; omit `@microsoft/webui-framework` on static pages |
+| Default buffered runtime (`startRuntime({ client: registerAotClient })` + `WebUIElement`) | Lean core without CSS strategy engines, dormant static-host support, or `$whenRendered()` tracking - sufficient out of the box for styleless apps and Light DOM SSR-only Link/Style pages |
+| Opt-in capability composition (`startRuntime({ client, styles, staticHosts, renderCompletion })`) | Pure-ESM opt-in for only the CSS strategy your build uses (`lightLinkStyles`, `linkStyles`, `inlineStyles`, `moduleStyles`), dormant `staticHosts`, and `$whenRendered()` `renderCompletion` |
+| Feature-pruned runtime (`createRuntimeDefines()`) | Automatically drops unused runtime subsystems in `webui app build` and `webui-press`, or via `createRuntimeDefines()` / `createViteConfig()` / `createRolldownOptions()` / `createEsbuildOptions()` in custom bundlers |
+| Per-island event delegation (`island-delegation.js`) | Lightweight document-level event delegator (`installIslandDelegation()`) that defers loading and hydrating each island until first interaction (replaying clicks and coalesced `input`/`change` edits) |
+| Opt-in streaming text (`stream-text.js`) | Standalone `createStreamText()` rAF-coalesced `Text.appendData()` sink with no core runtime dependency |
+| Progressive streaming early bootstrap (`streaming-runtime.js`) | Streams and gates checkpoints before the application bundle loads, without pulling in authored rendering or routing |
+| Code-split `<if lazy>` regions | Dynamic `import()` chunks loaded on demand; unused lazy hooks are pruned automatically when no `<if lazy>` regions exist |
+| Component-assets startup (`--emit-component-assets`) | Startup graph for non-routed deferred UI; deferred component chunks load on demand |
+| Optional client router (`@microsoft/webui-delivery/router.js`) | Tree-shakeable by policy; JSON-only excludes NDJSON decoding, cache, actions, preloading, boundaries, and transitions |
 
-Always set `__WEBUI_DEV__` to `false` and enable minification and tree-shaking
-in production builds so development diagnostics and unselected router or
-hydration coordinators are excluded.
+Always enable minification, tree-shaking, and production defines
+(`createRuntimeDefines()`) in production builds so development diagnostics and
+unselected coordinators are excluded.
 
-### Pure-ESM opt-in capabilities and build-time template pruning
+### Pure-ESM opt-in capabilities and build-time feature pruning
 
 `startRuntime(options?)` is lean by default in every bundler without requiring
 bundler defines:
 
-- **Styleless or Light DOM SSR-only Link/Style apps:** call `startRuntime()`
-  with no `styles` option — SSR already emits every stylesheet into `<head>`, so
-  client CSS runtime is **0 B**.
+- **Styleless or Light DOM SSR-only Link/Style apps:** omit the `styles` option
+  — SSR already emits every stylesheet into `<head>`, so no client CSS engine
+  is bundled.
 - **Styled Shadow DOM or client-mounted components:** pass the installer
   matching your build's `--css` flag - `lightLinkStyles` (`styles/light-link.js`),
   `linkStyles` (`styles/link.js`), `inlineStyles` (`styles/style.js`), or
@@ -90,29 +89,29 @@ bundler defines:
   `requiredCapabilities.styleStrategies` so unused CSS engines still tree-shake.
 - **Scriptless dormant hosts / `$whenRendered()`:** opt in via `staticHosts`
   (`@microsoft/webui-framework/static-hosts.js`) and `renderCompletion`
-  (`@microsoft/webui-framework/render-completion.js`). Importing `lazy.js` or
-  `virtual/*` enables `renderCompletion` automatically.
+  (`@microsoft/webui-framework/render-completion.js`). Importing
+  `@microsoft/webui-framework/virtual.js` enables `renderCompletion`
+  automatically.
 
 ```typescript
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { registerAotClient } from './aot/entry.client.mjs';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 
-startRuntime({ styles: linkStyles, staticHosts });
+startRuntime({ client: registerAotClient, styles: linkStyles, staticHosts });
 ```
 
 On top of pure-ESM capability selection, `webui app build` and `webui-press`
-automatically derive a 7-bit `__WEBUI_FEATURES__` bitmask from the compiled
-protocol (`FOR`, `RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`,
-`FORMS`, `HYDRATE`) and pass it to Rolldown so unused `TemplateElement`
-subsystems (`element/diff.ts`, raw `Range` patching, `$wire` cloning, streaming
-hooks, `<if>` conditions, pre-hydration form preservation, and SSR hydration
-adoption) are dead-code-eliminated. Pure SSR-only islands drop client-mount
-cloning (`FEATURE_CLIENT_MOUNT = 0`), while pure client-mounted apps drop the
-SSR hydration engine (`FEATURE_HYDRATE = 0`). The compiler fails closed —
-keeping `FEATURE_HYDRATE` enabled whenever SSR hydration is possible — and
-throws an actionable error at startup/mount (and in `assertClientCapabilities()`)
-if an app attempts to hydrate SSR markup with `FEATURE_HYDRATE` compiled out.
+automatically derive production bundler defines from the compiled protocol so
+unused runtime subsystems (such as `<if>`, `<for>`, `<if lazy>`, forms,
+streaming, deferred hydration, client-mount cloning, or SSR hydration) are
+tree-shaken out with zero application changes. Pure SSR-only islands omit
+client-mount code, while pure client-mounted apps can opt out of SSR hydration
+with `{ hydrate: false }`. The compiler keeps SSR hydration enabled whenever
+hydration is possible and throws an actionable error at startup/mount (and in
+`assertClientCapabilities()`) if an app attempts to hydrate SSR markup with
+hydration disabled.
 
 For custom Vite, Rollup, Rolldown, or esbuild builds, pass
 `createRuntimeDefines()` directly into `define` or spread the auto-wired
@@ -131,37 +130,34 @@ import {
 } from '@microsoft/webui/build.js';
 
 const prepared = prepareBuild({ appDir: './src', plugin: 'webui', css: 'link', dom: 'light' });
-// Direct define map: { __WEBUI_DEV__: "false", __WEBUI_FEATURES__: "<bitmask>" }
 const define = createRuntimeDefines(prepared);
 // Or auto-wired Vite / esbuild config fragments (define + chunk grouping).
 // When adding extra Vite plugins, use Vite's `mergeConfig(viteFragment, ...)`
 // or concatenate `plugins: [...(viteFragment.plugins ?? []), ...myPlugins]` so
-// the `webui:runtime-defines` plugin keeps `__WEBUI_DEV__` aligned with `vite serve` / `vite build`.
+// the `webui:runtime-defines` plugin stays aligned with `vite serve` / `vite build`.
 const viteFragment = createViteConfig(prepared);
 const esbuildFragment = createEsbuildOptions(prepared);
 ```
 
 For content/feed pages with scattered interactive islands,
 `installIslandDelegation()` from `@microsoft/webui-framework/island-delegation.js`
-(also re-exported from `interaction-hydration.js`) ships a ~1.8 KB gzip
-document-level delegator with zero framework core code at startup - loading,
+(also re-exported from `interaction-hydration.js`) ships a lightweight
+document-level delegator with no framework core code at startup - loading,
 hydrating (ancestor-first for nested islands), and replaying clicks and
-coalesced `input`/`change` edits per
-interacted island tag (plus optional `on: 'visible'` / `on: 'idle'` triggers).
+coalesced `input`/`change` edits per interacted island tag (plus optional
+`on: 'visible'` / `on: 'idle'` triggers).
 
-### SSR-only template HTML elision & inert static hosts
+### SSR-only template elision & inert static hosts
 
 When a component is proven SSR-only at build time (never referenced inside
 `<for>`, `<if>`, `<route>`, lazy fragments, or `--emit-component-assets`, and
-owning no `<if>`/`<for>` structural blocks), WebUI elides its root
-`TemplateMeta.h` static HTML string from initial buffered `#webui-data` and
-streaming checkpoints while retaining the full template in `protocol.bin` for
-partial navigation. Completely inert styleless Light DOM SSR-only scriptless
-components (no script, no CSS, no bindings, no roots, non-streaming) are
-omitted from initial `#webui-data.templates` altogether — avoiding both wire
-bytes and custom-element upgrades while leaving semantic tags intact for CSS
-`@scope`. Pass `--keep-client-templates` to `webui build` or `webui serve` (or
-`keepClientTemplates: true` in `BuildOptions`) if a host imperatively creates
+owning no `<if>`/`<for>` structural blocks), WebUI omits its client-creation
+markup from the compiled browser bundle while retaining the full template on
+the server for SSR and partial navigation. Completely inert styleless Light DOM
+SSR-only scriptless components also skip custom-element registration altogether
+while leaving semantic tags intact for CSS `@scope`. Pass
+`--keep-client-templates` to `webui build` or `webui serve` (or
+`keepClientTemplates: true` in `BuildOptions`) if your app imperatively creates
 SSR-only tags via `document.createElement()`; `webui app build` enables this
 automatically when source scripts reference `createElement`.
 
@@ -194,14 +190,12 @@ The WebUI plugin projects client state automatically:
 webui build ./src --out ./dist --plugin webui
 ```
 
-For proven components, WebUI narrows initial state to the `@observable` and
-`@attr` properties — and omits non-boolean `@attr` keys from `#webui-data.state`
-when build-time call-site proof shows every call-site unconditionally
-serializes that HTML attribute on the host element (static literals and mixed
-template attributes; bare dynamic `attr="{{expr}}"` stays in state so `null`
-values are preserved, along with `navigation_keys`, boolean `@attr`, `:complex`
-props, and `@observable` state). Read the [source requirements](/build/hydration#build-time-state-projection)
-if a build reports a full-state fallback.
+For proven components, WebUI narrows initial browser state to the `@observable`
+and `@attr` properties your component scripts actually read — and omits
+redundant non-boolean `@attr` values from initial hydration state whenever every
+call site already serializes that attribute directly in the rendered HTML. Read
+the [source requirements](/build/hydration#build-time-state-projection) if a
+build reports a full-state fallback.
 
 Projection is a payload optimization, not a secrecy boundary. Never place
 credentials or private tokens in render state.
@@ -230,7 +224,7 @@ router prefetch handoff.
 
 ### Size `<if lazy>` boundaries and avoid mount-time waterfalls
 
-Template packs reduce startup HTML and JavaScript only when each boundary is
+Lazy regions reduce startup HTML and JavaScript only when each boundary is
 worth an async round-trip:
 
 - **Use coarse-grained boundaries only:** put **one** `<if lazy>` around an
@@ -239,8 +233,8 @@ worth an async round-trip:
   non-lazy inner `<if>` branches (staying within the 5-logical-operator `<if>`
   limit or exposing a single derived boolean). Do not micro-split `< 1-2 KiB`
   gzipped fragments, individual `<svg>` icons, short error `<p>` tags, empty
-  states, or loading skeletons - pack metadata, manifest overhead, and extra
-  fetches cost more than inlining.
+  states, or loading skeletons - chunk overhead and extra fetches cost more
+  than inlining.
 - **Avoid same-action `<if lazy>` waterfalls:** do not nest `<if lazy>` when
   the inner branch activates on the **same render or click** as the outer branch
   (creating a 2-3x serial round-trip waterfall for one user action), or for tiny
@@ -249,10 +243,7 @@ worth an async round-trip:
   `<if lazy>` only when a **distinct secondary user interaction** inside an
   already-lazy surface opens a genuinely heavy sub-surface (such as a code
   editor/workspace or rich picker inside a lazy drawer or modal), paired with
-  `@pointerenter` / `@focus` prefetching (`prefetchLazy(this, { path, mode: 'ready' })`
-  after the outer body loads for same-template nesting, since `$prefetch(path)`
-  only scans the owner's root template; a separate component owning the inner
-  region can use its own `$prefetch(path)`).
+  `@pointerenter` / `@focus` `$prefetch(path)`.
 - **Keep SSR-initial UI, skeletons, and error states inline:** never mark
   SSR-initially-`true` regions, default-open tabs, sign-in/landing views,
   SSR-rendered notices, loading skeletons, or error fallbacks `lazy`.
@@ -262,13 +253,12 @@ worth an async round-trip:
   Keep post-hydration boot in a tiny, isolated module and load dialogs, menus,
   pickers, and rich-card renderers only on user intent or when matching data
   renders.
-- **Avoid eager pre-registration and prune stale prefetches:** let
-  `lazy.webui.js` (and `lazy.<owner>.webui.js` sidecars) load `<if lazy>`-only
-  component definitions on demand instead of importing them statically
-  (`lazy-static-import-defeat`) or listing them in eager route preload lists.
-  Warm intent triggers with `@pointerenter`/`@focus` `$prefetch()` or
-  `prefetchLazy()`, and remove stale prefetch calls whenever `lazy` is removed
-  from a branch.
+- **Avoid eager pre-registration and prune stale prefetches:** let WebUI's
+  generated lazy loaders load `<if lazy>`-only component definitions on demand
+  instead of importing them statically (`lazy-static-import-defeat`) or listing
+  them in eager route preload lists. Warm intent triggers with
+  `@pointerenter`/`@focus` `$prefetch()`, and remove stale prefetch calls
+  whenever `lazy` is removed from a branch.
 
 See [Lazy template bodies](/learn/lazy) for concrete patterns and setup.
 

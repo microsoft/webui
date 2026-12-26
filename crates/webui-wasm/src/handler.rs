@@ -179,26 +179,6 @@ impl Protocol {
             .map_err(|error| JsValue::from_str(&format!("render_partial failed: {error}")))
     }
 
-    /// Return component template payloads for requested component tags.
-    #[cfg(feature = "handler-partial")]
-    #[wasm_bindgen(js_name = renderComponentTemplates)]
-    pub fn render_component_templates(
-        &self,
-        component_tags: JsValue,
-        inventory_hex: &str,
-    ) -> Result<String, JsValue> {
-        let tags = parse_string_array(&component_tags)?;
-        let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-        let result = self
-            .inner
-            .render_component_templates(&tag_refs, inventory_hex)
-            .map_err(|error| {
-                JsValue::from_str(&format!("render_component_templates failed: {error}"))
-            })?;
-        serde_json::to_string(&result)
-            .map_err(|error| JsValue::from_str(&format!("JSON serialize error: {error}")))
-    }
-
     /// Return CSS token names in build order.
     #[wasm_bindgen(js_name = tokens)]
     pub fn tokens(&self) -> Result<JsValue, JsValue> {
@@ -417,26 +397,6 @@ fn session_tape(state_json: &str) -> Result<Arc<OwnedJsonTape>, JsValue> {
     OwnedJsonTape::parse_str(state_json)
         .map(Arc::new)
         .map_err(|error| JsValue::from_str(&WasmError::State(error.to_string()).to_string()))
-}
-
-#[cfg(feature = "handler-partial")]
-fn parse_string_array(value: &JsValue) -> Result<Vec<String>, JsValue> {
-    if !Array::is_array(value) {
-        return Err(JsValue::from_str(
-            "invalid component tags: expected an array of strings",
-        ));
-    }
-    let array = Array::from(value);
-    let len = array.length();
-    let mut tags = Vec::with_capacity(len as usize);
-    for idx in 0..len {
-        let item = array.get(idx);
-        let tag = item.as_string().ok_or_else(|| {
-            JsValue::from_str("invalid component tags: every item must be a string")
-        })?;
-        tags.push(tag);
-    }
-    Ok(tags)
 }
 
 #[cfg(feature = "handler-streaming")]

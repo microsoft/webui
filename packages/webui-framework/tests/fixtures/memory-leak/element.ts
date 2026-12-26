@@ -261,7 +261,7 @@ window.__leakHarness = {
   },
 
   isLazyRegistered(): boolean {
-    return window.__webui?.templates?.[LAZY_REGION_ID] !== undefined;
+    return _glz(LAZY_REGION_ID) !== undefined;
   },
 
   runComponentDestroyScenario(count: number, mode: 'destroy' | 'disconnect') {

@@ -107,10 +107,10 @@ asynchronous post-hydration updates never produce false positives.
 
 ### Affected-render completion and synchronous flush
 
-`TemplateElement.$whenRendered(callback?)` is the public asynchronous
+`WebUIElement.$whenRendered(callback?)` is the public asynchronous
 completion control (`Promise<void>` without a callback, or
 `Promise<Awaited<T> | undefined>` with a guarded post-render callback).
-`TemplateElement.$flush()` and the top-level `flush()` export from
+`WebUIElement.$flush()` and the top-level `flush()` export from
 `@microsoft/webui-framework` provide the opt-in synchronous commit boundary
 without requiring `renderCompletion`. Legacy `$update` and `$flushUpdates`
 methods remain removed; internal reactive update requests and single-host
@@ -413,9 +413,10 @@ carries `w-*` attributes, would violate unpassed-root soundness, exceeds the
 size/depth budget, or would inline a `<for>`-owning component into an eagerly
 hydrating scripted parent (defeating dormant `StaticTemplateHost` deferral),
 the tag is not inlined anywhere. Fully inlined leaves and `<template w-inline>`
-fragments emit no `TemplateMeta` and never call `customElements.define()`, while
-any paired `.css` file stays registered as a style-only resource in exact
-cascade order within its enclosing `style_closures` and CSS token analysis.
+fragments emit no standalone client component modules and never call
+`customElements.define()`, while any paired `.css` file stays registered as a
+style-only resource in exact cascade order within its enclosing `style_closures`
+and CSS token analysis.
 
 ### Example
 
@@ -490,30 +491,25 @@ Hydration assumes SSR DOM, marker comments, and compiled metadata come from the 
 
 ---
 
-## Compiled template metadata
+## Compiled client modules & SSR bootstrap (`#webui-data`)
 
-The compiler emits one inert `TemplateMeta` per component. SSR delivers it in
-`<script type="application/json" id="webui-data">`; partial navigation and lazy
-resources deliver the same metadata as JSON.
+For `--plugin webui`, the parser emits compact build-time component IR (`TemplateMeta` v8) inside `protocol.bin`, and `webui-codegen-js` compiles that IR at build time into split, zero-`eval` ES modules under `aot/` (`aot/entry.client.mjs`, `aot/components/<tag>.client.mjs`, `aot/styles/<id>.client.mjs`, `aot/routes/*.client.mjs`, `aot/lazy/*.client.mjs`).
+
+SSR does **not** embed interpreted `"templates"` JSON or template `"inventory"` bitstrings in `<script type="application/json" id="webui-data">`, partial navigation responses, or streaming checkpoints (`<script data-webui-boundary>`). Instead, `#webui-data` carries only the request-time bootstrap payload:
 
 ```json
 {
-  "inventory": "01",
+  "buildId": "8f3a91c204b7e6d1",
   "state": { "items": [] },
-  "templates": {
-    "todo-app": {
-      "v": 8,
-      "h": "<div class=\"todo\"><ul></ul></div>",
-      "p": ["items", ["items", "length"]],
-      "c": [[[[0], [1]], 0, [[], 0]]],
-      "r": [[0, "item", 1, [[0], 0]]],
-      "dp": { "items": [0, 1] },
-      "b": [],
-      "sd": 1
-    }
-  }
+  "componentStyles": { "version": 1, "strategy": "link", "resources": {}, "closures": {} },
+  "styleInventory": "01",
+  "staticHosts": ["todo-badge"]
 }
 ```
+
+(Plus `"chain"`, `"params"`, and `"virtualSeeds"` when routing or virtual repeats are active; `"staticHosts"` is omitted when no scriptless static hosts exist. FAST plugins `--plugin fast-v2` / `--plugin fast-v3` continue emitting `<f-template>` strings unchanged.)
+
+The internal compiler IR fields compiled into AOT ES modules by `webui-codegen-js` are:
 
 | Field | Purpose |
 |---|---|
@@ -645,7 +641,7 @@ numbers, not JavaScript source tokens. For SSR equality, a float equals an
 integer only if it represents that exact integer (for example, `100 == 1e2`).
 Client comparisons retain their existing JavaScript coercion and number
 precision. The runtime rejects earlier metadata versions; rebuild the protocol,
-lazy packs, and generated component assets with the matching compiler.
+AOT client modules, and generated component assets with the matching compiler.
 
 ---
 
@@ -863,7 +859,7 @@ on every reconciliation, including in-place mutations.
 An unchanged prefix (or disjoint verified prefix/suffix subsequence) inherits
 its prior uniqueness proof without populating the scratch map.
 Connected DOM moves use atomic `ParentNode.prototype.moveBefore()` when
-supported (with `TemplateElement.connectedMoveCallback()` preventing
+supported (with `WebUIElement.connectedMoveCallback()` preventing
 `disconnectedCallback()`/`connectedCallback()` churn on moved WebUI elements),
 falling back to `insertBefore()` with cross-shadow focus restoration on
 browsers without `moveBefore()` (where custom elements still run disconnect and
@@ -1079,55 +1075,55 @@ per-instance readiness.
 
 ## Module map
 
-The public API entry exports component classes, decorators, and template data
-operations without registering DOM listeners or scheduling work.
-`startRuntime()` from the pure `runtime.js` entry installs the template registry
-bridge and document readiness tracking, enables authored definitions, and
-schedules scriptless host registration.
-`styles.js` separately installs the chosen managed-style implementation.
-Streaming and visibility coordinators initialize lifecycle tracking when
-selected, without making those coordinators dependencies of ordinary rendering.
+The public API entry (`@microsoft/webui-framework`) exports `WebUIElement`,
+`observable`, `attr`, `flush`, `getSSRState`, `retainSSRState`,
+`hydrationStart`, `hydrationEnd`, and `ComponentStyles` without registering DOM
+listeners or scheduling work. `startRuntime(options?)` from the pure
+`@microsoft/webui-framework/runtime.js` entry accepts
+`{ client, styles, staticHosts, renderCompletion }`, registers the compiled AOT
+client specs (`registerAotClient` from `aot/entry.client.mjs`), installs
+selected CSS and host capabilities, enables authored definitions, and runs the
+initial hydration batch. Streaming and visibility coordinators initialize
+lifecycle tracking when selected, without making those coordinators
+dependencies of ordinary rendering.
 
-Declarations evaluated before startup wait without reading metadata or calling
-native custom-element registration, even when resources arrive meanwhile.
-Startup runs after the application's static imports, including selected
-installers and shared component chunks. Available declarations then register
-synchronously in one completion cohort, so an early root cannot release shared
-SSR state before the remaining roots consume it. Empty batches do not start
-hydration timing. Missing metadata keeps a declaration pending. Authored pending
-definitions run before fallback scriptless hosts, including when streaming
-demands the host runtime. After startup, metadata acceptance can complete pending
-definitions and later declarations with metadata register immediately.
+Declarations evaluated before startup wait without calling native
+custom-element registration, even when compiled specs arrive meanwhile. Startup
+runs after the application's static imports, including selected installers and
+shared component chunks. Available declarations then register synchronously in
+one completion cohort, so an early root cannot release shared SSR state before
+the remaining roots consume it. Empty batches do not start hydration timing.
+Missing specs keep a declaration pending. Authored pending definitions run
+before fallback scriptless hosts, including when streaming demands the host
+runtime. After startup, registering compiled specs completes pending
+definitions and later declarations with registered specs activate immediately.
 
-In `packages/webui-framework/src`, `template-element.ts` owns compiled rendering
-and `element.ts` adds authored events, refs, and reactive effects.
-`template-registry.ts` owns metadata and its explicitly installed bridge;
-`lifecycle.ts` owns timing and completion. The `element/` modules own marker
-traversal, repeat reconciliation, styles, and binding types.
-
-Separately, applications that opt into build-time AOT client JS codegen
-(`--emit-js-client` / `emitJsClient`) compile component templates, `<if>`,
-`<if lazy>`, and `<for>` (including virtualized `<for>`) blocks into a split,
-zero-`eval` ES module graph (`aot/entry.client.mjs`, per-component
-`aot/components/<tag>.client.mjs`, per-style `aot/styles/<id>.client.mjs`,
-per-lazy-region `aot/lazy/<slug>.client.mjs` + `aot/lazy.client.mjs`, and
-per-route `aot/routes/<slug>.client.mjs` + `aot/routes.client.mjs`) backed by
-the thin, decoupled `@microsoft/webui-framework/aot.js` and
-`@microsoft/webui-framework/aot-runtime.js` entrypoints (plus opt-in
-`@microsoft/webui-framework/aot-form.js` for `WebUIFormElement` and
-`@microsoft/webui-framework/aot-virtual.js` for virtualized `<for>`, organized
-under `src/aot/`). Each component module imports only its own runtime helpers
-and CSS style closure, and `aot/entry.client.mjs` imports only entry-reachable
+Build-time AOT client JS codegen is the default and sole client output for
+`--plugin webui`. It compiles component templates, `<if>`, `<if lazy>`, and
+`<for>` (including virtualized `<for>`) blocks into a split, zero-`eval`, strict
+CSP and Trusted Types compliant ES module graph (`aot/entry.client.mjs`,
+per-component `aot/components/<tag>.client.mjs`, per-style
+`aot/styles/<id>.client.mjs`, per-lazy-region `aot/lazy/<slug>.client.mjs` +
+`aot/lazy.client.mjs`, and per-route `aot/routes/<slug>.client.mjs` +
+`aot/routes.client.mjs`, each with `.d.mts`). Each component module imports
+only its own helpers from `@microsoft/webui-framework/aot-runtime.js` and its
+CSS style closure, and `aot/entry.client.mjs` imports only entry-reachable
 components so bundlers deliver only the functions and styles actually used on
 each route (with `WebUIRouter`'s `aotRoutes` option loading per-route chunks on
-initial startup and soft navigation). The AOT path preserves identical SSR
-marker adoption, Trusted Types `'webui'` template policy, `w-hydrate` /
-`w-render` deferred hydration, progressive streaming `<boundary>` activation,
-form-control preservation, CSS strategy installers, `$whenRendered()`
-observation, and keyed `<for>` reconciliation (with `Object.is` skipping, LIS,
-and `moveBefore()`) without importing `template-element.ts` or interpreting
-runtime `#webui-data` JSON `TemplateMeta`. Default builds never import AOT
-modules.
+initial startup and soft navigation).
+
+In `packages/webui-framework/src`, `element.ts` owns the AOT custom-element
+base (`AotElement` / `WebUIElement`), SSR bootstrap state loader, and
+`startRuntime()`; `aot-runtime.ts` exports the monomorphic helpers imported by
+generated `aot/*.client.mjs` modules; `static-hosts.ts` owns dormant scriptless
+custom elements; `form.ts` exports `WebUIFormElement`; `virtual.ts` provides
+the unified single-entrypoint AOT virtualizer; `lifecycle.ts` owns timing and
+completion; and `element/` owns marker traversal, repeat reconciliation, lazy
+region loading, styles, and binding helpers. Unused subsystems are stripped at
+build time via the 9-bit `__WEBUI_FEATURES__` mask (`FEATURE_FOR=1`,
+`FEATURE_RAW_HTML=2`, `FEATURE_CLIENT_MOUNT=4`, `FEATURE_STREAMING=8`,
+`FEATURE_CONDITIONS=16`, `FEATURE_FORMS=32`, `FEATURE_HYDRATE=64`,
+`FEATURE_LAZY=128`, `FEATURE_WORK_POLICY=256`; `FEATURE_ALL=511`).
 
 Installation is idempotent. A pure API import cannot seal parser startup or
 consume the one-shot SSR state. Package side-effect declarations must retain
@@ -1142,8 +1138,8 @@ in the interactivity guide.
 - Performance: `performance.getEntriesByName('webui:hydrate:total', 'measure')` after `webui:hydration-complete`.
 - Per-component lifecycle: instrument `connectedCallback` / `disconnectedCallback` on a subclass.
 - Marker layout: View Source on the SSR HTML. Repeat, conditional, and numbered raw-HTML ranges need matching end markers; mismatches almost always indicate a handler-plugin bug.
-- "Template metadata not found": `window.__webui.templates` was not populated from `#webui-data` or partial-response template registration. Check the build output.
-- A binding that does not update: confirm the property is `@observable` (not just a class field) and the path appears in the template. Check `meta.dp` and the instance's `targets` array if you can attach a debugger.
+- Missing component spec: confirm `registerAotClient` from `aot/entry.client.mjs` was passed to `startRuntime({ client: registerAotClient, ... })` (and `aotRoutes: loadRouteAotClient` to `router.start(...)` for routed apps).
+- A binding that does not update: confirm the property is `@observable` (not just a class field) and the path appears in the template.
 
 ---
 
@@ -1156,9 +1152,11 @@ in the interactivity guide.
 
 ## Defining sources
 
-- [Parser metadata compilation](../crates/webui-parser/src/plugin/webui.rs)
+- [Parser metadata compilation](../crates/webui-parser/src/plugin/webui.rs),
+  [AOT client codegen](../crates/webui-codegen-js/src/client/mod.rs),
   and [handler SSR markers](../crates/webui-handler/src/plugin/webui.rs).
-- [Template and hydration runtime](../packages/webui-framework/src/template-element.ts),
+- [AOT element and hydration runtime](../packages/webui-framework/src/element.ts),
+  [AOT runtime helpers](../packages/webui-framework/src/aot-runtime.ts),
   [marker resolution](../packages/webui-framework/src/element/markers.ts),
   and [repeat reconciliation](../packages/webui-framework/src/element/diff.ts).
 - [Framework tests](../packages/webui-framework/src/) and

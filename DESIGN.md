@@ -42,7 +42,7 @@ HTML/CSS + components       optional application JS/TS
           |                            |
           +------ build-time proof -----+
                          |
-               protocol.bin + assets
+     protocol.bin + assets + aot/*.client.mjs (default for --plugin webui)
                    |             \
      JSON state -> Protocol       optional AOT JS SSR emitter (webui-codegen-js)
                        |                            |
@@ -57,25 +57,33 @@ The **compiler** (`webui`, `webui-discovery`, `webui-parser`,
 `webui-protocol`, `webui-tokens`) owns source interpretation and the serialized
 artifact. The **handler** (`webui-handler`, `webui-state`,
 `webui-expressions`) owns request-scoped evaluation and output; it does not
-know how to find source files. The optional **AOT JS emitter**
-(`webui-codegen-js`) compiles the finalized `protocol.bin` IR at build time
-into either a self-contained, zero-`eval` ESM SSR renderer (`*.ssr.mjs` +
-`*.ssr.d.mts`) for JavaScript and edge hosts without requiring a native runtime
-addon, or an opt-in split ESM client module graph (`aot/entry.client.mjs`,
-per-component `aot/components/<tag>.client.mjs`, per-style
-`aot/styles/<id>.client.mjs`, per-lazy-region `aot/lazy/<slug>.client.mjs` +
-`aot/lazy.client.mjs`, and per-route `aot/routes/<slug>.client.mjs` +
-`aot/routes.client.mjs`, each with `.d.mts`) paired with the thin
-`@microsoft/webui-framework/aot.js` runtime (plus opt-in `aot-form.js` and
-`aot-virtual.js` subpaths) that compiles mount, SSR hydration
-adoption, and reactive updates into monomorphic JavaScript while letting
-bundlers deliver only the entry/route/lazy components and styles actually used;
-both preserve the protocol's build identity, CSS/style closures, and
-hydration/Trusted Types contracts while remaining explicit build-time targets
-outside runtime handler binaries. The **browser**
-(`@microsoft/webui-framework` and, independently, `@microsoft/webui-delivery`)
-consumes compiler output and server HTML rather than compiling templates again.
-CLI and language bindings are hosts around the same protocol and handler.
+know how to find source files. The **AOT JS emitter** (`webui-codegen-js`)
+compiles the finalized `protocol.bin` IR at build time into two targets:
+
+- **Default AOT client module graph (`--plugin webui`):** emitted automatically
+  by `webui build`, `webui app build`, `webui-press`, and `@microsoft/webui`
+  `build()` / `prepareBuild()` as split, zero-`eval`, strict CSP and Trusted
+  Types compliant ES modules (`aot/entry.client.mjs`, per-component
+  `aot/components/<tag>.client.mjs`, per-style `aot/styles/<id>.client.mjs`,
+  per-lazy-region `aot/lazy/<slug>.client.mjs` + `aot/lazy.client.mjs`, and
+  per-route `aot/routes/<slug>.client.mjs` + `aot/routes.client.mjs`, each with
+  `.d.mts`). Paired with the `@microsoft/webui-framework` root runtime
+  (`@microsoft/webui-framework`, `./runtime.js`, `./aot-runtime.js`,
+  `./static-hosts.js`, `./form.js`, `./virtual.js`), it compiles mount, SSR
+  hydration adoption, and reactive updates into monomorphic JavaScript while
+  letting bundlers deliver only the entry/route/lazy components and styles
+  actually used.
+- **Optional AOT JS SSR module (`--emit-js-ssr`):** a self-contained,
+  zero-`eval` ESM SSR renderer (`*.ssr.mjs` + `*.ssr.d.mts`) for JavaScript and
+  edge hosts without requiring a native runtime addon.
+
+Both targets preserve the protocol's build identity, CSS/style closures, and
+hydration/Trusted Types contracts while remaining build-time targets outside
+runtime handler binaries. The **browser** (`@microsoft/webui-framework` and,
+independently, `@microsoft/webui-delivery`) consumes compiled AOT client
+modules and server HTML rather than interpreting JSON template metadata at
+runtime. CLI and language bindings are hosts around the same protocol and
+handler.
 
 These are separable boundaries: an application can render without a router or
 browser runtime, and a host can load `protocol.bin` without shipping the
@@ -105,11 +113,11 @@ Shared browser delivery remains hydration-agnostic. Navigation consumes one
 request-lifetime, resource availability, build identity, and transport
 contract; route reconciliation owns early commits and per-level state.
 Resource-only preloading does not cache application state. A renderer adapter
-registers opaque compiled payloads, reports readiness and release, and owns its
-live views. Delivery does not import the WebUI element renderer or turn a
-template section into a component. Lazy regions do not use delivery at all:
-their templates are static build artifacts that the renderer's optional lazy
-runtime fetches itself.
+registers style definitions and compiled client modules, reports readiness and
+release, and owns its live views. Delivery does not import the WebUI element
+renderer or turn a template section into a component. Lazy regions do not use
+delivery at all: they compile into bundler-split ES modules
+(`aot/lazy/*.client.mjs`) loaded on demand through `aot/lazy.client.mjs`.
 
 ## Compilation and artifact ownership
 
@@ -153,34 +161,19 @@ host. The protocol retains both server instructions and independently
 deliverable client sections; private sub-blocks travel together, while
 genuinely shared blocks remain reusable.
 
-At build time each lazy region becomes an immutable, content-addressed template
-pack: its client closure minus what the owner already guarantees, plus the
-inventory bits that closure sets. Ordinary component templates and styles shared
-across sibling lazy packs are extracted into content-addressed shared pack
-chunks referenced by their consuming packs so repeated components are stored and
-transferred once. Nested regions are separate packs. The template containing a
-region's condition records the pack's path, in link builds the stylesheets the
-pack registers, and when bundle projection is supplied the non-startup module
-chunks the region introduces, so the browser can fetch them in parallel instead
-of discovering them inside the pack. Packs that reference other packs are
-therefore rendered in dependency order and build identity is assigned afterwards
-over final metadata. Packs are static files with no per-request rendering,
-state, or host API.
-
-Packs carry template data only. The code of the components a region introduces
-belongs to the application's bundler: the build emits `lazy.webui.js` containing
-compiler-owned region-to-tag dependencies and dynamic imports of component
-modules the startup page does not already load, partitioning nested regions of
-lazy-only owners into co-imported `lazy.<owner>.webui.js` sidecars so startup
-registration carries only startup- and route-reachable owners. Registration
-starts no imports; bare lazy activates only when its condition holds, with
-explicit per-declaration idle warming, dependency-path prefetch, and an opt-in
-steerable prefetch scheduler (`assets-only`, `compile`, or `ready`) available
-separately. Independently built documents have independent graphs. Region
-scripts therefore follow the bundler's splitting, public path, fingerprinting,
-and manifests, while template data stays a JSON artifact the browser can free
-when the region closes. WebUI never fetches or evaluates application JavaScript
-itself.
+At build time each lazy region compiles into a bundler-split ES module
+(`aot/lazy/<slug>.client.mjs`) indexed by `aot/lazy.client.mjs`: its compiled
+client code, its exclusive component/style closure minus what the owner already
+guarantees, and static or dynamic imports of the component modules it
+introduces. Shared blocks and components used across sibling lazy regions are
+shared through ordinary ES module imports so the application bundler splits,
+deduplicates, fingerprints, and serves them once. Nested regions compile into
+separate lazy modules. `aot/entry.client.mjs` registers the lazy module loaders
+with the client runtime; registration starts no imports, and bare lazy
+activates only when its condition holds (with explicit per-declaration triggers
+and prefetching available separately). Independently built documents have
+independent graphs. WebUI never fetches JSON template packs or evaluates
+application JavaScript strings at runtime.
 
 Component templates may share named loop bodies without expanding them at each
 callsite. Structural recursion through component templates is invalid; finite
@@ -269,8 +262,8 @@ only when all consuming trees require the same adjacent rules in the same
 order; it cannot change cascade semantics.
 
 Normal browser bootstrap installs a shared style adapter alongside rendering.
-Initial hydration, route responses, lazy packs, and generated component assets
-publish definitions to the same Document-owned catalog and reuse the same
+Initial hydration, route responses, lazy region modules, and generated component
+assets publish definitions to the same Document-owned catalog and reuse the same
 resource readiness and installation machinery. Delivery adapters validate and
 publish resources; they do not own separate style engines. The installer remains
 isolated from the renderer's binding and block algorithms.
@@ -347,31 +340,32 @@ can choose the appropriate response and log failures after output commits.
 
 The handler writes response metadata at structural document boundaries
 identified by the compiler, never by scanning rendered HTML for closing tags.
-For non-streaming WebUI pages, inert `#webui-data` contains the startup route
-chain, inventory, styles, templates, and appropriately projected state; when a
-request supplies build-qualified client template or style inventories (for
-example after caching a content-addressed shared template module across visits),
-already-present templates and style resources are omitted from `#webui-data` and
-progressive checkpoints while preserving route chain, stylesheet links, and
-projected state.
-The compiler lowers client condition expressions into data-only plans carried
-with template metadata. Browsers run the plans without parsing expressions or
-executing response text as JavaScript. Server output is useful without these extras when no
-client plugin is selected.
+For non-streaming WebUI pages (`--plugin webui`), inert `#webui-data` contains
+the build identity (`buildId`), startup route `chain`, route `params`,
+`componentStyles`, `styleInventory`, `virtualSeeds`, compact `staticHosts` tag
+lists when scriptless static hosts exist, and appropriately projected `state`.
+It never emits interpreted `"templates"` JSON or template `"inventory"`
+bitstrings — client component rendering, hydration, and condition logic ship as
+compiled AOT ES modules (`aot/*.client.mjs`). When a request supplies a
+build-qualified `styleInventory`, already-present style resources are omitted
+from `#webui-data` and progressive checkpoints while preserving route chain,
+stylesheet links, and projected state. FAST plugins (`--plugin fast-v2` /
+`--plugin fast-v3`) retain `<f-template>` strings unchanged. Server output is
+useful without these extras when no client plugin is selected.
 
 Build output does not depend on where it is deployed. Compiled asset
-references, such as stylesheet files and lazy packs, are paths relative to one
+references, such as stylesheet files, are paths relative to one
 asset base that maps to the output directory. The protocol stores an optional
 default base, and a request can override it through reserved host state, so a
 host that learns its CDN or build path at request time needs no rebuild. The
 handler prefixes the stylesheet links it writes with the effective base and
 hands the base to the browser, in the document head, where application code
 can read it before any runtime starts, and in the bootstrap data. The browser
-resolves runtime asset fetches against it; serialized metadata, packs, and
+resolves runtime asset fetches against it; serialized metadata and
 partial responses never embed it. The base covers WebUI's own outputs only:
-application scripts and their module preload hints stay where the application
-put them, and the bundler's public path, which the application may set from the
-same base, decides where its code loads from.
+application scripts, bundler-split AOT modules, and module preload hints stay
+where the application put them, and the bundler's public path, which the
+application may set from the same base, decides where its code loads from.
 
 Rendering targets a `ResponseWriter`, allowing buffered HTML or bounded,
 backpressured transport writers. Writer failures and disconnects propagate;
@@ -383,20 +377,19 @@ that do not require runtime protocol hot-loading may optionally compile
 monomorphic Rust render functions that preserve identical output and
 `StateSource` semantics.
 
-Lazy regions add no server request path. Closed regions render no body and only
-reference their pack; initially active regions use ordinary SSR, inline their
-templates, and hydrate that DOM. In the browser, a region loads its pack, its
-linked stylesheets, and its components' scripts in parallel when its condition
-becomes true, its trigger fires, or its owner prefetches it, then mounts through
-normal conditional rendering in the existing owner once the pack and scripts
-have arrived. Speculative loading limits competition with startup by using low
-fetch priority until the page has loaded and waiting while the document is
+Lazy regions add no server request path. Closed regions render no body;
+initially active regions use ordinary SSR and hydrate that DOM once their AOT
+lazy module resolves. In the browser, a region dynamically imports its compiled
+AOT module (`aot/lazy/<slug>.client.mjs`, along with its style and component
+dependencies) when its condition becomes true, its trigger fires, or its owner
+prefetches it, then mounts through normal conditional rendering in the existing
+owner. Speculative loading limits competition with startup by using low
+priority until the page has loaded and waiting while the document is
 prerendering; activation bypasses those speculative delays.
-Failures surface as a cancelable event on the owner. That loading lives in an
-opt-in runtime that extends the renderer; the rendering core holds no lazy
-logic, so pages without lazy regions ship none. State remains
-application-owned. Inactive regions release their templates and inventory bits
-at idle; a reopened region reuses live metadata or reloads its pack.
+Failures surface as a cancelable event on the owner. Compile-time feature
+gating (`FEATURE_LAZY` in `__WEBUI_FEATURES__`) strips all lazy loading hooks
+to zero bytes in applications without `<if lazy>` regions. State remains
+application-owned.
 
 ### Server-authoritative routing
 
@@ -409,21 +402,23 @@ placeholders keep the original declaration order without rendering their
 inactive content. An outlet inserts the matched child at the parent's chosen
 location.
 
-For soft navigation, the server returns the authoritative route chain and
-projected state, filters templates against the client's component inventory,
-and supplies separately tracked style resources required by the destination.
-The resource delivery layer registers those resources and acknowledges inventory
-only after registration/readiness succeeds. Concurrent responses merge availability;
-local cache collection invalidates older inventory acknowledgements without
-turning template retention into a cache of application state.
-The router waits for resource readiness and reconciles
+For soft navigation, the server returns the authoritative route chain,
+projected state, `virtualSeeds`, compact `staticHosts` tags when needed, and
+separately tracked style resources filtered by the client's style inventory
+(without `"templates"` JSON or template `"inventory"` bitstrings). Per-route
+AOT client modules (`aot/routes.client.mjs` via `WebUIRouter.start({ aotRoutes })`)
+load on navigation and warm during speculative preloading.
+The resource delivery layer registers style resources and acknowledges style
+inventory only after registration/readiness succeeds. Concurrent responses merge
+availability without turning resource retention into a cache of application
+state.
+The router waits for resource and AOT route-module readiness and reconciles
 changed route levels while preserving
 unchanged parents, with optional `keep-alive` route preservation retaining
 mounted route DOM and local state across navigations. It may fall back to document navigation when client-side
 mounting cannot complete. Partial responses can be complete JSON or an NDJSON
-pair that sends chain/templates first and state later; neither is the
-progressive HTML streaming protocol. Delivery registers the same compiled
-template plans as SSR without interpreting them. A bounded record reader owns framing and
+pair that sends chain/styles first and state later; neither is the
+progressive HTML streaming protocol. A bounded record reader owns framing and
 body cancellation; the route adapter owns positional state and commit ordering.
 JSON-only navigation does not import that record reader. Cache tags, mutation invalidation,
 client `static loader()` and `static action()` hooks,
@@ -468,36 +463,30 @@ from an untrusted manifest opt back into the full check set.
 
 ## Browser hydration
 
-The WebUI parser also compiles component templates into static, marker-free
-client HTML plus compact binding, block, event, and state-path metadata.
-The compiler precomputes per-section dependency maps (`dp`) and an interned
-path-segment table (`p`) across all reactive roots, including nested
-conditionals, repeats, and recursive named loops. Each hydrated or mounted
-view stores a flat slot table of bound DOM targets rather than per-binding
-wrapper objects or per-instance path-index maps, so structural changes do not
-rebuild dependency indexes and reactive writes descend only into active child
-blocks whose static map references the dirty root.
-Server HTML and client metadata come from the same source. The compiler also
-records static topology and text boundaries so hydration can adopt the live
-DOM without materializing a second template tree. Client-template HTML remains
-available and is parsed lazily when new content must be created. SSR adoption
-requires matching compiler metadata; it never reconstructs missing topology
-from template HTML. SSR adds
-compiler-owned markers where needed to align bindings and delimit dynamic
-ranges. Hydration wires those bindings to the existing DOM; it does not
-reinterpret authoring syntax,
-re-render the first paint, or do a document-wide search per binding.
+For `--plugin webui` builds, `webui-codegen-js` compiles component templates
+into split, zero-`eval` AOT ES modules (`aot/*.client.mjs`) containing static,
+marker-free client HTML alongside monomorphic mount, SSR hydration adoption,
+and reactive update functions. Each hydrated or mounted view stores a flat slot
+table of bound DOM targets rather than per-binding wrapper objects or
+per-instance path-index maps, so structural changes do not rebuild dependency
+indexes and reactive writes dispatch only to dirty bindings and active child
+blocks referencing the changed root. Server HTML and compiled AOT modules come
+from the same compiler IR. Client-template HTML remains available inside each
+compiled component module (elided for proven SSR-only components) and is parsed
+lazily only when new content must be created on the client. SSR adoption uses
+compiler-emitted markers and static topology to bind directly to the live DOM
+without materializing a second template tree, reinterpreting authoring syntax,
+re-rendering the first paint, or doing a document-wide search per binding.
 Client-created components clone compiled static HTML and fill the recorded
 slots. Raw HTML ranges retain explicit ownership for later replacement.
 
-Native custom-element definitions retain only the identity and observer surface
-needed for future instances, not complete template bodies. Optional template
-collection uses compiler-derived direct dependencies: a live component's
-metadata retains the ordinary descendants that its conditions and repeats can
-instantiate synchronously. Cache ownership may be released without breaking
-those consumers. Constructor registration, behavior modules, and CSS still
-required by a live tree have distinct lifetimes and are not promised to unload
-when a template cache is cleared.
+Native custom-element definitions, compiled component specs, behavior modules,
+and CSS still required by a live tree have distinct lifetimes. Optional
+compile-time feature gating (a 9-bit `__WEBUI_FEATURES__` mask covering `<for>`,
+raw HTML, client mount, streaming, conditions, forms, hydration, `<if lazy>`,
+and `w-hydrate`/`w-render` work policies) alongside pure-ESM opt-in options on
+`startRuntime({ client, styles, staticHosts, renderCompletion })` ensures
+applications ship only the runtime capabilities their templates actually use.
 
 `WebUIElement` is the authored behavior layer. Compiler-owned scriptless hosts
 need no application module and can stay dormant until state or client creation
@@ -593,13 +582,13 @@ state tree on every resume. Calls out of order fail before writing. After a
 transport failure the committed prefix cannot be rewound.
 
 Records are ordered by wire arrival and response-local. Each checkpoint brings
-the additive template, style, inventory, route, and state information needed to
-activate its range after earlier records; the response ends with exactly one
-terminal. Generated component spans let a completed child hydrate before an
-unfinished parent without opening an arbitrary descendant through the normal
-parent barrier, and let enclosing Light-DOM layout shells hydrate early while a
-direct-owner child span parks until its deferred boundaries resolve before
-`</body>`. The browser coordinator tracks committed boundary IDs in a
+the additive style, style inventory, route, static host, and state information
+needed to activate its range after earlier records; the response ends with
+exactly one terminal. Generated component spans let a completed child hydrate
+before an unfinished parent without opening an arbitrary descendant through the
+normal parent barrier, and let enclosing Light-DOM layout shells hydrate early
+while a direct-owner child span parks until its deferred boundaries resolve
+before `</body>`. The browser coordinator tracks committed boundary IDs in a
 fixed-size bitset so out-of-order boundaries commit safely with O(1) duplicate
 rejection, hydrates parent-first within each eligible range, and retains roots
 only when updates are allowed. Browsers with native `<template for>`
@@ -728,10 +717,10 @@ engineering another; they are not public application-authoring guides.
 | Routing specificity, partials, and C FFI ABI | [`specs/routing-and-ffi.md`](specs/routing-and-ffi.md); `crates/webui-handler/src/route_matcher.rs`, `crates/webui-ffi/src/lib.rs`, `packages/webui-delivery/` |
 | Rust render and streaming APIs | `crates/webui-handler/src/`, `crates/webui/src/streaming.rs` |
 | Progressive response wire and host-step invariants | [`specs/streaming.md`](specs/streaming.md); `crates/webui-handler/src/streaming/`, `packages/webui-framework/src/streaming-protocol.ts` |
-| Client template metadata, SSR markers, and hydration | [`specs/hydration.md`](specs/hydration.md); `crates/webui-handler/src/plugin/webui.rs`, `packages/webui-framework/src/element/markers.ts`, `docs/build/hydration.md` |
-| Virtualized lists and uniform 2D grids | [`specs/virtualization.md`](specs/virtualization.md); `crates/webui-parser/src/virtual_repeat.rs`, `crates/webui-handler/src/virtual_ssr.rs`, `packages/webui-framework/src/virtual/`, `docs/learn/directives/virtual.md` |
+| Client AOT codegen, SSR markers, and hydration | [`specs/hydration.md`](specs/hydration.md); `crates/webui-codegen-js/src/client/`, `crates/webui-handler/src/plugin/webui.rs`, `packages/webui-framework/src/element.ts`, `packages/webui-framework/src/element/markers.ts`, `docs/build/hydration.md` |
+| Virtualized lists and uniform 2D grids | [`specs/virtualization.md`](specs/virtualization.md); `crates/webui-parser/src/virtual_repeat.rs`, `crates/webui-handler/src/virtual_ssr.rs`, `packages/webui-framework/src/virtual.ts`, `docs/learn/directives/virtual.md` |
 | Browser routing | `packages/webui-delivery/`, `docs/build/routing.md` |
-| Optional client delivery and inventory ownership | [`specs/client-delivery.md`](specs/client-delivery.md); `packages/webui-delivery/src/`, `packages/webui-framework/src/template-cache.ts` |
+| Optional client delivery and inventory ownership | [`specs/client-delivery.md`](specs/client-delivery.md); `packages/webui-delivery/src/`, `packages/webui-framework/src/element/style-catalog.ts` |
 | Host APIs and examples | `docs/build/integrations/`, `docs/reference/cli/`, package READMEs, `examples/` |
 | Native SDK distribution and compatibility | [`specs/native-sdk.md`](specs/native-sdk.md), `xtask/src/publish_sdk.rs` |
 | Native application tooling, resources, and checker distribution | [`specs/native-toolchain.md`](specs/native-toolchain.md), `crates/webui-cli/src/commands/app/` |

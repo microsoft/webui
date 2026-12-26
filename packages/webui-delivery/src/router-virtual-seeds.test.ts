@@ -229,7 +229,7 @@ describe('WebUIRouter initial virtualSeeds cleanup with deferred end-anchored ho
       if (id !== 'webui-data') return null;
       return {
         textContent: JSON.stringify({
-          inventory: '01',
+          styleInventory: '01',
           nonce: 'n',
           state: { chatMessages: messages },
           virtualSeeds: [tailSeed, { v: 1, id: 99, start: 0, count: 10, total: 10, topPx: 0, bottomPx: 0 }],

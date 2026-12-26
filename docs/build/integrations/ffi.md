@@ -139,11 +139,11 @@ This does not mutate the handler, so concurrent requests can use different
 nonces. Authorize the same nonce in the response's CSP header and release the
 result with `webui_render_free`.
 
-## Lazy template packs
+## Lazy regions
 
-[Lazy bodies](/learn/lazy) need no C API. `webui build` writes their
-template packs to `<out>/_webui/packs/`; serve that directory as immutable
-static files beside the page and render pages with the same protocol handle.
+[Lazy bodies](/learn/lazy) need no C API. `webui build` compiles lazy regions
+into code-split ES modules served by your application's static or CDN asset
+pipeline; render pages with the same protocol handle.
 
 ## C API Reference
 
@@ -315,12 +315,11 @@ if (result != NULL) {
 }
 ```
 
-### Partial, component-template, and token helpers
+### Partial navigation and token helpers
 
 | Function | Result |
 |----------|--------|
-| `webui_protocol_render_partial(...)` | Complete JSON partial response containing active-route projected `state`, templates, inventory, path, and route chain |
-| `webui_protocol_render_component_templates(...)` | Requested component template payloads and updated inventory |
+| `webui_protocol_render_partial(...)` | Complete JSON partial response for client router partial navigation (active-route projected state, route metadata, and styles) |
 | `webui_protocol_tokens(...)` | Newline-delimited CSS token names |
 
 These functions all accept a protocol handle from `webui_protocol_create`.

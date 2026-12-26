@@ -70,11 +70,8 @@ const html = render({ title: 'Home', items }, { requestPath: '/items' });
 ```
 
 The generated module uses no `eval` or `new Function()`, has zero external
-runtime dependencies, and matches the Rust handler byte-for-byte on buffered
-renders and partials (progressive streaming preserves the exact wire contract
-and hydrated state, while its `stateRef`/`stateDelta` wire-compression
-heuristic may choose differently from native `JsonTape` raw-length gating on
-non-subset checkpoints). Protocols using `<if lazy>` or virtualized `<for>`
+runtime dependencies, and matches the Rust handler on buffered renders,
+partials, and progressive streaming. Protocols using `<if lazy>` or virtualized `<for>`
 repeats are rejected by `--emit-js-ssr` before outputs are written; omit the
 flag and use native `Protocol` SSR for those templates. Custom Node build
 scripts can also emit `.ssr.mjs` and `.ssr.d.mts` programmatically via
@@ -104,7 +101,7 @@ import { build, type BuildOptions } from '@microsoft/webui/build.js';
 
 Each entry loads only its own native addon when its API is used. A server that
 loads prebuilt protocols does not load the compiler addon. Compiler types,
-including `BuildOptions`, `BuildResult`, `PreparedBuild`, `LazyPackFile`, and
+including `BuildOptions`, `BuildResult`, `PreparedBuild`, and
 the `Client*` bundling/projection types, also come from `/build.js`; runtime
 types come from the root.
 
@@ -215,16 +212,14 @@ Bun.serve({
 | `protocol.renderStream(state, onChunk, options?)` | Render buffered-mode HTML with callbacks coalesced around a 16 KiB target before crossing into JavaScript |
 | `protocol.renderStreaming(state, onChunk, options?)` | Render a one-shot [progressive streaming](#progressive-streaming) HTML response synchronously, committing every `<boundary>` inline as `"final"` and invoking `onChunk` with UTF-8 `Buffer` chunks at boundary checkpoints and terminal |
 | `protocol.streamResponse(options?)` | Open a host-driven [progressive streaming session](#progressive-streaming) that returns one `Buffer` per host call |
-| `protocol.renderPartial(state, entry, requestPath, inventory)` | Produce a complete partial-navigation JSON response |
-| `protocol.renderComponentTemplates(tags, inventory)` | Return on-demand template payloads |
-| `protocol.renderSharedTemplatesModule(entry?)` | Emit a content-addressed ES module (`{ fileName, content, buildId, inventory, cookieValue, components }`) registering compiled component templates for warm-load HTTP caching; bundle it (or map `@microsoft/webui-framework/templates.js` via `<script type="importmap">`), include `<script type="module" src="...">` before hydration on pages using `inventory`, persist `cookieValue` in a cookie/header, and memoize per `(buildId, entry)` or `fileName` |
+| `protocol.renderPartial(state, entry, requestPath, inventory)` | Produce a complete partial-navigation JSON response for the client router |
 | `protocol.tokens()` | Return CSS token names in build order |
 | `inspect(protocol)` | Convert protocol to JSON for debugging |
 | `partialContentType(accept, options?)` | Negotiate partial-navigation `Content-Type` (`application/json` when accepted for buffered partials; `application/x-ndjson` when `{ streaming: true }` and accepted) |
 | `acceptsPartial(accept, options?)` | Return `true` when an `Accept` header accepts a partial response over HTML |
 | `createCompressionFilter(fallback?)` | Wrap Express `compression.filter` so `application/x-ndjson` is compressed alongside standard compressible types |
 | `isCompressibleContentType(contentType)` | Return `true` for compressible text, JSON, NDJSON, JS, CSS, SVG, XML, and WASM types |
-| `isImmutableAssetPath(assetPath, options?)` | Return `true` for compiler-owned `_webui/packs/` files, hashed `.webui.css` / `.webui.js` chunks, or trusted build-emitted `immutableAssets` |
+| `isImmutableAssetPath(assetPath, options?)` | Return `true` for compiler-owned hashed `.webui.css` / `.webui.js` chunks or trusted build-emitted `immutableAssets` |
 | `createImmutableCacheHeaders(options?)` | Create an `express.static` `setHeaders` callback pre-bound with trusted `immutableAssets` and optional `root` directory |
 | `setImmutableCacheHeaders(res, assetPath)` | Set `Cache-Control: public, max-age=31536000, immutable` on compiler-owned immutable WebUI assets; plugs into `express.static({ setHeaders })` |
 | `PARTIAL_JSON_CONTENT_TYPE`, `PARTIAL_NDJSON_CONTENT_TYPE`, `IMMUTABLE_CACHE_CONTROL` | Canonical header constants for partial responses and immutable static assets |
@@ -233,14 +228,14 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 
 | API | Description |
 |----------|-------------|
-| `build(options)` | Build templates into a protocol. Returns `{ protocol, cssFiles, componentAssetFiles, lazyPackFiles, lazyScriptsModule?, chunkGroups, runtimeFeatures, requiredCapabilities, jsSsr?, jsSsrDeclaration?, jsClientEntry?, jsClientRoutesEntry?, jsClientFiles?, metafile?, warnings, stats }` |
-| `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `chunkGroups`, `runtimeFeatures`, `requiredCapabilities`, `lazyScriptsModule`, and pre-projection `lazyPackFiles` (publish final pack files from `finish().lazyPackFiles`) |
+| `build(options)` | Build templates into a protocol and (for `plugin: "webui"`) generated client ES modules. Returns `{ protocol, cssFiles, componentAssetFiles, chunkGroups, requiredCapabilities, jsSsr?, jsSsrDeclaration?, jsClientEntry?, jsClientRoutesEntry?, jsClientFiles?, metafile?, warnings, stats }` |
+| `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `chunkGroups`, `requiredCapabilities`, and generated client modules |
 | `emitJsSsr(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into `{ code, declaration }` (`.ssr.mjs` and `.ssr.d.mts`) |
-| `emitJsClient(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into split, code-splittable ESM files `{ entry, routesEntry?, files }` (`aot/entry.client.mjs`, `aot/components/<tag>.client.mjs`, `aot/styles/<id>.client.mjs`, and per-route `aot/routes/<slug>.client.mjs` + `aot/routes.client.mjs`) for the thin `@microsoft/webui-framework/aot.js` runtime |
-| `verifyRuntimeCapabilities(built, options)` | Verify client bundle evidence (`{ metafile }`, `{ modules }`, or `{ sources }`, plus optional `{ checkRuntime, checkHydrate, checkStreaming }`; `FEATURE_HYDRATE` retention requires `{ metafile }` or `{ modules }`, and `{ checkHydrate: false }` opts out when using `{ hydrate: false }`) against `built.requiredCapabilities` without throwing |
-| `assertClientCapabilities(built, options)` | Verify client bundle evidence against `built.requiredCapabilities` (accepting the same options including `{ checkHydrate: false }`) and throw an actionable error if any required capability import or `FEATURE_HYDRATE` engine is missing |
+| `emitJsClient(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into code-splittable client ES modules `{ entry, routesEntry?, files }` for `@microsoft/webui-framework` |
+| `verifyRuntimeCapabilities(built, options)` | Verify client bundle evidence (`{ metafile }`, `{ modules }`, or `{ sources }`, plus optional `{ checkRuntime, checkHydrate, checkStreaming }`; `{ checkHydrate: false }` opts out when building a client-only bundle with `{ hydrate: false }`) against `built.requiredCapabilities` without throwing |
+| `assertClientCapabilities(built, options)` | Verify client bundle evidence against `built.requiredCapabilities` (accepting the same options including `{ checkHydrate: false }`) and throw an actionable error if any required capability or hydration support is missing |
 | `compileProjection(input)` | Generate a validated manifest from captured external bundle evidence |
-| `createRuntimeDefines(input?, overrides?)` | Build 7-bit `__WEBUI_DEV__` and `__WEBUI_FEATURES__` bundler defines (`FOR`, `RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`, `CONDITIONS`, `FORMS`, `HYDRATE`) from a `PreparedBuild`, `BuildResult`, or metafile |
+| `createRuntimeDefines(input?, overrides?)` | Build production bundler defines (`__WEBUI_DEV__` and protocol-derived runtime pruning defines) from a `PreparedBuild`, `BuildResult`, or metafile |
 | `createEsbuildOptions(input?, options?)` | Build an esbuild options fragment with auto-wired `createRuntimeDefines()` (`{ defines: false }` opts out) |
 | `createRolldownOptions(input, options?)` | Build a Rolldown options fragment combining auto-wired `transform.define` (`createRuntimeDefines()`) and `output.codeSplitting` (`createAdvancedChunks()`) |
 | `createViteConfig(input, options?)` | Build a Vite config fragment combining auto-wired `createRuntimeDefines()` with Rollup `manualChunks` (or Rolldown `codeSplitting` when `bundler: "rolldown"`) |
@@ -256,8 +251,6 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 | `nonce` | `string` | - | CSP nonce written onto framework `<script>` and `<style>` elements |
 | `headInject` | `string` | - | Raw HTML injected immediately before `</head>` |
 | `bodyInject` | `string` | - | Raw HTML injected immediately before `</body>` |
-| `inventory` | `string` | - | Client component template inventory (`"<buildId>:<hex>"` recommended for HTTP-derived cookies/headers, or strict `"<hex>"` for trusted callers) omitting already-cached `templates` from `#webui-data` when a preloaded shared template module already registered them in the document (stale or malformed `<buildId>:<hex>` tokens safely fall back to full cold emission). Responses rendered with `inventory` or `styleInventory` must use `Cache-Control: private` / `no-store` (or `Vary` on the header/cookie carrying the inventory) so shared CDN caches never serve warm HTML to cold clients, while the content-addressed `templates.<hash>.js` module stays immutable-cacheable |
-| `styleInventory` | `string` | - | Client style resource inventory (`"<buildId>:<hex>"` or `"<hex>"`) omitting `componentStyles` resources already registered in the current document (do not pass across a fresh full-page navigation from HTTP-cached `.css` files alone, because `link`, `style`, and `module` strategies still need `componentStyles` resource entries registered in the new `Document`) |
 `state` accepts a JavaScript object (auto-serialized), a pre-stringified JSON
 string, or a UTF-8 `Buffer` / `Uint8Array` (borrowed zero-copy across N-API into
 a flat JSON tape).
@@ -344,84 +337,65 @@ const { code, declaration } = emitJsSsr(built.protocol, {
   Protocols using `<if lazy>` or virtualized `<for>` repeats are rejected; use
   native `Protocol` SSR for those templates.
 
-## Programmatic AOT JS client codegen
+## Generated client ES modules (default for `plugin: 'webui'`)
 
-Custom Node build pipelines can also compile component client templates, `<if>`,
-and `<for>` blocks ahead of time into a split, code-splittable, zero-`eval`,
-strict CSP and Trusted Types compliant ES module graph (`aot/entry.client.mjs`,
-per-component `aot/components/<tag>.client.mjs`, per-style
-`aot/styles/<id>.client.mjs`, and for routed apps `aot/routes/<slug>.client.mjs`
-+ `aot/routes.client.mjs`, each with `.d.mts`):
+For `plugin: 'webui'`, `build()` and `prepareBuild()` compile component
+templates, `<if>`, `<if lazy>`, `<for>`, and routes into code-splittable,
+strict CSP and Trusted Types compatible ES modules:
 
 ```ts
 import { build, emitJsClient } from '@microsoft/webui/build.js';
 
-// Option A: emit directly during build() without re-decoding protocol.bin
-const built = build({ appDir: './src', plugin: 'webui', emitJsClient: true });
+// Option A: emitted by default during build() without re-decoding protocol.bin
+const built = build({ appDir: './src', plugin: 'webui' });
 // built.jsClientEntry        -> "aot/entry.client.mjs"
 // built.jsClientRoutesEntry  -> "aot/routes.client.mjs" (present when <route> is used)
 // built.jsClientFiles        -> Record<relativePath, content>
 
-// Option B: emit from existing protocol.bin bytes
+// Option B: emit standalone from existing protocol.bin bytes
 const { entry, routesEntry, files } = emitJsClient(built.protocol);
 ```
 
-Each component module imports only its own runtime helpers and CSS style
-closure, and `aot/entry.client.mjs` imports only startup-reachable components so
-bundlers deliver only the functions and styles used on each route.
-
-In your browser bundle, **all** component modules (as well as your browser entry)
-must use `@microsoft/webui-framework/aot.js` — either by importing `WebUIElement`
-directly from `@microsoft/webui-framework/aot.js`, or by aliasing
-`@microsoft/webui-framework` (and `@microsoft/webui-framework/runtime.js`) to
-`@microsoft/webui-framework/aot.js` in your bundler so component classes inherit
-from the AOT base class rather than the interpreted runtime. Register entry
-components before `startRuntime()`, and load per-route modules on demand with
-`loadRouteAotClient(path)` from `aot/routes.client.mjs` (or import individual
-`aot/components/<tag>.client.mjs` modules directly):
+Import `WebUIElement`, `observable`, `attr`, `flush`, `getSSRState`, and
+`retainSSRState` directly from `@microsoft/webui-framework`, and start the
+runtime from `@microsoft/webui-framework/runtime.js` by passing
+`registerAotClient` from `aot/entry.client.mjs` (and for routed apps, pass
+`loadRouteAotClient` from `aot/routes.client.mjs` to `router.start()`):
 
 ```ts
-import {
-  startRuntime,
-  staticHosts,
-  renderCompletion,
-} from '@microsoft/webui-framework/aot.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { registerAotClient } from './aot/entry.client.mjs';
 // For routed apps (when built.jsClientRoutesEntry is emitted), also import:
 // import { loadRouteAotClient } from './aot/routes.client.mjs';
 import './my-app.ts';
 
-// Routed apps: load the initially matched route (and its ancestor layouts)
-// before starting, or pass `aotRoutes: loadRouteAotClient` to `router.start(...)`:
-// await loadRouteAotClient(location.pathname);
+// Routed apps: pass `aotRoutes: loadRouteAotClient` to `router.start(...)`,
+// or call `await loadRouteAotClient(location.pathname)` before starting.
 
 // Pass `client: registerAotClient`, the stylesheet installer matching your build's `css` strategy,
-// and `staticHosts` (from `@microsoft/webui-framework/aot.js`) when `requiredCapabilities.staticHosts` is true.
+// and `staticHosts` when `requiredCapabilities.staticHosts` is true.
 startRuntime({ client: registerAotClient, styles: linkStyles, staticHosts, renderCompletion });
 ```
 
-Requires `plugin: 'webui'`. Optional WebUI features compose with AOT via
-tree-shakeable subpaths:
+Optional WebUI features compose via tree-shakeable subpaths:
 
 - **Form-associated custom elements (FACE):** extend `WebUIFormElement` from
-  `@microsoft/webui-framework/aot-form.js` (or alias `@microsoft/webui-framework/form.js`
-  to `@microsoft/webui-framework/aot-form.js`).
+  `@microsoft/webui-framework/form.js`.
 - **Virtualized `<for>` lists, tables, and 2D grids:** import
-  `@microsoft/webui-framework/aot-virtual.js`.
+  `@microsoft/webui-framework/virtual.js`.
 - **Deferred hydration & streaming:** import `@microsoft/webui-framework/lazy-hydration.js`
-  (for `w-hydrate="lazy"` / `w-render="lazy"`) and `@microsoft/webui-framework/streaming-coordinator.js`
-  (for progressive `<boundary>` streaming) identically to the standard runtime.
-- **`<if lazy>` code-splitting:** `aot/entry.client.mjs` automatically registers
-  the dynamic-`import()` loaders from `aot/lazy.client.mjs` so each `<if lazy>`
-  region and its child components split into separate on-demand ES chunks.
+  (for `w-hydrate="lazy"` / `w-render="lazy"`) and `@microsoft/webui-framework/streaming-runtime.js`
+  (for progressive `<boundary>` streaming).
+- **`<if lazy>` code-splitting:** `registerAotClient` wires dynamic `import()`
+  loaders automatically so each `<if lazy>` region and its child components
+  split into separate on-demand ES chunks.
 - **Soft navigation (`@microsoft/webui-delivery`):** pass
   `aotRoutes: loadRouteAotClient` to `router.start({ aotRoutes: loadRouteAotClient })`
-  so `WebUIRouter` loads split per-route AOT modules on startup and before every
-  soft navigation.
-
-Combining `emitJsClient` with `--emit-component-assets` / `componentAssetRoots`
-is not supported; omit `emitJsClient` when emitting standalone component assets.
+  so `WebUIRouter` loads per-route client modules on startup and before every
+  soft navigation (and warms them during speculative preloading).
 
 ## Build-time capability verification
 
@@ -479,10 +453,9 @@ const report = verifyRuntimeCapabilities(built, { modules: bundledModuleIds });
 
 `@microsoft/webui-framework` has no package-root side effects. Pass only the
 capabilities your app uses to `startRuntime()` and `startStreaming()` so unused
-engines tree-shake automatically, or start from the **full 1:1 equivalents**
-when migrating from legacy side-effect imports:
+engines tree-shake automatically:
 
-**Full-featured replacement for legacy side-effect `import '@microsoft/webui-framework'`:**
+**Full-featured `startRuntime()` setup:**
 
 Pass the style installer matching your build's `--css` flag (`link`, `style`, or
 `module`), or an array of installers when per-component `.link.css`,
@@ -492,6 +465,7 @@ CSS engines tree-shake):
 
 ```ts
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { registerAotClient } from './aot/entry.client.mjs';
 // Match your build's --css flag: linkStyles (styles/link.js),
 // lightLinkStyles (styles/light-link.js), inlineStyles (styles/style.js),
 // or moduleStyles (styles/module.js).
@@ -500,6 +474,7 @@ import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
 
 startRuntime({
+  client: registerAotClient,
   styles: linkStyles,
   staticHosts,
   renderCompletion,
@@ -508,20 +483,21 @@ startRuntime({
 
 Omit unused options to tree-shake bytes:
 
+- `client: registerAotClient` from generated `aot/entry.client.mjs`.
 - `styles: linkStyles` (`@microsoft/webui-framework/styles/link.js`) for Shadow + Light `--css link`.
 - `styles: lightLinkStyles` (`@microsoft/webui-framework/styles/light-link.js`) for Light-only `--dom light --css link`.
 - `styles: inlineStyles` (`@microsoft/webui-framework/styles/style.js`) for `--css style`.
 - `styles: moduleStyles` (`@microsoft/webui-framework/styles/module.js`) for `--css module`.
-- Bare `startRuntime()` for styleless apps or Light DOM SSR-only Link/Style pages where `<head>` owns CSS.
+- Omit `styles` for styleless apps or Light DOM SSR-only Link/Style pages where `<head>` owns CSS.
 - `staticHosts` (`@microsoft/webui-framework/static-hosts.js`) only when scriptless components mount dynamically in routes, `<if>`, or `<for>`.
-- `renderCompletion` (`@microsoft/webui-framework/render-completion.js`) only when calling `$whenRendered()` directly (auto-enabled by `lazy.js` and `virtual/*`).
+- `renderCompletion` (`@microsoft/webui-framework/render-completion.js`) only when calling `$whenRendered()` directly (auto-enabled by `@microsoft/webui-framework/virtual.js`).
 - `renderCompletion: hydrationCompletion` (`@microsoft/webui-framework/hydration.js`) when calling `$whenHydrated()` or standalone `whenHydrated()`.
 
-`startRuntime()` also validates `#webui-data` capabilities immediately at
-startup and throws an actionable error naming the exact missing import if a
-required style strategy is omitted.
+`startRuntime()` also validates required runtime and style capabilities
+immediately at startup and throws an actionable error naming the exact missing
+import if a required style strategy is omitted.
 
-**Full 1:1 equivalent for legacy side-effect `import '@microsoft/webui-framework/streaming.js'`:**
+**Full-featured `startStreaming()` setup:**
 
 ```ts
 import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js';
@@ -538,12 +514,12 @@ startStreaming({
 });
 ```
 
-Omit unused streaming options to tree-shake bytes:
+Omit unused streaming options to tree-shake unused code:
 
 - Bare `startStreaming()` when `<boundary>` is only in the entry document with external `<link>` or no CSS and scripted/native elements.
 - `spans: streamingSpans` when `<boundary>` lives inside reusable component templates.
 - `styles: streamingStyles` when streaming `--css style` inline stylesheets.
-- `staticHosts: streamingStaticHosts(...)` when boundaries stream scriptless `th: 1` custom-element hosts.
+- `staticHosts: streamingStaticHosts(...)` when boundaries stream scriptless custom-element hosts.
 
 `startStreaming()` also fails immediately and loudly at runtime with exact
 import instructions if any of these markers or records are encountered without
@@ -793,68 +769,32 @@ provide `entryClosures`: each emitted entry path maps to its ordered static
 JavaScript dependencies, using the same keys as `outputs`.
 The call does not publish files.
 
-## Lazy template packs
+## Lazy regions & asset base
 
-[Lazy bodies](/learn/lazy) need no request-time API. `build()` returns
-their packs in `lazyPackFiles`; `webui build` writes them for you. Publish each
-pack at its `path`, under `_webui/packs/` beside the page, as an immutable
-static file with `Cache-Control: public, max-age=31536000, immutable` (see
-[Compression and static caching](#compression-and-static-caching)). When the
-build has lazy regions, `lazyScriptsModule` is the
-generated `lazy.webui.js`, and its `declaration` is the `lazy.webui.d.ts` that
-gives TypeScript entries its types without `allowJs`. Write both to the
-directory you passed as `modulesOut`.
-In the browser entry, import `lazy.webui.js` before `startRuntime()`.
-Your bundler owns chunk grouping; bare `lazy` is activation-only, with selective
-idle warming and path prefetch available. See [lazy integration](/learn/lazy).
-Publish the generated files like this:
+[Lazy bodies](/learn/lazy) need no request-time API. For `plugin: 'webui'`,
+`build()` and `prepareBuild()` compile every `<if lazy>` region directly into
+code-split ES modules in `result.jsClientFiles`, wired automatically through
+`aot/entry.client.mjs`. Write `result.jsClientFiles` to `modulesOut` before
+bundling your browser entry:
 
 ```typescript
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { build } from '@microsoft/webui/build.js';
 
 const result = build({ appDir: './src', plugin: 'webui', modulesOut: './.webui' });
-for (const pack of result.lazyPackFiles) {
-  writeFileSync(join('dist', pack.path), pack.content);
-}
-const lazy = result.lazyScriptsModule;
-if (lazy) {
-  writeFileSync(join('.webui', lazy.fileName), lazy.content);
-  writeFileSync(join('.webui', lazy.declaration.fileName), lazy.declaration.content);
-  for (const sidecar of lazy.sidecars) {
-    writeFileSync(join('.webui', sidecar.fileName), sidecar.content);
-  }
+for (const [relPath, content] of Object.entries(result.jsClientFiles ?? {})) {
+  const outPath = join('.webui', relPath);
+  mkdirSync(dirname(outPath), { recursive: true });
+  writeFileSync(outPath, content);
 }
 ```
 
-Relative module specifiers in `lazy.webui.js` start at `modulesOut`, or at
-`appDir` when you omit it. A region lists only the components that neither its
-owner nor the page at startup already loads. `componentModules` maps a tag to a
-module specifier for a component without a usable `.ts` or `.js` sibling; see
-[Lazy region scripts](/reference/cli/#webui-build).
+Relative module specifiers in generated client modules start at `modulesOut`,
+or at `appDir` when omitted. `componentModules` maps a tag to a module
+specifier for a component without a usable `.ts` or `.js` sibling.
 
-Each `lazyPackFiles` item reports its pack:
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `fileName` | `string` | Content-addressed file name |
-| `content` | `string` | JSON pack content |
-| `path` | `string` | `_webui/packs/<fileName>`, relative to the asset base |
-| `region` | `string` | Region identity (`app-shell::lazy:@0`), or `_webui/packs/shared.<hash>.json` for deduplicated shared chunks |
-| `owner` | `string` | Component whose template declares the region, or `"_shared"` for shared component chunks (write all entries to disk, and filter `pack.owner !== "_shared"` when indexing region metadata) |
-| `trigger` | `"intent" \| "idle" \| "eager" \| "demand"` | The region's `lazy` value |
-| `hash` | `string` | Content hash from the file name |
-| `bytes` | `number` | Size of `content` in bytes |
-| `brotliBytes` | `number` | Brotli size at quality 11; present only when `metafile: true` |
-| `scripts` | `string[]` | Module specifiers `lazy.webui.js` loads with the region |
-| `stylesheets` | `string[]` | Effective Link stylesheet paths, relative to the asset base, that the region loads with its pack: entries of `cssFiles`, including bundled chunks and per-component `.link.css` overrides even under `"style"` or `"module"` build defaults. Always present; empty only when the region has no Link stylesheet resources |
-| `sharedPacks` | `string[]` | Content-addressed shared component pack paths (`_webui/packs/shared.<hash>.json`), relative to the asset base, loaded alongside this pack |
-| `moduleChunks` | `string[]` | Browser-servable JS module chunk URLs recorded when `prefetchLazy()` is bundled with projection manifests |
-
-To precache a region in a service worker, cache its `path`, its `sharedPacks`,
-its `stylesheets`, and the bundler outputs for its `scripts` (or `moduleChunks`).
-
-Templates reference packs by the path `_webui/packs/<file>`, relative to the
-asset base. To publish the output elsewhere, such as a CDN, pass `assetBase`
+To publish Link-mode stylesheets elsewhere, such as a CDN, pass `assetBase`
 (ending in `/`) to `build()`, or set it per request in the render state:
 
 ```typescript
@@ -862,17 +802,17 @@ protocol.render({ ...state, $webui: { assetBase: 'https://cdn.example.com/b123/'
 ```
 
 The request value overrides `assetBase`. Rendering prefixes stylesheet links
-with the base and passes it to the browser, which resolves pack and stylesheet
-paths against it. Module preload hints keep their paths, because they name your
-own scripts. An invalid request value throws before any output is produced.
+with the base and passes it to the browser, which resolves stylesheet paths
+against it. Module preload hints keep their paths, because they name your own
+scripts. An invalid request value throws before any output is produced.
 
 ### Bundler public path
 
 The rendered document head carries the response's base as
 `<meta name="webui-asset-base" content="...">`, so your entry can hand it to
-your bundler before the WebUI runtime starts. The region scripts that
-`lazy.webui.js` imports then load from the same base. With rspack or webpack,
-run this first in your entry module:
+your bundler before the WebUI runtime starts so code-split route and lazy
+chunks load from the same base. With rspack or webpack, run this first in your
+entry module:
 
 ```ts
 __webpack_public_path__ =
@@ -939,8 +879,8 @@ app.use(compression({
   filter: createCompressionFilter(compression.filter),
 }));
 
-// 2. Serve _webui/packs/*.json, *.webui.css / *.webui.js chunks, and trusted
-//    build-emitted hashed cssFiles with Cache-Control: public, max-age=31536000, immutable.
+// 2. Serve *.webui.css / *.webui.js chunks and trusted build-emitted hashed
+//    cssFiles with Cache-Control: public, max-age=31536000, immutable.
 //    Unhashed or unlisted files keep express.static's default revalidation header.
 app.use(express.static(publicDir, {
   setHeaders: createImmutableCacheHeaders({
@@ -993,10 +933,10 @@ if (contentType === 'application/x-ndjson') {
 }
 ```
 
-### Immutable caching for `_webui/packs/` and hashed `cssFiles`
+### Immutable caching for hashed `cssFiles`
 
 Emit content-hashed CSS filenames at build time so stylesheets are safe to
-cache immutably alongside `_webui/packs/`:
+cache immutably:
 
 ```javascript
 import { writeFileSync } from 'node:fs';
@@ -1044,13 +984,12 @@ res.setHeader('Cache-Control', cacheControl);
 ```
 
 Without `immutableAssets`, `isImmutableAssetPath()` matches only compiler-owned
-content-addressed paths: `_webui/packs/<name>.<16-hex>.json`,
-`components/<tag>.<16-hex>.webui.js`, and `<name>.<8-hex>.webui.css`. Generic
-`.css` filenames with hex-looking suffixes (such as `app-20241101.css`) are
-never matched heuristically; supply trusted build metadata in `immutableAssets`
-(plus `root` for filesystem paths) when using custom hashed CSS templates like
-`[name]-[hash].[ext]`. Unhashed stylesheets, entry scripts, and paths
-containing `..` return `false`.
+content-addressed paths: `components/<tag>.<16-hex>.webui.js` and
+`<name>.<8-hex>.webui.css`. Generic `.css` filenames with hex-looking suffixes
+(such as `app-20241101.css`) are never matched heuristically; supply trusted
+build metadata in `immutableAssets` (plus `root` for filesystem paths) when
+using custom hashed CSS templates like `[name]-[hash].[ext]`. Unhashed
+stylesheets, entry scripts, and paths containing `..` return `false`.
 
 ## Reusing Protocol
 
@@ -1124,9 +1063,9 @@ Import this type from `@microsoft/webui/build.js`.
 | `plugin` | `string` | - | Parser plugin name (see [Plugins](/reference/plugins/) for the available identifiers) |
 | `components` | `string[]` | - | External component sources |
 | `componentAssetRoots` | `string[]` | - | Root component tags emitted as static `.webui.js` ESM assets |
-| `metafile` | `boolean` | `false` | Return the build metafile: the component asset graph and the `lazyPacks` report. Also measures `brotliBytes` for each lazy pack |
-| `componentModules` | `Record<string, string>` | - | Module specifiers keyed by custom element tag, for components without a usable `.ts` or `.js` sibling. Written verbatim in `lazy.webui.js` |
-| `modulesOut` | `string` | `appDir` | Directory you write generated modules to; relative specifiers in `lazy.webui.js` start here |
+| `metafile` | `boolean` | `false` | Return the build metafile (component asset graph and bundler-agnostic `chunkGroups`) |
+| `componentModules` | `Record<string, string>` | - | Module specifiers keyed by custom element tag, for components without a usable `.ts` or `.js` sibling. Written verbatim in generated client modules |
+| `modulesOut` | `string` | `appDir` | Directory you write generated client modules to; relative specifiers start here |
 | `projectionManifests` | `string[]` | - | Optional bundle proof paths, checked for exact scripted-component coverage |
 | `projectionManifestObjects` | `{ path: string; manifest: unknown }[]` | - | In-memory bundle proof with logical paths for validating files |
 | `cssFileNameTemplate` | `string` | `"[name].[ext]"` | Emitted filename template for Link-mode CSS. Tokens: `[name]`, `[hash]`, `[ext]` |
@@ -1135,8 +1074,6 @@ Import this type from `@microsoft/webui/build.js`.
 | `minify` | `boolean` | `false` | Minify component `.css` files and inline `<style>` tags during build |
 | `theme` | `string` | - | Design token theme JSON path or npm package name. Missing required CSS tokens fail the build (literal `var()` fallbacks are exempt) |
 | `emitJsSsr` | `boolean` | `false` | Also emit `result.jsSsr` (`.ssr.mjs`) and `result.jsSsrDeclaration` (`.ssr.d.mts`) from the compiled protocol in memory without re-decoding `protocol.bin` |
-| `emitJsClient` | `boolean` | `false` | Also emit split AOT ESM client modules (`result.jsClientEntry`, optional `result.jsClientRoutesEntry`, and `result.jsClientFiles`) for the thin `@microsoft/webui-framework/aot.js` runtime (requires `plugin: "webui"`) |
-| `jsClientRuntimeSpecifier` | `string` | `"@microsoft/webui-framework/aot-runtime.js"` | Optional runtime ESM import specifier written into generated `jsClientFiles` component modules |
 
 Unwrapped components default to generated open Shadow roots. Set `dom: "light"`
 to make them global Light DOM; authored sole open Shadow roots remain Shadow.

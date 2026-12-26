@@ -19,6 +19,7 @@ import {
 import { dotWalk } from './element/path.js';
 import {
   installedStyleCaps,
+  noteStaticHosts,
   queueCatalogStyles,
   styleBags,
   styleCatalogBridge,
@@ -127,8 +128,6 @@ declare const __WEBUI_FEATURES__: number;
 
 import { aotRuntimeReady, pendingDefinitions, setAotRuntimeReady } from './element/registry.js';
 const waitingSpecHosts = new Map<string, Set<AotElement>>();
-let bootstrapKnownTags: Map<string, boolean> | undefined;
-let aotStartQueued = false;
 let pendingStaticHosts: (() => void) | undefined;
 let webuiDataParsed = false;
 let activeLeases: Set<() => void> | undefined;
@@ -150,7 +149,7 @@ const HYDRATION_NOTIFIED = 2;
 const AUTHORED_LIVE = 1;
 const AUTHORED_FLUSHING = 2;
 
-setKnownTagChecker((tag) => aotRegistry.has(tag) || pendingDefinitions.has(tag) || !!bootstrapKnownTags?.has(tag));
+setKnownTagChecker((tag) => aotRegistry.has(tag) || pendingDefinitions.has(tag));
 connectAotRegistry(
   (tag, spec) => {
     if (!aotRuntimeReady) return;
@@ -199,22 +198,9 @@ function loadBootstrapData(): void {
     if (typeof data.buildId === 'string' && prev?.buildId && prev.buildId !== data.buildId) {
       buildMismatch();
     }
-    const incomingTemplates = data.templates;
-    if (incomingTemplates) {
-      const known = bootstrapKnownTags ??= new Map();
-      for (const t in incomingTemplates) {
-        const authored = !incomingTemplates[t]?.th;
-        if (authored || !known.has(t)) known.set(t, authored);
-      }
-      // AOT renders from `aotRegistry`; drop duplicate interpreted JSON TemplateMeta
-      // on non-routed documents unless an interpreted registry or router chain is present.
-      if (!prev?.templates && data.chain === undefined && prev?.chain === undefined) {
-        delete data.templates;
-      }
-    }
     if (prev) {
-      const { templates: pt, inventory: pi, styleInventory: psi, componentStyles: ps } = prev;
-      const incoming = data.templates, ns = data.componentStyles;
+      const { staticHosts: psh, styleInventory: psi, componentStyles: ps } = prev;
+      const ns = data.componentStyles;
       if (ps && !styleCatalogBridge && !window.__webuiRegisterComponentStyles) {
         if (ns) {
           if (ps.strategy !== ns.strategy) buildMismatch();
@@ -227,13 +213,15 @@ function loadBootstrapData(): void {
           data.componentStyles = ps;
         }
       }
-      if (pt) {
-        for (const t in incoming) {
-          if (!Object.hasOwn(pt, t) || (pt[t].se && !incoming[t].se)) pt[t] = incoming[t];
+      if (Array.isArray(psh)) {
+        const incomingHosts = data.staticHosts;
+        if (Array.isArray(incomingHosts)) {
+          for (let i = 0; i < incomingHosts.length; i++) {
+            if (!psh.includes(incomingHosts[i])) psh.push(incomingHosts[i]);
+          }
         }
-        data.templates = pt;
+        data.staticHosts = psh;
       }
-      if (pi) data.inventory = mergeHexBits(pi, data.inventory);
       if (psi) data.styleInventory = mergeHexBits(psi, data.styleInventory);
       Object.assign(prev, data);
     } else {
@@ -593,7 +581,6 @@ function nearestBarrier(start: Element, bypassAncestor?: Element): Element | und
       if (
         (sp && !sp.th)
         || pendingDefinitions.has(parent.localName)
-        || (!sp && bootstrapKnownTags?.get(parent.localName) === true)
       ) return parent;
     }
   }
@@ -1902,6 +1889,7 @@ function activateAotRuntime(staticHosts?: () => void): void {
 
   let deferredStaticBoot: Record<string, unknown> | undefined;
   if (staticHosts) {
+    noteStaticHosts();
     if (typeof window < 'u') {
       ((window.__webui ??= {}) as { __th?: number }).__th = 1;
       deferredStaticBoot = window.__webui?.state;

@@ -481,14 +481,10 @@ mod tests {
             Some(style_resources) => style_resources,
             None => panic!("componentStyles.resources should be an object"),
         };
-        let templates = match json["templates"].as_object() {
-            Some(templates) => templates,
-            None => panic!("templates should be an object"),
-        };
-        let combined_templates = match serde_json::to_string(templates) {
-            Ok(value) => value,
-            Err(error) => panic!("{error}"),
-        };
+        assert!(
+            json.get("templates").is_none(),
+            "AOT-only partial response must not emit interpreted templates JSON"
+        );
 
         assert_eq!(json["componentStyles"]["strategy"], "link");
         for tag in ["mp-product-card", "mp-product-grid", "mp-page-search"] {
@@ -496,10 +492,6 @@ mod tests {
             assert_eq!(resource["kind"], "link", "{tag}: {resource}");
             assert_eq!(resource["href"], format!("{tag}.css"), "{tag}: {resource}");
         }
-        assert!(
-            !combined_templates.contains(r#"<link rel="stylesheet" href="/mp-product-grid.css""#),
-            "template metadata should register component link CSS in componentStyles, not template HTML: {combined_templates}"
-        );
     }
 
     #[actix_web::test]

@@ -2,44 +2,40 @@
 // Licensed under the MIT license.
 
 /**
- * Template & CSS registration — shared by partial navigation and
- * `ensureLoaded()`.
+ * Resource & CSS registration for partial navigation.
  *
- * This module stores templates and announces that new WebUI template data
- * exists. The router stays framework-independent; optional runtimes decide
- * whether a registered template needs a compiler-owned host.
+ * Publishes component styles, merges scriptless `staticHosts`, materializes
+ * optional legacy declarative `<f-template>` strings, and announces newly
+ * discovered static hosts so optional runtimes can load dormant hosts on demand.
  */
 
 import type { ComponentStyleResource, ComponentStyles } from './types.js';
-import { ResourceRequest, resourceHeaders } from './request.js';
 
 /** Shared event name understood by optional framework runtimes. */
-const TEMPLATES_REGISTERED_EVENT = 'webui:templates-registered';
+const STATIC_HOSTS_REGISTERED_EVENT = 'webui:static-hosts-registered';
 const READINESS_COMPLETE = (): true => true;
 const IGNORE_READINESS_RESULTS = (): void => {};
-type InventoryReceiver = (inventory: string, styleInventory?: string) => void;
+type StyleInventoryReceiver = (styleInventory: string) => void;
 
 export interface TemplateResourceResponse {
-  templates?: Record<string, unknown>;
+  /** Scriptless `th: 1` static host component tags emitted by AOT partials. */
+  staticHosts?: string[];
+  /** Optional legacy declarative HTML template strings (e.g. FAST `<f-template>`). */
+  templates?: Record<string, string>;
   componentStyles?: ComponentStyles;
-  inventory?: string;
   styleInventory?: string;
   buildId?: string;
   css?: string[];
 }
 
 /**
- * Register templates and component styles from a server response.
- * Shared by fetchPartial and fetchComponentTemplates.
- *
- * WebUI JSON template payloads are stored directly. FAST string templates are
- * materialized as DOM. The nonce argument is retained for API compatibility;
- * native condition registration does not insert a script.
+ * Register component styles, static hosts, and legacy declarative templates
+ * from a server partial response.
  */
 export function registerTemplatesAndStyles(
   data: TemplateResourceResponse,
   _nonce: string,
-  updateInventory: InventoryReceiver,
+  updateStyleInventory: StyleInventoryReceiver,
 ): Promise<void> | undefined {
   if (data.buildId !== undefined) {
     if (typeof data.buildId !== 'string' || data.buildId.length === 0) {
@@ -54,75 +50,68 @@ export function registerTemplatesAndStyles(
   const componentStyles = data.componentStyles
     ? validateComponentStyles(data.componentStyles)
     : undefined;
-  validateTemplatePayload(data.templates);
+  validateLegacyTemplates(data.templates);
   const styleRegistration = componentStyles
     ? registerComponentStyleCatalog(componentStyles, 'chain' in data)
     : undefined;
 
-  let registeredTemplates: Record<string, unknown> | undefined;
   if (data.templates) {
-    const w = window as unknown as { __webui?: { templates?: Record<string, unknown>; [key: string]: unknown } };
-    if (!w.__webui) w.__webui = {};
-    if (!w.__webui.templates) w.__webui.templates = {};
     const tags = Object.keys(data.templates);
     for (let i = 0; i < tags.length; i++) {
-      const tag = tags[i];
-      const template = data.templates[tag];
+      const template = data.templates[tags[i]];
       if (typeof template === 'string') {
-        if (template.startsWith('<')) {
-          const container = document.createDocumentFragment();
-          const temp = document.createElement('div');
-          temp.innerHTML = template;
-          for (const root of temp.querySelectorAll<HTMLTemplateElement>('f-template > template')) {
-            const link = root.content.querySelector<HTMLLinkElement>('link[data-webui-stylesheet]');
-            if (link) link.href = resolveAssetHref(link.getAttribute('href')!);
-          }
-          while (temp.firstChild) container.appendChild(temp.firstChild);
-          document.body.appendChild(container);
-        } else {
-          throw new Error(`[Router] Unsupported executable template payload for ${tag}.`);
+        const container = document.createDocumentFragment();
+        const temp = document.createElement('div');
+        temp.innerHTML = template;
+        for (const root of temp.querySelectorAll<HTMLTemplateElement>('f-template > template')) {
+          const link = root.content.querySelector<HTMLLinkElement>('link[data-webui-stylesheet]');
+          if (link) link.href = resolveAssetHref(link.getAttribute('href')!);
         }
-      } else {
-        if (!registeredTemplates) registeredTemplates = {};
-        registeredTemplates[tag] = template;
+        while (temp.firstChild) container.appendChild(temp.firstChild);
+        document.body.appendChild(container);
       }
     }
-    if (registeredTemplates) {
-      window.__webuiPrepareTemplates?.(registeredTemplates);
-      for (const tag of Object.keys(registeredTemplates)) {
-        const template = registeredTemplates[tag];
-        w.__webui.templates[tag] = template;
-        data.templates[tag] = template;
+  }
+
+  let registeredStaticHosts: string[] | undefined;
+  if (Array.isArray(data.staticHosts) && data.staticHosts.length > 0) {
+    const runtime = window.__webui ??= {};
+    const list = Array.isArray(runtime.staticHosts)
+      ? runtime.staticHosts
+      : (runtime.staticHosts = []);
+    for (let i = 0; i < data.staticHosts.length; i++) {
+      const tag = data.staticHosts[i];
+      if (typeof tag === 'string' && tag.length > 0) {
+        if (!list.includes(tag)) list.push(tag);
+        (registeredStaticHosts ??= []).push(tag);
       }
     }
   }
 
   // The bridge already accepted this exact payload. Only fallback listeners
-  // need styles included with the template announcement.
-  const readiness = notifyTemplatesRegistered(
-    registeredTemplates,
+  // need styles included with the static-host announcement.
+  const readiness = notifyStaticHostsRegistered(
+    registeredStaticHosts,
     styleRegistration?.bridged ? undefined : componentStyles,
   );
   const complete = styleRegistration?.ready && readiness
     ? Promise.all([styleRegistration.ready, readiness]).then(IGNORE_READINESS_RESULTS)
     : styleRegistration?.ready ?? readiness;
-  const inventory = data.inventory;
   const styles = data.styleInventory;
-  if (!inventory && !styles) return complete;
-  if (complete) return complete.then(() => updateInventory(inventory ?? '', styles));
-  updateInventory(inventory ?? '', styles);
+  if (!styles) return complete;
+  if (complete) return complete.then(() => updateStyleInventory(styles));
+  updateStyleInventory(styles);
 }
 
-/** Register initial bootstrap styles before announcing already-published templates. */
-export function registerInitialTemplatesAndStyles(
-  templates: Record<string, unknown>,
+/** Register initial bootstrap styles before announcing already-published static hosts. */
+export function registerInitialResources(
+  staticHosts: readonly string[] | undefined,
   componentStyles: ComponentStyles,
 ): void {
   const styles = validateComponentStyles(componentStyles);
-  validateTemplatePayload(templates);
   const styleRegistration = registerComponentStyleCatalog(styles, true);
-  notifyTemplatesRegistered(
-    templates,
+  notifyStaticHostsRegistered(
+    staticHosts,
     styleRegistration.bridged ? undefined : styles,
   );
 }
@@ -214,8 +203,8 @@ function sameComponentStyleResource(
   }
 }
 
-function validateTemplatePayload(
-  templates: Record<string, unknown> | undefined,
+function validateLegacyTemplates(
+  templates: Record<string, string> | undefined,
 ): void {
   if (!templates) return;
   for (const tag of Object.keys(templates)) {
@@ -282,47 +271,13 @@ export function waitForTemplateReadiness(
   });
 }
 
-/**
- * Fetch component templates + CSS from the server and register them.
- * Reuses the same registration logic as fetchPartial.
- * Throws on network or server errors so callers can handle failures.
- */
-export async function fetchComponentTemplates(
-  tags: string[],
-  inventoryHex: string,
-  templateEndpoint: string,
-  nonce: string,
-  updateInventory: InventoryReceiver,
-): Promise<void> {
-  const url = `${templateEndpoint}?t=${tags.join(',')}&inv=${encodeURIComponent(inventoryHex)}`;
-  const request = new ResourceRequest();
-  try {
-    const resp = await fetch(url, { headers: resourceHeaders('application/json'), signal: request.signal });
-    if (!resp.ok) {
-      throw new Error(`[WebUI] Template request failed: ${resp.status} ${resp.statusText}`);
-    }
-    const data: unknown = await resp.json();
-    request.signal.throwIfAborted();
-    if (!data || typeof data !== 'object' || Array.isArray(data)) {
-      throw new Error('[WebUI] Template response must be a resource object.');
-    }
-    const ready = registerTemplatesAndStyles(data, nonce, updateInventory);
-    if (ready && !await waitForTemplateReadiness(ready, request.signal)) request.signal.throwIfAborted();
-  } catch (error) {
-    request.controller.abort(error);
-    throw error;
-  } finally {
-    request.dispose();
-  }
-}
-
-/** Announce newly registered WebUI templates. */
-export function notifyTemplatesRegistered(
-  templates: Record<string, unknown> | undefined,
+/** Announce newly registered scriptless static hosts. */
+export function notifyStaticHostsRegistered(
+  staticHosts: readonly string[] | undefined,
   componentStyles?: ComponentStyles,
 ): Promise<void> | undefined {
   if (
-    !templates ||
+    !staticHosts?.length ||
     typeof window === 'undefined' ||
     typeof CustomEvent !== 'function' ||
     typeof window.dispatchEvent !== 'function'
@@ -335,14 +290,14 @@ export function notifyTemplatesRegistered(
   const waitUntil = (promise: PromiseLike<unknown>): void => {
     if (!accepting) {
       throw new Error(
-        '[Router] webui:templates-registered waitUntil() must be called during event dispatch.',
+        '[Router] webui:static-hosts-registered waitUntil() must be called during event dispatch.',
       );
     }
     (pending ??= []).push(promise);
   };
   try {
-    window.dispatchEvent(new CustomEvent(TEMPLATES_REGISTERED_EVENT, {
-      detail: { templates, componentStyles, waitUntil },
+    window.dispatchEvent(new CustomEvent(STATIC_HOSTS_REGISTERED_EVENT, {
+      detail: { staticHosts, componentStyles, waitUntil },
     }));
   } finally {
     accepting = false;

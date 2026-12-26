@@ -357,12 +357,12 @@ test('joins navigation readiness for scriptless templates before any streamed ho
     await page.goto(`/streaming-bootstrap/fixture.html?id=${id}&before=1`, { waitUntil: 'commit' });
     await page.waitForFunction(() => !!customElements.get('webui-hydrate'));
     const payload: {
-      templates: Record<string, TemplateMeta>;
-      componentStyles: unknown;
+      staticHosts: string[];
+      componentStyles?: unknown;
     } = await (await request.get('/streaming-bootstrap/static-templates')).json();
     const defined = await page.evaluate(async (data) => {
       const waits: PromiseLike<unknown>[] = [];
-      window.dispatchEvent(new CustomEvent('webui:templates-registered', {
+      window.dispatchEvent(new CustomEvent('webui:static-hosts-registered', {
         detail: {
           ...data,
           waitUntil: (promise: PromiseLike<unknown>): void => { waits.push(promise); },

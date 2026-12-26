@@ -51,8 +51,8 @@ Load the coordinator before component registrations using
 `startStreaming(options?)` from `@microsoft/webui-framework/streaming-runtime.js` so
 unused spans, inline-style, and static-host code tree-shake cleanly (pure-HTML
 scriptless out-of-order pages can use only a conditional
-`@microsoft/webui-framework/dpu-fallback.js` import for 0 B JS on Chrome/Edge
-150+):
+`@microsoft/webui-framework/dpu-fallback.js` import so browsers with native
+`<template for>` support download no extra JavaScript):
 
 ```typescript
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';

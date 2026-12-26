@@ -353,14 +353,14 @@ declare global {
      */
     assetBase?: string;
     buildId?: string;
-    /** Hex bitset of compiled templates this document holds. */
-    inventory?: string;
+    /** Hex bitset of component style resources this document holds. */
     styleInventory?: string;
     inventoryEpoch?: number;
     /** CSP nonce for scripts and styles the runtime inserts. */
     nonce?: string;
     state?: Record<string, unknown>;
-    templates?: Record<string, TemplateMeta>;
+    /** Scriptless `th: 1` static host component tags present on this document. */
+    staticHosts?: string[];
     componentAssetStyles?: Record<string, readonly string[]>;
     templateHostExclusions?: Set<string>;
     componentStyles?: import('./element/style-catalog.js').ComponentStyles;
@@ -376,7 +376,6 @@ declare global {
       value: unknown,
       resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined,
     ) => Promise<void> | undefined;
-    __webuiPrepareTemplates?: (templates: Record<string, unknown>) => void;
     __webuiPrepareResources?: (
       ids: readonly string[],
       priority?: RequestPriority,

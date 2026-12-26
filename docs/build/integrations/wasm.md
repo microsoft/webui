@@ -28,9 +28,9 @@ Use the narrowest bundle your application needs. The handler excludes the
 parser and FAST hydration plugins (WASM supports plain SSR or the `'webui'`
 plugin only), and the parser excludes the renderer.
 
-## Lazy template packs
+## Lazy regions
 
-[Lazy bodies](/learn/lazy) compile to static template packs, so
+[Lazy bodies](/learn/lazy) require application-level module generation, so
 `build_protocol` rejects templates that contain them. Use
 `buildApp(files, entry, options?)` from the combined bundle. `options` is an
 optional object:
@@ -40,27 +40,13 @@ optional object:
 | `projectionManifests` | `object[]` | Bundler manifest fragments |
 | `dom` | `"shadow" \| "light"` | Unwrapped-component fallback; defaults to `"shadow"` |
 | `assetBase` | `string` | Public URL or path ending in `/` for the output. Stored in the protocol; a render can override it with `$webui.assetBase` |
-| `componentModules` | `Record<string, string>` | Module specifiers keyed by custom element tag, written verbatim in `lazy.webui.js` |
-| `modulesOut` | `string` | Virtual directory that will receive `lazy.webui.js`; relative specifiers start here, at the file map root by default |
+| `componentModules` | `Record<string, string>` | Module specifiers keyed by custom element tag, written verbatim in generated client modules |
+| `modulesOut` | `string` | Virtual directory that will receive generated client modules; relative specifiers start here, at the file map root by default |
 
-Unknown options throw. `buildApp` returns
-`{ protocol, lazyPackFiles, lazyScriptsModule?, warnings }`. `protocol` is a
-`Uint8Array`. Each `lazyPackFiles` item has `fileName`, `content`, `path`,
-`region`, `owner`, `trigger`, `hash`, `bytes`, `scripts`, `stylesheets`,
-`sharedPacks`, and `moduleChunks`, as
-in the [Node API](/build/integrations/node#lazy-template-packs); publish
-`content` at `path` in the output. WASM builds do not emit external Link CSS
-files (they default to `CssStrategy::Style` and support `.style.css` and
-`.module.css` overrides while rejecting `.link.css`), so `stylesheets` is always
-empty, and they do not measure brotli sizes, so items have no `brotliBytes`. `lazyScriptsModule` is
-`{ fileName, content, declaration, sidecars }` for the generated `lazy.webui.js`
-when the build has lazy regions. Write `fileName`, `declaration` (`{ fileName, content }`
-for `lazy.webui.d.ts`), and each `{ fileName, content }` entry in `sidecars`
-into `modulesOut` before bundling or serving, then import `lazy.webui.js`
-before `startRuntime()`; registration starts no component loads. A virtual
-component's module is its `<tag>.ts` file, else its `<tag>.js` file. Rendering
-needs no lazy API; the handler renders closed regions as references to their
-packs.
+Unknown options throw. `buildApp` returns `{ protocol, warnings }` (where
+`protocol` is a `Uint8Array`). WASM builds do not emit external Link CSS files
+(they default to `CssStrategy::Style` and support `.style.css` and `.module.css`
+overrides while rejecting `.link.css`). Rendering needs no lazy API.
 
 ## Building the WASM bundles
 
@@ -98,7 +84,6 @@ same bytes repeatedly.
 | `renderStream(stateJson, onChunk, options?)` | Invoke callbacks coalesced around a 16 KiB target |
 | `streamResponse(entry, requestPath, options?)` | Open a progressive [`StreamingSession`](#streamingsession) returning one `Uint8Array` per call |
 | `renderPartial(stateJson, entry, requestPath, inventoryHex)` | Return a complete JSON partial response with active-route projected state |
-| `renderComponentTemplates(componentTags, inventoryHex)` | Return requested template payloads and updated inventory |
 | `tokens()` | Return CSS token names in build order |
 
 For a service-worker example that drives a progressive session and prepares

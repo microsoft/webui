@@ -13,7 +13,6 @@ declare global {
     /** Base of compiler-emitted asset hrefs, such as the `css` list, when not the document. */
     assetBase?: string;
     chain?: unknown[];
-    inventory?: string;
     buildId?: string;
     styleInventory?: string;
     inventoryEpoch?: number;
@@ -21,6 +20,8 @@ declare global {
     css?: string[];
     styles?: string[];
     state?: Record<string, unknown>;
+    /** Scriptless `th: 1` static host component tags present on this document. */
+    staticHosts?: string[];
     templateHostExclusions?: Set<string>;
     componentStyles?: ComponentStyles;
   }
@@ -30,7 +31,6 @@ declare global {
     __webuiDocumentLinks?: (doc: Document, refresh?: boolean) => import('./route-links.js').DocumentLinkSource;
     __webuiCaptureStyles?: (nodes: ArrayLike<Node>) => void;
     __webuiRegisterComponentStyles?: (value: unknown, resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined) => Promise<void> | undefined;
-    __webuiPrepareTemplates?: (templates: Record<string, unknown>) => void;
     __webuiPrepareResources?: (
       ids: readonly string[],
       priority?: RequestPriority,
@@ -39,13 +39,6 @@ declare global {
       hrefs: readonly string[],
       priority?: RequestPriority,
     ) => Promise<void> | undefined;
-    __webuiPrefetchLazy?: (
-      region: string,
-      url: string,
-      styles?: readonly string[],
-    ) => void;
-    __webuiCollectTemplates?: (keep?: readonly string[]) => number;
-    __webuiRetainTemplate?: (tag: string) => unknown;
   }
 }
 
@@ -116,23 +109,10 @@ export interface RouterConfig {
   diagnostics?: (chain: RouteChainEntry[]) => void;
 
   /**
-   * URL for the component template endpoint used by `router.ensureLoaded()`.
-   * Component tags are appended as a comma-separated `t=` query parameter.
-   *
-   * @default "/_webui/templates"
-   * @example
-   * ```ts
-   * router.start({ templateEndpoint: '/api/templates' });
-   * // ensureLoaded fetches: /api/templates?t=tag1,tag2&inv=...
-   * ```
-   */
-  templateEndpoint?: string;
-
-  /**
    * Speculatively preload routes on link hover (`pointermove`) and keyboard
    * focus (`focusin`). When enabled, the router fetches the partial response
-   * and proactively warms the destination route's CSS, eager/idle lazy packs,
-   * and component JS modules before click/activation.
+   * and proactively warms the destination route's CSS and component JS modules
+   * before click/activation.
    *
    * Mouse pointers and keyboard focus trigger preload (touch taps fire too
    * late to benefit).

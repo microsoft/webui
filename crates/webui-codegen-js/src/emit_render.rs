@@ -379,7 +379,6 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
     if (ctx.ab !== null) { pre += (w ? ',"assetBase":' : '"assetBase":') + _jstr(ctx.ab); w = true; }
     pre += (w ? ',"componentStyles":' : '"componentStyles":') + cachedStyles.stylesEsc;
     if (plan.cssHrefsStr !== null) pre += ',"css":' + plan.cssHrefsStr;
-    pre += ',"inventory":' + _jstr(inv);
     if (ctx.nonce !== null) pre += ',"nonce":' + _jstr(ctx.nonce);
     pre += ',"state":';
     _bwStr(ctx.bw, pre);
@@ -475,7 +474,6 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
     if (plan.chainStr !== null) { pre += (w ? ',"chain":' : '"chain":') + plan.chainStr; w = true; }
     pre += (w ? ',"componentStyles":' : '"componentStyles":') + cachedStyles.stylesEsc;
     if (sh.cssHrefsStr !== null) pre += ',"css":' + sh.cssHrefsStr;
-    pre += ',"inventory":' + _jstr(inv);
     if (ctx.nonce !== null) pre += ',"nonce":' + _jstr(ctx.nonce);
     pre += ',"state":';
     _bwStr(ctx.bw, pre);

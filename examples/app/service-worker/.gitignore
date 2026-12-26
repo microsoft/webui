@@ -1,4 +1,5 @@
 dist-scripts/
+public/aot/
 public/protocol.bin
 public/webui-projection.json
 public/index.html

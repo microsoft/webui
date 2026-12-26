@@ -250,12 +250,6 @@ export function renderPartial(
   inventoryHex?: string,
 ): string;
 
-/** Produce component templates and styles JSON for on-demand loading. */
-export function renderComponentTemplates(
-  componentTags: string[],
-  inventoryHex?: string,
-): string;
-
 /** Return CSS custom property token names in build order. */
 export function tokens(): string[];
 "#;
@@ -288,7 +282,7 @@ mod tests {
         assert!(js.contains("export function renderStreaming("));
         assert!(js.contains("export function streamResponse("));
         assert!(js.contains("export function renderPartial("));
-        assert!(js.contains("export function renderComponentTemplates("));
+        assert!(!js.contains("export function renderComponentTemplates("));
         assert!(js.contains("export function tokens()"));
         assert!(!js.contains("new Function("));
         assert!(!js.contains("eval("));
@@ -327,7 +321,7 @@ mod tests {
         assert!(dts.contains("export function renderStreaming("));
         assert!(dts.contains("export function streamResponse("));
         assert!(dts.contains("export function renderPartial("));
-        assert!(dts.contains("export function renderComponentTemplates("));
+        assert!(!dts.contains("export function renderComponentTemplates("));
         assert!(dts.contains("export function tokens(): string[];"));
     }
 

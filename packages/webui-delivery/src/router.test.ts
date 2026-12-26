@@ -16,7 +16,7 @@ import { ensureComponentLoaded } from './loaders.js';
 import { NavigationCache, type PartialResponse } from './cache.js';
 import { setupPreloadListeners } from './preload.js';
 import {
-  registerInitialTemplatesAndStyles,
+  registerInitialResources,
   registerTemplatesAndStyles,
 } from './templates.js';
 import { findChangeLevel, sameRouteDeclaration } from './chain.js';
@@ -113,8 +113,7 @@ describe('WebUIRouter', () => {
   beforeEach(() => {
     savedWebui = globals().__webui;
     (globals() as any).__webui = {
-      templates: {},
-      inventory: '',
+      styleInventory: '',
       nonce: '',
       css: [],
       styles: [],
@@ -139,7 +138,7 @@ describe('WebUIRouter', () => {
       (globalThis as any).document.getElementById = (id: string) => {
         if (id !== 'webui-data') return null;
         return {
-          textContent: '{"inventory":"0c","nonce":"n","css":["a.css"],"styles":["x-card"],"state":{"title":"Hello"},"templates":{"greeting":{"h":"<p></p>"}},"chain":[{"component":"x-card","path":"/"}]}',
+          textContent: '{"styleInventory":"0c","nonce":"n","css":["a.css"],"styles":["x-card"],"state":{"title":"Hello"},"staticHosts":["greeting"],"chain":[{"component":"x-card","path":"/"}]}',
           remove() { removed = true; },
         };
       };
@@ -152,10 +151,10 @@ describe('WebUIRouter', () => {
         const router = new WebUIRouter();
         router.start({ loaders: { 'lazy-card': async () => {} } });
 
-        assert.equal(globals().__webui!.inventory, '0c');
+        assert.equal(globals().__webui!.styleInventory, '0c');
         assert.equal(globals().__webui!.nonce, 'n');
         assert.deepEqual(globals().__webui!.state, { title: 'Hello' });
-        assert.ok(globals().__webui!.templates?.greeting, 'template metadata should be loaded');
+        assert.deepEqual(globals().__webui!.staticHosts, ['greeting'], 'staticHosts should be loaded');
         assert.deepEqual(
           globals().__webui!.styles,
           ['x-card'],
@@ -178,137 +177,24 @@ describe('WebUIRouter', () => {
   });
 
   describe('gc', () => {
-    test('delegates template and inventory collection to the configured runtime', () => {
-      const router = new WebUIRouter();
-      const registry = globals().__webui!.templates!;
-      registry['shell'] = { h: '<div>Shell</div>' };
-      registry['page-x'] = { h: '<div>X</div>' };
-      registry['page-y'] = { h: '<div>Y</div>' };
-      const previous = window.__webuiCollectTemplates;
-      let collected = false;
-      window.__webuiCollectTemplates = keep => {
-        assert.deepEqual(keep, []);
-        collected = true;
-        for (const tag of Object.keys(registry)) delete registry[tag];
-        globals().__webui!.inventory = '';
-        return 3;
-      };
-      try {
-        router.gc();
-        assert.equal(collected, true);
-        assert.equal(registry['shell'], undefined, 'shell should be cleared');
-        assert.equal(registry['page-x'], undefined, 'page-x should be cleared');
-        assert.equal(registry['page-y'], undefined, 'page-y should be cleared');
-        assert.equal(globals().__webui!.inventory, '', 'inventory should be reset to empty');
-      } finally {
-        window.__webuiCollectTemplates = previous;
-      }
-    });
-
-    test('requires an ownership-aware collector before evicting WebUI metadata', () => {
-      const router = new WebUIRouter();
-      const registry = globals().__webui!.templates!;
-      registry['x-page'] = { h: '<p></p>' };
-      globals().__webui!.inventory = '01';
-      assert.throws(() => router.gc(), /ownership-aware cache adapter/);
-      assert.ok(registry['x-page']);
-      assert.equal(globals().__webui!.inventory, '01');
-    });
-
-    test('retains active pending and error resources for an offline boundary', () => {
-      const router = new WebUIRouter();
-      Object.defineProperty(router, 'activeChain', {
-        value: [{ pendingComponent: 'x-pending', errorComponent: 'x-error' }],
+    test('clears the navigation cache without disturbing document styleInventory', () => {
+      const cache = navigationCache({ staleTime: 60_000 });
+      cache.store('/cached', {
+        path: '/cached',
+        componentStyles: emptyComponentStyles(),
+        chain: [],
       });
-      const previous = window.__webuiCollectTemplates;
-      let retained: readonly string[] | undefined;
-      window.__webuiCollectTemplates = keep => { retained = keep; return 0; };
-      try {
-        router.gc();
-        assert.deepEqual(retained, ['x-pending', 'x-error']);
-      } finally {
-        window.__webuiCollectTemplates = previous;
-      }
+      const router = new WebUIRouter();
+      (router as any).navCache = cache;
+      globals().__webui!.styleInventory = '01';
+      router.gc();
+      assert.equal(cache.has('/cached'), false, 'navigation cache should be cleared');
+      assert.equal(globals().__webui!.styleInventory, '01', 'styleInventory remains intact');
     });
 
-    test('is a no-op when no templates are registered', () => {
+    test('is a no-op when no navigation cache is configured', () => {
       const router = new WebUIRouter();
-      const g = globals().__webui;
-      if (g) g.templates = undefined;
       router.gc(); // should not throw
-    });
-  });
-
-  describe('ensureLoaded ownership', () => {
-    test('an empty request before bootstrap is a no-op, not bootstrap for a nonempty request', async t => {
-      const previous = globals().__webui;
-      delete globals().__webui;
-      let requests = 0;
-      t.mock.method(globalThis, 'fetch', async () => { requests++; return Response.json({}); });
-      try {
-        const router = new WebUIRouter();
-        await router.ensureLoaded();
-        assert.equal(globals().__webui, undefined, 'an empty request must not initialize runtime state');
-        await assert.rejects(router.ensureLoaded('x-unbootstrapped'), TypeError);
-        assert.equal(globals().__webui, undefined, 'missing bootstrap must not be hidden for real requests');
-        assert.equal(requests, 0);
-      } finally {
-        globals().__webui = previous;
-      }
-    });
-
-    test('restores requested resident templates after collection during a shared missing fetch', async () => {
-      const router = new WebUIRouter();
-      const originalFetch = globalThis.fetch;
-      const originalCollect = window.__webuiCollectTemplates;
-      const originalRetain = window.__webuiRetainTemplate;
-      let respond!: (response: Response) => void;
-      const response = new Promise<Response>(resolve => { respond = resolve; });
-      const requested: string[] = [];
-      const resident = { v: 8, h: '<p>resident</p>' };
-      globals().__webui!.templates!['x-resident'] = resident;
-      globalThis.fetch = async input => {
-        requested.push(String(input));
-        return response;
-      };
-      window.__webuiRetainTemplate = () => undefined;
-      window.__webuiCollectTemplates = () => {
-        delete globals().__webui!.templates!['x-resident'];
-        globals().__webui!.inventory = '';
-        globals().__webui!.inventoryEpoch = 1;
-        return 1;
-      };
-      try {
-        const first = router.ensureLoaded('x-resident', 'x-missing');
-        const joined = router.ensureLoaded('x-resident', 'x-missing');
-        router.gc();
-        assert.equal(globals().__webui!.templates!['x-resident'], undefined);
-        respond(Response.json({ templates: { 'x-missing': { v: 8, h: '<p>missing</p>' } }, inventory: '03' }));
-        await Promise.all([first, joined]);
-        assert.equal(requested.length, 1, 'concurrent calls share the missing fetch');
-        assert.match(requested[0], /\?t=x-missing&/);
-        assert.equal(globals().__webui!.templates!['x-resident'], resident);
-        assert.ok(globals().__webui!.templates!['x-missing']);
-        assert.equal(globals().__webui!.inventory, '', 'old response bits stay invalidated');
-        router.gc();
-        assert.equal(globals().__webui!.templates!['x-resident'], undefined, 'completed calls do not pin templates');
-      } finally {
-        globalThis.fetch = originalFetch;
-        window.__webuiCollectTemplates = originalCollect;
-        window.__webuiRetainTemplate = originalRetain;
-      }
-    });
-
-    test('rejects an incomplete resource response without unbounded retries', async () => {
-      const originalFetch = globalThis.fetch;
-      let requests = 0;
-      globalThis.fetch = async () => { requests++; return Response.json({ templates: {} }); };
-      try {
-        await assert.rejects(new WebUIRouter().ensureLoaded('x-absent'), /x-absent.*missing/);
-        assert.equal(requests, 1);
-      } finally {
-        globalThis.fetch = originalFetch;
-      }
     });
   });
 
@@ -326,7 +212,7 @@ describe('WebUIRouter', () => {
       window.__webui = {
         chain: [],
         css: [],
-        inventory: '',
+        styleInventory: '',
         nonce: '',
         state: {},
         styles: [],
@@ -401,31 +287,6 @@ describe('WebUIRouter', () => {
 
       assert.equal((router as any).isInitialNavigation, false);
     });
-
-    test('clears in-flight loadPromises so the router can be restarted cleanly', async t => {
-      t.mock.timers.enable({ apis: ['setTimeout'] });
-      const router = new WebUIRouter();
-      // Initialize navCache so destroy() can call .clear()
-      (router as any).navCache = new NavigationCache({ staleTime: 0, gcTime: 300_000, maxEntries: 50 });
-
-      // Stub fetch to return a never-resolving promise (simulates in-flight request)
-      const origFetch = (globalThis as any).fetch;
-      (globalThis as any).fetch = () => new Promise<void>(() => {});
-
-      try {
-        // Start ensureLoaded without awaiting — leaves an in-flight promise in loadPromises
-        const loadPromises = (router as any).loadPromises as Map<string, Promise<void>>;
-        router.ensureLoaded('some-dialog');
-
-        assert.ok(loadPromises.size > 0, 'loadPromises should have in-flight entries');
-
-        router.destroy();
-
-        assert.equal(loadPromises.size, 0, 'destroy() should clear loadPromises for clean GC/restart');
-      } finally {
-        (globalThis as any).fetch = origFetch;
-      }
-    });
   });
 
   describe('aotRoutes loader integration', () => {
@@ -436,7 +297,7 @@ describe('WebUIRouter', () => {
       window.__webui = {
         chain: [],
         css: [],
-        inventory: '',
+        styleInventory: '',
         nonce: '',
         state: {},
         styles: [],
@@ -524,31 +385,24 @@ describe('WebUIRouter', () => {
     });
   });
 
-  describe('template registration in fetchPartial', () => {
-    test('template registration stores the compiled condition plan as data', () => {
+  describe('resource registration in fetchPartial', () => {
+    test('static-host registration publishes tags and notifies optional runtimes', () => {
       let registeredEvent = false;
       const onRegistered = () => {
         registeredEvent = true;
       };
-      window.addEventListener('webui:templates-registered', onRegistered);
+      window.addEventListener('webui:static-hosts-registered', onRegistered);
 
       try {
         registerTemplatesAndStyles({
-          templates: { 'test-comp': { h: '<div>hello</div>', c: [[[[0], ['ready']], 0, [0, 0]]] } },
+          staticHosts: ['test-comp'],
           componentStyles: emptyComponentStyles(),
         }, '', () => {});
 
-        const registry = globals().__webui!.templates!;
-        assert.ok(registry['test-comp'], 'template should be registered');
-        assert.equal(
-          (registry['test-comp'] as Record<string, string>).h,
-          '<div>hello</div>',
-          'template HTML should match',
-        );
-        assert.deepEqual((registry['test-comp'] as { c: unknown }).c, [[[[0], ['ready']], 0, [0, 0]]]);
-        assert.equal(registeredEvent, true, 'template registration should notify optional runtimes');
+        assert.deepEqual(window.__webui?.staticHosts, ['test-comp']);
+        assert.equal(registeredEvent, true, 'static-host registration should notify optional runtimes');
       } finally {
-        window.removeEventListener('webui:templates-registered', onRegistered);
+        window.removeEventListener('webui:static-hosts-registered', onRegistered);
       }
     });
 
@@ -580,16 +434,14 @@ describe('WebUIRouter', () => {
         );
 
         assert.equal(executed, false, 'non-HTML string template payloads must not execute');
-        assert.equal(globals().__webui?.templates?.['old-executable'], undefined);
       } finally {
         (globalThis as any).document.createElement = origCreateElement;
         (globalThis as any).document.head = origHead;
       }
     });
 
-    test('registers component styles and prepares plans before templates are announced', () => {
+    test('registers component styles before static hosts are announced', () => {
       const origBridge = window.__webuiRegisterComponentStyles;
-      const origPrepare = window.__webuiPrepareTemplates;
       const order: string[] = [];
       const tag = 'ordered-component';
       let styleRegistrations = 0;
@@ -599,18 +451,13 @@ describe('WebUIRouter', () => {
         announcedStyles = (event as CustomEvent<{
           componentStyles?: unknown;
         }>).detail.componentStyles;
-        assert.ok(globals().__webui?.templates?.[tag]);
+        assert.ok(window.__webui?.staticHosts?.includes(tag));
       };
-      window.addEventListener('webui:templates-registered', onRegistered);
+      window.addEventListener('webui:static-hosts-registered', onRegistered);
       window.__webuiRegisterComponentStyles = () => {
-        assert.equal(globals().__webui?.templates?.[tag], undefined);
+        assert.equal(window.__webui?.staticHosts?.includes(tag) ?? false, false);
         styleRegistrations++;
         order.push('styles');
-      };
-      window.__webuiPrepareTemplates = templates => {
-        assert.ok(templates[tag]);
-        assert.deepEqual((templates[tag] as { c: unknown }).c, [[[[0], ['ready']], 0, [0, 0]]]);
-        order.push('plans');
       };
 
       try {
@@ -623,10 +470,10 @@ describe('WebUIRouter', () => {
             },
             closures: { [tag]: [tag] },
           },
-          templates: { [tag]: { h: '<p>ordered</p>', c: [[[[0], ['ready']], 0, [0, 0]]] } },
+          staticHosts: [tag],
         }, '', () => {});
 
-        assert.deepEqual(order, ['styles', 'plans', 'event']);
+        assert.deepEqual(order, ['styles', 'event']);
         assert.equal(styleRegistrations, 1);
         assert.equal(
           announcedStyles,
@@ -634,37 +481,36 @@ describe('WebUIRouter', () => {
           'styles accepted by the framework bridge should not be registered again from the event',
         );
       } finally {
-        window.removeEventListener('webui:templates-registered', onRegistered);
+        window.removeEventListener('webui:static-hosts-registered', onRegistered);
         window.__webuiRegisterComponentStyles = origBridge;
-        window.__webuiPrepareTemplates = origPrepare;
-        delete globals().__webui?.templates?.[tag];
+        delete window.__webui?.staticHosts;
       }
     });
 
-    test('registers initial component styles before announcing bootstrap templates', () => {
+    test('registers initial component styles before announcing bootstrap static hosts', () => {
       const originalBridge = window.__webuiRegisterComponentStyles;
       const order: string[] = [];
       const styles = emptyComponentStyles();
-      const templates = { 'initial-card': { h: '<p>Initial</p>' } };
+      const staticHosts = ['initial-card'];
       const onRegistered = (): void => {
-        order.push('templates');
+        order.push('staticHosts');
       };
-      window.addEventListener('webui:templates-registered', onRegistered);
+      window.addEventListener('webui:static-hosts-registered', onRegistered);
       window.__webuiRegisterComponentStyles = (value: unknown) => {
         assert.strictEqual(value, styles);
         order.push('styles');
       };
 
       try {
-        registerInitialTemplatesAndStyles(templates, styles);
-        assert.deepEqual(order, ['styles', 'templates']);
+        registerInitialResources(staticHosts, styles);
+        assert.deepEqual(order, ['styles', 'staticHosts']);
       } finally {
-        window.removeEventListener('webui:templates-registered', onRegistered);
+        window.removeEventListener('webui:static-hosts-registered', onRegistered);
         window.__webuiRegisterComponentStyles = originalBridge;
       }
     });
 
-    test('keeps component styles in the template event when the framework bridge is absent', () => {
+    test('keeps component styles in the static-host event when the framework bridge is absent', () => {
       const origBridge = window.__webuiRegisterComponentStyles;
       const previousStyles = window.__webui!.componentStyles;
       const tag = 'fallback-event-component';
@@ -684,22 +530,22 @@ describe('WebUIRouter', () => {
       };
       window.__webuiRegisterComponentStyles = undefined;
       delete window.__webui!.componentStyles;
-      window.addEventListener('webui:templates-registered', onRegistered);
+      window.addEventListener('webui:static-hosts-registered', onRegistered);
 
       try {
         registerTemplatesAndStyles({
           componentStyles,
-          templates: { [tag]: { h: '<p>fallback</p>' } },
+          staticHosts: [tag],
         }, '', () => {});
 
         assert.equal(announcedStyles, componentStyles);
         assert.equal(window.__webui!.componentStyles, componentStyles);
       } finally {
-        window.removeEventListener('webui:templates-registered', onRegistered);
+        window.removeEventListener('webui:static-hosts-registered', onRegistered);
         window.__webuiRegisterComponentStyles = origBridge;
         if (previousStyles) window.__webui!.componentStyles = previousStyles;
         else delete window.__webui!.componentStyles;
-        delete globals().__webui?.templates?.[tag];
+        delete window.__webui?.staticHosts;
       }
     });
 
@@ -746,7 +592,7 @@ describe('WebUIRouter', () => {
       delete window.__webui!.componentStyles;
 
       try {
-        registerInitialTemplatesAndStyles({}, {
+        registerInitialResources(undefined, {
           version: 1,
           strategy: 'style',
           resources: { 'card-a': { kind: 'style', css: null } },
@@ -825,7 +671,7 @@ describe('WebUIRouter', () => {
       }
     });
 
-    test('fetchPartial forwards componentStyles and condition plans without a script', async () => {
+    test('fetchPartial forwards componentStyles and staticHosts without a script', async () => {
       const origFetch = (globalThis as any).fetch;
       const origCreateElement = (globalThis as any).document.createElement;
       const origQuerySelector = (globalThis as any).document.querySelector;
@@ -854,13 +700,10 @@ describe('WebUIRouter', () => {
             },
             closures: { alpha: ['alpha'], beta: ['beta'] },
           },
-          templates: {
-            alpha: { h: '<div>a</div>', c: [[[[0], ['ready']], 0, [0, 0]]] },
-            beta: { h: '<div>b</div>', c: [[[[1], ['ready']], 0, [0, 0]]] },
-          },
+          staticHosts: ['alpha', 'beta'],
           path: '/',
           chain: [],
-          inventory: 'ff',
+          styleInventory: 'ff',
         }),
       });
 
@@ -894,17 +737,13 @@ describe('WebUIRouter', () => {
 
         assert.ok(result, 'should return partial data');
         assert.deepEqual(order, ['styles']);
-        const templates = globals().__webui?.templates as Record<string, { c: unknown }>;
-        assert.deepEqual(templates.alpha.c, [[[[0], ['ready']], 0, [0, 0]]]);
-        assert.deepEqual(templates.beta.c, [[[[1], ['ready']], 0, [0, 0]]]);
+        assert.deepEqual(window.__webui?.staticHosts, ['alpha', 'beta']);
+        assert.equal(window.__webui?.styleInventory, 'ff');
         assert.equal(
           (receivedComponentStyles as { strategy?: string } | undefined)?.strategy,
           'module',
           'the module componentStyles catalog should reach the registration bridge',
         );
-        // Templates actually registered
-        assert.ok(globals().__webui?.templates?.['alpha'], 'alpha template should register');
-        assert.ok(globals().__webui?.templates?.['beta'], 'beta template should register');
       } finally {
         window.__webuiRegisterComponentStyles = origBridge;
         (globalThis as any).fetch = origFetch;
@@ -927,12 +766,9 @@ describe('WebUIRouter', () => {
         json: async () => ({
           state: {},
           componentStyles: { version: 1, strategy: 'style', resources: {}, closures: {} },
-          templates: {
-            'link-comp': { h: '<div></div>' },
-          },
           path: '/',
           chain: [],
-          inventory: 'ff',
+          styleInventory: 'ff',
         }),
       });
 
@@ -965,7 +801,7 @@ describe('WebUIRouter', () => {
 
         // No style tags or scripts should be appended when there are no closures
         assert.deepEqual(appendedTags, [], 'no DOM nodes should be appended');
-        assert.ok(globals().__webui?.templates?.['link-comp'], 'template should register');
+        assert.equal(window.__webui?.styleInventory, 'ff', 'styleInventory should update');
       } finally {
         (globalThis as any).fetch = origFetch;
         (globalThis as any).document.createElement = origCreateElement;
@@ -1825,7 +1661,6 @@ describe('WebUIRouter', () => {
           basePath: '',
           excludePaths: [],
           currentRequestPath: '/',
-          inventory: '',
           hasCache: () => false,
           storeCache: () => {},
           fetchPartial: async () => null,
@@ -1847,12 +1682,11 @@ describe('WebUIRouter', () => {
       }
     });
 
-    test('focusin and pointermove prewarm route JS loaders, Link CSS closures, and lazy packs without calling static loader()', async () => {
+    test('focusin and pointermove prewarm route JS loaders and Link CSS closures without calling static loader()', async () => {
       const docListeners = new Map<string, (event: unknown) => void>();
       const origAddEventListener = (globalThis as any).document.addEventListener;
       const origRemoveEventListener = (globalThis as any).document.removeEventListener;
       const origPrepareResources = window.__webuiPrepareResources;
-      const origPrefetchLazy = window.__webuiPrefetchLazy;
       (globalThis as any).document.addEventListener = (type: string, fn: (event: unknown) => void) => {
         docListeners.set(type, fn);
       };
@@ -1863,7 +1697,6 @@ describe('WebUIRouter', () => {
       const fetched: string[] = [];
       const loadedModules: string[] = [];
       const preparedResources: Array<[readonly string[], RequestPriority | undefined]> = [];
-      const prefetchedPacks: Array<[string, string, readonly string[] | undefined]> = [];
       const cached: string[] = [];
       let staticLoaderCalled = false;
 
@@ -1871,24 +1704,7 @@ describe('WebUIRouter', () => {
         preparedResources.push([ids, priority]);
         return undefined;
       };
-      window.__webuiPrefetchLazy = (region, url, styles) => {
-        prefetchedPacks.push([region, url, styles]);
-      };
 
-      const machinesTemplate = {
-        v: 8,
-        h: '<machine-card></machine-card>',
-        d: ['machine-card'],
-        lp: {
-          'machines-page::lazy:@0': '_webui/packs/machines-page.1234.json',
-          'machines-page::lazy:@1': '_webui/packs/machines-page.demand.json',
-        },
-        lc: { 'machines-page::lazy:@0': ['machines-pack.css'] },
-        c: [
-          [[[], []], 'machines-page::lazy:@0', [0, 0], 3],
-          [[[], []], 'machines-page::lazy:@1', [0, 1], 4],
-        ],
-      };
       const loaderPromises = new Map<string, Promise<void>>();
       const loaders: Record<string, () => Promise<unknown>> = {
         'machines-page': async () => {
@@ -1903,9 +1719,6 @@ describe('WebUIRouter', () => {
             }
             return origGet(name);
           };
-        },
-        'machine-card': async () => {
-          loadedModules.push('machine-card');
         },
       };
 
@@ -1924,7 +1737,6 @@ describe('WebUIRouter', () => {
             return {
               path: p,
               chain: [{ component: 'machines-page', path: '/machines', params: {} }],
-              templates: { 'machines-page': machinesTemplate },
               componentStyles: emptyComponentStyles(),
             };
           },
@@ -1951,23 +1763,18 @@ describe('WebUIRouter', () => {
         docListeners.get('focusin')?.(makeFocus('/machines', {}, false));
         assert.deepEqual(fetched, []);
 
-        // Valid focusin triggers partial fetch + warms route JS, descendant JS, CSS, and lazy pack.
+        // Valid focusin triggers partial fetch + warms route JS and CSS.
         docListeners.get('focusin')?.(makeFocus('/machines'));
         await new Promise(resolve => setImmediate(resolve));
         await new Promise(resolve => setImmediate(resolve));
 
         assert.deepEqual(fetched, ['/machines']);
         assert.deepEqual(cached, ['/machines']);
-        assert.deepEqual(loadedModules, ['machines-page', 'machine-card']);
+        assert.deepEqual(loadedModules, ['machines-page']);
         assert.equal(staticLoaderCalled, false, 'preload must never invoke static loader()');
         assert.equal(preparedResources.length, 1);
-        assert.deepEqual(preparedResources[0][0], ['machines-page', 'machine-card']);
+        assert.deepEqual(preparedResources[0][0], ['machines-page']);
         assert.equal(preparedResources[0][1], 'low');
-        assert.deepEqual(prefetchedPacks, [[
-          'machines-page::lazy:@0',
-          '_webui/packs/machines-page.1234.json',
-          ['machines-pack.css'],
-        ]]);
 
         // Subsequent hover on already-cached path is skipped.
         docListeners.get('pointermove')?.({
@@ -1981,121 +1788,6 @@ describe('WebUIRouter', () => {
         (globalThis as any).document.removeEventListener = origRemoveEventListener;
         (globalThis as any).customElements.get = origCustomGet;
         window.__webuiPrepareResources = origPrepareResources;
-        window.__webuiPrefetchLazy = origPrefetchLazy;
-      }
-    });
-
-    test('warmRouteLazyPacks expands transitive d closure while keeping JS/CSS warming bounded to route and direct deps', async () => {
-      const docListeners = new Map<string, (event: unknown) => void>();
-      const origAddEventListener = (globalThis as any).document.addEventListener;
-      const origRemoveEventListener = (globalThis as any).document.removeEventListener;
-      const origPrepareResources = window.__webuiPrepareResources;
-      const origPrefetchLazy = window.__webuiPrefetchLazy;
-      (globalThis as any).document.addEventListener = (type: string, fn: (event: unknown) => void) => {
-        docListeners.set(type, fn);
-      };
-      (globalThis as any).document.removeEventListener = (type: string) => {
-        docListeners.delete(type);
-      };
-
-      const loadedModules: string[] = [];
-      const preparedStyles: Array<[readonly string[], RequestPriority | undefined]> = [];
-      const prefetchedPacks: Array<[string, string, readonly string[] | undefined]> = [];
-      window.__webuiPrepareResources = (ids, priority) => {
-        preparedStyles.push([ids, priority]);
-        return undefined;
-      };
-      window.__webuiPrefetchLazy = (region, url, styles) => {
-        prefetchedPacks.push([region, url, styles]);
-      };
-
-      // A -> B -> C (with cycle C -> A), plus an inactive sibling boundary `error-display`
-      // delivered alongside the partial.
-      const compB = { v: 8, h: '<comp-c></comp-c>', d: ['comp-c'] };
-      const compC = {
-        v: 8,
-        h: '',
-        d: ['page-a'],
-        lp: {
-          'comp-c::lazy:@0': '_webui/packs/comp-c.eager.json',
-          'comp-c::lazy:@1': '_webui/packs/comp-c.demand.json',
-        },
-        lc: { 'comp-c::lazy:@0': ['comp-c-pack.css'] },
-        c: [
-          [[[], []], 'comp-c::lazy:@0', [0, 0], 3],
-          [[[], []], 'comp-c::lazy:@1', [0, 1], 4],
-        ],
-      };
-      const errorBoundary = {
-        v: 8,
-        h: '',
-        lp: { 'error-display::lazy:@0': '_webui/packs/error.eager.json' },
-        c: [[[[], []], 'error-display::lazy:@0', [0, 0], 3]],
-      };
-      globals().__webui!.templates = { 'comp-b': compB };
-
-      const loaders: Record<string, () => Promise<unknown>> = {
-        'page-a': async () => { loadedModules.push('page-a'); },
-        'comp-b': async () => { loadedModules.push('comp-b'); },
-        'comp-c': async () => { loadedModules.push('comp-c'); },
-        'error-display': async () => { loadedModules.push('error-display'); },
-      };
-
-      try {
-        const cleanup = setupPreloadListeners({
-          basePath: '',
-          excludePaths: [],
-          currentRequestPath: '/',
-          loaders,
-          loaderPromises: new Map(),
-          hasCache: () => false,
-          storeCache: () => {},
-          fetchPartial: async (p) => ({
-            path: p,
-            chain: [{ component: 'page-a', path: '/a', params: {} }],
-            templates: {
-              'page-a': { v: 8, h: '<comp-b></comp-b>', d: ['comp-b'] },
-              'comp-c': compC,
-              'error-display': errorBoundary,
-            },
-            componentStyles: emptyComponentStyles(),
-          }),
-        });
-
-        docListeners.get('pointermove')?.({
-          pointerType: 'mouse',
-          composedPath: () => [{
-            tagName: 'A',
-            origin: location.origin,
-            pathname: '/a',
-            search: '',
-            getAttribute: (name: string) => name === 'href' ? '/a' : null,
-          }],
-        });
-        await new Promise(resolve => setImmediate(resolve));
-        await new Promise(resolve => setImmediate(resolve));
-
-        assert.deepEqual(
-          loadedModules,
-          ['page-a', 'comp-b'],
-          'JS module warming remains bounded to route and direct dependencies even when delivered includes comp-c and error-display',
-        );
-        assert.deepEqual(
-          preparedStyles,
-          [[['page-a', 'comp-b'], 'low']],
-          'stylesheet warming remains bounded to route and direct dependencies',
-        );
-        assert.deepEqual(
-          prefetchedPacks,
-          [['comp-c::lazy:@0', '_webui/packs/comp-c.eager.json', ['comp-c-pack.css']]],
-          'transitive eager lazy pack is warmed while demand and inactive sibling boundary packs stay deferred',
-        );
-        cleanup();
-      } finally {
-        (globalThis as any).document.addEventListener = origAddEventListener;
-        (globalThis as any).document.removeEventListener = origRemoveEventListener;
-        window.__webuiPrepareResources = origPrepareResources;
-        window.__webuiPrefetchLazy = origPrefetchLazy;
       }
     });
 
@@ -2144,7 +1836,6 @@ describe('WebUIRouter', () => {
           fetchPartial: async (p) => ({
             path: p,
             chain: [{ component: 'page-b', path: '/b', params: {} }],
-            templates: {},
             componentStyles: emptyComponentStyles(),
           }),
         });
@@ -2168,7 +1859,7 @@ describe('WebUIRouter', () => {
       }
     });
 
-    test('unrelated webui:templates-registered events during or after an active preload are ignored, while correlated onMetadata warms before readiness resolves', async () => {
+    test('unrelated webui:static-hosts-registered events during or after an active preload are ignored, while correlated onMetadata warms before readiness resolves', async () => {
       const docListeners = new Map<string, (event: unknown) => void>();
       const winListeners: string[] = [];
       const origDocAdd = (globalThis as any).document.addEventListener;
@@ -2196,7 +1887,7 @@ describe('WebUIRouter', () => {
           return {
             path: '/a',
             chain: [{ component: 'route-a', path: '/a', params: {} }],
-            templates: { 'route-a': { v: 8, h: '' } },
+            staticHosts: ['route-a'],
             componentStyles: emptyComponentStyles(),
           };
         },
@@ -2229,9 +1920,9 @@ describe('WebUIRouter', () => {
         });
 
         assert.equal(
-          winListeners.includes('webui:templates-registered'),
+          winListeners.includes('webui:static-hosts-registered'),
           false,
-          'preload must not subscribe to global webui:templates-registered events (avoids warming overlapping lazy-region or ensureLoaded registrations)',
+          'preload must not subscribe to global webui:static-hosts-registered events',
         );
 
         docListeners.get('pointermove')?.({

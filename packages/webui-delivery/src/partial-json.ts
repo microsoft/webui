@@ -12,7 +12,7 @@ import type { TemplateResourceResponse } from './templates.js';
 export interface PartialResourceContext {
   readonly nonce: string;
   readonly injectedCss: Set<string>;
-  updateInventory(inventory: string, styleInventory?: string): void;
+  updateInventory(styleInventory: string): void;
   onMetadata?(data: TemplateResourceResponse): void;
 }
 
@@ -38,7 +38,7 @@ export async function preparePartial<T extends TemplateResourceResponse = Templa
   }
   const partial = data as T;
   const ready = registerTemplatesAndStyles(
-    partial, context.nonce, (inventory, styles) => context.updateInventory(inventory, styles),
+    partial, context.nonce, styles => context.updateInventory(styles),
   );
   injectCssLinks(partial, context.injectedCss);
   context.onMetadata?.(partial);

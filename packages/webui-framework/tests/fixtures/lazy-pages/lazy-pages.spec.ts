@@ -396,18 +396,18 @@ function bootstrap(html: string) {
   if (script < 0) throw new Error('Routed SSR must publish bootstrap metadata.');
   const start = html.indexOf('>', script) + 1;
   const end = html.indexOf('</script>', start);
-  const meta: { chain: { component: string }[]; inventory: string; buildId: string } =
+  const meta: { chain: { component: string }[]; styleInventory?: string; buildId: string } =
     JSON.parse(html.slice(start, end));
   return {
     chain: meta.chain.map(entry => entry.component),
-    inventory: meta.inventory,
+    styleInventory: meta.styleInventory,
     buildId: meta.buildId,
   };
 }
 
 async function navigate(page: Page, path: string): Promise<{
-  requestInventory: string | undefined;
-  data: { buildId: string; inventory: string; chain: { component: string }[]; templates: Record<string, unknown> };
+  requestStyleInventory: string | undefined;
+  data: { buildId: string; styleInventory?: string; chain: { component: string }[] };
 }> {
   const response = page.waitForResponse(response =>
     new URL(response.url()).pathname === path
@@ -417,7 +417,7 @@ async function navigate(page: Page, path: string): Promise<{
   const partial = await response;
   expect(partial.ok()).toBe(true);
   return {
-    requestInventory: partial.request().headers()['x-webui-inventory'],
+    requestStyleInventory: partial.request().headers()['x-webui-style-inventory'],
     data: await partial.json(),
   };
 }
@@ -433,7 +433,6 @@ test('real router: SSR chain, partial navigation and hover stay isolated across 
   await expect(page.locator('routed-shell main routed-home h2')).toHaveText('Home from SSR');
   const initial = bootstrap(await document.text());
   expect(initial.chain).toEqual(['routed-shell', 'routed-home']);
-  expect(initial.inventory).toBeTruthy();
   expect(initial.buildId).toBeTruthy();
   expect(requests).not.toContain(behavior(graph, 'preview-page'));
   expect(requests).not.toContain(behavior(graph, 'unrelated-page'));
@@ -446,10 +445,9 @@ test('real router: SSR chain, partial navigation and hover stay isolated across 
 
   const first = await navigate(page, '/lazy-routes/preview');
   await activeRoute(page, 'preview-page');
-  expect(first.requestInventory).toBe(initial.inventory);
+  if (initial.styleInventory) expect(first.requestStyleInventory).toBe(initial.styleInventory);
   expect(first.data.buildId).toBe(initial.buildId);
   expect(first.data.chain.map(entry => entry.component)).toEqual(['routed-shell', 'preview-page']);
-  expect(first.data.templates).toHaveProperty('preview-page');
   await expect(page.locator('preview-page .preview')).toBeVisible();
   expect(requests).toContain(behavior(graph, 'preview-page'));
   expect(requests).not.toContain(behavior(graph, 'unrelated-page'));
@@ -487,15 +485,12 @@ test('real router: SSR chain, partial navigation and hover stay isolated across 
   await expect(page.locator('unrelated-page .unrelated')).toBeVisible();
   expect(requests).toContain(behavior(graph, 'unrelated-page'));
   expect(requests).not.toContain(behavior(graph, 'unrelated-panel'));
-  const epoch = await page.evaluate(() => window.__webui?.inventoryEpoch ?? 0);
   await page.evaluate(() =>
     (window as unknown as { lazyRouteRouter: { gc(): void } }).lazyRouteRouter.gc(),
   );
   await expect(page.locator('unrelated-page .unrelated')).toBeVisible();
-  expect(await page.evaluate(() => window.__webui?.inventoryEpoch)).toBe(epoch + 1);
   const returning = await navigate(page, '/lazy-routes/preview');
   await activeRoute(page, 'preview-page');
-  expect(returning.data.templates).toHaveProperty('preview-page');
   expect(returning.data.buildId).toBe(initial.buildId);
   await expect(page.locator('body')).toHaveAttribute('data-document', 'original');
   await expect(page.locator('help-panel')).toHaveCount(0);
@@ -513,38 +508,6 @@ test('real router: SSR chain, partial navigation and hover stay isolated across 
   for (const index of [1, 2, 3, 4]) expect(requests).not.toContain(pack(graph, 'preview-page', index));
   expect(requests).not.toContain(pack(graph, 'unrelated-page', 0));
   expect(errors).toEqual([]);
-});
-
-test('real router: ensureLoaded retains resident ownership across collection and a held missing fetch', async ({ page }) => {
-  await page.goto('/lazy-routes/');
-  await activeRoute(page, 'routed-home');
-  const held = Promise.withResolvers<void>();
-  await page.route('**/lazy-routes/templates?*', async route => {
-    await held.promise;
-    await route.continue();
-  });
-  const request = page.waitForRequest('**/lazy-routes/templates?*');
-  await page.evaluate(() => {
-    const router = (window as unknown as { lazyRouteRouter: { ensureLoaded(...tags: string[]): Promise<void> } }).lazyRouteRouter;
-    Object.assign(window, { ensureResident: router.ensureLoaded('routed-home', 'sibling-panel') });
-  });
-  expect(new URL((await request).url()).searchParams.get('t')).toBe('sibling-panel');
-  await page.evaluate(() =>
-    (window as unknown as { lazyRouteRouter: { gc(): void } }).lazyRouteRouter.gc(),
-  );
-  expect(await page.evaluate(() => !!window.__webui?.templates?.['routed-home'])).toBe(false);
-  held.resolve();
-  await page.evaluate(() => (window as unknown as { ensureResident: Promise<void> }).ensureResident);
-  expect(await page.evaluate(() => ({
-    resident: !!window.__webui?.templates?.['routed-home'],
-    missing: !!window.__webui?.templates?.['sibling-panel'],
-    inventory: window.__webui?.inventory,
-  }))).toEqual({ resident: true, missing: true, inventory: '' });
-  await expect(page.locator('routed-home')).toBeVisible();
-  await page.evaluate(() =>
-    (window as unknown as { lazyRouteRouter: { gc(): void } }).lazyRouteRouter.gc(),
-  );
-  expect(await page.evaluate(() => !!window.__webui?.templates?.['routed-home'])).toBe(false);
 });
 
 test('real router: direct SSR preview resolves its page loader without fetching closed bodies', async ({ page }) => {

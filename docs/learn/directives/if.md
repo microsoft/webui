@@ -23,10 +23,9 @@ The welcome message renders when `isLoggedIn` is truthy in the current state.
 
 ## Lazy bodies
 
-Add `lazy` to retain an ordinary template body in the protocol without
-delivering it with the page while its condition is false. The build emits the
-body as a static template pack that the framework loads when the condition
-becomes true:
+Add `lazy` to keep an ordinary template body out of the startup client bundle
+while its condition is false. The build compiles the body into a code-split ES
+module that loads on demand when the condition becomes true:
 
 ```html
 <if condition="settingsReady" lazy>
@@ -36,10 +35,7 @@ becomes true:
 ```
 
 Bare `lazy` (or `lazy="demand"`) loads on demand when the condition becomes true,
-or warms ahead of time when code calls `$prefetch()` (full template and script
-preparation) or `prefetchLazy()` (defaults to `'assets-only'` HTTP/disk cache
-warming; pass `mode: 'ready'` for full preparation - see
-[steerable low-memory prefetch](../lazy#steerable-low-memory-prefetch-prefetchlazy)).
+or warms ahead of time when code calls `$prefetch()`.
 Use `lazy="intent"` to prefetch on interaction anywhere inside the owning
 component, `lazy="idle"` when the browser is idle, or `lazy="eager"` right after
 startup. An initially true condition still renders on the server. The body keeps
@@ -53,12 +49,9 @@ fragments (`< 1-2 KiB` gzipped), icons, skeletons, or error states. Do not nest
 `<if lazy>` when the inner branch activates on the same render or click as the
 outer branch or for tiny sub-UI inside an already-lazy component; reserve nested
 `<if lazy>` for genuinely heavy sub-surfaces opened by a distinct secondary user
-interaction, paired with `@pointerenter` / `@focus` prefetching
-(`prefetchLazy(this, { path, mode: 'ready' })` after the outer body loads for
-same-template nesting, or the child component's own `$prefetch(path)` when a
-separate component owns the inner region). See [lazy template bodies](../lazy)
-for setup, boundary design, triggers, prefetching from code, failures, styles,
-and hosting packs.
+interaction, paired with `@pointerenter` / `@focus` `$prefetch(path)`. See
+[lazy template bodies](../lazy) for setup, boundary design, triggers,
+prefetching from code, failures, and styles.
 
 ## Condition Expressions
 

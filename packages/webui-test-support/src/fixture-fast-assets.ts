@@ -32,15 +32,11 @@ export async function prepareFastAssets(
     for (let i = 0; i < compiled.cssFiles.length; i += 2) css.set(compiled.cssFiles[i], compiled.cssFiles[i + 1]);
   }
   return ({ url, send }): boolean => {
-    const resource = url.pathname.startsWith('/fast-assets/templates/') || url.pathname.startsWith('/fast-assets/partial/');
+    const resource = url.pathname.startsWith('/fast-assets/partial/');
     const version = resource ? url.pathname.split('/').at(-1)! : url.searchParams.get('version') ?? '3';
     const empty = !resource && url.searchParams.has('empty');
     const protocol = protocols.get(version);
     if (!protocol) return false;
-    if (url.pathname.startsWith('/fast-assets/templates/')) {
-      send(200, protocol.renderComponentTemplates(['review-fast-card'], ''), 'application/json');
-      return true;
-    }
     if (url.pathname.startsWith('/fast-assets/partial/')) {
       send(200, protocol.renderPartial({ count: 1 }, 'page.html', '/nested/', ''), 'application/json');
       return true;

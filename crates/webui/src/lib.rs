@@ -94,9 +94,9 @@ pub use webui_handler::{
     with_thread_local_tape, write_mpa_head_tags, BoundaryDescriptor, BoundaryInstanceId,
     BoundaryKey, BoundaryMode, FlushWriter, HandlerError, JsonTape, JsonTapeBuf,
     MpaNavigationConfig, OwnedJsonTape, Protocol, RenderOptions, ResponseWriter, SessionOptions,
-    SharedTemplatesModule, SpanInstanceId, SpeculationAction, SpeculationEagerness, StateArrayRef,
-    StateKind, StateObject, StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus,
-    StreamStep, StreamingResponse, StreamingSession, StreamingState, TapeError, WebUIHandler,
+    SpanInstanceId, SpeculationAction, SpeculationEagerness, StateArrayRef, StateKind, StateObject,
+    StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus, StreamStep, StreamingResponse,
+    StreamingSession, StreamingState, TapeError, WebUIHandler,
 };
 #[doc(hidden)]
 pub use webui_handler::{
@@ -1632,19 +1632,13 @@ mod tests {
                 writer.buf
             );
             assert_eq!(writer.buf.contains("Nested settings content"), shown);
-            // A closed region's stylesheet is only listed beside its pack path
-            // for preloading; nothing links or registers it.
             assert!(
-                writer
-                    .buf
-                    .contains(r#""lc":{"app-shell::lazy:@0":["settings-panel.css"]}"#),
-                "{}",
+                !writer.buf.contains(r#""templates":"#),
+                "AOT-only SSR must not embed interpreted templates JSON: {}",
                 writer.buf
             );
             assert_eq!(writer.buf.contains(r#"href="settings-panel.css""#), shown);
             assert_eq!(writer.buf.contains(r#""href":"settings-panel.css""#), shown);
-            assert_eq!(writer.buf.contains(r#""settings-panel":{"h":"#), shown);
-            assert_eq!(writer.buf.contains(r#""settings-child":{"h":"#), shown);
             let head = writer.buf.split("</head>").next().expect("document head");
             assert_eq!(head.contains("settings-panel.css"), shown);
         }
@@ -2130,10 +2124,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(writer.buf.contains("Streamed inline body"), shown);
-            assert_eq!(
-                writer.buf.contains(r#""stream-owner::lazy:@0":{"h":"#),
-                shown
-            );
+            assert!(!writer.buf.contains(r#""templates":"#));
         }
     }
 
@@ -2532,7 +2523,8 @@ mod tests {
             .unwrap();
         assert!(writer.buf.contains("Server rendered"));
         assert!(writer.buf.contains(r#""state":{}"#));
-        assert!(writer.buf.contains(r#""templates":{"demo-card":"#));
+        assert!(writer.buf.contains(r#""staticHosts":["demo-card"]"#));
+        assert!(!writer.buf.contains(r#""templates":"#));
     }
 
     #[test]
@@ -2884,8 +2876,13 @@ mod tests {
         };
         let first = partial(input, "/choose", "");
         assert_eq!(first["state"], expected);
-        let cached = partial(input, "/choose", first["inventory"].as_str().unwrap());
-        assert_eq!(cached["templates"], serde_json::json!({}));
+        assert!(first.get("templates").is_none());
+        let cached = partial(
+            input,
+            "/choose",
+            first["styleInventory"].as_str().unwrap_or_default(),
+        );
+        assert!(cached.get("templates").is_none());
         assert_eq!(cached["state"], expected);
         let owned = protocol
             .prepare_partial(state.clone(), "index.html", "/choose", "")
@@ -5335,12 +5332,9 @@ mod tests {
             "handler Shadow-root resource should use the asset base: {}",
             writer.buf
         );
-        let payload = protocol
-            .render_component_templates(&["my-card"], "")
-            .expect("component resource payload");
         assert_eq!(
-            payload["componentStyles"]["resources"]["my-card"]["href"],
-            filename.as_str()
+            result.protocol.component_style_resource("my-card"),
+            Some(filename.as_str())
         );
     }
 

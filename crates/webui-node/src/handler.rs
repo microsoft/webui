@@ -792,48 +792,6 @@ impl Protocol {
             .map_err(|e| NapiError::from_reason(format!("render_partial failed: {e}")))
     }
 
-    /// Render component templates and styles for on-demand loading.
-    #[napi]
-    pub fn render_component_templates(
-        &self,
-        component_tags: Vec<String>,
-        inventory_hex: String,
-    ) -> napi::Result<String> {
-        let tag_refs: Vec<&str> = component_tags.iter().map(String::as_str).collect();
-        let result = self
-            .inner
-            .render_component_templates(&tag_refs, &inventory_hex)
-            .map_err(|e| {
-                NapiError::from_reason(format!("render_component_templates failed: {e}"))
-            })?;
-        serde_json::to_string(&result)
-            .map_err(|e| NapiError::from_reason(format!("JSON serialize error: {e}")))
-    }
-
-    /// Render an immutable ES module registering all non-lazy component templates
-    /// reachable from `entry_id` and its routes.
-    #[napi]
-    pub fn render_shared_templates_module(
-        &self,
-        entry_id: Option<String>,
-    ) -> napi::Result<JsSharedTemplatesModule> {
-        let entry = entry_id.as_deref().unwrap_or("index.html");
-        let module = self
-            .inner
-            .render_shared_templates_module(entry)
-            .map_err(|e| {
-                NapiError::from_reason(format!("render_shared_templates_module failed: {e}"))
-            })?;
-        Ok(JsSharedTemplatesModule {
-            file_name: module.file_name,
-            content: module.content,
-            build_id: module.build_id,
-            inventory: module.inventory,
-            cookie_value: module.cookie_value,
-            components: module.components,
-        })
-    }
-
     /// Return CSS token names in build order.
     #[napi]
     pub fn tokens(&self) -> Vec<String> {
@@ -911,23 +869,6 @@ pub struct JsRenderExtraOptions {
     pub inventory: Option<String>,
     /// Client style-resource inventory (`"<buildId>:<hex>"` or raw `"<hex>"`).
     pub style_inventory: Option<String>,
-}
-
-/// Immutable ES module registering a protocol's non-lazy component templates.
-#[napi(object)]
-pub struct JsSharedTemplatesModule {
-    /// Content-addressed file name (e.g. `"templates.8f3a91c204b7e6d1.js"`).
-    pub file_name: String,
-    /// ES module source text calling `registerTemplateData(...)`.
-    pub content: String,
-    /// Protocol `buildId` bound to `inventory`.
-    pub build_id: String,
-    /// Canonical hex bitset of component templates registered by this module.
-    pub inventory: String,
-    /// Ready-to-store `"<buildId>:<inventory>"` token accepted by `RenderOptions.inventory`.
-    pub cookie_value: String,
-    /// Sorted component tag names included in this module.
-    pub components: Vec<String>,
 }
 
 impl Protocol {

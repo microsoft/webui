@@ -48,7 +48,7 @@ and **zero regular expressions**, and MUST uphold four observable invariants:
 - Build-wide default: `WebUIProtocol.css_strategy` (`Link`, `Style`, or `Module`).
 - Optional per-component (`ComponentData.css_strategy`) and per-chunk
   (`StyleChunk.css_strategy`) overrides supersede the build default across Rust
-  SSR, AOT Rust/JS codegen, lazy packs, partial navigation, and browser
+  SSR, AOT Rust/JS codegen, lazy region modules, partial navigation, and browser
   installers.
 - **Inline `<style>` safety:** Any CSS emitted inside `<style>...</style>` must
   escape mixed-case `</style` sequences as `<\/style` (`style_text_needs_escape`

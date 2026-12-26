@@ -330,11 +330,11 @@ Preloading applies to internal links hovered with a mouse or focused via
 keyboard (skipping `download`, non-`_self` targets, `#hash` links, external
 origins, and `excludePaths`). When a speculative partial arrives, `routePreload`
 proactively warms the destination route's non-resident Link CSS at low priority
-(without applying it to the visible page), eager and idle `<if lazy>` template
-packs, and lazy route component JS modules from `loaders`, without mounting
-elements or running `static loader()`. Moving hover or focus to another link
-cancels the previous preload. It is opt-in and tree-shaken out of applications
-that do not select `routePreload()`.
+(without applying it to the visible page), per-route AOT client modules (via
+`aotRoutes`), and lazy route component JS modules from `loaders`, without
+mounting elements or running `static loader()`. Moving hover or focus to
+another link cancels the previous preload. It is opt-in and tree-shaken out of
+applications that do not select `routePreload()`.
 
 When serving Link-mode partials, `PartialNavigation::preload_link_header()`
 (used automatically by `webui serve`) emits a bounded `Link: <...>; rel=preload; as=style`
@@ -685,41 +685,10 @@ Tears down the router, removes event listeners, and clears the cache.
 
 ### `router.gc()`
 
-Release cached component templates to free memory. Later navigation can fetch
-them again when needed.
-
-With the WebUI framework, import its optional cache adapter before runtime
-startup or template reads, and use a freshly rebuilt protocol:
-
-```typescript
-import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-import '@microsoft/webui-framework/template-cache.js';
-import './app-shell.js';
-
-startRuntime();
-
-router.gc();
-```
-
-Collection releases cache ownership while live components retain the ordinary
-templates their conditions/repeats can still instantiate. Active pending/error
-resources remain available. Inventory is reset conservatively; old in-flight
-responses cannot restore the cleared inventory.
-The optional navigation response cache is cleared as well, so its responses do
-not continue retaining the same resources.
-
-The operation does not destroy mounted components or unload JavaScript modules,
-native custom-element definitions, or shared document styles. Garbage collection
-is asynchronous. Calling `router.gc()` for WebUI templates without the adapter
-now fails explicitly rather than reporting a release that can leave metadata
-retained by component definitions.
-
-<webui-blockquote appearance="tip" title="When to use this" icon="💡">
-
-The template inventory already avoids duplicate downloads. Use `gc()` for a
-long-lived app when measured template memory warrants the later refetch cost.
-
-</webui-blockquote>
+Clears the optional navigation response cache to release retained route state
+and cached partial payloads. Does not destroy mounted components or unload
+JavaScript modules, native custom-element definitions, or shared document
+styles.
 
 ## Lazy Loading
 
@@ -741,50 +710,25 @@ router.start({
 - The router loads modules for the initial active SSR chain too. Rendered HTML
   is not a substitute for the component's event handlers.
 
-## On-Demand Component Loading
+## Per-Route Client Modules
 
-Components like dialogs and overlays can be declared as routes but loaded
-on demand instead of during navigation. Declare them in the route tree so
-the build compiles them:
-
-```html
-<route path="/" component="app-shell">
-  <route path="" component="home-page" exact />
-  <route path="settings" component="settings-dialog" exact />
-</route>
-```
-
-Then load dynamically before first use:
+For routed `--plugin webui` builds, WebUI emits a generated route loader
+(`loadRouteAotClient` in `aot/routes.client.mjs`). Pass it to
+`router.start({ aotRoutes })` so each route's compiled client code loads on
+demand during navigation and warms automatically during speculative preloading:
 
 ```typescript
-await router.ensureLoaded('settings-dialog');
-```
+import { WebUIRouter } from '@microsoft/webui-delivery/router.js';
+import { loadRouteAotClient } from './aot/routes.client.mjs';
 
-A component outside the active route stays deferred until it is requested.
-`ensureLoaded` fetches its template before use. A direct navigation to
-`/settings` instead renders it normally in the outlet.
-
-With `@microsoft/webui-framework` loaded, `ensureLoaded()` also prepares the
-component's styles. Stylesheet failures are reported; a component may render
-unstyled rather than remain permanently hidden.
-
-Configure a custom template endpoint:
-
-```typescript
+const router = new WebUIRouter();
 router.start({
-  templateEndpoint: '/api/templates', // default: '/_webui/templates'
+  aotRoutes: loadRouteAotClient,
 });
 ```
 
-On the server, use the loaded protocol's `renderComponentTemplates` method:
-
-```javascript
-app.get('/_webui/templates', (req, res) => {
-  const tags = (req.query.t ?? '').split(',').filter(Boolean);
-  const inv = req.get('X-WebUI-Inventory') ?? '';
-  res.type('json').send(protocol.renderComponentTemplates(tags, inv));
-});
-```
+For non-route secondary UI such as dialogs or overlays, wrap the branch in
+`<if lazy>` so your bundler code-splits it on demand.
 
 ## Navigation Events
 
@@ -813,7 +757,7 @@ that response by hand.
 | Header | Value | Purpose |
 |--------|-------|---------|
 | `Accept` | `application/json` (default) or `application/x-ndjson, application/json` (with `ndjson()`) | Requests a partial-navigation response instead of HTML |
-| `X-WebUI-Inventory` | Hex bitmask | Component template and style metadata the client already has - server skips re-sending it |
+| `X-WebUI-Inventory` | Opaque client token | Forward unchanged to `renderPartial()` so the server skips resending style metadata the client already has |
 
 <webui-blockquote appearance="warning" title="Avoid the application/x-ndjson compression trap" icon="⚠️">
 
@@ -889,7 +833,7 @@ const partialJson = protocol.renderPartial(
 
 Use `partialContentType()`, `createCompressionFilter()`, and
 `createImmutableCacheHeaders()` (or `setImmutableCacheHeaders()` for
-`_webui/packs/` and `[name].[hash].webui.[ext]` CSS) from `@microsoft/webui` so
+`[name].[hash].webui.[ext]` CSS) from `@microsoft/webui` so
 buffered partials return `application/json`, streaming NDJSON partials are
 compressed, and content-addressed static assets get immutable caching:
 
@@ -915,7 +859,7 @@ app.use(compression({
   filter: createCompressionFilter(compression.filter),
 }));
 
-// Serve _webui/packs/*.json and [name].[hash].webui.[ext] CSS with
+// Serve [name].[hash].webui.[ext] CSS with
 // Cache-Control: public, max-age=31536000, immutable. For custom hashed CSS
 // templates like [name]-[hash].[ext], pass trusted build metadata via
 // createImmutableCacheHeaders({ root, immutableAssets }).
@@ -968,7 +912,7 @@ For static build assets, build Link-mode CSS with a content hash
 (`--asset-file-name-template "[name].[hash].webui.[ext]"` for zero-config
 `setImmutableCacheHeaders`, or `"[name]-[hash].[ext]"` with trusted build
 metadata passed to `createImmutableCacheHeaders({ root, immutableAssets })`)
-and serve both `_webui/packs/` and hashed `cssFiles` with:
+and serve hashed `cssFiles` (and your bundler's fingerprinted JS chunks) with:
 
 ```text
 Cache-Control: public, max-age=31536000, immutable

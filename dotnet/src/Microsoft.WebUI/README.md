@@ -23,7 +23,7 @@ available plugin identifiers.
 
 ## Client-Side Navigation (Partial Responses)
 
-When the client navigates via the WebUI Router, your server returns a JSON partial instead of full HTML. Use `RenderPartial` — one call produces the complete response with state, templates, inventory, path, and matched route chain:
+When the client navigates via the WebUI Router, your server returns a JSON partial instead of full HTML. Use `RenderPartial` — one call produces the complete response with state, component styles, style inventory, path, and matched route chain:
 
 ```csharp
 app.MapGet("/users/{id}", (HttpContext ctx, string id) =>
@@ -47,9 +47,7 @@ app.MapGet("/users/{id}", (HttpContext ctx, string id) =>
 
 The response is a JSON string — pipe it directly to the HTTP response. No deserialization needed.
 
-`protocol.RenderComponentTemplates(tags, inventoryHex)` returns the template
-payload for on-demand component loading. `protocol.Tokens()` returns CSS token
-names in build order.
+`protocol.Tokens()` returns CSS token names in build order.
 
 ## Progressive Streaming
 

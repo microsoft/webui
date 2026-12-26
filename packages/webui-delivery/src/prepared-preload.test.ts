@@ -38,7 +38,7 @@ beforeEach(() => {
     }
   };
   documentHooks.querySelector = () => null;
-  window.__webui = { inventory: '0a' };
+  window.__webui = { styleInventory: '0a' };
 });
 
 afterEach(() => {
@@ -230,7 +230,7 @@ test('prepared preload warms style and modulepreload Link headers at response ar
   const origPreloadStyles = window.__webuiPreloadStyles;
   const origHead = document.head;
   const origCreateElement = document.createElement;
-  window.__webui = { inventory: '0a', nonce: 'csp-42' };
+  window.__webui = { styleInventory: '0a', nonce: 'csp-42' };
   window.__webuiPreloadStyles = (hrefs, priority) => {
     preloadedStyles.push([hrefs, priority]);
     return undefined;
@@ -288,7 +288,7 @@ test('prepared preload warms style and modulepreload Link headers at response ar
 test('Link header resolves relative assetBase hrefs against response URL without double-prefixing', async () => {
   const preloadedStyles: Array<[readonly string[], RequestPriority | undefined]> = [];
   const origPreloadStyles = window.__webuiPreloadStyles;
-  window.__webui = { inventory: '0a', assetBase: 'static/' };
+  window.__webui = { styleInventory: '0a', assetBase: 'static/' };
   window.__webuiPreloadStyles = (hrefs, priority) => {
     preloadedStyles.push([hrefs, priority]);
     return undefined;

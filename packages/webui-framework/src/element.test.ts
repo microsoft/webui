@@ -48,7 +48,7 @@ Object.defineProperty(globalThis, 'document', {
 
 Object.defineProperty(globalThis, 'window', {
   value: {
-    __webui: { templates: {} },
+    __webui: {},
     dispatchEvent(): boolean {
       return true;
     },

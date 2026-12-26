@@ -605,8 +605,8 @@ mod tests {
             json!({"kind": "link", "href": "my-page.css"})
         );
         assert!(
-            json["templates"].as_object().is_some_and(|a| a.len() == 1),
-            "Link strategy should still return templates"
+            json.get("templates").is_none(),
+            "AOT-only Link strategy must not return interpreted templates JSON"
         );
     }
 
@@ -652,8 +652,8 @@ mod tests {
             json!({"kind": "style", "css": ".p{color:red}"})
         );
         assert!(
-            json["templates"].as_object().is_some_and(|a| a.len() == 1),
-            "Style strategy should still return templates"
+            json.get("templates").is_none(),
+            "AOT-only Style strategy must not return interpreted templates JSON"
         );
     }
 

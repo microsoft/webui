@@ -38,8 +38,9 @@ import { staticHostsInstalled } from './element/style-catalog-contract.js';
 import { aotRegistry, aotRuntimeReady } from './element/registry.js';
 
 function needsAotStaticHost(tag: string): boolean {
+  if (typeof window < 'u' && window.__webui?.templateHostExclusions?.has(tag)) return false;
   const spec = aotRegistry.get(tag);
-  return !!spec?.th && !(typeof window < 'u' && window.__webui?.templateHostExclusions?.has(tag));
+  return spec ? !!spec.th : !!(typeof window < 'u' && window.__webui?.staticHosts?.includes(tag));
 }
 
 declare const __WEBUI_DEV__: boolean;

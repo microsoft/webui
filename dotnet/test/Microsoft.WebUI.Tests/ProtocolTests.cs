@@ -22,23 +22,10 @@ public class ProtocolTests
 
         using JsonDocument json = JsonDocument.Parse(response);
         Assert.Equal(JsonValueKind.Object, json.RootElement.GetProperty("state").ValueKind);
-        Assert.True(json.RootElement.TryGetProperty("templates", out _));
-        Assert.True(json.RootElement.TryGetProperty("inventory", out _));
-    }
-
-    [Fact]
-    public void Protocol_RenderComponentTemplates_ReturnsRequestedTemplate()
-    {
-        using var protocol = LoadProtocol();
-        string response = protocol.RenderComponentTemplates(
-            ["kept-widget"],
-            "");
-
-        using JsonDocument json = JsonDocument.Parse(response);
-        Assert.True(
-            json.RootElement
-                .GetProperty("templates")
-                .TryGetProperty("kept-widget", out _));
+        Assert.Equal(JsonValueKind.Object, json.RootElement.GetProperty("componentStyles").ValueKind);
+        Assert.Equal("/", json.RootElement.GetProperty("path").GetString());
+        Assert.Equal(JsonValueKind.Array, json.RootElement.GetProperty("chain").ValueKind);
+        Assert.False(json.RootElement.TryGetProperty("templates", out _));
     }
 
     [Fact]
@@ -49,7 +36,7 @@ public class ProtocolTests
     }
 
     [Fact]
-    public void Protocol_LazyRegions_RenderPackReferencesOrInlineBodies()
+    public void Protocol_LazyRegions_RenderClosedAndOpenWithoutTemplateJson()
     {
         using var protocol = new Protocol(File.ReadAllBytes(Path.Combine(
             AppContext.BaseDirectory, "fixtures", "lazy-app", "protocol.bin")));
@@ -57,14 +44,13 @@ public class ProtocolTests
         string closed = handler.Render(
             protocol, """{"show":false,"message":"Fresh","items":["one"]}""", "index.html", "/");
         Assert.DoesNotContain("Lazy inline UI", closed);
-        Assert.Matches(
-            "\"lp\":\\{\"test-panel::lazy:@0\":\"_webui/packs/test-panel\\.[0-9a-f]{16}\\.json\"\\}",
-            closed);
+        Assert.DoesNotContain("\"templates\":", closed);
         string open = handler.Render(
             protocol, """{"show":true,"message":"Fresh","items":["one"]}""", "index.html", "/");
         Assert.Contains("Lazy inline UI", open);
         Assert.Contains("Fresh", open);
-        Assert.Contains("\"test-panel::lazy:@0\":{", open);
+        Assert.Contains("<li>one</li>", open);
+        Assert.DoesNotContain("\"templates\":", open);
     }
 
     [Fact]

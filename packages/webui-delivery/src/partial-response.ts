@@ -6,7 +6,6 @@ import type { PartialResponse } from './cache.js';
 /** Partial metadata that may still own an unread response tail. */
 export interface StreamingPartialResponse extends PartialResponse {
   readonly _deferredStream?: true;
-  inventory?: string;
   styleInventory?: string;
   buildId?: string;
 }

@@ -12,8 +12,7 @@ use serde_json::Value;
 
 pub use crate::route_handler::RouteChainEntry;
 use crate::route_handler::{
-    encode_inventory, has_component, parse_inventory, resolve_tag_templates, route_chain_matches,
-    set_component,
+    encode_inventory, has_component, resolve_tag_templates, route_chain_matches, set_component,
 };
 use crate::route_matcher::{
     compute_route_base, is_valid_param, split_request_path, validate_param,
@@ -1167,8 +1166,14 @@ pub fn render_static_partial(
         hydration_reads,
         template_cache,
     } = request;
-    let client_inv = parse_inventory(inventory_hex)?;
-    let mut updated_inv = client_inv.clone();
+    let client_style_inv = resolve_client_inventory(
+        meta.build_id,
+        if inventory_hex.is_empty() {
+            None
+        } else {
+            Some(inventory_hex)
+        },
+    )?;
     let mut needed: Vec<(usize, &StaticComponentMeta)> = Vec::with_capacity(component_bits.len());
 
     // Resolve navigation state projection across reachable components.
@@ -1181,10 +1186,7 @@ pub fn render_static_partial(
             continue;
         };
         reachable_names.push(comp.name);
-        if !has_component(&client_inv, comp.component_bit) {
-            needed.push((idx as usize, comp));
-        }
-        set_component(&mut updated_inv, comp.component_bit);
+        needed.push((idx as usize, comp));
         if !full_state {
             match comp.navigation_mode {
                 StaticNavigationMode::None if comp.navigation_keys.is_empty() => {}
@@ -1247,7 +1249,7 @@ pub fn render_static_partial(
     }
 
     let (component_styles_json, style_inv_hex) =
-        build_partial_component_styles_json(meta, &needed, &client_inv)?;
+        build_partial_component_styles_json(meta, &needed, &client_style_inv)?;
 
     needed.sort_unstable_by_key(|(_, c)| c.name);
     let cached_templates = if needed.is_empty() {
@@ -1255,8 +1257,6 @@ pub fn render_static_partial(
     } else {
         template_cache.get_or_init(meta.components)?
     };
-    let updated_inv_hex = encode_inventory(&updated_inv);
-
     let mut out = String::with_capacity(1024);
     let mut sink = super::StringSink(&mut out);
     let mut scratch = Vec::new();
@@ -1266,7 +1266,6 @@ pub fn render_static_partial(
         component_styles_json: &component_styles_json,
         needed: &needed,
         cached_templates,
-        updated_inv_hex: &updated_inv_hex,
         request_path,
         chain: &chain,
         resolved_invalidates: &resolved_invalidates,
@@ -1304,7 +1303,6 @@ struct PartialEmitFields<'a> {
     component_styles_json: &'a str,
     needed: &'a [(usize, &'static StaticComponentMeta)],
     cached_templates: &'a [Box<str>],
-    updated_inv_hex: &'a str,
     request_path: &'a str,
     chain: &'a [StaticChainEntry],
     resolved_invalidates: &'a [Vec<String>],
@@ -1356,12 +1354,12 @@ fn emit_partial_fields_sorted_order(
     }
     emit_partial_chain_field(sink, scratch, first, f.chain, f.resolved_invalidates)?;
     emit_partial_raw_field(sink, first, "componentStyles", f.component_styles_json)?;
-    emit_partial_str_field(sink, scratch, first, "inventory", f.updated_inv_hex)?;
     emit_partial_str_field(sink, scratch, first, "path", f.request_path)?;
+    emit_partial_static_hosts_field(sink, scratch, first, f.needed)?;
     if !f.build_id.is_empty() {
         emit_partial_str_field(sink, scratch, first, "styleInventory", f.style_inv_hex)?;
     }
-    emit_partial_templates_field(sink, scratch, first, f.needed, f.cached_templates)
+    emit_partial_legacy_templates_field(sink, scratch, first, f.needed, f.cached_templates)
 }
 
 fn emit_partial_fields_insertion_order(
@@ -1375,14 +1373,61 @@ fn emit_partial_fields_insertion_order(
         emit_partial_str_field(sink, scratch, first, "styleInventory", f.style_inv_hex)?;
     }
     emit_partial_raw_field(sink, first, "componentStyles", f.component_styles_json)?;
-    emit_partial_templates_field(sink, scratch, first, f.needed, f.cached_templates)?;
-    emit_partial_str_field(sink, scratch, first, "inventory", f.updated_inv_hex)?;
+    emit_partial_legacy_templates_field(sink, scratch, first, f.needed, f.cached_templates)?;
+    emit_partial_static_hosts_field(sink, scratch, first, f.needed)?;
     emit_partial_str_field(sink, scratch, first, "path", f.request_path)?;
     emit_partial_chain_field(sink, scratch, first, f.chain, f.resolved_invalidates)?;
     if !f.cache_tags.is_empty() {
         emit_partial_json_field(sink, scratch, first, "cacheTags", f.cache_tags)?;
     }
     Ok(())
+}
+
+fn emit_partial_static_hosts_field(
+    sink: &mut super::StringSink<'_>,
+    scratch: &mut Vec<u8>,
+    first: &mut bool,
+    needed: &[(usize, &'static StaticComponentMeta)],
+) -> Result<()> {
+    if !needed
+        .iter()
+        .any(|(_, c)| c.ssr_template_json.contains(r#""th":1"#))
+    {
+        return Ok(());
+    }
+    if !*first {
+        sink.write(",")?;
+    }
+    *first = false;
+    sink.write("\"staticHosts\":[")?;
+    let mut first_tag = true;
+    for &(_, comp) in needed {
+        if !comp.ssr_template_json.contains(r#""th":1"#) {
+            continue;
+        }
+        if !first_tag {
+            sink.write(",")?;
+        }
+        first_tag = false;
+        write_raw_json_string(sink, scratch, comp.name)?;
+    }
+    sink.write("]")
+}
+
+fn emit_partial_legacy_templates_field(
+    sink: &mut super::StringSink<'_>,
+    scratch: &mut Vec<u8>,
+    first: &mut bool,
+    needed: &[(usize, &'static StaticComponentMeta)],
+    cached_templates: &[Box<str>],
+) -> Result<()> {
+    let has_legacy = needed
+        .iter()
+        .any(|(_, c)| c.ssr_template_json.is_empty() && !c.legacy_template.is_empty());
+    if !has_legacy {
+        return Ok(());
+    }
+    emit_partial_templates_field(sink, scratch, first, needed, cached_templates)
 }
 
 fn emit_partial_str_field(
@@ -1619,6 +1664,13 @@ fn build_partial_component_styles_json(
                 }
             }
         }
+        if !client_inventory.is_empty() {
+            for res in meta.style_resources {
+                if res.is_chunk && has_component(client_inventory, res.style_bit) {
+                    covered.extend(res.members.iter().copied());
+                }
+            }
+        }
     }
 
     let mut closures: Vec<(&'static str, Vec<&'static str>)> = Vec::with_capacity(needed.len());
@@ -1652,10 +1704,7 @@ fn build_partial_component_styles_json(
             if ordered.contains(&res.name) {
                 continue;
             }
-            let client_has_it = !res.is_chunk
-                && res
-                    .component_bit
-                    .is_some_and(|bit| has_component(client_inventory, bit));
+            let client_has_it = has_component(client_inventory, res.style_bit);
             if !client_has_it {
                 let already_seen = if (res_idx as usize) < 256 {
                     let word = (res_idx / 64) as usize;

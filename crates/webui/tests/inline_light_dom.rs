@@ -147,11 +147,11 @@ fn inlines_nested_light_dom_leaves_inside_for_and_if_preserving_outer_tags_and_h
     assert!(inlined_body.contains(r#"<todo-pill class="pill" data-state="done">Done</todo-pill>"#));
 
     let data = extract_webui_data(&inlined_html);
-    let templates = data["templates"].as_object().unwrap();
-    assert!(templates.contains_key("todo-shell"));
-    assert!(!templates.contains_key("todo-row"));
-    assert!(!templates.contains_key("todo-check"));
-    assert!(!templates.contains_key("todo-pill"));
+    assert!(data.get("templates").is_none());
+    assert!(built.protocol.components.contains_key("todo-shell"));
+    assert!(!built.protocol.components.contains_key("todo-row"));
+    assert!(!built.protocol.components.contains_key("todo-check"));
+    assert!(!built.protocol.components.contains_key("todo-pill"));
 }
 
 #[test]
@@ -365,8 +365,12 @@ fn delivers_inlined_leaf_css_across_all_strategies_for_light_and_shadow_parents(
                     }
                 }
                 let data = extract_webui_data(&html);
-                assert!(data["templates"].get("styled-leaf").is_none());
-                assert!(data["templates"].get("card-host").is_some());
+                assert!(data.get("templates").is_none());
+                assert!(!built.protocol.fragments.contains_key("styled-leaf"));
+                assert!(built.protocol.components["styled-leaf"]
+                    .template_json
+                    .is_empty());
+                assert!(built.protocol.components.contains_key("card-host"));
             }
         }
     }
@@ -1436,25 +1440,26 @@ fn direct_for_key_works_in_inlined_light_leaves_and_w_inline_fragments_and_rejec
     )
     .expect("render");
     let data = extract_webui_data(&html);
-    let templates = data["templates"].as_object().expect("templates map");
+    assert!(data.get("templates").is_none());
+    let comps = &built.protocol.components;
     assert!(
-        !templates.contains_key("key-leaf"),
-        "scriptless leaf with valid direct <for key> must be inlined into scriptless parent: {templates:?}"
+        !comps.contains_key("key-leaf"),
+        "scriptless leaf with valid direct <for key> must be inlined into scriptless parent"
     );
     assert!(
-        templates.contains_key("extra-attr-leaf"),
-        "leaf with unsupported extra <for> attribute must NOT be inlined: {templates:?}"
+        comps.contains_key("extra-attr-leaf"),
+        "leaf with unsupported extra <for> attribute must NOT be inlined"
     );
     assert!(
-        !templates.contains_key("key-frag"),
-        "w-inline fragment with valid direct <for key> must be inlined: {templates:?}"
+        !comps.contains_key("key-frag"),
+        "w-inline fragment with valid direct <for key> must be inlined"
     );
-    let shell_meta = templates["key-shell"].to_string();
+    let shell_meta = &comps["key-shell"].template_json;
     assert!(
         shell_meta.contains(r#""id""#),
         "inlined leaf repeat metadata must retain key path `id`: {shell_meta}"
     );
-    let host_meta = templates["key-host"].to_string();
+    let host_meta = &comps["key-host"].template_json;
     assert!(
         host_meta.contains(r#""id""#),
         "inlined w-inline repeat metadata must retain key path `id`: {host_meta}"

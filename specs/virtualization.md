@@ -115,26 +115,26 @@ parent:
 | Surface | Placement | Required? | Purpose |
 | --- | --- | --- | --- |
 | `virtual-row-size="<length>"` | `<for>` | One of `row-size` or `estimate-size` | Fixed row pitch as a positive CSS length (bare number = `px`, or `px`, `rem`, `em`, `lh`, `vh`, etc.). Mutually exclusive with `virtual-estimate-size`. |
-| `virtual-estimate-size="<length>"` | `<for>` | One of `row-size` or `estimate-size` | Estimated row pitch (CSS length: `px`, `rem`, `em`, `lh`, etc.) for measured variable-height rows (`virtual/measured.js`). Mutually exclusive with `virtual-row-size`. |
+| `virtual-estimate-size="<length>"` | `<for>` | One of `row-size` or `estimate-size` | Estimated row pitch (CSS length: `px`, `rem`, `em`, `lh`, etc.) for measured variable-height rows. Mutually exclusive with `virtual-row-size`. |
 | `key="{{item.id}}"` | `<for>` or row root element (not both) | **Required** on virtualized `<for>` | Compiler-only stable identity (string or finite number) for keyed retention, leases, SSR adoption, and `$scrollToKey`. |
 | `virtual-scroll-root="#id" \| "window"` | `<for>` | Optional (default: immediate parent) | Identifies the scrollport when it is an ancestor above the immediate parent, or the document window. |
 | `virtual-anchor="start" \| "end"` | `<for>` | Optional (default: `"start"`) | `"end"` pins timelines/logs to the bottom with auto-follow, scroll-up detach, bottom reattach, and prepend anchor preservation. |
 | `virtual-count="{{total}}"` | `<for>` | Optional (enables sparse mode) | Total logical item count when the client/SSR holds only a bounded slice (`O(K)` heap and SSR). |
 | `virtual-start="{{offset}}"` | `<for>` | Required with `virtual-count` | 0-based global index of `collection[0]` within `0..total`. |
 | `@virtual-range="{onRange(e)}"` | `<for>` | Required with `virtual-count` | Notifies the component when the active/prefetch index window shifts so app code can fetch or slice the requested range. |
-| `virtual-column-size="<length>"` | `<for>` | Optional (enables 2D grid) | Fixed column pitch as a positive CSS length (`px`, `rem`, `em`, `vw`, etc.); selects `virtual/grid.js` at compile time. Requires `virtual-row-size` and `virtual-columns`. |
+| `virtual-column-size="<length>"` | `<for>` | Optional (enables 2D grid) | Fixed column pitch as a positive CSS length (`px`, `rem`, `em`, `vw`, etc.); enables 2D uniform grid mode at compile time. Requires `virtual-row-size` and `virtual-columns`. |
 | `virtual-columns="{{colCount}}"` | `<for>` | Required with `virtual-column-size` | Dynamic or static column count per row for a row-major 2D uniform grid. |
 | `virtual-overscan="<n>"` | `<for>` | Optional (default: velocity-aware) | Explicit non-negative integer row overscan override (`0..=64`). Rarely needed. |
 | `virtual-sticky` | Direct-child heading row inside resident 1D `<for>` | Optional | Keeps the active preceding section heading pinned via native CSS `position: sticky` in exact logical DOM order (no cloned overlay). Resident mode only (rejected in sparse mode, `table-body`, and 2D grids). |
-| `$scrollToKey(key, opts?)` / `$scrollToIndex(index, opts?)` | `TemplateElement` method (added by `virtual/fixed.js`) | Imperative helper | Scrolls to, materializes, and optionally focuses a logical item for source-backed Find, deep links, jump-to-unread, and keyboard jumps. |
+| `$scrollToKey(key, opts?)` / `$scrollToIndex(index, opts?)` | `WebUIElement` method (installed by `@microsoft/webui-framework/virtual.js`) | Imperative helper | Scrolls to, materializes, and optionally focuses a logical item for source-backed Find, deep links, jump-to-unread, and keyboard jumps. |
 
 ### Scenario guide: when and why to use each attribute
 
 #### 1. Fixed-height list (`virtual-row-size`)
 
-**When to use:** Every row shares one known CSS pixel pitch—browser History,
+**When to use:** Every row shares one known CSS pixel pitch - browser History,
 Downloads, Settings rows, Command Palette, Email/Inbox rows, File Explorer.
-Pulls **only** `virtual/fixed.js` (zero `ResizeObserver`, zero Fenwick tree).
+Uses `O(1)` fixed-pitch geometry (zero `ResizeObserver`, zero Fenwick tree).
 
 ```html
 <!-- inbox-list.html -->
@@ -151,8 +151,9 @@ Pulls **only** `virtual/fixed.js` (zero `ResizeObserver`, zero Fenwick tree).
 #### 2. Variable-height measured list (`virtual-estimate-size`)
 
 **When to use:** Row height varies with text wrapping, media cards, code
-blocks, or expandable details—News/Activity feeds, Search results, Comment
-threads. Pulls `virtual/fixed.js` + `virtual/measured.js`.
+blocks, or expandable details - News/Activity feeds, Search results, Comment
+threads. Enables shared `ResizeObserver` + Fenwick measurement inside
+`@microsoft/webui-framework/virtual.js`.
 
 ```html
 <!-- activity-feed.html -->
@@ -231,8 +232,7 @@ messages prepend at index `0`.
 **When to use:** Enterprise logs, huge cloud mailboxes, or database browsers
 where holding `N` items in browser memory or serializing `N` items during SSR
 is unacceptable. Keeps SSR HTML, `#webui-data`, V8 heap, and Blink C++ strictly
-`O(K)`. Pulls `virtual/rail.js` automatically so scrollbars remain accurate past
-8M px.
+`O(K)`, with segmented rail rebasing active past 8M px.
 
 ```html
 <!-- telemetry-logs.html -->
@@ -273,8 +273,9 @@ export class TelemetryLogs extends WebUIElement {
 #### 6. Uniform 2D grids and dense matrices (`virtual-column-size` + `virtual-columns`)
 
 **When to use:** Spreadsheets, icon/photo libraries, asset pickers, and dense
-2D matrices with many rows and/or many columns. Pulls `virtual/fixed.js` +
-`virtual/grid.js` (plus `virtual/rail.js` when sparse).
+2D matrices with many rows and/or many columns. Uses the 2D uniform grid engine
+in `@microsoft/webui-framework/virtual.js` (plus segmented rail rebasing when
+sparse).
 
 ```html
 <!-- icon-gallery.html -->
@@ -415,13 +416,9 @@ at build time with source-located diagnostics and actionable `help:` lines
    - Automatically set whenever `virtual-count` (sparse mode) is present,
      because unbounded/sparse datasets routinely exceed `SAFE_NATIVE_EXTENT_PX`
      (`8,000,000` CSS px).
-   - Applications opt into rail support explicitly via
-     `import '@microsoft/webui-framework/virtual/rail.js'` before
-     `startRuntime()`. Typical 500–50,000 row resident apps never import it
-     and pay **0 B** for rail code. Without `virtual/rail.js` loaded,
-     exceeding `SAFE_NATIVE_EXTENT_PX` warns once in `__WEBUI_DEV__` and
-     clamps physical spacer extent in production to prevent Blink `LayoutUnit`
-     overflow while keeping `$scrollToIndex`/`$scrollToKey` functional.
+   - Handled directly by the unified `@microsoft/webui-framework/virtual.js`
+     entrypoint (apps without virtualized `<for>` never import it and pay
+     **0 B**).
 5. **Top-level `<if>` key consistency:**
    When a virtualized `<for>` uses mutually exclusive top-level `<if>` branches
    (such as grouped lists with `virtual-sticky` headings), each branch may
@@ -527,101 +524,62 @@ export interface VirtualSeedV1 {
 
 ---
 
-## Strict tree-shaking and 4-subpath runtime graph
+## Strict tree-shaking and unified single-entrypoint runtime (`@microsoft/webui-framework/virtual.js`)
 
-### Package exports and exact dependency DAG
+### Package export and zero-byte decoupling
 
-`@microsoft/webui-framework` exports four subpath entries under `./virtual/*`,
-all listed appropriately in `package.json` `exports` and `sideEffects`:
+`@microsoft/webui-framework` exports one unified, side-effect-registered
+virtualizer entrypoint, `@microsoft/webui-framework/virtual.js` (listed in
+`package.json` `exports` and `sideEffects`):
 
-```text
-                    @microsoft/webui-framework/virtual/fixed.js
-                     (kernel, 1D spacers, fixed math, leases,
-                      moveBefore, anchoring, SSR adoption,
-                      $scrollToKey/$scrollToIndex, sparse dispatch)
-                         ^              ^              ^
-                         |              |              |
-         virtual/measured.js      virtual/grid.js   virtual/rail.js
-         (shared Document         (2D row+col       (segmented physical
-          ResizeObserver,          windowing,        rail rebasing for
-          Float64Array(N+1)        single container  >8M px extents)
-          Fenwick tree /           padding-inline-
-          bounded sparse           start/end)
-          deviations, batched
-          scroll correction)
-```
+- Covers fixed 1D lists (`O(1)` geometry), measured variable-height 1D lists
+  (shared Document `ResizeObserver` + `Float64Array(N+1)` Fenwick tree /
+  bounded sparse deviations), uniform 2D grids (row+column windowing with
+  single container `padding-inline-start`/`padding-inline-end`), segmented
+  physical scroll-rail rebasing (`SAFE_NATIVE_EXTENT_PX = 8,000,000` px),
+  keyed retention, bounded interaction leases (max 8 + max 1 sticky),
+  progressive `moveBefore()`, `start`/`end` anchoring, `VirtualSeedV1`
+  zero-remount adoption, sparse `@virtual-range`, `$scrollToKey`, and
+  `$scrollToIndex`.
+- Default framework entries (`index.js`, `runtime.js`, `aot-runtime.js`,
+  `static-hosts.js`, `streaming-runtime.js`, `lazy-hydration.js`) import
+  **nothing** from `virtual.js` and contain **zero** virtualization identifiers
+  or string tokens — apps without virtualized `<for>` pay **0 B**.
+- `element.ts` invokes the virtualizer exclusively through the decoupled
+  `aotVirtualEngine` contract (`virtual-contract.ts`). Importing
+  `@microsoft/webui-framework/virtual.js` registers the engine once and
+  auto-enables render completion (`$whenRendered()`).
 
-| Subpath | Contents | Excluded code |
-| --- | --- | --- |
-| `@microsoft/webui-framework/virtual/fixed.js` | Kernel, `TemplateElement` prototype installation, 1D host-valid inert spacers, fixed-pitch `O(1)` geometry, keyed retention, bounded interaction leases (max 8 + max 1 sticky), progressive `moveBefore()`, `start`/`end` anchoring, `VirtualSeedV1` zero-remount adoption, sparse `@virtual-range`, benchmark-gated pure-flat reuse, `$scrollToKey`, `$scrollToIndex`. | No `ResizeObserver`, no Fenwick tree, no 2D grid math, no rail rebasing. |
-| `@microsoft/webui-framework/virtual/measured.js` | Registers the measured 1D geometry engine onto the `virtual/fixed.js` kernel: one Document-owned shared `ResizeObserver`, `Float64Array(N+1)` deviation Fenwick tree (resident) / bounded local window deviations (sparse), and rAF-batched anchor-preserving scroll correction. | No 2D grid math, no rail rebasing. |
-| `@microsoft/webui-framework/virtual/grid.js` | Registers the 2D uniform grid geometry & layout engine onto the `virtual/fixed.js` kernel: row+column windowing with full-span block spacers and a single container `padding-inline-start` / `padding-inline-end` offset. | No `ResizeObserver`, no Fenwick tree, no rail rebasing. |
-| `@microsoft/webui-framework/virtual/rail.js` | Registers segmented physical scroll-rail rebasing onto the `virtual/fixed.js` kernel for logical extents exceeding `SAFE_NATIVE_EXTENT_PX` (`8,000,000` CSS px). | No `ResizeObserver`, no Fenwick tree, no 2D grid math. |
+### Explicit opt-in import and graceful fallback
 
-### Zero-byte decoupling from the ordinary framework runtime
-
-Following the same prototype-extension architecture used by `lazy-entry.ts` for
-`<if lazy>`:
-
-- `TemplateElement.prototype` invokes repeat reconciliation through a prototype
-  method (`$syncRepeat`, replacing the module-local `updateRepeat` helper in
-  `template-element.ts` with zero extra bytes or branches) alongside existing
-  `$hydrateRepeats`, `$wireStructuralSlots`, `$mount`, and `$disposeInstance`.
-- Default framework entries (`index.js`, `runtime.js`, `styles.js`,
-  `templates.js`, `lazy.js`, `streaming-runtime.js`, `lazy-hydration.js`) import
-  **nothing** from `virtual/*` and contain **zero** virtualization identifiers
-  or string tokens.
-- Importing `@microsoft/webui-framework/virtual/fixed.js` wraps those prototype
-  methods once and augments `TemplateElement` with `$scrollToKey` and
-  `$scrollToIndex`. Ordinary repeats (`!meta.vp`) immediately pass through to
-  existing `diff.ts` with no extra per-repeat allocations.
-- `measured.js`, `grid.js`, and `rail.js` each register their strategy handler
-  with the kernel installed by `fixed.js` as a module side effect.
-
-### Explicit opt-in imports and graceful fallback (mirroring `streaming-runtime.js` and `lazy-hydration.js`)
-
-Virtualization is **strictly opt-in** via explicit side-effect subpath imports
-from `@microsoft/webui-framework/virtual/*` placed before `startRuntime()`—the
-exact same pattern used by `@microsoft/webui-framework/streaming-runtime.js` and
-`@microsoft/webui-framework/lazy-hydration.js`:
+Virtualization is **strictly opt-in** via a single static side-effect import
+placed before `startRuntime()` (matching `streaming-runtime.js` and
+`lazy-hydration.js`):
 
 ```ts
-// Fixed 1D lists only:
-import '@microsoft/webui-framework/virtual/fixed.js';
-
-// Measured variable-height 1D lists (statically imports fixed.js):
-import '@microsoft/webui-framework/virtual/measured.js';
-
-// Uniform 2D grids (statically imports fixed.js):
-import '@microsoft/webui-framework/virtual/grid.js';
-
-// Segmented physical scroll rail for >8M px extents (statically imports fixed.js):
-import '@microsoft/webui-framework/virtual/rail.js';
-
+import '@microsoft/webui-framework/virtual.js';
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-startRuntime();
+import { registerAotClient } from './aot/entry.client.mjs';
+
+startRuntime({ client: registerAotClient });
 ```
 
-- Each subpath is listed in `packages/webui-framework/package.json` `exports`
-  and `sideEffects` so bundlers retain only the explicitly imported subpath(s)
-  and tree-shake every unselected subpath cleanly.
-- Importing multiple subpaths (or importing `fixed.js` alongside `measured.js`,
-  `grid.js`, or `rail.js`) is idempotent; each capability registers once.
-- **No generated `.webui.js` installer is required:** applications declare
-  their chosen subpath imports directly in their browser entry module.
+- Importing `@microsoft/webui-framework/virtual.js` multiple times is
+  idempotent.
+- **No generated installer is required:** applications declare the single
+  subpath import directly in their browser entry module.
 
-#### Safe, non-broken behavior when a virtual subpath is omitted
+#### Safe, non-broken behavior when `virtual.js` is omitted
 
-Rendering a template containing `<for virtual-*>` without importing its
-corresponding virtual subpath **never crashes, throws during hydration, or
-leaves an inert empty container**:
-
-| Missing import | Runtime fallback behavior | Dev diagnostic (`__WEBUI_DEV__`) |
-| --- | --- | --- |
-| `virtual/fixed.js` not imported | Ordinary `<for>` hydration adopts the SSR-rendered items in place, strips inert SSR `[data-wv-spacer]` nodes immediately during hydration (including when collection state is deferred), and falls back to ordinary repeat behavior (all resident items, or the supplied slice + persistent navigable fallback links in sparse mode). | One-time console warning (stripped to 0 B in production) naming the exact `@microsoft/webui-framework/virtual/*` import(s) required. |
-| `virtual/measured.js` not imported (with `fixed.js` loaded) | Runs fixed-pitch windowing using `virtual-estimate-size` (`rs`) without `ResizeObserver` or Fenwick measurement. | One-time console warning naming `@microsoft/webui-framework/virtual/measured.js`. |
-| `virtual/grid.js` not imported (with `fixed.js` loaded) | Falls back to 1D fixed row windowing over the collection without crashing. | One-time console warning naming `@microsoft/webui-framework/virtual/grid.js`. |
-| `virtual/rail.js` not imported (when extent exceeds `8,000,000` px) | Clamps physical spacer extent to `SAFE_NATIVE_EXTENT_PX` (`8,000,000` px) to prevent Blink `LayoutUnit` overflow; scrolling and `$scrollToIndex`/`$scrollToKey` remain functional within the clamped extent, and programmatic jumps targeting offsets at or beyond `SAFE_NATIVE_EXTENT_PX` return `false` without mutating `scrollTop`. | One-time console warning naming `@microsoft/webui-framework/virtual/rail.js`. |
+Rendering a template containing `<for virtual-*>` without importing
+`@microsoft/webui-framework/virtual.js` **never crashes, throws during
+hydration, or leaves an inert empty container**: ordinary `<for>` hydration
+adopts the SSR-rendered items in place, strips inert SSR `[data-wv-spacer]`
+nodes immediately during hydration (including when collection state is
+deferred), and falls back to ordinary repeat behavior (all resident items, or
+the supplied slice + persistent navigable fallback links in sparse mode),
+emitting a one-time console warning in `__WEBUI_DEV__` naming
+`@microsoft/webui-framework/virtual.js`.
 
 ---
 
@@ -672,7 +630,7 @@ container:
     tables, `position: sticky; inset-block-start: 0` on `virtual-sticky` headings) ship
     in the compiler-generated component/render CSS closure with zero universal-subject
     `:has()` selectors. `webui-parser` emits `data-wv-list` / `data-wv-table` on SSR
-    containers and tables so Frame 1 renders without FOUC/CLS, and `virtual/fixed.js`
+    containers and tables so Frame 1 renders without FOUC/CLS, and `virtual.js`
     maintains them with reference counting across client attach/detach.
   - SSR spacer heights and initial 2D container inline paddings are emitted in a
     nonce-bearing `<style nonce="...">` rule keyed by `[data-wv-s="<id>"]` /
@@ -764,7 +722,7 @@ raw blocks, zero `w-ref`, zero per-row event listeners):
   flag stays compiled for future evaluation while the runtime executes standard
   keyed mount/unmount with zero contract change.
 
-### Measured geometry (`virtual/measured.js`)
+### Measured geometry (`virtual-estimate-size`)
 
 - **One shared `ResizeObserver` per Document:** Stored in a
   `WeakMap<Document, SharedRowObserver>` with `{ box: 'border-box' }`. Only
@@ -835,7 +793,7 @@ raw blocks, zero `w-ref`, zero per-row event listeners):
     and adjusts the top spacer + `scrollTop` atomically by the exact prepended
     extent so the user's current reading row remains motionless (`<= 1 CSS px`).
 
-### 2D uniform grid geometry (`virtual/grid.js`)
+### 2D uniform grid geometry (`virtual-column-size`)
 
 - Operates over a row-major flat collection with `totalCols = resolve(colsPath)`
   and `totalRows = Math.ceil(totalItems / totalCols)`.
@@ -852,18 +810,18 @@ raw blocks, zero `w-ref`, zero per-row event listeners):
     `grid-template-columns: repeat(K_cols, <colSize>px)`.
   - **ARIA `role="grid"` / `role="treegrid"` containers:** To preserve valid
     ARIA 1.2 `grid -> row -> gridcell` hierarchy for UIA and Windows Narrator,
-    `virtual/grid.js` groups each materialized row inside a lightweight
+    `virtual.js` groups each materialized row inside a lightweight
     normal-flow `<div role="row" aria-rowindex="...">`
     (`display: grid; grid-template-columns: repeat(K_cols, <colSize>px)`)
     inside the **same single** container carrying `padding-inline-start` and
-    `padding-inline-end`—still emitting **zero** per-row horizontal spacers.
+    `padding-inline-end` - still emitting **zero** per-row horizontal spacers.
 - Materializes cells strictly in row-major order (`row` ascending, `col`
   ascending within each row).
 
-### Segmented physical scroll rail (`virtual/rail.js`)
+### Segmented physical scroll rail
 
 Browsers clamp or lose precision on extreme scroll heights (Blink `LayoutUnit`
-limits begin around `~16.77M–33.5M` CSS px depending on DPR). `virtual/rail.js`
+limits begin around `~16.77M–33.5M` CSS px depending on DPR). The scroll rail
 keeps native physical scroll dimensions within `SAFE_NATIVE_EXTENT_PX = 8_000_000`
 CSS px:
 
@@ -943,7 +901,7 @@ CSS px:
   frames whose active `[rStart, rEnd)` did not change perform **zero** DOM
   mutations and **zero** JS heap allocations.
 - **Render completion integration:** Reactive state writes, `$scrollToIndex`,
-  and `$scrollToKey` enroll in `TemplateElement.$whenRendered()` using the
+  and `$scrollToKey` enroll in `WebUIElement.$whenRendered()` using the
   existing completion scheduler ([hydration.md](hydration.md#affected-render-completion)).
   Passive scroll-driven window shifts never allocate promises or observer sets
   when no completion boundary is open.
@@ -1016,9 +974,9 @@ During SSR, `webui-handler` evaluates `WebUIFragmentFor` with its
 When the owning component hydrates (eagerly, lazily on visibility/interaction,
 or from a streaming checkpoint):
 
-1. `virtual/fixed.js` intercepts `$hydrateRepeats` for any repeat index present
-   in `meta.vp` and reads its matching `VirtualSeedV1`.
-2. Claims the SSR opening spacer, all `K_ssr` `<!--wi-->` `TemplateInstance`s,
+1. `@microsoft/webui-framework/virtual.js` intercepts virtual repeat hydration
+   via `aotVirtualEngine` and reads its matching `VirtualSeedV1`.
+2. Claims the SSR opening spacer, all `K_ssr` `<!--wi-->` row views,
    any SSR sticky heading, and the closing spacer **in place**. Adopted DOM
    nodes and custom elements never detach and see zero
    `disconnectedCallback`/`connectedCallback` churn.
@@ -1032,8 +990,8 @@ or from a streaming checkpoint):
      the real visible window while keeping leased SSR rows intact.
    - If `virtual-anchor="end"` and the user has not scrolled away, pins
      `scrollTop` to the bottom cleanly without flashing index `0`.
-   - If `virtual/measured.js` is active, registers adopted rows with the shared
-     `ResizeObserver` and applies at most one batched anchor-preserving
+   - When `virtual-estimate-size` is active, registers adopted rows with the
+     shared `ResizeObserver` and applies at most one batched anchor-preserving
      adjustment on the first measurement frame.
 
 ### Cross-host contract (Rust, C FFI, Go, .NET, Dart, Node, WASM)
@@ -1091,12 +1049,12 @@ For roving focus, listbox, grid, and jump commands (`Arrow*`, `PageUp`,
 - `$scrollToIndex(index, { align, behavior, focus })` and
   `$scrollToKey(key, { align, behavior, focus })` return `Promise<boolean>`.
 - When the target index is not currently materialized:
-  1. Scrolls (and rebases via `virtual/rail.js` if active) to bring the target
-     into the active window; in sparse mode, dispatches `@virtual-range` and
-     awaits the resulting window update (canceling cleanly if superseded or
+  1. Scrolls (and rebases the physical scroll rail when active) to bring the
+     target into the active window; in sparse mode, dispatches `@virtual-range`
+     and awaits the resulting window update (canceling cleanly if superseded or
      disconnected).
   2. Materializes the target row and awaits `this.$whenRendered()` (including
-     measured-height convergence when `virtual/measured.js` is active).
+     measured-height convergence when `virtual-estimate-size` is active).
   3. Only after the target DOM exists and is settled, transfers focus to the
      target row (or its first focusable descendant if the row itself is not
      focusable) when `focus: true`.
@@ -1205,10 +1163,10 @@ Measured and gated separately (never combined into one opaque memory number):
 
 | Mode | V8 JS heap ceiling | ArrayBuffer backing-store ceiling |
 | --- | --- | --- |
-| `virtual/fixed.js` | **0** `N`-sized allocations (`O(K + L)` only) | **0** `N`-sized allocations |
-| `virtual/measured.js` (resident) | **0** `N`-sized JS object graphs or visited-key maps (`O(K + L)` only) | Exactly **one** `8 * (N + 1)`-byte `Float64Array` |
-| `virtual/measured.js` (sparse) | **0** `N`-sized allocations (`O(K + L)` only) | **0** `N`-sized allocations |
-| `virtual/grid.js` / `virtual/rail.js` | **0** `N`-sized allocations (`O(K_rows * K_cols + L)` only) | **0** `N`-sized allocations |
+| Fixed 1D (`virtual-row-size`) | **0** `N`-sized allocations (`O(K + L)` only) | **0** `N`-sized allocations |
+| Measured 1D (`virtual-estimate-size`, resident) | **0** `N`-sized JS object graphs or visited-key maps (`O(K + L)` only) | Exactly **one** `8 * (N + 1)`-byte `Float64Array` |
+| Measured 1D (`virtual-estimate-size`, sparse) | **0** `N`-sized allocations (`O(K + L)` only) | **0** `N`-sized allocations |
+| 2D Grid / Segmented Rail | **0** `N`-sized allocations (`O(K_rows * K_cols + L)` only) | **0** `N`-sized allocations |
 
 ### 6. 120 Hz compositor frame-delivery and pure-flat reuse gate
 

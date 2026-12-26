@@ -32,7 +32,7 @@ test('startup installs styles before early declarations and waits for missing me
         __webui: {
           state: { bootstrap: 'server' },
           componentStyles: styles,
-          templates: { 'early-widget': { v: 8, h: '', th: 1, tr: ['title'], ta: ['title'] } },
+          staticHosts: ['early-widget'],
         },
       }),
     },
