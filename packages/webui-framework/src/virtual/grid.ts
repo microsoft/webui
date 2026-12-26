@@ -83,7 +83,8 @@ function computeGridWindow(
     rowStart = Math.max(0, Math.floor(scrollTop / rs) - rowOverscanBefore);
     rowEnd = Math.min(totalRows, Math.ceil((scrollTop + viewportHeight) / rs) + rowOverscanAfter);
   }
-  const inline = isRtl ? Math.abs(scrollLeft) : Math.max(0, scrollLeft);
+  const rawInline = isRtl ? Math.abs(scrollLeft) : Math.max(0, scrollLeft);
+  const inline = plan.sr === 0 ? Math.min(rawInline, Math.max(0, safeCols * cs - viewportWidth)) : rawInline;
   const co = plan.ov !== undefined ? Math.min(8, plan.ov) : DEFAULT_REST_OVERSCAN;
   const colStart = Math.max(0, Math.floor(inline / cs) - co);
   const colEnd = Math.min(safeCols, Math.ceil((inline + viewportWidth) / cs) + co);

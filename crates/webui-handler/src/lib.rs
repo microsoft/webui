@@ -1683,6 +1683,79 @@ pub(crate) fn structural_signal_value(
     signal.value.strip_prefix(STRUCTURAL_SIGNAL_PREFIX)
 }
 
+fn is_html_void_tag(name: &str) -> bool {
+    const VOID_TAGS: [&str; 14] = [
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ];
+    VOID_TAGS.iter().any(|tag| name.eq_ignore_ascii_case(tag))
+}
+
+fn update_raw_tag_depth(raw: &str, mut depth: usize) -> usize {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(rel) = memchr::memchr(b'<', &bytes[i..]) else {
+            break;
+        };
+        i += rel;
+        if raw[i..].starts_with("<!--") {
+            let Some(end) = raw[i + 4..].find("-->") else {
+                break;
+            };
+            i += 4 + end + 3;
+            continue;
+        }
+        if let Some(tag) = webui_protocol::html_scan::parse_html_tag(raw, i) {
+            if tag.closing {
+                depth = depth.saturating_sub(1);
+            } else if !tag.self_closing && !is_html_void_tag(tag.name) {
+                depth += 1;
+            }
+            i = tag.end;
+        } else {
+            i += 1;
+        }
+    }
+    depth
+}
+
+fn component_has_root_virtual_for(protocol: &WebUIProtocol, tag: &str) -> bool {
+    let Some(list) = protocol.fragments.get(tag) else {
+        return false;
+    };
+    let mut visited: HashSet<&str> = HashSet::new();
+    visited.insert(tag);
+    let mut pending: Vec<&[WebUIFragment]> = Vec::new();
+    let mut current: &[WebUIFragment] = &list.fragments;
+    let mut depth = 0usize;
+    loop {
+        for frag in current {
+            match frag.fragment.as_ref() {
+                Some(Fragment::Raw(raw)) => {
+                    depth = update_raw_tag_depth(&raw.value, depth);
+                }
+                Some(Fragment::ForLoop(fl)) if depth == 0 && fl.virtual_config.is_some() => {
+                    return true;
+                }
+                Some(Fragment::IfCond(if_frag))
+                    if depth == 0 && visited.insert(if_frag.fragment_id.as_str()) =>
+                {
+                    if let Some(sub) = protocol.fragments.get(&if_frag.fragment_id) {
+                        pending.push(&sub.fragments);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(next) = pending.pop() else {
+            return false;
+        };
+        current = next;
+        depth = 0;
+    }
+}
+
 pub(crate) fn write_interaction_marker(
     tag: &str,
     context: &mut WebUIProcessContext<'_, '_, '_>,
@@ -1696,6 +1769,9 @@ pub(crate) fn write_interaction_marker(
         Some(ComponentWorkPolicy::Interaction | ComponentWorkPolicy::LazyRenderInteraction)
     ) {
         context.writer.write(" data-webui-interaction")?;
+    }
+    if component_has_root_virtual_for(context.protocol, tag) {
+        context.writer.write(" data-wv-list")?;
     }
     Ok(())
 }

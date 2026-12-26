@@ -667,10 +667,13 @@ container:
     (zero per-row horizontal spacers—eliminating `2 * K_rows` DOM nodes and
     inline layout thrash).
 - **Strict CSP styling:**
-  - Static virtualizer base rules (`[data-wv-spacer]`, `overflow-anchor: none`
-    on the virtualized container, `table-layout: fixed` on virtualized tables,
-    `position: sticky; inset-block-start: 0` on `virtual-sticky` headings) ship
-    in the compiler-generated component/render CSS closure.
+  - Static virtualizer base rules (`[data-wv-spacer]`, `[data-wv-list]{overflow-anchor:none}`
+    on the virtualized container, `table[data-wv-table]{table-layout:fixed}` on virtualized
+    tables, `position: sticky; inset-block-start: 0` on `virtual-sticky` headings) ship
+    in the compiler-generated component/render CSS closure with zero universal-subject
+    `:has()` selectors. `webui-parser` emits `data-wv-list` / `data-wv-table` on SSR
+    containers and tables so Frame 1 renders without FOUC/CLS, and `virtual/fixed.js`
+    maintains them with reference counting across client attach/detach.
   - SSR spacer heights and initial 2D container inline paddings are emitted in a
     nonce-bearing `<style nonce="...">` rule keyed by `[data-wv-s="<id>"]` /
     `[data-wv-g="<id>"]` rather than inline `style="..."` HTML attributes,
