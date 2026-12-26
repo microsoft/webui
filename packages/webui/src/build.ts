@@ -836,10 +836,10 @@ export function verifyRuntimeCapabilities(
         flags.hasAotRuntime
           ? {
               capability: "staticHosts",
-              importName: "defineAotStaticHosts",
+              importName: "staticHosts",
               importSpecifier: "@microsoft/webui-framework/aot.js",
               message:
-                "Missing dormant static-host capability: import { defineAotStaticHosts } from '@microsoft/webui-framework/aot.js' and pass startRuntime({ staticHosts: defineAotStaticHosts }).",
+                "Missing dormant static-host capability: import { staticHosts } from '@microsoft/webui-framework/aot.js' and pass startRuntime({ staticHosts }).",
             }
           : {
               capability: "staticHosts",

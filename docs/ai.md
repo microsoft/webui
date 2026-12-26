@@ -2069,12 +2069,13 @@ not the root:
   `result.jsClientFiles` (`Record<string, string>` containing per-component
   `aot/components/<tag>.client.mjs`, per-style `aot/styles/<id>.client.mjs`,
   `aot/entry.client.mjs`, and per-route `aot/routes/<slug>.client.mjs` + `.d.mts`),
-  or call `emitJsClient(protocolBytes, { entry?, runtimeSpecifier? })`. Import
-  `registerAotClient()` from `aot/entry.client.mjs` (and load per-route modules
+  or call `emitJsClient(protocolBytes, { entry?, runtimeSpecifier? })`. Pass
+  `registerAotClient` from `aot/entry.client.mjs` to
+  `startRuntime({ client: registerAotClient, ... })` (and load per-route modules
   on demand via `loadRouteAotClient(path)` from `aot/routes.client.mjs` or
-  direct `aot/components/<tag>.client.mjs` imports) alongside
+  `router.start({ aotRoutes: loadRouteAotClient })`) alongside
   `@microsoft/webui-framework/aot.js` (`WebUIElement`, `observable`, `attr`,
-  `startRuntime`, `renderCompletion`) for compiled client mount, SSR hydration,
+  `startRuntime`, `staticHosts`, `renderCompletion`) for compiled client mount, SSR hydration,
   and reactive updates under strict CSP and Trusted Types while shipping only
   the components and styles used on each route.
 - **Build-time capability verification:** `built.requiredCapabilities` exposes

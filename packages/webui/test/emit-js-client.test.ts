@@ -391,7 +391,7 @@ test('loadRouteAotClient loads all matched routes across independent fragment-lo
   }
 });
 
-test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles and sources', async () => {
+test('verifyRuntimeCapabilities recognizes AOT staticHosts in metafiles and sources', async () => {
   const required = {
     styles: 'link' as const,
     styleStrategies: ['link' as const],
@@ -402,7 +402,7 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
     streamingStaticHosts: false,
   };
 
-  // Without defineAotStaticHosts, esbuild tree-shakes aot/static-hosts.js and verification reports it missing.
+  // Without AOT staticHosts, esbuild tree-shakes aot/static-hosts.js and verification reports it missing.
   const withoutStatic = await bundleAotMetafile(`
     import { startRuntime } from '@microsoft/webui-framework/aot.js';
     import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
@@ -412,14 +412,14 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
   assert.equal(missingCheck.ok, false);
   const missingStatic = missingCheck.missing.find((m) => m.capability === 'staticHosts');
   assert.ok(missingStatic);
-  assert.equal(missingStatic.importName, 'defineAotStaticHosts');
+  assert.equal(missingStatic.importName, 'staticHosts');
   assert.equal(missingStatic.importSpecifier, '@microsoft/webui-framework/aot.js');
 
-  // With defineAotStaticHosts, esbuild retains aot/static-hosts.js and verification passes.
+  // With AOT staticHosts, esbuild retains aot/static-hosts.js and verification passes.
   const withStatic = await bundleAotMetafile(`
-    import { startRuntime, defineAotStaticHosts } from '@microsoft/webui-framework/aot.js';
+    import { startRuntime, staticHosts } from '@microsoft/webui-framework/aot.js';
     import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
-    startRuntime({ styles: linkStyles, staticHosts: defineAotStaticHosts });
+    startRuntime({ styles: linkStyles, staticHosts });
   `);
   const okMetafile = verifyRuntimeCapabilities(required, { metafile: withStatic });
   assert.deepEqual(okMetafile.missing, []);
@@ -435,7 +435,8 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
   const wrongCheck = verifyRuntimeCapabilities(required, { metafile: wrongStatic });
   assert.equal(wrongCheck.ok, false);
   const wrongMissing = wrongCheck.missing.find((m) => m.capability === 'staticHosts');
-  assert.equal(wrongMissing?.importName, 'defineAotStaticHosts');
+  assert.equal(wrongMissing?.importName, 'staticHosts');
+  assert.equal(wrongMissing?.importSpecifier, '@microsoft/webui-framework/aot.js');
 
   // An interpreted bundle without staticHosts keeps the interpreted static-hosts.js remedy.
   const interpMissing = verifyRuntimeCapabilities(required, {
@@ -449,23 +450,24 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
   const interpHint = interpMissing.missing.find((m) => m.capability === 'staticHosts');
   assert.equal(interpHint?.importSpecifier, '@microsoft/webui-framework/static-hosts.js');
 
-  // Source scanning also recognizes AOT defineAotStaticHosts (and rejects aliased interpreted staticHosts).
+  // Source scanning also recognizes AOT staticHosts (and rejects interpreted staticHosts).
   const aliasedWrongSource = verifyRuntimeCapabilities(required, {
     sources: `
       import { startRuntime } from '@microsoft/webui-framework/aot.js';
       import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
-      import { staticHosts as defineAotStaticHosts } from '@microsoft/webui-framework/static-hosts.js';
-      startRuntime({ styles: linkStyles, staticHosts: defineAotStaticHosts });
+      import { staticHosts as aotStaticHosts } from '@microsoft/webui-framework/static-hosts.js';
+      startRuntime({ styles: linkStyles, staticHosts: aotStaticHosts });
     `,
   });
   assert.equal(aliasedWrongSource.ok, false);
-  assert.equal(aliasedWrongSource.missing[0]?.importName, 'defineAotStaticHosts');
+  assert.equal(aliasedWrongSource.missing[0]?.importName, 'staticHosts');
+  assert.equal(aliasedWrongSource.missing[0]?.importSpecifier, '@microsoft/webui-framework/aot.js');
 
   // Source scanning rejects erased `import type`, rejects aliased interpreted staticHosts,
   // and accepts comments, aliases containing "import", and namespace value imports.
   const typeOnlySource = verifyRuntimeCapabilities(required, {
     sources: `
-      import type { defineAotStaticHosts } from '@microsoft/webui-framework/aot.js';
+      import type { staticHosts } from '@microsoft/webui-framework/aot.js';
       import { startRuntime } from '@microsoft/webui-framework/aot.js';
       import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
       startRuntime({ styles: linkStyles });
@@ -477,7 +479,7 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
     sources: `
       import {
         startRuntime,
-        /* install static hosts */ defineAotStaticHosts as importStaticHosts,
+        /* install static hosts */ staticHosts as importStaticHosts,
       } from '@microsoft/webui-framework/aot.js';
       import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
       startRuntime({ styles: linkStyles, staticHosts: importStaticHosts });
@@ -489,7 +491,7 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
     sources: `
       import * as aot from '@microsoft/webui-framework/aot.js';
       import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
-      aot.startRuntime({ styles: linkStyles, staticHosts: aot.defineAotStaticHosts });
+      aot.startRuntime({ styles: linkStyles, staticHosts: aot.staticHosts });
     `,
   });
   assert.equal(namespaceSource.ok, true);
@@ -500,7 +502,7 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
     sources: `
       import { startRuntime } from '@microsoft/webui-framework/aot.js';
       import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
-      const example = "import { defineAotStaticHosts } from '@microsoft/webui-framework/aot.js'";
+      const example = "import { staticHosts } from '@microsoft/webui-framework/aot.js'";
       startRuntime({ styles: linkStyles });
     `,
   });
@@ -509,7 +511,7 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
   const sideEffectBeforeType = verifyRuntimeCapabilities(required, {
     sources: `
       import './polyfill.js'
-      import type { defineAotStaticHosts } from '@microsoft/webui-framework/aot.js'
+      import type { staticHosts } from '@microsoft/webui-framework/aot.js'
       import { startRuntime } from '@microsoft/webui-framework/aot.js'
       import { linkStyles } from '@microsoft/webui-framework/styles/link.js'
       startRuntime({ styles: linkStyles })
@@ -520,7 +522,7 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
   const interpretedWithAotTypeImport = verifyRuntimeCapabilities(required, {
     sources: `
       // Reference: @microsoft/webui-framework/aot.js
-      import type { AotComponentSpec } from '@microsoft/webui-framework/aot.js';
+      import type { RuntimeOptions } from '@microsoft/webui-framework/aot.js';
       import { startRuntime } from '@microsoft/webui-framework/runtime.js';
       import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
       import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
@@ -530,7 +532,7 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
   assert.equal(interpretedWithAotTypeImport.ok, true);
 
   const namespaceWithRegexQuote = verifyRuntimeCapabilities(required, {
-    sources: `import * as aot from '@microsoft/webui-framework/aot.js'; import { linkStyles } from '@microsoft/webui-framework/styles/link.js'; const quotePattern = /["']/g; if (ok) /["']/.test(text); function f() {} /["']/.test(text); const ratio = x++ / 2; aot.startRuntime({ styles: linkStyles, staticHosts: aot.defineAotStaticHosts });`,
+    sources: `import * as aot from '@microsoft/webui-framework/aot.js'; import { linkStyles } from '@microsoft/webui-framework/styles/link.js'; const quotePattern = /["']/g; if (ok) /["']/.test(text); function f() {} /["']/.test(text); const ratio = x++ / 2; aot.startRuntime({ styles: linkStyles, staticHosts: aot.staticHosts });`,
   });
   assert.equal(namespaceWithRegexQuote.ok, true);
 
@@ -538,7 +540,7 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
     sources: `
       import { startRuntime } from '@microsoft/webui-framework/aot.js';
       import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
-      const fake = \`outer \${\`import { defineAotStaticHosts } from "@microsoft/webui-framework/aot.js"\`} tail\`;
+      const fake = \`outer \${\`import { staticHosts } from "@microsoft/webui-framework/aot.js"\`} tail\`;
       startRuntime({ styles: linkStyles });
     `,
   });
@@ -548,9 +550,9 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
     sources: `
       import * as aot from '@microsoft/webui-framework/aot.js';
       import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
-      type Installer = typeof aot.defineAotStaticHosts;
-      interface Config { staticHosts?: aot.defineAotStaticHosts; }
-      let ref: typeof aot.defineAotStaticHosts | undefined;
+      type Installer = typeof aot.staticHosts;
+      interface Config { staticHosts?: aot.staticHosts; }
+      let ref: typeof aot.staticHosts | undefined;
       aot.startRuntime({ styles: linkStyles });
     `,
   });
@@ -560,17 +562,17 @@ test('verifyRuntimeCapabilities recognizes AOT defineAotStaticHosts in metafiles
     sources: `
       import * as aot from '@microsoft/webui-framework/aot.js'
       import { linkStyles } from '@microsoft/webui-framework/styles/link.js'
-      type Installer = typeof aot.defineAotStaticHosts
-      aot.startRuntime({ styles: linkStyles, staticHosts: aot.defineAotStaticHosts })
+      type Installer = typeof aot.staticHosts
+      aot.startRuntime({ styles: linkStyles, staticHosts: aot.staticHosts })
     `,
   });
   assert.equal(typeAliasFollowedByRuntimeAccess.ok, true);
 
   const okSource = verifyRuntimeCapabilities(required, {
     sources: `
-      import { startRuntime, defineAotStaticHosts } from '@microsoft/webui-framework/aot.js';
+      import { startRuntime, staticHosts } from '@microsoft/webui-framework/aot.js';
       import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
-      startRuntime({ styles: linkStyles, staticHosts: defineAotStaticHosts });
+      startRuntime({ styles: linkStyles, staticHosts });
     `,
   });
   assert.equal(okSource.ok, true);

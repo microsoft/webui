@@ -376,7 +376,7 @@ components before `startRuntime()`, and load per-route modules on demand with
 ```ts
 import {
   startRuntime,
-  defineAotStaticHosts,
+  staticHosts,
   renderCompletion,
 } from '@microsoft/webui-framework/aot.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
@@ -385,15 +385,13 @@ import { registerAotClient } from './aot/entry.client.mjs';
 // import { loadRouteAotClient } from './aot/routes.client.mjs';
 import './my-app.ts';
 
-registerAotClient();
-// Routed apps: register the initially matched route (and its ancestor layouts)
-// before calling startRuntime(), then call `await loadRouteAotClient(nextPath)`
-// before mounting destination components on subsequent client navigations:
+// Routed apps: load the initially matched route (and its ancestor layouts)
+// before starting, or pass `aotRoutes: loadRouteAotClient` to `router.start(...)`:
 // await loadRouteAotClient(location.pathname);
 
-// Pass the stylesheet installer matching your build's `css` strategy (`linkStyles` for the default `css: 'link'`).
-// Include `staticHosts: defineAotStaticHosts` (not the interpreted `staticHosts` installer) when `requiredCapabilities.staticHosts` is true.
-startRuntime({ styles: linkStyles, staticHosts: defineAotStaticHosts, renderCompletion });
+// Pass `client: registerAotClient`, the stylesheet installer matching your build's `css` strategy,
+// and `staticHosts` (from `@microsoft/webui-framework/aot.js`) when `requiredCapabilities.staticHosts` is true.
+startRuntime({ client: registerAotClient, styles: linkStyles, staticHosts, renderCompletion });
 ```
 
 Requires `plugin: 'webui'`. Optional WebUI features compose with AOT via

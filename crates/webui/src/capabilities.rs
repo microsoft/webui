@@ -908,7 +908,7 @@ fn check_runtime_capabilities(
     if required.static_hosts && !has_matching_static {
         if flags.has_aot_runtime {
             missing.push(
-                "Missing dormant static-host capability: import { defineAotStaticHosts } from '@microsoft/webui-framework/aot.js' and pass startRuntime({ staticHosts: defineAotStaticHosts }).".to_string(),
+                "Missing dormant static-host capability: import { staticHosts } from '@microsoft/webui-framework/aot.js' and pass startRuntime({ staticHosts }).".to_string(),
             );
         } else {
             missing.push(
@@ -1534,7 +1534,7 @@ mod tests {
             .any(|m| m.contains("streamingStaticHosts")));
 
         // AOT runtime static-host verification: missing or interpreted-only staticHosts
-        // must fail with the defineAotStaticHosts remediation, while aot/static-hosts passes.
+        // must fail with the AOT staticHosts remediation, while aot/static-hosts passes.
         let aot_static_req = RequiredCapabilities {
             static_hosts: true,
             ..Default::default()
@@ -1544,7 +1544,7 @@ mod tests {
             ["node_modules/@microsoft/webui-framework/dist/aot.js"],
         );
         assert_eq!(aot_missing.len(), 1);
-        assert!(aot_missing[0].contains("defineAotStaticHosts"));
+        assert!(aot_missing[0].contains("@microsoft/webui-framework/aot.js"));
 
         let aot_wrong_installer = verify_retained_client_modules(
             &aot_static_req,
@@ -1554,7 +1554,7 @@ mod tests {
             ],
         );
         assert_eq!(aot_wrong_installer.len(), 1);
-        assert!(aot_wrong_installer[0].contains("defineAotStaticHosts"));
+        assert!(aot_wrong_installer[0].contains("@microsoft/webui-framework/aot.js"));
 
         let aot_ok = verify_retained_client_modules(
             &aot_static_req,

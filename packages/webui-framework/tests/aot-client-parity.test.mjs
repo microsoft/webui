@@ -148,7 +148,7 @@ async function compileDualApp({
     ? `import { staticHosts } from "@microsoft/webui-framework/static-hosts.js";`
     : "";
   const interpStaticOpt = staticHosts ? `, staticHosts` : "";
-  const aotStaticOpt = staticHosts ? `, staticHosts: defineAotStaticHosts` : "";
+  const aotStaticOpt = staticHosts ? `, staticHosts` : "";
   const compLines = componentImports
     .map((rel) => `import ${JSON.stringify(resolve(srcDir, rel))};`)
     .join("\n");
@@ -174,13 +174,12 @@ async function compileDualApp({
   const aotBundle = await bundleBrowserEntry({
     stdin: {
       contents: [
-        `import { startRuntime, renderCompletion, defineAotStaticHosts, getSSRState, retainSSRState } from "@microsoft/webui-framework/aot.js";`,
+        `import { startRuntime, renderCompletion, staticHosts, getSSRState, retainSSRState } from "@microsoft/webui-framework/aot.js";`,
         `import { registerAotClient } from ${JSON.stringify(clientModPath)};`,
         styleLine,
         compLines,
         `(window as Record<string, unknown>).__AOT_API__ = { getSSRState, retainSSRState };`,
-        `registerAotClient();`,
-        `startRuntime({ renderCompletion${styleOpt}${aotStaticOpt} });`,
+        `startRuntime({ client: registerAotClient, renderCompletion${styleOpt}${aotStaticOpt} });`,
       ].join("\n"),
       resolveDir: srcDir,
       sourcefile: "entry-aot.ts",
@@ -1186,9 +1185,8 @@ test("split AOT modules: multi-route code-splitting delivers only active route c
       `import { loadRouteAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientRoutesEntry))};`,
       `import ${JSON.stringify(resolve(srcDir, "app-shell/app-shell.ts"))};`,
       `import ${JSON.stringify(resolve(srcDir, "home-view/home-view.ts"))};`,
-      `registerAotClient();`,
       `await loadRouteAotClient("/");`,
-      `startRuntime({ styles: inlineStyles, renderCompletion });`,
+      `startRuntime({ client: registerAotClient, styles: inlineStyles, renderCompletion });`,
       `(window as Record<string, unknown>).__LOAD_ADMIN__ = async () => {`,
       `  await loadRouteAotClient("/admin");`,
       `  await import(${JSON.stringify(resolve(srcDir, "admin-view/admin-view.ts"))});`,
@@ -1488,8 +1486,7 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
       `import ${JSON.stringify(resolve(srcDir, "lazy-widget/lazy-widget.ts"))};`,
       `import ${JSON.stringify(resolve(srcDir, "stream-card/stream-card.ts"))};`,
       `import ${JSON.stringify(resolve(srcDir, "below-fold/below-fold.ts"))};`,
-      `registerAotClient();`,
-      `startRuntime({ renderCompletion });`,
+      `startRuntime({ client: registerAotClient, renderCompletion });`,
       `(window as Record<string, unknown>).__ACTIVATE_STREAM__ = (el: HTMLElement, state: Record<string, unknown>) => {`,
       `  el.removeAttribute("data-ws");`,
       `  return (el as Record<symbol, (s: Record<string, unknown>) => number>)[STREAMING_BOUNDARY_ACTIVATE](state);`,
@@ -1901,15 +1898,15 @@ test("AOT regressions: projected-SSR leaf repeat same-identity patch and pre-upg
     const aotBundle = await bundleBrowserEntry({
       stdin: {
         contents: [
-          `import { startRuntime, renderCompletion, defineAotStaticHosts, getSSRState } from "@microsoft/webui-framework/aot.js";`,
+          `import { startRuntime, renderCompletion, staticHosts, getSSRState } from "@microsoft/webui-framework/aot.js";`,
           `import { registerAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientEntry))};`,
           `import ${JSON.stringify(resolve(srcDir, "proj-host/proj-host.ts"))};`,
-          `registerAotClient();`,
           // Start WITHOUT staticHosts yet so attr-badge & idle-badge stay unupgraded
           // while parent mutates attr-badge's heading attribute!
           `startRuntime({`,
+          `  client: registerAotClient,`,
           `  renderCompletion,`,
-          `  staticHosts: () => { (window as Record<string, unknown>).__DEFINE_STATIC__ = defineAotStaticHosts; },`,
+          `  staticHosts: () => { (window as Record<string, unknown>).__DEFINE_STATIC__ = staticHosts; },`,
           `});`,
         ].join("\n"),
         resolveDir: srcDir,
@@ -1943,7 +1940,7 @@ test("AOT regressions: projected-SSR leaf repeat same-identity patch and pre-upg
         await host.$whenRendered();
         const leafText = host.querySelector(".row")?.textContent;
 
-        // 2. Pre-upgrade attribute write on unupgraded static host BEFORE defineAotStaticHosts().
+        // 2. Pre-upgrade attribute write on unupgraded static host BEFORE AOT staticHosts().
         host.badgeText = "PreUpgradeAttr";
         // Let host's render microtask run `_sa` while <attr-badge> is STILL unupgraded!
         await Promise.resolve();
@@ -1979,7 +1976,7 @@ test("AOT regressions: projected-SSR leaf repeat same-identity patch and pre-upg
       assert.equal(
         res.idleBadgeDormant,
         true,
-        "unchanged SSR static host must remain dormant after defineAotStaticHosts()",
+        "unchanged SSR static host must remain dormant after AOT staticHosts()",
       );
     } finally {
       await browser.close();
@@ -2051,8 +2048,7 @@ test("AOT hydration failure rollback: throwing nested block disposes root listen
           `import { startRuntime, renderCompletion } from "@microsoft/webui-framework/aot.js";`,
           `import { registerAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientEntry))};`,
           `import ${JSON.stringify(resolve(srcDir, "rb-box/rb-box.ts"))};`,
-          `registerAotClient();`,
-          `startRuntime({ renderCompletion });`,
+          `startRuntime({ client: registerAotClient, renderCompletion });`,
         ].join("\n"),
         resolveDir: srcDir,
         sourcefile: "rb-entry.ts",

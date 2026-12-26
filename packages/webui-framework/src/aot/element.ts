@@ -1613,17 +1613,20 @@ function invokePropertyChange(host: WebUIElement, name: string, oldValue: unknow
 // ── AOT Runtime Startup ─────────────────────────────────────────────
 
 export type StyleInstaller = () => void;
+export type ClientRegistrar = () => void;
 
-export interface AotRuntimeOptions {
-  /** Optional compiled AOT templates map (alternative to calling `registerAotClient()` first). */
-  templates?: Readonly<Record<string, AotComponentSpec>>;
-  /** Optional compiled stylesheet catalog accompanying `templates`. */
-  componentStyles?: ComponentStyles;
-  /** Optional build identifier validated against `#webui-data`. */
-  buildId?: string;
+/** Composable opt-in capabilities for AOT {@link startRuntime}. */
+export interface RuntimeOptions {
+  /**
+   * Compiled AOT client registrar(s) (e.g. `registerAotClient` from
+   * `aot/entry.client.mjs`, or individual `register` functions from
+   * `aot/components/<tag>.client.mjs`). Invoked before the initial
+   * hydration batch begins.
+   */
+  client?: ClientRegistrar | readonly ClientRegistrar[];
   /** CSS strategy installer(s): `linkStyles`, `lightLinkStyles`, `inlineStyles`, `moduleStyles`. */
   styles?: StyleInstaller | readonly StyleInstaller[];
-  /** Dormant scriptless host installer (`defineAotStaticHosts`). */
+  /** Dormant scriptless host installer (`staticHosts` from `@microsoft/webui-framework/aot.js`). */
   staticHosts?: () => void;
   /** `$whenRendered()` render-completion observer (`renderCompletion`). */
   renderCompletion?: () => void;
@@ -1741,11 +1744,12 @@ function activateAotRuntime(staticHosts?: () => void): void {
   }
 }
 
-export function startRuntime(options?: AotRuntimeOptions): void {
+export function startRuntime(options?: RuntimeOptions): void {
   const s = options?.styles;
   if (s) for (const f of typeof s === 'function' ? [s] : s) f();
   options?.renderCompletion?.();
-  if (options?.templates) registerAotTemplates(options.templates, options.componentStyles, options.buildId);
+  const c = options?.client;
+  if (c) for (const f of typeof c === 'function' ? [c] : c) f();
   if (options?.staticHosts) pendingStaticHosts = options.staticHosts;
   if (aotRuntimeReady) return;
   if (typeof document < 'u' && document.readyState === 'loading') {

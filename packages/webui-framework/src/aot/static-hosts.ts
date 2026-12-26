@@ -146,7 +146,7 @@ function defineStaticHostFor(tag: string, spec: AotComponentSpec): void {
 }
 
 /** Register compiler-owned dormant static hosts for scriptless components (`th === 1`). */
-export function defineAotStaticHosts(): void {
+export function staticHosts(): void {
   aotStaticHostBridge?.setHook(defineStaticHostFor);
   for (const [tag, spec] of aotRegistry) {
     defineStaticHostFor(tag, spec);

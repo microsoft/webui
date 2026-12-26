@@ -11,19 +11,17 @@
  */
 
 export {
-  AotElement,
-  getAotTemplate,
   getSSRState,
-  registerAotTemplates,
   retainSSRState,
   startRuntime,
   WebUIElement,
-  type AotRuntimeOptions,
+  type ClientRegistrar,
+  type RuntimeOptions,
   type StyleInstaller,
 } from './element.js';
-export { defineAotStaticHosts } from './static-hosts.js';
+export { staticHosts } from './static-hosts.js';
 export { attr, observable, type AttrOptions } from '../decorators.js';
 export { hydrationEnd, hydrationStart } from '../lifecycle.js';
 export { renderCompletion } from '../render-completion-entry.js';
 export { flush } from '../render-scheduler.js';
-export type { AotComponentSpec, ComponentStyles } from './types.js';
+export type { ComponentStyles } from './types.js';

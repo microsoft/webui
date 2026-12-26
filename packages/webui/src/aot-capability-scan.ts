@@ -5,7 +5,7 @@
  * Zero-regex deterministic JS/TS source scanner for AOT capability verification.
  *
  * Distinguishes real runtime value imports of `@microsoft/webui-framework/aot.js`
- * (and `defineAotStaticHosts` named/namespace usage) from comments, strings,
+ * (and `staticHosts` named/namespace usage) from comments, strings,
  * nested template literals, regex literals after statement blocks, and erased
  * TypeScript `import type` / `type` / `interface` / `typeof` constructs.
  */
@@ -414,7 +414,7 @@ export function scanAotSourceImports(raw: string, flags: AotCapabilityFlags): vo
           }
           if (tokens[j].kind === "id") {
             hasValueBinding = true;
-            if (tokens[j].value === "defineAotStaticHosts") flags.hasAotStaticHosts = true;
+            if (tokens[j].value === "staticHosts") flags.hasAotStaticHosts = true;
           }
           while (j < fromIdx && !(tokens[j].kind === "punct" && (tokens[j].value === "," || tokens[j].value === "}"))) j++;
         }
@@ -430,7 +430,7 @@ export function scanAotSourceImports(raw: string, flags: AotCapabilityFlags): vo
         tokens[j + 2].kind === "id"
       ) {
         hasValueBinding = true;
-        if (hasNamespaceAccessTok(tokens, tokens[j + 2].value, "defineAotStaticHosts")) {
+        if (hasNamespaceAccessTok(tokens, tokens[j + 2].value, "staticHosts")) {
           flags.hasAotStaticHosts = true;
         }
         j += 3;
