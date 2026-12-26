@@ -11,7 +11,7 @@ import {
   findByOrdinal,
   rangeChildAt,
 } from '../element/markers.js';
-import { dotWalk, utf8Length } from '../element/path.js';
+import { dotWalk } from '../element/path.js';
 import { isComponentStyleResourceMarker } from '../element/style-markers.js';
 import { fail } from '../fail.js';
 import {
@@ -245,7 +245,18 @@ export function _vw(
 }
 
 /** WebUI condition truthiness (shared with `template-conditions.ts`). */
-export { isConditionTruthy as _t, utf8Length as _ul };
+export { isConditionTruthy as _t };
+
+/** UTF-8 byte length matching Rust `str::len()` for string `.length` bindings. */
+export function _ul(value: string): number {
+  let bytes = value.length;
+  let point: number | undefined;
+  for (let i = 0; (point = value.codePointAt(i)) !== undefined; i++) {
+    if (point >= 0x80) bytes += point < 0x800 ? 1 : 2;
+    if (point >= 0x10000) i++;
+  }
+  return bytes;
+}
 
 /** Coerce a binding value to text (`null`/`undefined` -> `""`). */
 export function _s(value: unknown): string {

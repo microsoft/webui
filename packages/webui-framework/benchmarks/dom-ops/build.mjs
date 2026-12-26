@@ -160,12 +160,12 @@ async function buildWebuiLightAotApp({ distDir }) {
     const { bundleBytes } = await bundleBrowserEntry({
       stdin: {
         contents: [
-          `import { startRuntime, renderCompletion } from "@microsoft/webui-framework/aot.js";`,
+          `import { startRuntime } from "@microsoft/webui-framework/aot.js";`,
           `import { registerAotClient } from "${clientPath}";`,
           `import "${deepLeafPath}";`,
           `import "${benchAppPath}";`,
           `registerAotClient();`,
-          `startRuntime({ renderCompletion });`,
+          `startRuntime();`,
         ].join("\n"),
         resolveDir: resolve(here, "apps", "webui-light"),
         sourcefile: "entry-aot.ts",
