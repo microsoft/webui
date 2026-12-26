@@ -1,0 +1,20 @@
+# cargo-mutants configuration for nightly mutation audits.
+#
+# Only capacity-hint calls and proven equivalent or infinite-loop cursor
+# mutations are excluded; all semantic branches remain audited.
+
+skip_calls = ["reserve"]
+
+exclude_re = [
+    # Infinite-loop mutant: always returning Some(...) from stack pop loops forever.
+    "replace PendingExprs<'a>::pop -> Option<&'a ConditionExpr> with Some\\(Box::leak",
+    # Equivalent mutant: scanning `&bytes[bytes.len()..]` immediately returns None and breaks.
+    "html_encode\\.rs:.*replace < with <= in escaped_chunks_from",
+    # Equivalent mutant: `output.push_str("")` is a no-op when `start == index` or `start == input.len()`.
+    "html_encode\\.rs:.*replace < with <= in append_escaped_href_to_string",
+    # Infinite-loop mutants: rewinding or zero-multiplying cursor indices in chunk scanners.
+    "html_encode\\.rs:.*replace (\\+|\\+=) with (-|\\*|\\*=) in (escaped_chunks_from|write_style_text)",
+    # Infinite-loop mutants: failing to advance cursor `*i` / `i` in percent decoders.
+    "route_matcher\\.rs:.*replace \\+= with (-=|\\*=) in (percent_decode|decode_next_param_byte)",
+    "route_matcher\\.rs:.*replace decode_next_param_byte -> Option<u8> with Some\\(1\\)",
+]

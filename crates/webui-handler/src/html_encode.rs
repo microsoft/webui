@@ -268,15 +268,9 @@ fn is_style_end_tag(bytes: &[u8], index: usize) -> bool {
 
 /// Return whether CSS needs escaping before it is written into a `<style>`.
 pub(crate) fn style_text_needs_escape(css: &str) -> bool {
-    let bytes = css.as_bytes();
-    let mut index = 0usize;
-    while index + 7 <= bytes.len() {
-        if is_style_end_tag(bytes, index) {
-            return true;
-        }
-        index += 1;
-    }
-    false
+    css.as_bytes()
+        .windows(7)
+        .any(|window| is_style_end_tag(window, 0))
 }
 
 /// Write CSS into an HTML `<style>` raw-text element without allowing an
@@ -323,10 +317,14 @@ mod tests {
     struct StyleWriter {
         output: String,
         writes: usize,
+        empty_writes: usize,
     }
 
     impl ResponseWriter for StyleWriter {
         fn write(&mut self, content: &str) -> Result<()> {
+            if content.is_empty() {
+                self.empty_writes += 1;
+            }
             self.output.push_str(content);
             self.writes += 1;
             Ok(())
@@ -340,12 +338,79 @@ mod tests {
     #[test]
     fn value_attribute_preserves_carriage_returns_and_escapes() -> Result<()> {
         let mut writer = StyleWriter::default();
-        write_value_attribute(&mut writer, "\ré<&\"'/\r\nω\r")?;
+        write_value_attribute(&mut writer, "\ré<>&\"'/\r\nω\r")?;
         assert_eq!(
             writer.output,
-            " value=\"&#13;é&lt;&amp;&quot;&#x27;&#x2F;&#13;\nω&#13;\""
+            " value=\"&#13;é&lt;&gt;&amp;&quot;&#x27;&#x2F;&#13;\nω&#13;\""
+        );
+        assert_eq!(
+            writer.empty_writes, 0,
+            "escaped value writer must not emit redundant empty chunks"
         );
         Ok(())
+    }
+
+    #[test]
+    fn find_first_escape_detects_duplicate_escapes_in_same_8_byte_chunk() {
+        // Two identical escape bytes in the same 8-byte chunk cancel under XOR
+        // and would be missed if bitwise OR were mutated to XOR.
+        for i in 0..8 {
+            for j in (i + 1)..8 {
+                let mut buf = [b'a'; 8];
+                buf[i] = b'&';
+                buf[j] = b'&';
+                assert_eq!(
+                    find_first_escape(&buf),
+                    Some(i),
+                    "pair ({i}, {j}) in 8-byte chunk"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn escaped_chunks_from_never_emits_empty_chunks() {
+        for (input, expected) in [
+            ("&", "&amp;"),
+            ("&&", "&amp;&amp;"),
+            ("a&b", "a&amp;b"),
+            ("&a&", "&amp;a&amp;"),
+            ("prefix<middle>suffix", "prefix&lt;middle&gt;suffix"),
+        ] {
+            let first = find_first_escape(input.as_bytes()).expect("contains escape");
+            let mut out = String::new();
+            escaped_chunks_from(input, first, |chunk| {
+                assert!(!chunk.is_empty(), "empty chunk emitted for input {input:?}");
+                out.push_str(chunk);
+            });
+            assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
+    fn append_escaped_href_preserves_slashes_and_escapes_attr_delimiters() {
+        for (input, expected) in [
+            ("/plain/path", "/plain/path"),
+            ("/a?x=1&y=2", "/a?x=1&amp;y=2"),
+            ("/a\"b<c>d/e", "/a&quot;b&lt;c&gt;d/e"),
+            ("&\"<>tail", "&amp;&quot;&lt;&gt;tail"),
+            ("lead&", "lead&amp;"),
+        ] {
+            let mut out = String::from("href=");
+            append_escaped_href_to_string(&mut out, input);
+            assert_eq!(out, format!("href={expected}"), "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn escaped_extra_len_matches_entity_growth() {
+        assert_eq!(escaped_extra_len(b'&'), "&amp;".len() - 1);
+        assert_eq!(escaped_extra_len(b'<'), "&lt;".len() - 1);
+        assert_eq!(escaped_extra_len(b'>'), "&gt;".len() - 1);
+        assert_eq!(escaped_extra_len(b'"'), "&quot;".len() - 1);
+        assert_eq!(escaped_extra_len(b'\''), "&#x27;".len() - 1);
+        assert_eq!(escaped_extra_len(b'/'), "&#x2F;".len() - 1);
+        assert_eq!(escaped_extra_len(b'a'), 0);
     }
 
     #[test]

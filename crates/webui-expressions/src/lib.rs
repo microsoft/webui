@@ -1232,4 +1232,113 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_exactly_five_logical_operators_allowed() {
+        let mut condition = ConditionExpr::identifier("a");
+        for i in 0..5 {
+            condition = ConditionExpr::compound(
+                condition,
+                LogicalOperator::And,
+                ConditionExpr::identifier(format!("var{i}")),
+            );
+        }
+        let state = test_json!({
+            "a": true, "var0": true, "var1": true,
+            "var2": true, "var3": true, "var4": true
+        });
+        assert!(matches!(evaluate(&condition, &state), Ok(true)));
+    }
+
+    #[test]
+    fn test_pending_exprs_stays_inline_until_capacity() {
+        let root = ConditionExpr::identifier("root");
+        let extra = ConditionExpr::identifier("extra");
+        let mut pending = PendingExprs::new(&root);
+        for _ in 1..INLINE_PENDING_EXPRS {
+            pending.push(&extra);
+        }
+        assert!(
+            pending.overflow.is_empty(),
+            "entries within INLINE_PENDING_EXPRS must stay inline"
+        );
+        pending.push(&extra);
+        assert_eq!(pending.overflow.len(), 1);
+        let mut popped = 0;
+        while pending.pop().is_some() {
+            popped += 1;
+        }
+        assert_eq!(popped, INLINE_PENDING_EXPRS + 1);
+    }
+
+    #[test]
+    fn test_boolean_literal_strict_lt_and_string_number_comparisons() {
+        let state = test_json!({
+            "enabled": true,
+            "disabled": false,
+            "ten": 10,
+            "posStr": "42",
+            "negStr": "-5",
+            "badStr": "abc"
+        });
+
+        assert!(matches!(
+            evaluate(
+                &ConditionExpr::predicate("enabled", ComparisonOperator::Equal, "true"),
+                &state
+            ),
+            Ok(true)
+        ));
+        assert!(matches!(
+            evaluate(
+                &ConditionExpr::predicate("enabled", ComparisonOperator::Equal, "false"),
+                &state
+            ),
+            Ok(false)
+        ));
+        assert!(matches!(
+            evaluate(
+                &ConditionExpr::predicate("disabled", ComparisonOperator::Equal, "false"),
+                &state
+            ),
+            Ok(true)
+        ));
+
+        assert!(matches!(
+            evaluate(
+                &ConditionExpr::predicate("ten", ComparisonOperator::LessThan, "10"),
+                &state
+            ),
+            Ok(false)
+        ));
+        assert!(matches!(
+            evaluate(
+                &ConditionExpr::predicate("ten", ComparisonOperator::GreaterThan, "10"),
+                &state
+            ),
+            Ok(false)
+        ));
+
+        assert!(matches!(
+            evaluate(
+                &ConditionExpr::predicate("posStr", ComparisonOperator::GreaterThan, "10"),
+                &state
+            ),
+            Ok(true)
+        ));
+        assert!(matches!(
+            evaluate(
+                &ConditionExpr::predicate("negStr", ComparisonOperator::LessThan, "-2"),
+                &state
+            ),
+            Ok(true)
+        ));
+        assert!(matches!(
+            evaluate(
+                &ConditionExpr::predicate("badStr", ComparisonOperator::GreaterThan, "0"),
+                &state
+            ),
+            Err(ExpressionError::TypeError(_))
+        ));
+    }
 }

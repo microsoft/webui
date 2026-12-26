@@ -153,7 +153,7 @@ pub(super) fn is_declaration_start(source: &str, start: usize, allow_line_commen
     }
     let name_end = ident_end(bytes, start, bytes.len());
     let colon = skip_lookahead_trivia(source, name_end, allow_line_comments);
-    if bytes.get(colon) != Some(&b':') || bytes.get(colon + 1) == Some(&b':') {
+    if bytes.get(colon) != Some(&b':') {
         return false;
     }
 
