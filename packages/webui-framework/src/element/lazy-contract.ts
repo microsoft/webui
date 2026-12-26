@@ -53,6 +53,7 @@ export interface LazyAotEngine {
 
 export let lazyAotEngine: LazyAotEngine | undefined;
 export let lazyStylesSink: ((styles: ComponentStyles, deferLinks?: boolean) => void) | undefined;
+export let aotUpgradeDeferHook: ((delta: 1 | -1) => void) | undefined;
 
 export function setLazyAotEngine(engine: LazyAotEngine): void {
   lazyAotEngine = engine;
@@ -60,4 +61,8 @@ export function setLazyAotEngine(engine: LazyAotEngine): void {
 
 export function setLazyStylesSink(sink: (styles: ComponentStyles, deferLinks?: boolean) => void): void {
   lazyStylesSink = sink;
+}
+
+export function setAotUpgradeDeferHook(hook: (delta: 1 | -1) => void): void {
+  aotUpgradeDeferHook = hook;
 }

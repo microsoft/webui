@@ -101,7 +101,7 @@ import {
   takePendingParentState,
   WEBUI_SET_STATE_KEY,
 } from './element/dom.js';
-import { lazyAotEngine } from './element/lazy-contract.js';
+import { lazyAotEngine, setAotUpgradeDeferHook } from './element/lazy-contract.js';
 import { validateTrustedTemplateBlock } from './trusted-types-policy.js';
 import type { TemplateBlockMeta } from './template-types.js';
 import {
@@ -164,11 +164,37 @@ const HYDRATION_NOTIFIED = 2;
 const AUTHORED_LIVE = 1;
 const AUTHORED_FLUSHING = 2;
 
+let lazyUpgradeDefer = 0;
+let deferredRegistrations: Map<string, AotComponentSpec> | undefined;
+if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) {
+  setAotUpgradeDeferHook((delta) => {
+    lazyUpgradeDefer += delta;
+    if (lazyUpgradeDefer <= 0) {
+      lazyUpgradeDefer = 0;
+      const queued = deferredRegistrations;
+      deferredRegistrations = undefined;
+      if (queued?.size && aotRuntimeReady) {
+        runHydrationBatch(() => {
+          for (const [tag, spec] of queued) {
+            completeDefinition(tag, spec);
+            flushWaitingHosts(tag, spec);
+          }
+        });
+        for (const [tag, spec] of queued) staticHostHook?.(tag, spec);
+      }
+    }
+  });
+}
+
 setKnownTagChecker((tag) => aotRegistry.has(tag) || pendingDefinitions.has(tag));
 connectAotRegistry(
   (tag, spec) => {
     if (!aotRuntimeReady) return;
     if (spec.hl) componentStyleRuntime?.pt?.(styleMetaShim(spec));
+    if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) && lazyUpgradeDefer > 0) {
+      (deferredRegistrations ??= new Map()).set(tag, spec);
+      return;
+    }
     runHydrationBatch(() => {
       completeDefinition(tag, spec);
       flushWaitingHosts(tag, spec);
@@ -842,9 +868,14 @@ export class AotElement extends HTMLElement implements AotHost {
 
   static define(tagName: string): void {
     const ctor = this as CustomElementConstructor;
-    const spec = aotRuntimeReady ? aotRegistry.get(tagName) : undefined;
+    const deferring = (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) && lazyUpgradeDefer > 0;
+    const spec = aotRuntimeReady && !deferring ? aotRegistry.get(tagName) : undefined;
     if (!spec) {
       pendingDefinitions.set(tagName, ctor);
+      if (deferring) {
+        const existing = aotRegistry.get(tagName);
+        if (existing) (deferredRegistrations ??= new Map()).set(tagName, existing);
+      }
       return;
     }
     defineAotConstructor(ctor, tagName, spec);

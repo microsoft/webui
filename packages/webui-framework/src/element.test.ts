@@ -544,5 +544,42 @@ describe('downstream Step 3 regressions', () => {
       Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
     }
   });
+
+  test('aotUpgradeDeferHook defers child custom-element upgrades until after SSR lazy _y0_r commits', async () => {
+    const { aotUpgradeDeferHook } = await import('./element/lazy-contract.js');
+    const { registerAotTemplates } = await import('./element.js');
+    const { aotRegistry, aotRuntimeReady, setAotRuntimeReady } = await import('./element/registry.js');
+    assert.equal(typeof aotUpgradeDeferHook, 'function');
+    const defined: string[] = [];
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevReady = aotRuntimeReady;
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: () => undefined,
+        define: (t: string) => { defined.push(t); },
+      },
+    });
+    try {
+      setAotRuntimeReady(true);
+      aotUpgradeDeferHook!(1);
+      class DeferredLazyChild extends WebUIElement {}
+      DeferredLazyChild.define('deferred-lazy-child');
+      registerAotTemplates({
+        'deferred-lazy-child': {
+          r: { h: { h: '<span></span>' }, m: () => ({} as never), y: () => ({} as never) },
+        } as never,
+      });
+      // Child must NOT upgrade while SSR lazy parent is still loading before _y0_r runs.
+      assert.deepEqual(defined, []);
+      aotUpgradeDeferHook!(-1);
+      // Once _y0_r commits and releases the defer hook, child upgrades with parent :props queued.
+      assert.deepEqual(defined, ['deferred-lazy-child']);
+    } finally {
+      aotRegistry.delete('deferred-lazy-child');
+      setAotRuntimeReady(prevReady);
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+    }
+  });
 });
 

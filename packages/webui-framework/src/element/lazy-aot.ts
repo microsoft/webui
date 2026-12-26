@@ -22,6 +22,7 @@ import {
 } from '../render-completion-contract.js';
 import { registerTrustedTemplateBlock } from '../trusted-types-policy.js';
 import {
+  aotUpgradeDeferHook,
   lazyStylesSink,
   setLazyAotEngine,
   type LazyErrorRecord,
@@ -198,6 +199,18 @@ function runLazyActivation(
   state.task = task;
   queueRenderTask(task);
   if (state.end) (hydratingTasks ??= new Map()).set(task, { host, start: anchor, end: state.end });
+  let deferred = false;
+  const startDefer = (): void => {
+    if (!deferred && state.end) {
+      deferred = true;
+      aotUpgradeDeferHook?.(1);
+    }
+  };
+  const finishDefer = (): void => {
+    if (!deferred) return;
+    deferred = false;
+    aotUpgradeDeferHook?.(-1);
+  };
 
   const clearTask = (): void => {
     hydratingTasks?.delete(task);
@@ -206,12 +219,14 @@ function runLazyActivation(
 
   const abortIfStale = (): boolean => {
     if (state.gen === gen && state.want && owner.cd[idx] === anchor && anchor.parentNode) return false;
+    finishDefer();
     clearTask();
     cancelRenderTask(task);
     return true;
   };
 
   const failAct = (err: unknown): void => {
+    finishDefer();
     if (state.gen !== gen) {
       hydratingTasks?.delete(task);
       cancelRenderTask(task);
@@ -229,7 +244,9 @@ function runLazyActivation(
     try {
       mount(block, state.end, state.rk, state.cas, state.dk, state.fl);
       if (block.lz) armBlockLazyTriggers(host, block.lz);
+      finishDefer();
     } catch (err) {
+      finishDefer();
       clearTask();
       finishRenderTask(task, { value: err });
       throw err;
@@ -240,7 +257,7 @@ function runLazyActivation(
     finishRenderTask(task);
   };
 
-  loadLazyBlock(state.id, 'high').then((block) => {
+  loadLazyBlock(state.id, 'high', state.end ? startDefer : undefined).then((block) => {
     if (abortIfStale()) return;
     if (!block) return failAct(new Error(`Missing lazy region: ${state.id}`));
     const styleReady = componentStyleRuntime?.lz?.(state.id, styleTargetFor(host), host);
@@ -484,6 +501,7 @@ function promoteHigh(r: RegionRec): void {
 function loadLazyBlock(
   id: string,
   priority: LazyPriority = 'high',
+  onBeforeRegister?: () => void,
 ): Promise<AotBlockSpec | undefined> {
   const r = regions.get(id);
   if (!r) return Promise.resolve(undefined);
@@ -491,7 +509,10 @@ function loadLazyBlock(
   if (r.b) {
     if (!high) return Promise.resolve(r.b);
     promoteHigh(r);
-    return runRegionScripts(r, 'high').then(() => r.b);
+    return Promise.resolve().then(() => {
+      onBeforeRegister?.();
+      return runRegionScripts(r, 'high').then(() => r.b);
+    });
   }
   if (r.e) return Promise.reject(r.e);
 
@@ -502,21 +523,30 @@ function loadLazyBlock(
   }
 
   if (r.p) {
-    return high ? Promise.all([r.p, runRegionScripts(r, 'high')]).then(([b]) => b) : r.p;
+    return high
+      ? Promise.resolve().then(() => {
+          onBeforeRegister?.();
+          return Promise.all([r.p, runRegionScripts(r, 'high')]).then(([b]) => b);
+        })
+      : r.p;
   }
 
   if (!r.l) return Promise.resolve(undefined);
   const loader = r.l;
 
   const beforeCount = resEntries().length;
-  const scriptWork = runRegionScripts(r, priority);
   const attempt = r.r;
   const retryUrl = attempt > 0 ? r.u : undefined;
+  let scriptWork: Promise<void> | undefined;
 
   const pending = Promise.resolve()
-    .then(() => (retryUrl
-      ? (import(/* @vite-ignore */ `${retryUrl}${retryUrl.includes('?') ? '&' : '?'}webui-retry=${attempt}`) as Promise<{ register(): void }>)
-      : loader()))
+    .then(() => {
+      onBeforeRegister?.();
+      scriptWork = runRegionScripts(r, priority);
+      return retryUrl
+        ? (import(/* @vite-ignore */ `${retryUrl}${retryUrl.includes('?') ? '&' : '?'}webui-retry=${attempt}`) as Promise<{ register(): void }>)
+        : loader();
+    })
     .then((mod) => {
       const prevRec = activeRec;
       const prevDefer = deferLinks;
@@ -525,7 +555,7 @@ function loadLazyBlock(
       try { mod?.register(); } finally { activeRec = prevRec; deferLinks = prevDefer; }
       const isHigh = r.pr === 'high';
       if (isHigh) flushDeferred(r);
-      return isHigh ? scriptWork.then(() => r.b) : r.b;
+      return isHigh ? (scriptWork ?? Promise.resolve()).then(() => r.b) : r.b;
     })
     .catch((err) => {
       const rec = classifyFailure(r, err, beforeCount);
