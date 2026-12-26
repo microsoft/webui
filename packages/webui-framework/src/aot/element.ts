@@ -513,11 +513,13 @@ function drainDestroy(): void {
     while (destroyCursor < pendingDestroy.length) {
       const el = pendingDestroy[destroyCursor]!;
       pendingDestroy[destroyCursor++] = undefined;
-      if (el['$dq']) {
-        el['$dq'] = 0;
+      if ((el['$dq'] ?? 0) & 1) {
         if (!el.isConnected) {
+          el['$dq'] = 0;
           el.$destroy();
           if (!all && ++processed >= DESTROY_SYNC_BATCH) break;
+        } else {
+          el['$dq']! &= ~1;
         }
       }
     }
@@ -932,13 +934,13 @@ export class AotElement extends HTMLElement implements AotHost {
 
   disconnectedCallback(): void {
     renderWork?.c(this);
-    if (this.isConnected) return void (this.$h && (this.$dq = 2));
+    if (this.isConnected) return void (this.$h && (this.$dq = (this.$dq ?? 0) | 2));
     if (this.$lm) disconnectLazyHydration(this);
     untrackWaitingHost(this);
     detachBarrier(this);
     const guarded = styleGuarded.has(this);
     if (this.$r || guarded) {
-      if (!this.$dq) { this.$dq = 1; pendingDestroy.push(this); }
+      if (!((this.$dq ?? 0) & 1)) { this.$dq = (this.$dq ?? 0) | 1; pendingDestroy.push(this); }
       const urgent = guarded || observingRender || pendingDestroy.length - destroyCursor > PENDING_DESTROY_LIMIT;
       const prev = destroyQueued;
       if (!prev || (urgent && prev !== 3)) {
@@ -1289,7 +1291,10 @@ function clearRawCaches(root: AotView): void {
     }
     for (let i = 0; i < cur.rp.length; i++) {
       const rep = cur.rp[i];
-      if (rep.f === 1) for (let j = 0; j < rep.rs.length; j++) stack.push(rep.rs[j]);
+      if (rep.f === 1) {
+        if (rep.vst) stack.push(rep.vst);
+        for (let j = 0; j < rep.rs.length; j++) stack.push(rep.rs[j]);
+      }
     }
   }
 }

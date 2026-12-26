@@ -485,6 +485,24 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
       preHost.$destroy();
       assert.equal(preHost.label, 'preserved-before-hydration');
       assert.equal(Object.getOwnPropertyDescriptor(preHost, 'label')?.value, 'preserved-before-hydration');
+
+      // Disconnecting a host whose `$dq` already carries deferred-attr bit 4 must still queue and run `$destroy()`.
+      const dqHost = Object.create(AotElement.prototype) as unknown as InstanceType<typeof AotElement> & MockEl;
+      dqHost.nodeType = 1;
+      dqHost.localName = 'fc-aot-box';
+      dqHost.isConnected = true;
+      dqHost.shadowRoot = null;
+      dqHost.parentElement = null;
+      dqHost.assignedSlot = null;
+      dqHost._nodes = [];
+      dqHost.connectedCallback();
+      assert.equal(dqHost.$hydrated, true);
+      (dqHost as unknown as Record<string, unknown>)['$dq'] = 4;
+      dqHost.isConnected = false;
+      dqHost.disconnectedCallback();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(dqHost.$hydrated, false, 'host with $dq=4 before disconnect must still be destroyed');
     } finally {
       Object.assign(globalThis, prevGlobal);
     }

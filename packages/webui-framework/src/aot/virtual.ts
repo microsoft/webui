@@ -752,7 +752,8 @@ class AotVirtualState {
     }
 
     this.rows = nextRows;
-    // Mirror active entries into `rep.rs` so inspection/lastViewNode stay consistent.
+    // Mirror active entries into `rep.rs` and sticky view into `rep.vst` so `_dr` / `_rc` / `lastViewNode` stay consistent.
+    if (rep.f === 1) rep.vst = nextSticky ? (nextSticky.entry as AotView) : undefined;
     const rs = rep.rs as (AotLeafRow | AotView)[];
     rs.length = nextRows.length;
     for (let i = 0; i < nextRows.length; i++) rs[i] = nextRows[i].entry;
@@ -865,6 +866,7 @@ class AotVirtualState {
       else if (remove === true) removeEntry(this.host, this.rep, entry);
       this.stickyRow = null;
     }
+    if (this.rep.f === 1) this.rep.vst = undefined;
     for (let i = 0; i < this.rows.length; i++) {
       const entry = this.rows[i].entry;
       if (this.rep.f === 1) disposeView(this.host, entry as AotView, remove);
@@ -1004,6 +1006,7 @@ setAotVirtualEngine({
       if (row) state.rows.push(row);
       stale.push(itemMarkers[j]);
     }
+    if (rep.f === 1) rep.vst = state.stickyRow ? (state.stickyRow.entry as AotView) : undefined;
     const rs = rep.rs as (AotLeafRow | AotView)[];
     rs.length = state.rows.length;
     for (let i = 0; i < state.rows.length; i++) rs[i] = state.rows[i].entry;

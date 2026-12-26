@@ -160,6 +160,8 @@ export interface AotGeneralRepeat {
   vs?: Element | null;
   /** Optional compiled AOT `virtual-sticky` row predicate (`vp.sk`). */
   vsk?: (host: AotHost, scope: AotScope) => boolean;
+  /** Optional active `virtual-sticky` row view owned by `aot-virtual.js`. */
+  vst?: AotView;
   /** Opaque runtime virtualizer host state owned by `aot-virtual.js`. */
   vh?: unknown;
 }

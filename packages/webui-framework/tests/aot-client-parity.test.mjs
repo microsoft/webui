@@ -1344,11 +1344,12 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
         }
         LazyField.define("lazy-field");
       `,
-      "virt-feed/virt-feed.html": `<template><div class="vscroll" style="height:200px;overflow:auto"><for each="row in rows" key="{{row.id}}" virtual-row-size="40px"><if condition="row.sticky"><div class="vrow shead" virtual-sticky style="height:40px" data-id="{{row.id}}">{{row.label}}</div></if><if condition="!row.sticky"><div class="vrow" style="height:40px" data-id="{{row.id}}">{{row.label}}</div></if></for></div></template>`,
+      "virt-feed/virt-feed.html": `<template><div class="vscroll" style="height:200px;overflow:auto"><for each="row in rows" key="{{row.id}}" virtual-row-size="40px"><if condition="row.sticky"><div class="vrow shead" virtual-sticky style="height:40px" data-id="{{row.id}}">{{stickyPrefix}}:{{row.label}}</div></if><if condition="!row.sticky"><div class="vrow" style="height:40px" data-id="{{row.id}}">{{row.label}}</div></if></for></div></template>`,
       "virt-feed/virt-feed.ts": `
         import { WebUIElement, observable } from "@microsoft/webui-framework";
         export class VirtFeed extends WebUIElement {
           @observable rows: Array<{ id: number; label: string; sticky: boolean }> = [];
+          @observable stickyPrefix = "Sec";
           protected override hydratedCallback(): void {
             (window as Record<string, unknown>).__VIRT_FEED__ = this;
           }
@@ -1611,6 +1612,10 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
         const rowsAt500 = [...vf.querySelectorAll(".vrow")].map((el) => el.getAttribute("data-id"));
         const hasSticky400At500 = rowsAt500[0] === "400";
         const hasGapSpacerAt500 = vscroll.querySelectorAll('[data-wv-spacer="gap"]').length === 1;
+        // Mutating host/outer state without changing `rows` must patch the pinned sticky header!
+        vf.stickyPrefix = "Pinned";
+        await vf.$whenRendered();
+        const stickyTextAfterHostUpdate = vf.querySelector('.shead[data-id="400"]')?.textContent ?? null;
         await vf.$scrollToKey(900, { align: "start" });
         const rowsAt900 = [...vf.querySelectorAll(".vrow")].map((el) => el.getAttribute("data-id"));
         const sf = window.__SPARSE_FEED__;
@@ -1665,6 +1670,7 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
           has500: rowsAt500.includes("500"),
           hasSticky400At500,
           hasGapSpacerAt500,
+          stickyTextAfterHostUpdate,
           has900: rowsAt900.includes("900"),
           windowBoundedAt900: rowsAt900.length > 0 && rowsAt900.length < 40,
           lastRangeTotal: lastRange?.total ?? 0,
@@ -1703,6 +1709,7 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
       assert.equal(res.has500, true, "$scrollToIndex(500) must render row 500");
       assert.equal(res.hasSticky400At500, true, "virtual-sticky must pin sticky row 400 above row 500");
       assert.equal(res.hasGapSpacerAt500, true, "virtual-sticky must insert a gap spacer between sticky row and window");
+      assert.equal(res.stickyTextAfterHostUpdate, "Pinned:Item 400", "host-state update without collection change must patch pinned sticky row");
       assert.equal(res.has900, true, "$scrollToKey(900) must render row 900");
       assert.equal(res.windowBoundedAt900, true);
       assert.equal(res.lastRangeTotal, 1000);

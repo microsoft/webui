@@ -165,7 +165,10 @@ export function _rc(
     for (let i = 0; i < cur.rp.length; i++) {
       const rep = cur.rp[i];
       if (rep.c === prev) rep.c = next;
-      if (rep.f === 1) for (let j = 0; j < rep.rs.length; j++) stack.push(rep.rs[j]);
+      if (rep.f === 1) {
+        if (rep.vst) stack.push(rep.vst);
+        for (let j = 0; j < rep.rs.length; j++) stack.push(rep.rs[j]);
+      }
     }
     for (let i = 0; i < cur.cd.length; i++) {
       const slot = cur.cd[i];
@@ -328,6 +331,7 @@ export function disposeView(host: AotHost, root: AotView, remove: boolean | 2): 
       rep.c = rep.a = null;
       rep.s = undefined;
       rep.vs = undefined;
+      if (rep.f === 1) rep.vst = undefined;
     }
     if (remove === true) removeNodes(view.n);
     for (let i = 0; i < view.cd.length; i++) {
@@ -802,6 +806,7 @@ export function _dc(host: AotHost, owner: AotView, idx: number, k: string, rk: b
 export function _dr(host: AotHost, owner: AotView, idx: number, k: string, rk: boolean, fl?: boolean): void {
   const rep = owner.rp[idx];
   if (rep?.f === 1) {
+    if (rep.vst) runViewPatch(host, rep.vst, rep.vst.s, k, rk, fl);
     for (let i = 0; i < rep.rs.length; i++) {
       const child = rep.rs[i];
       runViewPatch(host, child, child.s, k, rk, fl);
