@@ -150,6 +150,44 @@ fn is_html_void_tag(tag: &str) -> bool {
     )
 }
 
+fn is_p_auto_closing_tag(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "details"
+            | "dialog"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "search"
+            | "section"
+            | "table"
+            | "ul"
+    )
+}
+
 fn auto_close_class(tag: &str) -> u8 {
     if tag.eq_ignore_ascii_case("a") {
         1
@@ -187,6 +225,7 @@ pub(crate) fn can_unroll_mount_html(html: &str, layout: &[usize]) -> bool {
     let mut start_tags = 0usize;
     let mut open_tags: Vec<(&str, u8)> = Vec::new();
     let mut open_mask: u8 = 0;
+    let mut open_p_depth: usize = 0;
     while i < len {
         if bytes[i] != b'<' {
             i += 1;
@@ -211,9 +250,12 @@ pub(crate) fn can_unroll_mount_html(html: &str, layout: &[usize]) -> bool {
                 .iter()
                 .rposition(|(name, _)| name.eq_ignore_ascii_case(close_tag))
             {
-                for (_, cls) in open_tags.drain(pos..) {
+                for (name, cls) in open_tags.drain(pos..) {
                     if cls != 0 {
                         open_mask &= !(1u8 << cls);
+                    }
+                    if name.eq_ignore_ascii_case("p") {
+                        open_p_depth = open_p_depth.saturating_sub(1);
                     }
                 }
             }
@@ -246,7 +288,6 @@ pub(crate) fn can_unroll_mount_html(html: &str, layout: &[usize]) -> bool {
             || tag.eq_ignore_ascii_case("textarea")
             || tag.eq_ignore_ascii_case("title")
             || tag.eq_ignore_ascii_case("table")
-            || tag.eq_ignore_ascii_case("p")
             || tag.eq_ignore_ascii_case("select")
             || tag.eq_ignore_ascii_case("optgroup")
             || tag.eq_ignore_ascii_case("option")
@@ -257,6 +298,9 @@ pub(crate) fn can_unroll_mount_html(html: &str, layout: &[usize]) -> bool {
             || tag.eq_ignore_ascii_case("rp")
             || tag.eq_ignore_ascii_case("outlet")
         {
+            return false;
+        }
+        if open_p_depth > 0 && is_p_auto_closing_tag(tag) {
             return false;
         }
         let cls = auto_close_class(tag);
@@ -290,6 +334,9 @@ pub(crate) fn can_unroll_mount_html(html: &str, layout: &[usize]) -> bool {
         if !is_html_void_tag(tag) {
             if cls != 0 {
                 open_mask |= 1u8 << cls;
+            }
+            if tag.eq_ignore_ascii_case("p") {
+                open_p_depth += 1;
             }
             open_tags.push((tag, cls));
         }

@@ -259,24 +259,34 @@ pub(crate) fn plan_client_module_graph(
     })
 }
 
+pub(crate) fn collect_component_closure(
+    protocol: &WebUIProtocol,
+    seeds: &[&str],
+    known_components: &BTreeSet<&str>,
+    out: &mut BTreeSet<String>,
+) {
+    collect_non_route_closure(protocol, seeds, known_components, out);
+}
+
 fn collect_non_route_closure(
     protocol: &WebUIProtocol,
     seeds: &[&str],
     known_components: &BTreeSet<&str>,
     out: &mut BTreeSet<String>,
 ) {
-    let mut visited: HashSet<&str> = HashSet::new();
-    let mut stack: Vec<&str> = Vec::with_capacity(seeds.len() + 8);
+    let mut visited: HashSet<(&str, bool)> = HashSet::new();
+    let mut stack: Vec<(&str, bool)> = Vec::with_capacity(seeds.len() + 8);
     for &seed in seeds {
         if !seed.is_empty() {
-            if known_components.contains(seed) {
+            let is_comp = known_components.contains(seed);
+            if is_comp {
                 out.insert(seed.to_owned());
             }
-            stack.push(seed);
+            stack.push((seed, is_comp));
         }
     }
-    while let Some(id) = stack.pop() {
-        if !visited.insert(id) {
+    while let Some((id, in_comp)) = stack.pop() {
+        if !visited.insert((id, in_comp)) {
             continue;
         }
         let Some(list) = protocol.fragments.get(id) else {
@@ -285,17 +295,21 @@ fn collect_non_route_closure(
         for frag in &list.fragments {
             match frag.fragment.as_ref() {
                 Some(Fragment::Component(comp)) => {
-                    if known_components.contains(comp.fragment_id.as_str()) {
+                    let is_comp = known_components.contains(comp.fragment_id.as_str());
+                    if is_comp {
                         out.insert(comp.fragment_id.clone());
                     }
-                    stack.push(comp.fragment_id.as_str());
+                    stack.push((comp.fragment_id.as_str(), in_comp || is_comp));
                 }
-                Some(Fragment::ForLoop(rep)) => stack.push(rep.fragment_id.as_str()),
-                Some(Fragment::IfCond(cond)) if !cond.lazy => {
-                    stack.push(cond.fragment_id.as_str());
+                Some(Fragment::ForLoop(rep)) => stack.push((rep.fragment_id.as_str(), in_comp)),
+                Some(Fragment::IfCond(cond)) if !cond.lazy || !in_comp => {
+                    stack.push((cond.fragment_id.as_str(), in_comp));
                 }
                 Some(Fragment::Attribute(attr)) if !attr.template.is_empty() => {
-                    stack.push(attr.template.as_str());
+                    stack.push((attr.template.as_str(), in_comp));
+                }
+                Some(Fragment::Boundary(b)) if !b.fallback_fragment_id.is_empty() => {
+                    stack.push((b.fallback_fragment_id.as_str(), in_comp));
                 }
                 _ => {}
             }
@@ -329,6 +343,9 @@ fn collect_direct_route_groups<'a>(
                 Some(Fragment::ForLoop(rep)) => child_frags.push(rep.fragment_id.as_str()),
                 Some(Fragment::IfCond(cond)) if !cond.lazy => {
                     child_frags.push(cond.fragment_id.as_str());
+                }
+                Some(Fragment::Boundary(b)) if !b.fallback_fragment_id.is_empty() => {
+                    child_frags.push(b.fallback_fragment_id.as_str());
                 }
                 _ => {}
             }

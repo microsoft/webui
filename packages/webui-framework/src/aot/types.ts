@@ -9,7 +9,7 @@
  */
 
 import type { ComponentStyles } from '../element/style-catalog.js';
-import type { PathSpec, CompiledShadowRootInit } from '../template-types.js';
+import type { PathSpec, CompiledShadowRootInit, VirtualPlanV1 } from '../template-types.js';
 
 export type { ComponentStyles };
 
@@ -125,6 +125,12 @@ export interface AotLeafRepeat {
   w?: boolean;
   y?: boolean;
   pr?: boolean;
+  /** Optional compiled virtualizer plan (`VirtualPlanV1`). */
+  vp?: VirtualPlanV1;
+  /** Optional resolved scroll-root element for `vp.sr = [nodeIndex]`. */
+  vs?: Element | null;
+  /** Opaque runtime virtualizer host state owned by `aot-virtual.js`. */
+  vh?: unknown;
 }
 
 /** General `<for>` repeat state (supports nested `<if>`, `<for>`, custom elements, events, refs). */
@@ -146,6 +152,12 @@ export interface AotGeneralRepeat {
   w?: boolean;
   y?: boolean;
   r?: boolean;
+  /** Optional compiled virtualizer plan (`VirtualPlanV1`). */
+  vp?: VirtualPlanV1;
+  /** Optional resolved scroll-root element for `vp.sr = [nodeIndex]`. */
+  vs?: Element | null;
+  /** Opaque runtime virtualizer host state owned by `aot-virtual.js`. */
+  vh?: unknown;
 }
 
 export type AotRepeat = AotLeafRepeat | AotGeneralRepeat;

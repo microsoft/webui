@@ -700,6 +700,8 @@ const esmImportDepthCeilings: Readonly<Record<string, EsmDepthCeiling>> = {
   '@microsoft/webui-framework': { maxWaterfallDepth: 4, maxChainDepth: 6 },
   '@microsoft/webui-framework/aot.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
   '@microsoft/webui-framework/aot-runtime.js': { maxWaterfallDepth: 4, maxChainDepth: 5 },
+  '@microsoft/webui-framework/aot-form.js': { maxWaterfallDepth: 5, maxChainDepth: 7 },
+  '@microsoft/webui-framework/aot-virtual.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
   '@microsoft/webui-framework/static-hosts.js': { maxWaterfallDepth: 4, maxChainDepth: 6 },
   '@microsoft/webui-framework/lazy.js': { maxWaterfallDepth: 4, maxChainDepth: 5 },
   '@microsoft/webui-framework/lazy-prefetch.js': { maxWaterfallDepth: 4, maxChainDepth: 5 },

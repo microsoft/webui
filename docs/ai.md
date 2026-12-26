@@ -2022,8 +2022,8 @@ webui build ./src --out ./dist --plugin=webui --minify
 webui build ./src --out ./dist --plugin=webui --emit-js-ssr
 
 # Optional: also emit a split, code-splittable AOT ESM client module graph under aot/
-# (aot/entry.client.mjs, aot/components/<tag>.client.mjs, aot/styles/<id>.client.mjs, and aot/routes/*.client.mjs)
-# Paired with @microsoft/webui-framework/aot.js; requires --plugin=webui (rejects <if lazy>, virtualized <for>, streaming <boundary>, non-default w-hydrate policies, and --emit-component-assets).
+# (aot/entry.client.mjs, aot/components/<tag>.client.mjs, aot/styles/<id>.client.mjs, aot/lazy/*.client.mjs, and aot/routes/*.client.mjs)
+# Paired with @microsoft/webui-framework/aot.js (plus opt-in aot-form.js and aot-virtual.js); requires --plugin=webui (cannot combine with --emit-component-assets).
 webui build ./src --out ./dist --plugin=webui --emit-js-client
 
 # Inspect the compiled protocol

@@ -35,10 +35,33 @@ import { fail } from '../fail.js';
 import type { FormHydrationState } from '../form-preservation.js';
 import { runHydrationBatch } from '../hydration-batch.js';
 import {
+  disconnectLazyHydration,
+  isLazyHydrationCoordinatorInstalled,
+  isStreamedLazyActivation,
+  LAZY_HYDRATION_ACTIVATE,
+  LAZY_HYDRATION_CONTENT_VISIBILITY,
+  LAZY_HYDRATION_VIEWPORT,
+  observeLazyHydration,
+  observeStreamedLazyHydration,
+  supportsLazyHydration,
+  type LazyHydrationMode,
+} from '../lazy-hydration-contract.js';
+import {
   hydrationEnd,
   hydrationStart,
   installHydrationLifecycle,
 } from '../lifecycle.js';
+import {
+  ACTIVATION_ACTIVATED,
+  ACTIVATION_ANCESTOR_BARRIER,
+  ACTIVATION_MISSING_TEMPLATE,
+  ACTIVATION_STATIC_HOST_OPT_OUT,
+  isStreamingHydrationMode,
+  resumeStreamingRoot,
+  STREAMED_HOST_ATTR,
+  STREAMING_BOUNDARY_ACTIVATE,
+  type ActivationOutcome,
+} from '../streaming-mode.js';
 import {
   blockRenderWork,
   destroyRenderWork,
@@ -78,6 +101,7 @@ import {
 } from './dom.js';
 import { _rc, disposeView, hydrateRoot, withIsolatedStructuralQueues } from './diff.js';
 import { bindAotStaticHostBridge } from './static-hosts-contract.js';
+import { aotVirtualEngine } from './virtual-contract.js';
 import type {
   AotComponentSpec,
   AotHost,
@@ -85,9 +109,10 @@ import type {
   AotScope,
   AotView,
 } from './types.js';
-import type { PathSpec, TemplateMeta } from '../template-types.js';
+import type { PathSpec, TemplateMeta, VirtualScrollToOptions } from '../template-types.js';
 
 declare const __WEBUI_DEV__: boolean;
+declare const __WEBUI_FEATURES__: number;
 
 // ── AOT Template Registry & SSR Bootstrap State ─────────────────────
 
@@ -102,6 +127,9 @@ let activeLeases: Set<() => void> | undefined;
 let staticHostHook: ((tag: string, spec: AotComponentSpec) => void) | undefined;
 
 const HYDRATION_COMPLETE_EVENT = 'webui:hydration-complete';
+const HYDRATE_ATTR = 'w-hydrate';
+const RENDER_ATTR = 'w-render';
+const HYDRATE_EAGER = 'eager';
 const DEFERRED_REASON = typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
   ? 'waiting for an ancestor component to hydrate'
   : 'blocked';
@@ -513,7 +541,7 @@ const barrierQueue: Array<AotElement | undefined> = [];
 let barrierCursor = 0;
 let drainingBarriers = false;
 
-function nearestBarrier(start: Element): Element | undefined {
+function nearestBarrier(start: Element, bypassAncestor?: Element): Element | undefined {
   for (let cur: Element = start; ;) {
     let parent: Element | null = cur.assignedSlot ?? cur.parentElement;
     if (!parent) {
@@ -522,6 +550,7 @@ function nearestBarrier(start: Element): Element | undefined {
     }
     if (!parent) return undefined;
     cur = parent;
+    if (parent === bypassAncestor) continue;
     if (parent instanceof AotElement) {
       const sp = aotRegistry.get(parent.localName);
       if (!sp?.th && (parent.$deferredSSR || !parent['$h'])) return parent;
@@ -534,6 +563,20 @@ function nearestBarrier(start: Element): Element | undefined {
       ) return parent;
     }
   }
+}
+
+function resolveAotLazyHydrationMode(
+  host: Element,
+  spec: AotComponentSpec,
+): LazyHydrationMode | undefined {
+  const policy = spec.wp;
+  if (
+    (policy !== LAZY_HYDRATION_VIEWPORT && policy !== LAZY_HYDRATION_CONTENT_VISIBILITY)
+    || (policy === LAZY_HYDRATION_CONTENT_VISIBILITY && host.getAttribute(RENDER_ATTR) === HYDRATE_EAGER)
+    || host.getAttribute(HYDRATE_ATTR) === HYDRATE_EAGER
+  ) return undefined;
+  if (!isLazyHydrationCoordinatorInstalled()) return undefined;
+  return supportsLazyHydration() ? policy : undefined;
 }
 
 function registerBarrier(child: AotElement, ancestor: Element): void {
@@ -711,6 +754,13 @@ export class AotElement extends HTMLElement implements AotHost {
   declare $pu: Record<string, unknown> | undefined;
   declare $pk: boolean | undefined;
   declare private $wc: readonly string[] | null | undefined;
+  declare private $lm: LazyHydrationMode | undefined;
+  protected $fch(): (() => readonly [
+    (root: ShadowRoot | HTMLElement, host: HTMLElement, guard: boolean) => FormHydrationState,
+    (root: ShadowRoot | HTMLElement, host: HTMLElement, state: FormHydrationState, ok?: boolean) => void,
+  ]) | undefined {
+    return undefined;
+  }
 
   static {
     const p = this.prototype;
@@ -764,12 +814,80 @@ export class AotElement extends HTMLElement implements AotHost {
     return setHostKey(this, key, value);
   }
 
+  [LAZY_HYDRATION_ACTIVATE](state?: Record<string, unknown>): void {
+    const spec = this.$s ?? aotRegistry.get(this.localName);
+    if (!spec || this.$h) return;
+    if (
+      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))
+      && !isStreamedLazyActivation(this)
+      && isStreamingHydrationMode()
+      && this.hasAttribute(STREAMED_HOST_ATTR)
+    ) {
+      const mode = this.$lm ?? resolveAotLazyHydrationMode(this, spec);
+      if (mode) {
+        this.$lm = mode;
+        observeStreamedLazyHydration(this, state, mode);
+        return;
+      }
+    }
+    this.$lm = undefined;
+    this.$s = spec;
+    mountHost(this, spec, true, false, state);
+  }
+
+  [STREAMING_BOUNDARY_ACTIVATE](
+    state?: Record<string, unknown>,
+    bypassAncestor?: Element,
+  ): ActivationOutcome {
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
+      if (!this.$deferredSSR) {
+        if (!this.hasAttribute(STREAMED_HOST_ATTR)) return ACTIVATION_ACTIVATED;
+        this.$deferredSSR = this.$ready = true;
+      }
+      const spec = this.$s ?? aotRegistry.get(this.localName);
+      if (!spec) {
+        blockRenderWork(this, DEFERRED_REASON);
+        return ACTIVATION_MISSING_TEMPLATE;
+      }
+      this.$s = spec;
+      if (!this.$sb()) {
+        installStyles(this, spec, false, this.shadowRoot ?? this, true);
+        if (state && !this.$bp) {
+          seedState(this, state, false);
+          this.$bp = true;
+        }
+        return ACTIVATION_STATIC_HOST_OPT_OUT;
+      }
+      const barrier = nearestBarrier(this, bypassAncestor);
+      if (barrier) {
+        registerBarrier(this, barrier);
+        return ACTIVATION_ANCESTOR_BARRIER;
+      }
+      const mode = this.$lm ?? resolveAotLazyHydrationMode(this, spec);
+      if (mode) {
+        this.$lm = mode;
+        if (state && !this.$bp) {
+          seedState(this, state, false);
+          this.$bp = true;
+        }
+        observeStreamedLazyHydration(this, state, mode);
+        return ACTIVATION_ACTIVATED;
+      }
+      mountHost(this, spec, true, false, state);
+    }
+    return ACTIVATION_ACTIVATED;
+  }
+
   connectedCallback(): void {
     const dq = this.$dq;
     if (dq) { this.$dq = 0; if (dq === 2) return; }
     if (this.$deferredSSR) {
       renderWork?.c(this);
       this.$ready = true;
+      if (this.$lm && !nearestBarrier(this)) {
+        observeLazyHydration(this, this.$lm);
+        return;
+      }
       recheckDeferredBarrier(this);
       return;
     }
@@ -787,6 +905,17 @@ export class AotElement extends HTMLElement implements AotHost {
       }
       return;
     }
+    if (
+      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))
+      && !this.$mp
+      && this.hasAttribute(STREAMED_HOST_ATTR)
+      && isStreamingHydrationMode()
+    ) {
+      takePreUpgrade(this);
+      this.$deferredSSR = this.$ready = true;
+      if (resumeStreamingRoot?.(this)) return;
+      return;
+    }
     const spec = this.$s ?? aotRegistry.get(this.localName);
     if (!spec || !aotRuntimeReady) {
       trackWaitingHost(this);
@@ -800,6 +929,7 @@ export class AotElement extends HTMLElement implements AotHost {
   disconnectedCallback(): void {
     renderWork?.c(this);
     if (this.isConnected) return void (this.$h && (this.$dq = 2));
+    if (this.$lm) disconnectLazyHydration(this);
     untrackWaitingHost(this);
     detachBarrier(this);
     const guarded = styleGuarded.has(this);
@@ -832,6 +962,7 @@ export class AotElement extends HTMLElement implements AotHost {
     }
     this.$ready = this.$us = this.$deferredSSR = this.$dm = this.$bp = false;
     this.$dr = this.$dw = undefined;
+    if (this.$lm) { disconnectLazyHydration(this); this.$lm = undefined; }
     untrackWaitingHost(this);
     detachBarrier(this);
     const waitingChildren = deferredByAncestor.get(this);
@@ -907,6 +1038,14 @@ export class AotElement extends HTMLElement implements AotHost {
     flush();
   }
 
+  $scrollToIndex(index: number, options?: VirtualScrollToOptions): Promise<boolean> {
+    return aotVirtualEngine ? aotVirtualEngine.scrollToIndex(this, index, options) : Promise.resolve(false);
+  }
+
+  $scrollToKey(key: string | number, options?: VirtualScrollToOptions): Promise<boolean> {
+    return aotVirtualEngine ? aotVirtualEngine.scrollToKey(this, key, options) : Promise.resolve(false);
+  }
+
   $whenRendered(): Promise<void>;
   $whenRendered<T>(callback: () => T): Promise<Awaited<T> | undefined>;
   $whenRendered<T>(callback?: () => T): Promise<Awaited<T> | undefined | void> {
@@ -968,6 +1107,7 @@ export class AotElement extends HTMLElement implements AotHost {
   protected $sas(_key: string): boolean { return true; }
   protected $sa(): void {}
   protected $ra(): boolean { return true; }
+  protected $sb(): boolean { return true; }
   protected $ce(): boolean { return this.$h && this.$r !== null && this.$ready && this.isConnected; }
   protected hydratedCallback(): void {}
   protected $nh(): void { invokeRenderCallback(this, deliverHydration); }
@@ -1153,6 +1293,7 @@ function mountHost(
   spec: AotComponentSpec,
   forceSSR: boolean,
   reconnecting: boolean,
+  boundaryState?: Record<string, unknown>,
 ): void {
   if (host['$h']) return;
   const w = observingRender ? renderWork : undefined;
@@ -1184,7 +1325,7 @@ function mountHost(
         host.$deferredSSR = true;
         host['$ready'] = true;
         if (!host['$bp']) {
-          const boot = getSSRState<Record<string, unknown>>();
+          const boot = boundaryState ?? getSSRState<Record<string, unknown>>();
           if (boot) {
             seedState(host, boot, false);
             host['$bp'] = true;
@@ -1193,12 +1334,29 @@ function mountHost(
         blockRenderWork(host, DEFERRED_REASON);
         return registerBarrier(host, barrier);
       }
+      const lazyMode = resolveAotLazyHydrationMode(host, spec);
+      if (lazyMode) {
+        host.$deferredSSR = true;
+        host['$ready'] = true;
+        host['$lm'] = lazyMode;
+        if (!host['$bp']) {
+          const boot = boundaryState ?? getSSRState<Record<string, unknown>>();
+          if (boot) {
+            seedState(host, boot, false);
+            host['$bp'] = true;
+          }
+        }
+        observeLazyHydration(host, lazyMode);
+        return;
+      }
     }
 
     host.$deferredSSR = false;
+    host['$lm'] = undefined;
     const primed = host['$bp'];
     host['$bp'] = false;
-    const fc = isSSR && spec.fc ? spec.fc() : undefined;
+    const fcHook = isSSR ? (spec.fc ?? host['$fch']()) : undefined;
+    const fc = fcHook ? fcHook() : undefined;
     const formState: FormHydrationState | undefined = fc ? fc[0](root, host, !reconnecting) : undefined;
     let formOk = false;
     let deferredHydrationFinish = false;
@@ -1212,7 +1370,7 @@ function mountHost(
     try {
       if (!reconnecting) {
         if (!primed) {
-          const boot = isSSR ? getSSRState<Record<string, unknown>>() : activeBootstrapState;
+          const boot = boundaryState ?? (isSSR ? getSSRState<Record<string, unknown>>() : activeBootstrapState);
           if (boot) seedState(host, boot, false);
         }
         host['$dw'] = undefined;
@@ -1222,9 +1380,13 @@ function mountHost(
       if (!isSSR && preUpgrade) applyMap(host, preUpgrade, true);
 
       let rootView: AotView;
-      if (isSSR) {
+      if (isSSR && (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64))) {
         rootView = withIsolatedStructuralQueues(() => hydrateRoot(host, spec.r, root));
-      } else if (!spec.se && spec.r.m) {
+      } else if (
+        (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 4))
+        && !spec.se
+        && spec.r.m
+      ) {
         const mountFn = spec.r.m;
         rootView = withIsolatedStructuralQueues(() => mountFn(host, void 0, void 0, null));
         staging = rootView.c as DocumentFragment | Element;
@@ -1242,7 +1404,9 @@ function mountHost(
       unblockRenderWork(host);
 
       if (isSSR && (liveDelta || preUpgrade || reconnecting)) {
-        clearRawCaches(rootView);
+        if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 2)) {
+          clearRawCaches(rootView);
+        }
         const deferred = host['$dr'];
         applyMap(host, liveDelta, false, deferred);
         applyMap(host, preUpgrade, true, deferred);

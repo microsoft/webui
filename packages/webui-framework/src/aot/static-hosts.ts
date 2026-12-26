@@ -74,6 +74,7 @@ function defineStaticHostFor(tag: string, spec: AotComponentSpec): void {
   const b = bridge;
   const Base = b.Base as unknown as new () => StaticHostInstance;
   class StaticAotHost extends Base {
+    protected $sb(): boolean { return false; }
     override connectedCallback(): void {
       const sp = this.$s ?? aotRegistry.get(this.localName);
       if (sp && !this.$h && !this.$mp && (this.shadowRoot || (!sp.sd && this.firstChild))) {

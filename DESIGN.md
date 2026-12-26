@@ -63,11 +63,13 @@ into either a self-contained, zero-`eval` ESM SSR renderer (`*.ssr.mjs` +
 `*.ssr.d.mts`) for JavaScript and edge hosts without requiring a native runtime
 addon, or an opt-in split ESM client module graph (`aot/entry.client.mjs`,
 per-component `aot/components/<tag>.client.mjs`, per-style
-`aot/styles/<id>.client.mjs`, and per-route `aot/routes/<slug>.client.mjs` +
+`aot/styles/<id>.client.mjs`, per-lazy-region `aot/lazy/<slug>.client.mjs` +
+`aot/lazy.client.mjs`, and per-route `aot/routes/<slug>.client.mjs` +
 `aot/routes.client.mjs`, each with `.d.mts`) paired with the thin
-`@microsoft/webui-framework/aot.js` runtime that compiles mount, SSR hydration
+`@microsoft/webui-framework/aot.js` runtime (plus opt-in `aot-form.js` and
+`aot-virtual.js` subpaths) that compiles mount, SSR hydration
 adoption, and reactive updates into monomorphic JavaScript while letting
-bundlers deliver only the entry/route components and styles actually used;
+bundlers deliver only the entry/route/lazy components and styles actually used;
 both preserve the protocol's build identity, CSS/style closures, and
 hydration/Trusted Types contracts while remaining explicit build-time targets
 outside runtime handler binaries. The **browser**

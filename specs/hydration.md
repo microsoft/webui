@@ -1106,22 +1106,28 @@ and `element.ts` adds authored events, refs, and reactive effects.
 traversal, repeat reconciliation, styles, and binding types.
 
 Separately, applications that opt into build-time AOT client JS codegen
-(`--emit-js-client` / `emitJsClient`) compile component templates, `<if>`, and
-`<for>` blocks into a split, zero-`eval` ES module graph (`aot/entry.client.mjs`,
-per-component `aot/components/<tag>.client.mjs`, per-style
-`aot/styles/<id>.client.mjs`, and per-route `aot/routes/<slug>.client.mjs` +
-`aot/routes.client.mjs`) backed by the thin, decoupled
-`@microsoft/webui-framework/aot.js` and `@microsoft/webui-framework/aot-runtime.js`
-entrypoints (`src/aot/{index,runtime,element,diff,dom,static-hosts,types}.ts`). Each component
-module imports only its own runtime helpers and CSS style closure, and
-`aot/entry.client.mjs` imports only entry-reachable components so bundlers
-deliver only the functions and styles actually used on each route. The AOT path
-preserves identical SSR marker adoption, Trusted Types `'webui'` template
-policy, form-control preservation, CSS strategy installers, `$whenRendered()`
-observation, and keyed `<for>`
-reconciliation (with `Object.is` skipping, LIS, and `moveBefore()`) without
-importing `template-element.ts` or interpreting runtime `#webui-data` JSON
-`TemplateMeta`. Default builds never import AOT modules.
+(`--emit-js-client` / `emitJsClient`) compile component templates, `<if>`,
+`<if lazy>`, and `<for>` (including virtualized `<for>`) blocks into a split,
+zero-`eval` ES module graph (`aot/entry.client.mjs`, per-component
+`aot/components/<tag>.client.mjs`, per-style `aot/styles/<id>.client.mjs`,
+per-lazy-region `aot/lazy/<slug>.client.mjs` + `aot/lazy.client.mjs`, and
+per-route `aot/routes/<slug>.client.mjs` + `aot/routes.client.mjs`) backed by
+the thin, decoupled `@microsoft/webui-framework/aot.js` and
+`@microsoft/webui-framework/aot-runtime.js` entrypoints (plus opt-in
+`@microsoft/webui-framework/aot-form.js` for `WebUIFormElement` and
+`@microsoft/webui-framework/aot-virtual.js` for virtualized `<for>`, organized
+under `src/aot/`). Each component module imports only its own runtime helpers
+and CSS style closure, and `aot/entry.client.mjs` imports only entry-reachable
+components so bundlers deliver only the functions and styles actually used on
+each route (with `WebUIRouter`'s `aotRoutes` option loading per-route chunks on
+initial startup and soft navigation). The AOT path preserves identical SSR
+marker adoption, Trusted Types `'webui'` template policy, `w-hydrate` /
+`w-render` deferred hydration, progressive streaming `<boundary>` activation,
+form-control preservation, CSS strategy installers, `$whenRendered()`
+observation, and keyed `<for>` reconciliation (with `Object.is` skipping, LIS,
+and `moveBefore()`) without importing `template-element.ts` or interpreting
+runtime `#webui-data` JSON `TemplateMeta`. Default builds never import AOT
+modules.
 
 Installation is idempotent. A pure API import cannot seal parser startup or
 consume the one-shot SSR state. Package side-effect declarations must retain

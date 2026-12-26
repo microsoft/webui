@@ -13,8 +13,8 @@ use crate::client::expr::{
 };
 use crate::client::layout::{can_unroll_mount_html, html_may_have_custom_elements, LayoutTree};
 use crate::client::parse_meta::{
-    AttrBindingMeta, AttrOperand, AttrPart, BlockMeta, ComponentMeta, EventArg, EventBindingMeta,
-    PathSpec, RootEventMeta, ShadowDomConfig, TemplateSlot, TextRunMeta,
+    AttrBindingMeta, AttrOperand, AttrPart, BlockMeta, ComponentMeta, CondTarget, EventArg,
+    EventBindingMeta, PathSpec, RootEventMeta, ShadowDomConfig, TemplateSlot, TextRunMeta,
 };
 use crate::js_str::{push_js_string, push_prop_access};
 use crate::CodegenError;
@@ -69,6 +69,65 @@ impl<'a> CompEmitCtx<'a> {
             .push(format!("const {name}={body};\n"));
         name
     }
+}
+
+/// Emit a standalone lazy `<if lazy>` body descriptor (`const _b0_r = { ... };`
+/// and `const _lbs = [...];`) compiled from a `ClientFragmentData.template_json`.
+pub(crate) fn emit_lazy_fragment(
+    out: &mut String,
+    meta: &ComponentMeta,
+    imports: &mut RuntimeImports,
+) -> Result<(), CodegenError> {
+    let analysis = analyze_blocks(meta);
+    let mut ctx = CompEmitCtx {
+        ci: 0,
+        meta,
+        ssr_only_html: false,
+        analysis,
+        imports,
+        event_dispatchers: Vec::new(),
+        event_dispatcher_map: HashMap::new(),
+    };
+    let mut body = String::with_capacity(1024);
+    for bi in 0..meta.blocks.len() {
+        let block = &meta.blocks[bi];
+        let is_leaf = ctx.analysis[bi].is_leaf_row;
+        let leaf_only = ctx.analysis[bi].leaf_only;
+        if is_leaf {
+            if let Some(bp) = &block.blueprint {
+                emit_leaf_row_block(&mut body, (0, bi), block, bp, ctx.imports)?;
+            }
+        }
+        if !leaf_only {
+            let scope = ctx.analysis[bi].scope.clone();
+            emit_general_block(&mut body, &mut ctx, Some(bi), block, &scope)?;
+        }
+    }
+    // Emit the lazy fragment's root as a removable non-root block with dynamic outer
+    // scope access (`has_dynamic_outer: true`) so `<if lazy>` inside `<for>` reads
+    // enclosing loop variables as well as host state.
+    let lazy_scope = ScopeCtx::Block {
+        own_item_var: None,
+        known_outer: Vec::new(),
+        has_dynamic_outer: true,
+    };
+    emit_general_block_with_suffix(&mut body, &mut ctx, ("r", false), &meta.root, &lazy_scope)?;
+
+    for disp in &ctx.event_dispatchers {
+        out.push_str(disp);
+    }
+    out.push_str(&body);
+    out.push_str("const _lbs=[_h0_r");
+    for (bi, analysis) in ctx.analysis.iter().enumerate() {
+        if analysis.is_leaf_row {
+            let _ = write!(out, ",_lh0_{bi}");
+        }
+        if !analysis.leaf_only {
+            let _ = write!(out, ",_h0_{bi}");
+        }
+    }
+    out.push_str("];\n");
+    Ok(())
 }
 
 /// Emit all helper functions, block descriptors, and the top-level component
@@ -156,7 +215,9 @@ fn analyze_blocks(meta: &ComponentMeta) -> Vec<BlockAnalysis> {
         let section_foreign = parent_foreign || html_has_foreign_container(&block.html);
 
         for c in &block.conds {
-            let bi = c.block_index;
+            let CondTarget::Block(bi) = c.target else {
+                continue;
+            };
             if bi >= count {
                 continue;
             }
@@ -391,12 +452,22 @@ fn emit_general_block(
     block: &BlockMeta,
     scope: &ScopeCtx,
 ) -> Result<(), CodegenError> {
-    let ci = ctx.ci;
     let suffix = match block_idx {
         None => "r".to_owned(),
         Some(bi) => bi.to_string(),
     };
-    let is_root = block_idx.is_none();
+    emit_general_block_with_suffix(out, ctx, (&suffix, block_idx.is_none()), block, scope)
+}
+
+fn emit_general_block_with_suffix(
+    out: &mut String,
+    ctx: &mut CompEmitCtx<'_>,
+    target: (&str, bool),
+    block: &BlockMeta,
+    scope: &ScopeCtx,
+) -> Result<(), CodegenError> {
+    let (suffix, is_root) = target;
+    let ci = ctx.ci;
     let ssr_only_html = is_root && ctx.ssr_only_html;
     let root_events = if is_root {
         ctx.meta.root_events.as_slice()
@@ -431,7 +502,7 @@ fn emit_general_block(
         ctx,
         block,
         scope,
-        suffix: &suffix,
+        suffix,
         is_root,
         root_events,
     };
@@ -485,6 +556,13 @@ fn collect_needed_elements(block: &BlockMeta) -> Vec<usize> {
     for r in &block.repeats {
         if r.slot.parent > 0 {
             set.insert(r.slot.parent);
+        }
+    }
+    for vp in &block.virtual_plans {
+        if let Some(sr) = vp.scroll_root_elem {
+            if sr > 0 {
+                set.insert(sr);
+            }
         }
     }
     for eg in &block.events {
@@ -687,7 +765,12 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                                 out,
                                 "    const _ra{i}=_d.createComment(\"\");{p_expr}.insertBefore(_ra{i},{before_expr});"
                             );
-                            self.emit_repeat_init(out, i, &p_expr, &format!("_ra{i}"))?;
+                            self.emit_repeat_init(
+                                out,
+                                (i, can_unroll),
+                                &p_expr,
+                                &format!("_ra{i}"),
+                            )?;
                         }
                     }
                 }
@@ -879,10 +962,17 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                         c_len * 2
                     );
                     for (i, c) in block.conds.iter().enumerate() {
+                        let _ = write!(&mut body, "    _hc(h,v,{i},");
+                        match &c.target {
+                            CondTarget::Block(bi) => {
+                                let _ = write!(&mut body, "_b{ci}_{bi}");
+                            }
+                            CondTarget::Lazy(id) => push_js_string(&mut body, id),
+                        }
                         let _ = writeln!(
                             &mut body,
-                            "    _hc(h,v,{i},_b{ci}_{},_cm,_e,rt,s,rs,re,{},{},_st);",
-                            c.block_index, c.slot.parent, c.slot.before
+                            ",_cm,_e,rt,s,rs,re,{},{},_st);",
+                            c.slot.parent, c.slot.before
                         );
                     }
                 }
@@ -900,6 +990,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                             })?;
                         let is_leaf = self.ctx.analysis[rep.block_index].is_leaf_row;
                         let key_fn = emit_repeat_key_fn(self.ctx, rep)?;
+                        let vp = block.virtual_plans.iter().find(|p| p.repeat_index == i);
                         if is_leaf {
                             self.ctx.imports.need("_hrf");
                             let _ = write!(
@@ -927,7 +1018,15 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                             self.ctx.imports,
                             &mut uses_tmp,
                         );
-                        body.push_str(",_st);\n");
+                        if let Some(plan) = vp {
+                            let _ = write!(&mut body, ",_st,{}", plan.raw_json);
+                            if let Some(sr) = plan.scroll_root_elem {
+                                let _ = write!(&mut body, ",_e[{sr}]");
+                            }
+                            body.push_str(");\n");
+                        } else {
+                            body.push_str(",_st);\n");
+                        }
                     }
                 }
                 self.emit_wire_events_and_refs(&mut body, false, "rt");
@@ -1011,10 +1110,11 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
     fn emit_repeat_init(
         &mut self,
         out: &mut String,
-        ri: usize,
+        target: (usize, bool),
         container_expr: &str,
         anchor_expr: &str,
     ) -> Result<(), CodegenError> {
+        let (ri, unrolled) = target;
         let ci = self.ctx.ci;
         let rep = &self.block.repeats[ri];
         let coll_path = self.ctx.meta.paths.get(rep.collection).ok_or_else(|| {
@@ -1037,6 +1137,18 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             let _ = write!(out, ",{key_fn},{container_expr},{anchor_expr},s,v,");
             emit_path_spec_literal(out, coll_path);
             out.push_str(");\n");
+        }
+        if let Some(plan) = self
+            .block
+            .virtual_plans
+            .iter()
+            .find(|p| p.repeat_index == ri)
+        {
+            let _ = writeln!(out, "    v.rp[{ri}].vp={};", plan.raw_json);
+            if let Some(sr) = plan.scroll_root_elem {
+                let sr_expr = el_ref(sr, unrolled, "_r", "_e");
+                let _ = writeln!(out, "    v.rp[{ri}].vs={sr_expr};");
+            }
         }
         Ok(())
     }
@@ -1200,13 +1312,15 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 }
                 for k_desc in descents.into_iter().rev() {
                     if k_desc < c_len {
-                        let cb_idx = block.conds[k_desc].block_index;
-                        let is_empty_body = self
-                            .ctx
-                            .meta
-                            .blocks
-                            .get(cb_idx)
-                            .is_some_and(|b| b.html.is_empty());
+                        let is_empty_body = match &block.conds[k_desc].target {
+                            CondTarget::Block(cb_idx) => self
+                                .ctx
+                                .meta
+                                .blocks
+                                .get(*cb_idx)
+                                .is_some_and(|b| b.html.is_empty()),
+                            CondTarget::Lazy(_) => false,
+                        };
                         if is_empty_body {
                             body.push_str("        if(v.cd[");
                             let _ = write!(
@@ -1476,10 +1590,16 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         let _ = write!(out, "_cond(h,v,{idx},");
         let mut ec = self.expr_ctx(uses_tmp);
         emit_condition_expr(out, &c.cond, &mut ec)?;
+        out.push(',');
+        match &c.target {
+            CondTarget::Block(bi) => {
+                let _ = write!(out, "_b{ci}_{bi}");
+            }
+            CondTarget::Lazy(id) => push_js_string(out, id),
+        }
         let _ = write!(
             out,
-            ",_b{ci}_{},rk,{},{},{});",
-            c.block_index,
+            ",rk,{},{},{});",
             if cascade { "1" } else { "fl?1:0" },
             if descend { "k" } else { "void 0" },
             if cascade { "true" } else { "fl" }

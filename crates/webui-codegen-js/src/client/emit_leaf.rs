@@ -125,10 +125,16 @@ pub(crate) fn emit_leaf_row_block(
     }
     for (pi, &(norm, inv)) in prop_needs_bool.iter().enumerate() {
         if norm {
-            let _ = writeln!(out, "  const _bn{pi}=_t(_v{pi});");
+            let _ = writeln!(
+                out,
+                "  const _bn{pi}=typeof _v{pi}===\"boolean\"?_v{pi}:_t(_v{pi});"
+            );
         }
         if inv {
-            let _ = writeln!(out, "  const _bi{pi}=!_t(_v{pi});");
+            let _ = writeln!(
+                out,
+                "  const _bi{pi}=typeof _v{pi}===\"boolean\"?!_v{pi}:!_t(_v{pi});"
+            );
         }
     }
     for (j, &pi) in attr_props.iter().enumerate() {
@@ -203,32 +209,44 @@ pub(crate) fn emit_leaf_row_block(
         if tx_for_prop.len() == 1 && attr_for_prop.is_empty() {
             uses_lt = true;
             let ti = tx_for_prop[0];
-            let _ = writeln!(out, "  r.ps{pi}=_lt(r.t{ti},_v{pi},r.ps{pi});");
+            let _ = writeln!(
+                out,
+                "  if(_v{pi}!==r.ps{pi}||typeof _v{pi}===\"object\"&&_v{pi}!==null)r.ps{pi}=_lt(r.t{ti},_v{pi},r.ps{pi});",
+            );
             continue;
         }
         let _ = writeln!(
             out,
-            "  const _q{pi}=_pr(_v{pi});\n  if(_q{pi}===_U||!Object.is(r.ps{pi},_q{pi})){{",
+            "  if(_v{pi}!==r.ps{pi}||typeof _v{pi}===\"object\"&&_v{pi}!==null){{\n    const _q{pi}=_pr(_v{pi});\n    if(_q{pi}===_U||!Object.is(r.ps{pi},_q{pi})){{",
         );
-        let _ = writeln!(out, "    const _s{pi}=_s(_v{pi});");
+        let _ = writeln!(
+            out,
+            "      const _s{pi}=typeof _v{pi}===\"string\"?_v{pi}:_s(_v{pi});"
+        );
         for ti in tx_for_prop {
-            let _ = writeln!(out, "    if(r.t{ti}.data!==_s{pi})r.t{ti}.data=_s{pi};");
+            let _ = writeln!(
+                out,
+                "      if(typeof r.ps{pi}===\"string\"&&typeof _v{pi}===\"string\")r.t{ti}.data=_s{pi};else if(r.t{ti}.data!==_s{pi})r.t{ti}.data=_s{pi};"
+            );
         }
         for j in attr_for_prop {
             let attr_name = block.attrs.get(j).map_or("", |a| a.name.as_str());
             let field = attr_slot_field.get(&bp.a_s[j]).map_or("n", String::as_str);
-            let _ = write!(out, "    _la(r.{field},");
+            let _ = write!(out, "      _la(r.{field},");
             push_js_string(out, attr_name);
             let _ = writeln!(out, ",_v{pi},_s{pi},r.ps{pi});");
         }
-        let _ = writeln!(out, "    r.ps{pi}=_q{pi};\n  }}");
+        let _ = writeln!(out, "      r.ps{pi}=_q{pi};\n    }}\n  }}");
     }
     if uses_lt {
         imports.need("_lt");
     }
     for (pi, &(norm, inv)) in prop_needs_bool.iter().enumerate() {
         if norm {
-            let _ = writeln!(out, "  const _bn{pi}=_t(_v{pi});");
+            let _ = writeln!(
+                out,
+                "  const _bn{pi}=typeof _v{pi}===\"boolean\"?_v{pi}:_t(_v{pi});"
+            );
             let _ = writeln!(out, "  if(r.pn{pi}!==_bn{pi}){{");
             for (j, &api) in attr_props.iter().enumerate() {
                 if api == pi && bp.am.get(j).copied().unwrap_or(0) == 1 {
@@ -242,7 +260,10 @@ pub(crate) fn emit_leaf_row_block(
             let _ = writeln!(out, "    r.pn{pi}=_bn{pi};\n  }}");
         }
         if inv {
-            let _ = writeln!(out, "  const _bi{pi}=!_t(_v{pi});");
+            let _ = writeln!(
+                out,
+                "  const _bi{pi}=typeof _v{pi}===\"boolean\"?!_v{pi}:!_t(_v{pi});"
+            );
             let _ = writeln!(out, "  if(r.pi{pi}!==_bi{pi}){{");
             for (j, &api) in attr_props.iter().enumerate() {
                 if api == pi && bp.am.get(j).copied().unwrap_or(0) == 2 {

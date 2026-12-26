@@ -96,7 +96,7 @@ async function buildWebuiLightApp({ distDir }) {
 }
 
 async function buildWebuiLightAotApp({ distDir }) {
-  const { Protocol, buildWebuiProtocol, addons } = await loadWorkspaceWebui();
+  const { Protocol, buildWebuiProtocol, createRuntimeDefines, addons } = await loadWorkspaceWebui();
 
   const id = "webui-light-aot";
   const outDir = resolve(distDir, id);
@@ -172,6 +172,7 @@ async function buildWebuiLightAotApp({ distDir }) {
         loader: "ts",
       },
       outfile: resolve(outDir, "app.js"),
+      define: createRuntimeDefines(built),
       plugins: [aotAliasPlugin],
       useWorkspaceSrc: true,
     });

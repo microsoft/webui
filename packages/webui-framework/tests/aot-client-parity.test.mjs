@@ -32,6 +32,10 @@ const here = dirname(fileURLToPath(import.meta.url));
 const pkgRoot = resolve(here, "..");
 const aotEntryPath = resolve(pkgRoot, "src", "aot", "index.ts");
 const aotRuntimePath = resolve(pkgRoot, "src", "aot", "runtime.ts");
+const aotFormPath = resolve(pkgRoot, "src", "aot", "form.ts");
+const aotVirtualPath = resolve(pkgRoot, "src", "aot", "virtual.ts");
+const lazyHydrationPath = resolve(pkgRoot, "src", "lazy-hydration-entry.ts");
+const streamingModePath = resolve(pkgRoot, "src", "streaming-mode.ts");
 
 function createAotAliasPlugin() {
   return {
@@ -44,6 +48,22 @@ function createAotAliasPlugin() {
       build.onResolve(
         { filter: /^@microsoft\/webui-framework\/aot-runtime\.js$/ },
         () => ({ path: aotRuntimePath }),
+      );
+      build.onResolve(
+        { filter: /^@microsoft\/webui-framework\/aot-form\.js$/ },
+        () => ({ path: aotFormPath }),
+      );
+      build.onResolve(
+        { filter: /^@microsoft\/webui-framework\/aot-virtual\.js$/ },
+        () => ({ path: aotVirtualPath }),
+      );
+      build.onResolve(
+        { filter: /^@microsoft\/webui-framework\/lazy-hydration\.js$/ },
+        () => ({ path: lazyHydrationPath }),
+      );
+      build.onResolve(
+        { filter: /^@microsoft\/webui-framework\/streaming-mode\.js$/ },
+        () => ({ path: streamingModePath }),
       );
     },
   };
@@ -1251,6 +1271,328 @@ test("split AOT modules: multi-route code-splitting delivers only active route c
       );
       assert.equal(adminRes.text, "Audit-99");
       assert.equal(adminRes.color, "rgb(220, 20, 60)", "lazy /admin component CSS must apply incrementally");
+      assert.deepEqual(errors, []);
+    } finally {
+      await browser.close();
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    await rm(tmp, { force: true, recursive: true });
+  }
+});
+
+test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUIFormElement, streaming <boundary>, aot-virtual.js, and split <if lazy> chunks", async () => {
+  const { Protocol, buildWebuiProtocol } = await loadWorkspaceWebui();
+  const { build: esbuild } = loadEsbuild();
+  const { readdir, readFile } = await import("node:fs/promises");
+  const tmp = await mkdtemp(resolve(os.tmpdir(), "webui-aot-step2-"));
+  const srcDir = resolve(tmp, "src");
+  const distDir = resolve(tmp, "dist");
+  await mkdir(srcDir, { recursive: true });
+  await mkdir(distDir, { recursive: true });
+
+  try {
+    const files = {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="webui-streaming" content="1"><style>body{margin:0}.spacer{height:2400px}</style></head><body>
+        <form id="demo-form"><aot-field name="username"></aot-field></form>
+        <virt-feed></virt-feed>
+        <lazy-panel></lazy-panel>
+        <stream-card data-ws></stream-card>
+        <div class="spacer"></div>
+        <below-fold></below-fold>
+        <script type="module" src="/entry.js"></script>
+      </body></html>`,
+      "aot-field/aot-field.html": `<template><input type="text" :value="{{val}}" @input="{onInput(event)}"></template>`,
+      "aot-field/aot-field.ts": `
+        import { WebUIFormElement } from "@microsoft/webui-framework/aot-form.js";
+        import { observable } from "@microsoft/webui-framework";
+        export class AotField extends WebUIFormElement {
+          @observable val = "initial";
+          override connectedCallback(): void {
+            super.connectedCallback();
+            this.$setFormValue(this.val);
+          }
+          onInput(e: Event): void {
+            this.val = (e.target as HTMLInputElement).value;
+            this.$setFormValue(this.val);
+          }
+          setField(next: string): void {
+            this.val = next;
+            this.$setFormValue(next);
+            if (!next) this.$setValidity({ valueMissing: true }, "Required");
+            else this.$setValidity({});
+          }
+          override formResetCallback(): void {
+            this.setField("reset-val");
+          }
+        }
+        AotField.define("aot-field");
+      `,
+      "virt-feed/virt-feed.html": `<template><div class="vscroll" style="height:200px;overflow:auto"><for each="row in rows" key="{{row.id}}" virtual-row-size="40px"><div class="vrow" style="height:40px" data-id="{{row.id}}">{{row.label}}</div></for></div></template>`,
+      "virt-feed/virt-feed.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class VirtFeed extends WebUIElement {
+          @observable rows: Array<{ id: number; label: string }> = [];
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__VIRT_FEED__ = this;
+          }
+        }
+        VirtFeed.define("virt-feed");
+      `,
+      "lazy-panel/lazy-panel.html": `<template><if condition="open" lazy><lazy-widget></lazy-widget><p class="lazy-msg">LAZY_SPLIT_EXCLUSIVE:{{msg}}</p></if></template>`,
+      "lazy-panel/lazy-panel.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class LazyPanel extends WebUIElement {
+          @observable open = false;
+          @observable msg = "Initial";
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__LAZY_PANEL__ = this;
+          }
+        }
+        LazyPanel.define("lazy-panel");
+      `,
+      "lazy-widget/lazy-widget.html": `<template><span class="lw">WIDGET_READY</span></template>`,
+      "lazy-widget/lazy-widget.ts": `
+        import { WebUIElement } from "@microsoft/webui-framework";
+        export class LazyWidget extends WebUIElement {}
+        LazyWidget.define("lazy-widget");
+      `,
+      "stream-card/stream-card.html": `<template><p class="sc-title">{{title}}</p></template>`,
+      "stream-card/stream-card.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class StreamCard extends WebUIElement {
+          @observable title = "Pending";
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__STREAM_HYDRATED__ = true;
+          }
+        }
+        StreamCard.define("stream-card");
+      `,
+      "below-fold/below-fold.html": `<template w-hydrate="lazy"><div class="bf">{{caption}}</div></template>`,
+      "below-fold/below-fold.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class BelowFold extends WebUIElement {
+          @observable caption = "SSRBelow";
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__BELOW_HYDRATED__ = true;
+          }
+        }
+        BelowFold.define("below-fold");
+      `,
+    };
+    for (const [rel, content] of Object.entries(files)) {
+      const full = resolve(srcDir, rel);
+      await mkdir(dirname(full), { recursive: true });
+      await writeFile(full, content, "utf8");
+    }
+
+    const built = buildWebuiProtocol({
+      appDir: srcDir,
+      entry: "index.html",
+      css: "style",
+      dom: "light",
+      plugin: "webui",
+      emitJsClient: true,
+    });
+    assert.ok(built.jsClientFiles?.["aot/lazy.client.mjs"], "expected aot/lazy.client.mjs");
+    for (const [relPath, content] of Object.entries(built.jsClientFiles)) {
+      const dest = resolve(tmp, relPath);
+      await mkdir(dirname(dest), { recursive: true });
+      await writeFile(dest, content, "utf8");
+    }
+
+    const protocol = new Protocol(built.protocol, { plugin: "webui" });
+    const rows = Array.from({ length: 1000 }, (_, i) => ({ id: i, label: `Item ${i}` }));
+    const ssrHtml = protocol
+      .render(
+        { val: "alice", rows, open: false, msg: "Loaded", title: "Deferred", caption: "BelowFoldSSR" },
+        { requestPath: "/" },
+      )
+      .toString("utf8");
+
+    const entrySource = [
+      `import { startRuntime, renderCompletion } from "@microsoft/webui-framework/aot.js";`,
+      `import "@microsoft/webui-framework/aot-virtual.js";`,
+      `import "@microsoft/webui-framework/lazy-hydration.js";`,
+      `import { STREAMING_BOUNDARY_ACTIVATE } from "@microsoft/webui-framework/streaming-mode.js";`,
+      `import { registerAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientEntry))};`,
+      `import ${JSON.stringify(resolve(srcDir, "aot-field/aot-field.ts"))};`,
+      `import ${JSON.stringify(resolve(srcDir, "virt-feed/virt-feed.ts"))};`,
+      `import ${JSON.stringify(resolve(srcDir, "lazy-panel/lazy-panel.ts"))};`,
+      `import ${JSON.stringify(resolve(srcDir, "lazy-widget/lazy-widget.ts"))};`,
+      `import ${JSON.stringify(resolve(srcDir, "stream-card/stream-card.ts"))};`,
+      `import ${JSON.stringify(resolve(srcDir, "below-fold/below-fold.ts"))};`,
+      `registerAotClient();`,
+      `startRuntime({ renderCompletion });`,
+      `(window as Record<string, unknown>).__ACTIVATE_STREAM__ = (el: HTMLElement, state: Record<string, unknown>) => {`,
+      `  el.removeAttribute("data-ws");`,
+      `  return (el as Record<symbol, (s: Record<string, unknown>) => number>)[STREAMING_BOUNDARY_ACTIVATE](state);`,
+      `};`,
+    ].join("\n");
+    const entryFile = resolve(tmp, "entry.ts");
+    await writeFile(entryFile, entrySource, "utf8");
+
+    await esbuild({
+      entryPoints: [entryFile],
+      bundle: true,
+      splitting: true,
+      format: "esm",
+      platform: "browser",
+      minify: true,
+      outdir: distDir,
+      tsconfig: resolve(pkgRoot, "tsconfig.test.json"),
+      plugins: [createAotAliasPlugin()],
+    });
+
+    const chunkNames = await readdir(distDir);
+    const routesMap = new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: ssrHtml }],
+    ]);
+    let entryBundleText = "";
+    for (const name of chunkNames) {
+      const body = await readFile(resolve(distDir, name), "utf8");
+      if (name === "entry.js") entryBundleText = body;
+      routesMap.set(`/${name}`, { type: "text/javascript; charset=utf-8", body });
+    }
+
+    assert.ok(
+      !entryBundleText.includes("LAZY_SPLIT_EXCLUSIVE"),
+      "entry.js must NOT bundle <if lazy> template markup eagerly",
+    );
+
+    const requestedUrls = [];
+    const server = http.createServer((req, res) => {
+      const urlPath = (req.url || "/").split("?")[0];
+      requestedUrls.push(urlPath);
+      const hit = routesMap.get(urlPath);
+      if (!hit) { res.writeHead(404); res.end("not found"); return; }
+      res.writeHead(200, { "content-type": hit.type });
+      res.end(hit.body);
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+    const chromium = loadChromium();
+    const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+    const context = await browser.newContext({ viewport: { width: 800, height: 600 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+
+    try {
+      await page.goto(`${baseUrl}/index.html`, { waitUntil: "load" });
+      await page.waitForFunction(() => Boolean(window.__VIRT_FEED__) && Boolean(window.__LAZY_PANEL__));
+      const initialRequests = [...requestedUrls];
+
+      const res = await page.evaluate(async () => {
+        // 1. w-hydrate="lazy" below-fold element must still be deferred before scrolling
+        const belowHydratedBefore = Boolean(window.__BELOW_HYDRATED__);
+        const belowEl = document.querySelector("below-fold");
+
+        // 2. WebUIFormElement (`aot-form.js`) form participation, validation & reset
+        const form = document.getElementById("demo-form");
+        const field = document.querySelector("aot-field");
+        const formValInitial = new FormData(form).get("username");
+        field.setField("");
+        const invalidWhenEmpty = !form.checkValidity();
+        field.setField("bob");
+        await field.$whenRendered();
+        const formValUpdated = new FormData(form).get("username");
+        form.reset();
+        await field.$whenRendered();
+        const formValReset = new FormData(form).get("username");
+
+        // 3. Streaming <boundary> activation via STREAMING_BOUNDARY_ACTIVATE
+        const streamBefore = Boolean(window.__STREAM_HYDRATED__);
+        const sc = document.querySelector("stream-card");
+        window.__ACTIVATE_STREAM__(sc, { title: "StreamedLive" });
+        await sc.$whenRendered();
+        const streamAfter = Boolean(window.__STREAM_HYDRATED__);
+        const streamSeededProp = sc.title;
+        sc.title = "StreamedReactive";
+        await sc.$whenRendered();
+        const streamTitle = sc.querySelector(".sc-title")?.textContent;
+
+        // 4. Virtualized <for> (`aot-virtual.js`): bounded DOM window + $scrollToIndex + $scrollToKey
+        const vf = window.__VIRT_FEED__;
+        let lastRange = null;
+        vf.addEventListener("virtual-range", (e) => { lastRange = e.detail; });
+        const initialRenderedRows = vf.querySelectorAll(".vrow").length;
+        await vf.$scrollToIndex(500, { align: "start" });
+        const rowsAt500 = [...vf.querySelectorAll(".vrow")].map((el) => el.getAttribute("data-id"));
+        await vf.$scrollToKey(900, { align: "start" });
+        const rowsAt900 = [...vf.querySelectorAll(".vrow")].map((el) => el.getAttribute("data-id"));
+
+        // 5. <if lazy> dynamic import() split chunk load on demand
+        const lp = window.__LAZY_PANEL__;
+        const lazyBefore = lp.querySelector(".lazy-msg")?.textContent ?? null;
+        lp.open = true;
+        await lp.$whenRendered();
+        const lazyAfter = lp.querySelector(".lazy-msg")?.textContent ?? null;
+        const lazyWidget = lp.querySelector(".lw")?.textContent ?? null;
+        lp.msg = "ReactiveAfterLoad";
+        await lp.$whenRendered();
+        const lazyReactive = lp.querySelector(".lazy-msg")?.textContent ?? null;
+
+        // Trigger w-hydrate="lazy" activation by scrolling below-fold into viewport
+        belowEl.scrollIntoView();
+        for (let i = 0; i < 40 && !window.__BELOW_HYDRATED__; i++) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        const belowHydratedAfter = Boolean(window.__BELOW_HYDRATED__);
+        belowEl.caption = "ScrolledLive";
+        await belowEl.$whenRendered();
+        const belowText = belowEl.querySelector(".bf")?.textContent;
+
+        return {
+          belowHydratedBefore,
+          belowHydratedAfter,
+          belowText,
+          formValInitial,
+          invalidWhenEmpty,
+          formValUpdated,
+          formValReset,
+          streamBefore,
+          streamAfter,
+          streamSeededProp,
+          streamTitle,
+          initialRenderedRows,
+          has500: rowsAt500.includes("500"),
+          has900: rowsAt900.includes("900"),
+          windowBoundedAt900: rowsAt900.length > 0 && rowsAt900.length < 40,
+          lastRangeTotal: lastRange?.total ?? 0,
+          lazyBefore,
+          lazyAfter,
+          lazyWidget,
+          lazyReactive,
+        };
+      });
+
+      const afterRequests = [...requestedUrls];
+      assert.equal(res.belowHydratedBefore, false, "w-hydrate='lazy' element must stay deferred below fold");
+      assert.equal(res.belowHydratedAfter, true, "w-hydrate='lazy' element must hydrate upon entering viewport");
+      assert.equal(res.belowText, "ScrolledLive");
+      assert.equal(res.formValInitial, "alice");
+      assert.equal(res.invalidWhenEmpty, true);
+      assert.equal(res.formValUpdated, "bob");
+      assert.equal(res.formValReset, "reset-val");
+      assert.equal(res.streamBefore, false, "streamed host must remain deferred until STREAMING_BOUNDARY_ACTIVATE");
+      assert.equal(res.streamAfter, true);
+      assert.equal(res.streamSeededProp, "StreamedLive", "boundary activation must seed streamed state");
+      assert.equal(res.streamTitle, "StreamedReactive", "streamed host must be reactive after boundary activation");
+      assert.ok(res.initialRenderedRows > 0 && res.initialRenderedRows < 40, `expected bounded virtual window, got ${res.initialRenderedRows}`);
+      assert.equal(res.has500, true, "$scrollToIndex(500) must render row 500");
+      assert.equal(res.has900, true, "$scrollToKey(900) must render row 900");
+      assert.equal(res.windowBoundedAt900, true);
+      assert.equal(res.lastRangeTotal, 1000);
+      assert.equal(res.lazyBefore, null);
+      assert.equal(res.lazyAfter, "LAZY_SPLIT_EXCLUSIVE:Loaded");
+      assert.equal(res.lazyWidget, "WIDGET_READY");
+      assert.equal(res.lazyReactive, "LAZY_SPLIT_EXCLUSIVE:ReactiveAfterLoad");
+      assert.ok(
+        afterRequests.length > initialRequests.length,
+        "opening <if lazy> must fetch its split ES chunk over the network on demand",
+      );
       assert.deepEqual(errors, []);
     } finally {
       await browser.close();

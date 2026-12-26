@@ -396,12 +396,27 @@ registerAotClient();
 startRuntime({ styles: linkStyles, staticHosts: defineAotStaticHosts, renderCompletion });
 ```
 
-Requires `plugin: 'webui'`. Protocols using `<if lazy>`, virtualized `<for>`
-repeats, streaming `<boundary>` fragments, `--emit-component-assets` /
-`componentAssetRoots`, non-default work policies, or form-associated
-`WebUIFormElement` subclasses (`@microsoft/webui-framework/form.js`) are not
-yet supported by AOT client codegen; omit `emitJsClient` and use the standard
-`@microsoft/webui-framework` runtime for those apps.
+Requires `plugin: 'webui'`. Optional WebUI features compose with AOT via
+tree-shakeable subpaths:
+
+- **Form-associated custom elements (FACE):** extend `WebUIFormElement` from
+  `@microsoft/webui-framework/aot-form.js` (or alias `@microsoft/webui-framework/form.js`
+  to `@microsoft/webui-framework/aot-form.js`).
+- **Virtualized `<for>` lists, tables, and 2D grids:** import
+  `@microsoft/webui-framework/aot-virtual.js`.
+- **Deferred hydration & streaming:** import `@microsoft/webui-framework/lazy-hydration.js`
+  (for `w-hydrate="lazy"` / `w-render="lazy"`) and `@microsoft/webui-framework/streaming-coordinator.js`
+  (for progressive `<boundary>` streaming) identically to the standard runtime.
+- **`<if lazy>` code-splitting:** `aot/entry.client.mjs` automatically registers
+  the dynamic-`import()` loaders from `aot/lazy.client.mjs` so each `<if lazy>`
+  region and its child components split into separate on-demand ES chunks.
+- **Soft navigation (`@microsoft/webui-delivery`):** pass
+  `aotRoutes: loadRouteAotClient` to `router.start({ aotRoutes: loadRouteAotClient })`
+  so `WebUIRouter` loads split per-route AOT modules on startup and before every
+  soft navigation.
+
+Combining `emitJsClient` with `--emit-component-assets` / `componentAssetRoots`
+is not supported; omit `emitJsClient` when emitting standalone component assets.
 
 ## Build-time capability verification
 

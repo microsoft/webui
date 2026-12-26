@@ -217,14 +217,16 @@ fn emits_events_refs_forms_raw_html_and_styles_catalog() {
 }
 
 #[test]
-fn rejects_unsupported_lazy_and_virtual_features_explicitly() {
+fn emits_lazy_if_and_virtual_repeats_and_rejects_non_webui_plugin() {
     let lazy_app = write_files(&[
         ("index.html", "<lazy-host></lazy-host>"),
         (
             "lazy-host.html",
-            r#"<template><if condition="open" lazy><p>Deferred</p></if></template>"#,
+            r#"<template><if condition="open" lazy><lazy-child></lazy-child><p>{{msg}}</p></if></template>"#,
         ),
         ("lazy-host.ts", "export class LazyHost {}"),
+        ("lazy-child.html", "<template><span>inner</span></template>"),
+        ("lazy-child.ts", "export class LazyChild {}"),
     ]);
     let lazy_built = build(BuildOptions {
         app_dir: lazy_app.path().to_path_buf(),
@@ -232,10 +234,63 @@ fn rejects_unsupported_lazy_and_virtual_features_explicitly() {
         ..BuildOptions::default()
     })
     .unwrap();
-    let err = emit_js_client(&lazy_built.protocol, &JsClientOptions::default()).unwrap_err();
+    let lazy_out =
+        emit_js_client(&lazy_built.protocol, &JsClientOptions::default()).expect("lazy <if> emit");
+    let lazy_index = lazy_out
+        .file("aot/lazy.client.mjs")
+        .expect("expected split aot/lazy.client.mjs loader index");
     assert!(
-        err.to_string().contains("lazy <if>"),
-        "expected actionable lazy error, got: {err}"
+        lazy_index.contains("registerAotLazyLoaders") && lazy_index.contains("import(\"./lazy/"),
+        "expected dynamic import() lazy index:\n{lazy_index}"
+    );
+    let lazy_entry = lazy_out.file("aot/entry.client.mjs").expect("entry");
+    assert!(
+        lazy_entry.contains("./lazy.client.mjs"),
+        "entry must auto-register lazy loaders:\n{lazy_entry}"
+    );
+    let lazy_host = lazy_out
+        .file("aot/components/lazy-host.client.mjs")
+        .expect("lazy-host module");
+    assert!(
+        lazy_host.contains("lazy-host::lazy:"),
+        "lazy-host should reference lazy region ID:\n{lazy_host}"
+    );
+    let lazy_chunk = lazy_out
+        .files
+        .iter()
+        .find(|f| f.path.starts_with("aot/lazy/") && f.path.ends_with(".client.mjs"))
+        .expect("expected split lazy region chunk");
+    assert!(
+        lazy_chunk.content.contains("_rlz(")
+            && lazy_chunk
+                .content
+                .contains("../components/lazy-child.client.mjs"),
+        "lazy chunk must register its block and child component deps:\n{}",
+        lazy_chunk.content
+    );
+
+    let virt_app = write_files(&[
+        ("index.html", "<virt-list></virt-list>"),
+        (
+            "virt-list.html",
+            r#"<template><div style="height:200px;overflow:auto"><for each="row in rows" key="{{row.id}}" virtual-row-size="32px"><div class="r">{{row.label}}</div></for></div></template>"#,
+        ),
+        ("virt-list.ts", "export class VirtList {}"),
+    ]);
+    let virt_built = build(BuildOptions {
+        app_dir: virt_app.path().to_path_buf(),
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .unwrap();
+    let virt_out = emit_js_client(&virt_built.protocol, &JsClientOptions::default())
+        .expect("virtual <for> emit");
+    let virt_mod = virt_out
+        .file("aot/components/virt-list.client.mjs")
+        .expect("virt-list module");
+    assert!(
+        virt_mod.contains("\"rs\":32") && virt_mod.contains(".vp="),
+        "expected compiled virtualizer plan attached to repeat:\n{virt_mod}"
     );
 
     let fast_app = write_files(&[
@@ -365,23 +420,29 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
         "expected balanced IIFE close:\n{dag_code}"
     );
 
-    // Streaming protocol must be rejected with actionable help.
-    let stream_app = write_files(&[(
-        "index.html",
-        r#"<!DOCTYPE html><html><body><boundary name="s"><p>{{x}}</p></boundary></body></html>"#,
-    )]);
+    // Streaming protocol with `<boundary>` + `<fallback>` emits entry closure for boundary components.
+    let stream_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><boundary name="s"><fallback><p>Loading...</p></fallback><live-box></live-box></boundary></body></html>"#,
+        ),
+        ("live-box.html", r#"<template><p>{{x}}</p></template>"#),
+        ("live-box.ts", "export class LiveBox {}"),
+    ]);
     let stream_built = build(BuildOptions {
         app_dir: stream_app.path().to_path_buf(),
         plugin: Some(Plugin::WebUI),
         ..BuildOptions::default()
     })
     .unwrap();
-    let stream_err =
-        emit_js_client(&stream_built.protocol, &JsClientOptions::default()).unwrap_err();
-    assert!(stream_err.to_string().contains("streaming"));
-    assert!(stream_err.to_string().contains("help:"));
+    let stream_out = emit_js_client(&stream_built.protocol, &JsClientOptions::default())
+        .expect("streaming emit");
+    let stream_entry = stream_out
+        .file("aot/entry.client.mjs")
+        .expect("streaming entry");
+    assert!(stream_entry.contains("./components/live-box.client.mjs"));
 
-    // Nonzero work_policy (`w-hydrate="lazy"`) must be rejected with actionable help.
+    // Work policy (`w-hydrate="lazy"`) emits `wp:1` on the compiled AOT component descriptor.
     let lazy_wp_app = write_files(&[
         ("index.html", "<wp-box></wp-box>"),
         (
@@ -396,9 +457,14 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
         ..BuildOptions::default()
     })
     .unwrap();
-    let wp_err = emit_js_client(&wp_built.protocol, &JsClientOptions::default()).unwrap_err();
-    assert!(wp_err.to_string().contains("work policy"));
-    assert!(wp_err.to_string().contains("help:"));
+    let wp_out = emit_js_client(&wp_built.protocol, &JsClientOptions::default()).expect("wp emit");
+    let wp_mod = wp_out
+        .file("aot/components/wp-box.client.mjs")
+        .expect("wp-box module");
+    assert!(
+        wp_mod.contains(",wp:1"),
+        "expected wp:1 work policy on compiled descriptor:\n{wp_mod}"
+    );
 
     // Malformed `dp` direct slot out of bounds must return Err, never panic.
     let mut bad_dp = built.protocol.clone();
@@ -873,8 +939,8 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
     assert!(reused_routes.contains("[\"/a\",0,_l[0],[[1]]]"));
     assert!(reused_routes.contains("[\"b\",1,_l[1],[]]"));
 
-    // Entry-HTML `<if lazy>` and virtualized `<for>` in protocol.fragments must be rejected
-    // with actionable `UnsupportedFeature` help.
+    // Entry-HTML `<if lazy>` registers SSR-rendered components in `aot/entry.client.mjs`
+    // while component-scoped `<if lazy>` keeps its child components in split lazy chunks.
     let entry_lazy_app = write_files(&[
         (
             "index.html",
@@ -889,29 +955,15 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
         ..BuildOptions::default()
     })
     .expect("entry lazy build");
-    let entry_lazy_err =
-        emit_js_client(&entry_lazy_built.protocol, &JsClientOptions::default()).unwrap_err();
-    assert!(entry_lazy_err.to_string().contains("lazy <if>"));
-    assert!(entry_lazy_err.to_string().contains("help:"));
-
-    let mut virt_frag_proto = reused_built.protocol.clone();
-    virt_frag_proto.fragments.insert(
-        "index.html".to_owned(),
-        FragmentList {
-            fragments: vec![WebUIFragment {
-                fragment: Some(Fragment::ForLoop(webui_protocol::WebUIFragmentFor {
-                    item: "r".to_owned(),
-                    collection: "rows".to_owned(),
-                    fragment_id: "virt-body".to_owned(),
-                    virtual_config: Some(Box::new(webui_protocol::VirtualRepeatConfig::default())),
-                })),
-            }],
-            ..Default::default()
-        },
+    let entry_lazy_out = emit_js_client(&entry_lazy_built.protocol, &JsClientOptions::default())
+        .expect("entry lazy emit");
+    let entry_lazy_js = entry_lazy_out
+        .file("aot/entry.client.mjs")
+        .expect("entry lazy module");
+    assert!(
+        entry_lazy_js.contains("./components/lazy-card.client.mjs"),
+        "entry-HTML <if lazy> component must be registered at startup:\n{entry_lazy_js}"
     );
-    let virt_frag_err = emit_js_client(&virt_frag_proto, &JsClientOptions::default()).unwrap_err();
-    assert!(virt_frag_err.to_string().contains("virtualized <for>"));
-    assert!(virt_frag_err.to_string().contains("help:"));
 
     // Two separate fragments each declaring `/home` must produce two independent root groups.
     let multi_slot_app = write_files(&[

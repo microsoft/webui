@@ -25,6 +25,7 @@ import { isConditionTruthy } from '../template-conditions.js';
 import { collectTemplateElements } from '../template-content.js';
 import { registerTrustedTemplateBlock, setTemplateContent } from '../trusted-types-policy.js';
 import type {
+  AotBlockSpec,
   AotComponentSpec,
   AotFormHooks,
   AotHost,
@@ -46,7 +47,48 @@ export const _fh: AotFormHooks = () => [enterFormHydration, leaveFormHydration];
 
 /** Shared AOT component spec registry populated by generated `*.client.mjs` modules. */
 export const aotRegistry = new Map<string, AotComponentSpec>();
+const aotLazyBlocks = new Map<string, AotBlockSpec>();
+const aotLazyLoaders = new Map<string, () => Promise<{ register(): void }>>();
+const aotLazyPending = new Map<string, Promise<AotBlockSpec | undefined>>();
 export let pendingAotStyles: ComponentStyles[] | undefined;
+
+/** Register a compiled `<if lazy>` block descriptor and its Trusted Types HTML boxes. */
+export function _rlz(id: string, block: AotBlockSpec, boxes?: readonly AotHtmlBox[]): void {
+  registerTrustedBox(block.h);
+  if (boxes) for (let i = 0; i < boxes.length; i++) registerTrustedBox(boxes[i]);
+  aotLazyBlocks.set(id, block);
+}
+
+/** Register bundler-splittable dynamic `import()` loaders for `<if lazy>` regions. */
+export function _rll(map: Readonly<Record<string, () => Promise<{ register(): void }>>>): void {
+  for (const id of Object.keys(map)) aotLazyLoaders.set(id, map[id]);
+}
+
+/** Synchronously look up an already-registered `<if lazy>` block descriptor. */
+export function _glz(id: string): AotBlockSpec | undefined {
+  return aotLazyBlocks.get(id);
+}
+
+/** Load and register an `<if lazy>` region module on demand, deduplicating concurrent calls. */
+export function loadAotLazyBlock(id: string): Promise<AotBlockSpec | undefined> {
+  const ready = aotLazyBlocks.get(id);
+  if (ready) return Promise.resolve(ready);
+  const inflight = aotLazyPending.get(id);
+  if (inflight) return inflight;
+  const loader = aotLazyLoaders.get(id);
+  if (!loader) return Promise.resolve(undefined);
+  const pending = Promise.resolve()
+    .then(() => loader())
+    .then((mod) => {
+      mod?.register();
+      return aotLazyBlocks.get(id);
+    })
+    .finally(() => {
+      aotLazyPending.delete(id);
+    });
+  aotLazyPending.set(id, pending);
+  return pending;
+}
 let onAotRegistered: ((tag: string, spec: AotComponentSpec) => void) | undefined;
 let onAotStyles: ((styles: ComponentStyles) => void) | undefined;
 
@@ -301,6 +343,14 @@ export function _pt(node: Node | undefined, value: string): void {
 
 /** Leaf-row text slot patcher (handles uncached SSR sentinel `_U`), returning new cache value. */
 export function _lt(node: CharacterData, raw: unknown, prev: unknown): unknown {
+  if (typeof raw === 'string') {
+    if (typeof prev === 'string') {
+      if (prev !== raw) node.data = raw;
+      return raw;
+    }
+    if (node.data !== raw) node.data = raw;
+    return raw;
+  }
   const q = raw == null || typeof raw !== 'object' ? raw : _U;
   if (q === _U || !Object.is(prev, q)) {
     const s = raw == null ? '' : String(raw);

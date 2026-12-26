@@ -207,7 +207,9 @@ impl<'a> Compiler<'a> {
                 "@microsoft/webui-framework"
                 | "@microsoft/webui-framework/aot.js"
                 | "@microsoft/webui-framework/aot" => FRAMEWORK.to_owned(),
-                "@microsoft/webui-framework/form.js" => FRAMEWORK_FORM.to_owned(),
+                "@microsoft/webui-framework/form.js"
+                | "@microsoft/webui-framework/aot-form.js"
+                | "@microsoft/webui-framework/aot-form" => FRAMEWORK_FORM.to_owned(),
                 _ => evidence
                     .relative_import(module, specifier)
                     .ok_or(Identity::Invalid("PROJ-C002"))?,
@@ -229,7 +231,9 @@ impl<'a> Compiler<'a> {
                 "@microsoft/webui-framework"
                 | "@microsoft/webui-framework/aot.js"
                 | "@microsoft/webui-framework/aot" => FRAMEWORK,
-                "@microsoft/webui-framework/form.js" => FRAMEWORK_FORM,
+                "@microsoft/webui-framework/form.js"
+                | "@microsoft/webui-framework/aot-form.js"
+                | "@microsoft/webui-framework/aot-form" => FRAMEWORK_FORM,
                 _ => FRAMEWORK_PACKAGE,
             };
             return Ok(Query::Export(

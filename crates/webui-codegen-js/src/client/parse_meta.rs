@@ -94,12 +94,27 @@ pub(crate) struct AttrGroupMeta {
     pub(crate) count: usize,
 }
 
+/// Target of a compiled `<if>` conditional block: local block index or external lazy region ID.
+#[derive(Debug, Clone)]
+pub(crate) enum CondTarget {
+    Block(usize),
+    Lazy(String),
+}
+
 /// Compiled `<if>` block metadata (`c[i]`).
 #[derive(Debug, Clone)]
 pub(crate) struct CondMeta {
     pub(crate) cond: PlannedCond,
-    pub(crate) block_index: usize,
+    pub(crate) target: CondTarget,
     pub(crate) slot: TemplateSlot,
+}
+
+/// Compiled virtualized `<for>` plan metadata (`vp[i]`).
+#[derive(Debug, Clone)]
+pub(crate) struct VirtualPlanMeta {
+    pub(crate) repeat_index: usize,
+    pub(crate) scroll_root_elem: Option<usize>,
+    pub(crate) raw_json: String,
 }
 
 /// Compiled `<for>` block metadata (`r[i]`).
@@ -170,6 +185,7 @@ pub(crate) struct BlockMeta {
     pub(crate) attr_groups: Vec<AttrGroupMeta>,
     pub(crate) conds: Vec<CondMeta>,
     pub(crate) repeats: Vec<RepeatMeta>,
+    pub(crate) virtual_plans: Vec<VirtualPlanMeta>,
     pub(crate) events: Vec<EventGroupMeta>,
     pub(crate) deps: BTreeMap<String, Vec<isize>>,
     pub(crate) has_form_controls: bool,
@@ -225,15 +241,6 @@ pub(crate) struct ComponentMeta {
     pub(crate) work_policy: Option<u8>,
 }
 
-const CLIENT_UNSUPPORTED_HELP: &str =
-    "help: Omit --emit-js-client / emitJsClient and use the standard @microsoft/webui-framework browser runtime for this template.";
-
-#[cold]
-#[inline(never)]
-pub(crate) fn unsupported_client_feature(msg: String) -> CodegenError {
-    CodegenError::UnsupportedFeature(format!("{msg}\n{CLIENT_UNSUPPORTED_HELP}"))
-}
-
 /// Parse one component's `template_json` string into a validated [`ComponentMeta`].
 pub(crate) fn parse_component_meta(tag: &str, json: &str) -> Result<ComponentMeta, CodegenError> {
     let value: Value = serde_json::from_str(json).map_err(|err| {
@@ -247,16 +254,6 @@ pub(crate) fn parse_component_meta(tag: &str, json: &str) -> Result<ComponentMet
     if version != TEMPLATE_META_VERSION {
         return Err(CodegenError::InvalidProtocol(format!(
             "unsupported template_json version {version} for <{tag}> (expected {TEMPLATE_META_VERSION})"
-        )));
-    }
-
-    if obj
-        .get("lp")
-        .and_then(Value::as_object)
-        .is_some_and(|m| !m.is_empty())
-    {
-        return Err(unsupported_client_feature(format!(
-            "component <{tag}> uses lazy <if> packs (`lp`), which are not yet supported by AOT client codegen"
         )));
     }
 
@@ -326,9 +323,9 @@ pub(crate) fn parse_component_meta(tag: &str, json: &str) -> Result<ComponentMet
         }
     };
 
-    if let Some(wp) = work_policy.filter(|&w| w != 0) {
-        return Err(unsupported_client_feature(format!(
-            "component <{tag}> uses deferred hydration/render work policy (`wp: {wp}`), which is not yet supported by AOT client codegen"
+    if let Some(wp) = work_policy.filter(|&w| w > 2) {
+        return Err(CodegenError::InvalidProtocol(format!(
+            "unsupported `wp` work policy value `{wp}` for <{tag}>: expected 0, 1, or 2"
         )));
     }
 
@@ -366,17 +363,22 @@ fn validate_cond_cycles(tag: &str, blocks: &[BlockMeta]) -> Result<(), CodegenEr
         while let Some((bi, next_edge)) = stack.last_mut() {
             let cur = *bi;
             if *next_edge < blocks[cur].conds.len() {
-                let target = blocks[cur].conds[*next_edge].block_index;
+                let target_opt = match &blocks[cur].conds[*next_edge].target {
+                    CondTarget::Block(idx) => Some(*idx),
+                    CondTarget::Lazy(_) => None,
+                };
                 *next_edge += 1;
-                if target < n {
-                    if color[target] == 1 {
-                        return Err(CodegenError::InvalidProtocol(format!(
-                            "cyclic conditional block reference involving b[{target}] in <{tag}>"
-                        )));
-                    }
-                    if color[target] == 0 {
-                        color[target] = 1;
-                        stack.push((target, 0));
+                if let Some(target) = target_opt {
+                    if target < n {
+                        if color[target] == 1 {
+                            return Err(CodegenError::InvalidProtocol(format!(
+                                "cyclic conditional block reference involving b[{target}] in <{tag}>"
+                            )));
+                        }
+                        if color[target] == 0 {
+                            color[target] = 1;
+                            stack.push((target, 0));
+                        }
                     }
                 }
             } else {
@@ -416,6 +418,11 @@ fn validate_block_refs(
         for r in &block.repeats {
             check_el(r.slot.parent, "repeat")?;
         }
+        for vp in &block.virtual_plans {
+            if let Some(sr) = vp.scroll_root_elem {
+                check_el(sr, "virtual scroll root")?;
+            }
+        }
         for &(_, target) in &block.refs {
             check_el(target, "ref")?;
         }
@@ -425,12 +432,22 @@ fn validate_block_refs(
             }
         }
     }
-    for c in &block.conds {
-        if c.block_index >= block_count {
+    for vp in &block.virtual_plans {
+        if vp.repeat_index >= block.repeats.len() {
             return Err(CodegenError::InvalidProtocol(format!(
-                "cond block_index {} out of bounds ({block_count}) in <{tag}> ({label})",
-                c.block_index
+                "virtual plan repeat index {} out of bounds ({}) in <{tag}> ({label})",
+                vp.repeat_index,
+                block.repeats.len()
             )));
+        }
+    }
+    for c in &block.conds {
+        if let CondTarget::Block(bi) = c.target {
+            if bi >= block_count {
+                return Err(CodegenError::InvalidProtocol(format!(
+                    "cond block_index {bi} out of bounds ({block_count}) in <{tag}> ({label})"
+                )));
+            }
         }
     }
     for r in &block.repeats {
@@ -511,19 +528,9 @@ fn parse_block(
     label: &str,
     obj: &serde_json::Map<String, Value>,
 ) -> Result<BlockMeta, CodegenError> {
-    if obj
-        .get("vp")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty())
-    {
-        return Err(unsupported_client_feature(format!(
-            "component <{tag}> ({label}) uses virtualized <for> (`vp`), which is not yet supported by AOT client codegen"
-        )));
-    }
+    let virtual_plans = parse_virtual_plans(tag, label, obj.get("vp"))?;
     if obj.get("f").is_some() {
-        return Err(unsupported_client_feature(format!(
-            "component <{tag}> ({label}) references an external lazy fragment (`f`), which is not yet supported by AOT client codegen"
-        )));
+        // External lazy fragment marker `f` is handled by `client/lazy.rs`.
     }
 
     let html = obj
@@ -571,12 +578,51 @@ fn parse_block(
         attr_groups,
         conds,
         repeats,
+        virtual_plans,
         events,
         deps,
         has_form_controls,
         skip_mode,
         blueprint,
     })
+}
+
+fn parse_virtual_plans(
+    tag: &str,
+    label: &str,
+    val: Option<&Value>,
+) -> Result<Vec<VirtualPlanMeta>, CodegenError> {
+    let Some(val) = val else {
+        return Ok(Vec::new());
+    };
+    let arr = val.as_array().ok_or_else(|| {
+        CodegenError::InvalidProtocol(format!("expected `vp` array in <{tag}> ({label})"))
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let obj = item.as_object().ok_or_else(|| {
+            CodegenError::InvalidProtocol(format!("expected `vp` object in <{tag}> ({label})"))
+        })?;
+        let repeat_index = obj
+            .get("r")
+            .ok_or_else(|| {
+                CodegenError::InvalidProtocol(format!("missing `r` in `vp` for <{tag}> ({label})"))
+            })
+            .and_then(|v| as_usize(v, "vp.r"))?;
+        let scroll_root_elem = match obj.get("sr").and_then(Value::as_array) {
+            Some(a) if !a.is_empty() => Some(as_usize(&a[0], "vp.sr[0]")?),
+            _ => None,
+        };
+        let raw_json = serde_json::to_string(item).map_err(|e| {
+            CodegenError::InvalidProtocol(format!("failed to serialize `vp` for <{tag}>: {e}"))
+        })?;
+        out.push(VirtualPlanMeta {
+            repeat_index,
+            scroll_root_elem,
+            raw_json,
+        });
+    }
+    Ok(out)
 }
 
 fn as_usize(v: &Value, ctx: &str) -> Result<usize, CodegenError> {
@@ -924,14 +970,14 @@ fn parse_conds(tag: &str, label: &str, val: Option<&Value>) -> Result<Vec<CondMe
                 "`c` tuple too short in <{tag}> ({label})"
             )));
         }
-        if tuple[1].is_string() {
-            return Err(unsupported_client_feature(format!(
-                "component <{tag}> ({label}) uses lazy <if> region, which is not yet supported by AOT client codegen"
-            )));
-        }
+        let target = if let Some(lazy_id) = tuple[1].as_str() {
+            CondTarget::Lazy(lazy_id.to_owned())
+        } else {
+            CondTarget::Block(as_usize(&tuple[1], "c.blockIndex")?)
+        };
         out.push(CondMeta {
             cond: parse_condition(&tuple[0], "c.cond")?,
-            block_index: as_usize(&tuple[1], "c.blockIndex")?,
+            target,
             slot: parse_slot(&tuple[2], "c.slot")?,
         });
     }
