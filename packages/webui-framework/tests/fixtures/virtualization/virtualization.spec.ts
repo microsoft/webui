@@ -1796,6 +1796,41 @@ test.describe('virtualization E2E', () => {
         (el) => el.getBoundingClientRect().top >= vp.getBoundingClientRect().top - 1,
       )?.getAttribute('data-idx');
 
+      // Re-sort 100 rows while scrolled mid-list so the kept reading anchor moves into
+      // the last viewport (t > maxPhys): writeTop must commit the clamped s.lt instead
+      // of leaving scrollTop behind on a blank start spacer.
+      const hundred = Array.from({ length: 100 }, (_, i) => ({ id: `r-${i}`, idx: i, label: `Row ${i}` }));
+      fixed.fixedItems = hundred;
+      await fixed.$whenRendered();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      vp.scrollTop = 2800; // index 70 (40px rows, 240px viewport -> maxPhys = 3760)
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      // Move indices 70..73 to the very end (indices 97..99 -> anchor shifts to 3880 > maxPhys 3760).
+      const resorted = [
+        ...hundred.slice(0, 70),
+        ...hundred.slice(73),
+        ...hundred.slice(70, 73),
+      ];
+      fixed.fixedItems = resorted;
+      await fixed.$whenRendered();
+      const resortScrollTop = vp.scrollTop;
+      const resortMaxScroll = vp.scrollHeight - vp.clientHeight;
+      const resortVisCount = Array.from(vp.querySelectorAll('.row')).filter((el) => {
+        const r = el.getBoundingClientRect();
+        const vr = vp.getBoundingClientRect();
+        return r.bottom > vr.top && r.top < vr.bottom;
+      }).length;
+      // A follow-up in-place syncData must keep rendering visible rows (cached s.lt stays aligned).
+      const followUp = resorted.slice();
+      followUp[95] = { ...followUp[95], label: 'Updated 95' };
+      fixed.fixedItems = followUp;
+      await fixed.$whenRendered();
+      const followUpVisCount = Array.from(vp.querySelectorAll('.row')).filter((el) => {
+        const r = el.getBoundingClientRect();
+        const vr = vp.getBoundingClientRect();
+        return r.bottom > vr.top && r.top < vr.bottom;
+      }).length;
+
       return {
         label1,
         label250,
@@ -1805,6 +1840,9 @@ test.describe('virtualization E2E', () => {
         prependShifted: prependTop - beforeTop,
         prependVisCount,
         prependAnchorMatched: prependAnchorVis === beforeFirstVis,
+        resortAtBottom: Math.abs(resortScrollTop - resortMaxScroll) <= 2,
+        resortVisCount,
+        followUpVisCount,
       };
     });
     expect(edge).toEqual({
@@ -1816,7 +1854,12 @@ test.describe('virtualization E2E', () => {
       prependShifted: 2000,
       prependVisCount: expect.any(Number),
       prependAnchorMatched: true,
+      resortAtBottom: true,
+      resortVisCount: expect.any(Number),
+      followUpVisCount: expect.any(Number),
     });
     expect(edge.prependVisCount).toBeGreaterThanOrEqual(5);
+    expect(edge.resortVisCount).toBeGreaterThanOrEqual(5);
+    expect(edge.followUpVisCount).toBeGreaterThanOrEqual(5);
   });
 });

@@ -1169,6 +1169,9 @@ pub(crate) struct RenderFragmentIndex {
     attr_names: Box<str>,
     /// One bit per fragment list: does it contain a route fragment?
     route_presence: Box<[u64]>,
+    /// One bit per fragment list (empty when `!has_virtual_repeats`): does this
+    /// Light DOM component fragment list directly host a root-level virtual `<for>`?
+    root_virtual_presence: Box<[u64]>,
     has_virtual_repeats: bool,
 }
 
@@ -1310,12 +1313,25 @@ impl RenderFragmentIndex {
         #[allow(clippy::cast_possible_truncation)]
         ranges.push(metadata.len() as u32);
 
+        let root_virtual_presence = if has_virtual_repeats {
+            let mut bits = vec![0u64; ids.len().div_ceil(64)];
+            for (slot, id) in ids.iter().enumerate() {
+                if component_has_root_virtual_for(protocol, id.as_ref()) {
+                    bits[slot / 64] |= 1u64 << (slot % 64);
+                }
+            }
+            bits.into_boxed_slice()
+        } else {
+            Box::default()
+        };
+
         Self {
             ids: ids.to_vec().into_boxed_slice(),
             metadata: metadata.into_boxed_slice(),
             ranges: ranges.into_boxed_slice(),
             attr_names: attr_names.into_boxed_str(),
             route_presence: route_presence.into_boxed_slice(),
+            root_virtual_presence,
             has_virtual_repeats,
         }
     }
@@ -1331,6 +1347,21 @@ impl RenderFragmentIndex {
     #[inline]
     pub(crate) fn has_routes(&self, slot: usize) -> bool {
         self.route_presence
+            .get(slot / 64)
+            .is_some_and(|word| word & (1u64 << (slot % 64)) != 0)
+    }
+
+    /// Whether component `id` directly hosts a root-level virtual `<for>`
+    /// (precomputed once at protocol load; O(1) fast-path when no virtual repeats exist).
+    #[inline]
+    pub(crate) fn has_root_virtual_for(&self, id: &str) -> bool {
+        if self.root_virtual_presence.is_empty() {
+            return false;
+        }
+        let Some(slot) = self.index(id) else {
+            return false;
+        };
+        self.root_virtual_presence
             .get(slot / 64)
             .is_some_and(|word| word & (1u64 << (slot % 64)) != 0)
     }
@@ -1691,33 +1722,95 @@ fn is_html_void_tag(name: &str) -> bool {
     VOID_TAGS.iter().any(|tag| name.eq_ignore_ascii_case(tag))
 }
 
-fn update_raw_tag_depth(raw: &str, mut depth: usize) -> usize {
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let Some(rel) = memchr::memchr(b'<', &bytes[i..]) else {
-            break;
-        };
-        i += rel;
-        if raw[i..].starts_with("<!--") {
-            let Some(end) = raw[i + 4..].find("-->") else {
+#[derive(Default)]
+struct TagDepthScanner {
+    depth: usize,
+    in_tag: bool,
+    closing: bool,
+    void_tag: bool,
+    quote: Option<u8>,
+    last_non_ws_slash: bool,
+}
+
+impl TagDepthScanner {
+    fn feed(&mut self, raw: &str) {
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if self.in_tag {
+                i = self.advance_in_tag(bytes, i);
+                continue;
+            }
+            let Some(rel) = memchr::memchr(b'<', &bytes[i..]) else {
                 break;
             };
-            i += 4 + end + 3;
-            continue;
-        }
-        if let Some(tag) = webui_protocol::html_scan::parse_html_tag(raw, i) {
-            if tag.closing {
-                depth = depth.saturating_sub(1);
-            } else if !tag.self_closing && !is_html_void_tag(tag.name) {
-                depth += 1;
+            i += rel;
+            if bytes[i..].starts_with(b"<!--") {
+                i = webui_protocol::html_scan::find_comment_end(bytes, i + 4);
+                continue;
             }
-            i = tag.end;
-        } else {
-            i += 1;
+            i = self.enter_tag(raw, i);
         }
     }
-    depth
+
+    fn enter_tag(&mut self, raw: &str, start: usize) -> usize {
+        let bytes = raw.as_bytes();
+        let mut cursor = start + 1;
+        let closing = bytes.get(cursor) == Some(&b'/');
+        if closing {
+            cursor += 1;
+        }
+        if !bytes.get(cursor).is_some_and(u8::is_ascii_alphabetic) {
+            return start + 1;
+        }
+        let name_start = cursor;
+        while cursor < bytes.len()
+            && !bytes[cursor].is_ascii_whitespace()
+            && bytes[cursor] != b'/'
+            && bytes[cursor] != b'>'
+        {
+            cursor += 1;
+        }
+        self.in_tag = true;
+        self.closing = closing;
+        self.void_tag = !closing && is_html_void_tag(&raw[name_start..cursor]);
+        self.quote = None;
+        self.last_non_ws_slash = false;
+        cursor
+    }
+
+    fn advance_in_tag(&mut self, bytes: &[u8], mut i: usize) -> usize {
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = self.quote {
+                if b == q {
+                    self.quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => {
+                    self.quote = Some(b);
+                    self.last_non_ws_slash = false;
+                }
+                b'>' => {
+                    self.in_tag = false;
+                    if self.closing {
+                        self.depth = self.depth.saturating_sub(1);
+                    } else if !self.void_tag && !self.last_non_ws_slash {
+                        self.depth += 1;
+                    }
+                    return i + 1;
+                }
+                b'/' => self.last_non_ws_slash = true,
+                _ if !b.is_ascii_whitespace() => self.last_non_ws_slash = false,
+                _ => {}
+            }
+            i += 1;
+        }
+        i
+    }
 }
 
 fn component_has_root_virtual_for(protocol: &WebUIProtocol, tag: &str) -> bool {
@@ -1728,18 +1821,20 @@ fn component_has_root_virtual_for(protocol: &WebUIProtocol, tag: &str) -> bool {
     visited.insert(tag);
     let mut pending: Vec<&[WebUIFragment]> = Vec::new();
     let mut current: &[WebUIFragment] = &list.fragments;
-    let mut depth = 0usize;
     loop {
+        let mut scanner = TagDepthScanner::default();
         for frag in current {
             match frag.fragment.as_ref() {
-                Some(Fragment::Raw(raw)) => {
-                    depth = update_raw_tag_depth(&raw.value, depth);
-                }
-                Some(Fragment::ForLoop(fl)) if depth == 0 && fl.virtual_config.is_some() => {
+                Some(Fragment::Raw(raw)) => scanner.feed(&raw.value),
+                Some(Fragment::ForLoop(fl))
+                    if scanner.depth == 0 && !scanner.in_tag && fl.virtual_config.is_some() =>
+                {
                     return true;
                 }
                 Some(Fragment::IfCond(if_frag))
-                    if depth == 0 && visited.insert(if_frag.fragment_id.as_str()) =>
+                    if scanner.depth == 0
+                        && !scanner.in_tag
+                        && visited.insert(if_frag.fragment_id.as_str()) =>
                 {
                     if let Some(sub) = protocol.fragments.get(&if_frag.fragment_id) {
                         pending.push(&sub.fragments);
@@ -1752,7 +1847,6 @@ fn component_has_root_virtual_for(protocol: &WebUIProtocol, tag: &str) -> bool {
             return false;
         };
         current = next;
-        depth = 0;
     }
 }
 
@@ -1770,7 +1864,7 @@ pub(crate) fn write_interaction_marker(
     ) {
         context.writer.write(" data-webui-interaction")?;
     }
-    if component_has_root_virtual_for(context.protocol, tag) {
+    if context.render_fragments.index.has_root_virtual_for(tag) {
         context.writer.write(" data-wv-list")?;
     }
     Ok(())

@@ -401,9 +401,9 @@ function relLeft(s: VState): number {
 function shiftScroll(s: VState, delta: number, rec?: boolean): void {
   if (!delta) return;
   const c = relTop(s);
-  const t = c > 0 || s.p.an === ANCHOR_END ? max(0, c + delta) : c;
-  if (rec) reconcileViewport(s, true, true, t);
-  if (t !== c && (!rec || s.lt === t)) writeTop(s, t);
+  let t = c > 0 || s.p.an === ANCHOR_END ? max(0, c + delta) : c;
+  if (rec) { reconcileViewport(s, true, true, t); t = s.lt; }
+  if (t !== c) writeTop(s, t);
 }
 
 function writeTop(s: VState, val: number, behavior: ScrollBehavior = 'instant', left?: number): boolean {
@@ -558,11 +558,8 @@ function attach(s: VState): void {
   const r: HTMLElement | Window = s.p.sr === 1 ? (s.d.defaultView ?? window) : (s.an ?? s.el);
   s.sr = r;
   refreshViewport(s);
-  if (s.p.ru || s.p.cu) initPitch(s);
-  refreshOrigin(s);
-  bindListeners(s, r, true);
-
   if (s.p.ru || s.p.cu) {
+    initPitch(s);
     if (!s.pr) {
       const p = s.d.createElement('span');
       p.setAttribute('aria-hidden', 'true');
@@ -575,6 +572,8 @@ function attach(s: VState): void {
     const host = s.p.ck === CONTAINER_TABLE_BODY ? s.ss.firstElementChild : s.ss;
     if (host && s.pr.parentNode !== host) host.appendChild(s.pr);
   }
+  refreshOrigin(s);
+  bindListeners(s, r, true);
   const t = isWin(r) ? s.d.body : r;
   if (typeof ResizeObserver === 'function') {
     s.so = new ResizeObserver((entries) => {
