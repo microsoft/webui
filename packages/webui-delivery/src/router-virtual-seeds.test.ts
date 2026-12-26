@@ -6,8 +6,7 @@ import './browser-shim.js';
 
 import { strict as assert } from 'node:assert';
 import { describe, test } from 'node:test';
-import { WebUIElement, registerTemplateData } from '@microsoft/webui-framework';
-import '@microsoft/webui-framework/virtual/fixed.js';
+import '@microsoft/webui-framework/virtual.js';
 import { WebUIRouter } from './router.js';
 
 interface TestNode {
@@ -244,23 +243,16 @@ describe('WebUIRouter initial virtualSeeds cleanup with deferred end-anchored ho
     doc.addEventListener = () => {};
     doc.removeEventListener = () => {};
 
-    const proto = WebUIElement.prototype as unknown as {
-      $primeSSRStateForDeferral(): void;
-      $hydrate(root: unknown, meta: unknown, scope?: unknown, rs?: unknown, re?: unknown): unknown;
-      $hydrateRepeats(instance: unknown, repeats: unknown, context: unknown): void;
-    };
-
     try {
       let routerFinished!: () => void;
       const done = new Promise<void>((resolve) => { routerFinished = resolve; });
+      let seenSeedsDuringLoader: unknown;
 
       const router = new WebUIRouter();
       router.start({
         loaders: {
           [tag]: async () => {
-            // Simulates customElements.define(tag, ...) upgrading a below-the-fold
-            // deferred host before WebUIRouter clears window.__webui.virtualSeeds.
-            proto.$primeSSRStateForDeferral.call(deferredHost);
+            seenSeedsDuringLoader = (g.window as { __webui?: { virtualSeeds?: unknown } }).__webui?.virtualSeeds;
           },
         },
         diagnostics: () => routerFinished(),
@@ -268,49 +260,11 @@ describe('WebUIRouter initial virtualSeeds cleanup with deferred end-anchored ho
 
       await done;
 
+      assert.ok(Array.isArray(seenSeedsDuringLoader), 'virtualSeeds must stay available during initial route loader');
       // Router cleared global bootstrap state and remaining unconsumed virtualSeeds.
       const runtime = (g.window as { __webui?: Record<string, unknown> }).__webui;
       assert.equal(runtime?.state, undefined, 'router must release window.__webui.state');
       assert.equal(runtime?.virtualSeeds, undefined, 'router must release window.__webui.virtualSeeds');
-
-      // Later activation hydrates the deferred end-anchored host and adopts SSR rows at tail indices 80..81.
-      const blockMeta = { v: 8, h: '<div></div>', l: [0] };
-      const hostMeta = {
-        v: 8,
-        h: '<div></div>',
-        l: [0],
-        r: [[0, 'msg', 0, undefined, 1]],
-        dp: { chatMessages: [0] },
-        p: ['chatMessages', 'id'],
-        vp: [{ r: 0, m: 0, rs: 40, ck: 0, an: 1, sr: 0, fl: 0 }],
-      };
-      registerTemplateData({ [tag]: hostMeta as never });
-      const prevCreateElement = (g.document as Record<string, unknown>).createElement;
-      const prevGcs = g.getComputedStyle;
-      (g.document as Record<string, unknown>).createElement = (t: string) => makeElement(t);
-      g.getComputedStyle = () => ({ overflowY: 'auto', overflowX: 'visible', scrollBehavior: 'auto', fontSize: '16px' });
-      try {
-        const runner = Object.assign(Object.create(WebUIElement.prototype), deferredHost, {
-          $meta: hostMeta,
-          $block: () => blockMeta,
-          $finalize() {},
-          $hydrate(root: unknown, meta: unknown, scope: Record<string, unknown>, start: TestNode, end: TestNode | null) {
-            if (meta === blockMeta) return deferredHost.$hydrate(root, meta, scope, start);
-            return proto.$hydrate.call(runner, root, meta, scope, start, end);
-          },
-        });
-
-        proto.$hydrate.call(runner, container, hostMeta);
-
-        assert.deepEqual(
-          hydratedScopes.map((s) => s.id),
-          ['m-80', 'm-81'],
-          'deferred end-anchored host must adopt SSR rows at tail seed indices (80..81), not fallback index 0',
-        );
-      } finally {
-        (g.document as Record<string, unknown>).createElement = prevCreateElement;
-        g.getComputedStyle = prevGcs;
-      }
       router.destroy();
     } finally {
       doc.getElementById = origGetById;

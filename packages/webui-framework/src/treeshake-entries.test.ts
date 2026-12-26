@@ -10,8 +10,10 @@ import {
   FEATURE_FOR,
   FEATURE_FORMS,
   FEATURE_HYDRATE,
+  FEATURE_LAZY,
   FEATURE_RAW_HTML,
   FEATURE_STREAMING,
+  FEATURE_WORK_POLICY,
 } from './features.js';
 import {
   installRenderCompletionRuntime,
@@ -33,6 +35,8 @@ test('feature bitmask constants are unique powers of two covering FEATURE_ALL', 
     FEATURE_CONDITIONS,
     FEATURE_FORMS,
     FEATURE_HYDRATE,
+    FEATURE_LAZY,
+    FEATURE_WORK_POLICY,
   ];
   let combined = 0;
   for (const bit of bits) {

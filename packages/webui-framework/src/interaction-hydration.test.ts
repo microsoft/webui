@@ -420,9 +420,11 @@ test('captures and replays non-composed change from open shadowRoot and cleans u
 
 test('late first interaction after early getSSRState() and 15s lease timeout retains SSR state until hydration completes', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
+  const prevHtml = Object.getOwnPropertyDescriptor(globalThis, 'HTMLElement');
   const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
   const prevDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
   try {
+    if (!prevHtml) Object.defineProperty(globalThis, 'HTMLElement', { value: FakeElement, configurable: true, writable: true });
     let dataElRemoved = false;
     const dataEl = {
       textContent: JSON.stringify({ state: { greeting: 'from-ssr' } }),
@@ -443,12 +445,12 @@ test('late first interaction after early getSSRState() and 15s lease timeout ret
       writable: true,
     });
 
-    const { getSSRState, retainSSRState, releaseNonRoutedSSRBootstrapState } = await import('./template-registry.js');
+    const { getSSRState, retainSSRState, releaseSSRBootstrapState } = await import('./element.js');
     const root = new FakeElement();
     let hydratedValue: unknown;
     install(root, async () => {
       hydratedValue = (window.__webui?.state as { greeting?: string } | undefined)?.greeting;
-      releaseNonRoutedSSRBootstrapState();
+      releaseSSRBootstrapState();
     });
 
     // Early read + concurrent retainSSRState() lease before any interaction.
@@ -472,6 +474,8 @@ test('late first interaction after early getSSRState() and 15s lease timeout ret
     assert.equal(bag._ic, undefined, 'interaction boundary count cleared after load');
   } finally {
     t.mock.timers.reset();
+    if (prevHtml) Object.defineProperty(globalThis, 'HTMLElement', prevHtml);
+    else Reflect.deleteProperty(globalThis, 'HTMLElement');
     if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
     else Reflect.deleteProperty(globalThis, 'window');
     if (prevDocument) Object.defineProperty(globalThis, 'document', prevDocument);

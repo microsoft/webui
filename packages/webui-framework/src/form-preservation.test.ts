@@ -382,8 +382,24 @@ test('TemplateElement skips activeElement inspection entirely when TemplateMeta.
   });
 
   try {
-    const { TemplateElement } = await import('./template-element.js');
-    const el = new TemplateElement() as unknown as FakeBase & { connectedCallback(): void };
+    const { AotElement, registerAotTemplates, startRuntime } = await import('./element.js');
+    const { _fh, _vw } = await import('./element/dom.js');
+    const noop = (): void => {};
+    const makeSpec = (withForm: boolean) => ({
+      r: {
+        h: { h: '' },
+        m: 0 as const,
+        y: (_h: unknown, root: Node) => _vw(root as ParentNode & Node, undefined, undefined, 0, 0, 0, noop),
+        p: noop,
+      },
+      ...(withForm ? { fc: _fh } : {}),
+    });
+    registerAotTemplates({
+      'plain-card': makeSpec(false),
+      'form-card': makeSpec(true),
+    });
+    startRuntime();
+    const el = new AotElement() as unknown as FakeBase & { connectedCallback(): void };
     const text = { nodeType: 3, data: 'Hello', parentNode: null as unknown, previousSibling: null, nextSibling: null };
     const h1 = {
       nodeType: 1,
@@ -402,8 +418,8 @@ test('TemplateElement skips activeElement inspection entirely when TemplateMeta.
 
     assert.equal(activeElementReads, 0, 'non-form template without fc must never read activeElement');
 
-    // Contrast: flagged form template (`fc: 1`) inspects activeElement once at SSR mount.
-    const formEl = new TemplateElement() as unknown as FakeBase & { connectedCallback(): void };
+    // Contrast: flagged form template (`fc: _fh`) inspects activeElement once at SSR mount.
+    const formEl = new AotElement() as unknown as FakeBase & { connectedCallback(): void };
     formEl.localName = 'form-card';
     const inp = { nodeType: 1, localName: 'input', firstChild: null, lastChild: null, nextSibling: null, previousSibling: null, parentNode: formEl };
     formEl.firstChild = inp as unknown as Node;

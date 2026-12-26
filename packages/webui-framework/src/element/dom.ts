@@ -10,9 +10,9 @@ import {
   buildSSRIndex,
   findByOrdinal,
   rangeChildAt,
-} from '../element/markers.js';
-import { dotWalk } from '../element/path.js';
-import { isComponentStyleResourceMarker } from '../element/style-markers.js';
+} from './markers.js';
+import { dotWalk } from './path.js';
+import { isComponentStyleResourceMarker } from './style-markers.js';
 import { fail } from '../fail.js';
 import {
   enterFormHydration,
@@ -21,8 +21,6 @@ import {
 } from '../form-preservation.js';
 import { blockRenderWork, renderWork } from '../render-completion-contract.js';
 import { batchingRender, FLUSH_UPDATES } from '../render-scheduler.js';
-import { isConditionTruthy } from '../template-conditions.js';
-import { collectTemplateElements } from '../template-content.js';
 import { registerTrustedTemplateBlock, setTemplateContent } from '../trusted-types-policy.js';
 import type {
   AotBlockSpec,
@@ -37,7 +35,7 @@ import type {
   AotScope,
   AotView,
   ComponentStyles,
-} from './types.js';
+} from './aot-types.js';
 import type { PathSpec } from '../template-types.js';
 
 declare const __WEBUI_DEV__: boolean;
@@ -47,7 +45,8 @@ declare const __WEBUI_FEATURES__: number | undefined;
 export const _fh: AotFormHooks = () => [enterFormHydration, leaveFormHydration];
 
 /** Shared AOT component spec registry populated by generated `*.client.mjs` modules. */
-export const aotRegistry = new Map<string, AotComponentSpec>();
+import { aotRegistry } from './registry.js';
+export { aotRegistry };
 const aotLazyBlocks = new Map<string, AotBlockSpec>();
 const aotLazyLoaders = new Map<string, () => Promise<{ register(): void }>>();
 const aotLazyPending = new Map<string, Promise<AotBlockSpec | undefined>>();
@@ -287,8 +286,33 @@ export function _vw(
   return view;
 }
 
-/** WebUI condition truthiness (shared with `template-conditions.ts`). */
-export { isConditionTruthy as _t };
+/** WebUI condition truthiness (empty arrays and plain objects are falsy). */
+export function _t(value: unknown): boolean {
+  if (!value) return false;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === 'object') {
+    for (const _ in value as Record<string, unknown>) return true;
+    return false;
+  }
+  return true;
+}
+
+/** Collect all Element descendants of `root` in pre-order (index 0 = `root`). */
+function collectTemplateElements(root: Node): Node[] {
+  const out: Node[] = [root];
+  const stack: Node[] = [];
+  for (let child = root.lastChild; child; child = child.previousSibling) {
+    if (child.nodeType === 1) stack.push(child);
+  }
+  while (stack.length > 0) {
+    const el = stack.pop()!;
+    out.push(el);
+    for (let child = el.lastChild; child; child = child.previousSibling) {
+      if (child.nodeType === 1) stack.push(child);
+    }
+  }
+  return out;
+}
 
 /** UTF-8 byte length matching Rust `str::len()` for string `.length` bindings. */
 export function _ul(value: string): number {

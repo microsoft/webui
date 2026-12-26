@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import type { TemplateMeta } from './template.js';
+import type { TemplateMeta } from './template-types.js';
 import type { ComponentStyleResource, ComponentStyles } from './element/style-catalog.js';
 
 type StreamedStyleResource = Exclude<ComponentStyleResource, { kind: 'style' }>

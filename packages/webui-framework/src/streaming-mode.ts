@@ -23,7 +23,7 @@
 let cached: boolean | undefined;
 
 /** Shared activation hook installed on streamed template elements. */
-export const STREAMING_BOUNDARY_ACTIVATE = Symbol.for(
+export const STREAMING_BOUNDARY_ACTIVATE = /* @__PURE__ */ Symbol.for(
   'microsoft.webui.boundaryActivate',
 );
 /** Optional coordinator-owned resume seam; ordinary pages allocate no registry. */

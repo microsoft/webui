@@ -2,15 +2,17 @@
 // Licensed under the MIT license.
 
 /**
- * WebUIFormElement — opt-in Form-Associated Custom Element (FACE) base class.
+ * AOT Form-Associated Custom Element (FACE) base class (`@microsoft/webui-framework/aot-form.js`).
  *
- * Shipped as a separate tree-shakeable subpath (`@microsoft/webui-framework/form.js`)
- * so components that do not participate in HTML forms pay 0 bytes.
+ * Mirrors `@microsoft/webui-framework/form.js` on top of the thin AOT
+ * `WebUIElement` runtime without bundling the interpreted `TemplateElement`.
  */
 
-import { WebUIElement } from './element.js';
 import { attr } from './decorators.js';
 import { REQUEST_UPDATE } from './render-scheduler.js';
+import { _fh } from './element/dom.js';
+import { WebUIElement } from './element.js';
+import type { AotFormHooks } from './element/aot-types.js';
 
 /** Native form controls that can display a browser validation popup inside Shadow DOM. */
 export type NativeValidationControl =
@@ -43,15 +45,8 @@ const FLAG_SUPPRESS_INVALID = 8;
 const FLAG_POPUP_QUEUED = 16;
 
 const PROBE_FOCUS_EVENTS = ['blur', 'focusout', 'focus', 'focusin'] as const;
-
 const SYNC_DISABLED = Symbol('webui.syncDisabled');
 
-/**
- * Snapshot truthy flags from a `ValidityStateFlags` dictionary or a live
- * `ValidityState` object (whose properties live on `ValidityState.prototype`
- * rather than as own enumerable keys). Returns `undefined` when valid so the
- * common valid path allocates nothing.
- */
 function extractValidityFlags(
   flags: ValidityStateFlags | undefined,
 ): ValidityStateFlags | undefined {
@@ -64,11 +59,6 @@ function extractValidityFlags(
   return out;
 }
 
-/**
- * Iterative shadow-including descendant check (no recursion).
- * Follows nested `ShadowRoot.host` chains so controls and anchors inside child
- * shadow trees are recognized just as `ElementInternals.setValidity()` requires.
- */
 function isShadowIncludingDescendant(host: HTMLElement, candidate: Node): boolean {
   if (candidate === host) return false;
   if (host.shadowRoot?.contains(candidate) || host.contains(candidate)) return true;
@@ -93,18 +83,10 @@ function isShadowIncludingDescendant(host: HTMLElement, candidate: Node): boolea
 }
 
 /**
- * Opt-in base class for Form-Associated Custom Elements (FACE).
- *
- * Provides `ElementInternals` attachment, spec-compliant form/validity getters
- * and methods, hydration-safe `<fieldset disabled>` tracking, custom-validity
- * preservation, `CustomStateSet` toggles, and optional Chromium validation-popup
- * delegation for wrapped shadow controls.
+ * Opt-in AOT base class for Form-Associated Custom Elements (FACE).
  */
 export class WebUIFormElement extends WebUIElement {
   static formAssociated = true;
-
-  /** Always preserve pre-hydration edits and caret selection even on hand-authored unflagged templates. */
-  protected override readonly $fc = 1 as const;
 
   protected readonly internals: ElementInternals = this.attachInternals();
 
@@ -125,41 +107,34 @@ export class WebUIFormElement extends WebUIElement {
   #probeTimer: ReturnType<typeof setTimeout> | undefined;
   #reportSeq = 0;
 
-  /**
-   * Effective disabled state: `true` when either the authored `disabled`
-   * attribute/property is set or an ancestor `<fieldset disabled>` disables
-   * this control via `formDisabledCallback`.
-   */
+  protected override $fch(): AotFormHooks {
+    return _fh;
+  }
+
   get isDisabled(): boolean {
     return this.disabled || (this.#flags & FLAG_FORM_DISABLED) !== 0;
   }
 
-  /** Owning `<form>` element, or `null` if unassociated. */
   get form(): HTMLFormElement | null {
     return this.internals.form;
   }
 
-  /** Associated `<label>` elements (live `NodeList`, zero allocation). */
   get labels(): NodeList {
     return this.internals.labels;
   }
 
-  /** Current `ValidityState` managed via `ElementInternals`. */
   get validity(): ValidityState {
     return this.internals.validity;
   }
 
-  /** Current validation message (`""` when valid). */
   get validationMessage(): string {
     return this.internals.validationMessage;
   }
 
-  /** Whether this control participates in constraint validation. */
   get willValidate(): boolean {
     return this.internals.willValidate;
   }
 
-  /** Check validity without reporting UI; fires `invalid` when invalid. */
   checkValidity(): boolean {
     const prev = this.#flags & FLAG_SUPPRESS_INVALID;
     this.#flags |= FLAG_SUPPRESS_INVALID;
@@ -170,33 +145,16 @@ export class WebUIFormElement extends WebUIElement {
     }
   }
 
-  /**
-   * Check and report validity. When `$delegateNativeValidation()` is active,
-   * delegates interactive popup display to the inner native control unless an
-   * `invalid` listener cancels the event.
-   */
   reportValidity(): boolean {
     const control = this.#currentValidationControl();
     return control ? this.$reportNativeValidity(control) : this.internals.reportValidity();
   }
 
-  /**
-   * Set or clear a custom validation error message. Stored separately from
-   * subclass `$setValidity()` flags so subsequent `$setValidity()` updates
-   * never wipe out an active custom message, clearing via `setCustomValidity('')`
-   * preserves active `$setValidity()` flags (including subclass `customError`),
-   * and updated messages immediately supersede stale `validationMessage` values.
-   */
   setCustomValidity(message: string): void {
     this.#customValidity = String(message);
     this.#applyValidity();
   }
 
-  /**
-   * Browser FACE disabled reaction. Records `<fieldset disabled>` / disabled
-   * state without mutating the authored `disabled` attribute, and defers
-   * `$syncFormDisabled()` until hydrated and connected so `w-ref` targets exist.
-   */
   formDisabledCallback(disabled: boolean): void {
     if (disabled) this.#flags |= FLAG_FORM_DISABLED;
     else this.#flags &= ~FLAG_FORM_DISABLED;
@@ -238,29 +196,14 @@ export class WebUIFormElement extends WebUIElement {
     return true;
   }
 
-  /**
-   * Hook invoked whenever effective `isDisabled` changes while hydrated and
-   * connected, and once during hydration/reconnect if disabled state arrived
-   * pre-hydration (e.g., ancestor `<fieldset disabled>` during upgrade or
-   * `w-hydrate="lazy"`).
-   */
-  protected $syncFormDisabled(_disabled: boolean): void {
-  }
+  protected $syncFormDisabled(_disabled: boolean): void {}
 
-  /**
-   * Default validation anchor for `$setValidity()` and `setCustomValidity()`.
-   * Subclasses may override this to return a `w-ref` shadow control.
-   */
   protected $validationAnchor(): HTMLElement | undefined {
     const anchor = this.#validityAnchor;
     if (anchor && isShadowIncludingDescendant(this, anchor)) return anchor;
     return this.#currentValidationControl();
   }
 
-  /**
-   * Submit this control's form value and optional restoration state.
-   * Automatically submits `null` whenever `this.isDisabled` is `true`.
-   */
   protected $setFormValue(
     value: File | string | FormData | null,
     state?: File | string | FormData | null,
@@ -273,15 +216,6 @@ export class WebUIFormElement extends WebUIElement {
     else this.internals.setFormValue(value, state);
   }
 
-  /**
-   * Update constraint validity flags, message, and optional anchor.
-   * Requires a non-empty `message` whenever any flag in `flags` is `true`
-   * (matching `ElementInternals.setValidity()`), throwing `TypeError` before
-   * mutating internal state if omitted or empty. Automatically clears validity
-   * when `this.isDisabled` is `true`, preserves any active `setCustomValidity()`
-   * message, and validates anchor containment so detached or pre-hydration
-   * anchors never throw `NotFoundError`.
-   */
   protected $setValidity(
     flags?: ValidityStateFlags,
     message?: string,
@@ -302,7 +236,6 @@ export class WebUIFormElement extends WebUIElement {
     this.#applyValidity();
   }
 
-  /** Toggle a custom CSS `:state(name)` entry on `this.internals.states`. */
   protected $setState(name: string, active: boolean): void {
     const states = this.internals.states;
     if (!states) return;
@@ -310,14 +243,6 @@ export class WebUIFormElement extends WebUIElement {
     else states.delete(name);
   }
 
-  /**
-   * Opt in to delegating interactive validation popups to an inner shadow
-   * `<input>`, `<textarea>`, or `<select>`, working around Chromium's silent
-   * FACE validation-popup bug. Accepts either a control node (automatically
-   * rebound across structural remounts when backed by a `w-ref` property) or a
-   * resolver function. Pass `null` to detach. Listeners and pending timers are
-   * cleaned up automatically on disconnect and teardown.
-   */
   protected $delegateNativeValidation(
     target: NativeValidationTarget | null | undefined,
   ): void {
@@ -339,9 +264,9 @@ export class WebUIFormElement extends WebUIElement {
         const key = keys[i];
         const first = key.charCodeAt(0);
         if (
-          first !== 36 /* $ */ &&
-          first !== 95 /* _ */ &&
-          (this as Record<string, unknown>)[key] === target
+          first !== 36
+          && first !== 95
+          && (this as Record<string, unknown>)[key] === target
         ) {
           nextSource = key;
           break;
@@ -362,11 +287,6 @@ export class WebUIFormElement extends WebUIElement {
     }
   }
 
-  /**
-   * Report validity via `this.internals.reportValidity()` and, when invalid
-   * and the dispatched `invalid` event was not canceled, delegate interactive
-   * popup presentation to the inner native control.
-   */
   protected $reportNativeValidity(
     control: NativeValidationControl | null | undefined = this.#currentValidationControl(),
   ): boolean {
@@ -394,10 +314,10 @@ export class WebUIFormElement extends WebUIElement {
   /** @internal */
   [SYNC_DISABLED](next: boolean): void {
     if (
-      this.isConnected &&
-      !this.$ce() &&
-      this.matches(':defined') &&
-      this.hasAttribute('disabled') !== next
+      this.isConnected
+      && !this.$ce()
+      && this.matches(':defined')
+      && this.hasAttribute('disabled') !== next
     ) {
       if (next) this.setAttribute('disabled', '');
       else this.removeAttribute('disabled');
@@ -436,9 +356,9 @@ export class WebUIFormElement extends WebUIElement {
       if (active !== null && controlRoot !== hostRoot) return false;
     }
     return Boolean(
-      hostRoot &&
-      'activeElement' in hostRoot &&
-      (hostRoot as Document | ShadowRoot).activeElement === this,
+      hostRoot
+      && 'activeElement' in hostRoot
+      && (hostRoot as Document | ShadowRoot).activeElement === this,
     );
   }
 
@@ -528,11 +448,6 @@ export class WebUIFormElement extends WebUIElement {
         return;
       }
       if (event.eventPhase) {
-        // Still inside `invalid` dispatch (e.g. a listener focused the control
-        // during a native submit). Wait for dispatch to complete before checking
-        // `event.defaultPrevented` so later listeners can cancel the popup, and
-        // always defer confirmed reports so FLAG_POPUP_QUEUED is released even
-        // if focus moved away before dispatch finished.
         const control = confirmed ? undefined : this.#currentValidationControl();
         if (confirmed || (control && this.#isControlFocused(control))) {
           this.#clearProbe?.(false);
@@ -562,14 +477,6 @@ export class WebUIFormElement extends WebUIElement {
     return typeof container.addEventListener === 'function' ? container : undefined;
   }
 
-  /**
-   * Watch for Blink focusing the unfocused inner control during native submit
-   * clicks or Enter-key submits, where microtasks drain after `invalid` before
-   * `ValidateInteractively()` focuses the anchor. When `focus` lands on the
-   * current delegated control, disarm immediately and report via
-   * `queueMicrotask()`; if `focus` propagation was stopped before reaching this
-   * tree scope, fall back on the guarded end-of-turn timeout.
-   */
   #armFocusWatch(event: Event, control: NativeValidationControl): void {
     const container = this.#focusContainer(control);
     if (!container) return;
@@ -596,33 +503,22 @@ export class WebUIFormElement extends WebUIElement {
 
     this.#clearProbe = clearWatch;
     container.addEventListener('focus', onFocus, true);
-    if (this.#probeTimer !== undefined) {
-      clearTimeout(this.#probeTimer);
-    }
+    if (this.#probeTimer !== undefined) clearTimeout(this.#probeTimer);
     this.#probeTimer = setTimeout(() => {
       clearWatch();
       if (seq !== this.#reportSeq || event.defaultPrevented) return;
       const current = this.#currentValidationControl();
       if (
-        current &&
-        this.isConnected &&
-        !this.internals.validity.valid &&
-        this.#isControlFocused(current)
+        current
+        && this.isConnected
+        && !this.internals.validity.valid
+        && this.#isControlFocused(current)
       ) {
         this.#showNativePopup(current);
       }
     }, 0);
   }
 
-  /**
-   * When the inner control is already focused at `invalid`, interactive form
-   * validation (`form.reportValidity()` / `form.requestSubmit()`) would not
-   * emit a `focus` event on it. Temporarily anchor FACE validity to a
-   * transient hidden probe in the control's tree scope so only interactive
-   * validation on the first unhandled invalid field focuses the probe, while
-   * silent `form.checkValidity()` and canceled `invalid` events leave focus
-   * undisturbed.
-   */
   #armFocusProbe(event: Event, control: NativeValidationControl): void {
     const container = this.#focusContainer(control);
     if (!container || typeof (container as ParentNode).appendChild !== 'function') return;
@@ -658,18 +554,12 @@ export class WebUIFormElement extends WebUIElement {
     const onFocusEvent = (focusEvent: Event): void => {
       const related = (focusEvent as FocusEvent).relatedTarget;
       if (focusEvent.target !== probe && related !== probe) {
-        if (focusEvent.type === 'blur' && focusEvent.target === control) {
-          clearProbe(true);
-        }
+        if (focusEvent.type === 'blur' && focusEvent.target === control) clearProbe(true);
         return;
       }
       focusEvent.stopImmediatePropagation();
       if (focusEvent.type === 'focus' && focusEvent.target === probe) {
-        // Restore focus to the inner control BEFORE removing the probe so focus
-        // never leaves the shadow tree and host never emits blur/focusout.
-        if (typeof control.focus === 'function') {
-          control.focus({ preventScroll: true });
-        }
+        if (typeof control.focus === 'function') control.focus({ preventScroll: true });
         clearProbe(true);
         if (!event.defaultPrevented && this.isConnected && !this.internals.validity.valid) {
           this.#schedulePopupReport(event, true);
@@ -690,12 +580,7 @@ export class WebUIFormElement extends WebUIElement {
       return;
     }
 
-    if (this.#probeTimer !== undefined) {
-      clearTimeout(this.#probeTimer);
-    }
-    // Keep the untriggered probe armed through the current task so native
-    // submit clicks (whose microtasks drain before Blink focuses the anchor)
-    // still observe the probe focus transition.
+    if (this.#probeTimer !== undefined) clearTimeout(this.#probeTimer);
     this.#probeTimer = setTimeout(() => {
       this.#probeTimer = undefined;
       clearProbe(true);
@@ -706,8 +591,8 @@ export class WebUIFormElement extends WebUIElement {
     if (this.#invalidListener) return;
     const listener = (event: Event): void => {
       if (
-        event.defaultPrevented ||
-        (this.#flags & (FLAG_SUPPRESS_INVALID | FLAG_POPUP_QUEUED)) !== 0
+        event.defaultPrevented
+        || (this.#flags & (FLAG_SUPPRESS_INVALID | FLAG_POPUP_QUEUED)) !== 0
       ) {
         return;
       }
@@ -723,9 +608,7 @@ export class WebUIFormElement extends WebUIElement {
         return;
       }
       this.#schedulePopupReport(event, false);
-      if (initialControl) {
-        this.#armFocusWatch(event, initialControl);
-      }
+      if (initialControl) this.#armFocusWatch(event, initialControl);
     };
     this.#invalidListener = listener;
     this.addEventListener('invalid', listener);
@@ -759,12 +642,6 @@ export class WebUIFormElement extends WebUIElement {
       this.#clearNativeValidity = clear;
       captureTarget.addEventListener('input', onInput, true);
     }
-    // Dismiss Blink's silent FACE validation bubble by briefly clearing and
-    // immediately restoring live ElementInternals validity before calling
-    // control.reportValidity(). Blink hides the FACE bubble on the valid
-    // transition and does not reopen it on restore, keeping the host invalid
-    // during control's synchronous `invalid` listeners while letting Chromium
-    // emit the inner control's native role="alert" AX node cleanly.
     if (liveFlags && message) {
       const anchor = this.#resolveAnchor() ?? control;
       this.internals.setValidity({});

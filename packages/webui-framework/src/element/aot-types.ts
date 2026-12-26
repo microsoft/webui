@@ -8,7 +8,7 @@
  * leaf `<for>` rows with fixed hidden classes and minimal heap overhead.
  */
 
-import type { ComponentStyles } from '../element/style-catalog.js';
+import type { ComponentStyles } from './style-catalog.js';
 import type { PathSpec, CompiledShadowRootInit, VirtualPlanV1 } from '../template-types.js';
 
 export type { ComponentStyles };

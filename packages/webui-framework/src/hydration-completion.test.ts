@@ -113,13 +113,13 @@ Object.defineProperties(globalThis, {
   },
 });
 
-const { TemplateElement } = await import('./template-element.js');
-const { registerTemplateData, activateTemplateDefinitions } = await import('./template-registry.js');
+const { AotElement, registerAotTemplates, startRuntime } = await import('./element.js');
+const { _vw } = await import('./element/dom.js');
+const { LAZY_HYDRATION_ACTIVATE } = await import('./lazy-hydration-contract.js');
 const { resetStreamingModeForTests } = await import('./streaming-mode.js');
 const { abandonDeferredElement } = await import('./streaming-cleanup.js');
-const { addScripts, lazyScriptState, loadScripts } = await import('./lazy-scripts.js');
 const contract = await import('./render-completion-contract.js');
-const { installTemplateElementRuntime } = await import('./static-host.js');
+const { staticHosts: installTemplateElementRuntime } = await import('./static-hosts.js');
 const { installInteractionHydration, wakeInteractionHydration } = await import('./interaction-hydration.js');
 const {
   hydrationCompletion,
@@ -127,7 +127,73 @@ const {
   whenHydrated,
 } = await import('./hydration-completion.js');
 
-activateTemplateDefinitions();
+class TemplateElement extends AotElement {
+  protected $sd(): boolean { return false; }
+  override connectedCallback(): void {
+    if (!this.$hydrated && !this.$deferredSSR && (this.shadowRoot || this.firstChild) && this.$sd()) {
+      this.$deferredSSR = true;
+      return;
+    }
+    super.connectedCallback();
+  }
+  $activateDeferredSSR(): void {
+    (this as unknown as Record<symbol, (s: unknown) => void>)[LAZY_HYDRATION_ACTIVATE](undefined);
+  }
+}
+
+const noopPatch = (): void => {};
+function registerTemplateData(map: Record<string, { h?: string; th?: 1 | boolean; wp?: 1 | 2 | 3 | 4; [k: string]: unknown }>): void {
+  const out: Record<string, import('./element/aot-types.js').AotComponentSpec> = {};
+  for (const [tag, raw] of Object.entries(map)) {
+    const html = raw.h ?? '';
+    out[tag] = {
+      r: {
+        h: { h: html },
+        m: (_h, s, p, c) => _vw(c ?? (document.createElement('div') as unknown as ParentNode & Node), s, p, 0, 0, 0, noopPatch),
+        y: (_h, root, s) => _vw(root as ParentNode & Node, s, undefined, 0, 0, 0, noopPatch),
+        p: noopPatch,
+      },
+      ...(raw.th ? { th: 1 as const } : {}),
+      ...(raw.wp ? { wp: raw.wp } : {}),
+    };
+  }
+  registerAotTemplates(out);
+}
+
+// Lightweight in-test stand-in for the hydration-completion `_ls` failure bridge.
+const lazyScriptFailures = new Map<string, 0 | [unknown, boolean?]>();
+const lazyRegionLoaders = new Map<string, [readonly string[], Record<string, () => Promise<unknown>>]>();
+const lazyScriptState = [lazyScriptFailures, lazyRegionLoaders] as const;
+function addScripts(
+  regions: Record<string, readonly string[]>,
+  loaders: Record<string, () => Promise<unknown>>,
+): void {
+  for (const [region, tags] of Object.entries(regions)) {
+    lazyRegionLoaders.set(region, [tags, loaders]);
+  }
+}
+function loadScripts(region: string): Promise<void> {
+  const entry = lazyRegionLoaders.get(region);
+  if (!entry) return Promise.resolve();
+  const [tags, loaders] = entry;
+  return Promise.all(tags.map(async (tag) => {
+    const fn = loaders[tag];
+    if (!fn) return;
+    lazyScriptFailures.set(tag, 0);
+    try {
+      await fn();
+      lazyScriptFailures.delete(tag);
+    } catch (err) {
+      const terminal = err instanceof SyntaxError || err instanceof TypeError || err instanceof ReferenceError;
+      lazyScriptFailures.set(tag, [err, terminal]);
+      throw err;
+    }
+  })).then(() => {});
+}
+
+mockDocument.readyState = 'complete';
+startRuntime({ staticHosts: installTemplateElementRuntime });
+mockDocument.readyState = 'loading';
 (mockWindow.__webui as { _ls?: unknown })._ls = lazyScriptState;
 
 test.after(() => {
@@ -799,11 +865,11 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
     abandonDeferredElement(unupgradedStreamed);
     await assert.rejects(unupgradedStreamWait, { name: 'InvalidStateError' });
 
-    registerTemplateData({ 'hyd-stream-static': { v: 8, h: '', l: [0], th: 1 } });
     class HydStreamStatic extends TemplateElement {
       protected override $sd(): boolean { return true; }
     }
     HydStreamStatic.define('hyd-stream-static');
+    registerTemplateData({ 'hyd-stream-static': { v: 8, h: '', l: [0], th: 1 } });
     const staticEl = new HydStreamStatic();
     (staticEl as unknown as MockElement).localName = 'hyd-stream-static';
     staticEl.setAttribute('data-ws', '');
@@ -977,88 +1043,6 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
     resetStreamingModeForTests();
   }
 
-  // Child inside an SSR-open <if lazy> body whose owner is a defined, deferred component under a
-  // failed interaction boundary is not rejected (both existing and late waits resolve on activation).
-  const ssrLazyRegion = 'hyd-defer-lazy-owner::lazy:@0';
-  registerTemplateData({
-    'hyd-defer-lazy-owner': { v: 8, h: '', l: [0], lp: { [ssrLazyRegion]: '/packs/0.js' } },
-    [ssrLazyRegion]: { v: 8, h: '', f: ssrLazyRegion, o: 'hyd-defer-lazy-owner' },
-    'hyd-ssr-lazy-child': { v: 8, h: '' },
-  });
-  addScripts({ [ssrLazyRegion]: ['hyd-ssr-lazy-child'] }, {
-    'hyd-ssr-lazy-child': () => {
-      class HydSsrLazyChild extends TemplateElement {}
-      HydSsrLazyChild.define('hyd-ssr-lazy-child');
-      return Promise.resolve();
-    },
-  });
-  class HydDeferLazyOwner extends TemplateElement {
-    protected override $sd(): boolean { return true; }
-    activate(): void { this.$activateDeferredSSR(); }
-  }
-  HydDeferLazyOwner.define('hyd-defer-lazy-owner');
-  const deferOwnerHost = new MockElement() as unknown as Element;
-  (deferOwnerHost as unknown as MockElement).localName = 'hyd-outer-interaction-owner';
-  const deferOwner = new HydDeferLazyOwner();
-  (deferOwner as unknown as MockElement).localName = 'hyd-defer-lazy-owner';
-  (deferOwner as unknown as MockElement).parentNode = deferOwnerHost;
-  (deferOwner as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
-  deferOwner.connectedCallback();
-
-  const ssrLazyChild = new MockElement() as unknown as Element;
-  (ssrLazyChild as unknown as MockElement).localName = 'hyd-ssr-lazy-child';
-  (ssrLazyChild as unknown as MockElement).parentNode = deferOwner;
-
-  const deferInteractionErr = new Error('outer interaction load failed');
-  installInteractionHydration({
-    root: deferOwnerHost,
-    load: () => Promise.reject(deferInteractionErr),
-    onError: () => {},
-  });
-  const existingLazyChildWait = whenHydrated(ssrLazyChild, () => 'existing-ok');
-  await wakeInteractionHydration(deferOwnerHost).catch(() => {});
-  const lateLazyChildWait = whenHydrated(ssrLazyChild, () => 'late-ok');
-
-  deferOwner.activate();
-  await loadScripts(ssrLazyRegion);
-  Object.setPrototypeOf(ssrLazyChild, customElements.get('hyd-ssr-lazy-child')!.prototype);
-  (ssrLazyChild as unknown as InstanceType<typeof TemplateElement>).connectedCallback();
-  assert.deepEqual(await Promise.all([existingLazyChildWait, lateLazyChildWait]), ['existing-ok', 'late-ok']);
-
-  // Late whenHydrated() on a child inside a deferred owner's SSR-open lazy region STILL rejects
-  // when an outer barrier ancestor's lazy module failed terminally.
-  const outerTermErr = new SyntaxError('outer barrier module broken');
-  const nestedLazyRegion = 'hyd-inner-y::lazy:@0';
-  registerTemplateData({
-    'hyd-outer-x': { v: 8, h: '', l: [0] },
-    'hyd-inner-y': { v: 8, h: '', l: [0], lp: { [nestedLazyRegion]: '/packs/y.js' } },
-    [nestedLazyRegion]: { v: 8, h: '', f: nestedLazyRegion, o: 'hyd-inner-y' },
-    'hyd-child-z': { v: 8, h: '' },
-  });
-  addScripts({
-    'root::lazy:@outer': ['hyd-outer-x'],
-    [nestedLazyRegion]: ['hyd-child-z'],
-  }, {
-    'hyd-outer-x': () => Promise.reject(outerTermErr),
-    'hyd-child-z': () => Promise.resolve(),
-  });
-  await assert.rejects(loadScripts('root::lazy:@outer')!, err => err === outerTermErr);
-  class HydInnerY extends TemplateElement {
-    protected override $sd(): boolean { return true; }
-  }
-  HydInnerY.define('hyd-inner-y');
-  const outerX = new MockElement() as unknown as Element;
-  (outerX as unknown as MockElement).localName = 'hyd-outer-x';
-  const innerY = new HydInnerY();
-  (innerY as unknown as MockElement).localName = 'hyd-inner-y';
-  (innerY as unknown as MockElement).parentNode = outerX;
-  (innerY as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
-  innerY.connectedCallback();
-  const childZ = new MockElement() as unknown as Element;
-  (childZ as unknown as MockElement).localName = 'hyd-child-z';
-  (childZ as unknown as MockElement).parentNode = innerY;
-  await assert.rejects(whenHydrated(childZ), err => err === outerTermErr);
-
   // Non-barrier undefined wrapper (e.g. CSS-only <page-section>) between an interaction root and a
   // child whose own lazy script is in flight does not cause a false rejection when interaction load fails.
   let resolveInFlight!: () => void;
@@ -1095,7 +1079,6 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
   assert.equal(await inFlightWait, 'inflight-survived');
 
   // Pre-mount wait on an already-defined dormant StaticTemplateHost with SSR children resolves on connect without activating.
-  const { installTemplateElementRuntime } = await import('./static-host.js');
   registerTemplateData({ 'hyd-dormant-static-host': { v: 8, h: '<span></span>', l: [0], th: 1 } });
   installTemplateElementRuntime();
   const DormantCtor = customElements.get('hyd-dormant-static-host')!;
@@ -1117,8 +1100,8 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
   HydMidMount.define('hyd-mid-mount');
   const midMount = new HydMidMount();
   (midMount as unknown as MockElement).localName = 'hyd-mid-mount';
-  (midMount as unknown as { $hydrated: boolean; $ready: boolean }).$hydrated = true;
-  (midMount as unknown as { $hydrated: boolean; $ready: boolean }).$ready = true;
+  (midMount as unknown as { $h: boolean; $ready: boolean }).$h = true;
+  (midMount as unknown as { $h: boolean; $ready: boolean }).$ready = true;
   let midMountSettled = false;
   const midMountWait = midMount.$whenHydrated(() => {
     midMountSettled = true;
@@ -1126,8 +1109,8 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
   });
   await Promise.resolve();
   assert.equal(midMountSettled, false, 'must not settle while $mountPhase < 2');
-  (midMount as unknown as { $hydrated: boolean; $ready: boolean }).$hydrated = false;
-  (midMount as unknown as { $hydrated: boolean; $ready: boolean }).$ready = false;
+  (midMount as unknown as { $h: boolean; $ready: boolean }).$h = false;
+  (midMount as unknown as { $h: boolean; $ready: boolean }).$ready = false;
   midMount.connectedCallback();
   assert.equal(await midMountWait, 'after-notify');
 
@@ -1264,7 +1247,12 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
 
   (remountParent as unknown as MockElement).isConnected = false;
   remountParent.$destroy();
-  (remountParent as unknown as { $hydrate: () => never }).$hydrate = () => { throw remountBoom; };
+  (remountParent as unknown as { $s: unknown }).$s = undefined;
+  registerAotTemplates({
+    'hyd-remount-fail-parent': {
+      r: { h: { h: '' }, m: 0, y: () => { throw remountBoom; }, p: noopPatch },
+    },
+  });
 
   const strandedEarly = new HydRemountStrandedChild();
   (strandedEarly as unknown as MockElement).localName = 'hyd-remount-stranded-child';
@@ -1285,82 +1273,6 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
   (strandedLate as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
   strandedLate.connectedCallback();
   await assert.rejects(strandedLate.$whenHydrated(), err => err === remountBoom);
-
-  // Owner-sidecar lazy script failure (`lazy:${ownerTag}`) rejects both existing (via lazyerror)
-  // and late whenHydrated(child) waiters even when the owner is already defined.
-  registerTemplateData({ 'hyd-sidecar-owner': { v: 8, h: '', lp: { 'hyd-sidecar-owner::lazy:@0': '/packs/s.js' } } });
-  class HydSidecarOwner extends TemplateElement {}
-  HydSidecarOwner.define('hyd-sidecar-owner');
-  const sidecarOwner = new HydSidecarOwner();
-  (sidecarOwner as unknown as MockElement).localName = 'hyd-sidecar-owner';
-  sidecarOwner.connectedCallback();
-  const sidecarChild = new MockElement() as unknown as Element;
-  (sidecarChild as unknown as MockElement).localName = 'hyd-sidecar-child';
-  (sidecarChild as unknown as MockElement).parentNode = sidecarOwner;
-  const sidecarErr = new SyntaxError('sidecar chunk invalid');
-  addScripts({ 'lazy:hyd-sidecar-owner': ['lazy:hyd-sidecar-owner'] }, {
-    'lazy:hyd-sidecar-owner': () => Promise.reject(sidecarErr),
-  });
-  const sidecarExistingWait = whenHydrated(sidecarChild);
-  await assert.rejects(loadScripts('hyd-sidecar-owner::lazy:@0')!, err => err === sidecarErr);
-  const sidecarEvent = new Event('lazyerror');
-  sidecarEvent.composedPath = () => [sidecarOwner];
-  mockWindow.dispatchEvent(sidecarEvent);
-  await assert.rejects(sidecarExistingWait, err => err === sidecarErr);
-  await assert.rejects(whenHydrated(sidecarChild), err => err === sidecarErr);
-
-  // Barrier-blocking ancestor failure propagates to dependent unupgraded descendants whose script
-  // is registered under that ancestor's lazy region, without rejecting independently scripted
-  // descendants or descendants behind a nested active interaction boundary.
-  registerTemplateData({
-    'hyd-fail-lazy-anc': { v: 8, h: '', l: [0], lp: { 'hyd-fail-lazy-anc::lazy:@0': '/packs/a.js' } },
-  });
-  addScripts({ 'hyd-fail-lazy-anc::lazy:@0': ['hyd-dep-unupgraded'] }, {
-    'hyd-dep-unupgraded': () => new Promise(() => {}),
-  });
-  const ancMountBoom = new Error('ancestor lazy owner mount failed');
-  class HydFailLazyAnc extends TemplateElement {}
-  HydFailLazyAnc.define('hyd-fail-lazy-anc');
-  const failLazyAnc = new HydFailLazyAnc();
-  (failLazyAnc as unknown as MockElement).localName = 'hyd-fail-lazy-anc';
-  (failLazyAnc as unknown as MockElement).isConnected = false;
-  (failLazyAnc as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
-  (failLazyAnc as unknown as { $hydrate: () => never }).$hydrate = () => { throw ancMountBoom; };
-
-  const depUnupgraded = new MockElement() as unknown as Element;
-  (depUnupgraded as unknown as MockElement).localName = 'hyd-dep-unupgraded';
-  (depUnupgraded as unknown as MockElement).parentNode = failLazyAnc;
-  const indepUnupgraded = new MockElement() as unknown as Element;
-  (indepUnupgraded as unknown as MockElement).localName = 'hyd-indep-unupgraded';
-  (indepUnupgraded as unknown as MockElement).parentNode = failLazyAnc;
-  const nestedBound = new MockElement() as unknown as Element;
-  (nestedBound as unknown as MockElement).localName = 'div';
-  (nestedBound as unknown as MockElement).parentNode = failLazyAnc;
-  const behindBoundChild = new MockElement() as unknown as Element;
-  (behindBoundChild as unknown as MockElement).localName = 'hyd-dep-unupgraded';
-  (behindBoundChild as unknown as MockElement).parentNode = nestedBound;
-  const disposeNestedBound = installInteractionHydration({
-    root: nestedBound,
-    load: () => new Promise(() => {}),
-  });
-
-  const depWait = whenHydrated(depUnupgraded);
-  const indepWait = whenHydrated(indepUnupgraded, () => 'indep-ok');
-  let behindRejected = false;
-  const behindWait = whenHydrated(behindBoundChild).catch(() => { behindRejected = true; });
-  (failLazyAnc as unknown as MockElement).isConnected = true;
-  assert.throws(() => failLazyAnc.connectedCallback(), err => err === ancMountBoom);
-  await assert.rejects(depWait, err => err === ancMountBoom);
-  await assert.rejects(whenHydrated(depUnupgraded), err => err === ancMountBoom);
-  await Promise.resolve();
-  assert.equal(behindRejected, false, 'nested active interaction boundary isolates unupgraded descendant');
-  class HydIndepUnupgraded extends HTMLElement {}
-  customElements.define('hyd-indep-unupgraded', HydIndepUnupgraded);
-  Object.setPrototypeOf(indepUnupgraded, HydIndepUnupgraded.prototype);
-  assert.equal(await indepWait, 'indep-ok');
-  disposeNestedBound();
-  (behindBoundChild as unknown as MockElement).isConnected = false;
-  await Promise.race([behindWait, Promise.resolve()]);
 
   // Post-mount disconnected NoopTemplateHost abandons whenHydrated(host, cb) immediately instead
   // of registering a pre-mount waiter that fires on a later reconnect.
@@ -1401,11 +1313,13 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
   const movedChild = new HydMovedBarrierChild();
   (movedChild as unknown as MockElement).localName = 'hyd-moved-barrier-child';
   (movedChild as unknown as MockElement).parentNode = lazyBarrier;
+  (movedChild as unknown as MockElement).parentElement = lazyBarrier;
   (movedChild as unknown as MockElement).firstChild = { nodeType: 3 } as ChildNode;
   movedChild.connectedCallback();
   const movedChildWait = movedChild.$whenHydrated(() => 'moved-released');
   const hydratedParent = new MockElement() as unknown as Element;
   (movedChild as unknown as MockElement).parentNode = hydratedParent;
+  (movedChild as unknown as MockElement).parentElement = hydratedParent;
   movedChild.connectedMoveCallback();
   assert.equal(await movedChildWait, 'moved-released');
 

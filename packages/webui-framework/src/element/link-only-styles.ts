@@ -25,7 +25,6 @@ import {
 } from './link-styles.js';
 import { documentLinks, enableLinkCommon } from './style-common.js';
 import { enableLinkStyleEngine } from './styles.js';
-import { installTemplateResourcePreparation } from '../template-registry.js';
 
 /** Install only the Link (Shadow + Light DOM) component stylesheet engine. */
 export function installLinkStylesRuntime(): void {
@@ -50,6 +49,5 @@ export function installLinkStylesRuntime(): void {
     window.__webuiPrepareResources = prepareComponentStyleRoots;
     window.__webuiPreloadStyles = preloadComponentAssetStyles;
     window.__webuiDocumentLinks = documentLinks;
-    installTemplateResourcePreparation(prepareRegisteredLinkStyles);
   }
 }

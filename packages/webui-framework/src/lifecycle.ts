@@ -42,6 +42,8 @@ import { isStreamingHydrationMode } from './streaming-mode.js';
 /** How many startup or active-batch hydration operations remain. */
 let pendingCount = 0;
 
+declare const __WEBUI_FEATURES__: number | undefined;
+
 const enum HydrationPhase {
   Started = 1,
   Completed = 2,
@@ -59,7 +61,11 @@ export function installHydrationLifecycle(): void {
   const hasDoc = typeof document < 'u' && !!document.addEventListener;
   // The head marker precedes runtime startup, even when the independent
   // streaming coordinator arrives later. Reserve its completion gate once.
-  if (hasDoc && isStreamingHydrationMode()) beginStreamingGate();
+  if (
+    (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))
+    && hasDoc
+    && isStreamingHydrationMode()
+  ) beginStreamingGate();
   if (!hasDoc ||
     document.readyState === 'complete' ||
     ((performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined)?.domContentLoadedEventStart ?? 0) > 0) return;

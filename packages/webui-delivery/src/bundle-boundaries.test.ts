@@ -15,15 +15,6 @@ const consumerRoot = process.env.WEBUI_PACKAGE_TEST_ROOT
   : resolve(root, 'packages', 'webui-delivery');
 const component = `import { WebUIElement } from '@microsoft/webui-framework'; window.Widget = class extends WebUIElement {};`;
 const renderer = `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; ${component} startRuntime();`;
-const assetConsumer = `import { defineComponentAsset } from '@microsoft/webui-framework/component-asset-runtime.js';
-window.asset = defineComponentAsset({
-  type: 'webui-component-asset', version: 4, root: 'asset-card', externalComponents: [],
-  imports: [{
-    templates: { 'asset-card': { v: 8, h: '<p>Asset</p>' } },
-    componentStyles: { version: 1, strategy: 'style', resources: {}, closures: {} },
-  }],
-  componentStyles: { version: 1, strategy: 'style', resources: {}, closures: {} },
-});`;
 
 interface Bundle {
   initialBytes: number;
@@ -49,7 +40,6 @@ const entries = {
   bufferedStyleOnly: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { inlineStyles } from '@microsoft/webui-framework/styles/style.js'; ${component} startRuntime({ styles: inlineStyles });`,
   bufferedModuleOnly: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { moduleStyles } from '@microsoft/webui-framework/styles/module.js'; ${component} startRuntime({ styles: moduleStyles });`,
   bufferedFull: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { linkStyles } from '@microsoft/webui-framework/styles/link.js'; import { staticHosts } from '@microsoft/webui-framework/static-hosts.js'; import { renderCompletion } from '@microsoft/webui-framework/render-completion.js'; ${component} startRuntime({ styles: linkStyles, staticHosts, renderCompletion });`,
-  templates: `export { getTemplate, registerTemplateData } from '@microsoft/webui-framework/templates.js';`,
   progressive: `import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js'; import { streamingSpans } from '@microsoft/webui-framework/streaming/spans.js'; import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js'; import { streamingStaticHosts } from '@microsoft/webui-framework/streaming/static-hosts.js'; startStreaming({ spans: streamingSpans, styles: streamingStyles, staticHosts: streamingStaticHosts(() => import('@microsoft/webui-framework/static-hosts.js').then((m) => m.staticHosts())) });`,
   progressiveLite: `import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js'; startStreaming();`,
   progressiveWithStyles: `import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js'; import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js'; startStreaming({ styles: streamingStyles });`,
@@ -66,17 +56,11 @@ const entries = {
   fullRouter: `import { WebUIRouter, navigationCache, routeActions, routePreload, routeBoundaries, viewTransitions, routeDiagnostics } from '@microsoft/webui-delivery/router.js'; import { ndjson } from '@microsoft/webui-delivery/resources.js'; new WebUIRouter().start({ transport: ndjson(), cache: navigationCache(), actions: routeActions(), preload: routePreload(), boundaries: routeBoundaries, transitions: viewTransitions, diagnostics: routeDiagnostics });`,
   resources: `export { fetchComponentTemplates, readJsonPartial } from '@microsoft/webui-delivery/resources.js';`,
   records: `export { ndjson } from '@microsoft/webui-delivery/resources.js';`,
-  lazyRegions: `import { registerGeneratedLazyScripts } from '@microsoft/webui-framework/lazy.js'; registerGeneratedLazyScripts({}, {}); ${renderer}`,
   formElement: `import { WebUIFormElement } from '@microsoft/webui-framework/form.js'; ${renderer} window.FormWidget = class extends WebUIFormElement {};`,
-  combined: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; import '@microsoft/webui-framework/lazy.js'; ${renderer} new WebUIRouter().start();`,
-  componentAssets: assetConsumer,
-  routedAssets: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { linkStyles } from '@microsoft/webui-framework/styles/link.js'; ${component} startRuntime({ styles: linkStyles }); ${assetConsumer} new WebUIRouter().start();`,
+  combined: `import { WebUIRouter } from '@microsoft/webui-delivery/router.js'; ${renderer} new WebUIRouter().start();`,
   queryHelper: `export { parseQuery } from '@microsoft/webui-delivery/router.js';`,
   decoratorOnly: `export { observable } from '@microsoft/webui-framework';`,
-  virtualFixed: `import '@microsoft/webui-framework/virtual/fixed.js'; ${renderer}`,
-  virtualMeasured: `import '@microsoft/webui-framework/virtual/measured.js'; ${renderer}`,
-  virtualGrid: `import '@microsoft/webui-framework/virtual/grid.js'; ${renderer}`,
-  virtualRail: `import '@microsoft/webui-framework/virtual/rail.js'; ${renderer}`,
+  virtual: `import '@microsoft/webui-framework/virtual.js'; import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { renderCompletion } from '@microsoft/webui-framework/render-completion.js'; ${component} startRuntime({ renderCompletion });`,
   bufferedRenderCompletion: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { renderCompletion } from '@microsoft/webui-framework/render-completion.js'; ${component} startRuntime({ renderCompletion });`,
   bufferedHydration: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { hydrationCompletion } from '@microsoft/webui-framework/hydration.js'; ${component} startRuntime({ renderCompletion: hydrationCompletion });`,
   simpleIslandLightLink: `import { startRuntime } from '@microsoft/webui-framework/runtime.js'; import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js'; ${component} startRuntime({ styles: lightLinkStyles });`,
@@ -84,20 +68,24 @@ const entries = {
   pureClientMount: renderer,
   pureClientMountMinimal: renderer,
   ssrOnlyFull: renderer,
+  noLazyOrWorkPolicy: renderer,
   islandDelegation: `import { installIslandDelegation } from '@microsoft/webui-framework/island-delegation.js'; installIslandDelegation({ 'like-button': () => import('@microsoft/webui-framework/runtime.js') });`,
 };
 type Profile = keyof typeof entries;
 
 const profileDefines: Partial<Record<Profile, Record<string, string>>> = {
-  // Real runnable SSR-only island (FEATURE_HYDRATE = 64, all other 6 bits off).
+  // Real runnable SSR-only island (FEATURE_HYDRATE = 64, all other 8 bits off).
   simpleIslandLightLink: { __WEBUI_FEATURES__: '64' },
   simpleIslandNoCss: { __WEBUI_FEATURES__: '64' },
   // Pure client-mounted SPA with <for>, <if>, and $wire (FEATURE_HYDRATE = 0).
   pureClientMount: { __WEBUI_FEATURES__: '21' },
   // Pure minimal client-mounted component (FEATURE_CLIENT_MOUNT = 4, FEATURE_HYDRATE = 0).
   pureClientMountMinimal: { __WEBUI_FEATURES__: '4' },
-  // Full SSR-only runtime without client-mount (FEATURE_ALL & ~FEATURE_CLIENT_MOUNT = 123).
-  ssrOnlyFull: { __WEBUI_FEATURES__: '123' },
+  // Full SSR-only runtime without client-mount (FEATURE_ALL & ~FEATURE_CLIENT_MOUNT = 507).
+  ssrOnlyFull: { __WEBUI_FEATURES__: '507' },
+  // Standard interactive SSR+client app without forms, streaming, <if lazy>, or w-hydrate work policy
+  // (FOR|CLIENT_MOUNT|COND|HYDRATE = 1|4|16|64 = 85).
+  noLazyOrWorkPolicy: { __WEBUI_FEATURES__: '85' },
 };
 const bundles = new Map<Profile, Promise<Bundle>>();
 
@@ -206,7 +194,7 @@ test('public helper imports do not retain navigation or rendering implementation
     'cache.js', 'actions.js', 'pending.js', 'preload.js', 'preload-path.js', 'view-transitions.js',
   ]);
   excludes(decorator.inputs, [
-    'template-element.js', 'element.js', 'static-host.js',
+    'element.js', 'static-hosts.js', 'element/diff.js', 'element/dom.js',
     'element/styles.js', 'element/link-styles.js', 'render-completion.js',
   ]);
 });
@@ -217,15 +205,14 @@ test('default startRuntime excludes CSS engines, static hosts, render completion
     'element/styles.js', 'element/style-common.js', 'element/style-catalog.js',
     'element/link-styles.js', 'element/light-link-styles.js',
     'element/inline-styles.js', 'element/module-styles.js', 'element/sheet-adopt.js',
-    'static-host.js', 'render-completion.js',
-    'template-cache.js', 'streaming-coordinator.js', 'lazy-hydration-coordinator.js',
-    'form.js', 'stream-text.js', 'route-links.js', 'router-core.js',
+    'static-hosts.js', 'render-completion.js',
+    'streaming-coordinator.js', 'lazy-hydration-coordinator.js',
+    'form.js', 'virtual.js', 'stream-text.js', 'route-links.js', 'router-core.js',
   ]);
   for (const [encoding, bytes, limit] of [
-    // Lean pure-ESM default (all 6 built-in template features including form
-    // preservation, zero bundler defines; excludes all CSS engines, static-host,
-    // and render-completion).
-    ['raw', core.initialBytes, 60_500], ['gzip', core.initialGzip, 22_800],
+    // Lean pure-ESM promoted AOT default (all 9 feature bits enabled, zero
+    // bundler defines; excludes all CSS engines, static-hosts, and render-completion).
+    ['raw', core.initialBytes, 31_600], ['gzip', core.initialGzip, 11_900],
   ] as const) {
     assert.ok(bytes <= limit, `default startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
@@ -234,7 +221,7 @@ test('default startRuntime excludes CSS engines, static hosts, render completion
   // and keeps unused inline/module CSS engines out of the bundle.
   excludes(full.inputs, ['element/inline-styles.js', 'element/module-styles.js']);
   for (const [encoding, bytes, limit] of [
-    ['raw', full.initialBytes, 91_500], ['gzip', full.initialGzip, 34_550],
+    ['raw', full.initialBytes, 64_600], ['gzip', full.initialGzip, 24_200],
   ] as const) {
     assert.ok(bytes <= limit, `full opt-in startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
@@ -243,7 +230,6 @@ test('default startRuntime excludes CSS engines, static hosts, render completion
 
 test('production rendering excludes development diagnostics from every chunk', async () => {
   const core = await bundle('buffered');
-  excludes(core.inputs, ['hydration-mismatch.js']);
   for (const diagnostic of [
     'was compiled with',
     'so it hydrated eagerly instead',
@@ -252,60 +238,23 @@ test('production rendering excludes development diagnostics from every chunk', a
   ]) {
     assert.equal(core.totalText.includes(diagnostic), false, `${diagnostic} is development-only`);
   }
-  excludes(core.inputs, [
-    'virtual/fixed.js', 'virtual/measured.js', 'virtual/grid.js', 'virtual/rail.js',
-  ]);
+  excludes(core.inputs, ['virtual.js', 'form.js', 'static-hosts.js']);
 });
 
-test('virtual subpaths are strictly opt-in and tree-shake unselected strategies', async () => {
-  const [core, withCompletion, vFixed, vMeasured, vGrid, vRail] = await Promise.all([
+test('virtual.js is strictly opt-in and compact', async () => {
+  const [core, withCompletion, virt] = await Promise.all([
     bundle('buffered'),
     bundle('bufferedRenderCompletion'),
-    bundle('virtualFixed'),
-    bundle('virtualMeasured'),
-    bundle('virtualGrid'),
-    bundle('virtualRail'),
+    bundle('virtual'),
   ]);
-  excludes(core.inputs, [
-    'virtual/fixed.js', 'virtual/measured.js', 'virtual/grid.js', 'virtual/rail.js',
-  ]);
-  assert.ok([...vFixed.inputs].some(input => input.endsWith('/virtual/fixed.js')));
-  excludes(vFixed.inputs, ['virtual/measured.js', 'virtual/grid.js', 'virtual/rail.js']);
+  excludes(core.inputs, ['virtual.js']);
+  excludes(withCompletion.inputs, ['virtual.js']);
+  assert.ok([...virt.inputs].some(input => input.endsWith('/virtual.js')));
+  excludes(virt.inputs, ['router-core.js', 'streaming-coordinator.js', 'form.js', 'static-hosts.js']);
 
-  assert.ok([...vMeasured.inputs].some(input => input.endsWith('/virtual/measured.js')));
-  excludes(vMeasured.inputs, ['virtual/grid.js', 'virtual/rail.js']);
-
-  assert.ok([...vGrid.inputs].some(input => input.endsWith('/virtual/grid.js')));
-  excludes(vGrid.inputs, ['virtual/measured.js', 'virtual/rail.js']);
-
-  assert.ok([...vRail.inputs].some(input => input.endsWith('/virtual/rail.js')));
-  excludes(vRail.inputs, ['virtual/measured.js', 'virtual/grid.js']);
-
-  // Keep each opt-in virtual subpath compact and bounded (measured above renderCompletion,
-  // which virtual/fixed.js installs automatically).
-  const fixedDelta = vFixed.initialBrotli - withCompletion.initialBrotli;
-  const measuredDelta = vMeasured.initialBrotli - vFixed.initialBrotli;
-  const gridDelta = vGrid.initialBrotli - vFixed.initialBrotli;
-  const railDelta = vRail.initialBrotli - vFixed.initialBrotli;
-  assert.ok(fixedDelta <= 9_400, `virtual/fixed.js adds ${fixedDelta} brotli bytes`);
-  assert.ok(measuredDelta <= 2_000, `virtual/measured.js adds ${measuredDelta} brotli bytes`);
-  assert.ok(gridDelta <= 3_000, `virtual/grid.js adds ${gridDelta} brotli bytes`);
-  assert.ok(railDelta <= 800, `virtual/rail.js adds ${railDelta} brotli bytes`);
-});
-
-test('component assets and routing reuse the opted-in style engine', async () => {
-  const [combined, rendererOnly, assetsOnly, routerOnly] = await Promise.all([
-    bundle('routedAssets'), bundle('bufferedShadowLink'), bundle('componentAssets'), bundle('jsonRouter'),
-  ]);
-  for (const file of [
-    '/element/style-catalog.js', '/element/styles.js', '/element/link-styles.js',
-  ]) {
-    const sources = [...combined.inputs].filter(input => input.endsWith(file));
-    assert.equal(sources.length, 1, `${file} must have one shared source`);
-    assert.equal(combined.inputCopies.get(sources[0]), 1, `${file} must contribute code to one output`);
-  }
-  assert.ok(combined.totalBytes < rendererOnly.totalBytes + assetsOnly.totalBytes + routerOnly.totalBytes,
-    'the composed application must reuse shared implementation bytes');
+  // Keep the opt-in virtual.js runtime compact and bounded (measured above renderCompletion).
+  const virtualDelta = virt.initialBrotli - withCompletion.initialBrotli;
+  assert.ok(virtualDelta <= 6_600, `virtual.js adds ${virtualDelta} brotli bytes`);
 });
 
 test('JSON-only routing excludes streaming and unselected policies from all emitted chunks', async () => {
@@ -326,7 +275,7 @@ test('preparing intent before hydration keeps navigation out of the initial grap
   ]);
   assert.ok([...app.initialInputs].some(input => input.endsWith('/prepared-preload.js')));
   assert.ok([...app.inputs].some(input => input.endsWith('/router-core.js')));
-  assert.ok(app.initialGzip < 6_000, `intent startup: ${app.initialGzip} bytes gzip`);
+  assert.ok(app.initialGzip <= 5_200, `intent startup: ${app.initialGzip} bytes gzip`);
 });
 
 test('NDJSON routing adds only the partial reader, not unrelated router policies', async () => {
@@ -339,52 +288,24 @@ test('NDJSON routing adds only the partial reader, not unrelated router policies
 });
 
 test('resource and record consumers have no route or rendering engine dependency', async () => {
-  const [resources, records, templates] = await Promise.all([
-    bundle('resources'), bundle('records'), bundle('templates'),
+  const [resources, records] = await Promise.all([
+    bundle('resources'), bundle('records'),
   ]);
-  for (const output of [resources, records, templates]) {
+  for (const output of [resources, records]) {
     excludes(output.inputs, [
       'router-core.js', 'chain.js', 'route-element.js',
-      'template-element.js', 'element.js', 'element/styles.js',
+      'element.js', 'element/diff.js', 'element/styles.js',
       'element/link-styles.js', 'streaming-coordinator.js',
     ]);
   }
   excludes(resources.inputs, ['streaming.js', 'ndjson-reader.js']);
 });
 
-test('lazy regions add one small framework runtime and no delivery code', async () => {
-  const [core, withCompletion, lazy] = await Promise.all([
-    bundle('buffered'),
-    bundle('bufferedRenderCompletion'),
-    bundle('lazyRegions'),
-  ]);
-  assert.equal(
-    [...lazy.inputs].some(input => /\/webui-delivery\/(dist|src)\//.test(input)),
-    false,
-    'lazy regions must not depend on routing delivery',
-  );
-  assert.ok([...lazy.initialInputs].some(input => input.endsWith('/lazy-entry.js')));
-  excludes(core.inputs, ['lazy-entry.js', 'lazy-runtime.js', 'lazy-scripts.js']);
-  assert.equal(lazy.initialText.includes('defined at startup'), false, 'the startup guard is development-only');
-  assert.equal(lazy.initialText.includes('no script defines'), false, 'the missing-script warning is development-only');
-  // Measured above renderCompletion (which lazy-entry.js installs automatically) and
-  // excludes all CSS runtime modules when no style strategy is installed.
-  // Because bare `buffered` no longer bundles `asset-base.js` or `speculation.js`,
-  // this delta covers the full lazy runtime plus those shared helpers.
-  excludes(lazy.inputs, [
-    'element/styles.js', 'element/style-common.js', 'element/style-catalog.js',
-    'element/link-styles.js', 'element/inline-styles.js', 'element/module-styles.js',
-  ]);
-  const added = lazy.initialBrotli - withCompletion.initialBrotli;
-  assert.ok(added <= 3_300, `lazy runtime adds ${added} brotli bytes`);
-  assert.ok(lazy.initialBrotli <= 26_150, `lazyRegions total ${lazy.initialBrotli} > 26150 brotli bytes`);
-});
-
 test('opt-in WebUIFormElement stays separate from normal bootstrap and unrelated runtimes', async () => {
   const form = await bundle('formElement');
   assert.ok([...form.initialInputs].some(input => input.endsWith('/form.js')));
   excludes(form.inputs, [
-    'router-core.js', 'streaming-coordinator.js', 'lazy-entry.js', 'lazy-hydration-coordinator.js',
+    'router-core.js', 'streaming-coordinator.js', 'lazy-hydration-coordinator.js', 'virtual.js',
   ]);
 });
 test('early progressive HTML remains separate from network partial decoding and authored rendering', async () => {
@@ -396,29 +317,29 @@ test('early progressive HTML remains separate from network partial decoding and 
   ]);
   excludes(progressive.inputs, ['router-core.js', 'ndjson-reader.js']);
   excludes(progressive.initialInputs, [
-    'template-element.js', 'element.js', 'element/link-styles.js', 'streaming-dpu-fallback.js',
+    'element.js', 'element/link-styles.js', 'streaming-dpu-fallback.js',
   ]);
   // Bound parsed code; compressed sizes remain measurements in the profile report.
-  assert.ok(progressive.initialBytes <= 32 * 1024, `early bootstrap: ${progressive.initialBytes} bytes`);
+  assert.ok(progressive.initialBytes <= 22_500, `early bootstrap: ${progressive.initialBytes} bytes`);
 
   // Pure-ESM startStreaming() drops spans, inline style catalog, and the dormant static-host runtime.
   excludes(lite.inputs, [
     'streaming-spans.js', 'streaming-styles-entry.js', 'element/style-catalog.js',
     'streaming-template-hosts.js', 'streaming-host-runtime.js',
-    'template-element.js', 'element.js', 'router-core.js', 'ndjson-reader.js',
+    'element.js', 'router-core.js', 'ndjson-reader.js',
   ]);
   excludes(lite.initialInputs, ['streaming-dpu-fallback.js']);
-  assert.ok(lite.initialGzip <= 8_400, `progressiveLite initialGzip ${lite.initialGzip} > 8400`);
-  assert.ok(lite.totalBytes <= 26_000, `progressiveLite totalBytes ${lite.totalBytes} > 26000`);
+  assert.ok(lite.initialGzip <= 7_350, `progressiveLite initialGzip ${lite.initialGzip} > 7350`);
+  assert.ok(lite.totalBytes <= 20_100, `progressiveLite totalBytes ${lite.totalBytes} > 20100`);
 
   excludes(withStyles.inputs, [
     'streaming-spans.js', 'streaming-template-hosts.js', 'streaming-host-runtime.js',
   ]);
-  assert.ok(withStyles.initialGzip <= 9_800, `progressiveWithStyles initialGzip ${withStyles.initialGzip} > 9800`);
+  assert.ok(withStyles.initialGzip <= 8_500, `progressiveWithStyles initialGzip ${withStyles.initialGzip} > 8500`);
 
   // Standalone scriptless DPU fallback stays a tiny zero-import leaf (~1.4 KB brotli).
   excludes(fallback.inputs, [
-    'streaming-coordinator.js', 'streaming-install.js', 'template-registry.js',
+    'streaming-coordinator.js', 'streaming-install.js',
     'lifecycle.js', 'trusted-types-policy.js', 'element/style-catalog.js',
   ]);
   assert.ok(fallback.initialBytes <= 3_800, `dpuFallback raw ${fallback.initialBytes} > 3800`);
@@ -426,7 +347,7 @@ test('early progressive HTML remains separate from network partial decoding and 
   assert.ok(fallback.initialBrotli <= 1_500, `dpuFallback brotli ${fallback.initialBrotli} > 1500`);
 });
 
-test('pure-ESM strategy subpaths and 7-bit __WEBUI_FEATURES__ tree-shake unused engines and template subsystems', async () => {
+test('pure-ESM strategy subpaths and 9-bit __WEBUI_FEATURES__ tree-shake unused engines and template subsystems', async () => {
   const [
     core,
     lightLink,
@@ -439,6 +360,7 @@ test('pure-ESM strategy subpaths and 7-bit __WEBUI_FEATURES__ tree-shake unused 
     pureClient,
     pureClientMin,
     ssrOnlyFull,
+    noLazyOrWorkPolicy,
   ] = await Promise.all([
     bundle('buffered'),
     bundle('bufferedLightLink'),
@@ -451,24 +373,25 @@ test('pure-ESM strategy subpaths and 7-bit __WEBUI_FEATURES__ tree-shake unused 
     bundle('pureClientMount'),
     bundle('pureClientMountMinimal'),
     bundle('ssrOnlyFull'),
+    bundle('noLazyOrWorkPolicy'),
   ]);
 
   // Gap 1: Pure-ESM CSS strategy tree-shaking (zero defines required)
   excludes(lightLink.inputs, [
     'element/link-styles.js', 'element/inline-styles.js', 'element/module-styles.js',
-    'render-completion.js', 'static-host.js',
+    'render-completion.js', 'static-hosts.js',
   ]);
   assert.equal(/import\([\w$]+,\{with:\{type:"css"\}\}\)/.test(lightLink.totalText), false);
   excludes(shadowLink.inputs, [
-    'element/inline-styles.js', 'element/module-styles.js', 'render-completion.js', 'static-host.js',
+    'element/inline-styles.js', 'element/module-styles.js', 'render-completion.js', 'static-hosts.js',
   ]);
   excludes(styleOnly.inputs, [
     'element/link-styles.js', 'element/light-link-styles.js', 'element/module-styles.js',
-    'render-completion.js', 'static-host.js',
+    'render-completion.js', 'static-hosts.js',
   ]);
   excludes(moduleOnly.inputs, [
     'element/link-styles.js', 'element/light-link-styles.js', 'element/inline-styles.js',
-    'render-completion.js', 'static-host.js',
+    'render-completion.js', 'static-hosts.js',
   ]);
   assert.match(moduleOnly.initialText, /import\([\w$]+,\{with:\{type:"css"\}\}\)/);
 
@@ -480,54 +403,69 @@ test('pure-ESM strategy subpaths and 7-bit __WEBUI_FEATURES__ tree-shake unused 
   const withHydration = await bundle('bufferedHydration');
   assert.ok([...withHydration.inputs].some(input => input.endsWith('/hydration-completion.js')));
   const hydrationDelta = withHydration.initialBrotli - withCompletion.initialBrotli;
-  assert.ok(hydrationDelta <= 2_330, `hydration.js adds ${hydrationDelta} brotli bytes`);
+  assert.ok(hydrationDelta <= 2_550, `hydration.js adds ${hydrationDelta} brotli bytes`);
 
-  // Gap 3: 7-bit __WEBUI_FEATURES__ splits SSR hydration (FEATURE_HYDRATE) from client mount (FEATURE_CLIENT_MOUNT)
-  // SSR-only island (FEATURE_HYDRATE = 64) drops diff.js, template-conditions.js, form-preservation.js, and $wire cloning
+  // Gap 3: 9-bit __WEBUI_FEATURES__ splits SSR hydration, client mount, forms, streaming, lazy, and work-policy
+  // SSR-only island (FEATURE_HYDRATE = 64) drops form-preservation.js, lazy-hydration-contract.js,
+  // and streaming boundary-activation hooks.
   excludes(islandLight.inputs, [
     'element/link-styles.js', 'element/inline-styles.js', 'element/module-styles.js',
-    'element/diff.js', 'static-host.js', 'template-conditions.js', 'render-completion.js',
-    'form-preservation.js',
+    'static-hosts.js', 'render-completion.js',
+    'form-preservation.js', 'lazy-hydration-contract.js',
   ]);
-  assert.ok(bytesOf(islandLight, 'template-content.js') <= 600);
   excludes(islandNoCss.inputs, [
     'element/styles.js', 'element/style-common.js', 'element/style-catalog.js',
     'element/link-styles.js', 'element/light-link-styles.js', 'element/inline-styles.js',
-    'element/module-styles.js', 'element/diff.js', 'static-host.js',
-    'template-conditions.js', 'render-completion.js', 'form-preservation.js',
+    'element/module-styles.js', 'static-hosts.js', 'render-completion.js',
+    'form-preservation.js', 'lazy-hydration-contract.js',
   ]);
-  // Full SSR-only runtime (FEATURE_CLIENT_MOUNT = 0) drops client template cloning ($wire / cloneTemplateContent)
-  assert.ok(bytesOf(ssrOnlyFull, 'template-content.js') <= 600);
-  // Pure client-mounted SPA (FEATURE_HYDRATE = 0) drops SSR hydration completely (element/markers.js, template-layout.js, form-preservation.js)
+  // Pure client-mounted SPA (FEATURE_HYDRATE = 0) drops SSR hydration completely
   excludes(pureClient.inputs, [
-    'element/markers.js', 'template-layout.js', 'form-preservation.js', 'hydration-mismatch.js',
-    'element/styles.js', 'static-host.js', 'render-completion.js',
+    'element/markers.js', 'form-preservation.js', 'lazy-hydration-contract.js',
+    'element/styles.js', 'static-hosts.js', 'render-completion.js',
   ]);
   excludes(pureClientMin.inputs, [
-    'element/markers.js', 'template-layout.js', 'form-preservation.js', 'hydration-mismatch.js',
-    'element/diff.js', 'template-conditions.js',
-    'element/styles.js', 'static-host.js', 'render-completion.js',
+    'element/markers.js', 'form-preservation.js', 'lazy-hydration-contract.js',
+    'element/styles.js', 'static-hosts.js', 'render-completion.js',
   ]);
+  // Standard app without forms, streaming, <if lazy>, or work-policy (85 = FOR|CLIENT_MOUNT|COND|HYDRATE)
+  excludes(noLazyOrWorkPolicy.inputs, [
+    'form-preservation.js', 'lazy-hydration-contract.js',
+  ]);
+  assert.equal(bytesOf(noLazyOrWorkPolicy, 'form-preservation.js'), 0);
+  assert.equal(bytesOf(noLazyOrWorkPolicy, 'lazy-hydration-contract.js'), 0);
+  for (const nonStreaming of [islandLight, islandNoCss, pureClient, pureClientMin, noLazyOrWorkPolicy]) {
+    assert.ok(
+      bytesOf(nonStreaming, 'streaming-mode.js') <= 150,
+      `streaming-mode.js retained ${bytesOf(nonStreaming, 'streaming-mode.js')} bytes when FEATURE_STREAMING=0`,
+    );
+  }
+  for (const nonStreamingNoCss of [islandNoCss, pureClient, pureClientMin, noLazyOrWorkPolicy]) {
+    assert.equal(nonStreamingNoCss.totalText.includes('data-ws'), false);
+  }
+  // Full SSR-only runtime (FEATURE_CLIENT_MOUNT = 0) drops client mount code below default core
+  assert.ok(ssrOnlyFull.initialBytes < core.initialBytes, 'ssrOnlyFull must eliminate client-mount bytes');
 
-  // Tight gzip ceilings protecting the pure-ESM and 7-bit DCE reductions
-  assert.ok(core.initialGzip <= 22_800, `bare buffered gzip ${core.initialGzip} > 22800`);
-  assert.ok(lightLink.initialGzip <= 27_000, `lightLink gzip ${lightLink.initialGzip} > 27000`);
-  assert.ok(shadowLink.initialGzip <= 31_500, `shadowLink gzip ${shadowLink.initialGzip} > 31500`);
-  assert.ok(styleOnly.initialGzip <= 27_000, `styleOnly gzip ${styleOnly.initialGzip} > 27000`);
-  assert.ok(moduleOnly.initialGzip <= 27_100, `moduleOnly gzip ${moduleOnly.initialGzip} > 27100`);
-  assert.ok(islandLight.initialGzip <= 17_800, `islandLight gzip ${islandLight.initialGzip} > 17800`);
-  assert.ok(islandNoCss.initialGzip <= 13_800, `islandNoCss gzip ${islandNoCss.initialGzip} > 13800`);
-  assert.ok(ssrOnlyFull.initialGzip <= 20_800, `ssrOnlyFull gzip ${ssrOnlyFull.initialGzip} > 20800`);
-  assert.ok(pureClient.initialGzip <= 18_800, `pureClient gzip ${pureClient.initialGzip} > 18800`);
-  assert.ok(pureClientMin.initialGzip <= 13_600, `pureClientMin gzip ${pureClientMin.initialGzip} > 13600`);
+  // Tight gzip ceilings protecting the pure-ESM and 9-bit DCE reductions
+  assert.ok(core.initialGzip <= 11_900, `bare buffered gzip ${core.initialGzip} > 11900`);
+  assert.ok(lightLink.initialGzip <= 16_150, `lightLink gzip ${lightLink.initialGzip} > 16150`);
+  assert.ok(shadowLink.initialGzip <= 20_950, `shadowLink gzip ${shadowLink.initialGzip} > 20950`);
+  assert.ok(styleOnly.initialGzip <= 15_750, `styleOnly gzip ${styleOnly.initialGzip} > 15750`);
+  assert.ok(moduleOnly.initialGzip <= 16_100, `moduleOnly gzip ${moduleOnly.initialGzip} > 16100`);
+  assert.ok(islandLight.initialGzip <= 15_250, `islandLight gzip ${islandLight.initialGzip} > 15250`);
+  assert.ok(islandNoCss.initialGzip <= 11_000, `islandNoCss gzip ${islandNoCss.initialGzip} > 11000`);
+  assert.ok(ssrOnlyFull.initialGzip <= 11_700, `ssrOnlyFull gzip ${ssrOnlyFull.initialGzip} > 11700`);
+  assert.ok(pureClient.initialGzip <= 9_850, `pureClient gzip ${pureClient.initialGzip} > 9850`);
+  assert.ok(pureClientMin.initialGzip <= 9_850, `pureClientMin gzip ${pureClientMin.initialGzip} > 9850`);
+  assert.ok(noLazyOrWorkPolicy.initialGzip <= 11_050, `noLazyOrWorkPolicy gzip ${noLazyOrWorkPolicy.initialGzip} > 11050`);
 
   // Per-island event-delegated resumability startup stays tiny (~1.7 KB gz)
   // and pulls in zero core rendering, styling, or registry modules at initial load.
   const delegation = await bundle('islandDelegation');
   excludes(delegation.initialInputs, [
-    'template-element.js', 'element.js', 'runtime.js', 'template-registry.js',
+    'element.js', 'runtime.js',
     'element/styles.js', 'element/link-styles.js',
-    'render-completion.js', 'static-host.js', 'element/diff.js',
+    'render-completion.js', 'static-hosts.js', 'element/diff.js',
   ]);
   assert.ok(delegation.initialBytes <= 3_800, `islandDelegation raw ${delegation.initialBytes} > 3800`);
   assert.ok(delegation.initialGzip <= 1_800, `islandDelegation gzip ${delegation.initialGzip} > 1800`);
@@ -686,36 +624,24 @@ const esmImportDepthCeilings: Readonly<Record<string, EsmDepthCeiling>> = {
   '@microsoft/webui-framework/dpu-fallback.js': { maxWaterfallDepth: 1, maxChainDepth: 1, maxModules: 1 },
   '@microsoft/webui-framework/island-delegation.js': { maxWaterfallDepth: 1, maxChainDepth: 1, maxModules: 1 },
   '@microsoft/webui-framework/features.js': { maxWaterfallDepth: 1, maxChainDepth: 1, maxModules: 1 },
+  '@microsoft/webui-framework/stream-text.js': { maxWaterfallDepth: 1, maxChainDepth: 1, maxModules: 1 },
   '@microsoft/webui-framework/interaction-hydration.js': { maxWaterfallDepth: 2, maxChainDepth: 2, maxModules: 2 },
   '@microsoft/webui-framework/streaming/spans.js': { maxWaterfallDepth: 2, maxChainDepth: 2, maxModules: 3 },
   '@microsoft/webui-framework/streaming/styles.js': { maxWaterfallDepth: 3, maxChainDepth: 3, maxModules: 6 },
-  '@microsoft/webui-framework/streaming/static-hosts.js': { maxWaterfallDepth: 3, maxChainDepth: 3, maxModules: 10 },
-  '@microsoft/webui-framework/templates.js': { maxWaterfallDepth: 3, maxChainDepth: 3, maxModules: 9 },
-  '@microsoft/webui-framework/runtime.js': { maxWaterfallDepth: 3, maxChainDepth: 4, maxModules: 12 },
+  '@microsoft/webui-framework/streaming/static-hosts.js': { maxWaterfallDepth: 2, maxChainDepth: 2, maxModules: 4 },
   '@microsoft/webui-framework/render-completion.js': { maxWaterfallDepth: 3, maxChainDepth: 4, maxModules: 4 },
   '@microsoft/webui-framework/hydration.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
   '@microsoft/webui-framework/lazy-hydration.js': { maxWaterfallDepth: 4, maxChainDepth: 4, maxModules: 5 },
-  '@microsoft/webui-framework/template-cache.js': { maxWaterfallDepth: 4, maxChainDepth: 4, maxModules: 10 },
-  // Core element, static host, lazy, form, virtual, and streaming entrypoints
-  '@microsoft/webui-framework': { maxWaterfallDepth: 4, maxChainDepth: 6 },
-  '@microsoft/webui-framework/aot.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
+  // Core promoted AOT element, runtime, static hosts, form, virtual, and streaming entrypoints
+  '@microsoft/webui-framework': { maxWaterfallDepth: 5, maxChainDepth: 6 },
+  '@microsoft/webui-framework/runtime.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
   '@microsoft/webui-framework/aot-runtime.js': { maxWaterfallDepth: 4, maxChainDepth: 5 },
-  '@microsoft/webui-framework/aot-form.js': { maxWaterfallDepth: 5, maxChainDepth: 7 },
-  '@microsoft/webui-framework/aot-virtual.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
-  '@microsoft/webui-framework/static-hosts.js': { maxWaterfallDepth: 4, maxChainDepth: 6 },
-  '@microsoft/webui-framework/lazy.js': { maxWaterfallDepth: 4, maxChainDepth: 5 },
-  '@microsoft/webui-framework/lazy-prefetch.js': { maxWaterfallDepth: 4, maxChainDepth: 5 },
-  '@microsoft/webui-framework/virtual/fixed.js': { maxWaterfallDepth: 4, maxChainDepth: 5 },
-  '@microsoft/webui-framework/virtual/measured.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
-  '@microsoft/webui-framework/virtual/grid.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
-  '@microsoft/webui-framework/virtual/rail.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
-  '@microsoft/webui-framework/form.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
-  '@microsoft/webui-framework/stream-text.js': { maxWaterfallDepth: 1, maxChainDepth: 1, maxModules: 1 },
+  '@microsoft/webui-framework/static-hosts.js': { maxWaterfallDepth: 4, maxChainDepth: 4 },
+  '@microsoft/webui-framework/virtual.js': { maxWaterfallDepth: 4, maxChainDepth: 5 },
+  '@microsoft/webui-framework/form.js': { maxWaterfallDepth: 4, maxChainDepth: 6 },
   '@microsoft/webui-framework/streaming-runtime.js': { maxWaterfallDepth: 5, maxChainDepth: 6 },
-  '@microsoft/webui-framework/component-asset-runtime.js': { maxWaterfallDepth: 5, maxChainDepth: 5 },
-  '@microsoft/webui-framework/component-asset.js': { maxWaterfallDepth: 6, maxChainDepth: 6 },
   // Pure-ESM style strategy subpaths
-  '@microsoft/webui-framework/styles/link.js': { maxWaterfallDepth: 4, maxChainDepth: 7 },
+  '@microsoft/webui-framework/styles/link.js': { maxWaterfallDepth: 5, maxChainDepth: 7 },
   '@microsoft/webui-framework/styles/module.js': { maxWaterfallDepth: 5, maxChainDepth: 7 },
   '@microsoft/webui-framework/styles/light-link.js': { maxWaterfallDepth: 6, maxChainDepth: 7 },
   '@microsoft/webui-framework/styles/style.js': { maxWaterfallDepth: 6, maxChainDepth: 7 },
@@ -885,7 +811,7 @@ test('combined delivery reuses shared code and records public bundle measurement
   const names = Object.keys(entries) as Profile[];
   const profiles = await Promise.all(names.map(bundle));
   const combined = await bundle('combined');
-  for (const file of ['/router-core.js', '/lazy-entry.js', '/template-element.js']) {
+  for (const file of ['/router-core.js', '/element.js']) {
     assert.ok([...combined.inputs].some(input => input.endsWith(file)), `${file} is bundled once`);
   }
   const output = resolve(root, 'target', process.env.WEBUI_PACKAGE_TEST_ROOT

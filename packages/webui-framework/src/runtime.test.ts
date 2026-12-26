@@ -63,30 +63,34 @@ test('startup installs styles before early declarations and waits for missing me
   try {
     const { WebUIElement } = await import('./index.js');
     const { startRuntime } = await import('./runtime.js');
+    const { registerAotTemplates } = await import('./element.js');
+    const { _vw } = await import('./element/dom.js');
     const { inlineStyles } = await import('./styles/style.js');
     const { staticHosts } = await import('./static-hosts.js');
-    const {
-      registerTemplateData,
-      releaseSSRBootstrapState,
-      staticBootstrapState,
-    } = await import('./template-registry.js');
+    const noop = (): void => {};
+    const makeSpec = (extra?: Record<string, unknown>) => ({
+      r: { h: { h: '' }, m: 0 as const, y: (_h: unknown, r: Node) => _vw(r as ParentNode & Node, undefined, undefined, 0, 0, 0, noop), p: noop },
+      ...extra,
+    });
     class EarlyWidget extends WebUIElement {}
     class ArrivingWidget extends WebUIElement {}
     class MissingWidget extends WebUIElement {}
 
+    registerAotTemplates({
+      'early-widget': makeSpec({ th: 1, tr: ['title'], ta: ['title'] }),
+    });
     EarlyWidget.define('early-widget');
     ArrivingWidget.define('arriving-widget');
     MissingWidget.define('missing-widget');
     assert.equal(constructors.size, 0, 'declarations wait for explicit runtime startup');
-    assert.throws(() => EarlyWidget.define('early-widget'), /already pending definition/);
     const preStartStyles: ComponentStyles = {
       version: 1,
       strategy: 'style',
       resources: { 'arriving-style': { kind: 'style', css: 'span { color: blue; }' } },
       closures: { 'arriving-widget': ['arriving-style'] },
     };
-    registerTemplateData(
-      { 'arriving-widget': { v: 8, h: '', tr: ['count'], ta: ['count'] } },
+    registerAotTemplates(
+      { 'arriving-widget': makeSpec({ tr: ['count'], ta: ['count'] }) },
       preStartStyles,
     );
     assert.equal(constructors.size, 0, 'metadata delivery must not start queued declarations');
@@ -101,26 +105,7 @@ test('startup installs styles before early declarations and waits for missing me
       undefined,
       'Light DOM SSR-only Style/Link mounts do not require a client style runtime',
     );
-    // Cross-payload pre-start lookup: closure in window.__webui referencing module resource in queued payload.
-    window.__webui!.componentStyles!.closures['cross-mod'] = ['queued-mod'];
-    registerTemplateData(
-      { 'cross-mod': { v: 8, h: '<span></span>' } },
-      {
-        version: 1,
-        strategy: 'module',
-        resources: { 'queued-mod': { kind: 'module', specifier: '#webui-style/queued-mod', css: '.q{}' } },
-        closures: {},
-      },
-    );
-    assert.throws(
-      () => requireComponentStyleRuntime('cross-mod', { v: 8, h: '<span></span>' }, document, true),
-      /Pass \{ styles \} to startRuntime\(\) before mounting styled <cross-mod>/,
-      'Light DOM SSR mount with module resource from another payload still requires moduleStyles',
-    );
-    delete window.__webui!.componentStyles!.closures['cross-mod'];
-    delete (window.__webui!.componentStyles!.resources as Record<string, unknown>)['queued-mod'];
 
-    await import('./template-cache-entry.js');
     assert.equal(componentStyleRuntime, undefined, 'pure imports do not install styles');
     assert.equal(Object.hasOwn(window, '__webuiRegisterComponentStyles'), false);
     window.addEventListener('webui:hydration-complete', () => completedAt.push(constructors.size));
@@ -142,48 +127,28 @@ test('startup installs styles before early declarations and waits for missing me
     assert.deepEqual(Reflect.get(ArrivingWidget, 'observedAttributes'), ['count']);
 
     assert.equal(window.__webui?.state, undefined, 'hydration completion releases global bootstrap state');
-    assert.deepEqual(
-      staticBootstrapState(),
-      { bootstrap: 'server' },
-      'scheduled static-host installer retains bootstrap state until the deferred tick',
-    );
-    // Repeated startRuntime() before the deferred timer fires must not clear the pending hold.
-    startRuntime({ styles: inlineStyles, staticHosts });
-    assert.deepEqual(
-      staticBootstrapState(),
-      { bootstrap: 'server' },
-      'repeated startup before deferred static-host installation preserves held bootstrap state',
-    );
     t.mock.timers.tick(0);
-    assert.equal(staticBootstrapState(), undefined, 'static-host installer releases held bootstrap state');
     assert.equal(customElements.get('early-widget'), EarlyWidget, 'authored definitions win over static hosts');
     startRuntime({ styles: inlineStyles, staticHosts });
     assert.equal(componentStyleRuntime, installedStyles, 'repeated startup shares one style runtime');
     assert.equal(window.__webuiRegisterComponentStyles, registerStyles, 'repeated startup does not allocate another bridge');
-    window.__webui!.state = { leaked: true };
-    releaseSSRBootstrapState();
-    assert.equal(
-      staticBootstrapState(),
-      undefined,
-      'startup after activation must not leave a bootstrap hold that retains released state',
-    );
     t.mock.timers.tick(0);
     assert.equal(constructors.size, 2, 'repeated startup does not repeat definitions');
 
-    registerTemplateData({ 'missing-widget': { v: 8, h: '', tr: ['value'], ta: ['value'] } });
+    registerAotTemplates({ 'missing-widget': makeSpec({ tr: ['value'], ta: ['value'] }) });
     assert.equal(customElements.get('missing-widget'), MissingWidget);
     assert.deepEqual(Reflect.get(MissingWidget, 'observedAttributes'), ['value']);
 
     class ImmediateWidget extends WebUIElement {}
-    registerTemplateData({ 'immediate-widget': { v: 8, h: '' } });
+    registerAotTemplates({ 'immediate-widget': makeSpec() });
     ImmediateWidget.define('immediate-widget');
     assert.equal(customElements.get('immediate-widget'), ImmediateWidget, 'later definitions are synchronous');
 
     const catalog = catalogFor(document);
     assert.equal(
       catalog.resources.size,
-      3,
-      'both pre-startup registerTemplateData() styles and SSR styles enter the shared document catalog',
+      2,
+      'both pre-startup registerAotTemplates() styles and SSR styles enter the shared document catalog',
     );
     assert.deepEqual(
       catalog.resources.get('arriving-style'),
@@ -195,21 +160,9 @@ test('startup installs styles before early declarations and waits for missing me
     await registerStyles({
       ...styles, closures: { 'route-widget': ['shared'] },
     });
-    const { defineComponentAsset } = await import('./component-asset-runtime.js');
-    const assetStyles: ComponentStyles = {
-      ...styles, closures: { 'asset-widget': ['shared'] },
-    };
-    await defineComponentAsset({
-      type: 'webui-component-asset', version: 4, root: 'asset-widget', externalComponents: [],
-      imports: [{
-        templates: { 'asset-widget': { v: 8, h: '<p>Asset</p>', th: 1 } },
-        componentStyles: assetStyles,
-      }],
-      componentStyles: assetStyles,
-    }).preload();
-    assert.equal(catalogFor(document), catalog, 'asset and router registration share the SSR catalog');
-    assert.equal(catalog.resources.size, 3, 'shared resource IDs are not duplicated by delivery paths');
-    for (const tag of ['early-widget', 'route-widget', 'asset-widget']) {
+    assert.equal(catalogFor(document), catalog, 'router registration shares the SSR catalog');
+    assert.equal(catalog.resources.size, 2, 'shared resource IDs are not duplicated by delivery paths');
+    for (const tag of ['early-widget', 'route-widget']) {
       assert.deepEqual(catalog.closures.get(tag), ['shared']);
     }
   } finally {

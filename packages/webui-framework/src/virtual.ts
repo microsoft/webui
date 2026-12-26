@@ -19,26 +19,14 @@
  * - Programmatic `$scrollToIndex` and `$scrollToKey`
  */
 
-import { dotWalk } from '../element/path.js';
-import type { SSRRepeatRange } from '../element/markers.js';
+import { dotWalk } from './element/path.js';
+import type { SSRRepeatRange } from './element/markers.js';
 import type {
   VirtualPlanV1,
   VirtualRangeDetail,
   VirtualScrollToOptions,
   VirtualSeedV1,
-} from '../template-types.js';
-import {
-  ANCHOR_END,
-  CONTAINER_LIST,
-  CONTAINER_TABLE_BODY,
-  DEFAULT_REST_OVERSCAN,
-  FLAG_IS_ARIA_GRID,
-  MAX_EXPLICIT_OVERSCAN,
-  MODE_GRID,
-  MODE_MEASURED,
-  SAFE_NATIVE_EXTENT_PX,
-  VIRTUAL_BASE_CSS,
-} from '../virtual/types.js';
+} from './template-types.js';
 import {
   afterHydrateRoot,
   createEntry,
@@ -49,8 +37,8 @@ import {
   rebindEntry,
   registerHydratedRange,
   removeEntry,
-} from './diff.js';
-import { _mv } from './dom.js';
+} from './element/diff.js';
+import { _mv } from './element/dom.js';
 import { setAotVirtualEngine } from './virtual-contract.js';
 import type {
   AotGeneralRepeat,
@@ -59,7 +47,29 @@ import type {
   AotLeafRow,
   AotRepeat,
   AotView,
-} from './types.js';
+} from './element/aot-types.js';
+
+export const SAFE_NATIVE_EXTENT_PX = 8_000_000;
+const DEFAULT_REST_OVERSCAN = 2;
+const MAX_EXPLICIT_OVERSCAN = 64;
+const FLAG_IS_ARIA_GRID = 8;
+const MODE_MEASURED = 1;
+const MODE_GRID = 2;
+const ANCHOR_END = 1;
+const CONTAINER_LIST = 1;
+const CONTAINER_TABLE_BODY = 2;
+
+export const VIRTUAL_BASE_CSS =
+  '[data-wv-spacer]{display:block;block-size:0;margin:0;padding:0;border:0;' +
+  'list-style:none;pointer-events:none;user-select:none;contain:strict}' +
+  'tr[data-wv-spacer]{display:table-row;contain:none}' +
+  'tr[data-wv-spacer]>td{padding:0;border:0}' +
+  'tr[data-wv-spacer]>td:empty{line-height:0}' +
+  '[data-wv-probe]{position:fixed;inset:0;visibility:hidden;pointer-events:none;border:0;padding:0;margin:0;contain:strict}' +
+  '[data-wv-spacer^="grid-"]{grid-column:1 / -1}' +
+  '[data-wv-sticky]{position:sticky;inset-block-start:0;z-index:1}' +
+  '[data-wv-list]{overflow-anchor:none}' +
+  'table[data-wv-table]{table-layout:fixed}';
 
 export type { VirtualRangeDetail, VirtualScrollToOptions };
 
@@ -320,6 +330,8 @@ class AotVirtualState {
   readonly rep: AotRepeat;
   readonly plan: VirtualPlanV1;
   readonly container: Element;
+  readonly tableEl: Element | null;
+  readonly authoredAriaRowCount: boolean;
   readonly scrollRoot: Element | Window;
   readonly topSpacer: HTMLElement;
   readonly bottomSpacer: HTMLElement;
@@ -341,6 +353,11 @@ class AotVirtualState {
   lastRangeEnd = -1;
   lastColStart = -1;
   lastColEnd = -1;
+  lastScrollTop = 0;
+  lastScrollLeft = 0;
+  cachedViewportH = 0;
+  cachedViewportW = 0;
+  hasMetrics = false;
   rafId = 0;
   anchoredEndInit = false;
   disposed = false;
@@ -378,6 +395,12 @@ class AotVirtualState {
     this.colPitchPx = plan.cs ? resolveUnitPx(container, plan.cs, plan.cu) : 0;
     this.scrollRoot = resolveScrollRoot(container, rep, plan);
     ensureBaseCss(container);
+    this.tableEl = plan.ck === CONTAINER_TABLE_BODY && container.parentElement?.localName === 'table'
+      ? container.parentElement
+      : null;
+    this.authoredAriaRowCount = !!this.tableEl?.hasAttribute('aria-rowcount');
+    setAttrIfDiff(container, 'data-wv-list', '');
+    if (this.tableEl) setAttrIfDiff(this.tableEl, 'data-wv-table', '');
 
     const doc = container.ownerDocument;
     const isGrid = plan.m === MODE_GRID;
@@ -429,31 +452,53 @@ class AotVirtualState {
     set.add(this);
   }
 
-  private getViewportMetrics(): { scrollTop: number; viewportH: number; scrollLeft: number; viewportW: number } {
+  private getViewportMetrics(useCached = false): { scrollTop: number; viewportH: number; scrollLeft: number; viewportW: number } {
+    if (useCached && this.hasMetrics) {
+      let scrollTop = this.lastScrollTop;
+      if (this.scrollRoot === this.container) {
+        const maxPhys = Math.max(0, Math.min(this.totalLogicalPx(), SAFE_NATIVE_EXTENT_PX) - this.cachedViewportH);
+        if (scrollTop > maxPhys) scrollTop = maxPhys;
+      }
+      return {
+        scrollTop,
+        viewportH: this.cachedViewportH,
+        scrollLeft: this.lastScrollLeft,
+        viewportW: this.cachedViewportW,
+      };
+    }
     const win = this.container.ownerDocument.defaultView;
+    let metrics: { scrollTop: number; viewportH: number; scrollLeft: number; viewportW: number };
     if (this.scrollRoot === win && win) {
       const rect = this.container.getBoundingClientRect();
-      return {
+      metrics = {
         scrollTop: Math.max(0, -rect.top),
         viewportH: Math.max(1, win.innerHeight || 600),
         scrollLeft: Math.max(0, -rect.left),
         viewportW: Math.max(1, win.innerWidth || 800),
       };
+    } else {
+      const el = this.scrollRoot as HTMLElement;
+      const viewportH = el.clientHeight || parseFloat(win?.getComputedStyle(el).height ?? '') || 400;
+      const viewportW = el.clientWidth || parseFloat(win?.getComputedStyle(el).width ?? '') || 600;
+      metrics = {
+        scrollTop: Math.max(0, el.scrollTop),
+        viewportH: Math.max(1, viewportH),
+        scrollLeft: Math.max(0, el.scrollLeft),
+        viewportW: Math.max(1, viewportW),
+      };
     }
-    const el = this.scrollRoot as HTMLElement;
-    const viewportH = el.clientHeight || parseFloat(win?.getComputedStyle(el).height ?? '') || 400;
-    const viewportW = el.clientWidth || parseFloat(win?.getComputedStyle(el).width ?? '') || 600;
-    return {
-      scrollTop: Math.max(0, el.scrollTop),
-      viewportH: Math.max(1, viewportH),
-      scrollLeft: Math.max(0, el.scrollLeft),
-      viewportW: Math.max(1, viewportW),
-    };
+    this.lastScrollTop = metrics.scrollTop;
+    this.lastScrollLeft = metrics.scrollLeft;
+    this.cachedViewportH = metrics.viewportH;
+    this.cachedViewportW = metrics.viewportW;
+    this.hasMetrics = true;
+    return metrics;
   }
 
   private setScrollTop(px: number): void {
     const win = this.container.ownerDocument.defaultView;
     const clamped = Math.max(0, px);
+    this.lastScrollTop = clamped;
     if (this.scrollRoot === win && win) {
       const top = this.container.getBoundingClientRect().top + win.scrollY + clamped;
       win.scrollTo({ top });
@@ -526,7 +571,9 @@ class AotVirtualState {
       const ariaTarget = this.plan.ck === CONTAINER_TABLE_BODY
         ? (this.container.parentElement ?? this.container)
         : this.container;
-      setAttrIfDiff(ariaTarget, 'aria-rowcount', String(this.rowCount()));
+      if (!(this.plan.ck === CONTAINER_TABLE_BODY && this.authoredAriaRowCount)) {
+        setAttrIfDiff(ariaTarget, 'aria-rowcount', String(this.rowCount()));
+      }
       if (this.plan.m === MODE_GRID) {
         setAttrIfDiff(ariaTarget, 'aria-colcount', String(this.colCount));
       }
@@ -540,14 +587,14 @@ class AotVirtualState {
       if (totalPx > viewportH) initialEndScroll = Math.min(totalPx, SAFE_NATIVE_EXTENT_PX) - viewportH;
     }
 
-    this.renderWindow(!!full, initialEndScroll);
+    this.renderWindow(!!full, initialEndScroll, !this.rafId && initialEndScroll === undefined);
     if (initialEndScroll !== undefined) this.setScrollTop(initialEndScroll);
   }
 
-  renderWindow(full: boolean, overrideScrollTop?: number): void {
+  renderWindow(full: boolean, overrideScrollTop?: number, useCachedMetrics = false): void {
     if (this.disposed) return;
     const rc = this.rowCount();
-    const metrics = this.getViewportMetrics();
+    const metrics = this.getViewportMetrics(useCachedMetrics);
     const scrollTop = overrideScrollTop ?? metrics.scrollTop;
     const { viewportH, scrollLeft, viewportW } = metrics;
     const totalLogical = this.totalLogicalPx();
@@ -879,7 +926,15 @@ class AotVirtualState {
       this.gapSpacer?.remove();
     }
     this.gapSpacer = null;
-    hostStates.get(this.host)?.delete(this);
+    const set = hostStates.get(this.host);
+    set?.delete(this);
+    let keepMask = 0;
+    set?.forEach((o) => {
+      if (!o.disposed) keepMask |= +(o.container === this.container) | (+(o.tableEl === this.tableEl) << 1);
+    });
+    if (!(keepMask & 1)) this.container.removeAttribute('data-wv-list');
+    if (this.tableEl && !(keepMask & 2)) this.tableEl.removeAttribute('data-wv-table');
+    if (set && !set.size) hostStates.delete(this.host);
   }
 }
 

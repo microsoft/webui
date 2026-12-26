@@ -2,15 +2,14 @@
 // Licensed under the MIT license.
 
 /**
- * Real-Chromium differential parity & adversarial test suite for
- * Build-time AOT Client JS Codegen (`emitJsClient` / `@microsoft/webui-framework/aot.js`).
+ * Real-Chromium parity & adversarial test suite for Build-time AOT Client JS
+ * Codegen (`emitJsClient` / promoted `@microsoft/webui-framework`).
  *
  * Compiles real WebUI apps with `@microsoft/webui`, renders SSR HTML, bundles
- * both the interpreted `@microsoft/webui-framework` runtime and the split AOT
- * client modules (`aot/entry.client.mjs` + `@microsoft/webui-framework/aot.js`), runs
- * identical interaction scripts in headless Chromium (including strict CSP +
- * Trusted Types and CDP 3x-GC WeakRef leak checks), and asserts exact DOM and
- * behavioral parity.
+ * the split AOT client modules (`aot/entry.client.mjs` + `@microsoft/webui-framework`),
+ * runs interaction scripts in headless Chromium (including strict CSP + Trusted
+ * Types and CDP WeakRef leak checks), and asserts exact DOM and behavioral
+ * parity with SSR.
  */
 
 import assert from "node:assert/strict";
@@ -30,10 +29,13 @@ import {
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pkgRoot = resolve(here, "..");
-const aotEntryPath = resolve(pkgRoot, "src", "aot", "index.ts");
-const aotRuntimePath = resolve(pkgRoot, "src", "aot", "runtime.ts");
-const aotFormPath = resolve(pkgRoot, "src", "aot", "form.ts");
-const aotVirtualPath = resolve(pkgRoot, "src", "aot", "virtual.ts");
+const frameworkIndexPath = resolve(pkgRoot, "src", "index.ts");
+const runtimeEntryPath = resolve(pkgRoot, "src", "runtime.ts");
+const aotRuntimePath = resolve(pkgRoot, "src", "aot-runtime.ts");
+const staticHostsPath = resolve(pkgRoot, "src", "static-hosts.ts");
+const renderCompletionPath = resolve(pkgRoot, "src", "render-completion-entry.ts");
+const formPath = resolve(pkgRoot, "src", "form.ts");
+const virtualPath = resolve(pkgRoot, "src", "virtual.ts");
 const lazyHydrationPath = resolve(pkgRoot, "src", "lazy-hydration-entry.ts");
 const streamingModePath = resolve(pkgRoot, "src", "streaming-mode.ts");
 
@@ -42,20 +44,32 @@ function createAotAliasPlugin() {
     name: "webui-aot-test-alias",
     setup(build) {
       build.onResolve(
-        { filter: /^@microsoft\/webui-framework(\/(runtime|aot)\.js)?$/ },
-        () => ({ path: aotEntryPath }),
+        { filter: /^@microsoft\/webui-framework$/ },
+        () => ({ path: frameworkIndexPath }),
+      );
+      build.onResolve(
+        { filter: /^@microsoft\/webui-framework\/runtime\.js$/ },
+        () => ({ path: runtimeEntryPath }),
       );
       build.onResolve(
         { filter: /^@microsoft\/webui-framework\/aot-runtime\.js$/ },
         () => ({ path: aotRuntimePath }),
       );
       build.onResolve(
-        { filter: /^@microsoft\/webui-framework\/aot-form\.js$/ },
-        () => ({ path: aotFormPath }),
+        { filter: /^@microsoft\/webui-framework\/static-hosts\.js$/ },
+        () => ({ path: staticHostsPath }),
       );
       build.onResolve(
-        { filter: /^@microsoft\/webui-framework\/aot-virtual\.js$/ },
-        () => ({ path: aotVirtualPath }),
+        { filter: /^@microsoft\/webui-framework\/render-completion\.js$/ },
+        () => ({ path: renderCompletionPath }),
+      );
+      build.onResolve(
+        { filter: /^@microsoft\/webui-framework\/form\.js$/ },
+        () => ({ path: formPath }),
+      );
+      build.onResolve(
+        { filter: /^@microsoft\/webui-framework\/virtual\.js$/ },
+        () => ({ path: virtualPath }),
       );
       build.onResolve(
         { filter: /^@microsoft\/webui-framework\/lazy-hydration\.js$/ },
@@ -94,9 +108,9 @@ async function startFixtureServer(files, headers = {}) {
 }
 
 /**
- * Compile one WebUI app into BOTH interpreted and AOT client bundles + SSR HTML.
+ * Compile one WebUI app into its AOT client bundle + SSR HTML.
  */
-async function compileDualApp({
+async function compileAotApp({
   files,
   initialState,
   componentImports,
@@ -143,42 +157,25 @@ async function compileDualApp({
     ? `import { ${stylesImport.name} } from "${stylesImport.specifier}";`
     : "";
   const styleOpt = stylesImport ? `, styles: ${stylesImport.name}` : "";
-  const interpStaticLine = staticHosts
+  const staticLine = staticHosts
     ? `import { staticHosts } from "@microsoft/webui-framework/static-hosts.js";`
     : "";
-  const interpStaticOpt = staticHosts ? `, staticHosts` : "";
-  const aotStaticOpt = staticHosts ? `, staticHosts` : "";
+  const staticOpt = staticHosts ? `, staticHosts` : "";
   const compLines = componentImports
     .map((rel) => `import ${JSON.stringify(resolve(srcDir, rel))};`)
     .join("\n");
 
-  const interpBundle = await bundleBrowserEntry({
-    stdin: {
-      contents: [
-        `import { startRuntime } from "@microsoft/webui-framework/runtime.js";`,
-        `import { renderCompletion } from "@microsoft/webui-framework/render-completion.js";`,
-        interpStaticLine,
-        styleLine,
-        compLines,
-        `startRuntime({ renderCompletion${styleOpt}${interpStaticOpt} });`,
-      ].join("\n"),
-      resolveDir: srcDir,
-      sourcefile: "entry-interp.ts",
-      loader: "ts",
-    },
-    useWorkspaceSrc: true,
-    minify: true,
-  });
-
   const aotBundle = await bundleBrowserEntry({
     stdin: {
       contents: [
-        `import { startRuntime, renderCompletion, staticHosts, getSSRState, retainSSRState } from "@microsoft/webui-framework/aot.js";`,
+        `import { startRuntime, getSSRState, retainSSRState } from "@microsoft/webui-framework/runtime.js";`,
+        `import { renderCompletion } from "@microsoft/webui-framework/render-completion.js";`,
+        staticLine,
         `import { registerAotClient } from ${JSON.stringify(clientModPath)};`,
         styleLine,
         compLines,
         `(window as Record<string, unknown>).__AOT_API__ = { getSSRState, retainSSRState };`,
-        `startRuntime({ client: registerAotClient, renderCompletion${styleOpt}${aotStaticOpt} });`,
+        `startRuntime({ client: registerAotClient, renderCompletion${styleOpt}${staticOpt} });`,
       ].join("\n"),
       resolveDir: srcDir,
       sourcefile: "entry-aot.ts",
@@ -192,7 +189,6 @@ async function compileDualApp({
   return {
     tmp,
     ssrHtml,
-    interpJs: interpBundle.outputText,
     aotJs: aotBundle.outputText,
     cleanup: () => rm(tmp, { force: true, recursive: true }),
   };
@@ -231,8 +227,8 @@ function normalizeDomScript() {
   `;
 }
 
-test("differential parity: SSR hydration, client mount, keyed <for>, <if>, forms, events, refs, Shadow/Light DOM, adversarial edge cases", async () => {
-  const dual = await compileDualApp({
+test("SSR-vs-client DOM parity: SSR hydration, client mount, keyed <for>, <if>, forms, events, refs, Shadow/Light DOM, adversarial edge cases", async () => {
+  const dual = await compileAotApp({
     dom: "light",
     css: "style",
     keepClientTemplates: true,
@@ -507,12 +503,12 @@ test("differential parity: SSR hydration, client mount, keyed <for>, <if>, forms
   };
 
   try {
-    const [interp, aot] = await Promise.all([
-      runScenario("interpreted", dual.interpJs),
-      runScenario("aot", dual.aotJs),
-    ]);
+    const aot = await runScenario("aot", dual.aotJs);
 
     assert.equal(aot.hydratedFromSSR, true);
+    assert.equal(aot.hydratedCount, 1);
+    assert.equal(aot.headingRefTag, "h1");
+    assert.equal(aot.detailRefTag, "p");
     assert.equal(aot.freshHydratedFromSSR, false);
     assert.equal(aot.swapSameNode, true);
     assert.equal(aot.staticHeadFirst, true);
@@ -521,9 +517,35 @@ test("differential parity: SSR hydration, client mount, keyed <for>, <if>, forms
     assert.equal(aot.focusPreserved, true);
     assert.equal(aot.utf8Len, "8");
     assert.equal(aot.childStyleColor, "rgb(1, 2, 3)");
+    assert.ok(aot.childChangedCount >= 1);
     assert.equal(aot.noteWithoutToggle, "live-without-toggle");
     assert.equal(aot.detailRefAfterHide, true);
-    assert.deepEqual(aot, interp, "AOT client runtime must match interpreted runtime across every assertion");
+    assert.equal(aot.detailRefAfterShow, "p");
+    assert.equal(aot.guardedResult, "Guarded (GUARDED:2)");
+    assert.ok(aot.initialSnap.includes("Hello ("));
+    assert.ok(aot.initialSnap.includes("Alpha") && aot.initialSnap.includes("Beta") && aot.initialSnap.includes("Gamma"));
+    assert.ok(aot.initialSnap.includes('[val="ssr-draft"]'));
+    assert.ok(aot.initialSnap.includes("[chk=true]"));
+    assert.ok(aot.afterTextSnap.includes("UPDATED\uD800:3"));
+    assert.ok(aot.afterTextSnap.includes("YenUpdated"));
+    assert.ok(aot.afterTextSnap.includes("Pound"));
+    assert.ok(aot.afterSwapSnap.includes("CrossRealmBeta"));
+    assert.ok(aot.afterSwapSnap.includes("ClassAlpha"));
+    assert.ok(aot.afterDupKeySnap.includes("Num1") && aot.afterDupKeySnap.includes("Str1") && aot.afterDupKeySnap.includes("Dup1"));
+    assert.ok(aot.afterNullishSnap.includes('data-id="10"') && aot.afterNullishSnap.includes('data-id="11"'));
+    assert.ok(!aot.afterHideSnap.includes("data-detail"));
+    assert.ok(aot.afterReopenSnap.includes("Detail: reopened"));
+    assert.ok(aot.afterAllUpdatesSnap.includes("<strong>new</strong><span>html</span>"));
+    assert.ok(aot.afterAllUpdatesSnap.includes('data-tag="updated"') && aot.afterAllUpdatesSnap.includes("99:wired"));
+    assert.ok(aot.afterAllUpdatesSnap.includes('data-nid="22"'));
+    assert.ok(aot.freshSnap.includes("ClientOnly (CLIENTONLY:1)"));
+    assert.ok(aot.freshSnap.includes("FreshRow"));
+    assert.ok(aot.freshSnap.includes("<b>two</b>"));
+    assert.deepEqual(aot.events, [
+      ["click", 3, "btn", 42, true, null, "click"],
+      ["root-ping", "pong"],
+      ["input", "typed"],
+    ]);
   } finally {
     await browser.close();
     await dual.cleanup();
@@ -531,7 +553,7 @@ test("differential parity: SSR hydration, client mount, keyed <for>, <if>, forms
 });
 
 test("strict CSP + Trusted Types compliance and WeakRef zero-leak GC verification", async () => {
-  const dual = await compileDualApp({
+  const dual = await compileAotApp({
     dom: "light",
     css: "style",
     keepClientTemplates: true,
@@ -667,8 +689,8 @@ test("strict CSP + Trusted Types compliance and WeakRef zero-leak GC verificatio
   }
 });
 
-test("differential parity: pre-hydration native form-control edit preservation during SSR hydration", async () => {
-  const dual = await compileDualApp({
+test("pre-hydration native form-control edit preservation during SSR hydration", async () => {
+  const dual = await compileAotApp({
     dom: "light",
     css: "style",
     initialState: { draft: "ssr-value", agreed: false },
@@ -741,17 +763,14 @@ test("differential parity: pre-hydration native form-control edit preservation d
   };
 
   try {
-    const [interp, aot] = await Promise.all([
-      runFormCase(dual.interpJs),
-      runFormCase(dual.aotJs),
-    ]);
+    const aot = await runFormCase(dual.aotJs);
     assert.equal(aot.beforeReactive.txtVal, "user-typed-before-js");
     assert.equal(aot.beforeReactive.chkVal, true);
     assert.equal(aot.beforeReactive.selStart, 4);
     assert.equal(aot.beforeReactive.selEnd, 10);
+    assert.equal(aot.beforeReactive.focused, true);
     assert.equal(aot.afterReactive.txtVal, "reactive-override");
     assert.equal(aot.afterReactive.chkVal, false);
-    assert.deepEqual(aot, interp);
   } finally {
     await browser.close();
     await dual.cleanup();
@@ -759,7 +778,7 @@ test("differential parity: pre-hydration native form-control edit preservation d
 });
 
 test("AOT runtime review regressions: bootstrap removal, Object.hasOwn getSSRState, buildId validation, pre-connect setState, staticHosts & retainSSRState", async () => {
-  const dual = await compileDualApp({
+  const dual = await compileAotApp({
     dom: "light",
     css: "style",
     keepClientTemplates: true,
@@ -853,7 +872,7 @@ test("AOT runtime review regressions: bootstrap removal, Object.hasOwn getSSRSta
 });
 
 test("AOT barrier isolation: throwing ancestor/sibling hydratedCallback never strands deferred SSR descendants", async () => {
-  const dual = await compileDualApp({
+  const dual = await compileAotApp({
     dom: "light",
     css: "style",
     initialState: { msg: "Alive" },
@@ -934,7 +953,7 @@ test("AOT barrier isolation: throwing ancestor/sibling hydratedCallback never st
 });
 
 test("AOT cyclic recursive <for> terminates safely without stack overflow and preserves inter-element whitespace", async () => {
-  const dual = await compileDualApp({
+  const dual = await compileAotApp({
     dom: "light",
     css: "style",
     initialState: {
@@ -1018,7 +1037,7 @@ test("AOT cyclic recursive <for> terminates safely without stack overflow and pr
 });
 
 test("AOT wrapperless SSR <if>/<for> hydration, keyed reorder without detached markers, and nested <if> off/on toggle", async () => {
-  const dual = await compileDualApp({
+  const dual = await compileAotApp({
     dom: "light",
     css: "style",
     initialState: {
@@ -1177,7 +1196,8 @@ test("split AOT modules: multi-route code-splitting delivers only active route c
       .toString("utf8");
 
     const entrySource = [
-      `import { startRuntime, renderCompletion } from "@microsoft/webui-framework/aot.js";`,
+      `import { startRuntime } from "@microsoft/webui-framework/runtime.js";`,
+      `import { renderCompletion } from "@microsoft/webui-framework/render-completion.js";`,
       `import { inlineStyles } from "${resolve(pkgRoot, "src", "styles", "style.ts").replaceAll("\\", "/")}";`,
       `import { registerAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientEntry))};`,
       `import { loadRouteAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientRoutesEntry))};`,
@@ -1277,7 +1297,7 @@ test("split AOT modules: multi-route code-splitting delivers only active route c
   }
 });
 
-test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUIFormElement, streaming <boundary>, aot-virtual.js, and split <if lazy> chunks", async () => {
+test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, form.js WebUIFormElement, streaming <boundary>, virtual.js, and split <if lazy> chunks", async () => {
   const { Protocol, buildWebuiProtocol } = await loadWorkspaceWebui();
   const { build: esbuild } = loadEsbuild();
   const { readdir, readFile } = await import("node:fs/promises");
@@ -1304,7 +1324,7 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
       </body></html>`,
       "aot-field/aot-field.html": `<template><input type="text" :value="{{val}}" @input="{onInput(event)}"></template>`,
       "aot-field/aot-field.ts": `
-        import { WebUIFormElement } from "@microsoft/webui-framework/aot-form.js";
+        import { WebUIFormElement } from "@microsoft/webui-framework/form.js";
         import { observable } from "@microsoft/webui-framework";
         export class AotField extends WebUIFormElement {
           @observable val = "initial";
@@ -1330,7 +1350,7 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
       `,
       "lazy-field/lazy-field.html": `<template w-hydrate="lazy"><input type="text" :value="{{lazyVal}}"></template>`,
       "lazy-field/lazy-field.ts": `
-        import { WebUIFormElement } from "@microsoft/webui-framework/aot-form.js";
+        import { WebUIFormElement } from "@microsoft/webui-framework/form.js";
         import { observable } from "@microsoft/webui-framework";
         export class LazyField extends WebUIFormElement {
           @observable lazyVal = "secret";
@@ -1470,8 +1490,9 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
       .toString("utf8");
 
     const entrySource = [
-      `import { startRuntime, renderCompletion } from "@microsoft/webui-framework/aot.js";`,
-      `import "@microsoft/webui-framework/aot-virtual.js";`,
+      `import { startRuntime } from "@microsoft/webui-framework/runtime.js";`,
+      `import { renderCompletion } from "@microsoft/webui-framework/render-completion.js";`,
+      `import "@microsoft/webui-framework/virtual.js";`,
       `import "@microsoft/webui-framework/lazy-hydration.js";`,
       `import { STREAMING_BOUNDARY_ACTIVATE } from "@microsoft/webui-framework/streaming-mode.js";`,
       `import { registerAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientEntry))};`,
@@ -1787,7 +1808,8 @@ test("AOT late registration: pending parent acts as hydration barrier so child r
     const aotBundle = await bundleBrowserEntry({
       stdin: {
         contents: [
-          `import { startRuntime, renderCompletion, retainSSRState } from "@microsoft/webui-framework/aot.js";`,
+          `import { startRuntime, retainSSRState } from "@microsoft/webui-framework/runtime.js";`,
+          `import { renderCompletion } from "@microsoft/webui-framework/render-completion.js";`,
           `import { register as registerChild } from ${JSON.stringify(resolve(tmp, "aot/components/late-child.client.mjs"))};`,
           `import ${JSON.stringify(resolve(srcDir, "late-child/late-child.ts"))};`,
           `const release = retainSSRState();`,
@@ -1900,7 +1922,9 @@ test("AOT regressions: projected-SSR leaf repeat same-identity patch and pre-upg
     const aotBundle = await bundleBrowserEntry({
       stdin: {
         contents: [
-          `import { startRuntime, renderCompletion, staticHosts, getSSRState } from "@microsoft/webui-framework/aot.js";`,
+          `import { startRuntime } from "@microsoft/webui-framework/runtime.js";`,
+          `import { renderCompletion } from "@microsoft/webui-framework/render-completion.js";`,
+          `import { staticHosts } from "@microsoft/webui-framework/static-hosts.js";`,
           `import { registerAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientEntry))};`,
           `import ${JSON.stringify(resolve(srcDir, "proj-host/proj-host.ts"))};`,
           // Start WITHOUT staticHosts yet so attr-badge & idle-badge stay unupgraded
@@ -2046,7 +2070,8 @@ test("AOT hydration failure rollback: throwing nested block disposes root listen
     const aotBundle = await bundleBrowserEntry({
       stdin: {
         contents: [
-          `import { startRuntime, renderCompletion } from "@microsoft/webui-framework/aot.js";`,
+          `import { startRuntime } from "@microsoft/webui-framework/runtime.js";`,
+          `import { renderCompletion } from "@microsoft/webui-framework/render-completion.js";`,
           `import { registerAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientEntry))};`,
           `import ${JSON.stringify(resolve(srcDir, "rb-box/rb-box.ts"))};`,
           `startRuntime({ client: registerAotClient, renderCompletion });`,
@@ -2143,7 +2168,8 @@ test("AOT direct customElements.define() before registerAotClient() and startRun
       stdin: {
         contents: [
           `import ${JSON.stringify(resolve(srcDir, "raw-def-box/raw-def-box.ts"))};`,
-          `import { startRuntime, renderCompletion } from "@microsoft/webui-framework/aot.js";`,
+          `import { startRuntime } from "@microsoft/webui-framework/runtime.js";`,
+          `import { renderCompletion } from "@microsoft/webui-framework/render-completion.js";`,
           `import { registerAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientEntry))};`,
           `const gone = document.getElementById("gone");`,
           `gone?.remove();`,
@@ -2197,8 +2223,8 @@ test("AOT direct customElements.define() before registerAotClient() and startRun
   }
 });
 
-test("differential parity: nested $flush() inside parent <if>/<for> commits child <if>, general <for>, w-ref focus, and <prop>Changed synchronously", async () => {
-  const dual = await compileDualApp({
+test("nested $flush() inside parent <if>/<for> commits child <if>, general <for>, w-ref focus, and <prop>Changed synchronously", async () => {
+  const dual = await compileAotApp({
     dom: "light",
     css: "style",
     keepClientTemplates: true,
@@ -2321,10 +2347,7 @@ test("differential parity: nested $flush() inside parent <if>/<for> commits chil
   };
 
   try {
-    const [interp, aot] = await Promise.all([
-      runCase(dual.interpJs),
-      runCase(dual.aotJs),
-    ]);
+    const aot = await runCase(dual.aotJs);
     assert.deepEqual(aot.afterMount.ifSync, {
       hasInput: true,
       refWired: true,
@@ -2336,7 +2359,6 @@ test("differential parity: nested $flush() inside parent <if>/<for> commits chil
       closedCount: 0,
       reopenedValue: "updated-via-prop-changed",
     });
-    assert.deepEqual(aot, interp);
   } finally {
     await browser.close();
     await dual.cleanup();

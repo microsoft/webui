@@ -45,7 +45,7 @@ export {
   _ul,
   _vw,
   _wl,
-} from './dom.js';
+} from './element/dom.js';
 export {
   _cond,
   _dc,
@@ -59,8 +59,8 @@ export {
   _rf,
   _rg,
   _rn,
-} from './diff.js';
-export { registerAotTemplates as _reg } from './dom.js';
+} from './element/diff.js';
+export { registerAotTemplates as _reg } from './element/dom.js';
 export type {
   AotBlockSpec,
   AotComponentSpec,
@@ -71,4 +71,4 @@ export type {
   AotScope,
   AotView,
   ComponentStyles,
-} from './types.js';
+} from './element/aot-types.js';

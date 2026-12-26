@@ -3,12 +3,16 @@
 
 import { fail } from './fail.js';
 import { streamingHooks } from './streaming-hooks.js';
-import { installTemplateDefinitionPreparation } from './template-registry.js';
-import { needsStaticHost } from './template-roots.js';
+import { aotRegistry } from './element/registry.js';
 
 let generation = 0;
 let installed = false;
 let pending: Promise<void> | undefined;
+
+function needsAotStaticHost(tag: string): boolean {
+  const spec = aotRegistry.get(tag);
+  return !!spec?.th && !(typeof window < 'u' && window.__webui?.templateHostExclusions?.has(tag));
+}
 
 /**
  * Opt-in installer for on-demand dormant custom-element host loading during
@@ -27,14 +31,9 @@ export function streamingStaticHosts(
         pending = undefined;
       }));
     };
-    installTemplateDefinitionPreparation((templates, names) => {
-      for (const tag of names) {
-        if (needsStaticHost(templates[tag], tag) && !customElements.get(tag)) return load();
-      }
-    });
     streamingHooks.h = [
       (tag, onFailure) => {
-        if (!needsStaticHost(window.__webui?.templates?.[tag], tag)) return false;
+        if (!needsAotStaticHost(tag)) return false;
         void load()?.catch(onFailure);
         return true;
       },

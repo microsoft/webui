@@ -70,54 +70,6 @@ async function buildWebuiLightApp({ distDir }) {
       minify: true,
       plugin: "webui",
     });
-
-    const protocol = new Protocol(built.protocol, { plugin: "webui" });
-    const renderedHtml = protocol
-      .render(INITIAL_WEBUI_STATE, { requestPath: "/" })
-      .toString("utf8");
-    await writeFile(resolve(outDir, "index.html"), renderedHtml, "utf8");
-
-    const { bundleBytes } = await bundleBrowserEntry({
-      entryPoint: resolve(here, "apps", "webui-light", "entry.ts"),
-      outfile: resolve(outDir, "app.js"),
-      define: createRuntimeDefines(built),
-      useWorkspaceSrc: true,
-    });
-
-    return {
-      addons,
-      bundleBytes,
-      frameworkSource: "workspace-src",
-      version: readFrameworkVersion(),
-    };
-  } finally {
-    await rm(stagingDir, { force: true, recursive: true });
-  }
-}
-
-async function buildWebuiLightAotApp({ distDir }) {
-  const { Protocol, buildWebuiProtocol, createRuntimeDefines, addons } = await loadWorkspaceWebui();
-
-  const id = "webui-light-aot";
-  const outDir = resolve(distDir, id);
-  const stagingDir = resolve(distDir, `_staging_${id}`);
-  await rm(stagingDir, { force: true, recursive: true });
-  await rm(outDir, { force: true, recursive: true });
-  await mkdir(outDir, { recursive: true });
-
-  try {
-    await cp(resolve(here, "apps", "webui-light", "src"), stagingDir, {
-      recursive: true,
-    });
-
-    const built = buildWebuiProtocol({
-      appDir: stagingDir,
-      css: "style",
-      dom: "light",
-      entry: "index.html",
-      minify: true,
-      plugin: "webui",
-    });
     if (!built.jsClientFiles || !built.jsClientEntry) {
       throw new Error("buildWebuiProtocol({ plugin: 'webui' }) did not return split jsClientFiles");
     }
@@ -134,15 +86,10 @@ async function buildWebuiLightAotApp({ distDir }) {
       .toString("utf8");
     await writeFile(resolve(outDir, "index.html"), renderedHtml, "utf8");
 
-    const aotEntryPath = resolve(here, "..", "..", "src", "aot", "index.ts");
-    const aotRuntimePath = resolve(here, "..", "..", "src", "aot", "runtime.ts");
+    const aotRuntimePath = resolve(here, "..", "..", "src", "aot-runtime.ts");
     const aotAliasPlugin = {
-      name: "webui-aot-alias",
+      name: "webui-aot-runtime-alias",
       setup(build) {
-        build.onResolve(
-          { filter: /^@microsoft\/webui-framework(\/runtime\.js)?$/ },
-          () => ({ path: aotEntryPath }),
-        );
         build.onResolve(
           { filter: /^@microsoft\/webui-framework\/aot-runtime\.js$/ },
           () => ({ path: aotRuntimePath }),
@@ -150,23 +97,15 @@ async function buildWebuiLightAotApp({ distDir }) {
       },
     };
 
-    const deepLeafPath = resolve(here, "apps", "webui-light", "src", "deep-leaf", "deep-leaf.ts")
-      .replaceAll("\\", "/");
-    const benchAppPath = resolve(here, "apps", "webui-light", "src", "bench-app", "bench-app.ts")
-      .replaceAll("\\", "/");
-    const clientPath = clientModulePath.replaceAll("\\", "/");
-
     const { bundleBytes } = await bundleBrowserEntry({
       stdin: {
         contents: [
-          `import { startRuntime } from "@microsoft/webui-framework/aot.js";`,
-          `import { registerAotClient } from "${clientPath}";`,
-          `import "${deepLeafPath}";`,
-          `import "${benchAppPath}";`,
-          `startRuntime({ client: registerAotClient });`,
+          `import { registerAotClient } from ${JSON.stringify(clientModulePath)};`,
+          `import { startBenchRuntime } from "./entry.ts";`,
+          `startBenchRuntime(registerAotClient);`,
         ].join("\n"),
         resolveDir: resolve(here, "apps", "webui-light"),
-        sourcefile: "entry-aot.ts",
+        sourcefile: "entry-generated.ts",
         loader: "ts",
       },
       outfile: resolve(outDir, "app.js"),
@@ -178,7 +117,7 @@ async function buildWebuiLightAotApp({ distDir }) {
     return {
       addons,
       bundleBytes,
-      frameworkSource: "workspace-src-aot",
+      frameworkSource: "workspace-src",
       version: readFrameworkVersion(),
     };
   } finally {
@@ -243,8 +182,6 @@ export async function buildDomOpsApps(
   for (const framework of frameworkSpecs) {
     if (framework.id === "webui-light") {
       artifacts[framework.id] = await buildWebuiLightApp({ distDir });
-    } else if (framework.id === "webui-light-aot") {
-      artifacts[framework.id] = await buildWebuiLightAotApp({ distDir });
     } else if (framework.id === "vanilla") {
       artifacts[framework.id] = await buildVanillaApp({ distDir, framework });
     } else {

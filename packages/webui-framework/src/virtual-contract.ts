@@ -7,9 +7,9 @@
  * virtualizer without pulling virtualization code into non-virtual bundles.
  */
 
-import type { SSRRepeatRange } from '../element/markers.js';
-import type { VirtualScrollToOptions } from '../template-types.js';
-import type { AotHost, AotRepeat } from './types.js';
+import type { SSRRepeatRange } from './element/markers.js';
+import type { VirtualScrollToOptions } from './template-types.js';
+import type { AotHost, AotRepeat } from './element/aot-types.js';
 
 export interface AotVirtualEngine {
   sync(host: AotHost, rep: AotRepeat, items: readonly unknown[], full?: boolean): void;
