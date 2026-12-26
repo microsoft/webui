@@ -295,11 +295,7 @@ pub struct JsBuildOptions {
     /// Emit an ahead-of-time JavaScript ESM SSR module (`jsSsr` and
     /// `jsSsrDeclaration`) directly from the compiled protocol in memory.
     pub emit_js_ssr: Option<bool>,
-    /// Emit split ahead-of-time JavaScript ESM client modules (`jsClientEntry`,
-    /// optional `jsClientRoutesEntry`, and `jsClientFiles`) directly from the
-    /// compiled protocol in memory.
-    pub emit_js_client: Option<bool>,
-    /// Optional runtime import specifier override for `emitJsClient`
-    /// (defaults to `"@microsoft/webui-framework/aot-runtime.js"`).
+    /// Optional runtime import specifier override for emitted split AOT client
+    /// ES modules (defaults to `"@microsoft/webui-framework/aot-runtime.js"`).
     pub js_client_runtime_specifier: Option<String>,
 }

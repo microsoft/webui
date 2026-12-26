@@ -412,6 +412,9 @@ pub struct BuildOptions {
     /// Opt-out for hosts that imperatively instantiate SSR-only components via
     /// `document.createElement()` on the client.
     pub keep_client_templates: bool,
+    /// Optional runtime import specifier override for emitted split AOT client
+    /// ES modules (defaults to [`DEFAULT_CLIENT_RUNTIME_SPECIFIER`]).
+    pub js_client_runtime_specifier: Option<String>,
 }
 
 impl Default for BuildOptions {
@@ -435,6 +438,7 @@ impl Default for BuildOptions {
             theme: None,
             projection_manifests: Vec::new(),
             keep_client_templates: false,
+            js_client_runtime_specifier: None,
         }
     }
 }
@@ -494,6 +498,11 @@ pub struct BuildResult {
     pub runtime_features: u32,
     /// Exact opt-in browser runtime capabilities required by this protocol.
     pub required_capabilities: RequiredCapabilities,
+    /// Split AOT JavaScript ESM client module graph (`aot/entry.client.mjs`,
+    /// `aot/components/<tag>.client.mjs`, `aot/styles/<id>.client.mjs`,
+    /// optional `aot/lazy/*.client.mjs`, and optional `aot/routes/*.client.mjs`).
+    /// Emitted automatically whenever `plugin == Some(Plugin::WebUI)`.
+    pub js_client_output: Option<JsClientOutput>,
     /// Component client template payloads.
     /// Includes templates for all components encountered during parsing,
     /// including route-referenced components.
@@ -579,9 +588,42 @@ pub fn build_to_disk(mut options: BuildOptions, out_dir: &Path) -> Result<BuildS
             || Ok(()),
         )?;
     }
+    if let Some(client_out) = result.js_client_output.as_ref() {
+        write_js_client_files(&modules_dir, client_out)?;
+    }
     write_lazy_packs(out_dir, &result.lazy_pack_files)?;
 
     Ok(result.stats)
+}
+
+/// Write split AOT JavaScript ESM client modules (`aot/*.client.mjs` + `.d.mts`)
+/// into `modules_dir`, creating parent directories and preserving modification
+/// times for unchanged files.
+///
+/// # Errors
+///
+/// Returns [`WebUIError::Io`] when a directory or file cannot be written.
+pub fn write_js_client_files(
+    modules_dir: &Path,
+    output: &JsClientOutput,
+) -> Result<(), WebUIError> {
+    for file in &output.files {
+        let dest = modules_dir.join(&file.path);
+        if fs::read(&dest).is_ok_and(|existing| existing == file.content.as_bytes()) {
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|source| WebUIError::Io {
+                context: format!("Failed to create {}", parent.display()),
+                source,
+            })?;
+        }
+        fs::write(&dest, &file.content).map_err(|source| WebUIError::Io {
+            context: format!("Failed to write {}", dest.display()),
+            source,
+        })?;
+    }
+    Ok(())
 }
 
 /// Write content-addressed lazy-region packs under [`PACK_OUTPUT_DIR`].

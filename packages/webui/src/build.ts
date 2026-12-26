@@ -186,14 +186,8 @@ export interface BuildOptions {
    */
   emitJsSsr?: boolean;
   /**
-   * Emit split AOT JavaScript ESM client modules (`jsClientEntry`, optional
-   * `jsClientRoutesEntry`, and `jsClientFiles`) directly from the compiled
-   * protocol in memory. Requires `plugin: "webui"`.
-   */
-  emitJsClient?: boolean;
-  /**
-   * Optional runtime import specifier override for `emitJsClient`
-   * (default: `"@microsoft/webui-framework/aot-runtime.js"`).
+   * Optional runtime import specifier override for emitted split AOT client
+   * ES modules (default: `"@microsoft/webui-framework/aot-runtime.js"`).
    */
   jsClientRuntimeSpecifier?: string;
 }
@@ -399,14 +393,12 @@ export interface BuildResult {
   stats: BuildStats;
 }
 
-/** Optional v1 projection proof and AOT JS SSR/client settings used to finalize retained templates. */
+/** Optional v1 projection proof and AOT JS SSR settings used to finalize retained templates. */
 export type FinishBuildOptions = Pick<
   BuildOptions,
   | "projectionManifests"
   | "projectionManifestObjects"
   | "emitJsSsr"
-  | "emitJsClient"
-  | "jsClientRuntimeSpecifier"
 >;
 
 /** Single-use compilation retained while its generated modules are bundled. */
@@ -421,6 +413,12 @@ export interface PreparedBuild {
   readonly chunkGroups: ChunkGroup[];
   /** Derived browser runtime feature bitmask (`__WEBUI_FEATURES__`). */
   readonly runtimeFeatures: number;
+  /** Startup entry path (`"aot/entry.client.mjs"`) for split AOT client modules (`plugin: "webui"`). */
+  readonly jsClientEntry?: string;
+  /** Dynamic route-loader path (`"aot/routes.client.mjs"`) for routed split AOT client modules. */
+  readonly jsClientRoutesEntry?: string;
+  /** Split AOT JS client ES modules and `.d.mts` declarations keyed by relative path (`plugin: "webui"`). */
+  readonly jsClientFiles?: Record<string, string>;
   /** Return exact opt-in browser runtime capabilities required by this protocol. */
   requiredCapabilities(): RequiredCapabilities;
   /** Atomically publish compiler-generated inputs into modulesOut. */
@@ -464,6 +462,9 @@ interface NativePreparedBuild {
   readonly lazyPackFiles: LazyPackFile[];
   readonly chunkGroups: ChunkGroup[];
   readonly runtimeFeatures: number;
+  readonly jsClientEntry: string | null;
+  readonly jsClientRoutesEntry: string | null;
+  readonly jsClientFiles: string[] | null;
   requiredCapabilities(): NativeRequiredCapabilities;
   writeModules(): void;
   finish(options: Pick<
@@ -471,8 +472,6 @@ interface NativePreparedBuild {
     | "projectionManifests"
     | "projectionManifestObjects"
     | "emitJsSsr"
-    | "emitJsClient"
-    | "jsClientRuntimeSpecifier"
   >): NativeBuildResult;
 }
 
@@ -1032,6 +1031,12 @@ export function prepareBuild(options: BuildOptions): PreparedBuild {
     get lazyPackFiles() { return prepared.lazyPackFiles; },
     get chunkGroups() { return prepared.chunkGroups; },
     get runtimeFeatures() { return prepared.runtimeFeatures; },
+    get jsClientEntry() { return prepared.jsClientEntry ?? undefined; },
+    get jsClientRoutesEntry() { return prepared.jsClientRoutesEntry ?? undefined; },
+    get jsClientFiles() {
+      const files = prepared.jsClientFiles;
+      return files ? pairsToRecord(files) : undefined;
+    },
     requiredCapabilities() {
       return normalizeRequiredCapabilities(prepared.requiredCapabilities());
     },

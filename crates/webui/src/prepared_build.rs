@@ -24,6 +24,7 @@ pub struct PreparedBuild {
     lazy_pack_files: Vec<LazyPackFile>,
     lazy_scripts_module: Option<GeneratedModule>,
     chunk_groups: Vec<ChunkGroup>,
+    js_client_output: Option<crate::JsClientOutput>,
     runtime_features: u32,
     duration: Duration,
 }
@@ -38,7 +39,7 @@ pub struct PreparedBuild {
 /// while late projection manifests claiming an inlined tag deterministically
 /// dematerialize that tag during `finish()`.
 pub fn prepare_build(options: BuildOptions) -> Result<PreparedBuild, WebUIError> {
-    prepare_build_inner(options, true)
+    prepare_build_inner(options, true, true)
 }
 
 /// Internal entry used by one-shot [`crate::build`] where every projection
@@ -49,7 +50,7 @@ pub(crate) fn prepare_build_for_build(options: BuildOptions) -> Result<PreparedB
         .projection_manifests
         .iter()
         .any(|source| matches!(source, ProjectionManifestSource::Pending(_)));
-    prepare_build_inner(options, has_pending)
+    prepare_build_inner(options, has_pending, false)
 }
 
 struct PreparedArtifacts {
@@ -127,6 +128,7 @@ fn derive_prepared_artifacts(
 fn prepare_build_inner(
     options: BuildOptions,
     allow_late_manifests: bool,
+    emit_client_now: bool,
 ) -> Result<PreparedBuild, WebUIError> {
     let started = Instant::now();
     if let Some(base) = options.asset_base.as_deref() {
@@ -140,6 +142,11 @@ fn prepare_build_inner(
         lazy_scripts_module,
         chunk_groups,
     } = derive_prepared_artifacts(&options, &mut raw)?;
+    let js_client_output = if emit_client_now {
+        emit_default_js_client(&options, &raw.protocol)?
+    } else {
+        None
+    };
     let runtime_features = raw.runtime_features;
     Ok(PreparedBuild {
         options,
@@ -147,9 +154,32 @@ fn prepare_build_inner(
         lazy_pack_files,
         lazy_scripts_module,
         chunk_groups,
+        js_client_output,
         runtime_features,
         duration: started.elapsed(),
     })
+}
+
+fn emit_default_js_client(
+    options: &BuildOptions,
+    protocol: &webui_protocol::WebUIProtocol,
+) -> Result<Option<crate::JsClientOutput>, WebUIError> {
+    if options.plugin != Some(Plugin::WebUI) {
+        return Ok(None);
+    }
+    let runtime_specifier = options
+        .js_client_runtime_specifier
+        .clone()
+        .unwrap_or_else(|| crate::DEFAULT_CLIENT_RUNTIME_SPECIFIER.to_string());
+    let output = crate::emit_js_client(
+        protocol,
+        &crate::JsClientOptions {
+            entry: options.entry.clone(),
+            runtime_specifier,
+        },
+    )
+    .map_err(|err| WebUIError::JsClientCodegen(Box::new(err)))?;
+    Ok(Some(output))
 }
 
 impl PreparedBuild {
@@ -260,20 +290,33 @@ impl PreparedBuild {
         &self.chunk_groups
     }
 
+    /// Split AOT JavaScript ESM client module graph generated for
+    /// `Plugin::WebUI` builds.
+    #[must_use]
+    pub fn js_client_output(&self) -> Option<&crate::JsClientOutput> {
+        self.js_client_output.as_ref()
+    }
+
     /// Atomically publish bundler inputs to `modules_out` (or `app_dir`).
     ///
     /// Uses the same collision checks, dependency-first publication, and
     /// unchanged-file handling as [`crate::build_to_disk`].
     pub fn write_modules(&self) -> Result<(), WebUIError> {
+        let modules_dir = self
+            .options
+            .modules_out
+            .as_deref()
+            .unwrap_or(&self.options.app_dir);
         crate::component_asset_output::publish_modules_with(
-            self.options
-                .modules_out
-                .as_deref()
-                .unwrap_or(&self.options.app_dir),
+            modules_dir,
             &self.raw.component_asset_files,
             self.lazy_scripts_module.as_slice(),
             || Ok(()),
-        )
+        )?;
+        if let Some(client_out) = self.js_client_output.as_ref() {
+            crate::write_js_client_files(modules_dir, client_out)?;
+        }
+        Ok(())
     }
 
     /// Finalize the retained compilation, deriving WebUI state from source if
@@ -333,8 +376,9 @@ impl PreparedBuild {
             &self.options.component_asset_roots,
         );
         inherit_fragment_state(&mut self.raw);
-        self.raw.protocol.asset_base = self.options.asset_base.unwrap_or_default();
+        self.raw.protocol.asset_base = self.options.asset_base.take().unwrap_or_default();
         self.raw.protocol.assign_build_id()?;
+        let js_client_output = emit_default_js_client(&self.options, &self.raw.protocol)?;
         let protocol_bytes = self.raw.protocol.to_protobuf()?;
         let metafile = if self.options.metafile
             && (self.raw.asset_metafile.is_some()
@@ -370,6 +414,7 @@ impl PreparedBuild {
             chunk_groups: self.chunk_groups,
             runtime_features: self.runtime_features,
             required_capabilities: self.raw.required_capabilities,
+            js_client_output,
             component_templates: self.raw.component_templates,
             warnings: self.raw.warnings,
             stats,

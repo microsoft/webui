@@ -61,7 +61,6 @@ test('emitJsClient, build({ emitJsClient }), and prepareBuild().finish({ emitJsC
       plugin: 'webui',
       css: 'link',
       dom: 'shadow',
-      emitJsClient: true,
       keepClientTemplates: true,
     });
     assert.equal(built.jsClientEntry, 'aot/entry.client.mjs');
@@ -96,7 +95,6 @@ test('emitJsClient, build({ emitJsClient }), and prepareBuild().finish({ emitJsC
       plugin: 'webui',
       css: 'link',
       dom: 'shadow',
-      emitJsClient: true,
       jsClientRuntimeSpecifier: customSpec,
       keepClientTemplates: true,
     });
@@ -111,12 +109,12 @@ test('emitJsClient, build({ emitJsClient }), and prepareBuild().finish({ emitJsC
       plugin: 'webui',
       css: 'link',
       dom: 'shadow',
+      jsClientRuntimeSpecifier: customSpec,
       keepClientTemplates: true,
     });
-    const finished = prepared.finish({
-      emitJsClient: true,
-      jsClientRuntimeSpecifier: customSpec,
-    });
+    assert.equal(prepared.jsClientEntry, customBuilt.jsClientEntry);
+    assert.ok(prepared.jsClientFiles?.['aot/components/item-card.client.mjs']?.includes(`from "${customSpec}";`));
+    const finished = prepared.finish();
     assert.equal(finished.jsClientEntry, customBuilt.jsClientEntry);
     assert.deepEqual(finished.jsClientFiles, customBuilt.jsClientFiles);
 
@@ -163,7 +161,6 @@ test('split AOT client modules code-split by route: bundling entry.client.mjs sh
       plugin: 'webui',
       css: 'style',
       dom: 'light',
-      emitJsClient: true,
     });
     assert.equal(built.jsClientEntry, 'aot/entry.client.mjs');
     assert.equal(built.jsClientRoutesEntry, 'aot/routes.client.mjs');
@@ -261,7 +258,6 @@ test('loadRouteAotClient matches SSR priority: literal-only specificity, declara
       plugin: 'webui',
       css: 'style',
       dom: 'light',
-      emitJsClient: true,
       jsClientRuntimeSpecifier: mockRtUrl,
     });
     writeFileSync(
@@ -350,7 +346,6 @@ test('loadRouteAotClient loads all matched routes across independent fragment-lo
       plugin: 'webui',
       css: 'style',
       dom: 'light',
-      emitJsClient: true,
       jsClientRuntimeSpecifier: mockRtUrl,
     });
     writeFileSync(

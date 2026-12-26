@@ -123,7 +123,6 @@ async function compileDualApp({
     css,
     dom,
     plugin: "webui",
-    emitJsClient: true,
     keepClientTemplates,
   });
   assert.ok(built.jsClientFiles, "expected split jsClientFiles output");
@@ -1163,7 +1162,6 @@ test("split AOT modules: multi-route code-splitting delivers only active route c
       css: "style",
       dom: "light",
       plugin: "webui",
-      emitJsClient: true,
     });
     assert.equal(built.jsClientEntry, "aot/entry.client.mjs");
     assert.equal(built.jsClientRoutesEntry, "aot/routes.client.mjs");
@@ -1438,7 +1436,6 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
       css: "style",
       dom: "light",
       plugin: "webui",
-      emitJsClient: true,
     });
     assert.ok(built.jsClientFiles?.["aot/lazy.client.mjs"], "expected aot/lazy.client.mjs");
     for (const [relPath, content] of Object.entries(built.jsClientFiles)) {
@@ -1773,7 +1770,6 @@ test("AOT late registration: pending parent acts as hydration barrier so child r
       css: "style",
       dom: "light",
       plugin: "webui",
-      emitJsClient: true,
     });
     for (const [rel, content] of Object.entries(built.jsClientFiles)) {
       const dest = resolve(tmp, rel);
@@ -1880,7 +1876,6 @@ test("AOT regressions: projected-SSR leaf repeat same-identity patch and pre-upg
       css: "style",
       dom: "light",
       plugin: "webui",
-      emitJsClient: true,
     });
     for (const [rel, content] of Object.entries(built.jsClientFiles)) {
       const dest = resolve(tmp, rel);
@@ -2036,7 +2031,6 @@ test("AOT hydration failure rollback: throwing nested block disposes root listen
       css: "style",
       dom: "light",
       plugin: "webui",
-      emitJsClient: true,
     });
     for (const [rel, content] of Object.entries(built.jsClientFiles)) {
       const dest = resolve(tmp, rel);
@@ -2131,7 +2125,6 @@ test("AOT direct customElements.define() before registerAotClient() and startRun
       css: "style",
       dom: "light",
       plugin: "webui",
-      emitJsClient: true,
     });
     for (const [rel, content] of Object.entries(built.jsClientFiles)) {
       const dest = resolve(tmp, rel);

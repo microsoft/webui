@@ -3,7 +3,7 @@
 
 //! Per-component and per-block monomorphic ES module emitter for AOT client JS.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::client::emit_leaf::emit_leaf_row_block;
@@ -13,7 +13,7 @@ use crate::client::expr::{
 };
 use crate::client::layout::{can_unroll_mount_html, html_may_have_custom_elements, LayoutTree};
 use crate::client::parse_meta::{
-    AttrBindingMeta, AttrOperand, AttrPart, BlockMeta, ComponentMeta, CondTarget, EventArg,
+    AttrBindingMeta, AttrOperand, AttrPart, BlockMeta, BlockRef, ComponentMeta, EventArg,
     EventBindingMeta, PathSpec, PlannedCond, RepeatMeta, RootEventMeta, ShadowDomConfig,
     TemplateSlot, TextRunMeta,
 };
@@ -35,10 +35,34 @@ struct CompEmitCtx<'a> {
     meta: &'a ComponentMeta,
     ssr_only_html: bool,
     analysis: Vec<BlockAnalysis>,
+    external_blocks: &'a HashMap<String, String>,
     imports: &'a mut RuntimeImports,
     /// Deduplicated static event dispatcher functions emitted before the component.
     event_dispatchers: Vec<String>,
     event_dispatcher_map: HashMap<String, usize>,
+}
+
+fn emit_block_target_expr(
+    out: &mut String,
+    ci: usize,
+    target: &BlockRef,
+    external_blocks: &HashMap<String, String>,
+) {
+    match target {
+        BlockRef::Local(bi) => {
+            let _ = write!(out, "_b{ci}_{bi}");
+        }
+        BlockRef::Owner(bi) => {
+            let _ = write!(out, "_ownerBlocks[{bi}]");
+        }
+        BlockRef::External(id) => {
+            if let Some(alias) = external_blocks.get(id) {
+                out.push_str(alias);
+            } else {
+                push_js_string(out, id);
+            }
+        }
+    }
 }
 
 impl<'a> CompEmitCtx<'a> {
@@ -77,14 +101,17 @@ impl<'a> CompEmitCtx<'a> {
 pub(crate) fn emit_lazy_fragment(
     out: &mut String,
     meta: &ComponentMeta,
+    external_blocks: &HashMap<String, String>,
     imports: &mut RuntimeImports,
 ) -> Result<(), CodegenError> {
-    let analysis = analyze_blocks(meta);
+    let empty_exports = BTreeSet::new();
+    let analysis = analyze_blocks(meta, &empty_exports, true);
     let mut ctx = CompEmitCtx {
         ci: 0,
         meta,
         ssr_only_html: false,
         analysis,
+        external_blocks,
         imports,
         event_dispatchers: Vec::new(),
         event_dispatcher_map: HashMap::new(),
@@ -135,17 +162,19 @@ pub(crate) fn emit_lazy_fragment(
 /// descriptor `const _c{ci} = { ... };` for one component.
 pub(crate) fn emit_component(
     out: &mut String,
-    ci: usize,
     meta: &ComponentMeta,
     ssr_only_html: bool,
+    exported_blocks: &BTreeSet<usize>,
     imports: &mut RuntimeImports,
 ) -> Result<(), CodegenError> {
-    let analysis = analyze_blocks(meta);
+    let empty_externals = HashMap::new();
+    let analysis = analyze_blocks(meta, exported_blocks, false);
     let mut ctx = CompEmitCtx {
-        ci,
+        ci: 0,
         meta,
         ssr_only_html,
         analysis,
+        external_blocks: &empty_externals,
         imports,
         event_dispatchers: Vec::new(),
         event_dispatcher_map: HashMap::new(),
@@ -187,7 +216,11 @@ pub(crate) fn emit_component(
 
 /// Iteratively analyze lexical scopes and leaf-row eligibility for all blocks in a component
 /// using an O(V + E) monotone lattice (at most 3 state transitions per block, zero chain explosion).
-fn analyze_blocks(meta: &ComponentMeta) -> Vec<BlockAnalysis> {
+fn analyze_blocks(
+    meta: &ComponentMeta,
+    exported_blocks: &BTreeSet<usize>,
+    is_lazy_root: bool,
+) -> Vec<BlockAnalysis> {
     let count = meta.blocks.len();
     let mut used_by_cond = vec![false; count];
     let mut used_in_foreign = vec![false; count];
@@ -203,7 +236,7 @@ fn analyze_blocks(meta: &ComponentMeta) -> Vec<BlockAnalysis> {
 
     while let Some(sec) = queue.pop() {
         let (block, cur_body_chain, parent_foreign) = match sec {
-            None => (&meta.root, Some(Vec::new()), false),
+            None => (&meta.root, (!is_lazy_root).then(Vec::new), false),
             Some(bi) => {
                 in_queue[bi] = false;
                 (
@@ -216,7 +249,7 @@ fn analyze_blocks(meta: &ComponentMeta) -> Vec<BlockAnalysis> {
         let section_foreign = parent_foreign || html_has_foreign_container(&block.html);
 
         for c in &block.conds {
-            let CondTarget::Block(bi) = c.target else {
+            let BlockRef::Local(bi) = c.target else {
                 continue;
             };
             if bi >= count {
@@ -241,7 +274,9 @@ fn analyze_blocks(meta: &ComponentMeta) -> Vec<BlockAnalysis> {
         }
 
         for r in &block.repeats {
-            let bi = r.block_index;
+            let BlockRef::Local(bi) = r.target else {
+                continue;
+            };
             if bi >= count {
                 continue;
             }
@@ -322,7 +357,7 @@ fn analyze_blocks(meta: &ComponentMeta) -> Vec<BlockAnalysis> {
             && repeat_vars[bi].is_some()
             && !used_in_foreign[bi]
             && can_unroll_mount_html(&block.html, &block.layout);
-        let leaf_only = is_leaf_row && !used_by_cond[bi];
+        let leaf_only = is_leaf_row && !used_by_cond[bi] && !exported_blocks.contains(&bi);
 
         out.push(BlockAnalysis {
             scope: ScopeCtx::Block {
@@ -964,12 +999,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                     );
                     for (i, c) in block.conds.iter().enumerate() {
                         let _ = write!(&mut body, "    _hc(h,v,{i},");
-                        match &c.target {
-                            CondTarget::Block(bi) => {
-                                let _ = write!(&mut body, "_b{ci}_{bi}");
-                            }
-                            CondTarget::Lazy(id) => push_js_string(&mut body, id),
-                        }
+                        emit_block_target_expr(&mut body, ci, &c.target, self.ctx.external_blocks);
                         let _ = writeln!(
                             &mut body,
                             ",_cm,_e,rt,s,rs,re,{},{},_st);",
@@ -989,20 +1019,29 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                                     "repeat collection path out of bounds".to_owned(),
                                 )
                             })?;
-                        let is_leaf = self.ctx.analysis[rep.block_index].is_leaf_row;
+                        let leaf_bi = match rep.target {
+                            BlockRef::Local(bi) if self.ctx.analysis[bi].is_leaf_row => Some(bi),
+                            _ => None,
+                        };
                         let key_fn = emit_repeat_key_fn(self.ctx, rep)?;
                         let vp = block.virtual_plans.iter().find(|p| p.repeat_index == i);
-                        if is_leaf {
+                        if let Some(bi) = leaf_bi {
                             self.ctx.imports.need("_hrf");
                             let _ = write!(
                                 &mut body,
-                                "    _hrf(h,v,{i},_lf{ci}_{},{key_fn},_rmk?.[{i}],_e,rt,s,rs,re,{},{},",
-                                rep.block_index, rep.slot.parent, rep.slot.before
+                                "    _hrf(h,v,{i},_lf{ci}_{bi},{key_fn},_rmk?.[{i}],_e,rt,s,rs,re,{},{},",
+                                rep.slot.parent, rep.slot.before
                             );
                         } else {
                             self.ctx.imports.need("_hrg");
-                            let _ =
-                                write!(&mut body, "    _hrg(h,v,{i},_b{ci}_{},", rep.block_index);
+                            let _ = write!(&mut body, "    _hrg(h,v,{i},");
+                            emit_block_target_expr(
+                                &mut body,
+                                ci,
+                                &rep.target,
+                                self.ctx.external_blocks,
+                            );
+                            body.push(',');
                             push_js_string(&mut body, &rep.item_var);
                             let _ = write!(
                                 &mut body,
@@ -1129,18 +1168,23 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             CodegenError::InvalidProtocol("repeat collection path out of bounds".to_owned())
         })?;
         let key_fn = emit_repeat_key_fn(self.ctx, rep)?;
-        if self.ctx.analysis[rep.block_index].is_leaf_row {
+        let leaf_bi = match rep.target {
+            BlockRef::Local(bi) if self.ctx.analysis[bi].is_leaf_row => Some(bi),
+            _ => None,
+        };
+        if let Some(bi) = leaf_bi {
             self.ctx.imports.need("_rf");
             let _ = write!(
                 out,
-                "    v.rp[{ri}]=_rf(_lf{ci}_{},{key_fn},{container_expr},{anchor_expr},",
-                rep.block_index
+                "    v.rp[{ri}]=_rf(_lf{ci}_{bi},{key_fn},{container_expr},{anchor_expr},"
             );
             emit_path_spec_literal(out, coll_path);
             out.push_str(",s);\n");
         } else {
             self.ctx.imports.need("_rg");
-            let _ = write!(out, "    v.rp[{ri}]=_rg(_b{ci}_{},", rep.block_index);
+            let _ = write!(out, "    v.rp[{ri}]=_rg(");
+            emit_block_target_expr(out, ci, &rep.target, self.ctx.external_blocks);
+            out.push(',');
             push_js_string(out, &rep.item_var);
             let _ = write!(out, ",{key_fn},{container_expr},{anchor_expr},s,v,");
             emit_path_spec_literal(out, coll_path);
@@ -1351,13 +1395,13 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 for k_desc in descents.into_iter().rev() {
                     if k_desc < c_len {
                         let is_empty_body = match &block.conds[k_desc].target {
-                            CondTarget::Block(cb_idx) => self
+                            BlockRef::Local(cb_idx) => self
                                 .ctx
                                 .meta
                                 .blocks
                                 .get(*cb_idx)
                                 .is_some_and(|b| b.html.is_empty()),
-                            CondTarget::Lazy(_) => false,
+                            BlockRef::Owner(_) | BlockRef::External(_) => false,
                         };
                         if is_empty_body {
                             body.push_str("        if(v.cd[");
@@ -1629,12 +1673,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         let mut ec = self.expr_ctx(uses_tmp);
         emit_condition_expr(out, &c.cond, &mut ec)?;
         out.push(',');
-        match &c.target {
-            CondTarget::Block(bi) => {
-                let _ = write!(out, "_b{ci}_{bi}");
-            }
-            CondTarget::Lazy(id) => push_js_string(out, id),
-        }
+        emit_block_target_expr(out, ci, &c.target, self.ctx.external_blocks);
         let _ = write!(
             out,
             ",rk,{},{},{});",
@@ -1656,7 +1695,8 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         let coll_path = self.ctx.meta.paths.get(rep.collection).ok_or_else(|| {
             CodegenError::InvalidProtocol("repeat collection path out of bounds".to_owned())
         })?;
-        let is_leaf = self.ctx.analysis[rep.block_index].is_leaf_row;
+        let is_leaf =
+            matches!(rep.target, BlockRef::Local(bi) if self.ctx.analysis[bi].is_leaf_row);
         let helper = if is_leaf { "_forF" } else { "_forG" };
         self.ctx.imports.need(helper);
 

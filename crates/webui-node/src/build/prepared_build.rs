@@ -21,12 +21,6 @@ pub struct JsFinishBuildOptions {
     /// Emit an ahead-of-time JavaScript ESM SSR module (`jsSsr` and
     /// `jsSsrDeclaration`) directly from the finalized protocol in memory.
     pub emit_js_ssr: Option<bool>,
-    /// Emit split ahead-of-time JavaScript ESM client modules (`jsClientEntry`,
-    /// optional `jsClientRoutesEntry`, and `jsClientFiles`) directly from the
-    /// finalized protocol in memory.
-    pub emit_js_client: Option<bool>,
-    /// Optional runtime import specifier override for `emitJsClient`.
-    pub js_client_runtime_specifier: Option<String>,
 }
 
 /// A single-use native compilation retained during client bundling.
@@ -36,27 +30,15 @@ pub struct JsPreparedBuild {
     entry: String,
     plugin: Option<webui::Plugin>,
     emit_js_ssr: bool,
-    emit_js_client: bool,
-    js_client_runtime_specifier: Option<String>,
 }
 
 /// Compile the application once before bundling its generated client inputs.
 #[napi]
 pub fn prepare_build(options: JsBuildOptions) -> napi::Result<JsPreparedBuild> {
     let emit_ssr = options.emit_js_ssr.unwrap_or(false);
-    let emit_client = options.emit_js_client.unwrap_or(false);
-    let client_spec = options.js_client_runtime_specifier.clone();
     let opts = build_options(options)?;
     if emit_ssr {
         super::resolve_build_js_ssr_plugin(opts.plugin)?;
-    }
-    if emit_client {
-        super::resolve_build_js_client_plugin(opts.plugin)?;
-        if !opts.component_asset_roots.is_empty() {
-            return Err(Error::from_reason(
-                "Build error: emitJsClient cannot be combined with componentAssetRoots because emitted component assets use interpreted metadata. Omit emitJsClient when emitting component assets.",
-            ));
-        }
     }
     let entry = opts.entry.clone();
     let plugin = opts.plugin;
@@ -67,8 +49,6 @@ pub fn prepare_build(options: JsBuildOptions) -> napi::Result<JsPreparedBuild> {
         entry,
         plugin,
         emit_js_ssr: emit_ssr,
-        emit_js_client: emit_client,
-        js_client_runtime_specifier: client_spec,
     })
 }
 
@@ -127,6 +107,36 @@ impl JsPreparedBuild {
         Ok(self.active()?.runtime_features())
     }
 
+    /// Startup entry module path (`"aot/entry.client.mjs"`) for `plugin: "webui"` builds.
+    #[napi(getter)]
+    pub fn js_client_entry(&self) -> napi::Result<Option<String>> {
+        Ok(self
+            .active()?
+            .js_client_output()
+            .map(|out| out.entry.clone()))
+    }
+
+    /// Dynamic route-loader module path (`"aot/routes.client.mjs"`) when routes exist.
+    #[napi(getter)]
+    pub fn js_client_routes_entry(&self) -> napi::Result<Option<String>> {
+        Ok(self
+            .active()?
+            .js_client_output()
+            .and_then(|out| out.routes_entry.clone()))
+    }
+
+    /// Split AOT client ESM files and `.d.mts` declarations as alternating
+    /// `[path, content, ...]`.
+    #[napi(getter)]
+    pub fn js_client_files(&self) -> napi::Result<Option<Vec<String>>> {
+        Ok(self.active()?.js_client_output().map(|out| {
+            out.files
+                .iter()
+                .flat_map(|f| [f.path.clone(), f.content.clone()])
+                .collect()
+        }))
+    }
+
     /// Exact opt-in browser runtime capabilities required by this protocol.
     #[napi]
     pub fn required_capabilities(&self) -> napi::Result<JsRequiredCapabilities> {
@@ -148,16 +158,9 @@ impl JsPreparedBuild {
     pub fn finish(&mut self, options: JsFinishBuildOptions) -> napi::Result<JsBuildResult> {
         let emit_cfg = JsEmitConfig {
             emit_ssr: options.emit_js_ssr.unwrap_or(self.emit_js_ssr),
-            emit_client: options.emit_js_client.unwrap_or(self.emit_js_client),
-            client_runtime_specifier: options
-                .js_client_runtime_specifier
-                .or_else(|| self.js_client_runtime_specifier.clone()),
         };
         if emit_cfg.emit_ssr {
             super::resolve_build_js_ssr_plugin(self.plugin)?;
-        }
-        if emit_cfg.emit_client {
-            super::resolve_build_js_client_plugin(self.plugin)?;
         }
         let sources = projection_sources(
             options.projection_manifests,

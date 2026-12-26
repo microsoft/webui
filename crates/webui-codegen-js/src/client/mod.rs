@@ -141,24 +141,26 @@ pub fn emit_client(
         Vec::with_capacity(2 + style_units.len() + components.len() * 2 + 4);
 
     styles::emit_shared_and_style_files(protocol, &style_units, &mut files);
-    let comp_ctx = ComponentEmitCtx {
-        style_units: &style_units,
-        comp_style_plans: &comp_style_plans,
-        component_stems: &component_stems,
-        runtime_spec,
-    };
-    emit_component_files(&components, &comp_ctx, &mut files)?;
-
     let known_set: BTreeSet<&str> = components.keys().copied().collect();
     let module_graph = graph::plan_client_module_graph(protocol, entry_name, &known_set)?;
-    let has_lazy = lazy::emit_lazy_files(
+    let lazy_out = lazy::emit_lazy_files(
         protocol,
         &known_set,
         &component_stems,
         runtime_spec,
         &mut files,
-    )?
-    .is_some();
+    )?;
+    let has_lazy = lazy_out.entry.is_some();
+
+    let comp_ctx = ComponentEmitCtx {
+        style_units: &style_units,
+        comp_style_plans: &comp_style_plans,
+        component_stems: &component_stems,
+        owner_exported_blocks: &lazy_out.owner_exported_blocks,
+        runtime_spec,
+    };
+    emit_component_files(&components, &comp_ctx, &mut files)?;
+
     emit_entry_file(
         &module_graph.entry_components,
         &component_stems,
@@ -228,6 +230,7 @@ struct ComponentEmitCtx<'a> {
     style_units: &'a BTreeMap<String, StyleUnitInfo>,
     comp_style_plans: &'a BTreeMap<String, ComponentStylePlan>,
     component_stems: &'a HashMap<&'a str, String>,
+    owner_exported_blocks: &'a HashMap<String, BTreeSet<usize>>,
     runtime_spec: &'a str,
 }
 
@@ -237,12 +240,22 @@ fn emit_component_files(
     files: &mut Vec<JsClientFile>,
 ) -> Result<(), CodegenError> {
     let comp_decl = emit_component_declaration(ctx.runtime_spec);
+    let empty_exports = BTreeSet::new();
     for (&tag, &data) in components {
         let meta = parse_meta::parse_component_meta(tag, &data.template_json)?;
+        let exported = ctx.owner_exported_blocks.get(tag).unwrap_or(&empty_exports);
+        for &bi in exported {
+            if bi >= meta.blocks.len() {
+                return Err(CodegenError::InvalidProtocol(format!(
+                    "lazy fragment references owner block b[{bi}] out of bounds ({}) on <{tag}>",
+                    meta.blocks.len()
+                )));
+            }
+        }
         let mut imports = RuntimeImports::default();
         imports.need("_reg");
         let mut body = String::with_capacity(1024);
-        emit_block::emit_component(&mut body, 0, &meta, data.ssr_only_html, &mut imports)?;
+        emit_block::emit_component(&mut body, &meta, data.ssr_only_html, exported, &mut imports)?;
 
         let style_plan = ctx
             .comp_style_plans
@@ -277,6 +290,16 @@ fn emit_component_files(
         comp_js.push_str("let _done;\nexport function register(){if(_done)return;_done=1;_reg({");
         push_js_string(&mut comp_js, tag);
         comp_js.push_str(":_c0},componentStyles,buildId);}\n");
+        if !exported.is_empty() {
+            comp_js.push_str("export const _ob={");
+            for (ei, &bi) in exported.iter().enumerate() {
+                if ei > 0 {
+                    comp_js.push(',');
+                }
+                let _ = write!(comp_js, "{bi}:_b0_{bi}");
+            }
+            comp_js.push_str("};\n");
+        }
 
         let stem = ctx.component_stems.get(tag).map_or(tag, String::as_str);
         files.push(JsClientFile {

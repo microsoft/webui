@@ -75,6 +75,10 @@ pub enum WebUIError {
     #[error("rendering error")]
     Rendering(#[from] webui_handler::HandlerError),
 
+    /// Build-time AOT JavaScript client codegen failure.
+    #[error("AOT client JS codegen error: {0}")]
+    JsClientCodegen(Box<webui_codegen_js::CodegenError>),
+
     /// Invalid build-option configuration.
     #[error("Invalid build options: {0}")]
     InvalidBuildOptions(String),

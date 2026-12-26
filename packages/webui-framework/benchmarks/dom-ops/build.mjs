@@ -117,10 +117,9 @@ async function buildWebuiLightAotApp({ distDir }) {
       entry: "index.html",
       minify: true,
       plugin: "webui",
-      emitJsClient: true,
     });
     if (!built.jsClientFiles || !built.jsClientEntry) {
-      throw new Error("buildWebuiProtocol({ emitJsClient: true }) did not return split jsClientFiles");
+      throw new Error("buildWebuiProtocol({ plugin: 'webui' }) did not return split jsClientFiles");
     }
     for (const [relPath, content] of Object.entries(built.jsClientFiles)) {
       const dest = resolve(stagingDir, relPath);

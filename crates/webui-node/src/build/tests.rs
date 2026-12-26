@@ -767,7 +767,7 @@ fn build_and_prepared_build_expose_required_capabilities() -> Result<(), Box<dyn
 }
 
 #[test]
-fn build_and_standalone_emit_js_client_match_and_validate_plugin(
+fn build_prepared_build_and_standalone_emit_js_client_match_by_default(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::TempDir::new()?;
     std::fs::write(dir.path().join("index.html"), "<item-list></item-list>")?;
@@ -777,18 +777,16 @@ fn build_and_standalone_emit_js_client_match_and_validate_plugin(
     )?;
     std::fs::write(dir.path().join("item-list.ts"), "export {};")?;
 
-    let mut opts = projection_build_options(dir.path());
-    opts.emit_js_client = Some(true);
-    let built = build(opts)?;
+    let built = build(projection_build_options(dir.path()))?;
     let entry_path = built
         .js_client_entry
         .as_deref()
-        .ok_or("missing js_client_entry from build({ emitJsClient: true })")?;
+        .ok_or("missing default js_client_entry from build({ plugin: 'webui' })")?;
     assert_eq!(entry_path, webui::AOT_ENTRY_MODULE_PATH);
     let in_memory = built
         .js_client_files
         .as_ref()
-        .ok_or("missing js_client_files from build({ emitJsClient: true })")?;
+        .ok_or("missing default js_client_files from build({ plugin: 'webui' })")?;
     fn find_file<'a>(files: &'a [String], target: &str) -> Option<&'a str> {
         files
             .chunks_exact(2)
@@ -810,19 +808,19 @@ fn build_and_standalone_emit_js_client_match_and_validate_plugin(
     assert_eq!(standalone.entry, entry_path);
     assert_eq!(standalone.files, *in_memory);
 
-    // PreparedBuild finish({ emitJsClient: true }) also emits identical split output.
+    // PreparedBuild exposes split AOT client files before bundling and emits identical output on finish().
     let mut prepared = prepare_build(projection_build_options(dir.path()))?;
-    let finished = prepared.finish(JsFinishBuildOptions {
-        emit_js_client: Some(true),
-        ..Default::default()
-    })?;
+    assert_eq!(prepared.js_client_entry()?.as_deref(), Some(entry_path));
+    assert!(prepared.js_client_files()?.is_some());
+    let finished = prepared.finish(JsFinishBuildOptions::default())?;
     assert_eq!(finished.js_client_entry.as_deref(), Some(entry_path));
     assert_eq!(finished.js_client_files.as_ref(), Some(in_memory));
 
-    // Rejects non-webui plugin.
-    let mut bad_opts = projection_build_options(dir.path());
-    bad_opts.plugin = None;
-    bad_opts.emit_js_client = Some(true);
-    assert!(build(bad_opts).is_err());
+    // Plain SSR builds (plugin: None) omit AOT client modules cleanly.
+    let mut plain_opts = projection_build_options(dir.path());
+    plain_opts.plugin = None;
+    let plain = build(plain_opts)?;
+    assert!(plain.js_client_entry.is_none());
+    assert!(plain.js_client_files.is_none());
     Ok(())
 }
