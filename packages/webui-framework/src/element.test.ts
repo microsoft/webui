@@ -495,5 +495,54 @@ describe('downstream Step 3 regressions', () => {
     await res;
     assert.equal(loaded, 1);
   });
+
+  test('noopAotHost implements STREAMING_BOUNDARY_ACTIVATE returning ACTIVATION_STATIC_HOST_OPT_OUT', async () => {
+    const { staticHosts } = await import('./static-hosts.js');
+    const { bindAotStaticHostBridge } = await import('./static-hosts-contract.js');
+    const { aotRegistry } = await import('./element/registry.js');
+    const {
+      ACTIVATION_STATIC_HOST_OPT_OUT,
+      STREAMING_BOUNDARY_ABANDON,
+      STREAMING_BOUNDARY_ACTIVATE,
+    } = await import('./streaming-mode.js');
+    const defined = new Map<string, CustomElementConstructor>();
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (t: string) => defined.get(t),
+        define: (t: string, c: CustomElementConstructor) => { defined.set(t, c); },
+      },
+    });
+    try {
+      bindAotStaticHostBridge({
+        Base: HTMLElement,
+        define: () => {},
+        mount: () => {},
+        prime: () => {},
+        attrRoot: () => undefined,
+        hasPending: () => false,
+        setHook: () => {},
+      });
+      aotRegistry.set('empty-stream-host', {
+        th: 1,
+        r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never) },
+      } as never);
+      staticHosts();
+      const Ctor = defined.get('empty-stream-host') as (new () => HTMLElement & {
+        [STREAMING_BOUNDARY_ACTIVATE](): number;
+        [STREAMING_BOUNDARY_ABANDON](): void;
+      }) | undefined;
+      assert.ok(Ctor, 'empty scriptless host should be defined');
+      const el = new Ctor!();
+      assert.equal(typeof el[STREAMING_BOUNDARY_ACTIVATE], 'function');
+      assert.equal(el[STREAMING_BOUNDARY_ACTIVATE](), ACTIVATION_STATIC_HOST_OPT_OUT);
+      assert.equal(typeof el[STREAMING_BOUNDARY_ABANDON], 'function');
+      assert.doesNotThrow(() => el[STREAMING_BOUNDARY_ABANDON]());
+    } finally {
+      aotRegistry.delete('empty-stream-host');
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+    }
+  });
 });
 

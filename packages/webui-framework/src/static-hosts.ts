@@ -18,6 +18,11 @@ import {
   WEBUI_SET_STATE_KEY,
 } from './element/dom.js';
 import { aotStaticHostBridge } from './static-hosts-contract.js';
+import {
+  ACTIVATION_STATIC_HOST_OPT_OUT,
+  STREAMING_BOUNDARY_ABANDON,
+  STREAMING_BOUNDARY_ACTIVATE,
+} from './streaming-mode.js';
 import type { AotComponentSpec, AotHost } from './element/aot-types.js';
 
 function applyNoopPending(host: HTMLElement): void {
@@ -44,6 +49,12 @@ function noopAotHost(): CustomElementConstructor {
       applyNoopPending(this);
       notifyStaticHost(this);
     }
+    [STREAMING_BOUNDARY_ACTIVATE](): number {
+      applyNoopPending(this);
+      notifyStaticHost(this);
+      return ACTIVATION_STATIC_HOST_OPT_OUT;
+    }
+    [STREAMING_BOUNDARY_ABANDON](): void {}
   };
 }
 
