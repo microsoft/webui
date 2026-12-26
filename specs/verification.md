@@ -47,7 +47,7 @@ artifact:
 - **Nightly CI (`.github/workflows/nightly-verification.yml`, daily 06:00 UTC +
   `workflow_dispatch`):** standalone `verification/rust/` suite at 10,000 cases (`proptest`,
   `differential_oracle`, `fuzz_corpus_replay`, `stateright_*`), strict-provenance **Miri** on
-  `webui-ffi`, timed **`cargo-fuzz`** across all 6 targets, **Verus** unbounded
+  `webui-ffi`, timed **`cargo-fuzz`** across all 7 targets, **Verus** unbounded
   Z3 proofs (`verification/verus/src/lib.rs`), **TLA-ts** exhaustive TypeScript
   state-machine models (`verification/tla/*.tla`), **`cargo-mutants`** mutation
   audits, and full **Chromium + Firefox + WebKit** Level-1 conformance.

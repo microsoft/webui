@@ -94,6 +94,16 @@ export interface RouterConfig {
    */
   loaders?: Record<string, () => Promise<unknown>>;
 
+  /**
+   * Optional Build-time AOT client route loader (e.g. `loadRouteAotClient` from
+   * generated `aot/routes.client.mjs`).
+   *
+   * Invoked on initial startup and before every soft navigation so split
+   * per-route AOT component modules are dynamically imported and registered
+   * before the route chain mounts.
+   */
+  aotRoutes?: (path: string) => Promise<unknown>;
+
   /** JSON by default. Select ndjson() for two-phase partial responses. */
   transport?: PartialTransport;
   /** Deadline for the whole partial response, including deferred state. */

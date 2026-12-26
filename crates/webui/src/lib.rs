@@ -73,8 +73,12 @@ extern crate self as webui;
 
 // Re-export core types from downstream crates
 pub use webui_codegen_js::{
-    emit as emit_js_ssr, emit_declaration as emit_js_ssr_declaration,
-    emit_from_protobuf as emit_js_ssr_from_protobuf, CodegenError, JsSsrOptions, JsSsrPlugin,
+    emit as emit_js_ssr, emit_client as emit_js_client,
+    emit_client_from_protobuf as emit_js_client_from_protobuf,
+    emit_declaration as emit_js_ssr_declaration, emit_from_protobuf as emit_js_ssr_from_protobuf,
+    CodegenError, JsClientFile, JsClientOptions, JsClientOutput, JsSsrOptions, JsSsrPlugin,
+    AOT_ENTRY_MODULE_PATH, AOT_ROUTES_MODULE_PATH, DEFAULT_CLIENT_ENTRY,
+    DEFAULT_CLIENT_RUNTIME_SPECIFIER,
 };
 #[doc(hidden)]
 pub use webui_handler::aot_runtime;

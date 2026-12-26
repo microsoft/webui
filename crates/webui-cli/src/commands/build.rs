@@ -54,6 +54,14 @@ pub struct BuildArgs {
     /// zero native addon required; runs on Node, Bun, Deno, and edge runtimes.
     #[arg(long)]
     pub emit_js_ssr: bool,
+
+    /// Emit split ahead-of-time JavaScript ESM client modules (`aot/entry.client.mjs`,
+    /// `aot/components/<tag>.client.mjs`, `aot/styles/<id>.client.mjs`, and for routed
+    /// apps `aot/routes/<slug>.client.mjs` + `aot/routes.client.mjs`, each with `.d.mts`)
+    /// into `--modules-out` (defaulting to `--out`). Zero `eval`, strict CSP &
+    /// Trusted Types compliant; requires `--plugin webui`.
+    #[arg(long)]
+    pub emit_js_client: bool,
 }
 
 /// Derive `(module_filename, declaration_filename)` for `--emit-js-ssr` from the
@@ -67,6 +75,18 @@ fn js_ssr_output_names(protocol_name: &std::ffi::OsStr) -> (OsString, OsString) 
     let mut decl_name = stem.to_os_string();
     decl_name.push(".ssr.d.mts");
     (module_name, decl_name)
+}
+
+fn resolve_js_client_plugin(plugin: Option<Plugin>) -> Result<()> {
+    match plugin {
+        Some(Plugin::WebUI) => Ok(()),
+        Some(other) => anyhow::bail!(
+            "--emit-js-client requires `--plugin webui`, not `--plugin {other}`.\nhelp: Omit --emit-js-client or build with `--plugin webui`."
+        ),
+        None => anyhow::bail!(
+            "--emit-js-client requires `--plugin webui`.\nhelp: Pass `--plugin webui` alongside `--emit-js-client`."
+        ),
+    }
 }
 
 fn resolve_js_ssr_plugin(plugin: Option<Plugin>) -> Result<webui::JsSsrPlugin> {
@@ -108,6 +128,7 @@ struct OutputValidation<'a> {
     modules_out: &'a Path,
     protocol_name: &'a std::ffi::OsStr,
     js_ssr_names: Option<&'a (OsString, OsString)>,
+    js_client_output: Option<&'a webui::JsClientOutput>,
     metafile: Option<&'a Path>,
 }
 
@@ -118,8 +139,9 @@ fn validate_output_file_names(
     let out_dir = layout.out_dir;
     let modules_out = layout.modules_out;
     let mut paths = OutputPathSet::with_capacity(
-        4 + result.css_files.len()
+        6 + result.css_files.len()
             + result.component_asset_files.len()
+            + layout.js_client_output.map_or(0, |c| c.files.len())
             + usize::from(layout.metafile.is_some()),
     );
     paths.insert(&out_dir.join(layout.protocol_name))?;
@@ -129,6 +151,16 @@ fn validate_output_file_names(
                 anyhow::bail!(
                     "generated JS SSR output '{}' collides with another build output.",
                     Path::new(name).display()
+                );
+            }
+        }
+    }
+    if let Some(client_out) = layout.js_client_output {
+        for file in &client_out.files {
+            if !paths.insert(&modules_out.join(&file.path))? {
+                anyhow::bail!(
+                    "generated JS client output '{}' collides with another build output.",
+                    file.path
                 );
             }
         }
@@ -271,6 +303,14 @@ fn run(args: &BuildArgs) -> Result<()> {
     let js_ssr_names = args
         .emit_js_ssr
         .then(|| js_ssr_output_names(&protocol_name));
+    if args.emit_js_client {
+        resolve_js_client_plugin(args.app_args.plugin)?;
+        if !args.emit_component_assets.is_empty() {
+            anyhow::bail!(
+                "--emit-js-client cannot be combined with --emit-component-assets: emitted component assets carry interpreted runtime metadata. Omit --emit-js-client when emitting component assets."
+            );
+        }
+    }
 
     let mut build_options = args.app_args.to_build_options(&app)?;
     build_options.component_asset_roots = args.emit_component_assets.clone();
@@ -295,12 +335,27 @@ fn run(args: &BuildArgs) -> Result<()> {
         ),
         None => None,
     };
+    let js_client_output = if args.emit_js_client {
+        Some(
+            webui::emit_js_client(
+                &result.protocol,
+                &webui::JsClientOptions {
+                    entry: args.app_args.entry.clone(),
+                    ..webui::JsClientOptions::default()
+                },
+            )
+            .with_context(|| "Failed to emit split AOT JS client modules")?,
+        )
+    } else {
+        None
+    };
     validate_output_file_names(
         &OutputValidation {
             out_dir: &out_dir,
             modules_out,
             protocol_name: &protocol_name,
             js_ssr_names: js_ssr_names.as_ref(),
+            js_client_output: js_client_output.as_ref(),
             metafile: metafile.as_deref(),
         },
         &result,
@@ -327,6 +382,17 @@ fn run(args: &BuildArgs) -> Result<()> {
                 )
             },
         )?;
+    }
+    if let Some(client_out) = &js_client_output {
+        for file in &client_out.files {
+            let dest = modules_out.join(&file.path);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("Failed to create {}", parent.display()))?;
+            }
+            fs::write(&dest, &file.content)
+                .with_context(|| format!("Failed to write {}", dest.display()))?;
+        }
     }
     for (name, content) in &result.css_files {
         fs::write(out_dir.join(name), content)
@@ -423,7 +489,8 @@ fn run(args: &BuildArgs) -> Result<()> {
             .map(|module| module.files().count())
             .sum::<usize>()
         + usize::from(metafile_written)
-        + if js_ssr_names.is_some() { 2 } else { 0 };
+        + if js_ssr_names.is_some() { 2 } else { 0 }
+        + js_client_output.as_ref().map_or(0, |c| c.files.len());
     output::success(&format!(
         "Wrote {}",
         console::style(Path::new(&protocol_name).display()).bold()
@@ -433,6 +500,14 @@ fn run(args: &BuildArgs) -> Result<()> {
             "Wrote {} and {}",
             console::style(Path::new(module_name).display()).bold(),
             console::style(Path::new(decl_name).display()).bold()
+        ));
+    }
+    if let Some(client_out) = &js_client_output {
+        output::success(&format!(
+            "Wrote {} ({} split AOT client files) to {}",
+            console::style(&client_out.entry).bold(),
+            console::style(client_out.files.len()).bold(),
+            console::style(modules_out.display()).bold()
         ));
     }
 
@@ -477,6 +552,7 @@ pub fn build(app: &std::path::Path, out: &std::path::Path, entry: &str) -> Resul
         metafile: None,
         theme: None,
         emit_js_ssr: false,
+        emit_js_client: false,
     })
 }
 
@@ -569,6 +645,7 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         })
         .unwrap();
 
@@ -602,6 +679,7 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         }
     }
 
@@ -685,6 +763,7 @@ mod tests {
             metafile: Some(out_dir.path().join("component-assets.meta.json")),
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         })
         .unwrap();
 
@@ -763,6 +842,7 @@ mod tests {
             metafile: Some(metafile.clone()),
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         })
         .unwrap();
 
@@ -818,6 +898,7 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         });
 
         assert!(result.is_err());
@@ -858,6 +939,7 @@ mod tests {
             metafile: Some(collision.clone()),
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         });
 
         assert!(result.is_err());
@@ -905,6 +987,7 @@ mod tests {
             metafile: Some(real_out.join("protocol.bin")),
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         });
 
         assert!(result.is_err());
@@ -952,6 +1035,7 @@ mod tests {
             metafile: Some(target.join("protocol.bin")),
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         });
 
         assert!(result.is_err());
@@ -998,6 +1082,7 @@ mod tests {
             metafile: Some(metafile_alias),
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         });
 
         assert!(result.is_err());
@@ -1042,6 +1127,7 @@ mod tests {
             metafile: Some(metafile),
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         });
 
         assert!(result.is_err());
@@ -1077,6 +1163,7 @@ mod tests {
             metafile: Some(out_dir.path().join("meta.json")),
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         })
         .unwrap();
 
@@ -1114,6 +1201,7 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         }
     }
 
@@ -1296,6 +1384,7 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         });
 
         let error = result.unwrap_err();
@@ -1337,6 +1426,7 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         })
         .unwrap();
 
@@ -1468,6 +1558,7 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         })
         .unwrap();
 
@@ -1545,6 +1636,7 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         })
         .unwrap();
 
@@ -1627,6 +1719,7 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         })
         .unwrap();
 
@@ -1701,6 +1794,7 @@ mod tests {
                     .to_string(),
             ),
             emit_js_ssr: false,
+            emit_js_client: false,
         });
 
         let err = result.expect_err("missing theme token must fail");
@@ -1747,6 +1841,7 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         })
         .unwrap();
 
@@ -1842,6 +1937,7 @@ mod tests {
             modules_out: None,
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         };
         execute(&link_args).unwrap();
 
@@ -1895,6 +1991,7 @@ mod tests {
             modules_out: None,
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         };
         execute(&style_args).unwrap();
         let style_proto =
@@ -1930,6 +2027,7 @@ mod tests {
             modules_out: None,
             theme: None,
             emit_js_ssr: false,
+            emit_js_client: false,
         };
         execute(&module_args).unwrap();
         let module_proto = WebUIProtocol::from_protobuf(
@@ -1977,6 +2075,7 @@ mod tests {
             modules_out: None,
             theme: None,
             emit_js_ssr: true,
+            emit_js_client: false,
         };
         run(&args).unwrap();
 
@@ -2127,11 +2226,120 @@ void [html, bytes, step, partial, tmpls, toks, customHtml];
             modules_out: None,
             theme: None,
             emit_js_ssr: true,
+            emit_js_client: false,
         })
         .unwrap_err();
         assert!(
             err.to_string().contains("--emit-js-ssr"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_build_emit_js_client_writes_esm_and_declaration() {
+        let app_dir = create_app_dir(&[
+            ("index.html", "<my-card></my-card>"),
+            (
+                "my-card.html",
+                r#"<template><div class="card"><h1>{{title}}</h1><for each="item in items" key="{{item.id}}"><span>{{item.name}}</span></for></div></template>"#,
+            ),
+            ("my-card.ts", "export class MyCard {}"),
+        ]);
+        let out_dir = TempDir::new().unwrap();
+        let modules_dir = out_dir.path().join("gen");
+
+        run(&BuildArgs {
+            app_args: AppArgs {
+                app: app_dir.path().to_path_buf(),
+                entry: "index.html".to_string(),
+                css: CssStrategy::Style,
+                dom: DomStrategy::Light,
+                css_bundle: false,
+                plugin: Some(Plugin::WebUI),
+                components: Vec::new(),
+                projection_manifests: Vec::new(),
+                asset_file_name_template: DEFAULT_ASSET_FILE_NAME_TEMPLATE.to_string(),
+                asset_base: None,
+                component_modules: Vec::new(),
+                legal_comments: LegalComments::Inline,
+                minify: false,
+                keep_client_templates: false,
+            },
+            out: out_dir.path().join("app.bin"),
+            emit_component_assets: Vec::new(),
+            metafile: None,
+            modules_out: Some(modules_dir.clone()),
+            theme: None,
+            emit_js_ssr: false,
+            emit_js_client: true,
+        })
+        .unwrap();
+
+        let entry_mjs = modules_dir.join("aot/entry.client.mjs");
+        let entry_dmts = modules_dir.join("aot/entry.client.d.mts");
+        let comp_mjs = modules_dir.join("aot/components/my-card.client.mjs");
+        let comp_dmts = modules_dir.join("aot/components/my-card.client.d.mts");
+        assert!(
+            entry_mjs.exists(),
+            "expected aot/entry.client.mjs in --modules-out"
+        );
+        assert!(
+            entry_dmts.exists(),
+            "expected aot/entry.client.d.mts in --modules-out"
+        );
+        assert!(
+            comp_mjs.exists(),
+            "expected aot/components/my-card.client.mjs in --modules-out"
+        );
+        assert!(
+            comp_dmts.exists(),
+            "expected aot/components/my-card.client.d.mts in --modules-out"
+        );
+        let entry_code = fs::read_to_string(&entry_mjs).unwrap();
+        assert!(entry_code.contains("./components/my-card.client.mjs"));
+        assert!(entry_code.contains("export function registerAotClient()"));
+        let comp_code = fs::read_to_string(&comp_mjs).unwrap();
+        assert!(comp_code.contains("_o.name"));
+        assert!(!comp_code.contains("eval("));
+        let decl = fs::read_to_string(&entry_dmts).unwrap();
+        assert!(decl.contains("export function registerAotClient(): void;"));
+    }
+
+    #[test]
+    fn test_build_emit_js_client_requires_webui_plugin() {
+        let app_dir = create_app_dir(&[("index.html", "<div>{{msg}}</div>")]);
+        let out_dir = TempDir::new().unwrap();
+        for plugin in [None, Some(Plugin::FastV3)] {
+            let err = run(&BuildArgs {
+                app_args: AppArgs {
+                    app: app_dir.path().to_path_buf(),
+                    entry: "index.html".to_string(),
+                    css: CssStrategy::Link,
+                    dom: DomStrategy::Shadow,
+                    css_bundle: false,
+                    plugin,
+                    components: Vec::new(),
+                    projection_manifests: Vec::new(),
+                    asset_file_name_template: DEFAULT_ASSET_FILE_NAME_TEMPLATE.to_string(),
+                    asset_base: None,
+                    component_modules: Vec::new(),
+                    legal_comments: LegalComments::Inline,
+                    minify: false,
+                    keep_client_templates: false,
+                },
+                out: out_dir.path().to_path_buf(),
+                emit_component_assets: Vec::new(),
+                metafile: None,
+                modules_out: None,
+                theme: None,
+                emit_js_ssr: false,
+                emit_js_client: true,
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("--emit-js-client"),
+                "unexpected error for plugin {plugin:?}: {err}"
+            );
+        }
     }
 }

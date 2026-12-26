@@ -1,0 +1,230 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+/**
+ * Runtime interfaces for Build-time AOT Client JS compiled modules.
+ *
+ * Kept intentionally small and monomorphic so V8 stores compiled views and
+ * leaf `<for>` rows with fixed hidden classes and minimal heap overhead.
+ */
+
+import type { ComponentStyles } from '../element/style-catalog.js';
+import type { PathSpec, CompiledShadowRootInit, VirtualPlanV1 } from '../template-types.js';
+
+export type { ComponentStyles };
+
+/** Static template HTML container registered with the Trusted Types `'webui'` policy. */
+export interface AotHtmlBox {
+  readonly h: string;
+}
+
+/** Linked lexical scope frame for general `<for>` repeat items. */
+export interface AotScope {
+  /** Repeat item variable name (`itemVar`). */
+  n: string;
+  /** Current item value. */
+  v: unknown;
+  /** Enclosing `<for>` scope frame, if any. */
+  p?: AotScope;
+  /** Originating general `<for>` block spec (used for recursive cycle detection). */
+  b?: AotBlockSpec;
+  /** False while an SSR repeat item is preserved without its collection state. */
+  k?: boolean;
+  /** True when hydrated from partial projected SSR state. */
+  pr?: boolean;
+  /** Pending update mode (`0` = settled, `1` = scoped, `2` = full). */
+  u?: 0 | 1 | 2;
+}
+
+/** Mutable ownership state for one raw HTML (`{{{...}}}`) binding. */
+export interface AotRawState {
+  e: Comment;
+  v?: string;
+}
+
+/** Direct removable DOM event listener (zero per-binding closures). */
+export interface AotListener extends EventListenerObject {
+  readonly o: AotHost;
+  readonly t: EventTarget;
+  readonly e: string;
+  readonly c: boolean;
+  readonly m: (...args: unknown[]) => unknown;
+  readonly d: 0 | 1 | ((h: AotHost, m: (...args: unknown[]) => unknown, ev: Event, s?: AotScope) => void);
+  readonly s: AotScope | undefined;
+}
+
+/** Compiled patch function for a general block or root section. */
+export type AotPatchFn = (
+  host: AotHost,
+  view: AotView,
+  scope: AotScope | undefined,
+  dirtyRoot: string | undefined,
+  requireKnown: boolean,
+  full?: boolean,
+) => void;
+
+/** Compiled general section descriptor (component root, `<if>`, or non-leaf `<for>`). */
+export interface AotBlockSpec {
+  readonly h: AotHtmlBox;
+  m(
+    host: AotHost,
+    scope: AotScope | undefined,
+    parent: AotView | undefined,
+    container: (ParentNode & Node) | null,
+    staging?: DocumentFragment | Element,
+  ): AotView;
+  y(
+    host: AotHost,
+    root: Node,
+    scope: AotScope | undefined,
+    rangeStart?: Node,
+    rangeEnd?: Node | null,
+  ): AotView;
+  p: AotPatchFn;
+  /** Present (`1`) when static HTML is empty (provisional empty-SSR `<if>` tracking). */
+  readonly e?: 1;
+  /** Compiler-verified `Object.is` row identity-skip flag (`3`). */
+  readonly fs?: 3;
+}
+
+/** Root section descriptor (`m` may be `0` when the compiler elided an SSR-only root). */
+export type AotRootBlockSpec = Omit<AotBlockSpec, 'm'> & {
+  readonly m: 0 | AotBlockSpec['m'];
+};
+
+/** Single-object monomorphic leaf `<for>` row (`n` = live root Element, `v` = last item). */
+export interface AotLeafRow {
+  n: Element;
+  v: unknown;
+}
+
+/** Compiled fast leaf `<for>` row descriptor (zero `ScopeFrame`/`AotView` per row). */
+export interface AotLeafSpec {
+  m(item: unknown): AotLeafRow;
+  p(row: AotLeafRow, item: unknown): void;
+  y(startMarker: Comment, item: unknown, known: boolean): AotLeafRow | null;
+}
+
+export type AotKeyFn = 0 | ((item: unknown) => unknown);
+export type AotKey = string | number;
+
+/** Fast leaf `<for>` repeat state. */
+export interface AotLeafRepeat {
+  /** `0` = leaf row repeat. */
+  readonly f: 0;
+  readonly b: AotLeafSpec;
+  readonly k: AotKeyFn;
+  c: (ParentNode & Node) | null;
+  a: Comment | null;
+  readonly col: PathSpec;
+  s?: AotScope;
+  readonly rs: AotLeafRow[];
+  ks: AotKey[];
+  nk: AotKey[];
+  mp?: Map<AotKey, number>;
+  w?: boolean;
+  y?: boolean;
+  pr?: boolean;
+  /** Optional compiled virtualizer plan (`VirtualPlanV1`). */
+  vp?: VirtualPlanV1;
+  /** Optional resolved scroll-root element for `vp.sr = [nodeIndex]`. */
+  vs?: Element | null;
+  /** Optional compiled AOT `virtual-sticky` row predicate (`vp.sk`). */
+  vsk?: (host: AotHost, scope: AotScope) => boolean;
+  /** Opaque runtime virtualizer host state owned by `aot-virtual.js`. */
+  vh?: unknown;
+}
+
+/** General `<for>` repeat state (supports nested `<if>`, `<for>`, custom elements, events, refs). */
+export interface AotGeneralRepeat {
+  /** `1` = general block repeat. */
+  readonly f: 1;
+  readonly b: AotBlockSpec;
+  readonly iv: string;
+  readonly k: AotKeyFn;
+  c: (ParentNode & Node) | null;
+  a: Comment | null;
+  s?: AotScope;
+  o: AotView;
+  readonly col: PathSpec;
+  readonly rs: AotView[];
+  ks: AotKey[];
+  nk: AotKey[];
+  mp?: Map<AotKey, number>;
+  w?: boolean;
+  y?: boolean;
+  r?: boolean;
+  /** Optional compiled virtualizer plan (`VirtualPlanV1`). */
+  vp?: VirtualPlanV1;
+  /** Optional resolved scroll-root element for `vp.sr = [nodeIndex]`. */
+  vs?: Element | null;
+  /** Optional compiled AOT `virtual-sticky` row predicate (`vp.sk`). */
+  vsk?: (host: AotHost, scope: AotScope) => boolean;
+  /** Optional active `virtual-sticky` row view owned by `aot-virtual.js`. */
+  vst?: AotView;
+  /** Opaque runtime virtualizer host state owned by `aot-virtual.js`. */
+  vh?: unknown;
+}
+
+export type AotRepeat = AotLeafRepeat | AotGeneralRepeat;
+
+/** Live view instance for a component root or general `<if>`/`<for>` block. */
+export interface AotView {
+  p?: AotView;
+  c: (ParentNode & Node) | null;
+  n: Node[];
+  s?: AotScope;
+  t: (Node | undefined)[];
+  rw?: (AotRawState | undefined)[];
+  cd: (AotView | Comment | undefined)[];
+  rp: AotRepeat[];
+  an?: Comment;
+  rf?: (string | Node)[];
+  ls?: AotListener | AotListener[];
+  up: AotPatchFn;
+}
+
+import type { FormHydrationState } from '../form-preservation.js';
+
+export type AotFormHooks = () => readonly [
+  enter: (root: ShadowRoot | HTMLElement, host: HTMLElement, guard: boolean) => FormHydrationState,
+  leave: (root: ShadowRoot | HTMLElement, host: HTMLElement, state: FormHydrationState, ok?: boolean) => void,
+];
+
+/** Top-level compiled AOT descriptor for one custom-element tag. */
+export interface AotComponentSpec {
+  readonly r: AotRootBlockSpec;
+  readonly sd?: 1 | CompiledShadowRootInit;
+  readonly tr?: readonly string[];
+  readonly ta?: readonly string[];
+  readonly ds?: readonly string[] | 1;
+  readonly th?: 1;
+  readonly fc?: AotFormHooks;
+  readonly st?: 1;
+  readonly nb?: 1;
+  readonly hl?: 1;
+  readonly se?: 1;
+  readonly wp?: 1 | 2 | 3 | 4;
+  readonly dk?: readonly string[];
+  /** Static HTML boxes owned by this component, frozen and registered at `registerAotTemplates` time. */
+  readonly bs?: readonly AotHtmlBox[];
+}
+
+/** Minimal host contract consumed by AOT runtime helpers. */
+export interface AotHost extends HTMLElement {
+  $ts?: Record<string, unknown>;
+  $pr?: Set<string>;
+  $ds?: Record<string, unknown>;
+  $us?: boolean;
+  $mp?: number;
+  /** Relaxed partial-state flag during active render pass. */
+  $x?: boolean;
+  /** `hasAuthoredMember` */
+  $a(key: string): boolean;
+  /** `hasStateRoot` */
+  $k(path: PathSpec, scope?: AotScope): boolean;
+  /** `isPartialScope` */
+  $i(path: PathSpec, scope?: AotScope): boolean;
+  /** `withBootstrap` */
+  $b(fn: () => void): void;
+}

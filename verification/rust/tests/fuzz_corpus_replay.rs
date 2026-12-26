@@ -9,15 +9,17 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
+use webui::{emit_js_client, emit_js_client_from_protobuf, JsClientOptions};
 use webui_css::{minify_css, CssMinifyOptions};
 use webui_handler::{BoundaryMode, Protocol, SessionOptions, StreamingSession, WebUIHandler};
 use webui_parser::{ComponentRegistration, HtmlParser};
-use webui_protocol::{html_scan, WebUIProtocol};
+use webui_protocol::{html_scan, ComponentData, WebUIProtocol};
 use webui_state::{JsonTapeBuf, StateSource};
 
 fn corpus_files(target: &str) -> Vec<Vec<u8>> {
@@ -158,6 +160,39 @@ fn replay_fuzz_preload_hoist_corpus() {
                 BoundaryMode::Final,
             );
             let _ = session.advance();
+        }
+    }
+}
+
+#[test]
+fn replay_fuzz_client_codegen_corpus() {
+    let seeds = corpus_files("fuzz_client_codegen");
+    assert!(!seeds.is_empty(), "expected client_codegen fuzz seeds");
+    let opts = JsClientOptions::default();
+    for data in seeds {
+        let _ = emit_js_client_from_protobuf(&data, &opts);
+        if let Ok(template_json) = std::str::from_utf8(&data) {
+            let mut components = HashMap::new();
+            components.insert(
+                "fuzz-box".to_owned(),
+                ComponentData {
+                    template_json: template_json.to_owned(),
+                    ..Default::default()
+                },
+            );
+            let proto = WebUIProtocol {
+                components,
+                build_id: "sha256:fuzz".to_owned(),
+                ..Default::default()
+            };
+            if let Ok(output) = emit_js_client(&proto, &opts) {
+                for file in &output.files {
+                    assert!(
+                        !file.content.contains("eval(") && !file.content.contains("new Function"),
+                        "AOT client codegen emitted forbidden dynamic code on fuzz seed"
+                    );
+                }
+            }
         }
     }
 }

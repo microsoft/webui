@@ -765,3 +765,64 @@ fn build_and_prepared_build_expose_required_capabilities() -> Result<(), Box<dyn
     assert!(stream_res.required_capabilities.streaming_static_hosts);
     Ok(())
 }
+
+#[test]
+fn build_and_standalone_emit_js_client_match_and_validate_plugin(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::TempDir::new()?;
+    std::fs::write(dir.path().join("index.html"), "<item-list></item-list>")?;
+    std::fs::write(
+        dir.path().join("item-list.html"),
+        "<template><for each=\"row in rows\" key=\"{{row.id}}\"><li>{{row.label}}</li></for></template>",
+    )?;
+    std::fs::write(dir.path().join("item-list.ts"), "export {};")?;
+
+    let mut opts = projection_build_options(dir.path());
+    opts.emit_js_client = Some(true);
+    let built = build(opts)?;
+    let entry_path = built
+        .js_client_entry
+        .as_deref()
+        .ok_or("missing js_client_entry from build({ emitJsClient: true })")?;
+    assert_eq!(entry_path, webui::AOT_ENTRY_MODULE_PATH);
+    let in_memory = built
+        .js_client_files
+        .as_ref()
+        .ok_or("missing js_client_files from build({ emitJsClient: true })")?;
+    fn find_file<'a>(files: &'a [String], target: &str) -> Option<&'a str> {
+        files
+            .chunks_exact(2)
+            .find(|pair| pair[0] == target)
+            .map(|pair| pair[1].as_str())
+    }
+    let entry_src =
+        find_file(in_memory, "aot/entry.client.mjs").ok_or("missing entry.client.mjs")?;
+    let entry_decl =
+        find_file(in_memory, "aot/entry.client.d.mts").ok_or("missing entry.client.d.mts")?;
+    let comp_src = find_file(in_memory, "aot/components/item-list.client.mjs")
+        .ok_or("missing item-list.client.mjs")?;
+    assert!(comp_src.contains("_o.label"));
+    assert!(entry_src.contains("./components/item-list.client.mjs"));
+    assert!(entry_src.contains("export function registerAotClient()"));
+    assert!(entry_decl.contains("registerAotClient"));
+
+    let standalone = emit_js_client(built.protocol, None)?;
+    assert_eq!(standalone.entry, entry_path);
+    assert_eq!(standalone.files, *in_memory);
+
+    // PreparedBuild finish({ emitJsClient: true }) also emits identical split output.
+    let mut prepared = prepare_build(projection_build_options(dir.path()))?;
+    let finished = prepared.finish(JsFinishBuildOptions {
+        emit_js_client: Some(true),
+        ..Default::default()
+    })?;
+    assert_eq!(finished.js_client_entry.as_deref(), Some(entry_path));
+    assert_eq!(finished.js_client_files.as_ref(), Some(in_memory));
+
+    // Rejects non-webui plugin.
+    let mut bad_opts = projection_build_options(dir.path());
+    bad_opts.plugin = None;
+    bad_opts.emit_js_client = Some(true);
+    assert!(build(bad_opts).is_err());
+    Ok(())
+}

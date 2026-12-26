@@ -428,6 +428,84 @@ describe('WebUIRouter', () => {
     });
   });
 
+  describe('aotRoutes loader integration', () => {
+    test('invokes aotRoutes on initial navigation with the current requestPath', async () => {
+      const seen: string[] = [];
+      const router = new WebUIRouter();
+      const previous = window.__webui;
+      window.__webui = {
+        chain: [],
+        css: [],
+        inventory: '',
+        nonce: '',
+        state: {},
+        styles: [],
+      };
+      try {
+        router.start({
+          aotRoutes: async (path) => {
+            seen.push(path);
+            return true;
+          },
+        });
+        await (router as any).startupNavigation;
+        assert.deepEqual(seen, ['/']);
+      } finally {
+        router.destroy();
+        window.__webui = previous;
+      }
+    });
+
+    test('invokes aotRoutes before mounting components during soft navigation', async () => {
+      const events: string[] = [];
+      const router = new WebUIRouter();
+      const origCustomElements = (globalThis as any).customElements;
+      const defined = new Set<string>();
+      (globalThis as any).customElements = {
+        get: (tag: string) => (defined.has(tag) ? class {} : undefined),
+      };
+      try {
+        Reflect.set(router, 'config', {
+          aotRoutes: async (path: string) => {
+            events.push(`aot:${path}`);
+            defined.add('aot-dashboard');
+            return true;
+          },
+        });
+        Reflect.set(router, 'navGeneration', 1);
+        Reflect.set(router, 'activeChain', []);
+        const origNavigateDoc = (router as any).navigateDocument;
+        const origMount = (router as any).mountComponent;
+        let fellBack = false;
+        (router as any).navigateDocument = () => { fellBack = true; };
+        (router as any).mountComponent = (_el: unknown, componentTag: string) => {
+          events.push(`mount:${componentTag}`);
+        };
+        try {
+          await (router as any).commitWithData(
+            {
+              path: '/dashboard?tab=metrics',
+              chain: [{ path: '/dashboard', component: 'aot-dashboard' }],
+              state: {},
+            },
+            '/dashboard?tab=metrics',
+            { tab: 'metrics' },
+            1,
+            0,
+          );
+          assert.deepEqual(events, ['aot:/dashboard?tab=metrics', 'mount:aot-dashboard']);
+          assert.equal(fellBack, false, 'defined AOT component should not trigger full-page fallback');
+        } finally {
+          (router as any).navigateDocument = origNavigateDoc;
+          (router as any).mountComponent = origMount;
+        }
+      } finally {
+        (globalThis as any).customElements = origCustomElements;
+        router.destroy();
+      }
+    });
+  });
+
   describe('boundary UI lifecycle', () => {
     test('rejects a settle that synchronously starts a newer boundary generation', () => {
       const router = new WebUIRouter();

@@ -2021,6 +2021,11 @@ webui build ./src --out ./dist --plugin=webui --minify
 # Note: rejects protocols with <if lazy> or virtualized <for> repeats; omit and use native SSR for those (see CLI reference).
 webui build ./src --out ./dist --plugin=webui --emit-js-ssr
 
+# Optional: also emit a split, code-splittable AOT ESM client module graph under aot/
+# (aot/entry.client.mjs, aot/components/<tag>.client.mjs, aot/styles/<id>.client.mjs, aot/lazy/*.client.mjs, and aot/routes/*.client.mjs)
+# Paired with @microsoft/webui-framework/aot.js (plus opt-in aot-form.js and aot-virtual.js); requires --plugin=webui (cannot combine with --emit-component-assets).
+webui build ./src --out ./dist --plugin=webui --emit-js-client
+
 # Inspect the compiled protocol
 webui inspect ./dist/protocol.bin
 ```
@@ -2048,7 +2053,7 @@ If the browser entry imports generated modules, use the
 
 For custom Node hosts, import `Protocol`, streaming APIs, and runtime types
 from `@microsoft/webui`. Build scripts import `build`, `prepareBuild`,
-`emitJsSsr`, `compileProjection`, `verifyRuntimeCapabilities`,
+`emitJsSsr`, `emitJsClient`, `compileProjection`, `verifyRuntimeCapabilities`,
 `assertClientCapabilities`, and compiler types from `@microsoft/webui/build.js`,
 not the root:
 
@@ -2057,6 +2062,22 @@ not the root:
   (`.ssr.mjs`) and `result.jsSsrDeclaration` (`.ssr.d.mts`) without re-decoding
   `protocol.bin`, or call `emitJsSsr(protocolBytes, { plugin, defaultEntry })`
   to emit `{ code, declaration }` from existing `protocol.bin` bytes.
+- **Programmatic AOT JS Client:** pass `emitJsClient: true` (with `plugin: 'webui'`)
+  to `build()` or `prepared.finish()` to receive split ES module outputs:
+  `result.jsClientEntry` (`"aot/entry.client.mjs"`), optional
+  `result.jsClientRoutesEntry` (`"aot/routes.client.mjs"` for routed apps), and
+  `result.jsClientFiles` (`Record<string, string>` containing per-component
+  `aot/components/<tag>.client.mjs`, per-style `aot/styles/<id>.client.mjs`,
+  `aot/entry.client.mjs`, and per-route `aot/routes/<slug>.client.mjs` + `.d.mts`),
+  or call `emitJsClient(protocolBytes, { entry?, runtimeSpecifier? })`. Pass
+  `registerAotClient` from `aot/entry.client.mjs` to
+  `startRuntime({ client: registerAotClient, ... })` (and load per-route modules
+  on demand via `loadRouteAotClient(path)` from `aot/routes.client.mjs` or
+  `router.start({ aotRoutes: loadRouteAotClient })`) alongside
+  `@microsoft/webui-framework/aot.js` (`WebUIElement`, `observable`, `attr`,
+  `startRuntime`, `staticHosts`, `renderCompletion`) for compiled client mount, SSR hydration,
+  and reactive updates under strict CSP and Trusted Types while shipping only
+  the components and styles used on each route.
 - **Build-time capability verification:** `built.requiredCapabilities` exposes
   `{ styles: 'link' | 'light-link' | 'style' | 'module' | null, styleStrategies: ('link' | 'light-link' | 'style' | 'module')[], staticHosts: boolean, streaming: boolean, streamingSpans: boolean, streamingStyles: boolean, streamingStaticHosts: boolean }`.
   Verify client bundles with `verifyRuntimeCapabilities(built, { metafile })` or

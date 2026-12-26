@@ -57,13 +57,22 @@ The **compiler** (`webui`, `webui-discovery`, `webui-parser`,
 `webui-protocol`, `webui-tokens`) owns source interpretation and the serialized
 artifact. The **handler** (`webui-handler`, `webui-state`,
 `webui-expressions`) owns request-scoped evaluation and output; it does not
-know how to find source files. The optional **AOT JS SSR emitter**
+know how to find source files. The optional **AOT JS emitter**
 (`webui-codegen-js`) compiles the finalized `protocol.bin` IR at build time
-into a self-contained, zero-`eval` ESM renderer (`*.ssr.mjs` + `*.ssr.d.mts`)
-for JavaScript and edge hosts without requiring a native runtime addon; it
-preserves the protocol's build identity, CSS/style closures, state projection,
-and hydration/streaming wire contract while remaining an explicit build-time
-target outside runtime handler binaries. The **browser**
+into either a self-contained, zero-`eval` ESM SSR renderer (`*.ssr.mjs` +
+`*.ssr.d.mts`) for JavaScript and edge hosts without requiring a native runtime
+addon, or an opt-in split ESM client module graph (`aot/entry.client.mjs`,
+per-component `aot/components/<tag>.client.mjs`, per-style
+`aot/styles/<id>.client.mjs`, per-lazy-region `aot/lazy/<slug>.client.mjs` +
+`aot/lazy.client.mjs`, and per-route `aot/routes/<slug>.client.mjs` +
+`aot/routes.client.mjs`, each with `.d.mts`) paired with the thin
+`@microsoft/webui-framework/aot.js` runtime (plus opt-in `aot-form.js` and
+`aot-virtual.js` subpaths) that compiles mount, SSR hydration
+adoption, and reactive updates into monomorphic JavaScript while letting
+bundlers deliver only the entry/route/lazy components and styles actually used;
+both preserve the protocol's build identity, CSS/style closures, and
+hydration/Trusted Types contracts while remaining explicit build-time targets
+outside runtime handler binaries. The **browser**
 (`@microsoft/webui-framework` and, independently, `@microsoft/webui-delivery`)
 consumes compiler output and server HTML rather than compiling templates again.
 CLI and language bindings are hosts around the same protocol and handler.

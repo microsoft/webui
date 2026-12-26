@@ -84,6 +84,7 @@ struct StreamingCapabilities {
 #[derive(Default)]
 struct RetainedCapabilityFlags {
     has_runtime: bool,
+    has_aot_runtime: bool,
     has_template_element: bool,
     has_template_layout: bool,
     has_link_styles: bool,
@@ -91,6 +92,7 @@ struct RetainedCapabilityFlags {
     has_inline_styles: bool,
     has_module_styles: bool,
     has_static_hosts: bool,
+    has_aot_static_hosts: bool,
     has_streaming_runtime: bool,
     has_streaming_spans: bool,
     has_streaming_styles: bool,
@@ -763,6 +765,9 @@ fn record_runtime_module_flags(path: &str, flags: &mut RetainedCapabilityFlags) 
     if matches_runtime_module(path) {
         flags.has_runtime = true;
     }
+    if matches_aot_runtime_module(path) {
+        flags.has_aot_runtime = true;
+    }
     if matches_module_marker(path, "template-element.") {
         flags.has_template_element = true;
     }
@@ -788,7 +793,9 @@ fn record_runtime_module_flags(path: &str, flags: &mut RetainedCapabilityFlags) 
     if matches_any_marker(path, &["styles/module.", "element/module-styles."]) {
         flags.has_module_styles = true;
     }
-    if !matches_any_marker(
+    if matches_any_marker(path, &["aot/static-hosts."]) {
+        flags.has_aot_static_hosts = true;
+    } else if !matches_any_marker(
         path,
         &["streaming/static-hosts.", "streaming-template-hosts."],
     ) && matches_any_marker(path, &["static-hosts.", "static-host."])
@@ -893,10 +900,21 @@ fn check_runtime_capabilities(
         }
     }
 
-    if required.static_hosts && !flags.has_static_hosts {
-        missing.push(
-            "Missing dormant static-host capability: import { staticHosts } from '@microsoft/webui-framework/static-hosts.js' and pass startRuntime({ staticHosts }).".to_string(),
-        );
+    let has_matching_static = if flags.has_aot_runtime {
+        flags.has_aot_static_hosts
+    } else {
+        flags.has_static_hosts
+    };
+    if required.static_hosts && !has_matching_static {
+        if flags.has_aot_runtime {
+            missing.push(
+                "Missing dormant static-host capability: import { staticHosts } from '@microsoft/webui-framework/aot.js' and pass startRuntime({ staticHosts }).".to_string(),
+            );
+        } else {
+            missing.push(
+                "Missing dormant static-host capability: import { staticHosts } from '@microsoft/webui-framework/static-hosts.js' and pass startRuntime({ staticHosts }).".to_string(),
+            );
+        }
     }
 }
 
@@ -935,7 +953,32 @@ fn matches_runtime_module(path: &str) -> bool {
         "template-registry.mjs",
         "template-registry.mts",
     ];
-    RUNTIME_MODULES
+    matches_aot_runtime_module(path)
+        || RUNTIME_MODULES
+            .iter()
+            .any(|name| matches_exact_module(path, name))
+}
+
+fn matches_aot_runtime_module(path: &str) -> bool {
+    const AOT_MODULES: &[&str] = &[
+        "aot.js",
+        "aot.ts",
+        "aot.mjs",
+        "aot.mts",
+        "aot/index.js",
+        "aot/index.ts",
+        "aot/index.mjs",
+        "aot/index.mts",
+        "aot/element.js",
+        "aot/element.ts",
+        "aot/element.mjs",
+        "aot/element.mts",
+        "aot/runtime.js",
+        "aot/runtime.ts",
+        "aot/runtime.mjs",
+        "aot/runtime.mts",
+    ];
+    AOT_MODULES
         .iter()
         .any(|name| matches_exact_module(path, name))
 }
@@ -1489,6 +1532,38 @@ mod tests {
         assert!(bare_streaming
             .iter()
             .any(|m| m.contains("streamingStaticHosts")));
+
+        // AOT runtime static-host verification: missing or interpreted-only staticHosts
+        // must fail with the AOT staticHosts remediation, while aot/static-hosts passes.
+        let aot_static_req = RequiredCapabilities {
+            static_hosts: true,
+            ..Default::default()
+        };
+        let aot_missing = verify_retained_client_modules(
+            &aot_static_req,
+            ["node_modules/@microsoft/webui-framework/dist/aot.js"],
+        );
+        assert_eq!(aot_missing.len(), 1);
+        assert!(aot_missing[0].contains("@microsoft/webui-framework/aot.js"));
+
+        let aot_wrong_installer = verify_retained_client_modules(
+            &aot_static_req,
+            [
+                "node_modules/@microsoft/webui-framework/dist/aot.js",
+                "node_modules/@microsoft/webui-framework/dist/static-hosts.js",
+            ],
+        );
+        assert_eq!(aot_wrong_installer.len(), 1);
+        assert!(aot_wrong_installer[0].contains("@microsoft/webui-framework/aot.js"));
+
+        let aot_ok = verify_retained_client_modules(
+            &aot_static_req,
+            [
+                "node_modules/@microsoft/webui-framework/dist/aot/index.js",
+                "node_modules/@microsoft/webui-framework/dist/aot/static-hosts.js",
+            ],
+        );
+        assert!(aot_ok.is_empty());
 
         // Full runtime + streaming modules pass cleanly.
         let complete = verify_retained_client_modules(

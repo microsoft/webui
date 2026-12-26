@@ -22,10 +22,12 @@
     "./dist/virtual/measured.js",
     "./dist/virtual/grid.js",
     "./dist/virtual/rail.js",
+    "./dist/aot/virtual.js",
     "./src/virtual/fixed.ts",
     "./src/virtual/measured.ts",
     "./src/virtual/grid.ts",
-    "./src/virtual/rail.ts"
+    "./src/virtual/rail.ts",
+    "./src/aot/virtual.ts"
   ],
   "description": "WebUI Framework Next — lightweight Web Component runtime with SSR hydration and compiled-template path mapping.",
   "license": "MIT",
@@ -52,6 +54,30 @@
       "import": {
         "types": "./dist/runtime.d.ts",
         "default": "./dist/runtime.js"
+      }
+    },
+    "./aot.js": {
+      "import": {
+        "types": "./dist/aot/index.d.ts",
+        "default": "./dist/aot/index.js"
+      }
+    },
+    "./aot-runtime.js": {
+      "import": {
+        "types": "./dist/aot/runtime.d.ts",
+        "default": "./dist/aot/runtime.js"
+      }
+    },
+    "./aot-form.js": {
+      "import": {
+        "types": "./dist/aot/form.d.ts",
+        "default": "./dist/aot/form.js"
+      }
+    },
+    "./aot-virtual.js": {
+      "import": {
+        "types": "./dist/aot/virtual.d.ts",
+        "default": "./dist/aot/virtual.js"
       }
     },
     "./static-hosts.js": {
@@ -227,6 +253,7 @@
     "bench:render": "node benchmarks/render-completion.mjs",
     "bench:runtime": "node benchmarks/runtime-microbench.mjs",
     "test": "pnpm test:unit && pnpm test:e2e",
+    "test:aot": "node --test tests/aot-client-parity.test.mjs",
     "test:dom-ops": "node --test \"benchmarks/lib/lib.test.mjs\" \"benchmarks/dom-ops/tests/*.test.mjs\"",
     "test:leaks": "pnpm typecheck:e2e && playwright test tests/fixtures/memory-leak/",
     "test:unit": "tsc -p tsconfig.unit-test.json --incremental false && node --test \"dist-test/**/*.test.js\" \"benchmarks/lib/lib.test.mjs\" \"benchmarks/dom-ops/tests/cli.test.mjs\" \"benchmarks/dom-ops/tests/contract.test.mjs\"",

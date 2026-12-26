@@ -1,0 +1,2352 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+/**
+ * Real-Chromium differential parity & adversarial test suite for
+ * Build-time AOT Client JS Codegen (`emitJsClient` / `@microsoft/webui-framework/aot.js`).
+ *
+ * Compiles real WebUI apps with `@microsoft/webui`, renders SSR HTML, bundles
+ * both the interpreted `@microsoft/webui-framework` runtime and the split AOT
+ * client modules (`aot/entry.client.mjs` + `@microsoft/webui-framework/aot.js`), runs
+ * identical interaction scripts in headless Chromium (including strict CSP +
+ * Trusted Types and CDP 3x-GC WeakRef leak checks), and asserts exact DOM and
+ * behavioral parity.
+ */
+
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import { dirname, resolve } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  CHROMIUM_BENCH_ARGS,
+  bundleBrowserEntry,
+  loadChromium,
+  loadEsbuild,
+  loadWorkspaceWebui,
+} from "../benchmarks/lib/index.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const pkgRoot = resolve(here, "..");
+const aotEntryPath = resolve(pkgRoot, "src", "aot", "index.ts");
+const aotRuntimePath = resolve(pkgRoot, "src", "aot", "runtime.ts");
+const aotFormPath = resolve(pkgRoot, "src", "aot", "form.ts");
+const aotVirtualPath = resolve(pkgRoot, "src", "aot", "virtual.ts");
+const lazyHydrationPath = resolve(pkgRoot, "src", "lazy-hydration-entry.ts");
+const streamingModePath = resolve(pkgRoot, "src", "streaming-mode.ts");
+
+function createAotAliasPlugin() {
+  return {
+    name: "webui-aot-test-alias",
+    setup(build) {
+      build.onResolve(
+        { filter: /^@microsoft\/webui-framework(\/(runtime|aot)\.js)?$/ },
+        () => ({ path: aotEntryPath }),
+      );
+      build.onResolve(
+        { filter: /^@microsoft\/webui-framework\/aot-runtime\.js$/ },
+        () => ({ path: aotRuntimePath }),
+      );
+      build.onResolve(
+        { filter: /^@microsoft\/webui-framework\/aot-form\.js$/ },
+        () => ({ path: aotFormPath }),
+      );
+      build.onResolve(
+        { filter: /^@microsoft\/webui-framework\/aot-virtual\.js$/ },
+        () => ({ path: aotVirtualPath }),
+      );
+      build.onResolve(
+        { filter: /^@microsoft\/webui-framework\/lazy-hydration\.js$/ },
+        () => ({ path: lazyHydrationPath }),
+      );
+      build.onResolve(
+        { filter: /^@microsoft\/webui-framework\/streaming-mode\.js$/ },
+        () => ({ path: streamingModePath }),
+      );
+    },
+  };
+}
+
+async function startFixtureServer(files, headers = {}) {
+  const server = http.createServer((req, res) => {
+    const pathname = new URL(req.url, "http://127.0.0.1").pathname;
+    const entry = files.get(pathname);
+    if (!entry) {
+      res.writeHead(404);
+      res.end("Not found");
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": entry.type,
+      "Cache-Control": "no-store",
+      ...headers,
+    });
+    res.end(entry.body);
+  });
+  await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+  const { port } = server.address();
+  return {
+    url: `http://127.0.0.1:${port}`,
+    close: () => new Promise((r) => server.close(r)),
+  };
+}
+
+/**
+ * Compile one WebUI app into BOTH interpreted and AOT client bundles + SSR HTML.
+ */
+async function compileDualApp({
+  files,
+  initialState,
+  componentImports,
+  css = "style",
+  dom = "light",
+  stylesImport = null,
+  keepClientTemplates = false,
+  staticHosts = false,
+}) {
+  const { Protocol, buildWebuiProtocol } = await loadWorkspaceWebui();
+  const tmp = await mkdtemp(resolve(os.tmpdir(), "webui-aot-parity-"));
+  const srcDir = resolve(tmp, "src");
+  await mkdir(srcDir, { recursive: true });
+
+  for (const [rel, content] of Object.entries(files)) {
+    const full = resolve(srcDir, rel);
+    await mkdir(dirname(full), { recursive: true });
+    await writeFile(full, content, "utf8");
+  }
+
+  const built = buildWebuiProtocol({
+    appDir: srcDir,
+    entry: "index.html",
+    css,
+    dom,
+    plugin: "webui",
+    emitJsClient: true,
+    keepClientTemplates,
+  });
+  assert.ok(built.jsClientFiles, "expected split jsClientFiles output");
+  assert.ok(built.jsClientEntry, "expected jsClientEntry path");
+  for (const [relPath, content] of Object.entries(built.jsClientFiles)) {
+    assert.ok(!content.includes("eval("), `AOT file ${relPath} must not contain eval(`);
+    assert.ok(!content.includes("new Function"), `AOT file ${relPath} must not contain new Function`);
+    const dest = resolve(tmp, relPath);
+    await mkdir(dirname(dest), { recursive: true });
+    await writeFile(dest, content, "utf8");
+  }
+  const clientModPath = resolve(tmp, built.jsClientEntry);
+
+  const protocol = new Protocol(built.protocol, { plugin: "webui" });
+  const ssrHtml = protocol.render(initialState, { requestPath: "/" }).toString("utf8");
+
+  const styleLine = stylesImport
+    ? `import { ${stylesImport.name} } from "${stylesImport.specifier}";`
+    : "";
+  const styleOpt = stylesImport ? `, styles: ${stylesImport.name}` : "";
+  const interpStaticLine = staticHosts
+    ? `import { staticHosts } from "@microsoft/webui-framework/static-hosts.js";`
+    : "";
+  const interpStaticOpt = staticHosts ? `, staticHosts` : "";
+  const aotStaticOpt = staticHosts ? `, staticHosts` : "";
+  const compLines = componentImports
+    .map((rel) => `import ${JSON.stringify(resolve(srcDir, rel))};`)
+    .join("\n");
+
+  const interpBundle = await bundleBrowserEntry({
+    stdin: {
+      contents: [
+        `import { startRuntime } from "@microsoft/webui-framework/runtime.js";`,
+        `import { renderCompletion } from "@microsoft/webui-framework/render-completion.js";`,
+        interpStaticLine,
+        styleLine,
+        compLines,
+        `startRuntime({ renderCompletion${styleOpt}${interpStaticOpt} });`,
+      ].join("\n"),
+      resolveDir: srcDir,
+      sourcefile: "entry-interp.ts",
+      loader: "ts",
+    },
+    useWorkspaceSrc: true,
+    minify: true,
+  });
+
+  const aotBundle = await bundleBrowserEntry({
+    stdin: {
+      contents: [
+        `import { startRuntime, renderCompletion, staticHosts, getSSRState, retainSSRState } from "@microsoft/webui-framework/aot.js";`,
+        `import { registerAotClient } from ${JSON.stringify(clientModPath)};`,
+        styleLine,
+        compLines,
+        `(window as Record<string, unknown>).__AOT_API__ = { getSSRState, retainSSRState };`,
+        `startRuntime({ client: registerAotClient, renderCompletion${styleOpt}${aotStaticOpt} });`,
+      ].join("\n"),
+      resolveDir: srcDir,
+      sourcefile: "entry-aot.ts",
+      loader: "ts",
+    },
+    plugins: [createAotAliasPlugin()],
+    useWorkspaceSrc: true,
+    minify: true,
+  });
+
+  return {
+    tmp,
+    ssrHtml,
+    interpJs: interpBundle.outputText,
+    aotJs: aotBundle.outputText,
+    cleanup: () => rm(tmp, { force: true, recursive: true }),
+  };
+}
+
+/** Normalize dynamic comment anchors so structural HTML comparison checks rendered elements/text/attrs. */
+function normalizeDomScript() {
+  return `
+    window.__snap = (el) => {
+      const root = el.shadowRoot || el;
+      const walk = (node) => {
+        if (node.nodeType === 3) return node.data;
+        if (node.nodeType === 8) return '';
+        if (node.nodeType === 1) {
+          const e = node;
+          if (e.localName === 'style' && e.hasAttribute('data-webui-resource')) return '';
+          const attrs = [...e.attributes]
+            .map((a) => a.name + '=' + JSON.stringify(a.value))
+            .sort()
+            .join(' ');
+          const extra = [];
+          if ('value' in e && (e.localName === 'input' || e.localName === 'textarea' || e.localName === 'select')) {
+            extra.push('[val=' + JSON.stringify(e.value) + ']');
+          }
+          if (e.localName === 'input' && (e.type === 'checkbox' || e.type === 'radio')) {
+            extra.push('[chk=' + e.checked + ']');
+          }
+          const inner = [...e.childNodes].map(walk).join('');
+          const shadow = e.shadowRoot ? '<#shadow>' + [...e.shadowRoot.childNodes].map(walk).join('') + '</#shadow>' : '';
+          return '<' + e.localName + (attrs ? ' ' + attrs : '') + extra.join('') + '>' + shadow + inner + '</' + e.localName + '>';
+        }
+        return '';
+      };
+      return [...root.childNodes].map(walk).join('').replace(/\\s+/g, ' ').trim();
+    };
+  `;
+}
+
+test("differential parity: SSR hydration, client mount, keyed <for>, <if>, forms, events, refs, Shadow/Light DOM, adversarial edge cases", async () => {
+  const dual = await compileDualApp({
+    dom: "light",
+    css: "style",
+    keepClientTemplates: true,
+    stylesImport: { name: "inlineStyles", specifier: "@microsoft/webui-framework/styles/style.js" },
+    initialState: {
+      title: "Hello",
+      showDetails: true,
+      note: "initial",
+      draft: "ssr-draft",
+      done: true,
+      richHtml: "<em>bold</em>",
+      rows: [
+        { id: 1, label: "Alpha", selected: false },
+        { id: 2, label: "Beta", selected: true },
+        { id: 3, label: "Gamma", selected: false },
+      ],
+      tree: [
+        { id: 10, leaf: false, children: [{ id: 11, leaf: true, children: [] }] },
+      ],
+      childData: { count: 7, tag: "from-parent" },
+      strItem: "🚀ab",
+      deepObj: "alice",
+      leafRows: [
+        { id: 1, label: "Euro" },
+        { id: 2, label: "Yen" },
+      ],
+    },
+    componentImports: ["shadow-child/shadow-child.ts", "parity-app/parity-app.ts"],
+    files: {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><parity-app></parity-app><script type="module" src="/app.js"></script></body></html>`,
+      "shadow-child/shadow-child.html": `<template shadowrootmode="open" shadowrootdelegatesfocus>
+        <div class="child-box" data-tag="{{payload.tag}}">{{payload.count}}:{{extra}}</div>
+      </template>`,
+      "shadow-child/shadow-child.css": `.child-box { color: rgb(1, 2, 3); }`,
+      "shadow-child/shadow-child.ts": `
+        import { WebUIElement, observable, attr } from "@microsoft/webui-framework";
+        export class ShadowChild extends WebUIElement {
+          @observable payload: { count?: number; tag?: string } = {};
+          @attr extra = "def";
+          changes: Array<[unknown, unknown]> = [];
+          payloadChanged(oldVal: unknown, newVal: unknown) { this.changes.push([oldVal, newVal]); }
+        }
+        ShadowChild.define("shadow-child");
+      `,
+      "parity-app/parity-app.html": `<template @custom-ping="onRootPing($event)">
+        <h1 w-ref={headingEl}>{{title}} ({{computedBanner}})</h1>
+        <span data-utf8-len>{{strItem.length}}</span>
+        <span data-deep-len>{{deepObj.name.length}}</span>
+        <input data-text-input :value="{{draft}}" @input.passive="onInput($event)" />
+        <input data-check-input type="checkbox" :checked="{{done}}" />
+        <div data-raw>{{{richHtml}}}</div>
+        <if condition="showDetails && note != ''">
+          <p data-detail w-ref={detailEl}>Detail: {{note}}</p>
+        </if>
+        <if condition="showDetails">
+          <span data-live-note>{{note}}</span>
+        </if>
+        <ul data-list>
+          <li class="static-head">Header</li>
+          <for each="row in rows" key="{{row.id}}">
+            <li data-id="{{row.id}}" ?data-sel="{{row.selected}}">
+              <span class="lbl">{{row.label}}</span>
+              <button class="act" @click.capture="onRowClick(row.id, 'btn', 42, true, null, $event)">Go</button>
+            </li>
+          </for>
+        </ul>
+        <ul data-leaf-list>
+          <li class="leaf-head">Prices</li>
+          <for each="lr in leafRows" key="{{lr.id}}">
+            <li data-lid="{{lr.id}}">{{lr.label}}<span class="cur">€ — 日本語</span></li>
+          </for>
+        </ul>
+        <div data-tree>
+          <for id="rec-tree" each="n in tree">
+            <div class="tnode" data-nid="{{n.id}}">
+              <if condition="n.leaf"><span class="leaf">LEAF</span></if>
+              <for id="rec-tree" each="n in n.children" />
+            </div>
+          </for>
+        </div>
+        <shadow-child :payload="{{childData}}" extra="wired"></shadow-child>
+      </template>`,
+      "parity-app/parity-app.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class ParityApp extends WebUIElement {
+          @observable title = "Hello";
+          @observable showDetails = true;
+          @observable note = "initial";
+          @observable draft = "ssr-draft";
+          @observable done = true;
+          @observable richHtml = "<em>bold</em>";
+          @observable rows: Array<Record<string, unknown>> = [];
+          @observable tree: Array<Record<string, unknown>> = [];
+          @observable childData: Record<string, unknown> = {};
+          @observable strItem = "";
+          @observable deepObj: unknown = "";
+          @observable leafRows: Array<{ id: number; label: string }> = [];
+          headingEl?: HTMLElement;
+          detailEl?: HTMLElement;
+          events: unknown[] = [];
+          hydratedCount = 0;
+
+          get computedBanner(): string {
+            return this.title.toUpperCase() + ":" + this.rows.length;
+          }
+
+          protected override hydratedCallback(): void {
+            this.hydratedCount++;
+            (window as Record<string, unknown>).__APP__ = this;
+          }
+          onInput(ev: Event) {
+            this.events.push(["input", (ev.target as HTMLInputElement).value]);
+          }
+          onRowClick(id: unknown, tag: unknown, num: unknown, flag: unknown, nul: unknown, ev: Event) {
+            this.events.push(["click", id, tag, num, flag, nul, ev.type]);
+          }
+          onRootPing(ev: CustomEvent) {
+            this.events.push(["root-ping", ev.detail]);
+          }
+        }
+        ParityApp.define("parity-app");
+      `,
+    },
+  });
+
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+
+  const runScenario = async (mode, jsBody) => {
+    const server = await startFixtureServer(new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+      ["/app.js", { type: "text/javascript; charset=utf-8", body: jsBody }],
+    ]));
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    try {
+      await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+      await page.waitForFunction(() => Boolean(window.__APP__));
+      await page.addScriptTag({ content: normalizeDomScript() });
+
+      const result = await page.evaluate(async () => {
+        const app = window.__APP__;
+        const out = {};
+        out.hydratedFromSSR = app.$hydratedFromSSR;
+        out.hydratedCount = app.hydratedCount;
+        out.headingRefTag = app.headingEl?.localName;
+        out.detailRefTag = app.detailEl?.localName;
+        out.initialSnap = window.__snap(app);
+
+        // Verify SSR in-place adoption (first dynamic <li> stays same DOM node after update!)
+        const firstLiBefore = app.querySelector("ul[data-list] li[data-id]");
+        const secondLiBefore = app.querySelectorAll("ul[data-list] li[data-id]")[1];
+
+        // 1. Update text + computed wildcard getter + emoji UTF-8 .length + lone UTF-16 surrogate
+        app.title = "Updated\uD800";
+        app.strItem = "🚀🌍"; // 8 UTF-8 bytes
+        app.leafRows = [{ id: 2, label: "YenUpdated" }, { id: 3, label: "Pound" }];
+        await app.$whenRendered();
+        out.afterTextSnap = window.__snap(app);
+        out.utf8Len = app.querySelector("[data-utf8-len]")?.textContent;
+        out.deepLen = app.querySelector("[data-deep-len]")?.textContent;
+        out.leafHeadFirst = app.querySelector("ul[data-leaf-list] li")?.className === "leaf-head";
+
+        // 2. Keyed swap with focus preservation + class instance + cross-realm object + missing/null fields
+        class RowItem {
+          constructor(id, label, selected) { this._id = id; this._label = label; this.selected = selected; }
+          get id() { return this._id; }
+          get label() { return this._label; }
+        }
+        const iframe = document.createElement("iframe");
+        document.body.appendChild(iframe);
+        const crossObj = iframe.contentWindow.Object.assign(
+          new iframe.contentWindow.Object(),
+          { id: 2, label: "CrossRealmBeta", selected: [] }, // empty [] is falsy in WebUI!
+        );
+        const btnToFocus = secondLiBefore.querySelector("button");
+        btnToFocus.focus();
+        app.rows = [
+          { id: 3, label: "Gamma", selected: { nonEmpty: 1 } }, // non-empty {} is truthy!
+          crossObj,
+          new RowItem(1, "ClassAlpha", {}), // empty {} is falsy!
+        ];
+        await app.$whenRendered();
+        out.swapSameNode = app.querySelectorAll("ul[data-list] li[data-id]")[2] === firstLiBefore
+          && app.querySelectorAll("ul[data-list] li[data-id]")[1] === secondLiBefore;
+        out.staticHeadFirst = app.querySelector("ul[data-list] li")?.className === "static-head";
+        out.focusPreserved = document.activeElement === btnToFocus;
+        out.afterSwapSnap = window.__snap(app);
+        iframe.remove();
+
+        // 3. Events (direct capture + root event + passive input)
+        app.querySelector("ul[data-list] li button").click();
+        app.dispatchEvent(new CustomEvent("custom-ping", { detail: "pong", bubbles: true }));
+        const inp = app.querySelector("[data-text-input]");
+        inp.value = "typed";
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+
+        // 4. Duplicate & numeric-vs-string key adversarial fallback
+        app.rows = [
+          { id: 1, label: "Num1", selected: false },
+          { id: "1", label: "Str1", selected: true },
+          { id: 1, label: "Dup1", selected: false }, // duplicate -> positional fallback
+        ];
+        await app.$whenRendered();
+        out.afterDupKeySnap = window.__snap(app);
+
+        // 5. Missing/nullish row fields & primitive item in <for>
+        app.rows = [
+          { id: 10, label: null, selected: undefined },
+          { id: 11 },
+        ];
+        await app.$whenRendered();
+        out.afterNullishSnap = window.__snap(app);
+
+        // 6. <if> live inner-text update WITHOUT toggling condition, then toggle off (clears w-ref!) and back on
+        app.note = "live-without-toggle";
+        await app.$whenRendered();
+        out.noteWithoutToggle = app.querySelector("[data-live-note]")?.textContent;
+        app.showDetails = false;
+        await app.$whenRendered();
+        out.detailRefAfterHide = app.detailEl === undefined;
+        out.afterHideSnap = window.__snap(app);
+        app.note = "reopened";
+        app.showDetails = true;
+        await app.$whenRendered();
+        out.detailRefAfterShow = app.detailEl?.localName;
+        out.afterReopenSnap = window.__snap(app);
+
+        // 7. Form controls, raw HTML, complex :prop to Shadow DOM child + CSS style check
+        app.draft = "next-draft";
+        app.done = false;
+        app.richHtml = "<strong>new</strong><span>html</span>";
+        app.childData = { count: 99, tag: "updated" };
+        app.tree = [{ id: 20, leaf: false, children: [{ id: 21, leaf: false, children: [{ id: 22, leaf: true, children: [] }] }] }];
+        await app.$whenRendered();
+        const child = app.querySelector("shadow-child");
+        const childBox = child.shadowRoot.querySelector(".child-box");
+        out.childStyleColor = getComputedStyle(childBox).color;
+        out.childChangedCount = child.changes.length;
+        out.afterAllUpdatesSnap = window.__snap(app);
+
+        // 8. Client-created mount (document.createElement) + reactive raw HTML replacement
+        const fresh = document.createElement("parity-app");
+        fresh.title = "ClientOnly";
+        fresh.rows = [{ id: 50, label: "FreshRow", selected: true }];
+        fresh.showDetails = false;
+        fresh.richHtml = "<i>one</i>";
+        document.body.appendChild(fresh);
+        await fresh.$whenRendered();
+        fresh.richHtml = "<b>two</b>";
+        await fresh.$whenRendered();
+        out.freshHydratedFromSSR = fresh.$hydratedFromSSR;
+        out.freshSnap = window.__snap(fresh);
+        fresh.remove();
+
+        // 9. Guarded $whenRendered callback
+        app.title = "Guarded";
+        out.guardedResult = await app.$whenRendered(() => app.querySelector("h1").textContent);
+
+        out.events = app.events;
+        return out;
+      });
+
+      assert.deepEqual(errors, [], `${mode} had page errors: ${errors.join("; ")}`);
+      return result;
+    } finally {
+      await context.close();
+      await server.close();
+    }
+  };
+
+  try {
+    const [interp, aot] = await Promise.all([
+      runScenario("interpreted", dual.interpJs),
+      runScenario("aot", dual.aotJs),
+    ]);
+
+    assert.equal(aot.hydratedFromSSR, true);
+    assert.equal(aot.freshHydratedFromSSR, false);
+    assert.equal(aot.swapSameNode, true);
+    assert.equal(aot.staticHeadFirst, true);
+    assert.equal(aot.leafHeadFirst, true);
+    assert.equal(aot.deepLen, "");
+    assert.equal(aot.focusPreserved, true);
+    assert.equal(aot.utf8Len, "8");
+    assert.equal(aot.childStyleColor, "rgb(1, 2, 3)");
+    assert.equal(aot.noteWithoutToggle, "live-without-toggle");
+    assert.equal(aot.detailRefAfterHide, true);
+    assert.deepEqual(aot, interp, "AOT client runtime must match interpreted runtime across every assertion");
+  } finally {
+    await browser.close();
+    await dual.cleanup();
+  }
+});
+
+test("strict CSP + Trusted Types compliance and WeakRef zero-leak GC verification", async () => {
+  const dual = await compileDualApp({
+    dom: "light",
+    css: "style",
+    keepClientTemplates: true,
+    initialState: {
+      open: true,
+      rows: [
+        { id: 1, label: "One", selected: false },
+        { id: 2, label: "Two", selected: true },
+      ],
+    },
+    componentImports: ["tt-app/tt-app.ts"],
+    files: {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><tt-app></tt-app><script type="module" src="/app.js"></script></body></html>`,
+      "tt-app/tt-app.html": `<template>
+        <if condition="open"><div class="panel">Panel</div></if>
+        <ul><for each="row in rows" key="{{row.id}}"><li data-id="{{row.id}}">{{row.label}}</li></for></ul>
+        <div class="raw-slot">{{{rawVal}}}</div>
+      </template>`,
+      "tt-app/tt-app.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class TtApp extends WebUIElement {
+          @observable open = true;
+          @observable rows: Array<{ id: number; label: string; selected: boolean }> = [];
+          @observable rawVal = "";
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__TT_APP__ ??= this;
+          }
+        }
+        TtApp.define("tt-app");
+      `,
+    },
+  });
+
+  const server = await startFixtureServer(
+    new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+      ["/app.js", { type: "text/javascript; charset=utf-8", body: dual.aotJs }],
+    ]),
+    {
+      "Content-Security-Policy":
+        "default-src 'self'; script-src 'self'; require-trusted-types-for 'script'; trusted-types webui;",
+    },
+  );
+
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  await cdp.send("HeapProfiler.enable");
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+
+  try {
+    await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+    await page.waitForFunction(() => Boolean(window.__TT_APP__));
+
+    // Verify client-side creation, <for> mount, and <if> toggle all work under strict CSP + Trusted Types!
+    const ttResult = await page.evaluate(async () => {
+      const app = window.__TT_APP__;
+      const refs = [];
+      const makeItems = (n) => Array.from({ length: n }, (_, i) => ({
+        id: i + 100,
+        label: `Item ${i}`,
+        selected: i % 2 === 0,
+      }));
+      const batch = makeItems(50);
+      app.rows = batch;
+      await app.$whenRendered();
+      const lis = [...app.querySelectorAll("li")];
+      refs.push(
+        ["li0", new WeakRef(lis[0])],
+        ["li49", new WeakRef(lis[49])],
+        ["item0", new WeakRef(batch[0])],
+        ["item49", new WeakRef(batch[49])],
+      );
+
+      const panel = app.querySelector(".panel");
+      refs.push(["panel", new WeakRef(panel)]);
+
+      // Clear <for> and toggle <if> off
+      app.rows = [];
+      app.open = false;
+      await app.$whenRendered();
+
+      // Client-created instance under strict Trusted Types
+      const created = document.createElement("tt-app");
+      created.rows = [{ id: 1, label: "CreatedUnderTT", selected: false }];
+      document.body.appendChild(created);
+      await created.$whenRendered();
+      const createdText = created.querySelector("li")?.textContent;
+      refs.push(["created", new WeakRef(created)]);
+      created.remove();
+      created.$destroy();
+
+      window.__LEAK_REFS__ = refs;
+      return { createdText, remainingRows: app.querySelectorAll("li").length };
+    });
+
+    assert.equal(ttResult.createdText, "CreatedUnderTT");
+    assert.equal(ttResult.remainingRows, 0);
+    assert.deepEqual(errors, [], `Expected zero CSP/Trusted Types errors during AOT mount/hydrate/for/if, got: ${errors.join("; ")}`);
+
+    // Raw {{{...}}} HTML with plain string MUST throw under strict Trusted Types (never wrapped in compiler policy)
+    const rawRejected = await page.evaluate(async () => {
+      try {
+        window.__TT_APP__.rawVal = "<b>untrusted</b>";
+        await window.__TT_APP__.$whenRendered();
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    assert.equal(rawRejected, true, "raw HTML binding must enforce Trusted Types");
+    assert.ok(
+      errors.every((msg) => msg.includes("TrustedHTML")),
+      `Unexpected non-TrustedHTML page errors: ${errors.join("; ")}`,
+    );
+
+    // Force 4x CDP GC + settle microtasks/timers and verify EVERY WeakRef collected!
+    for (let i = 0; i < 4; i++) {
+      await cdp.send("HeapProfiler.collectGarbage");
+      await page.waitForTimeout(30);
+    }
+    const alive = await page.evaluate(() =>
+      window.__LEAK_REFS__.filter(([, r]) => r.deref() !== undefined).map(([label]) => label),
+    );
+    assert.deepEqual(alive, [], `Expected 0 retained DOM nodes or row objects after clear + GC, still alive: ${alive.join(", ")}`);
+  } finally {
+    await browser.close();
+    await server.close();
+    await dual.cleanup();
+  }
+});
+
+test("differential parity: pre-hydration native form-control edit preservation during SSR hydration", async () => {
+  const dual = await compileDualApp({
+    dom: "light",
+    css: "style",
+    initialState: { draft: "ssr-value", agreed: false },
+    componentImports: ["form-box/form-box.ts"],
+    files: {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><form-box></form-box></body></html>`,
+      "form-box/form-box.html": `<template><input data-txt :value="{{draft}}" /><input data-chk type="checkbox" :checked="{{agreed}}" /></template>`,
+      "form-box/form-box.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class FormBox extends WebUIElement {
+          @observable draft = "ssr-value";
+          @observable agreed = false;
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__FORM_APP__ = this;
+          }
+        }
+        FormBox.define("form-box");
+      `,
+    },
+  });
+
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+
+  const runFormCase = async (jsBody) => {
+    const server = await startFixtureServer(new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+      ["/app.js", { type: "text/javascript; charset=utf-8", body: jsBody }],
+    ]));
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+      // User edits form controls BEFORE JS hydrates!
+      await page.evaluate(() => {
+        const txt = document.querySelector("[data-txt]");
+        const chk = document.querySelector("[data-chk]");
+        txt.value = "user-typed-before-js";
+        txt.focus();
+        txt.setSelectionRange(4, 10);
+        chk.checked = true;
+      });
+      await page.addScriptTag({ url: "/app.js", type: "module" });
+      await page.waitForFunction(() => Boolean(window.__FORM_APP__));
+      return await page.evaluate(async () => {
+        const app = window.__FORM_APP__;
+        const txt = document.querySelector("[data-txt]");
+        const chk = document.querySelector("[data-chk]");
+        const beforeReactive = {
+          txtVal: txt.value,
+          chkVal: chk.checked,
+          selStart: txt.selectionStart,
+          selEnd: txt.selectionEnd,
+          focused: document.activeElement === txt,
+        };
+        app.draft = "reactive-override";
+        app.agreed = true;
+        await app.$whenRendered();
+        app.agreed = false;
+        await app.$whenRendered();
+        return {
+          beforeReactive,
+          afterReactive: { txtVal: txt.value, chkVal: chk.checked },
+        };
+      });
+    } finally {
+      await context.close();
+      await server.close();
+    }
+  };
+
+  try {
+    const [interp, aot] = await Promise.all([
+      runFormCase(dual.interpJs),
+      runFormCase(dual.aotJs),
+    ]);
+    assert.equal(aot.beforeReactive.txtVal, "user-typed-before-js");
+    assert.equal(aot.beforeReactive.chkVal, true);
+    assert.equal(aot.beforeReactive.selStart, 4);
+    assert.equal(aot.beforeReactive.selEnd, 10);
+    assert.equal(aot.afterReactive.txtVal, "reactive-override");
+    assert.equal(aot.afterReactive.chkVal, false);
+    assert.deepEqual(aot, interp);
+  } finally {
+    await browser.close();
+    await dual.cleanup();
+  }
+});
+
+test("AOT runtime review regressions: bootstrap removal, Object.hasOwn getSSRState, buildId validation, pre-connect setState, staticHosts & retainSSRState", async () => {
+  const dual = await compileDualApp({
+    dom: "light",
+    css: "style",
+    keepClientTemplates: true,
+    staticHosts: true,
+    initialState: { heading: "FromSSR", count: 7, items: [{ id: 1, label: "SSRItem" }] },
+    componentImports: ["reg-box/reg-box.ts"],
+    files: {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><reg-box></reg-box><static-badge heading="FromAttr"></static-badge><script type="module" src="/app.js"></script></body></html>`,
+      "reg-box/reg-box.html": `<template><p class="hdr">{{heading}}</p><span class="cnt">{{count}}</span></template>`,
+      "reg-box/reg-box.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class RegBox extends WebUIElement {
+          @observable heading = "";
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__REG_BOX__ ??= this;
+          }
+        }
+        RegBox.define("reg-box");
+      `,
+      "static-badge/static-badge.html": `<template><em class="badge">{{heading}}</em><ul><for each="it in items" key="{{it.id}}"><li class="st-it">{{it.label}}</li></for></ul></template>`,
+    },
+  });
+
+  const server = await startFixtureServer(new Map([
+    ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+    ["/app.js", { type: "text/javascript; charset=utf-8", body: dual.aotJs }],
+  ]));
+
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+
+  try {
+    await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+    await page.waitForFunction(() => Boolean(window.__REG_BOX__) && Boolean(customElements.get("static-badge")));
+
+    const res = await page.evaluate(async () => {
+      const dataElGone = document.getElementById("webui-data") === null;
+      const protoLeak = window.__AOT_API__.getSSRState("toString");
+      const badge = document.querySelector("static-badge");
+      // Verify static-badge stayed dormant at startup AND stays dormant across no-write reconnect!
+      const dormantBeforeWrite = badge.$r === null && badge.$hydratedFromSSR === true;
+      const badgeParent = badge.parentNode;
+      badge.remove();
+      badgeParent.appendChild(badge);
+      const dormantAfterReconnect = badge.$r === null;
+      badge.setState({ heading: "BadgeUpdated", items: [{ id: 1, label: "WokenItem" }] });
+      await badge.$whenRendered();
+      const hydratedAfterWrite = badge.$r !== null;
+
+      // Pre-connect setState() on a template-only property (`count`) before appendChild
+      const pre = document.createElement("reg-box");
+      pre.setState({ heading: "PreHead", count: 42 });
+      document.body.appendChild(pre);
+      await pre.$whenRendered();
+      const preHead = pre.querySelector(".hdr")?.textContent;
+      const preCnt = pre.querySelector(".cnt")?.textContent;
+      pre.remove();
+
+      return {
+        dataElGone,
+        protoLeak,
+        dormantBeforeWrite,
+        dormantAfterReconnect,
+        hydratedAfterWrite,
+        badgeText: badge.querySelector(".badge")?.textContent,
+        wokenItemText: badge.querySelector(".st-it")?.textContent,
+        preHead,
+        preCnt,
+      };
+    });
+
+    assert.equal(res.dataElGone, true, "#webui-data script tag should be removed after parsing");
+    assert.equal(res.protoLeak, undefined, "getSSRState must guard keyed lookup with Object.hasOwn");
+    assert.equal(res.dormantBeforeWrite, true, "StaticAotHost must stay dormant on SSR startup");
+    assert.equal(res.dormantAfterReconnect, true, "unchanged dormant StaticAotHost must stay dormant across reconnect");
+    assert.equal(res.hydratedAfterWrite, true, "StaticAotHost must wake up on first client state write");
+    assert.equal(res.badgeText, "BadgeUpdated", "staticHosts should hydrate on first write and accept updates");
+    assert.equal(res.wokenItemText, "WokenItem", "same-key collection write waking a dormant static host must patch SSR row text");
+    assert.equal(res.preHead, "PreHead");
+    assert.equal(res.preCnt, "42", "pre-connect setState() must persist template-only state before connectedCallback");
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    await dual.cleanup();
+  }
+});
+
+test("AOT barrier isolation: throwing ancestor/sibling hydratedCallback never strands deferred SSR descendants", async () => {
+  const dual = await compileDualApp({
+    dom: "light",
+    css: "style",
+    initialState: { msg: "Alive" },
+    componentImports: [
+      "bad-child/bad-child.ts",
+      "good-child/good-child.ts",
+      "barrier-parent/barrier-parent.ts",
+    ],
+    files: {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><barrier-parent><bad-child></bad-child><good-child></good-child></barrier-parent><script type="module" src="/app.js"></script></body></html>`,
+      "barrier-parent/barrier-parent.html": `<template shadowrootmode="open"><div class="wrap"><slot></slot></div></template>`,
+      "barrier-parent/barrier-parent.ts": `
+        import { WebUIElement } from "@microsoft/webui-framework";
+        export class BarrierParent extends WebUIElement {
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__PARENT_OK__ = true;
+            throw new Error("parent-hydrated-boom");
+          }
+        }
+        BarrierParent.define("barrier-parent");
+      `,
+      "bad-child/bad-child.html": `<template><span>{{msg}}</span></template>`,
+      "bad-child/bad-child.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class BadChild extends WebUIElement {
+          @observable msg = "";
+          protected override hydratedCallback(): void {
+            throw new Error("bad-child-boom");
+          }
+        }
+        BadChild.define("bad-child");
+      `,
+      "good-child/good-child.html": `<template><em class="ok">{{msg}}</em></template>`,
+      "good-child/good-child.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class GoodChild extends WebUIElement {
+          @observable msg = "";
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__GOOD_CHILD__ = this;
+          }
+        }
+        GoodChild.define("good-child");
+      `,
+    },
+  });
+
+  const server = await startFixtureServer(new Map([
+    ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+    ["/app.js", { type: "text/javascript; charset=utf-8", body: dual.aotJs }],
+  ]));
+
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+
+  try {
+    await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+    await page.waitForFunction(() => Boolean(window.__GOOD_CHILD__));
+
+    const res = await page.evaluate(async () => {
+      const good = window.__GOOD_CHILD__;
+      good.msg = "StillReactive";
+      await good.$whenRendered();
+      return {
+        parentRan: Boolean(window.__PARENT_OK__),
+        goodText: good.querySelector(".ok")?.textContent,
+      };
+    });
+
+    assert.equal(res.parentRan, true);
+    assert.equal(res.goodText, "StillReactive", "healthy deferred sibling must still hydrate and react despite throwing parent and sibling");
+  } finally {
+    await browser.close();
+    await server.close();
+    await dual.cleanup();
+  }
+});
+
+test("AOT cyclic recursive <for> terminates safely without stack overflow and preserves inter-element whitespace", async () => {
+  const dual = await compileDualApp({
+    dom: "light",
+    css: "style",
+    initialState: {
+      nodes: [{ id: 1, label: "Root", children: [] }],
+      people: [{ id: 1, name: "Ada" }],
+    },
+    componentImports: ["cyc-box/cyc-box.ts"],
+    files: {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><cyc-box></cyc-box><script type="module" src="/app.js"></script></body></html>`,
+      "cyc-box/cyc-box.html": `<template>
+        <ul class="people"><for each="p in people" key="{{p.id}}"><li><pre><b>Dr.</b>\n<span>{{p.name}}</span></pre><em>Hi</em> <span>{{p.name}}</span></li></for></ul>
+        <ul class="pairs"><for each="a in people" key="{{a.id}}"><li><for each="b in people" key="{{b.id}}"><if condition="b.name"><span>{{a.name}}-{{b.name}}</span></if></for></li></for></ul>
+        <ul class="tree"><for id="rec-node" each="node in nodes"><li><em>{{node.label}}</em><ul><for id="rec-node" each="node in node.children" /></ul></li></for></ul>
+      </template>`,
+      "cyc-box/cyc-box.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class CycBox extends WebUIElement {
+          @observable nodes: Array<{ id: number; label: string; children: unknown[] }> = [];
+          @observable people: Array<{ id: number; name: string }> = [];
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__CYC_BOX__ = this;
+          }
+        }
+        CycBox.define("cyc-box");
+      `,
+    },
+  });
+
+  const server = await startFixtureServer(new Map([
+    ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+    ["/app.js", { type: "text/javascript; charset=utf-8", body: dual.aotJs }],
+  ]));
+
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+
+  try {
+    await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+    await page.waitForFunction(() => Boolean(window.__CYC_BOX__));
+
+    const res = await page.evaluate(async () => {
+      const box = window.__CYC_BOX__;
+      // Self-referential cyclic item must terminate without RangeError!
+      const cyc = { id: 10, label: "Self", children: [] };
+      cyc.children.push(cyc);
+      box.nodes = [cyc];
+      // Trigger leaf row mount with significant inter-element newline whitespace
+      // AND a 2x2 Cartesian product over the same two objects!
+      box.people = [{ id: 2, name: "Grace" }, { id: 3, name: "Alan" }];
+      await box.$whenRendered();
+      const li = box.querySelector(".people li");
+      return {
+        treeText: box.querySelector(".tree")?.textContent?.trim(),
+        peopleHtml: li?.innerHTML,
+        pairTexts: [...box.querySelectorAll(".pairs span")].map((el) => el.textContent),
+      };
+    });
+
+    assert.equal(res.treeText, "Self");
+    assert.deepEqual(
+      res.pairTexts,
+      ["Grace-Grace", "Grace-Alan", "Alan-Grace", "Alan-Alan"],
+      "non-recursive nested <for> loops over the same objects must render all Cartesian pairs",
+    );
+    assert.ok(
+      res.peopleHtml
+        && res.peopleHtml.includes("<pre><b>Dr.</b>\n<span>Grace</span></pre>")
+        && res.peopleHtml.includes("<em>Hi</em> <span>Grace</span>"),
+      `expected preserved <pre> newline and inline space, got: ${JSON.stringify(res.peopleHtml)}`,
+    );
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    await dual.cleanup();
+  }
+});
+
+test("AOT wrapperless SSR <if>/<for> hydration, keyed reorder without detached markers, and nested <if> off/on toggle", async () => {
+  const dual = await compileDualApp({
+    dom: "light",
+    css: "style",
+    initialState: {
+      show: true,
+      items: [
+        { id: 1, ok: true, label: "First" },
+        { id: 2, ok: true, label: "Second" },
+      ],
+    },
+    componentImports: ["wrap-box/wrap-box.ts"],
+    files: {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><wrap-box></wrap-box><script type="module" src="/app.js"></script></body></html>`,
+      "wrap-box/wrap-box.html": `<template><div class="host"><if condition="show"><for each="r in items" key="{{r.id}}"><if condition="r.ok"><span data-k="{{r.id}}">{{r.label}}</span></if></for></if></div></template>`,
+      "wrap-box/wrap-box.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class WrapBox extends WebUIElement {
+          @observable show = true;
+          @observable items: Array<{ id: number; ok: boolean; label: string }> = [];
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__WRAP_BOX__ = this;
+          }
+        }
+        WrapBox.define("wrap-box");
+      `,
+    },
+  });
+
+  const server = await startFixtureServer(new Map([
+    ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+    ["/app.js", { type: "text/javascript; charset=utf-8", body: dual.aotJs }],
+  ]));
+
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+
+  try {
+    await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+    await page.waitForFunction(() => Boolean(window.__WRAP_BOX__));
+
+    const res = await page.evaluate(async () => {
+      const box = window.__WRAP_BOX__;
+      const initial = [...box.querySelectorAll("span")].map((s) => s.textContent);
+      // Keyed SSR reorder where each row contains only an active <if>
+      box.items = [
+        { id: 2, ok: true, label: "Second" },
+        { id: 1, ok: true, label: "First" },
+      ];
+      await box.$whenRendered();
+      const reordered = [...box.querySelectorAll("span")].map((s) => s.textContent);
+
+      // Toggle outer <if> off and back on
+      box.show = false;
+      await box.$whenRendered();
+      const hiddenCount = box.querySelectorAll("span").length;
+      box.show = true;
+      await box.$whenRendered();
+      const reopened = [...box.querySelectorAll("span")].map((s) => s.textContent);
+
+      return { initial, reordered, hiddenCount, reopened };
+    });
+
+    assert.deepEqual(res.initial, ["First", "Second"]);
+    assert.deepEqual(res.reordered, ["Second", "First"]);
+    assert.equal(res.hiddenCount, 0);
+    assert.deepEqual(res.reopened, ["Second", "First"]);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    await dual.cleanup();
+  }
+});
+
+test("split AOT modules: multi-route code-splitting delivers only active route components & styles and loads /admin on demand", async () => {
+  const { Protocol, buildWebuiProtocol } = await loadWorkspaceWebui();
+  const { build: esbuild } = loadEsbuild();
+  const { readdir, readFile } = await import("node:fs/promises");
+  const tmp = await mkdtemp(resolve(os.tmpdir(), "webui-aot-split-"));
+  const srcDir = resolve(tmp, "src");
+  const distDir = resolve(tmp, "dist");
+  await mkdir(srcDir, { recursive: true });
+  await mkdir(distDir, { recursive: true });
+
+  const appFiles = {
+    "index.html": [
+      `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>`,
+      `<app-shell></app-shell>`,
+      `<route path="/" component="home-view"></route>`,
+      `<route path="/admin" component="admin-view"></route>`,
+      `<script type="module" src="/entry.js"></script>`,
+      `</body></html>`,
+    ].join(""),
+    "app-shell/app-shell.html": `<template><header class="hdr">{{siteTitle}}</header></template>`,
+    "app-shell/app-shell.css": `.hdr { color: rgb(1, 2, 3); }`,
+    "app-shell/app-shell.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class AppShell extends WebUIElement {
+        @observable siteTitle = "";
+        protected override hydratedCallback(): void {
+          (window as Record<string, unknown>).__SHELL__ = this;
+        }
+      }
+      AppShell.define("app-shell");
+    `,
+    "home-view/home-view.html": `<template><main class="home">{{welcome}}</main></template>`,
+    "home-view/home-view.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class HomeView extends WebUIElement {
+        @observable welcome = "";
+        protected override hydratedCallback(): void {
+          (window as Record<string, unknown>).__HOME__ = this;
+        }
+      }
+      HomeView.define("home-view");
+    `,
+    "admin-view/admin-view.html": `<template shadowrootmode="open"><section class="secret-admin" data-token="ADMIN_TEMPLATE_EXCLUSIVE_MARKER">{{secretMetric}}</section></template>`,
+    "admin-view/admin-view.css": `.secret-admin { color: rgb(220, 20, 60); /* ADMIN_CSS_EXCLUSIVE_MARKER */ }`,
+    "admin-view/admin-view.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class AdminView extends WebUIElement {
+        @observable secretMetric = "Loaded";
+      }
+      AdminView.define("admin-view");
+    `,
+  };
+
+  try {
+    for (const [rel, content] of Object.entries(appFiles)) {
+      const full = resolve(srcDir, rel);
+      await mkdir(dirname(full), { recursive: true });
+      await writeFile(full, content, "utf8");
+    }
+
+    const built = buildWebuiProtocol({
+      appDir: srcDir,
+      entry: "index.html",
+      css: "style",
+      dom: "light",
+      plugin: "webui",
+      emitJsClient: true,
+    });
+    assert.equal(built.jsClientEntry, "aot/entry.client.mjs");
+    assert.equal(built.jsClientRoutesEntry, "aot/routes.client.mjs");
+    for (const [rel, content] of Object.entries(built.jsClientFiles)) {
+      const dest = resolve(tmp, rel);
+      await mkdir(dirname(dest), { recursive: true });
+      await writeFile(dest, content, "utf8");
+    }
+
+    const protocol = new Protocol(built.protocol, { plugin: "webui" });
+    const ssrHtml = protocol
+      .render({ siteTitle: "Portal", welcome: "Hello Home", secretMetric: "42" }, { requestPath: "/" })
+      .toString("utf8");
+
+    const entrySource = [
+      `import { startRuntime, renderCompletion } from "@microsoft/webui-framework/aot.js";`,
+      `import { inlineStyles } from "${resolve(pkgRoot, "src", "styles", "style.ts").replaceAll("\\", "/")}";`,
+      `import { registerAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientEntry))};`,
+      `import { loadRouteAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientRoutesEntry))};`,
+      `import ${JSON.stringify(resolve(srcDir, "app-shell/app-shell.ts"))};`,
+      `import ${JSON.stringify(resolve(srcDir, "home-view/home-view.ts"))};`,
+      `await loadRouteAotClient("/");`,
+      `startRuntime({ client: registerAotClient, styles: inlineStyles, renderCompletion });`,
+      `(window as Record<string, unknown>).__LOAD_ADMIN__ = async () => {`,
+      `  await loadRouteAotClient("/admin");`,
+      `  await import(${JSON.stringify(resolve(srcDir, "admin-view/admin-view.ts"))});`,
+      `  const el = document.createElement("admin-view") as HTMLElement & { secretMetric: string; $whenRendered(): Promise<void> };`,
+      `  document.body.appendChild(el);`,
+      `  await el.$whenRendered();`,
+      `  el.secretMetric = "Audit-99";`,
+      `  await el.$whenRendered();`,
+      `  return {`,
+      `    text: el.shadowRoot?.querySelector(".secret-admin")?.textContent,`,
+      `    color: el.shadowRoot?.querySelector(".secret-admin") ? getComputedStyle(el.shadowRoot.querySelector(".secret-admin")!).color : null,`,
+      `  };`,
+      `};`,
+    ].join("\n");
+    const entryFile = resolve(tmp, "entry.ts");
+    await writeFile(entryFile, entrySource, "utf8");
+
+    await esbuild({
+      entryPoints: [entryFile],
+      bundle: true,
+      splitting: true,
+      format: "esm",
+      platform: "browser",
+      minify: true,
+      outdir: distDir,
+      tsconfig: resolve(pkgRoot, "tsconfig.test.json"),
+      plugins: [createAotAliasPlugin()],
+    });
+
+    const chunkNames = await readdir(distDir);
+    const routesMap = new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: ssrHtml }],
+    ]);
+    let entryBundleText = "";
+    for (const name of chunkNames) {
+      const body = await readFile(resolve(distDir, name), "utf8");
+      if (name === "entry.js") entryBundleText = body;
+      routesMap.set(`/${name}`, { type: "text/javascript; charset=utf-8", body });
+    }
+
+    // Startup entry chunk must NOT contain admin-view's template HTML or CSS!
+    assert.ok(!entryBundleText.includes("ADMIN_TEMPLATE_EXCLUSIVE_MARKER"), "entry.js must not ship /admin template HTML");
+    assert.ok(!entryBundleText.includes("rgb(220, 20, 60)"), "entry.js must not ship /admin CSS");
+
+    const requestedUrls = [];
+    const server = http.createServer((req, res) => {
+      const urlPath = (req.url || "/").split("?")[0];
+      requestedUrls.push(urlPath);
+      const hit = routesMap.get(urlPath);
+      if (!hit) {
+        res.writeHead(404);
+        res.end("not found");
+        return;
+      }
+      res.writeHead(200, { "content-type": hit.type });
+      res.end(hit.body);
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address();
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const chromium = loadChromium();
+    const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+
+    try {
+      await page.goto(`${baseUrl}/index.html`, { waitUntil: "load" });
+      await page.waitForFunction(() => Boolean(window.__SHELL__) && Boolean(window.__HOME__));
+      const initialRequests = [...requestedUrls];
+
+      const adminRes = await page.evaluate(() => window.__LOAD_ADMIN__());
+      const afterAdminRequests = [...requestedUrls];
+
+      assert.ok(
+        afterAdminRequests.length > initialRequests.length,
+        "loading /admin must fetch its lazy route/component chunk(s) on demand",
+      );
+      assert.equal(adminRes.text, "Audit-99");
+      assert.equal(adminRes.color, "rgb(220, 20, 60)", "lazy /admin component CSS must apply incrementally");
+      assert.deepEqual(errors, []);
+    } finally {
+      await browser.close();
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    await rm(tmp, { force: true, recursive: true });
+  }
+});
+
+test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUIFormElement, streaming <boundary>, aot-virtual.js, and split <if lazy> chunks", async () => {
+  const { Protocol, buildWebuiProtocol } = await loadWorkspaceWebui();
+  const { build: esbuild } = loadEsbuild();
+  const { readdir, readFile } = await import("node:fs/promises");
+  const tmp = await mkdtemp(resolve(os.tmpdir(), "webui-aot-step2-"));
+  const srcDir = resolve(tmp, "src");
+  const distDir = resolve(tmp, "dist");
+  await mkdir(srcDir, { recursive: true });
+  await mkdir(distDir, { recursive: true });
+
+  try {
+    const files = {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="webui-streaming" content="1"><style>body{margin:0}.spacer{height:2400px}</style></head><body>
+        <form id="demo-form"><aot-field name="username"></aot-field></form>
+        <virt-feed></virt-feed>
+        <sparse-feed></sparse-feed>
+        <tail-feed></tail-feed>
+        <lazy-panel></lazy-panel>
+        <stream-card data-ws></stream-card>
+        <div class="spacer"></div>
+        <form id="lazy-form"><lazy-field name="lazyField"></lazy-field></form>
+        <below-fold></below-fold>
+        <script>window.__SSR_TAIL_LAST__ = document.querySelector('tail-feed [data-id="999"]');</script>
+        <script type="module" src="/entry.js"></script>
+      </body></html>`,
+      "aot-field/aot-field.html": `<template><input type="text" :value="{{val}}" @input="{onInput(event)}"></template>`,
+      "aot-field/aot-field.ts": `
+        import { WebUIFormElement } from "@microsoft/webui-framework/aot-form.js";
+        import { observable } from "@microsoft/webui-framework";
+        export class AotField extends WebUIFormElement {
+          @observable val = "initial";
+          override connectedCallback(): void {
+            super.connectedCallback();
+            this.$setFormValue(this.val);
+          }
+          onInput(e: Event): void {
+            this.val = (e.target as HTMLInputElement).value;
+            this.$setFormValue(this.val);
+          }
+          setField(next: string): void {
+            this.val = next;
+            this.$setFormValue(next);
+            if (!next) this.$setValidity({ valueMissing: true }, "Required");
+            else this.$setValidity({});
+          }
+          override formResetCallback(): void {
+            this.setField("reset-val");
+          }
+        }
+        AotField.define("aot-field");
+      `,
+      "lazy-field/lazy-field.html": `<template w-hydrate="lazy"><input type="text" :value="{{lazyVal}}"></template>`,
+      "lazy-field/lazy-field.ts": `
+        import { WebUIFormElement } from "@microsoft/webui-framework/aot-form.js";
+        import { observable } from "@microsoft/webui-framework";
+        export class LazyField extends WebUIFormElement {
+          @observable lazyVal = "secret";
+          override connectedCallback(): void {
+            super.connectedCallback();
+            this.$setFormValue(this.lazyVal);
+            this.$setValidity({ valueMissing: true }, "Needs value");
+          }
+        }
+        LazyField.define("lazy-field");
+      `,
+      "virt-feed/virt-feed.html": `<template><div class="vscroll" style="height:200px;overflow:auto"><for each="row in rows" key="{{row.id}}" virtual-row-size="40px"><if condition="row.sticky"><div class="vrow shead" virtual-sticky style="height:40px" data-id="{{row.id}}">{{stickyPrefix}}:{{row.label}}</div></if><if condition="!row.sticky"><div class="vrow" style="height:40px" data-id="{{row.id}}">{{row.label}}</div></if></for></div></template>`,
+      "virt-feed/virt-feed.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class VirtFeed extends WebUIElement {
+          @observable rows: Array<{ id: number; label: string; sticky: boolean }> = [];
+          @observable stickyPrefix = "Sec";
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__VIRT_FEED__ = this;
+          }
+        }
+        VirtFeed.define("virt-feed");
+      `,
+      "sparse-feed/sparse-feed.html": `<template><div class="sscroll" style="height:200px;overflow:auto"><for each="row in sparseRows" key="{{row.id}}" virtual-row-size="40px" virtual-count="{{sparseTotal}}" virtual-start="{{sparseStart}}" @virtual-range="{onRange(e, tag, 42)}"><div class="srow" style="height:40px" data-id="{{row.id}}">{{row.label}}</div></for></div></template>`,
+      "sparse-feed/sparse-feed.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class SparseFeed extends WebUIElement {
+          @observable sparseRows: Array<{ id: number; label: string }> = [];
+          @observable sparseTotal = 500;
+          @observable sparseStart = 0;
+          @observable tag = "feed-tag";
+          rangeCalls: Array<{ total: number; tag: string; code: number }> = [];
+          onRange(ev: CustomEvent<{ total: number }>, tag: string, code: number): void {
+            this.rangeCalls.push({ total: ev.detail.total, tag, code });
+          }
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__SPARSE_FEED__ = this;
+          }
+        }
+        SparseFeed.define("sparse-feed");
+      `,
+      "tail-feed/tail-feed.html": `<template><div class="tscroll" style="height:200px;overflow:auto"><for each="row in rows" key="{{row.id}}" virtual-row-size="40px" virtual-anchor="end"><div class="trow" style="height:40px" data-id="{{row.id}}">{{row.label}}</div></for></div></template>`,
+      "tail-feed/tail-feed.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class TailFeed extends WebUIElement {
+          @observable rows: Array<{ id: number; label: string; sticky: boolean }> = [];
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__TAIL_FEED__ = this;
+          }
+        }
+        TailFeed.define("tail-feed");
+      `,
+      "lazy-panel/lazy-panel.html": `<template><if condition="open" lazy><lazy-widget></lazy-widget><p class="lazy-msg">LAZY_SPLIT_EXCLUSIVE:{{msg}}</p></if></template>`,
+      "lazy-panel/lazy-panel.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class LazyPanel extends WebUIElement {
+          @observable open = false;
+          @observable msg = "Initial";
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__LAZY_PANEL__ = this;
+          }
+        }
+        LazyPanel.define("lazy-panel");
+      `,
+      "lazy-widget/lazy-widget.html": `<template><span class="lw">WIDGET_READY</span></template>`,
+      "lazy-widget/lazy-widget.ts": `
+        import { WebUIElement } from "@microsoft/webui-framework";
+        export class LazyWidget extends WebUIElement {}
+        LazyWidget.define("lazy-widget");
+      `,
+      "stream-card/stream-card.html": `<template><p class="sc-title">{{title}}</p></template>`,
+      "stream-card/stream-card.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class StreamCard extends WebUIElement {
+          @observable title = "Pending";
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__STREAM_HYDRATED__ = true;
+          }
+        }
+        StreamCard.define("stream-card");
+      `,
+      "below-fold/below-fold.html": `<template w-hydrate="lazy"><div class="bf">{{caption}}</div></template>`,
+      "below-fold/below-fold.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class BelowFold extends WebUIElement {
+          @observable caption = "SSRBelow";
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__BELOW_HYDRATED__ = true;
+          }
+        }
+        BelowFold.define("below-fold");
+      `,
+    };
+    for (const [rel, content] of Object.entries(files)) {
+      const full = resolve(srcDir, rel);
+      await mkdir(dirname(full), { recursive: true });
+      await writeFile(full, content, "utf8");
+    }
+
+    const built = buildWebuiProtocol({
+      appDir: srcDir,
+      entry: "index.html",
+      css: "style",
+      dom: "light",
+      plugin: "webui",
+      emitJsClient: true,
+    });
+    assert.ok(built.jsClientFiles?.["aot/lazy.client.mjs"], "expected aot/lazy.client.mjs");
+    for (const [relPath, content] of Object.entries(built.jsClientFiles)) {
+      const dest = resolve(tmp, relPath);
+      await mkdir(dirname(dest), { recursive: true });
+      await writeFile(dest, content, "utf8");
+    }
+
+    const protocol = new Protocol(built.protocol, { plugin: "webui" });
+    const rows = Array.from({ length: 1000 }, (_, i) => ({
+      id: i,
+      label: `Item ${i}`,
+      sticky: i === 0 || i === 400,
+    }));
+    const ssrHtml = protocol
+      .render(
+        {
+          val: "alice",
+          lazyVal: "secret",
+          tag: "feed-tag",
+          rows,
+          sparseRows: rows.slice(0, 30),
+          sparseTotal: 500,
+          sparseStart: 0,
+          open: false,
+          msg: "Loaded",
+          title: "Deferred",
+          caption: "BelowFoldSSR",
+        },
+        { requestPath: "/" },
+      )
+      .toString("utf8");
+
+    const entrySource = [
+      `import { startRuntime, renderCompletion } from "@microsoft/webui-framework/aot.js";`,
+      `import "@microsoft/webui-framework/aot-virtual.js";`,
+      `import "@microsoft/webui-framework/lazy-hydration.js";`,
+      `import { STREAMING_BOUNDARY_ACTIVATE } from "@microsoft/webui-framework/streaming-mode.js";`,
+      `import { registerAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientEntry))};`,
+      `import ${JSON.stringify(resolve(srcDir, "aot-field/aot-field.ts"))};`,
+      `import ${JSON.stringify(resolve(srcDir, "lazy-field/lazy-field.ts"))};`,
+      `import ${JSON.stringify(resolve(srcDir, "virt-feed/virt-feed.ts"))};`,
+      `import ${JSON.stringify(resolve(srcDir, "sparse-feed/sparse-feed.ts"))};`,
+      `import ${JSON.stringify(resolve(srcDir, "tail-feed/tail-feed.ts"))};`,
+      `import ${JSON.stringify(resolve(srcDir, "lazy-panel/lazy-panel.ts"))};`,
+      `import ${JSON.stringify(resolve(srcDir, "lazy-widget/lazy-widget.ts"))};`,
+      `import ${JSON.stringify(resolve(srcDir, "stream-card/stream-card.ts"))};`,
+      `import ${JSON.stringify(resolve(srcDir, "below-fold/below-fold.ts"))};`,
+      `startRuntime({ client: registerAotClient, renderCompletion });`,
+      `(window as Record<string, unknown>).__ACTIVATE_STREAM__ = (el: HTMLElement, state: Record<string, unknown>) => {`,
+      `  el.removeAttribute("data-ws");`,
+      `  return (el as Record<symbol, (s: Record<string, unknown>) => number>)[STREAMING_BOUNDARY_ACTIVATE](state);`,
+      `};`,
+    ].join("\n");
+    const entryFile = resolve(tmp, "entry.ts");
+    await writeFile(entryFile, entrySource, "utf8");
+
+    await esbuild({
+      entryPoints: [entryFile],
+      bundle: true,
+      splitting: true,
+      format: "esm",
+      platform: "browser",
+      minify: true,
+      outdir: distDir,
+      tsconfig: resolve(pkgRoot, "tsconfig.test.json"),
+      plugins: [createAotAliasPlugin()],
+    });
+
+    const chunkNames = await readdir(distDir);
+    const routesMap = new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: ssrHtml }],
+    ]);
+    let entryBundleText = "";
+    for (const name of chunkNames) {
+      const body = await readFile(resolve(distDir, name), "utf8");
+      if (name === "entry.js") entryBundleText = body;
+      routesMap.set(`/${name}`, { type: "text/javascript; charset=utf-8", body });
+    }
+
+    assert.ok(
+      !entryBundleText.includes("LAZY_SPLIT_EXCLUSIVE"),
+      "entry.js must NOT bundle <if lazy> template markup eagerly",
+    );
+
+    const requestedUrls = [];
+    const server = http.createServer((req, res) => {
+      const urlPath = (req.url || "/").split("?")[0];
+      requestedUrls.push(urlPath);
+      const hit = routesMap.get(urlPath);
+      if (!hit) { res.writeHead(404); res.end("not found"); return; }
+      res.writeHead(200, { "content-type": hit.type });
+      res.end(hit.body);
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+    const chromium = loadChromium();
+    const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+    const context = await browser.newContext({ viewport: { width: 800, height: 600 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+
+    try {
+      await page.goto(`${baseUrl}/index.html`, { waitUntil: "load" });
+      await page.waitForFunction(
+        () => Boolean(window.__VIRT_FEED__) && Boolean(window.__SPARSE_FEED__) && Boolean(window.__TAIL_FEED__) && Boolean(window.__LAZY_PANEL__),
+        null,
+        { timeout: 5000 },
+      ).catch((e) => {
+        throw new Error(`${e.message}; pageerrors=${JSON.stringify(errors)}`);
+      });
+      const initialRequests = [...requestedUrls];
+
+      const res = await page.evaluate(async () => {
+        // 1. w-hydrate="lazy" below-fold element must still be deferred before scrolling
+        const belowHydratedBefore = Boolean(window.__BELOW_HYDRATED__);
+        const belowEl = document.querySelector("below-fold");
+
+        // 2. WebUIFormElement (`aot-form.js`): pre-hydration disabled setter + participation, validation & reset
+        const form = document.getElementById("demo-form");
+        const lazyForm = document.getElementById("lazy-form");
+        const field = document.querySelector("aot-field");
+        const lazyField = document.querySelector("lazy-field");
+        // Verify lazyField is truly deferred (not yet hydrated) before setting disabled = true!
+        const lazyNotHydratedYet = lazyField.$hydrated === false;
+        const lazyInvalidBeforeDisable = !lazyForm.checkValidity();
+        lazyField.disabled = true;
+        const lazyFormValDisabled = new FormData(lazyForm).get("lazyField");
+        const formValidAfterLazyDisabled = lazyForm.checkValidity();
+        const formValInitial = new FormData(form).get("username");
+        field.setField("");
+        const invalidWhenEmpty = !form.checkValidity();
+        field.setField("bob");
+        await field.$whenRendered();
+        const formValUpdated = new FormData(form).get("username");
+        form.reset();
+        await field.$whenRendered();
+        const formValReset = new FormData(form).get("username");
+
+        // 3. Streaming <boundary> activation via STREAMING_BOUNDARY_ACTIVATE
+        const streamBefore = Boolean(window.__STREAM_HYDRATED__);
+        const sc = document.querySelector("stream-card");
+        window.__ACTIVATE_STREAM__(sc, { title: "StreamedLive" });
+        await sc.$whenRendered();
+        const streamAfter = Boolean(window.__STREAM_HYDRATED__);
+        const streamSeededProp = sc.title;
+        sc.title = "StreamedReactive";
+        await sc.$whenRendered();
+        const streamTitle = sc.querySelector(".sc-title")?.textContent;
+
+        // 4. Virtualized <for> (`aot-virtual.js`): SSR spacer adoption (no duplicates!),
+        //    anchor-end seed adoption (same DOM node!), @virtual-range compiled args, and virtual-sticky
+        const vf = window.__VIRT_FEED__;
+        const tf = window.__TAIL_FEED__;
+        const vscroll = vf.querySelector(".vscroll");
+        const startSpacers = vscroll.querySelectorAll('[data-wv-spacer="start"]').length;
+        const endSpacers = vscroll.querySelectorAll('[data-wv-spacer="end"]').length;
+        const totalSpacers = vscroll.querySelectorAll("[data-wv-spacer]").length;
+        const vscrollHeight = vscroll.scrollHeight;
+        const tailStartSpacers = tf.querySelectorAll('[data-wv-spacer="start"]').length;
+        const tailEndSpacers = tf.querySelectorAll('[data-wv-spacer="end"]').length;
+        const tailRow999 = tf.querySelector('[data-id="999"]');
+        const tailAdoptedSameNode = Boolean(window.__SSR_TAIL_LAST__) && tailRow999 === window.__SSR_TAIL_LAST__;
+
+        let lastRange = null;
+        vf.addEventListener("virtual-range", (e) => { lastRange = e.detail; });
+        const initialRenderedRows = vf.querySelectorAll(".vrow").length;
+        await vf.$scrollToIndex(500, { align: "start" });
+        const rowsAt500 = [...vf.querySelectorAll(".vrow")].map((el) => el.getAttribute("data-id"));
+        const hasSticky400At500 = rowsAt500[0] === "400";
+        const hasGapSpacerAt500 = vscroll.querySelectorAll('[data-wv-spacer="gap"]').length === 1;
+        // Mutating host/outer state without changing `rows` must patch the pinned sticky header!
+        vf.stickyPrefix = "Pinned";
+        await vf.$whenRendered();
+        const stickyTextAfterHostUpdate = vf.querySelector('.shead[data-id="400"]')?.textContent ?? null;
+        await vf.$scrollToKey(900, { align: "start" });
+        const rowsAt900 = [...vf.querySelectorAll(".vrow")].map((el) => el.getAttribute("data-id"));
+        const sf = window.__SPARSE_FEED__;
+        await sf.$scrollToIndex(120, { align: "start" });
+        const lastRangeCall = sf.rangeCalls[sf.rangeCalls.length - 1] ?? null;
+
+        // 5. <if lazy> dynamic import() split chunk load on demand
+        const lp = window.__LAZY_PANEL__;
+        const lazyBefore = lp.querySelector(".lazy-msg")?.textContent ?? null;
+        lp.open = true;
+        await lp.$whenRendered();
+        const lazyAfter = lp.querySelector(".lazy-msg")?.textContent ?? null;
+        const lazyWidget = lp.querySelector(".lw")?.textContent ?? null;
+        lp.msg = "ReactiveAfterLoad";
+        await lp.$whenRendered();
+        const lazyReactive = lp.querySelector(".lazy-msg")?.textContent ?? null;
+
+        // Trigger w-hydrate="lazy" activation by scrolling below-fold into viewport
+        belowEl.scrollIntoView();
+        for (let i = 0; i < 40 && !window.__BELOW_HYDRATED__; i++) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        const belowHydratedAfter = Boolean(window.__BELOW_HYDRATED__);
+        belowEl.caption = "ScrolledLive";
+        await belowEl.$whenRendered();
+        const belowText = belowEl.querySelector(".bf")?.textContent;
+
+        return {
+          belowHydratedBefore,
+          belowHydratedAfter,
+          belowText,
+          lazyNotHydratedYet,
+          lazyInvalidBeforeDisable,
+          lazyFormValDisabled,
+          formValidAfterLazyDisabled,
+          formValInitial,
+          invalidWhenEmpty,
+          formValUpdated,
+          formValReset,
+          streamBefore,
+          streamAfter,
+          streamSeededProp,
+          streamTitle,
+          startSpacers,
+          endSpacers,
+          totalSpacers,
+          vscrollHeight,
+          tailStartSpacers,
+          tailEndSpacers,
+          tailAdoptedSameNode,
+          initialRenderedRows,
+          has500: rowsAt500.includes("500"),
+          hasSticky400At500,
+          hasGapSpacerAt500,
+          stickyTextAfterHostUpdate,
+          has900: rowsAt900.includes("900"),
+          windowBoundedAt900: rowsAt900.length > 0 && rowsAt900.length < 40,
+          lastRangeTotal: lastRange?.total ?? 0,
+          lastRangeCall,
+          lazyBefore,
+          lazyAfter,
+          lazyWidget,
+          lazyReactive,
+        };
+      });
+
+      const afterRequests = [...requestedUrls];
+      assert.equal(res.belowHydratedBefore, false, "w-hydrate='lazy' element must stay deferred below fold");
+      assert.equal(res.belowHydratedAfter, true, "w-hydrate='lazy' element must hydrate upon entering viewport");
+      assert.equal(res.belowText, "ScrolledLive");
+      assert.equal(res.lazyNotHydratedYet, true, "below-fold w-hydrate='lazy' form element must be unhydrated when disabled");
+      assert.equal(res.lazyInvalidBeforeDisable, true, "deferred lazy WebUIFormElement validity participates before disable");
+      assert.equal(res.lazyFormValDisabled, null, "setting disabled=true before hydration must suppress FormData value");
+      assert.equal(res.formValidAfterLazyDisabled, true, "setting disabled=true before hydration must clear validity");
+      assert.equal(res.formValInitial, "alice");
+      assert.equal(res.invalidWhenEmpty, true);
+      assert.equal(res.formValUpdated, "bob");
+      assert.equal(res.formValReset, "reset-val");
+      assert.equal(res.streamBefore, false, "streamed host must remain deferred until STREAMING_BOUNDARY_ACTIVATE");
+      assert.equal(res.streamAfter, true);
+      assert.equal(res.streamSeededProp, "StreamedLive", "boundary activation must seed streamed state");
+      assert.equal(res.streamTitle, "StreamedReactive", "streamed host must be reactive after boundary activation");
+      assert.equal(res.startSpacers, 1, "SSR start spacer must be adopted (not duplicated)");
+      assert.equal(res.endSpacers, 1, "SSR end spacer must be adopted (not duplicated)");
+      assert.equal(res.totalSpacers, 2, "only one start + one end spacer should exist initially");
+      assert.equal(res.vscrollHeight, 40000, "scrollHeight must equal 1000 * 40px with no inflated duplicate spacers");
+      assert.equal(res.tailStartSpacers, 1);
+      assert.equal(res.tailEndSpacers, 1);
+      assert.equal(res.tailAdoptedSameNode, true, "virtual-anchor='end' must adopt SSR tail row 999 in place via virtualSeeds");
+      assert.ok(res.initialRenderedRows > 0 && res.initialRenderedRows < 40, `expected bounded virtual window, got ${res.initialRenderedRows}`);
+      assert.equal(res.has500, true, "$scrollToIndex(500) must render row 500");
+      assert.equal(res.hasSticky400At500, true, "virtual-sticky must pin sticky row 400 above row 500");
+      assert.equal(res.hasGapSpacerAt500, true, "virtual-sticky must insert a gap spacer between sticky row and window");
+      assert.equal(res.stickyTextAfterHostUpdate, "Pinned:Item 400", "host-state update without collection change must patch pinned sticky row");
+      assert.equal(res.has900, true, "$scrollToKey(900) must render row 900");
+      assert.equal(res.windowBoundedAt900, true);
+      assert.equal(res.lastRangeTotal, 1000);
+      assert.deepEqual(res.lastRangeCall, { total: 500, tag: "feed-tag", code: 42 }, "@virtual-range must evaluate compiled rh[1] arguments");
+      assert.equal(res.lazyBefore, null);
+      assert.equal(res.lazyAfter, "LAZY_SPLIT_EXCLUSIVE:Loaded");
+      assert.equal(res.lazyWidget, "WIDGET_READY");
+      assert.equal(res.lazyReactive, "LAZY_SPLIT_EXCLUSIVE:ReactiveAfterLoad");
+      assert.ok(
+        afterRequests.length > initialRequests.length,
+        "opening <if lazy> must fetch its split ES chunk over the network on demand",
+      );
+      assert.deepEqual(errors, []);
+    } finally {
+      await browser.close();
+      await new Promise((r) => server.close(r));
+    }
+  } finally {
+    await rm(tmp, { force: true, recursive: true });
+  }
+});
+
+test("AOT late registration: pending parent acts as hydration barrier so child receives :prop before hydratedCallback", async () => {
+  const { Protocol, buildWebuiProtocol } = await loadWorkspaceWebui();
+  const tmp = await mkdtemp(resolve(os.tmpdir(), "webui-aot-barrier-"));
+  const srcDir = resolve(tmp, "src");
+  await mkdir(srcDir, { recursive: true });
+
+  const files = {
+    "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><late-parent></late-parent><script type="module" src="/app.js"></script></body></html>`,
+    "late-parent/late-parent.html": `<template><late-child :label="{{parentLabel}}"></late-child></template>`,
+    "late-parent/late-parent.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class LateParent extends WebUIElement {
+        @observable parentLabel = "FromParent";
+      }
+      LateParent.define("late-parent");
+    `,
+    "late-child/late-child.html": `<template><span class="lbl">{{label}}</span></template>`,
+    "late-child/late-child.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class LateChild extends WebUIElement {
+        @observable label = "";
+        protected override hydratedCallback(): void {
+          (window as Record<string, unknown>).__CHILD_SEEN_LABEL__ = this.label;
+        }
+      }
+      LateChild.define("late-child");
+    `,
+  };
+
+  try {
+    for (const [rel, content] of Object.entries(files)) {
+      const full = resolve(srcDir, rel);
+      await mkdir(dirname(full), { recursive: true });
+      await writeFile(full, content, "utf8");
+    }
+    const built = buildWebuiProtocol({
+      appDir: srcDir,
+      entry: "index.html",
+      css: "style",
+      dom: "light",
+      plugin: "webui",
+      emitJsClient: true,
+    });
+    for (const [rel, content] of Object.entries(built.jsClientFiles)) {
+      const dest = resolve(tmp, rel);
+      await mkdir(dirname(dest), { recursive: true });
+      await writeFile(dest, content, "utf8");
+    }
+
+    const protocol = new Protocol(built.protocol, { plugin: "webui" });
+    const ssrHtml = protocol
+      .render({ parentLabel: "BoundByParent" }, { requestPath: "/" })
+      .toString("utf8");
+
+    // Register CHILD's AOT spec AND class FIRST while PARENT has NEITHER its class
+    // (`LateParent.define`) NOR its AOT module registered yet (known only via #webui-data)!
+    const aotBundle = await bundleBrowserEntry({
+      stdin: {
+        contents: [
+          `import { startRuntime, renderCompletion, retainSSRState } from "@microsoft/webui-framework/aot.js";`,
+          `import { register as registerChild } from ${JSON.stringify(resolve(tmp, "aot/components/late-child.client.mjs"))};`,
+          `import ${JSON.stringify(resolve(srcDir, "late-child/late-child.ts"))};`,
+          `const release = retainSSRState();`,
+          `startRuntime({ renderCompletion });`,
+          `registerChild();`,
+          `(window as Record<string, unknown>).__CHILD_BEFORE_PARENT__ = (window as Record<string, unknown>).__CHILD_SEEN_LABEL__;`,
+          `const parentSpecUrl = ${JSON.stringify(resolve(tmp, "aot/components/late-parent.client.mjs"))};`,
+          `void parentSpecUrl;`,
+          `(window as Record<string, unknown>).__LOAD_PARENT__ = async () => {`,
+          `  const [{ register: registerParent }] = await Promise.all([`,
+          `    import(${JSON.stringify(resolve(tmp, "aot/components/late-parent.client.mjs"))}),`,
+          `    import(${JSON.stringify(resolve(srcDir, "late-parent/late-parent.ts"))}),`,
+          `  ]);`,
+          `  registerParent();`,
+          `  release();`,
+          `};`,
+        ].join("\n"),
+        resolveDir: srcDir,
+        sourcefile: "late-entry.ts",
+        loader: "ts",
+      },
+      plugins: [createAotAliasPlugin()],
+      useWorkspaceSrc: true,
+      minify: true,
+    });
+
+    const server = await startFixtureServer(new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: ssrHtml }],
+      ["/app.js", { type: "text/javascript; charset=utf-8", body: aotBundle.outputText }],
+    ]));
+    const chromium = loadChromium();
+    const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+      await page.waitForFunction(() => typeof window.__LOAD_PARENT__ === "function");
+      const beforeParent = await page.evaluate(() => window.__CHILD_BEFORE_PARENT__);
+      assert.equal(beforeParent, undefined, "child must NOT run hydratedCallback before unloaded parent defines and hydrates");
+
+      await page.evaluate(() => window.__LOAD_PARENT__());
+      await page.waitForFunction(() => window.__CHILD_SEEN_LABEL__ !== undefined);
+      const seen = await page.evaluate(() => window.__CHILD_SEEN_LABEL__);
+      assert.equal(seen, "BoundByParent", "child must wait for unloaded parent to load, hydrate, and pass :label before hydratedCallback()");
+    } finally {
+      await browser.close();
+      await server.close();
+    }
+  } finally {
+    await rm(tmp, { force: true, recursive: true });
+  }
+});
+
+test("AOT regressions: projected-SSR leaf repeat same-identity patch and pre-upgrade static-host attribute activation", async () => {
+  const { Protocol, buildWebuiProtocol } = await loadWorkspaceWebui();
+  const tmp = await mkdtemp(resolve(os.tmpdir(), "webui-aot-proj-attr-"));
+  const srcDir = resolve(tmp, "src");
+  await mkdir(srcDir, { recursive: true });
+
+  const files = {
+    "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><proj-host></proj-host><script type="module" src="/app.js"></script></body></html>`,
+    "proj-host/proj-host.html": `<template><ul><for each="r in rows" key="{{r.id}}"><li class="row">{{r.label}}</li></for></ul><attr-badge heading="{{badgeText}}"></attr-badge><idle-badge heading="Unchanged"></idle-badge></template>`,
+    "proj-host/proj-host.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class ProjHost extends WebUIElement {
+        @observable badgeText = "Initial";
+        protected override hydratedCallback(): void {
+          (window as Record<string, unknown>).__PROJ_HOST__ = this;
+        }
+      }
+      ProjHost.define("proj-host");
+    `,
+    "attr-badge/attr-badge.html": `<template><em class="ab">{{heading}}</em></template>`,
+    "idle-badge/idle-badge.html": `<template><em class="ib">{{heading}}</em></template>`,
+  };
+
+  try {
+    for (const [rel, content] of Object.entries(files)) {
+      const full = resolve(srcDir, rel);
+      await mkdir(dirname(full), { recursive: true });
+      await writeFile(full, content, "utf8");
+    }
+    const built = buildWebuiProtocol({
+      appDir: srcDir,
+      entry: "index.html",
+      css: "style",
+      dom: "light",
+      plugin: "webui",
+      emitJsClient: true,
+    });
+    for (const [rel, content] of Object.entries(built.jsClientFiles)) {
+      const dest = resolve(tmp, rel);
+      await mkdir(dirname(dest), { recursive: true });
+      await writeFile(dest, content, "utf8");
+    }
+
+    const protocol = new Protocol(built.protocol, { plugin: "webui" });
+    // Render SSR HTML with full row objects, then simulate a projected SSR payload
+    // where `rows` is marked partial (`r.label` omitted in `#webui-data`).
+    const fullSsrHtml = protocol
+      .render(
+        { rows: [{ id: 1, label: "SSR-Label" }], badgeText: "Initial" },
+        { requestPath: "/" },
+      )
+      .toString("utf8");
+    const ssrHtml = fullSsrHtml.replace(
+      `"rows":[{"id":1,"label":"SSR-Label"}]`,
+      `"rows":[{"id":1}]`,
+    );
+
+    const aotBundle = await bundleBrowserEntry({
+      stdin: {
+        contents: [
+          `import { startRuntime, renderCompletion, staticHosts, getSSRState } from "@microsoft/webui-framework/aot.js";`,
+          `import { registerAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientEntry))};`,
+          `import ${JSON.stringify(resolve(srcDir, "proj-host/proj-host.ts"))};`,
+          // Start WITHOUT staticHosts yet so attr-badge & idle-badge stay unupgraded
+          // while parent mutates attr-badge's heading attribute!
+          `startRuntime({`,
+          `  client: registerAotClient,`,
+          `  renderCompletion,`,
+          `  staticHosts: () => { (window as Record<string, unknown>).__DEFINE_STATIC__ = staticHosts; },`,
+          `});`,
+        ].join("\n"),
+        resolveDir: srcDir,
+        sourcefile: "proj-entry.ts",
+        loader: "ts",
+      },
+      plugins: [createAotAliasPlugin()],
+      useWorkspaceSrc: true,
+      minify: true,
+    });
+
+    const server = await startFixtureServer(new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: ssrHtml }],
+      ["/app.js", { type: "text/javascript; charset=utf-8", body: aotBundle.outputText }],
+    ]));
+    const chromium = loadChromium();
+    const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+      await page.waitForFunction(() => Boolean(window.__PROJ_HOST__));
+
+      const res = await page.evaluate(async () => {
+        const host = window.__PROJ_HOST__;
+        // 1. Projected SSR leaf repeat: mutate the SAME row object in place to fill in
+        //    the previously missing field, then pass the same object reference via setState.
+        const row0 = host.$ts?.rows?.[0] ?? { id: 1 };
+        row0.label = "Hydrated-Same-Identity";
+        host.setState({ rows: [row0] });
+        await host.$whenRendered();
+        const leafText = host.querySelector(".row")?.textContent;
+
+        // 2. Pre-upgrade attribute write on unupgraded static host BEFORE AOT staticHosts().
+        host.badgeText = "PreUpgradeAttr";
+        // Let host's render microtask run `_sa` while <attr-badge> is STILL unupgraded!
+        await Promise.resolve();
+        await Promise.resolve();
+        const attrBeforeUpgrade = host.querySelector("attr-badge")?.getAttribute("heading");
+        // Now run delayed static-host registration and verify render completion unblocks & wakes <attr-badge>!
+        window.__DEFINE_STATIC__();
+        await host.$whenRendered();
+
+        const attrBadge = host.querySelector("attr-badge");
+        const idleBadge = host.querySelector("idle-badge");
+        return {
+          leafText,
+          attrBeforeUpgrade,
+          attrBadgeText: attrBadge?.querySelector(".ab")?.textContent,
+          attrBadgeHydrated: Boolean(attrBadge?.$h),
+          idleBadgeDormant: Boolean(idleBadge?.$st && !idleBadge?.$h),
+        };
+      });
+
+      assert.equal(
+        res.leafText,
+        "Hydrated-Same-Identity",
+        "leaf repeat transitioning from partial SSR must patch same-identity row objects",
+      );
+      assert.equal(res.attrBeforeUpgrade, "PreUpgradeAttr");
+      assert.equal(
+        res.attrBadgeText,
+        "PreUpgradeAttr",
+        "pre-upgrade attribute write must wake StaticAotHost and patch its template",
+      );
+      assert.equal(res.attrBadgeHydrated, true);
+      assert.equal(
+        res.idleBadgeDormant,
+        true,
+        "unchanged SSR static host must remain dormant after AOT staticHosts()",
+      );
+    } finally {
+      await browser.close();
+      await server.close();
+    }
+  } finally {
+    await rm(tmp, { force: true, recursive: true });
+  }
+});
+
+test("AOT hydration failure rollback: throwing nested block disposes root listeners so retry does not double-bind", async () => {
+  const { Protocol, buildWebuiProtocol } = await loadWorkspaceWebui();
+  const tmp = await mkdtemp(resolve(os.tmpdir(), "webui-aot-rollback-"));
+  const srcDir = resolve(tmp, "src");
+  await mkdir(srcDir, { recursive: true });
+
+  const files = {
+    "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><rb-box></rb-box><script type="module" src="/app.js"></script></body></html>`,
+    "rb-box/rb-box.html": `<template><button class="btn" @click="onClick()">Go</button><if condition="open"><ul><for each="it in items" key="{{it.id}}"><li>{{it.name}}</li></for></ul></if></template>`,
+    "rb-box/rb-box.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class RbBox extends WebUIElement {
+        @observable open = true;
+        clicks = 0;
+        failOnce = true;
+        get items(): Array<{ id: number; name: string }> {
+          if (this.failOnce) {
+            this.failOnce = false;
+            throw new Error("boom-during-nested-hydrate");
+          }
+          return [{ id: 1, name: "Recovered" }];
+        }
+        onClick(): void {
+          this.clicks++;
+        }
+      }
+      RbBox.define("rb-box");
+    `,
+  };
+
+  try {
+    for (const [rel, content] of Object.entries(files)) {
+      const full = resolve(srcDir, rel);
+      await mkdir(dirname(full), { recursive: true });
+      await writeFile(full, content, "utf8");
+    }
+    const built = buildWebuiProtocol({
+      appDir: srcDir,
+      entry: "index.html",
+      css: "style",
+      dom: "light",
+      plugin: "webui",
+      emitJsClient: true,
+    });
+    for (const [rel, content] of Object.entries(built.jsClientFiles)) {
+      const dest = resolve(tmp, rel);
+      await mkdir(dirname(dest), { recursive: true });
+      await writeFile(dest, content, "utf8");
+    }
+
+    const protocol = new Protocol(built.protocol, { plugin: "webui" });
+    const ssrHtml = protocol
+      .render({ open: true, items: [{ id: 1, name: "SSR" }] }, { requestPath: "/" })
+      .toString("utf8");
+
+    const aotBundle = await bundleBrowserEntry({
+      stdin: {
+        contents: [
+          `import { startRuntime, renderCompletion } from "@microsoft/webui-framework/aot.js";`,
+          `import { registerAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientEntry))};`,
+          `import ${JSON.stringify(resolve(srcDir, "rb-box/rb-box.ts"))};`,
+          `startRuntime({ client: registerAotClient, renderCompletion });`,
+        ].join("\n"),
+        resolveDir: srcDir,
+        sourcefile: "rb-entry.ts",
+        loader: "ts",
+      },
+      plugins: [createAotAliasPlugin()],
+      useWorkspaceSrc: true,
+      minify: true,
+    });
+
+    const server = await startFixtureServer(new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: ssrHtml }],
+      ["/app.js", { type: "text/javascript; charset=utf-8", body: aotBundle.outputText }],
+    ]));
+    const chromium = loadChromium();
+    const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+      await page.waitForFunction(() => Boolean(document.querySelector("rb-box")?.failOnce === false));
+
+      const clicks = await page.evaluate(() => {
+        const el = document.querySelector("rb-box");
+        // Reconnect to retry hydration now that failOnce is false.
+        el.remove();
+        document.body.appendChild(el);
+        el.querySelector(".btn").click();
+        return el.clicks;
+      });
+
+      assert.equal(clicks, 1, "failed initial hydration must dispose root listener so reconnect retry binds exactly once");
+    } finally {
+      await browser.close();
+      await server.close();
+    }
+  } finally {
+    await rm(tmp, { force: true, recursive: true });
+  }
+});
+
+test("AOT direct customElements.define() before registerAotClient() and startRuntime() hydrates waiting SSR instances and cleans up disconnected ones", async () => {
+  const { Protocol, buildWebuiProtocol } = await loadWorkspaceWebui();
+  const tmp = await mkdtemp(resolve(os.tmpdir(), "webui-aot-raw-define-"));
+  const srcDir = resolve(tmp, "src");
+  await mkdir(srcDir, { recursive: true });
+
+  const files = {
+    "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><raw-def-box id="stay"></raw-def-box><raw-def-box id="gone"></raw-def-box><script type="module" src="/app.js"></script></body></html>`,
+    "raw-def-box/raw-def-box.html": `<template><span class="msg">{{msg}}</span></template>`,
+    "raw-def-box/raw-def-box.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class RawDefBox extends WebUIElement {
+        @observable msg = "";
+        hydratedCount = 0;
+        protected override hydratedCallback(): void {
+          this.hydratedCount++;
+        }
+      }
+      customElements.define("raw-def-box", RawDefBox);
+    `,
+  };
+
+  try {
+    for (const [rel, content] of Object.entries(files)) {
+      const full = resolve(srcDir, rel);
+      await mkdir(dirname(full), { recursive: true });
+      await writeFile(full, content, "utf8");
+    }
+    const built = buildWebuiProtocol({
+      appDir: srcDir,
+      entry: "index.html",
+      css: "style",
+      dom: "light",
+      plugin: "webui",
+      emitJsClient: true,
+    });
+    for (const [rel, content] of Object.entries(built.jsClientFiles)) {
+      const dest = resolve(tmp, rel);
+      await mkdir(dirname(dest), { recursive: true });
+      await writeFile(dest, content, "utf8");
+    }
+
+    const protocol = new Protocol(built.protocol, { plugin: "webui" });
+    const ssrHtml = protocol
+      .render({ msg: "InitialSSR" }, { requestPath: "/" })
+      .toString("utf8");
+
+    // 1. customElements.define() runs FIRST (before startRuntime() AND before registerAotClient()).
+    // 2. Disconnect `#gone` while waiting, then startRuntime(), then registerAotClient() lazily!
+    const aotBundle = await bundleBrowserEntry({
+      stdin: {
+        contents: [
+          `import ${JSON.stringify(resolve(srcDir, "raw-def-box/raw-def-box.ts"))};`,
+          `import { startRuntime, renderCompletion } from "@microsoft/webui-framework/aot.js";`,
+          `import { registerAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientEntry))};`,
+          `const gone = document.getElementById("gone");`,
+          `gone?.remove();`,
+          `(window as Record<string, unknown>).__GONE__ = gone;`,
+          `startRuntime({ renderCompletion });`,
+          `registerAotClient();`,
+          `(window as Record<string, unknown>).__READY__ = true;`,
+        ].join("\n"),
+        resolveDir: srcDir,
+        sourcefile: "raw-def-entry.ts",
+        loader: "ts",
+      },
+      plugins: [createAotAliasPlugin()],
+      useWorkspaceSrc: true,
+      minify: true,
+    });
+
+    const server = await startFixtureServer(new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: ssrHtml }],
+      ["/app.js", { type: "text/javascript; charset=utf-8", body: aotBundle.outputText }],
+    ]));
+    const chromium = loadChromium();
+    const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    try {
+      await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+      await page.waitForFunction(() => Boolean(window.__READY__));
+
+      const res = await page.evaluate(async () => {
+        const stay = document.getElementById("stay");
+        const gone = window.__GONE__;
+        stay.msg = "ReactiveAfterLateSpec";
+        await stay.$whenRendered();
+        return {
+          stayHydrated: stay.hydratedCount,
+          stayText: stay.querySelector(".msg")?.textContent,
+          goneHydrated: gone.hydratedCount,
+        };
+      });
+
+      assert.equal(res.stayHydrated, 1, "waiting connected instance must hydrate once spec & runtime become ready");
+      assert.equal(res.stayText, "ReactiveAfterLateSpec");
+      assert.equal(res.goneHydrated, 0, "disconnected waiting instance must be cleaned up and not hydrate");
+    } finally {
+      await browser.close();
+      await server.close();
+    }
+  } finally {
+    await rm(tmp, { force: true, recursive: true });
+  }
+});
+
+test("differential parity: nested $flush() inside parent <if>/<for> commits child <if>, general <for>, w-ref focus, and <prop>Changed synchronously", async () => {
+  const dual = await compileDualApp({
+    dom: "light",
+    css: "style",
+    keepClientTemplates: true,
+    initialState: { showChild: false, groups: [], propTrigger: "" },
+    componentImports: [
+      "flush-if-child/flush-if-child.ts",
+      "flush-for-child/flush-for-child.ts",
+      "flush-parent/flush-parent.ts",
+    ],
+    files: {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><flush-parent></flush-parent><script type="module" src="/app.js"></script></body></html>`,
+      "flush-if-child/flush-if-child.html": `<template><if condition="open"><input class="focus-me" w-ref={inputEl} :value="{{tag}}" /></if></template>`,
+      "flush-if-child/flush-if-child.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class FlushIfChild extends WebUIElement {
+          @observable open = false;
+          @observable tag = "initial";
+          @observable trigger = "";
+          inputEl?: HTMLInputElement;
+          protected override hydratedCallback(): void {
+            this.open = true;
+            this.$flush();
+            this.inputEl?.focus();
+            (window as Record<string, unknown>).__IF_SYNC__ = {
+              hasInput: Boolean(this.querySelector(".focus-me")),
+              refWired: this.inputEl === this.querySelector(".focus-me"),
+              focused: document.activeElement === this.inputEl,
+              value: this.inputEl?.value ?? null,
+            };
+          }
+          triggerChanged(_prev: string, next: string): void {
+            if (!next) return;
+            this.open = false;
+            this.$flush();
+            const closedCount = this.querySelectorAll(".focus-me").length;
+            this.tag = next;
+            this.open = true;
+            this.$flush();
+            (window as Record<string, unknown>).__PROP_CHANGED_SYNC__ = {
+              closedCount,
+              reopenedValue: (this.querySelector(".focus-me") as HTMLInputElement | null)?.value ?? null,
+            };
+          }
+        }
+        FlushIfChild.define("flush-if-child");
+      `,
+      "flush-for-child/flush-for-child.html": `<template><ul><for each="entry in entries" key="{{entry.id}}"><li><if condition="entry.active"><span class="active-entry">{{entry.label}}</span></if></li></for></ul></template>`,
+      "flush-for-child/flush-for-child.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class FlushForChild extends WebUIElement {
+          @observable entries: Array<{ id: number; active: boolean; label: string }> = [];
+          protected override hydratedCallback(): void {
+            this.entries = [
+              { id: 1, active: true, label: "Alpha" },
+              { id: 2, active: false, label: "Hidden" },
+              { id: 3, active: true, label: "Beta" },
+            ];
+            this.$flush();
+            (window as Record<string, unknown>).__FOR_SYNC__ = [...this.querySelectorAll(".active-entry")].map((n) => n.textContent);
+          }
+        }
+        FlushForChild.define("flush-for-child");
+      `,
+      "flush-parent/flush-parent.html": `<template>
+        <if condition="showChild"><flush-if-child :trigger="{{propTrigger}}"></flush-if-child></if>
+        <div class="groups"><for each="g in groups" key="{{g.id}}"><if condition="g.show"><flush-for-child></flush-for-child></if></for></div>
+      </template>`,
+      "flush-parent/flush-parent.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class FlushParent extends WebUIElement {
+          @observable showChild = false;
+          @observable groups: Array<{ id: number; show: boolean }> = [];
+          @observable propTrigger = "";
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__FLUSH_PARENT__ = this;
+          }
+        }
+        FlushParent.define("flush-parent");
+      `,
+    },
+  });
+
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+
+  const runCase = async (jsBody) => {
+    const server = await startFixtureServer(new Map([
+      ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+      ["/app.js", { type: "text/javascript; charset=utf-8", body: jsBody }],
+    ]));
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    try {
+      await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+      await page.waitForFunction(() => Boolean(window.__FLUSH_PARENT__));
+      const res = await page.evaluate(() => {
+        const parent = window.__FLUSH_PARENT__;
+        parent.showChild = true;
+        parent.groups = [{ id: 1, show: true }];
+        parent.$flush();
+        const afterMount = {
+          ifSync: window.__IF_SYNC__,
+          forSync: window.__FOR_SYNC__,
+        };
+        parent.propTrigger = "updated-via-prop-changed";
+        parent.$flush();
+        return {
+          afterMount,
+          propChangedSync: window.__PROP_CHANGED_SYNC__,
+        };
+      });
+      assert.deepEqual(errors, []);
+      return res;
+    } finally {
+      await context.close();
+      await server.close();
+    }
+  };
+
+  try {
+    const [interp, aot] = await Promise.all([
+      runCase(dual.interpJs),
+      runCase(dual.aotJs),
+    ]);
+    assert.deepEqual(aot.afterMount.ifSync, {
+      hasInput: true,
+      refWired: true,
+      focused: true,
+      value: "initial",
+    });
+    assert.deepEqual(aot.afterMount.forSync, ["Alpha", "Beta"]);
+    assert.deepEqual(aot.propChangedSync, {
+      closedCount: 0,
+      reopenedValue: "updated-via-prop-changed",
+    });
+    assert.deepEqual(aot, interp);
+  } finally {
+    await browser.close();
+    await dual.cleanup();
+  }
+});
+

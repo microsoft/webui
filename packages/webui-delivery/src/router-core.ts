@@ -555,11 +555,11 @@ export class WebUIRouter {
       this.adoptInitialChain();
 
       try {
-        const results = await Promise.allSettled(
-          this.activeChain
-            .filter(entry => entry.component)
-            .map(entry => ensureComponentLoaded(entry.component, this.loaders, this.loaderPromises)),
-        );
+        const tasks: Promise<unknown>[] = this.activeChain
+          .filter(entry => entry.component)
+          .map(entry => ensureComponentLoaded(entry.component, this.loaders, this.loaderPromises));
+        if (this.config.aotRoutes) tasks.push(this.config.aotRoutes(requestPath));
+        const results = await Promise.allSettled(tasks);
         const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
         if (failed) throw failed.reason;
         if (thisGen !== this.navGeneration) return;
@@ -1125,11 +1125,11 @@ export class WebUIRouter {
     if (signal?.aborted || navigationGeneration !== this.navGeneration) {
       return false;
     }
-    const preload = Promise.all(
-      newChain
-        .filter(entry => entry.component)
-        .map(entry => ensureComponentLoaded(entry.component, this.loaders, this.loaderPromises)),
-    );
+    const tasks: Promise<unknown>[] = newChain
+      .filter(entry => entry.component)
+      .map(entry => ensureComponentLoaded(entry.component, this.loaders, this.loaderPromises));
+    if (this.config.aotRoutes) tasks.push(this.config.aotRoutes(requestPath));
+    const preload = Promise.all(tasks);
     const links = this.routeLinks;
     const required = links?.required(newChain, true, this.activeChain);
     const styleReady = required && links?.wait(required, signal);

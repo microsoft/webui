@@ -186,14 +186,19 @@ jobs:
         run: pnpm exec playwright install --with-deps chromium firefox
 
       - name: Run E2E tests
+        id: e2e
         run: cargo xtask e2e
 
+      - name: Run AOT client parity tests
+        if: "!cancelled() && steps.e2e.outcome != 'skipped'"
+        run: cargo xtask build-node-addons --release -- pnpm --filter @microsoft/webui-framework test:aot
+
       - name: Regenerate baselines (on failure)
-        if: failure()
+        if: failure() && steps.e2e.outcome == 'failure'
         run: cargo xtask e2e --update-snapshots
 
       - name: Upload updated baselines (on failure)
-        if: failure()
+        if: failure() && steps.e2e.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-updated-baselines
