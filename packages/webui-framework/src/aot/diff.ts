@@ -46,6 +46,8 @@ import type {
 } from './types.js';
 import type { PathSpec, VirtualPlanV1 } from '../template-types.js';
 
+declare const __WEBUI_FEATURES__: number | undefined;
+
 declare const __WEBUI_DEV__: boolean;
 
 const EMPTY_ITEMS: readonly unknown[] = [];
@@ -338,7 +340,11 @@ export function disposeView(host: AotHost, root: AotView, remove: boolean | 2): 
       const slot = view.cd[i];
       if (slot && (slot as AotView).up) {
         (stack ??= []).push(slot as AotView);
-      } else if (slot && lazySlots?.has(slot as Comment)) {
+      } else if (
+        (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128))
+        && slot
+        && lazySlots?.has(slot as Comment)
+      ) {
         const pending = lazySlots.get(slot as Comment)!;
         pending.want = false;
         lazySlots.delete(slot as Comment);
@@ -560,7 +566,10 @@ export function _hc(
   if (marker) {
     const endMarker = condMarkers![idx * 2 + 1];
     if (marker.nextSibling !== endMarker) {
-      if (typeof spec === 'string') {
+      if (
+        (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128))
+        && typeof spec === 'string'
+      ) {
         const resolved = _glz(spec);
         if (!resolved) {
           // SSR rendered a `<if lazy>` branch as truthy before its chunk loaded:
@@ -594,6 +603,7 @@ export function _hc(
         }
         spec = resolved;
       }
+      if (typeof spec === 'string') return;
       if (drainingHydrate) {
         owner.cd[idx] = anchor;
         hydrateQueue.push(0, owner, idx, spec, host, anchor.parentNode ?? ssrRoot, scope, marker, endMarker, anchor);
@@ -638,7 +648,10 @@ function runCondStep(
     const anchor = slot as Comment | undefined;
     const container = anchor?.parentNode as (ParentNode & Node) | null;
     if (!anchor || !container) return;
-    if (typeof spec === 'string') {
+    if (
+      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128))
+      && typeof spec === 'string'
+    ) {
       const resolved = _glz(spec);
       if (!resolved) {
         let state = lazySlots?.get(anchor);
@@ -690,6 +703,7 @@ function runCondStep(
       }
       spec = resolved;
     }
+    if (typeof spec === 'string') return;
     const child = spec.m(host, owner.s, owner, container);
     owner.cd[idx] = child;
     insertViewBefore(host, anchor.nextSibling, container, child);
@@ -710,16 +724,21 @@ function runCondStep(
     disposeView(host, active, true);
     owner.cd[idx] = anchor;
   } else if (slot) {
-    const pending = lazySlots?.get(slot as Comment);
-    if (pending) {
-      pending.want = false;
-      if (pending.end) {
-        clearSsrRange(slot as Comment, pending.end);
-        pending.end = null;
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) {
+      const pending = lazySlots?.get(slot as Comment);
+      if (pending) {
+        pending.want = false;
+        if (pending.end) {
+          clearSsrRange(slot as Comment, pending.end);
+          pending.end = null;
+        }
+        lazySlots!.delete(slot as Comment);
       }
-      lazySlots!.delete(slot as Comment);
     }
-    if ((slot as Comment).data === MARKER_COND_START) (slot as Comment).data = '';
+    if (
+      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64))
+      && (slot as Comment).data === MARKER_COND_START
+    ) (slot as Comment).data = '';
   }
 }
 

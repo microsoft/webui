@@ -31,8 +31,11 @@ function applyNoopPending(host: HTMLElement): void {
   unblockRenderWork(host);
 }
 
-class NoopAotHost extends HTMLElement {
-  connectedCallback(): void { applyNoopPending(this); }
+let NoopAotHost: CustomElementConstructor | undefined;
+function noopAotHost(): CustomElementConstructor {
+  return NoopAotHost ??= class extends HTMLElement {
+    connectedCallback(): void { applyNoopPending(this); }
+  };
 }
 
 interface StaticHostInstance extends AotHost {
@@ -68,7 +71,7 @@ function defineStaticHostFor(tag: string, spec: AotComponentSpec): void {
     || hasCatalogStyleWork(tag),
   );
   if (!hasWork) {
-    customElements.define(tag, class extends NoopAotHost {});
+    customElements.define(tag, class extends (noopAotHost()) {});
     return;
   }
   const b = bridge;

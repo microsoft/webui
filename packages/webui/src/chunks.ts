@@ -20,8 +20,10 @@ export {
   RUNTIME_FEATURE_FOR,
   RUNTIME_FEATURE_FORMS,
   RUNTIME_FEATURE_HYDRATE,
+  RUNTIME_FEATURE_LAZY,
   RUNTIME_FEATURE_RAW_HTML,
   RUNTIME_FEATURE_STREAMING,
+  RUNTIME_FEATURE_WORK_POLICY,
   type RuntimeDefinesOptions,
   type RuntimeFeaturesInput,
 } from "./runtime-defines.js";

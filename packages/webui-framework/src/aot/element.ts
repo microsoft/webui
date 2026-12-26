@@ -661,11 +661,13 @@ function finishHostHydration(host: AotElement): void {
     } finally {
       w?.l(host, prev);
     }
-    try {
-      releaseBarriers(host);
-    } catch (error) {
-      if (error instanceof AggregateError && errors) errors.push(...error.errors);
-      else (errors ??= []).push(error);
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
+      try {
+        releaseBarriers(host);
+      } catch (error) {
+        if (error instanceof AggregateError && errors) errors.push(...error.errors);
+        else (errors ??= []).push(error);
+      }
     }
   } finally {
     hydrationEnd();
@@ -757,6 +759,11 @@ export class AotElement extends HTMLElement implements AotHost {
   declare $pk: boolean | undefined;
   declare private $wc: readonly string[] | null | undefined;
   declare private $lm: LazyHydrationMode | undefined;
+  declare [LAZY_HYDRATION_ACTIVATE]: (state?: Record<string, unknown>) => void;
+  declare [STREAMING_BOUNDARY_ACTIVATE]: (
+    state?: Record<string, unknown>,
+    bypassAncestor?: Element,
+  ) => ActivationOutcome;
   protected $fch(): (() => readonly [
     (root: ShadowRoot | HTMLElement, host: HTMLElement, guard: boolean) => FormHydrationState,
     (root: ShadowRoot | HTMLElement, host: HTMLElement, state: FormHydrationState, ok?: boolean) => void,
@@ -816,70 +823,6 @@ export class AotElement extends HTMLElement implements AotHost {
     return setHostKey(this, key, value);
   }
 
-  [LAZY_HYDRATION_ACTIVATE](state?: Record<string, unknown>): void {
-    const spec = this.$s ?? aotRegistry.get(this.localName);
-    if (!spec || this.$h) return;
-    if (
-      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))
-      && !isStreamedLazyActivation(this)
-      && isStreamingHydrationMode()
-      && this.hasAttribute(STREAMED_HOST_ATTR)
-    ) {
-      const mode = this.$lm ?? resolveAotLazyHydrationMode(this, spec);
-      if (mode) {
-        this.$lm = mode;
-        observeStreamedLazyHydration(this, state, mode);
-        return;
-      }
-    }
-    this.$lm = undefined;
-    this.$s = spec;
-    mountHost(this, spec, true, false, state);
-  }
-
-  [STREAMING_BOUNDARY_ACTIVATE](
-    state?: Record<string, unknown>,
-    bypassAncestor?: Element,
-  ): ActivationOutcome {
-    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
-      if (!this.$deferredSSR) {
-        if (!this.hasAttribute(STREAMED_HOST_ATTR)) return ACTIVATION_ACTIVATED;
-        this.$deferredSSR = this.$ready = true;
-      }
-      const spec = this.$s ?? aotRegistry.get(this.localName);
-      if (!spec) {
-        blockRenderWork(this, DEFERRED_REASON);
-        return ACTIVATION_MISSING_TEMPLATE;
-      }
-      this.$s = spec;
-      if (!this.$sb()) {
-        installStyles(this, spec, false, this.shadowRoot ?? this, true);
-        if (state && !this.$bp) {
-          seedState(this, state, false);
-          this.$bp = true;
-        }
-        return ACTIVATION_STATIC_HOST_OPT_OUT;
-      }
-      const barrier = nearestBarrier(this, bypassAncestor);
-      if (barrier) {
-        registerBarrier(this, barrier);
-        return ACTIVATION_ANCESTOR_BARRIER;
-      }
-      const mode = this.$lm ?? resolveAotLazyHydrationMode(this, spec);
-      if (mode) {
-        this.$lm = mode;
-        if (state && !this.$bp) {
-          seedState(this, state, false);
-          this.$bp = true;
-        }
-        observeStreamedLazyHydration(this, state, mode);
-        return ACTIVATION_ACTIVATED;
-      }
-      mountHost(this, spec, true, false, state);
-    }
-    return ACTIVATION_ACTIVATED;
-  }
-
   connectedCallback(): void {
     const dq = this.$dq;
     if (dq) {
@@ -890,11 +833,17 @@ export class AotElement extends HTMLElement implements AotHost {
     if (this.$deferredSSR) {
       renderWork?.c(this);
       this.$ready = true;
-      if (this.$lm && !nearestBarrier(this)) {
+      if (
+        (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256)))
+        && this.$lm
+        && !nearestBarrier(this)
+      ) {
         observeLazyHydration(this, this.$lm);
         return;
       }
-      recheckDeferredBarrier(this);
+      if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
+        recheckDeferredBarrier(this);
+      }
       return;
     }
     if (this.$dm) return;
@@ -935,9 +884,12 @@ export class AotElement extends HTMLElement implements AotHost {
   disconnectedCallback(): void {
     renderWork?.c(this);
     if (this.isConnected) return void (this.$h && (this.$dq = (this.$dq ?? 0) | 2));
-    if (this.$lm) disconnectLazyHydration(this);
+    if (
+      (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256)))
+      && this.$lm
+    ) disconnectLazyHydration(this);
     untrackWaitingHost(this);
-    detachBarrier(this);
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) detachBarrier(this);
     const guarded = styleGuarded.has(this);
     if (this.$r || guarded) {
       if (!((this.$dq ?? 0) & 1)) { this.$dq = (this.$dq ?? 0) | 1; pendingDestroy.push(this); }
@@ -952,7 +904,10 @@ export class AotElement extends HTMLElement implements AotHost {
 
   connectedMoveCallback(): void {
     renderWork?.c(this);
-    if (this.$deferredSSR) recheckDeferredBarrier(this);
+    if (
+      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64))
+      && this.$deferredSSR
+    ) recheckDeferredBarrier(this);
   }
 
   $destroy(): void {
@@ -968,17 +923,22 @@ export class AotElement extends HTMLElement implements AotHost {
     }
     this.$ready = this.$us = this.$deferredSSR = this.$dm = this.$bp = false;
     this.$dr = this.$dw = undefined;
-    if (this.$lm) { disconnectLazyHydration(this); this.$lm = undefined; }
+    if (
+      (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256)))
+      && this.$lm
+    ) { disconnectLazyHydration(this); this.$lm = undefined; }
     untrackWaitingHost(this);
-    detachBarrier(this);
-    const waitingChildren = deferredByAncestor.get(this);
-    if (waitingChildren) {
-      deferredByAncestor.delete(this);
-      for (let i = 0; i < waitingChildren.length; i++) {
-        const ch = waitingChildren[i];
-        if (deferredAncestorOf.get(ch) === this) {
-          deferredAncestorOf.delete(ch);
-          if (ch.isConnected && !ch['$h']) recheckDeferredBarrier(ch);
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
+      detachBarrier(this);
+      const waitingChildren = deferredByAncestor.get(this);
+      if (waitingChildren) {
+        deferredByAncestor.delete(this);
+        for (let i = 0; i < waitingChildren.length; i++) {
+          const ch = waitingChildren[i];
+          if (deferredAncestorOf.get(ch) === this) {
+            deferredAncestorOf.delete(ch);
+            if (ch.isConnected && !ch['$h']) recheckDeferredBarrier(ch);
+          }
         }
       }
     }
@@ -1119,6 +1079,83 @@ export class AotElement extends HTMLElement implements AotHost {
   protected $ce(): boolean { return this.$h && this.$r !== null && this.$ready && this.isConnected; }
   protected hydratedCallback(): void {}
   protected $nh(): void { invokeRenderCallback(this, deliverHydration); }
+}
+
+if (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256))) {
+  (AotElement.prototype as unknown as Record<symbol, unknown>)[LAZY_HYDRATION_ACTIVATE] =
+    function (this: AotElement, state?: Record<string, unknown>): void {
+      const spec = this['$s'] ?? aotRegistry.get(this.localName);
+      if (!spec || this['$h']) return;
+      if (
+        (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))
+        && !isStreamedLazyActivation(this as unknown as Parameters<typeof isStreamedLazyActivation>[0])
+        && isStreamingHydrationMode()
+        && this.hasAttribute(STREAMED_HOST_ATTR)
+      ) {
+        const mode = this['$lm'] ?? resolveAotLazyHydrationMode(this, spec);
+        if (mode) {
+          this['$lm'] = mode;
+          observeStreamedLazyHydration(
+            this as unknown as Parameters<typeof observeStreamedLazyHydration>[0],
+            state,
+            mode,
+          );
+          return;
+        }
+      }
+      this['$lm'] = undefined;
+      this['$s'] = spec;
+      mountHost(this, spec, true, false, state);
+    };
+}
+
+if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
+  (AotElement.prototype as unknown as Record<symbol, unknown>)[STREAMING_BOUNDARY_ACTIVATE] =
+    function (
+      this: AotElement,
+      state?: Record<string, unknown>,
+      bypassAncestor?: Element,
+    ): ActivationOutcome {
+      if (!this.$deferredSSR) {
+        if (!this.hasAttribute(STREAMED_HOST_ATTR)) return ACTIVATION_ACTIVATED;
+        this.$deferredSSR = this['$ready'] = true;
+      }
+      const spec = this['$s'] ?? aotRegistry.get(this.localName);
+      if (!spec) {
+        blockRenderWork(this, DEFERRED_REASON);
+        return ACTIVATION_MISSING_TEMPLATE;
+      }
+      this['$s'] = spec;
+      if (!this['$sb']()) {
+        installStyles(this, spec, false, this.shadowRoot ?? this, true);
+        if (state && !this['$bp']) {
+          seedState(this, state, false);
+          this['$bp'] = true;
+        }
+        return ACTIVATION_STATIC_HOST_OPT_OUT;
+      }
+      if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
+        const barrier = nearestBarrier(this, bypassAncestor);
+        if (barrier) {
+          registerBarrier(this, barrier);
+          return ACTIVATION_ANCESTOR_BARRIER;
+        }
+      }
+      if (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256))) {
+        const mode = this['$lm'] ?? resolveAotLazyHydrationMode(this, spec);
+        if (mode) {
+          this['$lm'] = mode;
+          if (state && !this['$bp']) {
+            seedState(this, state, false);
+            this['$bp'] = true;
+          }
+          observeStreamedLazyHydration(this, state, mode);
+          return ACTIVATION_ACTIVATED;
+        }
+      }
+      mountHost(this, spec, true, false, state);
+      return ACTIVATION_ACTIVATED;
+    };
 }
 
 function resolveWildcards(host: AotElement): readonly string[] | null {
@@ -1330,7 +1367,7 @@ function mountHost(
     if ((isSSR || forceSSR) && !reconnecting) host['$sr'] = true;
     installStyles(host, spec, freshShadow, root, isSSR);
 
-    if (isSSR && !forceSSR && !reconnecting) {
+    if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) && isSSR && !forceSSR && !reconnecting) {
       const barrier = nearestBarrier(host);
       if (barrier) {
         host.$deferredSSR = true;
@@ -1345,20 +1382,25 @@ function mountHost(
         blockRenderWork(host, DEFERRED_REASON);
         return registerBarrier(host, barrier);
       }
-      const lazyMode = resolveAotLazyHydrationMode(host, spec);
-      if (lazyMode) {
-        host.$deferredSSR = true;
-        host['$ready'] = true;
-        host['$lm'] = lazyMode;
-        if (!host['$bp']) {
-          const boot = boundaryState ?? getSSRState<Record<string, unknown>>();
-          if (boot) {
-            seedState(host, boot, false);
-            host['$bp'] = true;
+      if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 256)) {
+        const lazyMode = resolveAotLazyHydrationMode(host, spec);
+        if (lazyMode) {
+          host.$deferredSSR = true;
+          host['$ready'] = true;
+          host['$lm'] = lazyMode;
+          if (!host['$bp']) {
+            const boot = boundaryState ?? getSSRState<Record<string, unknown>>();
+            if (boot) {
+              seedState(host, boot, false);
+              host['$bp'] = true;
+            }
           }
+          observeLazyHydration(
+            host as unknown as Parameters<typeof observeLazyHydration>[0],
+            lazyMode,
+          );
+          return;
         }
-        observeLazyHydration(host, lazyMode);
-        return;
       }
     }
 

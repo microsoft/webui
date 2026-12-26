@@ -41,6 +41,7 @@ import type {
 import type { PathSpec } from '../template-types.js';
 
 declare const __WEBUI_DEV__: boolean;
+declare const __WEBUI_FEATURES__: number | undefined;
 
 /** Tree-shakeable form-hydration hook getter imported only by components with `fc`. */
 export const _fh: AotFormHooks = () => [enterFormHydration, leaveFormHydration];
@@ -409,7 +410,10 @@ export function _sb(node: Node | undefined, name: string, value: boolean): void 
 export function _sp(host: AotHost, node: Node | undefined, name: string, value: unknown): void {
   const el = node as (Element & Record<string, unknown>) | undefined;
   if (!el || el[name] === value) return;
-  if (shouldPreserveFormEdit(host, el, name)) return;
+  if (
+    (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32))
+    && shouldPreserveFormEdit(host, el, name)
+  ) return;
   el[name] = value;
 }
 

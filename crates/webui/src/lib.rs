@@ -54,8 +54,8 @@ pub use prepared_build::{prepare_build, PreparedBuild};
 pub use runtime_features::{
     derive_runtime_features, derive_runtime_features_for_entry, refine_runtime_features_for_source,
     runtime_defines, source_may_create_client_elements, FEATURE_ALL, FEATURE_CLIENT_MOUNT,
-    FEATURE_CONDITIONS, FEATURE_FOR, FEATURE_FORMS, FEATURE_HYDRATE, FEATURE_RAW_HTML,
-    FEATURE_STREAMING,
+    FEATURE_CONDITIONS, FEATURE_FOR, FEATURE_FORMS, FEATURE_HYDRATE, FEATURE_LAZY,
+    FEATURE_RAW_HTML, FEATURE_STREAMING, FEATURE_WORK_POLICY,
 };
 pub use source_projection::FULL_STATE_WARNING;
 pub use webui_handler::lazy_packs::{

@@ -21,6 +21,10 @@ export const RUNTIME_FEATURE_FORMS = 1 << 5;
  * server-rendered components, or regenerate metadata via `createRuntimeDefines(prepared)`.
  */
 export const RUNTIME_FEATURE_HYDRATE = 1 << 6;
+/** `<if lazy>` on-demand dynamic region loading hooks (`lazySlots`, `loadAotLazyBlock`). */
+export const RUNTIME_FEATURE_LAZY = 1 << 7;
+/** `w-hydrate` / `w-render` deferred hydration work-policy hooks (`lazy-hydration-contract.ts`). */
+export const RUNTIME_FEATURE_WORK_POLICY = 1 << 8;
 
 /** Bitmask enabling every built-in template-engine feature. */
 export const RUNTIME_FEATURE_ALL =
@@ -30,7 +34,9 @@ export const RUNTIME_FEATURE_ALL =
   | RUNTIME_FEATURE_STREAMING
   | RUNTIME_FEATURE_CONDITIONS
   | RUNTIME_FEATURE_FORMS
-  | RUNTIME_FEATURE_HYDRATE;
+  | RUNTIME_FEATURE_HYDRATE
+  | RUNTIME_FEATURE_LAZY
+  | RUNTIME_FEATURE_WORK_POLICY;
 
 /**
  * Compiler output accepted by {@link createRuntimeDefines}: a `PreparedBuild`,
@@ -58,6 +64,10 @@ export interface RuntimeDefinesOptions {
   forms?: boolean;
   /** Include SSR markup hydration and marker-based DOM adoption (`$hydrate`, `element/markers.ts`, `template-layout.ts`). */
   hydrate?: boolean;
+  /** Include `<if lazy>` on-demand dynamic region loading hooks. */
+  lazy?: boolean;
+  /** Include `w-hydrate` / `w-render` deferred hydration work-policy hooks. */
+  workPolicy?: boolean;
 }
 
 function isFeaturesSource(
@@ -108,6 +118,8 @@ export function createRuntimeDefines(
     mask = setBit(mask, RUNTIME_FEATURE_CONDITIONS, options.conditions);
     mask = setBit(mask, RUNTIME_FEATURE_FORMS, options.forms);
     mask = setBit(mask, RUNTIME_FEATURE_HYDRATE, options.hydrate);
+    mask = setBit(mask, RUNTIME_FEATURE_LAZY, options.lazy);
+    mask = setBit(mask, RUNTIME_FEATURE_WORK_POLICY, options.workPolicy);
   }
 
   return {
