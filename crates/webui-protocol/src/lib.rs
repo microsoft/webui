@@ -66,8 +66,8 @@ pub const VIRTUAL_BASE_CSS: &str = concat!(
     "[data-wv-probe]{position:fixed;inset:0;visibility:hidden;pointer-events:none;border:0;padding:0;margin:0;contain:strict}",
     "[data-wv-spacer^=\"grid-\"]{grid-column:1 / -1}",
     "[data-wv-sticky]{position:sticky;inset-block-start:0;z-index:1}",
-    ":has(>[data-wv-spacer]){overflow-anchor:none}",
-    "table:has(>tbody>tr[data-wv-spacer]){table-layout:fixed}",
+    "[data-wv-list]{overflow-anchor:none}",
+    "table[data-wv-table]{table-layout:fixed}",
 );
 
 // Type aliases preserving the `WebUI` naming convention.

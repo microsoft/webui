@@ -47,6 +47,9 @@ describe('Cross-language VIRTUAL_BASE_CSS parity', () => {
       .map((m) => JSON.parse(`"${m[1]}"`) as string)
       .join('');
     assert.equal(VIRTUAL_BASE_CSS, rustCss);
+    assert.equal(VIRTUAL_BASE_CSS.includes(':has('), false, 'VIRTUAL_BASE_CSS must not inject :has() selectors');
+    assert.ok(VIRTUAL_BASE_CSS.includes('[data-wv-list]{overflow-anchor:none}'));
+    assert.ok(VIRTUAL_BASE_CSS.includes('table[data-wv-table]{table-layout:fixed}'));
   });
 });
 

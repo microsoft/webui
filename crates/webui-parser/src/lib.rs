@@ -5094,8 +5094,27 @@ impl HtmlParser {
             return Ok(());
         }
 
-        self.add_raw_fragment(">");
         let is_template = element.name().eq_ignore_ascii_case("template");
+        if self.track_open_elements && !element.is_void() && !is_template {
+            let inner_html = &element.source()[element.inner()];
+            if virtual_repeat::has_direct_virtual_for(inner_html)
+                && !element
+                    .attrs()
+                    .any(|attr| attr.name.eq_ignore_ascii_case("data-wv-list"))
+            {
+                self.add_raw_fragment(" data-wv-list");
+            }
+            if element.name().eq_ignore_ascii_case("table")
+                && virtual_repeat::has_virtual_table_body(inner_html)
+                && !element
+                    .attrs()
+                    .any(|attr| attr.name.eq_ignore_ascii_case("data-wv-table"))
+            {
+                self.add_raw_fragment(" data-wv-table");
+            }
+        }
+
+        self.add_raw_fragment(">");
         let shadow_style_hook = is_template
             && element
                 .attrs()
@@ -6557,6 +6576,20 @@ impl HtmlParser {
             }) {
                 self.add_fragment(WebUIFragment::plugin(data), fragments);
             }
+        }
+
+        if !dom_analysis.uses_shadow_dom
+            && self
+                .component_registry
+                .get(element.name())
+                .is_some_and(|c| {
+                    virtual_repeat::light_component_has_root_virtual_for(&c.html_content)
+                })
+            && !element
+                .attrs()
+                .any(|attr| attr.name.eq_ignore_ascii_case("data-wv-list"))
+        {
+            self.add_raw_fragment(" data-wv-list");
         }
 
         // Emit a compiler-owned streamed SSR root signal immediately before the

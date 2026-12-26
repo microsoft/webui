@@ -108,6 +108,100 @@ pub(crate) fn is_unsupported_virtual_parent(lower_tag: &str) -> bool {
     )
 }
 
+#[inline]
+fn has_virtual_sizing_attr(tag: &Tag<'_>) -> bool {
+    tag.attrs()
+        .any(|attr| matches!(attr.name, "virtual-row-size" | "virtual-estimate-size"))
+}
+
+/// Returns true when `inner_html` contains a direct child virtualized `<for>`
+/// (descending transparently through `<if>` and `<boundary>` directive wrappers only).
+pub(crate) fn has_direct_virtual_for(inner_html: &str) -> bool {
+    if !inner_html.contains("virtual-") {
+        return false;
+    }
+    let mut pending: Vec<Range<usize>> = Vec::new();
+    let mut range = 0..inner_html.len();
+    loop {
+        for event in html::Walker::new_range(inner_html, range.start, range.end) {
+            let html::Event::Element(el) = event else {
+                continue;
+            };
+            if el.name() == "for" && has_virtual_sizing_attr(&el.tag) {
+                return true;
+            }
+            if matches!(el.name(), "if" | "boundary") {
+                pending.push(el.inner());
+            }
+        }
+        let Some(next) = pending.pop() else {
+            return false;
+        };
+        range = next;
+    }
+}
+
+/// Returns true when `table_inner_html` contains a direct `<tbody>` child
+/// (optionally wrapped in `<if>` or `<boundary>`) that directly hosts a virtualized `<for>`.
+pub(crate) fn has_virtual_table_body(table_inner_html: &str) -> bool {
+    if !table_inner_html.contains("virtual-") {
+        return false;
+    }
+    let mut pending: Vec<Range<usize>> = Vec::new();
+    let mut range = 0..table_inner_html.len();
+    loop {
+        for event in html::Walker::new_range(table_inner_html, range.start, range.end) {
+            let html::Event::Element(el) = event else {
+                continue;
+            };
+            if el.name().eq_ignore_ascii_case("tbody")
+                && has_direct_virtual_for(&table_inner_html[el.inner()])
+            {
+                return true;
+            }
+            if matches!(el.name(), "if" | "boundary") {
+                pending.push(el.inner());
+            }
+        }
+        let Some(next) = pending.pop() else {
+            return false;
+        };
+        range = next;
+    }
+}
+
+/// Returns true when a Light DOM component template places a virtualized `<for>`
+/// directly under the component host element (unwrapped or inside a sole bare
+/// `<template>`).
+pub(crate) fn light_component_has_root_virtual_for(html_content: &str) -> bool {
+    if !html_content.contains("virtual-") {
+        return false;
+    }
+    let mut sole_template: Option<Range<usize>> = None;
+    let mut element_count = 0usize;
+    for event in html::Walker::new_range(html_content, 0, html_content.len()) {
+        if let html::Event::Element(el) = event {
+            element_count += 1;
+            if element_count == 1
+                && el.name().eq_ignore_ascii_case("template")
+                && !el
+                    .attrs()
+                    .any(|attr| attr.name.eq_ignore_ascii_case("shadowrootmode"))
+            {
+                sole_template = Some(el.inner());
+            } else {
+                sole_template = None;
+            }
+        }
+    }
+    if element_count == 1 {
+        if let Some(inner) = sole_template {
+            return has_direct_virtual_for(&html_content[inner]);
+        }
+    }
+    has_direct_virtual_for(html_content)
+}
+
 #[derive(Default)]
 struct RawVirtualAttrs<'a> {
     saw_any: bool,
@@ -1872,6 +1966,116 @@ mod tests {
         assert!(
             has_hook,
             "enclosing shadow root must emit shadow_virtual_styles when build contains virtual lists"
+        );
+    }
+
+    #[test]
+    fn virtual_base_css_has_no_has_selectors_and_ssr_marks_containers_and_tables() {
+        assert!(
+            !VIRTUAL_BASE_CSS.contains(":has("),
+            "VIRTUAL_BASE_CSS must not contain :has() selectors: {VIRTUAL_BASE_CSS}"
+        );
+        assert!(VIRTUAL_BASE_CSS.contains("[data-wv-list]{overflow-anchor:none}"));
+        assert!(VIRTUAL_BASE_CSS.contains("table[data-wv-table]{table-layout:fixed}"));
+
+        let raw_of = |records: &webui_protocol::WebUIFragmentRecords, id: &str| -> String {
+            records[id]
+                .fragments
+                .iter()
+                .filter_map(|f| match f.fragment.as_ref() {
+                    Some(Fragment::Raw(r)) => Some(r.value.as_str()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. Direct wrapper, conditional wrapper, and ordinary non-virtual sibling.
+        let mut parser = HtmlParser::new();
+        parser
+            .parse(
+                "v-comp",
+                r#"<div class="plain"><for each="x in plain"><span key="{{x.id}}">{{x.v}}</span></for></div><div class="vp"><if condition="ready"><for each="item in items" virtual-row-size="40"><div key="{{item.id}}">{{item.v}}</div></for></if></div>"#,
+            )
+            .expect("parse ok");
+        let records = parser.into_fragment_records();
+        let raw = raw_of(&records, "v-comp");
+        assert!(
+            raw.contains(r#"<div class="plain">"#),
+            "non-virtual container must not get data-wv-list: {raw}"
+        );
+        assert!(
+            raw.contains(r#"<div class="vp" data-wv-list>"#),
+            "virtual container must get data-wv-list in SSR: {raw}"
+        );
+
+        // 2. Table with virtualized tbody emits both data-wv-table and data-wv-list.
+        let mut table_parser = HtmlParser::new();
+        table_parser
+            .parse(
+                "v-table",
+                r##"<div id="sc"><table class="t"><thead><tr><th>A</th></tr></thead><tbody><for each="r in rows" virtual-row-size="36" virtual-scroll-root="#sc"><tr key="{{r.id}}"><td>{{r.a}}</td></tr></for></tbody></table></div>"##,
+            )
+            .expect("table parse ok");
+        let trec = table_parser.into_fragment_records();
+        let traw = raw_of(&trec, "v-table");
+        assert!(
+            traw.contains(r#"<table class="t" data-wv-table>"#),
+            "virtualized table must get data-wv-table: {traw}"
+        );
+        assert!(
+            traw.contains(r#"<tbody data-wv-list>"#),
+            "virtualized tbody must get data-wv-list: {traw}"
+        );
+        assert!(
+            traw.contains(r#"<div id="sc">"#),
+            "outer scroll root must not get data-wv-list: {traw}"
+        );
+
+        // 3. Light DOM host-direct virtual <for> marks the host tag itself.
+        let mut light_parser =
+            HtmlParser::with_plugin(Box::new(crate::plugin::webui::WebUIParserPlugin::new()));
+        light_parser
+            .component_registry
+            .register_component(ComponentRegistration::new(
+                "light-direct",
+                r#"<template><for each="item in items" virtual-row-size="40"><div key="{{item.id}}">{{item.v}}</div></for></template>"#,
+                None,
+                true,
+            ))
+            .expect("register ok");
+        light_parser
+            .parse("index.html", "<light-direct></light-direct>")
+            .expect("entry parse ok");
+        let lrec = light_parser.into_fragment_records();
+        let entry_raw = raw_of(&lrec, "index.html");
+        assert!(
+            entry_raw.contains("<light-direct data-wv-list>"),
+            "host-direct light virtual component must emit data-wv-list on host: {entry_raw}"
+        );
+
+        // 4. <boundary>-wrapped virtual <for> still marks its enclosing container with data-wv-list.
+        let mut b_parser =
+            HtmlParser::with_plugin(Box::new(crate::plugin::webui::WebUIParserPlugin::new()));
+        b_parser
+            .component_registry
+            .register_component(ComponentRegistration::new(
+                "v-boundary",
+                r#"<template><div class="bvp"><boundary name="feed"><for each="item in items" virtual-row-size="40"><div key="{{item.id}}">{{item.v}}</div></for><fallback><p>Loading</p></fallback></boundary></div></template>"#,
+                None,
+                true,
+            ))
+            .expect("register boundary component");
+        b_parser
+            .parse(
+                "index.html",
+                "<html><body><v-boundary></v-boundary></body></html>",
+            )
+            .expect("boundary parse ok");
+        let brec = b_parser.into_fragment_records();
+        let braw = raw_of(&brec, "v-boundary");
+        assert!(
+            braw.contains(r#"<div class="bvp" data-wv-list>"#),
+            "boundary-wrapped virtual container must get data-wv-list in SSR: {braw}"
         );
     }
 }

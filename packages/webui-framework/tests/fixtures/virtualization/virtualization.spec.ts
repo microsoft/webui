@@ -1527,12 +1527,14 @@ test.describe('virtualization E2E', () => {
 
       const activeFlat = {
         cells: root.querySelectorAll('.cgcell').length,
+        hasListAttr: flatBox.hasAttribute('data-wv-list'),
         display: flatBox.style.display,
         cols: flatBox.style.gridTemplateColumns,
         rows: flatBox.style.gridTemplateRows,
       };
       const activeAria = {
         cells: root.querySelectorAll('.cagcell').length,
+        hasListAttr: ariaBox.hasAttribute('data-wv-list'),
         rowCount: ariaBox.getAttribute('aria-rowcount'),
         colCount: ariaBox.getAttribute('aria-colcount'),
       };
@@ -1545,6 +1547,7 @@ test.describe('virtualization E2E', () => {
 
       const restoredFlat = {
         cells: root.querySelectorAll('.cgcell').length,
+        hasListAttr: flatBox.hasAttribute('data-wv-list'),
         siblingPresent: Boolean(flatBox.querySelector('.cond-sibling')),
         display: flatBox.style.display,
         computedDisplay: getComputedStyle(flatBox).display,
@@ -1555,6 +1558,7 @@ test.describe('virtualization E2E', () => {
       };
       const restoredAria = {
         cells: root.querySelectorAll('.cagcell').length,
+        hasListAttr: ariaBox.hasAttribute('data-wv-list'),
         rowCount: ariaBox.getAttribute('aria-rowcount'),
         colCount: ariaBox.getAttribute('aria-colcount'),
       };
@@ -1564,19 +1568,23 @@ test.describe('virtualization E2E', () => {
       await waitFrames();
       await waitFrames();
       const remountedCells = root.querySelectorAll('.cgcell').length;
+      const remountedListAttr = flatBox.hasAttribute('data-wv-list');
 
-      return { activeFlat, activeAria, restoredFlat, restoredAria, remountedCells };
+      return { activeFlat, activeAria, restoredFlat, restoredAria, remountedCells, remountedListAttr };
     });
 
     expect(res.activeFlat.cells).toBeGreaterThan(0);
+    expect(res.activeFlat.hasListAttr).toBe(true);
     expect(res.activeFlat.display).toBe('grid');
     expect(res.activeFlat.cols).toContain('repeat(');
     expect(res.activeFlat.rows).toContain('40px');
     expect(res.activeAria.cells).toBeGreaterThan(0);
+    expect(res.activeAria.hasListAttr).toBe(true);
     expect(res.activeAria.rowCount).toBe('200');
     expect(res.activeAria.colCount).toBe('20');
 
     expect(res.restoredFlat.cells).toBe(0);
+    expect(res.restoredFlat.hasListAttr).toBe(false);
     expect(res.restoredFlat.siblingPresent).toBe(true);
     expect(res.restoredFlat.display).toBe('flex');
     expect(res.restoredFlat.computedDisplay).toBe('flex');
@@ -1585,8 +1593,273 @@ test.describe('virtualization E2E', () => {
     expect(res.restoredFlat.cols).toBe('1fr 1fr');
     expect(res.restoredFlat.rows).toBe('');
     expect(res.restoredAria.cells).toBe(0);
+    expect(res.restoredAria.hasListAttr).toBe(false);
     expect(res.restoredAria.rowCount).toBeNull();
     expect(res.restoredAria.colCount).toBeNull();
     expect(res.remountedCells).toBeGreaterThan(0);
+    expect(res.remountedListAttr).toBe(true);
+  });
+
+  test('VIRTUAL_BASE_CSS applies explicit data-wv-list/data-wv-table styles with zero :has() invalidations on unrelated Light DOM mounts', async ({ page }) => {
+    const resp = await page.request.get('/virtualization/fixture.html');
+    expect(resp.ok()).toBe(true);
+    const ssrHtml = await resp.text();
+    expect(ssrHtml).toContain('data-wv-list');
+    expect(ssrHtml).toContain('data-wv-table');
+    expect(ssrHtml).not.toContain(':has(>[data-wv-spacer])');
+    expect(ssrHtml).not.toContain('table:has(>tbody>tr[data-wv-spacer])');
+
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-fixed') as any)?.$ready === true);
+    await page.waitForFunction(() => (document.querySelector('test-virtual-table') as any)?.$ready === true);
+
+    const styles = await page.evaluate(() => {
+      const vp = document.querySelector('test-virtual-fixed')!.shadowRoot!.querySelector('.vp') as HTMLElement;
+      const tableRoot = document.querySelector('test-virtual-table')!.shadowRoot!;
+      const table = tableRoot.querySelector('table') as HTMLElement;
+      const tbody = tableRoot.querySelector('tbody') as HTMLElement;
+      return {
+        vpHasList: vp.hasAttribute('data-wv-list'),
+        vpOverflowAnchor: getComputedStyle(vp).overflowAnchor,
+        tbodyHasList: tbody.hasAttribute('data-wv-list'),
+        tbodyOverflowAnchor: getComputedStyle(tbody).overflowAnchor,
+        tableHasTable: table.hasAttribute('data-wv-table'),
+        tableLayout: getComputedStyle(table).tableLayout,
+      };
+    });
+    expect(styles).toEqual({
+      vpHasList: true,
+      vpOverflowAnchor: 'none',
+      tbodyHasList: true,
+      tbodyOverflowAnchor: 'none',
+      tableHasTable: true,
+      tableLayout: 'fixed',
+    });
+
+    // Inject the real VIRTUAL_BASE_CSS <style> into document.head (Light DOM), then mount
+    // 500 unrelated items in a sibling Light DOM container under CDP invalidationTracking.
+    const cdp = await page.context().newCDPSession(page);
+    const events: Array<{ name?: string; args?: { data?: { reason?: string } } }> = [];
+    cdp.on('Tracing.dataCollected', (p) => { if (p.value) events.push(...p.value); });
+    const done = new Promise<void>((resolve) => cdp.once('Tracing.tracingComplete', () => resolve()));
+
+    await page.evaluate(() => {
+      const ssrStyle = document.querySelector('test-virtual-fixed')!.shadowRoot!.querySelector('style[data-webui-resource="webui-virtual-ssr"]');
+      const lightStyle = document.createElement('style');
+      lightStyle.textContent = ssrStyle?.textContent ?? '';
+      document.head.appendChild(lightStyle);
+      const grid = document.createElement('div');
+      grid.id = 'unrelated-light-grid';
+      for (let d = 0; d < 25; d++) {
+        const cell = document.createElement('div');
+        cell.className = 'u-cell';
+        grid.appendChild(cell);
+      }
+      document.body.appendChild(grid);
+      grid.getBoundingClientRect();
+    });
+
+    await cdp.send('Tracing.start', {
+      traceConfig: {
+        includedCategories: ['devtools.timeline', 'disabled-by-default-devtools.timeline.invalidationTracking'],
+        recordMode: 'recordAsMuchAsPossible',
+      },
+    });
+    await page.evaluate(async () => {
+      const cells = document.querySelectorAll('#unrelated-light-grid .u-cell');
+      for (let i = 0; i < 500; i++) {
+        const card = document.createElement('div');
+        card.className = 'u-item';
+        const span = document.createElement('span');
+        span.textContent = `Item ${i}`;
+        card.appendChild(span);
+        cells[i % 25].appendChild(card);
+      }
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    });
+    await cdp.send('Tracing.end');
+    await done;
+
+    const hasInvalidations = events.filter(
+      (ev) => ev.name === 'StyleRecalcInvalidationTracking' && (ev.args?.data?.reason ?? '').includes(':has()'),
+    ).length;
+    expect(hasInvalidations).toBe(0);
+  });
+
+  test('interactive data updates skip synchronous scrollPos() forced reflow while preserving programmatic scrollTop and shrink clamping', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-fixed') as any)?.$ready === true);
+    await page.waitForFunction(() => (document.querySelector('test-virtual-grid') as any)?.$ready === true);
+
+    // Add a sibling pane whose class toggle dirties document style and layout.
+    await page.evaluate(async () => {
+      const pane = document.createElement('div');
+      pane.id = 'sibling-detail-pane';
+      for (let i = 0; i < 200; i++) {
+        const p = document.createElement('p');
+        p.className = 'detail-row';
+        p.textContent = `Detail ${i}`;
+        pane.appendChild(p);
+      }
+      document.body.appendChild(pane);
+      const st = document.createElement('style');
+      st.textContent = '#sibling-detail-pane.active .detail-row { padding: 4px 8px; margin: 2px 0; }';
+      document.head.appendChild(st);
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    });
+
+    const cdp = await page.context().newCDPSession(page);
+    const events: Array<{ name?: string; ph?: string; ts?: number; args?: { data?: { message?: string } } }> = [];
+    cdp.on('Tracing.dataCollected', (p) => { if (p.value) events.push(...p.value); });
+    const done = new Promise<void>((resolve) => cdp.once('Tracing.tracingComplete', () => resolve()));
+
+    await cdp.send('Tracing.start', {
+      traceConfig: { includedCategories: ['devtools.timeline'], recordMode: 'recordAsMuchAsPossible' },
+    });
+    await page.evaluate(async () => {
+      const fixed = document.querySelector('test-virtual-fixed') as TestVirtualFixed;
+      const grid = document.querySelector('test-virtual-grid') as any;
+      const pane = document.getElementById('sibling-detail-pane')!;
+      console.timeStamp('wv-sync-start');
+      // Dirty sibling style/layout AND patch 1 item in both a 1D list and a 2D grid in the same turn.
+      pane.classList.toggle('active');
+      const nextFixed = fixed.fixedItems.slice();
+      nextFixed[1] = { ...nextFixed[1], label: 'Clicked 1' };
+      fixed.fixedItems = nextFixed;
+      const nextGrid = grid.gridCells.slice();
+      nextGrid[0] = { ...nextGrid[0], label: 'Clicked Cell 0' };
+      grid.gridCells = nextGrid;
+      // Flush microtasks ONLY (strictly before the browser's normal animation frame).
+      await Promise.all([fixed.$whenRendered(), grid.$whenRendered()]);
+      console.timeStamp('wv-sync-end');
+    });
+    await cdp.send('Tracing.end');
+    await done;
+
+    const startEv = events.find((ev) => ev.name === 'TimeStamp' && ev.args?.data?.message === 'wv-sync-start');
+    const endEv = events.find((ev) => ev.name === 'TimeStamp' && ev.args?.data?.message === 'wv-sync-end');
+    expect(startEv?.ts).toBeDefined();
+    expect(endEv?.ts).toBeDefined();
+    const tStart = startEv!.ts!;
+    const tEnd = endEv!.ts!;
+    expect(tEnd).toBeGreaterThanOrEqual(tStart);
+    const inTurn = (ev: { ts?: number }) => typeof ev.ts === 'number' && ev.ts >= tStart && ev.ts <= tEnd;
+    const syncLayouts = events.filter((ev) => ev.name === 'Layout' && ev.ph === 'X' && inTurn(ev)).length;
+    const syncStyleRecalcs = events.filter((ev) => ev.name === 'UpdateLayoutTree' && ev.ph === 'X' && inTurn(ev)).length;
+    expect(syncLayouts).toBe(0);
+    expect(syncStyleRecalcs).toBe(0);
+
+    // Verify programmatic scrollTop + data update reconciles accurately, and shrinking
+    // a deeply scrolled list clamps cleanly without rendering an empty viewport.
+    const edge = await page.evaluate(async () => {
+      const fixed = document.querySelector('test-virtual-fixed') as TestVirtualFixed;
+      const vp = fixed.shadowRoot!.querySelector('.vp') as HTMLElement;
+      const label1 = vp.querySelector('.row[data-idx="1"] .label')?.textContent?.trim();
+
+      vp.scrollTop = 10_000;
+      const updated = fixed.fixedItems.slice();
+      updated[250] = { ...updated[250], label: 'At 250' };
+      fixed.fixedItems = updated;
+      await fixed.$whenRendered();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const label250 = vp.querySelector('.row[data-idx="250"] .label')?.textContent?.trim();
+
+      // Shrink from 500 items down to 5 while scrolled at 10,000px.
+      fixed.fixedItems = updated.slice(0, 5);
+      await fixed.$whenRendered();
+      const immediateCount = vp.querySelectorAll('.row').length;
+      const immediateFirst = Number(vp.querySelector('.row')?.getAttribute('data-idx') ?? -1);
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const settledCount = vp.querySelectorAll('.row').length;
+
+      // Prepend 50 items while scrolled to the bottom of a 20-item list: spacers must
+      // grow before writeTop so scrollTop does not clamp prematurely and blank the viewport.
+      fixed.fixedItems = Array.from({ length: 20 }, (_, i) => ({ id: `b-${i}`, idx: i, label: `Base ${i}` }));
+      await fixed.$whenRendered();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      vp.scrollTop = vp.scrollHeight;
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const beforeTop = vp.scrollTop;
+      const beforeFirstVis = Array.from(vp.querySelectorAll('.row')).find(
+        (el) => el.getBoundingClientRect().top >= vp.getBoundingClientRect().top - 1,
+      )?.getAttribute('data-idx');
+      const prepended = Array.from({ length: 50 }, (_, i) => ({ id: `p-${i}`, idx: 1000 + i, label: `Pre ${i}` }));
+      fixed.fixedItems = [...prepended, ...fixed.fixedItems];
+      await fixed.$whenRendered();
+      const prependTop = vp.scrollTop;
+      const prependVisCount = Array.from(vp.querySelectorAll('.row')).filter((el) => {
+        const r = el.getBoundingClientRect();
+        const vr = vp.getBoundingClientRect();
+        return r.bottom > vr.top && r.top < vr.bottom;
+      }).length;
+      const prependAnchorVis = Array.from(vp.querySelectorAll('.row')).find(
+        (el) => el.getBoundingClientRect().top >= vp.getBoundingClientRect().top - 1,
+      )?.getAttribute('data-idx');
+
+      // Re-sort 100 rows while scrolled mid-list so the kept reading anchor moves into
+      // the last viewport (t > maxPhys): writeTop must commit the clamped s.lt instead
+      // of leaving scrollTop behind on a blank start spacer.
+      const hundred = Array.from({ length: 100 }, (_, i) => ({ id: `r-${i}`, idx: i, label: `Row ${i}` }));
+      fixed.fixedItems = hundred;
+      await fixed.$whenRendered();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      vp.scrollTop = 2800; // index 70 (40px rows, 240px viewport -> maxPhys = 3760)
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      // Move indices 70..73 to the very end (indices 97..99 -> anchor shifts to 3880 > maxPhys 3760).
+      const resorted = [
+        ...hundred.slice(0, 70),
+        ...hundred.slice(73),
+        ...hundred.slice(70, 73),
+      ];
+      fixed.fixedItems = resorted;
+      await fixed.$whenRendered();
+      const resortScrollTop = vp.scrollTop;
+      const resortMaxScroll = vp.scrollHeight - vp.clientHeight;
+      const resortVisCount = Array.from(vp.querySelectorAll('.row')).filter((el) => {
+        const r = el.getBoundingClientRect();
+        const vr = vp.getBoundingClientRect();
+        return r.bottom > vr.top && r.top < vr.bottom;
+      }).length;
+      // A follow-up in-place syncData must keep rendering visible rows (cached s.lt stays aligned).
+      const followUp = resorted.slice();
+      followUp[95] = { ...followUp[95], label: 'Updated 95' };
+      fixed.fixedItems = followUp;
+      await fixed.$whenRendered();
+      const followUpVisCount = Array.from(vp.querySelectorAll('.row')).filter((el) => {
+        const r = el.getBoundingClientRect();
+        const vr = vp.getBoundingClientRect();
+        return r.bottom > vr.top && r.top < vr.bottom;
+      }).length;
+
+      return {
+        label1,
+        label250,
+        immediateCount,
+        immediateFirst,
+        settledCount,
+        prependShifted: prependTop - beforeTop,
+        prependVisCount,
+        prependAnchorMatched: prependAnchorVis === beforeFirstVis,
+        resortAtBottom: Math.abs(resortScrollTop - resortMaxScroll) <= 2,
+        resortVisCount,
+        followUpVisCount,
+      };
+    });
+    expect(edge).toEqual({
+      label1: 'Clicked 1',
+      label250: 'At 250',
+      immediateCount: 5,
+      immediateFirst: 0,
+      settledCount: 5,
+      prependShifted: 2000,
+      prependVisCount: expect.any(Number),
+      prependAnchorMatched: true,
+      resortAtBottom: true,
+      resortVisCount: expect.any(Number),
+      followUpVisCount: expect.any(Number),
+    });
+    expect(edge.prependVisCount).toBeGreaterThanOrEqual(5);
+    expect(edge.resortVisCount).toBeGreaterThanOrEqual(5);
+    expect(edge.followUpVisCount).toBeGreaterThanOrEqual(5);
   });
 });

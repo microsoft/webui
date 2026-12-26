@@ -322,8 +322,7 @@ export function hasOpenPopoverOrDialog(el: Element): boolean {
     if (isPopOpen(cur) || (cur.localName === 'dialog' && (cur as HTMLDialogElement).open)) return true;
     const targetId = cur.getAttribute('popovertarget');
     if (targetId) {
-      const root = rootNodeFor(cur) as Document | ShadowRoot;
-      const pop = typeof root.getElementById === 'function' ? root.getElementById(targetId) : null;
+      const pop = (rootNodeFor(cur) as Document).getElementById?.(targetId);
       if (pop && isPopOpen(pop)) return true;
     }
     for (let c = cur.shadowRoot?.firstElementChild; c; c = c.nextElementSibling) stack.push(c);

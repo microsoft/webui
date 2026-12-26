@@ -190,6 +190,7 @@ interface VState extends EventListenerObject {
   oy: number;
   ox: number;
   lt: number;
+  lx: number;
   ts: number;
   vl: number;
   lk: string;
@@ -229,16 +230,6 @@ function initPitch(s: VState): void {
   s.cs = max(1, estimateUnitPx(s.p.cs ?? s.p.rs, s.p.cu ?? s.p.ru, s.vh, s.vw));
 }
 
-function isOnVerticalScrollbar(s: VState, e: PointerEvent): boolean {
-  const r = s.sr;
-  if (!r) return false;
-  if (isWin(r)) return s.rt ? e.clientX <= 0 : e.clientX >= s.vw;
-  const rect = r.getBoundingClientRect();
-  return s.rt
-    ? e.clientX <= rect.left + r.clientLeft
-    : e.clientX >= rect.left + r.clientLeft + r.clientWidth;
-}
-
 function handleVirtualEvent(this: VState, e: Event): void {
   const t = e.type;
   const rl = this.rl;
@@ -249,9 +240,15 @@ function handleVirtualEvent(this: VState, e: Event): void {
     if (rl && t !== 'touchstart') { rl.lastInputKind = 0; rl.setThumbDragging(false); }
     if (this.sa) cancelJump(this);
   } else if (t === 'pointerdown') {
-    if ((rl || this.sa) && isOnVerticalScrollbar(this, e as PointerEvent)) {
-      rl?.setThumbDragging(true);
-      if (this.sa) cancelJump(this);
+    const r = this.sr;
+    if ((rl || this.sa) && r) {
+      const x = (e as PointerEvent).clientX;
+      const w = isWin(r);
+      const l = w ? 0 : r.getBoundingClientRect().left + r.clientLeft;
+      if (this.rt ? x <= l : x >= l + (w ? this.vw : r.clientWidth)) {
+        rl?.setThumbDragging(true);
+        if (this.sa) cancelJump(this);
+      }
     }
   } else if (t === 'pointerup' || t === 'pointercancel') {
     rl?.setThumbDragging(false);
@@ -282,7 +279,8 @@ function resolveTableMeta(s: VState): void {
     if (c.localName === 'thead') th += (c as HTMLTableSectionElement).rows.length;
   }
   s.th = th;
-  if (!tb.hasAttribute('aria-rowcount')) s.tb = tb;
+  s.tb = tb;
+  s.ac |= +tb.hasAttribute('aria-rowcount') << 2;
 }
 
 function rowAria(s: VState, r: RenderedRow, g: number): void {
@@ -320,13 +318,13 @@ function createState(
     am: detectAuthoredAriaPosMask(host.$block(binding.blockIndex, binding.owner.fragment), true),
     ac, th: -1, kp: binding.keyState?.path,
     rs: 1, cs: 1, vh: 600, vw: 800, rh: 0, cw: 0, rt: false, vi: true,
-    ss: createSpacerElement(doc, plan, gr ? 'grid-start' : 'start'),
-    es: createSpacerElement(doc, plan, gr ? 'grid-end' : 'end'),
+    ss: createSpacerElement(doc, plan, `${gr ? 'grid-' : ''}start`),
+    es: createSpacerElement(doc, plan, `${gr ? 'grid-' : ''}end`),
     gs: [], rm: new Map(), gw: new Map(), le: new Map(),
     rl: railFactory?.create() ?? null,
     ws: 0, we: 0, tt: 0, ds: 0, it: EMPTY,
     ai: -1, ao: 0, pi: plan.an === ANCHOR_END,
-    oy: 0, ox: 0, lt: 0, ts: 0, vl: 0, lk: '', rf: 0, sj: 0, sv: 0, pv: 0, sb: 0, si: -1,
+    oy: 0, ox: 0, lt: 0, lx: 0, ts: 0, vl: 0, lk: '', rf: 0, sj: 0, sv: 0, pv: 0, sb: 0, si: -1,
     handleEvent: handleVirtualEvent,
   };
   initPitch(s);
@@ -400,9 +398,12 @@ function relLeft(s: VState): number {
   return s.rt ? min(0, raw + s.ox) : max(0, raw - s.ox);
 }
 
-function shiftScroll(s: VState, delta: number): void {
+function shiftScroll(s: VState, delta: number, rec?: boolean): void {
+  if (!delta) return;
   const c = relTop(s);
-  if (delta !== 0 && (c > 0 || s.p.an === ANCHOR_END)) writeTop(s, max(0, c + delta));
+  let t = c > 0 || s.p.an === ANCHOR_END ? max(0, c + delta) : c;
+  if (rec) { reconcileViewport(s, true, true, t); t = s.lt; }
+  if (t !== c) writeTop(s, t);
 }
 
 function writeTop(s: VState, val: number, behavior: ScrollBehavior = 'instant', left?: number): boolean {
@@ -416,6 +417,7 @@ function writeTop(s: VState, val: number, behavior: ScrollBehavior = 'instant', 
   if (!smooth) {
     s.pg = true;
     s.lt = val;
+    if (left !== undefined) s.lx = s.rt ? -left : left;
     queueMicrotask(() => { s.pg = false; });
   }
   if (canTo) {
@@ -506,13 +508,17 @@ function logicalTop(s: VState, phys = relTop(s)): number {
   return rl ? rl.logicalOriginPx + phys : phys;
 }
 
+function maxPhys(s: VState, tot = totalPx(s)): number {
+  return max(0, min(tot, SAFE_NATIVE_EXTENT_PX) - s.vh);
+}
+
 function scrollToBottom(s: VState): void {
   const tot = totalPx(s);
   const maxL = max(0, tot - s.vh);
   const rl = activeRail(s, tot);
   writeTop(s, rl
     ? rl.scrollToLogical(maxL, s.vh, tot, maxL, tot).physicalScrollTop
-    : max(0, min(tot, SAFE_NATIVE_EXTENT_PX) - s.vh));
+    : maxPhys(s, tot));
 }
 
 const PASSIVE = { passive: true } as const;
@@ -547,28 +553,27 @@ function attach(s: VState): void {
   ensureVirtualBaseCss(s.el);
   if (!s.an && typeof s.p.sr === 'string') s.an = findEnclosingById(s.el, s.p.sr);
   resolveTableMeta(s);
+  setAttrIfDiff(s.el, 'data-wv-list', '');
+  if (s.tb) setAttrIfDiff(s.tb, 'data-wv-table', '');
   const r: HTMLElement | Window = s.p.sr === 1 ? (s.d.defaultView ?? window) : (s.an ?? s.el);
   s.sr = r;
   refreshViewport(s);
-  if (s.p.ru || s.p.cu) initPitch(s);
-  refreshOrigin(s);
-  bindListeners(s, r, true);
-
-  let probe: HTMLElement | null = null;
   if (s.p.ru || s.p.cu) {
-    probe = s.pr ?? null;
-    if (!probe) {
-      probe = s.d.createElement('span');
-      probe.setAttribute('aria-hidden', 'true');
-      probe.setAttribute('role', 'presentation');
-      probe.setAttribute('data-wv-probe', '');
-      probe.style.blockSize = s.p.ru ? `${s.p.rs * 10}${s.p.ru}` : '0px';
-      probe.style.inlineSize = s.p.cu ? `${(s.p.cs ?? s.p.rs) * 10}${s.p.cu}` : '0px';
-      s.pr = probe;
+    initPitch(s);
+    if (!s.pr) {
+      const p = s.d.createElement('span');
+      p.setAttribute('aria-hidden', 'true');
+      p.setAttribute('role', 'presentation');
+      p.setAttribute('data-wv-probe', '');
+      p.style.blockSize = s.p.ru ? `${s.p.rs * 10}${s.p.ru}` : '0px';
+      p.style.inlineSize = s.p.cu ? `${(s.p.cs ?? s.p.rs) * 10}${s.p.cu}` : '0px';
+      s.pr = p;
     }
     const host = s.p.ck === CONTAINER_TABLE_BODY ? s.ss.firstElementChild : s.ss;
-    if (host && probe.parentNode !== host) host.appendChild(probe);
+    if (host && s.pr.parentNode !== host) host.appendChild(s.pr);
   }
+  refreshOrigin(s);
+  bindListeners(s, r, true);
   const t = isWin(r) ? s.d.body : r;
   if (typeof ResizeObserver === 'function') {
     s.so = new ResizeObserver((entries) => {
@@ -610,7 +615,7 @@ function attach(s: VState): void {
     const box = { box: 'border-box' as const };
     if (t) s.so.observe(t);
     if (s.me && s.el !== t) s.so.observe(s.el, box);
-    if (probe) s.so.observe(probe, box);
+    if (s.pr) s.so.observe(s.pr, box);
   }
 
   // Outer scroll roots observe preceding flow siblings (ResizeObserver) + direct
@@ -654,6 +659,12 @@ function detach(s: VState): void {
     bindListeners(s, s.sr, false);
     s.rl?.setThumbDragging(false);
     s.sr = null;
+    let k = 0;
+    hostStates.get(s.h)?.forEach((o) => {
+      if (o.sr) k |= +(o.el === s.el) | (+(o.tb === s.tb) << 1);
+    });
+    if (!(k & 1)) s.el.removeAttribute('data-wv-list');
+    if (s.tb && !(k & 2)) s.tb.removeAttribute('data-wv-table');
   }
   s.so?.disconnect();
   s.io?.disconnect();
@@ -670,12 +681,13 @@ function scheduleScroll(s: VState): void {
     s.rf = 0;
     if (s.di || s.su) return;
     const cur = relTop(s);
+    if (s.gr) s.lx = relLeft(s);
     const dt = max(1, now - s.ts);
     s.vl = dt < 200 ? ((cur - s.lt) / dt) * 8.33 : 0;
     s.pv = cur === 0 && s.lt > 0 ? s.lt : 0;
     s.lt = cur;
     s.ts = now;
-    if (s.p.an === ANCHOR_END) s.pi = (max(0, min(totalPx(s), SAFE_NATIVE_EXTENT_PX) - s.vh) - cur) <= 2;
+    if (s.p.an === ANCHOR_END) s.pi = (maxPhys(s) - cur) <= 2;
     reconcileViewport(s, false, false, cur);
   });
 }
@@ -807,13 +819,20 @@ function applySpacers(s: VState, startPx: number, endPx: number, totPx: number, 
   if (rl && rf?.rebased) writeTop(s, rf.physicalScrollTop);
 }
 
-function reconcileViewport(s: VState, force: boolean, dataChanged = false, phys = relTop(s)): void {
+function reconcileViewport(s: VState, force: boolean, dataChanged = false, phys?: number): void {
   if (s.di || s.su) return;
   if (s.le.size) refreshLeases(s);
   const tot = s.tt;
   const vh = s.vh;
   const totPx = totalPx(s);
-  if (s.tb && tot > 0) setAttrIfDiff(s.tb, 'aria-rowcount', String(s.th + tot));
+  if (phys === undefined) {
+    phys = relTop(s);
+    if (s.gr) s.lx = relLeft(s);
+  } else if (dataChanged && s.sr === s.el) {
+    phys = min(phys, maxPhys(s, totPx));
+  }
+  s.lt = phys;
+  if (s.tb && !(s.ac & 4) && tot > 0) setAttrIfDiff(s.tb, 'aria-rowcount', String(s.th + tot));
 
   if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && totPx > SAFE_NATIVE_EXTENT_PX && !s.rl) {
     warnOnce('r', `[WebUI] <${s.h.localName}> extent exceeds ${SAFE_NATIVE_EXTENT_PX}px without '@microsoft/webui-framework/virtual/rail.js'. Clamping physical spacer height.`);
@@ -834,7 +853,7 @@ function reconcileViewport(s: VState, force: boolean, dataChanged = false, phys 
 
   if (s.gr) {
     const tc = totalCols(s);
-    const gw = gridStrategy!.computeWindow(s, tc, logTop, relLeft(s), oBef, oAft);
+    const gw = gridStrategy!.computeWindow(s, tc, logTop, s.lx, oBef, oAft);
     const prev = s.lw;
     if (!force && !dataChanged && !rf?.rebased && s.le.size === 0 && prev && gw.rowStart === prev.rowStart && gw.rowEnd === prev.rowEnd && gw.colStart === prev.colStart && gw.colEnd === prev.colEnd) return;
     s.lw = gw;
@@ -1064,7 +1083,8 @@ function layoutHeight(el: Element, keep = -1): number {
 
 function syncData(s: VState): void {
   if (s.di) return;
-  if (!s.sr && s.h.isConnected) attach(s);
+  const wa = !!s.sr;
+  if (!wa && s.h.isConnected) attach(s);
 
   const prevItems = s.it;
   const prevTot = s.tt;
@@ -1094,12 +1114,13 @@ function syncData(s: VState): void {
   const tot = s.tt;
   const ds = s.ds;
 
-  let del: { key: RepeatKey; idx: number } | null = null;
+  let delKey: RepeatKey | undefined;
+  let delIdx = -1;
   for (const [k, info] of s.le) {
     const g = findKey(s, k);
     if (g >= 0) { info.i = g; continue; }
     if (!s.sp || info.i >= tot || (info.i >= ds && info.i < ds + items.length)) {
-      if (info.f && !del) del = { key: k, idx: info.i };
+      if (info.f && delIdx < 0) { delKey = k; delIdx = info.i; }
       s.le.delete(k);
     }
   }
@@ -1162,10 +1183,8 @@ function syncData(s: VState): void {
     // Commit once, after native anchoring has seen the final list extent.
     if ((railNow || target !== top || nearEnd) && outer.scrollTop !== s.oy + target) writeTop(s, target);
     if (railNow) reconcileViewport(s, true, true, target);
-  } else {
-    if (!s.pi) shiftScroll(s, shiftPx);
-    reconcileViewport(s, true, true);
-  }
+  } else if (!s.pi && shiftPx) shiftScroll(s, shiftPx, true);
+  else reconcileViewport(s, true, true, wa && !s.rf && !s.pd && !s.sa ? s.lt : undefined);
   const sr = s.sr as HTMLElement | null;
   if (s.rh > s.vh && sr && sr.scrollHeight > sr.clientHeight + 2) {
     refreshViewport(s);
@@ -1173,7 +1192,7 @@ function syncData(s: VState): void {
   }
   if (s.pi) scrollToBottom(s);
 
-  if (del) recoverFocus(s, del.key, del.idx);
+  if (delIdx >= 0) recoverFocus(s, delKey!, delIdx);
   if (s.sw && hasItem(s, s.sw.i)) {
     const w = s.sw;
     s.sw = null;
@@ -1208,7 +1227,7 @@ async function scrollToIdx(s: VState, index: number, opts: VirtualScrollToOption
   const tOff = s.gr ? floor(ci / tc) * s.rs : offOf(s, ci);
   const rSz = s.gr ? s.rs : sizeOf(s, ci);
   const tot = totalPx(s);
-  const maxS = (t: number): number => max(0, (s.rl ? t : min(t, SAFE_NATIVE_EXTENT_PX)) - vh);
+  const maxS = (t: number): number => s.rl ? max(0, t - vh) : maxPhys(s, t);
   if (!s.rl && tOff >= SAFE_NATIVE_EXTENT_PX) {
     if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
       warnOnce('r', `[WebUI] <${s.h.localName}> extent exceeds ${SAFE_NATIVE_EXTENT_PX}px without '@microsoft/webui-framework/virtual/rail.js'. Clamping physical spacer height.`);

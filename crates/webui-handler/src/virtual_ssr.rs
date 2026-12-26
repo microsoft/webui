@@ -338,7 +338,7 @@ fn append_flat_grid_ssr_styles(
 
     let _ = write!(
         buf,
-        ":has(>[data-wv-s=\"{start_id}\"]){{display:grid;grid-template-columns:"
+        "[data-wv-list]:has(>[data-wv-s=\"{start_id}\"]){{display:grid;grid-template-columns:"
     );
     if inline_start > 0.0 {
         write_css_num(buf, inline_start);
@@ -1676,7 +1676,7 @@ mod tests {
             ..Default::default()
         };
         let protocol = make_entry_with_for(
-            "<div class=\"flat-grid\">",
+            "<div class=\"flat-grid\" data-wv-list>",
             "</div>",
             WebUIFragment::for_loop_with_virtual("cell", "cells", "for-0", Some(flat_cfg)),
             vec![
@@ -1701,7 +1701,7 @@ mod tests {
         );
         assert!(
             html.contains(
-                ":has(>[data-wv-s=\"0\"]){display:grid;grid-template-columns:repeat(12,100px) 800px;grid-template-rows:auto repeat(12,80px) auto}"
+                "[data-wv-list]:has(>[data-wv-s=\"0\"]){display:grid;grid-template-columns:repeat(12,100px) 800px;grid-template-rows:auto repeat(12,80px) auto}"
             ),
             "{html}"
         );
@@ -1810,5 +1810,152 @@ mod tests {
         assert!(!html.contains("virtualSeeds"));
         assert!(!html.contains("data-wv-spacer"));
         assert!(!html.contains("webui-virtual-ssr"));
+    }
+
+    #[test]
+    fn route_mounted_light_host_direct_virtual_component_emits_data_wv_list() {
+        let mut map = HashMap::new();
+        map.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<!doctype html><html><head>"),
+                    WebUIFragment::signal("}}}webui:head_end", true),
+                    WebUIFragment::raw("</head><body>"),
+                    WebUIFragment {
+                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Route(
+                            webui_protocol::WebUIFragmentRoute {
+                                path: "/grid".to_string(),
+                                fragment_id: "light-grid".to_string(),
+                                ..Default::default()
+                            },
+                        )),
+                    },
+                    WebUIFragment::signal("}}}webui:body_end", true),
+                    WebUIFragment::raw("</body></html>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        let grid_cfg = VirtualRepeatConfig {
+            mode: VirtualMode::Grid as i32,
+            row_size: 40.0,
+            column_size: 100.0,
+            columns_literal: 10,
+            container_kind: VirtualContainerKind::VirtualContainerGrid2d as i32,
+            is_aria_grid: false,
+            ..Default::default()
+        };
+        map.insert(
+            "light-grid".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::for_loop_with_virtual(
+                    "cell",
+                    "cells",
+                    "for-0",
+                    Some(grid_cfg),
+                )],
+                contains_boundary: false,
+            },
+        );
+        map.insert(
+            "for-0".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<div class=\"cell\">"),
+                    WebUIFragment::signal("cell.id", false),
+                    WebUIFragment::raw("</div>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        let protocol = WebUIProtocol::new(map);
+        let cells: Vec<Value> = (0..20).map(|i| serde_json::json!({ "id": i })).collect();
+        let html = render_html(
+            &protocol,
+            &serde_json::json!({ "cells": cells }),
+            &RenderOptions::new("index.html", "/grid"),
+        );
+        assert!(
+            html.contains("<light-grid data-wv-list>"),
+            "route-synthesized host-direct Light DOM virtual component must emit data-wv-list: {html}"
+        );
+        assert!(
+            html.contains("[data-wv-list]:has(>[data-wv-s=\"0\"])"),
+            "flat 2D grid SSR rule must target [data-wv-list]: {html}"
+        );
+
+        // A routed Light DOM component whose virtual <for> lives inside a wrapper with
+        // dynamic attributes (`raw("<ul") + Attribute + raw(">")`) must NOT put
+        // `data-wv-list` on the route host itself.
+        let mut wrapped_map = HashMap::new();
+        wrapped_map.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<!doctype html><html><head>"),
+                    WebUIFragment::signal("}}}webui:head_end", true),
+                    WebUIFragment::raw("</head><body>"),
+                    WebUIFragment {
+                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Route(
+                            webui_protocol::WebUIFragmentRoute {
+                                path: "/wrapped".to_string(),
+                                fragment_id: "wrapped-list".to_string(),
+                                ..Default::default()
+                            },
+                        )),
+                    },
+                    WebUIFragment::signal("}}}webui:body_end", true),
+                    WebUIFragment::raw("</body></html>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        let list_cfg = VirtualRepeatConfig {
+            mode: VirtualMode::Fixed as i32,
+            row_size: 40.0,
+            container_kind: VirtualContainerKind::VirtualContainerList as i32,
+            ..Default::default()
+        };
+        wrapped_map.insert(
+            "wrapped-list".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<ul"),
+                    WebUIFragment::attribute("class", "listClass"),
+                    WebUIFragment::raw(" data-id=\""),
+                    WebUIFragment::signal("listId", false),
+                    WebUIFragment::raw("\" data-wv-list>"),
+                    WebUIFragment::for_loop_with_virtual("cell", "cells", "for-0", Some(list_cfg)),
+                    WebUIFragment::raw("</ul>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        wrapped_map.insert(
+            "for-0".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<li>"),
+                    WebUIFragment::signal("cell.id", false),
+                    WebUIFragment::raw("</li>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        let wrapped_proto = WebUIProtocol::new(wrapped_map);
+        let wrapped_html = render_html(
+            &wrapped_proto,
+            &serde_json::json!({ "listClass": "items", "listId": "main", "cells": cells }),
+            &RenderOptions::new("index.html", "/wrapped"),
+        );
+        assert!(
+            wrapped_html.contains("<wrapped-list><ul class=\"items\" data-id=\"main\" data-wv-list>"),
+            "dynamic-attr wrapper inside routed Light DOM component must not mark route host: {wrapped_html}"
+        );
+        assert!(
+            !wrapped_html.contains("<wrapped-list data-wv-list>"),
+            "route host must not receive data-wv-list when virtual <for> is wrapped: {wrapped_html}"
+        );
     }
 }
