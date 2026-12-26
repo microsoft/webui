@@ -14,7 +14,8 @@ use crate::client::expr::{
 use crate::client::layout::{can_unroll_mount_html, html_may_have_custom_elements, LayoutTree};
 use crate::client::parse_meta::{
     AttrBindingMeta, AttrOperand, AttrPart, BlockMeta, ComponentMeta, CondTarget, EventArg,
-    EventBindingMeta, PathSpec, RootEventMeta, ShadowDomConfig, TemplateSlot, TextRunMeta,
+    EventBindingMeta, PathSpec, PlannedCond, RepeatMeta, RootEventMeta, ShadowDomConfig,
+    TemplateSlot, TextRunMeta,
 };
 use crate::js_str::{push_js_string, push_prop_access};
 use crate::CodegenError;
@@ -1020,8 +1021,15 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                         );
                         if let Some(plan) = vp {
                             let _ = write!(&mut body, ",_st,{}", plan.raw_json);
+                            let has_sk = plan.sticky.is_some();
                             if let Some(sr) = plan.scroll_root_elem {
                                 let _ = write!(&mut body, ",_e[{sr}]");
+                            } else if has_sk {
+                                body.push_str(",void 0");
+                            }
+                            if let Some(sk) = &plan.sticky {
+                                let sk_fn = self.emit_sticky_fn(rep, sk)?;
+                                let _ = write!(&mut body, ",{sk_fn}");
                             }
                             body.push_str(");\n");
                         } else {
@@ -1149,8 +1157,38 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 let sr_expr = el_ref(sr, unrolled, "_r", "_e");
                 let _ = writeln!(out, "    v.rp[{ri}].vs={sr_expr};");
             }
+            if let Some(sk) = &plan.sticky {
+                let sk_fn = self.emit_sticky_fn(rep, sk)?;
+                let _ = writeln!(out, "    v.rp[{ri}].vsk={sk_fn};");
+            }
         }
         Ok(())
+    }
+
+    fn emit_sticky_fn(
+        &mut self,
+        rep: &RepeatMeta,
+        sk: &PlannedCond,
+    ) -> Result<String, CodegenError> {
+        let sticky_scope = ScopeCtx::Block {
+            own_item_var: Some(rep.item_var.clone()),
+            known_outer: Vec::new(),
+            has_dynamic_outer: true,
+        };
+        let mut expr = String::with_capacity(64);
+        let mut tmp = false;
+        let mut ec = ExprCtx {
+            paths: &self.ctx.meta.paths,
+            scope: &sticky_scope,
+            imports: self.ctx.imports,
+            uses_tmp: &mut tmp,
+        };
+        emit_condition_expr(&mut expr, sk, &mut ec)?;
+        Ok(if tmp {
+            format!("(h,s)=>{{let _a;return {expr};}}")
+        } else {
+            format!("(h,s)=>({expr})")
+        })
     }
 
     fn emit_wire_events_and_refs(&mut self, out: &mut String, unrolled: bool, root_var: &str) {

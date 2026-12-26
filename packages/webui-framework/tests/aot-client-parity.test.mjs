@@ -1296,10 +1296,14 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
       "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="webui-streaming" content="1"><style>body{margin:0}.spacer{height:2400px}</style></head><body>
         <form id="demo-form"><aot-field name="username"></aot-field></form>
         <virt-feed></virt-feed>
+        <sparse-feed></sparse-feed>
+        <tail-feed></tail-feed>
         <lazy-panel></lazy-panel>
         <stream-card data-ws></stream-card>
         <div class="spacer"></div>
+        <form id="lazy-form"><lazy-field name="lazyField"></lazy-field></form>
         <below-fold></below-fold>
+        <script>window.__SSR_TAIL_LAST__ = document.querySelector('tail-feed [data-id="999"]');</script>
         <script type="module" src="/entry.js"></script>
       </body></html>`,
       "aot-field/aot-field.html": `<template><input type="text" :value="{{val}}" @input="{onInput(event)}"></template>`,
@@ -1328,16 +1332,59 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
         }
         AotField.define("aot-field");
       `,
-      "virt-feed/virt-feed.html": `<template><div class="vscroll" style="height:200px;overflow:auto"><for each="row in rows" key="{{row.id}}" virtual-row-size="40px"><div class="vrow" style="height:40px" data-id="{{row.id}}">{{row.label}}</div></for></div></template>`,
+      "lazy-field/lazy-field.html": `<template w-hydrate="lazy"><input type="text" :value="{{lazyVal}}"></template>`,
+      "lazy-field/lazy-field.ts": `
+        import { WebUIFormElement } from "@microsoft/webui-framework/aot-form.js";
+        import { observable } from "@microsoft/webui-framework";
+        export class LazyField extends WebUIFormElement {
+          @observable lazyVal = "secret";
+          override connectedCallback(): void {
+            super.connectedCallback();
+            this.$setFormValue(this.lazyVal);
+            this.$setValidity({ valueMissing: true }, "Needs value");
+          }
+        }
+        LazyField.define("lazy-field");
+      `,
+      "virt-feed/virt-feed.html": `<template><div class="vscroll" style="height:200px;overflow:auto"><for each="row in rows" key="{{row.id}}" virtual-row-size="40px"><if condition="row.sticky"><div class="vrow shead" virtual-sticky style="height:40px" data-id="{{row.id}}">{{row.label}}</div></if><if condition="!row.sticky"><div class="vrow" style="height:40px" data-id="{{row.id}}">{{row.label}}</div></if></for></div></template>`,
       "virt-feed/virt-feed.ts": `
         import { WebUIElement, observable } from "@microsoft/webui-framework";
         export class VirtFeed extends WebUIElement {
-          @observable rows: Array<{ id: number; label: string }> = [];
+          @observable rows: Array<{ id: number; label: string; sticky: boolean }> = [];
           protected override hydratedCallback(): void {
             (window as Record<string, unknown>).__VIRT_FEED__ = this;
           }
         }
         VirtFeed.define("virt-feed");
+      `,
+      "sparse-feed/sparse-feed.html": `<template><div class="sscroll" style="height:200px;overflow:auto"><for each="row in sparseRows" key="{{row.id}}" virtual-row-size="40px" virtual-count="{{sparseTotal}}" virtual-start="{{sparseStart}}" @virtual-range="{onRange(e, tag, 42)}"><div class="srow" style="height:40px" data-id="{{row.id}}">{{row.label}}</div></for></div></template>`,
+      "sparse-feed/sparse-feed.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class SparseFeed extends WebUIElement {
+          @observable sparseRows: Array<{ id: number; label: string }> = [];
+          @observable sparseTotal = 500;
+          @observable sparseStart = 0;
+          @observable tag = "feed-tag";
+          rangeCalls: Array<{ total: number; tag: string; code: number }> = [];
+          onRange(ev: CustomEvent<{ total: number }>, tag: string, code: number): void {
+            this.rangeCalls.push({ total: ev.detail.total, tag, code });
+          }
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__SPARSE_FEED__ = this;
+          }
+        }
+        SparseFeed.define("sparse-feed");
+      `,
+      "tail-feed/tail-feed.html": `<template><div class="tscroll" style="height:200px;overflow:auto"><for each="row in rows" key="{{row.id}}" virtual-row-size="40px" virtual-anchor="end"><div class="trow" style="height:40px" data-id="{{row.id}}">{{row.label}}</div></for></div></template>`,
+      "tail-feed/tail-feed.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class TailFeed extends WebUIElement {
+          @observable rows: Array<{ id: number; label: string; sticky: boolean }> = [];
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__TAIL_FEED__ = this;
+          }
+        }
+        TailFeed.define("tail-feed");
       `,
       "lazy-panel/lazy-panel.html": `<template><if condition="open" lazy><lazy-widget></lazy-widget><p class="lazy-msg">LAZY_SPLIT_EXCLUSIVE:{{msg}}</p></if></template>`,
       "lazy-panel/lazy-panel.ts": `
@@ -1402,10 +1449,26 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
     }
 
     const protocol = new Protocol(built.protocol, { plugin: "webui" });
-    const rows = Array.from({ length: 1000 }, (_, i) => ({ id: i, label: `Item ${i}` }));
+    const rows = Array.from({ length: 1000 }, (_, i) => ({
+      id: i,
+      label: `Item ${i}`,
+      sticky: i === 0 || i === 400,
+    }));
     const ssrHtml = protocol
       .render(
-        { val: "alice", rows, open: false, msg: "Loaded", title: "Deferred", caption: "BelowFoldSSR" },
+        {
+          val: "alice",
+          lazyVal: "secret",
+          tag: "feed-tag",
+          rows,
+          sparseRows: rows.slice(0, 30),
+          sparseTotal: 500,
+          sparseStart: 0,
+          open: false,
+          msg: "Loaded",
+          title: "Deferred",
+          caption: "BelowFoldSSR",
+        },
         { requestPath: "/" },
       )
       .toString("utf8");
@@ -1417,7 +1480,10 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
       `import { STREAMING_BOUNDARY_ACTIVATE } from "@microsoft/webui-framework/streaming-mode.js";`,
       `import { registerAotClient } from ${JSON.stringify(resolve(tmp, built.jsClientEntry))};`,
       `import ${JSON.stringify(resolve(srcDir, "aot-field/aot-field.ts"))};`,
+      `import ${JSON.stringify(resolve(srcDir, "lazy-field/lazy-field.ts"))};`,
       `import ${JSON.stringify(resolve(srcDir, "virt-feed/virt-feed.ts"))};`,
+      `import ${JSON.stringify(resolve(srcDir, "sparse-feed/sparse-feed.ts"))};`,
+      `import ${JSON.stringify(resolve(srcDir, "tail-feed/tail-feed.ts"))};`,
       `import ${JSON.stringify(resolve(srcDir, "lazy-panel/lazy-panel.ts"))};`,
       `import ${JSON.stringify(resolve(srcDir, "lazy-widget/lazy-widget.ts"))};`,
       `import ${JSON.stringify(resolve(srcDir, "stream-card/stream-card.ts"))};`,
@@ -1481,7 +1547,13 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
 
     try {
       await page.goto(`${baseUrl}/index.html`, { waitUntil: "load" });
-      await page.waitForFunction(() => Boolean(window.__VIRT_FEED__) && Boolean(window.__LAZY_PANEL__));
+      await page.waitForFunction(
+        () => Boolean(window.__VIRT_FEED__) && Boolean(window.__SPARSE_FEED__) && Boolean(window.__TAIL_FEED__) && Boolean(window.__LAZY_PANEL__),
+        null,
+        { timeout: 5000 },
+      ).catch((e) => {
+        throw new Error(`${e.message}; pageerrors=${JSON.stringify(errors)}`);
+      });
       const initialRequests = [...requestedUrls];
 
       const res = await page.evaluate(async () => {
@@ -1489,9 +1561,17 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
         const belowHydratedBefore = Boolean(window.__BELOW_HYDRATED__);
         const belowEl = document.querySelector("below-fold");
 
-        // 2. WebUIFormElement (`aot-form.js`) form participation, validation & reset
+        // 2. WebUIFormElement (`aot-form.js`): pre-hydration disabled setter + participation, validation & reset
         const form = document.getElementById("demo-form");
+        const lazyForm = document.getElementById("lazy-form");
         const field = document.querySelector("aot-field");
+        const lazyField = document.querySelector("lazy-field");
+        // Verify lazyField is truly deferred (not yet hydrated) before setting disabled = true!
+        const lazyNotHydratedYet = lazyField.$hydrated === false;
+        const lazyInvalidBeforeDisable = !lazyForm.checkValidity();
+        lazyField.disabled = true;
+        const lazyFormValDisabled = new FormData(lazyForm).get("lazyField");
+        const formValidAfterLazyDisabled = lazyForm.checkValidity();
         const formValInitial = new FormData(form).get("username");
         field.setField("");
         const invalidWhenEmpty = !form.checkValidity();
@@ -1513,15 +1593,32 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
         await sc.$whenRendered();
         const streamTitle = sc.querySelector(".sc-title")?.textContent;
 
-        // 4. Virtualized <for> (`aot-virtual.js`): bounded DOM window + $scrollToIndex + $scrollToKey
+        // 4. Virtualized <for> (`aot-virtual.js`): SSR spacer adoption (no duplicates!),
+        //    anchor-end seed adoption (same DOM node!), @virtual-range compiled args, and virtual-sticky
         const vf = window.__VIRT_FEED__;
+        const tf = window.__TAIL_FEED__;
+        const vscroll = vf.querySelector(".vscroll");
+        const startSpacers = vscroll.querySelectorAll('[data-wv-spacer="start"]').length;
+        const endSpacers = vscroll.querySelectorAll('[data-wv-spacer="end"]').length;
+        const totalSpacers = vscroll.querySelectorAll("[data-wv-spacer]").length;
+        const vscrollHeight = vscroll.scrollHeight;
+        const tailStartSpacers = tf.querySelectorAll('[data-wv-spacer="start"]').length;
+        const tailEndSpacers = tf.querySelectorAll('[data-wv-spacer="end"]').length;
+        const tailRow999 = tf.querySelector('[data-id="999"]');
+        const tailAdoptedSameNode = Boolean(window.__SSR_TAIL_LAST__) && tailRow999 === window.__SSR_TAIL_LAST__;
+
         let lastRange = null;
         vf.addEventListener("virtual-range", (e) => { lastRange = e.detail; });
         const initialRenderedRows = vf.querySelectorAll(".vrow").length;
         await vf.$scrollToIndex(500, { align: "start" });
         const rowsAt500 = [...vf.querySelectorAll(".vrow")].map((el) => el.getAttribute("data-id"));
+        const hasSticky400At500 = rowsAt500[0] === "400";
+        const hasGapSpacerAt500 = vscroll.querySelectorAll('[data-wv-spacer="gap"]').length === 1;
         await vf.$scrollToKey(900, { align: "start" });
         const rowsAt900 = [...vf.querySelectorAll(".vrow")].map((el) => el.getAttribute("data-id"));
+        const sf = window.__SPARSE_FEED__;
+        await sf.$scrollToIndex(120, { align: "start" });
+        const lastRangeCall = sf.rangeCalls[sf.rangeCalls.length - 1] ?? null;
 
         // 5. <if lazy> dynamic import() split chunk load on demand
         const lp = window.__LAZY_PANEL__;
@@ -1548,6 +1645,10 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
           belowHydratedBefore,
           belowHydratedAfter,
           belowText,
+          lazyNotHydratedYet,
+          lazyInvalidBeforeDisable,
+          lazyFormValDisabled,
+          formValidAfterLazyDisabled,
           formValInitial,
           invalidWhenEmpty,
           formValUpdated,
@@ -1556,11 +1657,21 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
           streamAfter,
           streamSeededProp,
           streamTitle,
+          startSpacers,
+          endSpacers,
+          totalSpacers,
+          vscrollHeight,
+          tailStartSpacers,
+          tailEndSpacers,
+          tailAdoptedSameNode,
           initialRenderedRows,
           has500: rowsAt500.includes("500"),
+          hasSticky400At500,
+          hasGapSpacerAt500,
           has900: rowsAt900.includes("900"),
           windowBoundedAt900: rowsAt900.length > 0 && rowsAt900.length < 40,
           lastRangeTotal: lastRange?.total ?? 0,
+          lastRangeCall,
           lazyBefore,
           lazyAfter,
           lazyWidget,
@@ -1572,6 +1683,10 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
       assert.equal(res.belowHydratedBefore, false, "w-hydrate='lazy' element must stay deferred below fold");
       assert.equal(res.belowHydratedAfter, true, "w-hydrate='lazy' element must hydrate upon entering viewport");
       assert.equal(res.belowText, "ScrolledLive");
+      assert.equal(res.lazyNotHydratedYet, true, "below-fold w-hydrate='lazy' form element must be unhydrated when disabled");
+      assert.equal(res.lazyInvalidBeforeDisable, true, "deferred lazy WebUIFormElement validity participates before disable");
+      assert.equal(res.lazyFormValDisabled, null, "setting disabled=true before hydration must suppress FormData value");
+      assert.equal(res.formValidAfterLazyDisabled, true, "setting disabled=true before hydration must clear validity");
       assert.equal(res.formValInitial, "alice");
       assert.equal(res.invalidWhenEmpty, true);
       assert.equal(res.formValUpdated, "bob");
@@ -1580,11 +1695,21 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, aot-form.js WebUI
       assert.equal(res.streamAfter, true);
       assert.equal(res.streamSeededProp, "StreamedLive", "boundary activation must seed streamed state");
       assert.equal(res.streamTitle, "StreamedReactive", "streamed host must be reactive after boundary activation");
+      assert.equal(res.startSpacers, 1, "SSR start spacer must be adopted (not duplicated)");
+      assert.equal(res.endSpacers, 1, "SSR end spacer must be adopted (not duplicated)");
+      assert.equal(res.totalSpacers, 2, "only one start + one end spacer should exist initially");
+      assert.equal(res.vscrollHeight, 40000, "scrollHeight must equal 1000 * 40px with no inflated duplicate spacers");
+      assert.equal(res.tailStartSpacers, 1);
+      assert.equal(res.tailEndSpacers, 1);
+      assert.equal(res.tailAdoptedSameNode, true, "virtual-anchor='end' must adopt SSR tail row 999 in place via virtualSeeds");
       assert.ok(res.initialRenderedRows > 0 && res.initialRenderedRows < 40, `expected bounded virtual window, got ${res.initialRenderedRows}`);
       assert.equal(res.has500, true, "$scrollToIndex(500) must render row 500");
+      assert.equal(res.hasSticky400At500, true, "virtual-sticky must pin sticky row 400 above row 500");
+      assert.equal(res.hasGapSpacerAt500, true, "virtual-sticky must insert a gap spacer between sticky row and window");
       assert.equal(res.has900, true, "$scrollToKey(900) must render row 900");
       assert.equal(res.windowBoundedAt900, true);
       assert.equal(res.lastRangeTotal, 1000);
+      assert.deepEqual(res.lastRangeCall, { total: 500, tag: "feed-tag", code: 42 }, "@virtual-range must evaluate compiled rh[1] arguments");
       assert.equal(res.lazyBefore, null);
       assert.equal(res.lazyAfter, "LAZY_SPLIT_EXCLUSIVE:Loaded");
       assert.equal(res.lazyWidget, "WIDGET_READY");

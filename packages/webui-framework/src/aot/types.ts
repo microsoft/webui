@@ -129,6 +129,8 @@ export interface AotLeafRepeat {
   vp?: VirtualPlanV1;
   /** Optional resolved scroll-root element for `vp.sr = [nodeIndex]`. */
   vs?: Element | null;
+  /** Optional compiled AOT `virtual-sticky` row predicate (`vp.sk`). */
+  vsk?: (host: AotHost, scope: AotScope) => boolean;
   /** Opaque runtime virtualizer host state owned by `aot-virtual.js`. */
   vh?: unknown;
 }
@@ -156,6 +158,8 @@ export interface AotGeneralRepeat {
   vp?: VirtualPlanV1;
   /** Optional resolved scroll-root element for `vp.sr = [nodeIndex]`. */
   vs?: Element | null;
+  /** Optional compiled AOT `virtual-sticky` row predicate (`vp.sk`). */
+  vsk?: (host: AotHost, scope: AotScope) => boolean;
   /** Opaque runtime virtualizer host state owned by `aot-virtual.js`. */
   vh?: unknown;
 }

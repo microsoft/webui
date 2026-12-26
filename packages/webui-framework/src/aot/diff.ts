@@ -356,8 +356,18 @@ const hydrateQueue: unknown[] = [];
 let hydrateCursor = 0;
 const hydrateRanges: unknown[] = [];
 const hydrateStale: Node[] = [];
+const hydratePost: Array<() => void> = [];
 let drainingHydrate = false;
 let activeHydrateViewHook: ((view: AotView) => void) | undefined;
+
+export function registerHydratedRange(view: AotView, start: Node, end: Node | null): void {
+  if (drainingHydrate) hydrateRanges.push(1, view, start, end, null);
+}
+
+export function afterHydrateRoot(cb: () => void): void {
+  if (drainingHydrate) hydratePost.push(cb);
+  else cb();
+}
 
 function bufferHydrateStale(nodes: Node[]): void {
   for (let i = 0; i < nodes.length; i++) hydrateStale.push(nodes[i]);
@@ -440,6 +450,9 @@ export function hydrateRoot(host: AotHost, spec: AotRootBlockSpec, root: Node): 
     for (let i = 0; i < hydrateStale.length; i++) {
       hydrateStale[i].parentNode?.removeChild(hydrateStale[i]);
     }
+    const post = hydratePost.length ? hydratePost.splice(0) : undefined;
+    drainingHydrate = false;
+    if (post) for (let i = 0; i < post.length; i++) post[i]();
     return top;
   } catch (error) {
     for (let i = created.length - 1; i >= 0; i--) disposeView(host, created[i], 2);
@@ -451,6 +464,7 @@ export function hydrateRoot(host: AotHost, spec: AotRootBlockSpec, root: Node): 
     hydrateQueue.length = hydrateCursor = 0;
     hydrateRanges.length = 0;
     hydrateStale.length = 0;
+    hydratePost.length = 0;
     drainingHydrate = false;
   }
 }
@@ -956,12 +970,12 @@ export function _hrf(
   marker: SSRRepeatRange | undefined, elements: readonly (Node | undefined)[], ssrRoot: Node,
   scope: AotScope | undefined, rs: Node | undefined, re: Node | null,
   parentIdx: number, beforeIdx: number, col: PathSpec, resolved: unknown, stale: Node[],
-  vp?: VirtualPlanV1, vs?: Element | null,
+  vp?: VirtualPlanV1, vs?: Element | null, vsk?: (host: AotHost, scope: AotScope) => boolean,
 ): void {
   const anchor = marker?.start ?? hydrateFallbackAnchor(host.ownerDocument, elements, ssrRoot, rs, re, parentIdx, beforeIdx);
   const parent = (anchor.parentNode ?? ssrRoot) as ParentNode & Node;
   const rep = _rf(spec, keyFn, parent, anchor, col, scope);
-  if (vp) { rep.vp = vp; if (vs) rep.vs = vs; }
+  if (vp) { rep.vp = vp; if (vs) rep.vs = vs; if (vsk) rep.vsk = vsk; }
   hydrateRepeatCommon(host, rep, marker, parent, Array.isArray(resolved) ? resolved : EMPTY_ITEMS, host.$k(col, scope), stale);
   owner.rp[idx] = rep;
 }
@@ -971,12 +985,12 @@ export function _hrg(
   marker: SSRRepeatRange | undefined, elements: readonly (Node | undefined)[], ssrRoot: Node,
   scope: AotScope | undefined, rs: Node | undefined, re: Node | null,
   parentIdx: number, beforeIdx: number, col: PathSpec, resolved: unknown, stale: Node[],
-  vp?: VirtualPlanV1, vs?: Element | null,
+  vp?: VirtualPlanV1, vs?: Element | null, vsk?: (host: AotHost, scope: AotScope) => boolean,
 ): void {
   const anchor = marker?.start ?? hydrateFallbackAnchor(host.ownerDocument, elements, ssrRoot, rs, re, parentIdx, beforeIdx);
   const parent = (anchor.parentNode ?? ssrRoot) as ParentNode & Node;
   const rep = _rg(spec, itemVar, keyFn, parent, anchor, scope, owner, col);
-  if (vp) { rep.vp = vp; if (vs) rep.vs = vs; }
+  if (vp) { rep.vp = vp; if (vs) rep.vs = vs; if (vsk) rep.vsk = vsk; }
   hydrateRepeatCommon(host, rep, marker, parent, Array.isArray(resolved) ? resolved : EMPTY_ITEMS, host.$k(col, scope), stale);
   owner.rp[idx] = rep;
 }

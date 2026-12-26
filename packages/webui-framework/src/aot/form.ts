@@ -670,3 +670,21 @@ export class WebUIFormElement extends WebUIElement {
 }
 
 attr({ mode: 'boolean' })(WebUIFormElement.prototype, 'disabled');
+const disabledDescriptor = Object.getOwnPropertyDescriptor(
+  WebUIFormElement.prototype,
+  'disabled',
+);
+if (disabledDescriptor?.set) {
+  const baseDisabledSet = disabledDescriptor.set;
+  Object.defineProperty(WebUIFormElement.prototype, 'disabled', {
+    ...disabledDescriptor,
+    set(this: WebUIFormElement, value: boolean) {
+      const prevDisabled = Boolean(this.disabled);
+      const prevEffective = this.isDisabled;
+      baseDisabledSet.call(this, value);
+      if (Boolean(this.disabled) !== prevDisabled || this.isDisabled !== prevEffective) {
+        this[SYNC_DISABLED](Boolean(this.disabled));
+      }
+    },
+  });
+}

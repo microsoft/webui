@@ -880,7 +880,11 @@ export class AotElement extends HTMLElement implements AotHost {
 
   connectedCallback(): void {
     const dq = this.$dq;
-    if (dq) { this.$dq = 0; if (dq === 2) return; }
+    if (dq) {
+      this.$dq = 0;
+      if (dq & 4) this.$sa();
+      if ((dq & 3) === 2) return;
+    }
     if (this.$deferredSSR) {
       renderWork?.c(this);
       this.$ready = true;
@@ -1105,6 +1109,8 @@ export class AotElement extends HTMLElement implements AotHost {
 
   protected $on(): ReadonlySet<string> { return EMPTY_SET; }
   protected $sas(_key: string): boolean { return true; }
+  /** Shared hydration state read by `@attr` decorator for deferred attribute reflection. */
+  get $hydrated(): boolean { return this.$h; }
   protected $sa(): void {}
   protected $ra(): boolean { return true; }
   protected $sb(): boolean { return true; }

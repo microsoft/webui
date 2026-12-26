@@ -40,12 +40,14 @@ import {
   VIRTUAL_BASE_CSS,
 } from '../virtual/types.js';
 import {
+  afterHydrateRoot,
   createEntry,
   disposeView,
   flushGeneralEntry,
   insertViewBefore,
   lastViewNode,
   rebindEntry,
+  registerHydratedRange,
   removeEntry,
 } from './diff.js';
 import { _mv } from './dom.js';
@@ -63,6 +65,7 @@ export type { VirtualRangeDetail, VirtualScrollToOptions };
 
 const styledRoots = new WeakSet<Node>();
 const sharedSheets = new WeakMap<Document, CSSStyleSheet>();
+const savedSeeds = new WeakMap<Element, VirtualSeedV1>();
 const hostStates = new WeakMap<AotHost, Set<AotVirtualState>>();
 const SEMANTIC_POS_ROLES = new Set(['option', 'listitem', 'article']);
 
@@ -188,35 +191,31 @@ function ensureBaseCss(el: Element): void {
   else (root as ShadowRoot).appendChild(style);
 }
 
-function createSpacer(doc: Document, containerKind: number, colSpan?: number): HTMLElement {
-  if (containerKind === CONTAINER_TABLE_BODY) {
-    const tr = doc.createElement('tr');
-    tr.setAttribute('data-webui-virtual-spacer', '');
-    tr.setAttribute('aria-hidden', 'true');
-    const td = doc.createElement('td');
-    td.style.padding = '0';
-    td.style.border = '0';
-    td.style.height = '0px';
-    if (colSpan && colSpan > 1) td.colSpan = colSpan;
-    tr.appendChild(td);
-    return tr;
-  }
-  const el = doc.createElement(containerKind === CONTAINER_LIST ? 'li' : 'div');
-  el.setAttribute('data-webui-virtual-spacer', '');
+function createSpacer(
+  doc: Document,
+  plan: VirtualPlanV1,
+  token: 'start' | 'end' | 'gap' | 'grid-start' | 'grid-end',
+): HTMLElement {
+  const el = doc.createElement(
+    plan.ck === CONTAINER_LIST ? 'li' : plan.ck === CONTAINER_TABLE_BODY ? 'tr' : 'div',
+  );
   el.setAttribute('aria-hidden', 'true');
-  el.style.height = '0px';
+  el.setAttribute('role', 'presentation');
+  el.setAttribute('data-wv-spacer', token);
+  if (plan.ck === CONTAINER_TABLE_BODY) {
+    const td = doc.createElement('td');
+    td.setAttribute('colspan', String(Math.max(1, plan.tc ?? 1)));
+    el.appendChild(td);
+  }
   return el;
 }
 
 function setSpacerPx(spacer: HTMLElement, containerKind: number, px: number): void {
-  const h = `${Math.max(0, Math.round(px))}px`;
-  if (containerKind === CONTAINER_TABLE_BODY) {
-    const td = spacer.firstElementChild as HTMLElement | null;
-    if (td && td.style.height !== h) td.style.height = h;
-    if (spacer.style.height !== h) spacer.style.height = h;
-  } else if (spacer.style.height !== h) {
-    spacer.style.height = h;
-  }
+  const target = (containerKind === CONTAINER_TABLE_BODY ? spacer.firstElementChild : spacer) as HTMLElement | null;
+  if (!target) return;
+  const h = `${px > 0 ? Math.round(px * 100) / 100 : 0}px`;
+  if (target.style.blockSize !== h) target.style.blockSize = h;
+  spacer.removeAttribute('data-wv-s');
 }
 
 function resolveUnitPx(container: Element, value: number, unit?: string): number {
@@ -331,6 +330,8 @@ class AotVirtualState {
 
   items: readonly unknown[] = [];
   rows: ActiveRow[] = [];
+  stickyRow: ActiveRow | null = null;
+  gapSpacer: HTMLElement | null = null;
   rowPitchPx: number;
   colPitchPx: number;
   totalCount = 0;
@@ -379,11 +380,12 @@ class AotVirtualState {
     ensureBaseCss(container);
 
     const doc = container.ownerDocument;
-    this.topSpacer = existingTop ?? createSpacer(doc, plan.ck, plan.tc);
-    this.bottomSpacer = existingBottom ?? createSpacer(doc, plan.ck, plan.tc);
-    if (!existingTop && rep.a?.parentNode === container) {
-      container.insertBefore(this.topSpacer, rep.a.nextSibling);
-      container.insertBefore(this.bottomSpacer, this.topSpacer.nextSibling);
+    const isGrid = plan.m === MODE_GRID;
+    this.topSpacer = existingTop ?? createSpacer(doc, plan, isGrid ? 'grid-start' : 'start');
+    this.bottomSpacer = existingBottom ?? createSpacer(doc, plan, isGrid ? 'grid-end' : 'end');
+    if (rep.a?.parentNode === container) {
+      if (!existingTop) container.insertBefore(this.topSpacer, rep.a.nextSibling);
+      if (!existingBottom) container.insertBefore(this.bottomSpacer, this.topSpacer.nextSibling);
     }
 
     this.bit = plan.m === MODE_MEASURED ? new DeviationBit(0, this.rowPitchPx) : null;
@@ -530,20 +532,24 @@ class AotVirtualState {
       }
     }
 
+    let initialEndScroll: number | undefined;
     if (this.plan.an === ANCHOR_END && !this.anchoredEndInit && this.totalCount > 0) {
       this.anchoredEndInit = true;
       const totalPx = this.totalLogicalPx();
       const { viewportH } = this.getViewportMetrics();
-      if (totalPx > viewportH) this.setScrollTop(Math.min(totalPx, SAFE_NATIVE_EXTENT_PX) - viewportH);
+      if (totalPx > viewportH) initialEndScroll = Math.min(totalPx, SAFE_NATIVE_EXTENT_PX) - viewportH;
     }
 
-    this.renderWindow(!!full);
+    this.renderWindow(!!full, initialEndScroll);
+    if (initialEndScroll !== undefined) this.setScrollTop(initialEndScroll);
   }
 
-  renderWindow(full: boolean): void {
+  renderWindow(full: boolean, overrideScrollTop?: number): void {
     if (this.disposed) return;
     const rc = this.rowCount();
-    const { scrollTop, viewportH, scrollLeft, viewportW } = this.getViewportMetrics();
+    const metrics = this.getViewportMetrics();
+    const scrollTop = overrideScrollTop ?? metrics.scrollTop;
+    const { viewportH, scrollLeft, viewportW } = metrics;
     const totalLogical = this.totalLogicalPx();
 
     // Map physical scroll position to logical offset when clamping huge datasets to 8M px.
@@ -580,7 +586,21 @@ class AotVirtualState {
       htmlContainer.style.paddingInlineEnd = `${Math.max(0, this.colCount - colEnd) * this.colPitchPx}px`;
     }
 
-    const topPx = this.logicalOffsetOf(startRow) * railScale;
+    // Find most recent `virtual-sticky` row strictly above the rendered window.
+    const stickyFn = this.plan.m !== MODE_GRID && !this.plan.ct ? this.rep.vsk : undefined;
+    let stickyIdx = -1;
+    if (stickyFn && startRow > 0) {
+      const iv = this.rep.f === 1 ? this.rep.iv : '';
+      const probe = { n: iv, v: undefined as unknown, p: this.rep.s };
+      const lim = Math.min(startRow, this.items.length);
+      for (let i = lim - 1; i >= 0; i--) {
+        probe.v = this.items[i];
+        if (stickyFn(this.host, probe)) { stickyIdx = i; break; }
+      }
+    }
+
+    const firstOffsetIdx = stickyIdx >= 0 ? stickyIdx : startRow;
+    const topPx = this.logicalOffsetOf(firstOffsetIdx) * railScale;
     const bottomPx = Math.max(0, totalLogical - this.logicalOffsetOf(endRow)) * railScale;
     setSpacerPx(this.topSpacer, this.plan.ck, topPx);
     setSpacerPx(this.bottomSpacer, this.plan.ck, bottomPx);
@@ -598,8 +618,9 @@ class AotVirtualState {
       for (let i = startRow; i < endRow; i++) desiredIndices.push(i);
     }
 
-    // Reconcile rendered rows against existing active rows (reusing keyed entries).
+    // Reconcile rendered rows against existing active rows (including prior sticky row for seamless reuse).
     const existingByKey = new Map<AotKey, ActiveRow>();
+    if (this.stickyRow) existingByKey.set(this.stickyRow.key, this.stickyRow);
     for (let i = 0; i < this.rows.length; i++) existingByKey.set(this.rows[i].key, this.rows[i]);
 
     const nextRows: ActiveRow[] = [];
@@ -607,6 +628,24 @@ class AotVirtualState {
     const rep = this.rep;
     const items = this.items;
     const winStart = this.windowStart;
+
+    let nextSticky: ActiveRow | null = null;
+    if (stickyIdx >= 0 && stickyIdx < items.length) {
+      const sItem = items[stickyIdx];
+      const sKey = entryKey(rep, sItem, stickyIdx);
+      const prev = existingByKey.get(sKey);
+      if (prev) {
+        existingByKey.delete(sKey);
+        prev.index = stickyIdx;
+        if (rebindEntry(rep, prev.entry, sItem, full) && rep.f === 1) {
+          dirtyGeneral.push(prev.entry as AotView);
+        }
+        nextSticky = prev;
+      } else {
+        const entry = createEntry(this.host, rep, sItem, this.container);
+        nextSticky = { index: stickyIdx, key: sKey, entry, el: entryFirstElement(rep, entry) };
+      }
+    }
 
     for (let i = 0; i < desiredIndices.length; i++) {
       const logicalIdx = desiredIndices[i];
@@ -638,6 +677,12 @@ class AotVirtualState {
       removeEntry(this.host, rep, stale.entry);
     }
 
+    // Ensure topSpacer sits immediately after the repeat anchor.
+    const anchorNext = rep.a?.parentNode === this.container ? rep.a.nextSibling : this.container.firstChild;
+    if (this.topSpacer.parentNode !== this.container || this.topSpacer !== anchorNext) {
+      _mv(this.container, this.topSpacer, anchorNext);
+    }
+
     // Place / order active rows strictly between topSpacer and bottomSpacer.
     let ref: Node = this.bottomSpacer;
     for (let i = nextRows.length - 1; i >= 0; i--) {
@@ -667,6 +712,39 @@ class AotVirtualState {
       }
     }
 
+    // Place optional sticky row + gap spacer immediately before the window rows.
+    if (nextSticky) {
+      const gapPx = Math.max(0, this.logicalOffsetOf(startRow) - this.logicalOffsetOf(nextSticky.index + 1)) * railScale;
+      if (gapPx > 0) {
+        const gap = this.gapSpacer ?? (this.gapSpacer = createSpacer(this.container.ownerDocument, this.plan, 'gap'));
+        setSpacerPx(gap, this.plan.ck, gapPx);
+        if (gap.parentNode !== this.container || gap.nextSibling !== ref) {
+          _mv(this.container, gap, ref);
+        }
+        ref = gap;
+      } else if (this.gapSpacer?.parentNode) {
+        this.gapSpacer.remove();
+      }
+      if (rep.f === 0) {
+        const node = (nextSticky.entry as AotLeafRow).n;
+        if (node.parentNode !== this.container || node.nextSibling !== ref) {
+          _mv(this.container, node, ref);
+        }
+      } else {
+        const view = nextSticky.entry as AotView;
+        const first = view.n[0];
+        if (first && (first.parentNode !== this.container || lastViewNode(view)?.nextSibling !== ref)) {
+          insertViewBefore(this.host, ref, this.container, view);
+        }
+      }
+      if (nextSticky.el) {
+        applyRowAria(this.container, nextSticky.el, nextSticky.index, this.totalCount, this.plan);
+      }
+    } else if (this.gapSpacer?.parentNode) {
+      this.gapSpacer.remove();
+    }
+    this.stickyRow = nextSticky;
+
     if (dirtyGeneral.length && rep.f === 1) {
       for (let i = 0; i < dirtyGeneral.length; i++) {
         flushGeneralEntry(this.host, rep as AotGeneralRepeat, dirtyGeneral[i]);
@@ -679,7 +757,7 @@ class AotVirtualState {
     rs.length = nextRows.length;
     for (let i = 0; i < nextRows.length; i++) rs[i] = nextRows[i].entry;
 
-    // Emit `virtual-range` event & optional `@virtual-range` handler when visible window changes.
+    // Emit `virtual-range` event & optional `@virtual-range` handler with compiled arguments.
     if (
       startRow !== this.lastRangeStart
       || endRow !== this.lastRangeEnd
@@ -710,11 +788,21 @@ class AotVirtualState {
         bubbles: true,
         composed: true,
       });
-      this.container.dispatchEvent(ev);
       if (this.plan.rh) {
-        const handler = (this.host as unknown as Record<string, unknown>)[this.plan.rh[0]];
-        if (typeof handler === 'function') handler.call(this.host, ev);
+        const [fnName, specs] = this.plan.rh;
+        const fn = (this.host as unknown as Record<string, unknown>)[fnName];
+        if (typeof fn === 'function') {
+          const args = specs.map((a) => (
+            a[0] === 'e' ? ev
+              : a[0] === 'p' ? readHostPath(this.host, String(a[1]))
+              : a[0] === 'b' ? a[1] === 1
+              : a[0] === 'z' ? null
+              : a[1]
+          ));
+          fn.apply(this.host, args);
+        }
       }
+      this.container.dispatchEvent(ev);
     }
   }
 
@@ -771,6 +859,12 @@ class AotVirtualState {
     if (this.scrollRoot === this.container.ownerDocument.defaultView) {
       this.scrollRoot.removeEventListener('resize', this.onScroll);
     }
+    if (this.stickyRow) {
+      const entry = this.stickyRow.entry;
+      if (this.rep.f === 1) disposeView(this.host, entry as AotView, remove);
+      else if (remove === true) removeEntry(this.host, this.rep, entry);
+      this.stickyRow = null;
+    }
     for (let i = 0; i < this.rows.length; i++) {
       const entry = this.rows[i].entry;
       if (this.rep.f === 1) disposeView(this.host, entry as AotView, remove);
@@ -780,34 +874,80 @@ class AotVirtualState {
     if (remove === true) {
       this.topSpacer.remove();
       this.bottomSpacer.remove();
+      this.gapSpacer?.remove();
     }
+    this.gapSpacer = null;
     hostStates.get(this.host)?.delete(this);
   }
 }
 
 // ── SSR Seed Adoption & Engine Registration ─────────────────────────
 
-function findSpacersBetween(start: Comment, end: Comment | null): [HTMLElement | undefined, HTMLElement | undefined] {
-  let top: HTMLElement | undefined;
-  let bottom: HTMLElement | undefined;
-  for (let cur: Node | null = start.nextSibling; cur && cur !== end; cur = cur.nextSibling) {
-    if (cur.nodeType === 1 && (cur as Element).hasAttribute('data-webui-virtual-spacer')) {
-      if (!top) top = cur as HTMLElement;
-      else bottom = cur as HTMLElement;
-    }
-  }
-  return [top, bottom];
+function consumeSeedById(seedId: number): VirtualSeedV1 | undefined {
+  if (!Number.isFinite(seedId) || typeof window === 'undefined') return undefined;
+  const w = window.__webui as (Record<string, unknown> & { virtualSeeds?: VirtualSeedV1[] }) | undefined;
+  const seeds = w?.virtualSeeds;
+  const idx = Array.isArray(seeds) ? seeds.findIndex((s) => s?.id === seedId) : -1;
+  if (idx < 0) return undefined;
+  const seed = seeds!.splice(idx, 1)[0];
+  if (!seeds!.length) delete w!.virtualSeeds;
+  return seed;
 }
 
-function readSeedStart(container: Element): number {
-  const raw = container.getAttribute('data-webui-virtual-seed');
-  if (!raw) return 0;
-  try {
-    const parsed = JSON.parse(raw) as Partial<VirtualSeedV1>;
-    return typeof parsed.start === 'number' && parsed.start >= 0 ? parsed.start : 0;
-  } catch {
-    return 0;
+function parseSeed(el: Element): VirtualSeedV1 | undefined {
+  const raw = el.getAttribute('data-wv-seed');
+  if (!raw) return undefined;
+  el.removeAttribute('data-wv-seed');
+  return consumeSeedById(Number(raw));
+}
+
+function snapshotSeeds(root: ParentNode | null | undefined, doc?: Document | null): void {
+  const seeds = typeof window !== 'undefined'
+    ? (window.__webui as { virtualSeeds?: VirtualSeedV1[] } | undefined)?.virtualSeeds
+    : undefined;
+  if (!seeds?.length) return;
+  const stack: ParentNode[] = [];
+  if (doc && doc !== root) stack.push(doc);
+  if (root) stack.push(root);
+  while (stack.length && seeds.length) {
+    for (const el of stack.pop()!.querySelectorAll('*')) {
+      const seed = savedSeeds.has(el) ? undefined : parseSeed(el);
+      if (seed) savedSeeds.set(el, seed);
+      if (el.shadowRoot) stack.push(el.shadowRoot);
+    }
   }
+}
+
+interface SsrVirtualLayout {
+  top?: HTMLElement;
+  bottom?: HTMLElement;
+  gap?: HTMLElement;
+  stickyStart: Comment | null;
+  stickyEnd: Comment | null;
+  seed?: VirtualSeedV1;
+}
+
+function scanSsrVirtualRange(start: Comment, end: Comment | null): SsrVirtualLayout {
+  const out: SsrVirtualLayout = { stickyStart: null, stickyEnd: null };
+  for (let cur: Node | null = start.nextSibling; cur && cur !== end; cur = cur.nextSibling) {
+    if (cur.nodeType === 1) {
+      const el = cur as HTMLElement;
+      const seed = savedSeeds.get(el) ?? parseSeed(el);
+      if (seed) {
+        savedSeeds.delete(el);
+        out.seed ??= seed;
+      }
+      const sp = el.getAttribute('data-wv-spacer');
+      if (sp?.endsWith('start')) out.top = el;
+      else if (sp?.endsWith('end')) out.bottom = el;
+      else if (sp === 'gap') out.gap = el;
+    } else if (cur.nodeType === 8) {
+      const d = (cur as Comment).data;
+      if (d === 'wvs') out.stickyStart = cur as Comment;
+      else if (d === '/wvs') out.stickyEnd = cur as Comment;
+    }
+  }
+  return out;
 }
 
 setAotVirtualEngine({
@@ -823,48 +963,60 @@ setAotVirtualEngine({
     const container = rep.c;
     if (!plan || !container || container.nodeType !== 1) return false;
     const elContainer = container as Element;
-    const [top, bottom] = marker?.start
-      ? findSpacersBetween(marker.start, marker.end ?? null)
-      : [undefined, undefined];
-    const state = new AotVirtualState(host, rep, plan, elContainer, top, bottom);
+    snapshotSeeds(elContainer.getRootNode() as ParentNode, elContainer.ownerDocument);
+    const ssr = marker?.start
+      ? scanSsrVirtualRange(marker.start, marker.end ?? null)
+      : { stickyStart: null, stickyEnd: null };
+    const state = new AotVirtualState(host, rep, plan, elContainer, ssr.top, ssr.bottom);
+    if (ssr.gap) state.gapSpacer = ssr.gap;
+    if (ssr.seed) {
+      setSpacerPx(state.topSpacer, plan.ck, ssr.seed.topPx);
+      setSpacerPx(state.bottomSpacer, plan.ck, ssr.seed.bottomPx);
+    }
     rep.vh = state;
     rep.y = hasCol;
     const endMarker = marker?.end ?? null;
     if (endMarker) stale.push(endMarker);
 
-    const itemMarkers = marker?.items ?? [];
-    const seedStart = readSeedStart(elContainer);
-    for (let j = 0; j < itemMarkers.length; j++) {
-      const logicalIdx = seedStart + j;
+    const hydrateRow = (logicalIdx: number, start: Comment, end: Node | null): ActiveRow | null => {
       const known = hasCol && logicalIdx < items.length;
       const item = known ? items[logicalIdx] : undefined;
       if (rep.f === 0) {
-        const row = rep.b.y(itemMarkers[j], item, known);
-        if (row) {
-          state.rows.push({
-            index: logicalIdx,
-            key: entryKey(rep, item, logicalIdx),
-            entry: row,
-            el: row.n,
-          });
-        }
-      } else {
-        const childScope = { n: rep.iv, v: item, p: rep.s, b: rep.b, k: known, pr: host.$i(rep.col, rep.s) };
-        const child = rep.b.y(host, elContainer, childScope, itemMarkers[j], itemMarkers[j + 1] ?? endMarker);
-        child.p = rep.o;
-        state.rows.push({
-          index: logicalIdx,
-          key: entryKey(rep, item, logicalIdx),
-          entry: child,
-          el: entryFirstElement(rep, child),
-        });
+        const row = rep.b.y(start, item, known);
+        return row ? { index: logicalIdx, key: entryKey(rep, item, logicalIdx), entry: row, el: row.n } : null;
       }
+      const childScope = { n: rep.iv, v: item, p: rep.s, b: rep.b, k: known, pr: host.$i(rep.col, rep.s) };
+      const child = rep.b.y(host, elContainer, childScope, start, end);
+      child.p = rep.o;
+      registerHydratedRange(child, start, end);
+      return { index: logicalIdx, key: entryKey(rep, item, logicalIdx), entry: child, el: entryFirstElement(rep, child) };
+    };
+
+    if (ssr.stickyStart && ssr.stickyEnd && ssr.seed?.stickyIndex !== undefined) {
+      state.stickyRow = hydrateRow(ssr.seed.stickyIndex, ssr.stickyStart, ssr.stickyEnd);
+      stale.push(ssr.stickyStart, ssr.stickyEnd);
+    }
+
+    const itemMarkers = marker?.items ?? [];
+    const seedStart = ssr.seed?.start ?? 0;
+    for (let j = 0; j < itemMarkers.length; j++) {
+      const row = hydrateRow(seedStart + j, itemMarkers[j], itemMarkers[j + 1] ?? ssr.bottom ?? endMarker);
+      if (row) state.rows.push(row);
       stale.push(itemMarkers[j]);
     }
     const rs = rep.rs as (AotLeafRow | AotView)[];
     rs.length = state.rows.length;
     for (let i = 0; i < state.rows.length; i++) rs[i] = state.rows[i].entry;
-    if (hasCol) state.sync(items, false);
+    afterHydrateRoot(() => {
+      if (state.disposed) return;
+      if (state.stickyRow && !state.stickyRow.el) {
+        state.stickyRow.el = entryFirstElement(rep, state.stickyRow.entry);
+      }
+      for (let i = 0; i < state.rows.length; i++) {
+        if (!state.rows[i].el) state.rows[i].el = entryFirstElement(rep, state.rows[i].entry);
+      }
+      if (hasCol) state.sync(items, false);
+    });
     return true;
   },
 

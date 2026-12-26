@@ -114,6 +114,7 @@ pub(crate) struct CondMeta {
 pub(crate) struct VirtualPlanMeta {
     pub(crate) repeat_index: usize,
     pub(crate) scroll_root_elem: Option<usize>,
+    pub(crate) sticky: Option<PlannedCond>,
     pub(crate) raw_json: String,
 }
 
@@ -613,12 +614,17 @@ fn parse_virtual_plans(
             Some(a) if !a.is_empty() => Some(as_usize(&a[0], "vp.sr[0]")?),
             _ => None,
         };
+        let sticky = obj
+            .get("sk")
+            .map(|v| parse_condition(v, "vp.sk"))
+            .transpose()?;
         let raw_json = serde_json::to_string(item).map_err(|e| {
             CodegenError::InvalidProtocol(format!("failed to serialize `vp` for <{tag}>: {e}"))
         })?;
         out.push(VirtualPlanMeta {
             repeat_index,
             scroll_root_elem,
+            sticky,
             raw_json,
         });
     }
