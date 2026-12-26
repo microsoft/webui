@@ -61,6 +61,7 @@ pub fn emit_js_client(
     let client_opts = webui::JsClientOptions {
         entry,
         runtime_specifier,
+        ..webui::JsClientOptions::default()
     };
     let output = webui::emit_js_client_from_protobuf(&protocol, &client_opts)
         .map_err(|e| NapiError::from_reason(format!("JS client codegen error: {e}")))?;

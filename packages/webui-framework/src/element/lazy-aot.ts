@@ -539,16 +539,22 @@ function loadLazyBlock(
   return pending;
 }
 
-function prefetchRegion(id: string): void {
+function prefetchRegion(id: string): Promise<void> {
   const r = regions.get(id);
-  if (!r || r.b || r.p || r.e || !r.l) return;
-  void loadLazyBlock(id, 'low').catch(() => {});
+  if (!r || r.b || r.e || !r.l) return Promise.resolve();
+  return (r.p ?? loadLazyBlock(id, 'low')).then(() => undefined, () => undefined);
 }
 
-function prefetchRegions(ownerTag: string, path?: string): void {
+function prefetchRegions(ownerTag: string, path?: string): Promise<void> {
+  const dot = path ? path.indexOf('.') : -1;
+  const root = dot > 0 ? path!.slice(0, dot) : path;
+  let tasks: Promise<void>[] | undefined;
   for (const [id, r] of regions) {
-    if (r.m?.o === ownerTag && (path === undefined || r.m.p?.includes(path))) prefetchRegion(id);
+    if (r.m?.o !== ownerTag) continue;
+    if (root !== undefined && !r.m.p?.includes(path!) && !r.m.p?.includes(root)) continue;
+    (tasks ??= []).push(prefetchRegion(id));
   }
+  return tasks ? Promise.all(tasks).then(() => undefined) : Promise.resolve();
 }
 
 function onIntentEvent(ev: Event): void {
@@ -590,7 +596,7 @@ function armBlockLazyTriggers(host: Element, regionIds?: readonly string[]): voi
     if (!r || r.a || r.b || !r.m) continue;
     r.a = true;
     const meta = r.m;
-    const run = (): void => prefetchRegion(id);
+    const run = (): void => { void prefetchRegion(id); };
     if (meta.t === TRIGGER_INTENT) {
       let set = intentByOwner.get(meta.o);
       if (!set) intentByOwner.set(meta.o, set = new Set());

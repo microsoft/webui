@@ -22,7 +22,7 @@ export interface LazyAotEngine {
   readonly g: (id: string) => AotBlockSpec | undefined;
   readonly a: (host: Element, regionIds?: readonly string[]) => void;
   readonly w: (host: Element) => void;
-  readonly p: (ownerTag: string, path?: string) => void;
+  readonly p: (ownerTag: string, path?: string) => Promise<void>;
   readonly d: () => boolean;
   readonly r: (styles: ComponentStyles) => void;
   readonly j: (host: AotHost) => void;

@@ -34,6 +34,7 @@ struct CompEmitCtx<'a> {
     ci: usize,
     meta: &'a ComponentMeta,
     ssr_only_html: bool,
+    is_lazy: bool,
     analysis: Vec<BlockAnalysis>,
     external_blocks: &'a HashMap<String, String>,
     imports: &'a mut RuntimeImports,
@@ -110,6 +111,7 @@ pub(crate) fn emit_lazy_fragment(
         ci: 0,
         meta,
         ssr_only_html: false,
+        is_lazy: true,
         analysis,
         external_blocks,
         imports,
@@ -173,6 +175,7 @@ pub(crate) fn emit_component(
         ci: 0,
         meta,
         ssr_only_html,
+        is_lazy: false,
         analysis,
         external_blocks: &empty_externals,
         imports,
@@ -1127,9 +1130,15 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 let _ = writeln!(out, "    v.t[{}]={el};", tx_len + idx);
                 let attr = &self.block.attrs[idx];
                 if attr.kind == 1 || attr.kind == 6 {
-                    out.push_str("    if(!h.$mp){");
-                    self.emit_patch_attr_stmt(out, idx, false, uses_tmp)?;
-                    out.push_str("}\n");
+                    if self.ctx.is_lazy {
+                        out.push_str("    ");
+                        self.emit_patch_attr_stmt(out, idx, false, uses_tmp)?;
+                        out.push('\n');
+                    } else {
+                        out.push_str("    if(!h.$mp){");
+                        self.emit_patch_attr_stmt(out, idx, false, uses_tmp)?;
+                        out.push_str("}\n");
+                    }
                 }
             }
             out.push_str("  }\n");
@@ -1936,14 +1945,37 @@ fn emit_component_descriptor(
             push_js_string(out, k);
         }
         out.push(']');
-        let mut group_by_slots = HashMap::new();
+        let tx_len = meta.root.texts.len();
+        let a_len = meta.root.attrs.len();
+        let c_len = meta.root.conds.len();
+        let cond_end = tx_len + a_len + c_len;
+        let cond_desc_end = cond_end + c_len;
+        let mut next_gid = 0usize;
+        let mut group_by_slots: HashMap<&[isize], usize> = HashMap::new();
         let mut groups: Vec<usize> = Vec::with_capacity(meta.root.deps.len());
         for slots in meta.root.deps.values() {
-            let next_id = group_by_slots.len();
-            let gid = *group_by_slots.entry(slots.as_slice()).or_insert(next_id);
+            // Keys whose root patch arm forwards `k` into a child view (`_dc`/`_dr`
+            // via negative slots, or `ToggleDescend` via `cond_end..cond_desc_end`)
+            // dispatch dynamically on `k` inside child blocks and MUST NOT be merged
+            // into a shared `dg` wildcard deduplication group.
+            let forwards_key = slots.iter().any(|&slot| {
+                slot < 0 || usize::try_from(slot).is_ok_and(|s| s >= cond_end && s < cond_desc_end)
+            });
+            let gid = if forwards_key {
+                let id = next_gid;
+                next_gid += 1;
+                id
+            } else if let Some(&existing) = group_by_slots.get(slots.as_slice()) {
+                existing
+            } else {
+                let id = next_gid;
+                next_gid += 1;
+                group_by_slots.insert(slots.as_slice(), id);
+                id
+            };
             groups.push(gid);
         }
-        if group_by_slots.len() < groups.len() {
+        if next_gid < groups.len() {
             out.push_str(",dg:[");
             for (i, gid) in groups.iter().enumerate() {
                 if i > 0 {

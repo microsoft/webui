@@ -703,6 +703,114 @@ RawStyle.define("raw-style");"#,
 }
 
 #[test]
+fn downstream_regressions_dg_lazy_props_rls_and_aot_generated_imports() {
+    // 1. Sibling computed getters inside `<if>` forward `k` via `_dc(..., k)` and MUST NOT
+    //    collapse into a shared `dg` wildcard deduplication group.
+    let dg_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><dg-box></dg-box></body></html>"#,
+        ),
+        (
+            "dg-box/dg-box.html",
+            r#"<template><if condition="open"><button :disabled="{{canSend}}">{{labelA}}</button><span>{{labelB}}</span></if></template>"#,
+        ),
+        (
+            "dg-box/dg-box.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class DgBox extends WebUIElement {
+  @observable open = true;
+  get canSend() { return false; }
+  get labelA() { return "a"; }
+  get labelB() { return "b"; }
+}
+DgBox.define("dg-box");"#,
+        ),
+    ]);
+    let dg_built = build(BuildOptions {
+        app_dir: dg_app.path().to_path_buf(),
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("dg build");
+    let dg_code = dg_built
+        .js_client_output
+        .as_ref()
+        .expect("js client")
+        .file("aot/components/dg-box.client.mjs")
+        .expect("dg-box module");
+    assert!(
+        !dg_code.contains(",dg:["),
+        "keys forwarding `k` into `<if>` via `_dc` must not share a `dg` group:\n{dg_code}"
+    );
+
+    // 2. SSR-active `<if lazy>` child `:prop` forwarding must NOT be gated by `if(!h.$mp)`,
+    //    `aot/lazy.client.mjs` must automatically emit `_rls(lazyRegionScripts)`, and
+    //    `defined_tags` must exempt relative imports to `<modules_out>/aot/*.client.mjs`.
+    let lazy_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><lazy-host></lazy-host></body></html>"#,
+        ),
+        (
+            "index.ts",
+            r#"import { registerAotClient } from "./.webui/aot/entry.client.mjs";
+import "./lazy-host/lazy-host.ts";
+registerAotClient();"#,
+        ),
+        (
+            "lazy-host/lazy-host.html",
+            r#"<template><if condition="open" lazy><lazy-child :payload="{{payload}}"></lazy-child></if></template>"#,
+        ),
+        (
+            "lazy-host/lazy-host.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class LazyHost extends WebUIElement { @observable open = true; @observable payload = "hi"; }
+LazyHost.define("lazy-host");"#,
+        ),
+        (
+            "lazy-child/lazy-child.html",
+            r#"<template><p>{{payload}}</p></template>"#,
+        ),
+        (
+            "lazy-child/lazy-child.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class LazyChild extends WebUIElement { @observable payload = ""; }
+LazyChild.define("lazy-child");"#,
+        ),
+    ]);
+    let lazy_built = build(BuildOptions {
+        app_dir: lazy_app.path().to_path_buf(),
+        modules_out: Some(lazy_app.path().join(".webui")),
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("lazy build with aot/entry.client.mjs import");
+    let lazy_client = lazy_built.js_client_output.as_ref().expect("js client");
+    let lazy_index = lazy_client
+        .file("aot/lazy.client.mjs")
+        .expect("aot/lazy.client.mjs");
+    assert!(
+        lazy_index.contains("_rls(lazyRegionScripts)"),
+        "aot/lazy.client.mjs must auto-register lazy scripts via _rls:\n{lazy_index}"
+    );
+    assert!(
+        lazy_index.contains("lazy-child/lazy-child.ts"),
+        "aot/lazy.client.mjs must import scripted lazy components:\n{lazy_index}"
+    );
+    let lazy_frag = lazy_client
+        .files
+        .iter()
+        .find(|f| f.path.starts_with("aot/lazy/") && f.path.ends_with(".client.mjs"))
+        .expect("lazy fragment module");
+    assert!(
+        !lazy_frag.content.contains("if(!h.$mp)"),
+        "lazy fragment SSR hydration must not guard child :prop forwarding with if(!h.$mp):\n{}",
+        lazy_frag.content
+    );
+}
+
+#[test]
 fn splits_entry_and_per_route_modules_so_unused_and_other_route_components_never_enter_entry() {
     let app = write_files(&[
         (

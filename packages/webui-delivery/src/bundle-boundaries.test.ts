@@ -212,7 +212,7 @@ test('default startRuntime excludes CSS engines, static hosts, render completion
   for (const [encoding, bytes, limit] of [
     // Lean pure-ESM promoted AOT default (all 9 feature bits enabled, zero
     // bundler defines; excludes all CSS engines, static-hosts, and render-completion).
-    ['raw', core.initialBytes, 32_950], ['gzip', core.initialGzip, 12_150],
+    ['raw', core.initialBytes, 33_800], ['gzip', core.initialGzip, 12_400],
   ] as const) {
     assert.ok(bytes <= limit, `default startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
@@ -221,7 +221,7 @@ test('default startRuntime excludes CSS engines, static hosts, render completion
   // and keeps unused inline/module CSS engines out of the bundle.
   excludes(full.inputs, ['element/inline-styles.js', 'element/module-styles.js']);
   for (const [encoding, bytes, limit] of [
-    ['raw', full.initialBytes, 65_800], ['gzip', full.initialGzip, 24_500],
+    ['raw', full.initialBytes, 67_000], ['gzip', full.initialGzip, 24_900],
   ] as const) {
     assert.ok(bytes <= limit, `full opt-in startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
@@ -321,7 +321,7 @@ test('early progressive HTML remains separate from network partial decoding and 
     'element.js', 'element/link-styles.js', 'streaming-dpu-fallback.js',
   ]);
   // Bound parsed code; compressed sizes remain measurements in the profile report.
-  assert.ok(progressive.initialBytes <= 22_500, `early bootstrap: ${progressive.initialBytes} bytes`);
+  assert.ok(progressive.initialBytes <= 22_900, `early bootstrap: ${progressive.initialBytes} bytes`);
 
   // Pure-ESM startStreaming() drops spans, inline style catalog, and the dormant static-host runtime.
   excludes(lite.inputs, [
@@ -448,17 +448,17 @@ test('pure-ESM strategy subpaths and 9-bit __WEBUI_FEATURES__ tree-shake unused 
   assert.ok(ssrOnlyFull.initialBytes < core.initialBytes, 'ssrOnlyFull must eliminate client-mount bytes');
 
   // Tight gzip ceilings protecting the pure-ESM and 9-bit DCE reductions
-  assert.ok(core.initialGzip <= 12_150, `bare buffered gzip ${core.initialGzip} > 12150`);
-  assert.ok(lightLink.initialGzip <= 16_350, `lightLink gzip ${lightLink.initialGzip} > 16350`);
-  assert.ok(shadowLink.initialGzip <= 21_050, `shadowLink gzip ${shadowLink.initialGzip} > 21050`);
-  assert.ok(styleOnly.initialGzip <= 16_000, `styleOnly gzip ${styleOnly.initialGzip} > 16000`);
-  assert.ok(moduleOnly.initialGzip <= 16_250, `moduleOnly gzip ${moduleOnly.initialGzip} > 16250`);
-  assert.ok(islandLight.initialGzip <= 15_250, `islandLight gzip ${islandLight.initialGzip} > 15250`);
-  assert.ok(islandNoCss.initialGzip <= 11_050, `islandNoCss gzip ${islandNoCss.initialGzip} > 11050`);
-  assert.ok(ssrOnlyFull.initialGzip <= 11_900, `ssrOnlyFull gzip ${ssrOnlyFull.initialGzip} > 11900`);
-  assert.ok(pureClient.initialGzip <= 9_950, `pureClient gzip ${pureClient.initialGzip} > 9950`);
-  assert.ok(pureClientMin.initialGzip <= 9_950, `pureClientMin gzip ${pureClientMin.initialGzip} > 9950`);
-  assert.ok(noLazyOrWorkPolicy.initialGzip <= 11_100, `noLazyOrWorkPolicy gzip ${noLazyOrWorkPolicy.initialGzip} > 11100`);
+  assert.ok(core.initialGzip <= 12_400, `bare buffered gzip ${core.initialGzip} > 12400`);
+  assert.ok(lightLink.initialGzip <= 16_750, `lightLink gzip ${lightLink.initialGzip} > 16750`);
+  assert.ok(shadowLink.initialGzip <= 21_400, `shadowLink gzip ${shadowLink.initialGzip} > 21400`);
+  assert.ok(styleOnly.initialGzip <= 16_400, `styleOnly gzip ${styleOnly.initialGzip} > 16400`);
+  assert.ok(moduleOnly.initialGzip <= 16_600, `moduleOnly gzip ${moduleOnly.initialGzip} > 16600`);
+  assert.ok(islandLight.initialGzip <= 15_600, `islandLight gzip ${islandLight.initialGzip} > 15600`);
+  assert.ok(islandNoCss.initialGzip <= 11_350, `islandNoCss gzip ${islandNoCss.initialGzip} > 11350`);
+  assert.ok(ssrOnlyFull.initialGzip <= 12_200, `ssrOnlyFull gzip ${ssrOnlyFull.initialGzip} > 12200`);
+  assert.ok(pureClient.initialGzip <= 10_250, `pureClient gzip ${pureClient.initialGzip} > 10250`);
+  assert.ok(pureClientMin.initialGzip <= 10_250, `pureClientMin gzip ${pureClientMin.initialGzip} > 10250`);
+  assert.ok(noLazyOrWorkPolicy.initialGzip <= 11_400, `noLazyOrWorkPolicy gzip ${noLazyOrWorkPolicy.initialGzip} > 11400`);
 
   // Per-island event-delegated resumability startup stays tiny (~1.7 KB gz)
   // and pulls in zero core rendering, styling, or registry modules at initial load.

@@ -24,6 +24,7 @@
     "dist/platform.*",
     "dist/binding.*",
     "dist/build.*",
+    "dist/aot-capability-scan.*",
     "dist/chunks.*",
     "dist/runtime-defines.*",
     "wasm/"

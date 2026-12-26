@@ -1172,7 +1172,7 @@ mod tests {
 
         let module_path = out_dir.path().join(webui::LAZY_SCRIPTS_MODULE);
         let module = fs::read_to_string(&module_path).unwrap();
-        assert!(module.contains("registerGeneratedLazyScripts({"));
+        assert!(module.contains("_rls({"));
         assert!(!out_dir.path().join("lazy-regions.webui.js").exists());
         let (_, import) = module
             .split_once("\"settings-panel\": () => import(\"")

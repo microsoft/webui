@@ -12,33 +12,6 @@ import { writeAotClientFiles } from './fixture-render.ts';
 
 const LICENSE_HEADER = '// Copyright (c) Microsoft Corporation.\n// Licensed under the MIT license.\n\n';
 
-function buildLazyScriptOverrides(
-  generatedDir: string,
-  subdir: string,
-  packs: readonly { owner: string; region: string; scripts: readonly string[] }[],
-): string {
-  const entries: string[] = [];
-  for (const pack of packs) {
-    if (pack.owner === '_shared' || pack.scripts.length === 0) continue;
-    const scriptImports = pack.scripts.map((script) => {
-      const target = resolve(generatedDir, script);
-      const spec = relative(generatedDir, target).split(sep).join('/');
-      return `import(${JSON.stringify(spec.startsWith('.') ? spec : `./${spec}`)})`;
-    });
-    entries.push(
-      `  ${JSON.stringify(pack.region)}: () => Promise.all([lazyLoaders[${JSON.stringify(pack.region)}](), ${scriptImports.join(', ')}]).then(([mod]) => mod),`,
-    );
-  }
-  if (entries.length === 0) return '';
-  return [
-    `import { _rll } from '@microsoft/webui-framework/aot-runtime.js';`,
-    `import { lazyLoaders } from ${JSON.stringify(`./${subdir}/aot/lazy.client.mjs`)};`,
-    '_rll({',
-    ...entries,
-    '});',
-  ].join('\n') + '\n';
-}
-
 function resolveLazyChunkPaths(
   lazyClientSource: string,
   subdir: string,
@@ -74,20 +47,20 @@ export async function prepareLazyPages(
   const generatedDir = resolve(outDir, 'generated');
   mkdirSync(generatedDir, { recursive: true });
   const srcDir = resolve(fixture, 'src');
+  const pageAotDir = resolve(generatedDir, 'page');
+  const routedAotDir = resolve(generatedDir, 'routed');
   const options = {
     appDir: srcDir, plugin: 'webui', css: 'link' as const,
-    modulesOut: generatedDir, assetBase: '/lazy-pages/', entry: 'page.html',
+    modulesOut: pageAotDir, assetBase: '/lazy-pages/', entry: 'page.html',
   };
   const prepared = prepareBuild(options);
-  const preparedRouted = prepareBuild({ ...options, entry: 'routed.html' });
+  const preparedRouted = prepareBuild({ ...options, modulesOut: routedAotDir, entry: 'routed.html' });
   if (!prepared.jsClientFiles || !prepared.jsClientEntry) {
     throw new Error('Lazy pages fixture emitted no AOT client modules for page.html.');
   }
   if (!preparedRouted.jsClientFiles || !preparedRouted.jsClientEntry) {
     throw new Error('Lazy pages fixture emitted no AOT client modules for routed.html.');
   }
-  const pageAotDir = resolve(generatedDir, 'page');
-  const routedAotDir = resolve(generatedDir, 'routed');
   writeAotClientFiles(pageAotDir, prepared.jsClientFiles);
   writeAotClientFiles(routedAotDir, preparedRouted.jsClientFiles);
 
@@ -96,8 +69,7 @@ export async function prepareLazyPages(
   writeFileSync(
     pageRegister,
     `${LICENSE_HEADER}import { registerAotClient } from ${JSON.stringify(`./page/${prepared.jsClientEntry}`)};\n` +
-      `registerAotClient();\n` +
-      buildLazyScriptOverrides(generatedDir, 'page', prepared.lazyPackFiles),
+      `registerAotClient();\n`,
   );
   const applicationEntry = resolve(generatedDir, 'application.ts');
   writeFileSync(
@@ -115,8 +87,7 @@ export async function prepareLazyPages(
   writeFileSync(
     routedRegister,
     `${LICENSE_HEADER}import { registerAotClient } from ${JSON.stringify(`./routed/${preparedRouted.jsClientEntry}`)};\n` +
-      `registerAotClient();\n${routedRoutesCode}` +
-      buildLazyScriptOverrides(generatedDir, 'routed', preparedRouted.lazyPackFiles),
+      `registerAotClient();\n${routedRoutesCode}`,
   );
   const routedEntry = resolve(generatedDir, 'routed.ts');
   writeFileSync(

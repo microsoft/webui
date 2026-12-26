@@ -28,12 +28,12 @@ const BASELINE = {
 };
 
 const BUDGETS = {
-  startupRaw: 78_500,
-  startupGzip: 29_500,
-  startupBrotli: 26_500,
-  totalRaw: 84_000,
-  totalGzip: 32_200,
-  totalBrotli: 29_000,
+  startupRaw: 79_500,
+  startupGzip: 30_000,
+  startupBrotli: 27_000,
+  totalRaw: 84_500,
+  totalGzip: 32_700,
+  totalBrotli: 29_300,
   coldRaw: Math.ceil(BASELINE.coldRaw * 1.1),
   coldGzip: Math.ceil(BASELINE.coldGzip * 1.1),
   coldBrotli: Math.ceil(BASELINE.coldBrotli * 1.1),

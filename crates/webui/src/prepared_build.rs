@@ -143,7 +143,7 @@ fn prepare_build_inner(
         chunk_groups,
     } = derive_prepared_artifacts(&options, &mut raw)?;
     let js_client_output = if emit_client_now {
-        emit_default_js_client(&options, &raw.protocol)?
+        emit_default_js_client(&options, &raw.protocol, &lazy_pack_files)?
     } else {
         None
     };
@@ -160,9 +160,20 @@ fn prepare_build_inner(
     })
 }
 
+fn adjust_specifier_for_aot_subdir(specifier: &str) -> String {
+    if let Some(rest) = specifier.strip_prefix("./") {
+        format!("../{rest}")
+    } else if specifier.starts_with("../") {
+        format!("../{specifier}")
+    } else {
+        specifier.to_owned()
+    }
+}
+
 fn emit_default_js_client(
     options: &BuildOptions,
     protocol: &webui_protocol::WebUIProtocol,
+    lazy_pack_files: &[LazyPackFile],
 ) -> Result<Option<crate::JsClientOutput>, WebUIError> {
     if options.plugin != Some(Plugin::WebUI) {
         return Ok(None);
@@ -171,11 +182,29 @@ fn emit_default_js_client(
         .js_client_runtime_specifier
         .clone()
         .unwrap_or_else(|| crate::DEFAULT_CLIENT_RUNTIME_SPECIFIER.to_string());
+    let mut lazy_scripts: std::collections::BTreeMap<String, Vec<(String, String)>> =
+        std::collections::BTreeMap::new();
+    if options.modules_out.is_some() {
+        for pack in lazy_pack_files {
+            if pack.is_shared_chunk() || pack.scripts.is_empty() {
+                continue;
+            }
+            let mut entries: Vec<(String, String)> = pack
+                .scripts
+                .iter()
+                .map(|s| (s.tag.clone(), adjust_specifier_for_aot_subdir(&s.specifier)))
+                .collect();
+            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            entries.dedup_by(|a, b| a.0 == b.0);
+            lazy_scripts.insert(pack.region.clone(), entries);
+        }
+    }
     let output = crate::emit_js_client(
         protocol,
         &crate::JsClientOptions {
             entry: options.entry.clone(),
             runtime_specifier,
+            lazy_scripts,
         },
     )
     .map_err(|err| WebUIError::JsClientCodegen(Box::new(err)))?;
@@ -378,7 +407,8 @@ impl PreparedBuild {
         inherit_fragment_state(&mut self.raw);
         self.raw.protocol.asset_base = self.options.asset_base.take().unwrap_or_default();
         self.raw.protocol.assign_build_id()?;
-        let js_client_output = emit_default_js_client(&self.options, &self.raw.protocol)?;
+        let js_client_output =
+            emit_default_js_client(&self.options, &self.raw.protocol, &self.lazy_pack_files)?;
         let protocol_bytes = self.raw.protocol.to_protobuf()?;
         let metafile = if self.options.metafile
             && (self.raw.asset_metafile.is_some()

@@ -44,7 +44,12 @@ function onHydrationComplete(): void {
 // Side-effect imports — register custom elements and trigger hydration
 import './routes-app/routes-app.js';
 
-startRuntime({ client: registerAotClient, styles: linkStyles, staticHosts });
+startRuntime({
+  client: registerAotClient,
+  aotRoutes: loadRouteAotClient,
+  styles: linkStyles,
+  staticHosts,
+});
 
 // Fallback: if hydration already completed before the listener, log now
 if (performance.getEntriesByName('webui:hydrate:total', 'measure').length > 0) {

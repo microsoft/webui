@@ -448,3 +448,52 @@ describe('WebUIElement.$flush and top-level flush()', () => {
   });
 });
 
+describe('downstream Step 3 regressions', () => {
+  test('style-catalog accepts unbundled AOT closures when SSR already registered a consolidated bundle', async () => {
+    const { registerComponentStyleCatalog, existingCatalogFor } = await import('./element/style-catalog.js');
+    const doc = {} as Document;
+    registerComponentStyleCatalog({
+      version: 1,
+      strategy: 'link',
+      resources: {
+        'frame0-bundle': { kind: 'link', href: '/frame0.css', members: ['mail-app', 'o-button'] },
+      },
+      closures: { 'mail-app': ['frame0-bundle'] },
+    }, doc);
+    assert.doesNotThrow(() => {
+      registerComponentStyleCatalog({
+        version: 1,
+        strategy: 'link',
+        resources: {
+          'mail-app': { kind: 'link', href: '/mail-app.css' },
+          'o-button': { kind: 'link', href: '/o-button.css' },
+        },
+        closures: { 'mail-app': ['mail-app', 'o-button'] },
+      }, doc);
+    });
+    assert.deepEqual(existingCatalogFor(doc)?.closures.get('mail-app'), ['frame0-bundle']);
+  });
+
+  test('$prefetch resolves a Promise<void> and matches dotted paths against root lazyMeta.p', async () => {
+    const { _rll } = await import('./element/lazy-aot.js');
+    let loaded = 0;
+    _rll(
+      {
+        'ctx-host::lazy:@0': async () => {
+          loaded++;
+          return { register() {} };
+        },
+      },
+      { 'ctx-host::lazy:@0': { t: 4, o: 'ctx-host', p: ['ctxMenu'] } },
+    );
+    class CtxHost extends WebUIElement {
+      override localName = 'ctx-host';
+    }
+    const host = new CtxHost();
+    const res = host.$prefetch('ctxMenu.open');
+    assert.equal(typeof res?.then, 'function');
+    await res;
+    assert.equal(loaded, 1);
+  });
+});
+

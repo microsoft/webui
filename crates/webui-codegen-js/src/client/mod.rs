@@ -50,6 +50,11 @@ pub struct JsClientOptions {
     /// ESM import specifier for the thin AOT client runtime
     /// (default: `"@microsoft/webui-framework/aot-runtime.js"`).
     pub runtime_specifier: String,
+    /// Resolved dynamic-import script specifiers per `<if lazy>` region ID
+    /// (`region_id -> [(tag, specifier)]`), relative to `aot/lazy.client.mjs`
+    /// (or bare package specifiers). When non-empty, `aot/lazy.client.mjs`
+    /// automatically wires `_rls(...)` alongside `_rll(...)`.
+    pub lazy_scripts: BTreeMap<String, Vec<(String, String)>>,
 }
 
 impl Default for JsClientOptions {
@@ -57,6 +62,7 @@ impl Default for JsClientOptions {
         Self {
             entry: DEFAULT_CLIENT_ENTRY.to_owned(),
             runtime_specifier: DEFAULT_CLIENT_RUNTIME_SPECIFIER.to_owned(),
+            lazy_scripts: BTreeMap::new(),
         }
     }
 }
@@ -148,6 +154,7 @@ pub fn emit_client(
         component_stems: &component_stems,
         style_units: &style_units,
         comp_style_plans: &comp_style_plans,
+        lazy_scripts: &options.lazy_scripts,
         runtime_spec,
     };
     let lazy_out = lazy::emit_lazy_files(protocol, &lazy_ctx, &mut files)?;

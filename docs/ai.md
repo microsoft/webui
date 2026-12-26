@@ -1091,7 +1091,7 @@ Deferred hydration does not defer image fetching; use native `loading="lazy"`.
 | `getSSRState(key?)` | Read initial server-projected state while the startup bootstrap window is open (`undefined` once released) |
 | `retainSSRState(promise?, timeoutMs?)` | Hold initial SSR bootstrap state across an async component-module import; auto-releases on settlement, timeout, or route change |
 | `static define(tagName)` | Register as a custom element |
-| Generated component asset root | Import a stable generated `<tag>.webui.js` payload, then wrap its default export with `defineComponentAsset()` |
+| Generated component asset root | Dynamically `import()` the generated `aot/components/<tag>.client.mjs` module, call `register()`, and create `<tag>` |
 
 **Change state, await rendering, then use the DOM.** Reactive assignments
 request updates automatically:
@@ -1516,30 +1516,24 @@ mounting a lazily loaded component through the component-asset API into an
 explicit `w-ref` slot. It does not authorize manually building
 ordinary UI or removing a child owned by a parent template.
 
-Prefer the template-driven form, which needs no DOM insertion at all:
+Prefer the template-driven `<if lazy>` form, which needs no DOM insertion at all:
 
 ```typescript
-await router.ensureLoaded('settings-dialog');
+await this.$prefetch('showSettings');
 this.showSettings = true;
 ```
 
-With the framework loaded, `ensureLoaded()` also waits for stylesheet cache
-warming or a native-link fallback decision. If the applying stylesheet fails,
-WebUI reports it and completes hydration rather than keeping the component
-hidden; the component may be unstyled. See
-[routing](/build/routing).
-
 ```html
-<if condition="showSettings">
+<if condition="showSettings" lazy>
   <settings-dialog @close="{onCloseSettings()}"></settings-dialog>
 </if>
 ```
 
-Without delivery, follow [static component assets](/learn/interactivity#loading-static-component-assets)
-to prebuild and import a generated root, register it with
-`defineComponentAsset()`, await `asset.create()`, and mount into an explicit
-`w-ref` slot. Load the normal entry first. Component assets cannot be combined
-with `<route>`; use the router for routed components.
+Without `<if lazy>`, follow [static component assets](/learn/interactivity#loading-static-component-assets)
+to dynamically import the generated `aot/components/<tag>.client.mjs` module
+alongside the component script, call `register()`, and mount the custom element
+into an explicit `w-ref` slot. Load the normal entry first. Component assets
+cannot be combined with `<route>`; use the router for routed components.
 
 The bundler owns code splitting and asset URLs. Do not invent hashed stylesheet
 paths or edit generated modules. Real open failures need visible errors; resetting

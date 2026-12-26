@@ -3956,7 +3956,7 @@ mod tests {
         let declaration_path = generated.join(webui::LAZY_SCRIPTS_DECLARATION);
         assert!(fs::read_to_string(&declaration_path)
             .unwrap()
-            .contains("import '@microsoft/webui-framework/lazy.js';"));
+            .contains("export {};"));
         let declared = fs::metadata(&declaration_path).unwrap().modified().unwrap();
         assert!(!generated.join("lazy-regions.webui.js").exists());
         assert!(generated.join("aot/entry.client.mjs").is_file());
